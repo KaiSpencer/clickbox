@@ -123,7 +123,13 @@ The [server suite](../e2e/server.e2e.test.ts) compiles against the embedded mapp
 
 One test removes a success record. Another proxies the real INSERT and drops the HTTP response after ClickHouse reports success. Both require the next apply to stop without duplicating data. The suite also exercises concurrent calls through one runner, changing UInt32 to UInt64, real query interruption and early stream termination. The Compose fixture includes a SELECT-only account for live analysis. External servers skip that account test.
 
-The installed consumer test compiles the private runtime packages to ESM, stages test manifests and installs tarballs with npm offline in temporary projects. The Promise project installs private copies of third-party dependencies. The Effect project links third-party directories to avoid repacking Effect. Both projects verify that the Clickbox packages they use are extracted directories. Rolldown transforms SQL imports and leaves the application packages external. This checks installed execution without publishing anything. Distribution of the mapper and CLI remains open. Passing these cases covers the tested engine versions and settings. Clusters, access-control policies and other versions need dedicated scenarios.
+## Packed consumers
+
+Run `nub run test:packaging` for the isolated installation test alone. It also runs in the E2E job. Use Node 24 with npm and the same ClickHouse setup as the server suite. A cold npm cache needs registry access for third-party packages including the native chDB library. After a successful run on the same platform, use `npm_config_offline=true nub run test:packaging` to reuse the download cache. Every run starts with empty application directories.
+
+The harness stages ESM and declarations for six private packages, retains the built mapper server and packs the WASM assets prepared by Nub. Temporary npm overrides resolve private dependencies to tarballs. Each app copies the shared queries and migrations, bundles before type checking, then runs both the Node preload and the bundle against a fresh database seeded by the test harness. The development mapper can depend on Effect. The Promise production tree, declarations and emitted chunks must stay free of it.
+
+A third install uses only production dependencies. The harness checks the installed declarations with the development compiler and Node types, then runs the copied Promise bundle with plain Node. This tests staged artifacts. Publishing and CLI distribution remain separate work.
 
 ## Compatibility suite
 
