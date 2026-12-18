@@ -53,6 +53,7 @@ const schemaErrors = new Map<number, string>([
   [60, "UNKNOWN_TABLE"],
   [62, "SYNTAX_ERROR"],
   [81, "UNKNOWN_DATABASE"],
+  [179, "MULTIPLE_EXPRESSIONS_FOR_ALIAS"],
 ] as const);
 function nativeReason(cause: unknown) {
   if (

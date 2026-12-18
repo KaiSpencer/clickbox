@@ -1,0 +1,96 @@
+type Values = Record<string, string | number | bigint>;
+interface Fixture {
+  file: string;
+  params: Record<string, string>;
+  columns: [string, string][];
+  examples: { input: Values; rows: Values[] }[];
+  invalid?: Values[];
+}
+
+const zero = { id: 0n, bucket: 0, value: "" };
+const below = { id: 9007199254740991n, bucket: 1, value: "π" };
+const exact = { id: 9007199254740992n, bucket: 1, value: "quote's" };
+const above = { id: 9007199254740993n, bucket: 1, value: "a\\test" };
+const max = {
+  id: 18446744073709551615n,
+  bucket: 4294967295,
+  value: "line\nbreak",
+};
+const boundaries = [zero, below, exact, above, max];
+const columns: Fixture["columns"] = [
+  ["id", "UInt64"],
+  ["bucket", "UInt32"],
+  ["value", "String"],
+];
+
+export const cases: Fixture[] = [
+  {
+    file: "get_events.sql",
+    params: { workspaceId: "UInt64" },
+    columns: [
+      ["id", "UInt64"],
+      ["name", "String"],
+    ],
+    examples: [
+      {
+        input: { workspaceId: 9007199254740993n },
+        rows: [{ id: 9007199254740993n, name: "delivered" }],
+      },
+      { input: { workspaceId: 42n }, rows: [{ id: 2n, name: "failed" }] },
+      { input: { workspaceId: 0n }, rows: [] },
+    ],
+  },
+  {
+    file: "get_events_alias.sql",
+    params: { workspaceId: "UInt64" },
+    columns: [
+      ["id", "UInt64"],
+      ["label", "String"],
+    ],
+    examples: [
+      { input: { workspaceId: 42n }, rows: [{ id: 2n, label: "failed" }] },
+    ],
+  },
+  {
+    file: "repeated.sql",
+    params: { key: "UInt64" },
+    columns: [["id", "UInt64"]],
+    examples: [
+      { input: { key: 9007199254740993n }, rows: [{ id: 9007199254740993n }] },
+      { input: { key: 42n }, rows: [] },
+    ],
+  },
+  {
+    file: "by_id.sql",
+    params: { id: "UInt64" },
+    columns,
+    examples: boundaries.map((row) => ({ input: { id: row.id }, rows: [row] })),
+    invalid: [{ id: -1n }, { id: 18446744073709551616n }, { id: 1 }, {}],
+  },
+  {
+    file: "by_bucket.sql",
+    params: { bucket: "UInt32" },
+    columns,
+    examples: [
+      { input: { bucket: 0 }, rows: [zero] },
+      { input: { bucket: 1 }, rows: [below, exact, above] },
+      { input: { bucket: 4294967295 }, rows: [max] },
+    ],
+    invalid: [
+      { bucket: -1 },
+      { bucket: 4294967296 },
+      { bucket: 1.5 },
+      { bucket: 1n },
+    ],
+  },
+  {
+    file: "by_value.sql",
+    params: { value: "String" },
+    columns,
+    examples: boundaries.map((row) => ({
+      input: { value: row.value },
+      rows: [row],
+    })),
+    invalid: [{ value: 0 }],
+  },
+];

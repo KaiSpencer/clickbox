@@ -6,5 +6,12 @@
       "extensions": [".sql"]
     }
   ],
-  "include": ["consumer.ts", "contracts.ts", "promise.ts", "queries/**/*.sql"]
+  "include": [
+    "compatibility-runtime.ts",
+    "compatibility-drift.ts",
+    "consumer.ts",
+    "contracts.ts",
+    "promise.ts",
+    "queries/**/*.sql"
+  ]
 }

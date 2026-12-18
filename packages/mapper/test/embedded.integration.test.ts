@@ -23,7 +23,7 @@ layer(Layer.merge(NodeServices.layer, Projects.layer), {
           "migrations",
         );
         expect(project.configIdentity).toMatch(/^embedded-/);
-        expect(project.watchedFiles).toHaveLength(2);
+        expect(project.watchedFiles).toHaveLength(4);
         const context = yield* engineFor(key);
         yield* Effect.gen(function* () {
           const db = yield* AnalysisEngine;

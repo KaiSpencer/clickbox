@@ -68,6 +68,9 @@ importers:
       '@clickhouse/client':
         specifier: 1.26.0
         version: 1.26.0
+      '@clickhouse/rowbinary':
+        specifier: 0.2.1
+        version: 0.2.1
       clickbox:
         specifier: workspace:*
         version: link:../packages/clickbox

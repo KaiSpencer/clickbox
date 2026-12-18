@@ -1,11 +1,12 @@
 import { it, expect } from "@effect/vitest";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { Effect, FileSystem } from "effect";
-import { build, check, run } from "../../e2e/fixtures.ts";
+import { build, check, run, checkRejections } from "../../e2e/fixtures.ts";
 
 it.live("compiles exact and negative consumer types without a server", () =>
   run(check),
 );
+it.live("rejects invalid SQL at the fixture source", () => checkRejections());
 it.live("Rolldown builds an isolated Promise bundle without credentials", () =>
   Effect.gen(function* () {
     const path = yield* build;

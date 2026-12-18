@@ -32,11 +32,27 @@ Use plain Vitest assertions for pure code and `@effect/vitest` for Effect progra
 
 The [chDB integration test](../packages/core/test/replay.integration.test.ts) provides the same `Database.chdb` layer used for editor analysis. Both engines check MergeTree ordering, seed values and an empty second apply. The [local analysis layer](../packages/migrations/src/local.ts) checks the complete migration snapshot before applying it. Tests cover rejected external sources, literal seed replay, the read-only transition and recovery after fixing malformed SQL or an invalid seed.
 
-The [server suite](../e2e/server.e2e.test.ts) compiles against the embedded mapper, applies migrations through the CLI and runs the Promise and Effect consumers. A parity test compares inferred column names and types with server descriptions and HTTP response metadata, including an alias. A server-only rename breaks live analysis while embedded analysis still succeeds.
+The [server suite](../e2e/server.e2e.test.ts) compiles against the embedded mapper, applies migrations through the CLI and runs the Promise and Effect consumers.
 
 One test removes a success record. Another proxies the real INSERT and drops the HTTP response after ClickHouse reports success. Both require the next apply to stop without duplicating data. The suite also exercises concurrent calls through one runner, changing UInt32 to UInt64, real query interruption and early stream termination. The Compose fixture includes a SELECT-only account for live analysis. External servers skip that account test.
 
 The installed consumer test compiles the private runtime packages to ESM, stages test manifests and installs tarballs with npm offline in temporary projects. Rolldown transforms SQL imports and leaves the application packages external. This checks installed execution without publishing anything. Distribution of the mapper and CLI remains open. Passing these cases covers the tested engine versions and settings. Clusters, access-control policies and other versions need dedicated scenarios.
+
+## Compatibility suite
+
+The required pair is chDB 3.6.0 (ClickHouse 26.11.1.1) and ClickHouse Server 26.8.68.13. [Compose](../e2e/compose.yaml) pins the multi-architecture image by digest. The [profile](../e2e/compatibility/profile.ts) checks the running versions and effective settings, including on reused containers and external servers. Use UTC with the analyzer enabled, join and empty-aggregate null settings off, and textual type names in RowBinary. The embedded execution test explicitly quotes 64-bit JSON integers before parsing to preserve precision. Its separate session leaves mapper behavior unchanged.
+
+Run `nub run test:integration` for embedded replay, metadata, actual bound rows and compiler diagnostics. Run `nub run test:e2e` for both analyzers, live compiler diagnostics and the Node runtime. Both are required. The [runtime consumer](../e2e/compatibility-runtime.ts) checks RowBinary names and types even for empty results and compares Promise and Effect collection and streaming to the same expected values. A server-only rename breaks live analysis. Changing a supported UInt32 column to UInt64 breaks the live TypeScript contract, while the runtime reads a bigint from the new header. It has no embedded schema to detect stale application types.
+
+### Adding a fixture
+
+1. Add native SQL under [queries](../e2e/queries) and deterministic literal seeds under [migrations](../e2e/migrations). Order multi-row results explicitly.
+2. Handwrite parameter types, ordered column pairs, example inputs, expected rows and any invalid inputs in [cases.ts](../e2e/compatibility/cases.ts). Use bigint literals for UInt64. Every query file must have one entry. Never regenerate expectations from an engine, mapper or decoder.
+3. Add the corresponding real import and independent exact type assertions in [contracts.ts](../e2e/contracts.ts). Keep invalid SQL in the [rejection project](../e2e/tsconfig.rejections.json) and check its diagnostic, file and position in [fixtures.ts](../e2e/fixtures.ts).
+4. For unsupported automatic replay, check the offending migration path and rejection reason before any statement executes. The [DEFAULT example](../e2e/compatibility/live-only) is also rejected by the migrator and runs directly on the server. Keep replication and cluster scenarios separate.
+
+A missing required run, unexpected acceptance or rejection, profile mismatch, type disagreement or value mismatch blocks release. Investigate infrastructure failures and rerun them. Review the pair and rerun both suites when updating the parser, client, RowBinary reader or either engine. Keep failures attributable to a fixture, phase and example index without logging credentials or returned values. Embedded-only tests label the configured pair. Paired tests capture both running versions.
+
 
 ## Profiling integration tests
 
