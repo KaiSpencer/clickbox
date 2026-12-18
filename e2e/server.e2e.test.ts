@@ -1,5 +1,6 @@
 import { query } from "clickbox";
 import { ClickHouse } from "@clickbox/effect";
+import { globSync } from "node:fs";
 import { once } from "node:events";
 import { createServer, request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
@@ -28,6 +29,7 @@ import {
   run,
   verifyReplay,
   checkRejections,
+  checkSql,
   liveOnly,
 } from "./fixtures.ts";
 import { verifyAnalysis } from "./compatibility/analysis.ts";
@@ -86,6 +88,96 @@ const database = Effect.gen(function* () {
 layer(Layer.mergeAll(Migrator.layer, NodeServices.layer, server), {
   excludeTestServices: true,
 })("ClickHouse Server", (it) => {
+  it.effect(
+    "clickbox check returns matching live and offline JSON without writing to ClickHouse",
+    () =>
+      Effect.gen(function* () {
+        const { url, db } = yield* database;
+        yield* Effect.gen(function* () {
+          // An empty live database must fail even though local migrations are valid.
+          const missing = yield* checkSql(
+            "live",
+            url,
+            1,
+            "queries/get_events.sql",
+          );
+          expect(missing).toMatchObject({
+            checked: 1,
+            errors: 1,
+            diagnostics: [
+              {
+                file: "queries/get_events.sql",
+                code: "CB1003",
+                message: "UNKNOWN_TABLE",
+              },
+            ],
+          });
+          yield* apply(migrations);
+          const target = yield* Database;
+          const counts = target.rows(
+            "SELECT (SELECT count() FROM events) AS events_count, (SELECT count() FROM _clickbox_migrations) AS journal_count",
+          );
+          const before = yield* counts;
+          const valid = globSync(["queries/**/*.sql", "commands/**/*.sql"], {
+            cwd: root,
+          });
+          const rejected = globSync("compatibility/rejected/*.sql", {
+            cwd: root,
+          }).sort();
+          const reports = [];
+          for (const mode of ["offline", "live"] as const) {
+            expect(yield* checkSql(mode, url, 0)).toEqual({
+              version: 1,
+              mode,
+              project: "tsconfig.json",
+              checked: valid.length,
+              errors: 0,
+              diagnostics: [],
+            });
+            const project = "tsconfig.rejections.json";
+            const report = yield* checkSql(mode, url, 1, "-p", project);
+            expect(report).toEqual({
+              version: 1,
+              mode,
+              project,
+              checked: rejected.length,
+              errors: rejected.length,
+              diagnostics: rejected.map((file) =>
+                expect.objectContaining({
+                  file,
+                  severity: "error",
+                  code: expect.stringMatching(/^CB1[0-9]{3}$/),
+                  message: expect.any(String),
+                }),
+              ),
+            });
+            expect(report.diagnostics).toContainEqual({
+              file: "compatibility/rejected/unknown.sql",
+              code: "CB1003",
+              severity: "error",
+              message: "UNKNOWN_IDENTIFIER",
+            });
+            expect(report.diagnostics).toContainEqual(
+              expect.objectContaining({
+                file: "compatibility/rejected/insert-type.sql",
+                code: "CB1002",
+                message: "events.id expects UInt64, got String",
+              }),
+            );
+            reports.push(
+              report.diagnostics.map(
+                ({ file, code }: { file: string; code: string }) => ({
+                  file,
+                  code,
+                }),
+              ),
+            );
+          }
+          expect(reports[1]).toEqual(reports[0]);
+          expect(yield* counts).toEqual(before);
+        }).pipe(Effect.provide(db));
+      }),
+  );
   // External targets only promise database administration, not user management.
   if (!process.env.CLICKBOX_E2E_URL)
     it.effect("analyzes with a SELECT-only account", () =>
@@ -105,6 +197,10 @@ layer(Layer.mergeAll(Migrator.layer, NodeServices.layer, server), {
           restricted.href,
         );
         const reader = yield* connect(restricted.href);
+        yield* run(
+          ["node", "../packages/cli/dist/index.js", "check", "--live"],
+          restricted.href,
+        );
         const denied = yield* Effect.flip(
           Effect.gen(function* () {
             const api = yield* ClickHouse;

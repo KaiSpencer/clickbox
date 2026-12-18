@@ -111,9 +111,15 @@ importers:
       effect:
         specifier: 4.2.1
         version: 4.2.1
+      get-tsconfig:
+        specifier: 4.14.7
+        version: 4.14.7
 
   packages/cli:
     dependencies:
+      '@clickbox/analyzer':
+        specifier: workspace:*
+        version: link:../analyzer
       '@clickbox/core':
         specifier: workspace:*
         version: link:../core
@@ -192,9 +198,6 @@ importers:
       effect:
         specifier: 4.2.1
         version: 4.2.1
-      get-tsconfig:
-        specifier: 4.14.7
-        version: 4.14.7
       vscode-languageserver:
         specifier: 9.0.1
         version: 9.0.1

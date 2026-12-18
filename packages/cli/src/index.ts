@@ -13,7 +13,7 @@ const main = Effect.gen(function* () {
     !(action === "apply" || action === "plan" || action === "status")
   )
     return yield* Effect.fail(
-      "Usage: clickbox lsp | clickbox migrate plan|status|apply [directory]",
+      "Usage: clickbox check [options] [paths...] | clickbox lsp | clickbox migrate plan|status|apply [directory]",
     );
   const runner = yield* Migrator;
   const paths =
@@ -26,7 +26,10 @@ const main = Effect.gen(function* () {
       : "Up to date",
   );
 });
-if (process.argv[2] === "lsp") {
+if (process.argv[2] === "check") {
+  const { check } = await import("./check.ts");
+  NodeRuntime.runMain(check(process.argv.slice(3)));
+} else if (process.argv[2] === "lsp") {
   const { start } = await import("@clickbox/lsp");
   start();
 } else

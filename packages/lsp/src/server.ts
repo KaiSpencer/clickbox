@@ -1,4 +1,4 @@
-import { DatabaseError } from "@clickbox/core";
+import { diagnostic as analysisDiagnostic } from "@clickbox/analyzer/diagnostics";
 import { editorTokens, projection } from "@clickbox/core/lexer";
 import {
   fixes,
@@ -7,8 +7,7 @@ import {
   warnings,
   type Warning,
 } from "./assistance.ts";
-import { getTsconfig } from "get-tsconfig";
-import { dirname, relative, resolve, isAbsolute } from "node:path";
+import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { platform, type Platform } from "@clickbox/core/platform";
@@ -17,18 +16,17 @@ import * as Layer from "effect/Layer";
 import * as ManagedRuntime from "effect/ManagedRuntime";
 
 import * as Semaphore from "effect/Semaphore";
-import * as Schema from "effect/Schema";
 import { prepareDiagnostic } from "@clickbox/analyzer";
 import { catalog } from "@clickbox/analyzer/catalog";
 import {
   Projects,
   closeProject,
   engineFor,
-  MapperOptions,
-  migrationDirectory,
+  mapperProject,
+  inside,
   openProject,
 } from "@clickbox/analyzer/project";
-import { parseSql, SqlSyntaxError } from "@clickbox/core/parser";
+import { parseSql } from "@clickbox/core/parser";
 import {
   createConnection,
   TextDocuments,
@@ -41,30 +39,13 @@ import { TextDocument } from "vscode-languageserver-textdocument";
 import { byteRange } from "./syntax.ts";
 import { indexSchema, type Snapshot, format, inspect } from "./sql.ts";
 
-function inside(root: string, path: string) {
-  const rel = relative(root, path);
-  return !isAbsolute(rel) && !/^\.\.(?:[\\/]|$)/.test(rel);
-}
-const isMapper = Schema.is(
-  Schema.Struct({
-    package: Schema.Literal("@clickbox/mapper"),
-    options: Schema.optional(MapperOptions),
-  }),
-);
 function projectFor(root: string, uri: string) {
   if (!uri.startsWith("file:")) return;
   const path = fileURLToPath(uri);
   if (!inside(root, path)) return;
-  const nearest = getTsconfig(dirname(path));
-  if (!nearest || !inside(root, nearest.path)) return;
-  const entries: unknown =
-    "contentMappers" in nearest.config
-      ? nearest.config.contentMappers
-      : undefined;
-  if (!Array.isArray(entries)) return;
-  const entry = entries.find(isMapper);
-  if (!entry) return;
-  const directory = migrationDirectory(nearest.path, entry.options);
+  const nearest = mapperProject(dirname(path));
+  if (!nearest?.directory || !inside(root, nearest.path)) return;
+  const { directory } = nearest;
   return {
     config: nearest.path,
     directory,
@@ -73,21 +54,14 @@ function projectFor(root: string, uri: string) {
 }
 
 function diagnostic(doc: TextDocument, error: unknown): Diagnostic {
-  const syntax = error instanceof SqlSyntaxError;
-  const cause =
-    error && typeof error === "object" && "cause" in error
-      ? error.cause
-      : error;
+  const { code, message, span } = analysisDiagnostic(error);
   return {
     severity: DiagnosticSeverity.Error,
     source: "clickbox",
-    message: syntax
-      ? error.message
-      : error instanceof DatabaseError
-        ? (error.reason ?? "Database unavailable")
-        : String(cause),
-    range: syntax
-      ? byteRange(doc, error.start, error.start + error.length)
+    code,
+    message,
+    range: span
+      ? byteRange(doc, span.start, span.start + span.length)
       : { start: doc.positionAt(0), end: doc.positionAt(doc.getText().length) },
   };
 }

@@ -31,6 +31,8 @@ export function pack(temp: string) {
     "core",
     "analyzer",
     "migrations",
+    "lsp",
+    "cli",
   ].map((pkg) => {
     const source = join(root, "packages", pkg);
     const data = manifest(source);
@@ -55,9 +57,11 @@ export function pack(temp: string) {
       "packages",
       "--outDir",
       join(temp, "artifacts"),
-      ...packages.flatMap(({ source, data }) =>
-        Object.values<string>(data.exports).map((path) => join(source, path)),
-      ),
+      ...packages
+        .filter(({ data }) => !data.bin?.clickbox)
+        .flatMap(({ source, data }) =>
+          Object.values<string>(data.exports).map((path) => join(source, path)),
+        ),
     ],
     { cwd: root, stdio: "inherit" },
   );
@@ -84,10 +88,11 @@ export function pack(temp: string) {
       if (spec === "workspace:*") data.dependencies[name] = data.version;
     for (const [name, path] of Object.entries<string>(data.exports))
       data.exports[name] = path.replace(/\.ts$/, ".js");
-    if (data.typescript?.contentMapper)
+    if (data.typescript?.contentMapper || data.bin?.clickbox)
       cpSync(join(source, "dist"), join(dir, "dist"), { recursive: true });
     json(join(dir, "package.json"), data);
     overrides[data.name] = tarball(dir);
   }
-  return overrides;
+  const { "@clickbox/cli": cli, "@clickbox/lsp": lsp, ...runtime } = overrides;
+  return { overrides: runtime, cli, lsp };
 }

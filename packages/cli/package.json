@@ -10,6 +10,7 @@
   "type": "module",
   "exports": "./dist/index.js",
   "dependencies": {
+    "@clickbox/analyzer": "workspace:*",
     "@clickbox/core": "workspace:*",
     "@clickbox/lsp": "workspace:*",
     "@clickbox/migrations": "workspace:*",

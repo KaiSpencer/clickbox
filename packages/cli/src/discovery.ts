@@ -1,0 +1,103 @@
+import { existsSync, globSync, statSync } from "node:fs";
+import {
+  basename,
+  dirname,
+  extname,
+  join,
+  relative,
+  resolve,
+  sep,
+} from "node:path";
+import { inside, mapperProject } from "@clickbox/analyzer/project";
+
+export class InputError extends Error {}
+export const display = (root: string, file: string) =>
+  relative(root, file).split(sep).join("/") || ".";
+
+export function project(input?: string) {
+  const path = resolve(input ?? ".");
+  if (!existsSync(path))
+    throw new InputError("Project does not exist: " + path);
+  const directory = statSync(path).isDirectory();
+  const root = directory ? path : dirname(path);
+  const file = directory ? join(root, "tsconfig.json") : path;
+  const found =
+    input === undefined
+      ? mapperProject(root)
+      : existsSync(file)
+        ? mapperProject(root, file)
+        : undefined;
+  if (found && !found.directory)
+    throw new InputError("Expected @clickbox/mapper in " + found.path);
+  return {
+    root: found ? dirname(found.path) : root,
+    config: found?.path,
+    migrations: found?.directory ?? join(root, "migrations"),
+    patterns: found?.config,
+  };
+}
+
+export function discover(
+  { root, migrations, patterns }: ReturnType<typeof project>,
+  paths: string[],
+) {
+  const files = new Set<string>();
+  const ignored = (file: string) =>
+    inside(migrations, file) ||
+    file
+      .split(sep)
+      .some((part) =>
+        ["node_modules", "bower_components", "jspm_packages", ".git"].includes(
+          part,
+        ),
+      );
+  function add(file: string) {
+    if (
+      ignored(file) ||
+      !file.endsWith(".sql") ||
+      !statSync(file, { throwIfNoEntry: false })?.isFile()
+    )
+      throw new InputError(
+        "Expected an application SQL file: " + display(root, file),
+      );
+    files.add(file);
+  }
+  function scan(cwd: string, pattern: string, exclude: string[] = []) {
+    for (const name of globSync(pattern, { cwd, exclude })) {
+      const file = resolve(cwd, name);
+      if (file.endsWith(".sql") && !ignored(file) && statSync(file).isFile())
+        files.add(file);
+    }
+  }
+  if (paths.length) {
+    for (const name of paths) {
+      if (!name) throw new InputError("Expected a file or directory");
+      const file = resolve(name);
+      if (
+        !ignored(file) &&
+        statSync(file, { throwIfNoEntry: false })?.isDirectory()
+      )
+        scan(file, "**/*.sql", ["**/node_modules/**", "**/.git/**"]);
+      else add(file);
+    }
+  } else {
+    for (const name of patterns?.files ?? [])
+      if (name.endsWith(".sql") && !ignored(resolve(root, name)))
+        add(resolve(root, name));
+    const exclude = [
+      "**/node_modules/**",
+      "**/.git/**",
+      ...(patterns?.exclude ?? []).flatMap((p) => [p, p + "/**"]),
+    ];
+    for (const pattern of patterns?.include ??
+      (patterns?.files ? [] : [patterns ? "**/*.sql" : "queries/**/*.sql"])) {
+      const dir = !/[?*]/.test(basename(pattern)) && !extname(pattern);
+      scan(root, dir ? join(pattern, "**/*.sql") : pattern, exclude);
+    }
+  }
+  if (!files.size)
+    throw new InputError(
+      "No SQL files selected. Check the project or specify SQL paths.",
+    );
+  return [...files].sort();
+}

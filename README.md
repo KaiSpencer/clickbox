@@ -48,3 +48,16 @@ Change `name` to [`name AS label`](e2e/queries/get_events_alias.sql) and TypeScr
 Want to see where `label` came from? Use **Go to Definition** on `row.label` and you’ll land on the alias in your SQL file. With the [VS Code extension](editors/vscode), you can jump from a table in your query to the migration that created it.
 
 Clickbox also uses your [SQL migrations](e2e/migrations) to check queries. If you rename a column in a migration and miss a query that still uses the old name, you’ll find out before you run it.
+
+## Check SQL locally and in CI
+
+Run `clickbox check` to validate SQL against your migrations without starting a server or compiling TypeScript. A standalone project needs a `queries/` directory for SQL and a `migrations/` directory for the schema.
+
+```sh
+clickbox check
+clickbox check queries/get_events.sql
+clickbox check --project ./apps/api --offline --json
+clickbox check --live
+```
+
+Only `--live` uses `CLICKBOX_URL`. Use a restricted development account. From this checkout, try `nub run clickbox check -p e2e` after installing dependencies. See the [discovery rules, output and exit codes](docs/testing.md#standalone-sql-validation).

@@ -1,3 +1,4 @@
+export { isSchemaReason } from "./embedded.ts";
 import { openEmbedded } from "./embedded.ts";
 import type { ClickHouseClient } from "@clickhouse/client";
 import * as Config from "effect/Config";
@@ -76,20 +77,24 @@ export class Database extends Context.Service<Database, DatabaseShape>()(
   static borrow(client: ClickHouseClient) {
     return Layer.succeed(Database)(adapter(client));
   }
-  static live = Layer.effect(Database)(
-    Effect.gen(function* () {
-      const url = yield* Config.Redacted("CLICKBOX_URL");
-      const { connect } = yield* Effect.tryPromise(() => import("./http.ts"));
-      const client = yield* Effect.acquireRelease(
-        Effect.try({
-          try: () => connect(Redacted.value(url)),
-          catch: (cause) => new DatabaseError({ operation: "connect", cause }),
-        }),
-        (client) => Effect.promise(() => client.close()),
-      );
-      return adapter(client);
-    }),
-  );
+  static connection(quiet: boolean) {
+    return Layer.effect(Database)(
+      Effect.gen(function* () {
+        const url = yield* Config.Redacted("CLICKBOX_URL");
+        const { connect } = yield* Effect.tryPromise(() => import("./http.ts"));
+        const client = yield* Effect.acquireRelease(
+          Effect.try({
+            try: () => connect(Redacted.value(url), quiet),
+            catch: (cause) =>
+              new DatabaseError({ operation: "connect", cause }),
+          }),
+          (client) => Effect.promise(() => client.close()),
+        );
+        return adapter(client);
+      }),
+    );
+  }
+  static live = Database.connection(false);
 }
 
 // Only metadata reads are available to the analyzer.
@@ -104,5 +109,5 @@ export class AnalysisEngine extends Context.Service<
 >()("@clickbox/AnalysisEngine") {
   static remote = Layer.effect(AnalysisEngine)(
     Effect.map(Database, (db) => ({ rows: db.rows })),
-  ).pipe(Layer.provide(Database.live));
+  ).pipe(Layer.provide(Database.connection(true)));
 }

@@ -12,7 +12,7 @@ The central contract is that a developer can type check native SQL without a ser
 | `nub run test:e2e` | Cross-engine parity and public workflows through the official HTTP client | Disposable ClickHouse Server |
 | `nub run check` | All four checks below | None external by default |
 | `nub run check:types` | Workspace TypeScript types | None |
-| `nub run check:sql` | SQL consumer types | Embedded chDB unless `CLICKBOX_URL` is set |
+| `nub run check:sql` | Offline SQL validation and consumer types | Mapper uses embedded chDB unless `CLICKBOX_URL` is set |
 | `nub run check:lint` | Oxlint | None |
 | `nub run check:format` | Formatting without writing files | None |
 
@@ -127,7 +127,7 @@ One test removes a success record. Another proxies the real INSERT and drops the
 
 Run `nub run test:packaging` for the isolated installation test alone. It also runs in the E2E job. Use Node 24 with npm and the same ClickHouse setup as the server suite. A cold npm cache needs registry access for third-party packages including the native chDB library. After a successful run on the same platform, use `npm_config_offline=true nub run test:packaging` to reuse the download cache. Every run starts with empty application directories.
 
-The harness stages ESM and declarations for six private packages, retains the built mapper server and packs the WASM assets prepared by Nub. Temporary npm overrides resolve private dependencies to tarballs. Each app copies the shared queries and migrations, bundles before type checking, then runs both the Node preload and the bundle against a fresh database seeded by the test harness. The development mapper can depend on Effect. The Promise production tree, declarations and emitted chunks must stay free of it.
+The harness stages ESM and declarations for seven private packages, retains the built CLI and mapper server and packs the WASM assets prepared by Nub. Temporary npm overrides resolve private dependencies to tarballs. A separate standalone project installs only the CLI tarball as a direct dependency and runs its npm binary against queries and typed inserts without a tsconfig. Each app copies the shared queries and migrations, bundles before type checking, then runs both the Node preload and the bundle against a fresh database seeded by the test harness. The development mapper can depend on Effect. The Promise production tree, declarations and emitted chunks must stay free of it.
 
 A third install uses only production dependencies. The harness checks the installed declarations with the development compiler and Node types, then runs the copied Promise bundle with plain Node. This tests staged artifacts. Publishing and CLI distribution remain separate work.
 
@@ -181,3 +181,25 @@ The workspace prepare script runs [build-tools.mjs](../scripts/build-tools.mjs).
 The mapper and CLI use direct Effect imports, with only the Node filesystem and path layers. The build checks esbuild's dependency graph for broad imports and eager HTTP client loading. The driver, SQL server and optional mapper profiler are separate dynamic imports. Keep each package's entire dist directory together. Native chDB and the WASM packages resolve their own assets at runtime.
 
 Run `nub run bench:memory` for the local fixture. For the same schema on a disposable server, set `CLICKBOX_URL` and run `nub run bench:memory --remote`. The remote database must already contain the example events table. The benchmark runs three fresh process pairs under plain Node, removing the workspace preload and compile cache settings. It verifies types, diagnostics, hover and completion before sampling. Ready time covers process startup, protocol initialization and mapper project opening, excluding the first query. Memory excludes VS Code, TypeScript itself and the external database. macOS uses Python 3 to read physical footprint via libproc. On Linux the script reports RSS via ps, which includes shared mappings. Compare results on the same platform.
+
+## Standalone SQL validation
+
+Run `clickbox check [-p <directory-or-tsconfig>] [--offline | --live] [--json] [paths...]` once per project. For example, from this checkout run `nub run clickbox check -p e2e --json`. Run `nub run build:tools` first after editing the CLI.
+
+- **Offline** is the default, even with `CLICKBOX_URL` set. Use only trusted workspaces. Clickbox validates and replays the supported migrations and literal seeds once in disposable chDB, switches to read-only access and checks each application statement with the mapper's analyzer. No journal is written to a live database.
+- **Live** requires `--live` and `CLICKBOX_URL`. Use a restricted development account. This checks the current database through metadata reads and skips migration replay. Application statements are never executed to infer their types.
+- **Discovery** starts at the nearest tsconfig from the current directory. Use `-p` or `--project` to select a specific config or directory. A directory argument only looks for its own `tsconfig.json`. Without a config, Clickbox uses `queries/**/*.sql` and `migrations/` under the project root.
+- **Configured projects** need an `@clickbox/mapper` entry in `contentMappers`. Clickbox resolves inherited `files`, `include` and `exclude` patterns, using recursive SQL discovery when both `files` and `include` are absent. The mapper's `options.migrations` is relative to the selected config. Include all SQL directories explicitly if using narrow patterns. The CLI does not follow TypeScript imports.
+- **Explicit paths** are files or recursive directories relative to the working directory. They replace the project file selection. Clickbox skips dependency directories, Git metadata and the migration tree during discovery. Targeting a migration directly, selecting no files or passing an invalid path fails the check.
+
+Exit code **0** means all selected SQL passed. **1** means invalid SQL, an incompatible contract or an invalid migration. **2** means an incomplete check, including usage, configuration, filesystem and connection failures. Operational failures take precedence. Human-readable errors go to stderr.
+
+With `--json`, stdout contains one versioned report, including on failure. For example, a standalone check with one invalid query might return
+
+```json
+{"version":1,"mode":"offline","project":null,"checked":1,"errors":1,"diagnostics":[{"code":"CB1003","message":"UNKNOWN_IDENTIFIER","severity":"error","file":"queries/events.sql"}]}
+```
+
+`project` is the config path relative to its project root, or null for standalone projects. Before resolution, mode and project can be null. `checked` counts completed analyses, including rejected statements. Diagnostics are ordered by file, with optional project-relative `file` and `range` fields. Ranges have `start` and exclusive `end` positions with one-based `line` and UTF-16 `column`. Errors without a reliable span apply to the whole file. Codes distinguish syntax (`CB1001`), contract (`CB1002`), database schema (`CB1003`), migration (`CB2001`), input (`CB3001`) and engine (`CB3002`) failures.
+
+CI runs the offline CLI alongside the TypeScript mapper in `nub run check:sql`. Keep the compiler check for application types. The mapper and editor still select live analysis automatically when `CLICKBOX_URL` is set.
