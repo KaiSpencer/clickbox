@@ -51,7 +51,7 @@ const makeProjects = Effect.gen(function* () {
     config: string,
     directory: string,
   ) {
-    const root = resolve(dirname(config), directory);
+    const root = migrationDirectory(config, { migrations: directory });
     if (process.env.CLICKBOX_URL) {
       yield* closeProject(key);
       projects.set(key, {});

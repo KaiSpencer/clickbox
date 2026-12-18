@@ -1,3 +1,12 @@
+import { DatabaseError } from "@clickbox/core";
+import { editorTokens, projection } from "@clickbox/core/lexer";
+import {
+  fixes,
+  parameterCompletion,
+  resultInfo,
+  warnings,
+  type Warning,
+} from "./assistance.ts";
 import { getTsconfig } from "get-tsconfig";
 import { dirname, relative, resolve, isAbsolute } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -72,7 +81,11 @@ function diagnostic(doc: TextDocument, error: unknown): Diagnostic {
   return {
     severity: DiagnosticSeverity.Error,
     source: "clickbox",
-    message: syntax ? error.message : String(cause),
+    message: syntax
+      ? error.message
+      : error instanceof DatabaseError
+        ? (error.reason ?? "Database unavailable")
+        : String(cause),
     range: syntax
       ? byteRange(doc, error.start, error.start + error.length)
       : { start: doc.positionAt(0), end: doc.positionAt(doc.getText().length) },
@@ -121,7 +134,24 @@ export function start() {
     return yield* engineFor(config);
   });
 
+  type Report = { info?: ReturnType<typeof resultInfo>; issues: Warning[] };
+  const reports = new Map<string, PromiseWithResolvers<Report | undefined>>();
+  function clear(uri: string) {
+    reports.get(uri)?.resolve(undefined);
+    reports.delete(uri);
+    clearTimeout(timers.get(uri));
+    timers.delete(uri);
+  }
+  let hints = true;
   connection.onInitialize((params) => {
+    const options: unknown = params.initializationOptions;
+    hints = !(
+      options &&
+      typeof options === "object" &&
+      "inlayHints" in options &&
+      options.inlayHints === false
+    );
+
     if (params.rootUri?.startsWith("file:"))
       root = resolve(fileURLToPath(params.rootUri));
     return {
@@ -131,8 +161,12 @@ export function start() {
           change: TextDocumentSyncKind.Incremental,
           save: true,
         },
-        completionProvider: { triggerCharacters: ["."] },
+        completionProvider: { triggerCharacters: [".", "{"] },
         hoverProvider: true,
+        inlayHintProvider: hints,
+        codeActionProvider: {
+          codeActionKinds: ["quickfix", "refactor.rewrite"],
+        },
         definitionProvider: true,
         documentFormattingProvider: true,
       },
@@ -141,9 +175,14 @@ export function start() {
   function schedule(document: TextDocument) {
     const { uri, version } = document,
       epoch = generation;
-    clearTimeout(timers.get(uri));
+    clear(uri);
+    const pendingReport = Promise.withResolvers<Report | undefined>();
+    reports.set(uri, pendingReport);
+    const report: Report = { issues: [] };
     const current = () =>
-      documents.get(uri)?.version === version && epoch === generation;
+      reports.get(uri) === pendingReport &&
+      document.version === version &&
+      epoch === generation;
     timers.set(
       uri,
       setTimeout(() => {
@@ -161,13 +200,24 @@ export function start() {
           }
           const check = yield* prepareDiagnostic(sql);
           if (!check || !current()) return;
-          yield* database.withPermit(
+          const tokens = yield* editorTokens(sql);
+          if (tokens.some((t) => t.text === "{")) {
+            // An inaccessible catalog should not disable result inference.
+            const snapshot = yield* snapshotFor(uri).pipe(
+              Effect.orElseSucceed(() => undefined),
+            );
+            if (snapshot && current())
+              report.issues = yield* warnings(document, tokens, snapshot);
+          }
+          const result = yield* database.withPermit(
             Effect.gen(function* () {
               if (!current()) return;
               const context = yield* engine(project.config, project.directory);
-              yield* check.pipe(Effect.provideContext(context));
+              return yield* check.pipe(Effect.provideContext(context));
             }),
           );
+          if (result && current())
+            report.info = resultInfo(document, tokens, result.row);
         }).pipe(
           Effect.match({
             onSuccess: (): Diagnostic[] => [],
@@ -175,8 +225,17 @@ export function start() {
           }),
         );
         void run(task, []).then((diagnostics) => {
-          if (current())
-            void connection.sendDiagnostics({ uri, version, diagnostics });
+          if (current()) {
+            pendingReport.resolve(report);
+            void connection.sendDiagnostics({
+              uri,
+              version,
+              diagnostics: [
+                ...report.issues.map((i) => i.diagnostic),
+                ...diagnostics,
+              ],
+            });
+          }
         });
       }, 180),
     );
@@ -184,8 +243,7 @@ export function start() {
   documents.onDidChangeContent(({ document }) => schedule(document));
   documents.onDidClose(({ document: { uri } }) => {
     owners.delete(uri);
-    clearTimeout(timers.get(uri));
-    timers.delete(uri);
+    clear(uri);
     void connection.sendDiagnostics({ uri, diagnostics: [] });
   });
   function refresh() {
@@ -222,11 +280,8 @@ export function start() {
     if (owners.get(document.uri)?.migration) refresh();
   });
 
-  const lookup = Effect.fn("LSP.lookup")(function* ({
-    textDocument,
-    position,
-  }: TextDocumentPositionParams) {
-    const doc = documents.get(textDocument.uri);
+  const snapshotFor = Effect.fn("LSP.snapshot")(function* (uri: string) {
+    const doc = documents.get(uri);
     if (!doc) return;
     const project = owner(doc.uri);
     if (!project || project.migration) return;
@@ -255,24 +310,96 @@ export function start() {
         }),
       ));
     if (!snapshot || !current()) return;
+    return snapshot;
+  });
+  const lookup = Effect.fn("LSP.lookup")(function* ({
+    textDocument: { uri },
+    position,
+  }: TextDocumentPositionParams) {
+    const doc = documents.get(uri);
+    const snapshot = yield* snapshotFor(uri);
+    if (!doc || !snapshot) return;
+    const report = reports.get(uri);
     const result = yield* inspect(doc, position, snapshot);
-    if (current()) return result;
+    if (report === reports.get(uri)) return result;
   });
   connection.onCompletion((params, token) =>
     run(
       Effect.gen(function* () {
         if (token.isCancellationRequested) return [];
-        return (yield* lookup(params))?.completions() ?? [];
+        const uri = params.textDocument.uri,
+          doc = documents.get(uri);
+        if (!doc) return [];
+        const report = reports.get(uri);
+        const snapshot = yield* snapshotFor(uri);
+        if (!snapshot) return [];
+        const item = yield* parameterCompletion(doc, params.position, snapshot);
+        const items = item
+          ? [item]
+          : ((yield* inspect(doc, params.position, snapshot))?.completions() ??
+            []);
+        return report === reports.get(uri) && !token.isCancellationRequested
+          ? items
+          : [];
       }),
       [],
     ),
   );
-  connection.onHover((params) =>
-    run(
+  connection.onHover(async (params) => {
+    const uri = params.textDocument.uri,
+      doc = documents.get(uri);
+    if (!doc || !owner(uri)) return null;
+    const report = reports.get(uri);
+    const select = await run(
+      editorTokens(doc.getText()).pipe(
+        Effect.map((tokens) => projection(tokens).select),
+      ),
+      undefined,
+    );
+    const at = Buffer.byteLength(
+      doc.getText().slice(0, doc.offsetAt(params.position)),
+    );
+    if (select && select.begin <= at && at < select.end) {
+      const result = await report?.promise;
+      return report === reports.get(uri)
+        ? (result?.info?.hover(params.position) ?? null)
+        : null;
+    }
+    return run(
       lookup(params).pipe(Effect.map((result) => result?.hover ?? null)),
       null,
-    ),
+    );
+  });
+  connection.languages.inlayHint.on(
+    async ({ textDocument: { uri }, range }) => {
+      if (!hints) return [];
+      const report = reports.get(uri);
+      const result = await report?.promise;
+      return report === reports.get(uri)
+        ? (result?.info?.hints(range) ?? [])
+        : [];
+    },
   );
+  connection.onCodeAction(async ({ textDocument, range, context }) => {
+    const uri = textDocument.uri,
+      doc = documents.get(uri),
+      report = reports.get(uri);
+    if (!doc || !report) return [];
+    const result = await report.promise;
+    if (!result || reports.get(uri) !== report) return [];
+    const ref = await run(
+      lookup({ textDocument, position: range.start }),
+      undefined,
+    );
+    if (reports.get(uri) !== report) return [];
+    return fixes(doc, range, result.issues, result.info, ref).filter(
+      (action) =>
+        !context.only ||
+        context.only.some(
+          (k) => action.kind === k || action.kind?.startsWith(k + "."),
+        ),
+    );
+  });
   connection.onDefinition((params) =>
     run(
       lookup(params).pipe(Effect.map((result) => result?.definition ?? null)),
@@ -291,7 +418,7 @@ export function start() {
   );
   connection.onShutdown(async () => {
     generation++;
-    for (const timer of timers.values()) clearTimeout(timer);
+    for (const uri of reports.keys()) clear(uri);
     await Promise.all(pending);
 
     await runtime.dispose();

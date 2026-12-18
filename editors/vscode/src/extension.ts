@@ -78,6 +78,11 @@ function restart(explicit = false) {
         );
         const client = new LanguageClient("clickbox", "Clickbox SQL", options, {
           workspaceFolder: folder,
+          initializationOptions: {
+            inlayHints: workspace
+              .getConfiguration("clickbox", folder.uri)
+              .get("inlayHints", true),
+          },
           documentSelector: [{ scheme: "file", language: "sql", pattern }],
           synchronize: { fileEvents: watcher },
         });

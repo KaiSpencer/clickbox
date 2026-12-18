@@ -1,6 +1,7 @@
 import { platform } from "@clickbox/core/platform";
 import {
   Projects,
+  MapperOptions,
   openProject,
   closeProject,
   engineFor,
@@ -23,9 +24,7 @@ const Request = Schema.Struct({
   params: Schema.Struct({
     configFileName: Schema.optional(Schema.String),
     projectHandle: Schema.optional(Schema.String),
-    options: Schema.optional(
-      Schema.Struct({ migrations: Schema.optional(Schema.String) }),
-    ),
+    options: Schema.optional(MapperOptions),
     protocolVersion: Schema.optional(Schema.Number),
     content: Schema.optional(Schema.String),
   }),

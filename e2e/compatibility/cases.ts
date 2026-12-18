@@ -25,6 +25,23 @@ const columns: Fixture["columns"] = [
 
 export const cases: Fixture[] = [
   {
+    file: "event_summary.sql",
+    params: { workspaceId: "UInt64" },
+    columns: [
+      ["label", "String"],
+      ["total", "UInt64"],
+      ["mean", "Float64"],
+      ["signed_id", "Int64"],
+    ],
+    examples: [
+      {
+        input: { workspaceId: above.id },
+        rows: [{ label: "DELIVERED", total: 1n, mean: 1, signed_id: above.id }],
+      },
+      { input: { workspaceId: 42n }, rows: [] },
+    ],
+  },
+  {
     file: "get_events.sql",
     params: { workspaceId: "UInt64" },
     columns: [

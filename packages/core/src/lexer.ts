@@ -115,3 +115,36 @@ export const hasComments = (sql: string) =>
   Effect.tryPromise(() => tokenize(sql)).pipe(
     Effect.map((tokens) => tokens.some((t) => t.type === TokenType.Comment)),
   );
+
+// Only the outer projection defines the imported row. Skip CTEs, nested
+// SELECTs and function arguments, keeping the original UTF-8 spans.
+export type EditorToken = Effect.Success<
+  ReturnType<typeof editorTokens>
+>[number];
+export function projection(tokens: readonly EditorToken[]) {
+  let depth = 0,
+    select: EditorToken | undefined;
+  const fields = new Map<string, EditorToken>();
+  let star: EditorToken | undefined;
+  for (const [i, t] of tokens.entries()) {
+    if (t.text === "(") {
+      depth++;
+      continue;
+    }
+    if (t.text === ")") {
+      depth--;
+      continue;
+    }
+    if (depth) continue;
+    const word = t.text.toUpperCase();
+    if (!select) {
+      if (word === "SELECT") select = t;
+      continue;
+    }
+    if (word === "FROM") break;
+    if (t.text === "*") star = t;
+    const next = tokens[i + 1]?.text.toUpperCase();
+    if (t.word && (next === "," || next === "FROM")) fields.set(t.text, t);
+  }
+  return { select, fields, star };
+}

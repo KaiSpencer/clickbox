@@ -97,7 +97,7 @@ layer(Layer.merge(NodeServices.layer, server), { excludeTestServices: true })(
             config.replace("../tsconfig.json", "../../tsconfig.json"),
           );
           const sql =
-            "/* π */ SELECT name AS label, id FROM events WHERE workspace_id = {workspaceId:UInt64}";
+            "/* π */ WITH filtered AS (SELECT * FROM events WHERE workspace_id = {workspaceId:UInt64}) SELECT upper(name) AS label, id FROM filtered";
           const textDocument = {
             uri: uri(join(project, "queries/get_events.sql")),
           };
@@ -148,7 +148,7 @@ layer(Layer.merge(NodeServices.layer, server), { excludeTestServices: true })(
             ["id", "UInt64"],
             ["workspaceId", "UInt64"],
           ] as const) {
-            const character = sql.indexOf(word);
+            const character = sql.lastIndexOf(word);
             const result = yield* Effect.tryPromise(() =>
               rpc.sendRequest<{
                 contents: { value: string };

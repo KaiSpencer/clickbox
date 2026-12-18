@@ -1,7 +1,7 @@
 {
   "name": "clickbox-sql",
   "displayName": "Clickbox SQL",
-  "version": "0.0.1",
+  "version": "0.0.2",
   "private": true,
   "description": "ClickHouse SQL editing for Clickbox projects",
   "categories": [
@@ -28,6 +28,12 @@
     "configuration": {
       "title": "Clickbox",
       "properties": {
+        "clickbox.inlayHints": {
+          "type": "boolean",
+          "default": true,
+          "scope": "resource",
+          "description": "Show TypeScript types beside projected SQL fields."
+        },
         "clickbox.executable": {
           "type": "string",
           "default": "",

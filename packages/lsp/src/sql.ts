@@ -27,7 +27,7 @@ function describe(column: Column) {
     detail(column.type) + (column.is_in_sorting_key ? " · sorting key" : "")
   );
 }
-type SymbolInfo = { detail: string; definition?: Location };
+type SymbolInfo = { type?: string; detail: string; definition?: Location };
 type Index = Map<string, Location>;
 export interface Snapshot {
   tables: Catalog;
@@ -87,7 +87,7 @@ export const inspect = Effect.fn("SQL.inspect")(function* (
   pos: Position,
   { tables, definitions }: Snapshot,
 ) {
-  const scope = yield* cursorScope(doc, pos).pipe(
+  const scope = yield* cursorScope(doc, pos, tables).pipe(
     Effect.orElseSucceed(() => undefined),
   );
   if (!scope) return;
@@ -101,6 +101,11 @@ export const inspect = Effect.fn("SQL.inspect")(function* (
       Array.from(fields.values(), (c) => c.name + "  " + describe(c)).join("\n")
     : current?.detail;
   return {
+    kind,
+    word,
+    range,
+    visible,
+    current,
     definition: current?.definition ?? null,
     hover: description
       ? { range, contents: { kind: MarkupKind.PlainText, value: description } }
@@ -162,34 +167,19 @@ function resolve(scope: CursorScope, { tables, definitions }: Snapshot) {
         detail: "Table",
         definition: definitions.get(table),
       });
+    for (const key of scope.ctes.keys())
+      visible.set(key, { detail: "Common table expression" });
   } else if (scope.kind === "parameter") {
     visible.set(scope.word, { detail: detail(scope.type) });
   } else {
-    const fields = tables.get(scope.table);
-    if (!fields) return visible;
-    for (const field of fields.values()) {
-      const key = scope.table + "." + field.name;
-      visible.set(field.name, {
-        detail: key + " · " + describe(field),
-        definition: definitions.get(key),
+    for (const [key, { column, definition }] of scope.fields) {
+      const path = column && column.table + "." + column.name;
+      visible.set(key, {
+        type: column?.type,
+        detail: column ? path + " · " + describe(column) : "Computed column",
+        definition: definition ?? (path ? definitions.get(path) : undefined),
       });
     }
-    if (!scope.qualified)
-      for (const [alias, origin] of scope.aliases) {
-        const field = fields.get(origin.source);
-        if (field)
-          visible.set(alias, {
-            detail:
-              alias +
-              " ← " +
-              scope.table +
-              "." +
-              field.name +
-              " · " +
-              detail(field.type),
-            definition: origin.definition,
-          });
-      }
   }
   return visible;
 }

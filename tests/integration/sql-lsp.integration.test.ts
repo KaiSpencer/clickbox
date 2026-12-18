@@ -71,6 +71,21 @@ test("clickbox lsp serves cursor-aware SQL against a changing offline project", 
         await edit(sql),
       )
     )?.contents.value;
+  const actions = async (marked: string) => {
+    const { position } = await edit(marked);
+    return rpc.sendRequest<
+      {
+        title: string;
+        edit: {
+          documentChanges: { edits: { range: Range; newText: string }[] }[];
+        };
+      }[]
+    >("textDocument/codeAction", {
+      textDocument,
+      range: { start: position, end: position },
+      context: { diagnostics: [] },
+    });
+  };
   const format = async (sql: string) => {
     await edit(sql);
     return rpc.sendRequest<{ newText: string }[]>("textDocument/formatting", {
@@ -112,8 +127,96 @@ test("clickbox lsp serves cursor-aware SQL against a changing offline project", 
     ])
       expect(await complete(sql), sql).toEqual([]);
     expect((await complete("SELECT * FROM ev|")).map((i) => i.label)).toEqual([
+      "boundaries",
       "events",
     ]);
+    for (const sql of [
+      "SELECT id FROM events WHERE workspace_id = {|",
+      "SELECT e.id FROM events e WHERE e.workspace_id = {wo|}",
+      "SELECT id FROM events WHERE workspace_id = {|} ORDER BY id",
+    ]) {
+      const items = await complete(sql);
+      const edit = items[0]?.textEdit;
+      expect(edit?.newText, sql).toBe("workspaceId:UInt64}");
+      expect(edit?.range.start.character).toBe(sql.indexOf("{") + 1);
+      expect(edit?.range.end.character).toBe(
+        sql.includes("}") ? sql.indexOf("}") : sql.indexOf("|"),
+      );
+    }
+    expect(
+      await complete("SELECT id FROM events -- workspace_id = {|"),
+    ).toEqual([]);
+    expect(await complete("SELECT id FROM events WHERE missing = {|")).toEqual(
+      [],
+    );
+    expect(
+      (
+        await complete(
+          "SELECT b.| FROM events e JOIN boundaries b ON e.id = b.id",
+        )
+      ).map((i) => i.label),
+    ).toEqual(["id", "bucket", "value"]);
+    expect(
+      (
+        await complete(
+          "SELECT | FROM events e JOIN boundaries b ON e.id = b.id",
+        )
+      ).map((i) => i.label),
+    ).not.toContain("id");
+    expect(
+      (
+        await complete(
+          "WITH s AS (SELECT name AS label, id FROM events) SELECT s.| FROM s",
+        )
+      ).map((i) => i.label),
+    ).toEqual(["label", "id"]);
+    expect(
+      (await complete("SELECT x.| FROM (SELECT id FROM events) AS x")).map(
+        (i) => i.label,
+      ),
+    ).toEqual(["id"]);
+    expect(
+      (
+        await complete(
+          "WITH s AS (SELECT | FROM events) SELECT id FROM boundaries",
+        )
+      ).map((i) => i.label),
+    ).toEqual(columns);
+    const shape = await hover(
+      "SEL|ECT name, count() AS total FROM events GROUP BY name",
+    );
+    expect(shape).toContain("name: string");
+    expect(shape).toContain("total: bigint");
+    const hints = await rpc.sendRequest<{ label: string; position: Point }[]>(
+      "textDocument/inlayHint",
+      {
+        textDocument,
+        range: {
+          start: { line: 0, character: 0 },
+          end: { line: 0, character: 50 },
+        },
+      },
+    );
+    expect(hints.map((h) => [h.label, h.position.character])).toEqual([
+      [": string", 11],
+      [": bigint", 29],
+    ]);
+    const fix = (
+      await actions("SELECT id FROM events WHERE workspace_id = {key:UInt|32}")
+    )[0];
+    expect(reports.get(version)?.[0]?.message).toContain(
+      "workspace_id is UInt64",
+    );
+    expect(fix?.edit.documentChanges[0]?.edits[0]?.newText).toBe("UInt64");
+    expect(
+      (await actions("SELECT worksp|ce_id FROM events"))[0]?.edit
+        .documentChanges[0]?.edits[0]?.newText,
+    ).toBe("workspace_id");
+    expect(
+      (await actions("SELECT |* FROM events"))[0]?.edit.documentChanges[0]
+        ?.edits[0]?.newText,
+    ).toBe("id, workspace_id, name");
+    expect(await actions("SELECT count(|*) AS total FROM events")).toEqual([]);
     const aliased = "SELECT name AS id FROM events ORDER BY i|d";
     expect(await hover(aliased)).toContain("String");
     expect(
