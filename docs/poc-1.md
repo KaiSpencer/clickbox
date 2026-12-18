@@ -2,7 +2,7 @@
 
 [Project spec](project-spec.md) · [Architecture](architecture.md) · [Migration design](migrations.md)
 
-**Proposed scope for review.** Implementation starts after review. No milestone below has been verified yet.
+**Partial implementation.** See the [testing guide](testing.md) for verified cases. The milestones below include outstanding work such as broader SQL support, write APIs and migration recovery.
 
 ## The demonstration
 

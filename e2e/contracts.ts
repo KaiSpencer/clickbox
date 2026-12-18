@@ -23,3 +23,17 @@ export type StreamCheck = Assert<
 >;
 // @ts-expect-error streamed queries require the same bigint input
 getEvents.stream(client, { workspaceId: 42 });
+
+import { Effect } from "effect";
+import { ClickHouse } from "@clickbox/effect";
+const described = Effect.gen(function* () {
+  const db = yield* ClickHouse;
+  return yield* db.describe(getEvents);
+});
+type Description = Effect.Success<typeof described>;
+export type SchemaRowCheck = Assert<
+  Equal<Description["Row"]["Type"], Readonly<Row>>
+>;
+export type SchemaParamsCheck = Assert<
+  Equal<Description["Params"]["Type"], Readonly<Params>>
+>;

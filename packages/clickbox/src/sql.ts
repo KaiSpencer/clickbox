@@ -1,3 +1,4 @@
+import { UnsupportedType } from "./errors.ts";
 export type Scalar = string | bigint | number;
 export type Fields = Record<string, string>;
 
@@ -6,7 +7,8 @@ export type Fields = Record<string, string>;
 const types = {
   String: {
     ts: "string",
-    accepts: (value: unknown) => typeof value === "string",
+    accepts: (value: unknown) =>
+      typeof value === "string" && value.isWellFormed(),
   },
   UInt64: {
     ts: "bigint",
@@ -28,7 +30,8 @@ export function supported(name: string): name is keyof typeof types {
 }
 
 export function definition(name: string) {
-  if (!supported(name)) throw Error("Unsupported ClickHouse type: " + name);
+  if (!supported(name))
+    throw new UnsupportedType("Unsupported ClickHouse type: " + name);
   return types[name];
 }
 
@@ -42,4 +45,17 @@ export function validNames(names: readonly string[]) {
     !names.includes("__proto__") &&
     new Set(names).size === names.length
   );
+}
+
+// The analyzer has established that bindings cannot affect output names.
+export function descriptionRequest(sql: string, params: Readonly<Fields>) {
+  return {
+    query: "DESCRIBE TABLE (\n" + sql + "\n)",
+    query_params: Object.fromEntries(
+      Object.entries(params).map(([key, type]) => [
+        key,
+        type === "String" ? "" : "0",
+      ]),
+    ),
+  };
 }

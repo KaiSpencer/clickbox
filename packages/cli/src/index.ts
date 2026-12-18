@@ -1,5 +1,5 @@
 import { Database } from "@clickbox/core";
-import * as Migrator from "@clickbox/migrations";
+import { Migrator } from "@clickbox/migrations";
 import { NodeRuntime, NodeServices } from "@effect/platform-node";
 import { Console, Effect } from "effect";
 
@@ -12,10 +12,11 @@ const main = Effect.gen(function* () {
     return yield* Effect.fail(
       "Usage: clickbox migrate plan|status|apply [directory]",
     );
+  const runner = yield* Migrator;
   const paths =
     action === "apply"
-      ? yield* Migrator.apply(root)
-      : (yield* Migrator.inspect(root)).map((step) => step.path);
+      ? yield* runner.apply(root)
+      : (yield* runner.inspect(root)).map((step) => step.path);
   yield* Console.log(
     paths.length
       ? (action === "apply" ? "Applied" : "Pending") + "\n" + paths.join("\n")
@@ -23,5 +24,7 @@ const main = Effect.gen(function* () {
   );
 });
 NodeRuntime.runMain(
-  main.pipe(Effect.provide([Database.live, NodeServices.layer])),
+  main.pipe(
+    Effect.provide([Migrator.layer, Database.live, NodeServices.layer]),
+  ),
 );

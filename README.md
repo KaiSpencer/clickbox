@@ -57,10 +57,16 @@ TypeScript launches [the mapper](packages/mapper/src/server.ts) to describe SELE
 
 ## Deliberate limits
 
-- Use trusted SQL and a disposable server. The SQL recognizer supports simple single-table SELECTs with an optional equality parameter and ordering. It is not a security boundary. Supported values are String, UInt32 and UInt64. Use `getEvents.stream(client, params)` with `for await` or `db.stream(getEvents, params)` with Effect Stream for incremental results. `run()` and `db.query()` collect all decoded rows into an array.
-- The [migration runner](packages/migrations/src/index.ts) expects one writer and timestamped folders containing numbered CREATE TABLE or INSERT files. Never run concurrent applies. An unresolved attempt blocks replay. Recreate the disposable fixture if recovery is needed.
-- Automatic replay accepts simple unqualified MergeTree and Memory tables and literal INSERT VALUES. Unsupported migrations fail with a diagnostic. Use `CLICKBOX_URL` with an already migrated database for other schemas. The temporary session provides no resource or filesystem sandbox. Keep seeds small and check against the target server in CI.
-- Syntax errors use parser spans. Other failures can cover the whole query. Saved edits to known migrations refresh the mapper. Restart TypeScript after adding migration files or changing a remote schema. Packaging outside the workspace and the wider [POC 1 plan](docs/poc-1.md) remain to be tested.
+- Use trusted SQL and a disposable server. The SQL recognizer supports simple single-table SELECTs, equality predicates joined with AND and ordering. Give projected parameters explicit aliases, for example `SELECT {p:String} AS label FROM events`. ClickHouse can otherwise derive a different column name for each value. It is not a security boundary. Supported values are UTF-8 String, UInt32 and UInt64. Invalid UTF-8 fails decoding. Use `getEvents.stream(client, params)` with `for await` or `db.stream(getEvents, params)` with Effect Stream for incremental results. `run()` and `db.query()` collect all decoded rows into an array.
+- The [migration runner](packages/migrations/src/index.ts) expects one writer and timestamped folders containing numbered CREATE TABLE or INSERT files. Share one `Migrator.layer` per runner to serialize inspection and application. Serialize independent runners and CLI processes externally. An unresolved attempt blocks replay. Recreate the disposable fixture if recovery is needed.
+- Both CLI migrations and automatic replay validate the complete source before dispatch. They accept simple unqualified MergeTree and Memory tables and literal INSERT VALUES. Unsupported migrations fail with a diagnostic. Use `CLICKBOX_URL` with an already migrated database for other schemas. The temporary session provides no resource or filesystem sandbox. Keep seeds small and check against the target server in CI.
+- Syntax errors use parser spans. Other failures can cover the whole query. Saved edits to known migrations refresh the mapper. Restart TypeScript after adding migration files or changing a remote schema. The [POC 1 plan](docs/poc-1.md) tracks wider SQL support and distribution work.
+
+## Describing queries and handling failures
+
+Within an Effect program, `yield* db.describe(getEvents)` returns `Row` and `Params` as composable Effect Schema structs. This makes one read-only metadata request against the borrowed client. Ordinary execution skips this request. Schema drift can still change the runtime values.
+
+Promise and Effect use the same error tags. Handle `InvalidParameter`, `DatabaseRejected`, `TransportError`, `UnsupportedType` and `MalformedResponse` with `isQueryError` in Promise code or `Effect.catchTag` in Effect code.
 
 ## Effect boundary
 

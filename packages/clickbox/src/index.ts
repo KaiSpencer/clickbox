@@ -1,6 +1,38 @@
-import type { ClickHouseClient } from "@clickhouse/client";
+import { ClickHouseError, type ClickHouseClient } from "@clickhouse/client";
 import { decodeRows } from "./rows.ts";
-import { definition, type Fields, type Scalar } from "./sql.ts";
+import {
+  descriptionRequest,
+  definition,
+  validNames,
+  type Fields,
+  type Scalar,
+} from "./sql.ts";
+
+import {
+  DatabaseRejected,
+  InvalidParameter,
+  MalformedResponse,
+  TransportError,
+  isQueryError,
+} from "./errors.ts";
+export * from "./errors.ts";
+
+function driverError(cause: unknown, signal?: AbortSignal): never {
+  signal?.throwIfAborted();
+  if (cause instanceof ClickHouseError)
+    throw new DatabaseRejected("ClickHouse rejected the query", { cause });
+  throw new TransportError("ClickHouse request failed", { cause });
+}
+async function* responseBytes(
+  source: AsyncIterable<Buffer>,
+  signal?: AbortSignal,
+) {
+  try {
+    yield* source;
+  } catch (cause) {
+    driverError(cause, signal);
+  }
+}
 
 export interface Query<P, R> {
   readonly sql: string;
@@ -31,18 +63,27 @@ export function query(
     abort_signal?.throwIfAborted();
     const query_params = Object.fromEntries(
       bindings.map(({ key, type, accepts }) => {
-        const value = values[key];
+        const value =
+          values && Object.hasOwn(values, key) ? values[key] : undefined;
         if (!accepts(value))
-          throw new TypeError("Expected " + type + " for " + key);
+          throw new InvalidParameter("Expected " + type + " for " + key);
         return [key, value];
       }),
     );
-    const response = await client.exec({
-      query: sql + "\nFORMAT RowBinaryWithNamesAndTypes",
-      query_params,
-      abort_signal,
-    });
-    yield* decodeRows(response.stream);
+    const response = await client
+      .exec({
+        query: sql + "\nFORMAT RowBinaryWithNamesAndTypes",
+        query_params,
+        abort_signal,
+      })
+      .catch((cause) => driverError(cause, abort_signal));
+    try {
+      yield* decodeRows(responseBytes(response.stream, abort_signal));
+    } catch (cause) {
+      abort_signal?.throwIfAborted();
+      if (isQueryError(cause)) throw cause;
+      throw new MalformedResponse("Invalid RowBinary data", { cause });
+    }
   }
   return {
     sql,
@@ -51,4 +92,41 @@ export function query(
     run: (client, values, signal) =>
       Array.fromAsync(stream(client, values, signal)),
   };
+}
+
+// Optional live metadata request. The normal execution path never calls this.
+export async function describe<P, R>(
+  client: ClickHouseClient,
+  query: Query<P, R>,
+  signal?: AbortSignal,
+): Promise<Fields> {
+  const response = await client
+    .query({
+      ...descriptionRequest(query.sql, query.params),
+      format: "JSONEachRow",
+      abort_signal: signal,
+      clickhouse_settings: { readonly: "2" },
+    })
+    .catch((cause) => driverError(cause, signal));
+  const fields = await response.json<unknown>().catch((cause) => {
+    if (cause instanceof SyntaxError)
+      throw new MalformedResponse("Invalid description", { cause });
+    return driverError(cause, signal);
+  });
+  const entries = fields.map((field) => {
+    if (
+      !field ||
+      typeof field !== "object" ||
+      !("name" in field) ||
+      typeof field.name !== "string" ||
+      !("type" in field) ||
+      typeof field.type !== "string"
+    )
+      throw new MalformedResponse("Invalid column metadata");
+    definition(field.type);
+    return [field.name, field.type] as const;
+  });
+  if (!validNames(entries.map(([name]) => name)))
+    throw new MalformedResponse("Invalid result names");
+  return Object.fromEntries(entries);
 }

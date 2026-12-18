@@ -75,3 +75,31 @@ test("reject ambiguous or unsupported metadata even for empty results", async ()
   ])
     expect(() => typeOf(type)).toThrow();
 });
+
+test("String accepts UTF-8 text and rejects binary data without replacement", async () => {
+  const prefix = Buffer.from("\x01\x01v\x06String");
+  await expect(collect(prefix, Buffer.from([1, 255]))).rejects.toThrow();
+  expect(await collect(prefix, Buffer.from([3, 239, 187, 191]))).toEqual([
+    { v: "\uFEFF" },
+  ]);
+  expect(definition("String").accepts("\ud800")).toBe(false);
+});
+
+import { query } from "./index.ts";
+import type { ClickHouseClient } from "@clickhouse/client";
+test("keeps transport, unsupported types and malformed data distinct", async () => {
+  const q = query("SELECT id FROM t", {});
+  for (const [chunk, expected] of [
+    [Buffer.from("\x01\x02id\x04UUID"), "UnsupportedType"],
+    [Buffer.from("\x01"), "MalformedResponse"],
+    [undefined, "TransportError"],
+  ] as const) {
+    const client = {
+      exec: async () => {
+        if (!chunk) throw new Error("connection closed");
+        return { stream: bytes(chunk) };
+      },
+    } as unknown as ClickHouseClient;
+    await expect(q.run(client, {})).rejects.toMatchObject({ _tag: expected });
+  }
+});

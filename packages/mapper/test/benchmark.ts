@@ -3,7 +3,12 @@ import { join } from "node:path";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { Effect, FileSystem } from "effect";
 import { analyze } from "@clickbox/analyzer";
-import { openProject, engineFor, closeProject } from "../src/project.ts";
+import {
+  Projects,
+  openProject,
+  engineFor,
+  closeProject,
+} from "../src/project.ts";
 import { baseline, stats, ms } from "../../../tests/perf/metrics.ts";
 
 delete process.env.CLICKBOX_URL;
@@ -49,7 +54,10 @@ const prior = baseline<{ rows: Effect.Success<typeof benchmark> }>(
   process.argv.slice(2),
 );
 const rows = await Effect.runPromise(
-  benchmark.pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  benchmark.pipe(
+    Effect.scoped,
+    Effect.provide([Projects.layer, NodeServices.layer]),
+  ),
 );
 mkdirSync(".profiles", { recursive: true });
 const file = join(mkdtempSync(".profiles/mapper-"), "benchmark.json");
