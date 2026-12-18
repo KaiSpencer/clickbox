@@ -1,23 +1,22 @@
 import { build } from "rolldown";
 import { sqlPlugin } from "@clickbox/mapper/plugin";
-import assert from "node:assert/strict";
 import { join } from "node:path";
+import { checkBundle } from "./packaging/boundary.ts";
 
+const entry = process.argv[3] ?? "promise";
 const result = await build({
-  input: join(import.meta.dirname, "promise.ts"),
+  input: join(import.meta.dirname, entry + ".ts"),
   platform: "node",
   plugins: [sqlPlugin],
-  output: { file: join(process.argv[2]!, "promise.mjs"), format: "esm" },
+  external:
+    entry === "consumer"
+      ? ["clickbox", "@clickhouse/client", "effect", "@clickbox/effect"]
+      : [],
+  output: {
+    dir: process.argv[2]!,
+    entryFileNames: "[name].mjs",
+    format: "esm",
+  },
 });
-const forbidden = result.output
-  .flatMap((chunk) => (chunk.type === "chunk" ? chunk.moduleIds : []))
-  .filter((file) =>
-    /(^|\/)(effect|@effect|effect@[^/]+|chdb|@chdb|@clickhouse\/(?:lexer|wasm-parser))(\/|$)/.test(
-      file.replaceAll("\\", "/"),
-    ),
-  );
-assert.deepEqual(
-  forbidden,
-  [],
-  "Promise bundle must exclude Effect and analysis dependencies",
-);
+if (entry === "promise")
+  checkBundle(result.output.filter((chunk) => chunk.type === "chunk"));
