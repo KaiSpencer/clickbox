@@ -2,7 +2,9 @@
 
 The missing toolbox for ClickHouse development in TypeScript.
 
-**Status** — Initial project specification, 18 December 2026. The examples describe the intended experience. The first experiment is a proposal. No API, package name or compatibility range is final.
+**Status** — Design review draft, 18 December 2026. The examples describe the intended experience. The first experiment is a proposal. No API, package name or compatibility range is final.
+
+Read the [architecture](architecture.md), [migration design](migrations.md) and [POC 1 plan](poc-1.md) before implementation. The plan lists the open review decisions.
 
 ## What a developer should be able to do
 
@@ -35,7 +37,7 @@ The same import works in an Effect program.
 
 ```ts
 import { Effect } from "effect"
-import { ClickHouse } from "clickbox/effect"
+import { ClickHouse } from "@clickbox/effect"
 import getStats from "./db/queries/get-stats.sql"
 
 const program = Effect.gen(function* () {
@@ -51,7 +53,7 @@ Renaming `total` in the SQL should break TypeScript consumers of the old propert
 - **SQL owns the database definition.** Keep files executable in ClickHouse. Use native parameters. Allow optional application refinements for information SQL cannot express, such as a JSON payload schema.
 - **No manual code generation.** After initial compiler and runtime setup, editing SQL should be sufficient. Virtual types and disposable caches are acceptable. Committed generated declarations and a separate generation command should be unnecessary.
 - **ClickHouse provides SQL semantics.** Ask a compatible server to resolve expressions, functions and columns. Own the mapping to TypeScript, validation, diagnostics and schema evolution. Learn from Reylo and chkit without depending on either engine.
-- **One implementation in TypeScript and Effect.** Share operations, codecs, resource management and errors. Expose Promise and Effect interfaces. Start with the official ClickHouse client for transport. Introduce native code only for a measured need.
+- **One execution path.** Share TypeScript operations and codecs. The Promise runtime has no Effect dependency. Use Effect 4 for tooling and an optional first-class integration. Start with the official ClickHouse client for transport. Introduce native code only for a measured need.
 - **Make uncertainty visible.** Reject unsupported cases with actionable diagnostics. Provide an explicit raw-client escape hatch. Never silently claim a precise type from stale or incomplete analysis.
 
 ## How the pieces fit
@@ -66,7 +68,7 @@ The runtime loader has a separate job. It turns the same import into a value the
 
 Represent each supported ClickHouse type once. Derive accepted inputs, returned values, validation, encoding and decoding from that representation. Keep database types, wire values and application values distinct. For example, an HTTP result containing a quoted `UInt64` must reach the caller as the exact `bigint` promised by the mapper.
 
-Keep the query descriptor independent of the execution API. An Effect service owns the operations and scoped resources. A Promise client runs those operations in a shared managed runtime and exposes cancellation, useful errors and deterministic cleanup. Streaming should eventually expose Effect streams and async iterables with the same cleanup guarantees.
+A plain query descriptor connects the mapper and runtime. The Promise client executes it directly. The optional Effect service adds scoped resources, interruption and typed failures. It derives reusable Effect schemas from the same descriptor. No installation of Effect should be needed in a deployed Promise application.
 
 ### Schema and change analysis
 
@@ -83,21 +85,11 @@ Treat type compatibility and data correctness separately. Changing an incrementa
 - Keep analysis isolated from production writes and external side effects. Restrict the initial SQL subset and use a disposable server for tests. Never execute arbitrary application statements to discover result types.
 - Pin the first test environment. Expand to supported LTS and stable versions as coverage grows. Compare inferred types with actual decoded values, including numeric boundaries and nulls. Record versions and settings when reporting failures.
 
-## Proposed first proof of concept
+## First proof of concept
 
-**Question** — Can one ordinary SQL import produce accurate compiler feedback and real runtime values through both APIs, without a user-run generation step?
+Can a developer start with an empty ClickHouse database, apply ordinary SQL migrations, import typed queries and inserts, and run the same operations through Promise and Effect? The decisive check is whether compiler types, decoded values and the optional Effect schemas agree, even outside the workspace.
 
-Use one pinned ClickHouse instance, one seeded table, one parameterized SELECT, TypeScript 7.1 and Bun. Use a Node process for the mapper if convenient. Start with `String` and `UInt64`. Keep the fixture schema outside the mapper so the server is the authority.
-
-Evidence required before expanding scope:
-
-1. A clean checkout can type-check and run the example without generated declarations. Inspect the imported type and include negative compiler tests so an accidental `any` fails.
-2. A missing or mistyped parameter and a nonexistent result property fail type checking. A missing SQL column reports the originating SQL file.
-3. Both APIs return identical rows. Round-trip `9007199254740993n` through a parameter and a result column to expose precision loss.
-4. Save a changed SELECT alias and verify that an existing TypeScript consumer becomes invalid without restarting the editor. Record editor results separately from fresh CLI checks.
-5. Run the application with the analysis cache removed. Verify client cleanup and report cold check time and warm edit latency.
-
-Defer schema file imports, automatic schema provisioning for developers, migration planning, broad type coverage, inline templates, bundlers and unsaved cross-file edits. Keep the first implementation in one package until a real boundary requires a split.
+[POC 1](poc-1.md) proposes a Bun workspace, an isolated Docker database and two consumer projects. It covers a forward migration runner and query analysis against the resulting database. Declarative schema planning and automatic provisioning come later.
 
 ## What follows if the experiment succeeds
 
