@@ -53,8 +53,24 @@ jobs:
     timeout-minutes: 15
     steps:
       - *checkout
+      - name: Start ClickHouse during dependency setup
+        run: |
+          mkfifo "$RUNNER_TEMP/clickhouse-status"
+          (
+            status=0
+            docker compose -f e2e/compose.yaml up -d --wait clickhouse || status=$?
+            echo "$status" > "$RUNNER_TEMP/clickhouse-status"
+          ) > "$RUNNER_TEMP/compose.log" 2>&1 &
       - *setup
       - *install
+      - name: Wait for ClickHouse
+        timeout-minutes: 3
+        run: |
+          status=$(cat "$RUNNER_TEMP/clickhouse-status")
+          if [ "$status" != 0 ]; then
+            cat "$RUNNER_TEMP/compose.log"
+            exit 1
+          fi
       - run: nub run test:e2e
       - name: Show ClickHouse logs
         if: failure()

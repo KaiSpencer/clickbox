@@ -3,6 +3,7 @@
 import { execFileSync } from "node:child_process";
 import { createRequire } from "node:module";
 import {
+  lstatSync,
   mkdirSync,
   readFileSync,
   writeFileSync,
@@ -101,13 +102,18 @@ for (const entry of ["promise", "consumer"]) {
   npm(
     dir,
     "install",
-    "--install-links",
+    // Link third-party directories without repacking Effect. The Clickbox
+    // packages are tarballs, so npm still extracts them into the project.
+    entry === "promise" ? "--install-links" : "--no-install-links",
     runtime,
     ...deps,
     ...(entry === "promise" ? [] : [adapter, dependency("effect")]),
   );
+  assert(lstatSync(join(dir, "node_modules/clickbox")).isDirectory());
   if (entry === "promise")
     assert(!existsSync(join(dir, "node_modules/effect")));
+  else
+    assert(lstatSync(join(dir, "node_modules/@clickbox/effect")).isDirectory());
   await build({
     input: join(import.meta.dirname, entry + ".ts"),
     platform: "node",
