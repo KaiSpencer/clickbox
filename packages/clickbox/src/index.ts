@@ -45,23 +45,15 @@ export interface Query<P, R> {
   run(client: ClickHouseClient, params: P, signal?: AbortSignal): Promise<R[]>;
 }
 
-export function query(
-  sql: string,
-  fields: Fields,
-): Query<Record<string, Scalar>, Record<string, Scalar>> {
+function parameters(fields: Fields) {
   const params = Object.freeze(fields);
   const bindings = Object.entries(params).map(([key, type]) => ({
     key,
     type,
     accepts: definition(type).accepts,
   }));
-  async function* stream(
-    client: ClickHouseClient,
-    values: Record<string, Scalar>,
-    abort_signal?: AbortSignal,
-  ) {
-    abort_signal?.throwIfAborted();
-    const query_params = Object.fromEntries(
+  function bind(values: Record<string, Scalar>) {
+    return Object.fromEntries(
       bindings.map(({ key, type, accepts }) => {
         const value =
           values && Object.hasOwn(values, key) ? values[key] : undefined;
@@ -70,6 +62,55 @@ export function query(
         return [key, value];
       }),
     );
+  }
+  return { params, bind };
+}
+
+export interface Command<P> {
+  readonly sql: string;
+  readonly params: Readonly<Fields>;
+  execute(
+    client: ClickHouseClient,
+    params: P,
+    signal?: AbortSignal,
+  ): Promise<void>;
+}
+
+export function command(
+  sql: string,
+  fields: Fields,
+): Command<Record<string, Scalar>> {
+  const { params, bind } = parameters(fields);
+  return {
+    sql,
+    params,
+    async execute(client, values, abort_signal) {
+      abort_signal?.throwIfAborted();
+      const query_params = bind(values);
+      await client
+        .command({
+          query: sql,
+          query_params,
+          abort_signal,
+          clickhouse_settings: { wait_end_of_query: 1, async_insert: 0 },
+        })
+        .catch((cause) => driverError(cause, abort_signal));
+    },
+  };
+}
+
+export function query(
+  sql: string,
+  fields: Fields,
+): Query<Record<string, Scalar>, Record<string, Scalar>> {
+  const { params, bind } = parameters(fields);
+  async function* stream(
+    client: ClickHouseClient,
+    values: Record<string, Scalar>,
+    abort_signal?: AbortSignal,
+  ) {
+    abort_signal?.throwIfAborted();
+    const query_params = bind(values);
     const response = await client
       .exec({
         query: sql + "\nFORMAT RowBinaryWithNamesAndTypes",

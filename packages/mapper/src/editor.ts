@@ -13,7 +13,7 @@ type Mapping = [number, number, number, number, number, number];
 
 export const queryModule = Effect.fn("Mapper.queryModule")(function* (
   sql: string,
-  { params, row }: { params: Fields; row: Fields },
+  { params, row, insert }: { params: Fields; row: Fields; insert: boolean },
 ) {
   // Only locate declarations after successful analysis. A missing span must
   // never invalidate the database's types or invent a location for SELECT *.
@@ -29,7 +29,7 @@ export const queryModule = Effect.fn("Mapper.queryModule")(function* (
   }
 
   const mappings: Mapping[] = [];
-  let text = 'import type { Query } from "clickbox";\n';
+  let text = `import type { ${insert ? "Command" : "Query"} } from "clickbox";\n`;
   let offset = Buffer.byteLength(text);
   function append(value: string) {
     text += value;
@@ -55,7 +55,11 @@ export const queryModule = Effect.fn("Mapper.queryModule")(function* (
     append("};\n");
   }
   fields("Params", params, inputs);
-  fields("Row", row, outputs);
-  append("declare const query: Query<Params, Row>;\nexport default query;");
+  if (insert)
+    append("declare const command: Command<Params>;\nexport default command;");
+  else {
+    fields("Row", row, outputs);
+    append("declare const query: Query<Params, Row>;\nexport default query;");
+  }
   return { extension: ".ts", text, mappings };
 });

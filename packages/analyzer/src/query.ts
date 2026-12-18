@@ -1,4 +1,4 @@
-import { withoutTerminator } from "@clickbox/core/wasm";
+import { insertTokens, withoutTerminator } from "@clickbox/core/wasm";
 import { typeOf, type Fields } from "clickbox/sql";
 
 // Decode only the AST positions whose output names and bindings we understand.
@@ -68,6 +68,13 @@ const scalars = [
   "toFloat64",
   "toUInt32",
 ];
+function addParameter(params: Fields, key: string, type: string) {
+  typeOf(type);
+  if (params[key] && params[key] !== type)
+    throw Error("Conflicting parameter " + key);
+  params[key] = type;
+}
+
 export function inspectQuery(sql: string, tree: unknown) {
   const params: Fields = Object.create(null);
   function parameter(value: unknown, projection = false) {
@@ -80,10 +87,7 @@ export function inspectQuery(sql: string, tree: unknown) {
     );
     const key = name(p.name),
       type = name(p.param_type);
-    typeOf(type);
-    if (params[key] && params[key] !== type)
-      throw Error("Conflicting parameter " + key);
-    params[key] = type;
+    addParameter(params, key, type);
   }
   function expression(value: unknown, projection = false) {
     const alias =
@@ -263,4 +267,58 @@ export function inspectQuery(sql: string, tree: unknown) {
   }
   statement(tree);
   return { text: withoutTerminator(sql), params };
+}
+
+// Consume the entire statement. Only bare local identifiers and a single
+// parameter tuple are allowed, including when loading without a schema.
+export function inspectInsert(sql: string) {
+  const tokens = insertTokens(sql);
+  if (!tokens) return;
+  let index = 1;
+  function expect(text: string) {
+    if (tokens?.[index++]?.toUpperCase() !== text)
+      throw Error(
+        "Expected " +
+          text +
+          " in INSERT INTO table (columns) VALUES ({parameter:Type})",
+      );
+  }
+  function identifier() {
+    const value = tokens?.[index++];
+    if (!value || !/^[a-z_]\w*$/i.test(value))
+      throw Error("Expected a bare INSERT identifier");
+    return value;
+  }
+  expect("INTO");
+  const table = identifier();
+  expect("(");
+  const columns = [identifier()];
+  while (tokens[index] === ",") {
+    index++;
+    columns.push(identifier());
+  }
+  if (new Set(columns).size !== columns.length)
+    throw Error("Duplicate INSERT column");
+  expect(")");
+  expect("VALUES");
+  expect("(");
+  const params: Fields = Object.create(null);
+  const bindings = columns.map((column, i) => {
+    if (tokens[index] === ")")
+      throw Error("Missing INSERT value for " + column);
+    if (i) expect(",");
+    expect("{");
+    const key = identifier();
+    if (key === "__proto__") throw Error("Invalid parameter name");
+    expect(":");
+    const type = identifier();
+    addParameter(params, key, type);
+    expect("}");
+    return { column, type };
+  });
+  if (tokens[index] === ",") throw Error("More INSERT values than columns");
+  expect(")");
+  if (index !== tokens.length)
+    throw Error("Expected one INSERT row and no trailing SQL");
+  return { table, bindings, params, text: withoutTerminator(sql) };
 }

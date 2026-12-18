@@ -165,3 +165,26 @@ export type Summary = Assert<
     Promise<{ label: string; total: bigint; mean: number; signed_id: bigint }[]>
   >
 >;
+
+import insertEvent, {
+  type Params as InsertParams,
+} from "./commands/insert-event.sql";
+type EventInput = { id: bigint; workspaceId: bigint; name: string };
+declare const event: EventInput;
+const write = db.execute(insertEvent, event);
+export type InsertContract = [
+  Assert<Equal<typeof write, Effect.Effect<void, QueryError>>>,
+  Assert<Equal<InsertParams, EventInput>>,
+  Assert<Equal<typeof insertEvent, import("clickbox").Command<EventInput>>>,
+  Assert<Equal<ReturnType<typeof insertEvent.execute>, Promise<void>>>,
+];
+// @ts-expect-error missing name
+insertEvent.execute(client, { id: 1n, workspaceId: 42n });
+// @ts-expect-error writes have no rows
+insertEvent.run(client, {});
+// @ts-expect-error UInt64 needs bigint
+db.execute(insertEvent, { id: 1, workspaceId: 42n, name: "sent" });
+// @ts-expect-error reads cannot be executed as commands
+db.execute(getEvents, { workspaceId: 42n });
+// @ts-expect-error writes cannot be queried
+db.query(insertEvent, event);

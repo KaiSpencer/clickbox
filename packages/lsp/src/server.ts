@@ -216,7 +216,7 @@ export function start() {
               return yield* check.pipe(Effect.provideContext(context));
             }),
           );
-          if (result && current())
+          if (result && !result.insert && current())
             report.info = resultInfo(document, tokens, result.row);
         }).pipe(
           Effect.match({

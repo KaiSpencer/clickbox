@@ -47,3 +47,25 @@ Change `name` to [`name AS label`](e2e/queries/get_events_alias.sql) and TypeScr
 Want to see where `label` came from? Use **Go to Definition** on `row.label` and you’ll land on the alias in your SQL file. With the [VS Code extension](editors/vscode), you can jump from a table in your query to the migration that created it.
 
 Clickbox also uses your [SQL migrations](e2e/migrations) to check queries. If you rename a column in a migration and miss a query that still uses the old name, you’ll find out before you run it.
+
+## Insert an event
+
+Save this statement as [commands/insert-event.sql](e2e/commands/insert-event.sql).
+
+```sql
+INSERT INTO events (id, workspace_id, name)
+VALUES ({id:UInt64}, {workspaceId:UInt64}, {name:String})
+```
+
+The import exposes a typed command. Choose either API to insert one row.
+
+```ts
+import insertEvent from "./commands/insert-event.sql";
+
+const event = { id: 9007199254740993n, workspaceId: 42n, name: "sent" };
+await insertEvent.execute(client, event);
+```
+
+Inside an Effect generator with the ClickHouse service, use `yield* db.execute(insertEvent, event)`. Both calls return void on success. See the [Promise](e2e/promise.ts) and [Effect](e2e/consumer.ts) examples for a count before and after the write.
+
+The editor and compiler check each named column and its exact type using table metadata. They never execute the imported INSERT. At runtime the driver binds values separately and Clickbox checks their ranges. A lost response can leave the write outcome unknown. Clickbox does not retry it.

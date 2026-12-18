@@ -1,5 +1,11 @@
 import { Context, Effect, Layer, Schema, Stream } from "effect";
-import { describe, isQueryError, type QueryError, type Query } from "clickbox";
+import {
+  describe,
+  isQueryError,
+  type QueryError,
+  type Command,
+  type Query,
+} from "clickbox";
 
 import { definition, type Fields } from "clickbox/sql";
 type Client = Parameters<Query<unknown, unknown>["run"]>[0];
@@ -28,6 +34,11 @@ function struct<A>(fields: Fields) {
 }
 function borrow(client: Client) {
   return {
+    execute: <P>(command: Command<P>, params: NoInfer<P>) =>
+      Effect.tryPromise({
+        try: (signal) => command.execute(client, params, signal),
+        catch: failure,
+      }),
     describe: <P, R>(query: Query<P, R>) =>
       Effect.tryPromise({
         try: (signal) => describe(client, query, signal),
