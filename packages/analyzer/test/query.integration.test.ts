@@ -84,8 +84,42 @@ test("collects parameters across scoped SELECTs and rejects unsafe nested clause
     "SELECT * FROM events JOIN url('https://example.com') AS y ON events.id=y.id",
     "SELECT * FROM (SELECT * FROM events SETTINGS max_threads=2) AS t",
     "SELECT lower({p:String}) FROM events",
-    "SELECT sum(sleep(id)) FROM events",
+    "SELECT sum(sleep(id)) AS total FROM events",
     "SELECT * FROM events CROSS JOIN boundaries",
   ])
     expect(() => inspect(sql), sql).toThrow();
+});
+
+test.each([
+  "SELECT COUNT(*) AS total FROM events",
+  "SELECT name, workspace_id, count() AS total FROM events GROUP BY name, workspace_id ORDER BY total DESC, name ASC",
+  "SELECT count(id) AS total FROM events",
+  "SELECT toUInt64(count()) AS total FROM events",
+  "SELECT name FROM events GROUP BY name ORDER BY count() DESC",
+])("preserves aggregate SQL: %s", (sql) => {
+  expect(inspect(sql)).toEqual({ text: sql, params: {} });
+});
+
+test.each([
+  "count()",
+  "COUNT(*)",
+  "avg(id)",
+  "sum(id)",
+  "min(id)",
+  "max(id)",
+  "uniqExact(name)",
+])("requires an alias for projected %s", (aggregate) => {
+  expect(() => inspect("SELECT " + aggregate + " FROM events")).toThrow(
+    /Give the aggregate .* a stable name with AS/,
+  );
+});
+
+test.each([
+  "SELECT count() OVER () AS total FROM events",
+  "SELECT count(sleep(id)) AS total FROM events",
+  "SELECT count() AS total FROM events GROUP BY name WITH TOTALS",
+  "SELECT count() AS total FROM events GROUP BY name WITH ROLLUP",
+  "SELECT count() AS total FROM events HAVING total > 1",
+])("rejects unsupported aggregate syntax: %s", (sql) => {
+  expect(() => inspect(sql)).toThrow();
 });

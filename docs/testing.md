@@ -52,6 +52,27 @@ docker compose -f e2e/compose.yaml stop
 
 The [example](../e2e/promise.ts) checks that workspace `42n` returns one event, `{ id: 2n, name: "failed" }`. It exits silently on success.
 
+### Counting events
+
+Save [get-stats.sql](../e2e/queries/get-stats.sql) alongside your other queries.
+
+```sql
+SELECT name, count() AS total
+FROM events
+WHERE workspace_id = {workspaceId:UInt64}
+GROUP BY name
+ORDER BY name
+```
+
+```ts
+import getStats from "./queries/get-stats.sql";
+
+const rows = await getStats.run(client, { workspaceId: 7n });
+// Array<{ name: string; total: bigint }>
+```
+
+Give each directly projected aggregate an alias, such as `count(*) AS total`. ClickHouse returns a UInt64 count, so both the Promise and Effect APIs return a bigint. [Order by the alias](../e2e/queries/ranked-events.sql) to show the largest groups first. When no events match, the grouped query returns an empty array and the [standalone count](../e2e/queries/count-events.sql) returns one row with `total: 0n` under the default settings.
+
 ### Supported cases
 
 - **Queries** support `SELECT` statements with table aliases, nonrecursive subquery CTEs, aliased derived tables, `INNER` and `LEFT` joins, equality filters joined with `AND`, grouping, ordering and [selected functions](../packages/analyzer/src/query.ts). Give projected parameters an explicit alias such as `{p:String} AS label`.

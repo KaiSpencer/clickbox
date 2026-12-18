@@ -1,6 +1,12 @@
 import type { ClickHouseClient } from "@clickhouse/client";
 import getEvents, { type Row, type Params } from "./queries/get_events.sql";
 
+import stats, {
+  type Row as StatsRow,
+  type Params as StatsParams,
+} from "./queries/get-stats.sql";
+import ranked from "./queries/ranked-events.sql";
+import count from "./queries/count-events.sql";
 import alias, {
   type Row as AliasRow,
   type Params as AliasParams,
@@ -60,7 +66,16 @@ type Contract<Q, P, R, ExpectedP, ExpectedR> = [
 ] extends [false, false, false, false, false, true, true, true]
   ? true
   : false;
+type Stats = { name: string; total: bigint };
+type Workspace = { workspaceId: bigint };
 export type Contracts = [
+  Assert<Contract<typeof stats, StatsParams, StatsRow, Workspace, Stats>>,
+  Assert<
+    Equal<typeof ranked, Query<Workspace, { label: string; total: bigint }>>
+  >,
+  Assert<Equal<typeof count, Query<Workspace, { total: bigint }>>>,
+  Assert<Equal<ReturnType<typeof stats.run>, Promise<Stats[]>>>,
+  Assert<Equal<ReturnType<typeof stats.stream>, AsyncIterable<Stats>>>,
   Assert<
     Contract<
       typeof getEvents,
@@ -115,7 +130,17 @@ byValue.stream(client, { value: 42 });
 declare const db: typeof ClickHouse.Service;
 const result = db.query(byId, { id: 0n });
 const stream = db.stream(byId, { id: 0n });
+const totals = db.query(stats, { workspaceId: 42n });
+const groups = db.stream(stats, { workspaceId: 42n });
+// @ts-expect-error UInt64 workspace IDs require bigint
+stats.run(client, { workspaceId: 42 });
+// @ts-expect-error UInt64 counts cannot be assigned to number
+export type NumericCount = Assert<Equal<StatsRow["total"], number>>;
+// @ts-expect-error the projected alias replaces the function name
+export type UnaliasedCount = StatsRow["count()"];
 export type EffectContracts = [
+  Assert<Equal<typeof totals, Effect.Effect<Stats[], QueryError>>>,
+  Assert<Equal<typeof groups, Stream.Stream<Stats, QueryError>>>,
   Assert<Equal<typeof result, Effect.Effect<Boundary[], QueryError>>>,
   Assert<Equal<typeof stream, Stream.Stream<Boundary, QueryError>>>,
 ];

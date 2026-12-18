@@ -45,6 +45,7 @@ export const openEmbedded = Effect.gen(function* () {
 // native messages, which can include SQL, seed values or filesystem paths.
 const schemaErrors = new Map<number, string>([
   [16, "NO_SUCH_COLUMN_IN_TABLE"],
+  [42, "NUMBER_OF_ARGUMENTS_DOESNT_MATCH"],
   [44, "ILLEGAL_COLUMN"],
   [47, "UNKNOWN_IDENTIFIER"],
   [50, "UNKNOWN_TYPE"],
@@ -54,6 +55,8 @@ const schemaErrors = new Map<number, string>([
   [62, "SYNTAX_ERROR"],
   [81, "UNKNOWN_DATABASE"],
   [179, "MULTIPLE_EXPRESSIONS_FOR_ALIAS"],
+  [184, "ILLEGAL_AGGREGATION"],
+  [215, "NOT_AN_AGGREGATE"],
 ] as const);
 function nativeReason(cause: unknown) {
   if (

@@ -25,6 +25,57 @@ const columns: Fixture["columns"] = [
 
 export const cases: Fixture[] = [
   {
+    file: "get-stats.sql",
+    params: { workspaceId: "UInt64" },
+    columns: [
+      ["name", "String"],
+      ["total", "UInt64"],
+    ],
+    examples: [
+      {
+        input: { workspaceId: 7n },
+        rows: [
+          { name: "failed", total: 1n },
+          { name: "queued", total: 1n },
+          { name: "sent", total: 2n },
+        ],
+      },
+      {
+        input: { workspaceId: above.id },
+        rows: [{ name: "delivered", total: 1n }],
+      },
+      { input: { workspaceId: 0n }, rows: [] },
+    ],
+    invalid: [{ workspaceId: 42 }, { workspaceId: -1n }, {}],
+  },
+  {
+    file: "ranked-events.sql",
+    params: { workspaceId: "UInt64" },
+    columns: [
+      ["label", "String"],
+      ["total", "UInt64"],
+    ],
+    examples: [
+      {
+        input: { workspaceId: 7n },
+        rows: [
+          { label: "sent", total: 2n },
+          { label: "failed", total: 1n },
+          { label: "queued", total: 1n },
+        ],
+      },
+    ],
+  },
+  {
+    file: "count-events.sql",
+    params: { workspaceId: "UInt64" },
+    columns: [["total", "UInt64"]],
+    examples: [
+      { input: { workspaceId: 7n }, rows: [{ total: 4n }] },
+      { input: { workspaceId: 0n }, rows: [{ total: 0n }] },
+    ],
+  },
+  {
     file: "event_summary.sql",
     params: { workspaceId: "UInt64" },
     columns: [
