@@ -1,7 +1,9 @@
 import { AnalysisEngine, Database, DatabaseError } from "@clickbox/core";
 import { MigrationJournal } from "./journal.ts";
 import { parseSql, SqlSyntaxError } from "@clickbox/core/parser";
-import { Effect, Layer, Schema } from "effect";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Schema from "effect/Schema";
 import { applySteps, type ExecutionUncertain } from "./index.ts";
 import { InvalidMigration, type MigrationSteps } from "./source.ts";
 

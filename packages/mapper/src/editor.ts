@@ -1,5 +1,5 @@
 import { editorTokens } from "@clickbox/core/lexer";
-import { Effect } from "effect";
+import * as Effect from "effect/Effect";
 import { typeOf, type Fields } from "clickbox/sql";
 
 type Span = { begin: number; end: number };

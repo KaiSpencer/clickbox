@@ -1,6 +1,7 @@
 import { parseSql, SqlSyntaxError } from "@clickbox/core/parser";
 import { AnalysisEngine } from "@clickbox/core";
-import { Effect, Schema } from "effect";
+import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
 import { inspectQuery } from "./query.ts";
 import { supported, validNames } from "clickbox/sql";
 
@@ -27,9 +28,26 @@ const decodeDescription = Schema.decodeUnknownEffect(
   ),
 );
 
-export const analyze = Effect.fn("Analyzer.analyze")(function* (sql: string) {
+export const analyze = (sql: string) =>
+  parseSql(sql).pipe(Effect.flatMap((tree) => analyzeParsed(sql, tree)));
+
+// Parsing and the text sent for description must always come from the same document.
+export const prepareDiagnostic = (sql: string) =>
+  parseSql(sql).pipe(
+    Effect.map((tree) =>
+      typeof tree === "object" &&
+      "type" in tree &&
+      tree.type === "SelectWithUnionQuery"
+        ? analyzeParsed(sql, tree)
+        : undefined,
+    ),
+  );
+
+const analyzeParsed = Effect.fn("Analyzer.analyze")(function* (
+  sql: string,
+  tree: unknown,
+) {
   const db = yield* AnalysisEngine;
-  const tree = yield* parseSql(sql);
   if (
     !Schema.is(Schema.Struct({ type: Schema.Literal("SelectWithUnionQuery") }))(
       tree,

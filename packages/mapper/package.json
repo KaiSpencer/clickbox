@@ -1,6 +1,10 @@
 {
   "name": "@clickbox/mapper",
   "private": true,
+  "files": [
+    "dist",
+    "src"
+  ],
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
@@ -11,7 +15,9 @@
     "@clickbox/analyzer": "workspace:*",
     "@clickbox/core": "workspace:*",
     "@clickbox/migrations": "workspace:*",
-    "@effect/platform-node": "4.2.1",
+    "@clickhouse/lexer": "1.0.1",
+    "@clickhouse/wasm-parser": "github:ClickHouse/clickhouse-parser#f2d427c8ae285cf1607827f0c6a9bfc8333efdb9",
+    "chdb": "3.6.0",
     "clickbox": "workspace:*",
     "effect": "4.2.1"
   },
@@ -24,7 +30,7 @@
       "dynamicConfig": true,
       "exec": [
         "node",
-        "src/server.ts"
+        "dist/server.js"
       ],
       "extensions": [
         ".sql"

@@ -1,5 +1,6 @@
 import { Database } from "@clickbox/core";
-import { Effect, Schema } from "effect";
+import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
 import { type Event, plan, type Step } from "./plan.ts";
 import { load, type MigrationSteps } from "./source.ts";
 import { MigrationJournal } from "./journal.ts";

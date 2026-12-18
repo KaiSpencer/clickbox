@@ -1,12 +1,22 @@
 {
   "name": "@clickbox/cli",
   "private": true,
+  "bin": {
+    "clickbox": "./dist/index.js"
+  },
+  "files": [
+    "dist"
+  ],
   "type": "module",
-  "exports": "./src/index.ts",
+  "exports": "./dist/index.js",
   "dependencies": {
     "@clickbox/core": "workspace:*",
+    "@clickbox/lsp": "workspace:*",
     "@clickbox/migrations": "workspace:*",
+    "@clickhouse/lexer": "1.0.1",
+    "@clickhouse/wasm-parser": "github:ClickHouse/clickhouse-parser#f2d427c8ae285cf1607827f0c6a9bfc8333efdb9",
     "@effect/platform-node": "4.2.1",
+    "chdb": "3.6.0",
     "effect": "4.2.1"
   }
 }

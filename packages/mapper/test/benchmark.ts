@@ -3,7 +3,11 @@ import { join } from "node:path";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { Effect, FileSystem } from "effect";
 import { analyze } from "@clickbox/analyzer";
-import { openProject, engineFor, closeProject } from "../src/project.ts";
+import {
+  openProject,
+  engineFor,
+  closeProject,
+} from "@clickbox/analyzer/project";
 import { baseline, stats, ms } from "../../../tests/perf/metrics.ts";
 
 delete process.env.CLICKBOX_URL;
@@ -26,7 +30,7 @@ const benchmark = Effect.gen(function* () {
       warm: number[] = [];
     for (let i = 0; i < 6; i++) {
       const start = performance.now();
-      yield* openProject("bench", join(root, "tsconfig.json"), ".");
+      yield* openProject("bench", root);
       const engine = yield* engineFor("bench");
       const query = (n: number) =>
         analyze(`SELECT id, name AS n${n} FROM events${size}`).pipe(

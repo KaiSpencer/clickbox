@@ -1,6 +1,14 @@
-import * as NodeServices from "@effect/platform-node/NodeServices";
-import { openProject, closeProject, engineFor } from "./project.ts";
-import { Effect, Schema, Stream } from "effect";
+import { platform } from "@clickbox/core/platform";
+import {
+  openProject,
+  MapperOptions,
+  migrationDirectory,
+  closeProject,
+  engineFor,
+} from "@clickbox/analyzer/project";
+import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
 import { queryModule } from "./editor.ts";
 import { analyze } from "@clickbox/analyzer";
 const Request = Schema.Struct({
@@ -9,9 +17,7 @@ const Request = Schema.Struct({
   params: Schema.Struct({
     configFileName: Schema.optional(Schema.String),
     projectHandle: Schema.optional(Schema.String),
-    options: Schema.optional(
-      Schema.Struct({ migrations: Schema.optional(Schema.String) }),
-    ),
+    options: Schema.optional(MapperOptions),
     protocolVersion: Schema.optional(Schema.Number),
     content: Schema.optional(Schema.String),
   }),
@@ -33,10 +39,10 @@ const dispatch = Effect.fn("Mapper.dispatch")(function* ({
         diagnosticSource: "clickbox",
       };
     case "openProject": {
+      const file = params.configFileName ?? "tsconfig.json";
       const config = yield* openProject(
         key,
-        params.configFileName ?? "tsconfig.json",
-        params.options?.migrations ?? "migrations",
+        migrationDirectory(file, params.options),
       );
       return { ...config, optionDiagnostics: [] };
     }
@@ -133,7 +139,7 @@ const serve = Stream.fromAsyncIterable(process.stdin, (error) => error).pipe(
     }),
   ),
 );
-const program = Effect.scoped(serve).pipe(Effect.provide(NodeServices.layer));
+const program = Effect.scoped(serve).pipe(Effect.provide(platform));
 const directory = process.env.CLICKBOX_TRACE_DIR;
 const tracer = directory
   ? (await import("./profile.ts")).mapperTracer(directory)

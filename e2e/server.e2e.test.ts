@@ -81,7 +81,7 @@ layer(Layer.merge(NodeServices.layer, server), { excludeTestServices: true })(
           yield* run(
             [
               "node",
-              "../packages/cli/src/index.ts",
+              "../packages/cli/dist/index.js",
               "migrate",
               "apply",
               "migrations",

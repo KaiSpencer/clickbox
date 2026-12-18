@@ -1,6 +1,7 @@
 import { appendFileSync } from "node:fs";
 import { join } from "node:path";
-import { Tracer, type Exit } from "effect";
+import * as Tracer from "effect/Tracer";
+import type * as Exit from "effect/Exit";
 
 // TypeScript owns the mapper process and may terminate it without shutdown.
 // Flush completed request trees together. Stdout belongs to JSON-RPC.

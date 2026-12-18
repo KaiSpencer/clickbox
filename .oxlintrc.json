@@ -37,8 +37,7 @@
     {
       "files": [
         "packages/{core,analyzer,cli,migrations,effect}/src/**/*.ts",
-        "packages/mapper/src/server.ts",
-        "packages/mapper/src/project.ts"
+        "packages/mapper/src/server.ts"
       ],
       "rules": {
         "oxc/no-async-await": "error",
@@ -81,10 +80,7 @@
       }
     },
     {
-      "files": [
-        "packages/{analyzer,migrations,cli}/src/**/*.ts",
-        "packages/mapper/src/project.ts"
-      ],
+      "files": ["packages/{analyzer,migrations,cli}/src/**/*.ts"],
       "rules": {
         "no-restricted-properties": [
           "error",

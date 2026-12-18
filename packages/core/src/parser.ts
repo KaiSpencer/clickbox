@@ -1,5 +1,6 @@
 import { Parser } from "@clickhouse/wasm-parser";
-import { Effect, Schema } from "effect";
+import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
 
 export class SqlSyntaxError extends Schema.TaggedError<SqlSyntaxError>()(
   "SqlSyntaxError",
@@ -10,7 +11,7 @@ export class SqlSyntaxError extends Schema.TaggedError<SqlSyntaxError>()(
   },
 ) {}
 
-export const parseSql = Effect.fn("SQL.parse")(function* (sql: string) {
+export const parseStatement = Effect.fn("SQL.parse")(function* (sql: string) {
   // Upstream memoizes initialization. Its byte offsets match the mapper protocol.
   yield* Effect.tryPromise(() => Parser.init()).pipe(
     Effect.withSpan("WASM.init"),
@@ -30,5 +31,8 @@ export const parseSql = Effect.fn("SQL.parse")(function* (sql: string) {
       start: 0,
       length: 0,
     });
-  return result.ast;
+  return { tree: result.ast, highlights: result.highlights };
 });
+
+export const parseSql = (sql: string) =>
+  parseStatement(sql).pipe(Effect.map((result) => result.tree));

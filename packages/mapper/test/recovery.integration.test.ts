@@ -2,7 +2,11 @@ import { join } from "node:path";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, layer } from "@effect/vitest";
 import { Effect, FileSystem, Tracer } from "effect";
-import { openProject, engineFor, closeProject } from "../src/project.ts";
+import {
+  openProject,
+  engineFor,
+  closeProject,
+} from "@clickbox/analyzer/project";
 
 layer(NodeServices.layer, { excludeTestServices: true })(
   "migration snapshots",
@@ -26,11 +30,7 @@ layer(NodeServices.layer, { excludeTestServices: true })(
             join(dir, "001_table.sql"),
             "CREATE TABLE t (x UInt64) ENGINE=Memory",
           );
-          const open = openProject(
-            "snapshot",
-            join(root, "tsconfig.json"),
-            ".",
-          );
+          const open = openProject("snapshot", root);
           const engine = engineFor("snapshot");
           const seed = join(dir, "002_seed.sql");
           yield* Effect.addFinalizer(() => closeProject("snapshot"));

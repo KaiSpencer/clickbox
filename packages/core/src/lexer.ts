@@ -5,7 +5,7 @@ import {
   type Token,
   TokenType,
 } from "@clickhouse/lexer";
-import { Effect } from "effect";
+import * as Effect from "effect/Effect";
 
 // Use ClickHouse's lexer for statement boundaries, including heredocs and
 // nested comments. Preserve the original bytes for checksums and execution.
@@ -76,6 +76,13 @@ export const editorTokens = (sql: string) =>
           begin: t.begin,
           end: t.end,
           word: t.type === TokenType.BareWord,
+          number: t.type === TokenType.Number,
         })),
     ),
+  );
+
+// ClickHouse's formatter drops comments. Refuse edits that would lose them.
+export const hasComments = (sql: string) =>
+  Effect.tryPromise(() => tokenize(sql)).pipe(
+    Effect.map((tokens) => tokens.some((t) => t.type === TokenType.Comment)),
   );

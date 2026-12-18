@@ -3,23 +3,27 @@
   "private": true,
   "workspaces": [
     "packages/*",
-    "e2e"
+    "e2e",
+    "editors/vscode"
   ],
   "type": "module",
   "scripts": {
     "check": "nub run check:types && nub run check:sql && nub run check:lint && nub run check:format",
     "check:types": "tsc --noEmit",
-    "check:sql": "tsc -p e2e --noEmit --runExternalCode",
-    "check:lint": "oxlint --deny-warnings packages e2e tests vitest.config.ts",
+    "check:sql": "nub run build:tools && tsc -p e2e --noEmit --runExternalCode",
+    "check:lint": "oxlint --deny-warnings packages scripts editors e2e tests vitest.config.ts",
     "check:format": "oxfmt --check .",
-    "test": "vitest run",
-    "clickbox": "node packages/cli/src/index.ts",
+    "test": "nub run build:tools && vitest run",
+    "clickbox": "node packages/cli/dist/index.js",
     "format": "oxfmt --write .",
     "test:unit": "vitest run --project unit",
-    "test:integration": "vitest run --project integration",
-    "test:e2e": "vitest run --project e2e",
-    "test:perf": "node tests/perf/run.ts --project integration",
-    "bench:mapper": "node packages/mapper/test/benchmark.ts"
+    "test:integration": "nub run build:tools && vitest run --project integration",
+    "test:e2e": "nub run build:tools && vitest run --project e2e",
+    "test:perf": "nub run build:tools && node tests/perf/run.ts --project integration",
+    "bench:mapper": "node packages/mapper/test/benchmark.ts",
+    "build:tools": "node scripts/build-tools.mjs",
+    "prepare": "node scripts/build-tools.mjs",
+    "bench:memory": "nub run build:tools && node tests/perf/memory.ts"
   },
   "devDependencies": {
     "@effect/platform-node": "4.2.1",
@@ -30,6 +34,7 @@
     "@opentelemetry/sdk-trace": "3.2.0",
     "@types/node": "24.19.5",
     "effect": "4.2.1",
+    "esbuild": "0.25.12",
     "oxfmt": "0.83.0",
     "oxlint": "1.98.0",
     "typescript": "7.1.2",

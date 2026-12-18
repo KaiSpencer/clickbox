@@ -3,7 +3,11 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { AnalysisEngine } from "@clickbox/core";
 import { analyze } from "@clickbox/analyzer";
 import { Effect } from "effect";
-import { openProject, engineFor, closeProject } from "../src/project.ts";
+import {
+  openProject,
+  engineFor,
+  closeProject,
+} from "@clickbox/analyzer/project";
 
 layer(NodeServices.layer, { excludeTestServices: true })(
   "embedded mapper",
@@ -11,11 +15,7 @@ layer(NodeServices.layer, { excludeTestServices: true })(
     it.effect("mapper reopens isolated read-only schemas with seeds", () =>
       Effect.gen(function* () {
         for (const key of ["first", "second"]) {
-          const project = yield* openProject(
-            key,
-            "e2e/tsconfig.json",
-            "migrations",
-          );
+          const project = yield* openProject(key, "e2e/migrations");
           expect(project.configIdentity).toMatch(/^embedded-/);
           expect(project.watchedFiles).toHaveLength(2);
           const context = yield* engineFor(key);

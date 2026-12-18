@@ -1,0 +1,272 @@
+import { createServer } from "node:http";
+import { text } from "node:stream/consumers";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import {
+  cpSync,
+  mkdtempSync,
+  rmSync,
+  writeFileSync,
+  readFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+import { createMessageConnection } from "vscode-jsonrpc/node.js";
+import { test, expect } from "vitest";
+
+const uri = (file: string) => pathToFileURL(file).href;
+type Point = { line: number; character: number };
+type Range = { start: Point; end: Point };
+type Item = { label: string; textEdit: { newText: string; range: Range } };
+
+test("clickbox lsp serves cursor-aware SQL against a changing offline project", async () => {
+  const root = mkdtempSync(join(tmpdir(), "clickbox-lsp-"));
+  cpSync("e2e/migrations", join(root, "schema"), { recursive: true });
+  writeFileSync(
+    join(root, "tsconfig.base.json"),
+    JSON.stringify({
+      contentMappers: [
+        { package: "@clickbox/mapper", options: { migrations: "schema" } },
+      ],
+    }),
+  );
+  writeFileSync(
+    join(root, "tsconfig.json"),
+    JSON.stringify({ extends: "./tsconfig.base.json" }),
+  );
+  const child = spawn(process.execPath, ["packages/cli/dist/index.js", "lsp"], {
+    stdio: "pipe",
+  });
+  const exit = once(child, "exit");
+  const rpc = createMessageConnection(child.stdout, child.stdin);
+  const reports = new Map<number, { message: string }[]>();
+  rpc.onNotification(
+    "textDocument/publishDiagnostics",
+    ({ version, diagnostics }) => reports.set(version, diagnostics),
+  );
+  rpc.listen();
+  const textDocument = { uri: uri(join(root, "test.sql")) };
+  let version = 0;
+  async function edit(marked: string) {
+    const character = marked.indexOf("|");
+    const text = marked.replace("|", "");
+    if (++version === 1)
+      await rpc.sendNotification("textDocument/didOpen", {
+        textDocument: { ...textDocument, languageId: "sql", version, text },
+      });
+    else
+      await rpc.sendNotification("textDocument/didChange", {
+        textDocument: { ...textDocument, version },
+        contentChanges: [{ text }],
+      });
+    return { textDocument, position: { line: 0, character } };
+  }
+  const complete = async (sql: string) =>
+    rpc.sendRequest<Item[]>("textDocument/completion", await edit(sql));
+  const hover = async (sql: string) =>
+    (
+      await rpc.sendRequest<{ contents: { value: string } }>(
+        "textDocument/hover",
+        await edit(sql),
+      )
+    )?.contents.value;
+  const format = async (sql: string) => {
+    await edit(sql);
+    return rpc.sendRequest<{ newText: string }[]>("textDocument/formatting", {
+      textDocument,
+      options: { tabSize: 2, insertSpaces: true },
+    });
+  };
+  try {
+    await rpc.sendRequest("initialize", {
+      processId: process.pid,
+      rootUri: uri(root),
+      capabilities: {},
+    });
+    await rpc.sendNotification("initialized", {});
+    const columns = ["id", "workspace_id", "name"];
+    for (const sql of [
+      "SELECT | FROM events",
+      "SELECT na| FROM events WHERE",
+      "SELECT na| FROM events WHERE id =",
+      "SELECT id FROM events WHERE wo| ORDER BY",
+      "SELECT e.| FROM events AS e",
+      "SELECT id FROM events WHERE id = {x:UInt64} AND wo|",
+      "SELECT id FROM events ORDER BY id, na|",
+      "SELECT " + " ".repeat(64) + "| FROM events",
+    ]) {
+      expect(
+        (await complete(sql)).map((i) => i.label),
+        sql,
+      ).toEqual(columns);
+    }
+    for (const sql of [
+      "SELECT id AS na| FROM events",
+      "SELECT id FROM events WHERE id = 4|2",
+      "SELECT id FROM events WHERE id = 42|",
+      "SELECT bad.| FROM events e",
+      "SELECT 'na|' FROM events",
+      "SELECT id FROM events -- na|",
+      "SELECT id FROM events JOIN other ON |",
+    ])
+      expect(await complete(sql), sql).toEqual([]);
+    expect((await complete("SELECT * FROM ev|")).map((i) => i.label)).toEqual([
+      "events",
+    ]);
+    const aliased = "SELECT name AS id FROM events ORDER BY i|d";
+    expect(await hover(aliased)).toContain("String");
+    expect(
+      await hover("SELECT name AS id FROM events e ORDER BY e.i|d"),
+    ).toContain("UInt64");
+    expect(
+      (await complete("SELECT name AS label FROM events ORDER BY la|")).map(
+        (i) => i.label,
+      ),
+    ).toContain("label");
+    expect(
+      (await complete("SELECT name AS label FROM events e ORDER BY e.|")).map(
+        (i) => i.label,
+      ),
+    ).not.toContain("label");
+    const alias = await rpc.sendRequest<{ uri: string; range: Range }>(
+      "textDocument/definition",
+      await edit(aliased),
+    );
+    expect(alias.uri).toBe(textDocument.uri);
+    expect(alias.range.start.character).toBe(15);
+    await edit("-- query\nSHOW TABLES");
+    await expect.poll(() => reports.get(version)).toEqual([]);
+    const replacement = await complete("/* 🐦 */ SELECT n|me FROM events");
+    expect(replacement.find((i) => i.label === "name")?.textEdit).toEqual({
+      newText: "name",
+      range: {
+        start: { line: 0, character: 16 },
+        end: { line: 0, character: 19 },
+      },
+    });
+    expect(await hover("SELECT id FROM ev|ents")).toContain("workspace_id");
+    expect(
+      await hover("SELECT id FROM events WHERE workspace_|id = {x:UInt64}"),
+    ).toContain("sorting key");
+    expect(
+      await hover("SELECT id FROM events WHERE workspace_id = {x|:UInt64}"),
+    ).toContain("bigint");
+    for (const [sql, line] of [
+      ["SELECT na|me FROM events", 3],
+      ["SELECT id FROM ev|ents", 0],
+    ] as const) {
+      const location = await rpc.sendRequest<{ uri: string; range: Range }>(
+        "textDocument/definition",
+        await edit(sql),
+      );
+      expect(location.uri).toContain("001_table.sql");
+      expect(location.range.start.line).toBe(line);
+    }
+    expect((await format("select name from events;\n"))[0]?.newText).toBe(
+      "SELECT name\nFROM events;\n",
+    );
+    expect(await format("SELECT name FROM events -- keep")).toEqual([]);
+    expect(await format("INSERT INTO events VALUES (1,2,'test')")).toEqual([]);
+    await edit("SELECT missing FROM events");
+    await expect
+      .poll(() => reports.get(version)?.[0]?.message)
+      .toContain("UNKNOWN_IDENTIFIER");
+    await edit("SELECT e.name FROM events AS e");
+    await expect.poll(() => reports.get(version)).toEqual([]);
+    const ddl = join(root, "schema/20261218090000_create_events/001_table.sql");
+    writeFileSync(
+      ddl,
+      readFileSync(ddl, "utf8").replace(
+        "name String",
+        "name String, label String",
+      ),
+    );
+    await rpc.sendNotification("workspace/didChangeWatchedFiles", {
+      changes: [{ uri: uri(ddl), type: 2 }],
+    });
+    expect(
+      (await complete("SELECT | FROM events")).map((i) => i.label),
+    ).toContain("label");
+    await rpc.sendNotification("textDocument/didClose", { textDocument });
+    await rpc.sendRequest("shutdown");
+    await rpc.sendNotification("exit");
+    expect((await exit)[0]).toBe(0);
+  } finally {
+    rpc.dispose();
+    if (child.exitCode === null) child.kill();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// Hold a real HTTP request open instead of assuming how long a remote query takes.
+test("cached completion bypasses an in-flight remote DESCRIBE", async () => {
+  const started = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  let reads = 0;
+  const http = createServer(async (req, res) => {
+    const query = await text(req);
+    if (query.includes("system.columns")) {
+      reads++;
+      res.end(
+        '{"table":"events","name":"id","type":"UInt64","is_in_sorting_key":1}\n',
+      );
+    } else if (query.includes("DESCRIBE TABLE")) {
+      started.resolve();
+      await release.promise;
+      res.end('{"name":"id","type":"UInt64"}\n');
+    } else res.writeHead(400).end();
+  });
+  http.listen(0, "127.0.0.1");
+  await once(http, "listening");
+  const address = http.address();
+  if (!address || typeof address === "string")
+    throw Error("Expected TCP address");
+  const child = spawn(process.execPath, ["packages/cli/dist/index.js", "lsp"], {
+    env: { ...process.env, CLICKBOX_URL: "http://127.0.0.1:" + address.port },
+  });
+  const rpc = createMessageConnection(child.stdout, child.stdin);
+  const exit = once(child, "exit");
+  rpc.listen();
+  const rootUri = uri(join(process.cwd(), "e2e"));
+  const textDocument = { uri: rootUri + "/queries/test.sql" };
+  const completion = () =>
+    rpc.sendRequest<Item[]>("textDocument/completion", {
+      textDocument,
+      position: { line: 0, character: 8 },
+    });
+  try {
+    await rpc.sendRequest("initialize", {
+      processId: process.pid,
+      rootUri,
+      capabilities: {},
+    });
+    await rpc.sendNotification("initialized", {});
+    await rpc.sendNotification("textDocument/didOpen", {
+      textDocument: {
+        ...textDocument,
+        version: 1,
+        text: "SELECT id FROM events WHERE",
+        languageId: "sql",
+      },
+    });
+    expect((await completion()).map((item) => item.label)).toEqual(["id"]);
+    await rpc.sendNotification("textDocument/didChange", {
+      textDocument: { ...textDocument, version: 2 },
+      contentChanges: [{ text: "SELECT id FROM events" }],
+    });
+    await started.promise;
+    expect((await completion()).map((item) => item.label)).toEqual(["id"]);
+    expect(reads).toBe(1);
+    release.resolve();
+    await rpc.sendRequest("shutdown");
+    await rpc.sendNotification("exit");
+    expect((await exit)[0]).toBe(0);
+  } finally {
+    release.resolve();
+    rpc.dispose();
+    if (child.exitCode === null) child.kill();
+    http.close();
+    http.closeAllConnections();
+  }
+});

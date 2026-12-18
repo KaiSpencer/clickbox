@@ -12,6 +12,8 @@ nub run check
 nub run test
 ```
 
+Workspace installation builds the CLI and TypeScript mapper automatically. After editing tooling source, run `nub run build:tools` and restart active editor services. SQL edits require no build or code generation.
+
 See the [testing guide](docs/testing.md) for the Vitest projects. For a single suite, use `nub run test:unit`, `nub run test:integration` or `nub run test:e2e`. Only E2E requires a server. The integration suite includes the offline SQL compiler check.
 
 With `CLICKBOX_URL` unset, TypeScript starts the Node mapper. It reads `migrations/` beside the project tsconfig, uses the ClickHouse lexer to identify statements and parses table definitions with [ClickHouse’s experimental WASM parser](https://github.com/ClickHouse/clickhouse-parser). The parser is pinned to a Git revision and its trusted prepare script compiles the JS bindings on install. Node may print a WASI warning.
@@ -66,4 +68,4 @@ These checks cover conventional import and call syntax. They cannot prove a tran
 
 ## Editor support
 
-Use Go to Definition on a typed result property or parameter in TypeScript to jump to its declaration in SQL. Hover over an explicit output name or parameter in SQL to see its type. The existing content mapper supplies these links in memory. No Clickbox language server or code generation command is required. See [editor setup and limits](docs/editor.md).
+Use Go to Definition on a typed result property or parameter in TypeScript to jump to its declaration in SQL. Hover over an explicit output name or parameter in SQL to see its type. The existing content mapper supplies these links in memory. No Clickbox language server or code generation command is required. For SQL completion, table hovers, diagnostics, formatting and Go to Definition into local migrations, use the optional [VS Code extension](editors/vscode) or run `clickbox lsp` from an LSP client. See [editor setup and limits](docs/editor.md).

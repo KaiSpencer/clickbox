@@ -8,7 +8,20 @@ import {
   InvalidMigration,
   type MigrationSteps,
 } from "@clickbox/migrations/source";
-import { Context, Effect, Exit, Layer, Scope } from "effect";
+import * as Context from "effect/Context";
+import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Layer from "effect/Layer";
+import * as Scope from "effect/Scope";
+import * as Schema from "effect/Schema";
+
+export const MapperOptions = Schema.Struct({
+  migrations: Schema.optional(Schema.String),
+});
+export const migrationDirectory = (
+  config: string,
+  options?: typeof MapperOptions.Type,
+) => resolve(dirname(config), options?.migrations ?? "migrations");
 
 const projects = new Map<
   string,
@@ -33,10 +46,8 @@ export const closeProject = Effect.fn("Project.close")(function* (key: string) {
 
 export const openProject = Effect.fn("Project.open")(function* (
   key: string,
-  config: string,
-  directory: string,
+  root: string,
 ) {
-  const root = resolve(dirname(config), directory);
   if (process.env.CLICKBOX_URL) {
     yield* closeProject(key);
     projects.set(key, {});
@@ -110,3 +121,6 @@ export const engineFor = Effect.fn("Project.engine")(function* (key: string) {
   active = { key, scope, context };
   return context;
 });
+
+export const migrationSources = (key: string) =>
+  projects.get(key)?.steps?.filter((step) => step.kind === "create") ?? [];
