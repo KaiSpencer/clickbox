@@ -15,22 +15,31 @@ export const check = [
 ] as const;
 
 // Never inherit an application database, including when compiling the fixture.
-export const run = Effect.fn("Fixture.run")(function* (
+const execute = (
   [file, ...args]: readonly [string, ...string[]],
+  url?: string,
+) =>
+  Effect.tryPromise({
+    try: (signal) =>
+      promisify(execFile)(file, args, {
+        cwd: root,
+        signal,
+        env: { ...process.env, CLICKBOX_URL: url },
+      }),
+    catch: (error) =>
+      error as Error & {
+        code?: number | string;
+        stdout?: string;
+        stderr?: string;
+      },
+  });
+
+export const run = Effect.fn("Fixture.run")(function* (
+  command: readonly [string, ...string[]],
   url?: string,
   failure?: RegExp | readonly RegExp[],
 ) {
-  const result = yield* Effect.result(
-    Effect.tryPromise({
-      try: (signal) =>
-        promisify(execFile)(file, args, {
-          cwd: root,
-          signal,
-          env: { ...process.env, CLICKBOX_URL: url },
-        }),
-      catch: (error) => error as Error & { stdout?: string; stderr?: string },
-    }),
-  );
+  const result = yield* Effect.result(execute(command, url));
   if (result._tag === "Failure") {
     if (!failure) return yield* Effect.fail(result.failure);
     const output =
@@ -92,3 +101,31 @@ export const checkRejections = (url?: string) =>
     /unsupported\.sql\(1,1\).*clickbox1.*Unsupported ClickHouse type: UInt128/,
   ]);
 export const liveOnly = join(root, "compatibility/live-only");
+
+export const checkSql = Effect.fn("Fixture.checkSql")(function* (
+  mode: "offline" | "live",
+  url: string,
+  expectedStatus: 0 | 1,
+  ...args: string[]
+) {
+  const result = yield* Effect.result(
+    execute(
+      [
+        process.execPath,
+        "../packages/cli/dist/index.js",
+        "check",
+        "--" + mode,
+        "--json",
+        ...args,
+      ],
+      url,
+    ),
+  );
+  const status = result._tag === "Success" ? 0 : result.failure.code;
+  const stdout =
+    result._tag === "Success" ? result.success.stdout : result.failure.stdout;
+  expect(status, stdout).toBe(expectedStatus);
+  const report = JSON.parse(stdout ?? "");
+  expect(report).toMatchObject({ version: 1, mode });
+  return report;
+});

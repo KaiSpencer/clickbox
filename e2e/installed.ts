@@ -1,3 +1,4 @@
+import assert from "node:assert/strict";
 import { join } from "node:path";
 import { execFileSync } from "node:child_process";
 import { checkExports, checkInstall } from "./packaging/checks.ts";
@@ -31,7 +32,7 @@ console.log(
   manifest(import.meta.dirname).devDependencies.rolldown,
 );
 console.time("pack");
-const overrides = pack(temp);
+const { overrides, cli, lsp } = pack(temp);
 console.timeEnd("pack");
 const { dependencies, devDependencies } = manifest(import.meta.dirname);
 const tools = manifest(root).devDependencies;
@@ -168,3 +169,38 @@ for (const app of ["promise", "consumer", "production"]) {
   node(["out/" + app + ".mjs"], true);
   console.timeEnd(app + " runtime");
 }
+
+// Install only the CLI in a standalone project. No mapper, tsconfig or
+// workspace module resolution should be required to run the npm bin.
+const standalone = join(temp, "standalone");
+mkdirSync(standalone);
+json(join(standalone, "package.json"), {
+  private: true,
+  dependencies: { "@clickbox/cli": cli },
+  overrides: { ...overrides, "@clickbox/lsp": lsp },
+});
+npm(standalone, "install", "--prefer-offline");
+const bin = join(standalone, "node_modules/.bin/clickbox");
+assert.equal(
+  realpathSync(bin),
+  realpathSync(join(standalone, "node_modules/@clickbox/cli/dist/index.js")),
+);
+for (const folder of ["migrations", "queries", "commands"])
+  cpSync(join(import.meta.dirname, folder), join(standalone, folder), {
+    recursive: true,
+  });
+const output = execFileSync(bin, ["check", "--json", "queries", "commands"], {
+  cwd: standalone,
+  encoding: "utf8",
+  timeout: 30000,
+});
+assert.deepEqual(JSON.parse(output), {
+  version: 1,
+  mode: "offline",
+  project: null,
+  checked: globSync(["queries/**/*.sql", "commands/**/*.sql"], {
+    cwd: standalone,
+  }).length,
+  errors: 0,
+  diagnostics: [],
+});

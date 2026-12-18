@@ -6,12 +6,14 @@
     ".": "./src/index.ts",
     "./query": "./src/query.ts",
     "./catalog": "./src/catalog.ts",
-    "./project": "./src/project.ts"
+    "./project": "./src/project.ts",
+    "./diagnostics": "./src/diagnostics.ts"
   },
   "dependencies": {
     "@clickbox/core": "workspace:*",
     "@clickbox/migrations": "workspace:*",
     "clickbox": "workspace:*",
-    "effect": "4.2.1"
+    "effect": "4.2.1",
+    "get-tsconfig": "4.14.7"
   }
 }

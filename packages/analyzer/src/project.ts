@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
-import { dirname, resolve } from "node:path";
+import { getTsconfig, parseTsconfig } from "get-tsconfig";
+import { dirname, relative, isAbsolute, resolve } from "node:path";
 import { AnalysisEngine } from "@clickbox/core";
 import { localAnalysis } from "@clickbox/migrations/local";
 import {
@@ -23,11 +24,41 @@ export const migrationDirectory = (
   options?: typeof MapperOptions.Type,
 ) => resolve(dirname(config), options?.migrations ?? "migrations");
 
+export function inside(root: string, path: string) {
+  const rel = relative(root, path);
+  return !isAbsolute(rel) && !/^\.\.(?:[\\/]|$)/.test(rel);
+}
+const isMapper = Schema.is(
+  Schema.Struct({
+    package: Schema.Literal("@clickbox/mapper"),
+    options: Schema.optional(MapperOptions),
+  }),
+);
+
+export function mapperProject(root: string, file?: string) {
+  const result = file
+    ? { path: file, config: parseTsconfig(file) }
+    : getTsconfig(root);
+  if (!result) return;
+  const entries: unknown =
+    "contentMappers" in result.config
+      ? result.config.contentMappers
+      : undefined;
+  const mapper = Array.isArray(entries) ? entries.find(isMapper) : undefined;
+  return {
+    ...result,
+    directory: mapper
+      ? migrationDirectory(result.path, mapper.options)
+      : undefined,
+  };
+}
+
+type Mode = "auto" | "offline" | "live";
 const makeProjects = Effect.gen(function* () {
   const owner = yield* Effect.scope;
   const projects = new Map<
     string,
-    { steps?: MigrationSteps; identity?: string; error?: string }
+    { steps?: MigrationSteps; identity?: string; error?: Error }
   >();
   // libchdb permits one active session per process. The RPC stream is serial.
   // Switching projects releases the previous session and rebuilds on demand.
@@ -50,15 +81,18 @@ const makeProjects = Effect.gen(function* () {
     key: string,
     config: string,
     directory: string,
+    mode: Mode = "auto",
   ) {
     const root = migrationDirectory(config, { migrations: directory });
-    if (process.env.CLICKBOX_URL) {
+    if (mode === "live" || (mode === "auto" && process.env.CLICKBOX_URL)) {
       yield* closeProject(key);
       projects.set(key, {});
       return {
         configIdentity:
           "remote-" +
-          createHash("sha256").update(process.env.CLICKBOX_URL).digest("hex"),
+          createHash("sha256")
+            .update(process.env.CLICKBOX_URL ?? "")
+            .digest("hex"),
         watchedFiles: [],
       };
     }
@@ -80,10 +114,12 @@ const makeProjects = Effect.gen(function* () {
       const failure = result.failure;
       const error =
         failure instanceof InvalidMigration
-          ? failure.path + ": " + failure.reason
+          ? failure.message
           : "Cannot load " + root + ": " + String(failure);
       yield* closeProject(key);
-      projects.set(key, { error });
+      projects.set(key, {
+        error: failure instanceof InvalidMigration ? failure : new Error(error),
+      });
       return { configIdentity: error, watchedFiles };
     }
     const configIdentity = "embedded-" + result.success.digest;
@@ -102,7 +138,7 @@ const makeProjects = Effect.gen(function* () {
     const project = projects.get(key);
     if (!project || project.error)
       return yield* Effect.fail(
-        new Error(project?.error ?? "Unknown Clickbox project"),
+        project?.error ?? new Error("Unknown Clickbox project"),
       );
     if (active) {
       yield* Scope.close(active.scope, Exit.void);
@@ -115,8 +151,7 @@ const makeProjects = Effect.gen(function* () {
     const context = yield* Layer.buildWithScope(layer, scope).pipe(
       Effect.mapError((error) => {
         if (error instanceof InvalidMigration) {
-          project.error = error.path + ": " + error.reason;
-          return new Error(project.error);
+          project.error = error;
         }
         return error;
       }),
@@ -140,8 +175,12 @@ export class Projects extends Context.Service<
 >()("@clickbox/Projects") {
   static layer = Layer.effect(Projects)(makeProjects);
 }
-export const openProject = (key: string, config: string, directory: string) =>
-  Projects.use((p) => p.openProject(key, config, directory));
+export const openProject = (
+  key: string,
+  config: string,
+  directory: string,
+  mode?: Mode,
+) => Projects.use((p) => p.openProject(key, config, directory, mode));
 export const closeProject = (key: string) =>
   Projects.use((p) => p.closeProject(key));
 export const engineFor = (key: string) => Projects.use((p) => p.engineFor(key));

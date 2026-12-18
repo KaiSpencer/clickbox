@@ -6,7 +6,7 @@ import {
   closeProject,
   engineFor,
 } from "@clickbox/analyzer/project";
-import { DatabaseError } from "@clickbox/core";
+import { diagnostic } from "@clickbox/analyzer/diagnostics";
 import {
   StreamMessageReader,
   StreamMessageWriter,
@@ -63,15 +63,12 @@ const dispatch = Effect.fn("Mapper.dispatch")(function* ({
       return yield* analysis.pipe(
         Effect.flatMap((result) => queryModule(sql, result)),
         Effect.catch((error) => {
-          const reason =
-            error instanceof DatabaseError
-              ? (error.reason ?? "Database unavailable")
-              : String("cause" in error ? error.cause : error);
-          const messageText = "Clickbox analysis failed: " + reason;
-          const span =
-            "start" in error && "length" in error
-              ? error
-              : { start: 0, length: Buffer.byteLength(sql) };
+          const issue = diagnostic(error);
+          const messageText = "Clickbox analysis failed: " + issue.message;
+          const span = issue.span ?? {
+            start: 0,
+            length: Buffer.byteLength(sql),
+          };
           return Effect.succeed({
             extension: ".ts",
             text: [
@@ -83,6 +80,7 @@ const dispatch = Effect.fn("Mapper.dispatch")(function* ({
             mappings: [],
             diagnostics: [
               {
+                // Preserve the TypeScript mapper protocol diagnostic identifier.
                 code: 1,
                 messageText,
                 start: span.start,

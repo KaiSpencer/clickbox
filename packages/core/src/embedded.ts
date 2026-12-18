@@ -58,6 +58,8 @@ const schemaErrors = new Map<number, string>([
   [184, "ILLEGAL_AGGREGATION"],
   [215, "NOT_AN_AGGREGATE"],
 ] as const);
+export const isSchemaReason = (reason: string) =>
+  Array.from(schemaErrors.values()).some((name) => name === reason);
 function nativeReason(cause: unknown) {
   if (
     !(cause instanceof Error) ||

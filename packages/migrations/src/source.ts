@@ -8,11 +8,16 @@ import { classifyMigration } from "@clickbox/core/lexer";
 export class InvalidMigration extends Schema.TaggedError<InvalidMigration>()(
   "InvalidMigration",
   { path: Schema.String, reason: Schema.String },
-) {}
+) {
+  get message() {
+    return this.path + ": " + this.reason;
+  }
+}
 
 const list = Effect.fn("MigrationSource.list")(function* (
   path: string,
   pattern: RegExp,
+  prefix = "",
 ) {
   const fs = yield* FileSystem.FileSystem;
   const entries = yield* fs.readDirectory(path);
@@ -21,7 +26,7 @@ const list = Effect.fn("MigrationSource.list")(function* (
     const id = pattern.exec(name)?.[1];
     if (!id || ids.has(id))
       return yield* new InvalidMigration({
-        path: name,
+        path: prefix + name,
         reason: "Invalid or duplicate prefix",
       });
     ids.add(id);
@@ -39,6 +44,7 @@ export const discover = Effect.fn("MigrationSource.discover")(function* (
     const files = yield* list(
       path.join(root, dir),
       /^(\d{3})_[a-z0-9_]+\.sql$/,
+      dir + "/",
     );
     if (!files.length)
       return yield* new InvalidMigration({
