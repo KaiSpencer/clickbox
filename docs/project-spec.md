@@ -24,12 +24,12 @@ GROUP BY name
 ORDER BY name
 ```
 
-With a configured Promise client and an `events.name` column of type `String`, the application can use the query directly.
+With an application-owned official client named `client` and an `events.name` column of type `String`, the application can use the query directly.
 
 ```ts
 import getStats from "./db/queries/get-stats.sql"
 
-const rows = await db.query(getStats, { workspaceId: 42n })
+const rows = await getStats.run(client, { workspaceId: 42n })
 // Array<{ name: string, total: bigint }>
 ```
 
@@ -68,7 +68,9 @@ The runtime loader has a separate job. It turns the same import into a value the
 
 Represent each supported ClickHouse type once. Derive accepted inputs, returned values, validation, encoding and decoding from that representation. Keep database types, wire values and application values distinct. For example, an HTTP result containing a quoted `UInt64` must reach the caller as the exact `bigint` promised by the mapper.
 
-A plain query descriptor connects the mapper and runtime. The Promise client executes it directly. The optional Effect service adds scoped resources, interruption and typed failures. It derives reusable Effect schemas from the same descriptor. No installation of Effect should be needed in a deployed Promise application.
+The application supplies its own client. Loading and bundling SQL require no analysis database or generated metadata. Type checking still uses the development database. At execution, decode values from the target's response metadata. Without the expected schema at runtime, some differences between development and deployment can go undetected.
+
+The optional Effect service adds interruption, typed failures and explicit schema discovery through `db.describe(query)`. The Promise application requires no Effect runtime.
 
 ### Schema and change analysis
 
