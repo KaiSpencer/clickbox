@@ -1,6 +1,6 @@
 import { createServer } from "node:http";
 import { once } from "node:events";
-import { createClient } from "@clickhouse/client";
+import { createClient, type WarnLogParams } from "@clickhouse/client";
 import { Deferred, Effect, Fiber, Stream } from "effect";
 import { ClickHouse } from "@clickbox/effect";
 import { query } from "clickbox";
@@ -31,9 +31,32 @@ it.live(
       const address = server.address();
       if (!address || typeof address === "string")
         throw Error("Missing HTTP port");
+      let interrupting = false;
       const client = createClient({
         url: "http://127.0.0.1:" + address.port,
         request_timeout: 5000,
+        log: {
+          LoggerClass: class {
+            trace = console.trace;
+            debug = console.debug;
+            info = console.info;
+            error = console.error;
+            warn(warning: WarnLogParams) {
+              // The client warns even when we deliberately abort an unfinished response.
+              if (
+                interrupting &&
+                !warning.err &&
+                warning.module === "Connection" &&
+                warning.args?.event === "close" &&
+                warning.message.startsWith(
+                  "Exec: socket was closed or ended before the response was fully read.",
+                )
+              )
+                return;
+              console.warn(warning);
+            }
+          },
+        },
       });
       yield* Effect.addFinalizer(() => Effect.promise(() => client.close()));
       const fiber = yield* Effect.gen(function* () {
@@ -45,6 +68,7 @@ it.live(
       expect(
         yield* Deferred.await(first).pipe(Effect.timeout("5 seconds")),
       ).toEqual({ id: 0n });
+      interrupting = true;
       yield* Fiber.interrupt(fiber);
       yield* Effect.promise(() => closed.promise).pipe(
         Effect.timeout("2 seconds"),
