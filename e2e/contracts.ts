@@ -1,13 +1,35 @@
 import type { ClickHouseClient } from "@clickhouse/client";
 import getEvents, { type Row, type Params } from "./queries/get_events.sql";
 
+import alias, {
+  type Row as AliasRow,
+  type Params as AliasParams,
+} from "./queries/get_events_alias.sql";
+import repeated, {
+  type Row as RepeatedRow,
+  type Params as RepeatedParams,
+} from "./queries/repeated.sql";
+import byId, {
+  type Row as IdRow,
+  type Params as IdParams,
+} from "./queries/by_id.sql";
+import byBucket, {
+  type Row as BucketRow,
+  type Params as BucketParams,
+} from "./queries/by_bucket.sql";
+import byValue, {
+  type Row as ValueRow,
+  type Params as ValueParams,
+} from "./queries/by_value.sql";
+import type { Query } from "clickbox";
+import type { ClickHouse, QueryError } from "@clickbox/effect";
+import type { Effect, Stream } from "effect";
+
 type Equal<A, B> =
   (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2
     ? true
     : false;
 type Assert<T extends true> = T;
-export type RowCheck = Assert<Equal<Row, { id: bigint; name: string }>>;
-export type ParamsCheck = Assert<Equal<Params, { workspaceId: bigint }>>;
 
 // Compiler-only negative examples. An untyped query makes these directives fail.
 declare const client: ClickHouseClient;
@@ -23,3 +45,79 @@ export type StreamCheck = Assert<
 >;
 // @ts-expect-error streamed queries require the same bigint input
 getEvents.stream(client, { workspaceId: 42 });
+
+type Boundary = { id: bigint; bucket: number; value: string };
+type IsAny<T> = 0 extends 1 & T ? true : false;
+type Contract<Q, P, R, ExpectedP, ExpectedR> = [
+  IsAny<Q>,
+  IsAny<P>,
+  IsAny<R>,
+  IsAny<P[keyof P]>,
+  IsAny<R[keyof R]>,
+  Equal<Q, Query<ExpectedP, ExpectedR>>,
+  Equal<P, ExpectedP>,
+  Equal<R, ExpectedR>,
+] extends [false, false, false, false, false, true, true, true]
+  ? true
+  : false;
+export type Contracts = [
+  Assert<
+    Contract<
+      typeof getEvents,
+      Params,
+      Row,
+      { workspaceId: bigint },
+      { id: bigint; name: string }
+    >
+  >,
+  Assert<
+    Contract<
+      typeof alias,
+      AliasParams,
+      AliasRow,
+      { workspaceId: bigint },
+      { id: bigint; label: string }
+    >
+  >,
+  Assert<
+    Contract<
+      typeof repeated,
+      RepeatedParams,
+      RepeatedRow,
+      { key: bigint },
+      { id: bigint }
+    >
+  >,
+  Assert<Contract<typeof byId, IdParams, IdRow, { id: bigint }, Boundary>>,
+  Assert<
+    Contract<
+      typeof byBucket,
+      BucketParams,
+      BucketRow,
+      { bucket: number },
+      Boundary
+    >
+  >,
+  Assert<
+    Contract<typeof byValue, ValueParams, ValueRow, { value: string }, Boundary>
+  >,
+  Assert<Equal<ReturnType<typeof byId.run>, Promise<Boundary[]>>>,
+  Assert<Equal<ReturnType<typeof byBucket.stream>, AsyncIterable<Boundary>>>,
+];
+
+// @ts-expect-error the alias replaces name
+export type Stale = AliasRow["name"];
+// @ts-expect-error UInt32 inputs use number
+byBucket.run(client, { bucket: 1n });
+// @ts-expect-error String inputs cannot be numbers
+byValue.stream(client, { value: 42 });
+
+declare const db: typeof ClickHouse.Service;
+const result = db.query(byId, { id: 0n });
+const stream = db.stream(byId, { id: 0n });
+export type EffectContracts = [
+  Assert<Equal<typeof result, Effect.Effect<Boundary[], QueryError>>>,
+  Assert<Equal<typeof stream, Stream.Stream<Boundary, QueryError>>>,
+];
+// @ts-expect-error Effect preserves UInt64 inputs
+db.query(byId, { id: 1 });

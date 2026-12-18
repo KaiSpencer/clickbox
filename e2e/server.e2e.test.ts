@@ -14,8 +14,11 @@ import {
   root,
   run,
   verifyReplay,
+  checkRejections,
+  liveOnly,
 } from "./fixtures.ts";
 import { join } from "node:path";
+import { verifyAnalysis } from "./compatibility/analysis.ts";
 
 class Server extends Context.Service<Server, URL>()("tests/Server") {}
 const server = Layer.effect(Server)(
@@ -65,7 +68,7 @@ const database = Effect.gen(function* () {
   );
   const url = new URL("/" + name, base).href;
   const client = yield* connect(url);
-  return { client, url, db: Database.borrow(client) };
+  return { url, db: Database.borrow(client) };
 });
 
 layer(Layer.merge(NodeServices.layer, server), { excludeTestServices: true })(
@@ -116,13 +119,25 @@ layer(Layer.merge(NodeServices.layer, server), { excludeTestServices: true })(
     );
 
     it.effect(
+      "applies the live-only DEFAULT fixture on a disposable server",
+      () =>
+        Effect.gen(function* () {
+          const { db } = yield* database;
+          yield* Migrator.apply(liveOnly).pipe(Effect.provide(db));
+          const target = Context.get(yield* Layer.build(db), Database);
+          expect(
+            yield* target.rows(
+              "SELECT default_kind FROM system.columns WHERE database=currentDatabase() AND table='defaults' AND name='id'",
+            ),
+          ).toEqual([{ default_kind: "DEFAULT" }]);
+        }),
+    );
+
+    it.effect(
       "matches embedded inference to live metadata and detects server drift",
       () =>
         Effect.gen(function* () {
-          const { client, url, db } = yield* database;
-          yield* run(check, url, /get_events\.sql.*clickbox1.*events/);
-          yield* Migrator.apply(migrations).pipe(Effect.provide(db));
-          yield* run(check, url);
+          const { url, db } = yield* database;
           const fs = yield* FileSystem.FileSystem;
           const sql = yield* fs.readFileString(
             join(root, "queries/get_events.sql"),
@@ -134,56 +149,63 @@ layer(Layer.merge(NodeServices.layer, server), { excludeTestServices: true })(
           const target = Context.get(live, Database);
           const version = "SELECT version() AS version";
           const info = JSON.stringify({
+            profile: "UTC",
             embedded: yield* Context.get(embedded, AnalysisEngine).rows(
               version,
               {},
             ),
             server: yield* target.rows(version),
           });
-          for (const query of [
-            sql,
-            sql.replace("id, name", "id, name AS label"),
-          ]) {
-            const inferred = yield* analyze(query).pipe(
-              Effect.provideContext(embedded),
+          const compile = (diagnostic?: RegExp) =>
+            run(check, url, diagnostic).pipe(
+              Effect.mapError(
+                (cause) =>
+                  new Error(info + " live compiler check failed", { cause }),
+              ),
             );
-            const fields = Object.entries(inferred.row);
-            expect(fields, info).toEqual([
-              ["id", "UInt64"],
-              [query === sql ? "name" : "label", "String"],
-            ]);
-            const params = { workspaceId: "9007199254740993" };
-            const described = yield* target.rows(
-              "DESCRIBE TABLE (" + query + ")",
-              params,
-            );
-            expect(
-              described.map((row) => {
-                const { name, type } = row as { name: string; type: string };
-                return [name, type];
-              }),
+          yield* compile(/get_events\.sql.*clickbox1.*events/);
+          yield* Migrator.apply(migrations).pipe(Effect.provide(db));
+          yield* compile();
+          yield* checkRejections(url).pipe(
+            Effect.mapError(
+              (cause) =>
+                new Error(info + " SQL rejection check failed", { cause }),
+            ),
+          );
+          yield* verifyAnalysis("embedded", info).pipe(
+            Effect.provideContext(embedded),
+          );
+          yield* verifyAnalysis("server", info).pipe(
+            Effect.provideService(AnalysisEngine, target),
+          );
+          yield* run(
+            [
+              "node",
+              "--import",
+              "@clickbox/mapper/register",
+              "compatibility-runtime.ts",
               info,
-            ).toEqual(fields);
-            const response = yield* Effect.tryPromise(() =>
-              client.query({
-                query,
-                query_params: params,
-                format: "JSONCompactEachRowWithNamesAndTypes",
-              }),
-            );
-            const body = yield* Effect.tryPromise(() => response.text());
-            const [names, types] = body.split("\n");
-            expect(JSON.parse(names!), info).toEqual(
-              fields.map(([name]) => name),
-            );
-            expect(JSON.parse(types!), info).toEqual(
-              fields.map(([, type]) => type),
-            );
-          }
+            ],
+            url,
+          );
+          yield* target.command(
+            "ALTER TABLE boundaries MODIFY COLUMN bucket UInt64",
+          );
+          yield* compile(/contracts\.ts.*TS2344/);
+          yield* run(
+            [
+              "node",
+              "--import",
+              "@clickbox/mapper/register",
+              "compatibility-drift.ts",
+              info,
+            ],
+            url,
+          );
           yield* target.command(
             "ALTER TABLE events RENAME COLUMN name TO label",
           );
-          yield* run(check, url, /get_events\.sql.*clickbox1.*name/);
+          yield* compile(/get_events\.sql.*clickbox1.*name/);
           yield* analyze(sql).pipe(Effect.provideContext(embedded));
         }),
     );

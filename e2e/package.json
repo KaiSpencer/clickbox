@@ -9,6 +9,7 @@
     "@clickbox/mapper": "workspace:*",
     "@clickbox/migrations": "workspace:*",
     "@clickhouse/client": "1.26.0",
+    "@clickhouse/rowbinary": "0.2.1",
     "clickbox": "workspace:*",
     "effect": "4.2.1"
   },
