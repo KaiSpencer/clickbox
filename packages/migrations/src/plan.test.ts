@@ -1,0 +1,61 @@
+import { Result, Schema } from "effect";
+import { expect, test, prop } from "@effect/vitest";
+import { plan, UnresolvedAttempt, type Event } from "./plan.ts";
+
+const step = {
+  path: "001/a.sql",
+  digest: "v1",
+  sql: "INSERT INTO t VALUES (1)",
+};
+const next = { ...step, path: "001/b.sql" };
+const start: Event = {
+  path: step.path,
+  digest: step.digest,
+  attempt: "a",
+  phase: "started",
+};
+const success: Event = { ...start, phase: "succeeded" };
+
+test("resume only after an acknowledged prefix, regardless of event read order", () => {
+  expect(Result.getOrThrow(plan([step, next], [success, start]))).toEqual([
+    next,
+  ]);
+});
+test("a lost acknowledgement, unknown or conflicting attempts block replay", () => {
+  for (const events of [
+    [start],
+    [start, { ...start, phase: "unknown" }],
+    [start, { ...success, attempt: "b" }],
+    [start, success, success],
+  ] as Event[][]) {
+    expect(Result.flip(plan([step], events))).toEqual(
+      Result.succeed(new UnresolvedAttempt({ path: step.path, attempt: "a" })),
+    );
+  }
+});
+test("edited, missing and reordered migration history blocks apply", () => {
+  for (const source of [[], [{ ...step, digest: "edited" }], [next, step]])
+    expect(Result.isFailure(plan(source, [start, success]))).toBe(true);
+});
+
+prop(
+  "any acknowledged prefix leaves exactly the remaining steps",
+  [Schema.Array(Schema.Boolean)],
+  ([order]) => {
+    const steps = Array.from({ length: order.length + 1 }, (_, i) => ({
+      ...step,
+      path: String(i).padStart(8, "0") + "/step.sql",
+    }));
+    const history = order.flatMap((reverse, i) => {
+      const id = { path: steps[i]!.path, attempt: String(i) };
+      const pair = [
+        { ...start, ...id },
+        { ...success, ...id },
+      ];
+      return reverse ? pair.reverse() : pair;
+    });
+    expect(Result.getOrThrow(plan(steps, history.reverse()))).toEqual(
+      steps.slice(order.length),
+    );
+  },
+);

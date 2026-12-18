@@ -1,0 +1,18 @@
+{
+  "name": "@clickbox/e2e",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@clickbox/analyzer": "workspace:*",
+    "@clickbox/core": "workspace:*",
+    "@clickbox/effect": "workspace:*",
+    "@clickbox/mapper": "workspace:*",
+    "@clickbox/migrations": "workspace:*",
+    "@clickhouse/client": "1.26.0",
+    "clickbox": "workspace:*",
+    "effect": "4.2.1"
+  },
+  "devDependencies": {
+    "rolldown": "1.5.1"
+  }
+}

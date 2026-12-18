@@ -1,0 +1,64 @@
+import { it } from "@effect/vitest";
+import { AnalysisEngine } from "@clickbox/core";
+import { Effect } from "effect";
+import { analyze } from "../src/index.ts";
+import { beforeAll, expect, test } from "vitest";
+import { Parser } from "@clickbox/core/wasm";
+import { inspectQuery } from "../src/query.ts";
+
+beforeAll(async () => {
+  await Parser.init();
+});
+function inspect(sql: string) {
+  const result = Parser.parse(sql);
+  if (result.error) throw Error(result.error.message);
+  return inspectQuery(sql, result.ast);
+}
+
+test("collect native parameters once and ignore comments and quoted identifiers", () => {
+  const { params, text } = inspect(
+    "SELECT id AS `{fake:String}` FROM events -- {ignored:String}\n WHERE id={id:UInt64} AND workspace_id={id:UInt64}; -- end",
+  );
+  expect(params).toEqual({ id: "UInt64" });
+  expect(text).not.toContain(";");
+  expect(text).not.toContain("-- end");
+});
+
+test.each([
+  "SELECT id FROM events WHERE id={id:UInt64} AND workspace_id={id:String}",
+  "SELECT id FROM events WHERE id={id:UInt128}",
+  "SELECT * FROM url('https://example.com')",
+  "SELECT * FROM (SELECT * FROM events)",
+  "SELECT * FROM events UNION ALL SELECT * FROM events",
+  "SELECT * FROM events SETTINGS max_threads=1",
+  "SELECT * FROM events FORMAT JSON",
+  "SELECT * FROM events INTO OUTFILE 'x'",
+  "SELECT * FROM events; SELECT 2",
+  "SELECT * FROM {table:Identifier}",
+  "SELECT sleep(1) FROM events",
+  "DELETE FROM events WHERE id=1",
+])("reject unsupported SQL before analysis: %s", (sql) => {
+  expect(() => inspect(sql)).toThrow();
+});
+
+it.effect.each([
+  { fields: [] },
+  { fields: [{ name: "id", type: "UUID" }] },
+  {
+    fields: [
+      { name: "id", type: "UInt64" },
+      { name: "id", type: "String" },
+    ],
+  },
+  { fields: [{ name: "id", type: null }] },
+])("rejects invalid DESCRIBE metadata $fields", ({ fields }) =>
+  Effect.gen(function* () {
+    const result = yield* analyze("SELECT id FROM events").pipe(
+      Effect.provideService(AnalysisEngine, {
+        rows: () => Effect.succeed(fields),
+      }),
+      Effect.flip,
+    );
+    expect(result._tag).toBe("SchemaError");
+  }),
+);

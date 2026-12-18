@@ -1,0 +1,13 @@
+{
+  "name": "clickbox",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./sql": "./src/sql.ts"
+  },
+  "dependencies": {
+    "@clickhouse/client": "1.26.0",
+    "@clickhouse/rowbinary": "0.2.1"
+  }
+}

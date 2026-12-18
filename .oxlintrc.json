@@ -1,0 +1,118 @@
+{
+  "$schema": "./node_modules/oxlint/configuration_schema.json",
+  "overrides": [
+    {
+      "files": [
+        "packages/clickbox/src/**/*.ts",
+        "e2e/promise.ts",
+        "packages/mapper/src/index.ts",
+        "packages/mapper/src/sql-module.ts",
+        "packages/mapper/src/plugin.ts"
+      ],
+      "rules": {
+        "no-restricted-imports": [
+          "error",
+          {
+            "patterns": [
+              {
+                "group": [
+                  "effect",
+                  "effect/*",
+                  "@effect/*",
+                  "@clickbox/*",
+                  "chdb",
+                  "chdb/*",
+                  "@chdb/*",
+                  "@clickhouse/wasm-parser",
+                  "@clickhouse/lexer",
+                  "../**"
+                ],
+                "message": "Keep Promise runtime imports local and Effect-free."
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "files": [
+        "packages/{core,analyzer,cli,migrations,effect}/src/**/*.ts",
+        "packages/mapper/src/server.ts",
+        "packages/mapper/src/project.ts"
+      ],
+      "rules": {
+        "oxc/no-async-await": "error",
+        "no-restricted-imports": [
+          "error",
+          {
+            "paths": [
+              {
+                "name": "node:fs/promises",
+                "message": "Use Effect FileSystem."
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "files": [
+        "packages/{core,effect}/src/**/*.ts",
+        "**/*.test.ts",
+        "tests/**/*.ts"
+      ],
+      "rules": {
+        "no-restricted-properties": [
+          "error",
+          {
+            "object": "Effect",
+            "property": "runPromise",
+            "message": "Run the Effect only at the program boundary."
+          },
+          {
+            "object": "Effect",
+            "property": "runSync"
+          },
+          {
+            "object": "Effect",
+            "property": "runFork"
+          }
+        ]
+      }
+    },
+    {
+      "files": [
+        "packages/{analyzer,migrations,cli}/src/**/*.ts",
+        "packages/mapper/src/project.ts"
+      ],
+      "rules": {
+        "no-restricted-properties": [
+          "error",
+          {
+            "object": "Effect",
+            "property": "runPromise",
+            "message": "Run the Effect only at the program boundary."
+          },
+          {
+            "object": "Effect",
+            "property": "runSync"
+          },
+          {
+            "object": "Effect",
+            "property": "runFork"
+          },
+          {
+            "object": "Effect",
+            "property": "tryPromise",
+            "message": "Keep Promise interop in the database or platform adapter."
+          },
+          {
+            "object": "Effect",
+            "property": "promise",
+            "message": "Keep Promise interop in the database or platform adapter."
+          }
+        ]
+      }
+    }
+  ]
+}

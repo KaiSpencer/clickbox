@@ -1,0 +1,77 @@
+import { expect, test } from "vitest";
+import { definition, typeOf } from "./sql.ts";
+import { decodeRows } from "./rows.ts";
+
+test("integer parameters must be exact and in range", () => {
+  const u64 = definition("UInt64");
+  expect(u64.accepts(2n ** 64n - 1n)).toBe(true);
+  for (const value of [1, -1n, 2n ** 64n, null, "1"])
+    expect(u64.accepts(value)).toBe(false);
+  expect(definition("UInt32").accepts(2 ** 32)).toBe(false);
+  expect(definition("UInt32").accepts(1.1)).toBe(false);
+});
+
+const header = Buffer.from("\x01\x02id\x06UInt64");
+const row = Buffer.alloc(8, 0xff);
+const data = Buffer.concat([header, row]);
+async function* bytes(...chunks: Buffer[]) {
+  yield* chunks;
+}
+const collect = (...chunks: Buffer[]) =>
+  Array.fromAsync(decodeRows(bytes(...chunks)));
+
+test("handles every split across the RowBinary header and row", async () => {
+  for (let i = 0; i <= data.length; i++) {
+    expect(await collect(data.subarray(0, i), data.subarray(i))).toEqual([
+      { id: 2n ** 64n - 1n },
+    ]);
+  }
+  expect(await collect(header)).toEqual([]);
+  await expect(collect(header.subarray(0, -1))).rejects.toThrow(/header/);
+  await expect(collect(data.subarray(0, -1))).rejects.toThrow(/row/);
+});
+
+test("first row is available before the next chunk and break closes the source", async () => {
+  let closed = false;
+  async function* source() {
+    try {
+      yield data;
+      throw Error("read ahead");
+    } finally {
+      closed = true;
+    }
+  }
+  for await (const result of decodeRows(source())) {
+    expect(result.id).toBe(2n ** 64n - 1n);
+    break;
+  }
+  expect(closed).toBe(true);
+});
+
+test("carries partial rows between chunks without dropping complete rows", async () => {
+  const zero = Buffer.alloc(8);
+  expect(
+    await collect(
+      Buffer.concat([data, zero.subarray(0, 3)]),
+      zero.subarray(3),
+      row,
+    ),
+  ).toEqual([{ id: 2n ** 64n - 1n }, { id: 0n }, { id: 2n ** 64n - 1n }]);
+});
+
+test("reject ambiguous or unsupported metadata even for empty results", async () => {
+  for (const bad of [
+    "\x02\x02id\x02id\x06UInt64\x06UInt64",
+    "\x01\x02id\x04UUID",
+    "\x00",
+    "\x01\x09__proto__\x06UInt64",
+  ])
+    await expect(collect(Buffer.from(bad))).rejects.toThrow();
+  for (const type of [
+    "UInt64(1)",
+    "Nullable(UInt64)",
+    "String(",
+    "UInt64 junk",
+  ])
+    expect(() => typeOf(type)).toThrow();
+});

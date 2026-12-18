@@ -1,0 +1,12 @@
+{
+  "name": "@clickbox/cli",
+  "private": true,
+  "type": "module",
+  "exports": "./src/index.ts",
+  "dependencies": {
+    "@clickbox/core": "workspace:*",
+    "@clickbox/migrations": "workspace:*",
+    "@effect/platform-node": "4.2.1",
+    "effect": "4.2.1"
+  }
+}

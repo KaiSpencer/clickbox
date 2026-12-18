@@ -1,0 +1,10 @@
+{
+  "extends": "../tsconfig.json",
+  "contentMappers": [
+    {
+      "package": "@clickbox/mapper",
+      "extensions": [".sql"]
+    }
+  ],
+  "include": ["consumer.ts", "contracts.ts", "promise.ts", "queries/**/*.sql"]
+}

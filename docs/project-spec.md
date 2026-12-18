@@ -91,7 +91,7 @@ Treat type compatibility and data correctness separately. Changing an incrementa
 
 Can a developer start with an empty ClickHouse database, apply ordinary SQL migrations, import typed queries and inserts, and run the same operations through Promise and Effect? The decisive check is whether compiler types, decoded values and the optional Effect schemas agree, even outside the workspace.
 
-[POC 1](poc-1.md) proposes a Bun workspace, an isolated Docker database and two consumer projects. It covers a forward migration runner and query analysis against the resulting database. Declarative schema planning and automatic provisioning come later.
+[POC 1](poc-1.md) proposes a Nub workspace, an isolated Docker database and two consumer projects. It covers a forward migration runner and query analysis against the resulting database. Declarative schema planning and automatic provisioning come later.
 
 ## What follows if the experiment succeeds
 

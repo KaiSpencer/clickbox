@@ -1,0 +1,34 @@
+{
+  "name": "@clickbox/mapper",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./plugin": "./src/plugin.ts",
+    "./register": "./src/index.ts"
+  },
+  "dependencies": {
+    "@clickbox/analyzer": "workspace:*",
+    "@clickbox/core": "workspace:*",
+    "@clickbox/migrations": "workspace:*",
+    "@effect/platform-node": "4.2.1",
+    "clickbox": "workspace:*",
+    "effect": "4.2.1"
+  },
+  "devDependencies": {
+    "rolldown": "1.5.1"
+  },
+  "typescript": {
+    "contentMapper": {
+      "compilerOptions": [],
+      "dynamicConfig": true,
+      "exec": [
+        "node",
+        "src/server.ts"
+      ],
+      "extensions": [
+        ".sql"
+      ]
+    }
+  }
+}

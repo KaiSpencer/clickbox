@@ -6,7 +6,7 @@
 
 ## The demonstration
 
-Start an isolated ClickHouse server, apply SQL migrations and load workspaces and events. Import a parameterized query from Bun. Run it through both APIs on a borrowed client and inspect the returned values. Save a changed alias and see an existing TypeScript consumer fail. Fix it, insert more events and verify the new aggregate. Apply the migrations again and show that the seed data did not run twice.
+Start an isolated ClickHouse server, apply SQL migrations and load workspaces and events. Import a parameterized query from Node. Run it through both APIs on a borrowed client and inspect the returned values. Save a changed alias and see an existing TypeScript consumer fail. Fix it, insert more events and verify the new aggregate. Apply the migrations again and show that the seed data did not run twice.
 
 The key technical risk is agreement between virtual compiler types and real runtime values. Prove that early, before expanding SQL coverage.
 
@@ -14,7 +14,7 @@ The key technical risk is agreement between virtual compiler types and real runt
 
 ### 1. Workspace and test environment
 
-- Establish the seven [package boundaries](architecture.md) in a Bun workspace. Pin Bun, TypeScript 7.1, Effect 4 and a ClickHouse image. Start with one supported version of each.
+- Establish the seven [package boundaries](architecture.md) in a Nub workspace. Pin Nub, TypeScript 7.1, Effect 4 and a ClickHouse image. Start with one supported version of each.
 - Provide root commands for formatting, linting, type checking, unit tests and Docker E2E. CI runs the same commands as local development.
 - Start ClickHouse via root `e2e/compose.yaml`. Wait for a successful query, allocate a unique database per run and clean up on failure. Separate migration privileges from analysis privileges.
 
@@ -37,7 +37,7 @@ The key technical risk is agreement between virtual compiler types and real runt
 - Add a join, aggregate expressions, aliases, repeated parameters and nested results. Exercise nullable values and settings that change result types. Unsupported or unsafe statements must yield useful diagnostics.
 - Support a parameterized INSERT via `db.execute`. Evaluate a native `INSERT INTO events (...) FORMAT JSONEachRow` header with a separate request body via `db.insert`. Infer the explicit columns from the target. Test defaults, forbidden columns, row validation and parameter escaping. Never execute the INSERT during analysis.
 - Test String, Bool, UUID, signed and unsigned integers through 64 bits, floats, Decimal, DateTime and DateTime64. Cover Nullable, LowCardinality, Array, Tuple and Map using representative compositions. Test precision loss, overflow, empty collections and nulls. Document restrictions for each wire format. Reject unrepresentable values rather than coercing them.
-- Add `clickbox check` using the same analyzer. Provide minimal setup guidance for the mapper, Bun preload and development connection. Keep interactive scaffolding optional.
+- Add `clickbox check` using the same analyzer. Provide minimal setup guidance for the mapper, Node preload and development connection. Keep interactive scaffolding optional.
 
 ### 5. Effect integration and packed consumers
 
@@ -54,8 +54,8 @@ e2e/
     migrations/
     queries/
   projects/
-    bun-promise/
-    bun-effect/
+    node-promise/
+    node-effect/
   tests/
     migrations/
     inference/
@@ -65,9 +65,15 @@ e2e/
 
 Keep shared SQL in one fixture set and copy it into isolated consumers. Use real servers for SQL semantics and controlled faults for ambiguous writes. Capture versions, timings and failing SQL locations in the test report without printing credentials or row payloads.
 
+## Compatibility suite to design
+
+The [current tests](testing.md) compare one parameterized query and an alias. Before expanding the support matrix, design a shared set of native SQL fixtures with independent expected metadata, TypeScript contracts and runtime values. Run the same migrations and queries on chDB and a pinned server. Include empty results, integer boundaries, nullability, nested types, expressions and schema changes as support lands. Keep server-only features such as replication separate.
+
+Decide which chDB and server version pairs we support, how to record settings, which differences should block releases and how unsupported automatic replay should be reported. Record both engine versions with each mismatch. Agreement between engines alone cannot catch a shared decoding mistake.
+
 ## Out of scope
 
-Declarative schema imports, automatic diffs, shadow databases, distributed deployment, full offline inference, custom SQL syntax, inline templates, unsaved cross-file edits, editor extensions, persistent caches, broad bundler support, Rust and custom wire protocols all wait. The Bun deployment test is the only bundling target.
+Declarative schema imports, automatic diffs, shadow databases, distributed deployment, full offline inference, custom SQL syntax, inline templates, unsaved cross-file edits, editor extensions, persistent caches, broad bundler support, Rust and custom wire protocols all wait. The Rolldown deployment test is the only bundling target.
 
 ## Decisions for review
 

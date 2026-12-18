@@ -1,0 +1,69 @@
+import { Database } from "@clickbox/core";
+import { Effect, Schema } from "effect";
+import { type Event, plan, type Step } from "./plan.ts";
+import { load, type MigrationSteps } from "./source.ts";
+import { MigrationJournal } from "./journal.ts";
+
+export class ExecutionUncertain extends Schema.TaggedError<ExecutionUncertain>()(
+  "ExecutionUncertain",
+  {
+    path: Schema.String,
+    attempt: Schema.String,
+    cause: Schema.Unknown,
+  },
+) {}
+
+const execute = Effect.fn("Migrator.execute")(function* (step: Step) {
+  const db = yield* Database;
+  const journal = yield* MigrationJournal;
+  const attempt = crypto.randomUUID();
+  const record = (phase: Event["phase"]) =>
+    journal.append({
+      path: step.path,
+      digest: step.digest,
+      attempt,
+      phase,
+    });
+  yield* record("started");
+  // A durable started event blocks replay after interruption on the server.
+  yield* db.command(step.sql, attempt).pipe(
+    Effect.tapError(() => record("unknown").pipe(Effect.ignore)),
+    Effect.andThen(record("succeeded")),
+    Effect.mapError(
+      (cause) => new ExecutionUncertain({ path: step.path, attempt, cause }),
+    ),
+  );
+  return step.path;
+});
+
+const pendingSteps = Effect.fn("Migrator.plan")(function* (
+  steps: MigrationSteps,
+) {
+  const journal = yield* MigrationJournal;
+  return yield* Effect.fromResult(plan(steps, yield* journal.read));
+});
+
+export const inspect = Effect.fn("Migrator.inspect")(function* (root: string) {
+  const source = yield* load(root);
+  return yield* pendingSteps(source).pipe(
+    Effect.provide(MigrationJournal.clickhouse),
+  );
+});
+// Replay the exact snapshot that was validated and fingerprinted by the mapper.
+export const applySteps = Effect.fn("Migrator.applySteps")(function* (
+  steps: MigrationSteps,
+) {
+  const journal = yield* MigrationJournal;
+  const pending = yield* pendingSteps(steps);
+  if (!pending.length) return [];
+  yield* journal.prepare;
+  return yield* Effect.forEach(pending, (step) => execute(step), {
+    concurrency: 1,
+  });
+});
+
+export const apply = Effect.fn("Migrator.apply")(function* (root: string) {
+  return yield* applySteps(yield* load(root)).pipe(
+    Effect.provide(MigrationJournal.clickhouse),
+  );
+});

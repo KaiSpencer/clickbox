@@ -1,0 +1,46 @@
+{
+  "name": "clickbox-workspace",
+  "private": true,
+  "workspaces": [
+    "packages/*",
+    "e2e"
+  ],
+  "type": "module",
+  "scripts": {
+    "check": "nub run check:types && nub run check:sql && nub run check:lint && nub run check:format",
+    "check:types": "tsc --noEmit",
+    "check:sql": "tsc -p e2e --noEmit --runExternalCode",
+    "check:lint": "oxlint --deny-warnings packages e2e tests vitest.config.ts",
+    "check:format": "oxfmt --check .",
+    "test": "vitest run",
+    "clickbox": "node packages/cli/src/index.ts",
+    "format": "oxfmt --write .",
+    "test:unit": "vitest run --project unit",
+    "test:integration": "vitest run --project integration",
+    "test:e2e": "vitest run --project e2e",
+    "test:perf": "node tests/perf/run.ts --project integration",
+    "bench:mapper": "node packages/mapper/test/benchmark.ts"
+  },
+  "devDependencies": {
+    "@effect/platform-node": "4.2.1",
+    "@effect/vitest": "4.2.1",
+    "@opentelemetry/api": "1.10.0",
+    "@opentelemetry/context-async-hooks": "3.2.0",
+    "@opentelemetry/core": "3.2.0",
+    "@opentelemetry/sdk-trace": "3.2.0",
+    "@types/node": "24.19.5",
+    "effect": "4.2.1",
+    "oxfmt": "0.83.0",
+    "oxlint": "1.98.0",
+    "typescript": "7.1.2",
+    "vitest": "5.1.2",
+    "vscode-jsonrpc": "8.2.1"
+  },
+  "engines": {
+    "node": ">=24"
+  },
+  "allowScripts": {
+    "chdb": false,
+    "@clickhouse/wasm-parser@https://codeload.github.com/ClickHouse/clickhouse-parser/tar.gz/f2d427c8ae285cf1607827f0c6a9bfc8333efdb9": true
+  }
+}

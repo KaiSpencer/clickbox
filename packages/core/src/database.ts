@@ -1,0 +1,23 @@
+import { type Effect, Schema } from "effect";
+export class DatabaseError extends Schema.TaggedError<DatabaseError>()(
+  "DatabaseError",
+  {
+    operation: Schema.String,
+    cause: Schema.Unknown,
+  },
+) {}
+
+export interface DatabaseShape {
+  readonly rows: (
+    sql: string,
+    bindings?: Record<string, string>,
+  ) => Effect.Effect<unknown[], DatabaseError>;
+  readonly command: (
+    sql: string,
+    queryId?: string,
+  ) => Effect.Effect<void, DatabaseError>;
+  readonly append: (
+    table: string,
+    event: Record<string, string>,
+  ) => Effect.Effect<void, DatabaseError>;
+}

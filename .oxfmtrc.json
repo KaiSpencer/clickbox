@@ -1,0 +1,5 @@
+{
+  "$schema": "./node_modules/oxfmt/configuration_schema.json",
+  "ignorePatterns": ["docs/**", ".profiles/**", "pnpm-lock.yaml"],
+  "printWidth": 80
+}

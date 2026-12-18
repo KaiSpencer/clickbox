@@ -1,0 +1,14 @@
+{
+  "name": "@clickbox/analyzer",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./query": "./src/query.ts"
+  },
+  "dependencies": {
+    "@clickbox/core": "workspace:*",
+    "clickbox": "workspace:*",
+    "effect": "4.2.1"
+  }
+}

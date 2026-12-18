@@ -1,0 +1,92 @@
+import { openEmbedded } from "./embedded.ts";
+import { createClient, type ClickHouseClient } from "@clickhouse/client";
+import { Config, Context, Effect, Layer, Redacted } from "effect";
+
+import { DatabaseError, type DatabaseShape } from "./database.ts";
+export { DatabaseError, type DatabaseShape };
+// Promise interop lives at the official driver's boundary. Keep SQL and
+// credentials out of the operation names used for tracing.
+function request<A>(
+  operation: string,
+  run: (signal: AbortSignal) => Promise<A>,
+) {
+  return Effect.tryPromise({
+    try: run,
+    catch: (cause) => new DatabaseError({ operation, cause }),
+  });
+}
+function adapter(client: ClickHouseClient): DatabaseShape {
+  return {
+    rows: Effect.fn("Database.rows")(function* (
+      query: string,
+      query_params: Record<string, string> = {},
+    ) {
+      const response = yield* request("query", (abort_signal) =>
+        client.query({
+          query,
+          query_params,
+          format: "JSONEachRow",
+          abort_signal,
+          clickhouse_settings: { readonly: "2" },
+        }),
+      );
+      return yield* request("read", () => response.json<unknown>());
+    }),
+    command: (query: string, query_id?: string) =>
+      request("command", (abort_signal) =>
+        client.command({
+          query,
+          query_id,
+          abort_signal,
+          clickhouse_settings: { wait_end_of_query: 1, async_insert: 0 },
+        }),
+      ).pipe(Effect.asVoid),
+    append: (table: string, event: Record<string, string>) =>
+      request("append", (abort_signal) =>
+        client.insert({
+          table,
+          values: [event],
+          abort_signal,
+          format: "JSONEachRow",
+          clickhouse_settings: { async_insert: 0 },
+        }),
+      ).pipe(Effect.asVoid),
+  };
+}
+
+export class Database extends Context.Service<Database, DatabaseShape>()(
+  "@clickbox/Database",
+) {
+  static chdb = Layer.effect(Database)(openEmbedded);
+  static borrow(client: ClickHouseClient) {
+    return Layer.succeed(Database)(adapter(client));
+  }
+  static live = Layer.effect(Database)(
+    Effect.gen(function* () {
+      const url = yield* Config.Redacted("CLICKBOX_URL");
+      const client = yield* Effect.acquireRelease(
+        Effect.try({
+          try: () => createClient({ url: Redacted.value(url) }),
+          catch: (cause) => new DatabaseError({ operation: "connect", cause }),
+        }),
+        (client) => Effect.promise(() => client.close()),
+      );
+      return adapter(client);
+    }),
+  );
+}
+
+// Only metadata reads are available to the analyzer.
+export class AnalysisEngine extends Context.Service<
+  AnalysisEngine,
+  {
+    rows: (
+      query: string,
+      bindings: Record<string, string>,
+    ) => Effect.Effect<unknown[], DatabaseError>;
+  }
+>()("@clickbox/AnalysisEngine") {
+  static remote = Layer.effect(AnalysisEngine)(
+    Effect.map(Database, (db) => ({ rows: db.rows })),
+  ).pipe(Layer.provide(Database.live));
+}

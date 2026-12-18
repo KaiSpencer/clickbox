@@ -1,0 +1,22 @@
+name: clickbox-e2e
+services:
+  clickhouse:
+    image: clickhouse/clickhouse-server:26.8
+    environment:
+      CLICKHOUSE_PASSWORD: clickbox
+      CLICKHOUSE_DB: clickbox_test
+    ports:
+      - "127.0.0.1:18123:8123"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "clickhouse-client",
+          "--password",
+          "clickbox",
+          "--query",
+          "SELECT 1",
+        ]
+      interval: 2s
+      timeout: 3s
+      retries: 40
