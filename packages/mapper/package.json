@@ -13,7 +13,8 @@
     "@clickbox/migrations": "workspace:*",
     "@effect/platform-node": "4.2.1",
     "clickbox": "workspace:*",
-    "effect": "4.2.1"
+    "effect": "4.2.1",
+    "vscode-jsonrpc": "8.2.1"
   },
   "devDependencies": {
     "rolldown": "1.5.1"

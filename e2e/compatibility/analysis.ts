@@ -1,4 +1,5 @@
 import { load, InvalidMigration } from "@clickbox/migrations/source";
+import { Migrator } from "@clickbox/migrations";
 import { localAnalysis } from "@clickbox/migrations/local";
 import { join } from "node:path";
 import { Effect, FileSystem } from "effect";
@@ -101,6 +102,7 @@ export const embeddedAnalysis = Effect.gen(function* () {
 });
 export const embeddedRows = verifyEmbeddedRows.pipe(
   Effect.provide(Database.chdb),
+  Effect.provide(Migrator.layer),
 );
 
 export const replayRejection = Effect.gen(function* () {
@@ -117,7 +119,7 @@ export const replayRejection = Effect.gen(function* () {
   if (
     !(error instanceof InvalidMigration) ||
     error.path !== steps[0]!.path ||
-    !error.reason.includes("CLICKBOX_URL")
+    !error.reason.includes("literal INSERT VALUES")
   )
     throw Error("Expected actionable replay rejection at " + steps[0]!.path);
 });

@@ -3,6 +3,7 @@ export class DatabaseError extends Schema.TaggedError<DatabaseError>()(
   "DatabaseError",
   {
     operation: Schema.String,
+    reason: Schema.optional(Schema.String),
     cause: Schema.Unknown,
   },
 ) {}

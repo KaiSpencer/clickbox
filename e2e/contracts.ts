@@ -22,8 +22,8 @@ import byValue, {
   type Params as ValueParams,
 } from "./queries/by_value.sql";
 import type { Query } from "clickbox";
-import type { ClickHouse, QueryError } from "@clickbox/effect";
-import type { Effect, Stream } from "effect";
+import { ClickHouse, type QueryError } from "@clickbox/effect";
+import { Effect, type Stream } from "effect";
 
 type Equal<A, B> =
   (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2
@@ -121,3 +121,14 @@ export type EffectContracts = [
 ];
 // @ts-expect-error Effect preserves UInt64 inputs
 db.query(byId, { id: 1 });
+const described = Effect.gen(function* () {
+  const db = yield* ClickHouse;
+  return yield* db.describe(getEvents);
+});
+type Description = Effect.Success<typeof described>;
+export type SchemaRowCheck = Assert<
+  Equal<Description["Row"]["Type"], Readonly<Row>>
+>;
+export type SchemaParamsCheck = Assert<
+  Equal<Description["Params"]["Type"], Readonly<Params>>
+>;

@@ -75,8 +75,8 @@ export const verifyReplay = Effect.gen(function* () {
 export const checkRejections = (url?: string) =>
   run([...check, "-p", "tsconfig.rejections.json"], url, [
     /conflict\.sql\(1,1\).*clickbox1.*Conflicting parameter key/,
-    /duplicate\.sql\(1,1\).*clickbox1.*Multiple expressions.*for alias x/,
-    /unknown\.sql\(1,1\).*clickbox1.*Unknown expression identifier.*missing/,
+    /duplicate\.sql\(1,1\).*clickbox1.*MULTIPLE_EXPRESSIONS_FOR_ALIAS/,
+    /unknown\.sql\(1,1\).*clickbox1.*UNKNOWN_IDENTIFIER/,
     /unsafe\.sql\(1,1\).*clickbox1.*Expected a SELECT/,
     /unsupported\.sql\(1,1\).*clickbox1.*Unsupported ClickHouse type: UInt128/,
   ]);

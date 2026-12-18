@@ -14,3 +14,16 @@ it.live("Rolldown builds an isolated Promise bundle without credentials", () =>
     expect(yield* fs.exists(path)).toBe(true);
   }).pipe(Effect.provide(NodeServices.layer)),
 );
+
+it.live("Node loads SQL without resolving Effect", () =>
+  run([
+    "node",
+    "--import",
+    "./without-effect.ts",
+    "--import",
+    "@clickbox/mapper/register",
+    "--input-type=module",
+    "-e",
+    "import './queries/get_events.sql'",
+  ]),
+);

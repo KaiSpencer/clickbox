@@ -3,8 +3,8 @@ import {
   Cursor,
   compileRowBinaryWithNamesAndTypes,
 } from "@clickhouse/rowbinary";
-import { ClickHouse, QueryError } from "@clickbox/effect";
-import type { Query } from "clickbox";
+import { ClickHouse } from "@clickbox/effect";
+import { InvalidParameter, type Query } from "clickbox";
 import { Effect, Stream } from "effect";
 import { cases } from "./compatibility/cases.ts";
 import {
@@ -70,7 +70,7 @@ try {
         () => undefined,
         (cause: unknown) => cause,
       );
-      if (!(error instanceof TypeError)) throw Error(stage);
+      if (!(error instanceof InvalidParameter)) throw Error(stage);
       stage = context + " invalid #" + i + " Effect";
       const failure = await Effect.runPromise(
         Effect.gen(function* () {
@@ -78,10 +78,7 @@ try {
           return yield* Effect.flip(db.query(query, input));
         }).pipe(Effect.provide(ClickHouse.layer(client))),
       );
-      if (!(
-        failure instanceof QueryError && failure.cause instanceof TypeError
-      ))
-        throw Error(stage);
+      if (!(failure instanceof InvalidParameter)) throw Error(stage);
     }
   }
 } catch {
