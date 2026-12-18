@@ -3,7 +3,7 @@ import { AnalysisEngine } from "@clickbox/core";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { inspectQuery } from "./query.ts";
-import { supported, validNames } from "clickbox/sql";
+import { descriptionRequest, supported, validNames } from "clickbox/sql";
 
 export class InvalidQuery extends Schema.TaggedError<InvalidQuery>()(
   "InvalidQuery",
@@ -62,14 +62,8 @@ const analyzeParsed = Effect.fn("Analyzer.analyze")(function* (
     try: () => inspectQuery(sql, tree),
     catch: (cause) => new InvalidQuery({ cause }),
   });
-  // Only the restricted SELECT grammar permits dummy parameter values.
-  const bindings = Object.fromEntries(
-    Object.entries(params).map(([key, type]) => [
-      key,
-      type === "String" ? "" : "0",
-    ]),
-  );
-  const rows = yield* db.rows("DESCRIBE TABLE (\n" + text + "\n)", bindings);
+  const request = descriptionRequest(text, params);
+  const rows = yield* db.rows(request.query, request.query_params);
   const fields = yield* decodeDescription(rows);
   const row = Object.fromEntries(fields.map(({ name, type }) => [name, type]));
   return { params, row };

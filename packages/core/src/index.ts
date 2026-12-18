@@ -16,7 +16,18 @@ function request<A>(
 ) {
   return Effect.tryPromise({
     try: run,
-    catch: (cause) => new DatabaseError({ operation, cause }),
+    catch: (cause) =>
+      new DatabaseError({
+        operation,
+        cause,
+        reason:
+          cause instanceof Error &&
+          "type" in cause &&
+          typeof cause.type === "string" &&
+          /^[A-Z_]{2,80}$/.test(cause.type)
+            ? cause.type
+            : undefined,
+      }),
   });
 }
 function adapter(client: ClickHouseClient): DatabaseShape {

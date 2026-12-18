@@ -2,7 +2,7 @@
 
 [Project spec](project-spec.md) · [Architecture](architecture.md) · [Migration design](migrations.md)
 
-**Proposed scope for review.** Implementation starts after review. No milestone below has been verified yet.
+**Partial implementation.** See the [testing guide](testing.md) for verified cases. The milestones below include outstanding work such as broader SQL support, write APIs and migration recovery.
 
 ## The demonstration
 
@@ -65,11 +65,9 @@ e2e/
 
 Keep shared SQL in one fixture set and copy it into isolated consumers. Use real servers for SQL semantics and controlled faults for ambiguous writes. Capture versions, timings and failing SQL locations in the test report without printing credentials or row payloads.
 
-## Compatibility suite to design
+## Compatibility suite
 
-The [current tests](testing.md) compare one parameterized query and an alias. Before expanding the support matrix, design a shared set of native SQL fixtures with independent expected metadata, TypeScript contracts and runtime values. Run the same migrations and queries on chDB and a pinned server. Include empty results, integer boundaries, nullability, nested types, expressions and schema changes as support lands. Keep server-only features such as replication separate.
-
-Decide which chDB and server version pairs we support, how to record settings, which differences should block releases and how unsupported automatic replay should be reported. Record both engine versions with each mismatch. Agreement between engines alone cannot catch a shared decoding mistake.
+The [shared compatibility suite](testing.md#compatibility-suite) covers String, UInt32 and UInt64 with native SQL, handwritten metadata and TypeScript contracts, bound chDB results and server RowBinary values. Extend it with nullability, nested types, expressions and settings that change result types as support lands. Keep server-only features such as replication separate.
 
 ## Out of scope
 

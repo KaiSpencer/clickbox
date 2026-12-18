@@ -13,7 +13,8 @@ export const openEmbedded = Effect.gen(function* () {
   const request = <A>(operation: string, run: () => A) =>
     Effect.try({
       try: run,
-      catch: (cause) => new DatabaseError({ operation, cause }),
+      catch: (cause) =>
+        new DatabaseError({ operation, cause, reason: nativeReason(cause) }),
     }).pipe(Effect.withSpan("chDB." + operation));
   const command = (sql: string) =>
     request("command", () => {
@@ -39,3 +40,31 @@ export const openEmbedded = Effect.gen(function* () {
       ),
   } satisfies DatabaseShape;
 });
+
+// chDB 3.6 may only expose the server code in the message. Never forward
+// native messages, which can include SQL, seed values or filesystem paths.
+const schemaErrors = new Map<number, string>([
+  [16, "NO_SUCH_COLUMN_IN_TABLE"],
+  [44, "ILLEGAL_COLUMN"],
+  [47, "UNKNOWN_IDENTIFIER"],
+  [50, "UNKNOWN_TYPE"],
+  [53, "TYPE_MISMATCH"],
+  [57, "TABLE_ALREADY_EXISTS"],
+  [60, "UNKNOWN_TABLE"],
+  [62, "SYNTAX_ERROR"],
+  [81, "UNKNOWN_DATABASE"],
+  [179, "MULTIPLE_EXPRESSIONS_FOR_ALIAS"],
+] as const);
+function nativeReason(cause: unknown) {
+  if (
+    !(cause instanceof Error) ||
+    !("code" in cause) ||
+    cause.code !== "CHDB_QUERY"
+  )
+    return;
+  const code = Number(
+    ("clickhouseCode" in cause ? cause.clickhouseCode : undefined) ??
+      /^Query failed: Code: (\d+)\./.exec(cause.message)?.[1],
+  );
+  return schemaErrors.get(code);
+}

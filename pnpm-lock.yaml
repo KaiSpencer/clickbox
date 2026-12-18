@@ -71,6 +71,9 @@ importers:
       '@clickhouse/client':
         specifier: 1.26.0
         version: 1.26.0
+      '@clickhouse/rowbinary':
+        specifier: 0.2.1
+        version: 0.2.1
       clickbox:
         specifier: workspace:*
         version: link:../packages/clickbox
@@ -225,6 +228,9 @@ importers:
       effect:
         specifier: 4.2.1
         version: 4.2.1
+      vscode-jsonrpc:
+        specifier: 8.2.1
+        version: 8.2.1
     devDependencies:
       rolldown:
         specifier: 1.5.1

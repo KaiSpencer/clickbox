@@ -1,10 +1,23 @@
-import { Context, Effect, FileSystem, Layer } from "effect";
+import { query } from "clickbox";
+import { ClickHouse } from "@clickbox/effect";
+import { once } from "node:events";
+import { createServer, request as httpRequest } from "node:http";
+import { request as httpsRequest } from "node:https";
+import {
+  Stream,
+  Schedule,
+  Fiber,
+  Context,
+  Effect,
+  FileSystem,
+  Layer,
+} from "effect";
 import { expect, layer } from "@effect/vitest";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { createClient } from "@clickhouse/client";
 import { Database, AnalysisEngine } from "@clickbox/core";
 import { analyze } from "@clickbox/analyzer";
-import * as Migrator from "@clickbox/migrations";
+import { Migrator, apply, inspect } from "@clickbox/migrations";
 import { localAnalysis } from "@clickbox/migrations/local";
 import { load } from "@clickbox/migrations/source";
 import {
@@ -14,7 +27,10 @@ import {
   root,
   run,
   verifyReplay,
+  checkRejections,
+  liveOnly,
 } from "./fixtures.ts";
+import { verifyAnalysis } from "./compatibility/analysis.ts";
 import { join } from "node:path";
 
 class Server extends Context.Service<Server, URL>()("tests/Server") {}
@@ -29,7 +45,6 @@ const server = Layer.effect(Server)(
       "compose.yaml",
       "up",
       "-d",
-      "--no-recreate",
       "--wait",
       "clickhouse",
     ]).pipe(
@@ -68,124 +83,397 @@ const database = Effect.gen(function* () {
   return { client, url, db: Database.borrow(client) };
 });
 
-layer(Layer.merge(NodeServices.layer, server), { excludeTestServices: true })(
-  "ClickHouse Server",
-  (it) => {
-    it.effect(
-      "runs the bundled Promise and preload consumers after CLI migrations",
-      () =>
-        Effect.gen(function* () {
-          const bundle = yield* build;
-          yield* run(check);
-          const { url } = yield* database;
-          yield* run(
-            [
-              "node",
-              "../packages/cli/dist/index.js",
-              "migrate",
-              "apply",
-              "migrations",
-            ],
-            url,
-          );
-          yield* run(["node", bundle], url);
-          yield* run(["nub", "consumer.ts"], url);
-          yield* run(
-            ["node", "--import", "@clickbox/mapper/register", "consumer.ts"],
-            url,
-          );
-        }),
-    );
-
-    it.effect("refuses to repeat a seed when its success record is lost", () =>
+layer(Layer.mergeAll(Migrator.layer, NodeServices.layer, server), {
+  excludeTestServices: true,
+})("ClickHouse Server", (it) => {
+  // External targets only promise database administration, not user management.
+  if (!process.env.CLICKBOX_E2E_URL)
+    it.effect("analyzes with a SELECT-only account", () =>
       Effect.gen(function* () {
-        const { db } = yield* database;
-        yield* Effect.gen(function* () {
-          yield* verifyReplay;
-          const target = yield* Database;
-          yield* target.command(
-            "ALTER TABLE _clickbox_migrations DELETE WHERE phase = 'succeeded' AND path LIKE '%seed_events%' SETTINGS mutations_sync=1",
-          );
-          const failure = yield* Effect.flip(Migrator.apply(migrations));
-          expect(failure._tag).toBe("UnresolvedAttempt");
-          expect(
-            yield* target.rows("SELECT toUInt32(count()) AS total FROM events"),
-          ).toEqual([{ total: 2 }]);
-        }).pipe(Effect.provide(db));
+        const { url, db } = yield* database;
+        yield* apply(migrations).pipe(Effect.provide(db));
+        const restricted = new URL(url);
+        restricted.username = "cb_reader";
+        yield* run(check, restricted.href);
+        const reader = yield* connect(restricted.href);
+        const denied = yield* Effect.flip(
+          Effect.gen(function* () {
+            const api = yield* ClickHouse;
+            return yield* api.query(
+              query("SELECT path FROM _clickbox_migrations_missing", {}),
+              {},
+            );
+          }).pipe(Effect.provide(ClickHouse.layer(reader))),
+        );
+        expect(denied._tag).toBe("DatabaseRejected");
+        const privileges = yield* Effect.tryPromise(async () => {
+          const result = await reader.exec({
+            query: "CHECK GRANT INSERT ON events",
+          });
+          return (await result.stream.toArray()).join("").trim();
+        });
+        expect(privileges).toBe("0");
       }),
     );
-
-    it.effect(
-      "matches embedded inference to live metadata and detects server drift",
-      () =>
-        Effect.gen(function* () {
-          const { client, url, db } = yield* database;
-          yield* run(check, url, /get_events\.sql.*clickbox1.*events/);
-          yield* Migrator.apply(migrations).pipe(Effect.provide(db));
-          yield* run(check, url);
-          const fs = yield* FileSystem.FileSystem;
-          const sql = yield* fs.readFileString(
-            join(root, "queries/get_events.sql"),
-          );
-          const embedded = yield* Layer.build(
-            localAnalysis(yield* load(migrations)),
-          );
-          const live = yield* Layer.build(db);
-          const target = Context.get(live, Database);
-          const version = "SELECT version() AS version";
-          const info = JSON.stringify({
-            embedded: yield* Context.get(embedded, AnalysisEngine).rows(
-              version,
-              {},
-            ),
-            server: yield* target.rows(version),
-          });
-          for (const query of [
-            sql,
-            sql.replace("id, name", "id, name AS label"),
+  it.effect("serializes concurrent applies with only a seed pending", () =>
+    Effect.gen(function* () {
+      const { db } = yield* database;
+      const fs = yield* FileSystem.FileSystem;
+      const dir = yield* fs.makeTempDirectoryScoped();
+      const seed = "20261218090100_seed_events";
+      yield* fs.copy(join(migrations, seed), join(dir, seed));
+      yield* Effect.gen(function* () {
+        const target = yield* Database;
+        yield* target.command(
+          "CREATE TABLE events (id UInt64, workspace_id UInt64, name String) ENGINE=Memory",
+        );
+        const applied = yield* Effect.all([apply(dir), apply(dir)], {
+          concurrency: 2,
+        });
+        expect(applied.map((a) => a.length).sort()).toEqual([0, 1]);
+        expect(
+          yield* target.rows("SELECT toUInt32(count()) AS n FROM events"),
+        ).toEqual([{ n: 2 }]);
+        expect(yield* inspect(dir)).toEqual([]);
+      }).pipe(Effect.provide(db));
+    }),
+  );
+  it.effect(
+    "validates the last file before creating a journal or executing the first",
+    () =>
+      Effect.gen(function* () {
+        const { db } = yield* database;
+        const fs = yield* FileSystem.FileSystem;
+        const dir = yield* fs.makeTempDirectoryScoped();
+        const root = join(dir, "migrations");
+        yield* fs.copy(migrations, root);
+        yield* Effect.gen(function* () {
+          const target = yield* Database;
+          for (const sql of [
+            "INSERT INTO",
+            "CREATE TABLE",
+            "INSERT INTO other.events VALUES (1)",
           ]) {
-            const inferred = yield* analyze(query).pipe(
-              Effect.provideContext(embedded),
+            yield* fs.writeFileString(
+              join(root, "20261218090100_seed_events/001_insert.sql"),
+              sql,
             );
-            const fields = Object.entries(inferred.row);
-            expect(fields, info).toEqual([
-              ["id", "UInt64"],
-              [query === sql ? "name" : "label", "String"],
-            ]);
-            const params = { workspaceId: "9007199254740993" };
-            const described = yield* target.rows(
-              "DESCRIBE TABLE (" + query + ")",
-              params,
+            expect((yield* Effect.flip(apply(root)))._tag).toBe(
+              "InvalidMigration",
             );
-            expect(
-              described.map((row) => {
-                const { name, type } = row as { name: string; type: string };
-                return [name, type];
-              }),
-              info,
-            ).toEqual(fields);
-            const response = yield* Effect.tryPromise(() =>
-              client.query({
-                query,
-                query_params: params,
-                format: "JSONCompactEachRowWithNamesAndTypes",
-              }),
-            );
-            const body = yield* Effect.tryPromise(() => response.text());
-            const [names, types] = body.split("\n");
-            expect(JSON.parse(names!), info).toEqual(
-              fields.map(([name]) => name),
-            );
-            expect(JSON.parse(types!), info).toEqual(
-              fields.map(([, type]) => type),
-            );
+            expect(yield* target.rows("SHOW TABLES")).toEqual([]);
           }
+        }).pipe(Effect.provide(db));
+      }),
+  );
+  it.effect(
+    "keeps projected names across values and exposes deployment drift",
+    () =>
+      Effect.gen(function* () {
+        const { client, db } = yield* database;
+        yield* Effect.gen(function* () {
+          const target = yield* Database;
           yield* target.command(
-            "ALTER TABLE events RENAME COLUMN name TO label",
+            "CREATE TABLE sample (id UInt32) ENGINE=Memory",
           );
-          yield* run(check, url, /get_events\.sql.*clickbox1.*name/);
-          yield* analyze(sql).pipe(Effect.provideContext(embedded));
-        }),
-    );
-  },
-);
+          yield* target.command("INSERT INTO sample VALUES (7)");
+          const sql =
+            "SELECT id, {label:String} AS label, {p:UInt64} AS value FROM sample";
+          const meta = yield* analyze(sql).pipe(
+            Effect.provideService(AnalysisEngine, target),
+          );
+          expect(meta.row).toEqual({
+            id: "UInt32",
+            label: "String",
+            value: "UInt64",
+          });
+          const q = query(sql, meta.params);
+          for (const label of ["", "a\\b'\n", "🪿"]) {
+            const p = label ? 2n ** 64n - 1n : 0n;
+            expect(
+              yield* Effect.tryPromise(() => q.run(client, { label, p })),
+            ).toEqual([{ id: 7, label, value: p }]);
+          }
+          yield* target.command("DROP TABLE sample");
+          yield* target.command(
+            "CREATE TABLE sample (id UInt64) ENGINE=Memory",
+          );
+          yield* target.command("INSERT INTO sample VALUES (7)");
+          expect(
+            yield* Effect.tryPromise(() => q.run(client, { label: "", p: 0n })),
+          ).toEqual([{ id: 7n, label: "", value: 0n }]);
+        }).pipe(Effect.provide(db));
+      }),
+  );
+  it.effect(
+    "interrupts a running server query, ends a stream early and reuses the client",
+    () =>
+      Effect.gen(function* () {
+        const { client, url } = yield* database;
+        const observer = yield* connect(url);
+        const marker = "cb_cancel_" + crypto.randomUUID().replaceAll("-", "");
+        const slow = query(
+          "SELECT sleepEachRow(0.1) AS delay FROM numbers(50) SETTINGS max_block_size=1 /* " +
+            marker +
+            " */",
+          {},
+        );
+        yield* Effect.gen(function* () {
+          const api = yield* ClickHouse;
+          const fiber = yield* api.query(slow, {}).pipe(Effect.forkChild);
+          const active = Effect.tryPromise(async () => {
+            const response = await observer.query({
+              query:
+                "SELECT query_id FROM system.processes WHERE query LIKE {pattern:String} AND query_id != currentQueryID()",
+              query_params: { pattern: "%" + marker + "%" },
+              format: "JSONEachRow",
+            });
+            return (await response.json()).length > 0;
+          });
+          yield* active.pipe(
+            Effect.repeat({
+              until: Boolean,
+              schedule: Schedule.spaced("30 millis"),
+            }),
+            Effect.timeout("3 seconds"),
+          );
+          yield* Fiber.interrupt(fiber).pipe(Effect.timeout("2 seconds"));
+          const many = query("SELECT number FROM numbers(1000000)", {});
+          expect(
+            yield* Stream.runCollect(Stream.take(api.stream(many, {}), 1)),
+          ).toEqual([{ number: 0n }]);
+        }).pipe(Effect.provide(ClickHouse.layer(client)));
+        expect(
+          yield* Effect.tryPromise(() =>
+            query("SELECT toUInt32(1) AS n", {}).run(client, {}),
+          ),
+        ).toEqual([{ n: 1 }]);
+      }),
+  );
+  it.effect(
+    "blocks replay when the HTTP acknowledgement is lost after a committed INSERT",
+    () =>
+      Effect.gen(function* () {
+        const { url, db } = yield* database;
+        const target = new URL(url);
+        const proxy = createServer((incoming, outgoing) => {
+          const chunks: Buffer[] = [];
+          incoming.on("data", (chunk) => chunks.push(chunk));
+          incoming.on("end", () => {
+            const body = Buffer.concat(chunks);
+            const send =
+              target.protocol === "https:" ? httpsRequest : httpRequest;
+            const upstream = send(
+              {
+                hostname: target.hostname,
+                port: target.port,
+                method: incoming.method,
+                path: incoming.url,
+                headers: { ...incoming.headers, host: target.host },
+              },
+              (response) => {
+                if (
+                  response.statusCode === 200 &&
+                  body.toString().includes("INSERT INTO events")
+                ) {
+                  response.resume();
+                  response.on("end", () => outgoing.destroy());
+                } else {
+                  outgoing.writeHead(
+                    response.statusCode ?? 500,
+                    response.headers,
+                  );
+                  response.pipe(outgoing);
+                }
+              },
+            );
+            upstream.on("error", () => outgoing.destroy());
+            upstream.end(body);
+          });
+        });
+        yield* Effect.addFinalizer(() =>
+          Effect.sync(() => {
+            proxy.closeAllConnections();
+            proxy.close();
+          }),
+        );
+        proxy.listen(0, "127.0.0.1");
+        yield* Effect.promise(() => once(proxy, "listening"));
+        const address = proxy.address();
+        if (!address || typeof address === "string")
+          throw Error("No proxy port");
+        const local = new URL(url);
+        local.protocol = "http:";
+        local.host = "127.0.0.1:" + address.port;
+        const client = yield* connect(local.href);
+        const error = yield* Effect.flip(
+          apply(migrations).pipe(Effect.provide(Database.borrow(client))),
+        );
+        expect(error._tag).toBe("ExecutionUncertain");
+        yield* Effect.gen(function* () {
+          const live = yield* Database;
+          expect((yield* Effect.flip(apply(migrations)))._tag).toBe(
+            "UnresolvedAttempt",
+          );
+          expect(
+            yield* live.rows("SELECT toUInt32(count()) AS n FROM events"),
+          ).toEqual([{ n: 2 }]);
+        }).pipe(Effect.provide(db));
+      }),
+  );
+  it.effect(
+    "runs the bundled Promise and preload consumers after CLI migrations",
+    () =>
+      Effect.gen(function* () {
+        const bundle = yield* build;
+        yield* run(check);
+        const { url } = yield* database;
+        yield* run(
+          [
+            "node",
+            "../packages/cli/dist/index.js",
+            "migrate",
+            "apply",
+            "migrations",
+          ],
+          url,
+        );
+        yield* run(["node", bundle], url);
+        yield* run(
+          [
+            "node",
+            "--import",
+            "./without-effect.ts",
+            "--import",
+            "@clickbox/mapper/register",
+            "promise.ts",
+          ],
+          url,
+        );
+        const fs = yield* FileSystem.FileSystem;
+        const temp = yield* fs.makeTempDirectoryScoped();
+        yield* run(["node", "installed.ts", temp], url);
+        yield* run(["nub", "consumer.ts"], url);
+        yield* run(
+          ["node", "--import", "@clickbox/mapper/register", "consumer.ts"],
+          url,
+        );
+      }),
+  );
+
+  it.effect("refuses to repeat a seed when its success record is lost", () =>
+    Effect.gen(function* () {
+      const { db } = yield* database;
+      yield* Effect.gen(function* () {
+        yield* verifyReplay;
+        const target = yield* Database;
+        yield* target.command(
+          "ALTER TABLE _clickbox_migrations DELETE WHERE phase = 'succeeded' AND path LIKE '%seed_events%' SETTINGS mutations_sync=1",
+        );
+        const failure = yield* Effect.flip(apply(migrations));
+        expect(failure._tag).toBe("UnresolvedAttempt");
+        expect(
+          yield* target.rows("SELECT toUInt32(count()) AS total FROM events"),
+        ).toEqual([{ total: 2 }]);
+      }).pipe(Effect.provide(db));
+    }),
+  );
+
+  it.effect(
+    "rejects DEFAULT in the migrator even though the server accepts it",
+    () =>
+      Effect.gen(function* () {
+        const { db } = yield* database;
+        const rejection = yield* Effect.flip(
+          apply(liveOnly).pipe(Effect.provide(db)),
+        );
+        const [step] = yield* load(liveOnly);
+        expect(rejection).toMatchObject({
+          _tag: "InvalidMigration",
+          path: step!.path,
+        });
+        const target = Context.get(yield* Layer.build(db), Database);
+        yield* target.command(step!.sql);
+        expect(
+          yield* target.rows(
+            "SELECT default_kind FROM system.columns WHERE database=currentDatabase() AND table='defaults' AND name='id'",
+          ),
+        ).toEqual([{ default_kind: "DEFAULT" }]);
+      }),
+  );
+
+  it.effect(
+    "matches embedded inference to live metadata and detects server drift",
+    () =>
+      Effect.gen(function* () {
+        const { url, db } = yield* database;
+        const fs = yield* FileSystem.FileSystem;
+        const sql = yield* fs.readFileString(
+          join(root, "queries/get_events.sql"),
+        );
+        const embedded = yield* Layer.build(
+          localAnalysis(yield* load(migrations)),
+        );
+        const live = yield* Layer.build(db);
+        const target = Context.get(live, Database);
+        const version = "SELECT version() AS version";
+        const info = JSON.stringify({
+          profile: "UTC",
+          embedded: yield* Context.get(embedded, AnalysisEngine).rows(
+            version,
+            {},
+          ),
+          server: yield* target.rows(version),
+        });
+        const compile = (diagnostic?: RegExp) =>
+          run(check, url, diagnostic).pipe(
+            Effect.mapError(
+              (cause) =>
+                new Error(info + " live compiler check failed", { cause }),
+            ),
+          );
+        yield* compile(/get_events\.sql.*clickbox1.*UNKNOWN_TABLE/);
+        yield* apply(migrations).pipe(Effect.provide(db));
+        yield* compile();
+        yield* checkRejections(url).pipe(
+          Effect.mapError(
+            (cause) =>
+              new Error(info + " SQL rejection check failed", { cause }),
+          ),
+        );
+        yield* verifyAnalysis("embedded", info).pipe(
+          Effect.provideContext(embedded),
+        );
+        yield* verifyAnalysis("server", info).pipe(
+          Effect.provideService(AnalysisEngine, target),
+        );
+        yield* run(
+          [
+            "node",
+            "--import",
+            "@clickbox/mapper/register",
+            "compatibility-runtime.ts",
+            info,
+          ],
+          url,
+        );
+        yield* target.command(
+          "ALTER TABLE boundaries MODIFY COLUMN bucket UInt64",
+        );
+        yield* compile(/contracts\.ts.*TS2344/);
+        yield* run(
+          [
+            "node",
+            "--import",
+            "@clickbox/mapper/register",
+            "compatibility-drift.ts",
+            info,
+          ],
+          url,
+        );
+        yield* target.command("ALTER TABLE events RENAME COLUMN name TO label");
+        yield* compile(/get_events\.sql.*clickbox1.*UNKNOWN_IDENTIFIER/);
+        yield* analyze(sql).pipe(Effect.provideContext(embedded));
+      }),
+  );
+});

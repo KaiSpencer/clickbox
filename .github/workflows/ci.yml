@@ -1,0 +1,89 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  # Linux x64 libchdb exceeds the 512 MiB per-file limit in Nub 0.11.4.
+  checks:
+    name: Checks
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    steps:
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - &setup
+        uses: nubjs/setup-nub@8c7bade1432a9acf9a7ad169aa7288713d046161 # v0.6.2
+        with:
+          nub-version: "0.11.4"
+          node-version: "24"
+          cache: true
+      - &install
+        run: nub install --frozen-lockfile
+      - run: nub run check:types
+      - run: nub run check:sql
+      - run: nub run check:lint
+      - run: nub run check:format
+
+  tests:
+    name: Tests
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    steps:
+      - *checkout
+      - *setup
+      - *install
+      - run: nub run test:unit
+      - run: nub run test:integration
+
+  e2e:
+    name: E2E
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    steps:
+      - *checkout
+      - name: Start ClickHouse during dependency setup
+        run: |
+          mkfifo "$RUNNER_TEMP/clickhouse-status"
+          (
+            status=0
+            docker compose -f e2e/compose.yaml up -d --wait clickhouse || status=$?
+            echo "$status" > "$RUNNER_TEMP/clickhouse-status"
+          ) > "$RUNNER_TEMP/compose.log" 2>&1 &
+      - *setup
+      - *install
+      - name: Wait for ClickHouse
+        timeout-minutes: 3
+        run: |
+          status=$(cat "$RUNNER_TEMP/clickhouse-status")
+          if [ "$status" != 0 ]; then
+            cat "$RUNNER_TEMP/compose.log"
+            exit 1
+          fi
+      - run: nub run test:e2e
+      - name: Show ClickHouse logs
+        if: failure()
+        run: docker compose -f e2e/compose.yaml logs --no-color clickhouse
+
+  ci:
+    name: CI
+    needs: [checks, tests, e2e]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Require all jobs to pass
+        env:
+          RESULTS: ${{ toJSON(needs.*.result) }}
+        run: jq -e 'length == 3 and all(.[]; . == "success")' <<< "$RESULTS"

@@ -18,7 +18,7 @@ export const check = [
 export const run = Effect.fn("Fixture.run")(function* (
   [file, ...args]: readonly [string, ...string[]],
   url?: string,
-  failure?: RegExp,
+  failure?: RegExp | readonly RegExp[],
 ) {
   const result = yield* Effect.result(
     Effect.tryPromise({
@@ -33,9 +33,12 @@ export const run = Effect.fn("Fixture.run")(function* (
   );
   if (result._tag === "Failure") {
     if (!failure) return yield* Effect.fail(result.failure);
-    expect(
-      (result.failure.stdout ?? "") + (result.failure.stderr ?? ""),
-    ).toMatch(failure);
+    const output =
+      (result.failure.stdout ?? "") + (result.failure.stderr ?? "");
+    for (const pattern of failure instanceof RegExp ? [failure] : failure) {
+      if (!pattern.test(output))
+        return yield* Effect.fail(Error("Missing diagnostic " + pattern));
+    }
     return;
   }
   if (failure)
@@ -53,8 +56,8 @@ export const build = Effect.gen(function* () {
 
 export const verifyReplay = Effect.gen(function* () {
   const db = yield* Database;
-  expect(yield* Migrator.inspect(migrations)).toHaveLength(2);
-  expect(yield* Migrator.apply(migrations)).toHaveLength(2);
+  expect(yield* Migrator.inspect(migrations)).toHaveLength(4);
+  expect(yield* Migrator.apply(migrations)).toHaveLength(4);
   expect(yield* Migrator.apply(migrations)).toEqual([]);
   expect(
     yield* db.rows(
@@ -68,3 +71,13 @@ export const verifyReplay = Effect.gen(function* () {
     { key: "9007199254740993", name: "delivered" },
   ]);
 });
+
+export const checkRejections = (url?: string) =>
+  run([...check, "-p", "tsconfig.rejections.json"], url, [
+    /conflict\.sql\(1,1\).*clickbox1.*Conflicting parameter key/,
+    /duplicate\.sql\(1,1\).*clickbox1.*MULTIPLE_EXPRESSIONS_FOR_ALIAS/,
+    /unknown\.sql\(1,1\).*clickbox1.*UNKNOWN_IDENTIFIER/,
+    /unsafe\.sql\(1,1\).*clickbox1.*Expected a SELECT/,
+    /unsupported\.sql\(1,1\).*clickbox1.*Unsupported ClickHouse type: UInt128/,
+  ]);
+export const liveOnly = join(root, "compatibility/live-only");

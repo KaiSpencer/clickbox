@@ -1,11 +1,17 @@
 import { platform } from "@clickbox/core/platform";
 import {
+  Projects,
   openProject,
-  MapperOptions,
-  migrationDirectory,
   closeProject,
   engineFor,
 } from "@clickbox/analyzer/project";
+import { DatabaseError } from "@clickbox/core";
+import {
+  StreamMessageReader,
+  StreamMessageWriter,
+} from "vscode-jsonrpc/node.js";
+import * as Cause from "effect/Cause";
+import * as Queue from "effect/Queue";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
@@ -17,14 +23,14 @@ const Request = Schema.Struct({
   params: Schema.Struct({
     configFileName: Schema.optional(Schema.String),
     projectHandle: Schema.optional(Schema.String),
-    options: Schema.optional(MapperOptions),
+    options: Schema.optional(
+      Schema.Struct({ migrations: Schema.optional(Schema.String) }),
+    ),
     protocolVersion: Schema.optional(Schema.Number),
     content: Schema.optional(Schema.String),
   }),
 });
-const decodeRequest = Schema.decodeUnknownEffect(
-  Schema.fromJsonString(Request),
-);
+const decodeRequest = Schema.decodeUnknownEffect(Request);
 
 const dispatch = Effect.fn("Mapper.dispatch")(function* ({
   method,
@@ -39,10 +45,10 @@ const dispatch = Effect.fn("Mapper.dispatch")(function* ({
         diagnosticSource: "clickbox",
       };
     case "openProject": {
-      const file = params.configFileName ?? "tsconfig.json";
       const config = yield* openProject(
         key,
-        migrationDirectory(file, params.options),
+        params.configFileName ?? "tsconfig.json",
+        params.options?.migrations ?? "migrations",
       );
       return { ...config, optionDiagnostics: [] };
     }
@@ -58,7 +64,10 @@ const dispatch = Effect.fn("Mapper.dispatch")(function* ({
       return yield* analysis.pipe(
         Effect.flatMap((result) => queryModule(sql, result)),
         Effect.catch((error) => {
-          const reason = String("cause" in error ? error.cause : error);
+          const reason =
+            error instanceof DatabaseError
+              ? (error.reason ?? "Database unavailable")
+              : String("cause" in error ? error.cause : error);
           const messageText = "Clickbox analysis failed: " + reason;
           const span =
             "start" in error && "length" in error
@@ -69,9 +78,7 @@ const dispatch = Effect.fn("Mapper.dispatch")(function* ({
             text: [
               'import type { Query } from "clickbox";',
               "export type Row = never; export type Params = never;",
-              "declare const query: Query<{readonly " +
-                JSON.stringify(messageText) +
-                ":never},Row>;",
+              "declare const query: Query<never,Row>;",
               "export default query;",
             ].join("\n"),
             mappings: [],
@@ -92,54 +99,57 @@ const dispatch = Effect.fn("Mapper.dispatch")(function* ({
   }
 });
 
-// TypeScript frames JSON-RPC messages by byte length, independent of stdin chunks.
-function frames() {
-  let buffer: Buffer = Buffer.alloc(0);
-  return (chunk: Buffer) =>
-    Effect.try(() => {
-      buffer = Buffer.concat([buffer, chunk]);
-      const messages: string[] = [];
-      while (true) {
-        const end = buffer.indexOf("\r\n\r\n");
-        if (end < 0) break;
-        const size = Number(
-          /Content-Length:\s*(\d+)/i.exec(
-            buffer.toString("ascii", 0, end),
-          )?.[1],
-        );
-        if (!Number.isSafeInteger(size)) throw Error("Invalid content length");
-        const next = end + 4 + size;
-        if (next > buffer.length) break;
-        messages.push(buffer.toString("utf8", end + 4, next));
-        buffer = buffer.subarray(next);
-      }
-      return messages;
-    });
-}
-const serve = Stream.fromAsyncIterable(process.stdin, (error) => error).pipe(
-  Stream.mapEffect(frames()),
-  Stream.flatMap((messages) => Stream.fromIterable(messages)),
-  Stream.mapEffect((text) => decodeRequest(text)),
+// Let the transport own framing and UTF-8. Dispatch serially because chDB
+// permits one live project per process.
+const writer = new StreamMessageWriter(process.stdout);
+const serve = Stream.callback<unknown, Error>((queue) =>
+  Effect.gen(function* () {
+    const reader = new StreamMessageReader(process.stdin);
+    reader.onError((error) => Queue.failCauseUnsafe(queue, Cause.fail(error)));
+    reader.onClose(() => Queue.endUnsafe(queue));
+    const subscription = reader.listen((message) =>
+      Queue.offerUnsafe(queue, message),
+    );
+    yield* Effect.addFinalizer(() =>
+      Effect.sync(() => {
+        subscription.dispose();
+        reader.dispose();
+        writer.dispose();
+      }),
+    );
+  }),
+).pipe(
   Stream.runForEach(
-    Effect.fn("Mapper.respond")(function* (request) {
+    Effect.fn("Mapper.respond")(function* (message) {
+      const decoded = yield* Effect.result(decodeRequest(message));
+      if (decoded._tag === "Failure") {
+        const id =
+          message && typeof message === "object" && "id" in message
+            ? message.id
+            : null;
+        const response = {
+          jsonrpc: "2.0",
+          id,
+          error: { code: -32600, message: "Invalid request" },
+        };
+        yield* Effect.tryPromise(() => writer.write(response));
+        return;
+      }
+      const request = decoded.success;
       const payload = yield* dispatch(request).pipe(
         Effect.match({
           onSuccess: (result) => ({ result }),
           onFailure: (message) => ({ error: { code: -32603, message } }),
         }),
       );
-      const json = JSON.stringify({
-        jsonrpc: "2.0",
-        id: request.id,
-        ...payload,
-      });
-      process.stdout.write(
-        "Content-Length: " + Buffer.byteLength(json) + "\r\n\r\n" + json,
-      );
+      const response = { jsonrpc: "2.0", id: request.id, ...payload };
+      yield* Effect.tryPromise(() => writer.write(response));
     }),
   ),
 );
-const program = Effect.scoped(serve).pipe(Effect.provide(platform));
+const program = Effect.scoped(serve).pipe(
+  Effect.provide([platform, Projects.layer]),
+);
 const directory = process.env.CLICKBOX_TRACE_DIR;
 const tracer = directory
   ? (await import("./profile.ts")).mapperTracer(directory)

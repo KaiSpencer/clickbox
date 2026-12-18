@@ -109,6 +109,27 @@
           }
         ]
       }
+    },
+    {
+      "files": ["packages/analyzer/src/query.ts", "packages/core/src/wasm.ts"],
+      "rules": {
+        "no-restricted-imports": [
+          "error",
+          {
+            "patterns": [
+              {
+                "group": [
+                  "effect",
+                  "effect/*",
+                  "@effect/*",
+                  "@clickbox/effect"
+                ],
+                "message": "These entry points run in the Promise SQL loader. Keep Effect in the analyzer or mapper server."
+              }
+            ]
+          }
+        ]
+      }
     }
   ]
 }

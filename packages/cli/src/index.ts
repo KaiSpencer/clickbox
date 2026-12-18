@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { Database } from "@clickbox/core";
-import * as Migrator from "@clickbox/migrations";
+import { Migrator } from "@clickbox/migrations";
 import * as NodeRuntime from "@effect/platform-node/NodeRuntime";
 import { platform } from "@clickbox/core/platform";
 import * as Console from "effect/Console";
@@ -15,10 +15,11 @@ const main = Effect.gen(function* () {
     return yield* Effect.fail(
       "Usage: clickbox lsp | clickbox migrate plan|status|apply [directory]",
     );
+  const runner = yield* Migrator;
   const paths =
     action === "apply"
-      ? yield* Migrator.apply(root)
-      : (yield* Migrator.inspect(root)).map((step) => step.path);
+      ? yield* runner.apply(root)
+      : (yield* runner.inspect(root)).map((step) => step.path);
   yield* Console.log(
     paths.length
       ? (action === "apply" ? "Applied" : "Pending") + "\n" + paths.join("\n")
@@ -29,4 +30,6 @@ if (process.argv[2] === "lsp") {
   const { start } = await import("@clickbox/lsp");
   start();
 } else
-  NodeRuntime.runMain(main.pipe(Effect.provide([Database.live, platform])));
+  NodeRuntime.runMain(
+    main.pipe(Effect.provide([Migrator.layer, Database.live, platform])),
+  );

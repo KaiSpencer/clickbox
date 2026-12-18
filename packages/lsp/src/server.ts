@@ -4,14 +4,15 @@ import { fileURLToPath } from "node:url";
 
 import { platform, type Platform } from "@clickbox/core/platform";
 import * as Effect from "effect/Effect";
-import * as Exit from "effect/Exit";
+import * as Layer from "effect/Layer";
 import * as ManagedRuntime from "effect/ManagedRuntime";
-import * as Scope from "effect/Scope";
+
 import * as Semaphore from "effect/Semaphore";
 import * as Schema from "effect/Schema";
 import { prepareDiagnostic } from "@clickbox/analyzer";
 import { catalog } from "@clickbox/analyzer/catalog";
 import {
+  Projects,
   closeProject,
   engineFor,
   MapperOptions,
@@ -81,8 +82,8 @@ function diagnostic(doc: TextDocument, error: unknown): Diagnostic {
 export function start() {
   const connection = createConnection(process.stdin, process.stdout);
   const documents = new TextDocuments(TextDocument);
-  const runtime = ManagedRuntime.make(platform);
-  const scope = Scope.makeUnsafe();
+  const runtime = ManagedRuntime.make(Layer.merge(platform, Projects.layer));
+
   const timers = new Map<string, NodeJS.Timeout>();
   const opened = new Map<string, string>();
   const owners = new Map<string, ReturnType<typeof projectFor>>();
@@ -98,15 +99,13 @@ export function start() {
   const snapshots = new Map<string, Snapshot>();
   const pending = new Set<Promise<unknown>>();
   function run<A, E>(
-    task: Effect.Effect<A, E, Platform | Scope.Scope>,
+    task: Effect.Effect<A, E, Platform | Projects>,
     fallback: A,
   ) {
-    const result = runtime
-      .runPromise(task.pipe(Effect.provideService(Scope.Scope, scope)))
-      .catch((error) => {
-        connection.console.error(String(error));
-        return fallback;
-      });
+    const result = runtime.runPromise(task).catch((error) => {
+      connection.console.error(String(error));
+      return fallback;
+    });
     pending.add(result);
     void result.then(() => pending.delete(result));
     return result;
@@ -116,7 +115,7 @@ export function start() {
     directory: string,
   ) {
     if (!opened.has(config)) {
-      yield* openProject(config, directory);
+      yield* openProject(config, config, directory);
       opened.set(config, directory);
     }
     return yield* engineFor(config);
@@ -294,7 +293,7 @@ export function start() {
     generation++;
     for (const timer of timers.values()) clearTimeout(timer);
     await Promise.all(pending);
-    await runtime.runPromise(Scope.close(scope, Exit.void));
+
     await runtime.dispose();
   });
   documents.listen(connection);

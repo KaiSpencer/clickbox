@@ -17,7 +17,7 @@ import { cursorScope, type CursorScope } from "./syntax.ts";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import type { Location } from "vscode-languageserver/node.js";
-import { migrationSources } from "@clickbox/analyzer/project";
+import { Projects } from "@clickbox/analyzer/project";
 
 function detail(type: string) {
   return supported(type) ? type + " → " + typeOf(type) : type;
@@ -41,7 +41,8 @@ export const indexSchema = Effect.fn("SQL.indexSchema")(function* (
   tables: Catalog,
 ) {
   const definitions: Index = new Map();
-  for (const step of migrationSources(config)) {
+  const projects = yield* Projects;
+  for (const step of projects.migrationSources(config)) {
     const uri = pathToFileURL(join(directory, step.path)).href;
     const doc = TextDocument.create(uri, "sql", 0, step.sql);
     // Tokens arrive in order. Decode each UTF-8 interval just once.

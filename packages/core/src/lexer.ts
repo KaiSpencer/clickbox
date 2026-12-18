@@ -28,9 +28,16 @@ export const classifyMigration = Effect.fn("SQL.classifyMigration")(function* (
   )
     return yield* Effect.fail("Unsupported migration settings or cluster");
   if (words[0] === "INSERT" && words[1] === "INTO")
-    return { kind: "insert", literalSeed: literalSeed(tokens) } as const;
+    return {
+      kind: "insert",
+      target: tokens[2]?.text ?? "",
+      literalSeed: literalSeed(tokens),
+    } as const;
   if (words[0] === "CREATE" && words[1] === "TABLE")
-    return { kind: "create" } as const;
+    return {
+      kind: "create",
+      target: tokens[words[2] === "IF" ? 5 : 2]?.text ?? "",
+    } as const;
   return yield* Effect.fail("Only local CREATE TABLE and INSERT supported");
 });
 
@@ -46,23 +53,45 @@ function literalSeed(tokens: readonly Token[]) {
     .map((t) => t.text)
     .join(" ");
   const data = tokens.slice(values + 1);
-  return (
-    values >= 3 &&
-    /^INSERT INTO [a-z_]\w*(?: \( [a-z_]\w*(?: , [a-z_]\w*)* \))?$/i.test(
+  if (
+    values < 3 ||
+    !/^INSERT INTO [a-z_]\w*(?: \( [a-z_]\w*(?: , [a-z_]\w*)* \))?$/i.test(
       header,
-    ) &&
-    data.length > 0 &&
-    data.every(
-      (t) =>
-        t.type === TokenType.Number ||
-        t.type === TokenType.StringLiteral ||
-        t.type === TokenType.OpeningRoundBracket ||
-        t.type === TokenType.ClosingRoundBracket ||
-        t.type === TokenType.Comma ||
-        t.type === TokenType.Minus ||
-        (t.type === TokenType.BareWord && /^(null|true|false)$/i.test(t.text)),
     )
-  );
+  )
+    return false;
+  // Inline VALUES data is opaque to the upstream AST. Accept a sequence
+  // of equal-width rows, consuming exactly one literal per field.
+  let i = 0;
+  function take(type: number | undefined) {
+    if (type === undefined || data[i]?.type !== type) return false;
+    i++;
+    return true;
+  }
+  let width = header.includes("(") ? header.split(",").length : undefined;
+  do {
+    if (!take(TokenType.OpeningRoundBracket)) return false;
+    let count = 0;
+    do {
+      count++;
+      if (take(TokenType.Minus)) {
+        if (!take(TokenType.Number)) return false;
+      } else if (
+        !take(TokenType.Number) &&
+        !take(TokenType.StringLiteral) &&
+        !take(TokenType.HereDoc)
+      ) {
+        if (
+          !/^(null|true|false)$/i.test(data[i]?.text ?? "") ||
+          !take(TokenType.BareWord)
+        )
+          return false;
+      }
+    } while (take(TokenType.Comma));
+    width ??= count;
+    if (count !== width || !take(TokenType.ClosingRoundBracket)) return false;
+  } while (take(TokenType.Comma));
+  return i === data.length;
 }
 
 // Preserve UTF-8 byte offsets for TypeScript's content mapper.

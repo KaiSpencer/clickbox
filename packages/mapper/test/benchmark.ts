@@ -4,6 +4,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { Effect, FileSystem } from "effect";
 import { analyze } from "@clickbox/analyzer";
 import {
+  Projects,
   openProject,
   engineFor,
   closeProject,
@@ -30,7 +31,7 @@ const benchmark = Effect.gen(function* () {
       warm: number[] = [];
     for (let i = 0; i < 6; i++) {
       const start = performance.now();
-      yield* openProject("bench", root);
+      yield* openProject("bench", join(root, "tsconfig.json"), ".");
       const engine = yield* engineFor("bench");
       const query = (n: number) =>
         analyze(`SELECT id, name AS n${n} FROM events${size}`).pipe(
@@ -53,7 +54,10 @@ const prior = baseline<{ rows: Effect.Success<typeof benchmark> }>(
   process.argv.slice(2),
 );
 const rows = await Effect.runPromise(
-  benchmark.pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  benchmark.pipe(
+    Effect.scoped,
+    Effect.provide([Projects.layer, NodeServices.layer]),
+  ),
 );
 mkdirSync(".profiles", { recursive: true });
 const file = join(mkdtempSync(".profiles/mapper-"), "benchmark.json");

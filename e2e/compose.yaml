@@ -1,10 +1,12 @@
 name: clickbox-e2e
 services:
   clickhouse:
-    image: clickhouse/clickhouse-server:26.8
+    image: clickhouse/clickhouse-server:26.8@sha256:9205f6c71a82f334da021f0cabfd8cfab1bdb0e5c249d36dbfc6d99f3801bceb
     environment:
       CLICKHOUSE_PASSWORD: clickbox
       CLICKHOUSE_DB: clickbox_test
+    volumes:
+      - ./reader.xml:/etc/clickhouse-server/users.d/clickbox-reader.xml:ro
     ports:
       - "127.0.0.1:18123:8123"
     healthcheck:

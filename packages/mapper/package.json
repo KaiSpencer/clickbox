@@ -19,7 +19,8 @@
     "@clickhouse/wasm-parser": "github:ClickHouse/clickhouse-parser#f2d427c8ae285cf1607827f0c6a9bfc8333efdb9",
     "chdb": "3.6.0",
     "clickbox": "workspace:*",
-    "effect": "4.2.1"
+    "effect": "4.2.1",
+    "vscode-jsonrpc": "8.2.1"
   },
   "devDependencies": {
     "rolldown": "1.5.1"

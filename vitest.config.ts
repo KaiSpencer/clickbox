@@ -14,7 +14,7 @@ export default defineConfig({
       {
         test: {
           name: "integration",
-          env: { CLICKBOX_URL: "" },
+          env: { CLICKBOX_URL: "", TZ: "UTC" },
           include: [
             "packages/*/test/**/*.integration.test.ts",
             "tests/integration/**/*.integration.test.ts",
@@ -28,7 +28,7 @@ export default defineConfig({
       {
         test: {
           name: "e2e",
-          env: { CLICKBOX_URL: "" },
+          env: { CLICKBOX_URL: "", TZ: "UTC" },
           include: ["e2e/**/*.e2e.test.ts"],
           pool: "forks",
           maxWorkers: 1,

@@ -1,4 +1,8 @@
 import { Database } from "@clickbox/core";
+import { validateReplay } from "./validate.ts";
+import * as Context from "effect/Context";
+import * as Layer from "effect/Layer";
+import * as Semaphore from "effect/Semaphore";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { type Event, plan, type Step } from "./plan.ts";
@@ -44,12 +48,6 @@ const pendingSteps = Effect.fn("Migrator.plan")(function* (
   return yield* Effect.fromResult(plan(steps, yield* journal.read));
 });
 
-export const inspect = Effect.fn("Migrator.inspect")(function* (root: string) {
-  const source = yield* load(root);
-  return yield* pendingSteps(source).pipe(
-    Effect.provide(MigrationJournal.clickhouse),
-  );
-});
 // Replay the exact snapshot that was validated and fingerprinted by the mapper.
 export const applySteps = Effect.fn("Migrator.applySteps")(function* (
   steps: MigrationSteps,
@@ -63,8 +61,32 @@ export const applySteps = Effect.fn("Migrator.applySteps")(function* (
   });
 });
 
-export const apply = Effect.fn("Migrator.apply")(function* (root: string) {
-  return yield* applySteps(yield* load(root)).pipe(
-    Effect.provide(MigrationJournal.clickhouse),
+function makeMigrator(lock: Semaphore.Semaphore) {
+  const run = <A, E, R>(
+    root: string,
+    operation: (steps: MigrationSteps) => Effect.Effect<A, E, R>,
+  ) =>
+    lock.withPermits(1)(
+      Effect.gen(function* () {
+        const steps = yield* load(root);
+        yield* validateReplay(steps);
+        return yield* operation(steps);
+      }).pipe(Effect.provide(MigrationJournal.clickhouse)),
+    );
+  return {
+    inspect: (root: string) => run(root, pendingSteps),
+    apply: (root: string) => run(root, applySteps),
+  };
+}
+export class Migrator extends Context.Service<
+  Migrator,
+  ReturnType<typeof makeMigrator>
+>()("@clickbox/Migrator") {
+  static layer = Layer.effect(Migrator)(
+    Effect.map(Semaphore.make(1), makeMigrator),
   );
-});
+}
+export const apply = (root: string) =>
+  Effect.flatMap(Migrator, (m) => m.apply(root));
+export const inspect = (root: string) =>
+  Effect.flatMap(Migrator, (m) => m.inspect(root));
