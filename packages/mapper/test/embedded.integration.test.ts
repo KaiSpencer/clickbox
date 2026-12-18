@@ -29,7 +29,14 @@ layer(Layer.merge(NodeServices.layer, Projects.layer), {
           const db = yield* AnalysisEngine;
           expect(
             yield* db.rows("SELECT name FROM events ORDER BY id", {}),
-          ).toEqual([{ name: "failed" }, { name: "delivered" }]);
+          ).toEqual([
+            { name: "failed" },
+            { name: "sent" },
+            { name: "queued" },
+            { name: "failed" },
+            { name: "sent" },
+            { name: "delivered" },
+          ]);
           yield* Effect.flip(db.rows("DROP TABLE events", {}));
           const result = yield* analyze(
             "SELECT name FROM events WHERE id = {id:UInt64}",

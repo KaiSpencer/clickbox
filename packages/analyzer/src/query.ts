@@ -56,13 +56,8 @@ function identifier(value: unknown, projection = false) {
 
 // Only pure, fixed-result-schema functions. In particular no table functions,
 // UDFs or type arguments controlled by parameter values.
-const functions = [
-  "count",
-  "sum",
-  "avg",
-  "min",
-  "max",
-  "uniqExact",
+const aggregates = ["count", "sum", "avg", "min", "max", "uniqExact"];
+const scalars = [
   "upper",
   "lower",
   "length",
@@ -125,8 +120,18 @@ export function inspectQuery(sql: string, tree: unknown) {
           ...(projection ? ["alias"] : []),
         );
         const functionName = name(fn.name).toLowerCase();
-        if (!functions.some((f) => f.toLowerCase() === functionName))
+        const aggregate = aggregates.some(
+          (f) => f.toLowerCase() === functionName,
+        );
+        if (
+          !aggregate &&
+          !scalars.some((f) => f.toLowerCase() === functionName)
+        )
           throw Error("Unsupported function: " + fn.name);
+        if (projection && !alias && aggregate)
+          throw Error(
+            "Give the aggregate " + fn.name + " a stable name with AS",
+          );
         const args = node(fn.arguments, "ExpressionList", "children").children;
         if (args === undefined && functionName === "count") return;
         if (!Array.isArray(args)) throw Error("Expected arguments");

@@ -68,12 +68,20 @@ export const verifyReplay = Effect.gen(function* () {
     yield* db.rows("SELECT toString(id) AS key, name FROM events ORDER BY id"),
   ).toEqual([
     { key: "2", name: "failed" },
+    { key: "3", name: "sent" },
+    { key: "4", name: "queued" },
+    { key: "5", name: "failed" },
+    { key: "6", name: "sent" },
     { key: "9007199254740993", name: "delivered" },
   ]);
 });
 
 export const checkRejections = (url?: string) =>
   run([...check, "-p", "tsconfig.rejections.json"], url, [
+    /arity\.sql\(1,1\).*clickbox1.*NUMBER_OF_ARGUMENTS_DOESNT_MATCH/,
+    /nested\.sql\(1,1\).*clickbox1.*ILLEGAL_AGGREGATION/,
+    /unaliased\.sql\(1,1\).*clickbox1.*Give the aggregate count a stable name with AS/,
+    /ungrouped\.sql\(1,1\).*clickbox1.*NOT_AN_AGGREGATE/,
     /conflict\.sql\(1,1\).*clickbox1.*Conflicting parameter key/,
     /duplicate\.sql\(1,1\).*clickbox1.*MULTIPLE_EXPRESSIONS_FOR_ALIAS/,
     /unknown\.sql\(1,1\).*clickbox1.*UNKNOWN_IDENTIFIER/,

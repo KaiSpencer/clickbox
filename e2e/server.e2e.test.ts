@@ -133,7 +133,7 @@ layer(Layer.mergeAll(Migrator.layer, NodeServices.layer, server), {
         expect(applied.map((a) => a.length).sort()).toEqual([0, 1]);
         expect(
           yield* target.rows("SELECT toUInt32(count()) AS n FROM events"),
-        ).toEqual([{ n: 2 }]);
+        ).toEqual([{ n: 6 }]);
         expect(yield* inspect(dir)).toEqual([]);
       }).pipe(Effect.provide(db));
     }),
@@ -317,7 +317,7 @@ layer(Layer.mergeAll(Migrator.layer, NodeServices.layer, server), {
           );
           expect(
             yield* live.rows("SELECT toUInt32(count()) AS n FROM events"),
-          ).toEqual([{ n: 2 }]);
+          ).toEqual([{ n: 6 }]);
         }).pipe(Effect.provide(db));
       }),
   );
@@ -374,7 +374,7 @@ layer(Layer.mergeAll(Migrator.layer, NodeServices.layer, server), {
         expect(failure._tag).toBe("UnresolvedAttempt");
         expect(
           yield* target.rows("SELECT toUInt32(count()) AS total FROM events"),
-        ).toEqual([{ total: 2 }]);
+        ).toEqual([{ total: 6 }]);
       }).pipe(Effect.provide(db));
     }),
   );

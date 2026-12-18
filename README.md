@@ -59,6 +59,27 @@ Nub loads `@clickbox/mapper/register` from the content mapper configuration in t
 
 TypeScript launches [the mapper](packages/mapper/src/server.ts) to describe SELECTs against the configured database. Only enable external code for trusted projects. [The Node loader](packages/mapper/src/index.ts) independently imports the SQL without analysis or generated files. [The runtime](packages/clickbox/src/index.ts) reads names and types from the actual response. It cannot detect all differences between analysis and deployment schemas.
 
+## Counting events
+
+Save [get-stats.sql](e2e/queries/get-stats.sql) alongside your other queries.
+
+```sql
+SELECT name, count() AS total
+FROM events
+WHERE workspace_id = {workspaceId:UInt64}
+GROUP BY name
+ORDER BY name
+```
+
+```ts
+import getStats from "./queries/get-stats.sql";
+
+const rows = await getStats.run(client, { workspaceId: 7n });
+// Array<{ name: string; total: bigint }>
+```
+
+Give each directly projected aggregate an alias, such as `count(*) AS total`. ClickHouse returns a UInt64 count, so both the Promise and Effect APIs return a bigint. [Order by the alias](e2e/queries/ranked-events.sql) to show the largest groups first. When no events match, the grouped query returns an empty array and the [standalone count](e2e/queries/count-events.sql) returns one row with `total: 0n` under the default settings.
+
 ## Deliberate limits
 
 - Use trusted SQL and a disposable server. The SQL recognizer supports SELECTs with table aliases, nonrecursive subquery CTEs, aliased derived tables, INNER and LEFT joins, equality predicates joined with AND, grouping, ordering and [selected functions](packages/analyzer/src/query.ts). Give projected parameters explicit aliases, for example `SELECT {p:String} AS label FROM events`. ClickHouse can otherwise derive a different column name for each value. It is not a security boundary. Supported values are UTF-8 String, signed and unsigned 8/16/32/64-bit integers and Float64. Both 64-bit integer types map to bigint. Smaller integers and Float64 map to number. Invalid UTF-8 fails decoding. Use `getEvents.stream(client, params)` with `for await` or `db.stream(getEvents, params)` with Effect Stream for incremental results. `run()` and `db.query()` collect all decoded rows into an array.
