@@ -50,7 +50,7 @@ docker compose -f e2e/compose.yaml up -d --wait
 docker compose -f e2e/compose.yaml stop
 ```
 
-The [example](../e2e/promise.ts) checks that workspace `42n` returns one event, `{ id: 2n, name: "failed" }`. It exits silently on success.
+The [example](../e2e/promise.ts) checks that workspace `42n` returns one event, `{ id: 2n, name: "failed" }`. It then adds an event to workspace `100n` and checks that the count went up by one. It exits silently on success.
 
 ### Counting events
 
@@ -72,6 +72,26 @@ const rows = await getStats.run(client, { workspaceId: 7n });
 ```
 
 Give each directly projected aggregate an alias, such as `count(*) AS total`. ClickHouse returns a UInt64 count, so both the Promise and Effect APIs return a bigint. [Order by the alias](../e2e/queries/ranked-events.sql) to show the largest groups first. When no events match, the grouped query returns an empty array and the [standalone count](../e2e/queries/count-events.sql) returns one row with `total: 0n` under the default settings.
+
+### Adding an event
+
+Say another event comes in for workspace `7n`. Save [insert-event.sql](../e2e/commands/insert-event.sql) in your `commands` folder.
+
+```sql
+INSERT INTO events (id, workspace_id, name)
+SELECT {id:UInt64}, {workspaceId:UInt64}, {name:String}
+```
+
+```ts
+import insertEvent from "./commands/insert-event.sql";
+
+const event = { id: 8n, workspaceId: 7n, name: "sent" };
+await insertEvent.execute(client, event);
+```
+
+Run `getStats` again. With the sample data, the count for `"sent"` goes from `2n` to `3n`. Try leaving out `name` and TypeScript will flag the call.
+
+Using [Effect](../e2e/consumer.ts)? Make the same call with `yield* db.execute(insertEvent, event)`. Clickbox checks the table metadata during analysis and only writes when you call `execute`. If the connection drops before you get a response, the row may already be there. Clickbox won’t retry the write automatically.
 
 ### Supported cases
 
