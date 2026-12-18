@@ -89,6 +89,84 @@ layer(Layer.mergeAll(Migrator.layer, NodeServices.layer, server), {
   excludeTestServices: true,
 })("ClickHouse Server", (it) => {
   it.effect(
+    "plans and applies a project-scoped aggregate pipeline without replaying history",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const dir = yield* fs.makeTempDirectoryScoped();
+        const { url, db } = yield* database;
+        const cli = (action: string, ...args: string[]) =>
+          run(
+            [
+              "node",
+              "../packages/cli/dist/index.js",
+              "migrate",
+              action,
+              ...args,
+              dir,
+              "--json",
+            ],
+            action === "check" ? undefined : url,
+          ).pipe(Effect.map((result) => JSON.parse(result!.stdout)));
+        const { id } = yield* cli("init");
+        expect(yield* cli("init")).toMatchObject({ id });
+        const { path } = yield* cli("create", "initial");
+        const sql = `
+      -- café; semicolons in comments and strings
+      CREATE TABLE events (id UInt32) ENGINE=MergeTree ORDER BY id;
+      ALTER TABLE events ADD COLUMN country String;
+      INSERT INTO events VALUES (1,'GB;');
+      CREATE TABLE totals (country String, n UInt64) ENGINE=Memory;
+      CREATE MATERIALIZED VIEW mv TO totals AS SELECT country, count() AS n FROM events GROUP BY country;
+      INSERT INTO events VALUES (2,'GB;'),(3,'GB;');
+      INSERT INTO events VALUES (4,'GB;');
+    `;
+        yield* fs.writeFileString(path, sql);
+        expect(yield* cli("check")).toEqual({ replayed: 7 });
+        const plan = yield* cli("plan");
+        expect(plan.pending).toBe(7);
+        expect(plan.statements[4]).toMatchObject({
+          target: "mv",
+          backfill: { source: "events", destination: "totals" },
+        });
+        const rows = (query: string) =>
+          Effect.flatMap(Database, (db) => db.rows(query)).pipe(
+            Effect.provide(db),
+          );
+        expect(yield* rows("EXISTS TABLE events")).toEqual([{ result: 0 }]);
+        const rejected = (pattern: RegExp) =>
+          run(
+            ["node", "../packages/cli/dist/index.js", "migrate", "apply", dir],
+            url,
+            pattern,
+          );
+        yield* fs.writeFileString(path, sql + "DROP TABLE events;");
+        yield* rejected(/migration.sql#00000008/);
+        expect(yield* rows("EXISTS TABLE events")).toEqual([{ result: 0 }]);
+        yield* fs.writeFileString(path, sql);
+        expect((yield* cli("apply")).applied).toHaveLength(7);
+        const identity = join(dir, ".clickbox.json");
+        yield* fs.remove(identity);
+        yield* rejected(/Missing project ID/);
+        yield* fs.writeFileString(identity, "{}");
+        yield* rejected(/Restore the committed project UUID/);
+        yield* fs.writeFileString(identity, JSON.stringify({ id }));
+        expect(yield* cli("status")).toMatchObject({ applied: 7, pending: 0 });
+        expect(yield* cli("apply")).toEqual({ applied: [] });
+        expect(
+          yield* rows(
+            "SELECT country, toUInt32(sum(n)) AS total FROM totals GROUP BY country",
+          ),
+        ).toEqual([{ country: "GB;", total: 3 }]);
+        yield* fs.writeFileString(path, sql + "-- changed");
+        yield* run(
+          ["node", "../packages/cli/dist/index.js", "migrate", "apply", dir],
+          url,
+          /History differs/,
+        );
+      }),
+  );
+  it.effect(
     "clickbox check returns matching live and offline JSON without writing to ClickHouse",
     () =>
       Effect.gen(function* () {

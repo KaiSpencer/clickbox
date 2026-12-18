@@ -24,10 +24,11 @@ export function plan(
   source: Step[],
   history: readonly Event[],
 ): Result.Result<Step[], DivergentHistory | UnresolvedAttempt> {
-  const paths = [...new Set(history.map((event) => event.path))].sort();
+  const byPath = Map.groupBy(history, (event) => event.path);
+  const paths = [...byPath.keys()].sort();
   for (const [i, path] of paths.entries()) {
     const step = source[i];
-    const events = history.filter((e) => e.path === path);
+    const events = byPath.get(path)!;
     if (
       !step ||
       step.path !== path ||

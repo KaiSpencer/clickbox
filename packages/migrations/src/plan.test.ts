@@ -59,3 +59,26 @@ prop(
     );
   },
 );
+
+test("orders statement 10 after statement 9 and blocks edits to the remaining file", () => {
+  const steps = Array.from({ length: 12 }, (_, i) => ({
+    ...step,
+    path: "001/migration.sql#" + String(i + 1).padStart(8, "0"),
+  }));
+  const history = steps
+    .slice(0, 10)
+    .flatMap(({ path }) => [
+      { ...success, path },
+      { ...start, path },
+    ])
+    .reverse();
+  expect(Result.getOrThrow(plan(steps, history))).toEqual(steps.slice(10));
+  expect(
+    Result.isFailure(
+      plan(
+        steps.map((s) => ({ ...s, digest: "edited" })),
+        history,
+      ),
+    ),
+  ).toBe(true);
+});

@@ -49,6 +49,8 @@ Want to see where `label` came from? Use **Go to Definition** on `row.label` and
 
 Clickbox also uses your [SQL migrations](e2e/migrations) to check queries. If you rename a column in a migration and miss a query that still uses the old name, you’ll find out before you run it.
 
+Try the [migration CLI walkthrough](docs/migrations.md#try-the-current-poc) to create a table, add a column and test a materialized view locally before deploying to a disposable server.
+
 ## Check SQL locally and in CI
 
 Run `clickbox check` to validate SQL against your migrations without starting a server or compiling TypeScript. A standalone project needs a `queries/` directory for SQL and a `migrations/` directory for the schema.

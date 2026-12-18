@@ -54,8 +54,11 @@ const validate = Effect.fn("Check.validate")(function* (
     const error = engine.failure;
     if (error instanceof InvalidMigration)
       report.add(
-        { ...diagnostic(error), message: error.reason },
-        display(root, resolve(migrations, error.path)),
+        {
+          ...diagnostic(error),
+          message: error.file === error.path ? error.reason : error.message,
+        },
+        display(root, resolve(migrations, error.file)),
       );
     else report.add({ code: "CB3002", message: failure });
     return;

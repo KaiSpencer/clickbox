@@ -2,27 +2,101 @@
 
 [Project spec](project-spec.md) · [Architecture](architecture.md) · [POC 1](poc-1.md)
 
-**Design review draft.** The first runner targets one writer and one ClickHouse database. It applies committed SQL in order and reports exactly where execution stopped. It cannot promise an atomic transaction across statements or exactly-once delivery.
+## Try the current POC
 
-## Source format
+Use a disposable database and one writer. Run `nub run build:tools` from this checkout, then use `nub run clickbox` in place of `clickbox`. In a new project, run `clickbox migrate create initial`. Commit the generated `migrations/.clickbox.json` with the SQL. You can also run `clickbox migrate init` first to create just the UUID.
 
-```text
-migrations/
-  20261218090000_create_workspaces/
-    001_create_table.sql
-  20261218090100_create_events/
-    001_create_table.sql
-    002_add_column.sql
-  20261218090200_seed_example/
-    001_workspaces.sql
-    002_events.sql
+Paste this into the generated `migration.sql` file.
+
+```sql
+CREATE TABLE events (id UInt32) ENGINE = MergeTree ORDER BY id;
+ALTER TABLE events ADD COLUMN country String;
+
+CREATE TABLE totals (country String, n UInt64) ENGINE = Memory;
+CREATE MATERIALIZED VIEW country_counts TO totals AS
+SELECT country, count() AS n FROM events GROUP BY country;
 ```
 
-Use a UTC timestamp and slug for each directory, then a zero-padded sequence and slug for each statement. Reject duplicate timestamps, duplicate sequence numbers and malformed entries before execution. Sort by the numeric prefixes. Keep one complete, native SQL statement per file. Allow comments, semicolons in literals and an optional trailing terminator. Reject multiple statements and unsupported forms without splitting on raw semicolons.
+```sh
+clickbox migrate check
+# Set CLICKBOX_URL to a disposable ClickHouse database for the following commands.
+clickbox migrate plan
+clickbox migrate apply
+clickbox migrate status --json
+clickbox migrate apply
+```
+
+Offline replay should validate four statements. The read-only plan shows their SQL and calls out historical coverage for the view. A second apply should report `Up to date`. Use `clickbox check` to validate application queries against the same offline schema. Pass a migrations directory after the command arguments to override discovery. Use `--json` for automation. Plan output includes SQL, so treat it as sensitive.
+
+The current runner accepts a restricted subset of local Memory and MergeTree tables, plain column additions, single-source incremental views with an explicit destination and literal inserts. Both execution modes validate the full source before dispatch. Only use trusted SQL. A migration can stop after partial execution. Inspect uncertain attempts manually and recreate disposable fixtures instead of retrying blindly.
+
+New projects use `clickbox.migrations` scoped to the project UUID and current database. First apply needs permission to create the journal database and table. Existing POC projects without an identity retain their numbered single-statement layout and `_clickbox_migrations` history. Never replace a lost UUID with a freshly generated one.
+
+## Target design
+
+The remaining sections describe the intended product, including work beyond the current CLI. Keep the single-writer constraint until cross-process coordination is tested. Multiple statements have no atomicity or exactly-once guarantee.
+
+## Project and source format
+
+```text
+db/
+  schema/
+    ingestion/events.sql
+    analytics/daily_stats.sql
+  external/
+    upstream/users.sql
+  migrations/
+    .clickbox.json
+    20261218090000_initial/
+      migration.sql
+    20261218100000_daily_stats/
+      001_destination.sql
+      002_view.sql
+  backfills/
+    rebuild_daily_stats/
+      backfill.sql
+      verify.sql
+```
+
+`init` or `adopt` creates a stable project UUID in the committed `migrations/.clickbox.json`. One ordered history covers related databases. Support native `CREATE DATABASE`, qualified references and the configured default database for unqualified names. Share optional typed `clickbox.config.ts` settings across the CLI, mapper and editor.
+
+Developers can write migrations directly or maintain a desired schema in native SQL. Discover schema files recursively and order objects by dependency. File moves alone produce no DDL. Migration order, by contrast, is explicit. Use UTC timestamp directories and either a single `migration.sql` by default or numbered SQL files. Reject mixed layouts, duplicate prefixes and malformed entries before dispatch.
+
+Each file can contain multiple statements. Identify a statement by migration, relative file path and ordinal. Preserve source ranges and submit the validated SQL bytes. Use ClickHouse-aware boundaries and reject ambiguous input before execution, especially inline data. Never split on raw semicolons.
 
 A migration is the review unit. A statement is the execution and recovery unit. Example seed data uses ordinary INSERT statements in the fixture project. Never add sample data to a user's database by default.
 
-Identify each statement by its relative path within the migration root. Propose SHA-256 over UTF-8 SQL with CRLF normalized to LF. Record the checksum scheme version. Also record a digest of each directory's ordered paths and checksums at first execution. Once started, the directory is immutable, including its remaining files. Fix an applied schema with a new migration.
+Use SHA-256 over UTF-8 SQL with CRLF normalized to LF. Record the checksum scheme version. Also record a digest of each directory's ordered paths and checksums at first execution. Once started, the directory is immutable, including its remaining files. Fix an applied schema with a new migration.
+
+## Adoption and ownership
+
+1. `clickbox migrate adopt` previews selected databases and objects, resolves dependencies and writes native schema files plus a replayable baseline. It makes no target writes. Exclude system objects and ClickBox metadata. Review exported definitions for secrets and environment-specific settings before writing files.
+2. On an existing target, `adopt --apply` checks the committed baseline against the selected live objects before recording it without executing baseline DDL. Block mismatches and incomplete inspection. Verify each environment independently. On an empty target, use normal migration application.
+3. Include and exclude patterns limit scope. Widening a pattern cannot silently claim existing objects. Removing an object from scope never implies a drop. Block changes outside ownership, including a database drop that would remove unmanaged children.
+4. Capture referenced external definitions as native SQL under `external/` for offline analysis. Refresh explicitly with `schema pull --external`. Report incompatible dependency changes and block affected operations. Never generate deployment DDL for external objects.
+
+## Schema comparison and replay
+
+Keep four inputs separate. Generate compares the desired schema with all committed migrations replayed in order. Drift detection compares live managed objects with the successfully applied prefix on that target. The journal alone cannot establish either comparison. Resolve interrupted attempts before treating a partial migration as drift.
+
+Cache reconstructed states locally under ignored `.clickbox/`. Invalidate from the first changed migration and include external definitions, configuration, engine version and adapter version in cache identity. A cold replay must give the same answer. Never run operational backfills or arbitrary data writes during schema reconstruction.
+
+Preserve original engine arguments, cluster clauses and settings for comparison and deployment. A separate embedded adapter may map supported replicated engines to local equivalents or substitute fixture sources. Allow typed engine overrides that inherit columns and expressions. Report adaptations and unverified behavior. If the original semantics cannot be reconstructed, require an explicitly isolated compatible server for verification or block the affected diff. Never derive production changes solely from adapted DDL.
+
+## CLI behavior
+
+| Operation | Contract |
+| --- | --- |
+| `migrate create` / `generate` | Scaffold SQL or calculate a reviewed diff. Resolve ambiguous renames interactively or through explicit hints. Fail unattended generation on ambiguity. |
+| `migrate status` / `plan` | Show history and progress in status. Explain ordered SQL, affected objects, risks, dependencies and blockers in plan. Both are read-only. |
+| `migrate check` / `check` | Validate history and replay. Project checks also report affected queries, changed result types and materialized view dependencies. |
+| `migrate apply` | Revalidate the plan, enforce approvals and [backfill prerequisites](backfills.md#deployment-dependencies), then execute in order. |
+| `migrate rebase` | Reconcile unpublished changes against a trusted base, replay and compare the result. Refuse to rewrite started history or guess publication status. |
+| `migrate revert` | Propose a new forward migration. Preserve intervening changes and flag lost data or ambiguous inverses for manual resolution. |
+| `schema diff` | Block deployment on managed drift. Offer a reviewed forward migration to accept verified live changes or a target-specific repair plan to restore the recorded state. Never replay already accepted changes on that target. |
+| `schema push` | Preview a direct development sync and require explicit confirmation. Leave migration history unchanged and report resulting drift. |
+
+Require separate destructive approvals at generation and deployment. Bind approval to the reviewed changes and target where applicable. Distinguish irreversible loss from expensive work. Provide structured JSON diagnostics and an actionable recovery path for blockers.
 
 ## Module boundary
 
@@ -45,11 +119,11 @@ Use Effect Schema for journal records and tagged outcomes. Provide filesystem an
 3. Report completed and pending statements, known failures and unresolved attempts. Status and plan are read-only. A fresh plan must not create the journal.
 4. Bind a plan to the target, source digest and journal revision. Before apply, re-read and reject stale plans. Apply the validated bytes. Create the journal on first apply and treat an empty plan as a no-op.
 
-The CLI proposals are `clickbox migrate create <name>`, `status`, `plan` and `apply` under the same command group. Creation scaffolds a directory and first SQL file. Applying stops at the first blocker or failure and exits unsuccessfully with the statement path and recovery guidance.
+Reject invalid source and dependency cycles before writing. At a runtime failure or unmet prerequisite, stop in order and report completed work, the blocker and the next safe action.
 
 ## Execution and recovery
 
-Use an append-only journal, provisionally `_clickbox_migrations`. Each event includes format version, migration and statement identity, digests, attempt ID, ClickHouse query ID, phase and timestamp. Record duration and a sanitized error code when available. Resolve attempts by identity and explicit transitions. Do not rely on timestamp order or background table merges for uniqueness.
+Use a configurable append-only journal defaulting to `clickbox.migrations`. Scope reads and writes by project UUID. Each event includes format version, migration and statement identity, digests, attempt ID, ClickHouse query ID, phase and timestamp. Record duration and a sanitized error code when available. Resolve attempts by identity and explicit transitions. Do not rely on timestamp order or background table merges for uniqueness.
 
 | Observed state | Runner action |
 | --- | --- |
@@ -67,8 +141,18 @@ A failed journal write before dispatch means no SQL is sent. A failed journal wr
 
 Only one migrator may run per target. Serialize calls within a runner and require external serialization across processes. Stale-plan detection does not provide a distributed lock. Do not advertise concurrent deployment support.
 
+## Implementation sequence
+
+1. **Runner, in progress.** The [server suite](../e2e/server.e2e.test.ts) exercises scaffolding, offline replay, a live plan, aggregate results, an empty second apply and blocked history edits. Add explicit recovery and broader deployment capabilities before using this on persistent targets.
+2. **Adoption.** Inspect selected objects, preserve dependencies and verify a baseline against a clean server and a second existing target. Fail closed on incomplete metadata or unowned writes.
+3. **Comparison.** Build normalized schema comparison and replay caching. Verify cold and warm plans agree. Cover drift, external contracts and changed view definitions in the [backfill planning milestone](backfills.md#delivery-milestones).
+4. **Generation.** Generate supported changes, replay the result and compare against the desired schema. Test rename ambiguity, stale approvals, application query impact and branch reconciliation before expanding automatic changes.
+5. **Operational work.** Add bounded, verified backfills and job dependencies before live cutovers. Require fault-injection coverage for interrupted batches and lost acknowledgements.
+
 ## Design influences and future work
 
 [Drizzle](https://orm.drizzle.team/docs/upgrade-v1) informed the directory layout, [Kysely](https://github.com/kysely-org/kysely/blob/master/src/migration/migrator.ts) the source boundary and ordering checks, and [Reylo](https://reylo.dev/docs/migrate/cli) the separation of reviewable history and deployment. Clickbox owns its planner and execution semantics.
 
-Defer schema diff generation, baselining existing databases, rollback automation, distributed locking, history repair and backfills. Review the source and journal formats before any production compatibility commitment.
+Defer schema diff generation, baselining existing databases, rollback automation, distributed locking, history repair and backfill execution from POC 1. Review the source and journal formats before any production compatibility commitment.
+
+[Managed backfills](backfills.md) are a first-class feature with a separate execution lifecycle. Migration planning will surface historical data concerns for incremental materialized views. Applying a generated schema migration will never automatically launch a backfill.

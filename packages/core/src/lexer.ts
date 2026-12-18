@@ -7,6 +7,34 @@ import {
 } from "@clickhouse/lexer";
 import * as Effect from "effect/Effect";
 
+// Token offsets are UTF-8 bytes. Keep single-statement files byte-identical
+// to the POC, including trailing comments and their terminator.
+export const migrationStatements = Effect.fn("SQL.migrationStatements")(
+  function* (sql: string) {
+    const tokens = yield* Effect.tryPromise(() => tokenize(sql));
+    const bytes = Buffer.from(sql);
+    const parts: string[] = [];
+    let start = 0;
+    let content = false;
+    for (const token of tokens) {
+      if (isError(token.type)) return yield* Effect.fail("Invalid SQL token");
+      if (!isSignificant(token.type)) continue;
+      if (token.type !== TokenType.Semicolon) {
+        content = true;
+        continue;
+      }
+      if (!content) return yield* Effect.fail("Empty SQL statement");
+      parts.push(bytes.subarray(start, token.end).toString());
+      start = token.end;
+      content = false;
+    }
+    if (content) parts.push(bytes.subarray(start).toString());
+    if (!parts.length)
+      return yield* Effect.fail("Add SQL before applying this migration");
+    return parts.length === 1 ? [sql] : parts;
+  },
+);
+
 // Use ClickHouse's lexer for statement boundaries, including heredocs and
 // nested comments. Preserve the original bytes for checksums and execution.
 export const classifyMigration = Effect.fn("SQL.classifyMigration")(function* (
@@ -38,7 +66,27 @@ export const classifyMigration = Effect.fn("SQL.classifyMigration")(function* (
       kind: "create",
       target: tokens[words[2] === "IF" ? 5 : 2]?.text ?? "",
     } as const;
-  return yield* Effect.fail("Only local CREATE TABLE and INSERT supported");
+  if (
+    words[0] === "ALTER" &&
+    words[1] === "TABLE" &&
+    words[3] === "ADD" &&
+    words[4] === "COLUMN"
+  )
+    return { kind: "addColumn", target: tokens[2]?.text ?? "" } as const;
+  if (
+    words[0] === "CREATE" &&
+    words[1] === "MATERIALIZED" &&
+    words[2] === "VIEW" &&
+    words[4] === "TO"
+  )
+    return {
+      kind: "view",
+      target: tokens[3]?.text ?? "",
+      destination: tokens[5]?.text ?? "",
+    } as const;
+  return yield* Effect.fail(
+    "Expected CREATE TABLE, ALTER TABLE ADD COLUMN, CREATE MATERIALIZED VIEW ... TO or literal INSERT",
+  );
 });
 
 // The WASM AST API does not support inline INSERT data. Restrict automatic
