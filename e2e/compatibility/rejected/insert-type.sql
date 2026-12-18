@@ -1,1 +1,1 @@
-INSERT INTO events (id) VALUES ({id:String})
+INSERT INTO events (id) SELECT {id:String}

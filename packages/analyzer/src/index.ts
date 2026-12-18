@@ -2,7 +2,7 @@ import { parseSql, SqlSyntaxError } from "@clickbox/core/parser";
 import { AnalysisEngine } from "@clickbox/core";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
-import { inspectInsert, inspectQuery } from "./query.ts";
+import { inspectQuery } from "./query.ts";
 import { descriptionRequest, supported, validNames } from "clickbox/sql";
 
 export class InvalidQuery extends Schema.TaggedError<InvalidQuery>()(
@@ -28,13 +28,8 @@ const decodeDescription = Schema.decodeUnknownEffect(
   ),
 );
 
-const prepareInsert = (sql: string) =>
-  Effect.try({
-    try: () => inspectInsert(sql),
-    catch: (cause) => new InvalidQuery({ cause }),
-  });
 const analyzeInsert = Effect.fn("Analyzer.insert")(function* (
-  insert: NonNullable<ReturnType<typeof inspectInsert>>,
+  insert: Extract<ReturnType<typeof inspectQuery>, { table: string }>,
 ) {
   const db = yield* AnalysisEngine;
   const rows = yield* db.rows("DESCRIBE TABLE `" + insert.table + "`", {});
@@ -69,48 +64,40 @@ const analyzeInsert = Effect.fn("Analyzer.insert")(function* (
     insert: true,
   };
 });
-export const analyze = Effect.fn("Analyzer.statement")(function* (sql: string) {
-  const insert = yield* prepareInsert(sql);
-  if (insert) return yield* analyzeInsert(insert);
-  return yield* analyzeParsed(sql, yield* parseSql(sql));
-});
+const isImport = Schema.is(
+  Schema.Struct({
+    type: Schema.Literals(["SelectWithUnionQuery", "InsertQuery"]),
+  }),
+);
 
-// Parsing and the text sent for description must always come from the same document.
-export const prepareDiagnostic = Effect.fn("Analyzer.diagnostic")(function* (
-  sql: string,
-) {
-  const insert = yield* prepareInsert(sql);
-  if (insert) return analyzeInsert(insert);
-  return yield* parseSql(sql).pipe(
+export const analyze = (sql: string) =>
+  parseSql(sql).pipe(Effect.flatMap((tree) => analyzeParsed(sql, tree)));
+
+// Other statements only need syntax diagnostics in the editor.
+export const prepareDiagnostic = (sql: string) =>
+  parseSql(sql).pipe(
     Effect.map((tree) =>
-      typeof tree === "object" &&
-      "type" in tree &&
-      tree.type === "SelectWithUnionQuery"
-        ? analyzeParsed(sql, tree)
-        : undefined,
+      isImport(tree) ? analyzeParsed(sql, tree) : undefined,
     ),
   );
-});
 
 const analyzeParsed = Effect.fn("Analyzer.analyze")(function* (
   sql: string,
   tree: unknown,
 ) {
   const db = yield* AnalysisEngine;
-  if (
-    !Schema.is(Schema.Struct({ type: Schema.Literal("SelectWithUnionQuery") }))(
-      tree,
-    )
-  )
+  if (!isImport(tree))
     return yield* new SqlSyntaxError({
       message: "Expected a SELECT query or parameterized INSERT",
       start: 0,
       length: 0,
     });
-  const { params, text } = yield* Effect.try({
+  const statement = yield* Effect.try({
     try: () => inspectQuery(sql, tree),
     catch: (cause) => new InvalidQuery({ cause }),
   });
+  if (statement.bindings) return yield* analyzeInsert(statement);
+  const { text, params } = statement;
   const request = descriptionRequest(text, params);
   const rows = yield* db.rows(request.query, request.query_params);
   const fields = yield* decodeDescription(rows);

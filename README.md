@@ -54,10 +54,10 @@ Save this statement as [commands/insert-event.sql](e2e/commands/insert-event.sql
 
 ```sql
 INSERT INTO events (id, workspace_id, name)
-VALUES ({id:UInt64}, {workspaceId:UInt64}, {name:String})
+SELECT {id:UInt64}, {workspaceId:UInt64}, {name:String}
 ```
 
-The import exposes a typed command. Choose either API to insert one row.
+Use `SELECT` without a `FROM` clause to supply one row. This lets ClickHouse’s SQL parser expose every parameter to the type checker. The import exposes a typed command. Choose either API to insert one row.
 
 ```ts
 import insertEvent from "./commands/insert-event.sql";

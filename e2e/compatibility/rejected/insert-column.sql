@@ -1,1 +1,1 @@
-INSERT INTO events (missing) VALUES ({id:String})
+INSERT INTO events (missing) SELECT {id:String}

@@ -120,7 +120,7 @@ test("enforces signed, unsigned and floating point binding ranges", () => {
 });
 
 test("commands validate before dispatch and never retry an uncertain write", async () => {
-  const insert = command("INSERT INTO t (id) VALUES ({id:UInt64})", {
+  const insert = command("INSERT INTO t (id) SELECT {id:UInt64}", {
     id: "UInt64",
   });
   const send = vi.fn().mockRejectedValue(Error("connection lost"));
