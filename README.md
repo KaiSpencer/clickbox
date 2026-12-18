@@ -7,20 +7,18 @@
 </p>
 
 <p align="center">
-  <a href="e2e/promise.ts">View the example</a> ·
-  <a href="docs/testing.md#counting-events">Counting events</a> ·
-  <a href="docs/testing.md#adding-an-event">Adding an event</a> ·
-  <a href="e2e/queries/event_summary.sql">Joins and aggregates</a> ·
-  <a href="docs/editor.md">Editor setup</a>
-</p>
-
-I wanted to write a query in a `.sql` file, import it into TypeScript, and get on with building my app. If I changed a column, I wanted my editor to tell me what broke.
-
-<p align="center">
   <img src="docs/assets/clickbox.gif" width="820" alt="Adding AS label in SQL makes TypeScript flag row.name. Changing it to row.label clears the error." />
 </p>
 
-Say you want the events for a workspace.
+## Features
+
+- [**Typed SQL imports**](docs/editor.md) — Import `.sql` files directly. The TypeScript content mapper infers parameters and result rows in memory, with no code generation or build step.
+- [**SQL migrations**](e2e/migrations) — Preview pending migrations, check their status and apply them in order with `clickbox migrate plan`, `status` and `apply`.
+- [**Query checks**](docs/testing.md#standalone-sql-validation) — Run `clickbox check` locally or in CI. It replays migrations in chDB to validate queries without a running ClickHouse server.
+- [**Editor support**](docs/editor.md#optional-sql-language-server) — Jump from TypeScript properties to SQL aliases. The VS Code extension adds SQL completions, type hints and links to migrations.
+- [**Query execution**](e2e/promise.ts) — Run queries, stream rows and execute writes with `@clickhouse/client`. An [Effect adapter](e2e/consumer.ts) is also available.
+
+## Example
 
 ```sql
 -- queries/get_events.sql
@@ -30,34 +28,15 @@ WHERE workspace_id = {workspaceId:UInt64}
 ORDER BY id
 ```
 
-Run it with the ClickHouse client you already use.
-
 ```ts
 import getEvents from "./queries/get_events.sql";
 
 const rows = await getEvents.run(client, { workspaceId: 42n });
 //    ^? { id: bigint; name: string }[]
-
-for (const row of rows) {
-  console.log(row.name);
-}
 ```
 
-Change `name` to [`name AS label`](e2e/queries/get_events_alias.sql) and TypeScript flags `row.name`. Switch it to `row.label` and you’re done. There’s no interface to update or code to regenerate.
+[Run the example](docs/testing.md#running-the-example) · [Set up your editor](docs/editor.md#try-it)
 
-Want to see where `label` came from? Use **Go to Definition** on `row.label` and you’ll land on the alias in your SQL file. With the [VS Code extension](editors/vscode), you can jump from a table in your query to the migration that created it.
+## Inspiration
 
-Clickbox also uses your [SQL migrations](e2e/migrations) to check queries. If you rename a column in a migration and miss a query that still uses the old name, you’ll find out before you run it.
-
-## Check SQL locally and in CI
-
-Run `clickbox check` to validate SQL against your migrations without starting a server or compiling TypeScript. A standalone project needs a `queries/` directory for SQL and a `migrations/` directory for the schema.
-
-```sh
-clickbox check
-clickbox check queries/get_events.sql
-clickbox check --project ./apps/api --offline --json
-clickbox check --live
-```
-
-Only `--live` uses `CLICKBOX_URL`. Use a restricted development account. From this checkout, try `nub run clickbox check -p e2e` after installing dependencies. See the [discovery rules, output and exit codes](docs/testing.md#standalone-sql-validation).
+[Reylo](https://github.com/reylosql/reylo) inspired Clickbox’s use of TypeScript content mappers for typed SQL imports.
