@@ -1,5 +1,7 @@
 # Clickbox
 
+[![CI](https://github.com/KaiSpencer/clickbox/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/KaiSpencer/clickbox/actions/workflows/ci.yml)
+
 Local proof of concept for typed ClickHouse SQL imports on Node.js. Start with [the SQL](e2e/queries/get_events.sql), [the Promise example](e2e/promise.ts) and [the Effect comparison](e2e/consumer.ts).
 
 ## Run the proof
@@ -11,6 +13,8 @@ nub install --frozen-lockfile
 nub run check
 nub run test
 ```
+
+On pull requests and pushes to `main`, GitHub Actions runs checks, unit and integration tests, and ClickHouse E2E tests in parallel on Ubuntu with Node 24. The `CI` check requires all three jobs to pass. To reproduce a failed step, run the command shown in its name after the frozen install above. Leave `CLICKBOX_URL` and `CLICKBOX_E2E_URL` unset to match CI.
 
 See the [testing guide](docs/testing.md) for the Vitest projects. For a single suite, use `nub run test:unit`, `nub run test:integration` or `nub run test:e2e`. Only E2E requires a server. The integration suite includes the offline SQL compiler check.
 
