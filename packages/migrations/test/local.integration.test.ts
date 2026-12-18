@@ -2,7 +2,8 @@ import { expect, it } from "@effect/vitest";
 import { AnalysisEngine } from "@clickbox/core";
 import { classifyMigration } from "@clickbox/core/lexer";
 import { Effect } from "effect";
-import { localAnalysis, validateReplay } from "../src/local.ts";
+import { validateReplay } from "../src/validate.ts";
+import { localAnalysis } from "../src/local.ts";
 
 const fixture = Effect.fn("fixture")(function* (sql: string) {
   return {
@@ -14,6 +15,13 @@ const fixture = Effect.fn("fixture")(function* (sql: string) {
 });
 
 it.effect.each([
+  "CREATE TABLE",
+  "INSERT INTO",
+  "INSERT INTO t VALUES (1,)",
+  "INSERT INTO t VALUES (1), (1,2)",
+  "INSERT INTO other.t VALUES (1)",
+  "CREATE TABLE other.t (x String) ENGINE=Memory",
+  "INSERT INTO _clickbox_migrations VALUES (1)",
   "CREATE TABLE t (x String) ENGINE=URL('https://example.invalid', CSV)",
   "CREATE TABLE t (x String DEFAULT 'secret') ENGINE=Memory",
   "CREATE TABLE t (x String) ENGINE=Memory AS SELECT 'secret' AS x",

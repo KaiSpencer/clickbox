@@ -1,0 +1,11 @@
+<clickhouse>
+  <users>
+    <cb_reader>
+      <password>clickbox</password>
+      <networks><ip>::/0</ip></networks>
+      <profile>default</profile>
+      <quota>default</quota>
+      <grants><query>GRANT SELECT ON *.*</query></grants>
+    </cb_reader>
+  </users>
+</clickhouse>

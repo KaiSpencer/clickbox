@@ -34,7 +34,9 @@ The [chDB integration test](../packages/core/test/replay.integration.test.ts) pr
 
 The [server suite](../e2e/server.e2e.test.ts) compiles against the embedded mapper, applies migrations through the CLI and runs the Promise and Effect consumers. A parity test compares inferred column names and types with server descriptions and HTTP response metadata, including an alias. A server-only rename breaks live analysis while embedded analysis still succeeds.
 
-Removing a success record tests recovery from uncertain journal history. It does not simulate a dropped HTTP acknowledgement. Passing these cases covers the tested engine versions and settings. Clusters, access-control policies and other versions need dedicated scenarios.
+One test removes a success record. Another proxies the real INSERT and drops the HTTP response after ClickHouse reports success. Both require the next apply to stop without duplicating data. The suite also exercises concurrent calls through one runner, changing UInt32 to UInt64, real query interruption and early stream termination. The Compose fixture includes a SELECT-only account for live analysis. External servers skip that account test.
+
+The installed consumer test compiles the private runtime packages to ESM, stages test manifests and installs tarballs with npm offline in temporary projects. Rolldown transforms SQL imports and leaves the application packages external. This checks installed execution without publishing anything. Distribution of the mapper and CLI remains open. Passing these cases covers the tested engine versions and settings. Clusters, access-control policies and other versions need dedicated scenarios.
 
 ## Profiling integration tests
 

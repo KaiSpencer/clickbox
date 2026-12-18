@@ -21,10 +21,12 @@ test("collect native parameters once and ignore comments and quoted identifiers"
   );
   expect(params).toEqual({ id: "UInt64" });
   expect(text).not.toContain(";");
-  expect(text).not.toContain("-- end");
+  expect(text).toContain("-- end");
 });
 
 test.each([
+  "SELECT {p:String} FROM events",
+  "SELECT {p:UInt64} FROM events",
   "SELECT id FROM events WHERE id={id:UInt64} AND workspace_id={id:String}",
   "SELECT id FROM events WHERE id={id:UInt128}",
   "SELECT * FROM url('https://example.com')",
@@ -62,3 +64,10 @@ it.effect.each([
     expect(result._tag).toBe("SchemaError");
   }),
 );
+test("preserves UTF-8 and literal semicolons, removing only the terminator", () => {
+  const sql = "SELECT {p:String} AS label FROM events /* 🪿 ; */; -- ;";
+  expect(inspect(sql)).toMatchObject({
+    text: sql.replace("*/;", "*/"),
+    params: { p: "String" },
+  });
+});

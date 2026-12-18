@@ -264,7 +264,7 @@ layer(Layer.merge(NodeServices.layer, server), { excludeTestServices: true })(
           );
           const diagnostics = Effect.tryPromise(() =>
             rpc.sendRequest<Diagnostics>("textDocument/diagnostic", {
-              textDocument,
+              textDocument: { uri: uri(join(cwd, "queries/get_events.sql")) },
             }),
           );
           expect((yield* diagnostics).items).toEqual([]);

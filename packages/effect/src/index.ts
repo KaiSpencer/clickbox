@@ -1,12 +1,43 @@
-import { Context, Effect, Layer, Data, Stream } from "effect";
-import type { Query } from "clickbox";
+import { Context, Effect, Layer, Schema, Stream } from "effect";
+import { describe, isQueryError, type QueryError, type Query } from "clickbox";
 
+import { definition, type Fields } from "clickbox/sql";
 type Client = Parameters<Query<unknown, unknown>["run"]>[0];
-export class QueryError extends Data.TaggedError("QueryError")<{
-  cause: unknown;
-}> {}
+export type { QueryError } from "clickbox";
+// The runtime errors already carry literal tags for Effect.catchTag.
+function failure(cause: unknown): QueryError {
+  if (isQueryError(cause)) return cause;
+  throw cause;
+}
+function struct<A>(fields: Fields) {
+  const entries = Object.entries(fields).map(([name, type]) => {
+    const scalar = definition(type);
+    const schema =
+      scalar.ts === "string"
+        ? Schema.String
+        : scalar.ts === "bigint"
+          ? Schema.BigInt
+          : Schema.Number;
+    return [name, schema.check(Schema.makeFilter(scalar.accepts))];
+  });
+  // The mapper supplies the static contract. A different deployment schema
+  // can still drift, exactly as for query.run.
+  return Schema.Struct(
+    Object.fromEntries(entries) as { [K in keyof A]: Schema.Schema<A[K]> },
+  );
+}
 function borrow(client: Client) {
   return {
+    describe: <P, R>(query: Query<P, R>) =>
+      Effect.tryPromise({
+        try: (signal) => describe(client, query, signal),
+        catch: failure,
+      }).pipe(
+        Effect.map((fields) => ({
+          Row: struct<R>(fields),
+          Params: struct<P>(query.params),
+        })),
+      ),
     stream: <P, R>(query: Query<P, R>, params: NoInfer<P>) =>
       Stream.unwrap(
         Effect.gen(function* () {
@@ -16,14 +47,14 @@ function borrow(client: Client) {
           );
           return Stream.fromAsyncIterable(
             query.stream(client, params, controller.signal),
-            (cause) => new QueryError({ cause }),
+            failure,
           );
         }),
       ),
     query: <P, R>(query: Query<P, R>, params: NoInfer<P>) =>
       Effect.tryPromise({
         try: (signal) => query.run(client, params, signal),
-        catch: (cause) => new QueryError({ cause }),
+        catch: failure,
       }),
   };
 }

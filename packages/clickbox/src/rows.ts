@@ -1,5 +1,7 @@
 import {
   Cursor,
+  advance,
+  readUVarint,
   compileRowBinaryWithNamesAndTypes,
   createTypeReaderCache,
   NeedMoreData,
@@ -7,10 +9,17 @@ import {
 } from "@clickhouse/rowbinary";
 import { definition, validNames, type Scalar } from "./sql.ts";
 
+// ClickHouse String is bytes. Clickbox text must round-trip without replacement.
+const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+function readText(cursor: Cursor) {
+  const size = readUVarint(cursor);
+  const start = advance(cursor, size);
+  return utf8.decode(cursor.buf.subarray(start, start + size));
+}
 const reader = createTypeReaderCache();
 function resolveType(type: string) {
   definition(type);
-  return reader(type);
+  return type === "String" ? readText : reader(type);
 }
 
 // Keep the same iterator across the header and body, including any bytes
