@@ -1,0 +1,278 @@
+import { AnalysisEngine, Database } from "@clickbox/core";
+import { drift, hash } from "./schema.ts";
+import { parseChanges } from "./generate.ts";
+import { portable } from "./portable.ts";
+import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as Path from "effect/Path";
+import * as Schema from "effect/Schema";
+import { JournalName, backfillTable, MigrationJournal } from "./journal.ts";
+import { localAnalysis } from "./local.ts";
+import { plan } from "./plan.ts";
+import {
+  discover,
+  load,
+  externalSteps,
+  initialize,
+  InvalidMigration,
+  projectId,
+  readSteps,
+} from "./source.ts";
+import { validateDeployment } from "./validate.ts";
+
+const metadata = Schema.decodeUnknownEffect(
+  Schema.Array(
+    Schema.Struct({
+      database: Schema.String,
+      name: Schema.String,
+      engine: Schema.String,
+      create_table_query: Schema.String,
+    }),
+  ),
+);
+const reject = (path: string, reason: string) =>
+  new InvalidMigration({ path, reason });
+
+const inspect = Effect.fn("Adopt.inspect")(function* (
+  selected: readonly string[],
+) {
+  const db = yield* Database;
+  const rows = yield* metadata(
+    yield* db.rows(`SELECT database, name, engine, create_table_query
+    FROM system.tables WHERE database = currentDatabase()
+    AND database NOT IN ('system', 'information_schema', 'INFORMATION_SCHEMA')
+    AND NOT (database = 'clickbox' AND name = 'migrations')
+    AND name != '_clickbox_migrations' AND is_temporary = 0
+    ORDER BY engine = 'MaterializedView', name`),
+  );
+  const journal = yield* JournalName;
+  const objects = [];
+  const files = new Set<string>();
+  for (const name of selected)
+    if (!rows.some((row) => row.name === name))
+      return yield* reject(
+        name,
+        "Missing or invisible on this target. Verify the database and metadata privileges.",
+      );
+  for (const row of rows) {
+    if (
+      [journal, backfillTable(journal)].includes(row.database + "." + row.name)
+    )
+      continue;
+    if (selected.length && !selected.includes(row.name)) continue;
+    if (
+      !/^[a-z_]\w*$/i.test(row.name) ||
+      !["Memory", "MergeTree", "MaterializedView"].includes(row.engine) ||
+      !row.create_table_query
+    )
+      return yield* reject(
+        row.name,
+        "Unsupported or incomplete definition (" +
+          row.engine +
+          "). Select supported objects with --table.",
+      );
+    const key = row.name.toLowerCase();
+    if (files.has(key))
+      return yield* reject(
+        row.name,
+        "Object names would collide on case-insensitive filesystems.",
+      );
+    files.add(key);
+    const sql = yield* portable(row.create_table_query, row.database);
+    objects.push({ name: row.name, engine: row.engine, sql });
+  }
+  if (!objects.length)
+    return yield* reject(
+      "adopt",
+      "No visible application tables. Check CLICKBOX_URL and metadata permissions.",
+    );
+  return objects;
+});
+
+const capture = Effect.fn("Adopt.capture")(function* (
+  root: string,
+  selected: readonly string[],
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const schema = path.resolve(root, "..", "schema");
+  if ((yield* fs.exists(root)) && (yield* discover(root)).length)
+    return yield* reject(
+      root,
+      "History already exists. Use adopt --apply to verify a saved baseline.",
+    );
+  if (yield* fs.exists(schema))
+    return yield* reject(
+      schema,
+      "Refusing to overwrite an existing schema directory.",
+    );
+  const objects = yield* inspect(selected);
+  const dir =
+    new Date().toISOString().replace(/\D/g, "").slice(0, 14) + "_adopt";
+  const file = path.join(dir, "migration.sql");
+  const sql = objects.map((o) => o.sql).join("\n\n") + "\n";
+  // Validate in a disposable workspace before publishing any project files.
+  const temp = yield* fs.makeTempDirectoryScoped();
+  yield* fs.makeDirectory(path.join(temp, dir));
+  yield* fs.writeFileString(path.join(temp, file), sql);
+  const steps = yield* readSteps(temp, [[file]]);
+  const external = yield* externalSteps(root);
+  yield* verifyDefinitions(steps, objects, external);
+  if (external.length) yield* drift([], root);
+  yield* AnalysisEngine.pipe(
+    Effect.provide(localAnalysis([...external, ...steps])),
+  );
+  yield* initialize(root);
+  yield* fs.makeDirectory(schema);
+  for (const o of objects)
+    yield* fs.writeFileString(
+      path.join(schema, o.name + ".sql"),
+      o.sql + "\n",
+      { flag: "wx" },
+    );
+  yield* fs.makeDirectory(path.join(root, dir));
+  yield* fs.writeFileString(path.join(root, file), sql, { flag: "wx" });
+  return {
+    baseline: file,
+    objects: objects.map((o) => o.name),
+    schema,
+    recorded: false,
+  };
+});
+
+const verifyDefinitions = Effect.fn("Adopt.verifyDefinitions")(function* (
+  steps: Effect.Success<ReturnType<typeof readSteps>>,
+  objects: Effect.Success<ReturnType<typeof inspect>>,
+  external: Effect.Success<ReturnType<typeof externalSteps>>,
+) {
+  const views = yield* validateDeployment(steps);
+  const tables = new Set(
+    objects.filter((o) => o.engine !== "MaterializedView").map((o) => o.name),
+  );
+  for (const e of external)
+    if (objects.some((o) => o.name === e.target))
+      return yield* reject(e.target, "Cannot adopt an external table.");
+  for (const [i, step] of steps.entries()) {
+    const object = objects[i];
+    if (
+      !object ||
+      step.target !== object.name ||
+      (step.kind !== "create" && step.kind !== "view")
+    )
+      return yield* reject(step.path, "Unexpected object in exported DDL.");
+    const view = views.get(step.path);
+    if (view)
+      for (const dep of [view.source, view.destination])
+        if (
+          !tables.has(dep) &&
+          !(dep === view.source && external.some((e) => e.target === dep))
+        )
+          return yield* reject(
+            step.target,
+            "Include dependency --table " + dep + " or exclude this view.",
+          );
+  }
+  if (steps.length !== objects.length)
+    return yield* reject("adopt", "Incomplete schema export.");
+});
+
+const record = Effect.fn("Adopt.record")(function* (root: string) {
+  const id = yield* projectId(root);
+  const first = (yield* discover(root))[0];
+  const file = first?.[0];
+  if (
+    !id ||
+    !first ||
+    first.length !== 1 ||
+    !file ||
+    !/^\d{14}_adopt\/migration\.sql$/.test(file)
+  )
+    return yield* reject(
+      root,
+      "Expected a generated baseline and project ID. Run migrate adopt first.",
+    );
+  const steps = yield* readSteps(root, [first]);
+  const names = steps.map((s) => s.target);
+  const objects = yield* inspect(names);
+  for (const [i, step] of steps.entries()) {
+    const obj = objects[i];
+    if (!obj || obj.name !== step.target || obj.sql !== step.sql.trim())
+      return yield* reject(
+        step.target,
+        "Live definition differs from the baseline. Review the target before adopting.",
+      );
+  }
+  const external = yield* externalSteps(root);
+  yield* verifyDefinitions(steps, objects, external);
+  if (external.length) yield* drift([], root);
+  const dir = file.split("/")[0]!;
+  return yield* Effect.gen(function* () {
+    const journal = yield* MigrationJournal;
+    const history = yield* journal.read;
+    if (history.length) {
+      yield* Effect.fromResult(plan(steps, history));
+      if (history.length !== 1 || history[0]?.phase !== "adopted")
+        return yield* reject(
+          dir,
+          "Target already has migration history. Use migrate status.",
+        );
+    } else {
+      yield* journal.prepare;
+      yield* journal.append({
+        path: dir,
+        digest: steps[0]!.digest,
+        phase: "adopted",
+        attempt: crypto.randomUUID(),
+      });
+    }
+    return { baseline: file, objects: names, recorded: true };
+  }).pipe(Effect.provide(MigrationJournal.clickhouse(id)));
+});
+
+export const adopt = (
+  root: string,
+  apply: boolean,
+  selected: readonly string[],
+) => (apply ? record(root) : Effect.scoped(capture(root, selected)));
+
+export const pullExternal = Effect.fn("Schema.pullExternal")(function* (
+  root: string,
+  names: string[],
+  confirm?: string,
+) {
+  if (!names.length)
+    return yield* reject("external", "Select at least one --table.");
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const dir = path.resolve(root, "..", "external");
+  const managed = (yield* fs.exists(root)) ? yield* load(root) : [];
+  const objects = yield* inspect(names);
+  const snapshots = [];
+  for (const obj of objects) {
+    if (
+      obj.engine === "MaterializedView" ||
+      managed.some((s) => s.target === obj.name)
+    )
+      return yield* reject(obj.name, "Select an unmanaged source table.");
+    const file = path.join(dir, obj.name + ".sql");
+    const old = (yield* fs.exists(file))
+      ? yield* fs.readFileString(file)
+      : undefined;
+    snapshots.push({ file, old, sql: obj.sql + "\n" });
+  }
+  const steps = yield* Effect.scoped(parseChanges(objects.map((o) => o.sql)));
+  yield* validateDeployment(steps);
+  const changed = snapshots.filter((s) => s.old !== s.sql);
+  const token = hash(snapshots).slice(0, 20);
+  if (changed.some((s) => s.old !== undefined) && confirm !== token)
+    return yield* reject(
+      dir,
+      "Review external changes. Confirm replacement with --confirm " + token,
+    );
+  yield* fs.makeDirectory(dir, { recursive: true });
+  for (const change of changed)
+    yield* fs.writeFileString(change.file, change.sql, {
+      flag: change.old === undefined ? "wx" : "w",
+    });
+  return { files: changed.map((s) => s.file) };
+});

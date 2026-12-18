@@ -7,6 +7,34 @@ import {
 } from "@clickhouse/lexer";
 import * as Effect from "effect/Effect";
 
+// Token offsets are UTF-8 bytes. Keep single-statement files byte-identical
+// to the POC, including trailing comments and their terminator.
+export const migrationStatements = Effect.fn("SQL.migrationStatements")(
+  function* (sql: string) {
+    const tokens = yield* Effect.tryPromise(() => tokenize(sql));
+    const bytes = Buffer.from(sql);
+    const parts: string[] = [];
+    let start = 0;
+    let content = false;
+    for (const token of tokens) {
+      if (isError(token.type)) return yield* Effect.fail("Invalid SQL token");
+      if (!isSignificant(token.type)) continue;
+      if (token.type !== TokenType.Semicolon) {
+        content = true;
+        continue;
+      }
+      if (!content) return yield* Effect.fail("Empty SQL statement");
+      parts.push(bytes.subarray(start, token.end).toString());
+      start = token.end;
+      content = false;
+    }
+    if (content) parts.push(bytes.subarray(start).toString());
+    if (!parts.length)
+      return yield* Effect.fail("Add SQL before applying this migration");
+    return parts.length === 1 ? [sql] : parts;
+  },
+);
+
 // Use ClickHouse's lexer for statement boundaries, including heredocs and
 // nested comments. Preserve the original bytes for checksums and execution.
 export const classifyMigration = Effect.fn("SQL.classifyMigration")(function* (
@@ -22,11 +50,55 @@ export const classifyMigration = Effect.fn("SQL.classifyMigration")(function* (
     t.type === TokenType.BareWord ? t.text.toUpperCase() : "",
   );
   if (
-    words.includes("SETTINGS") ||
+    (words.includes("SETTINGS") &&
+      !(
+        words[0] === "CREATE" &&
+        words[1] === "TABLE" &&
+        words.indexOf("SETTINGS") === words.length - 4 &&
+        words.at(-3) === "INDEX_GRANULARITY" &&
+        tokens.at(-2)?.text === "=" &&
+        tokens.at(-1)?.type === TokenType.Number
+      )) ||
     words.includes("ASYNC") ||
     words.join(" ").includes("ON CLUSTER")
   )
     return yield* Effect.fail("Unsupported migration settings or cluster");
+  // Consume the entire token sequence. Never admit a trailing ALTER clause.
+  const names = tokens.map((t) => t.text);
+  const validName = (i: number) => /^[a-z_]\w*$/i.test(names[i] ?? "");
+  if (
+    words[0] === "ALTER" &&
+    words[1] === "TABLE" &&
+    words[4] === "COLUMN" &&
+    validName(2) &&
+    validName(5)
+  ) {
+    if (
+      words[3] === "RENAME" &&
+      words[6] === "TO" &&
+      validName(7) &&
+      tokens.length === 8
+    )
+      return {
+        kind: "renameColumn",
+        target: names[2]!,
+        column: names[5]!,
+        to: names[7]!,
+      } as const;
+    if (words[3] === "DROP" && tokens.length === 6)
+      return {
+        kind: "dropColumn",
+        target: names[2]!,
+        column: names[5]!,
+      } as const;
+  }
+  if (
+    words[0] === "DROP" &&
+    words[1] === "VIEW" &&
+    validName(2) &&
+    tokens.length === 3
+  )
+    return { kind: "dropView", target: names[2]! } as const;
   if (words[0] === "INSERT" && words[1] === "INTO")
     return {
       kind: "insert",
@@ -38,7 +110,27 @@ export const classifyMigration = Effect.fn("SQL.classifyMigration")(function* (
       kind: "create",
       target: tokens[words[2] === "IF" ? 5 : 2]?.text ?? "",
     } as const;
-  return yield* Effect.fail("Only local CREATE TABLE and INSERT supported");
+  if (
+    words[0] === "ALTER" &&
+    words[1] === "TABLE" &&
+    words[3] === "ADD" &&
+    words[4] === "COLUMN"
+  )
+    return { kind: "addColumn", target: tokens[2]?.text ?? "" } as const;
+  if (
+    words[0] === "CREATE" &&
+    words[1] === "MATERIALIZED" &&
+    words[2] === "VIEW" &&
+    words[4] === "TO"
+  )
+    return {
+      kind: "view",
+      target: tokens[3]?.text ?? "",
+      destination: tokens[5]?.text ?? "",
+    } as const;
+  return yield* Effect.fail(
+    "Expected CREATE TABLE, ALTER TABLE ADD COLUMN, CREATE MATERIALIZED VIEW ... TO or literal INSERT",
+  );
 });
 
 // The WASM AST API does not support inline INSERT data. Restrict automatic

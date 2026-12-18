@@ -1,12 +1,19 @@
+import { gate } from "./backfill.ts";
+import { preflight } from "./deploy.ts";
 import { Database } from "@clickbox/core";
-import { validateReplay } from "./validate.ts";
+import { validateDeployment } from "./validate.ts";
 import * as Context from "effect/Context";
 import * as Layer from "effect/Layer";
 import * as Semaphore from "effect/Semaphore";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { type Event, plan, type Step } from "./plan.ts";
-import { load, type MigrationSteps } from "./source.ts";
+import {
+  InvalidMigration,
+  projectId,
+  load,
+  type MigrationSteps,
+} from "./source.ts";
 import { MigrationJournal } from "./journal.ts";
 
 export class ExecutionUncertain extends Schema.TaggedError<ExecutionUncertain>()(
@@ -48,12 +55,87 @@ const pendingSteps = Effect.fn("Migrator.plan")(function* (
   return yield* Effect.fromResult(plan(steps, yield* journal.read));
 });
 
+// An existing installation must be verified, not partly rebuilt before the
+// first collision. Only inspect objects still pending after a resumed apply.
+const checkBaseline = Effect.fn("Migrator.checkBaseline")(function* (
+  pending: MigrationSteps,
+) {
+  const baseline = pending.filter((step) =>
+    /^\d{14}_adopt\/migration\.sql(?:#\d+)?$/.test(step.path),
+  );
+  if (!baseline.length) return;
+  const db = yield* Database;
+  const tables = yield* Schema.decodeUnknownEffect(
+    Schema.Array(Schema.Struct({ name: Schema.String })),
+  )(
+    yield* db.rows(
+      "SELECT name FROM system.tables WHERE database = currentDatabase() AND is_temporary = 0",
+    ),
+  );
+  const existing = new Set(tables.map((t) => t.name));
+  for (const step of baseline) {
+    if (step.kind !== "create" && step.kind !== "view")
+      return yield* new InvalidMigration({
+        path: step.path,
+        reason: "An adoption baseline must contain only object definitions.",
+      });
+    if (existing.has(step.target))
+      return yield* new InvalidMigration({
+        path: step.path,
+        reason:
+          step.target +
+          " already exists. Verify this target with clickbox migrate adopt --apply before applying later migrations.",
+      });
+  }
+});
+
 // Replay the exact snapshot that was validated and fingerprinted by the mapper.
 export const applySteps = Effect.fn("Migrator.applySteps")(function* (
   steps: MigrationSteps,
 ) {
-  const journal = yield* MigrationJournal;
+  return yield* executePending(yield* pendingSteps(steps));
+});
+const applyLive = Effect.fn("Migrator.applyLive")(function* (
+  root: string,
+  steps: MigrationSteps,
+  id?: string,
+  confirm?: string,
+) {
   const pending = yield* pendingSteps(steps);
+  yield* checkBaseline(pending);
+  const token = yield* preflight(root, steps, pending, id);
+  if (token !== confirm)
+    return yield* new InvalidMigration({
+      path: "apply",
+      reason:
+        "Destructive changes require current approval. Review migrate plan then use --confirm <token>.",
+    });
+  // Check all descriptors before dispatch. Earlier DDL can invalidate a
+  // verified job, so refresh its fingerprint at each migration boundary.
+  yield* gate(root, id, steps, pending);
+  const completed: string[] = [];
+  let start = 0;
+  for (const [i, step] of pending.entries()) {
+    if (!step.requires || (i && pending[i - 1]!.digest === step.digest))
+      continue;
+    completed.push(...(yield* executePending(pending.slice(start, i))));
+    start = i;
+    const blocker = yield* gate(root, id, steps, [step]);
+    if (blocker)
+      return yield* new InvalidMigration({
+        path: blocker.path,
+        reason:
+          completed.length +
+          " statements applied. Waiting for verified backfill. Run clickbox backfill plan " +
+          blocker.job,
+      });
+  }
+  return completed.concat(yield* executePending(pending.slice(start)));
+});
+const executePending = Effect.fn("Migrator.executePending")(function* (
+  pending: MigrationSteps,
+) {
+  const journal = yield* MigrationJournal;
   if (!pending.length) return [];
   yield* journal.prepare;
   return yield* Effect.forEach(pending, (step) => execute(step), {
@@ -64,18 +146,77 @@ export const applySteps = Effect.fn("Migrator.applySteps")(function* (
 function makeMigrator(lock: Semaphore.Semaphore) {
   const run = <A, E, R>(
     root: string,
-    operation: (steps: MigrationSteps) => Effect.Effect<A, E, R>,
+    operation: (
+      steps: MigrationSteps,
+      views: Map<string, { source: string; destination: string }>,
+      id?: string,
+    ) => Effect.Effect<A, E, R>,
   ) =>
     lock.withPermits(1)(
       Effect.gen(function* () {
         const steps = yield* load(root);
-        yield* validateReplay(steps);
-        return yield* operation(steps);
-      }).pipe(Effect.provide(MigrationJournal.clickhouse)),
+        const views = yield* validateDeployment(steps);
+        const id = yield* projectId(root);
+        // A missing identity must never route a new-format project to an
+        // empty legacy journal and re-submit already acknowledged writes.
+        if (
+          !id &&
+          steps.some(
+            (step) =>
+              step.path.includes("/migration.sql") || step.path.includes("#"),
+          )
+        )
+          return yield* new InvalidMigration({
+            path: ".clickbox.json",
+            reason:
+              "Missing project ID. Restore the committed .clickbox.json before deploying.",
+          });
+        return yield* operation(steps, views, id).pipe(
+          Effect.provide(MigrationJournal.clickhouse(id)),
+        );
+      }),
     );
   return {
+    report: (root: string, preview = false) =>
+      run(root, (steps, views, id) =>
+        Effect.gen(function* () {
+          const pending = yield* pendingSteps(steps);
+          if (preview) yield* checkBaseline(pending);
+          const confirmation = preview
+            ? yield* preflight(root, steps, pending, id)
+            : undefined;
+          const applied = steps.length - pending.length;
+          return {
+            applied,
+            confirmation,
+            blocker: preview
+              ? yield* gate(root, id, steps, pending)
+              : undefined,
+            pending: pending.length,
+            statements: steps.map(({ path, kind, target, sql }, i) => {
+              const view = views.get(path);
+              return {
+                path,
+                kind,
+                target,
+                sql,
+                state: i < applied ? "applied" : "pending",
+                backfill:
+                  view && i >= applied
+                    ? {
+                        ...view,
+                        message:
+                          "Existing rows are not processed by this view. Review historical coverage before backfilling.",
+                      }
+                    : undefined,
+              };
+            }),
+          };
+        }),
+      ),
     inspect: (root: string) => run(root, pendingSteps),
-    apply: (root: string) => run(root, applySteps),
+    apply: (root: string, confirm?: string) =>
+      run(root, (steps, _views, id) => applyLive(root, steps, id, confirm)),
   };
 }
 export class Migrator extends Context.Service<
@@ -90,3 +231,5 @@ export const apply = (root: string) =>
   Effect.flatMap(Migrator, (m) => m.apply(root));
 export const inspect = (root: string) =>
   Effect.flatMap(Migrator, (m) => m.inspect(root));
+
+export { DivergentHistory, UnresolvedAttempt } from "./plan.ts";

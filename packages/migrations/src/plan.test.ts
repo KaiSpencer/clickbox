@@ -59,3 +59,47 @@ prop(
     );
   },
 );
+
+test("orders statement 10 after statement 9 and blocks edits to the remaining file", () => {
+  const steps = Array.from({ length: 12 }, (_, i) => ({
+    ...step,
+    path: "001/migration.sql#" + String(i + 1).padStart(8, "0"),
+  }));
+  const history = steps
+    .slice(0, 10)
+    .flatMap(({ path }) => [
+      { ...success, path },
+      { ...start, path },
+    ])
+    .reverse();
+  expect(Result.getOrThrow(plan(steps, history))).toEqual(steps.slice(10));
+  expect(
+    Result.isFailure(
+      plan(
+        steps.map((s) => ({ ...s, digest: "edited" })),
+        history,
+      ),
+    ),
+  ).toBe(true);
+});
+
+test("adoption acknowledges a whole baseline and rejects conflicting evidence", () => {
+  const path = "20261218090000_adopt";
+  const baseline = [1, 2].map((i) => ({
+    ...step,
+    path: path + "/migration.sql#" + i,
+  }));
+  const recorded: Event = { ...start, path, phase: "adopted" };
+  const later = { ...next, path: "20261218100000_more/migration.sql" };
+  expect(Result.getOrThrow(plan([...baseline, later], [recorded]))).toEqual([
+    later,
+  ]);
+  for (const events of [
+    [recorded, recorded],
+    [recorded, { ...start, path: baseline[0]!.path }],
+    [{ ...recorded, digest: "changed" }],
+  ])
+    expect(Result.isFailure(plan(baseline, events))).toBe(true);
+  expect(Result.isFailure(plan([later, ...baseline], [recorded]))).toBe(true);
+  expect(Result.isFailure(plan([], [recorded]))).toBe(true);
+});
