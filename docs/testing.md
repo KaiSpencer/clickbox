@@ -20,6 +20,51 @@ Use `nub run test` to invoke the workspace script. [Vitest](../vitest.config.ts)
 
 For a full verification run, use `nub run check` and `nub run test`. Compose starts or reuses the local server and waits for readiness. An explicit `CLICKBOX_E2E_URL` skips Compose. Use only a disposable server where the test account can create and drop databases. Test projects clear `CLICKBOX_URL` and supply a unique database explicitly when testing live analysis.
 
+## Running the example
+
+Run the examples from this checkout with [Nub](https://nubjs.com/) 0.11.4 and Node.js 24+ with npm.
+
+### Type-check without a server
+
+From the repository root, leave `CLICKBOX_URL` unset and run the following commands. Only enable TypeScript external code in trusted projects. The mapper executes local migrations without a filesystem sandbox.
+
+```sh
+nub install --frozen-lockfile
+nub run check:sql
+```
+
+Try changing `42n` to `42` in [the TypeScript example](../e2e/promise.ts) and run `nub run check:sql` again. TypeScript expects a `bigint` because [the query](../e2e/queries/get_events.sql) declares `workspaceId` as `UInt64`. Restore `42n` before continuing.
+
+### Run the query with Docker
+
+Start ClickHouse, apply the example migrations and run [the events query](../e2e/queries/get_events.sql).
+
+```sh
+docker compose -f e2e/compose.yaml up -d --wait
+(
+  export CLICKBOX_URL=http://default:clickbox@127.0.0.1:18123/clickbox_test
+  nub run clickbox migrate plan e2e/migrations
+  nub run clickbox migrate apply e2e/migrations
+  (cd e2e && nub promise.ts)
+)
+docker compose -f e2e/compose.yaml stop
+```
+
+The [example](../e2e/promise.ts) checks that workspace `42n` returns one event, `{ id: 2n, name: "failed" }`. It exits silently on success.
+
+### Supported cases
+
+- **Queries** support `SELECT` statements with table aliases, nonrecursive subquery CTEs, aliased derived tables, `INNER` and `LEFT` joins, equality filters joined with `AND`, grouping, ordering and [selected functions](../packages/analyzer/src/query.ts). Give projected parameters an explicit alias such as `{p:String} AS label`.
+- **Values** support UTF-8 strings, signed and unsigned 8/16/32/64-bit integers and `Float64`. Both 64-bit integer types map to `bigint`. Smaller integers and `Float64` map to `number`.
+- **Migrations** support simple, unqualified `MergeTree` and `Memory` tables and literal `INSERT VALUES` seeds. Use one writer and a disposable database. An unresolved migration attempt blocks replay.
+- **Schema changes** in saved migrations refresh the mapper. Restart TypeScript after adding files or changing a remote schema. Check against the target server in CI because runtime decoding cannot catch every schema difference.
+
+## Reproducing CI
+
+GitHub Actions runs three jobs in parallel on pull requests and pushes to `main`. The [required `CI` check](https://github.com/KaiSpencer/clickbox/rules/29905818) passes only when checks, unit and integration tests, and ClickHouse E2E tests all succeed.
+
+To reproduce a failed step, use Node 24 with `CLICKBOX_URL` and `CLICKBOX_E2E_URL` unset. Run `nub install --frozen-lockfile`, then run the command shown in the failed step. CI uses Ubuntu ARM64 because the Linux x64 chDB binary exceeds Nub 0.11.4’s 512 MiB extraction limit.
+
 ## Writing tests
 
 Use plain Vitest assertions for pure code and `@effect/vitest` for Effect programs. Use `it.effect` for scoped programs with test services and `it.live` for real timers and subprocesses. For suites with dependencies, provide a Layer. Use `excludeTestServices` when the layer needs live services and `buildPerTest` for mutable state. Let the test runner close scopes. Oxlint rejects manual Effect runners in tests.
