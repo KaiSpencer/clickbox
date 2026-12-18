@@ -51,6 +51,8 @@ Clickbox also uses your [SQL migrations](e2e/migrations) to check queries. If yo
 
 Try the [migration CLI walkthrough](docs/migrations.md#try-the-current-poc) to create a table, add a column and test a materialized view locally before deploying to a disposable server.
 
+Already have tables? [Adopt an existing database](docs/migrations.md#adopt-an-existing-database) to capture a SQL baseline, replay it locally and verify it before recording any history.
+
 ## Check SQL locally and in CI
 
 Run `clickbox check` to validate SQL against your migrations without starting a server or compiling TypeScript. A standalone project needs a `queries/` directory for SQL and a `migrations/` directory for the schema.

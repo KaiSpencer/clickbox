@@ -53,12 +53,48 @@ const pendingSteps = Effect.fn("Migrator.plan")(function* (
   return yield* Effect.fromResult(plan(steps, yield* journal.read));
 });
 
+// An existing installation must be verified, not partly rebuilt before the
+// first collision. Only inspect objects still pending after a resumed apply.
+const checkBaseline = Effect.fn("Migrator.checkBaseline")(function* (
+  pending: MigrationSteps,
+) {
+  const baseline = pending.filter((step) =>
+    /^\d{14}_adopt\/migration\.sql(?:#\d+)?$/.test(step.path),
+  );
+  if (!baseline.length) return;
+  const db = yield* Database;
+  const tables = yield* Schema.decodeUnknownEffect(
+    Schema.Array(Schema.Struct({ name: Schema.String })),
+  )(
+    yield* db.rows(
+      "SELECT name FROM system.tables WHERE database = currentDatabase() AND is_temporary = 0",
+    ),
+  );
+  const existing = new Set(tables.map((t) => t.name));
+  for (const step of baseline) {
+    if (step.kind !== "create" && step.kind !== "view")
+      return yield* new InvalidMigration({
+        path: step.path,
+        reason: "An adoption baseline must contain only object definitions.",
+      });
+    if (existing.has(step.target))
+      return yield* new InvalidMigration({
+        path: step.path,
+        reason:
+          step.target +
+          " already exists. Verify this target with clickbox migrate adopt --apply before applying later migrations.",
+      });
+  }
+});
+
 // Replay the exact snapshot that was validated and fingerprinted by the mapper.
 export const applySteps = Effect.fn("Migrator.applySteps")(function* (
   steps: MigrationSteps,
+  live = false,
 ) {
   const journal = yield* MigrationJournal;
   const pending = yield* pendingSteps(steps);
+  if (live) yield* checkBaseline(pending);
   if (!pending.length) return [];
   yield* journal.prepare;
   return yield* Effect.forEach(pending, (step) => execute(step), {
@@ -99,10 +135,11 @@ function makeMigrator(lock: Semaphore.Semaphore) {
       }),
     );
   return {
-    report: (root: string) =>
+    report: (root: string, preview = false) =>
       run(root, (steps, views) =>
         Effect.gen(function* () {
           const pending = yield* pendingSteps(steps);
+          if (preview) yield* checkBaseline(pending);
           const applied = steps.length - pending.length;
           return {
             applied,
@@ -129,7 +166,7 @@ function makeMigrator(lock: Semaphore.Semaphore) {
         }),
       ),
     inspect: (root: string) => run(root, pendingSteps),
-    apply: (root: string) => run(root, applySteps),
+    apply: (root: string) => run(root, (steps) => applySteps(steps, true)),
   };
 }
 export class Migrator extends Context.Service<

@@ -4,6 +4,7 @@
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
+    "./adopt": "./src/adopt.ts",
     "./source": "./src/source.ts",
     "./local": "./src/local.ts"
   },

@@ -32,6 +32,28 @@ The current runner accepts a restricted subset of local Memory and MergeTree tab
 
 New projects use `clickbox.migrations` scoped to the project UUID and current database. First apply needs permission to create the journal database and table. Existing POC projects without an identity retain their numbered single-statement layout and `_clickbox_migrations` history. Never replace a lost UUID with a freshly generated one.
 
+## Adopt an existing database
+
+Set `CLICKBOX_URL` to the existing database. In a fresh project, run the following command with the names you own. Omit all `--table` flags to export every visible application table and view in the selected database. Review the object list carefully because the server may hide objects from your account.
+
+```sh
+clickbox migrate adopt --table events --table totals --table country_counts
+```
+
+ClickBox reads metadata, orders tables before views and replays the exported DDL in disposable chDB. It writes one native SQL file per object under `schema/` alongside `migrations/`, a timestamped `_adopt/migration.sql` baseline and the project UUID. It refuses to overwrite a schema directory or existing migration history. No rows are copied and no target writes occur. Review the generated definitions for sensitive literals and environment-specific details before committing them.
+
+Use the same committed baseline and project ID in each environment. Keep schema changes paused while verifying the target.
+
+| Target | Command | Result |
+| --- | --- | --- |
+| Existing database matching the baseline | `clickbox migrate adopt --apply` | Verify the recorded objects and append one adoption event without running application DDL |
+| Empty database | `clickbox migrate apply` | Create the tables and views, then run later migrations |
+| Missing or mismatched objects | `clickbox migrate adopt --apply` | Stop before recording the baseline. Check the selected database and reconcile differences manually. |
+
+After recording, use `clickbox migrate status` and normal `clickbox migrate apply` for subsequent changes. If a baseline object already exists, regular plan and apply stop before creating other baseline objects. Unrelated objects stay outside the baseline. The runner reads the committed migration SQL. Editing the exported schema files alone has no effect on deployment yet.
+
+**Current limits.** Adoption supports a single selected database and the runner's supported table and view subset. Include both source and destination tables for each incremental view. Unsupported engines, external dependencies and ordinary views currently block export unless excluded by selecting specific objects. Local database qualifiers are removed so the target database can have a different name. Verification compares the server-rendered definitions conservatively, so formatting or version differences can require review even when schemas are equivalent.
+
 ## Target design
 
 The remaining sections describe the intended product, including work beyond the current CLI. Keep the single-writer constraint until cross-process coordination is tested. Multiple statements have no atomicity or exactly-once guarantee.
@@ -144,7 +166,7 @@ Only one migrator may run per target. Serialize calls within a runner and requir
 ## Implementation sequence
 
 1. **Runner, in progress.** The [server suite](../e2e/server.e2e.test.ts) exercises scaffolding, offline replay, a live plan, aggregate results, an empty second apply and blocked history edits. Add explicit recovery and broader deployment capabilities before using this on persistent targets.
-2. **Adoption.** Inspect selected objects, preserve dependencies and verify a baseline against a clean server and a second existing target. Fail closed on incomplete metadata or unowned writes.
+2. **Adoption, initial scope implemented.** The server suite covers selected tables and incremental views, a second existing installation, a mismatched target and a fresh deployment. Expand to external contracts and multi-database ownership before relaxing dependency checks.
 3. **Comparison.** Build normalized schema comparison and replay caching. Verify cold and warm plans agree. Cover drift, external contracts and changed view definitions in the [backfill planning milestone](backfills.md#delivery-milestones).
 4. **Generation.** Generate supported changes, replay the result and compare against the desired schema. Test rename ambiguity, stale approvals, application query impact and branch reconciliation before expanding automatic changes.
 5. **Operational work.** Add bounded, verified backfills and job dependencies before live cutovers. Require fault-injection coverage for interrupted batches and lost acknowledgements.

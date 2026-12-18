@@ -50,7 +50,15 @@ export const classifyMigration = Effect.fn("SQL.classifyMigration")(function* (
     t.type === TokenType.BareWord ? t.text.toUpperCase() : "",
   );
   if (
-    words.includes("SETTINGS") ||
+    (words.includes("SETTINGS") &&
+      !(
+        words[0] === "CREATE" &&
+        words[1] === "TABLE" &&
+        words.indexOf("SETTINGS") === words.length - 4 &&
+        words.at(-3) === "INDEX_GRANULARITY" &&
+        tokens.at(-2)?.text === "=" &&
+        tokens.at(-1)?.type === TokenType.Number
+      )) ||
     words.includes("ASYNC") ||
     words.join(" ").includes("ON CLUSTER")
   )

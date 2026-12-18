@@ -89,6 +89,125 @@ layer(Layer.mergeAll(Migrator.layer, NodeServices.layer, server), {
   excludeTestServices: true,
 })("ClickHouse Server", (it) => {
   it.effect(
+    "adopts selected objects without touching rows and recreates the pipeline elsewhere",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const temp = yield* fs.makeTempDirectoryScoped();
+        const dir = join(temp, "migrations");
+        const source = yield* database;
+        const clone = yield* database;
+        const drift = yield* database;
+        const second = yield* database;
+        const cli = (url: string, args: string[], failure?: RegExp) =>
+          run(
+            [
+              "node",
+              "../packages/cli/dist/index.js",
+              "migrate",
+              ...args,
+              dir,
+              "--json",
+            ],
+            url,
+            failure,
+          ).pipe(Effect.map((result) => result && JSON.parse(result.stdout)));
+        const setup = Effect.gen(function* () {
+          const db = yield* Database;
+          yield* db.command(
+            "CREATE TABLE events (id UInt32, country String) ENGINE=MergeTree ORDER BY id",
+          );
+          yield* db.command(
+            "CREATE TABLE totals (country String,n UInt64) ENGINE=Memory",
+          );
+          yield* db.command(
+            "CREATE MATERIALIZED VIEW counts TO totals AS SELECT country,count() AS n FROM events GROUP BY country",
+          );
+          yield* db.command("INSERT INTO events VALUES (1,'GB'),(2,'GB')");
+        });
+        const totals = Effect.flatMap(Database, (db) =>
+          db.rows(
+            "SELECT country,toUInt32(sum(n)) AS n FROM totals GROUP BY country",
+          ),
+        );
+        yield* setup.pipe(Effect.provide(source.db));
+        yield* setup.pipe(Effect.provide(second.db));
+        yield* setup.pipe(Effect.provide(drift.db));
+        yield* Effect.flatMap(Database, (db) =>
+          db.command("ALTER TABLE events ADD COLUMN extra String"),
+        ).pipe(Effect.provide(drift.db));
+        yield* Effect.flatMap(Database, (db) =>
+          db.command("CREATE VIEW unrelated AS SELECT 1"),
+        ).pipe(Effect.provide(source.db));
+        yield* cli(source.url, ["adopt"], /unrelated/);
+        yield* cli(
+          source.url,
+          ["adopt", "--table", "counts"],
+          /Include dependency/,
+        );
+        expect(yield* fs.readDirectory(temp)).toEqual([]);
+        const capture = yield* cli(source.url, [
+          "adopt",
+          "--table",
+          "events",
+          "--table",
+          "totals",
+          "--table",
+          "counts",
+        ]);
+        expect(capture.objects).toEqual(["events", "totals", "counts"]);
+        expect((yield* fs.readDirectory(join(temp, "schema"))).sort()).toEqual([
+          "counts.sql",
+          "events.sql",
+          "totals.sql",
+        ]);
+        const baseline = yield* fs.readFileString(join(dir, capture.baseline));
+        expect(baseline).not.toContain("INSERT");
+        expect(baseline).not.toContain("cb_");
+        expect((yield* cli(source.url, ["status"])).pending).toBe(3);
+        yield* cli(source.url, ["plan"], /adopt --apply/);
+        yield* cli(source.url, ["apply"], /adopt --apply/);
+        expect((yield* cli(second.url, ["adopt", "--apply"])).recorded).toBe(
+          true,
+        );
+        expect((yield* cli(second.url, ["apply"])).applied).toEqual([]);
+        expect(yield* totals.pipe(Effect.provide(second.db))).toEqual([
+          { country: "GB", n: 2 },
+        ]);
+        yield* cli(source.url, ["adopt"], /History already exists/);
+        yield* cli(
+          drift.url,
+          ["adopt", "--apply"],
+          /events: Live definition differs/,
+        );
+        expect((yield* cli(drift.url, ["status"])).applied).toBe(0);
+        yield* cli(clone.url, ["adopt", "--apply"], /Missing or invisible/);
+        for (let i = 0; i < 2; i++)
+          expect((yield* cli(source.url, ["adopt", "--apply"])).recorded).toBe(
+            true,
+          );
+        expect((yield* cli(source.url, ["apply"])).applied).toEqual([]);
+        expect(yield* totals.pipe(Effect.provide(source.db))).toEqual([
+          { country: "GB", n: 2 },
+        ]);
+        expect((yield* cli(clone.url, ["apply"])).applied).toHaveLength(3);
+        expect(yield* totals.pipe(Effect.provide(clone.db))).toEqual([]);
+        yield* Effect.flatMap(Database, (db) =>
+          db.command("INSERT INTO events VALUES (3,'DE')"),
+        ).pipe(Effect.provide(clone.db));
+        expect(yield* totals.pipe(Effect.provide(clone.db))).toEqual([
+          { country: "DE", n: 1 },
+        ]);
+        const change = yield* cli(source.url, ["create", "add_region"]);
+        yield* fs.writeFileString(
+          change.path,
+          "ALTER TABLE events ADD COLUMN region String",
+        );
+        expect((yield* cli(source.url, ["apply"])).applied).toHaveLength(1);
+        expect((yield* cli(source.url, ["status"])).applied).toBe(4);
+      }),
+  );
+  it.effect(
     "plans and applies a project-scoped aggregate pipeline without replaying history",
     () =>
       Effect.gen(function* () {

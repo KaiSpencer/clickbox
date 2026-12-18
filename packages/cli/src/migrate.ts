@@ -7,6 +7,7 @@ import {
   UnresolvedAttempt,
   ExecutionUncertain,
 } from "@clickbox/migrations";
+import { adopt } from "@clickbox/migrations/adopt";
 import { localAnalysis } from "@clickbox/migrations/local";
 import {
   initialize,
@@ -20,6 +21,8 @@ import { project } from "./discovery.ts";
 
 const usage = `Usage: clickbox migrate <command> [directory] [--json]
 
+  adopt           Export a baseline from CLICKBOX_URL [--table name ...]
+  adopt --apply   Verify and record the baseline without running its DDL
   init            Create a project ID in the migrations directory
   create <name>   Scaffold a timestamped migration.sql
   check           Replay SQL in disposable chDB without credentials
@@ -38,7 +41,7 @@ const live = Effect.fn("CLI.migrate")(function* (action: string, root: string) {
       text: paths.length ? "Applied\n" + paths.join("\n") : "Up to date",
     };
   }
-  const report = yield* runner.report(root);
+  const report = yield* runner.report(root, action === "plan");
   const summary = report.applied + " applied · " + report.pending + " pending";
   if (action === "status") {
     const statements = report.statements.map(({ path, state }) => ({
@@ -84,6 +87,8 @@ const execute = Effect.fn("CLI.execute")(function* (args: string[]) {
         args,
         allowPositionals: true,
         options: {
+          apply: { type: "boolean" },
+          table: { type: "string", multiple: true },
           json: { type: "boolean" },
           help: { type: "boolean", short: "h" },
         },
@@ -92,6 +97,11 @@ const execute = Effect.fn("CLI.execute")(function* (args: string[]) {
   });
   const [action, ...rest] = positionals;
   if (values.help || !action) return { text: usage, data: { usage } };
+  if (
+    (action !== "adopt" && (values.apply || values.table)) ||
+    (values.apply && values.table)
+  )
+    return yield* Effect.fail(new Error(usage));
   const name = action === "create" ? rest.shift() : undefined;
   if (rest.length > 1 || (action === "create" && !name))
     return yield* Effect.fail(new Error(usage));
@@ -127,7 +137,7 @@ const execute = Effect.fn("CLI.execute")(function* (args: string[]) {
       data: { replayed: steps.length },
     };
   }
-  if (!["apply", "plan", "status"].includes(action))
+  if (!["apply", "plan", "status", "adopt"].includes(action))
     return yield* Effect.fail(new Error(usage));
   if (!process.env.CLICKBOX_URL)
     return yield* Effect.fail(
@@ -137,6 +147,25 @@ const execute = Effect.fn("CLI.execute")(function* (args: string[]) {
           " or use clickbox migrate check offline.",
       ),
     );
+  if (action === "adopt") {
+    const data = yield* adopt(root, !!values.apply, values.table ?? []).pipe(
+      Effect.provide(Database.live),
+    );
+    return {
+      data,
+      text:
+        (data.recorded
+          ? "Verified and recorded "
+          : "Replayed in chDB and saved ") +
+        data.baseline +
+        "\n" +
+        data.objects.join(", ") +
+        (data.recorded
+          ? "\nNo application DDL executed."
+          : "\nDatabase unchanged. Review the SQL, then run clickbox migrate adopt --apply" +
+            (rest[0] ? " " + rest[0] : "")),
+    };
+  }
   return yield* live(action, root).pipe(
     Effect.provide([Migrator.layer, Database.live]),
   );

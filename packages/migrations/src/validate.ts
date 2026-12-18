@@ -59,6 +59,7 @@ function simpleNodes(value: unknown, alter = false): boolean {
       "CreateQuery",
       "Identifier",
       "Storage",
+      "SetQuery",
       "Columns definition",
       "ColumnDeclaration",
       "DataType",
@@ -143,6 +144,9 @@ const incrementalView = Schema.is(
 const viewNodes = new Set([
   "CreateQuery",
   "ViewTargets",
+  "Columns definition",
+  "ColumnDeclaration",
+  "DataType",
   "SelectWithUnionQuery",
   "ExpressionList",
   "SelectQuery",
