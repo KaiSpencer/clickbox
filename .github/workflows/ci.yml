@@ -13,9 +13,10 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  # Linux x64 libchdb exceeds the 512 MiB per-file limit in Nub 0.11.4.
   checks:
     name: Checks
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 10
     steps:
       - &checkout
@@ -37,7 +38,7 @@ jobs:
 
   tests:
     name: Tests
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 10
     steps:
       - *checkout
@@ -48,7 +49,7 @@ jobs:
 
   e2e:
     name: E2E
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 15
     steps:
       - *checkout
