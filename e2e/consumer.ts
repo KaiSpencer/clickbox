@@ -36,7 +36,6 @@ try {
     rows,
   );
   assert.deepEqual(await getEvents.run(client, { workspaceId: 0n }), []);
-  console.log("Promise and Effect:", rows);
 } finally {
   await client.close();
 }

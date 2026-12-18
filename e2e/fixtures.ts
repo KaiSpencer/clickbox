@@ -45,6 +45,7 @@ export const run = Effect.fn("Fixture.run")(function* (
     return yield* Effect.fail(
       new Error("Expected compiler diagnostic " + failure),
     );
+  return result.success;
 });
 
 export const build = Effect.gen(function* () {

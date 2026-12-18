@@ -1,125 +1,169 @@
-// Stage the two private runtime packages as ordinary Node ESM tarballs.
-// Use locally installed dependency sources so this test never hits a registry.
-import { execFileSync } from "node:child_process";
-import { createRequire } from "node:module";
-import {
-  lstatSync,
-  mkdirSync,
-  readFileSync,
-  writeFileSync,
-  realpathSync,
-  existsSync,
-} from "node:fs";
 import { join } from "node:path";
-import { build } from "rolldown";
-import { sqlPlugin } from "@clickbox/mapper/plugin";
-import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { checkExports, checkInstall } from "./packaging/checks.ts";
+import {
+  globSync,
+  mkdirSync,
+  cpSync,
+  realpathSync,
+  readFileSync,
+} from "node:fs";
+import { pack, root, npm, json, manifest } from "./packaging/pack.ts";
 
-const root = join(import.meta.dirname, "..");
 const temp = process.argv[2]!;
-function run(cwd: string, cmd: string, ...args: string[]) {
-  return execFileSync(cmd, args, {
-    cwd,
-    encoding: "utf8",
-    timeout: 30000,
-  }).trim();
-}
-const npm = (cwd: string, ...args: string[]) =>
-  run(
-    cwd,
-    "npm",
-    "--offline",
-    "--ignore-scripts",
-    "--no-fund",
-    "--no-audit",
-    ...args,
-  );
-const version = "0.0.0-test";
-const compiler = join(root, "node_modules/.bin/tsc");
-run(
-  root,
-  compiler,
-  "--ignoreConfig",
-  "--types",
-  "node",
-  "--module",
-  "preserve",
-  "--target",
-  "esnext",
-  "--strict",
-  "--skipLibCheck",
-  "--declaration",
-  "--rewriteRelativeImportExtensions",
-  "--rootDir",
-  "packages",
-  "--outDir",
-  temp,
-  "packages/clickbox/src/index.ts",
-  "packages/effect/src/index.ts",
+const url = process.env.CLICKBOX_URL;
+for (const key of [
+  "CLICKBOX_URL",
+  "CLICKBOX_E2E_URL",
+  "NODE_PATH",
+  "NODE_OPTIONS",
+  "CLICKBOX_TRACE_DIR",
+])
+  delete process.env[key];
+if (realpathSync(temp).startsWith(realpathSync(root) + "/"))
+  throw Error("Expected a temporary directory outside the workspace");
+console.log(
+  "Node",
+  process.version,
+  "TypeScript",
+  manifest(root).devDependencies.typescript,
+  "Rolldown",
+  manifest(import.meta.dirname).devDependencies.rolldown,
 );
-function pack(pkg: string) {
-  const dir = join(temp, pkg);
-  const manifest = JSON.parse(
-    readFileSync(join(root, "packages", pkg, "package.json"), "utf8"),
-  );
-  if (typeof manifest.exports === "string")
-    manifest.exports = { ".": manifest.exports };
-  for (const [key, path] of Object.entries<string>(manifest.exports)) {
-    manifest.exports[key] = path.replace(/\.ts$/, ".js");
-  }
-  if (manifest.dependencies.clickbox === "workspace:*")
-    manifest.dependencies.clickbox = version;
-  writeFileSync(
-    join(dir, "package.json"),
-    JSON.stringify({ ...manifest, version }),
-  );
-  return join(dir, npm(dir, "pack", "--silent"));
-}
-const runtime = pack("clickbox");
-const adapter = pack("effect");
-function dependency(name: string, base = root) {
-  const paths =
-    createRequire(join(base, "package.json")).resolve.paths(name) ?? [];
-  const dir = paths
-    .map((path) => join(path, name))
-    .find((path) => existsSync(join(path, "package.json")));
-  if (!dir) throw Error("Missing " + name);
-  return realpathSync(dir);
-}
-const rowbinary = dependency(
-  "@clickhouse/rowbinary",
-  join(root, "packages/clickbox"),
-);
-const deps = [
-  rowbinary,
-  dependency("@clickhouse/datatype-parser", rowbinary),
-  dependency("@clickhouse/client", import.meta.dirname),
-];
-for (const entry of ["promise", "consumer"]) {
-  const dir = join(temp, entry);
+console.time("pack");
+const overrides = pack(temp);
+console.timeEnd("pack");
+const { dependencies, devDependencies } = manifest(import.meta.dirname);
+const tools = manifest(root).devDependencies;
+for (const app of ["promise", "consumer", "production"]) {
+  const dir = join(temp, app);
   mkdirSync(dir);
-  writeFileSync(join(dir, "package.json"), '{"private":true,"type":"module"}');
+  const runtime = {
+    clickbox: overrides.clickbox,
+    "@clickhouse/client": dependencies["@clickhouse/client"],
+  };
+  const production = app === "production";
+  json(join(dir, "package.json"), {
+    private: true,
+    type: "module",
+    dependencies:
+      app === "consumer"
+        ? {
+            ...runtime,
+            "@clickbox/effect": overrides["@clickbox/effect"],
+            effect: dependencies.effect,
+          }
+        : runtime,
+    ...(!production && {
+      devDependencies: {
+        "@clickbox/mapper": overrides["@clickbox/mapper"],
+        typescript: tools.typescript,
+        "@types/node": tools["@types/node"],
+        rolldown: devDependencies.rolldown,
+      },
+      overrides,
+    }),
+  });
+  console.time(app);
   npm(
     dir,
     "install",
-    // Link third-party directories without repacking Effect. The Clickbox
-    // packages are tarballs, so npm still extracts them into the project.
-    entry === "promise" ? "--install-links" : "--no-install-links",
-    runtime,
-    ...deps,
-    ...(entry === "promise" ? [] : [adapter, dependency("effect")]),
+    ...(app === "promise" ? [] : ["--prefer-offline"]),
+    ...(production ? ["--omit=dev"] : []),
   );
-  assert(lstatSync(join(dir, "node_modules/clickbox")).isDirectory());
-  if (entry === "promise")
-    assert(!existsSync(join(dir, "node_modules/effect")));
-  else
-    assert(lstatSync(join(dir, "node_modules/@clickbox/effect")).isDirectory());
-  await build({
-    input: join(import.meta.dirname, entry + ".ts"),
-    platform: "node",
-    plugins: [sqlPlugin],
-    external: ["clickbox", "@clickhouse/client", "@clickbox/effect", "effect"],
-    output: { file: join(dir, "app.js"), format: "esm" },
+  console.timeEnd(app);
+
+  checkInstall(dir, app);
+  const execute = (cmd: string, args: string[], runtime = false) =>
+    execFileSync(cmd, args, {
+      cwd: dir,
+      stdio: "inherit",
+      env: runtime ? { ...process.env, CLICKBOX_URL: url } : process.env,
+      timeout: 30000,
+    });
+  const node = (args: string[], runtime = false) =>
+    execute(process.execPath, args, runtime);
+  if (production) {
+    const dev = join(temp, "promise/node_modules");
+    execute(join(dev, ".bin/tsc"), [
+      "--ignoreConfig",
+      "--module",
+      "nodenext",
+      "--types",
+      "node",
+      "--typeRoots",
+      join(dev, "@types"),
+      "--strict",
+      "--target",
+      "esnext",
+      "--noEmit",
+      ...globSync("node_modules/clickbox/**/*.d.ts", { cwd: dir }),
+    ]);
+    cpSync(join(temp, "promise/out"), join(dir, "out"), { recursive: true });
+    console.time("deployment");
+    node(["out/promise.mjs"], true);
+    console.timeEnd("deployment");
+    continue;
+  }
+  for (const name of Object.keys(overrides)) {
+    if (
+      name === "@clickhouse/wasm-parser" ||
+      (app === "promise" && name === "@clickbox/effect")
+    )
+      continue;
+    checkExports(dir, name);
+  }
+  const contracts =
+    app === "promise"
+      ? ["contracts.ts"]
+      : ["contracts.ts", "effect-contracts.ts"];
+  for (const file of [
+    "build.ts",
+    "packaging/boundary.ts",
+    "queries",
+    "migrations",
+    "without-effect.ts",
+    app + ".ts",
+    ...contracts,
+  ])
+    cpSync(join(import.meta.dirname, file), join(dir, file), {
+      recursive: true,
+    });
+  json(join(dir, "tsconfig.json"), {
+    compilerOptions: {
+      target: "ESNext",
+      module: "Preserve",
+      allowImportingTsExtensions: true,
+      types: ["node"],
+      strict: true,
+      noUncheckedIndexedAccess: true,
+      skipLibCheck: true,
+      noEmit: true,
+    },
+    contentMappers: JSON.parse(
+      readFileSync(join(import.meta.dirname, "tsconfig.json"), "utf8"),
+    ).contentMappers,
+    include: [app + ".ts", ...contracts, "queries/**/*.sql"],
   });
-  run(dir, process.execPath, "app.js");
+  console.time(app + " bundle");
+  node(["build.ts", "out", app]);
+  console.timeEnd(app + " bundle");
+  console.time(app + " compile");
+  execute(join(dir, "node_modules/.bin/tsc"), [
+    "--runExternalCode",
+    "--noEmit",
+  ]);
+  console.timeEnd(app + " compile");
+  console.time(app + " runtime");
+  node(
+    [
+      ...(app === "promise" ? ["--import", "./without-effect.ts"] : []),
+      "--import",
+      "@clickbox/mapper/register",
+      app + ".ts",
+    ],
+    true,
+  );
+  node(["out/" + app + ".mjs"], true);
+  console.timeEnd(app + " runtime");
 }

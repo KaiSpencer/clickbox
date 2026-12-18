@@ -322,6 +322,20 @@ layer(Layer.mergeAll(Migrator.layer, NodeServices.layer, server), {
       }),
   );
   it.effect(
+    "verifies isolated packed consumers and production deployment",
+    () =>
+      Effect.gen(function* () {
+        const { url, db } = yield* database;
+        yield* apply(migrations).pipe(Effect.provide(db));
+        const fs = yield* FileSystem.FileSystem;
+        const temp = yield* fs.makeTempDirectoryScoped();
+        const result = yield* run(["node", "installed.ts", temp], url);
+        console.log(result?.stdout);
+      }),
+    180000,
+  );
+
+  it.effect(
     "runs the bundled Promise and preload consumers after CLI migrations",
     () =>
       Effect.gen(function* () {
@@ -350,9 +364,7 @@ layer(Layer.mergeAll(Migrator.layer, NodeServices.layer, server), {
           ],
           url,
         );
-        const fs = yield* FileSystem.FileSystem;
-        const temp = yield* fs.makeTempDirectoryScoped();
-        yield* run(["node", "installed.ts", temp], url);
+
         yield* run(["nub", "consumer.ts"], url);
         yield* run(
           ["node", "--import", "@clickbox/mapper/register", "consumer.ts"],

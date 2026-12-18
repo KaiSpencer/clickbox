@@ -1,10 +1,11 @@
+// Load the test API before the client so Vitest finds the suite on Node 24.
+import { expect, it } from "@effect/vitest";
 import { createServer } from "node:http";
 import { once } from "node:events";
 import { createClient, type WarnLogParams } from "@clickhouse/client";
 import { Deferred, Effect, Fiber, Stream } from "effect";
 import { ClickHouse } from "@clickbox/effect";
 import { query } from "clickbox";
-import { expect, it } from "@effect/vitest";
 
 it.live(
   "interrupting an Effect stream closes the HTTP response after the first row",
