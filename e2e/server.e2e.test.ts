@@ -95,6 +95,15 @@ layer(Layer.mergeAll(Migrator.layer, NodeServices.layer, server), {
         const restricted = new URL(url);
         restricted.username = "cb_reader";
         yield* run(check, restricted.href);
+        yield* run(
+          [
+            "node",
+            "--import",
+            "@clickbox/mapper/register",
+            "rejected-write.ts",
+          ],
+          restricted.href,
+        );
         const reader = yield* connect(restricted.href);
         const denied = yield* Effect.flip(
           Effect.gen(function* () {

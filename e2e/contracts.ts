@@ -139,3 +139,17 @@ export type Summary = Assert<
     Promise<{ label: string; total: bigint; mean: number; signed_id: bigint }[]>
   >
 >;
+
+import insertEvent, {
+  type Params as InsertParams,
+} from "./commands/insert-event.sql";
+type EventInput = { id: bigint; workspaceId: bigint; name: string };
+export type InsertContract = [
+  Assert<Equal<InsertParams, EventInput>>,
+  Assert<Equal<typeof insertEvent, import("clickbox").Command<EventInput>>>,
+  Assert<Equal<ReturnType<typeof insertEvent.execute>, Promise<void>>>,
+];
+// @ts-expect-error missing name
+insertEvent.execute(client, { id: 1n, workspaceId: 42n });
+// @ts-expect-error writes have no rows
+insertEvent.run(client, {});

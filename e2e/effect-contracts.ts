@@ -30,3 +30,18 @@ export type SchemaRowCheck = Assert<
 export type SchemaParamsCheck = Assert<
   Equal<Description["Params"]["Type"], Readonly<Params>>
 >;
+
+import insertEvent, {
+  type Params as InsertParams,
+} from "./commands/insert-event.sql";
+declare const event: InsertParams;
+const write = db.execute(insertEvent, event);
+export type WriteContract = Assert<
+  Equal<typeof write, Effect.Effect<void, QueryError>>
+>;
+// @ts-expect-error UInt64 needs bigint
+db.execute(insertEvent, { id: 1, workspaceId: 42n, name: "sent" });
+// @ts-expect-error reads cannot be executed as commands
+db.execute(getEvents, { workspaceId: 42n });
+// @ts-expect-error writes cannot be queried
+db.query(insertEvent, event);

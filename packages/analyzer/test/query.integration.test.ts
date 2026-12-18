@@ -123,3 +123,64 @@ test.each([
 ])("rejects unsupported aggregate syntax: %s", (sql) => {
   expect(() => inspect(sql)).toThrow();
 });
+
+it.effect(
+  "only describes the INSERT target and rejects generated columns",
+  () =>
+    Effect.gen(function* () {
+      const calls: string[] = [];
+      const check = (sql: string) =>
+        analyze(sql).pipe(
+          Effect.provideService(AnalysisEngine, {
+            rows: (query) => {
+              calls.push(query);
+              return Effect.succeed(
+                ["", "DEFAULT", "ALIAS", "MATERIALIZED"].map(
+                  (default_type, i) => ({
+                    name: "c" + i,
+                    default_type,
+                    type: "UInt64",
+                  }),
+                ),
+              );
+            },
+          }),
+        );
+      const result = yield* check(
+        "-- {fake:String}\ninsert into t (c1,c0) SELECT {id:UInt64},{id:UInt64};",
+      );
+      expect(result.params).toEqual({ id: "UInt64" });
+      for (const column of ["c2", "c3"]) {
+        const failure = yield* Effect.flip(
+          check("INSERT INTO t (" + column + ") SELECT {id:UInt64}"),
+        );
+        expect(failure._tag).toBe("InvalidQuery");
+      }
+      expect(calls).toEqual(Array(3).fill("DESCRIBE TABLE `t`"));
+    }),
+);
+
+test.each([
+  "events SELECT {id:UInt64}",
+  "db.events (id) SELECT {id:UInt64}",
+  "events (id,id) SELECT {a:UInt64},{b:UInt64}",
+  "events (id,name) SELECT {id:UInt64}",
+  "events (id) SELECT {id:UInt64},{b:String}",
+  "events (id,name) SELECT {id:UInt64},{id:String}",
+  "events (id) SELECT 42",
+  "events (id) SELECT {id:UInt64} FROM events",
+  "events (id) SELECT {id:UInt64} WHERE 0",
+  "events (id) SELECT {id:UInt64} UNION ALL SELECT {id:UInt64}",
+  "events (id) SELECT {id:UInt64} AS x",
+  "events (id) SELECT toUInt64({id:UInt64})",
+  "events (id) SETTINGS async_insert=1 SELECT {id:UInt64}",
+  "events (id) SELECT {id:UInt64} SETTINGS max_threads=1",
+  "events (id) VALUES ({id:UInt64})",
+  "events (id) SELECT {id:UInt128}",
+  "events (id) SELECT ({id:UInt64},{id:UInt64})",
+  "events (id) SELECT {id:UInt64}; DELETE FROM events",
+  "events (id) SELECT id FROM events",
+  "events (id) FORMAT JSONEachRow",
+])("rejects unsupported INSERT INTO %s", (tail) => {
+  expect(() => inspect("INSERT INTO " + tail)).toThrow();
+});

@@ -121,6 +121,7 @@ for (const app of ["promise", "consumer", "production"]) {
     "build.ts",
     "packaging/boundary.ts",
     "queries",
+    "commands",
     "migrations",
     "without-effect.ts",
     app + ".ts",

@@ -79,6 +79,8 @@ export const verifyReplay = Effect.gen(function* () {
 
 export const checkRejections = (url?: string) =>
   run([...check, "-p", "tsconfig.rejections.json"], url, [
+    /insert-type\.sql\(1,1\).*clickbox1.*events.id expects UInt64/,
+    /insert-column\.sql\(1,1\).*clickbox1.*Unknown INSERT column events.missing/,
     /arity\.sql\(1,1\).*clickbox1.*NUMBER_OF_ARGUMENTS_DOESNT_MATCH/,
     /nested\.sql\(1,1\).*clickbox1.*ILLEGAL_AGGREGATION/,
     /unaliased\.sql\(1,1\).*clickbox1.*Give the aggregate count a stable name with AS/,

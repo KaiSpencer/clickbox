@@ -1,4 +1,6 @@
-import { expect, test } from "vitest";
+import { expect, test, vi } from "vitest";
+import type { ClickHouseClient } from "@clickhouse/client";
+import { command, query } from "./index.ts";
 import { definition, typeOf } from "./sql.ts";
 import { decodeRows } from "./rows.ts";
 
@@ -85,8 +87,6 @@ test("String accepts UTF-8 text and rejects binary data without replacement", as
   expect(definition("String").accepts("\ud800")).toBe(false);
 });
 
-import { query } from "./index.ts";
-import type { ClickHouseClient } from "@clickhouse/client";
 test("keeps transport, unsupported types and malformed data distinct", async () => {
   const q = query("SELECT id FROM t", {});
   for (const [chunk, expected] of [
@@ -117,4 +117,30 @@ test("enforces signed, unsigned and floating point binding ranges", () => {
   expect(definition("Int64").accepts(2n ** 63n)).toBe(false);
   expect(definition("Float64").accepts(1.5)).toBe(true);
   expect(definition("Float64").accepts(Infinity)).toBe(false);
+});
+
+test("commands validate before dispatch and never retry an uncertain write", async () => {
+  const insert = command("INSERT INTO t (id) SELECT {id:UInt64}", {
+    id: "UInt64",
+  });
+  const send = vi.fn().mockRejectedValue(Error("connection lost"));
+  const client = { command: send } as unknown as ClickHouseClient;
+  for (const input of [
+    {} as Record<string, never>,
+    { id: 1 },
+    { id: "1" },
+    { id: -1n },
+    { id: 2n ** 64n },
+  ] as const)
+    await expect(insert.execute(client, input)).rejects.toMatchObject({
+      _tag: "InvalidParameter",
+    });
+  await expect(
+    insert.execute(client, { id: 1n }, AbortSignal.abort()),
+  ).rejects.toMatchObject({ name: "AbortError" });
+  expect(send).not.toHaveBeenCalled();
+  await expect(insert.execute(client, { id: 1n })).rejects.toMatchObject({
+    _tag: "TransportError",
+  });
+  expect(send).toHaveBeenCalledTimes(1);
 });

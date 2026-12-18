@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import { createClient } from "@clickhouse/client";
 import { ClickHouse } from "@clickbox/effect";
 import { Effect, Stream, Schema } from "effect";
+import insertEvent from "./commands/insert-event.sql";
+import count from "./queries/count-events.sql";
 import getEvents from "./queries/get_events.sql";
 
 const client = createClient({ url: process.env.CLICKBOX_URL! });
@@ -16,6 +18,17 @@ try {
   assert.deepEqual(await Array.fromAsync(getEvents.stream(client, args)), rows);
   const program = Effect.gen(function* () {
     const db = yield* ClickHouse;
+    const workspace = { workspaceId: 101n };
+    const [before] = yield* db.query(count, workspace);
+    const event = { ...workspace, id: 9007199254740993n, name: "queued" };
+    const invalid = yield* Effect.flip(
+      db.execute(insertEvent, { ...event, id: -1n }),
+    );
+    assert.equal(invalid._tag, "InvalidParameter");
+    yield* db.execute(insertEvent, event);
+    assert.deepEqual(yield* db.query(count, workspace), [
+      { total: before!.total + 1n },
+    ]);
     const { Row, Params } = yield* db.describe(getEvents);
     assert(Schema.is(Params)(args));
     assert(!Schema.is(Params)({ workspaceId: -1n }));

@@ -12,6 +12,7 @@
     "consumer.ts",
     "contracts.ts",
     "promise.ts",
+    "rejected-write.ts",
     "effect-contracts.ts",
     "queries/**/*.sql"
   ]

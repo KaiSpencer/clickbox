@@ -68,22 +68,67 @@ const scalars = [
   "toFloat64",
   "toUInt32",
 ];
+function singleSelect(tree: unknown) {
+  const root = node(
+    tree,
+    "SelectWithUnionQuery",
+    "union_mode",
+    "list_of_selects",
+    "is_outfile_append",
+    "is_outfile_truncate",
+    "is_into_outfile_with_stdout",
+  );
+  if (
+    root.is_outfile_append ||
+    root.is_outfile_truncate ||
+    root.is_into_outfile_with_stdout
+  )
+    throw Error("Unsupported output");
+  return single(root.list_of_selects);
+}
+
+function parameter(params: Fields, value: unknown, projection = false) {
+  const p = node(
+    value,
+    "QueryParameter",
+    "name",
+    "param_type",
+    ...(projection ? ["alias"] : []),
+  );
+  const key = name(p.name),
+    type = name(p.param_type);
+  if (key === "__proto__") throw Error("Invalid parameter name");
+  typeOf(type);
+  if (params[key] && params[key] !== type)
+    throw Error("Conflicting parameter " + key);
+  params[key] = type;
+  return type;
+}
+
 export function inspectQuery(sql: string, tree: unknown) {
   const params: Fields = Object.create(null);
-  function parameter(value: unknown, projection = false) {
-    const p = node(
-      value,
-      "QueryParameter",
-      "name",
-      "param_type",
-      ...(projection ? ["alias"] : []),
+  const text = withoutTerminator(sql);
+  if (kind(tree) === "InsertQuery") {
+    const insert = node(tree, "InsertQuery", "table", "columns", "select");
+    const table = name(node(insert.table, "Identifier", "name").name);
+    if (!/^[a-z_]\w*$/i.test(table))
+      throw Error("Expected a simple local table name");
+    if (!insert.columns) throw Error("Specify INSERT columns explicitly");
+    const columns = children(insert.columns).map((c) =>
+      name(node(c, "Identifier", "name").name),
     );
-    const key = name(p.name),
-      type = name(p.param_type);
-    typeOf(type);
-    if (params[key] && params[key] !== type)
-      throw Error("Conflicting parameter " + key);
-    params[key] = type;
+    if (new Set(columns).size !== columns.length)
+      throw Error("Duplicate INSERT column");
+    // Only a projection of parameters can supply the single row.
+    const select = node(singleSelect(insert.select), "SelectQuery", "select");
+    const values = children(select.select);
+    if (values.length !== columns.length)
+      throw Error("Expected one SELECT parameter per INSERT column");
+    const bindings = columns.map((column, i) => ({
+      column,
+      type: parameter(params, values[i]),
+    }));
+    return { text, params, table, bindings };
   }
   function expression(value: unknown, projection = false) {
     const alias =
@@ -109,7 +154,7 @@ export function inspectQuery(sql: string, tree: unknown) {
       case "QueryParameter":
         if (!alias)
           throw Error("Give the projected parameter a stable name with AS");
-        parameter(value, true);
+        parameter(params, value, true);
         return;
       case "Function": {
         const fn = node(
@@ -157,7 +202,7 @@ export function inspectQuery(sql: string, tree: unknown) {
     const reversed = kind(args[0]) === "QueryParameter";
     identifier(args[reversed ? 1 : 0]);
     if (join) identifier(args[1]);
-    else parameter(args[reversed ? 0 : 1]);
+    else parameter(params, args[reversed ? 0 : 1]);
   }
   function subquery(value: unknown, derived = false) {
     const s = node(
@@ -172,23 +217,8 @@ export function inspectQuery(sql: string, tree: unknown) {
     statement(s.children[0]);
   }
   function statement(tree: unknown) {
-    const root = node(
-      tree,
-      "SelectWithUnionQuery",
-      "union_mode",
-      "list_of_selects",
-      "is_outfile_append",
-      "is_outfile_truncate",
-      "is_into_outfile_with_stdout",
-    );
-    if (
-      root.is_outfile_append ||
-      root.is_outfile_truncate ||
-      root.is_into_outfile_with_stdout
-    )
-      throw Error("Unsupported output");
     const select = node(
-      single(root.list_of_selects),
+      singleSelect(tree),
       "SelectQuery",
       "select",
       "tables",
@@ -262,5 +292,5 @@ export function inspectQuery(sql: string, tree: unknown) {
         );
   }
   statement(tree);
-  return { text: withoutTerminator(sql), params };
+  return { text, params };
 }

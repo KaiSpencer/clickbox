@@ -9,6 +9,7 @@
 <p align="center">
   <a href="e2e/promise.ts">View the example</a> ·
   <a href="docs/testing.md#counting-events">Counting events</a> ·
+  <a href="docs/testing.md#adding-an-event">Adding an event</a> ·
   <a href="e2e/queries/event_summary.sql">Joins and aggregates</a> ·
   <a href="docs/editor.md">Editor setup</a>
 </p>

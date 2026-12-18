@@ -271,6 +271,12 @@ test("clickbox lsp serves cursor-aware SQL against a changing offline project", 
     );
     expect(await format("SELECT name FROM events -- keep")).toEqual([]);
     expect(await format("INSERT INTO events VALUES (1,2,'test')")).toEqual([]);
+    await edit("INSERT INTO events (id) SELECT {id:String}");
+    await expect
+      .poll(() => reports.get(version)?.[0]?.message)
+      .toContain("events.id expects UInt64");
+    await edit("INSERT INTO events (id) SELECT {id:UInt64}");
+    await expect.poll(() => reports.get(version)).toEqual([]);
     await edit("SELECT missing FROM events");
     await expect
       .poll(() => reports.get(version)?.[0]?.message)
