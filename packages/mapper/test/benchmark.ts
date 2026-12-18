@@ -8,7 +8,7 @@ import {
   openProject,
   engineFor,
   closeProject,
-} from "../src/project.ts";
+} from "@clickbox/analyzer/project";
 import { baseline, stats, ms } from "../../../tests/perf/metrics.ts";
 
 delete process.env.CLICKBOX_URL;

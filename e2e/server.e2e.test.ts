@@ -331,7 +331,7 @@ layer(Layer.mergeAll(Migrator.layer, NodeServices.layer, server), {
         yield* run(
           [
             "node",
-            "../packages/cli/src/index.ts",
+            "../packages/cli/dist/index.js",
             "migrate",
             "apply",
             "migrations",

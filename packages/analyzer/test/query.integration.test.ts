@@ -71,3 +71,21 @@ test("preserves UTF-8 and literal semicolons, removing only the terminator", () 
     params: { p: "String" },
   });
 });
+
+test("collects parameters across scoped SELECTs and rejects unsafe nested clauses", () => {
+  expect(
+    inspect(
+      "WITH x AS (SELECT id FROM events WHERE id={id:UInt64}) SELECT x.id, lower(e.name) AS label FROM x LEFT JOIN events e ON x.id=e.id WHERE e.name={name:String}",
+    ).params,
+  ).toEqual({ id: "UInt64", name: "String" });
+  for (const sql of [
+    "WITH x AS (SELECT sleep(id) FROM events) SELECT * FROM x",
+    "WITH x AS (SELECT id FROM events WHERE id={id:UInt64}) SELECT id FROM x WHERE id={id:String}",
+    "SELECT * FROM events JOIN url('https://example.com') AS y ON events.id=y.id",
+    "SELECT * FROM (SELECT * FROM events SETTINGS max_threads=2) AS t",
+    "SELECT lower({p:String}) FROM events",
+    "SELECT sum(sleep(id)) FROM events",
+    "SELECT * FROM events CROSS JOIN boundaries",
+  ])
+    expect(() => inspect(sql), sql).toThrow();
+});

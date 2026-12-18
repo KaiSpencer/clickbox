@@ -5,7 +5,7 @@ import {
   type Token,
   TokenType,
 } from "@clickhouse/lexer";
-import { Effect } from "effect";
+import * as Effect from "effect/Effect";
 
 // Use ClickHouse's lexer for statement boundaries, including heredocs and
 // nested comments. Preserve the original bytes for checksums and execution.
@@ -105,6 +105,46 @@ export const editorTokens = (sql: string) =>
           begin: t.begin,
           end: t.end,
           word: t.type === TokenType.BareWord,
+          number: t.type === TokenType.Number,
         })),
     ),
   );
+
+// ClickHouse's formatter drops comments. Refuse edits that would lose them.
+export const hasComments = (sql: string) =>
+  Effect.tryPromise(() => tokenize(sql)).pipe(
+    Effect.map((tokens) => tokens.some((t) => t.type === TokenType.Comment)),
+  );
+
+// Only the outer projection defines the imported row. Skip CTEs, nested
+// SELECTs and function arguments, keeping the original UTF-8 spans.
+export type EditorToken = Effect.Success<
+  ReturnType<typeof editorTokens>
+>[number];
+export function projection(tokens: readonly EditorToken[]) {
+  let depth = 0,
+    select: EditorToken | undefined;
+  const fields = new Map<string, EditorToken>();
+  let star: EditorToken | undefined;
+  for (const [i, t] of tokens.entries()) {
+    if (t.text === "(") {
+      depth++;
+      continue;
+    }
+    if (t.text === ")") {
+      depth--;
+      continue;
+    }
+    if (depth) continue;
+    const word = t.text.toUpperCase();
+    if (!select) {
+      if (word === "SELECT") select = t;
+      continue;
+    }
+    if (word === "FROM") break;
+    if (t.text === "*") star = t;
+    const next = tokens[i + 1]?.text.toUpperCase();
+    if (t.word && (next === "," || next === "FROM")) fields.set(t.text, t);
+  }
+  return { select, fields, star };
+}

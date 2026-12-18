@@ -103,3 +103,18 @@ test("keeps transport, unsupported types and malformed data distinct", async () 
     await expect(q.run(client, {})).rejects.toMatchObject({ _tag: expected });
   }
 });
+
+test("enforces signed, unsigned and floating point binding ranges", () => {
+  for (const bits of [8, 16, 32]) {
+    const signed = definition("Int" + bits),
+      limit = 2 ** (bits - 1);
+    expect(signed.accepts(-limit)).toBe(true);
+    expect(signed.accepts(limit)).toBe(false);
+    expect(signed.accepts(-limit - 1)).toBe(false);
+    expect(definition("UInt" + bits).accepts(2 * limit)).toBe(false);
+  }
+  expect(definition("Int64").accepts(-(2n ** 63n))).toBe(true);
+  expect(definition("Int64").accepts(2n ** 63n)).toBe(false);
+  expect(definition("Float64").accepts(1.5)).toBe(true);
+  expect(definition("Float64").accepts(Infinity)).toBe(false);
+});

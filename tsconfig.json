@@ -17,6 +17,7 @@
     "e2e/build.ts",
     "e2e/installed.ts",
     "e2e/without-effect.ts",
-    "e2e/fixtures.ts"
+    "e2e/fixtures.ts",
+    "editors/vscode/src/**/*.ts"
   ]
 }

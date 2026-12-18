@@ -9,7 +9,7 @@ import {
   openProject,
   engineFor,
   closeProject,
-} from "../src/project.ts";
+} from "@clickbox/analyzer/project";
 
 layer(Layer.merge(NodeServices.layer, Projects.layer), {
   excludeTestServices: true,

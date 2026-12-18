@@ -1,7 +1,8 @@
 import { AnalysisEngine, Database, DatabaseError } from "@clickbox/core";
 import { MigrationJournal } from "./journal.ts";
 import { validateReplay } from "./validate.ts";
-import { Effect, Layer } from "effect";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
 import { applySteps, type ExecutionUncertain } from "./index.ts";
 import { InvalidMigration, type MigrationSteps } from "./source.ts";
 

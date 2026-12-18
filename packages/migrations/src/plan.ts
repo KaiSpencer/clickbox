@@ -1,4 +1,5 @@
-import { Schema, Result } from "effect";
+import * as Schema from "effect/Schema";
+import * as Result from "effect/Result";
 export const Event = Schema.Struct({
   path: Schema.String,
   digest: Schema.String,

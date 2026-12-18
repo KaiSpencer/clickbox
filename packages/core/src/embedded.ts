@@ -1,4 +1,4 @@
-import { Effect } from "effect";
+import * as Effect from "effect/Effect";
 import { DatabaseError, type DatabaseShape } from "./database.ts";
 
 // Keep the native binding out of CLI and remote-only mapper processes.

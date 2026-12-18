@@ -1,0 +1,60 @@
+{
+  "name": "clickbox-sql",
+  "displayName": "Clickbox SQL",
+  "version": "0.0.2",
+  "private": true,
+  "description": "ClickHouse SQL editing for Clickbox projects",
+  "categories": [
+    "Programming Languages"
+  ],
+  "publisher": "clickbox",
+  "main": "./dist/extension.cjs",
+  "scripts": {
+    "build": "esbuild src/extension.ts --bundle --platform=node --external:vscode --outfile=dist/extension.cjs",
+    "vscode:prepublish": "nub run build"
+  },
+  "devDependencies": {
+    "@types/vscode": "1.90.0",
+    "esbuild": "0.25.12",
+    "vscode-languageclient": "9.0.1"
+  },
+  "contributes": {
+    "commands": [
+      {
+        "command": "clickbox.restart",
+        "title": "Clickbox: Restart SQL Language Server"
+      }
+    ],
+    "configuration": {
+      "title": "Clickbox",
+      "properties": {
+        "clickbox.inlayHints": {
+          "type": "boolean",
+          "default": true,
+          "scope": "resource",
+          "description": "Show TypeScript types beside projected SQL fields."
+        },
+        "clickbox.executable": {
+          "type": "string",
+          "default": "",
+          "scope": "resource",
+          "description": "Path to the Clickbox executable. Defaults to the workspace installation."
+        }
+      }
+    }
+  },
+  "activationEvents": [
+    "onLanguage:sql"
+  ],
+  "engines": {
+    "vscode": "^1.90.0"
+  },
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": false
+    },
+    "virtualWorkspaces": {
+      "supported": false
+    }
+  }
+}

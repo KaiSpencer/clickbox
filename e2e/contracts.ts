@@ -132,3 +132,11 @@ export type SchemaRowCheck = Assert<
 export type SchemaParamsCheck = Assert<
   Equal<Description["Params"]["Type"], Readonly<Params>>
 >;
+
+import summary from "./queries/event_summary.sql";
+export type Summary = Assert<
+  Equal<
+    ReturnType<typeof summary.run>,
+    Promise<{ label: string; total: bigint; mean: number; signed_id: bigint }[]>
+  >
+>;

@@ -1,5 +1,5 @@
-import { editorTokens } from "@clickbox/core/lexer";
-import { Effect } from "effect";
+import { editorTokens, projection } from "@clickbox/core/lexer";
+import * as Effect from "effect/Effect";
 import { typeOf, type Fields } from "clickbox/sql";
 
 type Span = { begin: number; end: number };
@@ -19,16 +19,13 @@ export const queryModule = Effect.fn("Mapper.queryModule")(function* (
   // never invalidate the database's types or invent a location for SELECT *.
   const tokens = yield* editorTokens(sql).pipe(Effect.orElseSucceed(() => []));
   const inputs = new Map<string, Span>();
-  const outputs = new Map<string, Span>();
-  let selecting = true;
+  const { fields: outputs } = projection(tokens);
   for (const [i, token] of tokens.entries()) {
     if (!token.word) continue;
     const next = tokens[i + 1]?.text.toUpperCase();
-    if (token.text.toUpperCase() === "FROM") selecting = false;
+
     if (tokens[i - 1]?.text === "{" && next === ":" && !inputs.has(token.text))
       inputs.set(token.text, token);
-    if (selecting && (next === "," || next === "FROM"))
-      outputs.set(token.text, token);
   }
 
   const mappings: Mapping[] = [];

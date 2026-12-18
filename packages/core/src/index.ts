@@ -1,6 +1,10 @@
 import { openEmbedded } from "./embedded.ts";
-import { createClient, type ClickHouseClient } from "@clickhouse/client";
-import { Config, Context, Effect, Layer, Redacted } from "effect";
+import type { ClickHouseClient } from "@clickhouse/client";
+import * as Config from "effect/Config";
+import * as Context from "effect/Context";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Redacted from "effect/Redacted";
 
 import { DatabaseError, type DatabaseShape } from "./database.ts";
 export { DatabaseError, type DatabaseShape };
@@ -75,9 +79,10 @@ export class Database extends Context.Service<Database, DatabaseShape>()(
   static live = Layer.effect(Database)(
     Effect.gen(function* () {
       const url = yield* Config.Redacted("CLICKBOX_URL");
+      const { connect } = yield* Effect.tryPromise(() => import("./http.ts"));
       const client = yield* Effect.acquireRelease(
         Effect.try({
-          try: () => createClient({ url: Redacted.value(url) }),
+          try: () => connect(Redacted.value(url)),
           catch: (cause) => new DatabaseError({ operation: "connect", cause }),
         }),
         (client) => Effect.promise(() => client.close()),

@@ -1,6 +1,10 @@
 import { Database } from "@clickbox/core";
 import { validateReplay } from "./validate.ts";
-import { Context, Layer, Semaphore, Effect, Schema } from "effect";
+import * as Context from "effect/Context";
+import * as Layer from "effect/Layer";
+import * as Semaphore from "effect/Semaphore";
+import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
 import { type Event, plan, type Step } from "./plan.ts";
 import { load, type MigrationSteps } from "./source.ts";
 import { MigrationJournal } from "./journal.ts";

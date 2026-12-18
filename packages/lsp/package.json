@@ -1,0 +1,15 @@
+{
+  "name": "@clickbox/lsp",
+  "private": true,
+  "type": "module",
+  "exports": "./src/server.ts",
+  "dependencies": {
+    "@clickbox/analyzer": "workspace:*",
+    "@clickbox/core": "workspace:*",
+    "clickbox": "workspace:*",
+    "effect": "4.2.1",
+    "get-tsconfig": "4.14.7",
+    "vscode-languageserver": "9.0.1",
+    "vscode-languageserver-textdocument": "1.0.12"
+  }
+}

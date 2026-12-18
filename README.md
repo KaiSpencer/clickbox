@@ -4,6 +4,8 @@
 
 Local proof of concept for typed ClickHouse SQL imports on Node.js. Start with [the SQL](e2e/queries/get_events.sql), [the Promise example](e2e/promise.ts) and [the Effect comparison](e2e/consumer.ts).
 
+See the [editor guide](docs/editor.md) for optional VS Code setup, SQL completions, quick fixes and TypeScript result hints. The [summary example](e2e/queries/event_summary.sql) combines a CTE, a join and aggregates.
+
 ## Run the proof
 
 Use [Nub](https://nubjs.com/) 0.11.4 for the workspace and Node 24+ with npm for the mapper and CLI. Run the full suite from the repository root with Docker running or `CLICKBOX_E2E_URL` set to a disposable ClickHouse server.
@@ -13,6 +15,8 @@ nub install --frozen-lockfile
 nub run check
 nub run test
 ```
+
+Workspace installation builds the CLI and TypeScript mapper automatically. After editing tooling source, run `nub run build:tools` and restart active editor services. SQL edits require no build or code generation.
 
 GitHub Actions runs three jobs in parallel on pull requests and pushes to `main`. The [required `CI` check](https://github.com/KaiSpencer/clickbox/rules/29905818) passes only when checks, unit and integration tests, and ClickHouse E2E tests all succeed.
 
@@ -57,7 +61,7 @@ TypeScript launches [the mapper](packages/mapper/src/server.ts) to describe SELE
 
 ## Deliberate limits
 
-- Use trusted SQL and a disposable server. The SQL recognizer supports simple single-table SELECTs, equality predicates joined with AND and ordering. Give projected parameters explicit aliases, for example `SELECT {p:String} AS label FROM events`. ClickHouse can otherwise derive a different column name for each value. It is not a security boundary. Supported values are UTF-8 String, UInt32 and UInt64. Invalid UTF-8 fails decoding. Use `getEvents.stream(client, params)` with `for await` or `db.stream(getEvents, params)` with Effect Stream for incremental results. `run()` and `db.query()` collect all decoded rows into an array.
+- Use trusted SQL and a disposable server. The SQL recognizer supports SELECTs with table aliases, nonrecursive subquery CTEs, aliased derived tables, INNER and LEFT joins, equality predicates joined with AND, grouping, ordering and [selected functions](packages/analyzer/src/query.ts). Give projected parameters explicit aliases, for example `SELECT {p:String} AS label FROM events`. ClickHouse can otherwise derive a different column name for each value. It is not a security boundary. Supported values are UTF-8 String, signed and unsigned 8/16/32/64-bit integers and Float64. Both 64-bit integer types map to bigint. Smaller integers and Float64 map to number. Invalid UTF-8 fails decoding. Use `getEvents.stream(client, params)` with `for await` or `db.stream(getEvents, params)` with Effect Stream for incremental results. `run()` and `db.query()` collect all decoded rows into an array.
 - The [migration runner](packages/migrations/src/index.ts) expects one writer and timestamped folders containing numbered CREATE TABLE or INSERT files. Share one `Migrator.layer` per runner to serialize inspection and application. Serialize independent runners and CLI processes externally. An unresolved attempt blocks replay. Recreate the disposable fixture if recovery is needed.
 - Both CLI migrations and automatic replay validate the complete source before dispatch. They accept simple unqualified MergeTree and Memory tables and literal INSERT VALUES. Unsupported migrations fail with a diagnostic. Use `CLICKBOX_URL` with an already migrated database for other schemas. The temporary session provides no resource or filesystem sandbox. Keep seeds small and check against the target server in CI.
 - Syntax errors use parser spans. Other failures can cover the whole query. Saved edits to known migrations refresh the mapper. Restart TypeScript after adding migration files or changing a remote schema. The [POC 1 plan](docs/poc-1.md) tracks wider SQL support and distribution work.
@@ -78,4 +82,4 @@ These checks cover conventional import and call syntax. They cannot prove a tran
 
 ## Editor support
 
-Use Go to Definition on a typed result property or parameter in TypeScript to jump to its declaration in SQL. Hover over an explicit output name or parameter in SQL to see its type. The existing content mapper supplies these links in memory. No Clickbox language server or code generation command is required. See [editor setup and limits](docs/editor.md).
+Use Go to Definition on a typed result property or parameter in TypeScript to jump to its declaration in SQL. Hover over an explicit output name or parameter in SQL to see its type. The existing content mapper supplies these links in memory. No Clickbox language server or code generation command is required. For SQL completion, table hovers, diagnostics, formatting and Go to Definition into local migrations, use the optional [VS Code extension](editors/vscode) or run `clickbox lsp` from an LSP client. See [editor setup and limits](docs/editor.md).

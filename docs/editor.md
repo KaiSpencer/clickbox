@@ -33,15 +33,42 @@ The [integration test](../tests/integration/language-server.integration.test.ts)
 
 The [mapper](../packages/mapper/src/editor.ts) maps existing Row and Params property declarations to byte ranges from the ClickHouse lexer after successful analysis. It needs no additional catalog query. It links explicit bare output names and aliases and the first occurrence of a named parameter. A wildcard has no individual SQL field declarations. Quoted names and arbitrary expression references are outside this scope. Cross-language rename is disabled because changing an alias, parameter or physical column has different consequences.
 
-## Decision deferred: an optional SQL language server
+## Optional SQL language server
 
-A mapper transform gets a document without the user's cursor position. Our completion experiment generated placeholder accesses for possible cursor positions and suppressed TypeScript errors. It suggested columns at alias declarations and missed positions after AND, later ORDER BY entries and long whitespace. We removed that approach.
+Use the extension when you want SQL suggestions before a query is valid. TypeScript's mapper receives a document without a cursor position. The SQL server gets the position directly. It replaces the current word with a temporary identifier, parses that copy locally with ClickHouse WASM and uses the identifier's role in the syntax tree to decide what to suggest. A column reference, a table reference and an alias declaration need different answers. The temporary statement never reaches the database.
 
-Revisit a dedicated language server if schema completion, table hovers, navigation to migrations, formatting or editing standalone SQL justify the extra editor setup. An LSP client could launch a workspace-local server automatically. Users might still need an extension or client configuration. Keep the server optional so installation, type checking, CI and query execution never depend on an editor process or generated files.
+### VS Code
 
-Before committing to that design:
+1. Use Node 24+ and run `nub install --frozen-lockfile` at the repository root.
+2. Install the local VSIX using **Extensions: Install from VSIX...**. To build the extension package from source, run the following from the repository root. Only extension developers need this packaging step.
 
-1. Prototype cursor-aware completion with the ClickHouse WASM parser. A temporary identifier at the cursor can distinguish an alias from a column or table. Failed parses can provide highlights and expected tokens without a usable tree. Test recovery when other parts of the statement are incomplete.
-2. Resolve names against the same migration snapshot or live database as the analyzer. Test aliases, joins, CTEs, quoted names and schema changes. Never execute edited SQL to offer suggestions.
-3. Measure cold start, memory and keystroke latency with both services active. Check for duplicate chDB sessions, migration replay and diagnostics before deciding whether to share a process.
-4. Try a clean editor installation. Verify that the optional client respects workspace trust, works offline and leaves the mapper usable on its own. Compare setup effort with the benefit of SQL-specific features.
+   ```sh
+   cd editors/vscode
+   npm exec --yes --package=@vscode/vsce@4.1.1 -- vsce package --no-dependencies --allow-missing-repository --skip-license
+   ```
+
+3. Open the repository root as a trusted workspace. Open [get_events.sql](../e2e/queries/get_events.sql) in SQL mode. Hover over `events`, use Go to Definition on `name`, or try Ctrl+Space after `SELECT e.` in `SELECT e. FROM events AS e`.
+
+The extension locates the workspace CLI or the source checkout and starts it automatically. Set `clickbox.executable` to an absolute executable path or a path relative to the workspace folder to override discovery. Run **Clickbox: Restart SQL Language Server** after changing a remote schema. No published CLI or Marketplace extension is required to try this checkout.
+
+### Try the editing features
+
+- Delete the parameter after `workspace_id =` and type `{`. Accept `workspaceId:UInt64}`. A closing brace added by the editor is consumed. This works on direct equality comparisons with a known column.
+- Change the type to `UInt32`. Clickbox warns about the mismatch because a narrower parameter can be intentional. Use Quick Fix on the type to match the column.
+- Hover the outer `SELECT` in [event_summary.sql](../e2e/queries/event_summary.sql) for its TypeScript row. Named fields and aliases show type hints. Disable them with `"clickbox.inlayHints": false`. Other clients can set `initializationOptions.inlayHints` to false. The hints and hover reuse the latest successful description for this document version.
+- On the star in `SELECT * FROM events`, use `Expand SELECT *` to insert the ordered column names. This is limited to a standalone unqualified star with simple result names and no joins. Try Quick Fix on `workspce_id` for a one-edit correction.
+- Complete `b.` in `SELECT b. FROM events e JOIN boundaries b ON e.id = b.id`. Bare suggestions omit ambiguous columns. CTEs and aliased subqueries expose their projected names. Direct projections carry schema details through each scope. Computed columns may only have a name until the outer query is described.
+
+### Other editors
+
+Configure a SQL client to run `node /absolute/path/to/packages/cli/dist/index.js lsp` over stdio. Use the project folder as the workspace root. Send watched-file notifications for SQL files and tsconfig.json to pick up saved changes. The server resolves the nearest tsconfig.json inside the workspace, including inherited mapper entries. The resolved `contentMappers` must include `@clickbox/mapper`. Both services resolve `options.migrations` relative to the project configuration. Watch `tsconfig*.json` files too. Restart after changing a base configuration outside the watched paths.
+
+### Scope and tradeoffs
+
+- The server and mapper share project discovery for migrations, replay, type analysis and the restricted query grammar. They run in separate processes and may each open an embedded session. No extra service or generated file is required to run or type-check an application.
+- Each active analysis engine caches the current database's columns and sorting key membership. Saving a migration invalidates the local snapshot. Only saved migrations affect the schema. Go to Definition targets bare table and column declarations in supported local CREATE TABLE migrations.
+- **Use trusted workspaces only.** Local analysis replays supported migrations and seeds in temporary chDB. With `CLICKBOX_URL` set in the editor environment, the server sends supported queries for description to that database and reads system.columns. Remote analysis has no local migration definitions. Avoid production credentials.
+- The editor resolves bare and qualified columns through table aliases, joins, subquery CTEs and aliased derived tables. For a direct projection such as `SELECT name AS id FROM events e ORDER BY id`, the unqualified reference links to the alias while `e.id` links to the physical column. The resolver models ClickHouse’s default alias preference. If a later clause is unfinished, completion retries once up to a top-level clause boundary. Errors elsewhere can still prevent suggestions. Quoted names, recursive CTEs, correlated subqueries and unions are outside the supported scope. Give computed projections explicit aliases for stable navigation. The shared analyser checks each nested SELECT against the same clause and function restrictions. Joins support INNER or LEFT with equality conditions or USING. Table functions are excluded. Diagnostics for unsupported SELECTs reflect Clickbox's import restrictions. Other statements and migration files receive syntax checks.
+- Formatting only edits a SELECT when it has no comments and the formatted statement parses to the same tree. This avoids losing comments and inline insert data.
+
+The server indexes local declarations once per schema snapshot. Cached lookups and formatting can proceed while remote diagnostics wait for a response. Engine changes and database operations share a single permit because chDB supports one session per process. A cold lookup can still wait for database work, and synchronous native calls still occupy the event loop. Measure memory, duplicate analysis and typing latency on large projects before considering a shared process. Check how editors combine the TypeScript and SQL providers before adding overlapping diagnostics or rename support.

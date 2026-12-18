@@ -1,5 +1,6 @@
 import { parseSql, SqlSyntaxError } from "@clickbox/core/parser";
-import { Effect, Schema } from "effect";
+import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
 import { InvalidMigration, type MigrationSteps } from "./source.ts";
 // This is an admission policy for trusted projects, not a SQL sandbox.
 // Inspect the upstream AST but always send the original statement to chDB.

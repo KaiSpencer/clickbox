@@ -1,11 +1,21 @@
-import * as NodeServices from "@effect/platform-node/NodeServices";
-import { Projects, openProject, closeProject, engineFor } from "./project.ts";
+import { platform } from "@clickbox/core/platform";
+import {
+  Projects,
+  MapperOptions,
+  openProject,
+  closeProject,
+  engineFor,
+} from "@clickbox/analyzer/project";
 import { DatabaseError } from "@clickbox/core";
 import {
   StreamMessageReader,
   StreamMessageWriter,
 } from "vscode-jsonrpc/node.js";
-import { Cause, Queue, Effect, Schema, Stream } from "effect";
+import * as Cause from "effect/Cause";
+import * as Queue from "effect/Queue";
+import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
 import { queryModule } from "./editor.ts";
 import { analyze } from "@clickbox/analyzer";
 const Request = Schema.Struct({
@@ -14,9 +24,7 @@ const Request = Schema.Struct({
   params: Schema.Struct({
     configFileName: Schema.optional(Schema.String),
     projectHandle: Schema.optional(Schema.String),
-    options: Schema.optional(
-      Schema.Struct({ migrations: Schema.optional(Schema.String) }),
-    ),
+    options: Schema.optional(MapperOptions),
     protocolVersion: Schema.optional(Schema.Number),
     content: Schema.optional(Schema.String),
   }),
@@ -139,7 +147,7 @@ const serve = Stream.callback<unknown, Error>((queue) =>
   ),
 );
 const program = Effect.scoped(serve).pipe(
-  Effect.provide([NodeServices.layer, Projects.layer]),
+  Effect.provide([platform, Projects.layer]),
 );
 const directory = process.env.CLICKBOX_TRACE_DIR;
 const tracer = directory
