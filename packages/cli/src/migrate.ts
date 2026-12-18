@@ -1,16 +1,23 @@
+import { config } from "./config.ts";
+import { JournalName } from "@clickbox/migrations/journal";
 import { parseArgs } from "node:util";
 import { AnalysisEngine, Database, DatabaseError } from "@clickbox/core";
-import { platform } from "@clickbox/core/platform";
+import { platform, question } from "@clickbox/core/platform";
 import {
   Migrator,
   DivergentHistory,
   UnresolvedAttempt,
   ExecutionUncertain,
 } from "@clickbox/migrations";
-import { adopt } from "@clickbox/migrations/adopt";
-import { localAnalysis } from "@clickbox/migrations/local";
+import { reconcile, rebase } from "@clickbox/migrations/reconcile";
+import { runJob, scaffoldJob } from "@clickbox/migrations/backfill";
+import { checkDesired, generate } from "@clickbox/migrations/generate";
+import { compareLive, resolveAttempt } from "@clickbox/migrations/deploy";
+import { adopt, pullExternal } from "@clickbox/migrations/adopt";
+import { adaptLocal, localAnalysis } from "@clickbox/migrations/local";
 import {
   initialize,
+  externalSteps,
   createMigration,
   load,
   projectId,
@@ -21,6 +28,10 @@ import { project } from "./discovery.ts";
 
 const usage = `Usage: clickbox migrate <command> [directory] [--json]
 
+  rebase <name>   Preview reordering an unpublished migration against a trusted target
+  generate <name> Compare schema/ with replayed migrations [--preview] [--rename table.old=new]
+  revert <name>   Generate a forward correction for a migration directory
+  resolve <id>    Verify an uncertain DDL attempt against live metadata
   adopt           Export a baseline from CLICKBOX_URL [--table name ...]
   adopt --apply   Verify and record the baseline without running its DDL
   init            Create a project ID in the migrations directory
@@ -30,12 +41,21 @@ const usage = `Usage: clickbox migrate <command> [directory] [--json]
   plan            Preview pending SQL and historical data warnings
   apply           Apply pending statements in order
 
+clickbox schema diff | push | accept | restore
+clickbox schema pull --external --table <name>
+clickbox backfill create <job> --view <name> --from N --to N --batch-size N
+clickbox backfill plan | status | run | pause | resume <job> [--ingestion-paused] [--batches N]
+
 Live commands require CLICKBOX_URL. Only run one writer per target.`;
 
-const live = Effect.fn("CLI.migrate")(function* (action: string, root: string) {
+const live = Effect.fn("CLI.migrate")(function* (
+  action: string,
+  root: string,
+  confirm?: string,
+) {
   const runner = yield* Migrator;
   if (action === "apply") {
-    const paths = yield* runner.apply(root);
+    const paths = yield* runner.apply(root, confirm);
     return {
       data: { applied: paths },
       text: paths.length ? "Applied\n" + paths.join("\n") : "Up to date",
@@ -74,19 +94,55 @@ const live = Effect.fn("CLI.migrate")(function* (action: string, root: string) {
         : "")
     );
   });
+  if (report.blocker)
+    lines.push(
+      "Waiting for backfill " +
+        report.blocker.job +
+        " at " +
+        report.blocker.path,
+    );
+  if (report.confirmation)
+    lines.push(
+      "Destructive changes. After review, pass --confirm " +
+        report.confirmation,
+    );
   return {
     data: { ...report, statements },
     text: lines.length ? [summary, ...lines].join("\n\n") : "Up to date",
   };
 });
 
-const execute = Effect.fn("CLI.execute")(function* (args: string[]) {
+const chooseRename = (column: string, candidates: string[]) =>
+  question(
+    "Rename " +
+      column +
+      " to which column? [" +
+      candidates.join(", ") +
+      "] Enter to cancel: ",
+  ).pipe(Effect.map((answer) => answer.trim() || undefined));
+
+const execute = Effect.fn("CLI.execute")(function* (
+  args: string[],
+  directory?: string,
+) {
   const { values, positionals } = yield* Effect.try({
     try: () =>
       parseArgs({
         args,
         allowPositionals: true,
         options: {
+          view: { type: "string" },
+          from: { type: "string" },
+          to: { type: "string" },
+          "batch-size": { type: "string" },
+          "ingestion-paused": { type: "boolean" },
+          batches: { type: "string" },
+          preview: { type: "boolean" },
+          rename: { type: "string", multiple: true },
+          "allow-destructive": { type: "boolean" },
+          "preserve-history": { type: "boolean" },
+          confirm: { type: "string" },
+          external: { type: "boolean" },
           apply: { type: "boolean" },
           table: { type: "string", multiple: true },
           json: { type: "boolean" },
@@ -96,22 +152,108 @@ const execute = Effect.fn("CLI.execute")(function* (args: string[]) {
     catch: () => new Error(usage),
   });
   const [action, ...rest] = positionals;
-  if (values.help || !action) return { text: usage, data: { usage } };
   if (
-    (action !== "adopt" && (values.apply || values.table)) ||
-    (values.apply && values.table)
+    values.help ||
+    !action ||
+    action.endsWith("--help") ||
+    action === "schema-" ||
+    action === "backfill-"
   )
-    return yield* Effect.fail(new Error(usage));
-  const name = action === "create" ? rest.shift() : undefined;
-  if (rest.length > 1 || (action === "create" && !name))
+    return { text: usage, data: { usage } };
+  const generation = ["rename", "allow-destructive", "preserve-history"];
+  const commands: Record<string, string[]> = {
+    generate: [...generation, "preview"],
+    revert: [...generation, "preview"],
+    adopt: values.apply ? ["apply"] : ["table"],
+    apply: ["confirm"],
+    rebase: ["confirm"],
+    "schema-pull": ["confirm", "external", "table"],
+    "schema-accept": [...generation, "confirm"],
+    "schema-restore": [...generation, "confirm"],
+    "schema-push": [...generation, "confirm"],
+    "backfill-create": ["view", "from", "to", "batch-size"],
+    "backfill-run": ["ingestion-paused", "batches"],
+    "backfill-resume": ["ingestion-paused", "batches"],
+  };
+  for (const flag of Object.keys(values))
+    if (
+      flag !== "json" &&
+      (!Object.hasOwn(commands, action) || !commands[action]?.includes(flag))
+    )
+      return yield* Effect.fail(
+        new Error("Unexpected --" + flag + " for " + action),
+      );
+  const job = [
+    "backfill-plan",
+    "backfill-pause",
+    "backfill-run",
+    "backfill-resume",
+    "backfill-status",
+  ].includes(action);
+  const named =
+    job ||
+    [
+      "backfill-create",
+      "create",
+      "generate",
+      "revert",
+      "resolve",
+      "rebase",
+    ].includes(action);
+  const name = named ? rest.shift() : undefined;
+  if (rest.length > 1 || (named && !name))
     return yield* Effect.fail(new Error(usage));
   const root =
     rest[0] ??
+    directory ??
     (yield* Effect.try({
       try: () => project().migrations,
       catch: () =>
         new Error("Could not resolve migrations. Pass a directory explicitly."),
     }));
+  if (action === "backfill-create" && name) {
+    const data = yield* scaffoldJob(
+      root,
+      name,
+      values.view ?? "",
+      Number(values.from),
+      Number(values.to),
+      Number(values["batch-size"]),
+    );
+    return {
+      data,
+      text: "Created " + data.dir + "\n" + data.sql + "\n" + data.verify,
+    };
+  }
+  if ((action === "generate" || action === "revert") && name) {
+    const data = yield* generate(
+      root,
+      name,
+      {
+        rename: values.rename,
+        preview: values.preview,
+        chooseRename:
+          process.stdin.isTTY && !values.json && !process.env.CI
+            ? chooseRename
+            : undefined,
+        destructive: values["allow-destructive"],
+        preserve: values["preserve-history"],
+      },
+      action === "revert",
+    );
+    return {
+      data,
+      text: [
+        ...data.risks,
+        ...data.sql,
+        data.path
+          ? "Created " + data.path
+          : data.sql.length
+            ? "Preview only"
+            : "No schema changes",
+      ].join("\n"),
+    };
+  }
   if (action === "init") {
     const id = yield* initialize(root);
     return {
@@ -130,14 +272,39 @@ const execute = Effect.fn("CLI.execute")(function* (args: string[]) {
   }
   if (action === "check") {
     yield* projectId(root);
-    const steps = yield* load(root);
-    yield* AnalysisEngine.pipe(Effect.provide(localAnalysis(steps)));
+    const history = yield* load(root);
+    yield* checkDesired(root, history);
+    const steps = [...(yield* externalSteps(root)), ...history];
+    const { local, adaptations } = yield* adaptLocal(steps);
+    yield* AnalysisEngine.pipe(Effect.provide(localAnalysis(local)));
     return {
-      text: "Replayed " + steps.length + " statements in chDB",
-      data: { replayed: steps.length },
+      text:
+        "Replayed " +
+        steps.length +
+        " statements in chDB" +
+        adaptations.map((a) => "\n" + a).join(""),
+      data: {
+        replayed: steps.length,
+        ...(adaptations.length ? { adaptations } : {}),
+      },
     };
   }
-  if (!["apply", "plan", "status", "adopt"].includes(action))
+  if (
+    !job &&
+    ![
+      "apply",
+      "plan",
+      "status",
+      "adopt",
+      "schema-diff",
+      "resolve",
+      "schema-accept",
+      "schema-restore",
+      "schema-push",
+      "schema-pull",
+      "rebase",
+    ].includes(action)
+  )
     return yield* Effect.fail(new Error(usage));
   if (!process.env.CLICKBOX_URL)
     return yield* Effect.fail(
@@ -147,6 +314,109 @@ const execute = Effect.fn("CLI.execute")(function* (args: string[]) {
           " or use clickbox migrate check offline.",
       ),
     );
+  if (job && name) {
+    const data = yield* runJob(
+      root,
+      name,
+      action.slice(9),
+      !!values["ingestion-paused"],
+      values.batches === undefined ? undefined : Number(values.batches),
+    ).pipe(Effect.provide(Database.live));
+    return {
+      data,
+      text:
+        name +
+        " · " +
+        data.state +
+        " · " +
+        data.completed +
+        "/" +
+        data.total +
+        " batches" +
+        ("sql" in data && "verify" in data
+          ? "\n" + data.sql + "\n" + data.verify
+          : ""),
+    };
+  }
+  if (action === "schema-pull") {
+    if (!values.external)
+      return yield* Effect.fail(
+        new Error("Use schema pull --external --table <name>"),
+      );
+    const data = yield* pullExternal(
+      root,
+      values.table ?? [],
+      values.confirm,
+    ).pipe(Effect.provide(Database.live));
+    return {
+      data,
+      text: data.files.join("\n") || "External contracts unchanged",
+    };
+  }
+  if (action === "rebase" && name) {
+    const data = yield* rebase(root, name, values.confirm).pipe(
+      Effect.provide(Database.live),
+    );
+    return {
+      data,
+      text: data.confirmation
+        ? "Only if unpublished on every target, pass --confirm " +
+          data.confirmation
+        : "Rebased " + data.path,
+    };
+  }
+  if (["schema-accept", "schema-restore", "schema-push"].includes(action)) {
+    const data = yield* reconcile(
+      root,
+      action,
+      {
+        rename: values.rename,
+        destructive: values["allow-destructive"],
+        preserve: values["preserve-history"],
+      },
+      values.confirm,
+    ).pipe(Effect.provide(Database.live));
+    return {
+      data,
+      text: [
+        ...data.risks,
+        ...data.sql,
+        data.confirmation
+          ? "Review and pass --confirm " + data.confirmation
+          : data.sql.length
+            ? "Verified"
+            : "No changes",
+      ].join("\n"),
+    };
+  }
+  if (action === "schema-diff") {
+    const { changes } = yield* compareLive(root).pipe(
+      Effect.provide(Database.live),
+    );
+    if (changes.length) process.exitCode = 1;
+    return {
+      data: { changes },
+      text:
+        changes
+          .map(
+            (c) =>
+              c.change +
+              " " +
+              c.name +
+              "\n- " +
+              (c.before ?? "") +
+              "\n+ " +
+              (c.after ?? ""),
+          )
+          .join("\n") || "No managed drift",
+    };
+  }
+  if (action === "resolve" && name) {
+    const data = yield* resolveAttempt(root, name).pipe(
+      Effect.provide(Database.live),
+    );
+    return { data, text: "Verified " + data.path };
+  }
   if (action === "adopt") {
     const data = yield* adopt(root, !!values.apply, values.table ?? []).pipe(
       Effect.provide(Database.live),
@@ -166,7 +436,7 @@ const execute = Effect.fn("CLI.execute")(function* (args: string[]) {
             (rest[0] ? " " + rest[0] : "")),
     };
   }
-  return yield* live(action, root).pipe(
+  return yield* live(action, root, values.confirm).pipe(
     Effect.provide([Migrator.layer, Database.live]),
   );
 });
@@ -208,7 +478,23 @@ export const migrate = (args: string[]) =>
   Effect.gen(function* () {
     const json = args.includes("--json");
     const result = yield* Effect.result(
-      execute(args).pipe(Effect.provide(platform)),
+      config(process.cwd()).pipe(
+        Effect.mapError(
+          () =>
+            new Error(
+              "Cannot load clickbox.config.ts. Check migrations and journal settings.",
+            ),
+        ),
+        Effect.flatMap((settings) =>
+          execute(args, settings.migrations).pipe(
+            Effect.provideService(
+              JournalName,
+              settings.journal ?? "clickbox.migrations",
+            ),
+          ),
+        ),
+        Effect.provide(platform),
+      ),
     );
     if (result._tag === "Failure") {
       const error = diagnostic(result.failure);

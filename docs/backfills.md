@@ -2,7 +2,47 @@
 
 [Project spec](project-spec.md) · [Migrations](migrations.md)
 
-**Product decision.** Managed backfills are a first-class ClickBox feature. We will build them incrementally, starting with new and changed incremental materialized views. This document describes planned work. The current POC has no backfill runner.
+## Run a bounded backfill
+
+Deployment and backfills are separate operations. Use one worker, a stable source and an empty destination reserved for the job. Pause ingestion before the view starts receiving rows and keep it paused through verification. The flag is your assertion. ClickBox cannot stop writers or detect late arrivals.
+
+For a managed view such as `CREATE MATERIALIZED VIEW counts TO totals AS SELECT id, count() AS n FROM events GROUP BY id`, use an unsigned grouping key and matching destination columns. The scaffold uses that same key for batching so each group belongs to one window.
+
+```sh
+clickbox backfill create totals --view counts --from 1 --to 4 --batch-size 2
+clickbox backfill plan totals
+clickbox backfill run totals --ingestion-paused --batches 1
+clickbox backfill status totals
+clickbox backfill resume totals --ingestion-paused
+```
+
+Review all three files in `backfills/totals/`. For a hand-written copy job, use a descriptor like this in `backfill.json`.
+
+```json
+{"source":"events","destination":"copies","from":1,"to":4,"batchSize":2,"requires":"20261218120000_create_copies"}
+```
+
+The optional `requires` names a migration directory. Use nonnegative safe integers and at most 10,000 batches. In `backfill.sql` use one bounded statement.
+
+```sql
+INSERT INTO copies SELECT id FROM events
+WHERE id >= {from:UInt64} AND id < {to:UInt64}
+```
+
+In `verify.sql`, return one row with `ok` equal to true or 1 for the entire range. This example assumes exactly one source row per ID from 1 through 3. Choose a verification query that checks the actual business invariant.
+
+```sql
+SELECT arraySort(groupArray(id)) = [1,2,3] AS ok FROM copies
+WHERE id >= {from:UInt64} AND id < {to:UInt64}
+```
+
+`clickbox backfill pause totals` requests a stop between batches. Resume skips acknowledged batches and retries failed verification without reinserting. Changed job inputs, table identities or ambiguous writes block replay. Inspect those manually. Never delete progress to force a retry.
+
+To gate a later migration, put `{"backfill":"totals"}` in `requires.json` beside its `migration.sql`. Apply runs the eligible prefix and stops with a nonzero exit until the job verifies. Rerun apply after verification. No deployment runs a job automatically.
+
+## Roadmap
+
+The sections below describe the broader design. The CLI currently supports the bounded workflow above. Typed partition jobs, estimates, parallel workers, automatic cutovers and ongoing ingestion remain future work.
 
 ## What developers should be able to do
 

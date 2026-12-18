@@ -4,6 +4,11 @@
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
+    "./journal": "./src/journal.ts",
+    "./backfill": "./src/backfill.ts",
+    "./reconcile": "./src/reconcile.ts",
+    "./generate": "./src/generate.ts",
+    "./deploy": "./src/deploy.ts",
     "./adopt": "./src/adopt.ts",
     "./source": "./src/source.ts",
     "./local": "./src/local.ts"

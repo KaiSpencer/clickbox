@@ -44,6 +44,9 @@ export function discover(
   const files = new Set<string>();
   const ignored = (file: string) =>
     inside(migrations, file) ||
+    ["schema", "external", "backfills"].some((name) =>
+      inside(join(dirname(migrations), name), file),
+    ) ||
     file
       .split(sep)
       .some((part) =>

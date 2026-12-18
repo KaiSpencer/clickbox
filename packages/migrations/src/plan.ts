@@ -4,7 +4,15 @@ export const Event = Schema.Struct({
   path: Schema.String,
   digest: Schema.String,
   attempt: Schema.String,
-  phase: Schema.Literals(["started", "succeeded", "unknown", "adopted"]),
+  phase: Schema.Literals([
+    "started",
+    "succeeded",
+    "unknown",
+    "adopted",
+    "verified",
+    "accepted",
+    "pause",
+  ]),
 });
 export type Event = typeof Event.Type;
 export type Step = { path: string; digest: string; sql: string };
@@ -55,7 +63,24 @@ export function plan<S extends Step>(
       events.some((e) => e.digest !== step.digest)
     )
       return Result.fail(new DivergentHistory({ path }));
+    if (
+      events.length === 1 &&
+      events[0]!.phase === "accepted" &&
+      /^\d{14}_accept_drift\/migration\.sql$/.test(path)
+    )
+      continue;
     const attempt = events[0]!.attempt;
+    if (
+      events.some((e) => e.phase === "verified") &&
+      events.every((e) => e.attempt === attempt) &&
+      ["started,verified", "started,unknown,verified"].includes(
+        events
+          .map((e) => e.phase)
+          .sort()
+          .join(","),
+      )
+    )
+      continue;
     if (
       events.length !== 2 ||
       events.some((e) => e.attempt !== attempt) ||

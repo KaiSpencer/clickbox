@@ -51,6 +51,8 @@ Clickbox also uses your [SQL migrations](e2e/migrations) to check queries. If yo
 
 Try the [migration CLI walkthrough](docs/migrations.md#try-the-current-poc) to create a table, add a column and test a materialized view locally before deploying to a disposable server.
 
+Edit native SQL definitions to [generate and review migrations](docs/migrations.md#generate-and-review-changes), check for drift and [backfill incremental materialized views](docs/backfills.md#run-a-bounded-backfill) independently of deployment.
+
 Already have tables? [Adopt an existing database](docs/migrations.md#adopt-an-existing-database) to capture a SQL baseline, replay it locally and verify it before recording any history.
 
 ## Check SQL locally and in CI

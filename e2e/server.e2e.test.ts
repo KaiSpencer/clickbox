@@ -88,6 +88,499 @@ const database = Effect.gen(function* () {
 layer(Layer.mergeAll(Migrator.layer, NodeServices.layer, server), {
   excludeTestServices: true,
 })("ClickHouse Server", (it) => {
+  const fixture = Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const dir = yield* fs.makeTempDirectoryScoped();
+    const migrations = join(dir, "migrations");
+    const { url, db } = yield* database;
+    const exec = (args: string[], failure?: RegExp) =>
+      run(
+        [
+          "node",
+          "../packages/cli/dist/index.js",
+          ...args,
+          migrations,
+          "--json",
+        ],
+        url,
+        failure,
+      ).pipe(Effect.map((result) => result && JSON.parse(result.stdout)));
+    const command = (sql: string) =>
+      Effect.flatMap(Database, (d) => d.command(sql)).pipe(Effect.provide(db));
+    const rows = (sql: string) =>
+      Effect.flatMap(Database, (d) => d.rows(sql)).pipe(Effect.provide(db));
+    const file = (path: string, sql: string) =>
+      fs.writeFileString(join(dir, path), sql);
+    yield* fs.makeDirectory(join(dir, "schema"));
+    const ddl = (columns: string) =>
+      file(
+        "schema/events.sql",
+        "CREATE TABLE events (id UInt32" +
+          columns +
+          ") ENGINE=MergeTree ORDER BY id",
+      );
+    yield* ddl("");
+    const initial = yield* exec(["migrate", "generate", "initial"]);
+    const migration = initial.path.split("/").at(-2) as string;
+    yield* exec(["migrate", "apply"]);
+    return { migration, dir, fs, exec, command, rows, file, ddl };
+  });
+  it.effect(
+    "generates offline, rejects ambiguous renames and binds destructive approval to the reviewed SQL",
+    () =>
+      Effect.gen(function* () {
+        const { ddl, exec, command, rows, fs } = yield* fixture;
+        yield* ddl(", label String");
+        const added = yield* exec(["migrate", "generate", "add_label"]);
+        expect(added.sql).toEqual([
+          "ALTER TABLE events ADD COLUMN label String;",
+        ]);
+        yield* exec(["migrate", "apply"]);
+        yield* command("INSERT INTO events VALUES(1,'value')");
+        yield* ddl(", title String");
+        yield* exec(["migrate", "generate", "rename"], /Possible rename/);
+        yield* exec([
+          "migrate",
+          "generate",
+          "rename",
+          "--rename",
+          "events.label=title",
+        ]);
+        yield* exec(["migrate", "apply"]);
+        expect(yield* rows("SELECT title FROM events")).toEqual([
+          { title: "value" },
+        ]);
+        yield* ddl("");
+        yield* exec(["migrate", "generate", "remove"], /stored values/);
+        const removed = yield* exec([
+          "migrate",
+          "generate",
+          "remove",
+          "--allow-destructive",
+        ]);
+        const { confirmation } = yield* exec(["migrate", "plan"]);
+        yield* exec(["migrate", "apply"], /Destructive/);
+        yield* fs.writeFileString(removed.path, "-- edited\n" + removed.sql[0]);
+        yield* exec(
+          ["migrate", "apply", "--confirm", confirmation],
+          /Destructive/,
+        );
+        const fresh = yield* exec(["migrate", "plan"]);
+        yield* exec(["migrate", "apply", "--confirm", fresh.confirmation]);
+        expect(yield* rows("SELECT * FROM events")).toEqual([{ id: 1 }]);
+      }),
+  );
+  it.effect(
+    "blocks drift, accepts an existing column and restores a later deviation without touching unrelated objects",
+    () =>
+      Effect.gen(function* () {
+        const { command, exec, rows } = yield* fixture;
+        yield* command("CREATE TABLE external_data (id UInt32) ENGINE=Memory");
+        yield* command("ALTER TABLE events ADD COLUMN source String");
+        yield* exec(["migrate", "apply"], /drift/);
+        yield* exec(["schema", "diff"], /source/);
+        const accept = yield* exec(["schema", "accept"]);
+        yield* exec(["schema", "accept", "--confirm", accept.confirmation]);
+        expect((yield* exec(["migrate", "apply"])).applied).toEqual([]);
+        yield* command("ALTER TABLE events ADD COLUMN accidental UInt32");
+        const restore = yield* exec(["schema", "restore"]);
+        yield* exec(
+          ["schema", "restore", "--confirm", restore.confirmation],
+          /allow-destructive/,
+        );
+        yield* exec([
+          "schema",
+          "restore",
+          "--allow-destructive",
+          "--confirm",
+          restore.confirmation,
+        ]);
+        expect((yield* exec(["schema", "diff"])).changes).toEqual([]);
+        expect(yield* rows("EXISTS TABLE external_data")).toEqual([
+          { result: 1 },
+        ]);
+      }),
+  );
+  it.effect(
+    "development push rejects stale previews and leaves history untouched",
+    () =>
+      Effect.gen(function* () {
+        const { exec, ddl } = yield* fixture;
+        yield* ddl(", label String");
+        const preview = yield* exec(["schema", "push"]);
+        yield* ddl(", category String");
+        yield* exec(
+          ["schema", "push", "--confirm", preview.confirmation],
+          /Stale/,
+        );
+        const fresh = yield* exec(["schema", "push"]);
+        yield* exec(["schema", "push", "--confirm", fresh.confirmation]);
+        expect((yield* exec(["migrate", "status"])).applied).toBe(1);
+        yield* exec(["schema", "diff"], /category/);
+      }),
+  );
+  it.effect(
+    "rebases only unpublished changes and generates forward reversals",
+    () =>
+      Effect.gen(function* () {
+        const { exec, fs, dir, ddl, file, migration } = yield* fixture;
+        const branch = "20200101000000_branch";
+        yield* fs.makeDirectory(join(dir, "migrations", branch));
+        yield* file(
+          "migrations/" + branch + "/migration.sql",
+          "ALTER TABLE events ADD COLUMN label String;",
+        );
+        yield* ddl(", label String");
+        yield* exec(["migrate", "plan"], /History differs/);
+        const preview = yield* exec(["migrate", "rebase", branch]);
+        const moved = yield* exec([
+          "migrate",
+          "rebase",
+          branch,
+          "--confirm",
+          preview.confirmation,
+        ]);
+        expect(moved.path.split("/").at(-1) > migration).toBe(true);
+        yield* exec(["migrate", "apply"]);
+        const reversal = yield* exec([
+          "migrate",
+          "revert",
+          moved.path.split("/").at(-1),
+          "--allow-destructive",
+        ]);
+        expect(reversal.sql).toEqual(["ALTER TABLE events DROP COLUMN label;"]);
+        yield* exec(
+          ["migrate", "rebase", migration],
+          /History differs|trusted target/,
+        );
+      }),
+  );
+  it.effect(
+    "recovers lost DDL acknowledgements only if the exact schema transition is visible",
+    () =>
+      Effect.gen(function* () {
+        const { exec, rows, command } = yield* fixture;
+        const [attempt] = (yield* rows(
+          "SELECT toString(attempt) AS id FROM clickbox.migrations WHERE database_name=currentDatabase() LIMIT 1",
+        )) as { id: string }[];
+        yield* command(
+          "ALTER TABLE clickbox.migrations DELETE WHERE attempt='" +
+            attempt!.id +
+            "' AND phase='succeeded' SETTINGS mutations_sync=1",
+        );
+        yield* exec(["migrate", "apply"], /Unknown outcome/);
+        yield* exec(["migrate", "resolve", "wrong"], /exact unresolved/);
+        yield* command("ALTER TABLE events ADD COLUMN extra String");
+        yield* exec(["migrate", "resolve", attempt!.id], /Cannot prove/);
+        yield* command("ALTER TABLE events DROP COLUMN extra");
+        yield* exec(["migrate", "resolve", attempt!.id]);
+        expect((yield* exec(["migrate", "apply"])).applied).toEqual([]);
+      }),
+  );
+  const backfillFixture = Effect.gen(function* () {
+    const f = yield* fixture;
+    const { command, file, exec, fs, dir } = f;
+    yield* command("INSERT INTO events VALUES (1),(2),(3)");
+    yield* file(
+      "schema/copies.sql",
+      "CREATE TABLE copies (id UInt32) ENGINE=Memory",
+    );
+    const create = yield* exec(["migrate", "generate", "copies"]);
+    yield* fs.makeDirectory(join(dir, "backfills", "copy"), {
+      recursive: true,
+    });
+    const spec = {
+      source: "events",
+      destination: "copies",
+      from: 1,
+      to: 4,
+      batchSize: 2,
+      requires: create.path.split("/").at(-2),
+    };
+    yield* file("backfills/copy/backfill.json", JSON.stringify(spec));
+    yield* file(
+      "backfills/copy/backfill.sql",
+      "INSERT INTO copies SELECT id FROM events WHERE id >= {from:UInt64} AND id < {to:UInt64}",
+    );
+    yield* file(
+      "backfills/copy/verify.sql",
+      "SELECT count()=3 AS ok FROM copies WHERE id >= {from:UInt64} AND id < {to:UInt64}",
+    );
+    return { ...f, spec };
+  });
+  it.effect(
+    "stops at a backfill gate, resumes verified batches once and unlocks the next migration",
+    () =>
+      Effect.gen(function* () {
+        const { exec, fs, file, rows, spec } = yield* backfillFixture;
+        const next = yield* exec(["migrate", "create", "finish"]);
+        yield* fs.writeFileString(
+          next.path,
+          "ALTER TABLE events ADD COLUMN done UInt8",
+        );
+        yield* fs.writeFileString(
+          next.path.replace("migration.sql", "requires.json"),
+          JSON.stringify({ backfill: "copy" }),
+        );
+        yield* exec(
+          ["backfill", "run", "copy", "--ingestion-paused"],
+          /prerequisite/,
+        );
+        expect((yield* exec(["migrate", "plan"])).blocker.job).toBe("copy");
+        yield* exec(["migrate", "apply"], /Waiting for verified/);
+        yield* exec(["backfill", "run", "copy"], /Pause ingestion/);
+        expect(
+          yield* exec([
+            "backfill",
+            "run",
+            "copy",
+            "--ingestion-paused",
+            "--batches",
+            "1",
+          ]),
+        ).toMatchObject({ completed: 1, state: "paused" });
+        yield* file(
+          "backfills/copy/backfill.json",
+          JSON.stringify({ ...spec, to: 5 }),
+        );
+        yield* exec(
+          ["backfill", "resume", "copy", "--ingestion-paused"],
+          /changed job/,
+        );
+        yield* file("backfills/copy/backfill.json", JSON.stringify(spec));
+        expect(
+          (yield* exec(["backfill", "resume", "copy", "--ingestion-paused"]))
+            .state,
+        ).toBe("verified");
+        expect(
+          (yield* exec(["backfill", "run", "copy", "--ingestion-paused"]))
+            .state,
+        ).toBe("verified");
+        expect(yield* rows("SELECT id FROM copies ORDER BY id")).toEqual([
+          { id: 1 },
+          { id: 2 },
+          { id: 3 },
+        ]);
+        expect((yield* exec(["migrate", "apply"])).applied).toHaveLength(1);
+      }),
+  );
+  it.effect(
+    "rechecks verified backfills after earlier DDL changes the source",
+    () =>
+      Effect.gen(function* () {
+        const { exec, fs, rows } = yield* backfillFixture;
+        yield* exec(["migrate", "apply"]);
+        yield* exec(["backfill", "run", "copy", "--ingestion-paused"]);
+        const first = yield* exec(["migrate", "create", "change"]);
+        yield* fs.writeFileString(
+          first.path,
+          "ALTER TABLE events ADD COLUMN changed UInt8",
+        );
+        const next = yield* exec(["migrate", "create", "finish"]);
+        yield* fs.writeFileString(
+          next.path,
+          "CREATE TABLE finished (id UInt32) ENGINE = Memory",
+        );
+        yield* fs.writeFileString(
+          next.path.replace("migration.sql", "requires.json"),
+          JSON.stringify({ backfill: "copy" }),
+        );
+        yield* exec(["migrate", "apply"], /Waiting for verified/);
+        expect(yield* rows("SHOW TABLES LIKE 'finished'")).toEqual([]);
+      }),
+  );
+  it.effect(
+    "does not repeat a committed batch with a lost acknowledgement",
+    () =>
+      Effect.gen(function* () {
+        const { exec, command, rows } = yield* backfillFixture;
+        yield* exec(["migrate", "apply"]);
+        yield* exec([
+          "backfill",
+          "run",
+          "copy",
+          "--ingestion-paused",
+          "--batches",
+          "1",
+        ]);
+        const [attempt] = (yield* rows(
+          "SELECT toString(attempt) AS id FROM clickbox.backfills WHERE database_name=currentDatabase() LIMIT 1",
+        )) as { id: string }[];
+        yield* command(
+          "ALTER TABLE clickbox.backfills DELETE WHERE attempt='" +
+            attempt!.id +
+            "' AND phase='succeeded' SETTINGS mutations_sync=1",
+        );
+        yield* exec(
+          ["backfill", "resume", "copy", "--ingestion-paused"],
+          /Uncertain batch/,
+        );
+        expect(yield* rows("SELECT id FROM copies ORDER BY id")).toEqual([
+          { id: 1 },
+          { id: 2 },
+        ]);
+      }),
+  );
+  it.effect(
+    "replays external contracts without taking ownership and detects later incompatibility",
+    () =>
+      Effect.gen(function* () {
+        const { exec, command, file, rows } = yield* fixture;
+        yield* command("CREATE TABLE upstream (id UInt32) ENGINE=Memory");
+        yield* exec(["schema", "pull", "--external", "--table", "upstream"]);
+        yield* file(
+          "schema/view.sql",
+          "CREATE MATERIALIZED VIEW feed TO events AS SELECT id FROM upstream",
+        );
+        const generated = yield* exec(["migrate", "generate", "feed"]);
+        expect(generated.sql).toHaveLength(1);
+        yield* exec(["migrate", "check"]);
+        yield* exec(["migrate", "apply"]);
+        yield* command("INSERT INTO upstream VALUES (5)");
+        expect(yield* rows("SELECT id FROM events")).toEqual([{ id: 5 }]);
+        yield* command("ALTER TABLE upstream ADD COLUMN label String");
+        yield* exec(["migrate", "apply"], /External schema changed/);
+        yield* exec(
+          ["schema", "pull", "--external", "--table", "upstream"],
+          /Confirm replacement/,
+        );
+        yield* file(
+          "schema/upstream.sql",
+          "CREATE TABLE upstream (id UInt32) ENGINE=Memory",
+        );
+        yield* exec(["migrate", "generate", "claim"], /external table/);
+      }),
+  );
+  it.effect(
+    "generates and verifies a count pipeline over closed batches with historical and new inserts",
+    () =>
+      Effect.gen(function* () {
+        const { exec, command, file, rows } = yield* fixture;
+        yield* command("INSERT INTO events VALUES (1),(1),(2),(3)");
+        yield* file(
+          "schema/analytics.sql",
+          "CREATE MATERIALIZED VIEW counts TO totals AS SELECT id, count() AS n FROM events GROUP BY id; CREATE TABLE totals (id UInt32,n UInt64) ENGINE=Memory",
+        );
+        yield* exec(["migrate", "generate", "aggregate"]);
+        yield* exec(["migrate", "apply", "--preview"], /Unexpected/);
+        yield* exec(["migrate", "apply"]);
+        yield* exec([
+          "backfill",
+          "create",
+          "totals",
+          "--view",
+          "counts",
+          "--from",
+          "1",
+          "--to",
+          "4",
+          "--batch-size",
+          "2",
+        ]);
+        expect((yield* exec(["backfill", "plan", "totals"])).total).toBe(2);
+        expect(
+          (yield* exec(["backfill", "run", "totals", "--ingestion-paused"]))
+            .state,
+        ).toBe("verified");
+        yield* command("INSERT INTO events VALUES (4),(4)");
+        expect(
+          yield* rows("SELECT id,toUInt32(n) AS n FROM totals ORDER BY id"),
+        ).toEqual([
+          { id: 1, n: 2 },
+          { id: 2, n: 1 },
+          { id: 3, n: 1 },
+          { id: 4, n: 2 },
+        ]);
+        yield* file(
+          "schema/analytics.sql",
+          "CREATE MATERIALIZED VIEW counts TO totals AS SELECT id, sum(id) AS n FROM events GROUP BY id; CREATE TABLE totals (id UInt32,n UInt64) ENGINE=Memory",
+        );
+        yield* exec(
+          ["migrate", "generate", "change"],
+          /View transformation changed/,
+        );
+        const preview = yield* exec([
+          "migrate",
+          "generate",
+          "change",
+          "--preserve-history",
+          "--preview",
+        ]);
+        expect(preview.sql[0]).toBe("DROP VIEW counts;");
+        yield* exec([
+          "migrate",
+          "generate",
+          "change",
+          "--preserve-history",
+          "--allow-destructive",
+        ]);
+        const plan = yield* exec(["migrate", "plan"]);
+        yield* exec(["migrate", "apply"], /Destructive/);
+        yield* exec(["migrate", "apply", "--confirm", plan.confirmation]);
+        yield* command("INSERT INTO events VALUES (5),(5)");
+        expect(
+          yield* rows("SELECT id,toUInt32(n) AS n FROM totals ORDER BY id"),
+        ).toEqual([
+          { id: 1, n: 2 },
+          { id: 2, n: 1 },
+          { id: 3, n: 1 },
+          { id: 4, n: 2 },
+          { id: 5, n: 10 },
+        ]);
+        expect((yield* exec(["migrate", "apply"])).applied).toEqual([]);
+      }),
+  );
+  it.effect(
+    "verification failures retry only the check and never duplicate acknowledged batches",
+    () =>
+      Effect.gen(function* () {
+        const { exec, file, rows, command } = yield* backfillFixture;
+        yield* exec(["migrate", "apply"]);
+        yield* file(
+          "backfills/copy/verify.sql",
+          "SELECT count()=2 AS ok FROM copies WHERE id >= {from:UInt64} AND id < {to:UInt64}",
+        );
+        for (let i = 0; i < 2; i++)
+          yield* exec(
+            ["backfill", "run", "copy", "--ingestion-paused"],
+            /Verification failed/,
+          );
+        expect(yield* rows("SELECT id FROM copies ORDER BY id")).toEqual([
+          { id: 1 },
+          { id: 2 },
+          { id: 3 },
+        ]);
+        yield* command("TRUNCATE TABLE copies");
+        yield* command("INSERT INTO copies VALUES(1),(2)");
+        expect(
+          (yield* exec(["backfill", "resume", "copy", "--ingestion-paused"]))
+            .state,
+        ).toBe("verified");
+      }),
+  );
+  it.effect(
+    "blocks circular prerequisites before dispatch and protects nonempty destinations",
+    () =>
+      Effect.gen(function* () {
+        const { exec, fs, dir, spec, file, command, rows } =
+          yield* backfillFixture;
+        yield* file(
+          "migrations/" + spec.requires + "/requires.json",
+          JSON.stringify({ backfill: "copy" }),
+        );
+        yield* exec(["migrate", "apply"], /cyclic prerequisite/);
+        expect(yield* rows("EXISTS TABLE copies")).toEqual([{ result: 0 }]);
+        yield* fs.remove(
+          join(dir, "migrations", spec.requires, "requires.json"),
+        );
+        yield* exec(["migrate", "apply"]);
+        yield* command("INSERT INTO copies VALUES (9)");
+        yield* exec(
+          ["backfill", "run", "copy", "--ingestion-paused"],
+          /empty isolated/,
+        );
+      }),
+  );
   it.effect(
     "adopts selected objects without touching rows and recreates the pipeline elsewhere",
     () =>
@@ -167,6 +660,15 @@ layer(Layer.mergeAll(Migrator.layer, NodeServices.layer, server), {
         expect((yield* cli(source.url, ["status"])).pending).toBe(3);
         yield* cli(source.url, ["plan"], /adopt --apply/);
         yield* cli(source.url, ["apply"], /adopt --apply/);
+        const external = join(temp, "external");
+        yield* fs.makeDirectory(external);
+        yield* fs.writeFileString(
+          join(external, "upstream.sql"),
+          "CREATE TABLE upstream (id UInt32) ENGINE=Memory",
+        );
+        yield* cli(second.url, ["adopt", "--apply"], /External schema changed/);
+        expect((yield* cli(second.url, ["status"])).applied).toBe(0);
+        yield* fs.remove(external, { recursive: true });
         expect((yield* cli(second.url, ["adopt", "--apply"])).recorded).toBe(
           true,
         );

@@ -101,3 +101,25 @@ it.effect.each([
     expect(error._tag).toBe("InvalidMigration");
   }),
 );
+
+it.live(
+  "preserves replacement versions in local replay without changing production SQL",
+  () =>
+    Effect.gen(function* () {
+      const ddl =
+        "CREATE TABLE t (id UInt32, version UInt32, value String) ENGINE=ReplicatedReplacingMergeTree('/clickhouse/t/{shard}', '{replica}', version) ORDER BY id";
+      const steps = yield* Effect.forEach(
+        [ddl, "INSERT INTO t VALUES (1,2,'new'),(1,1,'old')"],
+        (sql, i) =>
+          Effect.map(fixture(sql), (s) => ({ ...s, path: String(i) })),
+      );
+      const rows = yield* Effect.flatMap(AnalysisEngine, (db) =>
+        db.rows("SELECT value FROM t FINAL", {}),
+      ).pipe(Effect.provide(localAnalysis(steps)));
+      expect(rows).toEqual([{ value: "new" }]);
+      expect(steps[0]!.sql).toBe(ddl);
+      expect((yield* Effect.flip(validateReplay(steps)))._tag).toBe(
+        "InvalidMigration",
+      );
+    }),
+);

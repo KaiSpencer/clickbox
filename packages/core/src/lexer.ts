@@ -63,6 +63,42 @@ export const classifyMigration = Effect.fn("SQL.classifyMigration")(function* (
     words.join(" ").includes("ON CLUSTER")
   )
     return yield* Effect.fail("Unsupported migration settings or cluster");
+  // Consume the entire token sequence. Never admit a trailing ALTER clause.
+  const names = tokens.map((t) => t.text);
+  const validName = (i: number) => /^[a-z_]\w*$/i.test(names[i] ?? "");
+  if (
+    words[0] === "ALTER" &&
+    words[1] === "TABLE" &&
+    words[4] === "COLUMN" &&
+    validName(2) &&
+    validName(5)
+  ) {
+    if (
+      words[3] === "RENAME" &&
+      words[6] === "TO" &&
+      validName(7) &&
+      tokens.length === 8
+    )
+      return {
+        kind: "renameColumn",
+        target: names[2]!,
+        column: names[5]!,
+        to: names[7]!,
+      } as const;
+    if (words[3] === "DROP" && tokens.length === 6)
+      return {
+        kind: "dropColumn",
+        target: names[2]!,
+        column: names[5]!,
+      } as const;
+  }
+  if (
+    words[0] === "DROP" &&
+    words[1] === "VIEW" &&
+    validName(2) &&
+    tokens.length === 3
+  )
+    return { kind: "dropView", target: names[2]! } as const;
   if (words[0] === "INSERT" && words[1] === "INTO")
     return {
       kind: "insert",

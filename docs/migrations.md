@@ -50,9 +50,59 @@ Use the same committed baseline and project ID in each environment. Keep schema 
 | Empty database | `clickbox migrate apply` | Create the tables and views, then run later migrations |
 | Missing or mismatched objects | `clickbox migrate adopt --apply` | Stop before recording the baseline. Check the selected database and reconcile differences manually. |
 
-After recording, use `clickbox migrate status` and normal `clickbox migrate apply` for subsequent changes. If a baseline object already exists, regular plan and apply stop before creating other baseline objects. Unrelated objects stay outside the baseline. The runner reads the committed migration SQL. Editing the exported schema files alone has no effect on deployment yet.
+After recording, use `clickbox migrate status` and normal `clickbox migrate apply` for subsequent changes. If a baseline object already exists, regular plan and apply stop before creating other baseline objects. Unrelated objects stay outside the baseline. The runner reads the committed migration SQL. After editing the exported files, generate a migration before deployment.
 
-**Current limits.** Adoption supports a single selected database and the runner's supported table and view subset. Include both source and destination tables for each incremental view. Unsupported engines, external dependencies and ordinary views currently block export unless excluded by selecting specific objects. Local database qualifiers are removed so the target database can have a different name. Verification compares the server-rendered definitions conservatively, so formatting or version differences can require review even when schemas are equivalent.
+**Current limits.** Adoption supports a single selected database and the runner's supported table and view subset. Include the destination and either select the source or pull it as an external contract first. Exclude unsupported engines and ordinary views by selecting specific objects. Local database qualifiers are removed so the target database can have a different name. Verification compares the server-rendered definitions conservatively, so formatting or version differences can require review even when schemas are equivalent.
+
+## Generate and review changes
+
+Keep one native CREATE statement per file under `schema/`, next to `migrations/`. Start with the files from adoption or write them yourself. Keep the full desired set of managed objects in that directory. Leave it absent for a migration-only project.
+
+```sh
+clickbox migrate generate add_country --preview
+clickbox migrate generate add_country
+clickbox migrate check
+clickbox check
+clickbox migrate plan
+clickbox migrate apply
+```
+
+Generation compares chDB replay of history with the desired definitions. It replays the candidate SQL and checks the result before writing a migration. Commit both sides of the change. The disposable DDL cache in `.clickbox/` can be deleted. Run `migrate check` to catch a missing migration and `check` to catch broken application queries.
+
+- For ambiguous column renames, choose interactively or pass `--rename events.label=title`. Types must match. Automatic table drops and type changes are unsupported.
+- Review stored data loss before passing `--allow-destructive` to generation. To replace an incremental view while retaining prior results, also pass `--preserve-history`. Rows already in the destination keep the old transformation. Pause writes across view replacement. See [managed backfills](backfills.md) for historical coverage.
+- For destructive deployment, review the live plan and run `clickbox migrate apply --confirm <token>`. Replan if the target or SQL changes. Tokens provide stale-plan detection. Serialize writers externally.
+
+The supported subset includes simple Memory, MergeTree and ReplacingMergeTree tables, column additions, drops and renames, literal inserts and single-source incremental materialized views with explicit destinations. Local replay can adapt supported ReplicatedMergeTree and ReplicatedReplacingMergeTree definitions for chDB. This tests logical SQL only. Deployment rejects unsupported replication and distributed DDL.
+
+## Ownership, drift and recovery
+
+Use `clickbox schema pull --external --table upstream` to capture a read-only contract in `external/`. Review the preview before confirming a changed contract. Keep external definitions out of managed history. Unrelated objects stay outside the comparison.
+
+`clickbox schema diff` compares the applied prefix with live metadata and exits nonzero on drift. Finish or set aside pending work before reconciliation. Each command below previews first. Review the SQL, then repeat with `--confirm <token>` and, where required, `--allow-destructive`.
+
+| Command | Effect |
+| --- | --- |
+| `clickbox schema accept` | Capture one supported live change as a forward migration and record it on this target. Update desired SQL to match. |
+| `clickbox schema restore` | Apply corrective SQL to return managed objects to the recorded state. |
+| `clickbox schema push` | Apply desired SQL directly to a disposable target. This bypasses history and can leave drift. |
+
+Inspect partial failures before continuing. `clickbox migrate resolve <attempt-uuid>` only records an uncertain DDL operation when the live schema proves the expected transition. Uncertain inserts stay blocked. For unpublished branch work, preview `clickbox migrate rebase <migration-directory-name>` against a trusted target, verify the migration is unpublished everywhere and repeat with the confirmation token. Use `clickbox migrate revert <migration-directory-name>` for a supported forward correction and update desired SQL. Reverting schema cannot recover deleted rows.
+
+## Optional project configuration
+
+The CLI loads trusted code from `clickbox.config.ts` in the working directory (the selected project root for `check`). Use a Node version that supports TypeScript imports. Keep the mapper's TypeScript project settings aligned separately.
+
+```ts
+import { defineConfig } from "clickbox"
+
+export default defineConfig({
+  migrations: "db/migrations",
+  journal: "ops.migrations",
+})
+```
+
+Create a custom journal database first. The default journal database is created on first use. Schema, external contracts and backfill directories are siblings of the migrations directory.
 
 ## Target design
 
@@ -163,18 +213,10 @@ A failed journal write before dispatch means no SQL is sent. A failed journal wr
 
 Only one migrator may run per target. Serialize calls within a runner and require external serialization across processes. Stale-plan detection does not provide a distributed lock. Do not advertise concurrent deployment support.
 
-## Implementation sequence
-
-1. **Runner, in progress.** The [server suite](../e2e/server.e2e.test.ts) exercises scaffolding, offline replay, a live plan, aggregate results, an empty second apply and blocked history edits. Add explicit recovery and broader deployment capabilities before using this on persistent targets.
-2. **Adoption, initial scope implemented.** The server suite covers selected tables and incremental views, a second existing installation, a mismatched target and a fresh deployment. Expand to external contracts and multi-database ownership before relaxing dependency checks.
-3. **Comparison.** Build normalized schema comparison and replay caching. Verify cold and warm plans agree. Cover drift, external contracts and changed view definitions in the [backfill planning milestone](backfills.md#delivery-milestones).
-4. **Generation.** Generate supported changes, replay the result and compare against the desired schema. Test rename ambiguity, stale approvals, application query impact and branch reconciliation before expanding automatic changes.
-5. **Operational work.** Add bounded, verified backfills and job dependencies before live cutovers. Require fault-injection coverage for interrupted batches and lost acknowledgements.
-
 ## Design influences and future work
 
 [Drizzle](https://orm.drizzle.team/docs/upgrade-v1) informed the directory layout, [Kysely](https://github.com/kysely-org/kysely/blob/master/src/migration/migrator.ts) the source boundary and ordering checks, and [Reylo](https://reylo.dev/docs/migrate/cli) the separation of reviewable history and deployment. Clickbox owns its planner and execution semantics.
 
-Defer schema diff generation, baselining existing databases, rollback automation, distributed locking, history repair and backfill execution from POC 1. Review the source and journal formats before any production compatibility commitment.
+Distributed locking, automatic rollback and general history repair remain out of scope. Review the source and journal formats before any production compatibility commitment.
 
 [Managed backfills](backfills.md) are a first-class feature with a separate execution lifecycle. Migration planning will surface historical data concerns for incremental materialized views. Applying a generated schema migration will never automatically launch a backfill.

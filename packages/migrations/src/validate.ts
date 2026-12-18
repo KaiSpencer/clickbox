@@ -23,8 +23,10 @@ const localTable = Schema.is(
     select: Schema.optional(Schema.Never),
     storage: Schema.Struct({
       engine: Schema.Struct({
-        name: Schema.Literals(["MergeTree", "Memory"]),
-        arguments: Schema.optional(Schema.Never),
+        name: Schema.Literals(["MergeTree", "Memory", "ReplacingMergeTree"]),
+        arguments: Schema.optional(
+          Schema.Struct({ children: Schema.Tuple([identifier]) }),
+        ),
       }),
       order_by: Schema.optional(orderKey),
       partition_by: Schema.optional(Schema.Never),
@@ -74,7 +76,9 @@ function simpleNodes(value: unknown, alter = false): boolean {
     value.type === "Function" &&
     !(
       "name" in value &&
-      ["MergeTree", "Memory", "tuple"].includes(String(value.name))
+      ["MergeTree", "Memory", "ReplacingMergeTree", "tuple"].includes(
+        String(value.name),
+      )
     )
   )
     return false;
@@ -189,11 +193,23 @@ const validate = Effect.fn("Migration.validate")(function* (
       if (step.kind === "insert") return step.literalSeed;
       const ast = yield* parseSql(step.sql);
       if (step.kind === "create")
-        return localTable(ast) && ast.table === step.target && simpleNodes(ast);
+        return (
+          localTable(ast) &&
+          (!ast.storage.engine.arguments ||
+            ast.storage.engine.name === "ReplacingMergeTree") &&
+          ast.table === step.target &&
+          simpleNodes(ast)
+        );
       if (step.kind === "addColumn")
         return (
           addColumn(ast) && ast.table === step.target && simpleNodes(ast, true)
         );
+      if (
+        step.kind === "renameColumn" ||
+        step.kind === "dropColumn" ||
+        step.kind === "dropView"
+      )
+        return true;
       if (!incrementalView(ast) || ast.table !== step.target || !safeView(ast))
         return false;
       const source =

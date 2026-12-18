@@ -10,13 +10,23 @@ const decodeExists = Schema.decodeUnknownEffect(
 );
 const decodeEvents = Schema.decodeUnknownEffect(Schema.Array(Event));
 
-function persistent(project?: string) {
-  const journal = project ? "clickbox.migrations" : "_clickbox_migrations";
+export const JournalName = Context.Reference<string>("clickbox/JournalName", {
+  defaultValue: () => "clickbox.migrations",
+});
+export const backfillTable = (journal: string) =>
+  journal === "clickbox.migrations"
+    ? "clickbox.backfills"
+    : journal + "_backfills";
+function persistent(project?: string, jobs = false) {
+  const name = Effect.map(JournalName, (value) =>
+    jobs ? backfillTable(value) : project ? value : "_clickbox_migrations",
+  );
   const history = Effect.fn("Journal.read")(function* () {
     const db = yield* Database;
+    const journal = yield* name;
     if (project) {
       const [database] = yield* decodeExists(
-        yield* db.rows("EXISTS DATABASE clickbox"),
+        yield* db.rows("EXISTS DATABASE " + journal.split(".")[0]),
       );
       if (!database.result) return [];
     }
@@ -40,7 +50,9 @@ function persistent(project?: string) {
     read: history(),
     prepare: Effect.gen(function* () {
       const db = yield* Database;
-      if (project) yield* db.command("CREATE DATABASE IF NOT EXISTS clickbox");
+      const journal = yield* name;
+      if (project && journal.startsWith("clickbox."))
+        yield* db.command("CREATE DATABASE IF NOT EXISTS clickbox");
       yield* db.command(
         "CREATE TABLE IF NOT EXISTS " +
           journal +
@@ -54,9 +66,10 @@ function persistent(project?: string) {
       );
     }),
     append: (event: Event) =>
-      Effect.flatMap(Database, (db) =>
-        db.append(journal, project ? { ...event, project } : event),
-      ),
+      Effect.gen(function* () {
+        const db = yield* Database;
+        yield* db.append(yield* name, project ? { ...event, project } : event);
+      }),
   };
 }
 export class MigrationJournal extends Context.Service<
@@ -78,3 +91,5 @@ export class MigrationJournal extends Context.Service<
     };
   });
 }
+
+export const jobJournal = (id: string) => persistent(id, true);

@@ -1,4 +1,6 @@
 import { AnalysisEngine, Database, DatabaseError } from "@clickbox/core";
+import { adaptLocal } from "./adapt.ts";
+export { adaptLocal };
 import { MigrationJournal } from "./journal.ts";
 import { validateReplay } from "./validate.ts";
 import * as Effect from "effect/Effect";
@@ -18,11 +20,12 @@ export const localAnalysis = (steps: MigrationSteps) =>
   Layer.unwrap(
     Effect.gen(function* () {
       // Validate before acquiring native resources or executing any statements.
-      yield* validateReplay(steps);
+      const { local } = yield* adaptLocal(steps);
+      yield* validateReplay(local);
       return Layer.effect(AnalysisEngine)(
         Effect.gen(function* () {
           const db = yield* Database;
-          yield* applySteps(steps).pipe(
+          yield* applySteps(local).pipe(
             Effect.catchTag("ExecutionUncertain", (error) =>
               Effect.fail(replayFailure(error)),
             ),

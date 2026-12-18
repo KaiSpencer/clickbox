@@ -48,11 +48,16 @@ function adapter(client: ClickHouseClient): DatabaseShape {
       );
       return yield* request("read", () => response.json<unknown>());
     }),
-    command: (query: string, query_id?: string) =>
+    command: (
+      query: string,
+      query_id?: string,
+      query_params?: Record<string, string>,
+    ) =>
       request("command", (abort_signal) =>
         client.command({
           query,
           query_id,
+          query_params,
           abort_signal,
           clickhouse_settings: { wait_end_of_query: 1, async_insert: 0 },
         }),

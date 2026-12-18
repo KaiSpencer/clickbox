@@ -23,8 +23,8 @@ const list = Effect.fn("MigrationSource.list")(function* (
   prefix = "",
 ) {
   const fs = yield* FileSystem.FileSystem;
-  const entries = (yield* fs.readDirectory(path)).filter(
-    (name) => prefix || name !== ".clickbox.json",
+  const entries = (yield* fs.readDirectory(path)).filter((name) =>
+    prefix ? name !== "requires.json" : name !== ".clickbox.json",
   );
   if (prefix && entries.length === 1 && entries[0] === "migration.sql")
     return entries;
@@ -73,6 +73,32 @@ export const readSteps = Effect.fn("MigrationSource.readSteps")(function* (
   for (const files of groups) {
     const entries = [];
     const contents = [];
+    const dir = files[0]?.split("/")[0];
+    const gate =
+      dir && /^[0-9]{14}_/.test(dir)
+        ? path.join(root, dir, "requires.json")
+        : undefined;
+    let requires: string | undefined;
+    if (gate && (yield* fs.exists(gate))) {
+      const raw = yield* fs.readFileString(gate);
+      const parsed = yield* Schema.decodeUnknownEffect(
+        Schema.fromJsonString(
+          Schema.Struct({
+            backfill: Schema.String.check(Schema.isPattern(/^[a-z0-9_]+$/)),
+          }),
+        ),
+      )(raw).pipe(
+        Effect.mapError(
+          () =>
+            new InvalidMigration({
+              path: gate,
+              reason: "Expected a backfill name.",
+            }),
+        ),
+      );
+      requires = parsed.backfill;
+      contents.push({ path: dir + "/requires.json", sql: raw });
+    }
     for (const relative of files) {
       const sql = (yield* fs.readFileString(
         path.join(root, relative),
@@ -95,7 +121,12 @@ export const readSteps = Effect.fn("MigrationSource.readSteps")(function* (
               new InvalidMigration({ path: id, reason: String(reason) }),
           ),
         );
-        entries.push({ path: id, sql: statement, ...classification });
+        entries.push({
+          path: id,
+          sql: statement,
+          ...classification,
+          ...(requires ? { requires } : {}),
+        });
       }
     }
     // Parser classifications are derived, never part of a migration checksum.
@@ -162,6 +193,7 @@ export const initialize = Effect.fn("MigrationSource.initialize")(function* (
 export const createMigration = Effect.fn("MigrationSource.create")(function* (
   root: string,
   name: string,
+  contents?: string,
 ) {
   if (!/^[a-z0-9_]+$/.test(name))
     return yield* new InvalidMigration({
@@ -179,7 +211,8 @@ export const createMigration = Effect.fn("MigrationSource.create")(function* (
   const last = groups.at(-1)?.[0]?.slice(0, 14) ?? "";
   const now = new Date();
   const timestamp = () => now.toISOString().replace(/\D/g, "").slice(0, 14);
-  if (timestamp() === last) now.setUTCSeconds(now.getUTCSeconds() + 1);
+  for (let offset = 0; offset < 60 && timestamp() <= last; offset++)
+    now.setUTCSeconds(now.getUTCSeconds() + 1);
   if (timestamp() <= last)
     return yield* new InvalidMigration({
       path: root,
@@ -189,6 +222,33 @@ export const createMigration = Effect.fn("MigrationSource.create")(function* (
   const dir = path.join(root, timestamp() + "_" + name);
   yield* fs.makeDirectory(dir);
   const file = path.join(dir, id ? "migration.sql" : "001_migration.sql");
-  yield* fs.writeFileString(file, "-- " + name + "\n", { flag: "wx" });
+  yield* fs.writeFileString(file, contents ?? "-- " + name + "\n", {
+    flag: "wx",
+  });
   return file;
+});
+
+// External definitions exist only in disposable replay sessions. They never
+// enter a deployment plan or the persistent migration journal.
+export const externalSteps = Effect.fn("MigrationSource.external")(function* (
+  root: string,
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const dir = path.resolve(root, "..", "external");
+  const result: MigrationSteps = [];
+  if (!(yield* fs.exists(dir))) return result;
+  const files = (yield* fs.readDirectory(dir, { recursive: true }))
+    .filter((f) => f.endsWith(".sql"))
+    .sort();
+  if (!files.length) return result;
+  for (const step of yield* readSteps(dir, [files])) {
+    if (step.kind !== "create")
+      return yield* new InvalidMigration({
+        path: step.path,
+        reason: "External contracts must be CREATE TABLE definitions.",
+      });
+    result.push({ ...step, path: "../external/" + step.path });
+  }
+  return result;
 });

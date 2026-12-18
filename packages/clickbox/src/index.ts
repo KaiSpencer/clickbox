@@ -171,3 +171,11 @@ export async function describe<P, R>(
     throw new MalformedResponse("Invalid result names");
   return Object.fromEntries(entries);
 }
+
+/** Optional CLI configuration. Paths resolve relative to clickbox.config.ts. */
+export interface ClickBoxConfig {
+  readonly migrations?: string;
+  readonly journal?: `${string}.${string}`;
+}
+export const defineConfig = <const A extends ClickBoxConfig>(config: A): A =>
+  config;

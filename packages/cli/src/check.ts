@@ -1,3 +1,4 @@
+import { config as loadConfig } from "./config.ts";
 import * as FileSystem from "effect/FileSystem";
 import { resolve } from "node:path";
 import { parseArgs } from "node:util";
@@ -102,6 +103,11 @@ export const check = (args: string[]) =>
       if (values.live && !process.env.CLICKBOX_URL)
         throw new InputError("--live requires CLICKBOX_URL");
       const target = project(values.project);
+      const settings = yield* loadConfig(target.root).pipe(
+        Effect.catch(() => Effect.succeed(null)),
+      );
+      if (!settings) throw new InputError("Invalid clickbox.config.ts");
+      if (settings.migrations) target.migrations = settings.migrations;
       const { root, config } = target;
       report.project = config ? display(root, config) : null;
       failure = "Could not discover SQL files";

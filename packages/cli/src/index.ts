@@ -8,12 +8,18 @@ if (process.argv[2] === "check") {
 } else if (process.argv[2] === "lsp") {
   const { start } = await import("@clickbox/lsp");
   start();
-} else if (process.argv[2] === "migrate") {
+} else if (["migrate", "schema", "backfill"].includes(process.argv[2] ?? "")) {
   const { migrate } = await import("./migrate.ts");
-  NodeRuntime.runMain(migrate(args));
+  NodeRuntime.runMain(
+    migrate(
+      process.argv[2] === "migrate"
+        ? args
+        : [process.argv[2] + "-" + (args.shift() ?? ""), ...args],
+    ),
+  );
 } else {
   console.log(
-    "Usage: clickbox check [options] [paths...] | clickbox lsp | clickbox migrate --help",
+    "Usage: clickbox check [options] [paths...] | clickbox lsp | clickbox migrate --help | clickbox schema --help | clickbox backfill --help",
   );
   if (!["--help", "-h"].includes(process.argv[2] ?? "")) process.exitCode = 1;
 }

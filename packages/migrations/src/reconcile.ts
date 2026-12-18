@@ -1,0 +1,218 @@
+import { Database } from "@clickbox/core";
+import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import { resolve } from "node:path";
+import {
+  definitions,
+  differences,
+  drift,
+  fault,
+  hash,
+  inspectSchema,
+  reconstruct,
+} from "./schema.ts";
+import { load, projectId, createMigration } from "./source.ts";
+import { MigrationJournal } from "./journal.ts";
+import { plan } from "./plan.ts";
+import { verifiedChanges, parseChanges, type Options } from "./generate.ts";
+
+export const reconcile = Effect.fn("Schema.reconcile")(function* (
+  root: string,
+  action: string,
+  options: Options,
+  confirm?: string,
+) {
+  const id = yield* projectId(root);
+  if (!id)
+    return yield* fault(root, "Initialize a project before reconciling.");
+  const db = yield* Database;
+  const journal = yield* MigrationJournal.pipe(
+    Effect.provide(MigrationJournal.clickhouse(id)),
+  );
+  const steps = yield* load(root);
+  const pending = yield* Effect.fromResult(plan(steps, yield* journal.read));
+  if (pending.length)
+    return yield* fault(
+      root,
+      "Finish or set aside pending migrations before reconciliation.",
+    );
+  const { expected, actual } = yield* drift(steps, root);
+  const accept = action === "schema-accept";
+  const push = action === "schema-push";
+  const desired = push
+    ? yield* reconstruct(
+        yield* definitions(resolve(root, "..", "schema")),
+        undefined,
+        root,
+      )
+    : accept
+      ? actual
+      : expected;
+  if (push) {
+    const live = yield* inspectSchema(new Set(desired.map((t) => t.name)));
+    for (const t of live)
+      if (!actual.some((o) => o.name === t.name))
+        return yield* fault(
+          t.name,
+          "Existing unmanaged object. Adopt explicitly before changing it.",
+        );
+  }
+  const current = accept ? expected : actual;
+  const base = accept
+    ? steps
+    : current.length
+      ? yield* Effect.scoped(
+          parseChanges(
+            [...current]
+              .sort(
+                (a, b) =>
+                  Number(a.engine === "MaterializedView") -
+                  Number(b.engine === "MaterializedView"),
+              )
+              .map((t) => t.sql),
+          ),
+        )
+      : [];
+  const result = yield* verifiedChanges(
+    base,
+    current,
+    desired,
+    { ...options, preview: true },
+    root,
+  );
+  const identity = yield* db.rows(
+    "SELECT serverUUID() AS server,currentDatabase() AS db",
+  );
+  const token = hash([
+    action,
+    identity,
+    id,
+    steps.map((s) => s.digest),
+    current,
+    desired,
+    result,
+  ]).slice(0, 20);
+  if (confirm && confirm !== token)
+    return yield* fault(action, "Stale approval. Preview again.");
+  if (!confirm || !result.sql.length)
+    return { ...result, confirmation: result.sql.length ? token : null };
+  if (result.risks.length && !options.destructive)
+    return yield* fault(
+      action,
+      "Also pass --allow-destructive after reviewing risks.",
+    );
+  if (accept) {
+    if (result.sql.length !== 1)
+      return yield* fault(
+        action,
+        "Accept one independently verified change at a time.",
+      );
+    const path = yield* createMigration(
+      root,
+      "accept_drift",
+      result.sql[0] + "\n",
+    );
+    const latest = yield* load(root);
+    const step = latest.at(-1)!;
+    if (
+      latest.length !== steps.length + 1 ||
+      step.sql.trim() !== result.sql[0] ||
+      differences(desired, yield* reconstruct(latest, undefined, root)).length
+    )
+      return yield* fault(
+        path,
+        "History changed during reconciliation. Review the generated migration.",
+      );
+    yield* journal.prepare;
+    yield* journal.append({
+      path: step.path,
+      phase: "accepted",
+      digest: step.digest,
+      attempt: crypto.randomUUID(),
+    });
+    return { ...result, path, confirmation: null };
+  }
+  for (const sql of result.sql) yield* db.command(sql);
+  const managed = new Set([...current, ...desired].map((t) => t.name));
+  if (differences(desired, yield* inspectSchema(managed)).length)
+    return yield* fault(
+      action,
+      "Target verification failed. Inspect schema diff before retrying.",
+    );
+  return { ...result, confirmation: null };
+});
+
+export const rebase = Effect.fn("Migration.rebase")(function* (
+  root: string,
+  name: string,
+  confirm?: string,
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const id = yield* projectId(root);
+  if (!id || !/^\d{14}_[a-z0-9_]+$/.test(name))
+    return yield* fault(
+      root,
+      "Provide the unpublished migration directory name and project UUID.",
+    );
+  const all = yield* load(root);
+  const unpublished = all.filter((s) => s.path.startsWith(name + "/"));
+  const rest = all.filter((s) => !s.path.startsWith(name + "/"));
+  if (
+    !unpublished.length ||
+    unpublished.some((s) => s.requires || s.kind === "insert") ||
+    rest.some((s) => s.requires)
+  )
+    return yield* fault(
+      name,
+      "Expected independent schema-only work without backfill dependencies.",
+    );
+  const journal = yield* MigrationJournal.pipe(
+    Effect.provide(MigrationJournal.clickhouse(id)),
+  );
+  const history = yield* journal.read;
+  const pending = yield* Effect.fromResult(plan(rest, history));
+  if (
+    !history.length ||
+    pending.length ||
+    name >= rest.at(-1)!.path.split("/")[0]!
+  )
+    return yield* fault(
+      name,
+      "Use a trusted target with the entire remaining history applied after the unpublished migration.",
+    );
+  if ((yield* drift(rest, root)).changes.length)
+    return yield* fault(name, "Reconcile drift first.");
+  const next = yield* reconstruct([...rest, ...unpublished], undefined, root);
+  const desired = yield* reconstruct(
+    yield* definitions(resolve(root, "..", "schema")),
+    undefined,
+    root,
+  );
+  if (differences(next, desired).length)
+    return yield* fault(
+      name,
+      "Reordered history does not match schema/. Reconcile the branch changes first.",
+    );
+  const db = yield* Database;
+  const token = hash([
+    id,
+    name,
+    all.map((s) => s.digest),
+    yield* db.rows("SELECT serverUUID(),currentDatabase()"),
+  ]).slice(0, 20);
+  if (!confirm) return { confirmation: token, path: name };
+  if (confirm !== token)
+    return yield* fault(name, "Stale approval. Preview again.");
+  const date = new Date();
+  const nextName =
+    date.toISOString().replace(/\D/g, "").slice(0, 14) + name.slice(14);
+  if (nextName.slice(0, 14) <= rest.at(-1)!.path.slice(0, 14))
+    return yield* fault(
+      name,
+      "Wait until the latest published timestamp has passed.",
+    );
+  const target = resolve(root, nextName);
+  if (yield* fs.exists(target)) return yield* fault(target, "Already exists.");
+  yield* fs.rename(resolve(root, name), target);
+  return { confirmation: null, path: target };
+});
