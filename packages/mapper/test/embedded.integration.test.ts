@@ -1,3 +1,5 @@
+import { globSync } from "node:fs";
+import { resolve } from "node:path";
 import { Layer } from "effect";
 import { layer, expect } from "@effect/vitest";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -23,7 +25,11 @@ layer(Layer.merge(NodeServices.layer, Projects.layer), {
           "migrations",
         );
         expect(project.configIdentity).toMatch(/^embedded-/);
-        expect(project.watchedFiles).toHaveLength(4);
+        expect([...project.watchedFiles].sort()).toEqual(
+          globSync("e2e/migrations/*/*.sql")
+            .map((file) => resolve(file))
+            .sort(),
+        );
         const context = yield* engineFor(key);
         yield* Effect.gen(function* () {
           const db = yield* AnalysisEngine;

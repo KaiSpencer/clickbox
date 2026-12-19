@@ -56,8 +56,39 @@ function identifier(value: unknown, projection = false) {
 
 // Only pure, fixed-result-schema functions. In particular no table functions,
 // UDFs or type arguments controlled by parameter values.
-const aggregates = ["count", "sum", "avg", "min", "max", "uniqExact"];
+const parametric = ["windowfunnel", "quantilesexact"];
+const windows = ["dense_rank", "laginframe"];
+const aggregates = [
+  ...parametric,
+  ...windows,
+  "groupArray",
+  "sumIf",
+  "countIf",
+  "count",
+  "sum",
+  "avg",
+  "min",
+  "max",
+  "uniqExact",
+];
 const scalars = [
+  "toDate",
+  "arrayMin",
+  "arrayExists",
+  "addDays",
+  "lambda",
+  "tuple",
+  "toNullable",
+  "isNull",
+  "or",
+  "greater",
+  "plus",
+  "toIntervalMinute",
+  "multiply",
+  "divide",
+  "nullIf",
+  "equals",
+  "arrayElement",
   "upper",
   "lower",
   "length",
@@ -167,12 +198,46 @@ export function inspectQuery(sql: string, tree: unknown) {
       bindings,
     };
   }
+  function literal(value: unknown, numeric = false) {
+    const field = node(value, "Literal", "value").value;
+    if (
+      !field ||
+      typeof field !== "object" ||
+      !("field_type" in field) ||
+      !(
+        field.field_type === "UInt64" ||
+        field.field_type === "Float64" ||
+        (!numeric && field.field_type === "String")
+      )
+    )
+      throw Error("Expected a simple literal");
+  }
+  function ordering(value: unknown, fill = false) {
+    for (const item of children(value)) {
+      const order = node(
+        item,
+        "OrderByElement",
+        "direction",
+        "nulls_direction",
+        "expression",
+        ...(fill ? ["with_fill", "fill_from", "fill_to", "fill_step"] : []),
+      );
+      expression(order.expression);
+      if (order.fill_from) parameter(params, order.fill_from);
+      if (order.fill_to) parameter(params, order.fill_to);
+      if (order.fill_step) literal(order.fill_step, true);
+    }
+  }
   function expression(value: unknown, projection = false) {
     const alias =
       projection && value && typeof value === "object" && "alias" in value
         ? name(value.alias)
         : undefined;
     switch (kind(value)) {
+      case "Literal":
+        if (projection) throw Error("Expected a column or function");
+        literal(value);
+        return;
       case "Identifier":
         identifier(value, projection);
         return;
@@ -194,14 +259,35 @@ export function inspectQuery(sql: string, tree: unknown) {
         parameter(params, value, true);
         return;
       case "Function": {
+        if (!value || typeof value !== "object" || !("name" in value))
+          throw Error("Expected function name");
+        const functionName = name(value.name).toLowerCase();
         const fn = node(
           value,
           "Function",
           "name",
           "arguments",
+          "is_operator",
+          ...(parametric.includes(functionName) ? ["parameters"] : []),
+          ...(windows.includes(functionName)
+            ? ["window_definition", "is_window_function", "kind"]
+            : []),
+          ...(functionName === "lambda" ? ["is_lambda_function", "kind"] : []),
           ...(projection ? ["alias"] : []),
         );
-        const functionName = name(fn.name).toLowerCase();
+        if (fn.parameters)
+          for (const arg of children(fn.parameters)) literal(arg, true);
+        if (fn.window_definition) {
+          const window = node(
+            fn.window_definition,
+            "WindowDefinition",
+            "partition_by",
+            "order_by",
+          );
+          if (window.partition_by)
+            for (const key of children(window.partition_by)) expression(key);
+          if (window.order_by) ordering(window.order_by);
+        }
         const aggregate = aggregates.some(
           (f) => f.toLowerCase() === functionName,
         );
@@ -215,7 +301,11 @@ export function inspectQuery(sql: string, tree: unknown) {
             "Give the aggregate " + fn.name + " a stable name with AS",
           );
         const args = node(fn.arguments, "ExpressionList", "children").children;
-        if (args === undefined && functionName === "count") return;
+        if (
+          args === undefined &&
+          (functionName === "count" || functionName === "dense_rank")
+        )
+          return;
         if (!Array.isArray(args)) throw Error("Expected arguments");
         for (const arg of args) {
           if (functionName === "count" && kind(arg) === "Asterisk")
@@ -234,12 +324,24 @@ export function inspectQuery(sql: string, tree: unknown) {
       for (const arg of args) predicate(arg, join);
       return;
     }
-    if (op.is_operator !== true || op.name !== "equals" || args.length !== 2)
-      throw Error("Expected equality predicate");
+    if (
+      op.is_operator !== true ||
+      !(join
+        ? op.name === "equals"
+        : ["equals", "greaterOrEquals", "less"].includes(name(op.name))) ||
+      args.length !== 2
+    )
+      throw Error("Expected comparison predicate");
     const reversed = kind(args[0]) === "QueryParameter";
-    identifier(args[reversed ? 1 : 0]);
-    if (join) identifier(args[1]);
-    else parameter(params, args[reversed ? 0 : 1]);
+    if (join) {
+      identifier(args[0]);
+      identifier(args[1]);
+    } else {
+      const column = args[reversed ? 1 : 0];
+      if (kind(column) === "Function") expression(column);
+      else identifier(column);
+      parameter(params, args[reversed ? 0 : 1]);
+    }
   }
   function subquery(value: unknown, derived = false) {
     const s = node(
@@ -262,6 +364,8 @@ export function inspectQuery(sql: string, tree: unknown) {
       "where",
       "order_by",
       "group_by",
+      "having",
+      "limit_length",
       "with",
     );
     if (select.with)
@@ -316,17 +420,9 @@ export function inspectQuery(sql: string, tree: unknown) {
     if (select.where) predicate(select.where);
     if (select.group_by)
       for (const item of children(select.group_by)) expression(item);
-    if (select.order_by)
-      for (const item of children(select.order_by))
-        expression(
-          node(
-            item,
-            "OrderByElement",
-            "direction",
-            "nulls_direction",
-            "expression",
-          ).expression,
-        );
+    if (select.having) predicate(select.having);
+    if (select.order_by) ordering(select.order_by, true);
+    if (select.limit_length) parameter(params, select.limit_length);
   }
   statement(tree);
   return {

@@ -127,8 +127,11 @@ test("clickbox lsp serves cursor-aware SQL against a changing offline project", 
     ])
       expect(await complete(sql), sql).toEqual([]);
     expect((await complete("SELECT * FROM ev|")).map((i) => i.label)).toEqual([
+      "activity",
       "boundaries",
       "events",
+      "spans",
+      "usage_events",
     ]);
     for (const sql of [
       "SELECT id FROM events WHERE workspace_id = {|",
