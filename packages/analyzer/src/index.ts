@@ -5,6 +5,7 @@ import * as Schema from "effect/Schema";
 import { inspectQuery } from "./query.ts";
 import {
   definition,
+  insertFields,
   descriptionRequest,
   supported,
   validNames,
@@ -47,29 +48,31 @@ const analyzeInsert = Effect.fn("Analyzer.insert")(function* (
       }),
     ),
   )(rows);
-  for (const { column, type } of insert.bindings) {
-    const field = fields.find((f) => f.name === column);
-    const target = insert.table + "." + column;
-    if (!field)
+  const row = yield* Effect.try({
+    try: () => insertFields(insert.table, insert.columns, fields),
+    catch: (cause) =>
+      new InvalidQuery({
+        cause: cause instanceof Error ? cause.message : cause,
+      }),
+  });
+  for (const { column, type } of insert.bindings ?? []) {
+    const expected = row[column]!;
+    if (definition(expected).sql !== definition(type).sql)
       return yield* new InvalidQuery({
-        cause: "Unknown INSERT column " + target,
-      });
-    if (field.default_type && field.default_type !== "DEFAULT")
-      return yield* new InvalidQuery({
-        cause: "Cannot insert into " + field.default_type + " column " + target,
-      });
-    if (
-      !supported(field.type) ||
-      definition(field.type).sql !== definition(type).sql
-    )
-      return yield* new InvalidQuery({
-        cause: target + " expects " + field.type + ", got " + type,
+        cause:
+          insert.table +
+          "." +
+          column +
+          " expects " +
+          expected +
+          ", got " +
+          type,
       });
   }
   return {
     params: insert.params,
-    row: {} as Record<string, string>,
-    insert: true,
+    row: insert.kind === "insert" ? row : {},
+    kind: insert.kind,
   };
 });
 const isImport = Schema.is(
@@ -96,7 +99,7 @@ const analyzeParsed = Effect.fn("Analyzer.analyze")(function* (
   const db = yield* AnalysisEngine;
   if (!isImport(tree))
     return yield* new SqlSyntaxError({
-      message: "Expected a SELECT query or parameterized INSERT",
+      message: "Expected a SELECT query or typed INSERT",
       start: 0,
       length: 0,
     });
@@ -104,7 +107,7 @@ const analyzeParsed = Effect.fn("Analyzer.analyze")(function* (
     try: () => inspectQuery(sql, tree),
     catch: (cause) => new InvalidQuery({ cause }),
   });
-  if (statement.bindings) return yield* analyzeInsert(statement);
+  if (statement.kind !== "query") return yield* analyzeInsert(statement);
   const { text, params } = statement;
   const request = descriptionRequest(text, params);
   const rows = yield* db.rows(
@@ -114,5 +117,5 @@ const analyzeParsed = Effect.fn("Analyzer.analyze")(function* (
   );
   const fields = yield* decodeDescription(rows);
   const row = Object.fromEntries(fields.map(({ name, type }) => [name, type]));
-  return { params, row, insert: false };
+  return { params, row, kind: "query" as const };
 });

@@ -97,7 +97,7 @@ test.each([
   "SELECT toUInt64(count()) AS total FROM events",
   "SELECT name FROM events GROUP BY name ORDER BY count() DESC",
 ])("preserves aggregate SQL: %s", (sql) => {
-  expect(inspect(sql)).toEqual({ text: sql, params: {} });
+  expect(inspect(sql)).toEqual({ kind: "query", text: sql, params: {} });
 });
 
 test.each([
@@ -156,11 +156,32 @@ it.effect(
         );
         expect(failure._tag).toBe("InvalidQuery");
       }
-      expect(calls).toEqual(Array(3).fill("DESCRIBE TABLE `t`"));
+      const bulk = yield* check(
+        "INSERT INTO t (c1,c0) FORMAT RowBinaryWithNamesAndTypes",
+      );
+      expect(bulk.kind).toBe("insert");
+      expect(Object.entries(bulk.row)).toEqual([
+        ["c1", "UInt64"],
+        ["c0", "UInt64"],
+      ]);
+      for (const column of ["c2", "c3", "missing"]) {
+        const error = yield* Effect.flip(
+          check(
+            "INSERT INTO t (" + column + ") FORMAT RowBinaryWithNamesAndTypes",
+          ),
+        );
+        expect(error._tag).toBe("InvalidQuery");
+      }
+      expect(calls).toEqual(Array(7).fill("DESCRIBE TABLE `t`"));
     }),
 );
 
 test.each([
+  "events FORMAT RowBinaryWithNamesAndTypes",
+  "events (id) FORMAT JSONEachRow",
+  "events (id,id) FORMAT RowBinaryWithNamesAndTypes",
+  "events (id) FORMAT RowBinaryWithNamesAndTypes\n123",
+  "events (id) FORMAT RowBinaryWithNamesAndTypes; DROP TABLE events",
   "events SELECT {id:UInt64}",
   "db.events (id) SELECT {id:UInt64}",
   "events (id,id) SELECT {a:UInt64},{b:UInt64}",

@@ -70,7 +70,7 @@ export function httpSample(type: Definition): unknown {
 }
 
 // Only walk the failed path on invalid input. Never include values in errors.
-function invalidValue(
+export function invalidValue(
   type: Definition,
   value: unknown,
   path: string,

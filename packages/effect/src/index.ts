@@ -4,6 +4,7 @@ import {
   isQueryError,
   type QueryError,
   type Command,
+  type Insert,
   type Query,
 } from "clickbox";
 
@@ -87,6 +88,11 @@ function struct<A>(fields: Fields, output = false) {
 }
 function borrow(client: Client) {
   return {
+    insert: <R>(statement: Insert<R>, rows: readonly NoInfer<R>[]) =>
+      Effect.tryPromise({
+        try: (signal) => statement.insert(client, rows, signal),
+        catch: failure,
+      }),
     execute: <P>(command: Command<P>, params: NoInfer<P>) =>
       Effect.tryPromise({
         try: (signal) => command.execute(client, params, signal),

@@ -78,3 +78,13 @@ Declarative schema imports, automatic diffs, shadow databases, distributed deplo
 1. **Runtime metadata.** Verify the official client preserves response headers and precision without embedded result types. Test a second format if needed.
 2. **Write coverage.** Require parameterized INSERT. Treat bulk JSONEachRow as an experiment with a documented result, so a wire-format limitation cannot force a custom SQL dialect.
 3. **Recovery boundary.** Stop on uncertain execution and report evidence. Keep reconciliation tooling outside the POC and restrict migration use to disposable targets until recovery is designed.
+
+## Bulk wire experiment
+
+Tested the Node client 1.26.0 and RowBinary writer 0.2.1 against ClickHouse 26.8. The client's typed `insert` accepts JSONEachRow. For binary data, `exec({ query, values })` sends the native header and a separate byte stream. The [bulk insert API](types.md#bulk-inserts) uses this path.
+
+- JSONEachRow rejected a Map encoded as an array of pairs. A hand-written JSON object with repeated member names preserved both entries on the server, but building that object in JavaScript discards one. Standard JSON serialization also needs conversions for bigint. Supporting this route would require a dedicated serializer.
+- RowBinaryWithNamesAndTypes preserved ordered duplicate keys, nested decimals, bigint boundaries and UTC timestamp fractions in the [live type suite](../e2e/types.e2e.test.ts). The writer emits map entries in sequence. The standard JS Map writer would collapse them.
+- Plain RowBinary lacks a schema header. The [drift test](../e2e/insert.e2e.test.ts) replaces UInt64 with Float64 between calls. With header checks enabled the server rejected the cached UInt64 batch before writing rows. DESCRIBE needs compact type names because the server compares the header with its single-line named tuple spelling.
+
+A local smoke run with a Null table, sequential UInt64 IDs and String values of "opened" produced 38, 15,023 and 1,500,023 bytes for 1, 1,000 and 100,000 rows. At 100,000 rows a cold call took 58 ms and a prepared call took 49 ms. These are single observations including local HTTP, not throughput guarantees. The regression test counts metadata requests directly.

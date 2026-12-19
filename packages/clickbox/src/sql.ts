@@ -65,6 +65,7 @@ export interface Definition {
   sample: string;
   accepts: (value: unknown) => boolean;
   scale?: number;
+  precision?: number;
   zone?: string;
   acceptsResult?: (value: unknown) => boolean;
 }
@@ -244,6 +245,7 @@ function parse(source: string): Definition {
         return {
           ...base,
           kind: "Decimal",
+          precision,
           sql: "Decimal(" + precision + ", " + scale + ")",
           scale,
           ts: "string",
@@ -453,4 +455,28 @@ export function descriptionRequest(sql: string, params: Readonly<Fields>) {
       );
     },
   };
+}
+
+// DESCRIBE may include unsupported types outside the explicit column list.
+export function insertFields(
+  table: string,
+  columns: readonly string[],
+  fields: readonly { name: string; type: string; default_type: string }[],
+): Fields {
+  return Object.fromEntries(
+    columns.map((column) => {
+      const field = fields.find((f) => f.name === column);
+      const target = table + "." + column;
+      if (!field) throw new UnsupportedType("Unknown INSERT column " + target);
+      if (field.default_type && field.default_type !== "DEFAULT")
+        throw new UnsupportedType(
+          "Cannot insert into " + field.default_type + " column " + target,
+        );
+      if (!supported(field.type))
+        throw new UnsupportedType(
+          "Unsupported INSERT type for " + target + ": " + field.type,
+        );
+      return [column, field.type];
+    }),
+  );
 }

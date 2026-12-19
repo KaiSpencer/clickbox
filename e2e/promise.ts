@@ -1,5 +1,6 @@
 import { createClient } from "@clickhouse/client";
 import assert from "node:assert/strict";
+import insertEvents from "./commands/insert-events.sql";
 import insertEvent from "./commands/insert-event.sql";
 import count from "./queries/count-events.sql";
 import getEvents from "./queries/get_events.sql";
@@ -20,9 +21,13 @@ try {
     insertEvent.execute(client, { ...event, name: "\ud800" }),
     { _tag: "InvalidParameter" },
   );
+  await insertEvents.insert(client, [
+    { id: 1n, workspace_id: 100n, name },
+    { id: 2n, workspace_id: 100n, name },
+  ]);
   await insertEvent.execute(client, event);
   assert.deepEqual(await count.run(client, workspace), [
-    { total: before!.total + 1n },
+    { total: before!.total + 3n },
   ]);
   assert.deepEqual((await getEvents.run(client, workspace)).at(-1), {
     id: event.id,

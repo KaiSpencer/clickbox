@@ -190,7 +190,7 @@ export function start() {
               return yield* check.pipe(Effect.provideContext(context));
             }),
           );
-          if (result && !result.insert && current())
+          if (result && result.kind === "query" && current())
             report.info = resultInfo(document, tokens, result.row);
         }).pipe(
           Effect.match({
