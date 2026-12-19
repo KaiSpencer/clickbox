@@ -103,3 +103,20 @@ test("adoption acknowledges a whole baseline and rejects conflicting evidence", 
   expect(Result.isFailure(plan([later, ...baseline], [recorded]))).toBe(true);
   expect(Result.isFailure(plan([], [recorded]))).toBe(true);
 });
+
+test("only a complete rejection may be retried and never masks an uncertain attempt", () => {
+  const failed: Event = { ...start, phase: "failed" };
+  expect(Result.getOrThrow(plan([step, next], [failed, start]))).toEqual([
+    step,
+    next,
+  ]);
+  const retry = { ...start, attempt: "retry" };
+  expect(Result.isFailure(plan([step], [failed]))).toBe(true);
+  expect(Result.isFailure(plan([step], [failed, start, retry]))).toBe(true);
+  expect(Result.isFailure(plan([step], [failed, start, success]))).toBe(true);
+  expect(
+    Result.getOrThrow(
+      plan([step], [failed, start, retry, { ...retry, phase: "succeeded" }]),
+    ),
+  ).toEqual([]);
+});

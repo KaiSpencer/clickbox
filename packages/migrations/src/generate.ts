@@ -18,6 +18,7 @@ import {
 } from "./schema.ts";
 
 export type Options = {
+  noRename?: boolean;
   rename?: string[];
   destructive?: boolean;
   preserve?: boolean;
@@ -48,7 +49,7 @@ export const changes = Effect.fn("Schema.changes")(function* (
       if (next && !options.preserve)
         return yield* fault(
           name,
-          "View transformation changed. Review historical results and use --preserve-history or create a side-by-side view.",
+          "View transformation changed. Review historical results and use --preserve-history --allow-destructive or create a side-by-side view.",
         );
       drops.push("DROP VIEW " + name + ";");
       risks.push(
@@ -83,7 +84,7 @@ export const changes = Effect.fn("Schema.changes")(function* (
     for (const [c, type] of removed) {
       const prefix = name + "." + c + "=";
       let hint = [...hints].find((h) => h.startsWith(prefix));
-      if (!hint && options.chooseRename) {
+      if (!hint && !options.noRename && options.chooseRename) {
         const candidates = [...added]
           .filter(([, t]) => t === type)
           .map(([n]) => n);
@@ -111,13 +112,13 @@ export const changes = Effect.fn("Schema.changes")(function* (
         );
       } else {
         const candidate = [...added].find(([, t]) => t === type);
-        if (candidate)
+        if (candidate && !options.noRename)
           return yield* fault(
             name + "." + c,
             "Possible rename. Specify --rename " +
               prefix +
               candidate[0] +
-              " or split the changes.",
+              " or use --no-rename to drop and add.",
           );
         risks.push(name + "." + c + ": stored values will be lost.");
         edits.push("ALTER TABLE " + name + " DROP COLUMN " + c + ";");
@@ -235,6 +236,6 @@ export const checkDesired = Effect.fn("Schema.checkDesired")(function* (
   if (delta.length)
     return yield* fault(
       delta.map((d) => d.name).join(", "),
-      "Desired schema differs from migration history. Run clickbox migrate generate <name> --preview.",
+      "Desired schema differs from migration history. If you accepted live changes, update schema/ to match first. Otherwise run clickbox migrate generate <name> --preview.",
     );
 });

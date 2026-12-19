@@ -92,6 +92,11 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
     desired,
     result,
   ]).slice(0, 20);
+  if (accept && result.sql.length > 1)
+    return yield* fault(
+      "schema accept",
+      "Multiple changes detected. Restore unrelated changes manually until one remains, then preview again.",
+    );
   if (confirm && confirm !== token)
     return yield* fault(action, "Stale approval. Preview again.");
   if (!confirm || !result.sql.length)
@@ -102,11 +107,6 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
       "Also pass --allow-destructive after reviewing risks.",
     );
   if (accept) {
-    if (result.sql.length !== 1)
-      return yield* fault(
-        action,
-        "Accept one independently verified change at a time.",
-      );
     const path = yield* createMigration(
       root,
       "accept_drift",
@@ -130,7 +130,15 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
       digest: step.digest,
       attempt: crypto.randomUUID(),
     });
-    return { ...result, path, confirmation: null };
+    return {
+      ...result,
+      path,
+      guidance:
+        "Update the definition in schema/ for " +
+        step.target +
+        " to match this migration before generating further changes.",
+      confirmation: null,
+    };
   }
   for (const sql of result.sql) yield* db.command(sql);
   const managed = new Set([...current, ...desired].map((t) => t.name));

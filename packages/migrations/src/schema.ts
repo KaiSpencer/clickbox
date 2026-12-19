@@ -160,7 +160,14 @@ export const reconstruct = Effect.fn("Schema.reconstruct")(function* (
             fault(
               step.path,
               "Schema replay failed: " +
-                (e.reason ?? "check SQL and dependencies"),
+                (e.reason ?? "check SQL and dependencies") +
+                (e.cause instanceof Error
+                  ? (e.cause.message
+                      .match(
+                        /(?:Unknown (?:expression )?identifier|Missing columns:|Unknown column)[: ]+[`'"]?([\w.]+)/i,
+                      )?.[1]
+                      ?.replace(/^/, " ") ?? "")
+                  : ""),
             ),
           ),
         );

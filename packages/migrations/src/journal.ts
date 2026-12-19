@@ -60,7 +60,7 @@ function persistent(project?: string, jobs = false) {
           (project
             ? "project UUID, database_name String DEFAULT currentDatabase(), "
             : "") +
-          "path String, digest String, attempt String, phase String) ENGINE = MergeTree ORDER BY (" +
+          "path String, digest String, attempt String, phase String, recorded_at DateTime64(3) DEFAULT now64(3), checksum_version UInt8 DEFAULT 1, query_id String ALIAS attempt, duration_ms Nullable(UInt64)) ENGINE = MergeTree ORDER BY (" +
           (project ? "project,database_name," : "") +
           "path,attempt)",
       );
@@ -68,7 +68,23 @@ function persistent(project?: string, jobs = false) {
     append: (event: Event) =>
       Effect.gen(function* () {
         const db = yield* Database;
-        yield* db.append(yield* name, project ? { ...event, project } : event);
+        const journal = yield* name;
+        const { duration_ms, ...base } = event;
+        const row: Record<string, string> = project
+          ? { ...base, project }
+          : base;
+        // Keep writing older journal layouts without requiring ALTER privileges.
+        if (
+          duration_ms !== undefined &&
+          (yield* db.rows(
+            "SELECT 1 FROM system.columns WHERE database=" +
+              (journal.includes(".") ? "{db:String}" : "currentDatabase()") +
+              " AND table={table:String} AND name='duration_ms'",
+            { db: journal.split(".")[0]!, table: journal.split(".").at(-1)! },
+          )).length
+        )
+          row.duration_ms = duration_ms;
+        yield* db.append(journal, row);
       }),
   };
 }

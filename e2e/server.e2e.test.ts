@@ -123,7 +123,7 @@ layer(Layer.mergeAll(Migrator.layer, NodeServices.layer, server), {
     const initial = yield* exec(["migrate", "generate", "initial"]);
     const migration = initial.path.split("/").at(-2) as string;
     yield* exec(["migrate", "apply"]);
-    return { migration, dir, fs, exec, command, rows, file, ddl };
+    return { url, migration, dir, fs, exec, command, rows, file, ddl };
   });
   it.effect(
     "generates offline, rejects ambiguous renames and binds destructive approval to the reviewed SQL",
@@ -180,7 +180,15 @@ layer(Layer.mergeAll(Migrator.layer, NodeServices.layer, server), {
         yield* exec(["migrate", "apply"], /drift/);
         yield* exec(["schema", "diff"], /source/);
         const accept = yield* exec(["schema", "accept"]);
-        yield* exec(["schema", "accept", "--confirm", accept.confirmation]);
+        yield* command("ALTER TABLE events ADD COLUMN second String");
+        yield* exec(["schema", "accept"], /Multiple changes/);
+        yield* command("ALTER TABLE events DROP COLUMN second");
+        expect(
+          yield* exec(["schema", "accept", "--confirm", accept.confirmation]),
+        ).toMatchObject({
+          guidance: expect.stringContaining("events"),
+          path: expect.stringContaining("accept_drift"),
+        });
         expect((yield* exec(["migrate", "apply"])).applied).toEqual([]);
         yield* command("ALTER TABLE events ADD COLUMN accidental UInt32");
         const restore = yield* exec(["schema", "restore"]);
@@ -268,6 +276,10 @@ layer(Layer.mergeAll(Migrator.layer, NodeServices.layer, server), {
             attempt!.id +
             "' AND phase='succeeded' SETTINGS mutations_sync=1",
         );
+        expect(yield* exec(["migrate", "status"])).toMatchObject({
+          blocked: true,
+          attempt: attempt!.id,
+        });
         yield* exec(["migrate", "apply"], /Unknown outcome/);
         yield* exec(["migrate", "resolve", "wrong"], /exact unresolved/);
         yield* command("ALTER TABLE events ADD COLUMN extra String");
@@ -329,10 +341,15 @@ layer(Layer.mergeAll(Migrator.layer, NodeServices.layer, server), {
         expect((yield* exec(["migrate", "plan"])).blocker.job).toBe("copy");
         yield* exec(["migrate", "apply"], /Waiting for verified/);
         yield* exec(["backfill", "run", "copy"], /Pause ingestion/);
+        yield* exec(["backfill", "pause", "copy"]);
+        yield* exec(
+          ["backfill", "run", "copy", "--ingestion-paused"],
+          /Pause requested/,
+        );
         expect(
           yield* exec([
             "backfill",
-            "run",
+            "resume",
             "copy",
             "--ingestion-paused",
             "--batches",
@@ -365,7 +382,7 @@ layer(Layer.mergeAll(Migrator.layer, NodeServices.layer, server), {
       }),
   );
   it.effect(
-    "rechecks verified backfills after earlier DDL changes the source",
+    "ignores unused source columns and reverifies positional destination changes without reinserting",
     () =>
       Effect.gen(function* () {
         const { exec, fs, rows } = yield* backfillFixture;
@@ -376,6 +393,22 @@ layer(Layer.mergeAll(Migrator.layer, NodeServices.layer, server), {
           first.path,
           "ALTER TABLE events ADD COLUMN changed UInt8",
         );
+        const safe = yield* exec(["migrate", "create", "safe"]);
+        yield* fs.writeFileString(
+          safe.path,
+          "CREATE TABLE safe (id UInt32) ENGINE=Memory",
+        );
+        yield* fs.writeFileString(
+          safe.path.replace("migration.sql", "requires.json"),
+          JSON.stringify({ backfill: "copy" }),
+        );
+        expect((yield* exec(["migrate", "plan"])).blocker).toBeUndefined();
+        expect((yield* exec(["migrate", "apply"])).applied).toHaveLength(2);
+        const alter = yield* exec(["migrate", "create", "destination"]);
+        yield* fs.writeFileString(
+          alter.path,
+          "ALTER TABLE copies ADD COLUMN note String",
+        );
         const next = yield* exec(["migrate", "create", "finish"]);
         yield* fs.writeFileString(
           next.path,
@@ -385,8 +418,22 @@ layer(Layer.mergeAll(Migrator.layer, NodeServices.layer, server), {
           next.path.replace("migration.sql", "requires.json"),
           JSON.stringify({ backfill: "copy" }),
         );
+        expect((yield* exec(["migrate", "plan"])).blocker.reason).toContain(
+          "Reverify",
+        );
         yield* exec(["migrate", "apply"], /Waiting for verified/);
         expect(yield* rows("SHOW TABLES LIKE 'finished'")).toEqual([]);
+        expect(yield* exec(["backfill", "status", "copy"])).toMatchObject({
+          completed: 2,
+          state: "needs verification",
+        });
+        yield* exec(["backfill", "reverify", "copy", "--ingestion-paused"]);
+        expect((yield* exec(["migrate", "apply"])).applied).toHaveLength(1);
+        expect(yield* rows("SELECT id FROM copies ORDER BY id")).toEqual([
+          { id: 1 },
+          { id: 2 },
+          { id: 3 },
+        ]);
       }),
   );
   it.effect(
@@ -516,6 +563,7 @@ layer(Layer.mergeAll(Migrator.layer, NodeServices.layer, server), {
         ]);
         const plan = yield* exec(["migrate", "plan"]);
         yield* exec(["migrate", "apply"], /Destructive/);
+        expect(plan.statements[0].warning).toContain("Pause ingestion");
         yield* exec(["migrate", "apply", "--confirm", plan.confirmation]);
         yield* command("INSERT INTO events VALUES (5),(5)");
         expect(
@@ -633,6 +681,12 @@ layer(Layer.mergeAll(Migrator.layer, NodeServices.layer, server), {
           db.command("CREATE VIEW unrelated AS SELECT 1"),
         ).pipe(Effect.provide(source.db));
         yield* cli(source.url, ["adopt"], /unrelated/);
+        yield* Effect.flatMap(Database, (db) =>
+          db.command(
+            "CREATE TABLE logs (id UInt32) ENGINE=MergeTree PARTITION BY id ORDER BY id",
+          ),
+        ).pipe(Effect.provide(source.db));
+        yield* cli(source.url, ["adopt", "--table", "logs"], /logs:.*--table/);
         yield* cli(
           source.url,
           ["adopt", "--table", "counts"],
@@ -877,6 +931,49 @@ layer(Layer.mergeAll(Migrator.layer, NodeServices.layer, server), {
         }).pipe(Effect.provide(db));
       }),
   );
+  if (
+    !process.env.CLICKBOX_E2E_URL ||
+    process.env.CLICKBOX_E2E_FIXTURE_USERS === "1"
+  )
+    it.effect(
+      "retries direct permission rejections without duplicating earlier writes",
+      () =>
+        Effect.gen(function* () {
+          const { url, exec, fs, rows, dir } = yield* fixture;
+          const restricted = new URL(url);
+          restricted.username = "cb_deployer";
+          const denied = () =>
+            run(
+              [
+                "node",
+                "../packages/cli/dist/index.js",
+                "migrate",
+                "apply",
+                join(dir, "migrations"),
+                "--json",
+              ],
+              restricted.href,
+              /Grant the required permission/,
+            );
+          for (const [name, sql] of [
+            ["insert_row", "INSERT INTO events VALUES (1)"],
+            ["add_label", "ALTER TABLE events ADD COLUMN label String"],
+          ] as const) {
+            const { path } = yield* exec(["migrate", "create", name]);
+            yield* fs.writeFileString(path, sql);
+            yield* denied();
+            yield* denied();
+            expect((yield* exec(["migrate", "status"])).pending).toBe(1);
+            expect((yield* exec(["migrate", "apply"])).applied).toHaveLength(1);
+          }
+          expect(yield* rows("SELECT id FROM events")).toEqual([{ id: 1 }]);
+          expect(
+            yield* rows(
+              "SELECT toUInt32(count()) AS n FROM clickbox.migrations WHERE database_name=currentDatabase() AND phase='failed' AND duration_ms IS NOT NULL AND query_id=attempt AND checksum_version=1",
+            ),
+          ).toEqual([{ n: 4 }]);
+        }),
+    );
   // External targets only promise database administration, not user management.
   if (!process.env.CLICKBOX_E2E_URL)
     it.effect("analyzes with a SELECT-only account", () =>

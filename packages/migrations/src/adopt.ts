@@ -145,7 +145,18 @@ const verifyDefinitions = Effect.fn("Adopt.verifyDefinitions")(function* (
   objects: Effect.Success<ReturnType<typeof inspect>>,
   external: Effect.Success<ReturnType<typeof externalSteps>>,
 ) {
-  const views = yield* validateDeployment(steps);
+  const views = yield* validateDeployment(steps).pipe(
+    Effect.mapError((error) => {
+      if (!(error instanceof InvalidMigration)) return error;
+      const step = steps.find((s) => s.path === error.path);
+      return step
+        ? reject(
+            step.target,
+            error.reason + " Select only supported objects with --table.",
+          )
+        : error;
+    }),
+  );
   const tables = new Set(
     objects.filter((o) => o.engine !== "MaterializedView").map((o) => o.name),
   );
@@ -199,7 +210,10 @@ const record = Effect.fn("Adopt.record")(function* (root: string) {
     if (!obj || obj.name !== step.target || obj.sql !== step.sql.trim())
       return yield* reject(
         step.target,
-        "Live definition differs from the baseline. Review the target before adopting.",
+        "Live definition differs from the baseline. Review the target before adopting.\n- " +
+          step.sql.trim() +
+          "\n+ " +
+          (obj?.sql ?? "missing"),
       );
   }
   const external = yield* externalSteps(root);
