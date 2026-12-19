@@ -11,7 +11,9 @@ export function sqlModule(path: string | URL) {
     throw new SyntaxError(
       result.error?.message ?? result.ast_error ?? "Missing SQL tree",
     );
-  const { text, params, bindings } = inspectQuery(sql, result.ast);
-  const factory = bindings ? "command" : "query";
+  const statement = inspectQuery(sql, result.ast);
+  if (statement.kind === "insert")
+    return `import { insert } from "clickbox"; export default insert(${JSON.stringify(statement.table)}, ${JSON.stringify(statement.columns)});`;
+  const { text, params, kind: factory } = statement;
   return `import { ${factory} } from "clickbox"; export default ${factory}(${JSON.stringify({ compiled: text })}, Object.fromEntries(${JSON.stringify(Object.entries(params))}));`;
 }

@@ -1,5 +1,6 @@
+import { driverError } from "./driver.ts";
 import { parameters } from "./bindings.ts";
-import { ClickHouseError, type ClickHouseClient } from "@clickhouse/client";
+import { type ClickHouseClient } from "@clickhouse/client";
 import { decodeRows } from "./rows.ts";
 import {
   descriptionRequest,
@@ -10,21 +11,10 @@ import {
   type Value,
 } from "./sql.ts";
 
-import {
-  DatabaseRejected,
-  UnsupportedType,
-  MalformedResponse,
-  TransportError,
-  isQueryError,
-} from "./errors.ts";
+import { UnsupportedType, MalformedResponse, isQueryError } from "./errors.ts";
 export * from "./errors.ts";
 
-function driverError(cause: unknown, signal?: AbortSignal): never {
-  signal?.throwIfAborted();
-  if (cause instanceof ClickHouseError)
-    throw new DatabaseRejected("ClickHouse rejected the query", { cause });
-  throw new TransportError("ClickHouse request failed", { cause });
-}
+export * from "./insert.ts";
 async function* responseBytes(
   source: AsyncIterable<Buffer>,
   signal?: AbortSignal,

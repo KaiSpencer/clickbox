@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { createClient } from "@clickhouse/client";
 import { ClickHouse } from "@clickbox/effect";
 import { Effect, Stream, Schema } from "effect";
+import insertEvents from "./commands/insert-events.sql";
 import insertEvent from "./commands/insert-event.sql";
 import count from "./queries/count-events.sql";
 import getEvents from "./queries/get_events.sql";
@@ -25,9 +26,13 @@ try {
       db.execute(insertEvent, { ...event, id: -1n }),
     );
     assert.equal(invalid._tag, "InvalidParameter");
+    yield* db.insert(insertEvents, [
+      { id: 1n, workspace_id: 101n, name: "bulk" },
+      { id: 2n, workspace_id: 101n, name: "bulk" },
+    ]);
     yield* db.execute(insertEvent, event);
     assert.deepEqual(yield* db.query(count, workspace), [
-      { total: before!.total + 1n },
+      { total: before!.total + 3n },
     ]);
     const { Row, Params } = yield* db.describe(getEvents);
     assert(Schema.is(Params)(args));

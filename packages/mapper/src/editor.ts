@@ -13,7 +13,11 @@ type Mapping = [number, number, number, number, number, number];
 
 export const queryModule = Effect.fn("Mapper.queryModule")(function* (
   sql: string,
-  { params, row, insert }: { params: Fields; row: Fields; insert: boolean },
+  {
+    params,
+    row,
+    kind,
+  }: { params: Fields; row: Fields; kind: "command" | "query" | "insert" },
 ) {
   // Only locate declarations after successful analysis. A missing span must
   // never invalidate the database's types or invent a location for SELECT *.
@@ -29,7 +33,10 @@ export const queryModule = Effect.fn("Mapper.queryModule")(function* (
   }
 
   const mappings: Mapping[] = [];
-  let text = `import type { ${insert ? "Command" : "Query"} } from "clickbox";\n`;
+  const contract = { query: "Query", command: "Command", insert: "Insert" }[
+    kind
+  ];
+  let text = `import type { ${contract} } from "clickbox";\n`;
   let offset = Buffer.byteLength(text);
   function append(value: string) {
     text += value;
@@ -54,10 +61,19 @@ export const queryModule = Effect.fn("Mapper.queryModule")(function* (
     }
     append("};\n");
   }
-  fields("Params", params, inputs);
-  if (insert)
+  if (kind === "insert") {
+    const locations = new Map<string, Span>();
+    const start = tokens.findIndex((t) => t.text === "(");
+    for (const [i, key] of Object.keys(row).entries()) {
+      const token = tokens[start + 1 + 2 * i];
+      if (token) locations.set(key, token);
+    }
+    fields("Row", row, locations);
+    append("declare const insert: Insert<Row>;\nexport default insert;");
+  } else fields("Params", params, inputs);
+  if (kind === "command")
     append("declare const command: Command<Params>;\nexport default command;");
-  else {
+  else if (kind === "query") {
     fields("Row", row, outputs);
     append("declare const query: Query<Params, Row>;\nexport default query;");
   }

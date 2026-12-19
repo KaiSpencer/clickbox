@@ -1,5 +1,5 @@
 import { replaceParameters, withoutTerminator } from "@clickbox/core/wasm";
-import { definition, wireType, type Fields } from "clickbox/sql";
+import { definition, validNames, wireType, type Fields } from "clickbox/sql";
 
 // Decode only the AST positions whose output names and bindings we understand.
 // Reject new upstream clauses until their effect on analysis is known.
@@ -123,7 +123,14 @@ export function inspectQuery(sql: string, tree: unknown) {
   const params: Fields = Object.create(null);
   const text = withoutTerminator(sql);
   if (kind(tree) === "InsertQuery") {
-    const insert = node(tree, "InsertQuery", "table", "columns", "select");
+    const insert = node(
+      tree,
+      "InsertQuery",
+      "table",
+      "columns",
+      "select",
+      "format",
+    );
     const table = name(node(insert.table, "Identifier", "name").name);
     if (!/^[a-z_]\w*$/i.test(table))
       throw Error("Expected a simple local table name");
@@ -133,6 +140,15 @@ export function inspectQuery(sql: string, tree: unknown) {
     );
     if (new Set(columns).size !== columns.length)
       throw Error("Duplicate INSERT column");
+    if (insert.format !== undefined) {
+      if (insert.select || insert.format !== "RowBinaryWithNamesAndTypes")
+        throw Error(
+          "Expected FORMAT RowBinaryWithNamesAndTypes without inline data",
+        );
+      if (!validNames(columns) || columns.some((c) => !/^[_a-z]\w*$/i.test(c)))
+        throw Error("Expected simple INSERT column names");
+      return { kind: "insert" as const, table, columns, params, text };
+    }
     // Only a projection of parameters can supply the single row.
     const select = node(singleSelect(insert.select), "SelectQuery", "select");
     const values = children(select.select);
@@ -142,7 +158,14 @@ export function inspectQuery(sql: string, tree: unknown) {
       column,
       type: parameter(params, values[i]),
     }));
-    return { text: compileBindings(text, params), params, table, bindings };
+    return {
+      kind: "command" as const,
+      text: compileBindings(text, params),
+      params,
+      table,
+      columns,
+      bindings,
+    };
   }
   function expression(value: unknown, projection = false) {
     const alias =
@@ -306,5 +329,9 @@ export function inspectQuery(sql: string, tree: unknown) {
         );
   }
   statement(tree);
-  return { text: compileBindings(text, params), params };
+  return {
+    kind: "query" as const,
+    text: compileBindings(text, params),
+    params,
+  };
 }

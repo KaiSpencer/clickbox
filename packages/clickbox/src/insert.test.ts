@@ -1,0 +1,135 @@
+import { Readable } from "node:stream";
+import { expect, test, vi } from "vitest";
+import type { ClickHouseClient } from "@clickhouse/client";
+import { insert } from "./index.ts";
+
+function fixture(type = "UInt64") {
+  const query = vi.fn(async () => ({
+    json: async () => [{ name: "id", type, default_type: "" }],
+  }));
+  const bodies: Buffer[] = [];
+  const exec = vi.fn(async ({ values }: { values: Readable }) => {
+    bodies.push(Buffer.concat(await Array.fromAsync(values)));
+    return { stream: Readable.from([]) };
+  });
+  const client = { query, exec } as unknown as ClickHouseClient;
+  return { client, query, exec, bodies };
+}
+test("prepares once per client and statement and writes separate binary bodies", async () => {
+  const batch = insert("t", ["id"]);
+  const a = fixture(),
+    b = fixture("String");
+  await batch.insert(a.client, []);
+  expect(a.query).not.toHaveBeenCalled();
+  const rows = [{ id: 2n ** 64n - 1n }];
+  await Promise.all([
+    batch.insert(a.client, rows),
+    batch.insert(a.client, rows),
+  ]);
+  await batch.insert(a.client, rows);
+  expect(a.query).toHaveBeenCalledTimes(1);
+  expect(a.exec).toHaveBeenCalledTimes(3);
+  expect(a.exec).toHaveBeenCalledWith(
+    expect.objectContaining({
+      query: batch.sql,
+      clickhouse_settings: expect.objectContaining({
+        input_format_with_types_use_header: 1,
+        async_insert: 0,
+      }),
+    }),
+  );
+  expect(a.bodies[0]).toEqual(
+    Buffer.concat([Buffer.from("\x01\x02id\x06UInt64"), Buffer.alloc(8, 255)]),
+  );
+  await batch.insert(b.client, [{ id: "hello" }]);
+  expect(b.query).toHaveBeenCalledTimes(1);
+  batch.invalidate(a.client);
+  await batch.insert(a.client, rows);
+  expect(a.query).toHaveBeenCalledTimes(2);
+});
+test("validates the last row before dispatch and reports the nested path without data", async () => {
+  const { client, exec } = fixture("Map(String, Nullable(UInt64))");
+  const batch = insert("t", ["id"]);
+  await expect(
+    batch.insert(client, [{ id: [] }, { id: [["secret", -1n]] }]),
+  ).rejects.toThrow(
+    /^Expected Nullable\(UInt64\) for rows\[1\]\.id\[0\]\[1\]$/,
+  );
+  for (const invalid of [
+    [{}],
+    [{ id: [], extra: 1 }],
+    Array(1),
+    [{ id: null }],
+    [{ id: [["\ud800", 1n]] }],
+  ]) {
+    await expect(batch.insert(client, invalid)).rejects.toMatchObject({
+      _tag: "InvalidParameter",
+    });
+  }
+  expect(exec).not.toHaveBeenCalled();
+});
+test("evicts failed preparation and never retries an uncertain write", async () => {
+  const { client, query, exec } = fixture();
+  const batch = insert("t", ["id"]);
+  const run = () => batch.insert(client, [{ id: 1n }]);
+  query.mockRejectedValueOnce(Error("disconnect"));
+  await expect(run()).rejects.toMatchObject({ _tag: "TransportError" });
+  expect(exec).not.toHaveBeenCalled();
+  exec.mockRejectedValueOnce(Error("lost acknowledgement"));
+  await expect(run()).rejects.toMatchObject({ _tag: "TransportError" });
+  expect(query).toHaveBeenCalledTimes(2);
+  expect(exec).toHaveBeenCalledTimes(1);
+});
+test("aborting one waiter leaves the shared description and other write intact", async () => {
+  const { client, query, exec } = fixture();
+  const batch = insert("t", ["id"]);
+  const rows = [{ id: 1n }];
+  await expect(
+    batch.insert(client, rows, AbortSignal.abort()),
+  ).rejects.toMatchObject({ name: "AbortError" });
+  expect(query).not.toHaveBeenCalled();
+  const controller = new AbortController();
+  const cancelled = batch.insert(client, rows, controller.signal);
+  const other = batch.insert(client, rows);
+  controller.abort();
+  await expect(cancelled).rejects.toMatchObject({ name: "AbortError" });
+  await other;
+  expect(query).toHaveBeenCalledTimes(1);
+  expect(exec).toHaveBeenCalledTimes(1);
+});
+
+test("cancels the last metadata waiter and prepares again", async () => {
+  const { client, exec, query } = fixture();
+  const batch = insert("t", ["id"]);
+  const controller = new AbortController();
+  query.mockImplementationOnce(() => new Promise(() => {}));
+  const write = batch.insert(client, [{ id: 1n }], controller.signal);
+  controller.abort();
+  await expect(write).rejects.toMatchObject({ name: "AbortError" });
+  expect(query).toHaveBeenCalledWith(
+    expect.objectContaining({
+      abort_signal: expect.objectContaining({ aborted: true }),
+    }),
+  );
+  expect(exec).not.toHaveBeenCalled();
+  await batch.insert(client, [{ id: 2n }]);
+  expect(query).toHaveBeenCalledTimes(2);
+});
+
+test("forwards upload cancellation and destroys the body without replay", async () => {
+  const { client, exec } = fixture();
+  const controller = new AbortController();
+  const batch = insert("t", ["id"]);
+  exec.mockImplementationOnce(async () => {
+    controller.abort();
+    throw Error("upload interrupted");
+  });
+  await expect(
+    batch.insert(client, [{ id: 1n }], controller.signal),
+  ).rejects.toMatchObject({ name: "AbortError" });
+  expect(exec).toHaveBeenCalledTimes(1);
+  expect(exec).toHaveBeenCalledWith(
+    expect.objectContaining({ abort_signal: controller.signal }),
+  );
+  expect(exec.mock.calls[0]![0].values.destroyed).toBe(true);
+});

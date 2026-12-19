@@ -5,7 +5,7 @@ import { expect } from "@effect/vitest";
 import { Effect, Schema } from "effect";
 import { AnalysisEngine, Database } from "@clickbox/core";
 import { analyze } from "@clickbox/analyzer";
-import { command, query } from "clickbox";
+import { command, query, insert as bulk } from "clickbox";
 import { fields, row } from "./compatibility/types.ts";
 import { database, serverTests } from "./server.ts";
 
@@ -93,6 +93,14 @@ serverTests("Native types", (it) => {
           await insert.execute(client, row);
           await insert.execute(client, other);
           expect(await select.run(client, {})).toEqual([other, row]);
+          const batch = bulk("native_types", Object.keys(fields).reverse());
+          await batch.insert(client, [row, other]);
+          expect(await select.run(client, {})).toEqual([
+            other,
+            other,
+            row,
+            row,
+          ]);
         });
       }),
   );

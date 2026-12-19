@@ -1,0 +1,84 @@
+import { Effect } from "effect";
+import { expect } from "@effect/vitest";
+import { insert, query } from "clickbox";
+import { database, serverTests } from "./server.ts";
+import { ClickHouse } from "@clickbox/effect";
+
+serverTests("Bulk INSERT", (it) => {
+  it.effect(
+    "rejects a stale same-width type before writing and supports explicit invalidation",
+    () =>
+      Effect.gen(function* () {
+        const { client } = yield* database;
+        const batch = insert("target", ["id"]);
+        const sql = (query: string) => client.command({ query });
+        yield* Effect.promise(async () => {
+          await sql(
+            "CREATE TABLE target (id UInt64, label String DEFAULT 'generated', derived UInt64 MATERIALIZED 1) ENGINE=Memory",
+          );
+          await batch.insert(client, [{ id: 1n }, { id: 2n }]);
+          expect(
+            await query("SELECT id,label FROM target ORDER BY id", {}).run(
+              client,
+              {},
+            ),
+          ).toEqual([
+            { id: 1n, label: "generated" },
+            { id: 2n, label: "generated" },
+          ]);
+          await expect(
+            insert("target", ["derived"]).insert(client, [{ derived: 2n }]),
+          ).rejects.toMatchObject({ _tag: "UnsupportedType" });
+          await sql("DROP TABLE target");
+          await sql("CREATE TABLE target (id Float64) ENGINE=Memory");
+          await expect(
+            batch.insert(client, [{ id: 42n }]),
+          ).rejects.toMatchObject({ _tag: "DatabaseRejected" });
+          expect(
+            await query("SELECT * FROM target", {}).run(client, {}),
+          ).toEqual([]);
+          batch.invalidate(client);
+          await batch.insert(client, [{ id: 42 }]);
+          expect(
+            await query("SELECT * FROM target", {}).run(client, {}),
+          ).toEqual([{ id: 42 }]);
+        });
+      }),
+  );
+  it.effect(
+    "preserves exact signed values, Decimal256, repeated numeric keys and escaped text",
+    () =>
+      Effect.gen(function* () {
+        const { client } = yield* database;
+        yield* Effect.promise(() =>
+          client.command({
+            query:
+              "CREATE TABLE target (id Int64, values_map Map(UInt64, Array(Decimal(76, 3))), text String, stamp DateTime64(0)) ENGINE=Memory",
+          }),
+        );
+        const batch = insert("target", ["text", "values_map", "stamp", "id"]);
+        const row = {
+          id: -(2n ** 63n),
+          values_map: [
+            [1n, ["-" + "9".repeat(73) + ".001"]],
+            [1n, []],
+          ],
+          text: "'\\\n\0🪿); DROP TABLE target; --",
+          stamp: "1969-12-31T23:59:59Z",
+        } as const;
+        yield* Effect.gen(function* () {
+          const db = yield* ClickHouse;
+          const failure = yield* Effect.flip(
+            db.insert(batch, [row, { ...row, id: 2n ** 63n }]),
+          );
+          expect(failure._tag).toBe("InvalidParameter");
+          yield* db.insert(batch, [row]);
+        }).pipe(Effect.provide(ClickHouse.layer(client)));
+        expect(
+          yield* Effect.promise(() =>
+            query("SELECT * FROM target", {}).run(client, {}),
+          ),
+        ).toEqual([row]);
+      }),
+  );
+});

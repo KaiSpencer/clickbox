@@ -185,3 +185,16 @@ expanded.run(client, { ...params, amount: 1 });
 expanded.run(client, { ...params, label: undefined });
 // @ts-expect-error Tuple requires two values
 expanded.run(client, { ...params, pair: ["x"] });
+
+import insertEvents, {
+  type Row as EventRow,
+} from "./commands/insert-events.sql";
+export type BulkContract = Assert<
+  Equal<EventRow, { id: bigint; workspace_id: bigint; name: string }>
+>;
+declare const batch: readonly EventRow[];
+insertEvents.insert(client, batch);
+// @ts-expect-error Each listed column is required
+insertEvents.insert(client, [{ id: 1n, name: "sent" }]);
+// @ts-expect-error Wrong integer representation
+insertEvents.insert(client, [{ id: 1, workspace_id: 1n, name: "sent" }]);

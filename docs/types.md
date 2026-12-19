@@ -56,3 +56,33 @@ Decimal precision ranges from 1 to 76, with scale from zero through precision. W
 - The analyzer rejects unsupported bindings before execution. INSERT columns must match the complete declared type, including wrappers, tuple names and time zone. Whitespace and equivalent Decimal aliases are normalized.
 - Runtime reads use RowBinaryWithNamesAndTypes. JSON objects cannot preserve duplicate map keys. Embedded tests project ordered key-value pairs and exact decimal text before parsing JSON. Live tests verify the original binary rows.
 - Types outside this table are unsupported in typed results and bindings. Migration replay can still contain columns outside the typed query subset.
+
+## Bulk inserts
+
+Put the header in [insert-events.sql](../e2e/commands/insert-events.sql). End the file after the format name, without a semicolon or inline data.
+
+```sql
+INSERT INTO events (id, workspace_id, name)
+FORMAT RowBinaryWithNamesAndTypes
+```
+
+```ts
+import insertEvents, { type Row } from "./commands/insert-events.sql";
+
+const rows = [
+  { id: 9007199254740993n, workspace_id: 42n, name: "opened" },
+  { id: 9007199254740994n, workspace_id: 42n, name: "clicked" },
+] satisfies readonly Row[];
+
+await insertEvents.insert(client, rows);
+```
+
+With Effect, use `yield* db.insert(insertEvents, rows)`. Both APIs take a readonly array. The Promise API accepts an optional third argument for an AbortSignal. Effect forwards interruption to the same implementation.
+
+Use a local table and list each writable column once. Each row must have exactly those properties. Include an explicit `null` for a nullable value. Omit a column from the SQL to use its server default across the batch. A listed DEFAULT column requires a value in every row. Generated columns such as ALIAS and MATERIALIZED cannot be listed.
+
+The mapper infers `Row` from the development schema. Loading or bundling the SQL needs no credentials. The first nonempty batch on each borrowed client needs permission to DESCRIBE the target. Concurrent calls share that lookup. Later calls reuse the encoder and send a single INSERT with a separate binary body. Empty arrays send nothing.
+
+After changing the schema, recheck your SQL and call `insertEvents.invalidate(client)` to prepare again on the next batch. Each body includes column names and types so the server can reject a stale encoder. This checks the live schema against the cached writer. It cannot detect every difference from the development schema or a change in a default expression.
+
+Clickbox validates and buffers the entire batch before sending it. Size batches to fit memory and keep the input unchanged until the call completes. Invalid input produces an `InvalidParameter` with a row index and field path. After dispatch, cancellation, a server error or a lost acknowledgement may leave some or all rows written. Clickbox never retries a write. Check the target before replaying an uncertain batch.

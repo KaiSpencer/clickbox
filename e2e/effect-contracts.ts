@@ -45,3 +45,13 @@ db.execute(insertEvent, { id: 1, workspaceId: 42n, name: "sent" });
 db.execute(getEvents, { workspaceId: 42n });
 // @ts-expect-error writes cannot be queried
 db.query(insertEvent, event);
+
+import insertEvents from "./commands/insert-events.sql";
+const batch = db.insert(insertEvents, [
+  { id: 1n, workspace_id: 2n, name: "sent" },
+]);
+export type BulkWriteContract = Assert<
+  Equal<typeof batch, Effect.Effect<void, QueryError>>
+>;
+// @ts-expect-error Effect preserves the inferred row
+db.insert(insertEvents, [{ id: 1, workspace_id: 2n, name: "sent" }]);
