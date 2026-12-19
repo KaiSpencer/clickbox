@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { isBuiltin } from "node:module";
 
 const forbidden =
-  /(?:^|[/\\'"\s])(?:effect|@effect|@clickbox|chdb|@chdb|@clickhouse\/(?:lexer|wasm-parser)|typescript|rolldown)(?:[/\\'"@]|$)/;
+  /(?:^|[/\\'"\s])(?:effect|@effect|@clickbox|chdb|@chdb|@clickhouse\/(?:lexer|wasm-parser)|typescript|tsrs|@tsrs|rolldown)(?:[/\\'"@]|$)/;
 
 export function checkRuntime(value: string, source: string) {
   assert(!forbidden.test(value), "Unexpected Promise dependency in " + source);
