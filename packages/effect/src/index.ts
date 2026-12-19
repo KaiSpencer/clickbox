@@ -7,7 +7,7 @@ import {
   type Query,
 } from "clickbox";
 
-import { definition, type Fields } from "clickbox/sql";
+import { definition, type Definition, type Fields } from "clickbox/sql";
 type Client = Parameters<Query<unknown, unknown>["run"]>[0];
 export type { QueryError } from "clickbox";
 // The runtime errors already carry literal tags for Effect.catchTag.
@@ -15,17 +15,60 @@ function failure(cause: unknown): QueryError {
   if (isQueryError(cause)) return cause;
   throw cause;
 }
-function struct<A>(fields: Fields) {
-  const entries = Object.entries(fields).map(([name, type]) => {
-    const scalar = definition(type);
-    const schema =
-      scalar.ts === "string"
+function schemaFor(type: Definition, output: boolean): Schema.Schema<unknown> {
+  const children = type.children.map((child) => schemaFor(child, output));
+  const first = children[0]!;
+  switch (type.kind) {
+    case "Nullable":
+      return Schema.NullOr(first);
+    case "LowCardinality":
+      return first;
+    case "Array":
+      return Schema.Array(first);
+    case "Map":
+      return Schema.Array(Schema.Tuple([first, children[1]!]));
+    case "Tuple":
+      return type.names.length
+        ? Schema.Struct(
+            Object.fromEntries(
+              type.names.map((name, i) => [name, children[i]!]),
+            ),
+          ).check(Schema.makeFilter(type.accepts))
+        : Schema.Tuple(children);
+  }
+  // Binary results can include NaN and infinities, e.g. avg over no rows.
+  if (output && (type.kind === "Float32" || type.kind === "Float64"))
+    return Schema.Number;
+  const base =
+    type.ts === "boolean"
+      ? Schema.Boolean
+      : type.ts === "string"
         ? Schema.String
-        : scalar.ts === "bigint"
+        : type.ts === "bigint"
           ? Schema.BigInt
           : Schema.Number;
-    return [name, schema.check(Schema.makeFilter(scalar.accepts))];
-  });
+  return (base as Schema.Schema<unknown>).check(
+    Schema.makeFilter((value) => {
+      if (!type.accepts(value)) return false;
+      if (output && type.kind === "UUID")
+        return String(value) === String(value).toLowerCase();
+      if (output && type.kind === "Decimal") {
+        const text = String(value);
+        return (
+          /^-?(0|[1-9]\d*)(\.\d+)?$/.test(text) &&
+          (text.split(".")[1]?.length ?? 0) === type.scale &&
+          !/^-0(\.0+)?$/.test(text)
+        );
+      }
+      return true;
+    }),
+  );
+}
+function struct<A>(fields: Fields, output = false) {
+  const entries = Object.entries(fields).map(([name, type]) => [
+    name,
+    schemaFor(definition(type), output),
+  ]);
   // The mapper supplies the static contract. A different deployment schema
   // can still drift, exactly as for query.run.
   return Schema.Struct(
@@ -45,7 +88,7 @@ function borrow(client: Client) {
         catch: failure,
       }).pipe(
         Effect.map((fields) => ({
-          Row: struct<R>(fields),
+          Row: struct<R>(fields, true),
           Params: struct<P>(query.params),
         })),
       ),

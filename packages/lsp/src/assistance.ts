@@ -3,7 +3,7 @@ import {
   projection,
   type EditorToken,
 } from "@clickbox/core/lexer";
-import { supported, typeOf, type Fields } from "clickbox/sql";
+import { definition, supported, typeOf, type Fields } from "clickbox/sql";
 import * as Effect from "effect/Effect";
 import { TextDocument } from "vscode-languageserver-textdocument";
 import {
@@ -174,26 +174,31 @@ export const warnings = Effect.fn("SQL.warnings")(function* (
 ) {
   const results: Warning[] = [];
   for (const [i, t] of tokens.entries()) {
-    if (
-      t.text !== "{" ||
-      tokens[i + 2]?.text !== ":" ||
-      tokens[i + 4]?.text !== "}"
-    )
-      continue;
+    if (t.text !== "{" || tokens[i + 2]?.text !== ":") continue;
+    const close = tokens.findIndex(
+      (token, index) => index > i + 3 && token.text === "}",
+    );
+    if (close < 0) continue;
     const column =
       tokens[i - 1]?.text === "="
         ? tokens[i - 2]
-        : tokens[i + 5]?.text === "="
-          ? tokens[i + 7]?.text === "."
-            ? tokens[i + 8]
-            : tokens[i + 6]
+        : tokens[close + 1]?.text === "="
+          ? tokens[close + 3]?.text === "."
+            ? tokens[close + 4]
+            : tokens[close + 2]
           : undefined;
     const type = tokens[i + 3];
     if (!column?.word || !type?.word) continue;
     const ref = yield* inspect(doc, span(doc, column).start, snapshot);
     const expected = ref?.current?.type;
-    if (!expected || expected === type.text || !supported(expected)) continue;
-    const range = span(doc, type);
+    const range = byteRange(doc, type.begin, tokens[close - 1]!.end);
+    const actual = doc.getText(range);
+    if (
+      !expected ||
+      !supported(expected) ||
+      (supported(actual) && definition(expected).sql === definition(actual).sql)
+    )
+      continue;
     results.push({
       diagnostic: {
         source: "clickbox",
@@ -205,7 +210,7 @@ export const warnings = Effect.fn("SQL.warnings")(function* (
           " is " +
           expected +
           ", but the parameter is " +
-          type.text +
+          actual +
           ".",
       },
       fix: action(

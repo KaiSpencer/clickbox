@@ -1,3 +1,4 @@
+import { parameters } from "./bindings.ts";
 import { ClickHouseError, type ClickHouseClient } from "@clickhouse/client";
 import { decodeRows } from "./rows.ts";
 import {
@@ -5,12 +6,11 @@ import {
   definition,
   validNames,
   type Fields,
-  type Scalar,
+  type Value,
 } from "./sql.ts";
 
 import {
   DatabaseRejected,
-  InvalidParameter,
   MalformedResponse,
   TransportError,
   isQueryError,
@@ -45,27 +45,6 @@ export interface Query<P, R> {
   run(client: ClickHouseClient, params: P, signal?: AbortSignal): Promise<R[]>;
 }
 
-function parameters(fields: Fields) {
-  const params = Object.freeze(fields);
-  const bindings = Object.entries(params).map(([key, type]) => ({
-    key,
-    type,
-    accepts: definition(type).accepts,
-  }));
-  function bind(values: Record<string, Scalar>) {
-    return Object.fromEntries(
-      bindings.map(({ key, type, accepts }) => {
-        const value =
-          values && Object.hasOwn(values, key) ? values[key] : undefined;
-        if (!accepts(value))
-          throw new InvalidParameter("Expected " + type + " for " + key);
-        return [key, value];
-      }),
-    );
-  }
-  return { params, bind };
-}
-
 export interface Command<P> {
   readonly sql: string;
   readonly params: Readonly<Fields>;
@@ -79,7 +58,7 @@ export interface Command<P> {
 export function command(
   sql: string,
   fields: Fields,
-): Command<Record<string, Scalar>> {
+): Command<Record<string, Value>> {
   const { params, bind } = parameters(fields);
   return {
     sql,
@@ -102,11 +81,11 @@ export function command(
 export function query(
   sql: string,
   fields: Fields,
-): Query<Record<string, Scalar>, Record<string, Scalar>> {
+): Query<Record<string, Value>, Record<string, Value>> {
   const { params, bind } = parameters(fields);
   async function* stream(
     client: ClickHouseClient,
-    values: Record<string, Scalar>,
+    values: Record<string, Value>,
     abort_signal?: AbortSignal,
   ) {
     abort_signal?.throwIfAborted();
@@ -141,9 +120,11 @@ export async function describe<P, R>(
   query: Query<P, R>,
   signal?: AbortSignal,
 ): Promise<Fields> {
+  const request = descriptionRequest(query.sql, query.params);
   const response = await client
     .query({
-      ...descriptionRequest(query.sql, query.params),
+      query: request.query,
+      query_params: await request.http(),
       format: "JSONEachRow",
       abort_signal: signal,
       clickhouse_settings: { readonly: "2" },

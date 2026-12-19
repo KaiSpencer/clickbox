@@ -1,0 +1,58 @@
+# ClickHouse types
+
+[SQL imports](editor.md) infer the same application values for Promise and Effect. The SQL type controls validation, native parameter binding and binary result decoding. The supported parameter types also work in [single-row INSERTs](testing.md#adding-an-event) with matching column types.
+
+```sql
+SELECT id, balance, tags, received_at
+FROM accounts
+WHERE id = {id:UUID}
+```
+
+For a table with a UUID, a Decimal(18, 2), a Map(String, Nullable(UInt64)) and a DateTime64(9, 'UTC'), a decoded row can look like this.
+
+```ts
+const row = {
+  id: "550e8400-e29b-41d4-a716-446655440000",
+  balance: "123.40",
+  tags: [["views", 20n], ["views", null]],
+  received_at: "2026-12-19T14:30:00.123456789Z",
+};
+```
+
+## Application values
+
+| ClickHouse | TypeScript | Rules |
+| --- | --- | --- |
+| String | `string` | Well-formed Unicode and strict UTF-8, including inside containers |
+| Bool | `boolean` | Use true or false |
+| UUID | `string` | Hyphenated hexadecimal, lowercase on output |
+| Int8/16/32, UInt8/16/32 | `number` | Integers within the declared range |
+| Int64, UInt64 | `bigint` | Exact signed or unsigned 64-bit range |
+| Float32, Float64 | `number` | Finite inputs. Float32 rounds to binary32 and rejects overflow and nonzero values that round to zero. Native numeric binding normalizes negative zero to zero. |
+| Date, Date32 | `string` | Calendar dates such as `2024-02-29` |
+| DateTime, DateTime64(p) | `string` | UTC ISO timestamps ending in Z with exactly p fractional digits, none for DateTime |
+| Decimal(P, S), Decimal32/64/128/256(S) | `string` | Plain decimal text with at most S fractional digits. Results always have S digits after the point when S is positive. |
+| Nullable(T) | `T \| null` | Required property. Missing and undefined values fail validation. |
+| LowCardinality(T) | `T` | String or Nullable(String) |
+| Array(T) | `ReadonlyArray<T>` | Dense arrays, including empty and nested arrays |
+| Tuple(A, B) | `readonly [A, B]` | Exact positional arity |
+| Tuple(x A, y B) | `{ readonly x: A; readonly y: B }` | All fields named, unique simple identifiers, exact keys |
+| Map(K, V) | `ReadonlyArray<readonly [K, V]>` | Ordered entries with duplicates. Keys can be String, UUID or a supported integer. |
+
+The [compatibility query](../e2e/queries/types.sql) and [examples](../e2e/compatibility/types.ts) show the native parameter syntax and expected values. Use `as const` for tuple literals stored in variables. A JavaScript Map would discard repeated keys.
+
+## Precision and time zones
+
+Use a UTC server and session for unqualified timestamps, as in the [compatibility profile](testing.md#compatibility-suite). Explicit UTC parameters are supported. Named time zones also accept and return UTC instants. Clickbox binds the input in UTC and casts to the declared zone, preserving both occurrences of a repeated local time during daylight saving changes. DateTime64 supports scales 0–9 and defaults to 3. Clickbox uses whole seconds and an independent fractional part so pre-epoch instants retain their precision.
+
+Date spans 1970-01-01 through 2149-06-06. Date32 spans 1900-01-01 through 2299-12-31. DateTime spans the unsigned 32-bit Unix seconds range. DateTime64 starts in 1900 and runs through 2299, with scale 9 ending at 2262-04-11T23:47:16.854775807Z.
+
+Decimal precision ranges from 1 to 76, with scale from zero through precision. Width aliases use precisions 9, 18, 38 and 76 respectively. Bind `"1.2"` for Decimal(9, 2) and read `"1.20"`. Numbers, exponents, overflow and extra fractional digits fail validation.
+
+## Limits
+
+- For Decimal inside Array, Tuple or Map, SQL imports bind the decimal leaves as strings and use a native CAST to the declared type. For example, `{prices:Array(Decimal(18, 2))}` becomes `CAST({prices:Array(String)} AS Array(Decimal(18, 2)))`. The imported query’s `.sql` shows the executable SQL. Its `.params` retains the declared types. The low-level query and command factories expect already compiled SQL.
+- Use Array(Nullable(T)) for optional elements. Nullable cannot surround a container, another Nullable or LowCardinality. Types can be nested up to 32 levels.
+- The analyzer rejects unsupported bindings before execution. INSERT columns must match the complete declared type, including wrappers, tuple names and time zone. Whitespace and equivalent Decimal aliases are normalized.
+- Runtime reads use RowBinaryWithNamesAndTypes. JSON objects cannot preserve duplicate map keys. Embedded tests project ordered key-value pairs and exact decimal text before parsing JSON. Live tests verify the original binary rows.
+- Types outside this table are unsupported in typed results and bindings. Migration replay can still contain columns outside the typed query subset.

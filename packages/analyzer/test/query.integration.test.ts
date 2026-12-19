@@ -45,7 +45,7 @@ test.each([
 
 it.effect.each([
   { fields: [] },
-  { fields: [{ name: "id", type: "UUID" }] },
+  { fields: [{ name: "id", type: "UInt128" }] },
   {
     fields: [
       { name: "id", type: "UInt64" },
@@ -183,4 +183,27 @@ test.each([
   "events (id) FORMAT JSONEachRow",
 ])("rejects unsupported INSERT INTO %s", (tail) => {
   expect(() => inspect("INSERT INTO " + tail)).toThrow();
+});
+
+test("compares parameter declarations structurally and compiles only real parameter tokens", () => {
+  expect(
+    inspect("SELECT {v:Decimal64(2)} AS a, {v:Decimal(18, 2)} AS b FROM events")
+      .params,
+  ).toEqual({ v: "Decimal(18, 2)" });
+  expect(() =>
+    inspect("SELECT {v:Decimal64(2)} AS a, {v:Decimal64(3)} AS b FROM events"),
+  ).toThrow("Conflicting parameter");
+  const sql =
+    "SELECT /* 🌿 {v:Array(Decimal(18,2))} */ {v:Array(Decimal(18,2))} AS a, {v:Array(Decimal64(2))} AS b FROM events";
+  const cast = "CAST({v:Array(String)} AS Array(Decimal(18, 2)))";
+  expect(inspect(sql).text).toBe(
+    "SELECT /* 🌿 {v:Array(Decimal(18,2))} */ " +
+      cast +
+      " AS a, " +
+      cast +
+      " AS b FROM events",
+  );
+  expect(
+    inspect("SELECT {v:DateTime('Europe/London')} AS stamp FROM events").text,
+  ).toContain("CAST({v:DateTime('UTC')} AS DateTime('Europe/London'))");
 });

@@ -35,8 +35,10 @@ function adapter(client: ClickHouseClient): DatabaseShape {
   return {
     rows: Effect.fn("Database.rows")(function* (
       query: string,
-      query_params: Record<string, string> = {},
+      bindings: Record<string, string> = {},
+      http?: () => Promise<Record<string, unknown>>,
     ) {
+      const query_params = http ? yield* request("bindings", http) : bindings;
       const response = yield* request("query", (abort_signal) =>
         client.query({
           query,
@@ -109,6 +111,7 @@ export class AnalysisEngine extends Context.Service<
     rows: (
       query: string,
       bindings: Record<string, string>,
+      http?: () => Promise<Record<string, unknown>>,
     ) => Effect.Effect<unknown[], DatabaseError>;
   }
 >()("@clickbox/AnalysisEngine") {

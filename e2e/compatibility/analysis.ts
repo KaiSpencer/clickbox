@@ -1,3 +1,5 @@
+import { compileBindings } from "@clickbox/analyzer/query";
+import { parameters } from "../../packages/clickbox/src/bindings.ts";
 import { load, InvalidMigration } from "@clickbox/migrations/source";
 import { Migrator } from "@clickbox/migrations";
 import { localAnalysis } from "@clickbox/migrations/local";
@@ -47,7 +49,11 @@ export const verifyAnalysis = Effect.fn("Compatibility.analysis")(function* (
     same(Object.entries(inferred.row), fixture.columns, context + " columns");
     for (const [i, example] of fixture.examples.entries()) {
       const rows = yield* db
-        .rows("DESCRIBE TABLE (\n" + sql + "\n)", bindings(example.input))
+        .rows(
+          "DESCRIBE TABLE (\n" + compileBindings(sql, fixture.params) + "\n)",
+          example.embedded ?? bindings(example.input),
+          async () => parameters(fixture.params).bind(example.input),
+        )
         .pipe(
           Effect.mapError(() => Error(context + " describe #" + i + " failed")),
         );
@@ -77,9 +83,13 @@ const verifyEmbeddedRows = Effect.gen(function* () {
   for (const fixture of cases) {
     const sql = yield* fs.readFileString(join(root, "queries", fixture.file));
     for (const [i, example] of fixture.examples.entries()) {
+      const compiled = compileBindings(sql, fixture.params);
       const context = pair + " embedded queries/" + fixture.file + " #" + i;
       const rows = yield* db
-        .rows(sql, bindings(example.input))
+        .rows(
+          fixture.projectJson?.(compiled) ?? compiled,
+          example.embedded ?? bindings(example.input),
+        )
         .pipe(Effect.mapError(() => Error(context + " execution failed")));
       const expected = example.rows.map((row) =>
         Object.fromEntries(
@@ -89,7 +99,7 @@ const verifyEmbeddedRows = Effect.gen(function* () {
           ]),
         ),
       );
-      same(rows, expected, context + " JSONEachRow");
+      same(rows, example.json ?? expected, context + " JSONEachRow");
     }
   }
 });

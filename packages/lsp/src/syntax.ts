@@ -225,7 +225,13 @@ export const cursorScope = Effect.fn("SQL.cursorScope")(function* (
     previous?.text === "{" &&
     tokens[i + 1]?.text === ":"
   ) {
-    const type = tokens[i + 2]?.text;
+    const close = tokens.findIndex(
+      (token, index) => index >= i + 2 && token.text === "}",
+    );
+    const type =
+      close > i + 2
+        ? bytes.toString("utf8", tokens[i + 2]!.begin, tokens[close - 1]!.end)
+        : undefined;
     if (type) return { kind: "parameter", word, range, type } as const;
   }
   if (highlight?.type !== "identifier") return;

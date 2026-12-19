@@ -3,7 +3,12 @@ import { AnalysisEngine } from "@clickbox/core";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { inspectQuery } from "./query.ts";
-import { descriptionRequest, supported, validNames } from "clickbox/sql";
+import {
+  definition,
+  descriptionRequest,
+  supported,
+  validNames,
+} from "clickbox/sql";
 
 export class InvalidQuery extends Schema.TaggedError<InvalidQuery>()(
   "InvalidQuery",
@@ -53,7 +58,10 @@ const analyzeInsert = Effect.fn("Analyzer.insert")(function* (
       return yield* new InvalidQuery({
         cause: "Cannot insert into " + field.default_type + " column " + target,
       });
-    if (field.type !== type)
+    if (
+      !supported(field.type) ||
+      definition(field.type).sql !== definition(type).sql
+    )
       return yield* new InvalidQuery({
         cause: target + " expects " + field.type + ", got " + type,
       });
@@ -99,7 +107,11 @@ const analyzeParsed = Effect.fn("Analyzer.analyze")(function* (
   if (statement.bindings) return yield* analyzeInsert(statement);
   const { text, params } = statement;
   const request = descriptionRequest(text, params);
-  const rows = yield* db.rows(request.query, request.query_params);
+  const rows = yield* db.rows(
+    request.query,
+    request.query_params,
+    request.http,
+  );
   const fields = yield* decodeDescription(rows);
   const row = Object.fromEntries(fields.map(({ name, type }) => [name, type]));
   return { params, row, insert: false };

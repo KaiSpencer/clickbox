@@ -201,6 +201,18 @@ test("clickbox lsp serves cursor-aware SQL against a changing offline project", 
       [": string", 11],
       [": bigint", 29],
     ]);
+    expect(
+      await hover("SELECT {items|:Array(Nullable(UInt64))} AS xs FROM events"),
+    ).toContain("ReadonlyArray<bigint | null>");
+    const nestedFix = (
+      await actions(
+        "SELECT id FROM events WHERE workspace_id = {key:Nullable(UInt|32)}",
+      )
+    )[0]?.edit.documentChanges[0]?.edits[0];
+    expect(nestedFix?.newText).toBe("UInt64");
+    expect(
+      nestedFix!.range.end.character - nestedFix!.range.start.character,
+    ).toBe("Nullable(UInt32)".length);
     const fix = (
       await actions("SELECT id FROM events WHERE workspace_id = {key:UInt|32}")
     )[0];
