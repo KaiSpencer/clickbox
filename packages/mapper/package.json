@@ -1,10 +1,6 @@
 {
   "name": "@clickbox/mapper",
   "private": true,
-  "files": [
-    "dist",
-    "src"
-  ],
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
@@ -24,18 +20,5 @@
   },
   "devDependencies": {
     "rolldown": "1.5.1"
-  },
-  "typescript": {
-    "contentMapper": {
-      "compilerOptions": [],
-      "dynamicConfig": true,
-      "exec": [
-        "node",
-        "dist/server.js"
-      ],
-      "extensions": [
-        ".sql"
-      ]
-    }
   }
 }

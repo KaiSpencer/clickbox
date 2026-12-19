@@ -1,5 +1,5 @@
 import { build } from "rolldown";
-import { sqlPlugin } from "@clickbox/mapper/plugin";
+import { sqlPlugin } from "@clickbox/cli/plugin";
 import { join } from "node:path";
 import { checkBundle } from "./packaging/boundary.ts";
 
@@ -10,7 +10,7 @@ const result = await build({
   plugins: [sqlPlugin],
   external:
     entry === "consumer"
-      ? ["clickbox", "@clickhouse/client", "effect", "@clickbox/effect"]
+      ? ["clickbox", "@clickhouse/client", "effect", "clickbox/effect"]
       : [],
   output: {
     dir: process.argv[2]!,

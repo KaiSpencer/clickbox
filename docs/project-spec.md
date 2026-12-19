@@ -37,7 +37,7 @@ The same import works in an Effect program.
 
 ```ts
 import { Effect } from "effect"
-import { ClickHouse } from "@clickbox/effect"
+import { ClickHouse } from "clickbox/effect"
 import getStats from "./db/queries/get-stats.sql"
 
 const program = Effect.gen(function* () {

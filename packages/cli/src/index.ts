@@ -21,7 +21,19 @@ function loadCli<T>(load: () => Promise<T>) {
   });
 }
 const args = process.argv.slice(3);
-if (process.argv[2] === "check") {
+declare const __CLICKBOX_VERSION__: string;
+if (["--version", "-v"].includes(process.argv[2] ?? ""))
+  console.log(__CLICKBOX_VERSION__);
+else if (process.argv[2] === "init") {
+  try {
+    (await import("./init.ts")).init(args);
+  } catch (error) {
+    console.error(
+      error instanceof Error ? error.message : "Could not initialize project",
+    );
+    process.exitCode = 1;
+  }
+} else if (process.argv[2] === "check") {
   const { check } = await loadCli(() => import("./check.ts"));
   NodeRuntime.runMain(check(args));
 } else if (process.argv[2] === "lsp") {
@@ -38,7 +50,7 @@ if (process.argv[2] === "check") {
   );
 } else {
   console.log(
-    "Usage: clickbox check [options] [paths...] | clickbox lsp | clickbox migrate --help | clickbox schema --help | clickbox backfill --help",
+    "Usage: clickbox --version | clickbox init [--dry-run] | clickbox check [options] [paths...] | clickbox lsp | clickbox migrate --help | clickbox schema --help | clickbox backfill --help",
   );
   if (!["--help", "-h"].includes(process.argv[2] ?? "")) process.exitCode = 1;
 }

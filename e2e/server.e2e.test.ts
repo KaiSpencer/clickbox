@@ -1,5 +1,5 @@
 import { query } from "clickbox";
-import { ClickHouse } from "@clickbox/effect";
+import { ClickHouse } from "clickbox/effect";
 import { globSync } from "node:fs";
 import { once } from "node:events";
 import { createServer, request as httpRequest } from "node:http";
@@ -394,12 +394,7 @@ serverTests("ClickHouse Server", (it) => {
         restricted.username = "cb_reader";
         yield* run(check, restricted.href);
         yield* run(
-          [
-            "node",
-            "--import",
-            "@clickbox/mapper/register",
-            "rejected-write.ts",
-          ],
+          ["node", "--import", "@clickbox/cli/register", "rejected-write.ts"],
           restricted.href,
         );
         const reader = yield* connect(restricted.href);
@@ -656,7 +651,7 @@ serverTests("ClickHouse Server", (it) => {
             "--import",
             "./without-effect.ts",
             "--import",
-            "@clickbox/mapper/register",
+            "@clickbox/cli/register",
             "promise.ts",
           ],
           url,
@@ -664,7 +659,7 @@ serverTests("ClickHouse Server", (it) => {
 
         yield* run(["nub", "consumer.ts"], url);
         yield* run(
-          ["node", "--import", "@clickbox/mapper/register", "consumer.ts"],
+          ["node", "--import", "@clickbox/cli/register", "consumer.ts"],
           url,
         );
       }),
@@ -760,7 +755,7 @@ serverTests("ClickHouse Server", (it) => {
           [
             "node",
             "--import",
-            "@clickbox/mapper/register",
+            "@clickbox/cli/register",
             "compatibility-runtime.ts",
             info,
           ],
@@ -774,7 +769,7 @@ serverTests("ClickHouse Server", (it) => {
           [
             "node",
             "--import",
-            "@clickbox/mapper/register",
+            "@clickbox/cli/register",
             "compatibility-drift.ts",
             info,
           ],

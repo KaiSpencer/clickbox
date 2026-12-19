@@ -21,7 +21,7 @@ it.live("Node loads SQL without resolving Effect", () =>
     "--import",
     "./without-effect.ts",
     "--import",
-    "@clickbox/mapper/register",
+    "@clickbox/cli/register",
     "--input-type=module",
     "-e",
     "import './queries/get_events.sql'",

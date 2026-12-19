@@ -2,7 +2,7 @@
   "extends": "../tsconfig.json",
   "contentMappers": [
     {
-      "package": "@clickbox/mapper",
+      "package": "@clickbox/cli",
       "extensions": [".sql"]
     }
   ],

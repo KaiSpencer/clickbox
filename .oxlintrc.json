@@ -20,6 +20,7 @@
                   "effect/*",
                   "@effect/*",
                   "@clickbox/*",
+                  "clickbox/effect",
                   "chdb",
                   "chdb/*",
                   "@chdb/*",
@@ -36,7 +37,8 @@
     },
     {
       "files": [
-        "packages/{core,analyzer,cli,migrations,effect}/src/**/*.ts",
+        "packages/{core,analyzer,cli,migrations}/src/**/*.ts",
+        "packages/clickbox/effect/**/*.ts",
         "packages/mapper/src/server.ts"
       ],
       "rules": {
@@ -56,7 +58,8 @@
     },
     {
       "files": [
-        "packages/{core,effect}/src/**/*.ts",
+        "packages/clickbox/effect/**/*.ts",
+        "packages/core/src/**/*.ts",
         "**/*.test.ts",
         "tests/**/*.ts"
       ],
@@ -118,12 +121,7 @@
           {
             "patterns": [
               {
-                "group": [
-                  "effect",
-                  "effect/*",
-                  "@effect/*",
-                  "@clickbox/effect"
-                ],
+                "group": ["effect", "effect/*", "@effect/*", "clickbox/effect"],
                 "message": "These entry points run in the Promise SQL loader. Keep Effect in the analyzer or mapper server."
               }
             ]

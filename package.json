@@ -8,7 +8,7 @@
   ],
   "type": "module",
   "scripts": {
-    "check": "nub run check:types && nub run check:sql && nub run check:lint && nub run check:format",
+    "check": "nub run check:types && nub run check:sql && nub run check:lint && nub run check:format && nub run check:packages",
     "check:types": "tsrs --noEmit",
     "check:sql": "nub run build:tools && node packages/cli/dist/index.js check -p e2e --offline && tsrs -p e2e --noEmit --runExternalCode",
     "check:lint": "oxlint --deny-warnings packages scripts editors e2e tests vitest.config.ts",
@@ -24,9 +24,14 @@
     "bench:mapper": "node packages/mapper/test/benchmark.ts",
     "build:tools": "node scripts/build-tools.mjs",
     "prepare": "node scripts/build-tools.mjs",
-    "bench:memory": "nub run build:tools && node tests/perf/memory.ts"
+    "bench:memory": "nub run build:tools && node tests/perf/memory.ts",
+    "build:packages": "nub run build:tools && node scripts/packages.ts build",
+    "pack:packages": "nub run build:tools && node scripts/packages.ts pack",
+    "check:packages": "nub run pack:packages && node scripts/smoke.ts",
+    "changeset": "changeset"
   },
   "devDependencies": {
+    "@changesets/cli": "3.2.0",
     "@effect/platform-node": "4.2.1",
     "@effect/vitest": "4.2.1",
     "@opentelemetry/api": "1.10.0",

@@ -14,21 +14,23 @@ export class InputError extends Error {}
 export const display = (root: string, file: string) =>
   relative(root, file).split(sep).join("/") || ".";
 
-export function project(input?: string) {
+export function project(input?: string, explicitPaths = false) {
   const path = resolve(input ?? ".");
   if (!existsSync(path))
     throw new InputError("Project does not exist: " + path);
   const directory = statSync(path).isDirectory();
   const root = directory ? path : dirname(path);
   const file = directory ? join(root, "tsconfig.json") : path;
-  const found =
+  let found =
     input === undefined
       ? mapperProject(root)
       : existsSync(file)
         ? mapperProject(root, file)
         : undefined;
+  if (explicitPaths && input === undefined && !found?.directory)
+    found = undefined;
   if (found && !found.directory)
-    throw new InputError("Expected @clickbox/mapper in " + found.path);
+    throw new InputError("Expected @clickbox/cli in " + found.path);
   return {
     root: found ? dirname(found.path) : root,
     config: found?.path,

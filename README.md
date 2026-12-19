@@ -21,6 +21,17 @@
 - [**Editor support**](docs/editor.md#optional-sql-language-server) — Jump from TypeScript properties to SQL aliases. The VS Code extension adds SQL completions, type hints and links to migrations.
 - [**Query execution**](e2e/promise.ts) — Run queries, stream rows and execute writes with `@clickhouse/client`. An [Effect adapter](e2e/consumer.ts) is also available.
 
+## Get started
+
+Check a folder of queries against an existing database with Node 24+ and `CLICKBOX_URL`. Once the first npm candidate is available, run the following.
+
+```sh
+npm install -D @clickbox/cli@next
+npx clickbox check --live queries
+```
+
+[Set up typed imports, Effect or offline checks](docs/getting-started.md) · [Try local packages before publication](docs/releasing.md)
+
 ## Example
 
 ```sql

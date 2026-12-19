@@ -10,10 +10,11 @@ The central contract is that a developer can type check native SQL without a ser
 | `nub run test:integration` | WASM, lexer, chDB, compiler, language server, Oxlint and Rolldown bundle | None external |
 | `nub run test` | All three suites | Disposable ClickHouse Server |
 | `nub run test:e2e` | Cross-engine parity and public workflows through the official HTTP client | Disposable ClickHouse Server |
-| `nub run check` | All four checks below | None external by default |
+| `nub run check` | All five checks below | npm or a warm cache |
 | `nub run check:types` | Workspace TypeScript types | None |
 | `nub run check:sql` | Offline SQL validation and consumer types | Mapper uses embedded chDB unless `CLICKBOX_URL` is set |
 | `nub run check:lint` | Oxlint | None |
+| `nub run check:packages` | Install the two tarballs and run CLI and loader smoke tests | npm or a warm cache |
 | `nub run check:format` | Formatting without writing files | None |
 
 Use `nub run test` to invoke the workspace script. [Vitest](../vitest.config.ts) runs all three projects under Node. The E2E suite runs SQL imports through Nub and plain Node, then runs a standalone Rolldown bundle under Node. To focus on a single integration test, run `nubx vitest run --project integration language-server`. Use `nub run check:sql` to check the example directly with the current environment.
@@ -129,9 +130,9 @@ One test removes a success record. Another proxies the real INSERT and drops the
 
 Run `nub run test:packaging` for the isolated installation test alone. It also runs in the E2E job. Use Node 24 with npm and the same ClickHouse setup as the server suite. A cold npm cache needs registry access for third-party packages including the native chDB library. After a successful run on the same platform, use `npm_config_offline=true nub run test:packaging` to reuse the download cache. Every run starts with empty application directories.
 
-The harness stages ESM and declarations for seven private packages, retains the built CLI and mapper server and packs the WASM assets prepared by Nub. Temporary npm overrides resolve private dependencies to tarballs. A separate standalone project installs only the CLI tarball as a direct dependency and runs its npm binary against queries and typed inserts without a tsconfig. Each app copies the shared queries and migrations, bundles before type checking, then runs both the Node preload and the bundle against a fresh database seeded by the test harness. The development mapper can depend on Effect. The Promise production tree, declarations and emitted chunks must stay free of it.
+The harness installs both release tarballs produced by `nub run pack:packages` with scripts disabled and without dependency overrides. Separate Promise and Effect projects type check and execute SQL through the loader and Rolldown. Each runs again in an isolated production install. The standalone CLI checks local migrations and a live database without requiring a mapper. Set `CLICKBOX_ARTIFACTS` to an absolute directory containing the inventory and tarballs to reuse verified artifacts.
 
-A third install uses only production dependencies. The harness checks the installed declarations with the development compiler and Node types, then runs the copied Promise bundle with plain Node. This tests staged artifacts. Publishing and CLI distribution remain separate work.
+Run `nub run check:packages` for a database-free installation smoke test. It covers setup, the LSP, native replay and missing native dependencies. See [releasing](releasing.md) for the staged publication process.
 
 ## Compatibility suite
 
@@ -178,9 +179,9 @@ Run `sh editors/vscode/test/smoke.sh` from a graphical session with VS Code on P
 
 ## Tooling bundles and memory
 
-The workspace prepare script runs [build-tools.mjs](../scripts/build-tools.mjs). The SQL compiler check, integration tests and E2E tests rebuild the same executables shipped in the CLI and mapper package directories. Run `nub run build:tools` when developing the tooling outside those commands. The VS Code client launches the CLI bundle. Applications do not build these tools when importing SQL.
+The workspace prepare script runs [build-tools.mjs](../scripts/build-tools.mjs). The SQL compiler check, integration tests and E2E tests rebuild the same executables shipped in the CLI package. Run `nub run build:tools` when developing the tooling outside those commands. The VS Code client launches the CLI bundle. Applications do not build these tools when importing SQL.
 
-The mapper and CLI use direct Effect imports, with only the Node filesystem and path layers. The build checks esbuild's dependency graph for broad imports and eager HTTP client loading. The driver, SQL server and optional mapper profiler are separate dynamic imports. Keep each package's entire dist directory together. Native chDB and the WASM packages resolve their own assets at runtime.
+The mapper and CLI use direct Effect imports, with only the Node filesystem and path layers. The build checks esbuild's dependency graph for broad imports and eager HTTP client loading. The driver, SQL server and optional mapper profiler are separate dynamic imports. Keep the CLI dist directory together. Native chDB and the WASM packages resolve their own assets at runtime.
 
 Run `nub run bench:memory` for the local fixture. For the same schema on a disposable server, set `CLICKBOX_URL` and run `nub run bench:memory --remote`. The remote database must already contain the example events table. The benchmark runs three fresh process pairs under plain Node, removing the workspace preload and compile cache settings. It verifies types, diagnostics, hover and completion before sampling. Ready time covers process startup, protocol initialization and mapper project opening, excluding the first query. Memory excludes VS Code, TypeScript itself and the external database. macOS uses Python 3 to read physical footprint via libproc. On Linux the script reports RSS via ps, which includes shared mappings. Compare results on the same platform.
 
@@ -191,7 +192,7 @@ Run `clickbox check [-p <directory-or-tsconfig>] [--offline | --live] [--json] [
 - **Offline** is the default, even with `CLICKBOX_URL` set. Use only trusted workspaces. Clickbox validates and replays the supported migrations and literal seeds once in disposable chDB, switches to read-only access and checks each application statement with the mapper's analyzer. No journal is written to a live database.
 - **Live** requires `--live` and `CLICKBOX_URL`. Use a restricted development account. This checks the current database through metadata reads and skips migration replay. Application statements are never executed to infer their types.
 - **Discovery** starts at the nearest tsconfig from the current directory. Use `-p` or `--project` to select a specific config or directory. A directory argument only looks for its own `tsconfig.json`. Without a config, Clickbox uses `queries/**/*.sql` and `migrations/` under the project root.
-- **Configured projects** need an `@clickbox/mapper` entry in `contentMappers`. Clickbox resolves inherited `files`, `include` and `exclude` patterns, using recursive SQL discovery when both `files` and `include` are absent. The mapper's `options.migrations` is relative to the selected config. Include all SQL directories explicitly if using narrow patterns. The CLI does not follow TypeScript imports.
+- **Configured projects** need an `@clickbox/cli` entry in `contentMappers`. Clickbox resolves inherited `files`, `include` and `exclude` patterns, using recursive SQL discovery when both `files` and `include` are absent. The mapper's `options.migrations` is relative to the selected config. Include all SQL directories explicitly if using narrow patterns. The CLI does not follow TypeScript imports.
 - **Explicit paths** are files or recursive directories relative to the working directory. They replace the project file selection. Clickbox skips dependency directories, Git metadata and the migration tree during discovery. Targeting a migration directly, selecting no files or passing an invalid path fails the check.
 
 Exit code **0** means all selected SQL passed. **1** means invalid SQL, an incompatible contract or an invalid migration. **2** means an incomplete check, including usage, configuration, filesystem and connection failures. Operational failures take precedence. Human-readable errors go to stderr.

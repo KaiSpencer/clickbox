@@ -1,4 +1,4 @@
-import { ClickHouse, type QueryError } from "@clickbox/effect";
+import { ClickHouse, type QueryError } from "clickbox/effect";
 import { Effect, type Stream } from "effect";
 
 import type { Assert, Equal, Boundary, Stats } from "./contracts.ts";
