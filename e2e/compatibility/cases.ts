@@ -1,9 +1,17 @@
-type Values = Record<string, string | number | bigint>;
+import { expanded } from "./types.ts";
+export type Values = Record<string, import("clickbox/sql").Value>;
 interface Fixture {
   file: string;
   params: Record<string, string>;
+  projectJson?: (sql: string) => string;
+  binaryColumns?: [string, string][];
   columns: [string, string][];
-  examples: { input: Values; rows: Values[] }[];
+  examples: {
+    input: Values;
+    rows: Values[];
+    embedded?: Record<string, string>;
+    json?: unknown[];
+  }[];
   invalid?: Values[];
 }
 
@@ -24,6 +32,7 @@ const columns: Fixture["columns"] = [
 ];
 
 export const cases: Fixture[] = [
+  expanded,
   {
     file: "get-stats.sql",
     params: { workspaceId: "UInt64" },

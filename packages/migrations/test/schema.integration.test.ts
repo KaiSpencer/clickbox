@@ -92,3 +92,24 @@ it.effect.each([
     expect(validateBounds(yield* parseSql(sql), "src", "dst")).toBe(false);
   }),
 );
+
+it.live(
+  "generates and replays tuple additions and detects nested scale drift",
+  () =>
+    Effect.gen(function* () {
+      const { root, file, sql, fs } = yield* fixture;
+      yield* generate(root, "initial", {});
+      const next = sql.replace(
+        "country String",
+        "country String, payload Tuple(created DateTime64(6, 'UTC'), prices Array(Nullable(Decimal(18, 2))))",
+      );
+      yield* fs.writeFileString(file, next);
+      const added = yield* generate(root, "payload", {});
+      expect(added.sql[0]).toContain("ADD COLUMN payload Tuple(");
+      expect((yield* generate(root, "noop", {})).path).toBeNull();
+      yield* fs.writeFileString(file, next.replace("18, 2", "18, 3"));
+      expect(
+        String(yield* Effect.flip(generate(root, "changed", {}))),
+      ).toContain("Type changes");
+    }).pipe(Effect.provide(platform)),
+);

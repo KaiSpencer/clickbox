@@ -65,6 +65,7 @@ function simpleNodes(value: unknown, alter = false): boolean {
       "Columns definition",
       "ColumnDeclaration",
       "DataType",
+      "TupleDataType",
       "ExpressionList",
       "Literal",
       "Function",
@@ -98,7 +99,9 @@ const addColumn = Schema.is(
         Schema.Struct({
           command_type: Schema.Literal("ADD_COLUMN"),
           col_decl: Schema.Struct({
-            data_type: Schema.Struct({ type: Schema.Literal("DataType") }),
+            data_type: Schema.Struct({
+              type: Schema.Literals(["DataType", "TupleDataType"]),
+            }),
             default_specifier: Schema.optional(Schema.Never),
           }),
         }),
@@ -151,6 +154,7 @@ const viewNodes = new Set([
   "Columns definition",
   "ColumnDeclaration",
   "DataType",
+  "TupleDataType",
   "SelectWithUnionQuery",
   "ExpressionList",
   "SelectQuery",

@@ -13,6 +13,7 @@
 ## Features
 
 - [**Typed SQL imports**](docs/editor.md) — Import `.sql` files directly. The TypeScript content mapper infers parameters and result rows in memory, with no code generation or build step.
+- [**ClickHouse types**](docs/types.md) — Keep Decimal and DateTime64 precision, infer nested tuples and arrays, and preserve duplicate map keys.
 - [**SQL migrations**](docs/migrations.md#try-the-current-poc) — [Adopt an existing database](docs/migrations.md#adopt-an-existing-database) or [generate migrations](docs/migrations.md#generate-and-review-changes) from SQL definitions. Preview changes with `clickbox migrate plan` before applying them.
 - [**Materialized view backfills**](docs/backfills.md#run-a-bounded-backfill) — Process historical rows in batches, resume paused jobs and verify results before the next migration.
 - [**Query checks**](docs/testing.md#standalone-sql-validation) — Run `clickbox check` locally or in CI. It replays migrations in chDB to validate queries without a running ClickHouse server.

@@ -64,14 +64,14 @@ test("carries partial rows between chunks without dropping complete rows", async
 test("reject ambiguous or unsupported metadata even for empty results", async () => {
   for (const bad of [
     "\x02\x02id\x02id\x06UInt64\x06UInt64",
-    "\x01\x02id\x04UUID",
+    "\x01\x02id\x07UInt128",
     "\x00",
     "\x01\x09__proto__\x06UInt64",
   ])
     await expect(collect(Buffer.from(bad))).rejects.toThrow();
   for (const type of [
     "UInt64(1)",
-    "Nullable(UInt64)",
+    "Nullable(Array(UInt64))",
     "String(",
     "UInt64 junk",
   ])
@@ -90,7 +90,7 @@ test("String accepts UTF-8 text and rejects binary data without replacement", as
 test("keeps transport, unsupported types and malformed data distinct", async () => {
   const q = query("SELECT id FROM t", {});
   for (const [chunk, expected] of [
-    [Buffer.from("\x01\x02id\x04UUID"), "UnsupportedType"],
+    [Buffer.from("\x01\x02id\x07UInt128"), "UnsupportedType"],
     [Buffer.from("\x01"), "MalformedResponse"],
     [undefined, "TransportError"],
   ] as const) {
@@ -143,4 +143,123 @@ test("commands validate before dispatch and never retry an uncertain write", asy
     _tag: "TransportError",
   });
   expect(send).toHaveBeenCalledTimes(1);
+});
+
+test.each([
+  ["Bool", true, 1],
+  ["UUID", "00000000-0000-0000-0000-000000000000", "abc"],
+  ["Float32", 2 ** -149, 2 ** -151],
+  ["Float32", -0, 2 ** 128],
+  ["Float32", 1.1, Infinity],
+  ["Date", "2149-06-06", "2149-06-07"],
+  ["Date32", "1900-01-01", "1900-02-29"],
+  ["Date32", "2000-02-29", "2000-02-30"],
+  ["DateTime", "2106-02-07T06:28:15Z", "2106-02-07T06:28:16Z"],
+  ["DateTime64(0)", "1900-01-01T00:00:00Z", "1899-12-31T23:59:59Z"],
+  ["DateTime64(3)", "2024-02-29T12:00:00.123Z", "2024-02-29T12:00:00.1234Z"],
+  [
+    "DateTime64(6)",
+    "2024-02-29T12:00:00.000000Z",
+    "2024-02-29T24:00:00.000000Z",
+  ],
+  [
+    "DateTime64(9)",
+    "2262-04-11T23:47:16.854775807Z",
+    "2262-04-11T23:47:16.854775808Z",
+  ],
+  ["Decimal32(2)", "-9999999.99", "10000000"],
+  ["Decimal64(18)", "0.5", "1.0"],
+  ["Decimal128(2)", "0", "1.234"],
+  ["Decimal256(0)", "9".repeat(76), "1e10"],
+  ["Nullable(String)", null, undefined],
+  ["LowCardinality(Nullable(String))", "\\N", 1],
+  ["Array(Nullable(UInt64))", [null, 2n], Array(1)],
+  ["Tuple(String, UInt64)", ["", 1n], [""]],
+  [
+    "Tuple(id UUID, active Bool)",
+    { id: "550E8400-E29B-41D4-A716-446655440000", active: true },
+    { active: true },
+  ],
+  [
+    "Map(UInt64, Array(String))",
+    [
+      [1n, []],
+      [1n, [""]],
+    ],
+    [[1, []]],
+  ],
+] as const)("validates %s", (type, valid, invalid) => {
+  expect(definition(type).accepts(valid)).toBe(true);
+  expect(definition(type).accepts(invalid)).toBe(false);
+});
+
+test("rejects invalid nesting, precision and names", () => {
+  for (const name of [
+    "Nullable(Nullable(String))",
+    "Map(Nullable(String), String)",
+    "Map(Float32, UInt8)",
+    "Tuple()",
+    "Tuple(a UInt32,a String)",
+    "Tuple(__proto__ String)",
+    "Tuple(id String,UInt8)",
+    "Decimal(77,0)",
+    "Decimal(2,3)",
+    "DateTime64(10)",
+    "Array(".repeat(32) + "String" + ")".repeat(32),
+  ])
+    expect(() => definition(name)).toThrow();
+});
+
+test("decodes nested UTF-8 and null flags across every byte boundary", async () => {
+  const name = "Array(Nullable(String))";
+  const prefix = Buffer.concat([
+    Buffer.from([1, 1, 120, name.length]),
+    Buffer.from(name),
+  ]);
+  const bytes = Buffer.concat([prefix, Buffer.from([2, 1, 0, 2, 207, 128])]);
+  for (let i = 0; i <= bytes.length; i++)
+    expect(await collect(bytes.subarray(0, i), bytes.subarray(i))).toEqual([
+      { x: [null, "π"] },
+    ]);
+  for (const body of [
+    [1, 2],
+    [1, 0, 1, 255],
+    [2, 1],
+  ])
+    await expect(collect(prefix, Buffer.from(body))).rejects.toThrow();
+});
+
+test("reports the invalid nested field before dispatch without exposing its value", async () => {
+  const exec = vi.fn();
+  const q = query(
+    "SELECT {items:Array(Tuple(id UInt64, tags Array(String)))} AS items",
+    { items: "Array(Tuple(id UInt64, tags Array(String)))" },
+  );
+  await expect(
+    q.run({ exec } as unknown as ClickHouseClient, {
+      items: [
+        { id: 1n, tags: ["ok"] },
+        { id: "sensitive", tags: [] },
+      ],
+    }),
+  ).rejects.toMatchObject({
+    _tag: "InvalidParameter",
+    message: "Expected UInt64 for items[1].id",
+  });
+  expect(exec).not.toHaveBeenCalled();
+});
+
+test("raw factories reject bindings that require compiler casts", () => {
+  for (const t of [
+    "DateTime",
+    "DateTime64(9)",
+    "DateTime('Asia/Tokyo')",
+    "Array(Decimal(38,9))",
+  ]) {
+    const sql = "SELECT {x:" + t + "} AS x /* {x:DateTime('UTC')} */";
+    expect(() => query(sql, { x: t })).toThrow("requires compiled SQL");
+    expect(() => command("INSERT INTO t " + sql, { x: t })).toThrow(
+      "requires compiled SQL",
+    );
+  }
 });

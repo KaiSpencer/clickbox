@@ -123,3 +123,21 @@ it.live(
       );
     }),
 );
+
+it.live("replays nested native columns without relaxing SQL admission", () =>
+  Effect.gen(function* () {
+    const steps = [
+      yield* fixture(
+        `CREATE TABLE t (id UUID, active Bool, score Float32, label LowCardinality(Nullable(String)), day Date, historic Date32, created DateTime, received DateTime64(9, 'UTC'), data Array(Tuple(amount Nullable(Decimal(38, 9)), tags Map(String, UInt64)))) ENGINE=Memory`,
+      ),
+    ];
+    const columns = yield* Effect.flatMap(AnalysisEngine, (db) =>
+      db.rows("DESCRIBE TABLE t", {}),
+    ).pipe(Effect.provide(localAnalysis(steps)));
+    expect(columns).toHaveLength(9);
+    expect(columns.at(-1)).toMatchObject({
+      name: "data",
+      type: expect.stringContaining("Nullable(Decimal(38, 9))"),
+    });
+  }),
+);

@@ -1,5 +1,5 @@
-import { withoutTerminator } from "@clickbox/core/wasm";
-import { typeOf, type Fields } from "clickbox/sql";
+import { replaceParameters, withoutTerminator } from "@clickbox/core/wasm";
+import { definition, wireType, type Fields } from "clickbox/sql";
 
 // Decode only the AST positions whose output names and bindings we understand.
 // Reject new upstream clauses until their effect on analysis is known.
@@ -98,11 +98,25 @@ function parameter(params: Fields, value: unknown, projection = false) {
   const key = name(p.name),
     type = name(p.param_type);
   if (key === "__proto__") throw Error("Invalid parameter name");
-  typeOf(type);
-  if (params[key] && params[key] !== type)
+  definition(type);
+  if (params[key] && definition(params[key]).sql !== definition(type).sql)
     throw Error("Conflicting parameter " + key);
   params[key] = type;
   return type;
+}
+
+export function compileBindings(text: string, params: Fields) {
+  const replacements = new Map<string, string>();
+  for (const [key, name] of Object.entries(params)) {
+    const target = definition(name);
+    const wire = wireType(target);
+    if (wire !== target.sql)
+      replacements.set(
+        key,
+        "CAST({" + key + ":" + wire + "} AS " + target.sql + ")",
+      );
+  }
+  return replaceParameters(text, replacements);
 }
 
 export function inspectQuery(sql: string, tree: unknown) {
@@ -128,7 +142,7 @@ export function inspectQuery(sql: string, tree: unknown) {
       column,
       type: parameter(params, values[i]),
     }));
-    return { text, params, table, bindings };
+    return { text: compileBindings(text, params), params, table, bindings };
   }
   function expression(value: unknown, projection = false) {
     const alias =
@@ -292,5 +306,5 @@ export function inspectQuery(sql: string, tree: unknown) {
         );
   }
   statement(tree);
-  return { text, params };
+  return { text: compileBindings(text, params), params };
 }

@@ -153,3 +153,35 @@ export type InsertContract = [
 insertEvent.execute(client, { id: 1n, workspaceId: 42n });
 // @ts-expect-error writes have no rows
 insertEvent.run(client, {});
+
+import expanded, {
+  type Row as ExpandedRow,
+  type Params as ExpandedParams,
+} from "./queries/types.sql";
+type NativeRow = {
+  cost: readonly [string, string];
+  prices: ReadonlyArray<string | null>;
+  instants: ReadonlyArray<string>;
+  active: boolean;
+  uid: string;
+  score: number;
+  label: string | null;
+  day: string;
+  historic: string;
+  created: string;
+  received: string;
+  amount: string;
+  ids: ReadonlyArray<bigint | null>;
+  pair: readonly [string, bigint];
+  point: { readonly x: number; readonly y: number };
+  counts: ReadonlyArray<readonly [string, bigint | null]>;
+};
+export type ExpandedContract = Assert<Equal<ExpandedRow, NativeRow>>;
+declare const params: ExpandedParams;
+expanded.run(client, params);
+// @ts-expect-error Decimal requires exact text
+expanded.run(client, { ...params, amount: 1 });
+// @ts-expect-error Nullable is required
+expanded.run(client, { ...params, label: undefined });
+// @ts-expect-error Tuple requires two values
+expanded.run(client, { ...params, pair: ["x"] });

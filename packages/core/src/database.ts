@@ -13,6 +13,7 @@ export interface DatabaseShape {
   readonly rows: (
     sql: string,
     bindings?: Record<string, string>,
+    http?: () => Promise<Record<string, unknown>>,
   ) => Effect.Effect<unknown[], DatabaseError>;
   readonly command: (
     sql: string,
