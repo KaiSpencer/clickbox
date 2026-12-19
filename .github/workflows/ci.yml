@@ -10,6 +10,11 @@ concurrency:
   group: ci-${{ github.event.pull_request.number }}
   cancel-in-progress: true
 
+# Both ClickHouse versions exercise the same inputs on each CI run.
+env:
+  CLICKBOX_PROPERTY_RUNS: "256"
+  CLICKBOX_PROPERTY_SEED: ${{ github.run_number }}
+
 jobs:
   changes:
     runs-on: ubuntu-24.04
@@ -81,6 +86,31 @@ jobs:
       - run: nub run test:unit
       - run: nub run test:integration
 
+  native:
+    needs: changes
+    if: needs.changes.outputs.kind == 'full'
+    name: Native SQL (ClickHouse 26.3)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    services:
+      clickhouse:
+        image: clickhouse/clickhouse-server:26.3@sha256:d7081fb8a7aac97313b678696f5b88eb3a7f598c7520297992ac2eced6726577
+        env:
+          CLICKHOUSE_PASSWORD: clickbox
+        ports:
+          - 18123:8123
+        options: >-
+          --health-cmd "clickhouse-client --password clickbox --query 'SELECT 1'"
+          --health-interval 2s --health-timeout 3s --health-retries 40
+    steps:
+      - *checkout
+      - *setup
+      - *install
+      - run: nub run build:tools
+      - run: node_modules/.bin/vitest run --project e2e e2e/native
+        env:
+          CLICKBOX_E2E_URL: http://default:clickbox@127.0.0.1:18123
+
   e2e:
     needs: changes
     if: needs.changes.outputs.kind == 'full'
@@ -141,7 +171,7 @@ jobs:
 
   ci:
     name: CI
-    needs: [changes, metadata, checks, tests, e2e, packages]
+    needs: [changes, metadata, checks, tests, native, e2e, packages]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 2
@@ -152,7 +182,7 @@ jobs:
           RESULTS: ${{ toJSON(needs) }}
         run: |
           case "$KIND" in
-            full) required="changes checks tests e2e packages" ;;
+            full) required="changes checks tests native e2e packages" ;;
             notes|version) required="changes metadata" ;;
             *) exit 1 ;;
           esac
