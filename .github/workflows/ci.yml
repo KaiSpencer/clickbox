@@ -32,7 +32,8 @@ jobs:
           node-version: "24"
           package-manager-cache: false
       - id: diff
-        run: node scripts/release-diff.mjs "${{ github.event.pull_request.base.sha }}"
+        # A stacked PR can be tested against a different base than the event SHA.
+        run: node scripts/release-diff.mjs HEAD^1
 
   metadata:
     name: Check release metadata and packages
