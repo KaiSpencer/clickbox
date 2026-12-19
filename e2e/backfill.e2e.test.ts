@@ -1,0 +1,202 @@
+import { Effect } from "effect";
+import { expect } from "@effect/vitest";
+import { join } from "node:path";
+import { serverTests, fixture } from "./server.ts";
+
+serverTests("Backfills", (it) => {
+  const backfillFixture = Effect.gen(function* () {
+    const f = yield* fixture;
+    const { command, file, exec, fs, dir } = f;
+    yield* command("INSERT INTO events VALUES (1),(2),(3)");
+    yield* file(
+      "schema/copies.sql",
+      "CREATE TABLE copies (id UInt32) ENGINE=Memory",
+    );
+    const create = yield* exec(["migrate", "generate", "copies"]);
+    yield* fs.makeDirectory(join(dir, "backfills", "copy"), {
+      recursive: true,
+    });
+    const spec = {
+      source: "events",
+      destination: "copies",
+      from: 1,
+      to: 4,
+      batchSize: 2,
+      requires: create.path.split("/").at(-2),
+    };
+    yield* file("backfills/copy/backfill.json", JSON.stringify(spec));
+    yield* file(
+      "backfills/copy/backfill.sql",
+      "INSERT INTO copies SELECT id FROM events WHERE id >= {from:UInt64} AND id < {to:UInt64}",
+    );
+    yield* file(
+      "backfills/copy/verify.sql",
+      "SELECT count()=3 AS ok FROM copies WHERE id >= {from:UInt64} AND id < {to:UInt64}",
+    );
+    return { ...f, spec };
+  });
+  it.effect(
+    "stops at a backfill gate, resumes verified batches once and unlocks the next migration",
+    () =>
+      Effect.gen(function* () {
+        const { exec, fs, file, rows, spec } = yield* backfillFixture;
+        const next = yield* exec(["migrate", "create", "finish"]);
+        yield* fs.writeFileString(
+          next.path,
+          "ALTER TABLE events ADD COLUMN done UInt8",
+        );
+        yield* fs.writeFileString(
+          next.path.replace("migration.sql", "requires.json"),
+          JSON.stringify({ backfill: "copy" }),
+        );
+        yield* exec(
+          ["backfill", "run", "copy", "--ingestion-paused"],
+          /prerequisite/,
+        );
+        expect((yield* exec(["migrate", "plan"])).blocker.job).toBe("copy");
+        yield* exec(["migrate", "apply"], /Waiting for verified/);
+        yield* exec(["backfill", "run", "copy"], /Pause ingestion/);
+        expect(
+          yield* exec([
+            "backfill",
+            "run",
+            "copy",
+            "--ingestion-paused",
+            "--batches",
+            "1",
+          ]),
+        ).toMatchObject({ completed: 1, state: "paused" });
+        yield* file(
+          "backfills/copy/backfill.json",
+          JSON.stringify({ ...spec, to: 5 }),
+        );
+        yield* exec(
+          ["backfill", "resume", "copy", "--ingestion-paused"],
+          /changed job/,
+        );
+        yield* file("backfills/copy/backfill.json", JSON.stringify(spec));
+        expect(
+          (yield* exec(["backfill", "resume", "copy", "--ingestion-paused"]))
+            .state,
+        ).toBe("verified");
+        expect(
+          (yield* exec(["backfill", "run", "copy", "--ingestion-paused"]))
+            .state,
+        ).toBe("verified");
+        expect(yield* rows("SELECT id FROM copies ORDER BY id")).toEqual([
+          { id: 1 },
+          { id: 2 },
+          { id: 3 },
+        ]);
+        expect((yield* exec(["migrate", "apply"])).applied).toHaveLength(1);
+      }),
+  );
+  it.effect(
+    "rechecks verified backfills after earlier DDL changes the source",
+    () =>
+      Effect.gen(function* () {
+        const { exec, fs, rows } = yield* backfillFixture;
+        yield* exec(["migrate", "apply"]);
+        yield* exec(["backfill", "run", "copy", "--ingestion-paused"]);
+        const first = yield* exec(["migrate", "create", "change"]);
+        yield* fs.writeFileString(
+          first.path,
+          "ALTER TABLE events ADD COLUMN changed UInt8",
+        );
+        const next = yield* exec(["migrate", "create", "finish"]);
+        yield* fs.writeFileString(
+          next.path,
+          "CREATE TABLE finished (id UInt32) ENGINE = Memory",
+        );
+        yield* fs.writeFileString(
+          next.path.replace("migration.sql", "requires.json"),
+          JSON.stringify({ backfill: "copy" }),
+        );
+        yield* exec(["migrate", "apply"], /Waiting for verified/);
+        expect(yield* rows("SHOW TABLES LIKE 'finished'")).toEqual([]);
+      }),
+  );
+  it.effect(
+    "does not repeat a committed batch with a lost acknowledgement",
+    () =>
+      Effect.gen(function* () {
+        const { exec, command, rows } = yield* backfillFixture;
+        yield* exec(["migrate", "apply"]);
+        yield* exec([
+          "backfill",
+          "run",
+          "copy",
+          "--ingestion-paused",
+          "--batches",
+          "1",
+        ]);
+        const [attempt] = (yield* rows(
+          "SELECT toString(attempt) AS id FROM clickbox.backfills WHERE database_name=currentDatabase() LIMIT 1",
+        )) as { id: string }[];
+        yield* command(
+          "ALTER TABLE clickbox.backfills DELETE WHERE attempt='" +
+            attempt!.id +
+            "' AND phase='succeeded' SETTINGS mutations_sync=1",
+        );
+        yield* exec(
+          ["backfill", "resume", "copy", "--ingestion-paused"],
+          /Uncertain batch/,
+        );
+        expect(yield* rows("SELECT id FROM copies ORDER BY id")).toEqual([
+          { id: 1 },
+          { id: 2 },
+        ]);
+      }),
+  );
+  it.effect(
+    "verification failures retry only the check and never duplicate acknowledged batches",
+    () =>
+      Effect.gen(function* () {
+        const { exec, file, rows, command } = yield* backfillFixture;
+        yield* exec(["migrate", "apply"]);
+        yield* file(
+          "backfills/copy/verify.sql",
+          "SELECT count()=2 AS ok FROM copies WHERE id >= {from:UInt64} AND id < {to:UInt64}",
+        );
+        for (let i = 0; i < 2; i++)
+          yield* exec(
+            ["backfill", "run", "copy", "--ingestion-paused"],
+            /Verification failed/,
+          );
+        expect(yield* rows("SELECT id FROM copies ORDER BY id")).toEqual([
+          { id: 1 },
+          { id: 2 },
+          { id: 3 },
+        ]);
+        yield* command("TRUNCATE TABLE copies");
+        yield* command("INSERT INTO copies VALUES(1),(2)");
+        expect(
+          (yield* exec(["backfill", "resume", "copy", "--ingestion-paused"]))
+            .state,
+        ).toBe("verified");
+      }),
+  );
+  it.effect(
+    "blocks circular prerequisites before dispatch and protects nonempty destinations",
+    () =>
+      Effect.gen(function* () {
+        const { exec, fs, dir, spec, file, command, rows } =
+          yield* backfillFixture;
+        yield* file(
+          "migrations/" + spec.requires + "/requires.json",
+          JSON.stringify({ backfill: "copy" }),
+        );
+        yield* exec(["migrate", "apply"], /cyclic prerequisite/);
+        expect(yield* rows("EXISTS TABLE copies")).toEqual([{ result: 0 }]);
+        yield* fs.remove(
+          join(dir, "migrations", spec.requires, "requires.json"),
+        );
+        yield* exec(["migrate", "apply"]);
+        yield* command("INSERT INTO copies VALUES (9)");
+        yield* exec(
+          ["backfill", "run", "copy", "--ingestion-paused"],
+          /empty isolated/,
+        );
+      }),
+  );
+});
