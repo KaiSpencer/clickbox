@@ -13,7 +13,11 @@ export default defineConfig({
       {
         test: {
           name: "unit",
-          include: ["packages/*/src/**/*.test.ts", "scripts/*.test.mjs"],
+          include: [
+            "packages/*/src/**/*.test.ts",
+            "scripts/*.test.mjs",
+            "tests/perf/*.test.ts",
+          ],
         },
       },
       {

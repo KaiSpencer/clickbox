@@ -36,6 +36,37 @@ serverTests("Backfills", (it) => {
     return { ...f, spec };
   });
   it.effect(
+    "one resume clears overlapping pause requests without masking the next pause",
+    () =>
+      Effect.gen(function* () {
+        const { exec, command } = yield* backfillFixture;
+        yield* exec(["migrate", "apply"]);
+        yield* exec(["backfill", "pause", "copy"]);
+        // Reproduce two callers that both read the journal before either appended.
+        yield* command(
+          "INSERT INTO clickbox.backfills (project, database_name, path, digest, attempt, phase) " +
+            "SELECT project, database_name, path, digest, toString(generateUUIDv4()), phase " +
+            "FROM clickbox.backfills WHERE database_name=currentDatabase() AND path='copy.pause'",
+        );
+        yield* exec([
+          "backfill",
+          "resume",
+          "copy",
+          "--ingestion-paused",
+          "--batches",
+          "1",
+        ]);
+        const status = yield* exec(["backfill", "status", "copy"]);
+        expect(status.completed).toBe(1);
+        expect(status.pauseRequested).toBeUndefined();
+        yield* exec(["backfill", "pause", "copy"]);
+        yield* exec(
+          ["backfill", "run", "copy", "--ingestion-paused"],
+          /Pause requested/,
+        );
+      }),
+  );
+  it.effect(
     "stops at a backfill gate, resumes verified batches once and unlocks the next migration",
     () =>
       Effect.gen(function* () {

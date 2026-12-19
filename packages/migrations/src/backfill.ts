@@ -377,10 +377,9 @@ export const runJob = Effect.fn("Backfill.run")(function* (
   const records = eventsFor(history, name);
   const pauseKey = name + ".pause";
   const pauses = history.filter((e) => e.path === pauseKey).length;
+  const resumes = history.filter((e) => e.path === name + ".resume").length;
   const status = jobStatus(records, digest, total);
-  const requested =
-    status.state !== "verified" &&
-    pauses > history.filter((e) => e.path === name + ".resume").length;
+  const requested = status.state !== "verified" && pauses > resumes;
   if (action === "run" && requested)
     return yield* fault(
       name,
@@ -437,13 +436,18 @@ export const runJob = Effect.fn("Backfill.run")(function* (
       "Use an empty isolated destination to avoid double counting.",
     );
   yield* journal.prepare;
-  if (action === "resume" && requested)
-    yield* journal.append({
-      path: name + ".resume",
-      attempt: crypto.randomUUID(),
-      phase: "pause",
-      digest,
-    });
+  // Overlapping pause commands can both append. Acknowledge only the
+  // requests in this snapshot so a later pause still stops the worker.
+  if (action === "resume") {
+    for (let i = resumes; i < pauses; i++) {
+      yield* journal.append({
+        path: name + ".resume",
+        attempt: crypto.randomUUID(),
+        phase: "pause",
+        digest,
+      });
+    }
+  }
   const save = (part: string, attempt: string, phase: Event["phase"]) =>
     journal.append({ path: name + "/" + part, attempt, digest, phase });
   let completed = status.completed;

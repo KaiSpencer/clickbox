@@ -1,0 +1,4 @@
+interface:
+  display_name: "ClickBox PR"
+  short_description: "Update the branch before opening a ClickBox PR"
+  default_prompt: "Use $clickbox-pr to update my branch and open a pull request."
