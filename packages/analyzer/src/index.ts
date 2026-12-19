@@ -7,7 +7,7 @@ import {
   definition,
   insertFields,
   descriptionRequest,
-  supported,
+  supportsResult,
   validNames,
 } from "clickbox/sql";
 
@@ -21,7 +21,8 @@ const decodeDescription = Schema.decodeUnknownEffect(
       name: Schema.String,
       type: Schema.String.check(
         Schema.makeFilter(
-          (type) => supported(type) || "Unsupported ClickHouse type: " + type,
+          (type) =>
+            supportsResult(type) || "Unsupported ClickHouse type: " + type,
         ),
       ),
     }),
@@ -104,12 +105,24 @@ const analyzeParsed = Effect.fn("Analyzer.analyze")(function* (
       length: 0,
     });
   const statement = yield* Effect.try({
-    try: () => inspectQuery(sql, tree),
+    try: () => inspectQuery(sql, tree, db.disabledFunctions),
     catch: (cause) => new InvalidQuery({ cause }),
   });
   if (statement.kind !== "query") return yield* analyzeInsert(statement);
   const { text, params } = statement;
-  const request = descriptionRequest(text, params);
+  const samples = db.samples ?? {};
+  for (const [key, type] of Object.entries(params)) {
+    if (
+      type === "Identifier" &&
+      (!Object.hasOwn(samples, key) || !definition(type).accepts(samples[key]))
+    )
+      return yield* new InvalidQuery({
+        cause:
+          "Column Identifier requires a representative name in CLICKBOX_SAMPLES for " +
+          key,
+      });
+  }
+  const request = descriptionRequest(text, params, samples);
   const rows = yield* db.rows(
     request.query,
     request.query_params,
@@ -117,5 +130,5 @@ const analyzeParsed = Effect.fn("Analyzer.analyze")(function* (
   );
   const fields = yield* decodeDescription(rows);
   const row = Object.fromEntries(fields.map(({ name, type }) => [name, type]));
-  return { params, row, kind: "query" as const };
+  return { params, row, kind: "query" as const, dynamic: statement.dynamic };
 });

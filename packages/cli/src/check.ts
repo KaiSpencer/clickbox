@@ -60,7 +60,9 @@ const validate = Effect.fn("Check.validate")(function* (
           ...diagnostic(error),
           message: error.file === error.path ? error.reason : error.message,
         },
-        display(root, resolve(migrations, error.file)),
+        error.file.startsWith("CLICKBOX_")
+          ? error.file
+          : display(root, resolve(migrations, error.file)),
       );
     else
       report.add({

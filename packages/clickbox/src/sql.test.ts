@@ -1,7 +1,7 @@
 import { expect, test, vi } from "vitest";
 import type { ClickHouseClient } from "@clickhouse/client";
 import { command, query } from "./index.ts";
-import { definition, typeOf } from "./sql.ts";
+import { definition, typeOf, resultType } from "./sql.ts";
 import { decodeRows } from "./rows.ts";
 
 test("integer parameters must be exact and in range", () => {
@@ -64,7 +64,7 @@ test("carries partial rows between chunks without dropping complete rows", async
 test("reject ambiguous or unsupported metadata even for empty results", async () => {
   for (const bad of [
     "\x02\x02id\x02id\x06UInt64\x06UInt64",
-    "\x01\x02id\x07UInt128",
+    "\x01\x02id\x07Unknown",
     "\x00",
     "\x01\x09__proto__\x06UInt64",
   ])
@@ -90,7 +90,7 @@ test("String accepts UTF-8 text and rejects binary data without replacement", as
 test("keeps transport, unsupported types and malformed data distinct", async () => {
   const q = query("SELECT id FROM t", {});
   for (const [chunk, expected] of [
-    [Buffer.from("\x01\x02id\x07UInt128"), "UnsupportedType"],
+    [Buffer.from("\x01\x02id\x07Unknown"), "UnsupportedType"],
     [Buffer.from("\x01"), "MalformedResponse"],
     [undefined, "TransportError"],
   ] as const) {
@@ -262,4 +262,28 @@ test("raw factories reject bindings that require compiler casts", () => {
       "requires compiled SQL",
     );
   }
+});
+
+test("checks a supplied result contract before even an empty stream yields", async () => {
+  await expect(
+    Array.fromAsync(decodeRows(bytes(header), { id: "UInt32" })),
+  ).rejects.toThrow(/schema/);
+  await expect(
+    Array.fromAsync(decodeRows(bytes(data), { other: "UInt64" })),
+  ).rejects.toThrow(/schema/);
+  expect(
+    await Array.fromAsync(decodeRows(bytes(data), { id: "UInt64" })),
+  ).toEqual([{ id: 2n ** 64n - 1n }]);
+});
+
+test.each([
+  ["Nullable(IPv4)", "string | null"],
+  ["Nullable(Enum8('ok' = 1))", "string | null"],
+  ["Array(UInt128)", "ReadonlyArray<bigint>"],
+  ["Map(String, Int128)", "ReadonlyArray<readonly [string, bigint]>"],
+  ["LowCardinality(FixedString(16))", "Uint8Array"],
+  ["Variant(String, UInt64)", "unknown"],
+])("keeps %s output codecs independent from bindings", (type, ts) => {
+  expect(resultType(type)).toBe(ts);
+  expect(() => definition(type)).toThrow();
 });

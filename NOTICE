@@ -1,0 +1,10 @@
+ClickBox is distributed under the Apache License 2.0, except for the
+ClickBench test fixture at e2e/native/workloads/clickbench.sql.
+
+ClickBench queries by ClickHouse, Inc. are distributed under Creative Commons
+Attribution-NonCommercial-ShareAlike 4.0 International.
+https://creativecommons.org/licenses/by-nc-sa/4.0/
+https://github.com/ClickHouse/ClickBench/blob/82dea34dd442390dc3c092c5c680113a59236a14/clickhouse/queries.sql
+
+Case headers were added for the test runner. The fixture is outside the
+published packages. See e2e/native/SOURCES.md for test source details.

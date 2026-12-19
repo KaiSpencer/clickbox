@@ -98,7 +98,7 @@ Using [Effect](../e2e/consumer.ts)? Make the same call with `yield* db.execute(i
 
 ### Supported cases
 
-- **Queries** support `SELECT` statements with table aliases, nonrecursive subquery CTEs, aliased derived tables, `INNER` and `LEFT` joins, parameter comparisons (`=`, `>=`, `<`) joined with `AND` in `WHERE` and `HAVING`, grouping, ordering, parameterized `LIMIT` and [selected functions](../packages/analyzer/src/query.ts). The [workload examples](../README.md#real-world-examples) cover numeric literal arguments for `windowFunnel` and `quantilesExact`, inline windows for `lagInFrame` and `dense_rank`, and `WITH FILL` with parameter bounds and a numeric step. Give projected parameters an explicit alias such as `{p:String} AS label`.
+- **Queries** use [native ClickHouse analysis](native-sql.md) for functions, expressions, joins, windows, CTEs and unions. Use aliases for stable member names. Computed projections with value-dependent names or types can produce a dynamic row.
 - [**Values**](types.md) include exact decimals, UTC timestamps, nullable values, arrays, tuples and ordered map entries. Both 64-bit integer types map to `bigint`.
 - **Commands** accept one local table, explicit unique columns and a single `SELECT` containing only typed parameters. Use a simple table name. Omitted columns use ClickHouse defaults. Explicit columns must be ordinary or DEFAULT columns with exactly matching supported types. The [command fixture](../e2e/commands/insert-event.sql) exercises both APIs, including a denied write with the Compose reader. The Promise example round-trips the maximum UInt64 and a string with quotes, control characters, backslashes and Unicode. Runtime execution does no schema lookup, so recheck imports after schema changes. Inline `VALUES`, expressions, `FROM` and bulk formats are outside this subset.
 - **Migrations** support simple, unqualified `MergeTree` and `Memory` tables and literal `INSERT VALUES` seeds. Use one writer and a disposable database. An unresolved migration attempt blocks replay.
@@ -206,3 +206,22 @@ With `--json`, stdout contains one versioned report, including on failure. For e
 `project` is the config path relative to its project root, or null for standalone projects. Before resolution, mode and project can be null. `checked` counts completed analyses, including rejected statements. Diagnostics are ordered by file, with optional project-relative `file` and `range` fields. Ranges have `start` and exclusive `end` positions with one-based `line` and UTF-16 `column`. Errors without a reliable span apply to the whole file. Codes distinguish syntax (`CB1001`), contract (`CB1002`), database schema (`CB1003`), migration (`CB2001`), input (`CB3001`) and engine (`CB3002`) failures.
 
 CI runs the offline CLI alongside the TypeScript mapper in `nub run check:sql`. Keep the compiler check for application types. The mapper and editor still select live analysis automatically when `CLICKBOX_URL` is set.
+
+## Native differential tests
+
+The [native workload](../e2e/native/SOURCES.md) complements the hand-authored consumer examples. Each read gets a named offline and live test. The compiler integration test creates a temporary project and checks both exported types for every import against a small [independent type mapping](../tests/integration/native-contracts.ts). The live test uses the query factory with compiled bindings and a checked header. It compares Promise and Effect collection and streaming against the official client's JSON response. These tests use UTC and join_use_nulls=1.
+
+Run the normal suite with `nub run test`. For focused work after `nub run build:tools` use the following commands.
+
+```sh
+node_modules/.bin/vitest run packages/analyzer/test/snapshot.integration.test.ts tests/integration/compiler.integration.test.ts
+node_modules/.bin/vitest run --project e2e e2e/native
+CLICKBOX_PROPERTY_SEED=42 CLICKBOX_PROPERTY_RUNS=256 node_modules/.bin/vitest run e2e/native-properties.e2e.test.ts
+```
+
+Every full [PR CI run](../.github/workflows/ci.yml) requires the native suite on ClickHouse 26.3 in a separate job and on 26.8 in the regular E2E job. Both use 256 trials per property and the same CI run number as the seed. Reruns preserve that seed. Local runs default to 32 trials with seed 20261219. To replay a failure use its seed and run count. Reduce the shrunk counterexample to a new permanent case and verify it fails before changing the implementation.
+
+1. Add a block to a [workload file](../e2e/native/workloads) with a unique header such as `-- case session-duration ordered`. Use `unordered` for a multiset and `ties c` to enforce the sequence of the sort column c while permitting equal-key permutations. Prefer a total order. For LIMIT queries keep seeds small enough to avoid ties straddling the cutoff. SQL may span multiple lines and blank lines. For important seed semantics add a [literal example](../e2e/native/expected.ts) to cross-check the native response.
+2. Add independent [column expectations](../e2e/native/columns.json) and [parameter types and values](../e2e/native/bindings.ts). A separate native value handles differences in driver input formats. Review any new type against the intended JS representation. Add explicit expected rows for lossy JSON formats such as non-UTF-8 binary. Never regenerate expectations to clear a failure.
+3. Keep [schema](../e2e/native/schema.sql) and [seed](../e2e/native/seed.sql) statements separated by a semicolon and a blank line. Use synthetic data and record source revisions and adaptations. The nine application examples reuse their original files.
+4. Put writes and mutations in isolated databases. The migration probes check replay and adoption separately. Ingestion covers single and bulk writes, omitted defaults and known rejections for INSERT SELECT FROM, JSONEachRow and parameterized VALUES. The last currently reports a syntax error despite working on the server.
