@@ -51,6 +51,18 @@ const rows = await getEvents.run(client, { workspaceId: 42n });
 
 [Run the example](docs/testing.md#running-the-example) · [Set up your editor](docs/editor.md#try-it)
 
+## Real-world examples
+
+Each example seeds a fresh ClickHouse database and checks the results of three typed SQL imports.
+
+| Example and assertions                         | Queries                                                                                                                                                                                      |
+| ---------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [Product analytics](e2e/examples/analytics.ts) | [Conversion funnel](e2e/queries/analytics/funnel.sql) · [Day-seven retention](e2e/queries/analytics/retention.sql) · [Sessions](e2e/queries/analytics/sessions.sql)                          |
+| [Usage billing](e2e/examples/billing.ts)       | [Invoice](e2e/queries/billing/invoice.sql) · [Daily usage](e2e/queries/billing/daily-usage.sql) · [Top consumers](e2e/queries/billing/top-consumers.sql)                                     |
+| [Observability](e2e/examples/observability.ts) | [Latency percentiles](e2e/queries/observability/latency-percentiles.sql) · [Slow traces](e2e/queries/observability/slow-traces.sql) · [Error rate](e2e/queries/observability/error-rate.sql) |
+
+With [the test prerequisites](docs/testing.md#running-the-suites) installed, run `nub run test:e2e examples` from the repository root.
+
 ## Inspiration
 
 [Reylo](https://github.com/reylosql/reylo) inspired Clickbox’s use of TypeScript content mappers for typed SQL imports.

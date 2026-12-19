@@ -228,3 +228,33 @@ test("compares parameter declarations structurally and compiles only real parame
     inspect("SELECT {v:DateTime('Europe/London')} AS stamp FROM events").text,
   ).toContain("CAST({v:DateTime('UTC')} AS DateTime('Europe/London'))");
 });
+
+test("collects parameters in bounded reports", () => {
+  expect(
+    inspect(`SELECT day, sum(units) AS total FROM usage_events
+    WHERE day >= {start:Date} AND day < {end:Date}
+    GROUP BY day HAVING total >= {minimum:UInt64}
+    ORDER BY day WITH FILL FROM {start:Date} TO {until:Date} STEP 1
+    LIMIT {limit:UInt32}`).params,
+  ).toEqual({
+    start: "Date",
+    end: "Date",
+    minimum: "UInt64",
+    until: "Date",
+    limit: "UInt32",
+  });
+});
+
+test.each([
+  "SELECT windowFunnel({window:UInt32})(id, id = 1) AS step FROM events",
+  "SELECT quantilesExact(sleep(1))(id) AS q FROM events",
+  "SELECT dense_rank() OVER (ORDER BY sleep(id)) AS r FROM events",
+  "SELECT lagInFrame(id) OVER (PARTITION BY sleep(id) ORDER BY id) AS prev FROM events",
+  "SELECT countIf(arrayExists(x -> sleep(x), ids)) AS n FROM events",
+  "SELECT name FROM events WHERE sleep(id) = {p:UInt32}",
+  "SELECT name FROM events HAVING sleep(id) >= {p:UInt32}",
+  "SELECT id FROM events ORDER BY id WITH FILL STEP sleep(1)",
+  "SELECT id FROM events LIMIT sleep(1)",
+])("rejects unsupported expressions in reports: %s", (sql) => {
+  expect(() => inspect(sql)).toThrow();
+});

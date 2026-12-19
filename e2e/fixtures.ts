@@ -1,3 +1,4 @@
+import { globSync } from "node:fs";
 import { execFile } from "node:child_process";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -66,8 +67,9 @@ export const build = Effect.gen(function* () {
 
 export const verifyReplay = Effect.gen(function* () {
   const db = yield* Database;
-  expect(yield* Migrator.inspect(migrations)).toHaveLength(4);
-  expect(yield* Migrator.apply(migrations)).toHaveLength(4);
+  const count = globSync("*/*.sql", { cwd: migrations }).length;
+  expect(yield* Migrator.inspect(migrations)).toHaveLength(count);
+  expect(yield* Migrator.apply(migrations)).toHaveLength(count);
   expect(yield* Migrator.apply(migrations)).toEqual([]);
   expect(
     yield* db.rows(
