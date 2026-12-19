@@ -19,6 +19,7 @@
     "e2e/packaging/*.ts",
     "e2e/without-effect.ts",
     "e2e/fixtures.ts",
+    "e2e/setup.ts",
     "editors/vscode/src/**/*.ts"
   ]
 }

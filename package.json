@@ -19,7 +19,7 @@
     "test:unit": "vitest run --project unit",
     "test:integration": "nub run build:tools && vitest run --project integration",
     "test:e2e": "nub run build:tools && vitest run --project e2e",
-    "test:packaging": "nub run build:tools && vitest run --project e2e e2e/server.e2e.test.ts --reporter=verbose -t \"isolated packed consumers\"",
+    "test:packaging": "nub run build:tools && vitest run --project e2e e2e/packaging.e2e.test.ts --reporter=verbose -t \"isolated packed consumers\"",
     "test:perf": "nub run build:tools && node tests/perf/run.ts --project integration",
     "bench:mapper": "node packages/mapper/test/benchmark.ts",
     "build:tools": "node scripts/build-tools.mjs",

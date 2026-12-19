@@ -20,6 +20,8 @@ Use `nub run test` to invoke the workspace script. [Vitest](../vitest.config.ts)
 
 For a full verification run, use `nub run check` and `nub run test`. Compose starts or reuses the local server and waits for readiness. An explicit `CLICKBOX_E2E_URL` skips Compose. Use only a disposable server where the test account can create and drop databases. Test projects clear `CLICKBOX_URL` and supply a unique database explicitly when testing live analysis.
 
+E2E files share one ClickHouse server and run in up to four forks by default. Each live test creates its own database. Keep dependent CLI steps in the same test. To diagnose concurrency issues, run `CLICKBOX_TEST_WORKERS=1 nub run test:e2e`. The same variable controls integration workers.
+
 ## Running the example
 
 Run the examples from this checkout with [Nub](https://nubjs.com/) 0.11.4 and Node.js 24+ with npm.
