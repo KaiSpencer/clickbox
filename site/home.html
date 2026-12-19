@@ -72,16 +72,16 @@
         </div>
       </div>
       <small
-        ><span id="mode">Clickbox + Twoslash · recorded examples</span> ·
-        <a href="/playground/">Open playground ↗</a> ·
+        ><span id="mode">Hover over a column or variable to see its type</span>
+        · <a href="/playground/">Open playground ↗</a> ·
         <a href="docs/index.html#editor">Editor setup ↗</a></small
       >
     </section>
     <section id="check">
       <h2>Catch broken queries before deployment.</h2>
       <p>
-        Replay migrations in chDB and validate your SQL locally or in CI. No
-        running ClickHouse server required.
+        Check queries against your migrations locally or in CI. No running
+        ClickHouse server required.
       </p>
       <div class="frame">
         <ol
@@ -171,7 +171,7 @@
                 migrations/20261219222041_add_country/001_migration.sql</code
               >
               <code><em>$</em> npx clickbox migrate check</code>
-              <code>Replayed 2 statements in chDB</code>
+              <code>Replayed 2 statements</code>
               <span class="passed">@icon(circle-check) Passed · exit 0</span>
             </div>
           </div>

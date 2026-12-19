@@ -3,13 +3,13 @@
     <a class="brand" href="/"
       ><img src="/favicon.svg" width="28" alt="" />Clickbox</a
     ><span class="slash">/</span>Playground<span id="status" role="status"
-      >Loading ClickHouse…</span
+      >Preparing sample data…</span
     ><a href="/docs/">Docs @icon(arrow-up-right)</a
     ><button id="reset">@icon(rotate-ccw) Reset</button>
   </header>
   <main>
     <aside>
-      <h2>@icon(database) Database <small>In memory</small></h2>
+      <h2>@icon(database) Tables <small>Choose a table</small></h2>
       <div id="tables">Preparing sample tables…</div>
       <div id="preview">
         <h3 id="caption">Table preview</h3>
@@ -24,6 +24,10 @@
         ><button data-view="backfill">@icon(history) Backfill</button>
       </nav>
       <div id="query">
+        <p class="intro">
+          Edit the SQL or pick an example. Change a parameter and run the query
+          to see matching rows.
+        </p>
         <div class="toolbar">
           <select id="examples" aria-label="Query examples">
             <option>Typed query</option>
@@ -31,14 +35,17 @@
             <option>Join with a CTE</option>
             <option>Exact UInt64 values</option>
             <option>Insert a row</option>
-            <option>Renamed column</option></select
+            <option>Renamed column</option>
+            <option disabled>Custom query</option></select
           ><button class="primary" id="run" disabled>
             @icon(play) <span id="runLabel">Run query</span>
           </button>
         </div>
         <div class="panes">
           <div>
-            <h3>@icon(database) query.sql</h3>
+            <h3>
+              @icon(file-code) query.sql <small>@icon(pencil) Editable</small>
+            </h3>
             <div id="editor"></div>
           </div>
           <div>
@@ -53,76 +60,78 @@
         </div>
       </div>
       <div id="migration" hidden>
-        <h1>Change the schema</h1>
-        <p>
-          Choose a change to the selected table. Review the SQL Clickbox
-          generates before applying it to your local database.
+        <p class="intro">
+          Choose a table, then add or rename a column in its SQL file. Generate
+          a migration to review the change before applying it.
         </p>
-        <div class="form">
-          <label>Table<select id="target"></select></label
-          ><label
-            >Change<select id="operation">
-              <option value="add">Add column</option>
-              <option value="rename">Rename column</option>
-            </select></label
-          ><label id="oldLabel" hidden>Column<select id="old"></select></label
-          ><label
-            >New name<input id="column" value="country" maxlength="60" /></label
-          ><label id="typeLabel"
-            >Type<select id="type">
-              <option>String</option>
-              <option>UInt64</option>
-              <option>Bool</option>
-              <option>Date</option>
-              <option>Nullable(String)</option>
-            </select></label
-          >
-        </div>
-        <div class="panes">
-          <div>
-            <h3>@icon(columns-3) Desired columns</h3>
-            <pre id="desired"></pre>
-          </div>
-          <div>
-            <h3>@icon(file-code) Generated migration</h3>
-            <pre id="plan"></pre>
-          </div>
-        </div>
         <div class="toolbar">
-          <span id="check"></span
-          ><button class="primary" id="apply" disabled>
-            @icon(check) Apply migration
+          <button id="suggest" disabled>@icon(plus) Try adding country</button
+          ><button class="primary" id="generate" disabled>
+            @icon(file-code) Generate migration
           </button>
         </div>
-        <h3>Migration history</h3>
-        <div id="log">No changes this session.</div>
-      </div>
-      <div id="backfill" hidden>
-        <h1>Backfill event history</h1>
-        <p>
-          Copy events with IDs 1 through 6 into a new table in two batches.
-          Pause between batches to inspect the rows, then resume from the last
-          checkpoint.
-        </p>
         <div class="panes">
           <div>
-            <h3>@icon(file-code) backfill.sql</h3>
-            <pre id="batchSql"></pre>
+            <h3>
+              @icon(file-code) <span id="filename">schema.sql</span>
+              <small>@icon(pencil) Editable</small>
+            </h3>
+            <div id="schema"></div>
           </div>
           <div>
-            <h3>@icon(history) Session checkpoints</h3>
-            <pre id="checkpoint"></pre>
+            <h3>@icon(layers) Generated migration</h3>
+            <pre id="plan" aria-live="polite">
+Your ALTER TABLE statement will appear here.</pre>
+            <button class="primary" id="apply" hidden>
+              @icon(check) Apply migration
+            </button>
           </div>
         </div>
-        <div class="toolbar">
-          <span>Local demo · progress resets on reload</span
-          ><button class="primary" id="batch" disabled>Run first batch</button>
+        <div id="check" role="status"></div>
+        <div class="result">
+          <h2>@icon(history) Migration history</h2>
+          <div id="log">No migrations applied yet.</div>
         </div>
-        <div id="copied" class="scroll"></div>
+      </div>
+      <div id="backfill" hidden>
+        <p class="intro">
+          Copy past events into <code>event_history</code>. Run the first batch,
+          inspect the rows, then resume to copy the rest and verify the result.
+        </p>
+        <div class="toolbar">
+          <span id="range">Two batches · Event IDs 1–6</span
+          ><button class="primary" id="batch" disabled>
+            @icon(play) <span id="batchLabel">Run backfill</span>
+          </button>
+        </div>
+        <div class="panes">
+          <div>
+            <h3>
+              @icon(file-code) backfill.sql
+              <small id="batchHint">@icon(pencil) Editable</small>
+            </h3>
+            <div id="batchEditor"></div>
+          </div>
+          <div>
+            <h3>
+              @icon(square-terminal) Terminal <small>CLI simulation</small>
+            </h3>
+            <pre id="terminal" role="log">
+Run the backfill to see the commands and progress here.</pre>
+          </div>
+        </div>
+        <div class="result">
+          <h2>
+            @icon(table-2) event_history
+            <small id="progress">0 of 2 batches</small>
+          </h2>
+          <div id="copied" class="scroll">
+            <pre>Rows will appear here after the first batch.</pre>
+          </div>
+        </div>
       </div>
       <p class="note">
-        @icon(hard-drive) chDB-Wasm · Memory tables · Changes stay in this tab
-        until reset or reload.
+        @icon(rotate-ccw) Reset or reload to restore the sample data.
       </p>
     </section>
   </main>

@@ -1,3 +1,4 @@
+import { definition } from "../packages/clickbox/src/sql.ts";
 import { createChdb } from "./node_modules/chdb-wasm/dist/workers.js";
 import factory from "/engine/chdb.mjs";
 import { migrationStatements } from "../packages/core/src/lexer.ts";
@@ -40,11 +41,12 @@ async function refresh(name) {
   tables.set(name, { name, columns, data, total: Number(total) });
 }
 export async function open() {
-  progress("Loading ClickHouse…");
+  progress("Loading sample database…");
   await Parser.init({ url: new URL("./parser.wasm", import.meta.url) });
   const url = new URL("/engine/" + binary, import.meta.url);
   const response = await fetch(url, { cache: "force-cache" });
-  if (!response.ok) throw Error("Failed to load chDB");
+  if (!response.ok)
+    throw Error("Could not load the sample database. Reload to try again.");
   let count = 0;
   const stream = response.body
     .pipeThrough(
@@ -53,7 +55,9 @@ export async function open() {
           const prev = Math.floor(count / 1e6);
           count += chunk.length;
           if (Math.floor(count / 1e6) > prev)
-            progress("Loading ClickHouse · " + Math.floor(count / 1e6) + " MB");
+            progress(
+              "Loading sample database · " + Math.floor(count / 1e6) + " MB",
+            );
           controller.enqueue(chunk);
         },
       }),
@@ -62,13 +66,20 @@ export async function open() {
   const module = await WebAssembly.compileStreaming(
     new Response(stream, { headers: { "Content-Type": "application/wasm" } }),
   );
-  progress("Starting ClickHouse…");
+  progress("Preparing tables…");
   const db = await createChdb(factory, module);
   connection = await db.connect();
   await connection.query(
     "SET max_result_rows=1000, max_memory_usage=134217728",
   );
   for (const statement of seed) await connection.query(statement);
+  // The E2E migrations only populate events and boundaries.
+  for (const insert of [
+    "INSERT INTO activity VALUES (7, 101, '2026-12-01 09:00:00', 'signup'), (7, 101, '2026-12-01 09:05:00', 'purchase')",
+    "INSERT INTO usage_events VALUES (42, 'api', '2026-12-01 09:00:00', 120, 0.0025, true), (42, 'worker', '2026-12-01 09:30:00', 32, 0.005, false)",
+    "INSERT INTO spans VALUES ('ab12', 'api', 84, {'environment':'prod'}), ('cd34', 'worker', 560, {'environment':'prod'})",
+  ])
+    await connection.query(insert);
   for (const { name } of await rows("SHOW TABLES")) await refresh(name);
   progress("Ready");
 }
@@ -105,49 +116,137 @@ export async function run(sql, bindings) {
     ? { data, tables, updated: statement.table }
     : { data };
 }
-export async function migrate({ table, column, type, rename, apply }) {
+// Rebuild declarations from the parsed tree. Never execute pasted DDL.
+function columnType(node) {
+  if (node.type === "Literal") {
+    const v = node.value.value;
+    if (typeof v === "number") return String(v);
+    if (typeof v === "string" && /^[\w/+:-]+$/.test(v)) return "'" + v + "'";
+  }
+  if (node.type !== "DataType" || !/^\w+$/.test(node.name))
+    throw Error("Use a ClickHouse column type such as String or UInt64.");
+  return (
+    node.name +
+    (node.arguments
+      ? "(" + node.arguments.children.map(columnType).join(", ") + ")"
+      : "")
+  );
+}
+export async function migrate({ table, sql, preview }) {
   const current = tables.get(table);
+  const { ast, error } = Parser.parse(sql);
   if (
     !current ||
-    !/^[_a-z]\w*$/i.test(column) ||
-    !["String", "UInt64", "Bool", "Date", "Nullable(String)"].includes(type)
+    !ast ||
+    ast.table !== table ||
+    !ast.columns_list?.columns?.children ||
+    (await Effect.runPromise(migrationStatements(sql))).length !== 1
   )
-    throw Error("Choose a table and a valid column name.");
-  const cols = new Map(current.columns);
-  if (cols.has(column)) throw Error("Column already exists.");
-  if (rename && !cols.has(rename)) throw Error("Select a column to rename.");
-  const columns = rename
-    ? current.columns.map(([k, v]) => [k === rename ? column : k, v])
-    : [...current.columns, [column, type]];
+    throw Error(
+      error?.message || "Edit the CREATE TABLE statement for " + table + ".",
+    );
+  const columns = ast.columns_list.columns.children.map((c) => {
+    if (!/^[_a-z]\w*$/i.test(c.name) || !c.data_type)
+      throw Error("Use simple column names and a type for each column.");
+    const type = columnType(c.data_type);
+    definition(type);
+    return [c.name, type];
+  });
+  const ddl = (cols) =>
+    "CREATE TABLE " +
+    table +
+    " (" +
+    cols.map((c) => c.join(" ")).join(", ") +
+    ")";
+  if (JSON.stringify(ast) !== JSON.stringify(Parser.parse(ddl(columns)).ast))
+    throw Error(
+      "Only column additions and renames are supported. Leave other clauses unchanged.",
+    );
+  const before = new Map(current.columns),
+    after = new Map(columns);
+  if (after.size !== columns.length)
+    throw Error("Each column needs a unique name.");
+  const removed = current.columns.filter(([k]) => !after.has(k));
+  const added = columns.filter(([k]) => !before.has(k));
+  if (
+    removed.length > 1 ||
+    added.length !== 1 ||
+    columns.some(([k, t]) => before.has(k) && before.get(k) !== t)
+  )
+    throw Error(
+      "Add one column or rename one existing column without changing its type.",
+    );
+  const rename = removed.length
+    ? [table + "." + removed[0][0] + "=" + added[0][0]]
+    : [];
   const snapshot = (columns) => ({
     name: table,
     engine: "Memory",
-    sql: JSON.stringify(columns),
+    sql: ddl(columns),
     columns,
   });
-  const { sql } = await Effect.runPromise(
-    changes([snapshot(current.columns)], [snapshot(columns)], {
-      rename: rename ? [table + "." + rename + "=" + column] : [],
-    }),
+  const result = await Effect.runPromise(
+    changes([snapshot(current.columns)], [snapshot(columns)], { rename }),
   );
-  if (apply) {
-    await connection.query(sql[0]);
+  const statement = result.sql[0];
+  if (preview !== undefined) {
+    if (preview !== statement)
+      throw Error("The table changed. Generate the migration again.");
+    await connection.query(statement);
     await refresh(table);
   }
-  return { sql: sql[0], tables };
+  return { sql: statement, tables };
 }
-let checkpoint = 0;
-export async function batch() {
+let checkpoint = 0,
+  startedSql;
+export async function batch(sql) {
   if (checkpoint >= 2) throw Error("Backfill already complete.");
+  if (startedSql && startedSql !== sql)
+    throw Error("Resume with the original SQL.");
+  // Keep the bounds and destination fixed while allowing a different projection.
+  const match = sql.match(
+    /^\s*INSERT\s+INTO\s+event_history\s+SELECT\s+([\w,\s]+?)\s+FROM\s+events\s+WHERE\s+id\s*>=\s*\{from:UInt64\}\s+AND\s+id\s*<\s*\{to:UInt64\}\s*;?\s*$/i,
+  );
+  const fields = match?.[1].split(",").map((k) => k.trim()) || [];
+  const source = new Map(tables.get("events").columns);
+  if (
+    !fields.includes("id") ||
+    new Set(fields).size !== fields.length ||
+    fields.some((k) => !source.has(k))
+  )
+    throw Error(
+      "Select id and any other events columns. Keep the destination and ID range unchanged.",
+    );
+  if (!checkpoint) {
+    if (tables.has("event_history"))
+      throw Error("Reset the playground before starting another backfill.");
+    await connection.query(
+      "CREATE TABLE event_history (" +
+        fields.map((k) => k + " " + source.get(k)).join(", ") +
+        ") ENGINE = Memory",
+    );
+  }
   const from = checkpoint * 3 + 1;
-  await connection.query(
-    "CREATE TABLE IF NOT EXISTS event_history (id UInt64, workspace_id UInt64) ENGINE = Memory",
-  );
-  await rows(
-    "INSERT INTO event_history SELECT id, workspace_id FROM events WHERE id >= {from:UInt64} AND id < {to:UInt64}",
-    { from, to: from + 3 },
-  );
+  await rows(sql, { from, to: from + 3 });
+  startedSql = sql;
   checkpoint++;
   await refresh("event_history");
+  if (checkpoint === 2) {
+    const projection = fields.join(", ");
+    const expected = await rows(
+      "SELECT " + projection + " FROM events WHERE id >= 1 AND id < 7",
+      {},
+      "JSONStringsEachRow",
+    );
+    const actual = await rows(
+      "SELECT " + projection + " FROM event_history",
+      {},
+      "JSONStringsEachRow",
+    );
+    const sorted = (data) =>
+      JSON.stringify(data.map((row) => JSON.stringify(row)).sort());
+    if (sorted(actual) !== sorted(expected))
+      return { tables, checkpoint, failed: true };
+  }
   return { tables, checkpoint };
 }

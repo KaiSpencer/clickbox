@@ -138,7 +138,7 @@ self.onmessage = ({ data }) => {
         throw Error("Keep demo files under 4,096 characters.");
       const value =
         action === "batch"
-          ? await batch()
+          ? await batch(sql)
           : action === "state"
             ? { tables }
             : action === "run"

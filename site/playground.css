@@ -23,7 +23,6 @@ button,
 h2,
 h3,
 .toolbar,
-.form,
 .brand,
 a,
 .note,
@@ -226,6 +225,7 @@ nav button[aria-pressed="true"] {
   margin: 20px 0;
 }
 .primary {
+  color: #191913;
   background: var(--gold);
   border-color: #e7bf20;
   font-weight: 640;
@@ -304,8 +304,7 @@ pre {
 .cm-content ::selection {
   background: #655b32 !important;
 }
-#params,
-.form {
+#params {
   flex-wrap: wrap;
   margin: 18px 0;
   gap: 15px;
@@ -320,12 +319,6 @@ input {
   cursor: text;
   width: 148px;
   padding: 7px 10px;
-}
-.form label {
-  display: grid;
-  gap: 5px;
-  font-size: 13px;
-  font-weight: 600;
 }
 .note {
   margin: 18px 0;
@@ -424,4 +417,90 @@ h1 + p {
 #runLabel {
   color: inherit;
   font: inherit;
+}
+.intro {
+  font-size: 15px;
+  color: #55554a;
+  margin: 20px 0;
+  max-width: 78ch;
+  line-height: 1.65;
+}
+.panes h3 small {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: #c3c4ba;
+  font:
+    12px Inter,
+    sans-serif;
+}
+.panes h3 small svg {
+  width: 13px;
+  color: inherit;
+}
+#apply {
+  margin: 0 18px 18px;
+}
+#apply svg {
+  color: inherit;
+}
+#check:not(:empty) {
+  padding: 15px 0 0;
+  font-weight: 550;
+}
+#backfill .result,
+#migration .result {
+  margin-top: 20px;
+}
+#terminal code {
+  white-space: nowrap;
+  font: inherit;
+}
+#terminal {
+  font-size: 12px;
+}
+.busy:after {
+  content: "";
+  display: inline-block;
+  width: 8px;
+  height: 15px;
+  background: var(--gold);
+  animation: blink 0.65s steps(2) infinite;
+}
+@keyframes blink {
+  50% {
+    opacity: 0;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .busy:after {
+    animation: none;
+  }
+}
+@media (max-width: 760px) {
+  aside {
+    grid-row: 1;
+  }
+  #tables {
+    display: flex;
+    gap: 6px;
+    overflow: auto;
+  }
+  #tables button {
+    width: auto;
+    white-space: nowrap;
+  }
+  #tables .field,
+  #preview {
+    display: none;
+  }
+  aside {
+    min-width: 0;
+  }
+  aside h2 {
+    padding: 8px 14px;
+  }
+  #tables button small {
+    display: none;
+  }
 }

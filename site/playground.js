@@ -6,8 +6,6 @@ const el = (tag, text) => {
   node.textContent = text;
   return node;
 };
-const options = (target, items) =>
-  $(target).replaceChildren(...items.map((x) => new Option(x, x)));
 let tables = new Map(),
   selected = "events",
   revision = 0,
@@ -15,7 +13,12 @@ let tables = new Map(),
   debounce,
   ready = false,
   history = [];
+const drafts = new Map([["events", examples[0]]]);
+let queryTable = "events";
 const editor = window.createSqlEditor($("editor"), examples[0], () => {
+  drafts.set(queryTable, sql());
+  $("examples").selectedIndex =
+    examples.indexOf(sql()) < 0 ? examples.length : examples.indexOf(sql());
   clearTimeout(debounce);
   revision++;
   $("run").disabled = true;
@@ -70,7 +73,17 @@ function select(name) {
     b.prepend($("tableIcon").content.cloneNode(true));
     b.append(el("small", t.total + (t.total === 1 ? " row" : " rows")));
     b.setAttribute("aria-pressed", t.name === name);
-    b.onclick = () => select(t.name);
+    b.onclick = () => {
+      select(t.name);
+      if (!$("query").hidden) {
+        queryTable = t.name;
+        const query = drafts.get(t.name) ?? "SELECT *\nFROM " + t.name;
+        replace(editor, query);
+        clearTimeout(debounce);
+        $("params").replaceChildren();
+        check(true);
+      }
+    };
     $("tables").append(b);
     if (t.name !== name) continue;
     for (const [key, type] of t.columns) {
@@ -87,18 +100,7 @@ function select(name) {
       t.columns.map((c) => c[0]),
     );
   }
-  options("target", [...tables.keys()]);
-  $("target").value = name;
-  options(
-    "old",
-    tables.get(name).columns.map((c) => c[0]),
-  );
-  if (
-    name === "events" &&
-    tables.get(name).columns.some((c) => c[0] === "name")
-  )
-    $("old").value = "name";
-  if (!$("migration").hidden) plan();
+  if (!$("migration").hidden) openSchema();
 }
 async function send(payload) {
   try {
@@ -209,6 +211,7 @@ document.onkeydown = (e) => {
 };
 $("examples").onchange = () => {
   const index = $("examples").selectedIndex;
+  queryTable = index === 3 ? "boundaries" : "events";
   editor.dispatch({
     changes: { from: 0, to: editor.state.doc.length, insert: examples[index] },
   });
@@ -225,114 +228,215 @@ for (const button of document.querySelectorAll("nav button"))
       other.setAttribute("aria-pressed", button === other);
       $(other.dataset.view).hidden = other !== button;
     }
-    if (!$("migration").hidden) plan();
-    if (!$("query").hidden) editor.requestMeasure();
+    if (!$("migration").hidden && ready) openSchema();
+    if (!$("backfill").hidden) batchEditor.requestMeasure();
+    if (!$("query").hidden) {
+      if (ready && selected !== queryTable) select(queryTable);
+      editor.requestMeasure();
+    }
   };
-const migration = () => ({
-  action: "migrate",
-  table: selected,
-  column: $("column").value.trim(),
-  type: $("type").value,
-  rename: $("operation").value === "rename" ? $("old").value : "",
-});
-async function plan() {
-  const id = ++planId;
-  $("apply").disabled = true;
-  if (!ready) return;
-  const input = migration();
-  const columns = tables
-    .get(selected)
-    .columns.map(([name, type]) => [
-      name === input.rename ? input.column : name,
-      type,
-    ]);
-  if (!input.rename) columns.push([input.column, input.type]);
-  paint("desired", columns.map((c) => c.join(" ")).join("\n"));
+function replace(view, insert) {
+  view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert } });
+}
+const schemas = new Map();
+let schemaEditor, preview;
+function clearPlan() {
+  planId++;
+  preview = undefined;
+  $("apply").hidden = true;
+  $("check").textContent = "";
+  paint("plan", "Your ALTER TABLE statement will appear here.");
+}
+function openSchema() {
+  clearPlan();
+  const t = tables.get(selected);
+  const original =
+    "CREATE TABLE " +
+    selected +
+    " (\n  " +
+    t.columns.map((c) => c.join(" ")).join(",\n  ") +
+    "\n);";
+  $("filename").textContent = "schema/" + selected + ".sql";
+  schemaEditor?.destroy();
+  schemaEditor = window.createSqlEditor(
+    $("schema"),
+    schemas.get(selected) ?? original,
+    () => {
+      schemas.set(selected, schemaEditor.state.doc.toString());
+      clearPlan();
+      updateActions();
+    },
+    "Edit table definition",
+  );
+  function updateActions() {
+    const unchanged = schemaEditor.state.doc.toString() === original;
+    $("generate").disabled = unchanged;
+    $("suggest").disabled = !unchanged;
+  }
+  updateActions();
+  const name = ["country", "region", "city", "source"].find(
+    (k) => !t.columns.some(([key]) => key === k),
+  );
+  $("suggest").hidden = !name;
+  $("suggest").textContent = "Try adding " + name;
+  $("suggest").onclick = () => {
+    const doc = schemaEditor.state.doc.toString();
+    const to = doc.lastIndexOf(")");
+    if (to < 0)
+      return error("plan", "Close the column list with a parenthesis first.");
+    const from = doc.slice(0, to).trimEnd().length;
+    const insert = ",\n  " + name + " String";
+    schemaEditor.dispatch({
+      changes: { from, insert },
+      selection: { anchor: from + 4, head: from + 4 + name.length },
+    });
+    schemaEditor.focus();
+  };
+}
+$("generate").onclick = async () => {
+  clearPlan();
+  const id = planId;
+  const input = {
+    action: "migrate",
+    table: selected,
+    sql: schemaEditor.state.doc.toString(),
+  };
   const result = await send(input);
   if (id !== planId) return;
-  if (result.error) {
-    error("plan", result.error);
-    return;
-  }
+  if (result.error) return error("plan", result.error);
+  preview = { ...input, preview: result.sql };
   paint("plan", result.sql);
-  $("apply").disabled = false;
-}
-$("target").onchange = () => select($("target").value);
-$("operation").onchange = () => {
-  const rename = $("operation").value === "rename";
-  $("oldLabel").hidden = !rename;
-  $("typeLabel").hidden = rename;
-  $("column").value = rename ? "display_name" : "country";
-  plan();
+  $("apply").hidden = false;
+  $("generate").disabled = true;
 };
-for (const name of ["old", "type", "column"]) $(name).oninput = () => plan();
 $("apply").onclick = async () => {
-  $("apply").disabled = true;
-  const input = migration();
-  const result = await send({ ...input, apply: true });
+  if (!preview) return;
+  const input = preview;
+  $("migration").inert = true;
+  $("tables").inert = true;
+  const result = await send(input);
+  $("migration").inert = false;
+  $("tables").inert = false;
   if (result.error) {
+    clearPlan();
+    $("generate").disabled = false;
     error("plan", result.error);
     return;
   }
   tables = result.tables;
+  schemas.delete(input.table);
   history.push(result.sql);
   $("log").textContent = history
-    .map((s, i) => "✓  00" + (i + 1) + "   " + s)
+    .map((s, i) => "✓  " + String(i + 1).padStart(3, "0") + "   " + s)
+    .reverse()
     .join("\n");
-  $("column").value = input.rename ? "label" : "region";
   select(input.table);
   $("results").replaceChildren();
   $("count").textContent = "";
   const diagnostic = await send({ sql: sql() });
   $("check").textContent = diagnostic.error
-    ? "Current query failed. Open Query to inspect the error."
-    : "Applied · Current query passes";
+    ? "Migration applied. Your query failed. Open Query to see why."
+    : "Migration applied. Your query still passes.";
   check(true);
 };
-paint(
-  "batchSql",
-  "INSERT INTO event_history\nSELECT id, workspace_id FROM events\nWHERE id >= {from:UInt64}\n  AND id < {to:UInt64}",
+const batchEditor = window.createSqlEditor(
+  $("batchEditor"),
+  "INSERT INTO event_history\nSELECT id, workspace_id\nFROM events\nWHERE id >= {from:UInt64}\n  AND id < {to:UInt64}",
+  () => {},
+  "Edit backfill SQL",
 );
-function checkpoints(n) {
-  $("checkpoint").textContent = [1, 4]
-    .map(
-      (from, i) =>
-        (i < n ? "✓ Complete" : "○ Pending ") +
-        "    " +
-        from +
-        " ≤ id < " +
-        (from + 3),
-    )
-    .join("\n");
+let completed = 0;
+function line(text, style) {
+  const output = el("span", "");
+  for (const part of text.split(/(--[a-z-]+(?: 1)?)/g)) {
+    if (part.startsWith("--")) output.append(el("code", part));
+    else output.append(part);
+  }
+  output.append("\n");
+  output.className = style;
+  $("terminal").append(output);
 }
-checkpoints(0);
+const delay = () =>
+  matchMedia("(prefers-reduced-motion: reduce)").matches
+    ? Promise.resolve()
+    : new Promise((resolve) => setTimeout(resolve, 650));
 $("batch").onclick = async () => {
   $("batch").disabled = true;
-  const result = await send({ action: "batch" });
+  $("batchEditor").inert = true;
+  $("batchLabel").textContent = "Running…";
+  $("progress").textContent = completed
+    ? "Copying IDs 4–6…"
+    : "Copying IDs 1–3…";
+  if (!completed) $("terminal").replaceChildren();
+  const command = completed
+    ? "resume event_history --ingestion-paused"
+    : "run event_history --ingestion-paused --batches 1";
+  line("$ npx clickbox backfill " + command, "kw");
+  $("terminal").classList.add("busy");
+  await delay();
+  const result = await send({
+    action: "batch",
+    sql: batchEditor.state.doc.toString(),
+  });
+  $("terminal").classList.remove("busy");
   if (result.error) {
-    error("checkpoint", result.error);
+    line(result.error, "error");
+    $("progress").textContent = completed + " of 2 batches";
+    $("batch").disabled = false;
+    $("batchEditor").inert = !!completed;
+    $("batchLabel").textContent = completed
+      ? "Resume backfill"
+      : "Run backfill";
     return;
   }
   tables = result.tables;
-  select("event_history");
-  checkpoints(result.checkpoint);
-  grid("copied", tables.get(selected).data, ["id", "workspace_id"]);
-  $("batch").disabled = result.checkpoint === 2;
-  $("batch").textContent =
-    result.checkpoint === 2 ? "Complete" : "Resume backfill";
+  completed = result.checkpoint;
+  const table = tables.get("event_history");
+  select(table.name);
+  grid(
+    "copied",
+    table.data,
+    table.columns.map((c) => c[0]),
+  );
+
+  $("progress").textContent =
+    completed + " of 2 batches · " + table.total + " rows";
+  const state = result.failed
+    ? "verification failed"
+    : completed === 2
+      ? "verified"
+      : "paused";
+  line(
+    "event_history · " + state + " · " + completed + "/2 batches\n",
+    result.failed ? "error" : "ty",
+  );
+  $("batch").disabled = completed === 2;
+  $("batchLabel").textContent =
+    completed === 1
+      ? "Resume backfill"
+      : result.failed
+        ? "Verification failed"
+        : "Verified";
+  $("range").textContent =
+    completed === 1
+      ? "Next batch · Event IDs 4–6"
+      : result.failed
+        ? "Rows differ from the source"
+        : "All rows match the source";
+  $("batchHint").textContent = "Read only";
 };
 const state = await send({ action: "state" });
 if (state.error) {
   window.engineStatus("Unavailable");
   error(
     "tables",
-    "Use a browser with WebAssembly Memory64 support, such as recent Chrome.",
+    "Could not load the samples. Try reloading in a recent version of Chrome.",
   );
-  error("types", state.error);
+  error("types", "The sample database is unavailable.");
 } else {
   tables = state.tables;
   ready = true;
-  select($("examples").selectedIndex === 3 ? "boundaries" : selected);
+  select(queryTable);
   $("batch").disabled = false;
   await check(true);
 }

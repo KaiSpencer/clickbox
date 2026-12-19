@@ -96,10 +96,10 @@ const hosted = document.body.dataset.live === "browser";
 edit.hidden = !live && !hosted;
 if (hosted)
   $("#mode").textContent =
-    "Clickbox + chDB-Wasm · First edit downloads the 28 MB engine";
+    "Edit the SQL to see how the TypeScript types change";
 if (live)
   $("#mode").textContent =
-    "Live Clickbox + Twoslash · events(id, workspace_id, name)";
+    "Edit the SQL to see how the TypeScript types change";
 function highlight(parent, source) {
   let start = 0;
   for (const m of source.matchAll(

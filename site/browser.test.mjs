@@ -42,18 +42,49 @@ try {
   await page.goto(base + "/playground/");
   await page.waitForSelector("#results td");
   assert.equal(await page.locator("#results tr").count(), 5);
+  const table = (name) =>
+    page
+      .locator("#tables")
+      .getByRole("button", { name: new RegExp("^" + name) })
+      .click();
+  await table("spans");
+  await page.waitForSelector("#results td");
+  assert.match(await page.innerText("#results"), /worker/);
   await page.selectOption("#examples", { index: 4 });
   await page.getByRole("button", { name: "Insert row" }).click();
   await page.getByText("1 row inserted", { exact: true }).waitFor();
   await page.selectOption("#examples", { index: 0 });
   await page.waitForSelector("#results td");
   await page.click("[data-view=migration]");
+  for (const name of ["activity", "usage_events", "spans", "boundaries"]) {
+    await table(name);
+    await page.click("#suggest");
+    await page.click("#generate");
+    await page.waitForSelector("#apply", { timeout: 4000 });
+    assert.match(
+      await page.innerText("#plan"),
+      new RegExp("ALTER TABLE " + name),
+    );
+  }
+  await table("events");
+  assert.equal(await page.isVisible("#apply"), false);
+  await page.click("#suggest");
+  await page.click("#generate");
   await page.click("#apply");
   await page
     .locator("#log")
     .filter({ hasText: "ADD COLUMN country String" })
     .waitFor();
-  await page.selectOption("#operation", "rename");
+  const edit = async (selector, text) => {
+    await page.locator(selector + " .cm-content").click();
+    await page.keyboard.press("ControlOrMeta+a");
+    await page.keyboard.insertText(text);
+  };
+  await edit(
+    "#schema",
+    "CREATE TABLE events (id UInt64, workspace_id UInt64, display_name String, country String);",
+  );
+  await page.click("#generate");
   await page.click("#apply");
   await page.locator("#check").filter({ hasText: "query failed" }).waitFor();
   await page.click("[data-view=query]");
@@ -62,10 +93,19 @@ try {
   await page.waitForSelector("#results td");
   assert.match(await page.innerText("#types"), /display_name: string/);
   await page.click("[data-view=backfill]");
+  await edit(
+    "#batchEditor",
+    "INSERT INTO event_history SELECT id, display_name FROM events WHERE id >= {from:UInt64} AND id < {to:UInt64}",
+  );
   await page.click("#batch");
   await page.getByText("Resume backfill", { exact: true }).click();
-  await page.getByRole("button", { name: "Complete", exact: true }).waitFor();
+  await page.getByRole("button", { name: "Verified", exact: true }).waitFor();
   assert.equal(await page.locator("#copied tr").count(), 6);
+  assert.match(await page.innerText("#copied"), /display_name/);
+  assert.match(
+    await page.innerText("#terminal"),
+    /paused · 1\/2 batches[\s\S]*resume event_history[\s\S]*verified · 2\/2 batches/,
+  );
   await page.setViewportSize({ width: 375, height: 812 });
   for (const view of ["migration", "query", "backfill"]) {
     await page.click("[data-view=" + view + "]");

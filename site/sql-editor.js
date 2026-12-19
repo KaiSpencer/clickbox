@@ -49,7 +49,7 @@ const hover = hoverTooltip(
   },
   { hoverTime: 180 },
 );
-window.createSqlEditor = (parent, doc, change) =>
+window.createSqlEditor = (parent, doc, change, label = "Edit SQL") =>
   new EditorView({
     parent,
     doc,
@@ -57,7 +57,7 @@ window.createSqlEditor = (parent, doc, change) =>
       sql(),
       history(),
       EditorView.lineWrapping,
-      EditorView.contentAttributes.of({ "aria-label": "Edit SQL" }),
+      EditorView.contentAttributes.of({ "aria-label": label }),
       syntaxHighlighting(
         HighlightStyle.define([
           { tag: tags.keyword, color: "#ffda67" },
