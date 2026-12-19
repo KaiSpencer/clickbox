@@ -199,4 +199,83 @@ serverTests("Backfills", (it) => {
         );
       }),
   );
+  it.effect(
+    "generates and verifies a count pipeline over closed batches with historical and new inserts",
+    () =>
+      Effect.gen(function* () {
+        const { exec, command, file, rows } = yield* fixture;
+        yield* command("INSERT INTO events VALUES (1),(1),(2),(3)");
+        yield* file(
+          "schema/analytics.sql",
+          "CREATE MATERIALIZED VIEW counts TO totals AS SELECT id, count() AS n FROM events GROUP BY id; CREATE TABLE totals (id UInt32,n UInt64) ENGINE=Memory",
+        );
+        yield* exec(["migrate", "generate", "aggregate"]);
+        yield* exec(["migrate", "apply", "--preview"], /Unexpected/);
+        yield* exec(["migrate", "apply"]);
+        yield* exec([
+          "backfill",
+          "create",
+          "totals",
+          "--view",
+          "counts",
+          "--from",
+          "1",
+          "--to",
+          "4",
+          "--batch-size",
+          "2",
+        ]);
+        expect((yield* exec(["backfill", "plan", "totals"])).total).toBe(2);
+        expect(
+          (yield* exec(["backfill", "run", "totals", "--ingestion-paused"]))
+            .state,
+        ).toBe("verified");
+        yield* command("INSERT INTO events VALUES (4),(4)");
+        expect(
+          yield* rows("SELECT id,toUInt32(n) AS n FROM totals ORDER BY id"),
+        ).toEqual([
+          { id: 1, n: 2 },
+          { id: 2, n: 1 },
+          { id: 3, n: 1 },
+          { id: 4, n: 2 },
+        ]);
+        yield* file(
+          "schema/analytics.sql",
+          "CREATE MATERIALIZED VIEW counts TO totals AS SELECT id, sum(id) AS n FROM events GROUP BY id; CREATE TABLE totals (id UInt32,n UInt64) ENGINE=Memory",
+        );
+        yield* exec(
+          ["migrate", "generate", "change"],
+          /View transformation changed/,
+        );
+        const preview = yield* exec([
+          "migrate",
+          "generate",
+          "change",
+          "--preserve-history",
+          "--preview",
+        ]);
+        expect(preview.sql[0]).toBe("DROP VIEW counts;");
+        yield* exec([
+          "migrate",
+          "generate",
+          "change",
+          "--preserve-history",
+          "--allow-destructive",
+        ]);
+        const plan = yield* exec(["migrate", "plan"]);
+        yield* exec(["migrate", "apply"], /Destructive/);
+        yield* exec(["migrate", "apply", "--confirm", plan.confirmation]);
+        yield* command("INSERT INTO events VALUES (5),(5)");
+        expect(
+          yield* rows("SELECT id,toUInt32(n) AS n FROM totals ORDER BY id"),
+        ).toEqual([
+          { id: 1, n: 2 },
+          { id: 2, n: 1 },
+          { id: 3, n: 1 },
+          { id: 4, n: 2 },
+          { id: 5, n: 10 },
+        ]);
+        expect((yield* exec(["migrate", "apply"])).applied).toEqual([]);
+      }),
+  );
 });
