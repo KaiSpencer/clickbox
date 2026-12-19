@@ -1,5 +1,6 @@
 {
   "name": "@clickbox/cli",
+  "version": "0.1.0-rc.0",
   "private": true,
   "bin": {
     "clickbox": "./dist/index.js"
@@ -8,16 +9,34 @@
     "dist"
   ],
   "type": "module",
-  "exports": "./dist/index.js",
+  "exports": {
+    "./register": "./dist/register.js",
+    "./plugin": "./src/plugin.ts"
+  },
   "dependencies": {
     "@clickbox/analyzer": "workspace:*",
     "@clickbox/core": "workspace:*",
     "@clickbox/lsp": "workspace:*",
+    "@clickbox/mapper": "workspace:*",
     "@clickbox/migrations": "workspace:*",
     "@clickhouse/lexer": "1.0.1",
     "@clickhouse/wasm-parser": "github:ClickHouse/clickhouse-parser#f2d427c8ae285cf1607827f0c6a9bfc8333efdb9",
     "@effect/platform-node": "4.2.1",
     "chdb": "3.6.0",
-    "effect": "4.2.1"
+    "effect": "4.2.1",
+    "jsonc-parser": "3.3.1"
+  },
+  "typescript": {
+    "contentMapper": {
+      "compilerOptions": [],
+      "dynamicConfig": true,
+      "exec": [
+        "node",
+        "dist/server.js"
+      ],
+      "extensions": [
+        ".sql"
+      ]
+    }
   }
 }

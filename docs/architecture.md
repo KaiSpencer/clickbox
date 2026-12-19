@@ -32,13 +32,13 @@ Prefer official ClickHouse packages for SQL parsing, tokenization, type parsing,
 | --- | --- | --- |
 | `core` | Effect database service, scoped clients, lexer, parser and embedded analysis | None |
 | `clickbox` | Public query runtime, native parameters, shared SQL primitives and value codecs | None |
-| `effect` | Optional service, Layer, typed failures and Effect Schema integration | clickbox |
+| `clickbox/effect` | Optional service, Layer, typed failures and Effect Schema integration | clickbox |
 | `analyzer` | Statement analysis, metadata, diagnostics and source locations | core, clickbox |
 | `mapper` | TypeScript protocol, virtual modules and separate Node loader entry points | core, analyzer, migrations, clickbox |
 | `migrations` | Migration sources, planner, journal and execution | core |
-| `cli` | Configuration, commands and reports | core, migrations |
+| `cli` | Configuration, commands, mapper and language server | core, analyzer, migrations, mapper, lsp |
 
-Use Effect 4 for tooling and a peer dependency for the optional application integration. Keep the clickbox runtime and its declarations free of Effect. Tooling imports shared primitives through `clickbox/sql`. The reverse dependency is forbidden. Keep the Node preload and loader free of Effect too, since they can run inside unbundled applications. Migration execution must work independently of the analyzer and mapper.
+Publish `clickbox` and `@clickbox/cli`. The CLI bundles the mapper and uses Effect 4 internally. The runtime declares Effect as an optional peer for `clickbox/effect`. Keep the root and SQL entry points and their declarations free of Effect. Tooling imports shared primitives through `clickbox/sql`. The reverse dependency is forbidden. Keep the Node preload and loader free of Effect too, since they can run inside unbundled applications. Migration execution must work independently of the analyzer and mapper.
 
 Start with TypeScript. Plain data at package boundaries leaves room to move a measured bottleneck into native code later. No native toolchain is required for the initial design.
 
@@ -59,7 +59,7 @@ The embedded and HTTP adapters implement `DatabaseShape`. Both use the same migr
 
 Setting `CLICKBOX_URL` selects remote analysis and bypasses embedded migration replay. Use a restricted development connection. Limit analysis to supported metadata operations. Never run writes to determine their shape. Reject unsupported external sources and unsafe expressions before submitting analysis requests. If caching is added, include SQL, schema identity, database, settings, server version and analyzer version. Test saved edits separately from fresh CLI checks.
 
-**Loading.** TypeScript's virtual module disappears at runtime. The Node preload and build plugin initialize `@clickhouse/wasm-parser` and share the analyzer’s AST checks. The generated module passes SQL and parameter types to `query(sql, fields)`. Bundled applications need neither WASM nor the analyzer. Unbundled imports initialize WASM once per process. They must work before the mapper has ever run, with an empty cache and no credentials. A combined build can type check against embedded chDB or an explicit remote target. Nub discovers the mapper through tsconfig and loads its `./register` export. Plain Node uses `node --import @clickbox/mapper/register consumer.ts`.
+**Loading.** TypeScript's virtual module disappears at runtime. The Node preload and build plugin initialize `@clickhouse/wasm-parser` and share the analyzer’s AST checks. The generated module passes SQL and parameter types to `query(sql, fields)`. Bundled applications need neither WASM nor the analyzer. Unbundled imports initialize WASM once per process. They must work before the mapper has ever run, with an empty cache and no credentials. A combined build can type check against embedded chDB or an explicit remote target. Nub discovers the mapper through tsconfig and loads its `./register` export. Plain Node uses `node --import @clickbox/cli/register consumer.ts`.
 
 **Execution.** Use `@clickhouse/client` and its raw `exec` stream with `RowBinaryWithNamesAndTypes`. Pass parameter values separately. The runtime reads the header across chunk boundaries. `@clickhouse/rowbinary` compiles and caches column readers and streams batches, carrying incomplete rows across chunks. `query.stream()` yields rows as an async iterable and `db.stream()` exposes the same data as an Effect Stream. `run()` and `db.query()` collect the decoded rows. Check column names and supported types even when there are no rows. Reject incomplete headers and partial rows. RowBinary invokes `@clickhouse/datatype-parser` internally. The mapper and runtime share a recursive [ClickHouse type definition](types.md) and the analyzer validates DESCRIBE results with Effect Schema. Do not retry uncertain writes.
 

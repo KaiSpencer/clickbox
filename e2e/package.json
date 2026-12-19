@@ -5,8 +5,6 @@
   "dependencies": {
     "@clickbox/analyzer": "workspace:*",
     "@clickbox/core": "workspace:*",
-    "@clickbox/effect": "workspace:*",
-    "@clickbox/mapper": "workspace:*",
     "@clickbox/migrations": "workspace:*",
     "@clickhouse/client": "1.26.0",
     "@clickhouse/rowbinary": "0.2.1",
@@ -14,6 +12,7 @@
     "effect": "4.2.1"
   },
   "devDependencies": {
+    "@clickbox/cli": "workspace:*",
     "rolldown": "1.5.1"
   }
 }

@@ -1,5 +1,5 @@
 import { createClient } from "@clickhouse/client";
-import { ClickHouse } from "@clickbox/effect";
+import { ClickHouse } from "clickbox/effect";
 import { compileBindings } from "@clickbox/analyzer/query";
 import { expect } from "@effect/vitest";
 import { Effect, Schema } from "effect";

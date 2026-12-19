@@ -1,6 +1,7 @@
 name: CI
 
 on:
+  workflow_call:
   pull_request:
 
 permissions:
@@ -69,14 +70,44 @@ jobs:
             cat "$RUNNER_TEMP/compose.log"
             exit 1
           fi
+      - run: nub run pack:packages
       - run: nub run test:e2e
+        env:
+          CLICKBOX_ARTIFACTS: ${{ github.workspace }}/dist/packages
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: clickbox-packages
+          if-no-files-found: error
+          path: |
+            dist/packages/*.tgz
+            dist/packages/inventory.json
       - name: Show ClickHouse logs
         if: failure()
         run: docker compose -f e2e/compose.yaml logs --no-color clickhouse
 
+  packages:
+    needs: e2e
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04-arm, ubuntu-24.04, macos-15, macos-15-intel]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    steps:
+      - *checkout
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: "24"
+          package-manager-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: clickbox-packages
+          path: dist/packages
+      - run: node scripts/smoke.ts
+
   ci:
     name: CI
-    needs: [checks, tests, e2e]
+    needs: [checks, tests, e2e, packages]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 2
@@ -84,4 +115,4 @@ jobs:
       - name: Require all jobs to pass
         env:
           RESULTS: ${{ toJSON(needs.*.result) }}
-        run: jq -e 'length == 3 and all(.[]; . == "success")' <<< "$RESULTS"
+        run: jq -e 'length == 4 and all(.[]; . == "success")' <<< "$RESULTS"

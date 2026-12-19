@@ -4,9 +4,9 @@ import { checkBundle, checkRuntime } from "../../e2e/packaging/boundary.ts";
 it.each([
   "node_modules/client/node_modules/effect/dist/Effect.js",
   "node_modules/@effect/platform-node/dist/index.js",
-  "node_modules/@clickbox/mapper/dist/server.js",
+  "node_modules/@clickbox/cli/dist/server.js",
   'export type Failure = import("effect/Cause").Cause<unknown>',
-  "import type { ClickHouse } from '@clickbox/effect'",
+  "import type { ClickHouse } from 'clickbox/effect'",
   '/// <reference types="effect" />',
 ])("rejects Promise leakage in %s", (value) => {
   expect(() => checkRuntime(value, "fixture")).toThrow(
@@ -32,6 +32,6 @@ it("checks lazy chunks and external imports even when no Effect code was bundled
     checkBundle([entry, { ...lazy, imports: ["effect/Effect"] }]),
   ).toThrow("Unexpected external import");
   expect(() =>
-    checkBundle([entry, { ...lazy, dynamicImports: ["@clickbox/mapper"] }]),
+    checkBundle([entry, { ...lazy, dynamicImports: ["@clickbox/cli"] }]),
   ).toThrow("Unexpected external import");
 });

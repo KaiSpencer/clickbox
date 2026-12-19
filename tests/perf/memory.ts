@@ -56,7 +56,7 @@ function launch(...args: string[]) {
 
 async function sample() {
   const start = performance.now();
-  const mapper = launch("packages/mapper/dist/server.js");
+  const mapper = launch("packages/cli/dist/server.js");
   const server = launch("packages/cli/dist/index.js", "lsp");
   const timeout = setTimeout(() => {
     mapper.child.kill();

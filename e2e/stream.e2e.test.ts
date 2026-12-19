@@ -4,7 +4,7 @@ import { createServer } from "node:http";
 import { once } from "node:events";
 import { createClient, type WarnLogParams } from "@clickhouse/client";
 import { Deferred, Effect, Fiber, Stream } from "effect";
-import { ClickHouse } from "@clickbox/effect";
+import { ClickHouse } from "clickbox/effect";
 import { query } from "clickbox";
 
 it.live(

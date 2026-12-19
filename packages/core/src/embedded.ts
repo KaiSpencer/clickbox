@@ -3,9 +3,20 @@ import { DatabaseError, type DatabaseShape } from "./database.ts";
 
 // Keep the native binding out of CLI and remote-only mapper processes.
 export const openEmbedded = Effect.gen(function* () {
-  const { Session } = yield* Effect.tryPromise(() => import("chdb")).pipe(
-    Effect.withSpan("chDB.import"),
-  );
+  const { Session } = yield* Effect.tryPromise({
+    try: () => import("chdb"),
+    catch: (cause) =>
+      new DatabaseError({
+        operation: "chdb.import",
+        cause,
+        reason:
+          "chDB unavailable on " +
+          process.platform +
+          "/" +
+          process.arch +
+          ". Install native optional dependencies or use clickbox check --live with CLICKBOX_URL.",
+      }),
+  }).pipe(Effect.withSpan("chDB.import"));
   const session = yield* Effect.acquireRelease(
     Effect.try(() => new Session()).pipe(Effect.withSpan("chDB.session")),
     (db) => Effect.sync(() => db.close()),

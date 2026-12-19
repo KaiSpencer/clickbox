@@ -3,7 +3,7 @@ import { Effect } from "effect";
 import { expect } from "@effect/vitest";
 import { insert, query } from "clickbox";
 import { database, serverTests } from "./server.ts";
-import { ClickHouse } from "@clickbox/effect";
+import { ClickHouse } from "clickbox/effect";
 
 serverTests("Bulk INSERT", (it) => {
   it.effect(

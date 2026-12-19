@@ -67,7 +67,7 @@ test("resolves inherited patterns, exclusions and custom migrations from a neste
     join(root, "base.json"),
     JSON.stringify({
       contentMappers: [
-        { package: "@clickbox/mapper", options: { migrations: "schema" } },
+        { package: "@clickbox/cli", options: { migrations: "schema" } },
       ],
       include: ["queries/**/*.sql"],
       exclude: ["queries/b.sql"],

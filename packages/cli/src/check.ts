@@ -1,3 +1,4 @@
+import { DatabaseError } from "@clickbox/core";
 import { config as loadConfig } from "./config.ts";
 import * as FileSystem from "effect/FileSystem";
 import { resolve } from "node:path";
@@ -61,7 +62,14 @@ const validate = Effect.fn("Check.validate")(function* (
         },
         display(root, resolve(migrations, error.file)),
       );
-    else report.add({ code: "CB3002", message: failure });
+    else
+      report.add({
+        code: "CB3002",
+        message:
+          error instanceof DatabaseError && error.operation === "chdb.import"
+            ? (error.reason ?? failure)
+            : failure,
+      });
     return;
   }
   const fs = yield* FileSystem.FileSystem;
@@ -102,7 +110,7 @@ export const check = (args: string[]) =>
       report.mode = mode;
       if (values.live && !process.env.CLICKBOX_URL)
         throw new InputError("--live requires CLICKBOX_URL");
-      const target = project(values.project);
+      const target = project(values.project, positionals.length > 0);
       const settings = yield* loadConfig(target.root).pipe(
         Effect.catch(() => Effect.succeed(null)),
       );

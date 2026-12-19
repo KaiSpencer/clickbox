@@ -4,7 +4,7 @@ import {
   Cursor,
   compileRowBinaryWithNamesAndTypes,
 } from "@clickhouse/rowbinary";
-import { ClickHouse } from "@clickbox/effect";
+import { ClickHouse } from "clickbox/effect";
 import { InvalidParameter, type Query } from "clickbox";
 import { Effect, Stream, Schema } from "effect";
 import { cases, type Values } from "./compatibility/cases.ts";

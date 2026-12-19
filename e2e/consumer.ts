@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createClient } from "@clickhouse/client";
-import { ClickHouse } from "@clickbox/effect";
+import { ClickHouse } from "clickbox/effect";
 import { Effect, Stream, Schema } from "effect";
 import insertEvents from "./commands/insert-events.sql";
 import insertEvent from "./commands/insert-event.sql";

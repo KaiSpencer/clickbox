@@ -1,0 +1,46 @@
+name: Stage npm release
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Exact reviewed version on main
+        required: true
+        type: string
+      package:
+        description: Select one package to resume a partial release
+        type: choice
+        options: [all, clickbox, "@clickbox/cli"]
+permissions:
+  contents: read
+concurrency:
+  group: npm-stage
+  cancel-in-progress: false
+jobs:
+  verify:
+    if: github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/ci.yml
+  stage:
+    needs: verify
+    environment: npm-stage
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: "24"
+          package-manager-cache: false
+      - run: npm install --global npm@11.19.1 --ignore-scripts
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: clickbox-packages
+          path: dist/packages
+      - run: node scripts/stage.ts
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
+          RELEASE_PACKAGE: ${{ inputs.package }}

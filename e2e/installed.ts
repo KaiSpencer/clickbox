@@ -9,7 +9,14 @@ import {
   realpathSync,
   readFileSync,
 } from "node:fs";
-import { pack, root, npm, json, manifest } from "./packaging/pack.ts";
+import {
+  artifactsAt,
+  pack,
+  root,
+  npm,
+  json,
+  manifest,
+} from "../scripts/packages.ts";
 
 const temp = process.argv[2]!;
 const url = process.env.CLICKBOX_URL;
@@ -32,37 +39,37 @@ console.log(
   manifest(import.meta.dirname).devDependencies.rolldown,
 );
 console.time("pack");
-const { overrides, cli, lsp } = pack(temp);
+const artifacts = process.env.CLICKBOX_ARTIFACTS
+  ? artifactsAt(process.env.CLICKBOX_ARTIFACTS)
+  : pack(join(temp, "artifacts"));
 console.timeEnd("pack");
 const { dependencies, devDependencies } = manifest(import.meta.dirname);
 const tools = manifest(root).devDependencies;
-for (const app of ["promise", "consumer", "production"]) {
+for (const app of ["promise", "consumer", "production", "effect-production"]) {
   const dir = join(temp, app);
   mkdirSync(dir);
   const runtime = {
-    clickbox: overrides.clickbox,
+    clickbox: artifacts.clickbox,
     "@clickhouse/client": dependencies["@clickhouse/client"],
   };
-  const production = app === "production";
+  const production = app.endsWith("production");
   json(join(dir, "package.json"), {
     private: true,
     type: "module",
     dependencies:
-      app === "consumer"
+      app === "consumer" || app === "effect-production"
         ? {
             ...runtime,
-            "@clickbox/effect": overrides["@clickbox/effect"],
             effect: dependencies.effect,
           }
         : runtime,
     ...(!production && {
       devDependencies: {
-        "@clickbox/mapper": overrides["@clickbox/mapper"],
+        "@clickbox/cli": artifacts["@clickbox/cli"],
         tsrs: tools.tsrs,
         "@types/node": tools["@types/node"],
         rolldown: devDependencies.rolldown,
       },
-      overrides,
     }),
   });
   console.time(app);
@@ -98,22 +105,21 @@ for (const app of ["promise", "consumer", "production"]) {
       "--target",
       "esnext",
       "--noEmit",
-      ...globSync("node_modules/clickbox/**/*.d.ts", { cwd: dir }),
+      ...globSync(
+        app === "production"
+          ? "node_modules/clickbox/src/**/*.d.ts"
+          : "node_modules/clickbox/**/*.d.ts",
+        { cwd: dir },
+      ),
     ]);
-    cpSync(join(temp, "promise/out"), join(dir, "out"), { recursive: true });
+    const module = app === "production" ? "promise" : "consumer";
+    cpSync(join(temp, module + "/out"), join(dir, "out"), { recursive: true });
     console.time("deployment");
-    node(["out/promise.mjs"], true);
+    node(["out/" + module + ".mjs"], true);
     console.timeEnd("deployment");
     continue;
   }
-  for (const name of Object.keys(overrides)) {
-    if (
-      name === "@clickhouse/wasm-parser" ||
-      (app === "promise" && name === "@clickbox/effect")
-    )
-      continue;
-    checkExports(dir, name);
-  }
+  for (const name of Object.keys(artifacts)) checkExports(dir, name);
   const contracts =
     app === "promise"
       ? ["contracts.ts"]
@@ -161,7 +167,7 @@ for (const app of ["promise", "consumer", "production"]) {
     [
       ...(app === "promise" ? ["--import", "./without-effect.ts"] : []),
       "--import",
-      "@clickbox/mapper/register",
+      "@clickbox/cli/register",
       app + ".ts",
     ],
     true,
@@ -176,8 +182,7 @@ const standalone = join(temp, "standalone");
 mkdirSync(standalone);
 json(join(standalone, "package.json"), {
   private: true,
-  dependencies: { "@clickbox/cli": cli },
-  overrides: { ...overrides, "@clickbox/lsp": lsp },
+  dependencies: { "@clickbox/cli": artifacts["@clickbox/cli"] },
 });
 npm(standalone, "install", "--prefer-offline");
 const bin = join(standalone, "node_modules/.bin/clickbox");
@@ -189,6 +194,7 @@ for (const folder of ["migrations", "queries", "commands"])
   cpSync(join(import.meta.dirname, folder), join(standalone, folder), {
     recursive: true,
   });
+json(join(standalone, "tsconfig.json"), { compilerOptions: { strict: true } });
 const output = execFileSync(bin, ["check", "--json", "queries", "commands"], {
   cwd: standalone,
   encoding: "utf8",
@@ -204,3 +210,26 @@ assert.deepEqual(JSON.parse(output), {
   errors: 0,
   diagnostics: [],
 });
+const live = execFileSync(bin, ["check", "--live", "--json", "queries"], {
+  cwd: standalone,
+  env: { ...process.env, CLICKBOX_URL: url },
+  encoding: "utf8",
+  timeout: 30000,
+});
+assert.equal(JSON.parse(live).mode, "live");
+assert(!live.includes(url!));
+
+// Compile a new application with exactly the configuration produced by init.
+const onboarding = join(temp, "promise/new-app");
+mkdirSync(onboarding);
+json(join(onboarding, "package.json"), { private: true, type: "module" });
+for (const folder of ["queries", "commands", "migrations", "promise.ts"])
+  cpSync(join(import.meta.dirname, folder), join(onboarding, folder), {
+    recursive: true,
+  });
+execFileSync(bin, ["init"], { cwd: onboarding });
+execFileSync(
+  join(temp, "promise/node_modules/.bin/tsrs"),
+  ["--runExternalCode", "--noEmit"],
+  { cwd: onboarding, stdio: "inherit", timeout: 30000 },
+);
