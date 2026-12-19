@@ -34,6 +34,12 @@ const columns: Fixture["columns"] = [
 export const cases: Fixture[] = [
   expanded,
   {
+    file: "unaliased.sql",
+    params: {},
+    columns: [["count()", "UInt64"]],
+    examples: [{ input: {}, rows: [{ "count()": 6n }] }],
+  },
+  {
     file: "get-stats.sql",
     params: { workspaceId: "UInt64" },
     columns: [

@@ -45,6 +45,8 @@ export function discover(
 ) {
   const files = new Set<string>();
   const ignored = (file: string) =>
+    (process.env.CLICKBOX_SCHEMA !== undefined &&
+      resolve(root, process.env.CLICKBOX_SCHEMA) === file) ||
     inside(migrations, file) ||
     ["schema", "external", "backfills"].some((name) =>
       inside(join(dirname(migrations), name), file),

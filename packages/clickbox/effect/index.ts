@@ -8,7 +8,13 @@ import {
   type Query,
 } from "clickbox";
 
-import { definition, type Definition, type Fields } from "clickbox/sql";
+import {
+  resultType,
+  supported,
+  definition,
+  type Definition,
+  type Fields,
+} from "clickbox/sql";
 type Client = Parameters<Query<unknown, unknown>["run"]>[0];
 export type { QueryError } from "clickbox";
 // The runtime errors already carry literal tags for Effect.catchTag.
@@ -75,10 +81,23 @@ function schemaFor(type: Definition, output: boolean): Schema.Schema<unknown> {
     }),
   );
 }
+function fieldSchema(type: string, output: boolean) {
+  if (!output || supported(type)) return schemaFor(definition(type), output);
+  switch (resultType(type)) {
+    case "bigint":
+      return Schema.BigInt;
+    case "string":
+      return Schema.String;
+    case "readonly [number, number]":
+      return Schema.Tuple([Schema.Number, Schema.Number]);
+    default:
+      return Schema.Unknown;
+  }
+}
 function struct<A>(fields: Fields, output = false) {
   const entries = Object.entries(fields).map(([name, type]) => [
     name,
-    schemaFor(definition(type), output),
+    fieldSchema(type, output),
   ]);
   // The mapper supplies the static contract. A different deployment schema
   // can still drift, exactly as for query.run.
@@ -98,9 +117,9 @@ function borrow(client: Client) {
         try: (signal) => command.execute(client, params, signal),
         catch: failure,
       }),
-    describe: <P, R>(query: Query<P, R>) =>
+    describe: <P, R>(query: Query<P, R>, samples?: Readonly<Fields>) =>
       Effect.tryPromise({
-        try: (signal) => describe(client, query, signal),
+        try: (signal) => describe(client, query, signal, samples),
         catch: failure,
       }).pipe(
         Effect.map((fields) => ({

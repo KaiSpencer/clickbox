@@ -4,6 +4,7 @@ import { type ClickHouseClient } from "@clickhouse/client";
 import { decodeRows } from "./rows.ts";
 import {
   descriptionRequest,
+  resultType,
   definition,
   validNames,
   wireType,
@@ -27,6 +28,7 @@ async function* responseBytes(
 }
 
 export interface Query<P, R> {
+  readonly joinUseNulls?: boolean;
   readonly sql: string;
   readonly params: Readonly<Fields>;
   stream(
@@ -92,7 +94,8 @@ export function command(
 export function query(
   statement: Statement,
   fields: Fields,
-): Query<Record<string, Value>, Record<string, Value>> {
+  options: { expected?: Readonly<Fields>; joinUseNulls?: boolean } = {},
+): Query<Record<string, Value>, Record<string, unknown>> {
   const sql = statementText(statement, fields);
   const { params, bind } = parameters(fields);
   async function* stream(
@@ -104,13 +107,25 @@ export function query(
     const query_params = bind(values);
     const response = await client
       .exec({
+        ...(options.joinUseNulls === undefined
+          ? {}
+          : {
+              clickhouse_settings: {
+                join_use_nulls: options.joinUseNulls
+                  ? (1 as const)
+                  : (0 as const),
+              },
+            }),
         query: sql + "\nFORMAT RowBinaryWithNamesAndTypes",
         query_params,
         abort_signal,
       })
       .catch((cause) => driverError(cause, abort_signal));
     try {
-      yield* decodeRows(responseBytes(response.stream, abort_signal));
+      yield* decodeRows(
+        responseBytes(response.stream, abort_signal),
+        options.expected,
+      );
     } catch (cause) {
       abort_signal?.throwIfAborted();
       if (isQueryError(cause)) throw cause;
@@ -120,10 +135,23 @@ export function query(
   return {
     sql,
     params,
+    joinUseNulls: options.joinUseNulls,
     stream,
     run: (client, values, signal) =>
       Array.fromAsync(stream(client, values, signal)),
   };
+}
+
+// Attach a checked contract without changing how imported queries are typed.
+export function expectResult<P, R>(
+  statement: Query<P, R>,
+  expected: Readonly<Fields>,
+): Query<P, R> {
+  return query(
+    { compiled: statement.sql },
+    { ...statement.params },
+    { expected: { ...expected }, joinUseNulls: statement.joinUseNulls },
+  ) as Query<P, R>;
 }
 
 // Optional live metadata request. The normal execution path never calls this.
@@ -131,15 +159,23 @@ export async function describe<P, R>(
   client: ClickHouseClient,
   query: Query<P, R>,
   signal?: AbortSignal,
+  samples: Readonly<Fields> = {},
 ): Promise<Fields> {
-  const request = descriptionRequest(query.sql, query.params);
+  const request = descriptionRequest(query.sql, query.params, samples);
   const response = await client
     .query({
       query: request.query,
       query_params: await request.http(),
       format: "JSONEachRow",
       abort_signal: signal,
-      clickhouse_settings: { readonly: "2" },
+      clickhouse_settings: {
+        readonly: "2",
+        ...(query.joinUseNulls === undefined
+          ? {}
+          : {
+              join_use_nulls: query.joinUseNulls ? (1 as const) : (0 as const),
+            }),
+      },
     })
     .catch((cause) => driverError(cause, signal));
   const fields = await response.json<unknown>().catch((cause) => {
@@ -157,7 +193,7 @@ export async function describe<P, R>(
       typeof field.type !== "string"
     )
       throw new MalformedResponse("Invalid column metadata");
-    definition(field.type);
+    resultType(field.type);
     return [field.name, field.type] as const;
   });
   if (!validNames(entries.map(([name]) => name)))

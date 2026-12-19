@@ -19,7 +19,7 @@ function replayFailure(error: ExecutionUncertain) {
     : new Error(error.path + ": Embedded database unavailable");
 }
 
-export const localAnalysis = (steps: MigrationSteps) =>
+export const localAnalysis = (steps: MigrationSteps, joinUseNulls?: boolean) =>
   Layer.unwrap(
     Effect.gen(function* () {
       // Validate before acquiring native resources or executing any statements.
@@ -33,6 +33,8 @@ export const localAnalysis = (steps: MigrationSteps) =>
               Effect.fail(replayFailure(error)),
             ),
           );
+          if (joinUseNulls !== undefined)
+            yield* db.command("SET join_use_nulls = " + Number(joinUseNulls));
           yield* db.command("SET readonly = 1");
           return { rows: db.rows };
         }),

@@ -1,3 +1,4 @@
+import { createTypeReaderCache } from "@clickhouse/rowbinary";
 import { UnsupportedType } from "./errors.ts";
 export type Scalar = string | bigint | number | boolean;
 export type Value =
@@ -164,6 +165,13 @@ function parse(source: string): Definition {
         ...base,
         ...types[kind as keyof typeof types],
         sample: kind === "String" ? "" : "0",
+      };
+    if (kind === "Identifier" && depth === 1)
+      return {
+        ...base,
+        ts: "string",
+        sample: "",
+        accepts: (v) => typeof v === "string" && /^[a-z_]\w*$/i.test(v),
       };
     switch (kind) {
       case "Bool":
@@ -366,7 +374,11 @@ function parse(source: string): Definition {
         expect(",");
         const value = read(depth + 1);
         expect(")");
-        if (!/^(String|UUID|U?Int(8|16|32|64))$/.test(key.kind)) fail();
+        if (
+          key.sql !== "LowCardinality(String)" &&
+          !/^(String|UUID|U?Int(8|16|32|64))$/.test(key.kind)
+        )
+          fail();
         return {
           ...base,
           children: [key, value],
@@ -433,12 +445,55 @@ export function wireType(type: Definition, container = false): string {
     ")"
   );
 }
-export function descriptionRequest(sql: string, params: Readonly<Fields>) {
+// Output codecs are independent of parameter validation. Never send an
+// unknown wire type through as opaque bytes: the reader must know its width.
+export const resultReader = createTypeReaderCache();
+export function resultType(type: string): string {
+  if (supported(type) && type !== "Identifier") return typeOf(type);
+  // The upstream reader can also handle types with no stable application
+  // representation. Never delegate typed JSON (different encoding), maps
+  // (duplicate keys) or malformed declarations of our validated scalars.
+  if (
+    /\b(?:JSON|Map)\s*\(/.test(type) ||
+    /^(?:U?Int\d+|Float\d+|String|Bool|UUID|Date(?:32)?)\(/.test(type) ||
+    type === "Identifier"
+  )
+    throw new UnsupportedType("Unsupported ClickHouse type: " + type);
+  try {
+    resultReader(type);
+  } catch (cause) {
+    throw new UnsupportedType("Unsupported ClickHouse type: " + type, {
+      cause,
+    });
+  }
+  if (/^U?Int(?:128|256)$/.test(type)) return "bigint";
+  if (/^(?:IPv[46]|Enum(?:8|16)\([\s\S]+\)|FixedString\(\d+\))$/.test(type))
+    return "string";
+  if (type === "Point") return "readonly [number, number]";
+  return "unknown";
+}
+export function supportsResult(type: string) {
+  try {
+    resultType(type);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function descriptionRequest(
+  sql: string,
+  params: Readonly<Fields>,
+  samples: Readonly<Fields> = {},
+) {
   const entries = Object.entries(params).map(
     ([key, type]) => [key, definition(type)] as const,
   );
   const query_params = Object.fromEntries(
-    entries.map(([key, type]) => [key, type.sample]),
+    entries.map(([key, type]) => [
+      key,
+      Object.hasOwn(samples, key) ? samples[key]! : type.sample,
+    ]),
   );
   return {
     query: "DESCRIBE TABLE (\n" + sql + "\n)",
@@ -450,7 +505,11 @@ export function descriptionRequest(sql: string, params: Readonly<Fields>) {
       return Object.fromEntries(
         entries.map(([key, type]) => [
           key,
-          type.kind === "Tuple" ? httpSample(type) : type.sample,
+          Object.hasOwn(samples, key)
+            ? samples[key]
+            : type.kind === "Tuple"
+              ? httpSample(type)
+              : type.sample,
         ]),
       );
     },

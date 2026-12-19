@@ -25,19 +25,19 @@ test("collect native parameters once and ignore comments and quoted identifiers"
 });
 
 test.each([
-  "SELECT {p:String} FROM events",
-  "SELECT {p:UInt64} FROM events",
   "SELECT id FROM events WHERE id={id:UInt64} AND workspace_id={id:String}",
   "SELECT id FROM events WHERE id={id:UInt128}",
   "SELECT * FROM url('https://example.com')",
-  "SELECT * FROM (SELECT * FROM events)",
-  "SELECT * FROM events UNION ALL SELECT * FROM events",
   "SELECT * FROM events SETTINGS max_threads=1",
   "SELECT * FROM events FORMAT JSON",
   "SELECT * FROM events INTO OUTFILE 'x'",
   "SELECT * FROM events; SELECT 2",
   "SELECT * FROM {table:Identifier}",
   "SELECT sleep(1) FROM events",
+  "SELECT file('x')",
+  "SELECT 1 UNION ALL SELECT * FROM url('http://example.com')",
+  "SELECT * FROM events WHERE id IN (SELECT id FROM file('x'))",
+  "SELECT count(sleep(id)) AS total FROM events",
   "DELETE FROM events WHERE id=1",
 ])("reject unsupported SQL before analysis: %s", (sql) => {
   expect(() => inspect(sql)).toThrow();
@@ -45,7 +45,7 @@ test.each([
 
 it.effect.each([
   { fields: [] },
-  { fields: [{ name: "id", type: "UInt128" }] },
+  { fields: [{ name: "id", type: "AggregateFunction(sum, UInt64)" }] },
   {
     fields: [
       { name: "id", type: "UInt64" },
@@ -83,14 +83,19 @@ test("collects parameters across scoped SELECTs and rejects unsafe nested clause
     "WITH x AS (SELECT id FROM events WHERE id={id:UInt64}) SELECT id FROM x WHERE id={id:String}",
     "SELECT * FROM events JOIN url('https://example.com') AS y ON events.id=y.id",
     "SELECT * FROM (SELECT * FROM events SETTINGS max_threads=2) AS t",
-    "SELECT lower({p:String}) FROM events",
     "SELECT sum(sleep(id)) AS total FROM events",
-    "SELECT * FROM events CROSS JOIN boundaries",
   ])
     expect(() => inspect(sql), sql).toThrow();
 });
 
 test.each([
+  "SELECT * FROM (SELECT * FROM events)",
+  "SELECT * FROM events UNION ALL SELECT * FROM events",
+  "SELECT * FROM events CROSS JOIN boundaries",
+  "SELECT count() OVER () AS total FROM events",
+  "SELECT count() AS total FROM events GROUP BY name WITH TOTALS",
+  "SELECT count() AS total FROM events GROUP BY name WITH ROLLUP",
+  "SELECT count() AS total FROM events HAVING total > 1",
   "SELECT COUNT(*) AS total FROM events",
   "SELECT name, workspace_id, count() AS total FROM events GROUP BY name, workspace_id ORDER BY total DESC, name ASC",
   "SELECT count(id) AS total FROM events",
@@ -108,20 +113,17 @@ test.each([
   "min(id)",
   "max(id)",
   "uniqExact(name)",
-])("requires an alias for projected %s", (aggregate) => {
-  expect(() => inspect("SELECT " + aggregate + " FROM events")).toThrow(
-    /Give the aggregate .* a stable name with AS/,
-  );
+])("lets the engine name %s", (aggregate) => {
+  const sql = "SELECT " + aggregate + " FROM events";
+  expect(inspect(sql).text).toBe(sql);
 });
 
-test.each([
-  "SELECT count() OVER () AS total FROM events",
-  "SELECT count(sleep(id)) AS total FROM events",
-  "SELECT count() AS total FROM events GROUP BY name WITH TOTALS",
-  "SELECT count() AS total FROM events GROUP BY name WITH ROLLUP",
-  "SELECT count() AS total FROM events HAVING total > 1",
-])("rejects unsupported aggregate syntax: %s", (sql) => {
-  expect(() => inspect(sql)).toThrow();
+test("finds bindings even inside functions and parametric aggregates", () => {
+  expect(
+    inspect(
+      "SELECT lower({p:String}) AS label,windowFunnel({window:UInt32})(id,id=1) AS step FROM events",
+    ).params,
+  ).toEqual({ p: "String", window: "UInt32" });
 });
 
 it.effect(
@@ -246,7 +248,6 @@ test("collects parameters in bounded reports", () => {
 });
 
 test.each([
-  "SELECT windowFunnel({window:UInt32})(id, id = 1) AS step FROM events",
   "SELECT quantilesExact(sleep(1))(id) AS q FROM events",
   "SELECT dense_rank() OVER (ORDER BY sleep(id)) AS r FROM events",
   "SELECT lagInFrame(id) OVER (PARTITION BY sleep(id) ORDER BY id) AS prev FROM events",
@@ -257,4 +258,19 @@ test.each([
   "SELECT id FROM events LIMIT sleep(1)",
 ])("rejects unsupported expressions in reports: %s", (sql) => {
   expect(() => inspect(sql)).toThrow();
+});
+
+test("never infers a fixed result from a value-dependent projection", () => {
+  for (const sql of [
+    "SELECT {p:UInt64}",
+    "SELECT lower({p:String})",
+    "SELECT tupleElement((1,'x'),{idx:UInt8}) AS x",
+    "SELECT {col:Identifier} FROM events",
+  ])
+    expect(inspect(sql)).toMatchObject({ dynamic: true });
+  expect(inspect("SELECT {p:String} AS label")).not.toHaveProperty("dynamic");
+  const sql = "SELECT abs(custom(id)) FROM events";
+  expect(() =>
+    inspectQuery(sql, Parser.parse(sql).ast, new Set(["custom"])),
+  ).toThrow(/disabled/);
 });

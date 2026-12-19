@@ -31,7 +31,10 @@ function request<A>(
       }),
   });
 }
-function adapter(client: ClickHouseClient): DatabaseShape {
+function adapter(
+  client: ClickHouseClient,
+  joinUseNulls?: boolean,
+): DatabaseShape {
   return {
     rows: Effect.fn("Database.rows")(function* (
       query: string,
@@ -45,7 +48,12 @@ function adapter(client: ClickHouseClient): DatabaseShape {
           query_params,
           format: "JSONEachRow",
           abort_signal,
-          clickhouse_settings: { readonly: "2" },
+          clickhouse_settings: {
+            readonly: "2",
+            ...(joinUseNulls === undefined
+              ? {}
+              : { join_use_nulls: joinUseNulls ? (1 as const) : (0 as const) }),
+          },
         }),
       );
       return yield* request("read", () => response.json<unknown>());
@@ -84,7 +92,7 @@ export class Database extends Context.Service<Database, DatabaseShape>()(
   static borrow(client: ClickHouseClient) {
     return Layer.succeed(Database)(adapter(client));
   }
-  static connection(quiet: boolean) {
+  static connection(quiet: boolean, joinUseNulls?: boolean) {
     return Layer.effect(Database)(
       Effect.gen(function* () {
         const url = yield* Config.Redacted("CLICKBOX_URL");
@@ -97,7 +105,7 @@ export class Database extends Context.Service<Database, DatabaseShape>()(
           }),
           (client) => Effect.promise(() => client.close()),
         );
-        return adapter(client);
+        return adapter(client, joinUseNulls);
       }),
     );
   }
@@ -108,6 +116,8 @@ export class Database extends Context.Service<Database, DatabaseShape>()(
 export class AnalysisEngine extends Context.Service<
   AnalysisEngine,
   {
+    readonly disabledFunctions?: ReadonlySet<string>;
+    readonly samples?: Readonly<Record<string, string>>;
     rows: (
       query: string,
       bindings: Record<string, string>,
@@ -115,7 +125,25 @@ export class AnalysisEngine extends Context.Service<
     ) => Effect.Effect<unknown[], DatabaseError>;
   }
 >()("@clickbox/AnalysisEngine") {
-  static remote = Layer.effect(AnalysisEngine)(
-    Effect.map(Database, (db) => ({ rows: db.rows })),
-  ).pipe(Layer.provide(Database.connection(true)));
+  static remote = (joinUseNulls?: boolean) =>
+    Layer.effect(AnalysisEngine)(
+      Effect.gen(function* () {
+        const db = yield* Database;
+        // Scalar UDF syntax is indistinguishable from builtins in the AST.
+        // Check installed functions once per project without evaluating them.
+        const functions = yield* db.rows(
+          "SELECT name FROM system.functions WHERE origin != 'System'",
+        );
+        const disabledFunctions = new Set<string>();
+        for (const fn of functions)
+          if (
+            fn &&
+            typeof fn === "object" &&
+            "name" in fn &&
+            typeof fn.name === "string"
+          )
+            disabledFunctions.add(fn.name.toLowerCase());
+        return { rows: db.rows, disabledFunctions };
+      }),
+    ).pipe(Layer.provide(Database.connection(true, joinUseNulls)));
 }

@@ -335,6 +335,10 @@ test("cached completion bypasses an in-flight remote DESCRIBE", async () => {
   let reads = 0;
   const http = createServer(async (req, res) => {
     const query = await text(req);
+    if (query.includes("system.functions")) {
+      res.end();
+      return;
+    }
     if (query.includes("system.columns")) {
       reads++;
       res.end(

@@ -89,6 +89,8 @@ await build({
 
 ## Work offline
 
+Already have a schema export? Use [a standalone snapshot](native-sql.md#use-an-existing-schema-offline) with `CLICKBOX_SCHEMA=schema.sql npx clickbox check --offline queries`.
+
 Use `npx clickbox check --offline queries` with a replayable migration directory. Offline is the CLI default. For tables managed elsewhere, [pull selected external definitions](migrations.md#ownership-drift-and-recovery) with `npx clickbox schema pull --external --table events` and review the exported SQL. Pass a migration directory explicitly if the project has a tsconfig without a mapper. Keep secrets out of committed DDL.
 
 To manage migrations with Clickbox, review [adoption and its limits](migrations.md#adopt-an-existing-database). Exporting a baseline writes local files. The separate `migrate adopt --apply` command records verified state on the database. Neither step runs during TypeScript setup.
