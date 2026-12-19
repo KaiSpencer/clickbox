@@ -9,7 +9,7 @@ import * as Migrator from "@clickbox/migrations";
 export const root = import.meta.dirname;
 export const migrations = join(root, "migrations");
 export const check = [
-  join(root, "../node_modules/.bin/tsc"),
+  join(root, "../node_modules/.bin/tsrs"),
   "--runExternalCode",
   "--noEmit",
 ] as const;

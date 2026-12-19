@@ -9,8 +9,8 @@
   "type": "module",
   "scripts": {
     "check": "nub run check:types && nub run check:sql && nub run check:lint && nub run check:format",
-    "check:types": "tsc --noEmit",
-    "check:sql": "nub run build:tools && node packages/cli/dist/index.js check -p e2e --offline && tsc -p e2e --noEmit --runExternalCode",
+    "check:types": "tsrs --noEmit",
+    "check:sql": "nub run build:tools && node packages/cli/dist/index.js check -p e2e --offline && tsrs -p e2e --noEmit --runExternalCode",
     "check:lint": "oxlint --deny-warnings packages scripts editors e2e tests vitest.config.ts",
     "check:format": "oxfmt --check .",
     "test": "nub run build:tools && vitest run",
@@ -38,6 +38,7 @@
     "esbuild": "0.25.12",
     "oxfmt": "0.83.0",
     "oxlint": "1.98.0",
+    "tsrs": "7.1.0",
     "typescript": "7.1.2",
     "vitest": "5.1.2",
     "vscode-jsonrpc": "8.2.1"
