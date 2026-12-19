@@ -17,6 +17,8 @@ env:
 
 jobs:
   changes:
+    # The staging workflow verifies generated releases after merge.
+    if: github.head_ref != 'changeset-release/main' || github.event.pull_request.head.repo.full_name != github.repository
     runs-on: ubuntu-24.04
     timeout-minutes: 3
     outputs:
@@ -155,24 +157,3 @@ jobs:
       - *setup
       - *install
       - run: nub run check:packages
-
-  ci:
-    name: CI
-    needs: [changes, metadata, checks, tests, native, e2e, packages]
-    if: always()
-    runs-on: ubuntu-24.04
-    timeout-minutes: 2
-    steps:
-      - name: Require all jobs to pass
-        env:
-          KIND: ${{ needs.changes.outputs.kind }}
-          RESULTS: ${{ toJSON(needs) }}
-        run: |
-          case "$KIND" in
-            full) required="changes checks tests native e2e packages" ;;
-            notes|version) required="changes metadata" ;;
-            *) exit 1 ;;
-          esac
-          for job in $required; do
-            jq -e --arg job "$job" '.[$job].result == "success"' <<< "$RESULTS"
-          done

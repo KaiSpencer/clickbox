@@ -32,16 +32,16 @@ The parser comes from the Git revision in the core manifest. Updating it require
 
 Run `nub run changeset` for shipped changes, including bundled internal code. Select the affected public package and commit the generated note. The fixed group advances both versions together.
 
-On main, **Version packages** checks for pending notes and updates one **Version Packages** PR on `changeset-release/main`. GitHub may show **Approve workflows to run** on a bot-created PR. Review the diff and approve that run to start the required checks. If an update fails, dispatch **Version packages** on main to retry.
+On main, **Version packages** checks for pending notes and updates one **Version Packages** PR on `changeset-release/main`. Review the generated diff before merging. If an update fails, dispatch **Version packages** on main to retry.
 
 For a local rehearsal in a disposable checkout, run `nub run version:packages` followed by `nub run check:packages`. The first command consumes the notes and runs the local formatter explicitly. Changesets auto-formatting is disabled because it otherwise selects pnpm from the lockfile.
 
 ## Which checks run
 
-The required `CI` check runs on every PR. It compares the merge result with its base.
+CI skips all jobs for the repository’s `changeset-release/main` branch. The staging workflow verifies those packages after merge. For other PRs, CI compares the merge result with its base.
 
 - A PR that only adds or edits Changesets notes runs a trial version bump and tests both tarballs on Linux arm64.
-- A version PR must remove notes, update both changelogs and change only the two version fields to the same higher stable version. It builds and smoke tests both packages on Linux arm64.
+- A manually prepared version PR must remove notes, update both changelogs and change only the two version fields to the same higher stable version. It builds and smoke tests both packages on Linux arm64.
 - Other diffs run the full checks, tests, ClickHouse E2E and a single package smoke test on Ubuntu arm64 in parallel. Keep unrelated edits out of the version PR. Mixed changes never trigger automatic staging.
 
 ## Staging and approval
