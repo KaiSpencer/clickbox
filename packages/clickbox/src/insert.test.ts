@@ -1,6 +1,6 @@
 import { Readable } from "node:stream";
 import { expect, test, vi } from "vitest";
-import type { ClickHouseClient } from "@clickhouse/client";
+import { ClickHouseError, type ClickHouseClient } from "@clickhouse/client";
 import { insert } from "./index.ts";
 
 function fixture(type = "UInt64") {
@@ -132,4 +132,37 @@ test("forwards upload cancellation and destroys the body without replay", async 
     expect.objectContaining({ abort_signal: controller.signal }),
   );
   expect(exec.mock.calls[0]![0].values.destroyed).toBe(true);
+});
+
+test("writes the same nested value that passed validation", async () => {
+  const { client, bodies } = fixture("Array(UInt8)");
+  let reads = 0;
+  const id = Object.defineProperty([], 0, {
+    enumerable: true,
+    get: () => (++reads === 1 ? 1 : 300),
+  });
+  await insert("t", ["id"]).insert(client, [{ id }]);
+  expect(reads).toBe(1);
+  expect(bodies[0]!.subarray(-2)).toEqual(Buffer.from([1, 1]));
+});
+
+test("a late rejection cannot evict a newer preparation", async () => {
+  const { client, query, exec } = fixture();
+  const batch = insert("t", ["id"]);
+  const started = Promise.withResolvers<void>();
+  const failed = Promise.withResolvers<never>();
+  exec.mockImplementationOnce(() => {
+    started.resolve();
+    return failed.promise;
+  });
+  const write = () => batch.insert(client, [{ id: 1n }]);
+  const stale = write();
+  await started.promise;
+  batch.invalidate(client);
+  await write();
+  failed.reject(new ClickHouseError({ message: "stale header", code: "117" }));
+  await expect(stale).rejects.toMatchObject({ _tag: "DatabaseRejected" });
+  await write();
+  expect(query).toHaveBeenCalledTimes(2);
+  expect(exec).toHaveBeenCalledTimes(3);
 });

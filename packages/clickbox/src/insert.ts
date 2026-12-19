@@ -1,6 +1,6 @@
 import { driverError } from "./driver.ts";
 import { Readable } from "node:stream";
-import type { ClickHouseClient } from "@clickhouse/client";
+import { ClickHouseError, type ClickHouseClient } from "@clickhouse/client";
 import { encoder } from "./encode.ts";
 import {
   InvalidParameter,
@@ -29,7 +29,11 @@ async function prepare(
   const result = await client
     .query({
       query:
-        "DESCRIBE TABLE `" + table + "` SETTINGS print_pretty_type_names=0",
+        "DESCRIBE TABLE `" +
+        table +
+        "` SETTINGS print_pretty_type_names=0," +
+        " describe_compact_output=0, describe_include_subcolumns=0," +
+        " describe_include_virtual_columns=0, describe_extend_object_types=0",
       format: "JSONEachRow",
       abort_signal: signal,
       clickhouse_settings: { readonly: "2" },
@@ -159,6 +163,13 @@ export function insert(
           if (chunk.length)
             throw new MalformedResponse("Unexpected INSERT response");
       } catch (e) {
+        // Never replay a failed write. A newer preparation may already have
+        // replaced this encoder while the request was in flight.
+        if (
+          e instanceof ClickHouseError &&
+          cache.get(client)?.encode === encode
+        )
+          cache.delete(client);
         if (e instanceof MalformedResponse) throw e;
         driverError(e, signal);
       } finally {

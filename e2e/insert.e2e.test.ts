@@ -1,3 +1,4 @@
+import { createClient } from "@clickhouse/client";
 import { Effect } from "effect";
 import { expect } from "@effect/vitest";
 import { insert, query } from "clickbox";
@@ -6,7 +7,7 @@ import { ClickHouse } from "@clickbox/effect";
 
 serverTests("Bulk INSERT", (it) => {
   it.effect(
-    "rejects a stale same-width type before writing and supports explicit invalidation",
+    "rejects a stale same-width type before writing and refreshes on the next call",
     () =>
       Effect.gen(function* () {
         const { client } = yield* database;
@@ -37,11 +38,39 @@ serverTests("Bulk INSERT", (it) => {
           expect(
             await query("SELECT * FROM target", {}).run(client, {}),
           ).toEqual([]);
-          batch.invalidate(client);
           await batch.insert(client, [{ id: 42 }]);
           expect(
             await query("SELECT * FROM target", {}).run(client, {}),
           ).toEqual([{ id: 42 }]);
+        });
+      }),
+  );
+  it.effect(
+    "prepares with compact DESCRIBE and subcolumns enabled on the client",
+    () =>
+      Effect.gen(function* () {
+        const { url, client } = yield* database;
+        const borrowed = yield* Effect.acquireRelease(
+          Effect.sync(() =>
+            createClient({
+              url,
+              clickhouse_settings: {
+                describe_compact_output: 1,
+                describe_include_subcolumns: 1,
+              },
+            }),
+          ),
+          (c) => Effect.promise(() => c.close()),
+        );
+        yield* Effect.promise(async () => {
+          await client.command({
+            query:
+              "CREATE TABLE settings_test (id UInt64, copy UInt64 ALIAS id) ENGINE=Memory",
+          });
+          await insert("settings_test", ["id"]).insert(borrowed, [{ id: 1n }]);
+          await expect(
+            insert("settings_test", ["copy"]).insert(borrowed, [{ copy: 1n }]),
+          ).rejects.toMatchObject({ _tag: "UnsupportedType" });
         });
       }),
   );

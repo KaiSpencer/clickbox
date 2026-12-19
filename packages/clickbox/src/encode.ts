@@ -117,7 +117,18 @@ export function encoder(fields: Fields) {
           "Expected exactly the INSERT columns for rows[" + i + "]",
         );
       for (const { name, type, write } of columns) {
-        const value = Object.hasOwn(row, name) ? row[name] : undefined;
+        let value = Object.hasOwn(row, name) ? row[name] : undefined;
+        // Nested getters must not supply one value to accepts() and another
+        // to the unchecked binary writers. Snapshot only container values.
+        if (value !== null && typeof value === "object") {
+          try {
+            value = structuredClone(value);
+          } catch {
+            throw new InvalidParameter(
+              "Expected plain data for rows[" + i + "]." + name,
+            );
+          }
+        }
         if (value === undefined || !type.accepts(value))
           throw invalidValue(type, value, "rows[" + i + "]." + name);
         write(s, value);
