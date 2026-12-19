@@ -32,6 +32,7 @@ import { spawnSync } from "node:child_process";
 import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { test } from "vitest";
+import { contracts } from "./native-contracts.ts";
 import { ddl, cases } from "../../e2e/native/corpus.ts";
 
 test("compiles native imports against a standalone schema and shares join settings with the loader", () => {
@@ -63,28 +64,8 @@ test("compiles native imports against a standalone schema and shares join settin
         include: ["app.ts", "*.query.sql"],
       }),
     );
-    for (const [name, { sql }] of Object.entries(cases))
-      write(name + ".query.sql", sql);
-    write(
-      "app.ts",
-      `
- import type { Row as Join } from "./leftjoin.query.sql";
- import type { Row as Dynamic, Params } from "./identifier.query.sql";
- import type { Row as Wide } from "./huge.query.sql";
- import type { Row as ObjectRow } from "./obj.query.sql";
- import type { Row as Aggregate } from "./noalias.query.sql";
- type Equal<A,B> = (<T>()=>T extends A?1:2) extends (<T>()=>T extends B?1:2)?true:false;
- type Assert<T extends true> = T;
- type Contracts = [
-   Assert<Equal<Join["s.name"],string|null>>,
-   Assert<Equal<Dynamic,Record<string,unknown>>>,
-   Assert<Equal<Params["col"],string>>,
-   Assert<Equal<Wide["huge"],bigint>>,
-   Assert<Equal<ObjectRow["obj"],unknown>>,
-   Assert<Equal<Aggregate["count()"],bigint>>
- ];
- `,
-    );
+    for (const { name, sql } of cases) write(name + ".query.sql", sql);
+    write("app.ts", contracts(cases));
     for (const [file, ...args] of [
       check,
       [
@@ -100,7 +81,13 @@ test("compiles native imports against a standalone schema and shares join settin
         "clickbox-cli/register",
         "--input-type=module",
         "-e",
-        "import q from './leftjoin.query.sql';if(q.joinUseNulls!==true)throw Error('missing join setting')",
+        `import assert from 'node:assert/strict';
+        for (const [name,inputs] of ${JSON.stringify(cases.map(({ name, inputs }) => [name, inputs]))}) {
+          const {default:q}=await import('./'+name+'.query.sql');
+          assert.equal(q.joinUseNulls,true,name);
+          assert.deepEqual(q.params,inputs,name);
+          assert.equal(typeof q.stream,'function',name);
+        }`,
       ],
     ] as const) {
       const result = spawnSync(file, args, {
