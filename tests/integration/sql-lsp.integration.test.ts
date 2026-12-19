@@ -27,7 +27,7 @@ test("clickbox lsp serves cursor-aware SQL against a changing offline project", 
     join(root, "tsconfig.base.json"),
     JSON.stringify({
       contentMappers: [
-        { package: "@clickbox/cli", options: { migrations: "schema" } },
+        { package: "clickbox-cli", options: { migrations: "schema" } },
       ],
     }),
   );

@@ -65,7 +65,7 @@ for (const app of ["promise", "consumer", "production", "effect-production"]) {
         : runtime,
     ...(!production && {
       devDependencies: {
-        "@clickbox/cli": artifacts["@clickbox/cli"],
+        "clickbox-cli": artifacts["clickbox-cli"],
         tsrs: tools.tsrs,
         "@types/node": tools["@types/node"],
         rolldown: devDependencies.rolldown,
@@ -167,7 +167,7 @@ for (const app of ["promise", "consumer", "production", "effect-production"]) {
     [
       ...(app === "promise" ? ["--import", "./without-effect.ts"] : []),
       "--import",
-      "@clickbox/cli/register",
+      "clickbox-cli/register",
       app + ".ts",
     ],
     true,
@@ -182,13 +182,13 @@ const standalone = join(temp, "standalone");
 mkdirSync(standalone);
 json(join(standalone, "package.json"), {
   private: true,
-  dependencies: { "@clickbox/cli": artifacts["@clickbox/cli"] },
+  dependencies: { "clickbox-cli": artifacts["clickbox-cli"] },
 });
 npm(standalone, "install", "--prefer-offline");
 const bin = join(standalone, "node_modules/.bin/clickbox");
 assert.equal(
   realpathSync(bin),
-  realpathSync(join(standalone, "node_modules/@clickbox/cli/dist/index.js")),
+  realpathSync(join(standalone, "node_modules/clickbox-cli/dist/index.js")),
 );
 for (const folder of ["migrations", "queries", "commands"])
   cpSync(join(import.meta.dirname, folder), join(standalone, folder), {

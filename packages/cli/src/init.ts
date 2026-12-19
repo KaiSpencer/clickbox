@@ -3,7 +3,7 @@ import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { parseArgs } from "node:util";
 
-const mapper = { package: "@clickbox/cli", extensions: [".sql"] };
+const mapper = { package: "clickbox-cli", extensions: [".sql"] };
 const globs = ["queries/**/*.sql", "commands/**/*.sql"];
 const manual =
   "Configure contentMappers manually with " +
@@ -105,7 +105,7 @@ export function init(args: string[]) {
     console.log("Configured", file);
   }
   console.log(
-    "Install clickbox and @clickhouse/client, then add @clickbox/cli, tsrs and @types/node as dev dependencies. Check that include covers " +
+    "Install clickbox and @clickhouse/client, then add clickbox-cli, tsrs and @types/node as dev dependencies. Check that include covers " +
       globs.join(" and ") +
       ". In trusted projects run npx tsrs --noEmit --runExternalCode.",
   );

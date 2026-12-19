@@ -30,7 +30,7 @@ export function project(input?: string, explicitPaths = false) {
   if (explicitPaths && input === undefined && !found?.directory)
     found = undefined;
   if (found && !found.directory)
-    throw new InputError("Expected @clickbox/cli in " + found.path);
+    throw new InputError("Expected clickbox-cli in " + found.path);
   return {
     root: found ? dirname(found.path) : root,
     config: found?.path,

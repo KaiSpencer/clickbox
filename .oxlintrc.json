@@ -20,6 +20,8 @@
                   "effect/*",
                   "@effect/*",
                   "@clickbox/*",
+                  "clickbox-cli",
+                  "clickbox-cli/*",
                   "clickbox/effect",
                   "chdb",
                   "chdb/*",

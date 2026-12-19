@@ -30,15 +30,15 @@ The parser comes from the Git revision in the core manifest. Updating it require
 
 ## Version preparation
 
-Keep both published versions aligned. Run `nub run changeset` for changes to shipped code, including bundled internal packages. Select the affected public package. The fixed group advances together. After the first candidate is accepted, run `nub run changeset version` in a release branch, review all manifests and changelogs, refresh the lockfile with Nub and open a version PR. The initial patch changeset takes 0.1.0-rc.0 to 0.1.0. If another candidate is needed first, increment the rc suffix together on both packages and retain that changeset.
+Keep both published versions aligned. Run `nub run changeset` for changes to shipped code, including bundled internal packages. Select the affected public package. The fixed group advances together. Run `nub run changeset version` in a release branch, review all manifests and changelogs, refresh the lockfile with Nub and open a version PR.
 
-Before freezing the candidate, integrate the bulk-insert work and run its Promise and Effect cases through both packed production fixtures. Check the runtime dependency graph and SQL contracts again. Do not change the candidate after staging.
+Before freezing a release, verify bulk inserts in the packed Promise and Effect production fixtures. Check the runtime dependency graph and SQL contracts again. Do not change the candidate after staging.
 
 ## Initial owner setup
 
-Confirm npm name and scope ownership, maintainer access, 2FA and licence notices. Staging creates registry state even for new names. Do this only with explicit owner authorization. Download the verified CI artifact for the reviewed main commit. Verify the inventory against the tarballs with `node scripts/smoke.ts` after extracting into an empty `dist/packages`.
+Confirm both npm package names, maintainer access, 2FA and licence notices. Staging creates registry state even for new names. Do this only with explicit owner authorization. Download the verified CI artifact for the reviewed main commit. Verify the inventory against the tarballs with `node scripts/smoke.ts` after extracting into an empty `dist/packages`.
 
-For initial bootstrap use an authenticated maintainer session with npm 11.19.1 and run `RELEASE_VERSION=0.1.0-rc.0 RELEASE_PACKAGE=all node scripts/stage.ts` from the matching checkout. Record the SHA, inventory and stage IDs. This submits real candidates to npm.
+For initial bootstrap use an authenticated maintainer session with npm 11.19.1 and run `RELEASE_VERSION=0.1.0 RELEASE_PACKAGE=all node scripts/stage.ts` from the matching checkout. Record the SHA, inventory and stage IDs. This submits real candidates to npm.
 
 Configure the GitHub environment `npm-stage` with required owner review and main-only deployment. For each npm package configure GitHub Actions trusted publishing for KaiSpencer/clickbox, workflow `release.yml`, environment `npm-stage`, allowing only `npm stage publish`. Do not provision a publishing token.
 
@@ -48,4 +48,4 @@ Dispatch **Stage npm release** on main with the exact reviewed version. The work
 
 For an interrupted batch, use `npm stage list`, `npm stage view` and `npm stage download` with a maintainer session. Compare downloaded hashes with the original inventory. Select each missing package individually on the same reviewed commit. Stop if the rebuilt inventory differs. A staged version is already occupied. Never reject a stage automatically.
 
-Only after separate approval, a maintainer runs `npm stage approve <stage-id>` with 2FA for each artifact. This publishes immediately. Approve clickbox first, then @clickbox/cli. Confirm each registry version, integrity and dist-tag, then repeat the [getting started](getting-started.md) flow in an empty directory using the published tag. For stable versions replace `@next` with the exact stable version. Record the previous working tags and use a coordinated corrective version for defects.
+Only after separate approval, a maintainer runs `npm stage approve <stage-id>` with 2FA for each artifact. This publishes immediately. Approve clickbox first, then clickbox-cli. Confirm each registry version, integrity and dist-tag, then repeat the [getting started](getting-started.md) flow in an empty directory using the published tag. For candidates specify the exact candidate version. Record the previous working tags and use a coordinated corrective version for defects.

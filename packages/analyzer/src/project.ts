@@ -31,7 +31,7 @@ export function inside(root: string, path: string) {
 }
 const isMapper = Schema.is(
   Schema.Struct({
-    package: Schema.Literal("@clickbox/cli"),
+    package: Schema.Literal("clickbox-cli"),
     options: Schema.optional(MapperOptions),
   }),
 );

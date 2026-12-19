@@ -15,7 +15,7 @@ test("preserves comments, other mappers and restricted SQL scopes", () => {
     ...parse(input),
     contentMappers: [
       ...parse(input).contentMappers,
-      { package: "@clickbox/cli", extensions: [".sql"] },
+      { package: "clickbox-cli", extensions: [".sql"] },
     ],
   });
   expect(configure(output)).toBe(output);

@@ -37,7 +37,7 @@ function server(folder: WorkspaceFolder): ServerOptions | undefined {
     };
   // A source checkout has no installed CLI shim at its root.
   for (const base of [
-    join(root, "node_modules", "@clickbox", "cli"),
+    join(root, "node_modules", "clickbox-cli"),
     join(root, "packages", "cli"),
   ]) {
     const entry = join(base, "dist", "index.js");
@@ -45,7 +45,7 @@ function server(folder: WorkspaceFolder): ServerOptions | undefined {
       existsSync(entry) &&
       existsSync(join(base, "package.json")) &&
       JSON.parse(readFileSync(join(base, "package.json"), "utf8")).name ===
-        "@clickbox/cli"
+        "clickbox-cli"
     )
       return {
         command: "node",

@@ -1,6 +1,6 @@
 {
-  "name": "@clickbox/cli",
-  "version": "0.1.0-rc.0",
+  "name": "clickbox-cli",
+  "version": "0.1.0",
   "private": true,
   "bin": {
     "clickbox": "./dist/index.js"

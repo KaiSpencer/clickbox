@@ -182,7 +182,7 @@ export function artifactsAt(dir: string): Record<string, string> {
       throw Error("Invalid artifact " + name);
     result[name] = "file:" + path;
   }
-  if (Object.keys(result).sort().join() !== "@clickbox/cli,clickbox")
+  if (Object.keys(result).sort().join() !== "clickbox,clickbox-cli")
     throw Error("Incomplete release");
   return result;
 }
