@@ -42,7 +42,7 @@ The required `CI` check runs on every PR. It compares the merge result with its 
 
 - A PR that only adds or edits Changesets notes runs a trial version bump and tests both tarballs on Linux arm64.
 - A version PR must remove notes, update both changelogs and change only the two version fields to the same higher stable version. It builds and smoke tests both packages on Linux arm64.
-- Other diffs run the full checks, tests, ClickHouse E2E and four-platform installation matrix. Keep unrelated edits out of the version PR. Mixed changes never trigger automatic staging.
+- Other diffs run the full checks, tests, ClickHouse E2E and a single package smoke test on Ubuntu arm64 in parallel. Keep unrelated edits out of the version PR. Mixed changes never trigger automatic staging.
 
 ## Staging and approval
 

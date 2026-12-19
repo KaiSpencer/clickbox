@@ -95,4 +95,4 @@ Use `npx clickbox check --offline queries` with a replayable migration directory
 
 To manage migrations with Clickbox, review [adoption and its limits](migrations.md#adopt-an-existing-database). Exporting a baseline writes local files. The separate `migrate adopt --apply` command records verified state on the database. Neither step runs during TypeScript setup.
 
-Offline analysis uses chDB's native optional packages. The test matrix targets macOS and glibc Linux on arm64 and x64. Keep npm optional dependencies enabled. Windows and musl offline support are unverified.
+Offline analysis uses chDB's native optional packages. CI tests package installation on Ubuntu arm64. Keep npm optional dependencies enabled. Windows and musl offline support are unverified.
