@@ -10,7 +10,7 @@ import {
   TextEdit,
   type Position,
 } from "vscode-languageserver/node.js";
-import { supported, typeOf } from "clickbox/sql";
+import { supportsResult, resultType } from "clickbox/sql";
 import type { Catalog, Column } from "@clickbox/analyzer/catalog";
 
 import { cursorScope, type CursorScope } from "./syntax.ts";
@@ -20,7 +20,7 @@ import type { Location } from "vscode-languageserver/node.js";
 import { Projects } from "@clickbox/analyzer/project";
 
 function detail(type: string) {
-  return supported(type) ? type + " → " + typeOf(type) : type;
+  return supportsResult(type) ? type + " → " + resultType(type) : type;
 }
 function describe(column: Column) {
   return (

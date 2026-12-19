@@ -94,7 +94,6 @@ export const checkRejections = (url?: string) =>
     /insert-column\.sql\(1,1\).*clickbox1.*Unknown INSERT column events.missing/,
     /arity\.sql\(1,1\).*clickbox1.*NUMBER_OF_ARGUMENTS_DOESNT_MATCH/,
     /nested\.sql\(1,1\).*clickbox1.*ILLEGAL_AGGREGATION/,
-    /unaliased\.sql\(1,1\).*clickbox1.*Give the aggregate count a stable name with AS/,
     /ungrouped\.sql\(1,1\).*clickbox1.*NOT_AN_AGGREGATE/,
     /conflict\.sql\(1,1\).*clickbox1.*Conflicting parameter key/,
     /duplicate\.sql\(1,1\).*clickbox1.*MULTIPLE_EXPRESSIONS_FOR_ALIAS/,

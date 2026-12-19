@@ -55,7 +55,8 @@ Decimal precision ranges from 1 to 76, with scale from zero through precision. W
 - Use Array(Nullable(T)) for optional elements. Nullable cannot surround a container, another Nullable or LowCardinality. Types can be nested up to 32 levels.
 - The analyzer rejects unsupported bindings before execution. INSERT columns must match the complete declared type, including wrappers, tuple names and time zone. Whitespace and equivalent Decimal aliases are normalized.
 - Runtime reads use RowBinaryWithNamesAndTypes. JSON objects cannot preserve duplicate map keys. Embedded tests project ordered key-value pairs and exact decimal text before parsing JSON. Live tests verify the original binary rows.
-- Types outside this table are unsupported in typed results and bindings. Migration replay can still contain columns outside the typed query subset.
+- Bindings remain limited to the input table and simple column Identifier parameters. Result decoding additionally supports 128/256-bit integers as bigint, IPv4 and IPv6 as text, Enum labels as strings, FixedString as Uint8Array (including NUL padding), Point as a readonly number pair, and LowCardinality(String) map keys.
+- Other results with an available RowBinary reader, including Dynamic, plain JSON and Variant, use `unknown` for that field. Narrow the decoded value before use. Plain JSON uses a Map of flattened paths. These opaque values use the upstream reader directly. Inside Dynamic, JSON and Variant a timestamp can be a Date, a decimal a bigint and scale pair, and a string can use replacement characters for invalid UTF-8. Project a value to a concrete supported type when those distinctions matter. Typed JSON paths, unsupported map layouts and results without a safe binary reader require an explicit projection to a supported type. [Native analysis](native-sql.md) explains dynamic rows and optional schema checks.
 
 ## Bulk inserts
 

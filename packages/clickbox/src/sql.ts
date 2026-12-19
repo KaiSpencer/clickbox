@@ -1,3 +1,4 @@
+import { createTypeReaderCache } from "@clickhouse/rowbinary";
 import { UnsupportedType } from "./errors.ts";
 export type Scalar = string | bigint | number | boolean;
 export type Value =
@@ -134,13 +135,14 @@ function dense(
 
 // Parse only the supported grammar. The general ClickHouse datatype parser
 // normalizes away arguments even on invalid scalars such as UInt64(1).
-function parse(source: string): Definition {
+function parse(source: string, output = false): Definition {
   function fail(): never {
     throw new UnsupportedType("Unsupported ClickHouse type: " + source);
   }
   const tokens =
-    source.match(/'[A-Za-z0-9_+./-]+'|`[a-zA-Z_]\w*`|[a-zA-Z_]\w*|\d+|\S/g) ??
-    [];
+    source.match(
+      /Enum(?:8|16)\((?:'(?:[^'\\]|\\.)*'|[^')])*\)|'[A-Za-z0-9_+./-]+'|`[a-zA-Z_]\w*`|[a-zA-Z_]\w*|\d+|\S/g,
+    ) ?? [];
   let pos = 0;
   function take(t: string) {
     if (tokens[pos] !== t) return false;
@@ -164,6 +166,55 @@ function parse(source: string): Definition {
         ...base,
         ...types[kind as keyof typeof types],
         sample: kind === "String" ? "" : "0",
+      };
+    if (output) {
+      // These are result-only leaves. Reuse the container implementation
+      // without widening the set of values accepted by parameter bindings.
+      const result = { ...base, accepts: () => false };
+      if (/^U?Int(?:128|256)$/.test(kind))
+        return {
+          ...result,
+          ts: "bigint",
+          acceptsResult: (v) => typeof v === "bigint",
+        };
+      if (kind === "IPv4" || kind === "IPv6")
+        return {
+          ...result,
+          ts: "string",
+          acceptsResult: (v) => typeof v === "string",
+        };
+      if (kind.startsWith("Enum8(") || kind.startsWith("Enum16(")) {
+        resultReader(kind);
+        return {
+          ...result,
+          kind: "Enum",
+          ts: "string",
+          acceptsResult: (v) => typeof v === "string",
+        };
+      }
+      if (kind === "FixedString") {
+        expect("(");
+        const size = number();
+        expect(")");
+        if (!Number.isSafeInteger(size) || size <= 0) fail();
+        return {
+          ...result,
+          sql: "FixedString(" + size + ")",
+          precision: size,
+          ts: "Uint8Array",
+        };
+      }
+      if (kind === "Point")
+        return { ...result, ts: "readonly [number, number]" };
+      if (kind === "JSON" || kind === "Dynamic")
+        return { ...result, ts: "unknown" };
+    }
+    if (!output && kind === "Identifier" && depth === 1)
+      return {
+        ...base,
+        ts: "string",
+        sample: "",
+        accepts: (v) => typeof v === "string" && /^[a-z_]\w*$/i.test(v),
       };
     switch (kind) {
       case "Bool":
@@ -278,7 +329,8 @@ function parse(source: string): Definition {
             accepts: (v) => dense(v, child.accepts),
           };
         if (kind === "LowCardinality") {
-          if (!["String", "Nullable(String)"].includes(child.sql)) fail();
+          if (!output && !["String", "Nullable(String)"].includes(child.sql))
+            fail();
           return {
             ...def,
             ts: child.ts,
@@ -366,7 +418,15 @@ function parse(source: string): Definition {
         expect(",");
         const value = read(depth + 1);
         expect(")");
-        if (!/^(String|UUID|U?Int(8|16|32|64))$/.test(key.kind)) fail();
+        if (
+          !(
+            output &&
+            (key.sql === "LowCardinality(String)" ||
+              /^(IPv[46]|U?Int(128|256)|FixedString|Enum)$/.test(key.kind))
+          ) &&
+          !/^(String|UUID|U?Int(8|16|32|64))$/.test(key.kind)
+        )
+          fail();
         return {
           ...base,
           children: [key, value],
@@ -433,12 +493,75 @@ export function wireType(type: Definition, container = false): string {
     ")"
   );
 }
-export function descriptionRequest(sql: string, params: Readonly<Fields>) {
+// Output codecs are independent of parameter validation. Never send an
+// unknown wire type through as opaque bytes: the reader must know its width.
+export const resultReader = createTypeReaderCache();
+const outputs = new Map<string, Definition>();
+export function resultDefinition(type: string): Definition {
+  const cached = outputs.get(type);
+  if (cached) return cached;
+  let result: Definition;
+  try {
+    result = parse(type, true);
+  } catch {
+    result = opaqueResult(type);
+  }
+  if (outputs.size >= 512) outputs.delete(outputs.keys().next().value!);
+  outputs.set(type, result);
+  return result;
+}
+export function resultType(type: string) {
+  return resultDefinition(type).ts;
+}
+function opaqueResult(type: string): Definition {
+  // The upstream reader can also handle types with no stable application
+  // representation. Never delegate typed JSON (different encoding), maps
+  // (duplicate keys) or malformed declarations of our validated scalars.
+  if (
+    /\b(?:JSON|Map)\s*\(/.test(type) ||
+    /^(?:U?Int\d+|Float\d+|String|Bool|UUID|Date(?:32)?)\(/.test(type) ||
+    type === "Identifier"
+  )
+    throw new UnsupportedType("Unsupported ClickHouse type: " + type);
+  try {
+    resultReader(type);
+  } catch (cause) {
+    throw new UnsupportedType("Unsupported ClickHouse type: " + type, {
+      cause,
+    });
+  }
+  return {
+    kind: "Opaque",
+    sql: type,
+    ts: "unknown",
+    children: [],
+    names: [],
+    sample: "",
+    accepts: () => false,
+  };
+}
+export function supportsResult(type: string) {
+  try {
+    resultType(type);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function descriptionRequest(
+  sql: string,
+  params: Readonly<Fields>,
+  samples: Readonly<Fields> = {},
+) {
   const entries = Object.entries(params).map(
     ([key, type]) => [key, definition(type)] as const,
   );
   const query_params = Object.fromEntries(
-    entries.map(([key, type]) => [key, type.sample]),
+    entries.map(([key, type]) => [
+      key,
+      Object.hasOwn(samples, key) ? samples[key]! : type.sample,
+    ]),
   );
   return {
     query: "DESCRIBE TABLE (\n" + sql + "\n)",
@@ -450,7 +573,11 @@ export function descriptionRequest(sql: string, params: Readonly<Fields>) {
       return Object.fromEntries(
         entries.map(([key, type]) => [
           key,
-          type.kind === "Tuple" ? httpSample(type) : type.sample,
+          Object.hasOwn(samples, key)
+            ? samples[key]
+            : type.kind === "Tuple"
+              ? httpSample(type)
+              : type.sample,
         ]),
       );
     },

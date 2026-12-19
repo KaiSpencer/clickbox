@@ -1,3 +1,4 @@
+import { MalformedResponse } from "./errors.ts";
 import {
   Cursor,
   type Reader,
@@ -9,11 +10,20 @@ import {
   advance,
   readUVarint,
   compileRowBinaryWithNamesAndTypes,
-  createTypeReaderCache,
+  formatIPv4,
+  formatIPv6,
+  readIPv4,
+  readIPv6,
   NeedMoreData,
   streamRowBatches,
 } from "@clickhouse/rowbinary";
-import { type Definition, definition, validNames, type Value } from "./sql.ts";
+import {
+  type Definition,
+  resultDefinition,
+  validNames,
+  resultReader as reader,
+  type Fields,
+} from "./sql.ts";
 
 // ClickHouse String is bytes. Clickbox text must round-trip without replacement.
 const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
@@ -22,11 +32,20 @@ function readText(cursor: Cursor) {
   const start = advance(cursor, size);
   return utf8.decode(cursor.buf.subarray(start, start + size));
 }
-const reader = createTypeReaderCache();
+
 function compile(type: Definition): Reader<unknown> {
   const children = type.children.map(compile);
   const first = children[0]!;
   switch (type.kind) {
+    case "IPv4":
+      return (c) => formatIPv4(readIPv4(c));
+    case "IPv6":
+      return (c) => formatIPv6(readIPv6(c));
+    case "FixedString":
+      return (c) => {
+        const start = advance(c, type.precision!);
+        return new Uint8Array(c.buf.subarray(start, start + type.precision!));
+      };
     case "String":
       return readText;
     case "UUID":
@@ -86,11 +105,11 @@ function compile(type: Definition): Reader<unknown> {
       };
     }
     default:
-      return reader(type.kind);
+      return reader(type.sql);
   }
 }
 function resolveType(type: string) {
-  return compile(definition(type));
+  return compile(resultDefinition(type));
 }
 
 // Keep the same iterator across the header and body, including any bytes
@@ -100,7 +119,10 @@ async function* body(first: Buffer, rest: AsyncIterable<Buffer>) {
   yield* rest;
 }
 
-export async function* decodeRows(source: AsyncIterable<Buffer>) {
+export async function* decodeRows(
+  source: AsyncIterable<Buffer>,
+  expected?: Readonly<Fields>,
+) {
   async function* bytes() {
     yield* source;
   }
@@ -118,9 +140,23 @@ export async function* decodeRows(source: AsyncIterable<Buffer>) {
     }
     if (!validNames(compiled.names))
       throw Error("Invalid or duplicate result columns");
+    if (expected) {
+      const canonical = (type: string) => resultDefinition(type).sql;
+      if (
+        Object.keys(expected).length !== compiled.names.length ||
+        compiled.names.some(
+          (name, i) =>
+            !Object.hasOwn(expected, name) ||
+            canonical(expected[name]!) !== canonical(compiled.types[i]!),
+        )
+      )
+        throw new MalformedResponse(
+          "ClickHouse result schema differs from the expected columns",
+        );
+    }
     const remaining = body(header.subarray(cursor.pos), chunks);
     for await (const batch of streamRowBatches(remaining, compiled.readRow)) {
-      yield* batch as Record<string, Value>[];
+      yield* batch as Record<string, unknown>[];
     }
     return;
   }

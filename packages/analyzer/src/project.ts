@@ -1,3 +1,6 @@
+import { snapshotAnalysis } from "./snapshot.ts";
+import { joinProfile } from "./query.ts";
+import * as FileSystem from "effect/FileSystem";
 import { createHash } from "node:crypto";
 import { getTsconfig, parseTsconfig } from "get-tsconfig";
 import { dirname, relative, isAbsolute, resolve } from "node:path";
@@ -59,7 +62,12 @@ const makeProjects = Effect.gen(function* () {
   const owner = yield* Effect.scope;
   const projects = new Map<
     string,
-    { steps?: MigrationSteps; identity?: string; error?: Error }
+    {
+      snapshot?: { path: string; source: string };
+      steps?: MigrationSteps;
+      identity?: string;
+      error?: Error;
+    }
   >();
   // libchdb permits one active session per process. The RPC stream is serial.
   // Switching projects releases the previous session and rebuilds on demand.
@@ -84,6 +92,10 @@ const makeProjects = Effect.gen(function* () {
     directory: string,
     mode: Mode = "auto",
   ) {
+    const profile = JSON.stringify([
+      process.env.CLICKBOX_JOIN_USE_NULLS,
+      process.env.CLICKBOX_SAMPLES,
+    ]);
     const root = migrationDirectory(config, { migrations: directory });
     if (mode === "live" || (mode === "auto" && process.env.CLICKBOX_URL)) {
       yield* closeProject(key);
@@ -92,6 +104,7 @@ const makeProjects = Effect.gen(function* () {
         configIdentity:
           "remote-" +
           createHash("sha256")
+            .update(profile)
             .update(process.env.CLICKBOX_URL ?? "")
             .digest("hex"),
         watchedFiles: [],
@@ -100,6 +113,29 @@ const makeProjects = Effect.gen(function* () {
     const watchedFiles: string[] = [];
     const result = yield* Effect.result(
       Effect.gen(function* () {
+        if (process.env.CLICKBOX_SCHEMA) {
+          const path = resolve(dirname(config), process.env.CLICKBOX_SCHEMA);
+          watchedFiles.push(path);
+          const fs = yield* FileSystem.FileSystem;
+          const source = yield* fs.readFileString(path).pipe(
+            Effect.mapError(
+              () =>
+                new InvalidMigration({
+                  path,
+                  reason: "Cannot read CLICKBOX_SCHEMA",
+                }),
+            ),
+          );
+          return {
+            snapshot: { path, source },
+            steps: undefined,
+            digest: createHash("sha256")
+              .update(profile)
+              .update(path)
+              .update(source)
+              .digest("hex"),
+          };
+        }
         const groups = yield* discover(root);
         watchedFiles.push(...groups.flat().map((file) => resolve(root, file)));
         const external = yield* externalSteps(root);
@@ -108,8 +144,10 @@ const makeProjects = Effect.gen(function* () {
         );
         const steps = [...external, ...(yield* readSteps(root, groups))];
         return {
+          snapshot: undefined,
           steps,
           digest: createHash("sha256")
+            .update(profile)
             .update(JSON.stringify(steps))
             .digest("hex"),
         };
@@ -132,6 +170,7 @@ const makeProjects = Effect.gen(function* () {
       yield* closeProject(key);
       projects.set(key, {
         steps: result.success.steps,
+        snapshot: result.success.snapshot,
         identity: configIdentity,
       });
     }
@@ -149,10 +188,31 @@ const makeProjects = Effect.gen(function* () {
       yield* Scope.close(active.scope, Exit.void);
       active = undefined;
     }
+    const join = yield* Effect.try({
+      try: joinProfile,
+      catch: () =>
+        new InvalidMigration({
+          path: "CLICKBOX_JOIN_USE_NULLS",
+          reason: "Expected 0 or 1",
+        }),
+    });
+    const samples = yield* Schema.decodeUnknownEffect(
+      Schema.fromJsonString(Schema.Record(Schema.String, Schema.String)),
+    )(process.env.CLICKBOX_SAMPLES ?? "{}").pipe(
+      Effect.mapError(
+        () =>
+          new InvalidMigration({
+            path: "CLICKBOX_SAMPLES",
+            reason: "Expected a JSON object of strings",
+          }),
+      ),
+    );
     const scope = yield* Scope.fork(owner);
-    const layer: Layer.Layer<AnalysisEngine, Error> = project.steps
-      ? localAnalysis(project.steps)
-      : AnalysisEngine.remote;
+    const layer: Layer.Layer<AnalysisEngine, Error> = project.snapshot
+      ? snapshotAnalysis(project.snapshot.path, project.snapshot.source, join)
+      : project.steps
+        ? localAnalysis(project.steps, join)
+        : AnalysisEngine.remote(join);
     const context = yield* Layer.buildWithScope(layer, scope).pipe(
       Effect.mapError((error) => {
         if (error instanceof InvalidMigration) {
@@ -162,8 +222,12 @@ const makeProjects = Effect.gen(function* () {
       }),
       Effect.onError(() => Scope.close(scope, Exit.void)),
     );
-    active = { key, scope, context };
-    return context;
+    const configured = Context.add(context, AnalysisEngine, {
+      ...Context.get(context, AnalysisEngine),
+      samples,
+    });
+    active = { key, scope, context: configured };
+    return configured;
   });
 
   return {

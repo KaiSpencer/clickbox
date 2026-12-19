@@ -1,6 +1,6 @@
 import { editorTokens, projection } from "@clickbox/core/lexer";
 import * as Effect from "effect/Effect";
-import { typeOf, type Fields } from "clickbox/sql";
+import { resultType, typeOf, type Fields } from "clickbox/sql";
 
 type Span = { begin: number; end: number };
 // TypeScript 7.1 span map protocol. Alias segments deliberately exclude rename.
@@ -17,7 +17,13 @@ export const queryModule = Effect.fn("Mapper.queryModule")(function* (
     params,
     row,
     kind,
-  }: { params: Fields; row: Fields; kind: "command" | "query" | "insert" },
+    dynamic,
+  }: {
+    dynamic?: boolean;
+    params: Fields;
+    row: Fields;
+    kind: "command" | "query" | "insert";
+  },
 ) {
   // Only locate declarations after successful analysis. A missing span must
   // never invalidate the database's types or invent a location for SELECT *.
@@ -47,7 +53,7 @@ export const queryModule = Effect.fn("Mapper.queryModule")(function* (
     for (const [key, type] of Object.entries(values)) {
       const span = locations.get(key);
       const property = JSON.stringify(key);
-      append("/** ClickHouse " + type + " */\n");
+      append("/** ClickHouse " + type.replaceAll("*/", "* /") + " */\n");
       if (span)
         mappings.push([
           offset,
@@ -57,7 +63,14 @@ export const queryModule = Effect.fn("Mapper.queryModule")(function* (
           alias,
           hover | definition | references | highlights,
         ]);
-      append(property + ": " + typeOf(type) + ";\n");
+      append(
+        property +
+          ": " +
+          (name === "Row" && kind === "query"
+            ? resultType(type)
+            : typeOf(type)) +
+          ";\n",
+      );
     }
     append("};\n");
   }
@@ -74,7 +87,8 @@ export const queryModule = Effect.fn("Mapper.queryModule")(function* (
   if (kind === "command")
     append("declare const command: Command<Params>;\nexport default command;");
   else if (kind === "query") {
-    fields("Row", row, outputs);
+    if (dynamic) append("export type Row = Record<string, unknown>;\n");
+    else fields("Row", row, outputs);
     append("declare const query: Query<Params, Row>;\nexport default query;");
   }
   return { extension: ".ts", text, mappings };

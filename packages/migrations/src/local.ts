@@ -1,5 +1,10 @@
 import { replayReason } from "./schema.ts";
-import { AnalysisEngine, Database, DatabaseError } from "@clickbox/core";
+import {
+  restrictAnalysis,
+  AnalysisEngine,
+  Database,
+  DatabaseError,
+} from "@clickbox/core";
 import { adaptLocal } from "./adapt.ts";
 export { adaptLocal };
 import { MigrationJournal } from "./journal.ts";
@@ -19,7 +24,7 @@ function replayFailure(error: ExecutionUncertain) {
     : new Error(error.path + ": Embedded database unavailable");
 }
 
-export const localAnalysis = (steps: MigrationSteps) =>
+export const localAnalysis = (steps: MigrationSteps, joinUseNulls?: boolean) =>
   Layer.unwrap(
     Effect.gen(function* () {
       // Validate before acquiring native resources or executing any statements.
@@ -33,8 +38,7 @@ export const localAnalysis = (steps: MigrationSteps) =>
               Effect.fail(replayFailure(error)),
             ),
           );
-          yield* db.command("SET readonly = 1");
-          return { rows: db.rows };
+          return yield* restrictAnalysis(db, joinUseNulls);
         }),
       ).pipe(Layer.provide([Database.chdb, MigrationJournal.memory]));
     }),
