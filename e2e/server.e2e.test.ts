@@ -181,10 +181,14 @@ layer(Layer.mergeAll(Migrator.layer, NodeServices.layer, server), {
         yield* exec(["schema", "diff"], /source/);
         const accept = yield* exec(["schema", "accept"]);
         yield* command("ALTER TABLE events ADD COLUMN second String");
-        yield* exec(["schema", "accept"], /Multiple changes/);
-        yield* command("ALTER TABLE events DROP COLUMN second");
+        yield* exec(
+          ["schema", "accept", "--confirm", accept.confirmation],
+          /Stale approval/,
+        );
+        const multi = yield* exec(["schema", "accept"]);
+        expect(multi.sql).toHaveLength(2);
         expect(
-          yield* exec(["schema", "accept", "--confirm", accept.confirmation]),
+          yield* exec(["schema", "accept", "--confirm", multi.confirmation]),
         ).toMatchObject({
           guidance: expect.stringContaining("events"),
           path: expect.stringContaining("accept_drift"),
@@ -278,6 +282,7 @@ layer(Layer.mergeAll(Migrator.layer, NodeServices.layer, server), {
         );
         expect(yield* exec(["migrate", "status"])).toMatchObject({
           blocked: true,
+          statements: [expect.objectContaining({ state: "blocked" })],
           attempt: attempt!.id,
         });
         yield* exec(["migrate", "apply"], /Unknown outcome/);
@@ -342,6 +347,9 @@ layer(Layer.mergeAll(Migrator.layer, NodeServices.layer, server), {
         yield* exec(["migrate", "apply"], /Waiting for verified/);
         yield* exec(["backfill", "run", "copy"], /Pause ingestion/);
         yield* exec(["backfill", "pause", "copy"]);
+        expect((yield* exec(["backfill", "pause", "copy"])).state).toBe(
+          "pause requested",
+        );
         yield* exec(
           ["backfill", "run", "copy", "--ingestion-paused"],
           /Pause requested/,
@@ -529,7 +537,17 @@ layer(Layer.mergeAll(Migrator.layer, NodeServices.layer, server), {
           (yield* exec(["backfill", "run", "totals", "--ingestion-paused"]))
             .state,
         ).toBe("verified");
-        yield* command("INSERT INTO events VALUES (4),(4)");
+        yield* command("ALTER TABLE events ADD COLUMN unrelated String");
+        const accept = yield* exec(["schema", "accept"]);
+        yield* exec(["schema", "accept", "--confirm", accept.confirmation]);
+        yield* file(
+          "schema/events.sql",
+          "CREATE TABLE events (id UInt32, unrelated String) ENGINE=MergeTree ORDER BY id",
+        );
+        expect((yield* exec(["backfill", "status", "totals"])).state).toBe(
+          "verified",
+        );
+        yield* command("INSERT INTO events (id) VALUES (4),(4)");
         expect(
           yield* rows("SELECT id,toUInt32(n) AS n FROM totals ORDER BY id"),
         ).toEqual([
@@ -565,7 +583,7 @@ layer(Layer.mergeAll(Migrator.layer, NodeServices.layer, server), {
         yield* exec(["migrate", "apply"], /Destructive/);
         expect(plan.statements[0].warning).toContain("Pause ingestion");
         yield* exec(["migrate", "apply", "--confirm", plan.confirmation]);
-        yield* command("INSERT INTO events VALUES (5),(5)");
+        yield* command("INSERT INTO events (id) VALUES (5),(5)");
         expect(
           yield* rows("SELECT id,toUInt32(n) AS n FROM totals ORDER BY id"),
         ).toEqual([
@@ -962,8 +980,12 @@ layer(Layer.mergeAll(Migrator.layer, NodeServices.layer, server), {
             const { path } = yield* exec(["migrate", "create", name]);
             yield* fs.writeFileString(path, sql);
             yield* denied();
+            if (name === "add_label")
+              yield* fs.writeFileString(path, sql.replace("label", "memo"));
             yield* denied();
-            expect((yield* exec(["migrate", "status"])).pending).toBe(1);
+            expect(
+              (yield* exec(["migrate", "status"])).statements.at(-1),
+            ).toMatchObject({ state: "pending", rejected: true });
             expect((yield* exec(["migrate", "apply"])).applied).toHaveLength(1);
           }
           expect(yield* rows("SELECT id FROM events")).toEqual([{ id: 1 }]);

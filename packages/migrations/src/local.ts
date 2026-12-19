@@ -1,3 +1,4 @@
+import { replayReason } from "./schema.ts";
 import { AnalysisEngine, Database, DatabaseError } from "@clickbox/core";
 import { adaptLocal } from "./adapt.ts";
 export { adaptLocal };
@@ -10,7 +11,9 @@ import { InvalidMigration, type MigrationSteps } from "./source.ts";
 
 function replayFailure(error: ExecutionUncertain) {
   const reason =
-    error.cause instanceof DatabaseError ? error.cause.reason : undefined;
+    error.cause instanceof DatabaseError
+      ? replayReason(error.cause)
+      : undefined;
   return reason
     ? new InvalidMigration({ path: error.path, reason })
     : new Error(error.path + ": Embedded database unavailable");

@@ -3,7 +3,7 @@ import * as NodeRuntime from "@effect/platform-node/NodeRuntime";
 
 // The ClickHouse WASM packages load node:wasi at import time. Keep that
 // one startup notice out of CLI diagnostics, including JSON mode.
-function loadMigrations() {
+function loadCli<T>(load: () => Promise<T>) {
   const emit = process.emitWarning;
   process.emitWarning = new Proxy(emit, {
     apply(target, self, args) {
@@ -16,19 +16,19 @@ function loadMigrations() {
       return Reflect.apply(target, self, args);
     },
   });
-  return import("./migrate.ts").finally(() => {
+  return load().finally(() => {
     process.emitWarning = emit;
   });
 }
 const args = process.argv.slice(3);
 if (process.argv[2] === "check") {
-  const { check } = await import("./check.ts");
+  const { check } = await loadCli(() => import("./check.ts"));
   NodeRuntime.runMain(check(args));
 } else if (process.argv[2] === "lsp") {
   const { start } = await import("@clickbox/lsp");
   start();
 } else if (["migrate", "schema", "backfill"].includes(process.argv[2] ?? "")) {
-  const { migrate } = await loadMigrations();
+  const { migrate } = await loadCli(() => import("./migrate.ts"));
   NodeRuntime.runMain(
     migrate(
       process.argv[2] === "migrate"

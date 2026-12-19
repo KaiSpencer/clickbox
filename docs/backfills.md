@@ -44,7 +44,7 @@ To gate a later migration, put `{"backfill":"totals"}` in `requires.json` beside
 
 The plan checks the schema expected at each gate. A new unused source column usually leaves a job valid. Wildcards, quoted identifiers and positional destination writes require more conservative checks. Keep ingestion paused and review the changed table and verification SQL before proceeding.
 
-If status reports `needs verification`, the original batches were fully acknowledged and verified. Run `clickbox backfill reverify totals --ingestion-paused` to execute only the verification query against the new schema, then rerun `clickbox migrate apply`. This command cannot authorize an uncertain batch, a different range, changed job SQL or a recreated table. For those cases, investigate the existing data before planning a new job.
+If status reports `needs verification`, the original batches were fully acknowledged and verified. Run `clickbox backfill reverify totals --ingestion-paused` to execute only the verification query against the new schema, then rerun `clickbox migrate apply`. This command cannot authorize an uncertain batch, a different range, changed job SQL or a recreated table. If the schema changes before the first successful verification, restore the original schema before resuming. For uncertain writes, investigate the existing data before planning a new job.
 
 ## Roadmap
 

@@ -178,9 +178,7 @@ const fingerprint = Effect.fn("Backfill.fingerprint")(function* (
   // Positional INSERT depends on every destination column. Keep the
   // entire schema for dynamic projections and quoted identifiers too.
   const queries = job.sql + "\n" + job.verify;
-  const dynamic = /[*"\x60]|\b(?:COLUMNS|APPLY|EXCEPT|REPLACE)\b/i.test(
-    queries,
-  );
+  const dynamic = /[*"\x60]|\bCOLUMNS\s*\(/i.test(queries);
   const words = new Set(queries.match(/\w+/g));
   const dependencies = objects.map((t) =>
     t.name !== source || dynamic
@@ -191,7 +189,7 @@ const fingerprint = Effect.fn("Backfill.fingerprint")(function* (
           columns: t.columns.filter(([name]) => words.has(name)),
         },
   );
-  return hash([job.revision, identities]) + ":" + hash(dependencies);
+  return [job.revision, hash(identities), hash(dependencies)].join(":");
 });
 
 export function progress(
@@ -235,13 +233,36 @@ function jobStatus(records: Event[], digest: string, total: number) {
   const batches = records.filter((e) => !e.path.startsWith("reverified/"));
   const original = batches[0]?.digest ?? digest;
   const state = progress(batches, original, total);
+  const [revision, identity] = digest.split(":");
+  const [oldRevision, oldIdentity] = original.split(":");
+  if (revision !== oldRevision)
+    return {
+      ...state,
+      state: "blocked" as const,
+      reason:
+        "Detected changed job SQL, range or settings. Restore the original job files.",
+    };
+  if (identity !== oldIdentity)
+    return {
+      ...state,
+      state: "blocked" as const,
+      reason:
+        "Source or destination table identity changed. Inspect the replacement before planning a new job.",
+    };
+  if (state.state === "blocked")
+    return {
+      ...state,
+      reason:
+        "Uncertain batch or inconsistent journal. Inspect the destination and batch attempts before retrying.",
+    };
   if (original === digest) return state;
-  if (
-    state.state !== "verified" ||
-    !digest.includes(":") ||
-    original.split(":")[0] !== digest.split(":")[0]
-  )
-    return { ...state, state: "blocked" as const };
+  if (state.state !== "verified")
+    return {
+      ...state,
+      state: "blocked" as const,
+      reason:
+        "Schema changed before verification. Restore the original schema before resuming.",
+    };
   const verified = records.some(
     (e) =>
       e.path === "reverified/" + digest &&
@@ -308,10 +329,15 @@ export const gate = Effect.fn("Backfill.gate")(function* (
         job: job.name,
         reason:
           status.state === "needs verification"
-            ? "Reverify after applying the prefix with clickbox backfill reverify " +
+            ? (projected
+                ? "Reverify after applying the prefix with "
+                : "Reverify with ") +
+              "clickbox backfill reverify " +
               job.name +
               " --ingestion-paused."
-            : "Check clickbox backfill status " + job.name,
+            : "reason" in status
+              ? status.reason
+              : "Check clickbox backfill status " + job.name,
       };
   }
   return blocker;
@@ -353,6 +379,7 @@ export const runJob = Effect.fn("Backfill.run")(function* (
   const pauses = history.filter((e) => e.path === pauseKey).length;
   const status = jobStatus(records, digest, total);
   const requested =
+    status.state !== "verified" &&
     pauses > history.filter((e) => e.path === name + ".resume").length;
   if (action === "run" && requested)
     return yield* fault(
@@ -378,7 +405,8 @@ export const runJob = Effect.fn("Backfill.run")(function* (
   if (action === "status")
     return requested ? { ...summary, pauseRequested: true } : summary;
   if (action === "pause") {
-    if (status.state === "verified" || requested) return summary;
+    if (requested) return { ...summary, state: "pause requested" };
+    if (status.state === "verified") return summary;
     yield* journal.prepare;
     yield* journal.append({
       path: pauseKey,
@@ -389,11 +417,7 @@ export const runJob = Effect.fn("Backfill.run")(function* (
     return { ...summary, state: "pause requested" };
   }
   if (action === "plan") return { ...summary, ...job };
-  if (status.state === "blocked")
-    return yield* fault(
-      name,
-      "Uncertain batch or changed job. Reconcile before retrying.",
-    );
+  if (status.state === "blocked") return yield* fault(name, status.reason);
   if (status.state === "verified") return summary;
   if (!paused)
     return yield* fault(

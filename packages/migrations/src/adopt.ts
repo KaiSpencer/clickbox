@@ -54,6 +54,7 @@ const inspect = Effect.fn("Adopt.inspect")(function* (
         name,
         "Missing or invisible on this target. Verify the database and metadata privileges.",
       );
+  const unsupported: string[] = [];
   for (const row of rows) {
     if (
       [journal, backfillTable(journal)].includes(row.database + "." + row.name)
@@ -64,13 +65,10 @@ const inspect = Effect.fn("Adopt.inspect")(function* (
       !/^[a-z_]\w*$/i.test(row.name) ||
       !["Memory", "MergeTree", "MaterializedView"].includes(row.engine) ||
       !row.create_table_query
-    )
-      return yield* reject(
-        row.name,
-        "Unsupported or incomplete definition (" +
-          row.engine +
-          "). Select supported objects with --table.",
-      );
+    ) {
+      unsupported.push(row.name + " (" + row.engine + ")");
+      continue;
+    }
     const key = row.name.toLowerCase();
     if (files.has(key))
       return yield* reject(
@@ -81,6 +79,14 @@ const inspect = Effect.fn("Adopt.inspect")(function* (
     const sql = yield* portable(row.create_table_query, row.database);
     objects.push({ name: row.name, engine: row.engine, sql });
   }
+  if (unsupported.length)
+    return yield* reject(
+      unsupported.join(", "),
+      "Unsupported or incomplete definitions. " +
+        (selected.length
+          ? "Remove these names from the selected objects."
+          : "Select supported objects with --table."),
+    );
   if (!objects.length)
     return yield* reject(
       "adopt",

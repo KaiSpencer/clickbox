@@ -25,7 +25,7 @@ const list = Effect.fn("MigrationSource.list")(function* (
   const fs = yield* FileSystem.FileSystem;
   const entries = (yield* fs.readDirectory(path)).filter(
     (name) =>
-      name !== ".DS_Store" &&
+      !name.startsWith(".") &&
       name !== "README.md" &&
       (prefix ? name !== "requires.json" : name !== ".clickbox.json"),
   );

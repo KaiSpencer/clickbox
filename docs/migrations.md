@@ -83,11 +83,11 @@ Use `clickbox schema pull --external --table upstream` to capture a read-only co
 
 | Command | Effect |
 | --- | --- |
-| `clickbox schema accept` | Capture one supported live change as a forward migration and record it on this target. Update desired SQL to match. |
+| `clickbox schema accept` | Capture supported live changes as a forward migration and record it on this target. Update desired SQL to match. |
 | `clickbox schema restore` | Apply corrective SQL to return managed objects to the recorded state. |
 | `clickbox schema push` | Apply desired SQL directly to a disposable target. This bypasses history and can leave drift. |
 
-Use `clickbox migrate status --json` to inspect a blocked attempt. A direct permission rejection on the target table records a failed attempt when ClickBox recognizes the server response. Grant the missing permission and rerun `migrate apply` with the same files. ClickBox skips earlier acknowledged statements. Other server errors, ambiguous responses and interrupted writes stay blocked.
+Use `clickbox migrate status --json` to inspect a blocked attempt. A direct permission rejection on the target table records a failed attempt when ClickBox recognizes the server response. Grant the missing permission and rerun `migrate apply` with the same files. You can also edit a fully rejected migration. The first successful statement pins the entire migration checksum. ClickBox skips earlier acknowledged statements. Other server errors, ambiguous responses and interrupted writes stay blocked.
 
 New journals include server timestamps, a checksum version, the attempt ID used as the statement query ID and elapsed milliseconds for completed migration attempts. Existing journals keep their original columns.
 

@@ -120,3 +120,31 @@ test("only a complete rejection may be retried and never masks an uncertain atte
     ),
   ).toEqual([]);
 });
+
+test("rejected attempts release the checksum only until a statement succeeds", () => {
+  const rejected: Event = { ...start, phase: "failed" };
+  const edited = { ...step, digest: "edited" };
+  expect(Result.getOrThrow(plan([edited], [start, rejected]))).toEqual([
+    edited,
+  ]);
+  expect(
+    Result.isFailure(
+      plan([edited], [start, { ...rejected, digest: "different" }]),
+    ),
+  ).toBe(true);
+  const first = { ...step, path: "001/migration.sql#00000001" };
+  const second = { ...step, path: "001/migration.sql#00000002" };
+  const evidence = [start, success]
+    .map((e) => ({ ...e, path: first.path }))
+    .concat(
+      [start, rejected].map((e) => ({ ...e, attempt: "b", path: second.path })),
+    );
+  expect(
+    Result.isFailure(
+      plan(
+        [first, second].map((s) => ({ ...s, digest: "new" })),
+        evidence,
+      ),
+    ),
+  ).toBe(true);
+});

@@ -7,7 +7,7 @@ import * as Layer from "effect/Layer";
 import * as Semaphore from "effect/Semaphore";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
-import { type Event, plan } from "./plan.ts";
+import { type Event, plan, UnresolvedAttempt } from "./plan.ts";
 import {
   InvalidMigration,
   projectId,
@@ -65,7 +65,8 @@ const execute = Effect.fn("Migrator.execute")(function* (
       return yield* new InvalidMigration({
         path: step.path,
         reason:
-          "ClickHouse rejected this statement (ACCESS_DENIED). Grant the required permission and retry migrate apply.",
+          "ClickHouse rejected this statement (ACCESS_DENIED). Grant the required permission and retry migrate apply. Missing grant " +
+          (cause.message.match(/grant ([\w ().,]+)\./)?.[1] ?? step.target),
       });
     }
     yield* record("unknown").pipe(Effect.ignore);
@@ -216,13 +217,29 @@ function makeMigrator(lock: Semaphore.Semaphore) {
     report: (root: string, preview = false) =>
       run(root, (steps, views, id) =>
         Effect.gen(function* () {
-          const pending = yield* pendingSteps(steps);
+          const history = yield* (yield* MigrationJournal).read;
+          const result = plan(steps, history);
+          const blocked =
+            !preview &&
+            result._tag === "Failure" &&
+            result.failure instanceof UnresolvedAttempt
+              ? result.failure
+              : undefined;
+          const pending = blocked
+            ? steps.slice(steps.findIndex((s) => s.path === blocked.path))
+            : yield* Effect.fromResult(result);
+          const rejected = new Set(
+            history.filter((e) => e.phase === "failed").map((e) => e.path),
+          );
           if (preview) yield* checkBaseline(pending);
           const confirmation = preview
             ? yield* preflight(root, steps, pending, id)
             : undefined;
           const applied = steps.length - pending.length;
           return {
+            ...(blocked
+              ? { blocked: true, path: blocked.path, attempt: blocked.attempt }
+              : {}),
             applied,
             confirmation,
             blocker: preview
@@ -240,7 +257,16 @@ function makeMigrator(lock: Semaphore.Semaphore) {
                     : undefined,
                 target,
                 sql,
-                state: i < applied ? "applied" : "pending",
+                state:
+                  i < applied
+                    ? "applied"
+                    : path === blocked?.path
+                      ? "blocked"
+                      : "pending",
+                rejected:
+                  !preview && i >= applied && rejected.has(path)
+                    ? true
+                    : undefined,
                 backfill:
                   view && i >= applied
                     ? {

@@ -64,28 +64,33 @@ const live = Effect.fn("CLI.migrate")(function* (
       text: paths.length ? "Applied\n" + paths.join("\n") : "Up to date",
     };
   }
-  const outcome = yield* Effect.result(runner.report(root, action === "plan"));
-  if (outcome._tag === "Failure") {
-    const error = outcome.failure;
-    if (action === "status" && error instanceof UnresolvedAttempt)
-      return {
-        data: { blocked: true, path: error.path, attempt: error.attempt },
-        text: diagnostic(error),
-      };
-    return yield* Effect.fail(error);
-  }
-  const report = outcome.success;
+  const report = yield* runner.report(root, action === "plan");
   const summary = report.applied + " applied · " + report.pending + " pending";
   if (action === "status") {
-    const statements = report.statements.map(({ path, state }) => ({
+    const statements = report.statements.map(({ path, state, rejected }) => ({
+      rejected,
       path,
       state,
     }));
     return {
       data: { ...report, statements },
-      text: [summary, ...statements.map((s) => s.state + "  " + s.path)].join(
-        "\n",
-      ),
+      text: [
+        summary,
+        ...(report.blocked
+          ? [
+              "Unknown outcome for attempt " +
+                report.attempt +
+                ". Inspect the target before retrying.",
+            ]
+          : []),
+        ...statements.map(
+          (s) =>
+            s.state +
+            "  " +
+            s.path +
+            (s.rejected ? " (previously rejected)" : ""),
+        ),
+      ].join("\n"),
     };
   }
   const statements = report.statements.filter((s) => s.state === "pending");
@@ -358,6 +363,7 @@ const execute = Effect.fn("CLI.execute")(function* (
         "/" +
         data.total +
         " batches" +
+        ("reason" in data ? " · " + data.reason : "") +
         ("pauseRequested" in data ? " · pause requested" : "") +
         ("sql" in data && "verify" in data
           ? "\n" + data.sql + "\n" + data.verify
