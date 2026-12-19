@@ -1,0 +1,14 @@
+{
+  "version": 3,
+  "routes": [
+    {
+      "src": "/engine/(.*).bin",
+      "headers": { "Cache-Control": "public, max-age=31536000, immutable" },
+      "continue": true
+    },
+    { "src": "/playground/?$", "dest": "/playground/index.html" },
+    { "src": "/docs/?$", "dest": "/docs/index.html" },
+    { "src": "/$", "dest": "/index.html" },
+    { "handle": "filesystem" }
+  ]
+}

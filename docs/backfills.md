@@ -9,11 +9,11 @@ Deployment and backfills are separate operations. Use one worker, a stable sourc
 For a managed view such as `CREATE MATERIALIZED VIEW counts TO totals AS SELECT id, count() AS n FROM events GROUP BY id`, use an unsigned grouping key and matching destination columns. The scaffold uses that same key for batching so each group belongs to one window.
 
 ```sh
-clickbox backfill create totals --view counts --from 1 --to 4 --batch-size 2
-clickbox backfill plan totals
-clickbox backfill run totals --ingestion-paused --batches 1
-clickbox backfill status totals
-clickbox backfill resume totals --ingestion-paused
+npx clickbox backfill create totals --view counts --from 1 --to 4 --batch-size 2
+npx clickbox backfill plan totals
+npx clickbox backfill run totals --ingestion-paused --batches 1
+npx clickbox backfill status totals
+npx clickbox backfill resume totals --ingestion-paused
 ```
 
 Review all three files in `backfills/totals/`. For a hand-written copy job, use a descriptor like this in `backfill.json`.
@@ -36,7 +36,7 @@ SELECT arraySort(groupArray(id)) = [1,2,3] AS ok FROM copies
 WHERE id >= {from:UInt64} AND id < {to:UInt64}
 ```
 
-`clickbox backfill pause totals` requests a stop between batches. An idle job also honors the request until you explicitly resume it. Resume skips acknowledged batches and retries failed verification without reinserting. Changed job inputs, table identities or ambiguous writes block replay. Inspect those manually. Never delete progress to force a retry.
+`npx clickbox backfill pause totals` requests a stop between batches. An idle job also honors the request until you explicitly resume it. Resume skips acknowledged batches and retries failed verification without reinserting. Changed job inputs, table identities or ambiguous writes block replay. Inspect those manually. Never delete progress to force a retry.
 
 To gate a later migration, put `{"backfill":"totals"}` in `requires.json` beside its `migration.sql`. Apply runs the eligible prefix and stops with a nonzero exit until the job verifies. Rerun apply after verification. No deployment runs a job automatically.
 
@@ -44,7 +44,7 @@ To gate a later migration, put `{"backfill":"totals"}` in `requires.json` beside
 
 The plan checks the schema expected at each gate. A new unused source column usually leaves a job valid. Wildcards, quoted identifiers and positional destination writes require more conservative checks. Keep ingestion paused and review the changed table and verification SQL before proceeding.
 
-If status reports `needs verification`, the original batches were fully acknowledged and verified. Run `clickbox backfill reverify totals --ingestion-paused` to execute only the verification query against the new schema, then rerun `clickbox migrate apply`. This command cannot authorize an uncertain batch, a different range, changed job SQL or a recreated table. If the schema changes before the first successful verification, restore the original schema before resuming. For uncertain writes, investigate the existing data before planning a new job.
+If status reports `needs verification`, the original batches were fully acknowledged and verified. Run `npx clickbox backfill reverify totals --ingestion-paused` to execute only the verification query against the new schema, then rerun `npx clickbox migrate apply`. This command cannot authorize an uncertain batch, a different range, changed job SQL or a recreated table. If the schema changes before the first successful verification, restore the original schema before resuming. For uncertain writes, investigate the existing data before planning a new job.
 
 ## Roadmap
 
@@ -89,8 +89,8 @@ Check `requires` against the project's journal on the selected target before run
 A job can require a migration, and a later migration can require verified completion of that job. For example, add a replacement column, backfill and verify it, then allow the migration that removes the old column.
 
 - Validate references and reject dependency cycles before dispatch, including cycles through implicit migration ordering. Include migration prerequisites in the immutable migration digest.
-- Show the stopping point in `migrate plan`. Apply the eligible prefix, stop before the blocked migration and return a nonzero status with the job, progress and next action. Never start the job implicitly.
-- Check verified completion for the same project, target, job revision and required coverage. A run over a smaller range or an older definition cannot unlock the migration. Recheck immediately before dispatch. After verification, rerun `migrate apply` to continue.
+- Show the stopping point in `npx clickbox migrate plan`. Apply the eligible prefix, stop before the blocked migration and return a nonzero status with the job, progress and next action. Never start the job implicitly.
+- Check verified completion for the same project, target, job revision and required coverage. A run over a smaller range or an older definition cannot unlock the migration. Recheck immediately before dispatch. After verification, rerun `npx clickbox migrate apply` to continue.
 - Warn when a pending change could invalidate an incomplete job even without an explicit dependency. Keep inferred risks visible separately from declared requirements.
 - On a fresh installation, allow a verified empty range to satisfy a prerequisite with recorded evidence. Missing history alone never proves the range is empty.
 
@@ -113,9 +113,9 @@ Start with paused ingestion or a demonstrably isolated range. Later support cont
 
 ## Execution boundaries
 
-- `migrate apply` executes hand-written migration SQL as authored. It never scans the backfill directory for statements to execute.
+- `npx clickbox migrate apply` executes hand-written migration SQL as authored. It never scans the backfill directory for statements to execute.
 - Keep schema deployment and backfill completion independently visible. A successful migration does not establish that historical data is complete. Editor analysis and local schema replay never launch operational jobs.
-- Require an explicit run. Proposed commands are `clickbox backfill plan`, `run`, `status`, `pause` and `resume` under the same command group. Command names and storage formats remain open.
+- Require an explicit run. Proposed commands are `npx clickbox backfill plan`, `run`, `status`, `pause` and `resume` under the same command group. Command names and storage formats remain open.
 - Record progress per project, job and batch. Bind it to the target, reviewed SQL, source and destination definitions, and selected range. Refuse to resume against changed inputs without review.
 - Skip confirmed completed batches. If a write may have landed before an interruption, stop for reconciliation. A checkpoint alone cannot make an additive insert safe to repeat.
 - Require a credible boundary between historical and live writes before running. A timestamp cutoff alone may miss or duplicate late arrivals. Start with controlled ingestion or a demonstrably isolated range. Block execution when the boundary cannot be established.

@@ -4,7 +4,7 @@
 
 ## Try the current POC
 
-Use a disposable database and one writer. Run `nub run build:tools` from this checkout, then use `nub run clickbox` in place of `clickbox`. In a new project, run `clickbox migrate create initial`. Commit the generated `migrations/.clickbox.json` with the SQL. You can also run `clickbox migrate init` first to create just the UUID.
+Use a disposable database and one writer. Run `nub run build:tools` from this checkout, then use `nub run clickbox` in place of `npx clickbox`. In a new project, run `npx clickbox migrate create initial`. Commit the generated `migrations/.clickbox.json` with the SQL. You can also run `npx clickbox migrate init` first to create just the UUID.
 
 Paste this into the generated `migration.sql` file.
 
@@ -18,15 +18,15 @@ SELECT country, count() AS n FROM events GROUP BY country;
 ```
 
 ```sh
-clickbox migrate check
+npx clickbox migrate check
 # Set CLICKBOX_URL to a disposable ClickHouse database for the following commands.
-clickbox migrate plan
-clickbox migrate apply
-clickbox migrate status --json
-clickbox migrate apply
+npx clickbox migrate plan
+npx clickbox migrate apply
+npx clickbox migrate status --json
+npx clickbox migrate apply
 ```
 
-Offline replay should validate four statements. The read-only plan shows their SQL and calls out historical coverage for the view. A second apply should report `Up to date`. Use `clickbox check` to validate application queries against the same offline schema. Pass a migrations directory after the command arguments to override discovery. Use `--json` for automation. Plan output includes SQL, so treat it as sensitive.
+Offline replay should validate four statements. The read-only plan shows their SQL and calls out historical coverage for the view. A second apply should report `Up to date`. Use `npx clickbox check` to validate application queries against the same offline schema. Pass a migrations directory after the command arguments to override discovery. Use `--json` for automation. Plan output includes SQL, so treat it as sensitive.
 
 The current runner accepts a restricted subset of local Memory and MergeTree tables, plain column additions, single-source incremental views with an explicit destination and literal inserts. Both execution modes validate the full source before dispatch. Only use trusted SQL. A migration can stop after partial execution. Inspect uncertain attempts manually and recreate disposable fixtures instead of retrying blindly.
 
@@ -37,7 +37,7 @@ New projects use `clickbox.migrations` scoped to the project UUID and current da
 Set `CLICKBOX_URL` to the existing database. In a fresh project, run the following command with the names you own. Omit all `--table` flags to export every visible application table and view in the selected database. Review the object list carefully because the server may hide objects from your account.
 
 ```sh
-clickbox migrate adopt --table events --table totals --table country_counts
+npx clickbox migrate adopt --table events --table totals --table country_counts
 ```
 
 ClickBox reads metadata, orders tables before views and replays the exported DDL in disposable chDB. It writes one native SQL file per object under `schema/` alongside `migrations/`, a timestamped `_adopt/migration.sql` baseline and the project UUID. It refuses to overwrite a schema directory or existing migration history. No rows are copied and no target writes occur. Review the generated definitions for sensitive literals and environment-specific details before committing them.
@@ -46,11 +46,11 @@ Use the same committed baseline and project ID in each environment. Keep schema 
 
 | Target | Command | Result |
 | --- | --- | --- |
-| Existing database matching the baseline | `clickbox migrate adopt --apply` | Verify the recorded objects and append one adoption event without running application DDL |
-| Empty database | `clickbox migrate apply` | Create the tables and views, then run later migrations |
-| Missing or mismatched objects | `clickbox migrate adopt --apply` | Stop before recording the baseline. Check the selected database and reconcile differences manually. |
+| Existing database matching the baseline | `npx clickbox migrate adopt --apply` | Verify the recorded objects and append one adoption event without running application DDL |
+| Empty database | `npx clickbox migrate apply` | Create the tables and views, then run later migrations |
+| Missing or mismatched objects | `npx clickbox migrate adopt --apply` | Stop before recording the baseline. Check the selected database and reconcile differences manually. |
 
-After recording, use `clickbox migrate status` and normal `clickbox migrate apply` for subsequent changes. If a baseline object already exists, regular plan and apply stop before creating other baseline objects. Unrelated objects stay outside the baseline. The runner reads the committed migration SQL. After editing the exported files, generate a migration before deployment.
+After recording, use `npx clickbox migrate status` and normal `npx clickbox migrate apply` for subsequent changes. If a baseline object already exists, regular plan and apply stop before creating other baseline objects. Unrelated objects stay outside the baseline. The runner reads the committed migration SQL. After editing the exported files, generate a migration before deployment.
 
 **Current limits.** Adoption supports a single selected database and the runner's supported table and view subset. Include the destination and either select the source or pull it as an external contract first. Exclude unsupported engines and ordinary views by selecting specific objects. Local database qualifiers are removed so the target database can have a different name. Verification compares the server-rendered definitions conservatively, so formatting or version differences can require review even when schemas are equivalent.
 
@@ -59,39 +59,39 @@ After recording, use `clickbox migrate status` and normal `clickbox migrate appl
 Keep one native CREATE statement per file under `schema/`, next to `migrations/`. Start with the files from adoption or write them yourself. Keep the full desired set of managed objects in that directory. Leave it absent for a migration-only project.
 
 ```sh
-clickbox migrate generate add_country --preview
-clickbox migrate generate add_country
-clickbox migrate check
-clickbox check
-clickbox migrate plan
-clickbox migrate apply
+npx clickbox migrate generate add_country --preview
+npx clickbox migrate generate add_country
+npx clickbox migrate check
+npx clickbox check
+npx clickbox migrate plan
+npx clickbox migrate apply
 ```
 
-Generation compares chDB replay of history with the desired definitions. It replays the candidate SQL and checks the result before writing a migration. Commit both sides of the change. The disposable DDL cache in `.clickbox/` can be deleted. Run `migrate check` to catch a missing migration and `check` to catch broken application queries.
+Generation compares chDB replay of history with the desired definitions. It replays the candidate SQL and checks the result before writing a migration. Commit both sides of the change. The disposable DDL cache in `.clickbox/` can be deleted. Run `npx clickbox migrate check` to catch a missing migration and `npx clickbox check` to catch broken application queries.
 
 - For ambiguous column renames, choose interactively or pass `--rename events.label=title`. Types must match. For an intentional drop and add, pass `--no-rename` and review the data loss before adding `--allow-destructive`. Automatic table drops and type changes are unsupported.
 - Review stored data loss before passing `--allow-destructive` to generation. To replace an incremental view while retaining prior results, also pass `--preserve-history`. Rows already in the destination keep the old transformation. Pause writes across view replacement. See [managed backfills](backfills.md) for historical coverage.
-- For destructive deployment, review the live plan and run `clickbox migrate apply --confirm <token>`. Replan if the target or SQL changes. Tokens provide stale-plan detection. Serialize writers externally.
+- For destructive deployment, review the live plan and run `npx clickbox migrate apply --confirm <token>`. Replan if the target or SQL changes. Tokens provide stale-plan detection. Serialize writers externally.
 
 The supported subset includes simple Memory, MergeTree and ReplacingMergeTree tables, column additions, drops and renames, literal inserts and single-source incremental materialized views with explicit destinations. Local replay can adapt supported ReplicatedMergeTree and ReplicatedReplacingMergeTree definitions for chDB. This tests logical SQL only. Deployment rejects unsupported replication and distributed DDL.
 
 ## Ownership, drift and recovery
 
-Use `clickbox schema pull --external --table upstream` to capture a read-only contract in `external/`. Review the preview before confirming a changed contract. Keep external definitions out of managed history. Unrelated objects stay outside the comparison.
+Use `npx clickbox schema pull --external --table upstream` to capture a read-only contract in `external/`. Review the preview before confirming a changed contract. Keep external definitions out of managed history. Unrelated objects stay outside the comparison.
 
-`clickbox schema diff` compares the applied prefix with live metadata and exits nonzero on drift. Finish or set aside pending work before reconciliation. Each command below previews first. Review the SQL, then repeat with `--confirm <token>` and, where required, `--allow-destructive`.
+`npx clickbox schema diff` compares the applied prefix with live metadata and exits nonzero on drift. Finish or set aside pending work before reconciliation. Each command below previews first. Review the SQL, then repeat with `--confirm <token>` and, where required, `--allow-destructive`.
 
 | Command | Effect |
 | --- | --- |
-| `clickbox schema accept` | Capture supported live changes as a forward migration and record it on this target. Update desired SQL to match. |
-| `clickbox schema restore` | Apply corrective SQL to return managed objects to the recorded state. |
-| `clickbox schema push` | Apply desired SQL directly to a disposable target. This bypasses history and can leave drift. |
+| `npx clickbox schema accept` | Capture supported live changes as a forward migration and record it on this target. Update desired SQL to match. |
+| `npx clickbox schema restore` | Apply corrective SQL to return managed objects to the recorded state. |
+| `npx clickbox schema push` | Apply desired SQL directly to a disposable target. This bypasses history and can leave drift. |
 
-Use `clickbox migrate status --json` to inspect a blocked attempt. A direct permission rejection on the target table records a failed attempt when ClickBox recognizes the server response. Grant the missing permission and rerun `migrate apply` with the same files. You can also edit a fully rejected migration. The first successful statement pins the entire migration checksum. ClickBox skips earlier acknowledged statements. Other server errors, ambiguous responses and interrupted writes stay blocked.
+Use `npx clickbox migrate status --json` to inspect a blocked attempt. A direct permission rejection on the target table records a failed attempt when ClickBox recognizes the server response. Grant the missing permission and rerun `npx clickbox migrate apply` with the same files. You can also edit a fully rejected migration. The first successful statement pins the entire migration checksum. ClickBox skips earlier acknowledged statements. Other server errors, ambiguous responses and interrupted writes stay blocked.
 
 New journals include server timestamps, a checksum version, the attempt ID used as the statement query ID and elapsed milliseconds for completed migration attempts. Existing journals keep their original columns.
 
-Inspect partial failures before continuing. `clickbox migrate resolve <attempt-uuid>` only records an uncertain DDL operation when the live schema proves the expected transition. Uncertain inserts stay blocked. For unpublished branch work, preview `clickbox migrate rebase <migration-directory-name>` against a trusted target, verify the migration is unpublished everywhere and repeat with the confirmation token. Use `clickbox migrate revert <migration-directory-name>` for a supported forward correction and update desired SQL. Reverting schema cannot recover deleted rows.
+Inspect partial failures before continuing. `npx clickbox migrate resolve <attempt-uuid>` only records an uncertain DDL operation when the live schema proves the expected transition. Uncertain inserts stay blocked. For unpublished branch work, preview `npx clickbox migrate rebase <migration-directory-name>` against a trusted target, verify the migration is unpublished everywhere and repeat with the confirmation token. Use `npx clickbox migrate revert <migration-directory-name>` for a supported forward correction and update desired SQL. Reverting schema cannot recover deleted rows.
 
 ## Optional project configuration
 
@@ -146,10 +146,10 @@ Use SHA-256 over UTF-8 SQL with CRLF normalized to LF. Record the checksum schem
 
 ## Adoption and ownership
 
-1. `clickbox migrate adopt` previews selected databases and objects, resolves dependencies and writes native schema files plus a replayable baseline. It makes no target writes. Exclude system objects and ClickBox metadata. Review exported definitions for secrets and environment-specific settings before writing files.
+1. `npx clickbox migrate adopt` previews selected databases and objects, resolves dependencies and writes native schema files plus a replayable baseline. It makes no target writes. Exclude system objects and ClickBox metadata. Review exported definitions for secrets and environment-specific settings before writing files.
 2. On an existing target, `adopt --apply` checks the committed baseline against the selected live objects before recording it without executing baseline DDL. Block mismatches and incomplete inspection. Verify each environment independently. On an empty target, use normal migration application.
 3. Include and exclude patterns limit scope. Widening a pattern cannot silently claim existing objects. Removing an object from scope never implies a drop. Block changes outside ownership, including a database drop that would remove unmanaged children.
-4. Capture referenced external definitions as native SQL under `external/` for offline analysis. Refresh explicitly with `schema pull --external`. Report incompatible dependency changes and block affected operations. Never generate deployment DDL for external objects.
+4. Capture referenced external definitions as native SQL under `external/` for offline analysis. Refresh explicitly with `npx clickbox schema pull --external`. Report incompatible dependency changes and block affected operations. Never generate deployment DDL for external objects.
 
 ## Schema comparison and replay
 
@@ -163,14 +163,14 @@ Preserve original engine arguments, cluster clauses and settings for comparison 
 
 | Operation | Contract |
 | --- | --- |
-| `migrate create` / `generate` | Scaffold SQL or calculate a reviewed diff. Resolve ambiguous renames interactively or through explicit hints. Fail unattended generation on ambiguity. |
-| `migrate status` / `plan` | Show history and progress in status. Explain ordered SQL, affected objects, risks, dependencies and blockers in plan. Both are read-only. |
-| `migrate check` / `check` | Validate history and replay. Project checks also report affected queries, changed result types and materialized view dependencies. |
-| `migrate apply` | Revalidate the plan, enforce approvals and [backfill prerequisites](backfills.md#deployment-dependencies), then execute in order. |
-| `migrate rebase` | Reconcile unpublished changes against a trusted base, replay and compare the result. Refuse to rewrite started history or guess publication status. |
-| `migrate revert` | Propose a new forward migration. Preserve intervening changes and flag lost data or ambiguous inverses for manual resolution. |
-| `schema diff` | Block deployment on managed drift. Offer a reviewed forward migration to accept verified live changes or a target-specific repair plan to restore the recorded state. Never replay already accepted changes on that target. |
-| `schema push` | Preview a direct development sync and require explicit confirmation. Leave migration history unchanged and report resulting drift. |
+| `npx clickbox migrate create` / `generate` | Scaffold SQL or calculate a reviewed diff. Resolve ambiguous renames interactively or through explicit hints. Fail unattended generation on ambiguity. |
+| `npx clickbox migrate status` / `plan` | Show history and progress in status. Explain ordered SQL, affected objects, risks, dependencies and blockers in plan. Both are read-only. |
+| `npx clickbox migrate check` / `check` | Validate history and replay. Project checks also report affected queries, changed result types and materialized view dependencies. |
+| `npx clickbox migrate apply` | Revalidate the plan, enforce approvals and [backfill prerequisites](backfills.md#deployment-dependencies), then execute in order. |
+| `npx clickbox migrate rebase` | Reconcile unpublished changes against a trusted base, replay and compare the result. Refuse to rewrite started history or guess publication status. |
+| `npx clickbox migrate revert` | Propose a new forward migration. Preserve intervening changes and flag lost data or ambiguous inverses for manual resolution. |
+| `npx clickbox schema diff` | Block deployment on managed drift. Offer a reviewed forward migration to accept verified live changes or a target-specific repair plan to restore the recorded state. Never replay already accepted changes on that target. |
+| `npx clickbox schema push` | Preview a direct development sync and require explicit confirmation. Leave migration history unchanged and report resulting drift. |
 
 Require separate destructive approvals at generation and deployment. Bind approval to the reviewed changes and target where applicable. Distinguish irreversible loss from expensive work. Provide structured JSON diagnostics and an actionable recovery path for blockers.
 

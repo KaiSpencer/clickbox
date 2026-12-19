@@ -40,6 +40,10 @@ Run setup in the package that imports SQL. It only edits tsconfig.json. Existing
 }
 ```
 
+Only enable external code in a trusted workspace. The compiler starts the mapper, which uses the live database when `CLICKBOX_URL` is set and local migrations otherwise.
+
+## Promise client
+
 Use ESM (`"type": "module"` in package.json). Save this as `app.ts`.
 
 ```ts
@@ -54,12 +58,12 @@ try {
 }
 ```
 
-Only enable external code in a trusted workspace. The compiler starts the mapper, which uses the live database when `CLICKBOX_URL` is set and local migrations otherwise.
-
 ```sh
 npx tsrs --noEmit --runExternalCode
 node --import clickbox-cli/register app.ts
 ```
+
+## Effect client
 
 The Promise API works without Effect. The optional adapter ships in the same tarball. To use it, run `npm install effect@^4.2.1`. Import `ClickHouse` from `clickbox/effect` and `Effect` from `effect`. Replace the query inside the same try block with the following.
 
@@ -93,6 +97,6 @@ Already have a schema export? Use [a standalone snapshot](native-sql.md#use-an-e
 
 Use `npx clickbox check --offline queries` with a replayable migration directory. Offline is the CLI default. For tables managed elsewhere, [pull selected external definitions](migrations.md#ownership-drift-and-recovery) with `npx clickbox schema pull --external --table events` and review the exported SQL. Pass a migration directory explicitly if the project has a tsconfig without a mapper. Keep secrets out of committed DDL.
 
-To manage migrations with Clickbox, review [adoption and its limits](migrations.md#adopt-an-existing-database). Exporting a baseline writes local files. The separate `migrate adopt --apply` command records verified state on the database. Neither step runs during TypeScript setup.
+To manage migrations with Clickbox, review [adoption and its limits](migrations.md#adopt-an-existing-database). Exporting a baseline writes local files. The separate `npx clickbox migrate adopt --apply` command records verified state on the database. Neither step runs during TypeScript setup.
 
 Offline analysis uses chDB's native optional packages. CI tests package installation on Ubuntu arm64. Keep npm optional dependencies enabled. Windows and musl offline support are unverified.

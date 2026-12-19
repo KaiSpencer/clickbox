@@ -5,17 +5,8 @@ import * as Schema from "effect/Schema";
 import { createHash } from "node:crypto";
 import { classifyMigration, migrationStatements } from "@clickbox/core/lexer";
 
-export class InvalidMigration extends Schema.TaggedError<InvalidMigration>()(
-  "InvalidMigration",
-  { path: Schema.String, reason: Schema.String },
-) {
-  get file() {
-    return this.path.replace(/#\d+$/, "");
-  }
-  get message() {
-    return this.path + ": " + this.reason;
-  }
-}
+import { InvalidMigration } from "./changes.ts";
+export { InvalidMigration };
 
 const list = Effect.fn("MigrationSource.list")(function* (
   path: string,

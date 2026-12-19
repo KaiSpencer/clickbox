@@ -1,0 +1,139 @@
+<body>
+  <header>
+    <a class="brand" href="/"
+      ><img src="/favicon.svg" width="28" alt="" />Clickbox</a
+    ><span class="slash">/</span>Playground<span id="status" role="status"
+      >Loading ClickHouse…</span
+    ><a href="/docs/">Docs @icon(arrow-up-right)</a
+    ><button id="reset">@icon(rotate-ccw) Reset</button>
+  </header>
+  <main>
+    <aside>
+      <h2>@icon(database) Database <small>In memory</small></h2>
+      <div id="tables">Preparing sample tables…</div>
+      <div id="preview">
+        <h3 id="caption">Table preview</h3>
+        <div id="contents" class="scroll"></div>
+      </div>
+    </aside>
+    <section>
+      <nav>
+        <button data-view="query" aria-pressed="true">
+          @icon(square-terminal) Query</button
+        ><button data-view="migration">@icon(layers) Migrations</button
+        ><button data-view="backfill">@icon(history) Backfill</button>
+      </nav>
+      <div id="query">
+        <div class="toolbar">
+          <select id="examples" aria-label="Query examples">
+            <option>Typed query</option>
+            <option>Grouped counts</option>
+            <option>Join with a CTE</option>
+            <option>Exact UInt64 values</option>
+            <option>Insert a row</option>
+            <option>Renamed column</option></select
+          ><button class="primary" id="run" disabled>
+            @icon(play) <span id="runLabel">Run query</span>
+          </button>
+        </div>
+        <div class="panes">
+          <div>
+            <h3>@icon(database) query.sql</h3>
+            <div id="editor"></div>
+          </div>
+          <div>
+            <h3><b>TS</b> Inferred types</h3>
+            <pre id="types">Waiting for ClickHouse…</pre>
+          </div>
+        </div>
+        <div id="params"></div>
+        <div class="result">
+          <h2>@icon(table-2) Results <small id="count"></small></h2>
+          <div class="scroll" id="results"></div>
+        </div>
+      </div>
+      <div id="migration" hidden>
+        <h1>Change the schema</h1>
+        <p>
+          Choose a change to the selected table. Review the SQL Clickbox
+          generates before applying it to your local database.
+        </p>
+        <div class="form">
+          <label>Table<select id="target"></select></label
+          ><label
+            >Change<select id="operation">
+              <option value="add">Add column</option>
+              <option value="rename">Rename column</option>
+            </select></label
+          ><label id="oldLabel" hidden>Column<select id="old"></select></label
+          ><label
+            >New name<input id="column" value="country" maxlength="60" /></label
+          ><label id="typeLabel"
+            >Type<select id="type">
+              <option>String</option>
+              <option>UInt64</option>
+              <option>Bool</option>
+              <option>Date</option>
+              <option>Nullable(String)</option>
+            </select></label
+          >
+        </div>
+        <div class="panes">
+          <div>
+            <h3>@icon(columns-3) Desired columns</h3>
+            <pre id="desired"></pre>
+          </div>
+          <div>
+            <h3>@icon(file-code) Generated migration</h3>
+            <pre id="plan"></pre>
+          </div>
+        </div>
+        <div class="toolbar">
+          <span id="check"></span
+          ><button class="primary" id="apply" disabled>
+            @icon(check) Apply migration
+          </button>
+        </div>
+        <h3>Migration history</h3>
+        <div id="log">No changes this session.</div>
+      </div>
+      <div id="backfill" hidden>
+        <h1>Backfill event history</h1>
+        <p>
+          Copy events with IDs 1 through 6 into a new table in two batches.
+          Pause between batches to inspect the rows, then resume from the last
+          checkpoint.
+        </p>
+        <div class="panes">
+          <div>
+            <h3>@icon(file-code) backfill.sql</h3>
+            <pre id="batchSql"></pre>
+          </div>
+          <div>
+            <h3>@icon(history) Session checkpoints</h3>
+            <pre id="checkpoint"></pre>
+          </div>
+        </div>
+        <div class="toolbar">
+          <span>Local demo · progress resets on reload</span
+          ><button class="primary" id="batch" disabled>Run first batch</button>
+        </div>
+        <div id="copied" class="scroll"></div>
+      </div>
+      <p class="note">
+        @icon(hard-drive) chDB-Wasm · Memory tables · Changes stay in this tab
+        until reset or reload.
+      </p>
+    </section>
+  </main>
+  <template id="tableIcon">@icon(table-2)</template>
+  <script>
+    window.examples = /* examples */ [];
+    /* bridge */
+  </script>
+  <script type="module" src="/sql-editor.js"></script>
+  <script type="module">
+    /* playground */
+  </script>
+</body>
+</html>

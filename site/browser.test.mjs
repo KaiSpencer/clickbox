@@ -1,0 +1,85 @@
+import { cases } from "../e2e/compatibility/cases.ts";
+import { readFileSync, globSync } from "node:fs";
+import assert from "node:assert/strict";
+import { chromium } from "playwright";
+const browser = await chromium.launch({ executablePath: process.env.CHROMIUM });
+try {
+  const page = await browser.newPage();
+  const base = process.env.SITE_URL || "https://demo.test";
+  if (!process.env.SITE_URL)
+    await page.context().route(base + "/**", (route) => {
+      const path = new URL(route.request().url()).pathname;
+      return route.fulfill({
+        path:
+          process.cwd() +
+          "/dist/hosted" +
+          path +
+          (path.endsWith("/") ? "index.html" : ""),
+      });
+    });
+  await page.goto(base);
+  const send = (payload) =>
+    page.evaluate((payload) => window.demoRequest(payload), payload);
+  for (const path of globSync([
+    "../e2e/queries/**/*.sql",
+    "../e2e/commands/*.sql",
+  ])) {
+    const result = await send({ sql: readFileSync(path, "utf8") });
+    console.log(path, result.error || result.kind);
+    assert.ifError(result.error);
+    const fixture = cases.find((c) => path === "../e2e/queries/" + c.file);
+    if (fixture) {
+      const actual = await page.evaluate(
+        async (sql) => {
+          const { columns, types } = await window.demoRequest({ sql });
+          return [[...columns], Object.fromEntries(types)];
+        },
+        readFileSync(path, "utf8"),
+      );
+      assert.deepEqual(actual, [fixture.columns, fixture.params]);
+    }
+  }
+  await page.goto(base + "/playground/");
+  await page.waitForSelector("#results td");
+  assert.equal(await page.locator("#results tr").count(), 5);
+  await page.selectOption("#examples", { index: 4 });
+  await page.getByRole("button", { name: "Insert row" }).click();
+  await page.getByText("1 row inserted", { exact: true }).waitFor();
+  await page.selectOption("#examples", { index: 0 });
+  await page.waitForSelector("#results td");
+  await page.click("[data-view=migration]");
+  await page.click("#apply");
+  await page
+    .locator("#log")
+    .filter({ hasText: "ADD COLUMN country String" })
+    .waitFor();
+  await page.selectOption("#operation", "rename");
+  await page.click("#apply");
+  await page.locator("#check").filter({ hasText: "query failed" }).waitFor();
+  await page.click("[data-view=query]");
+  await page.waitForSelector("#types.error");
+  await page.selectOption("#examples", { index: 5 });
+  await page.waitForSelector("#results td");
+  assert.match(await page.innerText("#types"), /display_name: string/);
+  await page.click("[data-view=backfill]");
+  await page.click("#batch");
+  await page.getByText("Resume backfill", { exact: true }).click();
+  await page.getByRole("button", { name: "Complete", exact: true }).waitFor();
+  assert.equal(await page.locator("#copied tr").count(), 6);
+  await page.setViewportSize({ width: 375, height: 812 });
+  for (const view of ["migration", "query", "backfill"]) {
+    await page.click("[data-view=" + view + "]");
+    assert.equal(
+      await page.evaluate(
+        () => document.documentElement.scrollWidth <= innerWidth,
+      ),
+      true,
+      view,
+    );
+  }
+  console.log(
+    "Insert, migrations, broken query, repair, backfill and mobile layout passed",
+  );
+} finally {
+  await browser.close();
+}

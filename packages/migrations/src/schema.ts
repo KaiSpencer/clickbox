@@ -1,22 +1,18 @@
+import { fault } from "./changes.ts";
 import { Database } from "@clickbox/core";
 import { createHash } from "node:crypto";
 import { join, resolve } from "node:path";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Schema from "effect/Schema";
-import {
-  externalSteps,
-  InvalidMigration,
-  readSteps,
-  type MigrationSteps,
-} from "./source.ts";
+import { externalSteps, readSteps, type MigrationSteps } from "./source.ts";
 import { validateReplay } from "./validate.ts";
 import { portable } from "./portable.ts";
 
 export const hash = (value: unknown) =>
   createHash("sha256").update(JSON.stringify(value)).digest("hex");
-export const fault = (path: string, reason: string) =>
-  new InvalidMigration({ path, reason });
+
+export { fault };
 const table = Schema.Struct({
   name: Schema.String,
   engine: Schema.String,
