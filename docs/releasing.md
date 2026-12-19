@@ -30,21 +30,27 @@ The parser comes from the Git revision in the core manifest. Updating it require
 
 ## Version preparation
 
-Keep both published versions aligned. Run `nub run changeset` for changes to shipped code, including bundled internal packages. Select the affected public package. The fixed group advances together. Run `nub run changeset version` in a release branch, review all manifests and changelogs, refresh the lockfile with Nub and open a version PR.
+Run `nub run changeset` for shipped changes, including bundled internal code. Select the affected public package and commit the generated note. The fixed group advances both versions together.
 
-Before freezing a release, verify bulk inserts in the packed Promise and Effect production fixtures. Check the runtime dependency graph and SQL contracts again. Do not change the candidate after staging.
+On main, **Version packages** checks for pending notes and updates one **Version Packages** PR on `changeset-release/main`. GitHub may show **Approve workflows to run** on a bot-created PR. Review the diff and approve that run to start the required checks. If an update fails, dispatch **Version packages** on main to retry.
 
-## Initial owner setup
+For a local rehearsal in a disposable checkout, run `nub run version:packages` followed by `nub run check:packages`. The first command consumes the notes and runs the local formatter explicitly. Changesets auto-formatting is disabled because it otherwise selects pnpm from the lockfile.
 
-Confirm both npm package names, maintainer access, 2FA and licence notices. Staging creates registry state even for new names. Do this only with explicit owner authorization. Download the verified CI artifact for the reviewed main commit. Verify the inventory against the tarballs with `node scripts/smoke.ts` after extracting into an empty `dist/packages`.
+## Which checks run
 
-For initial bootstrap use an authenticated maintainer session with npm 11.19.1 and run `RELEASE_VERSION=0.1.0 RELEASE_PACKAGE=all node scripts/stage.ts` from the matching checkout. Record the SHA, inventory and stage IDs. This submits real candidates to npm.
+The required `CI` check runs on every PR. It compares the merge result with its base.
 
-Configure the GitHub environment `npm-stage` with required owner review and main-only deployment. For each npm package configure GitHub Actions trusted publishing for KaiSpencer/clickbox, workflow `release.yml`, environment `npm-stage`, allowing only `npm stage publish`. Do not provision a publishing token.
+- A PR that only adds or edits Changesets notes runs a trial version bump and tests both tarballs on Linux arm64.
+- A version PR must remove notes, update both changelogs and change only the two version fields to the same higher stable version. It builds and smoke tests both packages on Linux arm64.
+- Other diffs run the full checks, tests, ClickHouse E2E and four-platform installation matrix. Keep unrelated edits out of the version PR. Mixed changes never trigger automatic staging.
 
-## Subsequent releases
+## Staging and approval
 
-Dispatch **Stage npm release** on main with the exact reviewed version. The workflow runs CI, including native platform smoke tests, before the environment gate. It stages those same tarballs using OIDC. Candidates use `next` and stable releases use `latest`. A matching published integrity is skipped. A mismatch stops the run.
+Merging a version-only bump into main starts **Stage npm release**. A read-only job rebuilds the packages from the merged commit, checks matching versions, smoke tests them and uploads the inventory and tarballs. Review the version and artifacts before approving the `npm-stage` environment. The staging job downloads those artifacts and checks their integrity. Stable versions use `latest` and release candidates use `next`. Matching already-published packages are skipped. An integrity mismatch stops the run.
+
+The repository defaults to read-only workflow permissions. GitHub’s setting allowing Actions to create and approve PRs must be enabled for the built-in token. Only the version job requests contents and PR write access. It creates or updates a PR and never approves or merges it. Only the staging job requests OIDC. Both npm packages trust `KaiSpencer/clickbox`, workflow `release.yml`, environment `npm-stage`, for staging only. Keep the environment restricted to main with owner review. No npm token is needed.
+
+For manual recovery dispatch **Stage npm release** from main with the exact version in both manifests. Select one package to resume a partial batch. For a transient failure, rerun only failed jobs on the original run to reuse the tested artifacts.
 
 For an interrupted batch, use `npm stage list`, `npm stage view` and `npm stage download` with a maintainer session. Compare downloaded hashes with the original inventory. Select each missing package individually on the same reviewed commit. Stop if the rebuilt inventory differs. A staged version is already occupied. Never reject a stage automatically.
 

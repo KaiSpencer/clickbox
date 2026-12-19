@@ -1,0 +1,52 @@
+name: Version packages
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: changesets-main
+  cancel-in-progress: false
+
+jobs:
+  pending:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    outputs:
+      changesets: ${{ steps.notes.outputs.pending }}
+    steps:
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - id: notes
+        run: |
+          if [[ -n $(git ls-files -- '.changeset/*.md' ':!.changeset/README.md') ]]; then
+            echo "pending=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  version:
+    needs: pending
+    if: needs.pending.outputs.changesets == 'true'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - *checkout
+      - uses: nubjs/setup-nub@8c7bade1432a9acf9a7ad169aa7288713d046161
+        with:
+          nub-version: "0.11.4"
+          node-version: "24"
+          cache: false
+      - run: nub install --frozen-lockfile
+      - uses: changesets/action@8e7ff653316c02f4d48119ea3c54515d9625d65a # v2.2.0
+        with:
+          version-script: nub run version:packages
+          create-github-releases: false
+          push-git-tags: false

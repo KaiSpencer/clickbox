@@ -28,7 +28,8 @@
     "build:packages": "nub run build:tools && node scripts/packages.ts build",
     "pack:packages": "nub run build:tools && node scripts/packages.ts pack",
     "check:packages": "nub run pack:packages && node scripts/smoke.ts",
-    "changeset": "changeset"
+    "changeset": "changeset",
+    "version:packages": "changeset version && oxfmt --write packages/clickbox/package.json packages/clickbox/CHANGELOG.md packages/cli/package.json packages/cli/CHANGELOG.md"
   },
   "devDependencies": {
     "@changesets/cli": "3.2.0",

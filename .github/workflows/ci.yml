@@ -1,7 +1,6 @@
 name: CI
 
 on:
-  workflow_call:
   pull_request:
 
 permissions:
@@ -12,9 +11,28 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # Linux x64 libchdb exceeds the 512 MiB per-file limit in Nub 0.11.4.
-  checks:
-    name: Checks
+  changes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    outputs:
+      kind: ${{ steps.diff.outputs.kind }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - &node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: "24"
+          package-manager-cache: false
+      - id: diff
+        run: node scripts/release-diff.mjs "${{ github.event.pull_request.base.sha }}"
+
+  metadata:
+    name: Check release metadata and packages
+    needs: changes
+    if: needs.changes.outputs.kind == 'version' || needs.changes.outputs.kind == 'notes'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 10
     steps:
@@ -30,12 +48,29 @@ jobs:
           cache: true
       - &install
         run: nub install --frozen-lockfile
+      - if: needs.changes.outputs.kind == 'notes'
+        run: nub run version:packages
+      - run: nub run check:packages
+
+  # Linux x64 libchdb exceeds the 512 MiB per-file limit in Nub 0.11.4.
+  checks:
+    needs: changes
+    if: needs.changes.outputs.kind == 'full'
+    name: Checks
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    steps:
+      - *checkout
+      - *setup
+      - *install
       - run: nub run check:types
       - run: nub run check:sql
       - run: nub run check:lint
       - run: nub run check:format
 
   tests:
+    needs: changes
+    if: needs.changes.outputs.kind == 'full'
     name: Tests
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 10
@@ -47,6 +82,8 @@ jobs:
       - run: nub run test:integration
 
   e2e:
+    needs: changes
+    if: needs.changes.outputs.kind == 'full'
     name: E2E
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 15
@@ -95,10 +132,7 @@ jobs:
     timeout-minutes: 10
     steps:
       - *checkout
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
-        with:
-          node-version: "24"
-          package-manager-cache: false
+      - *node
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: clickbox-packages
@@ -107,12 +141,21 @@ jobs:
 
   ci:
     name: CI
-    needs: [checks, tests, e2e, packages]
+    needs: [changes, metadata, checks, tests, e2e, packages]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 2
     steps:
       - name: Require all jobs to pass
         env:
-          RESULTS: ${{ toJSON(needs.*.result) }}
-        run: jq -e 'length == 4 and all(.[]; . == "success")' <<< "$RESULTS"
+          KIND: ${{ needs.changes.outputs.kind }}
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          case "$KIND" in
+            full) required="changes checks tests e2e packages" ;;
+            notes|version) required="changes metadata" ;;
+            *) exit 1 ;;
+          esac
+          for job in $required; do
+            jq -e --arg job "$job" '.[$job].result == "success"' <<< "$RESULTS"
+          done
