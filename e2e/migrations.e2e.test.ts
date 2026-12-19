@@ -59,7 +59,19 @@ serverTests("Migration CLI", (it) => {
         yield* exec(["migrate", "apply"], /drift/);
         yield* exec(["schema", "diff"], /source/);
         const accept = yield* exec(["schema", "accept"]);
-        yield* exec(["schema", "accept", "--confirm", accept.confirmation]);
+        yield* command("ALTER TABLE events ADD COLUMN second String");
+        yield* exec(
+          ["schema", "accept", "--confirm", accept.confirmation],
+          /Stale approval/,
+        );
+        const multi = yield* exec(["schema", "accept"]);
+        expect(multi.sql).toHaveLength(2);
+        expect(
+          yield* exec(["schema", "accept", "--confirm", multi.confirmation]),
+        ).toMatchObject({
+          guidance: expect.stringContaining("events"),
+          path: expect.stringContaining("accept_drift"),
+        });
         expect((yield* exec(["migrate", "apply"])).applied).toEqual([]);
         yield* command("ALTER TABLE events ADD COLUMN accidental UInt32");
         const restore = yield* exec(["schema", "restore"]);
@@ -147,6 +159,11 @@ serverTests("Migration CLI", (it) => {
             attempt!.id +
             "' AND phase='succeeded' SETTINGS mutations_sync=1",
         );
+        expect(yield* exec(["migrate", "status"])).toMatchObject({
+          blocked: true,
+          statements: [expect.objectContaining({ state: "blocked" })],
+          attempt: attempt!.id,
+        });
         yield* exec(["migrate", "apply"], /Unknown outcome/);
         yield* exec(["migrate", "resolve", "wrong"], /exact unresolved/);
         yield* command("ALTER TABLE events ADD COLUMN extra String");

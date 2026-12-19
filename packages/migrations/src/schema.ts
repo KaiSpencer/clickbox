@@ -157,11 +157,7 @@ export const reconstruct = Effect.fn("Schema.reconstruct")(function* (
         .command(step.sql)
         .pipe(
           Effect.mapError((e) =>
-            fault(
-              step.path,
-              "Schema replay failed: " +
-                (e.reason ?? "check SQL and dependencies"),
-            ),
+            fault(step.path, "Schema replay failed: " + replayReason(e)),
           ),
         );
     const state = (yield* inspectSchema()).filter(
@@ -227,3 +223,16 @@ export const drift = Effect.fn("Schema.drift")(function* (
   const actual = yield* inspectSchema(owned);
   return { expected, actual, changes: differences(expected, actual) };
 });
+
+export function replayReason(e: { reason?: string; cause: unknown }) {
+  return (
+    (e.reason ?? "check SQL and dependencies") +
+    (e.cause instanceof Error
+      ? (e.cause.message
+          .match(
+            /(?:Unknown (?:expression )?identifier|Missing columns:|Unknown column)[: ]+[`'"]?([\w.]+)/i,
+          )?.[1]
+          ?.replace(/^/, " ") ?? "")
+      : "")
+  );
+}

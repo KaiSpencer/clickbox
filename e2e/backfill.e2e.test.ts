@@ -56,10 +56,18 @@ serverTests("Backfills", (it) => {
         expect((yield* exec(["migrate", "plan"])).blocker.job).toBe("copy");
         yield* exec(["migrate", "apply"], /Waiting for verified/);
         yield* exec(["backfill", "run", "copy"], /Pause ingestion/);
+        yield* exec(["backfill", "pause", "copy"]);
+        expect((yield* exec(["backfill", "pause", "copy"])).state).toBe(
+          "pause requested",
+        );
+        yield* exec(
+          ["backfill", "run", "copy", "--ingestion-paused"],
+          /Pause requested/,
+        );
         expect(
           yield* exec([
             "backfill",
-            "run",
+            "resume",
             "copy",
             "--ingestion-paused",
             "--batches",
@@ -92,7 +100,7 @@ serverTests("Backfills", (it) => {
       }),
   );
   it.effect(
-    "rechecks verified backfills after earlier DDL changes the source",
+    "ignores unused source columns and reverifies positional destination changes without reinserting",
     () =>
       Effect.gen(function* () {
         const { exec, fs, rows } = yield* backfillFixture;
@@ -103,6 +111,22 @@ serverTests("Backfills", (it) => {
           first.path,
           "ALTER TABLE events ADD COLUMN changed UInt8",
         );
+        const safe = yield* exec(["migrate", "create", "safe"]);
+        yield* fs.writeFileString(
+          safe.path,
+          "CREATE TABLE safe (id UInt32) ENGINE=Memory",
+        );
+        yield* fs.writeFileString(
+          safe.path.replace("migration.sql", "requires.json"),
+          JSON.stringify({ backfill: "copy" }),
+        );
+        expect((yield* exec(["migrate", "plan"])).blocker).toBeUndefined();
+        expect((yield* exec(["migrate", "apply"])).applied).toHaveLength(2);
+        const alter = yield* exec(["migrate", "create", "destination"]);
+        yield* fs.writeFileString(
+          alter.path,
+          "ALTER TABLE copies ADD COLUMN note String",
+        );
         const next = yield* exec(["migrate", "create", "finish"]);
         yield* fs.writeFileString(
           next.path,
@@ -112,8 +136,22 @@ serverTests("Backfills", (it) => {
           next.path.replace("migration.sql", "requires.json"),
           JSON.stringify({ backfill: "copy" }),
         );
+        expect((yield* exec(["migrate", "plan"])).blocker.reason).toContain(
+          "Reverify",
+        );
         yield* exec(["migrate", "apply"], /Waiting for verified/);
         expect(yield* rows("SHOW TABLES LIKE 'finished'")).toEqual([]);
+        expect(yield* exec(["backfill", "status", "copy"])).toMatchObject({
+          completed: 2,
+          state: "needs verification",
+        });
+        yield* exec(["backfill", "reverify", "copy", "--ingestion-paused"]);
+        expect((yield* exec(["migrate", "apply"])).applied).toHaveLength(1);
+        expect(yield* rows("SELECT id FROM copies ORDER BY id")).toEqual([
+          { id: 1 },
+          { id: 2 },
+          { id: 3 },
+        ]);
       }),
   );
   it.effect(
@@ -230,7 +268,17 @@ serverTests("Backfills", (it) => {
           (yield* exec(["backfill", "run", "totals", "--ingestion-paused"]))
             .state,
         ).toBe("verified");
-        yield* command("INSERT INTO events VALUES (4),(4)");
+        yield* command("ALTER TABLE events ADD COLUMN unrelated String");
+        const accept = yield* exec(["schema", "accept"]);
+        yield* exec(["schema", "accept", "--confirm", accept.confirmation]);
+        yield* file(
+          "schema/events.sql",
+          "CREATE TABLE events (id UInt32, unrelated String) ENGINE=MergeTree ORDER BY id",
+        );
+        expect((yield* exec(["backfill", "status", "totals"])).state).toBe(
+          "verified",
+        );
+        yield* command("INSERT INTO events (id) VALUES (4),(4)");
         expect(
           yield* rows("SELECT id,toUInt32(n) AS n FROM totals ORDER BY id"),
         ).toEqual([
@@ -264,8 +312,9 @@ serverTests("Backfills", (it) => {
         ]);
         const plan = yield* exec(["migrate", "plan"]);
         yield* exec(["migrate", "apply"], /Destructive/);
+        expect(plan.statements[0].warning).toContain("Pause ingestion");
         yield* exec(["migrate", "apply", "--confirm", plan.confirmation]);
-        yield* command("INSERT INTO events VALUES (5),(5)");
+        yield* command("INSERT INTO events (id) VALUES (5),(5)");
         expect(
           yield* rows("SELECT id,toUInt32(n) AS n FROM totals ORDER BY id"),
         ).toEqual([

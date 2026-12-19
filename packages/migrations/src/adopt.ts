@@ -54,6 +54,7 @@ const inspect = Effect.fn("Adopt.inspect")(function* (
         name,
         "Missing or invisible on this target. Verify the database and metadata privileges.",
       );
+  const unsupported: string[] = [];
   for (const row of rows) {
     if (
       [journal, backfillTable(journal)].includes(row.database + "." + row.name)
@@ -64,13 +65,10 @@ const inspect = Effect.fn("Adopt.inspect")(function* (
       !/^[a-z_]\w*$/i.test(row.name) ||
       !["Memory", "MergeTree", "MaterializedView"].includes(row.engine) ||
       !row.create_table_query
-    )
-      return yield* reject(
-        row.name,
-        "Unsupported or incomplete definition (" +
-          row.engine +
-          "). Select supported objects with --table.",
-      );
+    ) {
+      unsupported.push(row.name + " (" + row.engine + ")");
+      continue;
+    }
     const key = row.name.toLowerCase();
     if (files.has(key))
       return yield* reject(
@@ -81,6 +79,14 @@ const inspect = Effect.fn("Adopt.inspect")(function* (
     const sql = yield* portable(row.create_table_query, row.database);
     objects.push({ name: row.name, engine: row.engine, sql });
   }
+  if (unsupported.length)
+    return yield* reject(
+      unsupported.join(", "),
+      "Unsupported or incomplete definitions. " +
+        (selected.length
+          ? "Remove these names from the selected objects."
+          : "Select supported objects with --table."),
+    );
   if (!objects.length)
     return yield* reject(
       "adopt",
@@ -145,7 +151,18 @@ const verifyDefinitions = Effect.fn("Adopt.verifyDefinitions")(function* (
   objects: Effect.Success<ReturnType<typeof inspect>>,
   external: Effect.Success<ReturnType<typeof externalSteps>>,
 ) {
-  const views = yield* validateDeployment(steps);
+  const views = yield* validateDeployment(steps).pipe(
+    Effect.mapError((error) => {
+      if (!(error instanceof InvalidMigration)) return error;
+      const step = steps.find((s) => s.path === error.path);
+      return step
+        ? reject(
+            step.target,
+            error.reason + " Select only supported objects with --table.",
+          )
+        : error;
+    }),
+  );
   const tables = new Set(
     objects.filter((o) => o.engine !== "MaterializedView").map((o) => o.name),
   );
@@ -199,7 +216,10 @@ const record = Effect.fn("Adopt.record")(function* (root: string) {
     if (!obj || obj.name !== step.target || obj.sql !== step.sql.trim())
       return yield* reject(
         step.target,
-        "Live definition differs from the baseline. Review the target before adopting.",
+        "Live definition differs from the baseline. Review the target before adopting.\n- " +
+          step.sql.trim() +
+          "\n+ " +
+          (obj?.sql ?? "missing"),
       );
   }
   const external = yield* externalSteps(root);

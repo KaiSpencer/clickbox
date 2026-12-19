@@ -40,7 +40,7 @@ export function pack(temp: string) {
     return { source, data, dir: join(temp, "artifacts", pkg) };
   });
   execFileSync(
-    join(root, "node_modules/.bin/tsc"),
+    join(root, "node_modules/.bin/tsrs"),
     [
       "--ignoreConfig",
       "--types",

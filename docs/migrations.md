@@ -69,7 +69,7 @@ clickbox migrate apply
 
 Generation compares chDB replay of history with the desired definitions. It replays the candidate SQL and checks the result before writing a migration. Commit both sides of the change. The disposable DDL cache in `.clickbox/` can be deleted. Run `migrate check` to catch a missing migration and `check` to catch broken application queries.
 
-- For ambiguous column renames, choose interactively or pass `--rename events.label=title`. Types must match. Automatic table drops and type changes are unsupported.
+- For ambiguous column renames, choose interactively or pass `--rename events.label=title`. Types must match. For an intentional drop and add, pass `--no-rename` and review the data loss before adding `--allow-destructive`. Automatic table drops and type changes are unsupported.
 - Review stored data loss before passing `--allow-destructive` to generation. To replace an incremental view while retaining prior results, also pass `--preserve-history`. Rows already in the destination keep the old transformation. Pause writes across view replacement. See [managed backfills](backfills.md) for historical coverage.
 - For destructive deployment, review the live plan and run `clickbox migrate apply --confirm <token>`. Replan if the target or SQL changes. Tokens provide stale-plan detection. Serialize writers externally.
 
@@ -83,9 +83,13 @@ Use `clickbox schema pull --external --table upstream` to capture a read-only co
 
 | Command | Effect |
 | --- | --- |
-| `clickbox schema accept` | Capture one supported live change as a forward migration and record it on this target. Update desired SQL to match. |
+| `clickbox schema accept` | Capture supported live changes as a forward migration and record it on this target. Update desired SQL to match. |
 | `clickbox schema restore` | Apply corrective SQL to return managed objects to the recorded state. |
 | `clickbox schema push` | Apply desired SQL directly to a disposable target. This bypasses history and can leave drift. |
+
+Use `clickbox migrate status --json` to inspect a blocked attempt. A direct permission rejection on the target table records a failed attempt when ClickBox recognizes the server response. Grant the missing permission and rerun `migrate apply` with the same files. You can also edit a fully rejected migration. The first successful statement pins the entire migration checksum. ClickBox skips earlier acknowledged statements. Other server errors, ambiguous responses and interrupted writes stay blocked.
+
+New journals include server timestamps, a checksum version, the attempt ID used as the statement query ID and elapsed milliseconds for completed migration attempts. Existing journals keep their original columns.
 
 Inspect partial failures before continuing. `clickbox migrate resolve <attempt-uuid>` only records an uncertain DDL operation when the live schema proves the expected transition. Uncertain inserts stay blocked. For unpublished branch work, preview `clickbox migrate rebase <migration-directory-name>` against a trusted target, verify the migration is unpublished everywhere and repeat with the confirmation token. Use `clickbox migrate revert <migration-directory-name>` for a supported forward correction and update desired SQL. Reverting schema cannot recover deleted rows.
 

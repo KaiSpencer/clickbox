@@ -33,18 +33,21 @@ const usage = `Usage: clickbox migrate <command> [directory] [--json]
   revert <name>   Generate a forward correction for a migration directory
   resolve <id>    Verify an uncertain DDL attempt against live metadata
   adopt           Export a baseline from CLICKBOX_URL [--table name ...]
-  adopt --apply   Verify and record the baseline without running its DDL
+  adopt --apply [directory]   Verify and record the baseline without running its DDL
   init            Create a project ID in the migrations directory
   create <name>   Scaffold a timestamped migration.sql
   check           Replay SQL in disposable chDB without credentials
   status          List applied and pending statements
   plan            Preview pending SQL and historical data warnings
-  apply           Apply pending statements in order
+  apply           Apply pending statements in order [--confirm <plan-token>]
+
+Generation options: --no-rename, --allow-destructive, --preserve-history
+Schema writes: preview first, then --confirm <token> [--allow-destructive]
 
 clickbox schema diff | push | accept | restore
 clickbox schema pull --external --table <name>
 clickbox backfill create <job> --view <name> --from N --to N --batch-size N
-clickbox backfill plan | status | run | pause | resume <job> [--ingestion-paused] [--batches N]
+clickbox backfill plan | status | run | pause | resume | reverify <job> [--ingestion-paused] [--batches N]
 
 Live commands require CLICKBOX_URL. Only run one writer per target.`;
 
@@ -64,15 +67,30 @@ const live = Effect.fn("CLI.migrate")(function* (
   const report = yield* runner.report(root, action === "plan");
   const summary = report.applied + " applied · " + report.pending + " pending";
   if (action === "status") {
-    const statements = report.statements.map(({ path, state }) => ({
+    const statements = report.statements.map(({ path, state, rejected }) => ({
+      rejected,
       path,
       state,
     }));
     return {
       data: { ...report, statements },
-      text: [summary, ...statements.map((s) => s.state + "  " + s.path)].join(
-        "\n",
-      ),
+      text: [
+        summary,
+        ...(report.blocked
+          ? [
+              "Unknown outcome for attempt " +
+                report.attempt +
+                ". Inspect the target before retrying.",
+            ]
+          : []),
+        ...statements.map(
+          (s) =>
+            s.state +
+            "  " +
+            s.path +
+            (s.rejected ? " (previously rejected)" : ""),
+        ),
+      ].join("\n"),
     };
   }
   const statements = report.statements.filter((s) => s.state === "pending");
@@ -82,6 +100,7 @@ const live = Effect.fn("CLI.migrate")(function* (
       s.path +
       "\n" +
       s.sql.trim() +
+      (s.warning ? "\n! " + s.warning : "") +
       (note
         ? "\n! " +
           note.source +
@@ -99,7 +118,8 @@ const live = Effect.fn("CLI.migrate")(function* (
       "Waiting for backfill " +
         report.blocker.job +
         " at " +
-        report.blocker.path,
+        report.blocker.path +
+        (report.blocker.reason ? "\n" + report.blocker.reason : ""),
     );
   if (report.confirmation)
     lines.push(
@@ -138,6 +158,7 @@ const execute = Effect.fn("CLI.execute")(function* (
           "ingestion-paused": { type: "boolean" },
           batches: { type: "string" },
           preview: { type: "boolean" },
+          "no-rename": { type: "boolean" },
           rename: { type: "string", multiple: true },
           "allow-destructive": { type: "boolean" },
           "preserve-history": { type: "boolean" },
@@ -149,7 +170,8 @@ const execute = Effect.fn("CLI.execute")(function* (
           help: { type: "boolean", short: "h" },
         },
       }),
-    catch: () => new Error(usage),
+    catch: (error) =>
+      new Error((error instanceof Error ? error.message + "\n" : "") + usage),
   });
   const [action, ...rest] = positionals;
   if (
@@ -160,7 +182,12 @@ const execute = Effect.fn("CLI.execute")(function* (
     action === "backfill-"
   )
     return { text: usage, data: { usage } };
-  const generation = ["rename", "allow-destructive", "preserve-history"];
+  const generation = [
+    "no-rename",
+    "rename",
+    "allow-destructive",
+    "preserve-history",
+  ];
   const commands: Record<string, string[]> = {
     generate: [...generation, "preview"],
     revert: [...generation, "preview"],
@@ -172,6 +199,7 @@ const execute = Effect.fn("CLI.execute")(function* (
     "schema-restore": [...generation, "confirm"],
     "schema-push": [...generation, "confirm"],
     "backfill-create": ["view", "from", "to", "batch-size"],
+    "backfill-reverify": ["ingestion-paused"],
     "backfill-run": ["ingestion-paused", "batches"],
     "backfill-resume": ["ingestion-paused", "batches"],
   };
@@ -184,6 +212,7 @@ const execute = Effect.fn("CLI.execute")(function* (
         new Error("Unexpected --" + flag + " for " + action),
       );
   const job = [
+    "backfill-reverify",
     "backfill-plan",
     "backfill-pause",
     "backfill-run",
@@ -230,6 +259,7 @@ const execute = Effect.fn("CLI.execute")(function* (
       root,
       name,
       {
+        noRename: values["no-rename"],
         rename: values.rename,
         preview: values.preview,
         chooseRename:
@@ -321,7 +351,7 @@ const execute = Effect.fn("CLI.execute")(function* (
       action.slice(9),
       !!values["ingestion-paused"],
       values.batches === undefined ? undefined : Number(values.batches),
-    ).pipe(Effect.provide(Database.live));
+    ).pipe(Effect.provide(Database.connection(true)));
     return {
       data,
       text:
@@ -333,6 +363,8 @@ const execute = Effect.fn("CLI.execute")(function* (
         "/" +
         data.total +
         " batches" +
+        ("reason" in data ? " · " + data.reason : "") +
+        ("pauseRequested" in data ? " · pause requested" : "") +
         ("sql" in data && "verify" in data
           ? "\n" + data.sql + "\n" + data.verify
           : ""),
@@ -347,7 +379,7 @@ const execute = Effect.fn("CLI.execute")(function* (
       root,
       values.table ?? [],
       values.confirm,
-    ).pipe(Effect.provide(Database.live));
+    ).pipe(Effect.provide(Database.connection(true)));
     return {
       data,
       text: data.files.join("\n") || "External contracts unchanged",
@@ -355,7 +387,7 @@ const execute = Effect.fn("CLI.execute")(function* (
   }
   if (action === "rebase" && name) {
     const data = yield* rebase(root, name, values.confirm).pipe(
-      Effect.provide(Database.live),
+      Effect.provide(Database.connection(true)),
     );
     return {
       data,
@@ -370,12 +402,13 @@ const execute = Effect.fn("CLI.execute")(function* (
       root,
       action,
       {
+        noRename: values["no-rename"],
         rename: values.rename,
         destructive: values["allow-destructive"],
         preserve: values["preserve-history"],
       },
       values.confirm,
-    ).pipe(Effect.provide(Database.live));
+    ).pipe(Effect.provide(Database.connection(true)));
     return {
       data,
       text: [
@@ -384,14 +417,16 @@ const execute = Effect.fn("CLI.execute")(function* (
         data.confirmation
           ? "Review and pass --confirm " + data.confirmation
           : data.sql.length
-            ? "Verified"
+            ? "path" in data
+              ? "Created " + data.path + "\n" + data.guidance
+              : "Verified"
             : "No changes",
       ].join("\n"),
     };
   }
   if (action === "schema-diff") {
     const { changes } = yield* compareLive(root).pipe(
-      Effect.provide(Database.live),
+      Effect.provide(Database.connection(true)),
     );
     if (changes.length) process.exitCode = 1;
     return {
@@ -413,13 +448,13 @@ const execute = Effect.fn("CLI.execute")(function* (
   }
   if (action === "resolve" && name) {
     const data = yield* resolveAttempt(root, name).pipe(
-      Effect.provide(Database.live),
+      Effect.provide(Database.connection(true)),
     );
     return { data, text: "Verified " + data.path };
   }
   if (action === "adopt") {
     const data = yield* adopt(root, !!values.apply, values.table ?? []).pipe(
-      Effect.provide(Database.live),
+      Effect.provide(Database.connection(true)),
     );
     return {
       data,
@@ -437,7 +472,7 @@ const execute = Effect.fn("CLI.execute")(function* (
     };
   }
   return yield* live(action, root, values.confirm).pipe(
-    Effect.provide([Migrator.layer, Database.live]),
+    Effect.provide([Migrator.layer, Database.connection(true)]),
   );
 });
 
@@ -446,7 +481,7 @@ function diagnostic(error: unknown) {
   if (error instanceof DivergentHistory)
     return (
       error.path +
-      ": History differs. Restore the original migration before applying."
+      ": History differs. Restore the original migration before applying. For an unpublished migration ordered before applied history, preview clickbox migrate rebase <directory-name>."
     );
   if (
     error instanceof ExecutionUncertain ||

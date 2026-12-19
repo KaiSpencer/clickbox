@@ -23,8 +23,11 @@ const list = Effect.fn("MigrationSource.list")(function* (
   prefix = "",
 ) {
   const fs = yield* FileSystem.FileSystem;
-  const entries = (yield* fs.readDirectory(path)).filter((name) =>
-    prefix ? name !== "requires.json" : name !== ".clickbox.json",
+  const entries = (yield* fs.readDirectory(path)).filter(
+    (name) =>
+      !name.startsWith(".") &&
+      name !== "README.md" &&
+      (prefix ? name !== "requires.json" : name !== ".clickbox.json"),
   );
   if (prefix && entries.length === 1 && entries[0] === "migration.sql")
     return entries;
@@ -34,7 +37,11 @@ const list = Effect.fn("MigrationSource.list")(function* (
     if (!id || ids.has(id))
       return yield* new InvalidMigration({
         path: prefix + name,
-        reason: "Invalid or duplicate prefix",
+        reason:
+          "Invalid or duplicate prefix. Expected " +
+          (prefix
+            ? "migration.sql or NNN_name.sql"
+            : "YYYYMMDDhhmmss_name directories"),
       });
     ids.add(id);
   }

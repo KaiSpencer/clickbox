@@ -66,5 +66,5 @@ export const fixture = Effect.gen(function* () {
   const initial = yield* exec(["migrate", "generate", "initial"]);
   const migration = initial.path.split("/").at(-2) as string;
   yield* exec(["migrate", "apply"]);
-  return { migration, dir, fs, exec, command, rows, file, ddl };
+  return { url, migration, dir, fs, exec, command, rows, file, ddl };
 });

@@ -32,7 +32,7 @@ import {
 } from "./fixtures.ts";
 import { verifyAnalysis } from "./compatibility/analysis.ts";
 import { join } from "node:path";
-import { database, connect, serverTests } from "./server.ts";
+import { database, connect, serverTests, fixture } from "./server.ts";
 
 serverTests("ClickHouse Server", (it) => {
   it.effect(
@@ -87,6 +87,12 @@ serverTests("ClickHouse Server", (it) => {
           db.command("CREATE VIEW unrelated AS SELECT 1"),
         ).pipe(Effect.provide(source.db));
         yield* cli(source.url, ["adopt"], /unrelated/);
+        yield* Effect.flatMap(Database, (db) =>
+          db.command(
+            "CREATE TABLE logs (id UInt32) ENGINE=MergeTree PARTITION BY id ORDER BY id",
+          ),
+        ).pipe(Effect.provide(source.db));
+        yield* cli(source.url, ["adopt", "--table", "logs"], /logs:.*--table/);
         yield* cli(
           source.url,
           ["adopt", "--table", "counts"],
@@ -331,6 +337,53 @@ serverTests("ClickHouse Server", (it) => {
         }).pipe(Effect.provide(db));
       }),
   );
+  if (
+    !process.env.CLICKBOX_E2E_URL ||
+    process.env.CLICKBOX_E2E_FIXTURE_USERS === "1"
+  )
+    it.effect(
+      "retries direct permission rejections without duplicating earlier writes",
+      () =>
+        Effect.gen(function* () {
+          const { url, exec, fs, rows, dir } = yield* fixture;
+          const restricted = new URL(url);
+          restricted.username = "cb_deployer";
+          const denied = () =>
+            run(
+              [
+                "node",
+                "../packages/cli/dist/index.js",
+                "migrate",
+                "apply",
+                join(dir, "migrations"),
+                "--json",
+              ],
+              restricted.href,
+              /Grant the required permission/,
+            );
+          for (const [name, sql] of [
+            ["insert_row", "INSERT INTO events VALUES (1)"],
+            ["add_label", "ALTER TABLE events ADD COLUMN label String"],
+          ] as const) {
+            const { path } = yield* exec(["migrate", "create", name]);
+            yield* fs.writeFileString(path, sql);
+            yield* denied();
+            if (name === "add_label")
+              yield* fs.writeFileString(path, sql.replace("label", "memo"));
+            yield* denied();
+            expect(
+              (yield* exec(["migrate", "status"])).statements.at(-1),
+            ).toMatchObject({ state: "pending", rejected: true });
+            expect((yield* exec(["migrate", "apply"])).applied).toHaveLength(1);
+          }
+          expect(yield* rows("SELECT id FROM events")).toEqual([{ id: 1 }]);
+          expect(
+            yield* rows(
+              "SELECT toUInt32(count()) AS n FROM clickbox.migrations WHERE database_name=currentDatabase() AND phase='failed' AND duration_ms IS NOT NULL AND query_id=attempt AND checksum_version=1",
+            ),
+          ).toEqual([{ n: 4 }]);
+        }),
+    );
   // External targets only promise database administration, not user management.
   if (!process.env.CLICKBOX_E2E_URL)
     it.effect("analyzes with a SELECT-only account", () =>

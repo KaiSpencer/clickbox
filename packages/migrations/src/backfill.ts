@@ -6,7 +6,14 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Schema from "effect/Schema";
 import { validateDeployment } from "./validate.ts";
-import { reconstruct, fault, hash, inspectSchema, drift } from "./schema.ts";
+import {
+  reconstruct,
+  fault,
+  hash,
+  inspectSchema,
+  drift,
+  type Snapshot,
+} from "./schema.ts";
 import { projectId, load, type MigrationSteps } from "./source.ts";
 import {
   JournalName,
@@ -150,9 +157,15 @@ const readJob = Effect.fn("Backfill.read")(function* (
   return { name, spec, sql, verify, revision: hash([spec, sql, verify]) };
 });
 type Job = Effect.Success<ReturnType<typeof readJob>>;
-const fingerprint = Effect.fn("Backfill.fingerprint")(function* (job: Job) {
+const fingerprint = Effect.fn("Backfill.fingerprint")(function* (
+  job: Job,
+  projected?: Snapshot,
+) {
   const { source, destination } = job.spec;
-  const objects = yield* inspectSchema(new Set([source, destination]));
+  const names = new Set([source, destination]);
+  const objects = projected
+    ? projected.filter((t) => names.has(t.name))
+    : yield* inspectSchema(names);
   if (objects.length !== 2)
     return yield* fault(job.name, "Missing source or destination.");
   const db = yield* Database;
@@ -160,7 +173,23 @@ const fingerprint = Effect.fn("Backfill.fingerprint")(function* (job: Job) {
     "SELECT name, toString(uuid) AS uuid FROM system.tables WHERE database=currentDatabase() AND name IN ({src:String},{dst:String}) ORDER BY name",
     { src: source, dst: destination },
   );
-  return hash([job.revision, objects, identities]);
+  if (identities.length !== 2)
+    return yield* fault(job.name, "Cannot verify table identities.");
+  // Positional INSERT depends on every destination column. Keep the
+  // entire schema for dynamic projections and quoted identifiers too.
+  const queries = job.sql + "\n" + job.verify;
+  const dynamic = /[*"\x60]|\bCOLUMNS\s*\(/i.test(queries);
+  const words = new Set(queries.match(/\w+/g));
+  const dependencies = objects.map((t) =>
+    t.name !== source || dynamic
+      ? t
+      : {
+          name: t.name,
+          engine: t.engine,
+          columns: t.columns.filter(([name]) => words.has(name)),
+        },
+  );
+  return [job.revision, hash(identities), hash(dependencies)].join(":");
 });
 
 export function progress(
@@ -199,6 +228,52 @@ export function progress(
     state: verified ? "verified" : completed ? "paused" : "pending",
   } as const;
 }
+// Preserve evidence of acknowledged batches across schema-only changes.
+function jobStatus(records: Event[], digest: string, total: number) {
+  const batches = records.filter((e) => !e.path.startsWith("reverified/"));
+  const original = batches[0]?.digest ?? digest;
+  const state = progress(batches, original, total);
+  const [revision, identity] = digest.split(":");
+  const [oldRevision, oldIdentity] = original.split(":");
+  if (revision !== oldRevision)
+    return {
+      ...state,
+      state: "blocked" as const,
+      reason:
+        "Detected changed job SQL, range or settings. Restore the original job files.",
+    };
+  if (identity !== oldIdentity)
+    return {
+      ...state,
+      state: "blocked" as const,
+      reason:
+        "Source or destination table identity changed. Inspect the replacement before planning a new job.",
+    };
+  if (state.state === "blocked")
+    return {
+      ...state,
+      reason:
+        "Uncertain batch or inconsistent journal. Inspect the destination and batch attempts before retrying.",
+    };
+  if (original === digest) return state;
+  if (state.state !== "verified")
+    return {
+      ...state,
+      state: "blocked" as const,
+      reason:
+        "Schema changed before verification. Restore the original schema before resuming.",
+    };
+  const verified = records.some(
+    (e) =>
+      e.path === "reverified/" + digest &&
+      e.digest === digest &&
+      e.phase === "verified",
+  );
+  return {
+    ...state,
+    state: verified ? ("verified" as const) : ("needs verification" as const),
+  };
+}
 const count = (job: Job) =>
   Math.ceil((job.spec.to - job.spec.from) / job.spec.batchSize);
 const eventsFor = (events: readonly Event[], name: string) =>
@@ -231,12 +306,39 @@ export const gate = Effect.fn("Backfill.gate")(function* (
       );
     if (blocker) continue;
     const records = eventsFor(events, job.name);
-    if (
-      !records.length ||
-      progress(records, yield* fingerprint(job), count(job)).state !==
-        "verified"
-    )
+    if (!records.length) {
       blocker = { path: step.path, job: job.name };
+      continue;
+    }
+    const before = pending.slice(0, pending.indexOf(step));
+    const projected = before.some(
+      (s) =>
+        s.kind !== "insert" &&
+        [job.spec.source, job.spec.destination].includes(s.target),
+    )
+      ? yield* reconstruct(steps.slice(0, steps.indexOf(step)), undefined, root)
+      : undefined;
+    const status = jobStatus(
+      records,
+      yield* fingerprint(job, projected),
+      count(job),
+    );
+    if (status.state !== "verified")
+      blocker = {
+        path: step.path,
+        job: job.name,
+        reason:
+          status.state === "needs verification"
+            ? (projected
+                ? "Reverify after applying the prefix with "
+                : "Reverify with ") +
+              "clickbox backfill reverify " +
+              job.name +
+              " --ingestion-paused."
+            : "reason" in status
+              ? status.reason
+              : "Check clickbox backfill status " + job.name,
+      };
   }
   return blocker;
 });
@@ -275,10 +377,36 @@ export const runJob = Effect.fn("Backfill.run")(function* (
   const records = eventsFor(history, name);
   const pauseKey = name + ".pause";
   const pauses = history.filter((e) => e.path === pauseKey).length;
-  const status = progress(records, digest, total);
+  const status = jobStatus(records, digest, total);
+  const requested =
+    status.state !== "verified" &&
+    pauses > history.filter((e) => e.path === name + ".resume").length;
+  if (action === "run" && requested)
+    return yield* fault(
+      name,
+      "Pause requested. Use backfill resume to continue.",
+    );
+  if (action === "reverify" && status.state !== "needs verification")
+    return yield* fault(
+      name,
+      "Reverification requires a completed job with unchanged SQL, range and table identities and a changed schema.",
+    );
+  if (
+    status.state === "needs verification" &&
+    !["status", "plan", "reverify"].includes(action)
+  )
+    return yield* fault(
+      name,
+      "Review the changed schema and run clickbox backfill reverify " +
+        name +
+        " --ingestion-paused.",
+    );
   const summary = { name, total, ...status };
-  if (action === "status") return summary;
+  if (action === "status")
+    return requested ? { ...summary, pauseRequested: true } : summary;
   if (action === "pause") {
+    if (requested) return { ...summary, state: "pause requested" };
+    if (status.state === "verified") return summary;
     yield* journal.prepare;
     yield* journal.append({
       path: pauseKey,
@@ -289,11 +417,7 @@ export const runJob = Effect.fn("Backfill.run")(function* (
     return { ...summary, state: "pause requested" };
   }
   if (action === "plan") return { ...summary, ...job };
-  if (status.state === "blocked")
-    return yield* fault(
-      name,
-      "Uncertain batch or changed job. Reconcile before retrying.",
-    );
+  if (status.state === "blocked") return yield* fault(name, status.reason);
   if (status.state === "verified") return summary;
   if (!paused)
     return yield* fault(
@@ -313,6 +437,13 @@ export const runJob = Effect.fn("Backfill.run")(function* (
       "Use an empty isolated destination to avoid double counting.",
     );
   yield* journal.prepare;
+  if (action === "resume" && requested)
+    yield* journal.append({
+      path: name + ".resume",
+      attempt: crypto.randomUUID(),
+      phase: "pause",
+      digest,
+    });
   const save = (part: string, attempt: string, phase: Event["phase"]) =>
     journal.append({ path: name + "/" + part, attempt, digest, phase });
   let completed = status.completed;
@@ -363,7 +494,11 @@ export const runJob = Effect.fn("Backfill.run")(function* (
       name,
       "Verification failed. Fix the data and resume to verify without reinserting.",
     );
-  yield* save("verified", crypto.randomUUID(), "verified");
+  yield* save(
+    action === "reverify" ? "reverified/" + digest : "verified",
+    crypto.randomUUID(),
+    "verified",
+  );
   return { ...summary, completed, state: "verified" };
 });
 

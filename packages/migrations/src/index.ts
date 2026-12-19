@@ -7,7 +7,7 @@ import * as Layer from "effect/Layer";
 import * as Semaphore from "effect/Semaphore";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
-import { type Event, plan, type Step } from "./plan.ts";
+import { type Event, plan, UnresolvedAttempt } from "./plan.ts";
 import {
   InvalidMigration,
   projectId,
@@ -25,22 +25,58 @@ export class ExecutionUncertain extends Schema.TaggedError<ExecutionUncertain>()
   },
 ) {}
 
-const execute = Effect.fn("Migrator.execute")(function* (step: Step) {
+const execute = Effect.fn("Migrator.execute")(function* (
+  step: MigrationSteps[number],
+) {
   const db = yield* Database;
   const journal = yield* MigrationJournal;
   const attempt = crypto.randomUUID();
+  const start = performance.now();
   const record = (phase: Event["phase"]) =>
     journal.append({
       path: step.path,
       digest: step.digest,
       attempt,
       phase,
+      ...(phase === "started"
+        ? {}
+        : { duration_ms: String(Math.round(performance.now() - start)) }),
     });
   yield* record("started");
   // A durable started event blocks replay after interruption on the server.
-  yield* db.command(step.sql, attempt).pipe(
-    Effect.tapError(() => record("unknown").pipe(Effect.ignore)),
-    Effect.andThen(record("succeeded")),
+  const result = yield* Effect.result(db.command(step.sql, attempt));
+  if (result._tag === "Failure") {
+    const error = result.failure;
+    const cause = error.cause;
+    // A server exception alone does not rule out a partially executed write.
+    if (
+      error.reason === "ACCESS_DENIED" &&
+      cause instanceof Error &&
+      "code" in cause &&
+      String(cause.code) === "497" &&
+      !/while pushing to view/i.test(cause.message) &&
+      /Not enough privileges\. To execute this query, it's necessary to have the grant /.test(
+        cause.message,
+      ) &&
+      cause.message.match(/ ON \w+\.(\w+)\./)?.[1] === step.target &&
+      (step.kind !== "insert" || cause.message.includes("grant INSERT"))
+    ) {
+      yield* record("failed");
+      return yield* new InvalidMigration({
+        path: step.path,
+        reason:
+          "ClickHouse rejected this statement (ACCESS_DENIED). Grant the required permission and retry migrate apply. Missing grant " +
+          (cause.message.match(/grant ([\w ().,]+)\./)?.[1] ?? step.target),
+      });
+    }
+    yield* record("unknown").pipe(Effect.ignore);
+    return yield* new ExecutionUncertain({
+      path: step.path,
+      attempt,
+      cause: error,
+    });
+  }
+  yield* record("succeeded").pipe(
     Effect.mapError(
       (cause) => new ExecutionUncertain({ path: step.path, attempt, cause }),
     ),
@@ -107,8 +143,9 @@ const applyLive = Effect.fn("Migrator.applyLive")(function* (
   if (token !== confirm)
     return yield* new InvalidMigration({
       path: "apply",
-      reason:
-        "Destructive changes require current approval. Review migrate plan then use --confirm <token>.",
+      reason: !token
+        ? "No approval required. Remove --confirm and review migrate plan."
+        : "Destructive changes require current approval. Review migrate plan then use --confirm <token>.",
     });
   // Check all descriptors before dispatch. Earlier DDL can invalidate a
   // verified job, so refresh its fingerprint at each migration boundary.
@@ -126,8 +163,8 @@ const applyLive = Effect.fn("Migrator.applyLive")(function* (
         path: blocker.path,
         reason:
           completed.length +
-          " statements applied. Waiting for verified backfill. Run clickbox backfill plan " +
-          blocker.job,
+          " statements applied. Waiting for verified backfill. " +
+          (blocker.reason ?? "Run clickbox backfill plan " + blocker.job),
       });
   }
   return completed.concat(yield* executePending(pending.slice(start)));
@@ -180,13 +217,29 @@ function makeMigrator(lock: Semaphore.Semaphore) {
     report: (root: string, preview = false) =>
       run(root, (steps, views, id) =>
         Effect.gen(function* () {
-          const pending = yield* pendingSteps(steps);
+          const history = yield* (yield* MigrationJournal).read;
+          const result = plan(steps, history);
+          const blocked =
+            !preview &&
+            result._tag === "Failure" &&
+            result.failure instanceof UnresolvedAttempt
+              ? result.failure
+              : undefined;
+          const pending = blocked
+            ? steps.slice(steps.findIndex((s) => s.path === blocked.path))
+            : yield* Effect.fromResult(result);
+          const rejected = new Set(
+            history.filter((e) => e.phase === "failed").map((e) => e.path),
+          );
           if (preview) yield* checkBaseline(pending);
           const confirmation = preview
             ? yield* preflight(root, steps, pending, id)
             : undefined;
           const applied = steps.length - pending.length;
           return {
+            ...(blocked
+              ? { blocked: true, path: blocked.path, attempt: blocked.attempt }
+              : {}),
             applied,
             confirmation,
             blocker: preview
@@ -198,9 +251,22 @@ function makeMigrator(lock: Semaphore.Semaphore) {
               return {
                 path,
                 kind,
+                warning:
+                  kind === "dropView"
+                    ? "Pause ingestion before dropping the view. Inserts before replacement will be missing from the destination."
+                    : undefined,
                 target,
                 sql,
-                state: i < applied ? "applied" : "pending",
+                state:
+                  i < applied
+                    ? "applied"
+                    : path === blocked?.path
+                      ? "blocked"
+                      : "pending",
+                rejected:
+                  !preview && i >= applied && rejected.has(path)
+                    ? true
+                    : undefined,
                 backfill:
                   view && i >= applied
                     ? {

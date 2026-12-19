@@ -101,3 +101,40 @@ test.each([
     p.close();
   }
 });
+
+test("documents approvals and keeps explicit drop/add separate from rename", () => {
+  const p = project();
+  try {
+    const { usage } = p.run(["migrate", "--help"]);
+    for (const flag of [
+      "--confirm",
+      "--allow-destructive",
+      "--preserve-history",
+      "--no-rename",
+    ])
+      expect(usage).toContain(flag);
+    expect(p.run(["migrate", "apply", "--dry-run"], 1).error).toContain(
+      "--dry-run",
+    );
+    const { path } = p.run(["migrate", "create", "initial"]);
+    writeFileSync(
+      path,
+      "CREATE TABLE events (id UInt32, label String) ENGINE=Memory;",
+    );
+    p.write("migrations/.DS_Store", "ignored");
+    p.write("migrations/README.md", "notes");
+    mkdirSync(join(p.cwd, "schema"));
+    p.write(
+      "schema/events.sql",
+      "CREATE TABLE events (id UInt32, country String) ENGINE=Memory;",
+    );
+    const args = ["migrate", "generate", "replace", "--no-rename"];
+    expect(p.run(args, 1).error).toContain("stored values");
+    expect(p.run([...args, "--preview"]).sql).toEqual([
+      "ALTER TABLE events DROP COLUMN label;",
+      "ALTER TABLE events ADD COLUMN country String;",
+    ]);
+  } finally {
+    p.close();
+  }
+});

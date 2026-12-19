@@ -102,21 +102,19 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
       "Also pass --allow-destructive after reviewing risks.",
     );
   if (accept) {
-    if (result.sql.length !== 1)
-      return yield* fault(
-        action,
-        "Accept one independently verified change at a time.",
-      );
     const path = yield* createMigration(
       root,
       "accept_drift",
-      result.sql[0] + "\n",
+      result.sql.join("\n\n") + "\n",
     );
     const latest = yield* load(root);
-    const step = latest.at(-1)!;
+    const appended = latest.slice(steps.length);
+    const step = appended[0]!;
     if (
-      latest.length !== steps.length + 1 ||
-      step.sql.trim() !== result.sql[0] ||
+      appended.length !== result.sql.length ||
+      appended.some(
+        (s, i) => s.sql.trim() !== result.sql[i] || s.digest !== step.digest,
+      ) ||
       differences(desired, yield* reconstruct(latest, undefined, root)).length
     )
       return yield* fault(
@@ -125,12 +123,20 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
       );
     yield* journal.prepare;
     yield* journal.append({
-      path: step.path,
+      path: appended.length === 1 ? step.path : step.path.split("/")[0]!,
       phase: "accepted",
       digest: step.digest,
       attempt: crypto.randomUUID(),
     });
-    return { ...result, path, confirmation: null };
+    return {
+      ...result,
+      path,
+      guidance:
+        "Update the definition in schema/ for " +
+        [...new Set(appended.map((s) => s.target))].join(", ") +
+        " to match this migration before generating further changes.",
+      confirmation: null,
+    };
   }
   for (const sql of result.sql) yield* db.command(sql);
   const managed = new Set([...current, ...desired].map((t) => t.name));
