@@ -17,6 +17,7 @@ export interface DatabaseShape {
   readonly command: (
     sql: string,
     queryId?: string,
+    parameters?: Record<string, string>,
   ) => Effect.Effect<void, DatabaseError>;
   readonly append: (
     table: string,

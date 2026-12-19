@@ -59,3 +59,92 @@ prop(
     );
   },
 );
+
+test("orders statement 10 after statement 9 and blocks edits to the remaining file", () => {
+  const steps = Array.from({ length: 12 }, (_, i) => ({
+    ...step,
+    path: "001/migration.sql#" + String(i + 1).padStart(8, "0"),
+  }));
+  const history = steps
+    .slice(0, 10)
+    .flatMap(({ path }) => [
+      { ...success, path },
+      { ...start, path },
+    ])
+    .reverse();
+  expect(Result.getOrThrow(plan(steps, history))).toEqual(steps.slice(10));
+  expect(
+    Result.isFailure(
+      plan(
+        steps.map((s) => ({ ...s, digest: "edited" })),
+        history,
+      ),
+    ),
+  ).toBe(true);
+});
+
+test("adoption acknowledges a whole baseline and rejects conflicting evidence", () => {
+  const path = "20261218090000_adopt";
+  const baseline = [1, 2].map((i) => ({
+    ...step,
+    path: path + "/migration.sql#" + i,
+  }));
+  const recorded: Event = { ...start, path, phase: "adopted" };
+  const later = { ...next, path: "20261218100000_more/migration.sql" };
+  expect(Result.getOrThrow(plan([...baseline, later], [recorded]))).toEqual([
+    later,
+  ]);
+  for (const events of [
+    [recorded, recorded],
+    [recorded, { ...start, path: baseline[0]!.path }],
+    [{ ...recorded, digest: "changed" }],
+  ])
+    expect(Result.isFailure(plan(baseline, events))).toBe(true);
+  expect(Result.isFailure(plan([later, ...baseline], [recorded]))).toBe(true);
+  expect(Result.isFailure(plan([], [recorded]))).toBe(true);
+});
+
+test("only a complete rejection may be retried and never masks an uncertain attempt", () => {
+  const failed: Event = { ...start, phase: "failed" };
+  expect(Result.getOrThrow(plan([step, next], [failed, start]))).toEqual([
+    step,
+    next,
+  ]);
+  const retry = { ...start, attempt: "retry" };
+  expect(Result.isFailure(plan([step], [failed]))).toBe(true);
+  expect(Result.isFailure(plan([step], [failed, start, retry]))).toBe(true);
+  expect(Result.isFailure(plan([step], [failed, start, success]))).toBe(true);
+  expect(
+    Result.getOrThrow(
+      plan([step], [failed, start, retry, { ...retry, phase: "succeeded" }]),
+    ),
+  ).toEqual([]);
+});
+
+test("rejected attempts release the checksum only until a statement succeeds", () => {
+  const rejected: Event = { ...start, phase: "failed" };
+  const edited = { ...step, digest: "edited" };
+  expect(Result.getOrThrow(plan([edited], [start, rejected]))).toEqual([
+    edited,
+  ]);
+  expect(
+    Result.isFailure(
+      plan([edited], [start, { ...rejected, digest: "different" }]),
+    ),
+  ).toBe(true);
+  const first = { ...step, path: "001/migration.sql#00000001" };
+  const second = { ...step, path: "001/migration.sql#00000002" };
+  const evidence = [start, success]
+    .map((e) => ({ ...e, path: first.path }))
+    .concat(
+      [start, rejected].map((e) => ({ ...e, attempt: "b", path: second.path })),
+    );
+  expect(
+    Result.isFailure(
+      plan(
+        [first, second].map((s) => ({ ...s, digest: "new" })),
+        evidence,
+      ),
+    ),
+  ).toBe(true);
+});

@@ -284,7 +284,7 @@ layer(Layer.merge(NodeServices.layer, server), { excludeTestServices: true })(
               seed,
               insert,
               insert + "; SELECT 1",
-              "Expected one complete SQL statement",
+              "Expected CREATE TABLE",
             ],
             "missing seed column": [
               seed,

@@ -1,0 +1,621 @@
+import { Database } from "@clickbox/core";
+import { parseSql } from "@clickbox/core/parser";
+import { editorTokens, migrationStatements } from "@clickbox/core/lexer";
+import { resolve } from "node:path";
+import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as Schema from "effect/Schema";
+import { validateDeployment } from "./validate.ts";
+import {
+  reconstruct,
+  fault,
+  hash,
+  inspectSchema,
+  drift,
+  type Snapshot,
+} from "./schema.ts";
+import { projectId, load, type MigrationSteps } from "./source.ts";
+import {
+  JournalName,
+  backfillTable,
+  jobJournal,
+  MigrationJournal,
+} from "./journal.ts";
+import { plan, type Event } from "./plan.ts";
+
+const identifier = Schema.String.check(Schema.isPattern(/^[A-Za-z_]\w*$/));
+const config = Schema.Struct({
+  source: identifier,
+  destination: identifier,
+  from: Schema.Int,
+  to: Schema.Int,
+  batchSize: Schema.Int,
+  requires: Schema.optional(Schema.String),
+});
+export type Backfill = typeof config.Type;
+const bound = (op: string, name: string) =>
+  Schema.Struct({
+    type: Schema.Literal("Function"),
+    name: Schema.Literal(op),
+    arguments: Schema.Struct({
+      children: Schema.Tuple([
+        Schema.Struct({ type: Schema.Literal("Identifier"), name: identifier }),
+        Schema.Struct({
+          type: Schema.Literal("QueryParameter"),
+          name: Schema.Literal(name),
+          param_type: Schema.Literal("UInt64"),
+        }),
+      ]),
+    }),
+  });
+const boundedInsert = Schema.is(
+  Schema.Struct({
+    type: Schema.Literal("InsertQuery"),
+    database: Schema.optional(Schema.Never),
+    table: Schema.Struct({ name: identifier }),
+    settings: Schema.optional(Schema.Never),
+    select: Schema.Struct({
+      list_of_selects: Schema.Struct({
+        children: Schema.Tuple([
+          Schema.Struct({
+            type: Schema.Literal("SelectQuery"),
+            tables: Schema.Struct({
+              children: Schema.Tuple([
+                Schema.Struct({
+                  table_expression: Schema.Struct({
+                    database_and_table_name: Schema.Struct({
+                      name: identifier,
+                    }),
+                  }),
+                }),
+              ]),
+            }),
+            where: Schema.Struct({
+              name: Schema.Literal("and"),
+              arguments: Schema.Struct({
+                children: Schema.Tuple([
+                  bound("greaterOrEquals", "from"),
+                  bound("less", "to"),
+                ]),
+              }),
+            }),
+          }),
+        ]),
+      }),
+    }),
+  }),
+);
+export const validateBounds = (
+  value: unknown,
+  source: string,
+  destination: string,
+) => {
+  if (!boundedInsert(value) || value.table.name !== destination) return false;
+  const query = value.select.list_of_selects.children[0];
+  const [lower, upper] = query.where.arguments.children;
+  return (
+    query.tables.children[0].table_expression.database_and_table_name.name ===
+      source &&
+    lower.arguments.children[0].name === upper.arguments.children[0].name
+  );
+};
+const readJob = Effect.fn("Backfill.read")(function* (
+  root: string,
+  name: string,
+) {
+  if (!/^[a-z0-9_]+$/.test(name))
+    return yield* fault(name, "Invalid backfill name.");
+  const dir = resolve(root, "..", "backfills", name);
+  const fs = yield* FileSystem.FileSystem;
+  const read = (file: string) =>
+    fs
+      .readFileString(resolve(dir, file))
+      .pipe(Effect.mapError(() => fault(name, "Missing " + file)));
+  const spec = yield* Schema.decodeUnknownEffect(Schema.fromJsonString(config))(
+    yield* read("backfill.json"),
+  ).pipe(Effect.mapError(() => fault(name, "Invalid backfill.json")));
+  const { from, to, batchSize, source, destination } = spec;
+  if (
+    source === destination ||
+    from < 0 ||
+    to <= from ||
+    batchSize < 1 ||
+    Math.ceil((to - from) / batchSize) > 10000
+  )
+    return yield* fault(
+      name,
+      "Use distinct tables and a positive range of at most 10,000 batches.",
+    );
+  const sql = (yield* read("backfill.sql")).trim();
+  const verify = (yield* read("verify.sql")).trim();
+  for (const query of [sql, verify]) {
+    const parts = yield* migrationStatements(query).pipe(
+      Effect.mapError(() => fault(name, "Invalid SQL.")),
+    );
+    if (
+      parts.length !== 1 ||
+      !query.includes("{from:UInt64}") ||
+      !query.includes("{to:UInt64}")
+    )
+      return yield* fault(
+        name,
+        "Use one statement with {from:UInt64} and {to:UInt64} bounds in each file.",
+      );
+  }
+  const ast = yield* parseSql(sql).pipe(
+    Effect.mapError(() => fault(name, "Invalid backfill SQL.")),
+  );
+  if (
+    !validateBounds(ast, source, destination) ||
+    /\bSETTINGS\b/i.test(sql) ||
+    !/^SELECT\s/i.test(verify)
+  )
+    return yield* fault(
+      name,
+      "Expected INSERT INTO destination SELECT ... FROM source WHERE key >= {from:UInt64} AND key < {to:UInt64} and a verification SELECT.",
+    );
+  return { name, spec, sql, verify, revision: hash([spec, sql, verify]) };
+});
+type Job = Effect.Success<ReturnType<typeof readJob>>;
+const fingerprint = Effect.fn("Backfill.fingerprint")(function* (
+  job: Job,
+  projected?: Snapshot,
+) {
+  const { source, destination } = job.spec;
+  const names = new Set([source, destination]);
+  const objects = projected
+    ? projected.filter((t) => names.has(t.name))
+    : yield* inspectSchema(names);
+  if (objects.length !== 2)
+    return yield* fault(job.name, "Missing source or destination.");
+  const db = yield* Database;
+  const identities = yield* db.rows(
+    "SELECT name, toString(uuid) AS uuid FROM system.tables WHERE database=currentDatabase() AND name IN ({src:String},{dst:String}) ORDER BY name",
+    { src: source, dst: destination },
+  );
+  if (identities.length !== 2)
+    return yield* fault(job.name, "Cannot verify table identities.");
+  // Positional INSERT depends on every destination column. Keep the
+  // entire schema for dynamic projections and quoted identifiers too.
+  const queries = job.sql + "\n" + job.verify;
+  const dynamic = /[*"\x60]|\bCOLUMNS\s*\(/i.test(queries);
+  const words = new Set(queries.match(/\w+/g));
+  const dependencies = objects.map((t) =>
+    t.name !== source || dynamic
+      ? t
+      : {
+          name: t.name,
+          engine: t.engine,
+          columns: t.columns.filter(([name]) => words.has(name)),
+        },
+  );
+  return [job.revision, hash(identities), hash(dependencies)].join(":");
+});
+
+export function progress(
+  events: readonly Event[],
+  digest: string,
+  total: number,
+) {
+  let completed = 0;
+  const groups = Map.groupBy(events, (e) => e.path);
+  for (let i = 0; i < total; i++) {
+    const group = groups.get(String(i));
+    if (!group) break;
+    if (
+      group.length !== 2 ||
+      group.some(
+        (e) => e.digest !== digest || e.attempt !== group[0]!.attempt,
+      ) ||
+      !group.some((e) => e.phase === "started") ||
+      !group.some((e) => e.phase === "succeeded")
+    )
+      return { completed, state: "blocked" } as const;
+    completed++;
+  }
+  const verified = groups.get("verified");
+  if (
+    groups.size !== completed + Number(!!verified) ||
+    (verified &&
+      (completed !== total ||
+        verified.length !== 1 ||
+        verified[0]?.digest !== digest ||
+        verified[0].phase !== "verified"))
+  )
+    return { completed, state: "blocked" } as const;
+  return {
+    completed,
+    state: verified ? "verified" : completed ? "paused" : "pending",
+  } as const;
+}
+// Preserve evidence of acknowledged batches across schema-only changes.
+function jobStatus(records: Event[], digest: string, total: number) {
+  const batches = records.filter((e) => !e.path.startsWith("reverified/"));
+  const original = batches[0]?.digest ?? digest;
+  const state = progress(batches, original, total);
+  const [revision, identity] = digest.split(":");
+  const [oldRevision, oldIdentity] = original.split(":");
+  if (revision !== oldRevision)
+    return {
+      ...state,
+      state: "blocked" as const,
+      reason:
+        "Detected changed job SQL, range or settings. Restore the original job files.",
+    };
+  if (identity !== oldIdentity)
+    return {
+      ...state,
+      state: "blocked" as const,
+      reason:
+        "Source or destination table identity changed. Inspect the replacement before planning a new job.",
+    };
+  if (state.state === "blocked")
+    return {
+      ...state,
+      reason:
+        "Uncertain batch or inconsistent journal. Inspect the destination and batch attempts before retrying.",
+    };
+  if (original === digest) return state;
+  if (state.state !== "verified")
+    return {
+      ...state,
+      state: "blocked" as const,
+      reason:
+        "Schema changed before verification. Restore the original schema before resuming.",
+    };
+  const verified = records.some(
+    (e) =>
+      e.path === "reverified/" + digest &&
+      e.digest === digest &&
+      e.phase === "verified",
+  );
+  return {
+    ...state,
+    state: verified ? ("verified" as const) : ("needs verification" as const),
+  };
+}
+const count = (job: Job) =>
+  Math.ceil((job.spec.to - job.spec.from) / job.spec.batchSize);
+const eventsFor = (events: readonly Event[], name: string) =>
+  events
+    .filter((e) => e.path.startsWith(name + "/"))
+    .map((e) => ({ ...e, path: e.path.slice(name.length + 1) }));
+
+export const gate = Effect.fn("Backfill.gate")(function* (
+  root: string,
+  id: string | undefined,
+  steps: MigrationSteps,
+  pending: MigrationSteps,
+) {
+  const gated = pending.filter((s) => s.requires);
+  if (!gated.length) return;
+  if (!id)
+    return yield* fault(root, "Backfill prerequisites require a project UUID.");
+  const events = yield* jobJournal(id).read;
+  let blocker;
+  for (const step of gated) {
+    const job = yield* readJob(root, step.requires!);
+    if (
+      job.spec.requires &&
+      (!steps.some((s) => s.path.startsWith(job.spec.requires + "/")) ||
+        job.spec.requires >= step.path.split("/")[0]!)
+    )
+      return yield* fault(
+        step.path,
+        "Missing or cyclic prerequisite " + job.spec.requires,
+      );
+    if (blocker) continue;
+    const records = eventsFor(events, job.name);
+    if (!records.length) {
+      blocker = { path: step.path, job: job.name };
+      continue;
+    }
+    const before = pending.slice(0, pending.indexOf(step));
+    const projected = before.some(
+      (s) =>
+        s.kind !== "insert" &&
+        [job.spec.source, job.spec.destination].includes(s.target),
+    )
+      ? yield* reconstruct(steps.slice(0, steps.indexOf(step)), undefined, root)
+      : undefined;
+    const status = jobStatus(
+      records,
+      yield* fingerprint(job, projected),
+      count(job),
+    );
+    if (status.state !== "verified")
+      blocker = {
+        path: step.path,
+        job: job.name,
+        reason:
+          status.state === "needs verification"
+            ? (projected
+                ? "Reverify after applying the prefix with "
+                : "Reverify with ") +
+              "clickbox backfill reverify " +
+              job.name +
+              " --ingestion-paused."
+            : "reason" in status
+              ? status.reason
+              : "Check clickbox backfill status " + job.name,
+      };
+  }
+  return blocker;
+});
+
+export const runJob = Effect.fn("Backfill.run")(function* (
+  root: string,
+  name: string,
+  action: string,
+  paused: boolean,
+  limit?: number,
+) {
+  const job = yield* readJob(root, name);
+  const id = yield* projectId(root);
+  if (!id) return yield* fault(name, "A project UUID is required.");
+  const db = yield* Database;
+  const journal = jobJournal(id);
+  const steps = yield* load(root);
+  const migrations = yield* MigrationJournal.pipe(
+    Effect.provide(MigrationJournal.clickhouse(id)),
+  );
+  const pending = yield* Effect.fromResult(plan(steps, yield* migrations.read));
+  const applied = steps.slice(0, steps.length - pending.length);
+  const { source, destination, requires, from, to, batchSize } = job.spec;
+  if (
+    requires &&
+    (!applied.some((s) => s.path.startsWith(requires + "/")) ||
+      pending.some((s) => s.path.startsWith(requires + "/")))
+  )
+    return yield* fault(name, "Apply prerequisite " + requires + " first.");
+  for (const table of [source, destination])
+    if (!applied.some((s) => s.target === table && s.kind === "create"))
+      return yield* fault(table, "Backfills require managed tables.");
+  const digest = yield* fingerprint(job);
+  const total = count(job);
+  const history = yield* journal.read;
+  const records = eventsFor(history, name);
+  const pauseKey = name + ".pause";
+  const pauses = history.filter((e) => e.path === pauseKey).length;
+  const status = jobStatus(records, digest, total);
+  const requested =
+    status.state !== "verified" &&
+    pauses > history.filter((e) => e.path === name + ".resume").length;
+  if (action === "run" && requested)
+    return yield* fault(
+      name,
+      "Pause requested. Use backfill resume to continue.",
+    );
+  if (action === "reverify" && status.state !== "needs verification")
+    return yield* fault(
+      name,
+      "Reverification requires a completed job with unchanged SQL, range and table identities and a changed schema.",
+    );
+  if (
+    status.state === "needs verification" &&
+    !["status", "plan", "reverify"].includes(action)
+  )
+    return yield* fault(
+      name,
+      "Review the changed schema and run clickbox backfill reverify " +
+        name +
+        " --ingestion-paused.",
+    );
+  const summary = { name, total, ...status };
+  if (action === "status")
+    return requested ? { ...summary, pauseRequested: true } : summary;
+  if (action === "pause") {
+    if (requested) return { ...summary, state: "pause requested" };
+    if (status.state === "verified") return summary;
+    yield* journal.prepare;
+    yield* journal.append({
+      path: pauseKey,
+      attempt: crypto.randomUUID(),
+      phase: "pause",
+      digest,
+    });
+    return { ...summary, state: "pause requested" };
+  }
+  if (action === "plan") return { ...summary, ...job };
+  if (status.state === "blocked") return yield* fault(name, status.reason);
+  if (status.state === "verified") return summary;
+  if (!paused)
+    return yield* fault(
+      name,
+      "Pause ingestion and confirm with --ingestion-paused.",
+    );
+  if (limit !== undefined && (!Number.isSafeInteger(limit) || limit < 1))
+    return yield* fault(name, "Expected positive --batches.");
+  if ((yield* drift(applied, root)).changes.length)
+    return yield* fault(name, "Schema drift. Run schema diff.");
+  if (
+    !records.length &&
+    (yield* db.rows("SELECT 1 FROM " + destination + " LIMIT 1")).length
+  )
+    return yield* fault(
+      name,
+      "Use an empty isolated destination to avoid double counting.",
+    );
+  yield* journal.prepare;
+  if (action === "resume" && requested)
+    yield* journal.append({
+      path: name + ".resume",
+      attempt: crypto.randomUUID(),
+      phase: "pause",
+      digest,
+    });
+  const save = (part: string, attempt: string, phase: Event["phase"]) =>
+    journal.append({ path: name + "/" + part, attempt, digest, phase });
+  let completed = status.completed;
+  while (completed < total && completed - status.completed < (limit ?? total)) {
+    const [signal] = yield* Schema.decodeUnknownEffect(
+      Schema.Tuple([Schema.Struct({ n: Schema.Number })]),
+    )(
+      yield* db.rows(
+        "SELECT toUInt32(count()) AS n FROM " +
+          backfillTable(yield* JournalName) +
+          " WHERE project={id:UUID} AND database_name=currentDatabase() AND path={key:String}",
+        { id, key: pauseKey },
+      ),
+    );
+    if (signal.n > pauses) return { ...summary, completed, state: "paused" };
+    const start = from + completed * batchSize;
+    const attempt = crypto.randomUUID();
+    const params = {
+      from: String(start),
+      to: String(Math.min(to, start + batchSize)),
+    };
+    yield* save(String(completed), attempt, "started");
+    yield* db.command(job.sql, attempt, params).pipe(
+      Effect.andThen(save(String(completed), attempt, "succeeded")),
+      Effect.mapError(() =>
+        fault(
+          name,
+          "Unknown outcome for batch " +
+            completed +
+            " (" +
+            attempt +
+            "). Automatic retry blocked.",
+        ),
+      ),
+    );
+    completed++;
+  }
+  if (completed < total) return { ...summary, completed, state: "paused" };
+  const check = yield* db.rows(job.verify, {
+    from: String(from),
+    to: String(to),
+  });
+  if (
+    check.length !== 1 ||
+    !Schema.is(Schema.Struct({ ok: Schema.Literals([1, true]) }))(check[0])
+  )
+    return yield* fault(
+      name,
+      "Verification failed. Fix the data and resume to verify without reinserting.",
+    );
+  yield* save(
+    action === "reverify" ? "reverified/" + digest : "verified",
+    crypto.randomUUID(),
+    "verified",
+  );
+  return { ...summary, completed, state: "verified" };
+});
+
+// Only scaffold transformations whose grouping key is also the batch key.
+// Each group must be wholly contained in one half-open interval.
+export const scaffoldJob = Effect.fn("Backfill.create")(function* (
+  root: string,
+  name: string,
+  view: string,
+  from: number,
+  to: number,
+  batchSize: number,
+) {
+  if (
+    !/^[a-z0-9_]+$/.test(name) ||
+    ![from, to, batchSize].every(Number.isSafeInteger) ||
+    from < 0 ||
+    to <= from ||
+    batchSize <= 0 ||
+    Math.ceil((to - from) / batchSize) > 10000
+  )
+    return yield* fault(
+      name,
+      "Provide a name and a bounded --from, --to, --batch-size range.",
+    );
+  const history = yield* load(root);
+  const definition = history.findLast((s) => s.target === view);
+  if (definition?.kind !== "view")
+    return yield* fault(view, "Expected a managed incremental view.");
+  const views = yield* validateDeployment(history);
+  const info = views.get(definition.path)!;
+  const { source, destination } = info;
+  const snapshot = yield* reconstruct(history, undefined, root);
+  const tokens = yield* editorTokens(definition.sql);
+  const select = tokens.findIndex(
+    (t) => t.word && t.text.toUpperCase() === "SELECT",
+  );
+  const projection = tokens
+    .slice(select)
+    .filter((t) => t.text !== ";")
+    .map((t) => t.text)
+    .join(" ");
+  const match =
+    /^SELECT (\w+) , count \( \) AS (\w+) FROM (\w+) GROUP BY (\w+)$/i.exec(
+      projection,
+    );
+  const key = match?.[1],
+    alias = match?.[2];
+  const target = snapshot.find((t) => t.name === destination);
+  if (
+    !key ||
+    !alias ||
+    match?.[3] !== source ||
+    match[4] !== key ||
+    target?.columns.length !== 2 ||
+    target.columns[0]?.[0] !== key ||
+    target.columns[1]?.[0] !== alias ||
+    !snapshot
+      .find((t) => t.name === source)
+      ?.columns.some(
+        ([c, type]) => c === key && /^UInt(8|16|32|64)$/.test(type),
+      )
+  )
+    return yield* fault(
+      view,
+      "Automatic backfill requires an unsigned grouping key and count() with matching destination columns.",
+    );
+  const filter = key + " >= {from:UInt64} AND " + key + " < {to:UInt64}";
+  const query =
+    "SELECT " +
+    key +
+    ", count() AS " +
+    alias +
+    " FROM " +
+    source +
+    " WHERE " +
+    filter +
+    " GROUP BY " +
+    key;
+  const check =
+    "SELECT " +
+    key +
+    ", " +
+    alias +
+    " FROM " +
+    destination +
+    " WHERE " +
+    filter;
+  const sql = "INSERT INTO " + destination + " " + query;
+  const verify =
+    "SELECT NOT EXISTS (" +
+    query +
+    " EXCEPT ALL " +
+    check +
+    ") AND NOT EXISTS (" +
+    check +
+    " EXCEPT ALL " +
+    query +
+    ") AS ok";
+  const spec: Backfill = {
+    source,
+    destination,
+    from,
+    to,
+    batchSize,
+    requires: definition.path.split("/")[0]!,
+  };
+  const fs = yield* FileSystem.FileSystem;
+  const dir = resolve(root, "..", "backfills", name);
+  if (yield* fs.exists(dir)) return yield* fault(name, "Job already exists.");
+  yield* fs.makeDirectory(resolve(dir, ".."), { recursive: true });
+  yield* fs.makeDirectory(dir);
+  for (const [file, value] of [
+    ["backfill.json", JSON.stringify(spec, null, 2)],
+    ["backfill.sql", sql],
+    ["verify.sql", verify],
+  ] as const)
+    yield* fs.writeFileString(resolve(dir, file), value + "\n", { flag: "wx" });
+  return { dir, sql, verify, spec };
+});

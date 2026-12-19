@@ -5,6 +5,7 @@ import { AnalysisEngine } from "@clickbox/core";
 import { localAnalysis } from "@clickbox/migrations/local";
 import {
   discover,
+  externalSteps,
   readSteps,
   InvalidMigration,
   type MigrationSteps,
@@ -101,7 +102,11 @@ const makeProjects = Effect.gen(function* () {
       Effect.gen(function* () {
         const groups = yield* discover(root);
         watchedFiles.push(...groups.flat().map((file) => resolve(root, file)));
-        const steps = yield* readSteps(root, groups);
+        const external = yield* externalSteps(root);
+        watchedFiles.push(
+          ...external.map((s) => resolve(root, s.path.split("#")[0]!)),
+        );
+        const steps = [...external, ...(yield* readSteps(root, groups))];
         return {
           steps,
           digest: createHash("sha256")

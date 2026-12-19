@@ -1,38 +1,44 @@
 #!/usr/bin/env node
-import { Database } from "@clickbox/core";
-import { Migrator } from "@clickbox/migrations";
 import * as NodeRuntime from "@effect/platform-node/NodeRuntime";
-import { platform } from "@clickbox/core/platform";
-import * as Console from "effect/Console";
-import * as Effect from "effect/Effect";
 
-const main = Effect.gen(function* () {
-  const [command, action, root = "migrations"] = process.argv.slice(2);
-  if (
-    command !== "migrate" ||
-    !(action === "apply" || action === "plan" || action === "status")
-  )
-    return yield* Effect.fail(
-      "Usage: clickbox check [options] [paths...] | clickbox lsp | clickbox migrate plan|status|apply [directory]",
-    );
-  const runner = yield* Migrator;
-  const paths =
-    action === "apply"
-      ? yield* runner.apply(root)
-      : (yield* runner.inspect(root)).map((step) => step.path);
-  yield* Console.log(
-    paths.length
-      ? (action === "apply" ? "Applied" : "Pending") + "\n" + paths.join("\n")
-      : "Up to date",
-  );
-});
+// The ClickHouse WASM packages load node:wasi at import time. Keep that
+// one startup notice out of CLI diagnostics, including JSON mode.
+function loadCli<T>(load: () => Promise<T>) {
+  const emit = process.emitWarning;
+  process.emitWarning = new Proxy(emit, {
+    apply(target, self, args) {
+      if (
+        args[0] ===
+          "WASI is an experimental feature and might change at any time" &&
+        args[1] === "ExperimentalWarning"
+      )
+        return;
+      return Reflect.apply(target, self, args);
+    },
+  });
+  return load().finally(() => {
+    process.emitWarning = emit;
+  });
+}
+const args = process.argv.slice(3);
 if (process.argv[2] === "check") {
-  const { check } = await import("./check.ts");
-  NodeRuntime.runMain(check(process.argv.slice(3)));
+  const { check } = await loadCli(() => import("./check.ts"));
+  NodeRuntime.runMain(check(args));
 } else if (process.argv[2] === "lsp") {
   const { start } = await import("@clickbox/lsp");
   start();
-} else
+} else if (["migrate", "schema", "backfill"].includes(process.argv[2] ?? "")) {
+  const { migrate } = await loadCli(() => import("./migrate.ts"));
   NodeRuntime.runMain(
-    main.pipe(Effect.provide([Migrator.layer, Database.live, platform])),
+    migrate(
+      process.argv[2] === "migrate"
+        ? args
+        : [process.argv[2] + "-" + (args.shift() ?? ""), ...args],
+    ),
   );
+} else {
+  console.log(
+    "Usage: clickbox check [options] [paths...] | clickbox lsp | clickbox migrate --help | clickbox schema --help | clickbox backfill --help",
+  );
+  if (!["--help", "-h"].includes(process.argv[2] ?? "")) process.exitCode = 1;
+}

@@ -1,4 +1,7 @@
+import { replayReason } from "./schema.ts";
 import { AnalysisEngine, Database, DatabaseError } from "@clickbox/core";
+import { adaptLocal } from "./adapt.ts";
+export { adaptLocal };
 import { MigrationJournal } from "./journal.ts";
 import { validateReplay } from "./validate.ts";
 import * as Effect from "effect/Effect";
@@ -8,7 +11,9 @@ import { InvalidMigration, type MigrationSteps } from "./source.ts";
 
 function replayFailure(error: ExecutionUncertain) {
   const reason =
-    error.cause instanceof DatabaseError ? error.cause.reason : undefined;
+    error.cause instanceof DatabaseError
+      ? replayReason(error.cause)
+      : undefined;
   return reason
     ? new InvalidMigration({ path: error.path, reason })
     : new Error(error.path + ": Embedded database unavailable");
@@ -18,11 +23,12 @@ export const localAnalysis = (steps: MigrationSteps) =>
   Layer.unwrap(
     Effect.gen(function* () {
       // Validate before acquiring native resources or executing any statements.
-      yield* validateReplay(steps);
+      const { local } = yield* adaptLocal(steps);
+      yield* validateReplay(local);
       return Layer.effect(AnalysisEngine)(
         Effect.gen(function* () {
           const db = yield* Database;
-          yield* applySteps(steps).pipe(
+          yield* applySteps(local).pipe(
             Effect.catchTag("ExecutionUncertain", (error) =>
               Effect.fail(replayFailure(error)),
             ),
