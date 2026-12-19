@@ -40,13 +40,14 @@ export function project(input?: string, explicitPaths = false) {
 }
 
 export function discover(
-  { root, migrations, patterns }: ReturnType<typeof project>,
+  { root, config, migrations, patterns }: ReturnType<typeof project>,
   paths: string[],
 ) {
   const files = new Set<string>();
   const ignored = (file: string) =>
     (process.env.CLICKBOX_SCHEMA !== undefined &&
-      resolve(root, process.env.CLICKBOX_SCHEMA) === file) ||
+      resolve(config ? dirname(config) : root, process.env.CLICKBOX_SCHEMA) ===
+        file) ||
     inside(migrations, file) ||
     ["schema", "external", "backfills"].some((name) =>
       inside(join(dirname(migrations), name), file),

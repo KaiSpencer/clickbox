@@ -1,4 +1,4 @@
-import { AnalysisEngine, Database } from "@clickbox/core";
+import { restrictAnalysis, AnalysisEngine, Database } from "@clickbox/core";
 import { parseSql } from "@clickbox/core/parser";
 import { migrationStatements } from "@clickbox/core/lexer";
 import { InvalidMigration } from "@clickbox/migrations/source";
@@ -98,9 +98,6 @@ export const snapshotAnalysis = (
               }),
           ),
         );
-      if (joinUseNulls !== undefined)
-        yield* db.command("SET join_use_nulls = " + Number(joinUseNulls));
-      yield* db.command("SET readonly = 1");
-      return { rows: db.rows };
+      return yield* restrictAnalysis(db, joinUseNulls);
     }),
   ).pipe(Layer.provide(Database.chdb));

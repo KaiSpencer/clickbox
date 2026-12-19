@@ -1,7 +1,7 @@
 import { expect, test, vi } from "vitest";
 import type { ClickHouseClient } from "@clickhouse/client";
 import { command, query } from "./index.ts";
-import { definition, typeOf } from "./sql.ts";
+import { definition, typeOf, resultType } from "./sql.ts";
 import { decodeRows } from "./rows.ts";
 
 test("integer parameters must be exact and in range", () => {
@@ -274,4 +274,16 @@ test("checks a supplied result contract before even an empty stream yields", asy
   expect(
     await Array.fromAsync(decodeRows(bytes(data), { id: "UInt64" })),
   ).toEqual([{ id: 2n ** 64n - 1n }]);
+});
+
+test.each([
+  ["Nullable(IPv4)", "string | null"],
+  ["Nullable(Enum8('ok' = 1))", "string | null"],
+  ["Array(UInt128)", "ReadonlyArray<bigint>"],
+  ["Map(String, Int128)", "ReadonlyArray<readonly [string, bigint]>"],
+  ["LowCardinality(FixedString(16))", "Uint8Array"],
+  ["Variant(String, UInt64)", "unknown"],
+])("keeps %s output codecs independent from bindings", (type, ts) => {
+  expect(resultType(type)).toBe(ts);
+  expect(() => definition(type)).toThrow();
 });

@@ -16,7 +16,7 @@ export function sqlModule(path: string | URL) {
     return `import { insert } from "clickbox"; export default insert(${JSON.stringify(statement.table)}, ${JSON.stringify(statement.columns)});`;
   const { text, params, kind: factory } = statement;
   const options =
-    factory === "query" && joinProfile() !== undefined
+    factory === "query"
       ? ", " + JSON.stringify({ joinUseNulls: joinProfile() })
       : "";
   return `import { ${factory} } from "clickbox"; export default ${factory}(${JSON.stringify({ compiled: text })}, Object.fromEntries(${JSON.stringify(Object.entries(params))})${options});`;

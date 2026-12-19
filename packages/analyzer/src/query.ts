@@ -210,12 +210,17 @@ export function inspectRead(
       throw Error("Dynamic table sources are disabled");
     if (item.type === "Function") {
       const fn = name(item.name);
+      if (/^(?:global)?(?:not)?in$/i.test(fn)) {
+        const rhs = (item.arguments as { children?: unknown[] })?.children?.[1];
+        if (kind(rhs) === "Identifier" && depends(rhs))
+          throw Error("Dynamic table sources are disabled");
+      }
       if (
         disabled?.has(fn.toLowerCase()) ||
         /^(?:dict(?:Get|Has|IsIn)|joinGet|addressTo|filesystem|fuzz)/i.test(
           fn,
         ) ||
-        /^(?:sleep|sleepEachRow|file|url|s3|s3Cluster|hdfs|azureBlobStorage|gcs|mysql|postgresql|odbc|jdbc|sqlite|mongodb|redis|remote|remoteSecure|cluster|clusterAllReplicas|executable|throwIf|catboostEvaluate|modelEvaluate|initializeAggregation|evalMLMethod|demangle|tcpPort|hostName|getSetting|environment|buildId|serverUUID|readFile)$/i.test(
+        /^(?:sleep|sleepEachRow|file|url|s3|s3Cluster|hdfs|azureBlobStorage|gcs|mysql|postgresql|odbc|jdbc|sqlite|mongodb|redis|remote|remoteSecure|cluster|clusterAllReplicas|executable|throwIf|catboostEvaluate|modelEvaluate|initializeAggregation|evalMLMethod|demangle|tcpPort|hostName|hasColumnInTable|getSetting|getServerSetting|getMergeTreeSetting|getClientHTTPHeader|getMacro|environment|buildId|serverUUID|readFile)$/i.test(
           fn,
         )
       )
@@ -242,7 +247,7 @@ export function inspectRead(
 // Also consumed by the credential-free SQL loader and bundler.
 export function joinProfile() {
   const value = process.env.CLICKBOX_JOIN_USE_NULLS;
-  if (value === undefined) return;
+  if (value === undefined) return false;
   if (value !== "0" && value !== "1")
     throw Error("CLICKBOX_JOIN_USE_NULLS must be 0 or 1");
   return value === "1";

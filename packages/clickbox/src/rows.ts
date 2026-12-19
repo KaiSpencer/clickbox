@@ -19,11 +19,9 @@ import {
 } from "@clickhouse/rowbinary";
 import {
   type Definition,
-  definition,
+  resultDefinition,
   validNames,
-  supported,
   resultReader as reader,
-  resultType,
   type Fields,
 } from "./sql.ts";
 
@@ -39,6 +37,15 @@ function compile(type: Definition): Reader<unknown> {
   const children = type.children.map(compile);
   const first = children[0]!;
   switch (type.kind) {
+    case "IPv4":
+      return (c) => formatIPv4(readIPv4(c));
+    case "IPv6":
+      return (c) => formatIPv6(readIPv6(c));
+    case "FixedString":
+      return (c) => {
+        const start = advance(c, type.precision!);
+        return new Uint8Array(c.buf.subarray(start, start + type.precision!));
+      };
     case "String":
       return readText;
     case "UUID":
@@ -98,23 +105,11 @@ function compile(type: Definition): Reader<unknown> {
       };
     }
     default:
-      return reader(type.kind);
+      return reader(type.sql);
   }
 }
 function resolveType(type: string) {
-  if (supported(type) && type !== "Identifier")
-    return compile(definition(type));
-  resultType(type);
-  if (type === "IPv4") return (cursor: Cursor) => formatIPv4(readIPv4(cursor));
-  if (type === "IPv6") return (cursor: Cursor) => formatIPv6(readIPv6(cursor));
-  if (type.startsWith("FixedString(")) {
-    const length = Number(type.slice(12, -1));
-    return (cursor: Cursor) => {
-      const start = advance(cursor, length);
-      return utf8.decode(cursor.buf.subarray(start, start + length));
-    };
-  }
-  return reader(type);
+  return compile(resultDefinition(type));
 }
 
 // Keep the same iterator across the header and body, including any bytes
@@ -146,8 +141,7 @@ export async function* decodeRows(
     if (!validNames(compiled.names))
       throw Error("Invalid or duplicate result columns");
     if (expected) {
-      const canonical = (type: string) =>
-        supported(type) ? definition(type).sql : type;
+      const canonical = (type: string) => resultDefinition(type).sql;
       if (
         Object.keys(expected).length !== compiled.names.length ||
         compiled.names.some(

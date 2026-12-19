@@ -31,6 +31,30 @@ function request<A>(
       }),
   });
 }
+// DESCRIBE can evaluate scalar subqueries. Bound metadata work independently
+// of application reads and migration execution.
+const analysisLimits = {
+  max_execution_time: 5,
+  max_rows_to_read: "1000000",
+  max_bytes_to_read: "67108864",
+  max_memory_usage: "536870912",
+  max_result_rows: "50000",
+  max_threads: 2,
+} as const;
+export const restrictAnalysis = Effect.fn("Analysis.restrict")(function* (
+  db: DatabaseShape,
+  joinUseNulls = false,
+) {
+  const settings = { ...analysisLimits, join_use_nulls: Number(joinUseNulls) };
+  yield* db.command(
+    "SET " +
+      Object.entries(settings)
+        .map(([k, v]) => k + " = " + v)
+        .join(", "),
+  );
+  yield* db.command("SET readonly = 1");
+  return { rows: db.rows };
+});
 function adapter(
   client: ClickHouseClient,
   joinUseNulls?: boolean,
@@ -52,7 +76,10 @@ function adapter(
             readonly: "2",
             ...(joinUseNulls === undefined
               ? {}
-              : { join_use_nulls: joinUseNulls ? (1 as const) : (0 as const) }),
+              : {
+                  ...analysisLimits,
+                  join_use_nulls: joinUseNulls ? (1 as const) : (0 as const),
+                }),
           },
         }),
       );
@@ -145,5 +172,5 @@ export class AnalysisEngine extends Context.Service<
             disabledFunctions.add(fn.name.toLowerCase());
         return { rows: db.rows, disabledFunctions };
       }),
-    ).pipe(Layer.provide(Database.connection(true, joinUseNulls)));
+    ).pipe(Layer.provide(Database.connection(true, joinUseNulls ?? false)));
 }

@@ -22,6 +22,12 @@ it.live("describes the read corpus against a standalone snapshot", () =>
       if (key === "leftjoin")
         expect(result.success.row["s.name"]).toBe("Nullable(String)");
     }
+    expect(
+      yield* db.rows(
+        "SELECT toUInt32(getSetting('max_execution_time')) AS seconds,toUInt32(getSetting('max_rows_to_read')) AS rows",
+        {},
+      ),
+    ).toEqual([{ seconds: 5, rows: 1000000 }]);
     yield* Effect.flip(db.rows("DROP TABLE events", {}));
   }).pipe(
     Effect.provide(snapshotAnalysis("schema.sql", ddl.join(";\n"), true)),

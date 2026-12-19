@@ -35,6 +35,9 @@ test.each([
   "SELECT * FROM {table:Identifier}",
   "SELECT sleep(1) FROM events",
   "SELECT file('x')",
+  "SELECT hasColumnInTable('host','db','t','x')",
+  "SELECT id FROM events WHERE id IN {t:Identifier}",
+  "SELECT id FROM events WHERE id GLOBAL NOT IN {t:Identifier}",
   "SELECT 1 UNION ALL SELECT * FROM url('http://example.com')",
   "SELECT * FROM events WHERE id IN (SELECT id FROM file('x'))",
   "SELECT count(sleep(id)) AS total FROM events",
@@ -269,7 +272,7 @@ test("never infers a fixed result from a value-dependent projection", () => {
   ])
     expect(inspect(sql)).toMatchObject({ dynamic: true });
   expect(inspect("SELECT {p:String} AS label")).not.toHaveProperty("dynamic");
-  const sql = "SELECT abs(custom(id)) FROM events";
+  const sql = "SELECT abs(CuStOm(id)) FROM events";
   expect(() =>
     inspectQuery(sql, Parser.parse(sql).ast, new Set(["custom"])),
   ).toThrow(/disabled/);

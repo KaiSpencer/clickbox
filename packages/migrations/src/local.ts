@@ -1,5 +1,10 @@
 import { replayReason } from "./schema.ts";
-import { AnalysisEngine, Database, DatabaseError } from "@clickbox/core";
+import {
+  restrictAnalysis,
+  AnalysisEngine,
+  Database,
+  DatabaseError,
+} from "@clickbox/core";
 import { adaptLocal } from "./adapt.ts";
 export { adaptLocal };
 import { MigrationJournal } from "./journal.ts";
@@ -33,10 +38,7 @@ export const localAnalysis = (steps: MigrationSteps, joinUseNulls?: boolean) =>
               Effect.fail(replayFailure(error)),
             ),
           );
-          if (joinUseNulls !== undefined)
-            yield* db.command("SET join_use_nulls = " + Number(joinUseNulls));
-          yield* db.command("SET readonly = 1");
-          return { rows: db.rows };
+          return yield* restrictAnalysis(db, joinUseNulls);
         }),
       ).pipe(Layer.provide([Database.chdb, MigrationJournal.memory]));
     }),

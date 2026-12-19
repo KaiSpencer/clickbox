@@ -145,7 +145,7 @@ export function query(
 // Attach a checked contract without changing how imported queries are typed.
 export function expectResult<P, R>(
   statement: Query<P, R>,
-  expected: Readonly<Fields>,
+  expected: Readonly<Record<Extract<keyof R, string>, string>>,
 ): Query<P, R> {
   return query(
     { compiled: statement.sql },

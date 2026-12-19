@@ -12,6 +12,7 @@ import { database, serverTests } from "./server.ts";
 // lose duplicate keys in JSON, so check those entries separately below.
 function normalize(value: unknown): unknown {
   if (typeof value === "bigint") return String(value);
+  if (value instanceof Uint8Array) return new TextDecoder().decode(value);
   if (value === Infinity) return "inf";
   if (typeof value === "string")
     return value
@@ -99,6 +100,27 @@ serverTests("native SQL", (it) => {
             catch: (cause) => new Error(key + ": " + String(cause), { cause }),
           });
         }
+        const nested = query(
+          "SELECT unhex('ff00')::FixedString(2) AS binary, [toUInt128(7)] AS wide, toNullable(toIPv4('127.0.0.1')) AS addr, map('k',toInt128(-1)) AS entries, toNullable(state) AS status FROM misc",
+          {},
+        );
+        expect(yield* Effect.promise(() => nested.run(client, {}))).toEqual([
+          {
+            binary: new Uint8Array([255, 0]),
+            wide: [7n],
+            addr: "127.0.0.1",
+            entries: [["k", -1n]],
+            status: "ok",
+          },
+        ]);
+        const totals = query(
+          "SELECT number,count() AS n FROM numbers(2) GROUP BY number WITH TOTALS ORDER BY number",
+          {},
+        );
+        expect(yield* Effect.promise(() => totals.run(client, {}))).toEqual([
+          { number: 0n, n: 1n },
+          { number: 1n, n: 1n },
+        ]);
         const left = cases.leftjoin!;
         const checked = expectResult(
           query(left.sql, {}, { joinUseNulls: true }),

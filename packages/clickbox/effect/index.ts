@@ -9,8 +9,7 @@ import {
 } from "clickbox";
 
 import {
-  resultType,
-  supported,
+  resultDefinition,
   definition,
   type Definition,
   type Fields,
@@ -26,6 +25,16 @@ function schemaFor(type: Definition, output: boolean): Schema.Schema<unknown> {
   const children = type.children.map((child) => schemaFor(child, output));
   const first = children[0]!;
   switch (type.kind) {
+    case "FixedString":
+      return Schema.Uint8Array.check(
+        Schema.makeFilter((v) => v.byteLength === type.precision),
+      );
+    case "Point":
+      return Schema.Tuple([Schema.Number, Schema.Number]);
+    case "JSON":
+    case "Dynamic":
+    case "Opaque":
+      return Schema.Unknown;
     case "Nullable":
       return Schema.NullOr(first);
     case "LowCardinality":
@@ -81,23 +90,10 @@ function schemaFor(type: Definition, output: boolean): Schema.Schema<unknown> {
     }),
   );
 }
-function fieldSchema(type: string, output: boolean) {
-  if (!output || supported(type)) return schemaFor(definition(type), output);
-  switch (resultType(type)) {
-    case "bigint":
-      return Schema.BigInt;
-    case "string":
-      return Schema.String;
-    case "readonly [number, number]":
-      return Schema.Tuple([Schema.Number, Schema.Number]);
-    default:
-      return Schema.Unknown;
-  }
-}
 function struct<A>(fields: Fields, output = false) {
   const entries = Object.entries(fields).map(([name, type]) => [
     name,
-    fieldSchema(type, output),
+    schemaFor(output ? resultDefinition(type) : definition(type), output),
   ]);
   // The mapper supplies the static contract. A different deployment schema
   // can still drift, exactly as for query.run.
