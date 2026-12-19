@@ -60,7 +60,7 @@ Renaming `total` in the SQL should break TypeScript consumers of the old propert
 
 ### SQL imports
 
-The TypeScript content mapper receives the current file text and produces a virtual module with parameter and result types, source mappings and diagnostics. It runs as a separate process. Command-line checking requires enabling mapper execution, for example `tsc --noEmit --runExternalCode` in a configured TypeScript 7.1 project.
+The TypeScript content mapper receives the current file text and produces a virtual module with parameter and result types, source mappings and diagnostics. It runs as a separate process. Command-line checking requires enabling mapper execution, for example `tsrs --noEmit --runExternalCode` in a configured TypeScript 7.1 project.
 
 The runtime loader has a separate job. It turns the same import into a value the client can execute. The compiler and loader must agree on the SQL, parameter bindings and result representation. Production execution should require only the application and its target database. It must work without a development database, mapper process or warm analysis cache.
 

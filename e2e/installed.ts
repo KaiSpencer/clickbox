@@ -26,8 +26,8 @@ if (realpathSync(temp).startsWith(realpathSync(root) + "/"))
 console.log(
   "Node",
   process.version,
-  "TypeScript",
-  manifest(root).devDependencies.typescript,
+  "tsrs",
+  manifest(root).devDependencies.tsrs,
   "Rolldown",
   manifest(import.meta.dirname).devDependencies.rolldown,
 );
@@ -58,7 +58,7 @@ for (const app of ["promise", "consumer", "production"]) {
     ...(!production && {
       devDependencies: {
         "@clickbox/mapper": overrides["@clickbox/mapper"],
-        typescript: tools.typescript,
+        tsrs: tools.tsrs,
         "@types/node": tools["@types/node"],
         rolldown: devDependencies.rolldown,
       },
@@ -86,7 +86,7 @@ for (const app of ["promise", "consumer", "production"]) {
     execute(process.execPath, args, runtime);
   if (production) {
     const dev = join(temp, "promise/node_modules");
-    execute(join(dev, ".bin/tsc"), [
+    execute(join(dev, ".bin/tsrs"), [
       "--ignoreConfig",
       "--module",
       "nodenext",
@@ -151,7 +151,7 @@ for (const app of ["promise", "consumer", "production"]) {
   node(["build.ts", "out", app]);
   console.timeEnd(app + " bundle");
   console.time(app + " compile");
-  execute(join(dir, "node_modules/.bin/tsc"), [
+  execute(join(dir, "node_modules/.bin/tsrs"), [
     "--runExternalCode",
     "--noEmit",
   ]);
