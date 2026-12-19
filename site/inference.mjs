@@ -41,6 +41,7 @@ export async function mapper() {
     env: {
       PATH: process.env.PATH,
       HOME: process.env.HOME,
+      NODE_PATH: resolve("node_modules"),
       CLICKBOX_MODE: "offline",
     },
   });

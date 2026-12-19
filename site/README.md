@@ -20,13 +20,8 @@ The playground loads the E2E schema into Memory tables because the single-thread
 
 Run `npx playwright install chromium` then `node browser.test.mjs` after building. Set `CHROMIUM` to use an existing binary or `SITE_URL` to test a deployed site. The browser tests check inference against the compatibility fixtures and exercise inserts, migrations, query repair and backfills.
 
-The dedicated Vercel project is `kaispencers-projects/clickbox-docs-poc`. This is a manual static deployment. To prepare a preview from this directory, use a clean staging directory outside the checkout.
+## Git deployments
 
-```sh
-stage=$(mktemp -d)
-npx vercel link --cwd "$stage" --scope kaispencers-projects --project clickbox-docs-poc --yes
-mkdir -p "$stage/.vercel/output/static"
-cp -R dist/hosted/. "$stage/.vercel/output/static/"
-cp output-config.json "$stage/.vercel/output/config.json"
-npx vercel deploy --cwd "$stage" --prebuilt --scope kaispencers-projects
-```
+[clickbox-docs-poc](https://vercel.com/kaispencers-projects/clickbox-docs-poc) is linked to [KaiSpencer/clickbox](https://github.com/KaiSpencer/clickbox). Branch pushes produce previews. Merging to `main` updates [production](https://clickbox-docs-poc.vercel.app). Vercel builds from the repository root using `vercel.json` and publishes only `site/dist/hosted`.
+
+The Linux x64 chDB binary exceeds Nub 0.11.4’s per-file limit. The site installs the native chDB and esbuild binaries with npm. Nub installs the workspace from the frozen lockfile without optional dependencies and runs the existing prepare script. The mapper and language server use the site dependencies for native module resolution during the build.

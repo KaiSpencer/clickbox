@@ -27,7 +27,9 @@
     "vscode-jsonrpc": "8.2.1"
   },
   "devDependencies": {
+    "@clickhouse/client": "1.26.0",
     "@resvg/resvg-js": "2.6.2",
+    "chdb": "3.6.0",
     "playwright": "1.66.1"
   }
 }

@@ -9,7 +9,11 @@ export async function sqlService() {
     ["../packages/cli/dist/index.js", "lsp"],
     {
       stdio: ["pipe", "pipe", "inherit"],
-      env: { PATH: process.env.PATH, HOME: process.env.HOME },
+      env: {
+        PATH: process.env.PATH,
+        HOME: process.env.HOME,
+        NODE_PATH: resolve("node_modules"),
+      },
     },
   );
   const rpc = createMessageConnection(child.stdout, child.stdin);
