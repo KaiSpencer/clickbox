@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 
 export const ms = (value: number) => Number(value.toFixed(3));
 export function stats(samples: number[]) {
+  if (!samples.length) throw new Error("Expected at least one sample");
   const sorted = samples.toSorted((a, b) => a - b);
   const n = sorted.length;
   return {
