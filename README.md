@@ -23,14 +23,14 @@
 
 ## Get started
 
-Check a folder of queries against an existing database with Node 24+ and `CLICKBOX_URL`. Once the first npm candidate is available, run the following.
+Check a folder of queries against an existing database with Node 24+ and `CLICKBOX_URL`.
 
 ```sh
-npm install -D @clickbox/cli@next
+npm install -D clickbox-cli
 npx clickbox check --live queries
 ```
 
-[Set up typed imports, Effect or offline checks](docs/getting-started.md) · [Try local packages before publication](docs/releasing.md)
+[Set up typed imports, Effect or offline checks](docs/getting-started.md) · [Test local packages](docs/releasing.md)
 
 ## Example
 

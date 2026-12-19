@@ -1,6 +1,6 @@
 # Check your first ClickHouse query
 
-Use Node 24+ and npm. These commands target the first release candidate once available on npm. Before publication, use the [local tarballs](releasing.md). Keep `clickbox` and `@clickbox/cli` at the same version. The CLI includes the TypeScript mapper, SQL loader and Rolldown plugin.
+Use Node 24+ and npm. Keep `clickbox` and `clickbox-cli` at the same version. The CLI includes the TypeScript mapper, SQL loader and Rolldown plugin.
 
 ## Check an existing database
 
@@ -15,17 +15,17 @@ WHERE workspace_id = {workspaceId:UInt64}
 Set `CLICKBOX_URL` in your shell or secret manager to the HTTP URL of the database. Prefer a read-only account. Run inside a trusted project because the CLI can load local configuration.
 
 ```sh
-npm install -D @clickbox/cli@next
+npm install -D clickbox-cli
 npx clickbox check --live queries
 ```
 
-You can keep your existing migration tool. Explicit paths work without a mapper or tsconfig. Use `--json` in CI. For a one-off check use `npx --package=@clickbox/cli@next clickbox check --live queries`. For a global command use `npm install -g @clickbox/cli@next`.
+You can keep your existing migration tool. Explicit paths work without a mapper or tsconfig. Use `--json` in CI. For a one-off check use `npx --package=clickbox-cli clickbox check --live queries`. For a global command use `npm install -g clickbox-cli`.
 
 ## Import SQL from TypeScript
 
 ```sh
-npm install clickbox@next @clickhouse/client@1.26.0
-npm install -D @clickbox/cli@next tsrs@7.1.0 @types/node@24
+npm install clickbox @clickhouse/client@1.26.0
+npm install -D clickbox-cli tsrs@7.1.0 @types/node@24
 npx clickbox init --dry-run
 npx clickbox init
 ```
@@ -35,7 +35,7 @@ Run setup in the package that imports SQL. It only edits tsconfig.json. Existing
 ```json
 {
   "contentMappers": [
-    { "package": "@clickbox/cli", "extensions": [".sql"] }
+    { "package": "clickbox-cli", "extensions": [".sql"] }
   ]
 }
 ```
@@ -58,7 +58,7 @@ Only enable external code in a trusted workspace. The compiler starts the mapper
 
 ```sh
 npx tsrs --noEmit --runExternalCode
-node --import @clickbox/cli/register app.ts
+node --import clickbox-cli/register app.ts
 ```
 
 The Promise API works without Effect. The optional adapter ships in the same tarball. To use it, run `npm install effect@^4.2.1`. Import `ClickHouse` from `clickbox/effect` and `Effect` from `effect`. Replace the query inside the same try block with the following.
@@ -77,7 +77,7 @@ Install `npm install -D rolldown@1.5.1`. Save this as `build.mjs` and run `node 
 
 ```js
 import { build } from "rolldown";
-import { sqlPlugin } from "@clickbox/cli/plugin";
+import { sqlPlugin } from "clickbox-cli/plugin";
 await build({
   input: "app.ts",
   platform: "node",

@@ -9,7 +9,7 @@ on:
       package:
         description: Select one package to resume a partial release
         type: choice
-        options: [all, clickbox, "@clickbox/cli"]
+        options: [all, clickbox, "clickbox-cli"]
 permissions:
   contents: read
 concurrency:

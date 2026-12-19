@@ -1,5 +1,5 @@
 import { build } from "rolldown";
-import { sqlPlugin } from "@clickbox/cli/plugin";
+import { sqlPlugin } from "clickbox-cli/plugin";
 import { join } from "node:path";
 import { checkBundle } from "./packaging/boundary.ts";
 

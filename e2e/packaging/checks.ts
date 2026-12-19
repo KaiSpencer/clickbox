@@ -54,7 +54,7 @@ export function checkExports(dir: string, name: string) {
     for (const file of [path, types])
       assert(existsSync(join(pkg, file)), name + " missing " + file);
   }
-  if (name === "@clickbox/cli")
+  if (name === "clickbox-cli")
     assert(existsSync(join(pkg, data.typescript.contentMapper.exec[1])));
   if (name === "clickbox")
     for (const path of globSync("**/*.d.ts", { cwd: pkg })) {

@@ -12,7 +12,7 @@
     "effect": "4.2.1"
   },
   "devDependencies": {
-    "@clickbox/cli": "workspace:*",
+    "clickbox-cli": "workspace:*",
     "rolldown": "1.5.1"
   }
 }

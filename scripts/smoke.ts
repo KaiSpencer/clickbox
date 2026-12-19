@@ -18,7 +18,7 @@ try {
     delete process.env[key];
   json(join(cwd, "package.json"), {
     private: true,
-    dependencies: { "@clickbox/cli": packages["@clickbox/cli"] },
+    dependencies: { "clickbox-cli": packages["clickbox-cli"] },
   });
   npm(cwd, "install", "--prefer-offline");
   const modules = join(cwd, "node_modules");
@@ -28,7 +28,7 @@ try {
     execFileSync(bin, args, { cwd, encoding: "utf8", timeout: 30000 });
   assert.equal(
     run("--version").trim(),
-    manifest(join(modules, "@clickbox/cli")).version,
+    manifest(join(modules, "clickbox-cli")).version,
   );
   assert.match(run("--help"), /clickbox init/);
   assert.match(run("migrate", "--help"), /migrate/);
@@ -96,7 +96,7 @@ try {
     process.execPath,
     [
       "--import",
-      "@clickbox/cli/register",
+      "clickbox-cli/register",
       "--input-type=module",
       "-e",
       'import "./queries/test.sql"; import "clickbox";',

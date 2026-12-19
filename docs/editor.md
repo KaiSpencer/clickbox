@@ -61,7 +61,7 @@ The extension locates the workspace CLI or the source checkout and starts it aut
 
 ### Other editors
 
-Configure a SQL client to run `node /absolute/path/to/packages/cli/dist/index.js lsp` over stdio. Use the project folder as the workspace root. Send watched-file notifications for SQL files and tsconfig.json to pick up saved changes. The server resolves the nearest tsconfig.json inside the workspace, including inherited mapper entries. The resolved `contentMappers` must include `@clickbox/cli`. Both services resolve `options.migrations` relative to the project configuration. Watch `tsconfig*.json` files too. Restart after changing a base configuration outside the watched paths.
+Configure a SQL client to run `node /absolute/path/to/packages/cli/dist/index.js lsp` over stdio. Use the project folder as the workspace root. Send watched-file notifications for SQL files and tsconfig.json to pick up saved changes. The server resolves the nearest tsconfig.json inside the workspace, including inherited mapper entries. The resolved `contentMappers` must include `clickbox-cli`. Both services resolve `options.migrations` relative to the project configuration. Watch `tsconfig*.json` files too. Restart after changing a base configuration outside the watched paths.
 
 ### Scope and tradeoffs
 
