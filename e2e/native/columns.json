@@ -1,0 +1,716 @@
+{
+  "qualify": {
+    "number": "UInt64",
+    "partition_count": "UInt64"
+  },
+  "explode": {
+    "id": "UInt64",
+    "tag": "String"
+  },
+  "sumif": {
+    "revenue": "Decimal(38, 2)"
+  },
+  "latest": {
+    "latest": "String"
+  },
+  "rank": {
+    "r": "UInt64"
+  },
+  "running": {
+    "running": "Decimal(38, 2)"
+  },
+  "uniq": {
+    "n": "UInt64"
+  },
+  "quantile": {
+    "p": "Float32"
+  },
+  "cte": {
+    "id": "UInt64"
+  },
+  "scalar": {
+    "x": "UInt64"
+  },
+  "ratio": {
+    "ratio": "Float64"
+  },
+  "fill": {
+    "day": "Date",
+    "n": "UInt64"
+  },
+  "groupall": {
+    "name": "String",
+    "n": "UInt64"
+  },
+  "limitby": {
+    "id": "UInt64"
+  },
+  "docArray": {
+    "s": "String",
+    "arr": "Array(UInt8)",
+    "a": "UInt8"
+  },
+  "docCombinator": {
+    "up": "UInt64"
+  },
+  "docWindow": {
+    "number": "UInt64",
+    "partition_count": "UInt64"
+  },
+  "clickbench-q1": {
+    "COUNT()": "UInt64"
+  },
+  "clickbench-q2": {
+    "COUNT()": "UInt64"
+  },
+  "clickbench-q3": {
+    "SUM(AdvEngineID)": "Int64",
+    "COUNT()": "UInt64",
+    "AVG(ResolutionWidth)": "Float64"
+  },
+  "clickbench-q4": {
+    "AVG(UserID)": "Float64"
+  },
+  "clickbench-q5": {
+    "COUNTDistinct(UserID)": "UInt64"
+  },
+  "clickbench-q6": {
+    "COUNTDistinct(SearchPhrase)": "UInt64"
+  },
+  "clickbench-q7": {
+    "MIN(EventDate)": "Date",
+    "MAX(EventDate)": "Date"
+  },
+  "clickbench-q8": {
+    "AdvEngineID": "Int32",
+    "COUNT()": "UInt64"
+  },
+  "clickbench-q9": {
+    "RegionID": "UInt32",
+    "u": "UInt64"
+  },
+  "clickbench-q10": {
+    "RegionID": "UInt32",
+    "SUM(AdvEngineID)": "Int64",
+    "c": "UInt64",
+    "AVG(ResolutionWidth)": "Float64",
+    "COUNTDistinct(UserID)": "UInt64"
+  },
+  "clickbench-q11": {
+    "MobilePhoneModel": "String",
+    "u": "UInt64"
+  },
+  "clickbench-q12": {
+    "MobilePhone": "UInt8",
+    "MobilePhoneModel": "String",
+    "u": "UInt64"
+  },
+  "clickbench-q13": {
+    "SearchPhrase": "String",
+    "c": "UInt64"
+  },
+  "clickbench-q14": {
+    "SearchPhrase": "String",
+    "u": "UInt64"
+  },
+  "clickbench-q15": {
+    "SearchEngineID": "UInt16",
+    "SearchPhrase": "String",
+    "c": "UInt64"
+  },
+  "clickbench-q16": {
+    "UserID": "UInt64",
+    "COUNT()": "UInt64"
+  },
+  "clickbench-q17": {
+    "UserID": "UInt64",
+    "SearchPhrase": "String",
+    "COUNT()": "UInt64"
+  },
+  "clickbench-q18": {
+    "UserID": "UInt64",
+    "SearchPhrase": "String",
+    "COUNT()": "UInt64"
+  },
+  "clickbench-q19": {
+    "UserID": "UInt64",
+    "m": "UInt8",
+    "SearchPhrase": "String",
+    "COUNT()": "UInt64"
+  },
+  "clickbench-q20": {
+    "UserID": "UInt64"
+  },
+  "clickbench-q21": {
+    "COUNT()": "UInt64"
+  },
+  "clickbench-q22": {
+    "SearchPhrase": "String",
+    "MIN(URL)": "String",
+    "c": "UInt64"
+  },
+  "clickbench-q23": {
+    "SearchPhrase": "String",
+    "MIN(URL)": "String",
+    "MIN(Title)": "String",
+    "c": "UInt64",
+    "COUNTDistinct(UserID)": "UInt64"
+  },
+  "clickbench-q24": {
+    "UserID": "UInt64",
+    "RegionID": "UInt32",
+    "AdvEngineID": "Int32",
+    "ResolutionWidth": "UInt16",
+    "SearchPhrase": "String",
+    "EventDate": "Date",
+    "MobilePhoneModel": "String",
+    "MobilePhone": "UInt8",
+    "SearchEngineID": "UInt16",
+    "EventTime": "DateTime",
+    "URL": "String",
+    "Title": "String",
+    "CounterID": "UInt32",
+    "Referer": "String",
+    "ClientIP": "UInt32",
+    "IsRefresh": "UInt8",
+    "WatchID": "UInt64",
+    "DontCountHits": "UInt8",
+    "IsLink": "UInt8",
+    "IsDownload": "UInt8",
+    "TraficSourceID": "Int8",
+    "URLHash": "UInt64",
+    "RefererHash": "UInt64",
+    "WindowClientWidth": "UInt16",
+    "WindowClientHeight": "UInt16"
+  },
+  "clickbench-q25": {
+    "SearchPhrase": "String"
+  },
+  "clickbench-q26": {
+    "SearchPhrase": "String"
+  },
+  "clickbench-q27": {
+    "SearchPhrase": "String"
+  },
+  "clickbench-q28": {
+    "CounterID": "UInt32",
+    "l": "Float64",
+    "c": "UInt64"
+  },
+  "clickbench-q29": {
+    "k": "String",
+    "l": "Float64",
+    "c": "UInt64",
+    "MIN(Referer)": "String"
+  },
+  "clickbench-q30": {
+    "SUM(ResolutionWidth)": "UInt64",
+    "SUM(plus(ResolutionWidth, 1))": "UInt64",
+    "SUM(plus(ResolutionWidth, 2))": "UInt64",
+    "SUM(plus(ResolutionWidth, 3))": "UInt64",
+    "SUM(plus(ResolutionWidth, 4))": "UInt64",
+    "SUM(plus(ResolutionWidth, 5))": "UInt64",
+    "SUM(plus(ResolutionWidth, 6))": "UInt64",
+    "SUM(plus(ResolutionWidth, 7))": "UInt64",
+    "SUM(plus(ResolutionWidth, 8))": "UInt64",
+    "SUM(plus(ResolutionWidth, 9))": "UInt64",
+    "SUM(plus(ResolutionWidth, 10))": "UInt64",
+    "SUM(plus(ResolutionWidth, 11))": "UInt64",
+    "SUM(plus(ResolutionWidth, 12))": "UInt64",
+    "SUM(plus(ResolutionWidth, 13))": "UInt64",
+    "SUM(plus(ResolutionWidth, 14))": "UInt64",
+    "SUM(plus(ResolutionWidth, 15))": "UInt64",
+    "SUM(plus(ResolutionWidth, 16))": "UInt64",
+    "SUM(plus(ResolutionWidth, 17))": "UInt64",
+    "SUM(plus(ResolutionWidth, 18))": "UInt64",
+    "SUM(plus(ResolutionWidth, 19))": "UInt64",
+    "SUM(plus(ResolutionWidth, 20))": "UInt64",
+    "SUM(plus(ResolutionWidth, 21))": "UInt64",
+    "SUM(plus(ResolutionWidth, 22))": "UInt64",
+    "SUM(plus(ResolutionWidth, 23))": "UInt64",
+    "SUM(plus(ResolutionWidth, 24))": "UInt64",
+    "SUM(plus(ResolutionWidth, 25))": "UInt64",
+    "SUM(plus(ResolutionWidth, 26))": "UInt64",
+    "SUM(plus(ResolutionWidth, 27))": "UInt64",
+    "SUM(plus(ResolutionWidth, 28))": "UInt64",
+    "SUM(plus(ResolutionWidth, 29))": "UInt64",
+    "SUM(plus(ResolutionWidth, 30))": "UInt64",
+    "SUM(plus(ResolutionWidth, 31))": "UInt64",
+    "SUM(plus(ResolutionWidth, 32))": "UInt64",
+    "SUM(plus(ResolutionWidth, 33))": "UInt64",
+    "SUM(plus(ResolutionWidth, 34))": "UInt64",
+    "SUM(plus(ResolutionWidth, 35))": "UInt64",
+    "SUM(plus(ResolutionWidth, 36))": "UInt64",
+    "SUM(plus(ResolutionWidth, 37))": "UInt64",
+    "SUM(plus(ResolutionWidth, 38))": "UInt64",
+    "SUM(plus(ResolutionWidth, 39))": "UInt64",
+    "SUM(plus(ResolutionWidth, 40))": "UInt64",
+    "SUM(plus(ResolutionWidth, 41))": "UInt64",
+    "SUM(plus(ResolutionWidth, 42))": "UInt64",
+    "SUM(plus(ResolutionWidth, 43))": "UInt64",
+    "SUM(plus(ResolutionWidth, 44))": "UInt64",
+    "SUM(plus(ResolutionWidth, 45))": "UInt64",
+    "SUM(plus(ResolutionWidth, 46))": "UInt64",
+    "SUM(plus(ResolutionWidth, 47))": "UInt64",
+    "SUM(plus(ResolutionWidth, 48))": "UInt64",
+    "SUM(plus(ResolutionWidth, 49))": "UInt64",
+    "SUM(plus(ResolutionWidth, 50))": "UInt64",
+    "SUM(plus(ResolutionWidth, 51))": "UInt64",
+    "SUM(plus(ResolutionWidth, 52))": "UInt64",
+    "SUM(plus(ResolutionWidth, 53))": "UInt64",
+    "SUM(plus(ResolutionWidth, 54))": "UInt64",
+    "SUM(plus(ResolutionWidth, 55))": "UInt64",
+    "SUM(plus(ResolutionWidth, 56))": "UInt64",
+    "SUM(plus(ResolutionWidth, 57))": "UInt64",
+    "SUM(plus(ResolutionWidth, 58))": "UInt64",
+    "SUM(plus(ResolutionWidth, 59))": "UInt64",
+    "SUM(plus(ResolutionWidth, 60))": "UInt64",
+    "SUM(plus(ResolutionWidth, 61))": "UInt64",
+    "SUM(plus(ResolutionWidth, 62))": "UInt64",
+    "SUM(plus(ResolutionWidth, 63))": "UInt64",
+    "SUM(plus(ResolutionWidth, 64))": "UInt64",
+    "SUM(plus(ResolutionWidth, 65))": "UInt64",
+    "SUM(plus(ResolutionWidth, 66))": "UInt64",
+    "SUM(plus(ResolutionWidth, 67))": "UInt64",
+    "SUM(plus(ResolutionWidth, 68))": "UInt64",
+    "SUM(plus(ResolutionWidth, 69))": "UInt64",
+    "SUM(plus(ResolutionWidth, 70))": "UInt64",
+    "SUM(plus(ResolutionWidth, 71))": "UInt64",
+    "SUM(plus(ResolutionWidth, 72))": "UInt64",
+    "SUM(plus(ResolutionWidth, 73))": "UInt64",
+    "SUM(plus(ResolutionWidth, 74))": "UInt64",
+    "SUM(plus(ResolutionWidth, 75))": "UInt64",
+    "SUM(plus(ResolutionWidth, 76))": "UInt64",
+    "SUM(plus(ResolutionWidth, 77))": "UInt64",
+    "SUM(plus(ResolutionWidth, 78))": "UInt64",
+    "SUM(plus(ResolutionWidth, 79))": "UInt64",
+    "SUM(plus(ResolutionWidth, 80))": "UInt64",
+    "SUM(plus(ResolutionWidth, 81))": "UInt64",
+    "SUM(plus(ResolutionWidth, 82))": "UInt64",
+    "SUM(plus(ResolutionWidth, 83))": "UInt64",
+    "SUM(plus(ResolutionWidth, 84))": "UInt64",
+    "SUM(plus(ResolutionWidth, 85))": "UInt64",
+    "SUM(plus(ResolutionWidth, 86))": "UInt64",
+    "SUM(plus(ResolutionWidth, 87))": "UInt64",
+    "SUM(plus(ResolutionWidth, 88))": "UInt64",
+    "SUM(plus(ResolutionWidth, 89))": "UInt64"
+  },
+  "clickbench-q31": {
+    "SearchEngineID": "UInt16",
+    "ClientIP": "UInt32",
+    "c": "UInt64",
+    "SUM(IsRefresh)": "UInt64",
+    "AVG(ResolutionWidth)": "Float64"
+  },
+  "clickbench-q32": {
+    "WatchID": "UInt64",
+    "ClientIP": "UInt32",
+    "c": "UInt64",
+    "SUM(IsRefresh)": "UInt64",
+    "AVG(ResolutionWidth)": "Float64"
+  },
+  "clickbench-q33": {
+    "WatchID": "UInt64",
+    "ClientIP": "UInt32",
+    "c": "UInt64",
+    "SUM(IsRefresh)": "UInt64",
+    "AVG(ResolutionWidth)": "Float64"
+  },
+  "clickbench-q34": {
+    "URL": "String",
+    "c": "UInt64"
+  },
+  "clickbench-q35": {
+    "1": "UInt8",
+    "URL": "String",
+    "c": "UInt64"
+  },
+  "clickbench-q36": {
+    "ClientIP": "UInt32",
+    "minus(ClientIP, 1)": "Int64",
+    "minus(ClientIP, 2)": "Int64",
+    "minus(ClientIP, 3)": "Int64",
+    "c": "UInt64"
+  },
+  "clickbench-q37": {
+    "URL": "String",
+    "PageViews": "UInt64"
+  },
+  "clickbench-q38": {
+    "Title": "String",
+    "PageViews": "UInt64"
+  },
+  "clickbench-q39": {
+    "URL": "String",
+    "PageViews": "UInt64"
+  },
+  "clickbench-q40": {
+    "TraficSourceID": "Int8",
+    "SearchEngineID": "UInt16",
+    "AdvEngineID": "Int32",
+    "Src": "String",
+    "Dst": "String",
+    "PageViews": "UInt64"
+  },
+  "clickbench-q41": {
+    "URLHash": "UInt64",
+    "EventDate": "Date",
+    "PageViews": "UInt64"
+  },
+  "clickbench-q42": {
+    "WindowClientWidth": "UInt16",
+    "WindowClientHeight": "UInt16",
+    "PageViews": "UInt64"
+  },
+  "clickbench-q43": {
+    "M": "DateTime",
+    "PageViews": "UInt64"
+  },
+  "dashboard-logs": {
+    "timestamp": "DateTime64(9)",
+    "body": "String",
+    "level": "LowCardinality(String)"
+  },
+  "dashboard-time-series": {
+    "time": "DateTime",
+    "series": "LowCardinality(String)",
+    "total": "UInt64"
+  },
+  "dashboard-trace": {
+    "traceID": "String",
+    "operationName": "LowCardinality(String)",
+    "duration": "Float64"
+  },
+  "dashboard-table": {
+    "service": "LowCardinality(String)",
+    "operation": "LowCardinality(String)",
+    "requests": "UInt64"
+  },
+  "dashboard-labels": {
+    "label": "String"
+  },
+  "dashboard-histogram": {
+    "bucket": "UInt64",
+    "frequency": "UInt64"
+  },
+  "observation-page": {
+    "id": "String",
+    "trace_id": "String",
+    "model": "String"
+  },
+  "observation-models": {
+    "model": "String",
+    "calls": "UInt64"
+  },
+  "trace-cost": {
+    "trace_id": "String",
+    "total_cost": "Decimal(38, 6)",
+    "tokens": "UInt64"
+  },
+  "observation-latency": {
+    "id": "String",
+    "latency_ms": "Nullable(Int64)"
+  },
+  "observation-tokens": {
+    "token_type": "String",
+    "tokens": "UInt64"
+  },
+  "observation-ranked": {
+    "trace_id": "String",
+    "id": "String",
+    "cost": "Decimal(18, 6)",
+    "position": "UInt64"
+  },
+  "ping": {
+    "x": "UInt8"
+  },
+  "star": {
+    "id": "UInt64",
+    "name": "String",
+    "ts": "DateTime64(9, 'UTC')",
+    "amount": "Decimal(18, 2)",
+    "tags": "Array(String)",
+    "props": "Map(String, Nullable(UInt64))",
+    "pair": "Tuple(a UInt64, b Nullable(String))",
+    "opt": "Nullable(String)"
+  },
+  "qualified": {
+    "id": "UInt64"
+  },
+  "view": {
+    "id": "UInt64",
+    "name": "String"
+  },
+  "alias": {
+    "day": "Date",
+    "label": "String"
+  },
+  "basic": {
+    "id": "UInt64",
+    "name": "String"
+  },
+  "literal": {
+    "id": "UInt64"
+  },
+  "first-event": {
+    "id": "UInt64"
+  },
+  "distinct": {
+    "name": "String"
+  },
+  "above-id": {
+    "id": "UInt64"
+  },
+  "like": {
+    "id": "UInt64"
+  },
+  "nulls": {
+    "id": "UInt64"
+  },
+  "prewhere": {
+    "id": "UInt64"
+  },
+  "final": {
+    "id": "UInt64"
+  },
+  "union": {
+    "id": "UInt64"
+  },
+  "leftjoin": {
+    "id": "UInt64",
+    "s.name": "Nullable(String)"
+  },
+  "count": {
+    "n": "UInt64"
+  },
+  "noalias": {
+    "count()": "UInt64"
+  },
+  "quoted": {
+    "user.id": "UInt64"
+  },
+  "system": {
+    "name": "String"
+  },
+  "severity-buckets": {
+    "time": "DateTime",
+    "SeverityText": "LowCardinality(String)",
+    "count": "UInt64"
+  },
+  "recent-logs": {
+    "log_time": "DateTime64(9)",
+    "Body": "String"
+  },
+  "service-logs": {
+    "log_time": "DateTime64(9)",
+    "Body": "String"
+  },
+  "container-logs": {
+    "log_time": "DateTime64(9)",
+    "Body": "String"
+  },
+  "token-search": {
+    "log_time": "DateTime64(9)",
+    "Body": "String"
+  },
+  "big": {
+    "name": "String"
+  },
+  "array": {
+    "id": "UInt64"
+  },
+  "bound": {
+    "id": "UInt64"
+  },
+  "identifier": {
+    "id": "UInt64"
+  },
+  "decimal": {
+    "id": "UInt64"
+  },
+  "nullable": {
+    "x": "Nullable(String)"
+  },
+  "timestamp": {
+    "id": "UInt64"
+  },
+  "escape": {
+    "x": "String"
+  },
+  "nested": {
+    "x": "Array(Decimal(9, 2))"
+  },
+  "repeat": {
+    "id": "UInt64"
+  },
+  "session-person": {
+    "session_id": "String",
+    "email": "Nullable(String)"
+  },
+  "session-duration": {
+    "session_id": "String",
+    "seconds": "Int64"
+  },
+  "session-entry": {
+    "session_id": "String",
+    "entry_url": "Nullable(String)",
+    "exit_url": "String"
+  },
+  "session-path": {
+    "session_id": "String",
+    "path": "String",
+    "step": "UInt32"
+  },
+  "session-cohort": {
+    "hour": "DateTime",
+    "visitors": "UInt64",
+    "converted": "UInt64"
+  },
+  "session-state": {
+    "session_id": "String",
+    "person": "Nullable(String)"
+  },
+  "grafana": {
+    "traceID": "String",
+    "serviceName": "LowCardinality(String)",
+    "operationName": "LowCardinality(String)",
+    "startTime": "DateTime64(9)"
+  },
+  "attributes": {
+    "ResourceAttributes": "Map(LowCardinality(String), String)"
+  },
+  "host-attribute": {
+    "host": "String"
+  },
+  "duration": {
+    "ms": "Float64"
+  },
+  "bucket": {
+    "t": "DateTime",
+    "n": "UInt64"
+  },
+  "ipv4": {
+    "ip": "IPv4"
+  },
+  "ip6": {
+    "ip6": "IPv6"
+  },
+  "token": {
+    "token": "FixedString(4)"
+  },
+  "huge": {
+    "huge": "UInt128"
+  },
+  "state": {
+    "state": "Enum8('ok' = 1)"
+  },
+  "obj": {
+    "obj": "JSON"
+  },
+  "dynamic": {
+    "dyn": "Dynamic"
+  },
+  "variant": {
+    "v": "Variant(String, UInt64)"
+  },
+  "nums": {
+    "nums": "LowCardinality(Nullable(String))"
+  },
+  "nestk": {
+    "nest.k": "Array(String)"
+  },
+  "point": {
+    "pt": "Point"
+  },
+  "complex": {
+    "id": "UInt64",
+    "ts": "DateTime64(9, 'UTC')",
+    "amount": "Decimal(18, 2)",
+    "tags": "Array(String)",
+    "props": "Map(String, Nullable(UInt64))",
+    "pair": "Tuple(a UInt64, b Nullable(String))",
+    "opt": "Nullable(String)"
+  },
+  "field": {
+    "pair.a": "UInt64"
+  },
+  "jsonpath": {
+    "obj.user": "Dynamic"
+  },
+  "negative": {
+    "amount": "Decimal(18, 2)"
+  },
+  "ip-as-text": {
+    "ip_text": "String"
+  },
+  "mapkeys": {
+    "keys": "Array(String)"
+  },
+  "literal-text": {
+    "number": "UInt64",
+    "text": "String"
+  },
+  "nullable-wide": {
+    "values": "Array(Nullable(Int128))"
+  },
+  "unsigned-boundary": {
+    "maximum": "UInt256"
+  },
+  "fixed-padding": {
+    "padded": "FixedString(4)"
+  },
+  "empty-contract": {
+    "id": "UInt64",
+    "opt": "Nullable(String)"
+  },
+  "funnel": {
+    "user_id": "UInt64",
+    "step": "UInt8"
+  },
+  "retention": {
+    "cohort": "Date",
+    "users": "UInt64",
+    "retained": "UInt64"
+  },
+  "sessions": {
+    "user_id": "UInt64",
+    "sessions": "UInt64"
+  },
+  "daily-usage": {
+    "day": "Date",
+    "total": "UInt64"
+  },
+  "invoice": {
+    "amount": "Decimal(38, 4)"
+  },
+  "top-consumers": {
+    "consumer": "String",
+    "total": "UInt64",
+    "position": "UInt64"
+  },
+  "error-rate": {
+    "service": "LowCardinality(String)",
+    "error_rate": "Nullable(Float64)"
+  },
+  "latency-percentiles": {
+    "service": "LowCardinality(String)",
+    "latency_ms": "Array(UInt32)"
+  },
+  "slow-traces": {
+    "trace_id": "String",
+    "slowest_ms": "UInt32"
+  },
+  "populated-opaque": {
+    "number": "UInt64",
+    "obj": "JSON",
+    "dyn": "Dynamic",
+    "v": "Variant(String, UInt64)"
+  },
+  "binary-fixed": {
+    "bytes": "FixedString(2)"
+  },
+  "nested-pairs": {
+    "nest.k": "Array(String)",
+    "nest.n": "Array(UInt64)"
+  }
+}

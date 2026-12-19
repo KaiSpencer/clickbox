@@ -66,8 +66,8 @@ The optional contract compares column names and types to the actual binary heade
 
 ## Regression coverage
 
-The [read corpus](../e2e/native/corpus.ts) exercises 94 queries against embedded metadata, TypeScript imports and a disposable server. The live test compares native client JSON with binary collection and streaming, normalizing known representation differences. These fixtures cover a sample of the language. They include the following sources.
+The [native corpus](../e2e/native/corpus.ts) checks individual reads against chDB, TypeScript imports and real servers. The [workload notes](../e2e/native/SOURCES.md) identify the upstream revisions, adaptations and licenses. ClickBench and OpenTelemetry include upstream SQL. The PostHog, Langfuse and Grafana scenarios are independently written reductions of application patterns. Small synthetic seeds exercise query behavior. In particular, the high-offset ClickBench queries test empty results and column metadata.
 
-- [ClickBench Q1–11](https://github.com/ClickHouse/ClickBench/blob/82dea34dd442390dc3c092c5c680113a59236a14/clickhouse/queries.sql) on a reduced hits table.
-- [OpenTelemetry ClickHouse exporter](https://github.com/open-telemetry/opentelemetry-collector-contrib/blob/18dde85a6112974339886466ca9eb9ae9c0597d7/exporter/clickhouseexporter/README.md) log queries and a reduced [trace schema](https://github.com/open-telemetry/opentelemetry-collector-contrib/blob/18dde85a6112974339886466ca9eb9ae9c0597d7/exporter/clickhouseexporter/internal/sqltemplates/traces_table.sql). The trace projection adapts [Grafana's query builder](https://github.com/grafana/clickhouse-datasource/blob/df5f93fae52158ea05da7d83a4ff849cf4b7bdff/src/data/sqlGenerator.ts#L57-L70).
-- Adaptations of the ClickHouse [QUALIFY](https://clickhouse.com/docs/reference/statements/select/qualify), [ARRAY JOIN](https://clickhouse.com/docs/reference/statements/select/array-join) and [sumIf](https://clickhouse.com/docs/guides/clickhouse/examples/aggregate-function-combinators/sumIf) examples.
+The dashboard interval example returns DateTime64(9) on embedded ClickHouse 26.11 and DateTime on servers 26.3 and 26.8. Both map to TypeScript strings. Specify the desired precision explicitly if the wire contract must match across engines.
+
+See [testing](testing.md#native-differential-tests) for the run commands, comparison rules and procedure for adding fixtures.

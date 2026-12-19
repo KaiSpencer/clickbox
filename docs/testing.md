@@ -206,3 +206,22 @@ With `--json`, stdout contains one versioned report, including on failure. For e
 `project` is the config path relative to its project root, or null for standalone projects. Before resolution, mode and project can be null. `checked` counts completed analyses, including rejected statements. Diagnostics are ordered by file, with optional project-relative `file` and `range` fields. Ranges have `start` and exclusive `end` positions with one-based `line` and UTF-16 `column`. Errors without a reliable span apply to the whole file. Codes distinguish syntax (`CB1001`), contract (`CB1002`), database schema (`CB1003`), migration (`CB2001`), input (`CB3001`) and engine (`CB3002`) failures.
 
 CI runs the offline CLI alongside the TypeScript mapper in `nub run check:sql`. Keep the compiler check for application types. The mapper and editor still select live analysis automatically when `CLICKBOX_URL` is set.
+
+## Native differential tests
+
+The [native workload](../e2e/native/SOURCES.md) complements the hand-authored consumer examples. Each read gets a named offline and live test. The compiler integration test creates a temporary project and checks both exported types for every import against a small [independent type mapping](../tests/integration/native-contracts.ts). The live test uses the query factory with compiled bindings and a checked header. It compares Promise and Effect collection and streaming against the official client's JSON response. These tests use UTC and join_use_nulls=1.
+
+Run the normal suite with `nub run test`. For focused work after `nub run build:tools` use the following commands.
+
+```sh
+node_modules/.bin/vitest run packages/analyzer/test/snapshot.integration.test.ts tests/integration/compiler.integration.test.ts
+node_modules/.bin/vitest run --project e2e e2e/native
+CLICKBOX_PROPERTY_SEED=42 CLICKBOX_PROPERTY_RUNS=256 node_modules/.bin/vitest run e2e/native-properties.e2e.test.ts
+```
+
+The PR suite uses a fixed seed and 32 trials per property on 26.8, plus 26.3 for changes affecting native tests or packages. The [weekly and manual matrix](../.github/workflows/native-compatibility.yml) runs the native E2E subset on pinned 26.3 and 26.8 servers with 256 trials per property. To replay a failure use its seed and run count. Reduce the shrunk counterexample to a new permanent case and verify it fails before changing the implementation.
+
+1. Add a block to a [workload file](../e2e/native/workloads) with a unique header such as `-- case session-duration ordered`. Use `unordered` for a multiset and `ties c` to enforce the sequence of the sort column c while permitting equal-key permutations. Prefer a total order. For LIMIT queries keep seeds small enough to avoid ties straddling the cutoff. SQL may span multiple lines and blank lines. For important seed semantics add a [literal example](../e2e/native/expected.ts) to cross-check the native response.
+2. Add independent [column expectations](../e2e/native/columns.json) and [parameter types and values](../e2e/native/bindings.ts). A separate native value handles differences in driver input formats. Review any new type against the intended JS representation. Add explicit expected rows for lossy JSON formats such as non-UTF-8 binary. Never regenerate expectations to clear a failure.
+3. Keep [schema](../e2e/native/schema.sql) and [seed](../e2e/native/seed.sql) statements separated by a semicolon and a blank line. Use synthetic data and record source revisions and adaptations. The nine application examples reuse their original files.
+4. Put writes and mutations in isolated databases. The migration probes check replay and adoption separately. Ingestion covers single and bulk writes, omitted defaults and known rejections for INSERT SELECT FROM, JSONEachRow and parameterized VALUES. The last currently reports a syntax error despite working on the server.
