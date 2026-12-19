@@ -66,9 +66,10 @@ export interface Definition {
   accepts: (value: unknown) => boolean;
   scale?: number;
   zone?: string;
+  acceptsResult?: (value: unknown) => boolean;
 }
 
-function temporal(kind: string, scale: number) {
+function temporal(kind: string, scale: number, result = false) {
   const date = kind === "Date" || kind === "Date32";
   const min =
     kind === "Date" || kind === "DateTime" ? "1970-01-01" : "1900-01-01";
@@ -92,13 +93,26 @@ function temporal(kind: string, scale: number) {
           "Z$",
       );
   return (v: unknown) => {
-    if (typeof v !== "string" || !pattern.test(v) || v < min || v > max)
+    if (
+      typeof v !== "string" ||
+      !pattern.test(v) ||
+      (!result && (v < min || v > max))
+    )
       return false;
     const whole = v.slice(0, date ? 10 : 19);
     const time = Date.parse(date ? whole : whole + "Z");
-    return (
-      Number.isFinite(time) && new Date(time).toISOString().startsWith(whole)
-    );
+    if (
+      !Number.isFinite(time) ||
+      !new Date(time).toISOString().startsWith(whole)
+    )
+      return false;
+    if (!result) return true;
+    // A local 1900-01-01 can be 1899-12-31 UTC. Binary results carry
+    // signed ticks, independent of the calendar limits for text input.
+    const ticks =
+      BigInt(time / 1000) * 10n ** BigInt(scale) +
+      BigInt(scale ? v.slice(20, -1) : 0);
+    return BigInt.asIntN(64, ticks) === ticks;
   };
 }
 
@@ -208,6 +222,7 @@ function parse(source: string): Definition {
           ts: "string",
           sample: "2000-01-01 00:00:00",
           accepts: temporal(kind, scale),
+          acceptsResult: high ? temporal(kind, scale, true) : undefined,
         };
       }
       case "Decimal":
@@ -392,10 +407,13 @@ export function typeOf(name: string) {
   return definition(name).ts;
 }
 // The HTTP client quotes strings inside containers. Bind decimal text as
-// String there, and always parse zoned timestamp inputs as UTC instants.
+// String there, and always parse timestamp inputs as UTC instants.
 export function wireType(type: Definition, container = false): string {
   if (container && type.kind === "Decimal") return "String";
-  if (type.zone && type.zone !== "UTC")
+  if (
+    (type.kind === "DateTime" || type.kind === "DateTime64") &&
+    type.zone !== "UTC"
+  )
     return type.kind === "DateTime"
       ? "DateTime('UTC')"
       : "DateTime64(" + type.scale + ", 'UTC')";

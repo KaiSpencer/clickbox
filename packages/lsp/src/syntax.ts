@@ -6,6 +6,18 @@ import * as Schema from "effect/Schema";
 import type { TextDocument } from "vscode-languageserver-textdocument";
 import type { Position, Range, Location } from "vscode-languageserver/node.js";
 
+export function parameterEnd(
+  tokens: readonly { text: string }[],
+  start: number,
+) {
+  for (let i = start; i < tokens.length; i++) {
+    const token = tokens[i]!.text;
+    if (token === "}") return i;
+    if (token === "{" || token === ";") break;
+  }
+  return -1;
+}
+
 export function byteRange(doc: TextDocument, start: number, end: number) {
   const bytes = Buffer.from(doc.getText());
   const position = (at: number) =>
@@ -225,9 +237,7 @@ export const cursorScope = Effect.fn("SQL.cursorScope")(function* (
     previous?.text === "{" &&
     tokens[i + 1]?.text === ":"
   ) {
-    const close = tokens.findIndex(
-      (token, index) => index >= i + 2 && token.text === "}",
-    );
+    const close = parameterEnd(tokens, i + 2);
     const type =
       close > i + 2
         ? bytes.toString("utf8", tokens[i + 2]!.begin, tokens[close - 1]!.end)

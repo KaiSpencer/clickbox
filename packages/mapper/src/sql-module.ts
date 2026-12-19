@@ -13,5 +13,5 @@ export function sqlModule(path: string | URL) {
     );
   const { text, params, bindings } = inspectQuery(sql, result.ast);
   const factory = bindings ? "command" : "query";
-  return `import { ${factory} } from "clickbox"; export default ${factory}(${JSON.stringify(text)}, Object.fromEntries(${JSON.stringify(Object.entries(params))}));`;
+  return `import { ${factory} } from "clickbox"; export default ${factory}(${JSON.stringify({ compiled: text })}, Object.fromEntries(${JSON.stringify(Object.entries(params))}));`;
 }

@@ -43,7 +43,7 @@ The [compatibility query](../e2e/queries/types.sql) and [examples](../e2e/compat
 
 ## Precision and time zones
 
-Use a UTC server and session for unqualified timestamps, as in the [compatibility profile](testing.md#compatibility-suite). Explicit UTC parameters are supported. Named time zones also accept and return UTC instants. Clickbox binds the input in UTC and casts to the declared zone, preserving both occurrences of a repeated local time during daylight saving changes. DateTime64 supports scales 0–9 and defaults to 3. Clickbox uses whole seconds and an independent fractional part so pre-epoch instants retain their precision.
+SQL imports bind timestamps in UTC even when the session uses another zone. ClickHouse may report an unqualified timestamp projected from a parameter with an explicit UTC zone. Clickbox binds the input in UTC and casts to the declared zone, preserving both occurrences of a repeated local time during daylight saving changes. DateTime64 supports scales 0–9 and defaults to 3. Clickbox uses whole seconds and an independent fractional part so pre-epoch instants retain their precision.
 
 Date spans 1970-01-01 through 2149-06-06. Date32 spans 1900-01-01 through 2299-12-31. DateTime spans the unsigned 32-bit Unix seconds range. DateTime64 starts in 1900 and runs through 2299, with scale 9 ending at 2262-04-11T23:47:16.854775807Z.
 
@@ -51,7 +51,7 @@ Decimal precision ranges from 1 to 76, with scale from zero through precision. W
 
 ## Limits
 
-- For Decimal inside Array, Tuple or Map, SQL imports bind the decimal leaves as strings and use a native CAST to the declared type. For example, `{prices:Array(Decimal(18, 2))}` becomes `CAST({prices:Array(String)} AS Array(Decimal(18, 2)))`. The imported query’s `.sql` shows the executable SQL. Its `.params` retains the declared types. The low-level query and command factories expect already compiled SQL.
+- For Decimal inside Array, Tuple or Map, SQL imports bind the decimal leaves as strings and use a native CAST to the declared type. For example, `{prices:Array(Decimal(18, 2))}` becomes `CAST({prices:Array(String)} AS Array(Decimal(18, 2)))`. The imported query’s `.sql` shows the executable SQL. Its `.params` retains the declared types. The low-level query and command factories reject raw statements whose declared parameters need these conversions. Use a SQL import for those statements.
 - Use Array(Nullable(T)) for optional elements. Nullable cannot surround a container, another Nullable or LowCardinality. Types can be nested up to 32 levels.
 - The analyzer rejects unsupported bindings before execution. INSERT columns must match the complete declared type, including wrappers, tuple names and time zone. Whitespace and equivalent Decimal aliases are normalized.
 - Runtime reads use RowBinaryWithNamesAndTypes. JSON objects cannot preserve duplicate map keys. Embedded tests project ordered key-value pairs and exact decimal text before parsing JSON. Live tests verify the original binary rows.

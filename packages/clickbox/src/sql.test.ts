@@ -248,3 +248,18 @@ test("reports the invalid nested field before dispatch without exposing its valu
   });
   expect(exec).not.toHaveBeenCalled();
 });
+
+test("raw factories reject bindings that require compiler casts", () => {
+  for (const t of [
+    "DateTime",
+    "DateTime64(9)",
+    "DateTime('Asia/Tokyo')",
+    "Array(Decimal(38,9))",
+  ]) {
+    const sql = "SELECT {x:" + t + "} AS x /* {x:DateTime('UTC')} */";
+    expect(() => query(sql, { x: t })).toThrow("requires compiled SQL");
+    expect(() => command("INSERT INTO t " + sql, { x: t })).toThrow(
+      "requires compiled SQL",
+    );
+  }
+});

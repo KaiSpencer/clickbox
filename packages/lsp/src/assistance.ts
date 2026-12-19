@@ -19,7 +19,7 @@ import {
   type Range,
   type InlayHint,
 } from "vscode-languageserver/node.js";
-import { byteRange } from "./syntax.ts";
+import { parameterEnd, byteRange } from "./syntax.ts";
 import { inspect, type Snapshot } from "./sql.ts";
 
 function span(doc: TextDocument, t: EditorToken) {
@@ -150,7 +150,7 @@ export const parameterCompletion = Effect.fn("SQL.parameterCompletion")(
     const key = column.text.replace(/_([a-z])/g, (_, letter: string) =>
       letter.toUpperCase(),
     );
-    const label = key + ":" + type + "}";
+    const label = key + ":" + definition(type).sql + "}";
     return {
       label,
       kind: CompletionItemKind.Variable,
@@ -175,10 +175,8 @@ export const warnings = Effect.fn("SQL.warnings")(function* (
   const results: Warning[] = [];
   for (const [i, t] of tokens.entries()) {
     if (t.text !== "{" || tokens[i + 2]?.text !== ":") continue;
-    const close = tokens.findIndex(
-      (token, index) => index > i + 3 && token.text === "}",
-    );
-    if (close < 0) continue;
+    const close = parameterEnd(tokens, i + 3);
+    if (close <= i + 3) continue;
     const column =
       tokens[i - 1]?.text === "="
         ? tokens[i - 2]
@@ -190,15 +188,31 @@ export const warnings = Effect.fn("SQL.warnings")(function* (
     const type = tokens[i + 3];
     if (!column?.word || !type?.word) continue;
     const ref = yield* inspect(doc, span(doc, column).start, snapshot);
-    const expected = ref?.current?.type;
+    const columnType = ref?.current?.type;
     const range = byteRange(doc, type.begin, tokens[close - 1]!.end);
     const actual = doc.getText(range);
-    if (
-      !expected ||
-      !supported(expected) ||
-      (supported(actual) && definition(expected).sql === definition(actual).sql)
-    )
-      continue;
+    if (!columnType || !supported(columnType)) continue;
+    const expected = definition(columnType).sql;
+    let replacement = expected;
+    if (supported(actual)) {
+      const wrappers = (name: string) => {
+        let type = definition(name);
+        const outer: string[] = [];
+        while (type.kind === "Nullable" || type.kind === "LowCardinality") {
+          outer.push(type.kind);
+          type = type.children[0]!;
+        }
+        return { outer, inner: type.sql };
+      };
+      const target = wrappers(expected),
+        input = wrappers(actual);
+      if (target.inner === input.inner) continue;
+      replacement = input.outer.reduceRight(
+        (inner, wrapper) => wrapper + "(" + inner + ")",
+        target.inner,
+      );
+      if (!supported(replacement)) continue;
+    }
     results.push({
       diagnostic: {
         source: "clickbox",
@@ -215,9 +229,9 @@ export const warnings = Effect.fn("SQL.warnings")(function* (
       },
       fix: action(
         doc,
-        "Use " + expected + " for " + tokens[i + 1]!.text,
+        "Use " + replacement + " for " + tokens[i + 1]!.text,
         range,
-        expected,
+        replacement,
       ),
     });
   }

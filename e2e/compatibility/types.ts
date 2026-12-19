@@ -49,9 +49,10 @@ export const expanded = {
     "SELECT * REPLACE (tuple(cost.1,toString(cost.2)) AS cost, arrayMap(x -> toString(x), prices) AS prices, arrayMap(x -> toUnixTimestamp64Nano(x),instants) AS instants, toString(amount) AS amount, arrayZip(mapKeys(counts), mapValues(counts)) AS counts) FROM (" +
     sql +
     ")",
-  binaryColumns: Object.entries(fields),
+  binaryColumns: Object.entries({ ...fields, created: "DateTime('UTC')" }),
   columns: Object.entries({
     ...fields,
+    created: "DateTime('UTC')",
     point: "Tuple(\n    x Int32,\n    y Int32)",
   }),
   examples: [

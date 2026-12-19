@@ -1,6 +1,8 @@
+import { createClient } from "@clickhouse/client";
+import { ClickHouse } from "@clickbox/effect";
 import { compileBindings } from "@clickbox/analyzer/query";
 import { expect } from "@effect/vitest";
-import { Effect } from "effect";
+import { Effect, Schema } from "effect";
 import { AnalysisEngine, Database } from "@clickbox/core";
 import { analyze } from "@clickbox/analyzer";
 import { command, query } from "clickbox";
@@ -8,6 +10,51 @@ import { fields, row } from "./compatibility/types.ts";
 import { database, serverTests } from "./server.ts";
 
 serverTests("Native types", (it) => {
+  it.effect(
+    "preserves UTC instants in a Tokyo session and validates nonfinite tuple results",
+    () =>
+      Effect.gen(function* () {
+        const { url } = yield* database;
+        const client = yield* Effect.acquireRelease(
+          Effect.sync(() =>
+            createClient({
+              url,
+              clickhouse_settings: { session_timezone: "Asia/Tokyo" },
+            }),
+          ),
+          (c) => Effect.promise(() => c.close()),
+        );
+        const params = {
+          plain: "DateTime",
+          precise: "DateTime64(9)",
+          named: "DateTime('Asia/Tokyo')",
+        };
+        const sql =
+          "SELECT {plain:DateTime} AS plain,{precise:DateTime64(9)} AS precise,{named:DateTime('Asia/Tokyo')} AS named,toDateTime64('1900-01-01 00:00:00',3,'Asia/Tokyo') AS earliest,CAST((toFloat64('nan'),toFloat32('inf')) AS Tuple(value Float64, other Float32)) AS floats";
+        const q = query({ compiled: compileBindings(sql, params) }, params);
+        const input = {
+          plain: row.created,
+          precise: row.received,
+          named: row.created,
+        };
+        const [result] = yield* Effect.promise(() => q.run(client, input));
+        expect(result).toEqual({
+          ...input,
+          earliest: "1899-12-31T15:00:00.000Z",
+          floats: { value: NaN, other: Infinity },
+        });
+        const { Row } = yield* Effect.flatMap(ClickHouse, (db) =>
+          db.describe(q),
+        ).pipe(Effect.provide(ClickHouse.layer(client)));
+        expect(Schema.is(Row)(result)).toBe(true);
+        expect(
+          Schema.is(Row)({
+            ...result,
+            floats: { value: NaN, other: Infinity, extra: 1 },
+          }),
+        ).toBe(false);
+      }),
+  );
   it.effect(
     "checks INSERT metadata and reads back duplicate keys and exact values",
     () =>
@@ -30,7 +77,7 @@ serverTests("Native types", (it) => {
           analyze(sql).pipe(Effect.provideService(AnalysisEngine, target)),
         ).pipe(Effect.provide(db));
         const insert = command(
-          compileBindings(sql, metadata.params),
+          { compiled: compileBindings(sql, metadata.params) },
           metadata.params,
         );
         const select = query("SELECT * FROM native_types ORDER BY active", {});

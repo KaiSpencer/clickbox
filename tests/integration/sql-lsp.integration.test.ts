@@ -209,7 +209,12 @@ test("clickbox lsp serves cursor-aware SQL against a changing offline project", 
         "SELECT id FROM events WHERE workspace_id = {key:Nullable(UInt|32)}",
       )
     )[0]?.edit.documentChanges[0]?.edits[0];
-    expect(nestedFix?.newText).toBe("UInt64");
+    expect(nestedFix?.newText).toBe("Nullable(UInt64)");
+    expect(
+      await actions(
+        "SELECT id FROM events WHERE workspace_id = {key:Nullable(UInt|64)}",
+      ),
+    ).toEqual([]);
     expect(
       nestedFix!.range.end.character - nestedFix!.range.start.character,
     ).toBe("Nullable(UInt32)".length);

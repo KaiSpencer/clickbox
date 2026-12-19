@@ -29,11 +29,20 @@ function schemaFor(type: Definition, output: boolean): Schema.Schema<unknown> {
       return Schema.Array(Schema.Tuple([first, children[1]!]));
     case "Tuple":
       return type.names.length
-        ? Schema.Struct(
-            Object.fromEntries(
-              type.names.map((name, i) => [name, children[i]!]),
+        ? Schema.StructWithRest(
+            Schema.Struct(
+              Object.fromEntries(
+                type.names.map((name, i) => [name, children[i]!]),
+              ),
             ),
-          ).check(Schema.makeFilter(type.accepts))
+            [Schema.Record(Schema.String, Schema.Unknown)],
+          ).check(
+            Schema.makeFilter(
+              (value) =>
+                Object.keys(value).length === type.names.length &&
+                type.names.every((name) => Object.hasOwn(value, name)),
+            ),
+          )
         : Schema.Tuple(children);
   }
   // Binary results can include NaN and infinities, e.g. avg over no rows.
@@ -49,6 +58,7 @@ function schemaFor(type: Definition, output: boolean): Schema.Schema<unknown> {
           : Schema.Number;
   return (base as Schema.Schema<unknown>).check(
     Schema.makeFilter((value) => {
+      if (output && type.acceptsResult) return type.acceptsResult(value);
       if (!type.accepts(value)) return false;
       if (output && type.kind === "UUID")
         return String(value) === String(value).toLowerCase();

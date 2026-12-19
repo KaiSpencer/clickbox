@@ -5,12 +5,14 @@ import {
   descriptionRequest,
   definition,
   validNames,
+  wireType,
   type Fields,
   type Value,
 } from "./sql.ts";
 
 import {
   DatabaseRejected,
+  UnsupportedType,
   MalformedResponse,
   TransportError,
   isQueryError,
@@ -55,10 +57,29 @@ export interface Command<P> {
   ): Promise<void>;
 }
 
+// SQL imports carry the analyzer's executable statement. Raw SQL has no
+// verified parameter spans and cannot safely opt into transport conversions.
+type Statement = string | { readonly compiled: string };
+function statementText(statement: Statement, fields: Fields) {
+  if (typeof statement !== "string") return statement.compiled;
+  for (const [key, name] of Object.entries(fields)) {
+    const type = definition(name);
+    if (wireType(type) !== type.sql)
+      throw new UnsupportedType(
+        "Parameter " +
+          key +
+          " requires compiled SQL. Use a .sql import for " +
+          name,
+      );
+  }
+  return statement;
+}
+
 export function command(
-  sql: string,
+  statement: Statement,
   fields: Fields,
 ): Command<Record<string, Value>> {
+  const sql = statementText(statement, fields);
   const { params, bind } = parameters(fields);
   return {
     sql,
@@ -79,9 +100,10 @@ export function command(
 }
 
 export function query(
-  sql: string,
+  statement: Statement,
   fields: Fields,
 ): Query<Record<string, Value>, Record<string, Value>> {
+  const sql = statementText(statement, fields);
   const { params, bind } = parameters(fields);
   async function* stream(
     client: ClickHouseClient,
