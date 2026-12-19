@@ -105,7 +105,7 @@ Using [Effect](../e2e/consumer.ts)? Make the same call with `yield* db.execute(i
 
 ## Reproducing CI
 
-GitHub Actions runs three jobs in parallel on pull requests and pushes to `main`. The [required `CI` check](https://github.com/KaiSpencer/clickbox/rules/29905818) passes only when checks, unit and integration tests, and ClickHouse E2E tests all succeed.
+GitHub Actions runs three jobs in parallel on pull requests only. The [required `CI` check](https://github.com/KaiSpencer/clickbox/rules/29905818) passes only when checks, unit and integration tests, and ClickHouse E2E tests all succeed.
 
 To reproduce a failed step, use Node 24 with `CLICKBOX_URL` and `CLICKBOX_E2E_URL` unset. Run `nub install --frozen-lockfile`, then run the command shown in the failed step. CI uses Ubuntu ARM64 because the Linux x64 chDB binary exceeds Nub 0.11.4’s 512 MiB extraction limit.
 

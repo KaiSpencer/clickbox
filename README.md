@@ -3,7 +3,7 @@
 <p align="center">The ClickHouse toolbox I always wanted.</p>
 
 <p align="center">
-  <a href="https://github.com/KaiSpencer/clickbox/actions/workflows/ci.yml"><img src="https://github.com/KaiSpencer/clickbox/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI" /></a>
+  <a href="https://github.com/KaiSpencer/clickbox/actions/workflows/ci.yml"><img src="https://github.com/KaiSpencer/clickbox/actions/workflows/ci.yml/badge.svg?event=pull_request" alt="CI" /></a>
 </p>
 
 <p align="center">
