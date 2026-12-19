@@ -1,5 +1,8 @@
 name: Stage npm release
 on:
+  push:
+    branches: [main]
+    paths: [packages/clickbox/package.json, packages/cli/package.json]
   workflow_dispatch:
     inputs:
       version:
@@ -12,15 +15,54 @@ on:
         options: [all, clickbox, "clickbox-cli"]
 permissions:
   contents: read
-concurrency:
-  group: npm-stage
-  cancel-in-progress: false
 jobs:
   verify:
     if: github.ref == 'refs/heads/main'
-    uses: ./.github/workflows/ci.yml
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: nubjs/setup-nub@8c7bade1432a9acf9a7ad169aa7288713d046161
+        with:
+          nub-version: "0.11.4"
+          node-version: "24"
+          cache: true
+      - id: diff
+        if: github.event_name == 'push'
+        run: node scripts/release-diff.mjs "${{ github.event.before }}"
+      - id: version
+        if: github.event_name == 'workflow_dispatch' || steps.diff.outputs.kind == 'version'
+        env:
+          EXPECTED: ${{ inputs.version }}
+        run: |
+          version=$(node -p 'require("./packages/clickbox/package.json").version')
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$ ]]
+          [[ -z "$EXPECTED" || "$EXPECTED" == "$version" ]]
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - if: steps.version.outputs.version
+        run: nub install --frozen-lockfile
+      - if: steps.version.outputs.version
+        run: nub run check:packages
+      - if: steps.version.outputs.version
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: clickbox-packages
+          if-no-files-found: error
+          path: |
+            dist/packages/*.tgz
+            dist/packages/inventory.json
+
   stage:
     needs: verify
+    if: needs.verify.outputs.version
+    concurrency:
+      group: npm-stage
+      cancel-in-progress: false
     environment: npm-stage
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -42,5 +84,5 @@ jobs:
           path: dist/packages
       - run: node scripts/stage.ts
         env:
-          RELEASE_VERSION: ${{ inputs.version }}
-          RELEASE_PACKAGE: ${{ inputs.package }}
+          RELEASE_VERSION: ${{ needs.verify.outputs.version }}
+          RELEASE_PACKAGE: ${{ inputs.package || 'all' }}

@@ -10,7 +10,12 @@ export default defineConfig({
       },
     },
     projects: [
-      { test: { name: "unit", include: ["packages/*/src/**/*.test.ts"] } },
+      {
+        test: {
+          name: "unit",
+          include: ["packages/*/src/**/*.test.ts", "scripts/*.test.mjs"],
+        },
+      },
       {
         test: {
           name: "integration",
