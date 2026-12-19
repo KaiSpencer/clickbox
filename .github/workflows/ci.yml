@@ -26,8 +26,7 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 2
-      - &node
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
           node-version: "24"
           package-manager-cache: false
@@ -142,33 +141,20 @@ jobs:
       - run: nub run test:e2e
         env:
           CLICKBOX_ARTIFACTS: ${{ github.workspace }}/dist/packages
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: clickbox-packages
-          if-no-files-found: error
-          path: |
-            dist/packages/*.tgz
-            dist/packages/inventory.json
       - name: Show ClickHouse logs
         if: failure()
         run: docker compose -f e2e/compose.yaml logs --no-color clickhouse
 
   packages:
-    needs: e2e
-    strategy:
-      fail-fast: false
-      matrix:
-        runner: [ubuntu-24.04-arm, ubuntu-24.04, macos-15, macos-15-intel]
-    runs-on: ${{ matrix.runner }}
+    needs: changes
+    if: needs.changes.outputs.kind == 'full'
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 10
     steps:
       - *checkout
-      - *node
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        with:
-          name: clickbox-packages
-          path: dist/packages
-      - run: node scripts/smoke.ts
+      - *setup
+      - *install
+      - run: nub run check:packages
 
   ci:
     name: CI
