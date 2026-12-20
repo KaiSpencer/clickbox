@@ -187,7 +187,7 @@ Run `nub run bench:memory` for the local fixture. For the same schema on a dispo
 
 ## Standalone SQL validation
 
-Run `clickbox check [-p <directory-or-tsconfig>] [--offline | --live] [--json] [paths...]` once per project. For example, from this checkout run `nub run clickbox check -p e2e --json`. Run `nub run build:tools` first after editing the CLI.
+Run `npx clickbox check [-p <directory-or-tsconfig>] [--offline | --live] [--json] [paths...]` once per project. For example, from this checkout run `nub run clickbox check -p e2e --json`. Run `nub run build:tools` first after editing the CLI.
 
 - **Offline** is the default, even with `CLICKBOX_URL` set. Use only trusted workspaces. Clickbox validates and replays the supported migrations and literal seeds once in disposable chDB, switches to read-only access and checks each application statement with the mapper's analyzer. No journal is written to a live database.
 - **Live** requires `--live` and `CLICKBOX_URL`. Use a restricted development account. This checks the current database through metadata reads and skips migration replay. Application statements are never executed to infer their types.

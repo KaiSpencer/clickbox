@@ -2,8 +2,12 @@
 
 <p align="center">The ClickHouse toolbox I always wanted.</p>
 
+<p align="center">Type-safe SQL, declarative schemas and resumable backfills for ClickHouse.</p>
+
 <p align="center">
-  <a href="https://github.com/KaiSpencer/clickbox/actions/workflows/ci.yml"><img src="https://github.com/KaiSpencer/clickbox/actions/workflows/ci.yml/badge.svg?event=pull_request" alt="CI" /></a>
+  <a href="https://clickbox-docs-poc.vercel.app/">Website</a> ·
+  <a href="https://clickbox-docs-poc.vercel.app/docs/">Documentation</a> ·
+  <a href="https://clickbox-docs-poc.vercel.app/playground/"><strong>Try the playground ↗</strong></a>
 </p>
 
 <p align="center">
@@ -12,44 +16,42 @@
 
 ## Features
 
-- [**Typed SQL imports**](docs/editor.md) — Import `.sql` files directly. The TypeScript content mapper infers parameters and result rows in memory, with no code generation or build step.
-- [**ClickHouse types**](docs/types.md) — Keep Decimal and DateTime64 precision, infer nested tuples and arrays, and preserve duplicate map keys.
-- [**Bulk inserts**](docs/types.md#bulk-inserts) — Infer rows from an INSERT column list and send a validated batch in one request after the first schema lookup.
-- [**SQL migrations**](docs/migrations.md#try-the-current-poc) — [Adopt an existing database](docs/migrations.md#adopt-an-existing-database) or [generate migrations](docs/migrations.md#generate-and-review-changes) from SQL definitions. Preview changes with `clickbox migrate plan` before applying them.
-- [**Materialized view backfills**](docs/backfills.md#run-a-bounded-backfill) — Process historical rows in batches, resume paused jobs and verify results before the next migration.
-- [**Query checks**](docs/testing.md#standalone-sql-validation) — Run `clickbox check` locally or in CI. It replays migrations in chDB to validate queries without a running ClickHouse server.
-- [**Editor support**](docs/editor.md#optional-sql-language-server) — Jump from TypeScript properties to SQL aliases. The VS Code extension adds SQL completions, type hints and links to migrations.
-- [**Query execution**](e2e/promise.ts) — Run queries, stream rows and execute writes with `@clickhouse/client`. An [Effect adapter](e2e/consumer.ts) is also available.
+### TypeScript IntelliSense without a build step
 
-## Get started
+Import `.sql` files directly. Clickbox infers parameters and result types without code generation. Rename a column in SQL and TypeScript flags callers that still use the old name.
 
-Check a folder of queries against an existing database with Node 24+ and `CLICKBOX_URL`.
+[Try typed queries ↗](https://clickbox-docs-poc.vercel.app/playground/?demo=queries) · [Set up typed imports](https://clickbox-docs-poc.vercel.app/docs/#imports)
+
+### SQL schemas and migrations
+
+Define your schema in native ClickHouse SQL. Adopt an existing database, generate migrations and preview changes before applying them.
+
+[Try a migration ↗](https://clickbox-docs-poc.vercel.app/playground/?demo=migrations) · [Read the migration guide](https://clickbox-docs-poc.vercel.app/docs/#migrations)
+
+### Materialized views and backfills
+
+Backfill historical rows in batches, resume interrupted jobs and verify the results before your next migration.
+
+[Try a backfill ↗](https://clickbox-docs-poc.vercel.app/playground/?demo=backfills) · [Read the backfill guide](https://clickbox-docs-poc.vercel.app/docs/#backfills)
+
+### Also included
+
+- [ClickHouse type mappings](https://clickbox-docs-poc.vercel.app/docs/#types) that preserve Decimal and DateTime64 precision
+- [Type-safe bulk inserts](https://clickbox-docs-poc.vercel.app/docs/#inserts)
+- [Offline query checks with embedded chDB](https://clickbox-docs-poc.vercel.app/docs/#checks)
+- [VS Code extension and SQL language server](https://clickbox-docs-poc.vercel.app/docs/#editor)
+- [Promise and Effect clients](https://clickbox-docs-poc.vercel.app/docs/#clients)
+
+## Getting started
+
+For typed SQL imports in a Node.js 24+ project, install the client and development tools.
 
 ```sh
-npm install -D clickbox-cli
-npx clickbox check --live queries
+npm install clickbox @clickhouse/client@1.26.0
+npm install -D clickbox-cli tsrs@7.1.0 @types/node@24
 ```
 
-[Set up typed imports, Effect or offline checks](docs/getting-started.md) · [Test local packages](docs/releasing.md)
-
-## Example
-
-```sql
--- queries/get_events.sql
-SELECT id, name
-FROM events
-WHERE workspace_id = {workspaceId:UInt64}
-ORDER BY id
-```
-
-```ts
-import getEvents from "./queries/get_events.sql";
-
-const rows = await getEvents.run(client, { workspaceId: 42n });
-//    ^? { id: bigint; name: string }[]
-```
-
-[Run the example](docs/testing.md#running-the-example) · [Set up your editor](docs/editor.md#try-it)
+[Configure TypeScript and import your first query](https://clickbox-docs-poc.vercel.app/docs/#imports) or [check queries against an existing database](https://clickbox-docs-poc.vercel.app/docs/#getting-started).
 
 ## Real-world examples
 

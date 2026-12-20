@@ -37,7 +37,7 @@ The key technical risk is agreement between virtual compiler types and real runt
 - Add a join, aggregate expressions, aliases, repeated parameters and nested results. Exercise nullable values and settings that change result types. Unsupported or unsafe statements must yield useful diagnostics.
 - The [single-row INSERT](../e2e/commands/insert-event.sql) works with Promise `execute` and Effect `db.execute`. Evaluate a native `INSERT INTO events (...) FORMAT JSONEachRow` header with a separate request body via `db.insert`. Infer the explicit columns from the target. Test defaults, forbidden columns, row validation and parameter escaping. Never execute the INSERT during analysis.
 - Test String, Bool, UUID, signed and unsigned integers through 64 bits, floats, Decimal, DateTime and DateTime64. Cover Nullable, LowCardinality, Array, Tuple and Map using representative compositions. Test precision loss, overflow, empty collections and nulls. Document restrictions for each wire format. Reject unrepresentable values rather than coercing them.
-- Add `clickbox check` using the same analyzer. Provide minimal setup guidance for the mapper, Node preload and development connection. Keep interactive scaffolding optional.
+- Add `npx clickbox check` using the same analyzer. Provide minimal setup guidance for the mapper, Node preload and development connection. Keep interactive scaffolding optional.
 
 ### 5. Effect integration and packed consumers
 
