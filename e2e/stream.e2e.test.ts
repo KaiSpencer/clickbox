@@ -6,7 +6,7 @@ import { createClient, type WarnLogParams } from "@clickhouse/client";
 import { Deferred, Effect, Fiber, Stream } from "effect";
 import { ClickHouse } from "clickbox/effect";
 import { query } from "clickbox";
-import { connect } from "./server.ts";
+import { baseUrl, connect } from "./server.ts";
 
 it.live(
   "interrupting an Effect stream closes the HTTP response after the first row",
@@ -80,9 +80,7 @@ it.live(
 
 it.live("a mid-stream server error yields only genuine rows", () =>
   Effect.gen(function* () {
-    const client = yield* connect(
-      process.env.CLICKBOX_E2E_URL ?? "http://default:clickbox@127.0.0.1:18123",
-    );
+    const client = yield* connect(baseUrl());
     // Only 25.11+ tags the exception block. Older servers stay unchanged.
     const [probe] = yield* Effect.promise(() =>
       client

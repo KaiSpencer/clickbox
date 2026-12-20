@@ -1,20 +1,127 @@
 import { execFileSync } from "node:child_process";
+import { createClient, type ClickHouseClient } from "@clickhouse/client";
+import { journalColumns } from "@clickbox/migrations/journal";
 
-export default function setup() {
-  if (process.env.CLICKBOX_E2E_URL !== undefined) return;
-  try {
-    execFileSync(
-      "docker",
-      ["compose", "-f", "compose.yaml", "up", "-d", "--wait", "clickhouse"],
-      {
-        cwd: import.meta.dirname,
-        stdio: "inherit",
-      },
-    );
-  } catch (cause) {
+export const serverUrl =
+  "http://default:clickbox@127.0.0.1:" +
+  (process.env.CLICKBOX_E2E_PORT || "18123");
+
+// Test databases carry their UTC creation time so a sweep can read their age.
+export const databaseName = (now = new Date()) =>
+  "cb_" +
+  now.toISOString().replace(/\D/g, "").slice(0, 14) +
+  "_" +
+  crypto.randomUUID().replaceAll("-", "").slice(0, 20);
+const stamped = /^cb_(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})_[0-9a-f]{20}$/;
+const unstamped = "^cb_[0-9a-f]{32}$";
+const maxAge = 24 * 60 * 60 * 1000;
+
+const rows = async <T>(
+  client: ClickHouseClient,
+  query: string,
+  query_params?: Record<string, unknown>,
+) =>
+  (
+    await client.query({ query, query_params, format: "JSONEachRow" })
+  ).json<T>();
+
+// Every test, run and checkout shares these server-wide journals. A table left
+// by an older build keeps its layout because prepare never alters it.
+async function checkJournals(client: ClickHouseClient, managed: boolean) {
+  const reset = managed || process.env.CLICKBOX_E2E_RESET_JOURNAL === "1";
+  const expected = journalColumns.project.map(([name]) => name);
+  const stale: string[] = [];
+  for (const table of ["migrations", "backfills"]) {
+    const found = (
+      await rows<{ name: string }>(
+        client,
+        "SELECT name FROM system.columns WHERE database='clickbox' AND table={table:String} ORDER BY position",
+        { table },
+      )
+    ).map((row) => row.name);
+    if (!found.length || found.join() === expected.join()) continue;
+    const name = "clickbox." + table;
+    if (reset) {
+      await client.command({ query: "DROP TABLE " + name + " SYNC" });
+      console.log(
+        `Reset ${name}: dropped a ${found.length}-column journal from an older build.`,
+      );
+    } else
+      stale.push(
+        `${name} has an outdated layout.\n  found:    ${found.join(", ")}\n  expected: ${expected.join(", ")}`,
+      );
+  }
+  if (stale.length)
     throw new Error(
-      "Start Docker with Compose or set CLICKBOX_E2E_URL to a disposable server.",
-      { cause },
+      stale.join("\n") +
+        "\nSet CLICKBOX_E2E_RESET_JOURNAL=1 to drop the outdated journal tables and their history before the run.",
     );
+}
+
+// Interrupted runs can leak databases. Only sweep the Compose server.
+async function sweepDatabases(client: ClickHouseClient) {
+  const now = Date.now();
+  const old = (
+    await rows<{ name: string }>(
+      client,
+      "SELECT name FROM system.databases WHERE startsWith(name, 'cb_')",
+    )
+  )
+    .map((row) => row.name)
+    .filter((name) => {
+      const parts = stamped.exec(name)?.slice(1).map(Number);
+      if (!parts) return false;
+      const [year, month, day, hour, minute, second] = parts as [
+        number,
+        number,
+        number,
+        number,
+        number,
+        number,
+      ];
+      return (
+        now - Date.UTC(year, month - 1, day, hour, minute, second) > maxAge
+      );
+    });
+  // Older names have no timestamp. An empty one may belong to a run that just
+  // started on an older branch, so only drop databases whose tables are all old.
+  for (const row of await rows<{ database: string }>(
+    client,
+    "SELECT database FROM system.tables WHERE match(database, {pattern:String}) GROUP BY database HAVING max(metadata_modification_time) < now() - INTERVAL 1 DAY",
+    { pattern: unstamped },
+  ))
+    old.push(row.database);
+  for (const name of old)
+    await client.command({
+      query: "DROP DATABASE IF EXISTS " + name + " SYNC",
+    });
+  if (old.length)
+    console.log(`Dropped test databases older than 24 hours: ${old.length}.`);
+}
+
+export default async function setup() {
+  const external = process.env.CLICKBOX_E2E_URL;
+  if (external === undefined)
+    try {
+      execFileSync(
+        "docker",
+        ["compose", "-f", "compose.yaml", "up", "-d", "--wait", "clickhouse"],
+        {
+          cwd: import.meta.dirname,
+          stdio: "inherit",
+        },
+      );
+    } catch (cause) {
+      throw new Error(
+        "Start Docker with Compose or set CLICKBOX_E2E_URL to a disposable server.",
+        { cause },
+      );
+    }
+  const client = createClient({ url: external ?? serverUrl });
+  try {
+    await checkJournals(client, external === undefined);
+    if (external === undefined) await sweepDatabases(client);
+  } finally {
+    await client.close();
   }
 }

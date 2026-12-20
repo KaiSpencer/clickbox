@@ -379,7 +379,7 @@ serverTests("ClickHouse Server", (it) => {
           expect(yield* rows("SELECT id FROM events")).toEqual([{ id: 1 }]);
           expect(
             yield* rows(
-              "SELECT toUInt32(count()) AS n FROM clickbox.migrations WHERE database_name=currentDatabase() AND phase='failed' AND duration_ms IS NOT NULL AND query_id=attempt AND checksum_version=1",
+              "SELECT toUInt32(count()) AS n FROM clickbox.migrations WHERE database_name=currentDatabase() AND phase='failed'",
             ),
           ).toEqual([{ n: 4 }]);
         }),

@@ -14,6 +14,43 @@ export const consistent = " SETTINGS select_sequential_consistency = 1";
 export const JournalName = Context.Reference<string>("clickbox/JournalName", {
   defaultValue: () => "clickbox.migrations",
 });
+// One definition of both journal layouts. Project journals (and backfill
+// journals) lead with the project key; the legacy per-database journal does not.
+const projectKey = [
+  ["project", "UUID"],
+  ["database_name", "String DEFAULT currentDatabase()"],
+] as const;
+const eventColumns = [
+  ["path", "String"],
+  ["digest", "String"],
+  ["attempt", "String"],
+  ["phase", "String"],
+  ["recorded_at", "DateTime64(3) DEFAULT now64(3)"],
+  ["checksum_version", "UInt8 DEFAULT 1"],
+  ["query_id", "String ALIAS attempt"],
+  ["duration_ms", "Nullable(UInt64)"],
+] as const;
+export const journalColumns = {
+  project: [...projectKey, ...eventColumns],
+  legacy: eventColumns,
+} as const;
+export const journalOrder = {
+  project: ["project", "database_name", "path", "attempt"],
+  legacy: ["path", "attempt"],
+} as const;
+export const journalDdl = (
+  table: string,
+  layout: keyof typeof journalColumns,
+) =>
+  "CREATE TABLE IF NOT EXISTS " +
+  table +
+  " (" +
+  journalColumns[layout]
+    .map(([column, type]) => column + " " + type)
+    .join(", ") +
+  ") ENGINE = MergeTree ORDER BY (" +
+  journalOrder[layout].join(",") +
+  ")";
 export const backfillTable = (journal: string) =>
   journal === "clickbox.migrations"
     ? "clickbox.backfills"
@@ -56,17 +93,7 @@ function persistent(project?: string, jobs = false) {
       const journal = yield* name;
       if (project && journal.startsWith("clickbox."))
         yield* db.command("CREATE DATABASE IF NOT EXISTS clickbox");
-      yield* db.command(
-        "CREATE TABLE IF NOT EXISTS " +
-          journal +
-          " (" +
-          (project
-            ? "project UUID, database_name String DEFAULT currentDatabase(), "
-            : "") +
-          "path String, digest String, attempt String, phase String, recorded_at DateTime64(3) DEFAULT now64(3), checksum_version UInt8 DEFAULT 1, query_id String ALIAS attempt, duration_ms Nullable(UInt64)) ENGINE = MergeTree ORDER BY (" +
-          (project ? "project,database_name," : "") +
-          "path,attempt)",
-      );
+      yield* db.command(journalDdl(journal, project ? "project" : "legacy"));
     }),
     append: (event: Event) =>
       Effect.gen(function* () {

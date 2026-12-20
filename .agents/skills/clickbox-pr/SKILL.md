@@ -14,5 +14,6 @@ rerun affected checks. Preserve shared branch history. Verify ancestry again
 and push the updated head before opening the PR.
 
 If the base advances after opening, update the branch again before merging.
-GitHub requires the branch to be current with `main` and the CI check to pass
-for PRs targeting `main`.
+GitHub does not enforce this. The `Require CI on main` ruleset is disabled, so
+confirm that every CI job passed on the current head before merging a PR that
+targets `main`.
