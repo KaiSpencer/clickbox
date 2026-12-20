@@ -5,6 +5,8 @@ services:
     environment:
       CLICKHOUSE_PASSWORD: clickbox
       CLICKHOUSE_DB: clickbox_test
+      # Lets the default account create the per-test users in e2e/server.ts.
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: 1
     # Inline config keeps the service hash independent of the checkout path.
     configs:
       - source: clickbox-reader
