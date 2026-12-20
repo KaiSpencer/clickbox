@@ -48,11 +48,16 @@
     "vitest": "5.1.2",
     "vscode-jsonrpc": "8.2.1"
   },
-  "engines": {
-    "node": ">=24"
+  "devEngines": {
+    "runtime": {
+      "name": "node",
+      "version": ">=24",
+      "onFail": "warn"
+    }
   },
   "allowScripts": {
     "chdb": false,
-    "@clickhouse/wasm-parser@https://codeload.github.com/ClickHouse/clickhouse-parser/tar.gz/f2d427c8ae285cf1607827f0c6a9bfc8333efdb9": true
+    "@clickhouse/wasm-parser@https://codeload.github.com/ClickHouse/clickhouse-parser/tar.gz/f2d427c8ae285cf1607827f0c6a9bfc8333efdb9": true,
+    "esbuild": true
   }
 }
