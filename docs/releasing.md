@@ -55,3 +55,11 @@ For manual recovery dispatch **Stage npm release** from main with the exact vers
 For an interrupted batch, use `npm stage list`, `npm stage view` and `npm stage download` with a maintainer session. Compare downloaded hashes with the original inventory. Select each missing package individually on the same reviewed commit. Stop if the rebuilt inventory differs. A staged version is already occupied. Never reject a stage automatically.
 
 Only after separate approval, a maintainer runs `npm stage approve <stage-id>` with 2FA for each artifact. This publishes immediately. Approve clickbox first, then clickbox-cli. Confirm each registry version, integrity and dist-tag, then repeat the [getting started](getting-started.md) flow in an empty directory using the published tag. For candidates specify the exact candidate version. Record the previous working tags and use a coordinated corrective version for defects.
+
+### Interactive approval
+
+After reviewing the artifacts, run `nub run stages` with a logged-in npm CLI supporting `npm stage` and an unlocked 1Password CLI. The private `@clickbox/dev` workspace uses the npmjs.org registry. Set `CLICKBOX_NPM_ITEM` to the 1Password item ID if the default title `npmjs.com` is ambiguous. Never put a password, token or OTP in that variable.
+
+Use ↑/↓ to move, Space to toggle Yes/No and Enter to review. Check versions and tags carefully, especially older stages tagged `latest`. Choose at most one version per package and tag. Confirm with y to publish immediately. No leaves a stage pending. Piping the output only lists stages.
+
+The command requests an OTP from 1Password before each approval, publishes the library before the CLI and stops on failure. Earlier approvals remain published. Check the registry before retrying.

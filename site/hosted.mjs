@@ -1,15 +1,15 @@
 import { gzipSync } from "node:zlib";
-import { globSync, existsSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { build } from "esbuild";
 import { Resvg } from "@resvg/resvg-js";
 import { readFileSync, writeFileSync, copyFileSync, mkdirSync } from "node:fs";
-import { query } from "./inference.mjs";
+import { demoInput, parserPackage, workerInputs } from "./inputs.mjs";
 const read = (path) => readFileSync(path, "utf8");
 const out = "dist/hosted/";
 mkdirSync(out + "docs", { recursive: true });
-const parser = "../packages/cli/node_modules/@clickhouse/wasm-parser/";
-const parserBinary =
-  "parser-" + JSON.parse(read(parser + "package.json")).version + ".wasm";
+const parser = parserPackage;
+const inputs = workerInputs();
+const { binary, parserBinary } = inputs;
 const analytics = process.env.VERCEL_ENV === "production";
 if (analytics) {
   await build({
@@ -45,52 +45,15 @@ const header = Buffer.from([
 ]);
 header.writeUInt32LE(png.length, 14);
 writeFileSync(out + "favicon.ico", Buffer.concat([header, png]));
-const seed = globSync("../e2e/migrations/*/*.sql")
-  .sort()
-  .map((path) =>
-    read(path).replace(/ENGINE = MergeTree ORDER BY .*/, "ENGINE = Memory"),
-  );
 const engine = "node_modules/chdb-wasm/dist/";
 mkdirSync(out + "engine", { recursive: true });
 copyFileSync(parser + "wasm/parser.wasm", out + "engine/" + parserBinary);
 copyFileSync(engine + "st/chdb.mjs", out + "engine/chdb.mjs");
-const binary =
-  "chdb-" +
-  JSON.parse(read("node_modules/chdb-wasm/package.json")).version +
-  ".bin";
 if (!existsSync(out + "engine/" + binary))
   writeFileSync(
     out + "engine/" + binary,
     gzipSync(readFileSync(engine + "st/chdb.wasm")),
   );
-const contracts = [
-  query,
-  read("../packages/clickbox/src/index.ts").match(
-    /export interface Command[^}]+}/,
-  )[0],
-  read("../packages/clickbox/src/insert.ts").match(
-    /export interface Insert[^}]+}/,
-  )[0],
-].join("\n");
-const lib = [
-  "es5",
-  "es2015.promise",
-  "es2015.iterable",
-  "es2015.symbol",
-  "es2018.asynciterable",
-  "es2020.bigint",
-]
-  .map((name) => read("node_modules/typescript/lib/lib." + name + ".d.ts"))
-  .join("\n");
-const inputs = {
-  seed,
-  binary,
-  parserBinary,
-  lib,
-  query:
-    "type ClickHouseClient=unknown;type Fields=Record<string,string>;" +
-    contracts,
-};
 const options = {
   entryPoints: {
     preload: "preload.js",
@@ -104,27 +67,7 @@ const options = {
   minify: true,
   outdir: out,
   treeShaking: true,
-  plugins: [
-    {
-      name: "demo-input",
-      setup(b) {
-        // The embedded analyzer never opens the Node HTTP driver or serializes HTTP bindings.
-        b.onResolve({ filter: /^\.\/(http|bindings)\.ts$/ }, (args) =>
-          args.kind === "dynamic-import"
-            ? { path: args.path, external: true }
-            : undefined,
-        );
-        b.onResolve({ filter: /worker-input\.js$/ }, () => ({
-          path: "inputs",
-          namespace: "demo",
-        }));
-        b.onLoad({ filter: /.*/, namespace: "demo" }, () => ({
-          loader: "json",
-          contents: JSON.stringify(inputs),
-        }));
-      },
-    },
-  ],
+  plugins: [demoInput(inputs)],
 };
 await build(options);
 await build({
@@ -175,7 +118,7 @@ const examples = [
   "commands/insert-event",
 ].map((file) => read("../e2e/" + file + ".sql").trim());
 examples[0] = examples[0].replace("AS label", "AS label, workspace_id");
-examples.push(examples[0].replace("name AS label", "display_name"));
+examples.push(read("../e2e/queries/observability/slow-traces.sql").trim());
 const { snapshot } = await import("./dist/snapshot.mjs");
 const { default: factory } =
   await import("./node_modules/chdb-wasm/dist/st/chdb.mjs");

@@ -11,7 +11,9 @@
     "./deploy": "./src/deploy.ts",
     "./adopt": "./src/adopt.ts",
     "./source": "./src/source.ts",
-    "./local": "./src/local.ts"
+    "./local": "./src/local.ts",
+    "./changes": "./src/changes.ts",
+    "./validate": "./src/validate.ts"
   },
   "dependencies": {
     "@clickbox/core": "workspace:*",
