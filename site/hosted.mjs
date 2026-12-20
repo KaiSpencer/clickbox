@@ -139,6 +139,12 @@ examples.push(examples[0].replace("name AS label", "display_name"));
 writeFileSync(
   out + "playground/index.html",
   read("dist/playground/index.html")
+    .replace("/* initial SQL */", () =>
+      examples[0]
+        .replaceAll("&", "&amp;")
+        .replaceAll('"', "&quot;")
+        .replaceAll("<", "&lt;"),
+    )
     .replace(/\/\* examples \*\/\s*\[\]/, () =>
       JSON.stringify(examples).replaceAll("<", "\\u003c"),
     )

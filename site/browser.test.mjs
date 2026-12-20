@@ -41,7 +41,23 @@ try {
       assert.deepEqual(actual, [fixture.columns, fixture.params]);
     }
   }
-  let release;
+  const layout = async () => {
+    const sizes = [];
+    for (const width of [320, 375, 768, 1101, 1280]) {
+      await page.setViewportSize({ width, height: 720 });
+      sizes.push(
+        await page
+          .locator(
+            "header, nav, #examples button, #query .toolbar, #query .panes, #query .controls, #query .result, .note",
+          )
+          .evaluateAll((nodes) =>
+            nodes.map((n) => n.getBoundingClientRect().toJSON()),
+          ),
+      );
+    }
+    return sizes;
+  };
+  let release, initialLayout;
   if (!process.env.SITE_URL) {
     loading = new Promise((resolve) => {
       release = resolve;
@@ -51,10 +67,13 @@ try {
   if (release) {
     await page.waitForSelector("#loading .spinner");
     assert.equal(await page.isVisible("#workspace"), false);
+    await page.evaluate(() => document.fonts.ready);
+    initialLayout = await layout();
     release();
   }
   await page.waitForSelector("#loading", { state: "hidden" });
   await page.waitForSelector("#results td");
+  if (initialLayout) assert.deepEqual(await layout(), initialLayout);
   assert.equal(await page.locator("#results tr").count(), 5);
   assert.match(await page.innerText("#results th.highlight"), /label.*string/s);
   assert.match(await page.innerText("#importCode"), /workspaceId: 7n/);

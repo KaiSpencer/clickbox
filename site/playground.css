@@ -689,9 +689,6 @@ td.highlight {
   #typeStatus {
     font-size: 11px;
   }
-  #status.ok {
-    display: none;
-  }
   #query .panes > div:nth-child(2) {
     grid-row: 3;
     grid-column: 1;
@@ -727,59 +724,82 @@ main {
   z-index: 2;
   min-height: 530px;
 }
-.skeleton {
-  display: grid;
-  grid-template-rows: 76px 54px 335px 220px;
-  gap: 17px;
-  opacity: 0.78;
-  mask-image: linear-gradient(black 80%, transparent);
+/* Draw loading placeholders on the actual responsive workspace grid. */
+#workspace[inert]
+  :where(nav button, #examples > *, .toolbar, .panes > div, .result) {
+  position: relative;
 }
-.skNav,
-.skEditor {
-  display: grid;
-  grid-template-columns: repeat(3, 1fr);
-  gap: 1px;
-  overflow: hidden;
-  border-radius: 12px;
-  border: 1px solid #deded7;
-  background: #deded7;
-}
-.skNav i {
+#workspace[inert]
+  :where(nav button, #examples > *, .toolbar, .panes > div, .result)::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  visibility: visible;
+  border-radius: 8px;
   background:
-    radial-gradient(circle at 32px 50%, #dfdfd7 15px, transparent 16px),
-    linear-gradient(#dddeda 0 0) 62px 24px/50% 12px no-repeat,
-    linear-gradient(#e6e6df 0 0) 62px 45px/36% 8px no-repeat,
+    linear-gradient(#dddeda 0 0) 12px center / 65% 10px no-repeat,
+    #f1f1eb;
+}
+#workspace[inert] nav button::after {
+  inset: 0 1px;
+  background:
+    radial-gradient(circle at 26px 50%, #dfdfd7 14px, transparent 15px),
+    linear-gradient(#dddeda 0 0) 50px 40%/48% 12px no-repeat,
+    linear-gradient(#e6e6df 0 0) 50px 68%/32% 8px no-repeat,
     #fff;
 }
-.skTitle {
+#workspace[inert] .toolbar::after {
   background:
-    linear-gradient(#dbdcd5 0 0) left 3px/24% 21px no-repeat,
-    linear-gradient(#e3e3db 0 0) left 37px/42% 12px no-repeat;
+    linear-gradient(#dbdcd5 0 0) left 6px/32% 21px no-repeat,
+    linear-gradient(#e3e3db 0 0) left 44px/64% 12px no-repeat;
 }
-.skEditor {
-  grid-template-columns: 1.12fr 1fr;
-  border: none;
-  background: #535651;
-}
-.skEditor div {
+#workspace[inert] .panes > div::after {
+  border-radius: 0;
   background:
-    linear-gradient(#62655f 0 0) 22px 21px/22% 11px no-repeat,
-    linear-gradient(#454842 0 0) top/100% 52px no-repeat,
-    linear-gradient(#595c56 0 0) 22px 85px/57% 11px no-repeat,
-    linear-gradient(#50534e 0 0) 22px 111px/35% 11px no-repeat,
-    linear-gradient(#595c56 0 0) 22px 137px/68% 11px no-repeat,
-    linear-gradient(#50534e 0 0) 22px 163px/43% 11px no-repeat,
-    linear-gradient(#444741 0 0) bottom/100% 60px no-repeat,
+    linear-gradient(#62655f 0 0) 18px 18px/22% 11px no-repeat,
+    linear-gradient(#454842 0 0) top/100% 46px no-repeat,
+    linear-gradient(#595c56 0 0) 18px 70px/57% 11px no-repeat,
+    linear-gradient(#50534e 0 0) 18px 96px/35% 11px no-repeat,
+    linear-gradient(#595c56 0 0) 18px 122px/68% 11px no-repeat,
+    linear-gradient(#50534e 0 0) 18px 148px/43% 11px no-repeat,
     #353832;
 }
-.skGrid {
-  border: 1px solid var(--line);
-  border-radius: 12px;
+#workspace[inert] .panes .controls::after {
   background:
-    linear-gradient(#eaeae4 0 0) 0 48px/100% 42px no-repeat,
+    linear-gradient(#62655f 0 0) 18px center/32% 14px no-repeat,
+    linear-gradient(#85816a 0 0) right 18px center/22% 34px no-repeat,
+    #444741;
+}
+#workspace[inert] #results:empty {
+  /* Header and four sample rows, including the four inner borders. */
+  min-height: calc(5 * (1.5 * 13px + 20px) + 4px);
+}
+/* Reserve wrapped SQL lines before the editor module arrives. */
+#editor:empty::before {
+  content: attr(data-initial-sql);
+  display: block;
+  padding: 18px;
+  font:
+    13px/1.8 Plex,
+    monospace;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+#editor:empty {
+  min-height: 152px;
+}
+@media (max-width: 830px) {
+  #editor:empty {
+    min-height: 142px;
+  }
+}
+#workspace[inert] .result::after {
+  border: 1px solid var(--line);
+  background:
+    linear-gradient(#eaeae4 0 0) 0 49px/100% 40px no-repeat,
     repeating-linear-gradient(90deg, #deded6 0 19%, transparent 19% 100%) 20px
       18px/33.33% 12px repeat-x,
-    repeating-linear-gradient(#fff 0 43px, #e8e8e0 43px 44px);
+    repeating-linear-gradient(#fff 0 39.5px, #e8e8e0 39.5px 40.5px);
 }
 .loadBox {
   position: absolute;
@@ -826,20 +846,11 @@ main {
     flex-direction: column;
     align-items: flex-start;
   }
-  .skEditor {
-    grid-template-columns: 1fr;
-  }
-  .skEditor div + div {
-    display: none;
-  }
-  .skNav i {
-    background: #edede7;
-  }
-  .skTitle {
-    background-size:
-      50% 20px,
-      72% 12px,
-      18% 36px;
+  #workspace[inert] nav button::after {
+    background:
+      linear-gradient(#dddeda 0 0) 10px 35%/38% 12px no-repeat,
+      linear-gradient(#e6e6df 0 0) 10px 63%/72% 10px no-repeat,
+      #fff;
   }
 }
 #importCode .identifier,
@@ -883,11 +894,15 @@ main {
 nav {
   align-items: stretch;
 }
-#status:empty:before {
-  display: none;
+#status:empty {
+  visibility: hidden;
+}
+#status:empty::after {
+  content: "Ready";
 }
 @media (max-width: 760px) {
-  #status:empty {
+  #status:empty,
+  #status.ok {
     display: none;
   }
 }

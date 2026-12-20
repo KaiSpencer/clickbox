@@ -11,15 +11,6 @@
   </header>
   <main>
     <div id="loading">
-      <div class="skeleton" aria-hidden="true">
-        <div class="skNav"><i></i><i></i><i></i></div>
-        <div class="skTitle"></div>
-        <div class="skEditor">
-          <div></div>
-          <div></div>
-        </div>
-        <div class="skGrid"></div>
-      </div>
       <div class="loadBox">
         <div class="spinner" aria-hidden="true"></div>
         <strong id="loadingText" role="status">Preparing sample data…</strong
@@ -88,21 +79,34 @@
                   id="tables"
                   aria-label="Query table"
                 ></select>
-                <div id="fields"></div>
+                <div id="fields">
+                  <span>id <em>UInt64</em></span
+                  ><span>workspace_id <em>UInt64</em></span
+                  ><span>name <em>String</em></span>
+                </div>
               </div>
-              <div id="editor"></div>
+              <div id="editor" data-initial-sql="/* initial SQL */"></div>
             </div>
             <div>
               <h3>
                 <b>TS</b> app.ts <small id="typeStatus">Inferred types</small>
               </h3>
-              <pre id="importCode"></pre>
-              <pre id="types">Checking the query…</pre>
+              <pre id="importCode">
+import query from "./query.sql";
+
+const rows = await query.run(client, {
+  workspaceId: 7n
+});</pre>
+              <pre id="types">
+type Params = { workspaceId: bigint; }
+type Row = { id: bigint; label: string; workspace_id: bigint; }</pre>
             </div>
             <div class="controls">
-              <div id="params"></div>
+              <div id="params">
+                <label>workspaceId · UInt64<input disabled /></label>
+              </div>
               <button class="primary" id="run" disabled>
-                @icon(play)<span id="runLabel">Run query</span>
+                @icon(play)<span id="runLabel">Run query ↵</span>
               </button>
             </div>
           </div>
