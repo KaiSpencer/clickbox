@@ -1,0 +1,58 @@
+name: Canary
+
+# Runs the E2E suite on ClickHouse builds newer than the pinned pair. It never
+# gates a pull request. A failure here means a newer server behaves differently.
+on:
+  schedule:
+    - cron: "23 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: canary
+  cancel-in-progress: false
+
+env:
+  CLICKBOX_PROPERTY_RUNS: "256"
+  CLICKBOX_PROPERTY_SEED: ${{ github.run_number }}
+
+jobs:
+  e2e:
+    name: E2E (ClickHouse ${{ matrix.tag }})
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        # latest is the newest stable release. head is built from master.
+        tag: [latest, head]
+    env:
+      CLICKBOX_E2E_IMAGE: clickhouse/clickhouse-server:${{ matrix.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: nubjs/setup-nub@8c7bade1432a9acf9a7ad169aa7288713d046161 # v0.6.2
+        with:
+          nub-version: "0.11.4"
+          node-version: "24"
+          cache: true
+      - run: nub install --frozen-lockfile
+      - run: nub run build:tools
+      - name: Start ClickHouse
+        run: docker compose -f e2e/compose.yaml up -d --wait clickhouse
+      - name: Show the server build
+        # Set CLICKBOX_E2E_IMAGE to this digest to reproduce a failure.
+        run: |
+          docker image inspect --format '{{index .RepoDigests 0}}' "$CLICKBOX_E2E_IMAGE"
+          docker compose -f e2e/compose.yaml exec -T clickhouse clickhouse-client --password clickbox --query 'SELECT version()'
+      # The same files as the 26.3 job in ci.yml.
+      - run: >-
+          node_modules/.bin/vitest run --project e2e
+          --exclude e2e/packaging.e2e.test.ts
+          --exclude e2e/compatibility.e2e.test.ts
+      - name: Show ClickHouse logs
+        if: failure()
+        run: docker compose -f e2e/compose.yaml logs --no-color clickhouse

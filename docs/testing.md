@@ -34,6 +34,10 @@ E2E files share one ClickHouse server and run in up to four forks by default. Ea
 
 CI also runs the E2E suite on ClickHouse 26.3, the oldest supported server. It starts the same Compose service with `CLICKBOX_E2E_IMAGE` set to the pinned 26.3 image. Every E2E file runs there unless the job excludes it. It excludes the [compatibility pair](../e2e/compatibility.e2e.test.ts), which pins the 26.8 server, and the packaging file, which the packages job runs. To reproduce it, set `CLICKBOX_E2E_IMAGE` to the image in the `e2e-oldest` job and run the same command.
 
+## Newer servers
+
+A nightly [canary](../.github/workflows/canary.yml) runs the same files on the unpinned `latest` and `head` ClickHouse images. It never gates a pull request. Each job prints the image digest and server version. To reproduce a failure, set `CLICKBOX_E2E_IMAGE` to that digest and run the same command. Start it by hand from the Actions tab when checking a new ClickHouse release.
+
 ## Server upgrade
 
 The [upgrade test](../e2e/server-upgrade.test.ts) starts the `clickhouse-upgrade` Compose service on its pinned 26.3 image. Through the CLI it applies migrations including a view, adopts a second database, pauses one backfill after its first batch, verifies another and takes an approval token for a pending destructive migration. It then restarts the service on the main service's 26.8 image with the same data volume. Afterwards it expects identical status, rendered definitions and data, no drift, a valid adoption and the same approval token. The paused backfill must resume to exactly the expected rows.
