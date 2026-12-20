@@ -1,7 +1,8 @@
 // Result types that ClickHouse servers newer than the pinned pair infer
-// differently. Each entry names the setting whose default changed. The native
-// suite fails on any difference that is not listed here, and when a listed
-// difference stops appearing. Remove an entry once Clickbox handles it.
+// differently from the recorded contracts. Each entry names the setting whose
+// default changed. The native suite fails on any difference that is not listed
+// here, and when a listed difference stops appearing. Contracts are recorded on
+// the pinned server, so remove an entry when that pin reaches its release.
 const differences: ReadonlyArray<{
   // First server release with the new default.
   readonly since: string;

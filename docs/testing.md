@@ -38,7 +38,7 @@ CI also runs the E2E suite on ClickHouse 26.3, the oldest supported server. It s
 
 A nightly [canary](../.github/workflows/canary.yml) runs the same files on the unpinned `latest` and `head` ClickHouse images. It never gates a pull request. Each job prints the image digest and server version. To reproduce a failure, set `CLICKBOX_E2E_IMAGE` to that digest and run the same command. Start it by hand from the Actions tab when checking a new ClickHouse release.
 
-Newer servers change some inferred result types. [newer-servers.ts](../e2e/native/newer-servers.ts) lists each known case with the ClickHouse setting whose default changed. On a server that has the change, the native suite expects the new type from live analysis and expects the runtime to refuse a result typed by the recorded contract. A difference that is not listed fails the canary, and so does a listed one that stops appearing. Remove an entry when Clickbox handles it.
+Newer servers change some inferred result types. [newer-servers.ts](../e2e/native/newer-servers.ts) lists each known case with the ClickHouse setting whose default changed. On a server that has the change, the native suite expects the new type from live analysis and expects the recorded contract to refuse the result. A difference that is not listed fails the canary, and so does a listed one that stops appearing. Contracts are recorded on the pinned server, so remove an entry when that pin reaches the release that made the change. The embedded engine can sit on either side of a change. The corpus records its type separately as `offline`.
 
 ## Server upgrade
 

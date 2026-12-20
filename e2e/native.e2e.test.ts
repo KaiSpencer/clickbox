@@ -69,7 +69,7 @@ layer(Layer.effect(Native)(setup), { excludeTestServices: true })(
           );
           if (newer) {
             // This server no longer returns the recorded types, so the
-            // runtime must refuse the result instead of decoding it.
+            // contract must refuse the result instead of decoding it.
             const refused = yield* Effect.flip(
               Effect.tryPromise(() => q.run(client, params)),
             );
