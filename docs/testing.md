@@ -193,6 +193,26 @@ The mapper and CLI use direct Effect imports, with only the Node filesystem and 
 
 Run `nub run bench:memory` for the local fixture. For the same schema on a disposable server, set `CLICKBOX_URL` and run `nub run bench:memory --remote`. The remote database must already contain the example events table. The benchmark runs three fresh process pairs under plain Node, removing the workspace preload and compile cache settings. It verifies types, diagnostics, hover and completion before sampling. Ready time covers process startup, protocol initialization and mapper project opening, excluding the first query. Memory excludes VS Code, TypeScript itself and the external database. macOS uses Python 3 to read physical footprint via libproc. On Linux the script reports RSS via ps, which includes shared mappings. Compare results on the same platform.
 
+## Playground tests
+
+The [playground](../site/README.md#schema-impact-previews) runs the analyzer and planner in the browser on chDB-WASM. Three layers check it.
+
+- **Engine constraints.** [engine.test.mjs](../site/engine.test.mjs) pins how `chdb-wasm` 0.4.0 handles each schema statement the sandbox runs or only previews. An upgrade that changes this behaviour fails the test.
+- **CLI parity.** [impact.test.mjs](../site/impact.test.mjs) applies each playground scenario to a temporary project and compares the browser results with `clickbox check --source desired --compare history --json` and `clickbox migrate generate --preview --json`. [inference.test.mjs](../site/inference.test.mjs) keeps the existing inference checks.
+- **Browser scenarios.** `npm run test:browser` drives the built playground in Chromium at desktop and mobile sizes.
+
+Run `nub install --frozen-lockfile` and `nub run build:tools` at the root, then run the following in `site/`.
+
+```sh
+npm ci --workspaces=false
+npm run build:hosted
+npm test
+npx playwright install chromium
+npm run test:browser
+```
+
+These tests are not yet part of CI.
+
 ## Standalone SQL validation
 
 Run `npx clickbox check [-p <directory-or-tsconfig>] [--offline | --live | --source history|desired|live] [--compare history|live [--fail-on-change]] [--json] [paths...]` once per project. For example, from this checkout run `nub run clickbox check -p e2e --json`. Run `nub run build:tools` first after editing the CLI.

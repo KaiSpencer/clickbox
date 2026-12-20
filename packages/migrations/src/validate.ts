@@ -1,7 +1,8 @@
 import { parseSql, SqlSyntaxError } from "@clickbox/core/parser";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
-import { InvalidMigration, type MigrationSteps } from "./source.ts";
+import { InvalidMigration } from "./changes.ts";
+import type { MigrationSteps } from "./source.ts";
 import { editorTokens, literal, widening, identifiers } from "./model.ts";
 const declaration = Schema.Struct({
   type: Schema.Literal("ColumnDeclaration"),

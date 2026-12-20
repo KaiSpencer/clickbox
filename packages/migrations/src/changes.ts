@@ -2,7 +2,7 @@ import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { parseSql } from "@clickbox/core/parser";
 import { identifiers, describe, editorTokens, widening } from "./model.ts";
-import type { Snapshot } from "./schema.ts";
+import type { Snapshot } from "./catalog.ts";
 
 export class InvalidMigration extends Schema.TaggedError<InvalidMigration>()(
   "InvalidMigration",

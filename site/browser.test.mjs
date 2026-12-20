@@ -1,50 +1,167 @@
 import { cases } from "../e2e/compatibility/cases.ts";
-import { readFileSync, globSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { globSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import assert from "node:assert/strict";
+import { after, before, test } from "node:test";
 import { chromium, devices } from "playwright";
-const browser = await chromium.launch({ executablePath: process.env.CHROMIUM });
-try {
-  const page = await browser.newPage();
-  const base = process.env.SITE_URL || "https://demo.test";
-  let loading, workerLoading;
-  const downloads = [];
-  if (!process.env.SITE_URL)
-    await page.context().route(base + "/**", async (route) => {
+import { sampleProject, writeProject } from "./sample/project.mjs";
+import { applyScenario } from "./sample/scenarios.mjs";
+
+const local = !process.env.SITE_URL;
+const base = process.env.SITE_URL || "https://demo.test";
+const site = fileURLToPath(new URL("./", import.meta.url));
+const skip = !local && "needs the local build and request routing";
+let browser, desktop, home;
+// Requests per context: runtime downloads, worker scripts and held paths.
+const traffic = new WeakMap();
+
+async function newContext(options = {}) {
+  const context = await browser.newContext(options);
+  const log = { downloads: [], workers: 0, hold: new Map() };
+  traffic.set(context, log);
+  if (local)
+    await context.route(base + "/**", async (route) => {
       const path = new URL(route.request().url()).pathname;
-      if (path.endsWith(".bin") || path.endsWith(".wasm")) downloads.push(path);
-      if (path === "/sql-editor.js") await loading;
-      if (path === "/worker.js") await workerLoading;
+      if (path.endsWith(".bin") || path.endsWith(".wasm"))
+        log.downloads.push(path);
+      if (path === "/worker.js") log.workers++;
+      await log.hold.get(path);
       return route.fulfill({
         path:
-          process.cwd() +
-          "/dist/hosted" +
+          site +
+          "dist/hosted" +
           path +
           (path.endsWith("/") ? "index.html" : ""),
       });
     });
-  await page.goto(base);
-  await page.locator("#ts [data-type]").first().hover();
-  await page.waitForSelector("#type-tip .hint-name");
-  if (!process.env.SITE_URL) {
-    await page.waitForFunction(
+  return context;
+}
+function hold(context, path) {
+  let release;
+  traffic
+    .get(context)
+    .hold.set(path, new Promise((resolve) => (release = resolve)));
+  return () => {
+    traffic.get(context).hold.delete(path);
+    release();
+  };
+}
+async function playground(context, query = "") {
+  const page = await context.newPage();
+  await page.goto(base + "/playground/" + query);
+  await page.waitForSelector("#loading", { state: "hidden" });
+  await page.waitForSelector("#status.ok", { state: "attached" });
+  return page;
+}
+const settled = (page) =>
+  page.waitForSelector("#preview[aria-busy=false]", { state: "attached" });
+const words = (text) => text.replace(/\s+/g, " ").trim();
+const read = async (page, selector) =>
+  words(await page.locator(selector).innerText());
+// Table headers hold the column name and its type in a <small>.
+const heads = (page, selector) =>
+  page
+    .locator(selector)
+    .evaluateAll((cells) =>
+      cells.map((th) =>
+        [th.firstChild.textContent, th.querySelector("small")?.textContent]
+          .filter(Boolean)
+          .join(" "),
+      ),
+    );
+const texts = async (page, selector) =>
+  (await page.locator(selector).allInnerTexts()).map(words);
+async function scenario(page, id, tap = false) {
+  const step = page.locator(`[data-step="${id}"]`);
+  if (await step.count()) await (tap ? step.tap() : step.click());
+  else await page.selectOption("#scenario", id);
+  await settled(page);
+}
+const tab = async (page, name, tap = false) => {
+  const button = page.locator("#tab-" + name);
+  await (tap ? button.tap() : button.click());
+};
+// One entry per saved file: its kind and status, as shown.
+const contracts = (page) =>
+  page
+    .locator("#impactPanel .fileRow")
+    .evaluateAll((rows) =>
+      Object.fromEntries(
+        rows.map((r) => [
+          r.querySelector(".path").textContent,
+          r.querySelector(".kind").textContent.trim() +
+            " · " +
+            r.querySelector(".status").textContent,
+        ]),
+      ),
+    );
+const detailId = (file) => "#contract-" + file.replace(/\W/g, "-");
+async function expand(page, file) {
+  const row = page.locator("#impactPanel .fileRow", {
+    has: page.locator(".path", { hasText: file }),
+  });
+  if ((await row.getAttribute("aria-expanded")) === "false") await row.click();
+  return {
+    before: await read(page, detailId(file) + " .half >> nth=0"),
+    after: await read(page, detailId(file) + " .half >> nth=1"),
+    caller: await read(page, detailId(file) + " .callerLine"),
+  };
+}
+async function edit(page, selector, text) {
+  await page.locator(selector + " .cm-content").click();
+  await page.keyboard.press("ControlOrMeta+a");
+  await page.keyboard.insertText(text);
+}
+const planFacts = (page) =>
+  page
+    .locator("#planBody .changes > li")
+    .evaluateAll((items) =>
+      items.map((li) =>
+        [...li.querySelectorAll("dd")].map((dd) =>
+          dd.innerText.replace(/\s+/g, " ").trim(),
+        ),
+      ),
+    );
+const overflow = (page) =>
+  page.evaluate(() => document.documentElement.scrollWidth - innerWidth);
+const unchangedSummary = "0 changed · 0 broken · 0 fixed · 0 affected views";
+
+before(async () => {
+  browser = await chromium.launch({ executablePath: process.env.CHROMIUM });
+  desktop = await newContext({ viewport: { width: 1280, height: 720 } });
+});
+after(() => browser?.close());
+
+test("home page type hints download the runtime files once", async () => {
+  home = await desktop.newPage();
+  await home.goto(base);
+  await home.locator("#ts [data-type]").first().hover();
+  await home.waitForSelector("#type-tip .hint-name");
+  if (local) {
+    await home.waitForFunction(
       async () =>
         (await (await caches.open("clickbox-playground-v1")).keys()).length ===
         2,
     );
-    assert.equal(downloads.length, 2);
+    assert.equal(traffic.get(desktop).downloads.length, 2);
   }
+});
+
+test("compatibility fixtures infer the same types in the browser", async () => {
   const send = (payload) =>
-    page.evaluate((payload) => window.demoRequest(payload), payload);
+    home.evaluate((payload) => window.demoRequest(payload), payload);
   for (const path of globSync([
     "../e2e/queries/**/*.sql",
     "../e2e/commands/*.sql",
   ])) {
     const result = await send({ sql: readFileSync(path, "utf8") });
-    console.log(path, result.error || result.kind);
     assert.ifError(result.error);
     const fixture = cases.find((c) => path === "../e2e/queries/" + c.file);
     if (fixture) {
-      const actual = await page.evaluate(
+      const actual = await home.evaluate(
         async (sql) => {
           const { columns, types } = await window.demoRequest({ sql });
           return [[...columns], Object.fromEntries(types)];
@@ -54,6 +171,10 @@ try {
       assert.deepEqual(actual, [fixture.columns, fixture.params]);
     }
   }
+});
+
+test("chapter 01: a cold start keeps its layout, then queries, edits and inserts", async () => {
+  const page = await desktop.newPage();
   const layout = async () => {
     const sizes = [];
     for (const width of [320, 375, 768, 1101, 1280]) {
@@ -71,13 +192,9 @@ try {
     return sizes;
   };
   let release, releaseWorker, initialLayout;
-  if (!process.env.SITE_URL) {
-    workerLoading = new Promise((resolve) => {
-      releaseWorker = resolve;
-    });
-    loading = new Promise((resolve) => {
-      release = resolve;
-    });
+  if (local) {
+    releaseWorker = hold(desktop, "/worker.js");
+    release = hold(desktop, "/sql-editor.js");
   }
   await page.goto(base + "/playground/", { waitUntil: "commit" });
   if (release) {
@@ -135,6 +252,7 @@ try {
     });
     assert.equal(flashed, false);
   }
+  await page.setViewportSize({ width: 1280, height: 720 });
   assert.equal(await page.locator("#results tr").count(), 5);
   assert.match(await page.innerText("#results th.highlight"), /label.*string/s);
   assert.match(await page.innerText("#importCode"), /workspaceId: 7n/);
@@ -159,11 +277,6 @@ try {
     .hover();
   await page.waitForSelector(".sql-tip .hint-type");
   assert.match(await page.innerText(".sql-tip"), /label: string/);
-  const edit = async (selector, text) => {
-    await page.locator(selector + " .cm-content").click();
-    await page.keyboard.press("ControlOrMeta+a");
-    await page.keyboard.insertText(text);
-  };
   await page.evaluate(() => {
     const request = window.demoRequest;
     const pause = new Promise((resolve) => (window.resumeCheck = resolve));
@@ -184,7 +297,7 @@ try {
     };
   });
   const codeBounds = await page.locator("#importCode").boundingBox();
-  await edit("#editor", "SELECT name AS title FROM events");
+  await edit(page, "#editor", "SELECT name AS title FROM events");
   assert.equal(await page.getAttribute("#types", "aria-busy"), "true");
   assert.equal(await page.getAttribute("#results", "aria-busy"), "true");
   assert.equal(
@@ -222,81 +335,23 @@ try {
     .waitFor();
   await page.click("#run");
   await page.getByText("1 row", { exact: true }).waitFor();
-  const table = async (name) =>
-    page.selectOption(
-      (await page.isVisible("#target")) ? "#target" : "#tables",
-      name,
-    );
-  await table("spans");
+  await page.selectOption("#tables", "spans");
   await page.waitForSelector('#results[aria-busy="false"] td');
   assert.match(await page.innerText("#results"), /worker/);
   await page.locator("#examples button").nth(4).click();
   await page.getByRole("button", { name: "Insert row" }).click();
   await page.getByText("1 row inserted", { exact: true }).waitFor();
-  await page.locator("#examples button").nth(0).click();
-  await page.waitForSelector('#results[aria-busy="false"] td');
-  await page.click("[data-view=migration]");
-  for (const name of ["activity", "usage_events", "spans", "boundaries"]) {
-    await table(name);
-    await page.click("#suggest");
-    await page.click("#generate");
-    await page.waitForSelector("#apply:visible, #plan.error", {
-      timeout: 4000,
-    });
-    assert.match(
-      await page.innerText("#plan"),
-      new RegExp("ALTER TABLE " + name),
-    );
-  }
-  await table("events");
-  assert.equal(await page.isVisible("#apply"), false);
-  await page.click("#suggest");
-  await page.click("#generate");
-  await page.click("#apply");
-  await page
-    .locator("#log")
-    .filter({ hasText: "ADD COLUMN country String" })
-    .waitFor();
-  await edit(
-    "#schema",
-    "CREATE TABLE events (id UInt64, workspace_id UInt64, display_name String, country String);",
-  );
-  await page.click("#generate");
-  await page.click("#apply");
-  await page.waitForSelector("#changedRows td");
-  await page.locator("#check").filter({ hasText: "query failed" }).waitFor();
-  await page.click("[data-view=query]");
-  await page.waitForSelector("#types.error");
-  await page.locator("#examples button").nth(5).click();
-  await page.waitForSelector('#results[aria-busy="false"] td');
-  assert.match(await page.innerText("#types"), /display_name: string/);
-  await page.click("[data-view=backfill]");
-  await edit(
-    "#batchEditor",
-    "INSERT INTO event_history SELECT id, display_name FROM events WHERE id >= {from:UInt64} AND id < {to:UInt64}",
-  );
-  await page.click("#batch");
-  await page.getByText("Resume backfill", { exact: true }).click();
-  await page.getByRole("button", { name: "Verified", exact: true }).waitFor();
-  assert.equal(await page.locator("#copied tr").count(), 6);
-  assert.match(await page.innerText("#copied"), /display_name/);
-  assert.match(
-    await page.innerText("#terminal"),
-    /paused · 1\/2 batches[\s\S]*resume event_history[\s\S]*verified · 2\/2 batches/,
-  );
-  await page.setViewportSize({ width: 375, height: 812 });
-  for (const view of ["migration", "query", "backfill"]) {
-    await page.click("[data-view=" + view + "]");
-    assert.equal(
-      await page.evaluate(
-        () => document.documentElement.scrollWidth <= innerWidth,
-      ),
-      true,
-      view,
-    );
-  }
-  if (!process.env.SITE_URL) {
-    const session = await page.context().newCDPSession(page);
+  await page.close();
+});
+
+test(
+  "an empty HTTP cache still downloads only the two runtime files",
+  {
+    skip,
+  },
+  async () => {
+    const page = await playground(desktop, "?demo=backfills");
+    const session = await desktop.newCDPSession(page);
     await Promise.all([
       page.waitForEvent("framenavigated"),
       session.send("Page.reload", { ignoreCache: true }),
@@ -306,8 +361,13 @@ try {
     await page.waitForSelector('#results[aria-busy="false"] td');
     assert.equal(await page.locator("#results tr").count(), 5);
     await page.waitForSelector("#status.ok", { state: "attached" });
-    assert.equal(downloads.length, 2);
-  }
+    assert.equal(traffic.get(desktop).downloads.length, 2);
+    await page.close();
+  },
+);
+
+test("D1: deep links, including ?demo=impact, survive reload, back and forward", async () => {
+  const page = await desktop.newPage();
   const expectDemo = async (demo, view) => {
     await page.waitForSelector("#loading", { state: "hidden" });
     assert.equal(new URL(page.url()).searchParams.get("demo"), demo);
@@ -317,16 +377,42 @@ try {
     );
     assert.ok(await page.isVisible("#" + view));
   };
+  const expectImpact = async () => {
+    await expectDemo("impact", "migration");
+    assert.equal(
+      await page.getAttribute("#tab-impact", "aria-selected"),
+      "true",
+    );
+    assert.ok(await page.isVisible("#impactPanel"));
+    assert.equal(await read(page, "#summary"), unchangedSummary);
+    assert.equal(await page.locator("#impactPanel .fileRow").count(), 14);
+    assert.deepEqual(
+      [
+        ...new Set(
+          Object.values(await contracts(page)).map((s) => s.split(" · ")[1]),
+        ),
+      ],
+      ["unchanged"],
+    );
+  };
   for (const [demo, view] of [
     ["queries", "query"],
     ["migrations", "migration"],
     ["backfills", "backfill"],
+    ["impact", "migration"],
   ]) {
     await page.goto(base + "/playground/?demo=" + demo);
     await expectDemo(demo, view);
     await page.reload();
     await expectDemo(demo, view);
   }
+  await expectImpact();
+  await page.click("[data-view=backfill]");
+  await expectDemo("backfills", "backfill");
+  await page.goBack();
+  await expectImpact();
+  await page.goForward();
+  await expectDemo("backfills", "backfill");
   await page.goto(base + "/playground/?source=readme&demo=invalid#example");
   await expectDemo("queries", "query");
   await page.click("[data-view=migration]");
@@ -343,38 +429,784 @@ try {
   await expectDemo("backfills", "backfill");
   await page.click("[data-view=query]");
   await expectDemo("queries", "query");
-  // Phones and tablets skip the warm-up but still load the playground runtime.
-  if (!process.env.SITE_URL)
+  await page.close();
+});
+
+// D2 to D5 follow the guided example on one page, in order.
+let guided;
+test("D2: widening spans.duration_ms reports the worker's statuses and types", async () => {
+  guided = await playground(desktop, "?demo=impact");
+  await scenario(guided, "widen-duration");
+  assert.equal(await guided.inputValue("#file"), "schema/spans.sql");
+  assert.equal(
+    await read(guided, "#summary"),
+    "3 changed · 1 broken · 0 fixed · 0 affected views",
+  );
+  assert.equal(
+    await read(guided, "#impactPanel .objects"),
+    "spans changed duration_ms UInt32 → UInt64",
+  );
+  const shown = await contracts(guided);
+  assert.equal(shown["commands/import-spans.sql"], "Bulk insert · changed");
+  assert.equal(shown["commands/record-span.sql"], "Single insert · broken");
+  assert.equal(
+    shown["queries/observability/latency-percentiles.sql"],
+    "Query · changed",
+  );
+  assert.equal(
+    shown["queries/observability/slow-traces.sql"],
+    "Query · changed",
+  );
+  assert.equal(
+    shown["queries/observability/error-rate.sql"],
+    "Query · unchanged",
+  );
+  assert.equal(
+    Object.values(shown).filter((s) => !s.endsWith("unchanged")).length,
+    4,
+  );
+  const slow = await expand(guided, "queries/observability/slow-traces.sql");
+  assert.match(slow.before, /slowest_ms UInt32 number/);
+  assert.match(slow.after, /slowest_ms UInt64 bigint/);
+  assert.match(slow.after, /thresholdMs UInt32 number/);
+  assert.equal(
+    slow.caller,
+    "TS queries/observability/slow-traces.ts type-checks",
+  );
+  const latency = await expand(
+    guided,
+    "queries/observability/latency-percentiles.sql",
+  );
+  assert.match(
+    latency.after,
+    /latency_ms Array\(UInt64\) ReadonlyArray<bigint>/,
+  );
+  const record = await expand(guided, "commands/record-span.sql");
+  assert.match(record.before, /durationMs UInt32 number/);
+  assert.equal(
+    record.after,
+    "After · your edit CB1002 spans.duration_ms expects UInt64, got UInt32",
+  );
+  assert.equal(
+    record.caller,
+    "TS commands/record-span.ts not checked The SQL has no valid contract.",
+  );
+  const bulk = await expand(guided, "commands/import-spans.sql");
+  assert.match(bulk.after, /duration_ms UInt64 bigint/);
+  assert.equal(
+    bulk.caller,
+    "TS commands/import-spans.ts 1 TypeScript error Type 'number' is not assignable to type 'bigint'.",
+  );
+});
+
+test("D3: repairing the binding and the callers clears the errors", async () => {
+  await scenario(guided, "repair-binding");
+  assert.equal(await guided.inputValue("#file"), "commands/record-span.sql");
+  assert.equal(
+    (await contracts(guided))["commands/record-span.sql"],
+    "Single insert · fixed",
+  );
+  assert.equal(
+    await read(guided, "#summary"),
+    "3 changed · 0 broken · 1 fixed · 0 affected views",
+  );
+  assert.equal(await read(guided, "#callerName"), "commands/record-span.ts");
+  assert.equal(await read(guided, "#callerState"), "1 TypeScript error");
+  assert.equal(
+    await read(guided, "#callerDiagnostics"),
+    "TS2322 line 6 · Type 'number' is not assignable to type 'bigint'.",
+  );
+  assert.equal(
+    await read(guided, "#callerEditor .cm-diagnostic"),
+    "durationMs",
+  );
+  await scenario(guided, "repair-callers");
+  assert.equal(await read(guided, "#callerState"), "Type-checks");
+  assert.equal(await guided.isVisible("#callerDiagnostics"), false);
+  assert.equal(await guided.locator(".cm-diagnostic").count(), 0);
+  assert.equal(
+    (await expand(guided, "commands/import-spans.sql")).caller,
+    "TS commands/import-spans.ts type-checks",
+  );
+  assert.equal(
+    (await expand(guided, "commands/record-span.sql")).caller,
+    "TS commands/record-span.ts type-checks",
+  );
+});
+
+test("D4: the Migration tab shows the widening, its warning and flags", async () => {
+  await guided.click("[data-step=review]");
+  assert.equal(await guided.getAttribute("#tab-plan", "aria-selected"), "true");
+  assert.equal(
+    await guided.textContent("#planBody pre.sql"),
+    "ALTER TABLE spans MODIFY COLUMN duration_ms UInt64;",
+  );
+  assert.deepEqual(await texts(guided, "#planBody .risks li"), [
+    "Warning spans.duration_ms: UInt32 → UInt64 can rewrite stored data and change query results.",
+  ]);
+  assert.deepEqual(await planFacts(guided), [
+    [
+      "breaking",
+      "rewrite",
+      "--allow-rewrite --confirm <token>",
+      "Runs in sandbox Lossless integer widening. Values are cast on read here, with no rewrite. MergeTree rewrites the column.",
+    ],
+  ]);
+  assert.equal(await guided.isEnabled("#apply"), true);
+  assert.equal(
+    await read(guided, "#applyNote"),
+    "Runs this statement against the sandbox rows.",
+  );
+});
+
+test("D5: applying, then running slow-traces, reads bigint from the sandbox", async () => {
+  await guided.click("#apply");
+  await guided
+    .locator("#log")
+    .filter({ hasText: "ALTER TABLE spans MODIFY COLUMN duration_ms UInt64;" })
+    .waitFor();
+  await settled(guided);
+  assert.equal(await read(guided, "#summary"), unchangedSummary);
+  assert.match(await read(guided, "#planBody"), /^No schema changes/);
+  assert.equal(await guided.isEnabled("#apply"), false);
+  assert.equal(await read(guided, "#changedTitle"), "spans in the sandbox");
+  assert.equal(
+    (await heads(guided, "#changedRows th.highlight"))[0],
+    "duration_ms UInt64",
+  );
+  await guided.click("#runSlow");
+  await guided.waitForSelector("#runRows td");
+  assert.deepEqual(await heads(guided, "#runRows th"), [
+    "trace_id string",
+    "slowest_ms bigint",
+  ]);
+  assert.deepEqual(await texts(guided, "#runRows td"), [
+    "cd34",
+    "560",
+    "ab12",
+    "84",
+  ]);
+  // Chapter 01's Widened column example reads the same sandbox.
+  await guided.click("[data-view=query]");
+  await guided.getByRole("button", { name: "Widened column" }).click();
+  await guided.waitForSelector('#results[aria-busy="false"] td');
+  assert.match(await guided.innerText("#types"), /slowest_ms: bigint/);
+  assert.equal(
+    (await heads(guided, "#results th.highlight"))[0],
+    "slowest_ms bigint",
+  );
+  await guided.close();
+});
+
+test("D6: renaming events.name is preview only and the sandbox keeps its values", async () => {
+  const page = await playground(desktop);
+  await page.waitForSelector('#results[aria-busy="false"] td');
+  const before = await page.innerText("#results");
+  assert.equal(await page.locator("#results tr").count(), 5);
+  await page.evaluate(() => {
+    const request = window.demoRequest;
+    window.actions = [];
+    window.demoRequest = (payload) => {
+      window.actions.push(payload.action);
+      return request(payload);
+    };
+  });
+  await page.click("[data-view=migration]");
+  await scenario(page, "rename-name");
+  const shown = await contracts(page);
+  assert.equal(shown["queries/get-stats.sql"], "Query · broken");
+  assert.equal(shown["queries/get_events.sql"], "Query · broken");
+  assert.equal(shown["commands/insert-event.sql"], "Single insert · broken");
+  assert.equal(shown["commands/insert-events.sql"], "Bulk insert · broken");
+  assert.equal(
+    await read(page, "#summary"),
+    "0 changed · 4 broken · 0 fixed · 0 affected views",
+  );
+  await tab(page, "plan");
+  assert.equal(
+    await page.textContent("#planBody .refused pre"),
+    "events.name: Possible rename. Specify --rename events.name=display_name or use --no-rename to drop and add.",
+  );
+  assert.equal(
+    await read(page, "#planBody .renames legend"),
+    "What happened to events.name?",
+  );
+  assert.deepEqual(await texts(page, "#planBody .renames button"), [
+    "Rename to display_name",
+    "Drop and add",
+  ]);
+  assert.equal(await page.isEnabled("#apply"), false);
+  await page.getByRole("button", { name: "Rename to display_name" }).click();
+  await settled(page);
+  assert.match(
+    await read(page, "#planBody .choice"),
+    /--rename events.name=display_name/,
+  );
+  assert.equal(
+    await page.textContent("#planBody pre.sql"),
+    "ALTER TABLE events RENAME COLUMN name TO display_name;",
+  );
+  assert.deepEqual(await planFacts(page), [
+    [
+      "breaking",
+      "none",
+      "None",
+      "Preview only Existing rows here would read empty values under the new name. MergeTree keeps the values.",
+    ],
+  ]);
+  assert.equal(await page.isEnabled("#apply"), false);
+  assert.equal(
+    await read(page, "#applyNote"),
+    "Unavailable: 1 statement is preview only in this browser sandbox.",
+  );
+  await page.evaluate(() => document.getElementById("apply").click());
+  assert.ok(!(await page.evaluate(() => window.actions)).includes("apply"));
+  await page.click("[data-view=query]");
+  await page.click("#run");
+  await page.waitForSelector('#results[aria-busy="false"] td');
+  assert.equal(await page.innerText("#results"), before);
+  await page.click("[data-output=contents]");
+  assert.deepEqual(
+    (await heads(page, "#contents th")).map((t) => t.split(" ")[0]),
+    ["id", "workspace_id", "name"],
+  );
+  await page.click("[data-view=migration]");
+  dropPage = page;
+});
+
+let dropPage;
+test("D7: dropping instead of renaming is destructive and preview only", async () => {
+  const page = dropPage;
+  await page.click("#planBody .choice .link");
+  await settled(page);
+  await page.getByRole("button", { name: "Drop and add" }).click();
+  await settled(page);
+  assert.match(await read(page, "#planBody .choice"), /--no-rename/);
+  assert.equal(
+    await page.textContent("#planBody pre.sql"),
+    "ALTER TABLE events DROP COLUMN name;\nALTER TABLE events ADD COLUMN display_name String;",
+  );
+  assert.deepEqual(await texts(page, "#planBody .risks li"), [
+    "Warning events.name: stored values will be lost.",
+  ]);
+  const [drop, add] = await planFacts(page);
+  assert.deepEqual(drop, [
+    "breaking",
+    "destructive",
+    "--allow-destructive --confirm <token>",
+    "Preview only Values here would survive and reappear if the column were added again. MergeTree destroys them.",
+  ]);
+  assert.match(add[3], /^Runs in sandbox/);
+  assert.equal(await page.isEnabled("#apply"), false);
+  assert.ok(!(await page.evaluate(() => window.actions)).includes("apply"));
+  await page.close();
+});
+
+test("D8: a defaulted column is preview only, a plain column applies and backfills", async () => {
+  const page = await playground(desktop, "?demo=impact");
+  await scenario(page, "add-column-default");
+  assert.equal(await read(page, "#summary"), unchangedSummary);
+  await tab(page, "plan");
+  assert.equal(
+    await page.textContent("#planBody pre.sql"),
+    "ALTER TABLE events ADD COLUMN region String DEFAULT 'eu';",
+  );
+  assert.deepEqual(await texts(page, "#planBody .risks li"), [
+    "Warning events.region: historical rows may read the default.",
+  ]);
+  assert.match((await planFacts(page))[0][3], /^Preview only/);
+  assert.equal(await page.isEnabled("#apply"), false);
+  await scenario(page, "add-column");
+  assert.equal(
+    await page.textContent("#planBody pre.sql"),
+    "ALTER TABLE events ADD COLUMN region String;",
+  );
+  assert.equal(await page.locator("#planBody .risks").count(), 0);
+  assert.deepEqual(await planFacts(page), [
+    [
+      "additive",
+      "none",
+      "None",
+      "Runs in sandbox Existing rows read the type's empty value, as they do on MergeTree.",
+    ],
+  ]);
+  await page.click("#apply");
+  await page
+    .locator("#log")
+    .filter({ hasText: "ALTER TABLE events ADD COLUMN region String;" })
+    .waitFor();
+  assert.equal(await read(page, "#changedTitle"), "events in the sandbox");
+  assert.equal(
+    (await heads(page, "#changedRows th.highlight"))[0],
+    "region String",
+  );
+  const regions = await texts(page, "#changedRows td.highlight");
+  assert.equal(regions.length, 6);
+  assert.deepEqual([...new Set(regions)], [""]);
+  // Chapter 03 copies the applied column.
+  await page.click("[data-view=backfill]");
+  await edit(
+    page,
+    "#batchEditor",
+    "INSERT INTO event_history SELECT id, name, region FROM events WHERE id >= {from:UInt64} AND id < {to:UInt64}",
+  );
+  await page.click("#batch");
+  await page.getByText("Resume backfill", { exact: true }).click();
+  await page.getByRole("button", { name: "Verified", exact: true }).waitFor();
+  assert.equal(await page.locator("#copied td:first-child").count(), 5);
+  assert.deepEqual(
+    (await heads(page, "#copied th")).map((t) => t.split(" ")[0]),
+    ["id", "name", "region"],
+  );
+  assert.match(
+    await page.innerText("#terminal"),
+    /paused · 1\/2 batches[\s\S]*resume event_history[\s\S]*verified · 2\/2 batches/,
+  );
+  await page.close();
+});
+
+// D9 to D13 only preview, so they share one page.
+let reader;
+test("D9: widening usage_events.units reviews the view and shows the refusal", async () => {
+  reader = await playground(desktop, "?demo=impact");
+  await scenario(reader, "widen-units");
+  const shown = await contracts(reader);
+  for (const file of ["daily-usage", "invoice", "top-consumers"])
+    assert.equal(
+      shown["queries/billing/" + file + ".sql"],
+      "Query · unchanged",
+    );
+  assert.equal(shown["queries/billing/recent-usage.sql"], "Query · changed");
+  assert.equal(
+    await read(reader, "#summary"),
+    "1 changed · 0 broken · 0 fixed · 1 affected view",
+  );
+  assert.equal(
+    await read(reader, "#impactPanel .views"),
+    "usage_peaks_mv usage_events → usage_peaks Review peak UInt64 → UInt32 destination",
+  );
+  await tab(reader, "plan");
+  assert.equal(
+    await reader.textContent("#planBody .refused pre"),
+    "usage_peaks_mv: View transformation changed. Review historical results and use --preserve-history --allow-destructive or create a side-by-side view.",
+  );
+  assert.equal(await reader.locator("#planBody pre.sql").count(), 0);
+  assert.equal(await reader.isEnabled("#apply"), false);
+  assert.equal(
+    await read(reader, "#applyNote"),
+    "Unavailable: the planner refused this schema.",
+  );
+  await tab(reader, "impact");
+});
+
+test("D10: invalid schemas show the real message, an inline marker and no result", async () => {
+  // A request in flight marks the previous result as outdated.
+  await reader.evaluate(() => {
+    const request = window.demoRequest;
+    const gate = new Promise((resolve) => (window.openGate = resolve));
+    window.demoRequest = async (payload) => {
+      if (payload.action === "impact") await gate;
+      return request(payload);
+    };
+    window.restoreRequest = () => (window.demoRequest = request);
+  });
+  await reader.selectOption("#scenario", "syntax-error");
+  assert.equal(await reader.getAttribute("#preview", "aria-busy"), "true");
+  assert.ok(await reader.locator("#preview.stale").count());
+  assert.equal(await read(reader, "#previewState"), "Checking…");
+  assert.equal(
+    await read(reader, "#summary"),
+    "Outdated · checking your edit…",
+  );
+  assert.equal(await reader.isEnabled("#apply"), false);
+  await reader.evaluate(() => {
+    window.openGate();
+    window.restoreRequest();
+  });
+  await settled(reader);
+  assert.equal(await read(reader, "#previewState"), "Analysis failed");
+  assert.equal(
+    await read(reader, "#summary"),
+    "error schema/spans.sql: CB2001 Syntax error (query): failed at position 106 (attributes) (line 5, col 5): attributes Map(String, String)",
+  );
+  assert.equal(await reader.locator("#impactPanel .fileRow").count(), 0);
+  assert.equal(await reader.locator("#impactPanel .status").count(), 0);
+  assert.equal(
+    await read(reader, "#impactPanel .callout h4"),
+    "The edited schema was rejected",
+  );
+  assert.equal(await reader.isEnabled("#apply"), false);
+  assert.equal(await reader.inputValue("#file"), "schema/spans.sql");
+  const marker = async () =>
+    reader
+      .locator("#fileEditor .cm-diagnostic")
+      .evaluate((mark) => [
+        mark.textContent,
+        [...mark.closest(".cm-content").children].indexOf(
+          mark.closest(".cm-line"),
+        ) + 1,
+      ]);
+  assert.deepEqual(await marker(), ["attributes", 5]);
+  assert.match(
+    await read(reader, "#fileDiagnostics"),
+    /^CB2001 line 5 · Syntax error \(query\)/,
+  );
+  // Byte offsets from the worker land on the same token after non-ASCII text.
+  const broken = applyScenario(sampleProject().files, "syntax-error")[
+    "schema/spans.sql"
+  ];
+  await edit(reader, "#fileEditor", "-- Durée ✓ 🚀\n" + broken);
+  await settled(reader);
+  assert.deepEqual(await marker(), ["attributes", 6]);
+  await scenario(reader, "default-now");
+  assert.equal(
+    await reader.textContent("#impactPanel .callout pre"),
+    "Unsupported embedded replay. DEFAULT requires a quoted String or an in-range integer literal on a matching type.",
+  );
+  assert.equal(await reader.inputValue("#file"), "schema/events.sql");
+  assert.equal(await reader.locator(".cm-diagnostic").count(), 0);
+  assert.equal(
+    await read(reader, "#fileDiagnostics"),
+    "CB2001 Unsupported embedded replay. DEFAULT requires a quoted String or an in-range integer literal on a matching type.",
+  );
+  assert.equal(await reader.locator("#impactPanel .fileRow").count(), 0);
+  await tab(reader, "plan");
+  assert.equal(await read(reader, "#planBody h4"), "No migration");
+  assert.equal(await reader.isEnabled("#apply"), false);
+  await scenario(reader, "key-type");
+  assert.equal(
+    await reader.textContent("#planBody .refused pre"),
+    "events.id: rebuild_required: key column changed. Create a replacement and verify a backfill.",
+  );
+  assert.equal(
+    await read(reader, "#planBody .refused p"),
+    "Code rebuild_required · target events.id",
+  );
+  assert.equal(await reader.isEnabled("#apply"), false);
+  await tab(reader, "impact");
+  assert.equal(
+    (await contracts(reader))["commands/insert-event.sql"],
+    "Single insert · broken",
+  );
+});
+
+test("a slow older response never replaces a newer one", async () => {
+  await reader.evaluate(() => {
+    const request = window.demoRequest;
+    let first = true;
+    window.demoRequest = async (payload) => {
+      if (payload.action === "impact" && first) {
+        first = false;
+        const response = await request(payload);
+        await new Promise((resolve) => (window.releaseOld = resolve));
+        return response;
+      }
+      return request(payload);
+    };
+    window.restoreRequest = () => (window.demoRequest = request);
+  });
+  await reader.selectOption("#scenario", "widen-units");
+  await reader.waitForFunction(() => window.releaseOld);
+  await scenario(reader, "add-column");
+  assert.equal(await read(reader, "#summary"), unchangedSummary);
+  await reader.evaluate(() => {
+    window.releaseOld();
+    window.restoreRequest();
+  });
+  // Let the stale answer resolve, then confirm it was ignored.
+  await reader.evaluate(() => new Promise((r) => setTimeout(r, 0)));
+  assert.equal(await read(reader, "#summary"), unchangedSummary);
+  await tab(reader, "plan");
+  assert.equal(
+    await reader.textContent("#planBody pre.sql"),
+    "ALTER TABLE events ADD COLUMN region String;",
+  );
+  await tab(reader, "impact");
+});
+
+test("D11: a rejected worker request shows an error state and no statuses", async () => {
+  await reader.evaluate(() => {
+    const request = window.demoRequest;
+    window.demoRequest = (payload) =>
+      payload.action === "impact"
+        ? Promise.reject(Error("Editor unavailable"))
+        : request(payload);
+    window.restoreRequest = () => (window.demoRequest = request);
+  });
+  await scenario(reader, "widen-duration");
+  assert.equal(await read(reader, "#summary"), "error Editor unavailable");
+  assert.equal(await read(reader, "#previewState"), "Analysis failed");
+  assert.equal(
+    await reader.locator("#impactPanel .status, #planBody .status").count(),
+    0,
+  );
+  assert.equal(await reader.locator(".fileRow").count(), 0);
+  assert.equal(await reader.isEnabled("#apply"), false);
+  assert.equal(
+    await read(reader, "#applyNote"),
+    "Unavailable: the analysis failed.",
+  );
+  assert.equal(
+    await reader.textContent("#report"),
+    "No report. The request failed: Editor unavailable",
+  );
+  await reader.evaluate(() => window.restoreRequest());
+});
+
+test("D12: the CLI report tab matches the CLI for the same scenario", async () => {
+  await scenario(reader, "widen-duration");
+  await tab(reader, "report");
+  const sample = sampleProject();
+  const dir = mkdtempSync(join(tmpdir(), "clickbox-browser-"));
+  try {
+    writeProject(dir, {
+      migrations: sample.migrations,
+      files: applyScenario(sample.files, "widen-duration"),
+    });
+    const env = Object.fromEntries(
+      Object.entries(process.env).filter(([k]) => !k.startsWith("CLICKBOX_")),
+    );
+    const cli = spawnSync(
+      process.execPath,
+      [
+        join(site, "../packages/cli/dist/index.js"),
+        "check",
+        "-p",
+        dir,
+        "--source",
+        "desired",
+        "--compare",
+        "history",
+      ],
+      { cwd: dir, env, encoding: "utf8" },
+    );
+    const expected = (cli.stdout || cli.stderr).trimEnd();
+    assert.match(expected, /^history → desired\n/);
+    assert.equal(await reader.textContent("#report"), expected);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+  assert.match(
+    await read(reader, "#reportPanel .caption"),
+    /^Rendered from this browser analysis by the report code the CLI uses/,
+  );
+});
+
+test("D13: tabs and file rows work by keyboard and statuses are text", async () => {
+  await reader.focus("#tab-report");
+  const active = () => reader.evaluate(() => document.activeElement.id);
+  const selected = () =>
+    reader.locator("#preview [aria-selected=true]").getAttribute("id");
+  for (const [key, id] of [
+    ["ArrowRight", "tab-impact"],
+    ["ArrowRight", "tab-plan"],
+    ["End", "tab-report"],
+    ["Home", "tab-impact"],
+    ["ArrowLeft", "tab-report"],
+    ["ArrowLeft", "tab-plan"],
+    ["Home", "tab-impact"],
+  ]) {
+    await reader.keyboard.press(key);
+    assert.equal(await active(), id, key);
+    assert.equal(await selected(), id, key);
+  }
+  assert.notEqual(
+    await reader.evaluate(
+      () => getComputedStyle(document.activeElement).outlineStyle,
+    ),
+    "none",
+  );
+  assert.equal(await reader.isVisible("#impactPanel"), true);
+  assert.equal(await reader.isVisible("#planPanel"), false);
+  assert.deepEqual(
+    await reader
+      .locator("#preview [role=tab]")
+      .evaluateAll((tabs) => tabs.map((t) => t.tabIndex)),
+    [0, -1, -1],
+  );
+  await reader.keyboard.press("Tab");
+  assert.equal(await active(), "impactPanel");
+  await reader.keyboard.press("Tab");
+  const row = await reader.evaluate(() => [
+    document.activeElement.className,
+    document.activeElement.querySelector(".path")?.textContent,
+    document.activeElement.getAttribute("aria-expanded"),
+  ]);
+  assert.equal(row[0], "fileRow");
+  const detail = detailId(row[1]);
+  await reader.keyboard.press("Enter");
+  assert.equal(await reader.isVisible(detail), row[2] === "false");
+  await reader.keyboard.press(" ");
+  assert.equal(await reader.isVisible(detail), row[2] === "true");
+  const statuses = await texts(reader, "#impactPanel .fileRow .status");
+  assert.equal(statuses.length, 14);
+  for (const s of statuses)
+    assert.ok(
+      [
+        "unchanged",
+        "changed",
+        "broken",
+        "fixed",
+        "invalid",
+        "indeterminate",
+      ].includes(s),
+      s,
+    );
+  assert.equal(await reader.getAttribute("#summary", "role"), "status");
+  assert.equal(await reader.getAttribute("#summary", "aria-live"), "polite");
+  await reader.close();
+});
+
+const phones = [
+  ["iPhone 13", devices["iPhone 13"]],
+  ["Pixel 7", devices["Pixel 7"]],
+  ...[320, 375, 768].map((width) => [
+    width + " px",
+    {
+      viewport: { width, height: 800 },
+      isMobile: true,
+      hasTouch: true,
+      deviceScaleFactor: 2,
+    },
+  ]),
+];
+for (const [name, device] of phones)
+  test(
+    "M1–M4 on " + name + ": no overflow, guided example by tap, two downloads",
+    async () => {
+      const context = await newContext(device);
+      try {
+        const page = await playground(context, "?demo=impact");
+        for (const id of ["plan", "report", "impact"]) {
+          await tab(page, id, true);
+          assert.equal(await overflow(page), 0, id);
+        }
+        await scenario(page, "widen-duration", true);
+        const small = await page
+          .locator(
+            "#guide [data-step], #preview [role=tab], #impactPanel .fileRow:visible, #impactPanel .more, #revertAll, #scenario",
+          )
+          .evaluateAll((nodes) =>
+            nodes
+              .filter((n) => n.getBoundingClientRect().height < 44)
+              .map((n) => n.id || n.className || n.textContent),
+          );
+        assert.deepEqual(small, []);
+        const record = page.locator("#impactPanel .fileRow", {
+          has: page.locator(".path", { hasText: "commands/record-span.sql" }),
+        });
+        await record.tap();
+        const halves = await page
+          .locator(detailId("commands/record-span.sql") + " .half")
+          .evaluateAll((n) => n.map((h) => h.getBoundingClientRect().toJSON()));
+        if (device.viewport.width <= 600)
+          assert.ok(halves[1].top >= halves[0].bottom, "before/after stack");
+        assert.equal(await overflow(page), 0);
+        await scenario(page, "repair-binding", true);
+        await scenario(page, "repair-callers", true);
+        assert.equal(await read(page, "#callerState"), "Type-checks");
+        await page.locator("[data-step=review]").tap();
+        for (const id of ["apply"]) {
+          const box = await page.locator("#" + id).boundingBox();
+          assert.ok(box.height >= 44, id);
+        }
+        await page.locator("#apply").tap();
+        await page
+          .locator("#log")
+          .filter({ hasText: "duration_ms UInt64" })
+          .waitFor();
+        assert.ok((await page.locator("#runSlow").boundingBox()).height >= 44);
+        await page.locator("#runSlow").tap();
+        await page.waitForSelector("#runRows td");
+        assert.deepEqual(await heads(page, "#runRows th"), [
+          "trace_id string",
+          "slowest_ms bigint",
+        ]);
+        for (const id of ["plan", "report", "impact"]) {
+          await tab(page, id, true);
+          assert.equal(await overflow(page), 0, id);
+        }
+        for (const view of ["query", "backfill"]) {
+          await page.locator("[data-view=" + view + "]").tap();
+          assert.equal(await overflow(page), 0, view);
+        }
+        // M3: type hints open on tap.
+        await page.locator("[data-view=query]").tap();
+        await page.waitForSelector('#results[aria-busy="false"] td');
+        await page.locator("#importCode [tabindex]").first().tap();
+        assert.equal(await page.isVisible("#typeHint"), true);
+        if (local) {
+          assert.equal(traffic.get(context).downloads.length, 2);
+          assert.equal(traffic.get(context).workers, 1);
+        }
+      } finally {
+        await context.close();
+      }
+    },
+  );
+
+test(
+  "M5: a cold ?demo=impact link renders the baseline before the engine is ready",
+  {
+    skip,
+  },
+  async () => {
+    const context = await newContext(devices["iPhone 13"]);
+    try {
+      const release = hold(context, "/worker.js");
+      const page = await context.newPage();
+      await page.goto(base + "/playground/?demo=impact", {
+        waitUntil: "commit",
+      });
+      await page.waitForSelector("#loading", { state: "hidden" });
+      assert.equal(await page.innerText("#status"), "Starting…");
+      assert.equal(traffic.get(context).downloads.length, 0);
+      assert.equal(await read(page, "#summary"), unchangedSummary);
+      assert.equal(await read(page, "#engine"), "26.5.1.1");
+      assert.equal(
+        await read(page, "#impactPanel .more"),
+        "Show 14 unchanged files",
+      );
+      assert.equal(await read(page, "#previewState"), "Current");
+      release();
+      await page.waitForSelector("#status.ok", { state: "attached" });
+      assert.equal(traffic.get(context).downloads.length, 2);
+    } finally {
+      await context.close();
+    }
+  },
+);
+
+test(
+  "phones and tablets skip the warm-up but load the runtime in the playground",
+  {
+    skip,
+  },
+  async () => {
     for (const device of [
       devices["iPhone 13"],
       devices["Pixel 7"],
       { ...devices["Desktop Safari"], hasTouch: true, isMobile: false },
     ]) {
-      const context = await browser.newContext(device);
-      const fetched = [];
-      await context.route(base + "/**", (route) => {
-        const path = new URL(route.request().url()).pathname;
-        if (path.endsWith(".bin") || path.endsWith(".wasm")) fetched.push(path);
-        return route.fulfill({
-          path:
-            process.cwd() +
-            "/dist/hosted" +
-            path +
-            (path.endsWith("/") ? "index.html" : ""),
-        });
-      });
-      const mobile = await context.newPage();
-      await mobile.goto(base, { waitUntil: "load" });
-      await mobile.waitForTimeout(3500);
-      assert.deepEqual(fetched, [], device.userAgent);
-      await mobile.goto(base + "/playground/");
-      await mobile.waitForSelector("#status.ok", { state: "attached" });
-      assert.equal(fetched.length, 2);
-      await context.close();
+      const context = await newContext(device);
+      try {
+        const page = await context.newPage();
+        await page.goto(base, { waitUntil: "load" });
+        // The warm-up runs from an idle callback queued at load. Wait for a later one.
+        await page.evaluate(
+          () =>
+            new Promise((resolve) =>
+              requestIdleCallback(resolve, { timeout: 2500 }),
+            ),
+        );
+        assert.equal(await page.locator("link[rel=prefetch]").count(), 0);
+        assert.deepEqual(traffic.get(context).downloads, [], device.userAgent);
+        await page.goto(base + "/playground/");
+        await page.waitForSelector("#status.ok", { state: "attached" });
+        assert.equal(traffic.get(context).downloads.length, 2);
+      } finally {
+        await context.close();
+      }
     }
-  console.log(
-    "Insert, migrations, broken query, repair, backfill and mobile layout passed",
-  );
-} finally {
-  await browser.close();
-}
+  },
+);

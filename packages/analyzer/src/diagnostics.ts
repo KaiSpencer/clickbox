@@ -1,6 +1,6 @@
 import { DatabaseError, isSchemaReason } from "@clickbox/core";
 import { SqlSyntaxError } from "@clickbox/core/parser";
-import { InvalidMigration } from "@clickbox/migrations/source";
+import { InvalidMigration } from "@clickbox/migrations/changes";
 import * as Schema from "effect/Schema";
 import { InvalidQuery } from "./index.ts";
 

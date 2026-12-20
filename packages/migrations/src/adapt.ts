@@ -2,7 +2,8 @@ import { editorTokens } from "@clickbox/core/lexer";
 import { parseSql } from "@clickbox/core/parser";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
-import { InvalidMigration, type MigrationSteps } from "./source.ts";
+import { InvalidMigration } from "./changes.ts";
+import type { MigrationSteps } from "./source.ts";
 
 const replicated = Schema.is(
   Schema.Struct({
