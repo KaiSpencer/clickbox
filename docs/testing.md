@@ -187,10 +187,11 @@ Run `nub run bench:memory` for the local fixture. For the same schema on a dispo
 
 ## Standalone SQL validation
 
-Run `npx clickbox check [-p <directory-or-tsconfig>] [--offline | --live] [--json] [paths...]` once per project. For example, from this checkout run `nub run clickbox check -p e2e --json`. Run `nub run build:tools` first after editing the CLI.
+Run `npx clickbox check [-p <directory-or-tsconfig>] [--offline | --live | --source history|desired|live] [--compare history|live [--fail-on-change]] [--json] [paths...]` once per project. For example, from this checkout run `nub run clickbox check -p e2e --json`. Run `nub run build:tools` first after editing the CLI.
 
-- **Offline** is the default, even with `CLICKBOX_URL` set. Use only trusted workspaces. Clickbox validates and replays the supported migrations and literal seeds once in disposable chDB, switches to read-only access and checks each application statement with the mapper's analyzer. No journal is written to a live database.
-- **Live** requires `--live` and `CLICKBOX_URL`. Use a restricted development account. This checks the current database through metadata reads and skips migration replay. Application statements are never executed to infer their types.
+- **Offline** is the default when no source is configured, even with `CLICKBOX_URL` set. Use only trusted workspaces. Clickbox validates and replays the supported migrations and literal seeds once in disposable chDB, switches to read-only access and checks each application statement with the mapper's analyzer. No journal is written to a live database.
+- **Live** requires `CLICKBOX_URL` and explicit selection through `--live`, `--source live` or the mapper source. Use a restricted development account. This checks the current database through metadata reads and skips migration replay. Application statements are never executed to infer their types.
+- **Desired** checks saved definitions. See [application impact](migrations.md#compare-application-contracts) for comparisons and strict CI checks.
 - **Discovery** starts at the nearest tsconfig from the current directory. Use `-p` or `--project` to select a specific config or directory. A directory argument only looks for its own `tsconfig.json`. Without a config, Clickbox uses `queries/**/*.sql` and `migrations/` under the project root.
 - **Configured projects** need a `clickbox-cli` entry in `contentMappers`. Clickbox resolves inherited `files`, `include` and `exclude` patterns, using recursive SQL discovery when both `files` and `include` are absent. The mapper's `options.migrations` is relative to the selected config. Include all SQL directories explicitly if using narrow patterns. The CLI does not follow TypeScript imports.
 - **Explicit paths** are files or recursive directories relative to the working directory. They replace the project file selection. Clickbox skips dependency directories, Git metadata and the migration tree during discovery. Targeting a migration directly, selecting no files or passing an invalid path fails the check.
@@ -205,7 +206,7 @@ With `--json`, stdout contains one versioned report, including on failure. For e
 
 `project` is the config path relative to its project root, or null for standalone projects. Before resolution, mode and project can be null. `checked` counts completed analyses, including rejected statements. Diagnostics are ordered by file, with optional project-relative `file` and `range` fields. Ranges have `start` and exclusive `end` positions with one-based `line` and UTF-16 `column`. Errors without a reliable span apply to the whole file. Codes distinguish syntax (`CB1001`), contract (`CB1002`), database schema (`CB1003`), migration (`CB2001`), input (`CB3001`) and engine (`CB3002`) failures.
 
-CI runs the offline CLI alongside the TypeScript mapper in `nub run check:sql`. Keep the compiler check for application types. The mapper and editor still select live analysis automatically when `CLICKBOX_URL` is set.
+CI runs the offline CLI alongside the TypeScript mapper in `nub run check:sql`. Keep the compiler check for application types. The mapper and editor still select live analysis automatically when `CLICKBOX_URL` is set and no source is configured.
 
 ## Native differential tests
 

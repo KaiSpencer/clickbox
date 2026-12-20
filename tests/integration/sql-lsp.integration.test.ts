@@ -4,6 +4,7 @@ import { spawn } from "node:child_process";
 import { once } from "node:events";
 import {
   cpSync,
+  mkdirSync,
   mkdtempSync,
   rmSync,
   writeFileSync,
@@ -317,6 +318,37 @@ test("clickbox lsp serves cursor-aware SQL against a changing offline project", 
     expect(
       (await complete("SELECT | FROM events")).map((i) => i.label),
     ).toContain("label");
+    const config = join(root, "tsconfig.json");
+    writeFileSync(
+      config,
+      JSON.stringify({
+        contentMappers: [
+          {
+            package: "clickbox-cli",
+            options: { migrations: "db/migrations", source: "desired" },
+          },
+        ],
+      }),
+    );
+    const notify = (file: string, type: number) =>
+      rpc.sendNotification("workspace/didChangeWatchedFiles", {
+        changes: [{ uri: uri(file), type }],
+      });
+    await notify(config, 2);
+    expect(await hover("SELECT i|d FROM events")).toBeUndefined();
+    const definition = join(root, "db/schema/sub/table.sql");
+    mkdirSync(join(root, "db/schema/sub"), { recursive: true });
+    for (const [i, type] of ["UInt32", "UInt64"].entries()) {
+      writeFileSync(
+        definition,
+        "CREATE TABLE events (id " + type + ") ENGINE=Memory",
+      );
+      await notify(definition, i + 1);
+      expect(await hover("SELECT i|d FROM events")).toContain(type);
+    }
+    rmSync(definition);
+    await notify(definition, 3);
+    expect(await hover("SELECT i|d FROM events")).toBeUndefined();
     await rpc.sendNotification("textDocument/didClose", { textDocument });
     await rpc.sendRequest("shutdown");
     await rpc.sendNotification("exit");

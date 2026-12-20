@@ -16,6 +16,12 @@ export function range(
 }
 
 export class Report {
+  source?: string;
+  impact?: import("@clickbox/analyzer/impact").Impact;
+  #strict = false;
+  set strict(value: boolean) {
+    this.#strict = value;
+  }
   readonly version = 1;
   mode: "offline" | "live" | null = null;
   project: string | null = null;
@@ -43,9 +49,10 @@ export class Report {
     });
   }
   get status() {
-    return this.diagnostics.some((d) => d.code.startsWith("CB3"))
+    return this.impact?.limitations.length ||
+      this.diagnostics.some((d) => d.code.startsWith("CB3"))
       ? 2
-      : this.errors
+      : this.errors || (this.#strict && this.impact?.summary.changed)
         ? 1
         : 0;
   }
@@ -58,6 +65,81 @@ export class Report {
         .filter(Boolean)
         .join(" ");
     });
+    if (this.source)
+      lines.unshift(
+        this.impact ? this.impact.base + " → " + this.source : this.source,
+      );
+    if (this.impact) {
+      const { objects, contracts, views, summary, limitations } = this.impact;
+      if (this.#strict && summary.changed)
+        lines.push("--fail-on-change rejected changed contracts");
+      for (const name of this.impact.columnsOnly)
+        lines.push(name + " columns only (replication unverified)");
+      for (const o of objects) {
+        lines.push(o.name + " " + o.status);
+        for (const c of o.columns)
+          lines.push(
+            "  " +
+              c.column +
+              " " +
+              (c.before ?? "absent") +
+              " → " +
+              (c.after ?? "absent") +
+              (c.before === c.after
+                ? " (position " + c.from + " → " + c.to + ")"
+                : ""),
+          );
+      }
+      for (const c of contracts) {
+        if (c.status === "unchanged") continue;
+        lines.push(c.status + " " + c.file);
+        if (c.before.error) lines.push("  baseline " + c.before.error.message);
+        for (const key of ["params", "row"] as const) {
+          const left = c.before[key],
+            right = c.after[key];
+          if (!left || !right) continue;
+          for (const name of new Set([...left, ...right].map((f) => f.name))) {
+            const a = left.find((f) => f.name === name),
+              b = right.find((f) => f.name === name);
+            if (a?.sql === b?.sql) continue;
+            lines.push(
+              "  " +
+                key +
+                "." +
+                name +
+                " " +
+                (a ? a.sql + " (" + a.ts + ")" : "absent") +
+                " → " +
+                (b ? b.sql + " (" + b.ts + ")" : "absent"),
+            );
+          }
+        }
+      }
+      for (const v of views) {
+        const edge = v.after ?? v.before!;
+        lines.push(
+          "view " +
+            v.name +
+            " (" +
+            edge.source +
+            " → " +
+            edge.destination +
+            ")",
+          ...edge.review.map((r) => "  Review " + r),
+        );
+      }
+      lines.push(
+        ...limitations,
+        summary.changed +
+          " changed, " +
+          summary.broken +
+          " broken, " +
+          summary.fixed +
+          " fixed, " +
+          summary.views +
+          " affected views",
+      );
+    }
     lines.push(
       this.errors +
         (this.errors === 1 ? " error, " : " errors, ") +

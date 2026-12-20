@@ -8,7 +8,7 @@ import {
   resolve,
   sep,
 } from "node:path";
-import { inside, mapperProject } from "@clickbox/analyzer/project";
+import { inside, mapperProject, sourceError } from "@clickbox/analyzer/project";
 
 export class InputError extends Error {}
 export const display = (root: string, file: string) =>
@@ -27,6 +27,7 @@ export function project(input?: string, explicitPaths = false) {
       : existsSync(file)
         ? mapperProject(root, file)
         : undefined;
+  if (found?.invalidSource) throw new InputError(sourceError);
   if (explicitPaths && input === undefined && !found?.directory)
     found = undefined;
   if (found && !found.directory)
@@ -36,6 +37,7 @@ export function project(input?: string, explicitPaths = false) {
     config: found?.path,
     migrations: found?.directory ?? join(root, "migrations"),
     patterns: found?.config,
+    source: found?.source,
   };
 }
 

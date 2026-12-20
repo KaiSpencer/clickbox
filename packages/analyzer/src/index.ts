@@ -13,7 +13,16 @@ import {
 
 export class InvalidQuery extends Schema.TaggedError<InvalidQuery>()(
   "InvalidQuery",
-  { cause: Schema.Unknown },
+  {
+    cause: Schema.Unknown,
+    mismatch: Schema.optional(
+      Schema.Struct({
+        column: Schema.String,
+        declared: Schema.String,
+        expected: Schema.String,
+      }),
+    ),
+  },
 ) {}
 const decodeDescription = Schema.decodeUnknownEffect(
   Schema.Array(
@@ -60,6 +69,11 @@ const analyzeInsert = Effect.fn("Analyzer.insert")(function* (
     const expected = row[column]!;
     if (definition(expected).sql !== definition(type).sql)
       return yield* new InvalidQuery({
+        mismatch: {
+          column: insert.table + "." + column,
+          declared: type,
+          expected,
+        },
         cause:
           insert.table +
           "." +

@@ -1,7 +1,10 @@
+import { subscribe, unsubscribe } from "./membership.ts";
 import { platform } from "@clickbox/core/platform";
 import {
   Projects,
   MapperOptions,
+  migrationDirectory,
+  rootsFor,
   openProject,
   closeProject,
   engineFor,
@@ -44,14 +47,31 @@ const dispatch = Effect.fn("Mapper.dispatch")(function* ({
         diagnosticSource: "clickbox",
       };
     case "openProject": {
+      if (params.options?.source !== "desired") unsubscribe(key);
+      const marker =
+        params.options?.source === "desired"
+          ? subscribe(
+              key,
+              rootsFor(
+                migrationDirectory(
+                  params.configFileName ?? "tsconfig.json",
+                  params.options,
+                ),
+                "desired",
+              ),
+            )
+          : undefined;
       const config = yield* openProject(
         key,
         params.configFileName ?? "tsconfig.json",
         params.options?.migrations ?? "migrations",
+        params.options?.source,
       );
+      if (marker) config.watchedFiles.push(marker);
       return { ...config, optionDiagnostics: [] };
     }
     case "closeProject":
+      unsubscribe(key);
       yield* closeProject(key);
       return {};
     case "transform": {

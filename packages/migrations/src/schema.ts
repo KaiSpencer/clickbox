@@ -28,8 +28,16 @@ export const inspectSchema = Effect.fn("Schema.inspect")(function* (
   names?: ReadonlySet<string>,
 ) {
   const db = yield* Database;
+  return yield* readSchema(db, names, false);
+});
+export const readSchema = Effect.fn("Schema.read")(function* (
+  db: Pick<import("@clickbox/core").DatabaseShape, "rows">,
+  names?: ReadonlySet<string>,
+  filter = true,
+) {
   const rows = yield* Schema.decodeUnknownEffect(rowsSchema)(
-    yield* db.rows(`SELECT database, name, engine, create_table_query AS sql, cols AS columns
+    yield* db.rows(
+      `SELECT database, name, engine, create_table_query AS sql, cols AS columns
     FROM system.tables
     ANY LEFT JOIN (
       SELECT table AS name, groupArray((column_name, column_type)) AS cols
@@ -43,9 +51,12 @@ export const inspectSchema = Effect.fn("Schema.inspect")(function* (
     ) AS details USING name
     WHERE database = currentDatabase()
       AND is_temporary = 0
+      ${names && filter ? "AND has(JSONExtract({managed:String}, 'Array(String)'), name)" : ""}
       AND name != '_clickbox_migrations'
       AND NOT (database = 'clickbox' AND name IN ('migrations','backfills'))
-    ORDER BY name`),
+    ORDER BY name`,
+      names && filter ? { managed: JSON.stringify([...names]) } : {},
+    ),
   );
   const result: Snapshot[number][] = [];
   for (const row of rows) {
