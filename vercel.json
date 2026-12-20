@@ -4,6 +4,14 @@
   "installCommand": "npm ci --prefix site --workspaces=false && ESBUILD_BINARY_PATH=$PWD/site/node_modules/.bin/esbuild npx --yes @nubjs/nub@0.11.4 install --frozen-lockfile --no-optional",
   "buildCommand": "cd site && npm run build:hosted",
   "outputDirectory": "site/dist/hosted",
+  "redirects": [
+    {
+      "source": "/:path*",
+      "has": [{ "type": "host", "value": "clickbox-docs-poc.vercel.app" }],
+      "destination": "https://clickbox-dev.vercel.app/:path*",
+      "permanent": true
+    }
+  ],
   "headers": [
     {
       "source": "/engine/:version.bin",
