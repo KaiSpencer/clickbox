@@ -14,7 +14,7 @@ import {
   drift,
   type Snapshot,
 } from "./schema.ts";
-import { activeNames, describe } from "./model.ts";
+import { activeTables, describe } from "./model.ts";
 import { projectId, load, type MigrationSteps } from "./source.ts";
 import {
   JournalName,
@@ -379,7 +379,7 @@ export const runJob = Effect.fn("Backfill.run")(function* (
   )
     return yield* fault(name, "Apply prerequisite " + requires + " first.");
   for (const table of [source, destination])
-    if (!activeNames(applied).has(table))
+    if (!activeTables(applied).has(table))
       return yield* fault(table, "Backfills require managed tables.");
   const digest = yield* fingerprint(job);
   const total = count(job);

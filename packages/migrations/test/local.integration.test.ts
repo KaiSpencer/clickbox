@@ -184,3 +184,23 @@ it.effect.each(["UInt8 NULL", "UInt8 DEFAULT 1"])(
       yield* Effect.flip(validateReplay([initial, edit]));
     }),
 );
+
+it.effect("preserves the original type across idempotent CREATE and ADD", () =>
+  Effect.gen(function* () {
+    const steps = yield* Effect.forEach(
+      [
+        "CREATE TABLE t (id UInt32,v UInt32) ENGINE=MergeTree ORDER BY id",
+        "CREATE TABLE IF NOT EXISTS t (id UInt32,v UInt8) ENGINE=MergeTree ORDER BY id",
+        "ALTER TABLE t ADD COLUMN IF NOT EXISTS v UInt8",
+      ],
+      (sql) => fixture(sql),
+    );
+    yield* validateReplay(steps);
+    yield* Effect.flip(
+      validateReplay([
+        ...steps,
+        yield* fixture("ALTER TABLE t MODIFY COLUMN v UInt16"),
+      ]),
+    );
+  }),
+);

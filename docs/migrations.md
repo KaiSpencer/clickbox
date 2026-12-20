@@ -87,7 +87,9 @@ Repeat table flags for independent changes. Missing definitions alone never auth
 
 Use quoted string literals for String and decimal integer literals in range for signed or unsigned 8, 16, 32 and 64-bit integers. Function defaults and computed columns are unsupported. Widening keeps signedness and is limited to ordinary non-key MergeTree columns. Preserve defaults during widening. Change defaults separately. Use replacement columns and verified backfills for other conversions. Handwritten migrations follow the same admission rules.
 
-Type rewrites run synchronously during migration application. If acknowledgement is lost, inspect `system.mutations` and `system.query_log`. Resolution requires an exact successful synchronous query record and no outstanding or failed mutations on the table. Missing evidence leaves the attempt blocked. Use journaled migrations for rewrites. Review dependent views before changing their tables and pause ingestion across replacement.
+Table renames and column modifications require nonzero table UUIDs. For a live rename made outside ClickBox, restore the original name before generating the rename. Schema acceptance cannot prove the previous identity. The runner checks the visible view metadata on the server, including explicit materialized-view destinations. Grant metadata visibility for dependent objects and review dependencies outside the account’s visibility separately.
+
+Type rewrites run synchronously during migration application. The CLI allows 30 minutes per column modification. Borrowed clients retain their own timeout. If acknowledgement is lost, inspect `system.mutations` and `system.query_log`. Resolution requires an exact successful synchronous query record and no outstanding or failed mutations on the table. Missing evidence leaves the attempt blocked. Use journaled migrations for rewrites. Review dependent views before changing their tables and pause ingestion across replacement.
 
 ### When a table needs rebuilding
 

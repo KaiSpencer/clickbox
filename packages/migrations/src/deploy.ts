@@ -1,3 +1,5 @@
+import { parseSql } from "@clickbox/core/parser";
+import * as Schema from "effect/Schema";
 import { Database } from "@clickbox/core";
 import * as Effect from "effect/Effect";
 import {
@@ -31,20 +33,53 @@ export const tableIdentity = Effect.fn("Migration.tableIdentity")(function* (
     typeof row.uuid !== "string" ||
     /^0[-0]+$/.test(row.uuid)
   )
-    return yield* fault(name, "Cannot prove table identity.");
+    return yield* fault(
+      name,
+      "Cannot prove table identity. A database with nonzero table UUIDs is required.",
+    );
   return row.uuid;
 });
 
+const destinationView = Schema.is(
+  Schema.Struct({
+    targets: Schema.optional(
+      Schema.Struct({
+        targets: Schema.Array(
+          Schema.Struct({
+            kind: Schema.String,
+            table_database: Schema.optional(Schema.String),
+            table_name: Schema.optional(Schema.String),
+          }),
+        ),
+      }),
+    ),
+  }),
+);
+const viewRows = Schema.decodeUnknownEffect(
+  Schema.Array(
+    Schema.Struct({
+      db: Schema.String,
+      local: Schema.String,
+      name: Schema.String,
+      sql: Schema.String,
+    }),
+  ),
+);
 export const liveDependencies = Effect.fn("Migration.dependencies")(function* (
   pending: MigrationSteps,
+  managed: readonly { name: string; engine: string }[],
 ) {
   const db = yield* Database;
-  const removed = new Set<string>();
-  for (const step of pending) {
-    if (step.kind === "dropView") removed.add(step.target);
-    if (step.kind === "view") removed.delete(step.target);
+  // ClickHouse tracks MV source edges but omits explicit TO destinations.
+  // Managed views were checked column-by-column by validateReplay.
+  const checked = new Set(
+    managed.filter((t) => t.engine === "MaterializedView").map((t) => t.name),
+  );
+  const destinations = new Map<string, string>();
+  const targets = new Map<string, string>();
+  for (const step of pending)
     if (
-      ![
+      [
         "renameTable",
         "dropTable",
         "modifyColumn",
@@ -52,10 +87,43 @@ export const liveDependencies = Effect.fn("Migration.dependencies")(function* (
         "renameColumn",
       ].includes(step.kind)
     )
-      continue;
+      targets.set(step.target, step.path);
+  if (!targets.size) return;
+  const views = yield* viewRows(
+    yield* db.rows(
+      "SELECT database AS db,currentDatabase() AS local,name,create_table_query AS sql FROM system.tables WHERE engine='MaterializedView'",
+    ),
+  );
+  for (const row of views) {
+    if (row.db === row.local && checked.has(row.name)) continue;
+    const ast = yield* parseSql(row.sql).pipe(
+      Effect.mapError(() =>
+        fault(row.name, "Cannot inspect live view dependencies."),
+      ),
+    );
+    if (!destinationView(ast))
+      return yield* fault(row.name, "Cannot verify live view dependencies.");
+    for (const dest of ast.targets?.targets ?? [])
+      if (
+        dest.kind === "To" &&
+        dest.table_name &&
+        (dest.table_database || row.db) === row.local
+      )
+        destinations.set(dest.table_name, row.db + "." + row.name);
+  }
+  for (const [target, path] of targets) {
+    if (destinations.has(target))
+      return yield* fault(
+        path,
+        "Live dependency from " +
+          destinations.get(target) +
+          " writes into " +
+          target +
+          ".",
+      );
     const deps = yield* db.rows(
       `SELECT arrayJoin(arrayDistinct(arrayConcat(arrayZip(dependencies_database,dependencies_table),arrayZip(loading_dependent_database,loading_dependent_table)))) AS dep, dep.2 AS dependency, dep.1=currentDatabase() AS local_db FROM system.tables WHERE database=currentDatabase() AND name={name:String}`,
-      { name: step.target },
+      { name: target },
     );
     for (const dep of deps)
       if (
@@ -64,12 +132,12 @@ export const liveDependencies = Effect.fn("Migration.dependencies")(function* (
         !("local_db" in dep) ||
         !dep.local_db ||
         !("dependency" in dep) ||
-        !removed.has(String(dep.dependency))
+        !checked.has(String(dep.dependency))
       )
         return yield* fault(
-          step.path,
+          path,
           "Live dependency on " +
-            step.target +
+            target +
             ". Review and remove dependent objects first.",
         );
   }
@@ -148,7 +216,7 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
     }
   }
   if (pending.length) yield* reconstruct(steps, undefined, root);
-  yield* liveDependencies(pending);
+  yield* liveDependencies(pending, expected);
   if (!risky.length) return undefined;
   const target = yield* targetIdentity(expected);
   return approval(project ?? "legacy", pending, hash([target, expected]));

@@ -197,6 +197,7 @@ export function differences(expected: Snapshot, actual: Snapshot) {
 export const drift = Effect.fn("Schema.drift")(function* (
   applied: MigrationSteps,
   root?: string,
+  justApplied: MigrationSteps = [],
 ) {
   const expected = yield* reconstruct(applied, undefined, root);
   if (root) {
@@ -214,6 +215,14 @@ export const drift = Effect.fn("Schema.drift")(function* (
     }
   }
   const owned = new Set(expected.map((t) => t.name));
+  // Verify removals at dispatch. Later reuse of a retired name is unmanaged.
+  for (const step of justApplied)
+    if (
+      step.kind === "renameTable" ||
+      step.kind === "dropView" ||
+      step.kind === "dropTable"
+    )
+      owned.add(step.target);
   const actual = yield* inspectSchema(owned);
   return { expected, actual, changes: differences(expected, actual) };
 });

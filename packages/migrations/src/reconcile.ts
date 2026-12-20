@@ -40,6 +40,23 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
   const { expected, actual } = yield* drift(steps, root);
   const accept = action === "schema-accept";
   const push = action === "schema-push";
+  if (!push && options.renameTable?.length)
+    return yield* fault(
+      action,
+      "Cannot prove the identity of a live rename. Restore the original table name and use migrate generate --rename-table.",
+    );
+  if (
+    !accept &&
+    expected.some(
+      (t) =>
+        t.engine !== "MaterializedView" &&
+        !actual.some((o) => o.name === t.name),
+    )
+  )
+    return yield* fault(
+      action,
+      "Missing managed table. Check for out-of-band renames or restore the original data before reconciliation.",
+    );
   const desired = push
     ? yield* reconstruct(
         yield* definitions(resolve(root, "..", "schema")),
@@ -84,7 +101,10 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
   if (result.rewrite)
     return yield* fault(action, "Use a journaled migration for type rewrites.");
   if (!accept && result.sql.length)
-    yield* liveDependencies(yield* Effect.scoped(parseChanges(result.sql)));
+    yield* liveDependencies(
+      yield* Effect.scoped(parseChanges(result.sql)),
+      actual,
+    );
   const identity = yield* targetIdentity(actual);
   const token = hash([
     action,

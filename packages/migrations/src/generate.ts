@@ -52,11 +52,17 @@ export const verifiedChanges = Effect.fn("Schema.verifyChanges")(function* (
       mismatch.map((m) => m.name).join(", "),
       "Cannot reproduce the desired schema exactly. Check column order, sorting keys and unsupported changes.",
     );
-  const second = yield* changes(rebuilt, after, { preview: true });
-  if (second.sql.length)
+  // Check the independently inspected column metadata as well as rendered SQL.
+  if (
+    after.some(
+      (t) =>
+        hash(t.columns) !==
+        hash(rebuilt.find((r) => r.name === t.name)?.columns),
+    )
+  )
     return yield* fault(
       "generation",
-      "Replaying the candidate produced further changes.",
+      "Replaying the candidate produced different column names, order or types.",
     );
   const { rewrites } = yield* validateReplay([...history, ...parsed]);
   return {

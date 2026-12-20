@@ -194,7 +194,7 @@ const applyLive = Effect.fn("Migrator.applyLive")(function* (
   }
   completed.push(...(yield* executePending(pending.slice(start), true)));
   if (pending.length && (id || token)) {
-    const result = yield* drift(steps, root);
+    const result = yield* drift(steps, root, pending);
     if (result.changes.length)
       return yield* new InvalidMigration({
         path: "apply",

@@ -235,6 +235,42 @@ serverTests("table ownership", (it) => {
           "CREATE MATERIALIZED VIEW dependent ENGINE=Memory AS SELECT id FROM events",
         );
         yield* exec(["migrate", "plan"], /Live dependency/);
+        yield* command("DROP VIEW dependent");
+        yield* command("CREATE TABLE upstream (id UInt32) ENGINE=Memory");
+        yield* command(
+          "CREATE MATERIALIZED VIEW incoming TO events AS SELECT id FROM upstream",
+        );
+        yield* exec(["migrate", "plan"], /writes into events/);
+      }),
+  );
+});
+
+serverTests("managed view dependencies", (it) => {
+  it.effect(
+    "keeps unrelated column edits replayable and blocks referenced edits",
+    () =>
+      Effect.gen(function* () {
+        const { exec, ddl, file, command, rows } = yield* emptyProject;
+        yield* ddl(", country String, unused String");
+        yield* file(
+          "schema/summary.sql",
+          "CREATE TABLE summary (country String) ENGINE=Memory; CREATE MATERIALIZED VIEW countries TO summary AS SELECT country FROM events",
+        );
+        yield* exec(["migrate", "generate", "initial"]);
+        yield* exec(["migrate", "apply"]);
+        yield* ddl(", country String");
+        yield* exec(["migrate", "generate", "remove", "--allow-destructive"]);
+        const { confirmation } = yield* exec(["migrate", "plan"]);
+        yield* exec(["migrate", "apply", "--confirm", confirmation]);
+        yield* command("INSERT INTO events VALUES (1,'GB')");
+        expect(yield* rows("SELECT country FROM summary")).toEqual([
+          { country: "GB" },
+        ]);
+        yield* ddl(", country String DEFAULT 'unknown'");
+        yield* exec(
+          ["migrate", "generate", "edit", "--preview"],
+          /Dependent materialized view countries/,
+        );
       }),
   );
 });

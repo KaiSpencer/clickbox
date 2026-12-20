@@ -129,7 +129,7 @@ export const replayRejection = Effect.gen(function* () {
   if (
     !(error instanceof InvalidMigration) ||
     error.path !== steps[0]!.path ||
-    !error.reason.includes("literal INSERT VALUES")
+    !error.reason.includes("DEFAULT")
   )
     throw Error("Expected actionable replay rejection at " + steps[0]!.path);
 });

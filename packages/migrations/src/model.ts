@@ -20,15 +20,11 @@ export function literal(type: string, tokens: readonly EditorToken[]) {
   return BigInt(value) >= (signed ? -limit : 0n) && BigInt(value) < limit;
 }
 
-export function activeNames(steps: MigrationSteps) {
+export function activeTables(steps: MigrationSteps) {
   const names = new Set<string>();
   for (const s of steps) {
-    if (s.kind === "create" || s.kind === "view") names.add(s.target);
-    if (
-      s.kind === "dropTable" ||
-      s.kind === "dropView" ||
-      s.kind === "renameTable"
-    )
+    if (s.kind === "create") names.add(s.target);
+    if (s.kind === "dropTable" || s.kind === "renameTable")
       names.delete(s.target);
     if (s.kind === "renameTable") names.add(s.to);
   }

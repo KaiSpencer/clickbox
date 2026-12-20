@@ -34,6 +34,7 @@ const localTable = Schema.is(
     type: Schema.Literal("CreateQuery"),
     database: Schema.Literal(""),
     table: Schema.String,
+    if_not_exists: Schema.Boolean,
     select: Schema.optional(Schema.Never),
     storage: Schema.Struct({
       engine: Schema.Struct({
@@ -120,6 +121,7 @@ const addColumn = Schema.is(
       children: Schema.Tuple([
         Schema.Struct({
           command_type: Schema.Literal("ADD_COLUMN"),
+          if_not_exists: Schema.Boolean,
           col_decl: declaration,
         }),
       ]),
@@ -137,6 +139,15 @@ const sourceTable = Schema.Struct({
 });
 const singleSource = Schema.Struct({
   type: Schema.Literal("SelectQuery"),
+  select: Schema.Struct({
+    children: Schema.Array(
+      Schema.Struct({
+        name: Schema.optional(Schema.String),
+        alias: Schema.optional(Schema.String),
+        type: Schema.String,
+      }),
+    ),
+  }),
   tables: Schema.Struct({ children: Schema.Tuple([sourceTable]) }),
 });
 const incrementalView = Schema.is(
@@ -211,7 +222,13 @@ const validate = Effect.fn("Migration.validate")(function* (
   );
   const activeViews = new Map<
     string,
-    { source: string; destination: string }
+    {
+      source: string;
+      destination: string;
+      reads: Set<string>;
+      writes: Set<string>;
+      implicit: boolean;
+    }
   >();
   const tables = new Map<
     string,
@@ -243,6 +260,20 @@ const validate = Effect.fn("Migration.validate")(function* (
               ? [ast.command_list.children[0].col_decl]
               : undefined;
         if (
+          !columns &&
+          (yield* editorTokens(step.sql)).some(
+            (t) => t.word && t.text.toUpperCase() === "DEFAULT",
+          )
+        )
+          return yield* new InvalidMigration({
+            path: step.path,
+            reason:
+              (mode === "local"
+                ? "Unsupported embedded replay"
+                : "Unsupported deployment SQL") +
+              ". DEFAULT requires a quoted String or an in-range integer literal on a matching type.",
+          });
+        if (
           !columns ||
           typeof ast !== "object" ||
           !("table" in ast) ||
@@ -271,7 +302,16 @@ const validate = Effect.fn("Migration.validate")(function* (
                 tokens.slice(pos, pos + (tokens[pos]?.text === "-" ? 2 : 1)),
               )
             )
-              return false;
+              return yield* new InvalidMigration({
+                path: step.path,
+                reason:
+                  (mode === "local"
+                    ? "Unsupported embedded replay"
+                    : "Unsupported deployment SQL") +
+                  ". DEFAULT for " +
+                  col.name +
+                  " must be a quoted String or an in-range integer literal on a matching type.",
+              });
             if (type !== "String")
               state.value = BigInt(
                 tokens
@@ -283,7 +323,7 @@ const validate = Effect.fn("Migration.validate")(function* (
         }
         if (defaults.length) return false;
         if (step.kind === "create" && localTable(ast)) {
-          if (tables.has(step.target)) return false;
+          if (tables.has(step.target)) return ast.if_not_exists;
           tables.set(step.target, {
             engine: ast.storage.engine.name,
             keys: identifiers(ast.storage),
@@ -291,20 +331,28 @@ const validate = Effect.fn("Migration.validate")(function* (
           });
         } else
           for (const [name, type] of types) {
-            if (table?.columns.has(name)) return false;
+            if (table?.columns.has(name))
+              return (
+                addColumn(ast) && ast.command_list.children[0].if_not_exists
+              );
             table?.columns.set(name, type);
           }
         return true;
       }
       if (step.kind !== "view") {
         for (const [name, v] of activeViews)
-          if (v.source === step.target || v.destination === step.target)
+          if (
+            (v.source === step.target &&
+              (!step.column || v.reads.has(step.column))) ||
+            (v.destination === step.target &&
+              (!step.column || v.implicit || v.writes.has(step.column)))
+          )
             return yield* new InvalidMigration({
               path: step.path,
               reason:
                 "Dependent materialized view " +
                 name +
-                " must be removed or replaced first.",
+                " must be removed or replaced first. Pause ingestion, remove the view in a separate migration or update its definition with --preserve-history --allow-destructive, then recreate it after the edit.",
             });
         if (step.kind === "dropTable" || step.kind === "renameTable") {
           if (!table) return false;
@@ -373,7 +421,21 @@ const validate = Effect.fn("Migration.validate")(function* (
         destination !== step.destination
       )
         return false;
-      activeViews.set(step.target, { source, destination });
+      const outputs = ast.select.list_of_selects.children[0].select.children;
+      const writes = outputs.map(
+        (t) =>
+          t.alias ??
+          (t.type === "Identifier" ? t.name?.split(".").at(-1) : undefined),
+      );
+      activeViews.set(step.target, {
+        source,
+        destination,
+        reads: new Set(
+          [...identifiers(ast.select)].map((n) => n.split(".").at(-1)!),
+        ),
+        writes: new Set(writes.filter((n) => n !== undefined)),
+        implicit: writes.includes(undefined),
+      });
       views.set(step.path, { source, destination: step.destination });
       return true;
     }).pipe(

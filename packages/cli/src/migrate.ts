@@ -123,8 +123,7 @@ const live = Effect.fn("CLI.migrate")(function* (
     );
   if (report.confirmation)
     lines.push(
-      "Destructive changes. After review, pass --confirm " +
-        report.confirmation,
+      "Sensitive changes. After review, pass --confirm " + report.confirmation,
     );
   return {
     data: { ...report, statements },
@@ -484,7 +483,10 @@ const execute = Effect.fn("CLI.execute")(function* (
     };
   }
   return yield* live(action, root, values.confirm).pipe(
-    Effect.provide([Migrator.layer, Database.connection(true)]),
+    Effect.provide([
+      Migrator.layer,
+      Database.connection(true, undefined, action === "apply"),
+    ]),
   );
 });
 
