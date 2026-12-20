@@ -39,7 +39,7 @@ const stages = Command.make("stages", {}, () =>
   Command.withDescription("Review and approve staged ClickBox releases on npm"),
 );
 
-Command.make("dev").pipe(
+Command.make("nub run").pipe(
   Command.withSubcommands([stages]),
   Command.run({ version: "0.0.0" }),
   Effect.provide(NodeServices.layer),
