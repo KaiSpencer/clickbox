@@ -185,6 +185,30 @@ importers:
         specifier: 4.2.1
         version: 4.2.1
 
+  packages/dev:
+    devDependencies:
+      '@effect/platform-node':
+        specifier: 4.2.1
+        version: 4.2.1(effect@4.2.1)(redis@6.4.0(@opentelemetry/api@1.10.0))
+      '@effect/vitest':
+        specifier: 4.2.1
+        version: 4.2.1(effect@4.2.1)(vitest@5.1.2(@opentelemetry/api@1.10.0)(@types/node@24.19.5)(vite@8.4.4(@types/node@24.19.5)(esbuild@0.25.12)(yaml@2.9.1)))
+      '@types/node':
+        specifier: 24.19.5
+        version: 24.19.5
+      '@types/semver':
+        specifier: 7.8.0
+        version: 7.8.0
+      effect:
+        specifier: 4.2.1
+        version: 4.2.1
+      semver:
+        specifier: 7.8.6
+        version: 7.8.6
+      vitest:
+        specifier: 5.1.2
+        version: 5.1.2(@opentelemetry/api@1.10.0)(@types/node@24.19.5)(vite@8.4.4(@types/node@24.19.5)(esbuild@0.25.12)(yaml@2.9.1))
+
   packages/lsp:
     dependencies:
       '@clickbox/analyzer':
@@ -1049,6 +1073,9 @@ packages:
 
   '@types/node@24.19.5':
     resolution: {integrity: sha512-ec/rFZqAUZi/EC7ULlCz+5PA1LhVyJRuKosNWxIwxqmTBl2s3HrNfHePxJboPKzzjPl4POoSp1b0bSyrjz2sRQ==}
+
+  '@types/semver@7.8.0':
+    resolution: {integrity: sha512-1mAINjtQCXXeLkJ9ehXkwOcBpqtLxiVtKhpUf83DdRNdQKV0iXZpaHYqRr7nj+wvxuJzoAmAwXI+sCNMv1CzLQ==}
 
   '@types/vscode@1.90.0':
     resolution: {integrity: sha512-oT+ZJL7qHS9Z8bs0+WKf/kQ27qWYR3trsXpq46YDjFqBsMLG4ygGGjPaJ2tyrH0wJzjOEmDyg9PDJBBhWg9pkQ==}
@@ -2048,6 +2075,8 @@ snapshots:
   '@types/node@24.19.5':
     dependencies:
       undici-types: 7.24.6
+
+  '@types/semver@7.8.0': {}
 
   '@types/vscode@1.90.0': {}
 

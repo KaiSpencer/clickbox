@@ -6,57 +6,32 @@ import {
   queryInfo,
   run,
   tables,
-  migrate,
   batch,
 } from "./engine.js";
 import { typeOf } from "../packages/clickbox/src/sql.ts";
 import ts from "typescript";
-import { query, lib } from "./dist/worker-input.js";
+import { query, lib, sample } from "./dist/worker-input.js";
+import { apply, impact, load, save } from "./impact.js";
+import { typeChecker } from "./typescript.js";
 
 import factory from "/engine/chdb.mjs";
-const ready = open(factory).catch((error) => ({ error }));
-const files = new Map([
-  ["/lib.d.ts", lib],
-  ["/client.d.ts", "declare const client: unknown;"],
-]);
-let version = 0;
-const service = ts.createLanguageService({
-  getCompilationSettings: () => ({
-    target: ts.ScriptTarget.ESNext,
-    module: ts.ModuleKind.ESNext,
-    strict: true,
-    types: [],
-    skipLibCheck: true,
-  }),
-  getScriptFileNames: () => [...files.keys()],
-  getScriptVersion: (path) => (path.endsWith(".d.ts") ? "0" : String(version)),
-  getScriptSnapshot: (path) =>
-    files.has(path) ? ts.ScriptSnapshot.fromString(files.get(path)) : undefined,
-  getCurrentDirectory: () => "/",
-  getDefaultLibFileName: () => "/lib.d.ts",
-  fileExists: (path) => files.has(path),
-  readFile: (path) => files.get(path),
-  readDirectory: () => [],
-});
+const ready = open(factory)
+  .then(() => load(sample))
+  .catch((error) => ({ error }));
+const checker = typeChecker(lib, query);
 async function infer(sql, code) {
   const result = await describe(sql);
   const info = queryInfo(result);
   if (code === undefined) return info;
-  files.set("/get_events.sql.ts", result.text.replace(/^import .*$/m, query));
+  checker.files.set("/get_events.sql.ts", checker.module(result.text));
   const file = "/app.ts";
-  files.set(file, code);
-  version++;
-  const nodes = [
-    ...service.getSyntacticDiagnostics(file),
-    ...service.getSemanticDiagnostics(file),
-  ].map((d) => ({
-    type: "error",
-    start: d.start,
-    length: d.length,
-    text: ts.flattenDiagnosticMessageText(d.messageText, "\n"),
-  }));
+  checker.files.set(file, code);
+  checker.touch();
+  const nodes = checker
+    .diagnostics(file)
+    .map(({ start, length, text }) => ({ type: "error", start, length, text }));
   for (const match of code.matchAll(/\b[a-zA-Z_]\w*/g)) {
-    const hint = service.getQuickInfoAtPosition(file, match.index);
+    const hint = checker.service.getQuickInfoAtPosition(file, match.index);
     if (hint)
       nodes.push({
         type: "hover",
@@ -129,19 +104,23 @@ self.onmessage = ({ data }) => {
       if (sql.length > 4096 || code?.length > 4096)
         throw Error("Keep demo files under 4,096 characters.");
       const value =
-        action === "annotate"
-          ? annotate(data)
-          : action === "batch"
-            ? await batch(sql)
-            : action === "state"
-              ? { tables }
-              : action === "run"
-                ? await run(sql, data.bindings)
-                : action === "migrate"
-                  ? await migrate(data)
-                  : method
-                    ? await lookup(sql, method, at)
-                    : await infer(sql, code);
+        action === "impact"
+          ? await impact(data, checker.callers)
+          : action === "save"
+            ? await save(data, checker.callers)
+            : action === "apply"
+              ? await apply(data, checker.callers)
+              : action === "annotate"
+                ? annotate(data)
+                : action === "batch"
+                  ? await batch(sql)
+                  : action === "state"
+                    ? { tables }
+                    : action === "run"
+                      ? await run(sql, data.bindings)
+                      : method
+                        ? await lookup(sql, method, at)
+                        : await infer(sql, code);
       self.postMessage({ id, value });
     } catch (error) {
       let cause = error;

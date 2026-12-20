@@ -1,13 +1,19 @@
-import { definition } from "../packages/clickbox/src/sql.ts";
 import { createChdb } from "./node_modules/chdb-wasm/dist/workers.js";
 import { typeOf } from "../packages/clickbox/src/sql.ts";
-import { migrationStatements } from "../packages/core/src/lexer.ts";
+import {
+  classifyMigration,
+  editorTokens,
+  migrationStatements,
+} from "../packages/core/src/lexer.ts";
 import { Parser } from "../packages/core/src/wasm.ts";
 import { analyze } from "../packages/analyzer/src/index.ts";
 import { inspectQuery } from "../packages/analyzer/src/query.ts";
-import { AnalysisEngine } from "../packages/core/src/index.ts";
+import {
+  AnalysisEngine,
+  DatabaseError,
+  schemaReason,
+} from "../packages/core/src/index.ts";
 import { queryModule } from "../packages/mapper/src/editor.ts";
-import { changes } from "../packages/migrations/src/changes.ts";
 import * as Effect from "effect/Effect";
 import {
   runtimeFiles,
@@ -17,15 +23,24 @@ import {
 import { seed } from "./dist/worker-input.js";
 const progress = (status) => self.postMessage({ status });
 export const tables = new Map();
-let connection;
-async function rows(sql, bindings = {}, format = "JSONEachRow") {
+// Declared migration history of the sandbox, as `clickbox migrate` reads it.
+export const history = [];
+let db, connection;
+// The browser engine's ClickHouse version, shown beside every preview.
+export let version;
+export async function rows(
+  sql,
+  bindings = {},
+  format = "JSONEachRow",
+  on = connection,
+) {
   for (const [key, value] of Object.entries(bindings)) {
     if (!/^\w+$/.test(key)) throw Error("Invalid parameter name");
-    await connection.query(
+    await on.query(
       "SET param_" + key + "='" + String(value).replace(/[\\']/g, "\\$&") + "'",
     );
   }
-  const r = await connection.query(sql, format);
+  const r = await on.query(sql, format);
   return r
     .text()
     .trim()
@@ -88,13 +103,85 @@ export async function open(factory) {
   await prepare(factory, module);
   progress("Ready");
 }
+// Map engine failures to the reasons native chDB reports to the CLI.
+const failure = (operation, cause) =>
+  new DatabaseError({
+    operation,
+    cause,
+    reason: schemaReason(
+      Number(/^Code: (\d+)\./.exec(cause?.message ?? "")?.[1]),
+    ),
+  });
+export const connect = async () => {
+  const session = await db.connect();
+  await session.query("SET max_result_rows=1000, max_memory_usage=134217728");
+  return session;
+};
+export const command = (sql, on = connection) =>
+  Effect.tryPromise({
+    try: () => on.query(sql),
+    catch: (cause) => failure("command", cause),
+  });
+export const analysisEngine = (on = connection, failed = () => {}) => ({
+  rows: (sql, bindings) =>
+    Effect.tryPromise({
+      try: () => rows(sql, bindings, "JSONEachRow", on),
+      catch: (cause) => {
+        failed(cause);
+        return failure("rows", cause);
+      },
+    }),
+});
+// Run a declared CREATE TABLE as a Memory table. MergeTree needs threads that
+// the single-threaded engine lacks. Replace only the top-level storage clause.
+export const memory = Effect.fn("Sandbox.memory")(function* (sql) {
+  const { head, tail } = yield* storageClause(sql);
+  return head + "ENGINE = Memory" + tail;
+});
+// Split a CREATE TABLE around its top-level storage clause.
+export const storageClause = Effect.fn("Sandbox.storage")(function* (sql) {
+  const tokens = yield* editorTokens(sql);
+  let depth = 0;
+  const engine = tokens.find((t) => {
+    if (t.text === "(") depth++;
+    if (t.text === ")") depth--;
+    return !depth && t.word && t.text.toUpperCase() === "ENGINE";
+  });
+  const end = tokens.findLast((t) => t.text !== ";");
+  if (!engine) return yield* Effect.fail(Error("Expected ENGINE"));
+  const bytes = Buffer.from(sql);
+  return {
+    head: bytes.toString("utf8", 0, engine.begin),
+    storage: bytes.toString("utf8", engine.begin, end.end),
+    tail: bytes.toString("utf8", end.end),
+  };
+});
+export const historySteps = Effect.fn("Sandbox.steps")(function* (path, sql) {
+  const statements = yield* migrationStatements(sql);
+  const steps = [];
+  for (const [i, statement] of statements.entries())
+    steps.push({
+      path:
+        statements.length === 1
+          ? path
+          : path + "#" + String(i + 1).padStart(8, "0"),
+      sql: statement,
+      ...(yield* classifyMigration(statement)),
+      digest: "",
+    });
+  return steps;
+});
+export const sandboxSql = (step) =>
+  step.kind === "create" ? memory(step.sql) : Effect.succeed(step.sql);
 export async function prepare(factory, module) {
-  const db = await createChdb(factory, module);
-  connection = await db.connect();
-  await connection.query(
-    "SET max_result_rows=1000, max_memory_usage=134217728",
-  );
-  for (const statement of seed) await connection.query(statement);
+  db = await createChdb(factory, module);
+  connection = await connect();
+  [{ version }] = await rows("SELECT version() AS version");
+  for (const { path, sql } of seed)
+    for (const step of await Effect.runPromise(historySteps(path, sql))) {
+      await connection.query(await Effect.runPromise(sandboxSql(step)));
+      history.push(step);
+    }
   // The E2E migrations only populate events and boundaries.
   for (const insert of [
     "INSERT INTO activity VALUES (7, 101, '2026-12-01 09:00:00', 'signup'), (7, 101, '2026-12-01 09:05:00', 'purchase')",
@@ -102,16 +189,17 @@ export async function prepare(factory, module) {
     "INSERT INTO spans VALUES ('ab12', 'api', 84, {'environment':'prod'}), ('cd34', 'worker', 560, {'environment':'prod'})",
   ])
     await connection.query(insert);
+  await reload();
+}
+export async function reload() {
+  tables.clear();
   for (const { name } of await rows("SHOW TABLES")) await refresh(name);
 }
-const engine = {
-  rows: (sql, bindings) => Effect.tryPromise(() => rows(sql, bindings)),
-};
 export async function describe(sql) {
   if ((await Effect.runPromise(migrationStatements(sql))).length !== 1)
     throw Error("Enter one SQL statement at a time.");
   const result = await Effect.runPromise(
-    Effect.provideService(analyze(sql), AnalysisEngine, engine),
+    Effect.provideService(analyze(sql), AnalysisEngine, analysisEngine()),
   );
   const { text } = await Effect.runPromise(queryModule(sql, result));
   return {
@@ -136,87 +224,6 @@ export async function run(sql, bindings) {
   return kind === "command"
     ? { data, tables, updated: statement.table }
     : { data };
-}
-// Rebuild declarations from the parsed tree. Never execute pasted DDL.
-function columnType(node) {
-  if (node.type === "Literal") {
-    const v = node.value.value;
-    if (typeof v === "number") return String(v);
-    if (typeof v === "string" && /^[\w/+:-]+$/.test(v)) return "'" + v + "'";
-  }
-  if (node.type !== "DataType" || !/^\w+$/.test(node.name))
-    throw Error("Use a ClickHouse column type such as String or UInt64.");
-  return (
-    node.name +
-    (node.arguments
-      ? "(" + node.arguments.children.map(columnType).join(", ") + ")"
-      : "")
-  );
-}
-export async function migrate({ table, sql, preview }) {
-  const current = tables.get(table);
-  const { ast, error } = Parser.parse(sql);
-  if (
-    !current ||
-    !ast ||
-    ast.table !== table ||
-    !ast.columns_list?.columns?.children ||
-    (await Effect.runPromise(migrationStatements(sql))).length !== 1
-  )
-    throw Error(
-      error?.message || "Edit the CREATE TABLE statement for " + table + ".",
-    );
-  const columns = ast.columns_list.columns.children.map((c) => {
-    if (!/^[_a-z]\w*$/i.test(c.name) || !c.data_type)
-      throw Error("Use simple column names and a type for each column.");
-    const type = columnType(c.data_type);
-    definition(type);
-    return [c.name, type];
-  });
-  const ddl = (cols) =>
-    "CREATE TABLE " +
-    table +
-    " (" +
-    cols.map((c) => c.join(" ")).join(", ") +
-    ")";
-  if (JSON.stringify(ast) !== JSON.stringify(Parser.parse(ddl(columns)).ast))
-    throw Error(
-      "Only column additions and renames are supported. Leave other clauses unchanged.",
-    );
-  const before = new Map(current.columns),
-    after = new Map(columns);
-  if (after.size !== columns.length)
-    throw Error("Each column needs a unique name.");
-  const removed = current.columns.filter(([k]) => !after.has(k));
-  const added = columns.filter(([k]) => !before.has(k));
-  if (
-    removed.length > 1 ||
-    added.length !== 1 ||
-    columns.some(([k, t]) => before.has(k) && before.get(k) !== t)
-  )
-    throw Error(
-      "Add one column or rename one existing column without changing its type.",
-    );
-  const rename = removed.length
-    ? [table + "." + removed[0][0] + "=" + added[0][0]]
-    : [];
-  const snapshot = (columns) => ({
-    name: table,
-    engine: "Memory",
-    sql: ddl(columns) + " ENGINE = Memory",
-    columns,
-  });
-  const result = await Effect.runPromise(
-    changes([snapshot(current.columns)], [snapshot(columns)], { rename }),
-  );
-  const statement = result.sql[0];
-  if (preview !== undefined) {
-    if (preview !== statement)
-      throw Error("The table changed. Generate the migration again.");
-    await connection.query(statement);
-    await refresh(table);
-  }
-  return { sql: statement, tables };
 }
 let checkpoint = 0,
   startedSql;
