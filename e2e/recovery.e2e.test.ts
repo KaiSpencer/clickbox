@@ -566,8 +566,8 @@ serverTests("Migration recovery", (suite) => {
           );
           // Stands in for a verification that reads a large table: it reads a
           // row every 250 ms for three seconds, reporting progress as it goes.
-          // Only a SELECT gets progress headers. A batch INSERT this slow is
-          // cut like the rewrite in the next case.
+          // ClickHouse sends progress only as a statement reads blocks of rows.
+          // One that waits on a mutation sends none, as the next case shows.
           yield* p.file(
             "backfills/copy/verify.sql",
             "SELECT (SELECT count() FROM copies WHERE id >= {from:UInt64} AND id < {to:UInt64}) + sum(sleepEachRow(0.25)) = 8 AS ok FROM numbers(12)",
