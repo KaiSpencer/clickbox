@@ -40,7 +40,9 @@ export const nameFaults =
     Effect.mapError(effect, (error) => {
       if (!(error instanceof InvalidMigration)) return error;
       const [, path, ordinal] = error.path.match(/^(.*?)(?:#(\d+))?$/) ?? [];
-      const name = path === file && names[Number(ordinal ?? 1) - 1];
+      // Without an ordinal the file held one statement, or could not be split.
+      const index = ordinal ? Number(ordinal) - 1 : names.length === 1 ? 0 : -1;
+      const name = path === file && names[index];
       return name ? (fault(name, error.reason) as E) : error;
     });
 
