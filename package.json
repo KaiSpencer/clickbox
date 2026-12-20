@@ -8,7 +8,7 @@
   ],
   "type": "module",
   "scripts": {
-    "dev": "node packages/dev/src/index.ts",
+    "stages": "node packages/dev/src/index.ts stages",
     "check": "nub run check:types && nub run check:sql && nub run check:lint && nub run check:format && nub run check:packages",
     "check:types": "tsrs --noEmit",
     "check:sql": "nub run build:tools && node packages/cli/dist/index.js check -p e2e --offline && tsrs -p e2e --noEmit --runExternalCode",
