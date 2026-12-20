@@ -43,6 +43,22 @@ export const serverTests = layer(
   { excludeTestServices: true },
 );
 
+// A journal and backfill table of its own, dropped on scope exit. cb_deployer
+// can create and write tables in clickbox.*, so keep it there.
+export const privateJournal = Effect.gen(function* () {
+  const journal = "clickbox.j_" + crypto.randomUUID().replaceAll("-", "");
+  const admin = yield* connect(baseUrl());
+  yield* Effect.addFinalizer(() =>
+    Effect.promise(async () => {
+      for (const table of [journal, backfillTable(journal)])
+        await admin.command({
+          query: "DROP TABLE IF EXISTS " + table + " SYNC",
+        });
+    }),
+  );
+  return journal;
+});
+
 const events = (columns: string) =>
   `CREATE TABLE events (id UInt32${columns}) ENGINE=MergeTree ORDER BY id`;
 
@@ -58,21 +74,11 @@ export const emptyProjectWith = Effect.fn("Fixture.emptyProject")(function* (
   const dir = yield* fs.makeTempDirectoryScoped();
   const migrations = join(dir, "migrations");
   const { url, db: borrowed } = yield* database;
-  // cb_deployer can create and write tables in clickbox.*, so keep it there.
   const journal = options.privateJournal
-    ? "clickbox.j_" + crypto.randomUUID().replaceAll("-", "")
+    ? yield* privateJournal
     : "clickbox.migrations";
   const backfills = backfillTable(journal);
   if (options.privateJournal) {
-    const admin = yield* connect(baseUrl());
-    yield* Effect.addFinalizer(() =>
-      Effect.promise(async () => {
-        for (const table of [journal, backfills])
-          await admin.command({
-            query: "DROP TABLE IF EXISTS " + table + " SYNC",
-          });
-      }),
-    );
     // The CLI reads clickbox.config.ts from its working directory.
     yield* fs.writeFileString(
       join(dir, "clickbox.config.ts"),

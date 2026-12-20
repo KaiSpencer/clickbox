@@ -10,8 +10,7 @@ import {
   readFileSync,
 } from "node:fs";
 import {
-  artifactsAt,
-  pack,
+  artifactsFor,
   root,
   npm,
   json,
@@ -39,9 +38,7 @@ console.log(
   manifest(import.meta.dirname).devDependencies.rolldown,
 );
 console.time("pack");
-const artifacts = process.env.CLICKBOX_ARTIFACTS
-  ? artifactsAt(process.env.CLICKBOX_ARTIFACTS)
-  : pack(join(temp, "artifacts"));
+const artifacts = artifactsFor(temp);
 console.timeEnd("pack");
 const { dependencies, devDependencies } = manifest(import.meta.dirname);
 const tools = manifest(root).devDependencies;
