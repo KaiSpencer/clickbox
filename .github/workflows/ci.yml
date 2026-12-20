@@ -121,7 +121,8 @@ jobs:
     timeout-minutes: 15
     steps:
       - *checkout
-      - name: Start ClickHouse during dependency setup
+      - &start-clickhouse
+        name: Start ClickHouse during dependency setup
         run: |
           mkfifo "$RUNNER_TEMP/clickhouse-status"
           (
@@ -131,7 +132,9 @@ jobs:
           ) > "$RUNNER_TEMP/compose.log" 2>&1 &
       - *setup
       - *install
-      - name: Wait for ClickHouse
+      - run: nub run build:tools
+      - &wait-clickhouse
+        name: Wait for ClickHouse
         timeout-minutes: 3
         run: |
           status=$(cat "$RUNNER_TEMP/clickhouse-status")
@@ -139,11 +142,10 @@ jobs:
             cat "$RUNNER_TEMP/compose.log"
             exit 1
           fi
-      - run: nub run pack:packages
-      - run: nub run test:e2e
-        env:
-          CLICKBOX_ARTIFACTS: ${{ github.workspace }}/dist/packages
-      - name: Show ClickHouse logs
+      # The packages job runs the packed consumers against its tarballs.
+      - run: node_modules/.bin/vitest run --project e2e --exclude e2e/packaging.e2e.test.ts
+      - &clickhouse-logs
+        name: Show ClickHouse logs
         if: failure()
         run: docker compose -f e2e/compose.yaml logs --no-color clickhouse
 
@@ -154,6 +156,12 @@ jobs:
     timeout-minutes: 10
     steps:
       - *checkout
+      - *start-clickhouse
       - *setup
       - *install
       - run: nub run check:packages
+      - *wait-clickhouse
+      - run: nub run test:packaging
+        env:
+          CLICKBOX_ARTIFACTS: ${{ github.workspace }}/dist/packages
+      - *clickhouse-logs

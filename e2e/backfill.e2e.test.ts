@@ -6,13 +6,11 @@ import { serverTests, fixture } from "./server.ts";
 serverTests("Backfills", (it) => {
   const backfillFixture = Effect.gen(function* () {
     const f = yield* fixture;
-    const { command, file, exec, fs, dir } = f;
+    const { command, file, addMigration, fs, dir } = f;
     yield* command("INSERT INTO events VALUES (1),(2),(3)");
-    yield* file(
-      "schema/copies.sql",
-      "CREATE TABLE copies (id UInt32) ENGINE=Memory",
-    );
-    const create = yield* exec(["migrate", "generate", "copies"]);
+    const copies = "CREATE TABLE copies (id UInt32) ENGINE=Memory";
+    yield* file("schema/copies.sql", copies);
+    const requires = yield* addMigration("copies", copies);
     yield* fs.makeDirectory(join(dir, "backfills", "copy"), {
       recursive: true,
     });
@@ -22,7 +20,7 @@ serverTests("Backfills", (it) => {
       from: 1,
       to: 4,
       batchSize: 2,
-      requires: create.path.split("/").at(-2),
+      requires,
     };
     yield* file("backfills/copy/backfill.json", JSON.stringify(spec));
     yield* file(

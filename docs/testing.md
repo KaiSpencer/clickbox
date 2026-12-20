@@ -128,7 +128,7 @@ One test removes a success record. Another proxies the real INSERT and drops the
 
 ## Packed consumers
 
-Run `nub run test:packaging` for the isolated installation test alone. It also runs in the E2E job. Use Node 24 with npm and the same ClickHouse setup as the server suite. A cold npm cache needs registry access for third-party packages including the native chDB library. After a successful run on the same platform, use `npm_config_offline=true nub run test:packaging` to reuse the download cache. Every run starts with empty application directories.
+Run `nub run test:packaging` for the isolated installation test alone. Local `nub run test:e2e` includes it. In CI the packages job runs it against the same tarballs as the smoke tests. Use Node 24 with npm and the same ClickHouse setup as the server suite. A cold npm cache needs registry access for third-party packages including the native chDB library. After a successful run on the same platform, use `npm_config_offline=true nub run test:packaging` to reuse the download cache. Every run starts with empty application directories.
 
 The harness installs both release tarballs produced by `nub run pack:packages` with scripts disabled and without dependency overrides. Separate Promise and Effect projects type check and execute SQL through the loader and Rolldown. Each runs again in an isolated production install. The standalone CLI checks local migrations and a live database without requiring a mapper. Set `CLICKBOX_ARTIFACTS` to an absolute directory containing the inventory and tarballs to reuse verified artifacts.
 

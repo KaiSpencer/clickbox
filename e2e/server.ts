@@ -3,9 +3,10 @@ import { layer } from "@effect/vitest";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { createClient } from "@clickhouse/client";
 import { Database } from "@clickbox/core";
-import { Migrator } from "@clickbox/migrations";
+import { apply, Migrator } from "@clickbox/migrations";
+import { createMigration } from "@clickbox/migrations/source";
 import { run } from "./fixtures.ts";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 
 export const connect = (url: string) =>
   Effect.acquireRelease(
@@ -37,7 +38,10 @@ export const serverTests = layer(
   { excludeTestServices: true },
 );
 
-export const fixture = Effect.gen(function* () {
+const events = (columns: string) =>
+  `CREATE TABLE events (id UInt32${columns}) ENGINE=MergeTree ORDER BY id`;
+
+export const emptyProject = Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem;
   const dir = yield* fs.makeTempDirectoryScoped();
   const migrations = join(dir, "migrations");
@@ -55,16 +59,30 @@ export const fixture = Effect.gen(function* () {
   const file = (path: string, sql: string) =>
     fs.writeFileString(join(dir, path), sql);
   yield* fs.makeDirectory(join(dir, "schema"));
-  const ddl = (columns: string) =>
-    file(
-      "schema/events.sql",
-      "CREATE TABLE events (id UInt32" +
-        columns +
-        ") ENGINE=MergeTree ORDER BY id",
+  const addMigration = (name: string, sql: string) =>
+    createMigration(migrations, name, sql + ";\n").pipe(
+      Effect.map((path) => basename(dirname(path))),
     );
+  const ddl = (columns: string) => file("schema/events.sql", events(columns));
   yield* ddl("");
-  const initial = yield* exec(["migrate", "generate", "initial"]);
-  const migration = initial.path.split("/").at(-2) as string;
-  yield* exec(["migrate", "apply"]);
-  return { url, migration, dir, fs, exec, command, rows, file, ddl };
+  return {
+    url,
+    db,
+    migrations,
+    dir,
+    fs,
+    exec,
+    command,
+    rows,
+    file,
+    ddl,
+    addMigration,
+  };
+});
+
+export const fixture = Effect.gen(function* () {
+  const project = yield* emptyProject;
+  const migration = yield* project.addMigration("initial", events(""));
+  yield* apply(project.migrations).pipe(Effect.provide(project.db));
+  return { ...project, migration };
 });
