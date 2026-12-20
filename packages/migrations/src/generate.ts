@@ -19,20 +19,30 @@ import {
 
 import { classify } from "./model.ts";
 import { validateReplay } from "./validate.ts";
-import { changes, type Options } from "./changes.ts";
+import { changes, InvalidMigration, type Options } from "./changes.ts";
 export { changes, type Options };
 
 export const parseChanges = Effect.fn("Schema.parseChanges")(function* (
   sql: string[],
+  file = "migration.sql",
 ) {
   const fs = yield* FileSystem.FileSystem;
   const temp = yield* fs.makeTempDirectoryScoped();
-  yield* fs.writeFileString(
-    resolve(temp, "migration.sql"),
-    sql.join("\n\n") + "\n",
-  );
-  return yield* readSteps(temp, [["migration.sql"]]);
+  yield* fs.writeFileString(resolve(temp, file), sql.join("\n\n") + "\n");
+  return yield* readSteps(temp, [[file]]);
 });
+
+// Statements parsed from a temporary file have no path an operator can open.
+// Report their faults against the object of the nth statement instead.
+export const nameFaults =
+  (file: string, names: readonly string[]) =>
+  <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+    Effect.mapError(effect, (error) => {
+      if (!(error instanceof InvalidMigration)) return error;
+      const [, path, ordinal] = error.path.match(/^(.*?)(?:#(\d+))?$/) ?? [];
+      const name = path === file && names[Number(ordinal ?? 1) - 1];
+      return name ? (fault(name, error.reason) as E) : error;
+    });
 
 export const verifiedChanges = Effect.fn("Schema.verifyChanges")(function* (
   history: MigrationSteps,
@@ -45,7 +55,13 @@ export const verifiedChanges = Effect.fn("Schema.verifyChanges")(function* (
   const parsed = result.sql.length
     ? yield* Effect.scoped(parseChanges(result.sql))
     : [];
-  const rebuilt = yield* reconstruct([...history, ...parsed], undefined, root);
+  const named = nameFaults(
+    "migration.sql",
+    parsed.map((s) => s.target),
+  );
+  const rebuilt = yield* named(
+    reconstruct([...history, ...parsed], undefined, root),
+  );
   const mismatch = differences(after, rebuilt);
   if (mismatch.length)
     return yield* fault(
@@ -64,7 +80,7 @@ export const verifiedChanges = Effect.fn("Schema.verifyChanges")(function* (
       "generation",
       "Replaying the candidate produced different column names, order or types.",
     );
-  const { rewrites } = yield* validateReplay([...history, ...parsed]);
+  const { rewrites } = yield* named(validateReplay([...history, ...parsed]));
   return {
     ...result,
     changes: parsed.map((s) => ({
