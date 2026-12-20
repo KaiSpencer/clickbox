@@ -16,13 +16,15 @@ import * as Layer from "effect/Layer";
 import * as ManagedRuntime from "effect/ManagedRuntime";
 
 import * as Semaphore from "effect/Semaphore";
-import { prepareDiagnostic } from "@clickbox/analyzer";
+import { InvalidQuery, prepareDiagnostic } from "@clickbox/analyzer";
 import { catalog } from "@clickbox/analyzer/catalog";
 import {
   Projects,
   closeProject,
   engineFor,
   mapperProject,
+  sourceError,
+  rootsFor,
   inside,
   openProject,
 } from "@clickbox/analyzer/project";
@@ -49,7 +51,11 @@ function projectFor(root: string, uri: string) {
   return {
     config: nearest.path,
     directory,
-    migration: inside(directory, path),
+    migration: [
+      directory,
+      resolve(directory, "../schema"),
+      resolve(directory, "../external"),
+    ].some((d) => inside(d, path)),
   };
 }
 
@@ -72,7 +78,7 @@ export function start() {
   const runtime = ManagedRuntime.make(Layer.merge(platform, Projects.layer));
 
   const timers = new Map<string, NodeJS.Timeout>();
-  const opened = new Map<string, string>();
+  const opened = new Map<string, string[]>();
   const owners = new Map<string, ReturnType<typeof projectFor>>();
   function owner(uri: string) {
     if (!owners.has(uri)) owners.set(uri, projectFor(root, uri));
@@ -102,8 +108,13 @@ export function start() {
     directory: string,
   ) {
     if (!opened.has(config)) {
-      yield* openProject(config, config, directory);
-      opened.set(config, directory);
+      const project = mapperProject(dirname(config), config);
+      if (project?.invalidSource)
+        return yield* new InvalidQuery({ cause: sourceError });
+      const source = project?.source;
+      // Register before reading so saves during the initial load also invalidate it.
+      opened.set(config, rootsFor(directory, source, config));
+      yield* openProject(config, config, directory, source);
     }
     return yield* engineFor(config);
   });
@@ -220,39 +231,47 @@ export function start() {
     clear(uri);
     void connection.sendDiagnostics({ uri, diagnostics: [] });
   });
-  function refresh() {
-    generation++;
-    owners.clear();
-    snapshots.clear();
+  function refresh(uris: string[]) {
+    const paths = uris
+      .filter((uri) => uri.startsWith("file:"))
+      .map((uri) => fileURLToPath(uri));
+    const all = paths.some((path) => /tsconfig(?:\.[^/]+)?\.json$/.test(path));
+    const affected = new Set(
+      [...opened]
+        .filter(
+          ([, roots]) =>
+            all ||
+            roots.some((root) => paths.some((path) => inside(root, path))),
+        )
+        .map(([config]) => config),
+    );
+    if (!all && !affected.size) return;
+    if (all) {
+      generation++;
+      owners.clear();
+    }
+    for (const config of affected) snapshots.delete(config);
     void run(
       database.withPermit(
         Effect.gen(function* () {
-          snapshots.clear();
-          for (const config of opened.keys()) yield* closeProject(config);
-          opened.clear();
+          for (const config of affected) {
+            snapshots.delete(config);
+            yield* closeProject(config);
+            opened.delete(config);
+          }
         }),
       ),
       undefined,
     );
-    documents.all().forEach(schedule);
+    for (const doc of documents.all()) {
+      const project = owner(doc.uri);
+      if (all || (project && affected.has(project.config))) schedule(doc);
+    }
   }
-  connection.onDidChangeWatchedFiles(({ changes }) => {
-    // Saving an ordinary query must not replay the migration history.
-    if (
-      changes.some(
-        ({ uri }) =>
-          uri.startsWith("file:") &&
-          (/\/tsconfig(?:\.[^/]+)?\.json$/.test(uri) ||
-            [...opened.values()].some((directory) =>
-              inside(directory, fileURLToPath(uri)),
-            )),
-      )
-    )
-      refresh();
-  });
-  documents.onDidSave(({ document }) => {
-    if (owners.get(document.uri)?.migration) refresh();
-  });
+  connection.onDidChangeWatchedFiles(({ changes }) =>
+    refresh(changes.map((c) => c.uri)),
+  );
+  documents.onDidSave(({ document }) => refresh([document.uri]));
 
   const snapshotFor = Effect.fn("LSP.snapshot")(function* (uri: string) {
     const doc = documents.get(uri);
@@ -260,8 +279,10 @@ export function start() {
     const project = owner(doc.uri);
     if (!project || project.migration) return;
     const version = doc.version,
+      report = reports.get(uri),
       epoch = generation;
     const current = () =>
+      reports.get(uri) === report &&
       documents.get(doc.uri) === doc &&
       version === doc.version &&
       generation === epoch;

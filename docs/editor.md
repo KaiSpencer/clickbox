@@ -66,9 +66,32 @@ Configure a SQL client to run `node /absolute/path/to/packages/cli/dist/index.js
 ### Scope and tradeoffs
 
 - The server and mapper share project discovery for migrations, replay, type analysis and the restricted query grammar. They run in separate processes and may each open an embedded session. No extra service or generated file is required to run or type-check an application.
-- Each active analysis engine caches the current database's columns and sorting key membership. Saving a migration invalidates the local snapshot. Only saved migrations affect the schema. Go to Definition targets bare table and column declarations in supported local CREATE TABLE migrations.
-- **Use trusted workspaces only.** Local analysis replays supported migrations and seeds in temporary chDB. With `CLICKBOX_URL` set in the editor environment, the server sends supported queries for description to that database and reads system.columns. Remote analysis has no local migration definitions. Avoid production credentials.
+- Each active analysis engine caches the current database's columns and sorting key membership. History mode refreshes the local snapshot when a migration is saved. [Desired mode](#preview-saved-schema-changes) uses saved schema definitions instead. Go to Definition targets bare table and column declarations in supported local CREATE TABLE migrations.
+- **Use trusted workspaces only.** Local analysis replays supported migrations and seeds in temporary chDB. In live mode, the server sends supported queries for description to that database and reads system.columns. Remote analysis has no local migration definitions. Avoid production credentials.
 - The editor resolves bare and qualified columns through table aliases, joins, subquery CTEs and aliased derived tables. For a direct projection such as `SELECT name AS id FROM events e ORDER BY id`, the unqualified reference links to the alias while `e.id` links to the physical column. The resolver models ClickHouse’s default alias preference. If a later clause is unfinished, completion retries once up to a top-level clause boundary. Errors elsewhere can still prevent suggestions. Quoted names, recursive CTEs, correlated subqueries and unions are outside the supported scope. Give computed projections explicit aliases for stable navigation. [Native query analysis](native-sql.md) can describe more SQL than the editor can navigate. For [parameterized INSERTs](../e2e/commands/insert-event.sql), the mapper and language server check the explicit columns and types against the target table. Try changing `{id:UInt64}` to `{id:String}`. Other statements and migration files receive syntax checks.
 - Formatting only edits a SELECT when it has no comments and the formatted statement parses to the same tree. This avoids losing comments and inline insert data.
 
 The server indexes local declarations once per schema snapshot. Cached lookups and formatting can proceed while remote diagnostics wait for a response. Engine changes and database operations share a single permit because chDB supports one session per process. A cold lookup can still wait for database work, and synchronous native calls still occupy the event loop. Measure memory, duplicate analysis and typing latency on large projects before considering a shared process. Check how editors combine the TypeScript and SQL providers before adding overlapping diagnostics or rename support.
+
+## Preview saved schema changes
+
+Set `source` in the **top-level** `contentMappers` entry of your tsconfig to check application imports before writing a migration.
+
+```json
+{
+  "contentMappers": [
+    {
+      "package": "clickbox-cli",
+      "extensions": [".sql"],
+      "options": { "source": "desired" }
+    }
+  ],
+  "include": ["src/**/*.ts", "queries/**/*.sql", "commands/**/*.sql"]
+}
+```
+
+Keep schema files out of the application include patterns. Save a definition in `schema/` to refresh SQL assistance and TypeScript imports. Both `schema/` and `external/` live alongside the configured migrations directory. The mapper uses a temporary watched file to notify tsrs about newly added definitions. Editors must forward watched-file events, including changes to that file. An empty, missing or invalid desired schema produces an error.
+
+Use `history` to replay local migrations or `live` to describe queries on the database in `CLICKBOX_URL`. Explicit selection bypasses automatic URL and single-file snapshot selection. Omit the option to retain existing defaults. Run `tsrs --noEmit --runExternalCode` in a trusted project with the same configuration to find affected TypeScript callers. Preview types can differ from the deployed database.
+
+See [comparing application contracts](migrations.md#compare-application-contracts) for CI.

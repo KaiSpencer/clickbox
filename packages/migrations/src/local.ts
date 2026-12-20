@@ -1,4 +1,5 @@
-import { replayReason } from "./schema.ts";
+import { resolve } from "node:path";
+import { definitions, replayReason } from "./schema.ts";
 import {
   restrictAnalysis,
   AnalysisEngine,
@@ -43,3 +44,50 @@ export const localAnalysis = (steps: MigrationSteps, joinUseNulls?: boolean) =>
       ).pipe(Layer.provide([Database.chdb, MigrationJournal.memory]));
     }),
   );
+
+export { validateReplay };
+// Share discovery with generation without invoking its DDL planner.
+export const desiredSteps = Effect.fn("Replay.desired")(function* (
+  root: string,
+  external: MigrationSteps,
+) {
+  const directory = resolve(root, "..", "schema");
+  const managed = yield* definitions(directory).pipe(
+    Effect.mapError((e) =>
+      e instanceof InvalidMigration
+        ? new InvalidMigration({
+            path: resolve(directory, e.path),
+            reason: e.reason,
+          })
+        : e,
+    ),
+  );
+  const names = new Set(external.map((s) => s.target));
+  const known = new Set([
+    ...names,
+    ...managed.filter((s) => s.kind === "create").map((s) => s.target),
+  ]);
+  const steps = managed.map((s) => ({ ...s, path: "../schema/" + s.path }));
+  for (const step of steps) {
+    if (
+      names.has(step.target) ||
+      (step.kind === "view" && names.has(step.destination))
+    )
+      return yield* new InvalidMigration({
+        path: step.path,
+        reason: "Cannot write to an external table.",
+      });
+    if (step.kind === "view") {
+      const view = (yield* validateReplay([step])).get(step.path)!;
+      for (const dep of [view.source, view.destination])
+        if (!known.has(dep))
+          return yield* new InvalidMigration({
+            path: step.path,
+            reason: "Missing view dependency " + dep,
+          });
+    }
+  }
+  return [...external, ...steps];
+});
+
+export { readSchema, type Snapshot } from "./schema.ts";

@@ -44,11 +44,11 @@ export const indexSchema = Effect.fn("SQL.indexSchema")(function* (
   const projects = yield* Projects;
   for (const step of projects.migrationSources(config)) {
     const uri = pathToFileURL(join(directory, step.path)).href;
-    const doc = TextDocument.create(uri, "sql", 0, step.sql);
+    const doc = TextDocument.create(uri, "sql", 0, step.prefix + step.sql);
     // Tokens arrive in order. Decode each UTF-8 interval just once.
     const bytes = Buffer.from(step.sql);
     let offset = 0,
-      character = 0;
+      character = step.prefix.length;
     function position(at: number) {
       character += bytes.toString("utf8", offset, at).length;
       offset = at;
