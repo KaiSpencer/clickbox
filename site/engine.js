@@ -9,7 +9,12 @@ import { AnalysisEngine } from "../packages/core/src/index.ts";
 import { queryModule } from "../packages/mapper/src/editor.ts";
 import { changes } from "../packages/migrations/src/changes.ts";
 import * as Effect from "effect/Effect";
-import { seed, binary } from "./dist/worker-input.js";
+import {
+  runtimeFiles,
+  runtimeFile,
+  discardRuntimeFile,
+} from "./runtime-cache.js";
+import { seed } from "./dist/worker-input.js";
 const progress = (status) => self.postMessage({ status });
 export const tables = new Map();
 let connection;
@@ -40,13 +45,7 @@ async function refresh(name) {
   const [{ total }] = await rows("SELECT count() AS total FROM " + name);
   tables.set(name, { name, columns, data, total: Number(total) });
 }
-export async function open() {
-  progress("Loading sample database…");
-  await Parser.init({ url: new URL("./parser.wasm", import.meta.url) });
-  const url = new URL("/engine/" + binary, import.meta.url);
-  const response = await fetch(url, { cache: "force-cache" });
-  if (!response.ok)
-    throw Error("Could not load the sample database. Reload to try again.");
+async function compile(response) {
   let count = 0;
   const stream = response.body
     .pipeThrough(
@@ -63,9 +62,28 @@ export async function open() {
       }),
     )
     .pipeThrough(new DecompressionStream("gzip"));
-  const module = await WebAssembly.compileStreaming(
+  return WebAssembly.compileStreaming(
     new Response(stream, { headers: { "Content-Type": "application/wasm" } }),
   );
+}
+async function load(url, consume) {
+  const response = await runtimeFile(url);
+  try {
+    return await consume(response);
+  } catch (error) {
+    await discardRuntimeFile(url);
+    throw error;
+  }
+}
+export async function open() {
+  progress("Loading sample database…");
+  const [database, parser] = runtimeFiles;
+  const [module] = await Promise.all([
+    load(database, compile),
+    load(parser, async (response) =>
+      Parser.init({ bytes: await response.arrayBuffer() }),
+    ),
+  ]);
   progress("Preparing tables…");
   const db = await createChdb(factory, module);
   connection = await db.connect();

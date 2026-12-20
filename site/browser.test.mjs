@@ -7,10 +7,12 @@ try {
   const page = await browser.newPage();
   const base = process.env.SITE_URL || "https://demo.test";
   let loading;
+  const downloads = [];
   if (!process.env.SITE_URL)
     await page.context().route(base + "/**", async (route) => {
       const path = new URL(route.request().url()).pathname;
-      if (path.endsWith(".bin")) await loading;
+      if (path.endsWith(".bin") || path.endsWith(".wasm")) downloads.push(path);
+      if (path === "/worker.js") await loading;
       return route.fulfill({
         path:
           process.cwd() +
@@ -20,8 +22,16 @@ try {
       });
     });
   await page.goto(base);
-  await page.locator("#ts [data-type]").first().focus();
+  await page.locator("#ts [data-type]").first().hover();
   await page.waitForSelector("#type-tip .hint-name");
+  if (!process.env.SITE_URL) {
+    await page.waitForFunction(
+      async () =>
+        (await (await caches.open("clickbox-playground-v1")).keys()).length ===
+        2,
+    );
+    assert.equal(downloads.length, 2);
+  }
   const send = (payload) =>
     page.evaluate((payload) => window.demoRequest(payload), payload);
   for (const path of globSync([
@@ -199,6 +209,16 @@ try {
       true,
       view,
     );
+  }
+  if (!process.env.SITE_URL) {
+    const session = await page.context().newCDPSession(page);
+    await Promise.all([
+      page.waitForEvent("framenavigated"),
+      session.send("Page.reload", { ignoreCache: true }),
+    ]);
+    await page.waitForSelector("#results td");
+    assert.equal(await page.locator("#results tr").count(), 5);
+    assert.equal(downloads.length, 2);
   }
   console.log(
     "Insert, migrations, broken query, repair, backfill and mobile layout passed",

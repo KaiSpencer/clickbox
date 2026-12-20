@@ -8,8 +8,13 @@ const read = (path) => readFileSync(path, "utf8");
 const out = "dist/hosted/";
 mkdirSync(out + "docs", { recursive: true });
 const parser = "../packages/cli/node_modules/@clickhouse/wasm-parser/";
-copyFileSync(parser + "wasm/parser.wasm", out + "parser.wasm");
-copyFileSync("dist/docs/index.html", out + "docs/index.html");
+const parserBinary =
+  "parser-" + JSON.parse(read(parser + "package.json")).version + ".wasm";
+const preload = '<script type="module" src="/preload.js"></script>';
+writeFileSync(
+  out + "docs/index.html",
+  read("dist/docs/index.html").replace("</body>", preload + "</body>"),
+);
 copyFileSync("dist/favicon.svg", out + "favicon.svg");
 const png = new Resvg(read("dist/favicon.svg"), {
   fitTo: { mode: "width", value: 32 },
@@ -28,6 +33,7 @@ const seed = globSync("../e2e/migrations/*/*.sql")
   );
 const engine = "node_modules/chdb-wasm/dist/";
 mkdirSync(out + "engine", { recursive: true });
+copyFileSync(parser + "wasm/parser.wasm", out + "engine/" + parserBinary);
 copyFileSync(engine + "st/chdb.mjs", out + "engine/chdb.mjs");
 const binary =
   "chdb-" +
@@ -60,19 +66,25 @@ const lib = [
 const inputs = {
   seed,
   binary,
+  parserBinary,
   lib,
   query:
     "type ClickHouseClient=unknown;type Fields=Record<string,string>;" +
     contracts,
 };
 await build({
-  entryPoints: { worker: "browser-worker.js", "sql-editor": "sql-editor.js" },
+  entryPoints: {
+    preload: "preload.js",
+    worker: "browser-worker.js",
+    "sql-editor": "sql-editor.js",
+  },
   inject: ["./browser-buffer.js"],
   external: ["path", "@clickhouse/client", "chdb", "/engine/chdb.mjs"],
   format: "esm",
   bundle: true,
   minify: true,
   outdir: out,
+  treeShaking: true,
   plugins: [
     {
       name: "demo-input",
@@ -100,7 +112,7 @@ writeFileSync(
   read("dist/index.html").replace(
     '<body data-live="false">',
     () =>
-      `<body data-live="browser"><script>${read("browser-bridge.js")}</script><script type="module" src="/sql-editor.js"></script>`,
+      `<body data-live="browser">${preload}<script>${read("browser-bridge.js")}</script><script type="module" src="/sql-editor.js"></script>`,
   ),
 );
 writeFileSync(
