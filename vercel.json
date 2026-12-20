@@ -1,8 +1,8 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "framework": null,
-  "installCommand": "npm ci --prefix site --workspaces=false && ESBUILD_BINARY_PATH=$PWD/site/node_modules/.bin/esbuild npx --yes @nubjs/nub@0.11.4 install --frozen-lockfile --no-optional",
-  "buildCommand": "cd site && npm run build:hosted",
+  "installCommand": "unset npm_config_cache_dir NPM_CONFIG_CACHE_DIR && npm ci --prefix site --workspaces=false && ESBUILD_BINARY_PATH=$PWD/site/node_modules/.bin/esbuild npx --yes @nubjs/nub@0.11.4 install --frozen-lockfile --no-optional",
+  "buildCommand": "unset npm_config_cache_dir NPM_CONFIG_CACHE_DIR && cd site && npm run build:hosted",
   "outputDirectory": "site/dist/hosted",
   "redirects": [
     {
