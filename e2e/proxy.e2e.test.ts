@@ -1,4 +1,4 @@
-import { Effect } from "effect";
+import { Effect, Fiber } from "effect";
 import { expect } from "@effect/vitest";
 import { proxy } from "./proxy.ts";
 import { connect, database, serverTests } from "./server.ts";
@@ -51,6 +51,27 @@ serverTests("Fault proxy", (it) => {
         "lost",
         "lost",
       ]);
+    }),
+  );
+
+  it.effect("holds a committed response until the test acts on it", () =>
+    Effect.gen(function* () {
+      const { url, ids } = yield* setup;
+      const faulty = yield* proxy(url, {
+        rules: [{ match: /INSERT INTO t/, fault: "hold" }],
+      });
+      const client = yield* connect(faulty.url);
+      const pending = yield* Effect.tryPromise(() =>
+        client.command({ query: "INSERT INTO t VALUES (1)" }),
+      ).pipe(Effect.forkChild);
+      const seen = yield* faulty.held(/INSERT INTO t/);
+      // ClickHouse committed the row while the client still waits.
+      expect(yield* ids).toEqual([1]);
+      expect(seen.outcome).toBe("held");
+      expect(pending.pollUnsafe()).toBeUndefined();
+      yield* Fiber.interrupt(pending);
+      // A request that was already answered resolves immediately.
+      expect((yield* faulty.held(/INSERT INTO t/)).queryId).toBe(seen.queryId);
     }),
   );
 
