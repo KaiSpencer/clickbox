@@ -2,6 +2,8 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { Console, Effect, Schema } from "effect";
 
+import semver from "semver";
+
 const Stage = Schema.Struct({
   id: Schema.String.check(Schema.isUUID()),
   packageName: Schema.String,
@@ -72,18 +74,12 @@ const approve = (stage: Stage, code: string) =>
       ),
   });
 
-export const validateSelection = (selected: readonly Stage[]) => {
-  const tags = new Set<string>();
-  for (const stage of selected) {
-    const key = stage.packageName + "@" + stage.tag;
-    if (tags.has(key))
-      return Effect.fail(
-        new Error("Choose only one version for " + key + " per run."),
-      );
-    tags.add(key);
-  }
-  return Effect.void;
-};
+export const releaseOrder = (selected: readonly Stage[]) =>
+  selected.toSorted(
+    (a, b) =>
+      packages.indexOf(a.packageName) - packages.indexOf(b.packageName) ||
+      semver.compare(a.version, b.version),
+  );
 
 export const publish = (
   selected: readonly Stage[],

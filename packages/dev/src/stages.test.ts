@@ -1,7 +1,7 @@
 import { Effect } from "effect";
 import { it } from "@effect/vitest";
 import { expect } from "vitest";
-import { parseStages, publish, validateSelection } from "./stages.ts";
+import { parseStages, publish, releaseOrder } from "./stages.ts";
 
 const core = {
   packageName: "clickbox",
@@ -32,15 +32,18 @@ it("only offers pending ClickBox stages, with the library first", () => {
   ).toThrow();
 });
 
-it.effect("prevents a batch from overwriting the same tag twice", () =>
-  Effect.gen(function* () {
-    const error = yield* Effect.flip(
-      validateSelection([core, cli, { ...cli, version: "0.9.0" }]),
-    );
-    expect(error.message).toContain("clickbox-cli@latest");
-    yield* validateSelection([core, cli]);
-  }),
-);
+it("keeps every selected stage and publishes the highest version last per package", () => {
+  const older = { ...cli, version: "0.2.0" };
+  const newer = { ...cli, version: "0.10.0" };
+  const candidate = { ...cli, version: "0.10.0-rc.1", tag: "next" };
+  expect(releaseOrder([newer, core, older, candidate])).toEqual([
+    core,
+    older,
+    candidate,
+    newer,
+  ]);
+  expect(releaseOrder([older])).toEqual([older]);
+});
 
 it.effect("reads an OTP per approval and stops at the first failure", () =>
   Effect.gen(function* () {
