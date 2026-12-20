@@ -23,6 +23,7 @@ export type Options = {
   rename?: string[];
   renameTable?: string[];
   dropTable?: string[];
+  dropView?: string[];
   rewrite?: boolean;
   destructive?: boolean;
   preserve?: boolean;
@@ -47,9 +48,11 @@ export const changes = Effect.fn("Schema.changes")(function* (
   const renames = new Map<string, string>(),
     destinations = new Set<string>();
   const deletions = new Set(options.dropTable);
+  const retired = new Set(options.dropView);
   let rewrite = false;
   if (
     deletions.size !== (options.dropTable?.length ?? 0) ||
+    retired.size !== (options.dropView?.length ?? 0) ||
     hints.size !== (options.rename?.length ?? 0)
   )
     return yield* fault("generation", "Duplicate hints.");
@@ -83,10 +86,18 @@ export const changes = Effect.fn("Schema.changes")(function* (
           name,
           "View transformation changed. Review historical results and use --preserve-history --allow-destructive or create a side-by-side view.",
         );
+      // A missing file alone never removes a view, as for tables below.
+      if (!next && !retired.delete(name))
+        return yield* fault(
+          name,
+          "Refusing automatic view deletion. Specify --drop-view name explicitly.",
+        );
       drops.push("DROP VIEW " + name + ";");
       risks.push(
         name +
-          ": view replacement requires paused ingestion. Existing results remain unchanged.",
+          (next
+            ? ": view replacement requires paused ingestion. Existing results remain unchanged."
+            : ": new source rows will no longer reach the destination. Existing results remain unchanged."),
       );
       continue;
     }
@@ -266,8 +277,11 @@ export const changes = Effect.fn("Schema.changes")(function* (
       views.push(t.sql);
     else if (!previous && !destinations.has(t.name)) edits.push(t.sql);
   }
-  if (renames.size || deletions.size)
-    return yield* fault("generation", "Unused table rename or drop hints.");
+  if (renames.size || deletions.size || retired.size)
+    return yield* fault(
+      "generation",
+      "Unused table rename, table drop or view drop hints.",
+    );
   if (hints.size)
     return yield* fault(
       "rename",

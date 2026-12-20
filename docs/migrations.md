@@ -173,8 +173,9 @@ Generation never guesses when a change could lose data or has more than one mean
 | Rename a table | Pass `--rename-table events=archive`. Keep the definition identical and make other edits separately. Update callers of the old name. |
 | Drop a table | Pass `--drop-table archive --allow-destructive`. Verify backups first. A later revert cannot restore rows. |
 | Replace an incremental view | Pass `--allow-destructive`, and `--preserve-history` to keep prior results. Rows already in the destination keep the old transformation. Pause writes across the replacement. |
+| Remove an incremental view | Pass `--drop-view country_counts --allow-destructive`. New source rows stop reaching its destination. Rows already there stay. |
 
-Repeat the table flags for independent changes. Removing a table's file never drops the table without `--drop-table`. Removing a view's file generates `DROP VIEW` once you pass `--allow-destructive`, which stops new rows reaching its destination. At least one desired object must remain. With `--json`, inspect `changes` for compatibility, stored data impact and approval requirements.
+Repeat the table and view flags for independent changes. Removing or renaming a file never drops anything by itself: name the table with `--drop-table` or the view with `--drop-view`. At least one desired object must remain. With `--json`, inspect `changes` for compatibility, stored data impact and approval requirements.
 
 ### Confirm destructive changes
 
@@ -200,6 +201,8 @@ npx clickbox migrate apply --confirm 1b7a2ecac03124b73857
 
 The token is bound to the reviewed SQL and the target. Plan again if either changes. Tokens detect a stale plan. They are not a lock, so still serialize writers yourself.
 
+During a confirmed `apply`, each statement first checks that its table is still the one you approved. If a table was replaced after the plan, that statement does not run and `apply` stops. Earlier statements stay applied, so review the target and plan again.
+
 ### When a table needs rebuilding
 
 Changes to an existing sorting key, primary key, partition key, engine or key column require a rebuild. Clickbox reports the requirement and no flag enables automatic reconstruction. It never starts a copy or swaps tables for you.
@@ -221,7 +224,14 @@ Hand-written and generated migrations follow the same admission rules. Both the 
 - **Data.** `INSERT … VALUES` with literal rows, for seed data.
 - **Replication.** Offline replay adapts supported `ReplicatedMergeTree` and `ReplicatedReplacingMergeTree` definitions for chDB, which tests the logical SQL only. Deployment rejects replicated engines and distributed DDL. [ClickHouse Cloud](#clickhouse-cloud) is supported because it manages replication for you.
 
-Table renames and column modifications need tables with non-zero UUIDs. The runner also checks view metadata on the server, including materialized view destinations, so grant metadata visibility for dependent objects and review dependencies your account cannot see.
+Table renames and column modifications need tables with non-zero UUIDs, which rules out databases that use the `Ordinary` engine. `plan` and `apply` check this before the first statement runs.
+
+Before a statement renames or drops a table, or changes, renames or drops one of its columns, the runner looks for objects that depend on the table and that Clickbox does not manage:
+
+- materialized views that read from it or write into it
+- ordinary views, and `Buffer`, `Merge` and `Distributed` tables, that read it from any database your account can see
+
+It stops at the first one it finds and names it. Remove that object, apply the migration, then recreate it. Grant metadata visibility for dependent objects, and review dependencies your account cannot see.
 
 ## Detect and repair drift
 
@@ -245,6 +255,8 @@ Finish or set aside pending work first. Each command below previews the SQL. Rev
 
 If a table was renamed outside Clickbox, restore the original name before generating the rename. Accepting a schema cannot prove the previous identity.
 
+`schema accept` can record an integer widening that was made directly on the server, once every stored part holds the new type. While that rewrite is still running, or after it failed, `accept` stops and asks you to wait and inspect `system.mutations`. `restore` and `push` never change a column's type. Use a migration for that.
+
 ### Tables you do not manage
 
 Capture a table another team or tool owns as a read-only contract so your queries and views can reference it offline.
@@ -264,6 +276,7 @@ Clickbox never retries a statement whose outcome is unknown. Use `npx clickbox m
 | The server rejects a statement for missing permissions | The attempt is recorded as failed | Grant the permission and run `migrate apply` again with the same files. Earlier acknowledged statements are skipped. |
 | A migration is rejected before any statement succeeds | Nothing is pinned yet | Edit the migration and apply again. The first successful statement pins the whole migration's checksum. |
 | A DDL statement's response is lost | The attempt is uncertain and blocks further runs | Run `npx clickbox migrate resolve <attempt-id>` with the ID exactly as the error prints it. It records the statement only when the live schema proves the expected transition. |
+| The connection drops during a column type rewrite | `apply` [waits for the server to finish](#long-running-statements), then continues | Nothing, unless the rewrite fails or you stop the CLI. Then use `migrate resolve` as above. |
 | An `INSERT`'s response is lost | The attempt stays blocked | Inspect the target yourself. Clickbox cannot prove whether the rows landed. |
 | Other server errors and interrupted writes | The attempt stays blocked | Inspect the target before continuing. |
 
@@ -282,26 +295,39 @@ A Cloud service can route each request to a different replica.
 
 - Confirmation tokens bind to the journal table's UUID, which every replica shares, and the current database. Migration and schema approvals also include the UUIDs of the managed objects, so replacing a table invalidates an earlier approval even when its definition is unchanged.
 - Before the first `apply` creates the journal, tokens fall back to the server UUID. If a confirmation is reported as stale, plan again.
-- Journal reads and backfill pause checks use `select_sequential_consistency = 1`, so an acknowledged event is visible from any replica.
+- Journal reads, backfill pause checks and the check that a backfill starts with an empty destination use `select_sequential_consistency = 1`, so an acknowledged write is visible from any replica.
 - The single-writer rule still applies. Run one CLI process per target.
 
 ## Long-running statements
 
-Because Clickbox never retries a statement whose response was lost, the CLI waits for slow work instead of timing out.
+Because Clickbox never retries a statement whose response was lost, commands that change the target wait for slow work instead of timing out. Commands that only read fail fast when the server stops answering.
 
 | Statement | Time allowed without a response |
 | --- | --- |
-| Synchronous column modification, such as a type rewrite | 30 minutes |
-| Other migration statements and backfill batches | 1 hour |
+| Synchronous column modification, such as a type rewrite | 30 minutes, then the CLI [watches the server](#column-type-rewrites) |
+| Other statements from `migrate apply`, a confirmed `schema restore` or `push`, and backfill batches | 1 hour |
+| Commands that only inspect the target or record a decision, such as `migrate status`, `plan`, `resolve`, `schema diff` and every preview | 30 seconds |
 | Live query analysis | 30 seconds, with its own server-side limits |
 
 The CLI asks ClickHouse for a progress header every 10 seconds. Statements that move rows through a query, such as a backfill batch, send them, which keeps the socket and most load balancers active. The CLI accepts up to 1 MiB of these headers, which is several hours of progress.
 
-A synchronous column rewrite sends nothing until it finishes. It must complete within 30 minutes and within the idle timeout of any proxy or load balancer in front of ClickHouse.
-
 Override the defaults with query parameters in `CLICKBOX_URL`, for example `?request_timeout=600000`, or `?clickhouse_setting_http_headers_progress_interval_ms=5000` behind a proxy with a shorter idle timeout. The client logs a warning for each overridden value. These parameters apply to every connection made from that URL, including live query analysis, and one `request_timeout` replaces both migration limits.
 
-If the connection still drops, the attempt has an unknown outcome and blocks further runs. Check `system.query_log` for the attempt's query ID before continuing. Type rewrites run synchronously during `apply`. If their acknowledgement is lost, `migrate resolve` needs an exact successful query record and no outstanding or failed mutations on the table.
+If the connection still drops, the attempt has an unknown outcome and blocks further runs. Check `system.query_log` for the attempt's query ID before continuing.
+
+### Column type rewrites
+
+A type rewrite, such as widening an integer, runs synchronously and sends nothing until it finishes. A large table can take longer than the 30 minutes above, or longer than the idle timeout of a proxy or load balancer in front of ClickHouse.
+
+ClickHouse keeps rewriting after the client has gone, so `apply` does not give up when that connection is lost. It prints a notice and checks the server every few seconds.
+
+```text
+Connection lost during the rewrite of events.n. Waiting for the server to finish it.
+```
+
+When every stored part holds the new type and the table has no unfinished mutation, `apply` records the statement and continues with the rest of the migration. You can leave it running.
+
+The attempt is left with an unknown outcome, as for any other statement, if the rewrite fails, if the statement never reached the server, or if the CLI can no longer reach it. The same applies when you stop the CLI while it waits. The rewrite carries on without it. Once it has finished, run `migrate resolve` with the attempt ID. It records a rewrite on the same evidence: the new type in every stored part, and no outstanding or failed mutations on the table.
 
 ## What the journal records
 

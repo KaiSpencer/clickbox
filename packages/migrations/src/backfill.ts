@@ -440,7 +440,9 @@ export const runJob = Effect.fn("Backfill.run")(function* (
     return yield* fault(name, "Schema drift. Run schema diff.");
   if (
     !records.length &&
-    (yield* db.rows("SELECT 1 FROM " + destination + " LIMIT 1")).length
+    // Another replica may hold rows this one has not fetched yet.
+    (yield* db.rows("SELECT 1 FROM " + destination + " LIMIT 1" + consistent))
+      .length
   )
     return yield* fault(
       name,

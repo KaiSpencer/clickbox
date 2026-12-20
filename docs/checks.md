@@ -93,7 +93,8 @@ When the report looks right, [generate the migration](migrations.md#generate-a-m
 
 - `--fail-on-change` exits 1 when any successfully inferred contract differs, including changes that come only from edited SQL. Schema-only changes, view review notes and dynamic projections do not trigger it.
 - Dependent materialized views are listed for review. The report is conservative and says nothing about whether historical data is safe.
-- For replicated engines adapted during local replay, `columnsOnly` lists tables whose engine and replication settings could not be compared.
+- Some views cannot be assessed, for example one that selects a `SimpleAggregateFunction` column. When your change reaches such a view, the comparison reports a `CB3002` error that names it and exits 2. Review that view by hand. Views your change does not reach never fail the comparison.
+- For replicated engines adapted during local replay, `columnsOnly` lists tables whose replication settings could not be compared. Against `history`, the rest of the definition, such as the sorting key, is still compared. Against `live`, only their columns are.
 
 To see the same preview in your editor as you type, set the mapper's [`source` option](editor.md#preview-saved-schema-changes).
 

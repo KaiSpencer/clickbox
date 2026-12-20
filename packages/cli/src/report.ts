@@ -70,7 +70,7 @@ export class Report {
         this.impact ? this.impact.base + " → " + this.source : this.source,
       );
     if (this.impact) {
-      const { objects, contracts, views, summary, limitations } = this.impact;
+      const { objects, contracts, views, summary } = this.impact;
       if (this.#strict && summary.changed)
         lines.push("--fail-on-change rejected changed contracts");
       for (const name of this.impact.columnsOnly)
@@ -129,7 +129,6 @@ export class Report {
         );
       }
       lines.push(
-        ...limitations,
         summary.changed +
           " changed, " +
           summary.broken +

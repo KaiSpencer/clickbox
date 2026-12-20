@@ -59,7 +59,7 @@ See [query checks](checks.md) for how each mode works and which files are select
 | 1 | Invalid SQL, an incompatible contract, an invalid migration, or a changed contract with `--fail-on-change` |
 | 2 | The check could not complete: usage, configuration, filesystem or connection failures, an unavailable baseline or incomplete metadata |
 
-Operational failures take precedence, so a run with both invalid SQL and a connection failure exits 2. Human-readable errors go to stderr.
+Operational failures take precedence, so a run with both invalid SQL and a connection failure exits 2. Every exit 2 has at least one `CB3001` or `CB3002` diagnostic that says why. Human-readable errors go to stderr.
 
 ### JSON report
 
@@ -100,7 +100,7 @@ With `--json`, stdout contains exactly one versioned report, including on failur
 | `CB1003` | Database schema, such as an unknown table or column |
 | `CB2001` | Migration |
 | `CB3001` | Input, such as a missing path or `CLICKBOX_URL` |
-| `CB3002` | Engine |
+| `CB3002` | Engine, such as a failed connection, an unavailable baseline or a view whose impact could not be assessed |
 
 ## migrate
 
@@ -130,6 +130,7 @@ clickbox migrate <command> [directory] [--json]
 | `--no-rename` | `generate` | Treat it as a drop and an add |
 | `--rename-table old=new` | `generate` | Rename a table |
 | `--drop-table name` | `generate` | Drop a table. Needs `--allow-destructive`. |
+| `--drop-view name` | `generate` | Drop a materialized view that is no longer defined. Needs `--allow-destructive`. |
 | `--allow-rewrite` | `generate` | Permit a change that rewrites stored data, such as widening an integer |
 | `--allow-destructive` | `generate`, `revert`, schema writes | Permit a change that loses stored data |
 | `--preserve-history` | `generate` | Keep prior results when replacing an incremental view |
@@ -153,7 +154,7 @@ clickbox schema pull --external --table <name>
 | `push` | Apply desired SQL directly to a disposable target, bypassing history |
 | `pull --external` | Save a read-only definition of a table you do not manage |
 
-`accept`, `restore` and `push` preview first. Repeat with `--confirm <token>`, and `--allow-destructive` where required. See [detect and repair drift](migrations.md#detect-and-repair-drift).
+`accept`, `restore` and `push` preview first. Repeat with `--confirm <token>`, and `--allow-destructive` where required. They take the same `--rename`, `--drop-table` and `--drop-view` options as `migrate generate`. See [detect and repair drift](migrations.md#detect-and-repair-drift).
 
 ## backfill
 

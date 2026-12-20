@@ -171,3 +171,45 @@ it.live.each([
     expect(yield* load(root)).toHaveLength(1);
   }).pipe(Effect.provide(platform)),
 );
+
+it.live("removes a view only when it is named and approved", () =>
+  Effect.gen(function* () {
+    const { root, fs, schema } = yield* fixture;
+    const view = join(schema, "countries.sql");
+    yield* fs.writeFileString(
+      view,
+      "CREATE TABLE countries (country String) ENGINE=MergeTree ORDER BY country; CREATE MATERIALIZED VIEW by_country TO countries AS SELECT country FROM events;",
+    );
+    yield* generate(root, "initial", {});
+    yield* fs.writeFileString(
+      view,
+      "CREATE TABLE countries (country String) ENGINE=MergeTree ORDER BY country;",
+    );
+    const refused = (options: Parameters<typeof generate>[2]) =>
+      Effect.map(Effect.flip(generate(root, "remove", options)), String);
+    // A deleted or renamed file must not be enough, even in a preview.
+    for (const options of [{}, { preview: true }, { destructive: true }])
+      expect(yield* refused(options)).toContain(
+        "Refusing automatic view deletion. Specify --drop-view name explicitly.",
+      );
+    expect(yield* refused({ dropView: ["by_country"] })).toContain(
+      "new source rows will no longer reach the destination",
+    );
+    expect(
+      yield* refused({ destructive: true, dropView: ["by_country", "none"] }),
+    ).toContain("Unused table rename, table drop or view drop hints.");
+    expect(
+      yield* refused({ destructive: true, dropView: ["none", "none"] }),
+    ).toContain("Duplicate hints.");
+    expect(yield* load(root)).toHaveLength(3);
+    const removed = yield* generate(root, "remove", {
+      destructive: true,
+      dropView: ["by_country"],
+    });
+    expect(removed).toMatchObject({
+      sql: ["DROP VIEW by_country;"],
+      destructive: true,
+    });
+    expect((yield* generate(root, "noop", {})).path).toBeNull();
+  }).pipe(Effect.provide(platform)),
+);

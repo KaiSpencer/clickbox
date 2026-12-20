@@ -1,5 +1,11 @@
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import {
+  mkdtempSync,
+  mkdirSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { expect, test, onTestFinished } from "vitest";
@@ -255,6 +261,81 @@ test("pins configured desired input, rejects incomplete inventories and respects
     }),
   );
   expect(check("queries").stdout).toContain("options.source");
+});
+
+test("fails on a view it cannot describe only when the change reaches it", () => {
+  const root = fixture();
+  const ddl = (events: string, other: string) =>
+    `CREATE TABLE events (${events}) ENGINE=MergeTree ORDER BY id; CREATE TABLE sink (n UInt64) ENGINE=MergeTree ORDER BY n; CREATE MATERIALIZED VIEW mv TO sink AS SELECT n FROM events; CREATE TABLE other (id ${other}) ENGINE=Memory;`;
+  const columns = "id UInt64, n SimpleAggregateFunction(sum, UInt64)";
+  writeFileSync(
+    join(root, "migrations/20260101000000_example/001_table.sql"),
+    ddl(columns, "UInt32"),
+  );
+  mkdirSync(join(root, "schema"));
+  const check = (events: string, other: string, ...args: string[]) => {
+    writeFileSync(join(root, "schema/tables.sql"), ddl(events, other));
+    return run(root, ["--source", "desired", "--compare", "history", ...args]);
+  };
+  for (const other of ["UInt32", "UInt64"]) {
+    const untouched = check(columns, other, "--json");
+    expect(untouched.status, untouched.stdout).toBe(0);
+    expect(JSON.parse(untouched.stdout)).toMatchObject({
+      errors: 0,
+      diagnostics: [],
+      impact: { limitations: [] },
+    });
+  }
+  const message =
+    "Cannot describe view mv. Review its destination columns manually.";
+  const reached = check(columns + ", extra String", "UInt32", "--json");
+  expect(reached.status).toBe(2);
+  expect(JSON.parse(reached.stdout)).toMatchObject({
+    errors: 1,
+    diagnostics: [{ code: "CB3002", message, severity: "error" }],
+    impact: { limitations: [message], views: [{ name: "mv" }] },
+  });
+  const text = check(columns + ", extra String", "UInt32");
+  expect(text.status).toBe(2);
+  expect(text.stderr.split(message)).toHaveLength(2);
+  expect(text.stderr).toContain("1 error, 1 file checked (offline)");
+});
+
+test("explains a rejected live URL without repeating it", () => {
+  const root = fixture();
+  const live = (url: string) => run(root, ["--live", "--json"], url);
+  const rejected = live(badUrl + "/db?request_timout=secret");
+  expect(rejected.status).toBe(2);
+  expect(JSON.parse(rejected.stdout).diagnostics).toMatchObject([
+    {
+      code: "CB3002",
+      message:
+        "Cannot use CLICKBOX_URL. Unknown CLICKBOX_URL parameters: request_timout.",
+    },
+  ]);
+  expect(JSON.parse(live(badUrl).stdout).diagnostics).toMatchObject([
+    { code: "CB3002", message: "Could not connect to ClickHouse" },
+  ]);
+});
+
+test("refuses a saved schema when the migrations directory is named schema", () => {
+  const root = fixture();
+  renameSync(join(root, "migrations"), join(root, "schema"));
+  writeFileSync(
+    join(root, "tsconfig.json"),
+    JSON.stringify({
+      contentMappers: [
+        { package: "clickbox-cli", options: { migrations: "schema" } },
+      ],
+      include: ["queries/**/*.sql"],
+    }),
+  );
+  expect(run(root, ["--json"]).status).toBe(0);
+  const desired = run(root, ["--source", "desired", "--json"]);
+  expect(desired.status).toBe(1);
+  expect(desired.stdout).toContain(
+    "The migrations directory cannot be named schema",
+  );
 });
 
 test("labels local replication adaptations without exposing Keeper arguments", () => {

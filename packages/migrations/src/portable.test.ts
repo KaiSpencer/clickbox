@@ -46,6 +46,22 @@ it.effect.each([
 );
 
 it.effect.each([
+  ["default", "engine"],
+  ["engine", "events"],
+  ["engine", "engine"],
+] as const)(
+  "normalises a table whose qualified name %s.%s contains the word engine",
+  ([database, table]) =>
+    Effect.gen(function* () {
+      const sql = `CREATE TABLE ${database}.${table} (\`id\` UInt32) ENGINE = SharedMergeTree(${keeper})${tail}`;
+      expect(yield* portable(sql, database, "SharedMergeTree")).toEqual({
+        sql: `CREATE TABLE ${table} (\`id\` UInt32) ENGINE = MergeTree${tail};`,
+        engine: "MergeTree",
+      });
+    }),
+);
+
+it.effect.each([
   [
     "a materialized view",
     `CREATE MATERIALIZED VIEW default.mv TO default.totals (\`id\` UInt32) AS SELECT id FROM default.events WHERE engine = 'SharedMergeTree(${keeper.replaceAll("'", "\\'")})'`,

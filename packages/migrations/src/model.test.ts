@@ -1,5 +1,20 @@
-import { expect, test } from "@effect/vitest";
-import { widening } from "./model.ts";
+import { expect, it, test } from "@effect/vitest";
+import { Effect } from "effect";
+import { describe, editorTokens, widening } from "./model.ts";
+
+it.effect("reads the storage clause of a table named engine", () =>
+  Effect.gen(function* () {
+    const storage =
+      "ENGINE = MergeTree ORDER BY id SETTINGS index_granularity = 8192";
+    const tokens = yield* editorTokens(
+      "CREATE TABLE engine (`id` UInt32, `n` UInt8 DEFAULT 7) " + storage,
+    );
+    expect(describe(tokens)).toEqual({
+      defaults: new Map([["n", "7"]]),
+      storage,
+    });
+  }),
+);
 
 test("only widens within the same integer family through 64 bits", () => {
   const families = [

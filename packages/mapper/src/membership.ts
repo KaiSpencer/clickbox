@@ -20,6 +20,8 @@ export function unsubscribe(key: string) {
   subscriptions.get(key)?.close();
   subscriptions.delete(key);
 }
+// Returns undefined when the directories cannot be watched, for example
+// without a writable temporary directory or with no watch handles left.
 export function subscribe(key: string, roots: string[]) {
   const identity = JSON.stringify(
     roots.map((root) => [root, statSync(root, { throwIfNoEntry: false })?.ino]),
@@ -27,7 +29,12 @@ export function subscribe(key: string, roots: string[]) {
   const existing = subscriptions.get(key);
   if (existing?.roots === identity) return existing.marker;
   unsubscribe(key);
-  const dir = mkdtempSync(join(tmpdir(), "clickbox-watch-"));
+  let dir: string;
+  try {
+    dir = mkdtempSync(join(tmpdir(), "clickbox-watch-"));
+  } catch {
+    return undefined;
+  }
   const marker = join(dir, "membership");
   const watchers: FSWatcher[] = [];
   let timer: NodeJS.Timeout | undefined;
@@ -41,6 +48,13 @@ export function subscribe(key: string, roots: string[]) {
       rmSync(dir, { recursive: true, force: true });
     },
   });
+  // A failed watcher stays silent afterwards. Forget the roots so the
+  // reopened project builds new watchers.
+  function failed() {
+    const current = subscriptions.get(key);
+    if (current) current.roots = "";
+    changed();
+  }
   function changed() {
     clearTimeout(timer);
     timer = setTimeout(() => {
@@ -67,19 +81,19 @@ export function subscribe(key: string, roots: string[]) {
             if (current) current.roots = "";
             changed();
           }
-        }).on("error", changed),
+        }).on("error", failed),
       );
       if (existsSync(root))
         watchers.push(
           watch(root, { recursive: true, persistent: false }, (event) => {
             if (event === "rename") changed();
-          }).on("error", changed),
+          }).on("error", failed),
         );
     }
     return marker;
-  } catch (error) {
+  } catch {
     unsubscribe(key);
-    throw error;
+    return undefined;
   }
 }
 process.on("exit", () => {

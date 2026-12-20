@@ -1,7 +1,7 @@
 import { gate } from "./backfill.ts";
 import { classify } from "./model.ts";
 import { drift } from "./schema.ts";
-import { preflight, tableIdentity } from "./deploy.ts";
+import { awaitRewrite, preflight, tableIdentity, tableUuid } from "./deploy.ts";
 import { Database } from "@clickbox/core";
 import { validateDeployment } from "./validate.ts";
 import * as Context from "effect/Context";
@@ -27,12 +27,28 @@ export class ExecutionUncertain extends Schema.TaggedError<ExecutionUncertain>()
   },
 ) {}
 
+type Live = {
+  // Table UUIDs bound into the approval, followed through renames.
+  identities: Map<string, string>;
+  rewrites: ReadonlySet<string>;
+};
+
 const execute = Effect.fn("Migrator.execute")(function* (
   step: MigrationSteps[number],
-  live = false,
+  live?: Live,
 ) {
   const db = yield* Database;
   const journal = yield* MigrationJournal;
+  // An approval covers the tables that existed at plan time. Refuse one
+  // that was swapped in while earlier statements ran.
+  const approved = live?.identities.get(step.target);
+  if (approved !== undefined && (yield* tableUuid(step.target)) !== approved)
+    return yield* new InvalidMigration({
+      path: step.path,
+      reason:
+        step.target +
+        " was replaced after approval. This statement did not run. Review migrate plan again.",
+    });
   // Keep the pre-DDL UUID with the durable attempt, even on older journals.
   const identity =
     live && (step.kind === "renameTable" || step.kind === "modifyColumn")
@@ -79,12 +95,21 @@ const execute = Effect.fn("Migrator.execute")(function* (
           (cause.message.match(/grant ([\w ().,]+)\./)?.[1] ?? step.target),
       });
     }
-    yield* record("unknown").pipe(Effect.ignore);
-    return yield* new ExecutionUncertain({
-      path: step.path,
-      attempt,
-      cause: error,
-    });
+    // Without a server exception the rewrite may still be running.
+    const finished =
+      live?.rewrites.has(step.path) &&
+      step.kind === "modifyColumn" &&
+      step.dataType &&
+      error.reason === undefined &&
+      (yield* awaitRewrite(step.target, step.column, step.dataType, attempt));
+    if (!finished) {
+      yield* record("unknown").pipe(Effect.ignore);
+      return yield* new ExecutionUncertain({
+        path: step.path,
+        attempt,
+        cause: error,
+      });
+    }
   }
   if (
     identity &&
@@ -106,6 +131,15 @@ const execute = Effect.fn("Migrator.execute")(function* (
       (cause) => new ExecutionUncertain({ path: step.path, attempt, cause }),
     ),
   );
+  if (
+    step.kind === "renameTable" ||
+    step.kind === "dropTable" ||
+    step.kind === "dropView"
+  ) {
+    live?.identities.delete(step.target);
+    if (step.kind === "renameTable" && approved !== undefined)
+      live?.identities.set(step.to, approved);
+  }
   return step.path;
 });
 
@@ -159,12 +193,15 @@ export const applySteps = Effect.fn("Migrator.applySteps")(function* (
 const applyLive = Effect.fn("Migrator.applyLive")(function* (
   root: string,
   steps: MigrationSteps,
+  rewrites: ReadonlySet<string>,
   id?: string,
   confirm?: string,
 ) {
   const pending = yield* pendingSteps(steps);
   yield* checkBaseline(pending);
-  const token = yield* preflight(root, steps, pending, id);
+  const approved = yield* preflight(root, steps, pending, id);
+  const token = approved?.token;
+  const live = { identities: approved?.identities ?? new Map(), rewrites };
   if (token !== confirm)
     return yield* new InvalidMigration({
       path: "apply",
@@ -180,7 +217,7 @@ const applyLive = Effect.fn("Migrator.applyLive")(function* (
   for (const [i, step] of pending.entries()) {
     if (!step.requires || (i && pending[i - 1]!.digest === step.digest))
       continue;
-    completed.push(...(yield* executePending(pending.slice(start, i), true)));
+    completed.push(...(yield* executePending(pending.slice(start, i), live)));
     start = i;
     const blocker = yield* gate(root, id, steps, [step]);
     if (blocker)
@@ -192,7 +229,7 @@ const applyLive = Effect.fn("Migrator.applyLive")(function* (
           (blocker.reason ?? "Run clickbox backfill plan " + blocker.job),
       });
   }
-  completed.push(...(yield* executePending(pending.slice(start), true)));
+  completed.push(...(yield* executePending(pending.slice(start), live)));
   if (pending.length && (id || token)) {
     const result = yield* drift(steps, root, pending);
     if (result.changes.length)
@@ -205,7 +242,7 @@ const applyLive = Effect.fn("Migrator.applyLive")(function* (
 });
 const executePending = Effect.fn("Migrator.executePending")(function* (
   pending: MigrationSteps,
-  live = false,
+  live?: Live,
 ) {
   const journal = yield* MigrationJournal;
   if (!pending.length) return [];
@@ -270,7 +307,7 @@ function makeMigrator(lock: Semaphore.Semaphore) {
           );
           if (preview) yield* checkBaseline(pending);
           const confirmation = preview
-            ? yield* preflight(root, steps, pending, id)
+            ? (yield* preflight(root, steps, pending, id))?.token
             : undefined;
           const applied = steps.length - pending.length;
           return {
@@ -330,7 +367,9 @@ function makeMigrator(lock: Semaphore.Semaphore) {
       ),
     inspect: (root: string) => run(root, pendingSteps),
     apply: (root: string, confirm?: string) =>
-      run(root, (steps, _views, id) => applyLive(root, steps, id, confirm)),
+      run(root, (steps, views, id) =>
+        applyLive(root, steps, views.rewrites, id, confirm),
+      ),
   };
 }
 export class Migrator extends Context.Service<
