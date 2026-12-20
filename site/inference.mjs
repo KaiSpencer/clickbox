@@ -36,15 +36,19 @@ export const query = readFileSync(
   "utf8",
 ).match(/export interface Query<P, R> \{[^}]+\}/)[0];
 export async function mapper() {
-  const proc = spawn(process.execPath, ["../packages/cli/dist/server.js"], {
-    stdio: ["pipe", "pipe", "inherit"],
-    env: {
-      PATH: process.env.PATH,
-      HOME: process.env.HOME,
-      NODE_PATH: resolve("node_modules"),
-      CLICKBOX_MODE: "offline",
+  const proc = spawn(
+    process.execPath,
+    ["--disable-warning=ExperimentalWarning", "../packages/cli/dist/server.js"],
+    {
+      stdio: ["pipe", "pipe", "inherit"],
+      env: {
+        PATH: process.env.PATH,
+        HOME: process.env.HOME,
+        NODE_PATH: resolve("node_modules"),
+        CLICKBOX_MODE: "offline",
+      },
     },
-  });
+  );
   const rpc = createMessageConnection(
     new StreamMessageReader(proc.stdout),
     new StreamMessageWriter(proc.stdin),

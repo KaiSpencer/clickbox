@@ -6,7 +6,11 @@ import { createMessageConnection } from "vscode-jsonrpc/node.js";
 export async function sqlService() {
   const child = spawn(
     process.execPath,
-    ["../packages/cli/dist/index.js", "lsp"],
+    [
+      "--disable-warning=ExperimentalWarning",
+      "../packages/cli/dist/index.js",
+      "lsp",
+    ],
     {
       stdio: ["pipe", "pipe", "inherit"],
       env: {

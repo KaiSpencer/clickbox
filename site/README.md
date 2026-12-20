@@ -25,3 +25,5 @@ Run `npx playwright install chromium` then `node browser.test.mjs` after buildin
 [clickbox-docs-poc](https://vercel.com/kaispencers-projects/clickbox-docs-poc) is linked to [KaiSpencer/clickbox](https://github.com/KaiSpencer/clickbox). Branch pushes produce previews. Merging to `main` updates [production](https://clickbox-docs-poc.vercel.app). Vercel builds from the repository root using `vercel.json` and publishes only `site/dist/hosted`.
 
 The Linux x64 chDB binary exceeds Nub 0.11.4’s per-file limit. The site installs the native chDB and esbuild binaries with npm. Nub installs the workspace from the frozen lockfile without optional dependencies and runs the existing prepare script. The mapper and language server use the site dependencies for native module resolution during the build.
+
+chDB 3.6.0 still imports `parseError` from the deprecated `@clickhouse/client-common`. The site overrides that dependency with the official `@clickhouse/client` package, which exports the same function. Recheck the override when upgrading chDB.
