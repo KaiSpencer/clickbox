@@ -48,8 +48,12 @@
     "vitest": "5.1.2",
     "vscode-jsonrpc": "8.2.1"
   },
-  "engines": {
-    "node": "24.x"
+  "devEngines": {
+    "runtime": {
+      "name": "node",
+      "version": ">=24",
+      "onFail": "warn"
+    }
   },
   "allowScripts": {
     "chdb": false,
