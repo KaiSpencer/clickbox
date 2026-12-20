@@ -90,6 +90,25 @@ serverTests("native schema transitions", (it) => {
           expect(plan.confirmation).toBeTruthy();
           yield* exec(["migrate", "apply", "--confirm", plan.confirmation]);
         });
+        const loseAcknowledgement = Effect.fn("loseAcknowledgement")(function* (
+          name: string,
+        ) {
+          const [row] = yield* rows(
+            "SELECT attempt FROM clickbox.migrations WHERE database_name=currentDatabase() AND phase='succeeded' AND endsWith(path,'_" +
+              name +
+              "/migration.sql')",
+          );
+          if (!row || typeof row !== "object" || !("attempt" in row))
+            throw new Error("Missing acknowledgement");
+          const attempt = String(row.attempt);
+          yield* command(
+            "ALTER TABLE clickbox.migrations DELETE WHERE attempt='" +
+              attempt +
+              "' AND phase='succeeded' SETTINGS mutations_sync=1",
+          );
+          yield* exec(["migrate", "apply"], /Unknown outcome/);
+          return attempt;
+        });
         yield* ddl(", n UInt8 DEFAULT 7");
         yield* exec(["migrate", "generate", "initial"]);
         yield* exec(["migrate", "apply"]);
@@ -108,6 +127,9 @@ serverTests("native schema transitions", (it) => {
         ]);
         expect(widened.changes[0].dataImpact).toBe("rewrite");
         yield* apply();
+        const rewriteAttempt = yield* loseAcknowledgement("widen");
+        yield* command("SYSTEM FLUSH LOGS");
+        yield* exec(["migrate", "resolve", rewriteAttempt]);
         yield* ddl(", n UInt16");
         yield* exec(["migrate", "generate", "remove_default"]);
         yield* apply();
@@ -123,6 +145,15 @@ serverTests("native schema transitions", (it) => {
           "events=archive",
         ]);
         yield* apply();
+        const renameAttempt = yield* loseAcknowledgement("move");
+        yield* command("CREATE TABLE impostor AS archive");
+        yield* command("EXCHANGE TABLES impostor AND archive");
+        yield* exec(
+          ["migrate", "resolve", renameAttempt],
+          /Cannot prove rename identity/,
+        );
+        yield* command("EXCHANGE TABLES impostor AND archive");
+        yield* exec(["migrate", "resolve", renameAttempt]);
         expect(yield* rows("SELECT n FROM archive ORDER BY id")).toEqual([
           { n: 255 },
           { n: 8 },
@@ -146,5 +177,64 @@ serverTests("native schema transitions", (it) => {
         expect((yield* exec(["migrate", "generate", "noop"])).sql).toEqual([]);
       }),
     60000,
+  );
+});
+serverTests("schema approval", (it) => {
+  it.effect(
+    "invalidates a destructive push if an identical table replaces the original",
+    () =>
+      Effect.gen(function* () {
+        const { exec, command, file } = yield* emptyProject;
+        yield* exec(["migrate", "generate", "initial"]);
+        yield* exec(["migrate", "apply"]);
+        yield* file(
+          "schema/events.sql",
+          "CREATE TABLE other (id UInt32) ENGINE=Memory",
+        );
+        const args = [
+          "schema",
+          "push",
+          "--drop-table",
+          "events",
+          "--allow-destructive",
+        ];
+        const preview = yield* exec(args);
+        yield* command("CREATE TABLE other_events AS events");
+        yield* command("EXCHANGE TABLES events AND other_events");
+        yield* exec(
+          [...args, "--confirm", preview.confirmation],
+          /Stale approval/,
+        );
+      }),
+  );
+});
+
+serverTests("table ownership", (it) => {
+  it.effect(
+    "rejects occupied rename targets and unmanaged dependents before dispatch",
+    () =>
+      Effect.gen(function* () {
+        const { exec, command, file } = yield* emptyProject;
+        yield* exec(["migrate", "generate", "initial"]);
+        yield* exec(["migrate", "apply"]);
+        yield* file(
+          "schema/events.sql",
+          "CREATE TABLE archive (id UInt32) ENGINE=MergeTree ORDER BY id",
+        );
+        yield* exec([
+          "migrate",
+          "generate",
+          "move",
+          "--rename-table",
+          "events=archive",
+        ]);
+        yield* command("CREATE TABLE archive (id UInt32) ENGINE=Memory");
+        yield* exec(["migrate", "plan"], /Occupied rename destination/);
+        yield* command("DROP TABLE archive");
+        yield* command(
+          "CREATE MATERIALIZED VIEW dependent ENGINE=Memory AS SELECT id FROM events",
+        );
+        yield* exec(["migrate", "plan"], /Live dependency/);
+      }),
   );
 });

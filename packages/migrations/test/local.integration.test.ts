@@ -169,3 +169,18 @@ it.effect.each([
     yield* Effect.flip(classifyMigration(sql));
   }),
 );
+it.effect.each(["UInt8 NULL", "UInt8 DEFAULT 1"])(
+  "blocks widening with another change to %s",
+  (type) =>
+    Effect.gen(function* () {
+      const initial = yield* fixture(
+        "CREATE TABLE t (id UInt32, v " +
+          type +
+          ") ENGINE=MergeTree ORDER BY id",
+      );
+      const edit = yield* fixture(
+        "ALTER TABLE t MODIFY COLUMN v UInt16 DEFAULT 9",
+      );
+      yield* Effect.flip(validateReplay([initial, edit]));
+    }),
+);

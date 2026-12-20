@@ -14,7 +14,7 @@ import {
 import { load, projectId, createMigration } from "./source.ts";
 import { MigrationJournal } from "./journal.ts";
 import { plan } from "./plan.ts";
-import { liveDependencies } from "./deploy.ts";
+import { liveDependencies, targetIdentity } from "./deploy.ts";
 import { verifiedChanges, parseChanges, type Options } from "./generate.ts";
 
 export const reconcile = Effect.fn("Schema.reconcile")(function* (
@@ -85,9 +85,7 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
     return yield* fault(action, "Use a journaled migration for type rewrites.");
   if (!accept && result.sql.length)
     yield* liveDependencies(yield* Effect.scoped(parseChanges(result.sql)));
-  const identity = yield* db.rows(
-    "SELECT serverUUID() AS server,currentDatabase() AS db",
-  );
+  const identity = yield* targetIdentity(actual);
   const token = hash([
     action,
     identity,

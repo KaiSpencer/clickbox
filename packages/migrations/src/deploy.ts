@@ -75,6 +75,20 @@ export const liveDependencies = Effect.fn("Migration.dependencies")(function* (
   }
 });
 
+export const targetIdentity = Effect.fn("Migration.targetIdentity")(function* (
+  expected: readonly { name: string }[],
+) {
+  const db = yield* Database;
+  const identity = yield* db.rows(
+    "SELECT serverUUID() AS server, currentDatabase() AS db",
+  );
+  const objects = yield* db.rows(
+    "SELECT name,toString(uuid) AS uuid FROM system.tables WHERE database=currentDatabase() AND has(JSONExtract({names:String},'Array(String)'),name) ORDER BY name",
+    { names: JSON.stringify(expected.map((t) => t.name)) },
+  );
+  return { identity, objects };
+});
+
 export const preflight = Effect.fn("Migration.preflight")(function* (
   root: string,
   steps: MigrationSteps,
@@ -136,19 +150,8 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
   if (pending.length) yield* reconstruct(steps, undefined, root);
   yield* liveDependencies(pending);
   if (!risky.length) return undefined;
-  const db = yield* Database;
-  const identity = yield* db.rows(
-    "SELECT serverUUID() AS server, currentDatabase() AS db",
-  );
-  const objects = yield* db.rows(
-    "SELECT name,toString(uuid) AS uuid FROM system.tables WHERE database=currentDatabase() AND has(JSONExtract({names:String},'Array(String)'),name) ORDER BY name",
-    { names: JSON.stringify(expected.map((t) => t.name)) },
-  );
-  return approval(
-    project ?? "legacy",
-    pending,
-    hash([identity, expected, objects]),
-  );
+  const target = yield* targetIdentity(expected);
+  return approval(project ?? "legacy", pending, hash([target, expected]));
 });
 
 export const compareLive = Effect.fn("Schema.compareLive")(function* (
@@ -196,6 +199,14 @@ export const resolveAttempt = Effect.fn("Migration.resolve")(function* (
     !attempt.endsWith(":" + (yield* tableIdentity(step.to)))
   )
     return yield* fault(path, "Cannot prove rename identity.");
+  if (
+    step.kind === "modifyColumn" &&
+    !attempt.endsWith(":" + (yield* tableIdentity(step.target)))
+  )
+    return yield* fault(
+      path,
+      "Cannot prove column change on the original table.",
+    );
   if (rewrites.has(path)) {
     const db = yield* Database;
     const proof = yield* db.rows(

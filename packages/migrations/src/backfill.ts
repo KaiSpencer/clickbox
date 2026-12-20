@@ -14,7 +14,7 @@ import {
   drift,
   type Snapshot,
 } from "./schema.ts";
-import { activeNames } from "./model.ts";
+import { activeNames, describe } from "./model.ts";
 import { projectId, load, type MigrationSteps } from "./source.ts";
 import {
   JournalName,
@@ -181,13 +181,20 @@ const fingerprint = Effect.fn("Backfill.fingerprint")(function* (
   const queries = job.sql + "\n" + job.verify;
   const dynamic = /[*"\x60]|\bCOLUMNS\s*\(/i.test(queries);
   const words = new Set(queries.match(/\w+/g));
+  const defaults = describe(
+    yield* editorTokens(objects.find((t) => t.name === source)!.sql),
+  ).defaults;
   const dependencies = objects.map((t) =>
     t.name !== source || dynamic
       ? t
       : {
           name: t.name,
           engine: t.engine,
-          columns: t.columns.filter(([name]) => words.has(name)),
+          columns: t.columns
+            .filter(([name]) => words.has(name))
+            .map((pair) =>
+              defaults.has(pair[0]) ? [...pair, defaults.get(pair[0])] : pair,
+            ),
         },
   );
   return [job.revision, hash(identities), hash(dependencies)].join(":");

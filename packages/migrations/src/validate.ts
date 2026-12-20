@@ -2,7 +2,7 @@ import { parseSql, SqlSyntaxError } from "@clickbox/core/parser";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { InvalidMigration, type MigrationSteps } from "./source.ts";
-import { editorTokens, literal, widening } from "./model.ts";
+import { editorTokens, literal, widening, identifiers } from "./model.ts";
 const declaration = Schema.Struct({
   type: Schema.Literal("ColumnDeclaration"),
   name: Schema.String,
@@ -10,19 +10,12 @@ const declaration = Schema.Struct({
     type: Schema.Literals(["DataType", "TupleDataType"]),
     name: Schema.optional(Schema.String),
   }),
+  null_modifier: Schema.optional(Schema.Boolean),
   default_specifier: Schema.optional(Schema.Literal("DEFAULT")),
   default_expression: Schema.optional(
     Schema.Struct({ type: Schema.Literal("Literal") }),
   ),
 });
-function identifiers(node: unknown, set = new Set<string>()) {
-  if (node && typeof node === "object") {
-    if ("type" in node && node.type === "Identifier" && "name" in node)
-      set.add(String(node.name));
-    for (const child of Object.values(node)) identifiers(child, set);
-  }
-  return set;
-}
 // This is an admission policy for trusted projects, not a SQL sandbox.
 // Inspect the upstream AST but always send the original statement to chDB.
 const identifier = Schema.Struct({ type: Schema.Literal("Identifier") });
@@ -206,6 +199,7 @@ function safeView(value: unknown): boolean {
   return Object.values(value).every(safeView);
 }
 
+type ColumnState = { type: string; value?: string };
 const validate = Effect.fn("Migration.validate")(function* (
   steps: MigrationSteps,
   mode: "local" | "live",
@@ -221,7 +215,7 @@ const validate = Effect.fn("Migration.validate")(function* (
   >();
   const tables = new Map<
     string,
-    { engine: string; keys: Set<string>; columns: Map<string, string> }
+    { engine: string; keys: Set<string>; columns: Map<string, ColumnState> }
   >();
 
   for (const step of steps) {
@@ -260,10 +254,13 @@ const validate = Effect.fn("Migration.validate")(function* (
         const defaults = tokens.flatMap((t, i) =>
           t.word && t.text.toUpperCase() === "DEFAULT" ? [i + 1] : [],
         );
-        const types = new Map<string, string>();
+        const types = new Map<string, ColumnState>();
         for (const col of columns) {
-          const type = col.data_type.name ?? "";
-          types.set(col.name, type);
+          const type = col.null_modifier
+            ? "Nullable"
+            : (col.data_type.name ?? "");
+          const state: ColumnState = { type };
+          types.set(col.name, state);
           if (col.default_specifier) {
             const pos = defaults.shift();
             if (
@@ -275,6 +272,13 @@ const validate = Effect.fn("Migration.validate")(function* (
               )
             )
               return false;
+            if (type !== "String")
+              state.value = BigInt(
+                tokens
+                  .slice(pos, pos + (tokens[pos]?.text === "-" ? 2 : 1))
+                  .map((t) => t.text)
+                  .join(""),
+              ).toString();
           }
         }
         if (defaults.length) return false;
@@ -317,32 +321,43 @@ const validate = Effect.fn("Migration.validate")(function* (
           if (
             !table ||
             !previous ||
-            !/^(String|U?Int(8|16|32|64))$/.test(previous)
+            !/^(String|U?Int(8|16|32|64))$/.test(previous.type)
           )
             return false;
-          if (!step.dataType) return true;
+          if (!step.dataType) {
+            delete previous.value;
+            return true;
+          }
           const tokens = yield* editorTokens(step.sql);
-          if (
-            tokens[7]?.text.toUpperCase() === "DEFAULT" &&
-            !literal(
-              step.dataType,
-              tokens.slice(8).filter((t) => t.text !== ";"),
-            )
-          )
-            return false;
-          if (previous !== step.dataType) {
+          const valueTokens = tokens.slice(8).filter((t) => t.text !== ";");
+          let value = previous.value;
+          if (tokens[7]?.text.toUpperCase() === "DEFAULT") {
+            if (!literal(step.dataType, valueTokens)) return false;
+            if (step.dataType !== "String")
+              value = BigInt(
+                valueTokens.map((t) => t.text).join(""),
+              ).toString();
+          }
+          if (previous.type !== step.dataType) {
             if (
               table.engine !== "MergeTree" ||
-              !widening(previous, step.dataType)
+              !widening(previous.type, step.dataType) ||
+              value !== previous.value
             )
               return false;
             rewrites.add(step.path);
           }
-          table.columns.set(step.column, step.dataType);
+          table.columns.set(step.column, {
+            type: step.dataType,
+            ...(value === undefined ? {} : { value }),
+          });
           return true;
         }
         if (step.kind === "renameColumn" && table)
-          table.columns.set(step.to, table.columns.get(step.column) ?? "");
+          table.columns.set(
+            step.to,
+            table.columns.get(step.column) ?? { type: "" },
+          );
         table?.columns.delete(step.column);
         return true;
       }

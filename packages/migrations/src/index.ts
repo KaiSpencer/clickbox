@@ -33,8 +33,9 @@ const execute = Effect.fn("Migrator.execute")(function* (
 ) {
   const db = yield* Database;
   const journal = yield* MigrationJournal;
+  // Keep the pre-DDL UUID with the durable attempt, even on older journals.
   const identity =
-    live && step.kind === "renameTable"
+    live && (step.kind === "renameTable" || step.kind === "modifyColumn")
       ? yield* tableIdentity(step.target)
       : undefined;
   const attempt = crypto.randomUUID() + (identity ? ":" + identity : "");
@@ -87,13 +88,18 @@ const execute = Effect.fn("Migrator.execute")(function* (
   }
   if (
     identity &&
-    step.kind === "renameTable" &&
-    (yield* tableIdentity(step.to)) !== identity
+    (yield* tableIdentity(
+      step.kind === "renameTable" ? step.to : step.target,
+    ).pipe(
+      Effect.mapError(
+        (cause) => new ExecutionUncertain({ path: step.path, attempt, cause }),
+      ),
+    )) !== identity
   )
     return yield* new ExecutionUncertain({
       path: step.path,
       attempt,
-      cause: "Rename changed table identity.",
+      cause: "DDL changed table identity.",
     });
   yield* record("succeeded").pipe(
     Effect.mapError(
@@ -164,7 +170,7 @@ const applyLive = Effect.fn("Migrator.applyLive")(function* (
       path: "apply",
       reason: !token
         ? "No approval required. Remove --confirm and review migrate plan."
-        : "Destructive changes require current approval. Review migrate plan then use --confirm <token>.",
+        : "Destructive or sensitive changes require current approval. Review migrate plan then use --confirm <token>.",
     });
   // Check all descriptors before dispatch. Earlier DDL can invalidate a
   // verified job, so refresh its fingerprint at each migration boundary.

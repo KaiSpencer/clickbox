@@ -1,6 +1,7 @@
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
-import { describe, editorTokens, widening } from "./model.ts";
+import { parseSql } from "@clickbox/core/parser";
+import { identifiers, describe, editorTokens, widening } from "./model.ts";
 import type { Snapshot } from "./schema.ts";
 
 export class InvalidMigration extends Schema.TaggedError<InvalidMigration>()(
@@ -137,6 +138,12 @@ export const changes = Effect.fn("Schema.changes")(function* (
           desired.storage +
           ". Create a replacement and verify a backfill.",
       );
+    const ast = yield* parseSql(previous.sql).pipe(
+      Effect.mapError(() => fault(name, "Cannot verify key dependencies.")),
+    );
+    if (typeof ast !== "object" || !("storage" in ast))
+      return yield* fault(name, "Cannot verify table engine.");
+    const keys = identifiers(ast.storage);
     const oldCols = new Map(previous.columns),
       newCols = new Map(next.columns);
     const removed = previous.columns.filter(([c]) => !newCols.has(c));
@@ -147,7 +154,7 @@ export const changes = Effect.fn("Schema.changes")(function* (
       const dest = newCols.get(c),
         was = old.defaults.get(c),
         value = desired.defaults.get(c);
-      if (old.keys.has(c) && (type !== dest || was !== value))
+      if (keys.has(c) && (type !== dest || was !== value))
         return yield* fault(
           name + "." + c,
           "rebuild_required: key column changed. Create a replacement and verify a backfill.",

@@ -35,9 +35,17 @@ export function activeNames(steps: MigrationSteps) {
   return names;
 }
 
+export function identifiers(node: unknown, set = new Set<string>()) {
+  if (node && typeof node === "object") {
+    if ("type" in node && node.type === "Identifier" && "name" in node)
+      set.add(String(node.name));
+    for (const child of Object.values(node)) identifiers(child, set);
+  }
+  return set;
+}
+
 export function describe(tokens: readonly EditorToken[]) {
   const defaults = new Map<string, string>();
-  const keys = new Set<string>();
   let depth = 0,
     column = "",
     storage = -1;
@@ -56,9 +64,7 @@ export function describe(tokens: readonly EditorToken[]) {
     }
   }
   const tail = storage < 0 ? [] : tokens.slice(storage);
-  for (const t of tail)
-    if (t.word || t.text.startsWith("`")) keys.add(t.text.replaceAll("`", ""));
-  return { defaults, keys, storage: tail.map((t) => t.text).join(" ") };
+  return { defaults, storage: tail.map((t) => t.text).join(" ") };
 }
 export { editorTokens };
 
