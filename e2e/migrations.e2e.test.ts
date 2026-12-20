@@ -1,14 +1,16 @@
 import { Effect } from "effect";
 import { expect } from "@effect/vitest";
 import { join } from "node:path";
-import { serverTests, fixture } from "./server.ts";
+import { emptyProject, serverTests, fixture } from "./server.ts";
 
 serverTests("Migration CLI", (it) => {
   it.effect(
     "generates offline, rejects ambiguous renames and binds destructive approval to the reviewed SQL",
     () =>
       Effect.gen(function* () {
-        const { ddl, exec, command, rows, fs } = yield* fixture;
+        const { ddl, exec, command, rows, fs } = yield* emptyProject;
+        yield* exec(["migrate", "generate", "initial"]);
+        yield* exec(["migrate", "apply"]);
         yield* ddl(", label String");
         const added = yield* exec(["migrate", "generate", "add_label"]);
         expect(added.sql).toEqual([
