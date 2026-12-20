@@ -23,7 +23,7 @@ it.effect.each([
   "CREATE TABLE other.t (x String) ENGINE=Memory",
   "INSERT INTO _clickbox_migrations VALUES (1)",
   "CREATE TABLE t (x String) ENGINE=URL('https://example.invalid', CSV)",
-  "CREATE TABLE t (x String DEFAULT 'secret') ENGINE=Memory",
+  "CREATE TABLE t (x String DEFAULT currentUser()) ENGINE=Memory",
   "CREATE TABLE t (x String) ENGINE=Memory AS SELECT 'secret' AS x",
   "CREATE TABLE t (x UInt64) ENGINE=MergeTree ORDER BY rand()",
   "INSERT INTO t SELECT * FROM s3('https://example.invalid')",
@@ -139,5 +139,33 @@ it.live("replays nested native columns without relaxing SQL admission", () =>
       name: "data",
       type: expect.stringContaining("Nullable(Decimal(38, 9))"),
     });
+  }),
+);
+
+it.effect.each([
+  "UInt8",
+  "Int32",
+  "String",
+  "Float64",
+  "UInt32 DEFAULT 4294967296",
+])("refuses handwritten unsafe MODIFY %s", (type) =>
+  Effect.gen(function* () {
+    const initial = yield* fixture(
+      "CREATE TABLE t (id UInt32, v UInt16) ENGINE=MergeTree ORDER BY id",
+    );
+    const edit = yield* fixture("ALTER TABLE t MODIFY COLUMN v " + type);
+    expect(yield* Effect.flip(validateReplay([initial, edit]))).toMatchObject({
+      _tag: "InvalidMigration",
+    });
+  }),
+);
+it.effect.each([
+  "DROP TABLE t SYNC",
+  "RENAME TABLE t TO u, v TO w",
+  "ALTER TABLE t MODIFY COLUMN v UInt32, DROP COLUMN id",
+  "DROP TABLE db.t",
+])("rejects unsupported DDL %s", (sql) =>
+  Effect.gen(function* () {
+    yield* Effect.flip(classifyMigration(sql));
   }),
 );

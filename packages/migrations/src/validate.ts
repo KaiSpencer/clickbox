@@ -2,6 +2,27 @@ import { parseSql, SqlSyntaxError } from "@clickbox/core/parser";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { InvalidMigration, type MigrationSteps } from "./source.ts";
+import { editorTokens, literal, widening } from "./model.ts";
+const declaration = Schema.Struct({
+  type: Schema.Literal("ColumnDeclaration"),
+  name: Schema.String,
+  data_type: Schema.Struct({
+    type: Schema.Literals(["DataType", "TupleDataType"]),
+    name: Schema.optional(Schema.String),
+  }),
+  default_specifier: Schema.optional(Schema.Literal("DEFAULT")),
+  default_expression: Schema.optional(
+    Schema.Struct({ type: Schema.Literal("Literal") }),
+  ),
+});
+function identifiers(node: unknown, set = new Set<string>()) {
+  if (node && typeof node === "object") {
+    if ("type" in node && node.type === "Identifier" && "name" in node)
+      set.add(String(node.name));
+    for (const child of Object.values(node)) identifiers(child, set);
+  }
+  return set;
+}
 // This is an admission policy for trusted projects, not a SQL sandbox.
 // Inspect the upstream AST but always send the original statement to chDB.
 const identifier = Schema.Struct({ type: Schema.Literal("Identifier") });
@@ -29,19 +50,23 @@ const localTable = Schema.is(
         ),
       }),
       order_by: Schema.optional(orderKey),
-      partition_by: Schema.optional(Schema.Never),
-      primary_key: Schema.optional(Schema.Never),
+      partition_by: Schema.optional(
+        Schema.Union([
+          orderKey,
+          Schema.Struct({
+            type: Schema.Literal("Function"),
+            name: Schema.Literal("toYYYYMM"),
+            arguments: Schema.Struct({ children: Schema.Tuple([identifier]) }),
+          }),
+        ]),
+      ),
+      primary_key: Schema.optional(orderKey),
       sample_by: Schema.optional(Schema.Never),
       ttl_table: Schema.optional(Schema.Never),
     }),
     columns_list: Schema.Struct({
       columns: Schema.Struct({
-        children: Schema.Array(
-          Schema.Struct({
-            type: Schema.Literal("ColumnDeclaration"),
-            default_specifier: Schema.optional(Schema.Never),
-          }),
-        ),
+        children: Schema.Array(declaration),
       }),
     }),
   }),
@@ -77,9 +102,13 @@ function simpleNodes(value: unknown, alter = false): boolean {
     value.type === "Function" &&
     !(
       "name" in value &&
-      ["MergeTree", "Memory", "ReplacingMergeTree", "tuple"].includes(
-        String(value.name),
-      )
+      [
+        "MergeTree",
+        "Memory",
+        "ReplacingMergeTree",
+        "tuple",
+        "toYYYYMM",
+      ].includes(String(value.name))
     )
   )
     return false;
@@ -98,12 +127,7 @@ const addColumn = Schema.is(
       children: Schema.Tuple([
         Schema.Struct({
           command_type: Schema.Literal("ADD_COLUMN"),
-          col_decl: Schema.Struct({
-            data_type: Schema.Struct({
-              type: Schema.Literals(["DataType", "TupleDataType"]),
-            }),
-            default_specifier: Schema.optional(Schema.Never),
-          }),
+          col_decl: declaration,
         }),
       ]),
     }),
@@ -186,7 +210,20 @@ const validate = Effect.fn("Migration.validate")(function* (
   steps: MigrationSteps,
   mode: "local" | "live",
 ) {
-  const views = new Map<string, { source: string; destination: string }>();
+  const rewrites = new Set<string>();
+  const views = Object.assign(
+    new Map<string, { source: string; destination: string }>(),
+    { rewrites },
+  );
+  const activeViews = new Map<
+    string,
+    { source: string; destination: string }
+  >();
+  const tables = new Map<
+    string,
+    { engine: string; keys: Set<string>; columns: Map<string, string> }
+  >();
+
   for (const step of steps) {
     if (!localName(step.target))
       return yield* new InvalidMigration({
@@ -196,24 +233,119 @@ const validate = Effect.fn("Migration.validate")(function* (
     const allowed = yield* Effect.gen(function* () {
       if (step.kind === "insert") return step.literalSeed;
       const ast = yield* parseSql(step.sql);
-      if (step.kind === "create")
-        return (
+      const table = tables.get(step.target);
+      if (step.kind === "dropView") {
+        activeViews.delete(step.target);
+        return true;
+      }
+      if (step.kind === "create" || step.kind === "addColumn") {
+        const columns =
+          step.kind === "create" &&
           localTable(ast) &&
           (!ast.storage.engine.arguments ||
-            ast.storage.engine.name === "ReplacingMergeTree") &&
-          ast.table === step.target &&
-          simpleNodes(ast)
+            ast.storage.engine.name === "ReplacingMergeTree")
+            ? ast.columns_list.columns.children
+            : step.kind === "addColumn" && addColumn(ast)
+              ? [ast.command_list.children[0].col_decl]
+              : undefined;
+        if (
+          !columns ||
+          typeof ast !== "object" ||
+          !("table" in ast) ||
+          ast.table !== step.target ||
+          !simpleNodes(ast, step.kind === "addColumn")
+        )
+          return false;
+        const tokens = yield* editorTokens(step.sql);
+        const defaults = tokens.flatMap((t, i) =>
+          t.word && t.text.toUpperCase() === "DEFAULT" ? [i + 1] : [],
         );
-      if (step.kind === "addColumn")
-        return (
-          addColumn(ast) && ast.table === step.target && simpleNodes(ast, true)
-        );
-      if (
-        step.kind === "renameColumn" ||
-        step.kind === "dropColumn" ||
-        step.kind === "dropView"
-      )
+        const types = new Map<string, string>();
+        for (const col of columns) {
+          const type = col.data_type.name ?? "";
+          types.set(col.name, type);
+          if (col.default_specifier) {
+            const pos = defaults.shift();
+            if (
+              !col.default_expression ||
+              pos === undefined ||
+              !literal(
+                type,
+                tokens.slice(pos, pos + (tokens[pos]?.text === "-" ? 2 : 1)),
+              )
+            )
+              return false;
+          }
+        }
+        if (defaults.length) return false;
+        if (step.kind === "create" && localTable(ast)) {
+          if (tables.has(step.target)) return false;
+          tables.set(step.target, {
+            engine: ast.storage.engine.name,
+            keys: identifiers(ast.storage),
+            columns: types,
+          });
+        } else
+          for (const [name, type] of types) {
+            if (table?.columns.has(name)) return false;
+            table?.columns.set(name, type);
+          }
         return true;
+      }
+      if (step.kind !== "view") {
+        for (const [name, v] of activeViews)
+          if (v.source === step.target || v.destination === step.target)
+            return yield* new InvalidMigration({
+              path: step.path,
+              reason:
+                "Dependent materialized view " +
+                name +
+                " must be removed or replaced first.",
+            });
+        if (step.kind === "dropTable" || step.kind === "renameTable") {
+          if (!table) return false;
+          if (step.kind === "renameTable") {
+            if (!localName(step.to) || tables.has(step.to)) return false;
+            tables.set(step.to, table);
+          }
+          tables.delete(step.target);
+          return true;
+        }
+        if (table?.keys.has(step.column)) return false;
+        if (step.kind === "modifyColumn") {
+          const previous = table?.columns.get(step.column);
+          if (
+            !table ||
+            !previous ||
+            !/^(String|U?Int(8|16|32|64))$/.test(previous)
+          )
+            return false;
+          if (!step.dataType) return true;
+          const tokens = yield* editorTokens(step.sql);
+          if (
+            tokens[7]?.text.toUpperCase() === "DEFAULT" &&
+            !literal(
+              step.dataType,
+              tokens.slice(8).filter((t) => t.text !== ";"),
+            )
+          )
+            return false;
+          if (previous !== step.dataType) {
+            if (
+              table.engine !== "MergeTree" ||
+              !widening(previous, step.dataType)
+            )
+              return false;
+            rewrites.add(step.path);
+          }
+          table.columns.set(step.column, step.dataType);
+          return true;
+        }
+        if (step.kind === "renameColumn" && table)
+          table.columns.set(step.to, table.columns.get(step.column) ?? "");
+        table?.columns.delete(step.column);
+        return true;
+      }
       if (!incrementalView(ast) || ast.table !== step.target || !safeView(ast))
         return false;
       const source =
@@ -226,6 +358,7 @@ const validate = Effect.fn("Migration.validate")(function* (
         destination !== step.destination
       )
         return false;
+      activeViews.set(step.target, { source, destination });
       views.set(step.path, { source, destination: step.destination });
       return true;
     }).pipe(
@@ -240,8 +373,8 @@ const validate = Effect.fn("Migration.validate")(function* (
         path: step.path,
         reason:
           mode === "local"
-            ? "Unsupported embedded replay. Use a simple local table, plain ADD COLUMN, single-source view or literal INSERT VALUES."
-            : "Unsupported deployment SQL. Use a local Memory or MergeTree table, plain ADD COLUMN, single-source materialized view with TO, or literal INSERT VALUES.",
+            ? "Unsupported embedded replay. Use a simple local table, supported column DDL, single-source view or literal INSERT VALUES."
+            : "Unsupported deployment SQL. Use a local Memory or MergeTree table, supported column DDL, single-source materialized view with TO, or literal INSERT VALUES.",
       });
   }
   return views;

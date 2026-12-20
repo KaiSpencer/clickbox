@@ -69,9 +69,35 @@ npx clickbox migrate apply
 
 Generation compares chDB replay of history with the desired definitions. It replays the candidate SQL and checks the result before writing a migration. Commit both sides of the change. The disposable DDL cache in `.clickbox/` can be deleted. Run `npx clickbox migrate check` to catch a missing migration and `npx clickbox check` to catch broken application queries.
 
-- For ambiguous column renames, choose interactively or pass `--rename events.label=title`. Types must match. For an intentional drop and add, pass `--no-rename` and review the data loss before adding `--allow-destructive`. Automatic table drops and type changes are unsupported.
+- For ambiguous column renames, choose interactively or pass `--rename events.label=title`. Types must match. For an intentional drop and add, pass `--no-rename` and review the data loss before adding `--allow-destructive`.
 - Review stored data loss before passing `--allow-destructive` to generation. To replace an incremental view while retaining prior results, also pass `--preserve-history`. Rows already in the destination keep the old transformation. Pause writes across view replacement. See [managed backfills](backfills.md) for historical coverage.
 - For destructive deployment, review the live plan and run `npx clickbox migrate apply --confirm <token>`. Replan if the target or SQL changes. Tokens provide stale-plan detection. Serialize writers externally.
+
+### Native table changes
+
+| Desired change | Generate and review |
+| --- | --- |
+| Add a column with a literal default | Review the value read for historical rows. |
+| Set, change or remove a default | Plan and confirm. Parts without a stored value may read differently. This does not materialize old values. |
+| Widen an integer | Preview, then generate with `--allow-rewrite`. Plan and confirm the deployment. |
+| Rename a table | Pass `--rename-table events=archive`. Keep its definition identical and make other edits separately. Update callers of the old name. |
+| Drop a table | Pass `--drop-table archive --allow-destructive`. Verify backups before confirming deployment. A forward revert cannot restore rows. |
+
+Repeat table flags for independent changes. Missing definitions alone never authorize deletion. Keep at least one desired object. Generation verifies the exact migration by replaying it and requiring an empty second diff. Inspect `changes` in JSON for compatibility, stored data impact and approval requirements. Run `clickbox check` separately for application queries.
+
+Use quoted string literals for String and decimal integer literals in range for signed or unsigned 8, 16, 32 and 64-bit integers. Function defaults and computed columns are unsupported. Widening keeps signedness and is limited to ordinary non-key MergeTree columns. Preserve defaults during widening. Change defaults separately. Use replacement columns and verified backfills for other conversions. Handwritten migrations follow the same admission rules.
+
+Type rewrites run synchronously during migration application. If acknowledgement is lost, inspect `system.mutations` and `system.query_log`. Resolution requires an exact successful synchronous query record and no outstanding or failed mutations on the table. Missing evidence leaves the attempt blocked. Use journaled migrations for rewrites. Review dependent views before changing their tables and pause ingestion across replacement.
+
+### When a table needs rebuilding
+
+New definitions can use simple identifier or tuple keys and partitioning by `toYYYYMM(date_column)`. Changes to existing sorting, primary and partition keys, engines or key columns require a reviewed rebuild. No approval flag enables automatic reconstruction.
+
+1. Create a side-by-side replacement. Plan explicit column mappings and conversions.
+2. Pause ingestion or establish a separately verified delta strategy. Copy bounded batches where [managed backfills](backfills.md) fit.
+3. Verify coverage, counts and value invariants. Review views, queries and writers before cutover.
+4. Coordinate the cutover separately with the operator. Retain the original table for recovery and reconcile managed history before resuming deployment.
+5. Clean up only after validation and separate destructive approval. ClickBox never starts a copy or swaps tables during generation.
 
 The supported subset includes simple Memory, MergeTree and ReplacingMergeTree tables, column additions, drops and renames, literal inserts and single-source incremental materialized views with explicit destinations. Local replay can adapt supported ReplicatedMergeTree and ReplicatedReplacingMergeTree definitions for chDB. This tests logical SQL only. Deployment rejects unsupported replication and distributed DDL.
 

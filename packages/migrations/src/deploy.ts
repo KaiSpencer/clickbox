@@ -8,11 +8,72 @@ import {
   reconstruct,
   differences,
 } from "./schema.ts";
+import { classify } from "./model.ts";
+import { validateDeployment } from "./validate.ts";
 import { approval } from "./generate.ts";
 import { load, projectId, type MigrationSteps } from "./source.ts";
 import { MigrationJournal } from "./journal.ts";
 import { plan, UnresolvedAttempt } from "./plan.ts";
 import * as Result from "effect/Result";
+
+export const tableIdentity = Effect.fn("Migration.tableIdentity")(function* (
+  name: string,
+) {
+  const db = yield* Database;
+  const [row] = yield* db.rows(
+    "SELECT toString(uuid) AS uuid FROM system.tables WHERE database=currentDatabase() AND name={name:String}",
+    { name },
+  );
+  if (
+    !row ||
+    typeof row !== "object" ||
+    !("uuid" in row) ||
+    typeof row.uuid !== "string" ||
+    /^0[-0]+$/.test(row.uuid)
+  )
+    return yield* fault(name, "Cannot prove table identity.");
+  return row.uuid;
+});
+
+export const liveDependencies = Effect.fn("Migration.dependencies")(function* (
+  pending: MigrationSteps,
+) {
+  const db = yield* Database;
+  const removed = new Set<string>();
+  for (const step of pending) {
+    if (step.kind === "dropView") removed.add(step.target);
+    if (step.kind === "view") removed.delete(step.target);
+    if (
+      ![
+        "renameTable",
+        "dropTable",
+        "modifyColumn",
+        "dropColumn",
+        "renameColumn",
+      ].includes(step.kind)
+    )
+      continue;
+    const deps = yield* db.rows(
+      `SELECT arrayJoin(arrayDistinct(arrayConcat(arrayZip(dependencies_database,dependencies_table),arrayZip(loading_dependent_database,loading_dependent_table)))) AS dep, dep.2 AS dependency, dep.1=currentDatabase() AS local_db FROM system.tables WHERE database=currentDatabase() AND name={name:String}`,
+      { name: step.target },
+    );
+    for (const dep of deps)
+      if (
+        !dep ||
+        typeof dep !== "object" ||
+        !("local_db" in dep) ||
+        !dep.local_db ||
+        !("dependency" in dep) ||
+        !removed.has(String(dep.dependency))
+      )
+        return yield* fault(
+          step.path,
+          "Live dependency on " +
+            step.target +
+            ". Review and remove dependent objects first.",
+        );
+  }
+});
 
 export const preflight = Effect.fn("Migration.preflight")(function* (
   root: string,
@@ -21,10 +82,13 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
   project?: string,
 ) {
   const applied = steps.slice(0, steps.length - pending.length);
-  const risky = pending.filter(
-    (s) => s.kind === "dropColumn" || s.kind === "dropView",
-  );
-  if (!project && !risky.length) return undefined;
+  const risky = pending.filter((s) => classify(s).approval);
+  if (
+    !project &&
+    !risky.length &&
+    !pending.some((s) => s.kind === "renameColumn")
+  )
+    return undefined;
   const { changes, expected } = yield* drift(applied, root);
   if (changes.length)
     return yield* fault(
@@ -54,15 +118,37 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
         step.path,
         "Refusing to modify unmanaged object " + step.target,
       );
-    if (step.kind === "dropView") names.delete(step.target);
+    if (
+      step.kind === "dropView" ||
+      step.kind === "dropTable" ||
+      step.kind === "renameTable"
+    )
+      names.delete(step.target);
+    if (step.kind === "renameTable") {
+      if (names.has(step.to) || unmanaged.has(step.to))
+        return yield* fault(
+          step.path,
+          "Occupied rename destination " + step.to,
+        );
+      names.add(step.to);
+    }
   }
   if (pending.length) yield* reconstruct(steps, undefined, root);
+  yield* liveDependencies(pending);
   if (!risky.length) return undefined;
   const db = yield* Database;
   const identity = yield* db.rows(
     "SELECT serverUUID() AS server, currentDatabase() AS db",
   );
-  return approval(project ?? "legacy", pending, hash([identity, expected]));
+  const objects = yield* db.rows(
+    "SELECT name,toString(uuid) AS uuid FROM system.tables WHERE database=currentDatabase() AND has(JSONExtract({names:String},'Array(String)'),name) ORDER BY name",
+    { names: JSON.stringify(expected.map((t) => t.name)) },
+  );
+  return approval(
+    project ?? "legacy",
+    pending,
+    hash([identity, expected, objects]),
+  );
 });
 
 export const compareLive = Effect.fn("Schema.compareLive")(function* (
@@ -104,6 +190,24 @@ export const resolveAttempt = Effect.fn("Migration.resolve")(function* (
       path,
       "Cannot prove INSERT delivery from schema. Inspect data manually.",
     );
+  const { rewrites } = yield* validateDeployment(steps);
+  if (
+    step.kind === "renameTable" &&
+    !attempt.endsWith(":" + (yield* tableIdentity(step.to)))
+  )
+    return yield* fault(path, "Cannot prove rename identity.");
+  if (rewrites.has(path)) {
+    const db = yield* Database;
+    const proof = yield* db.rows(
+      "SELECT 1 FROM system.query_log WHERE query_id={attempt:String} AND type='QueryFinish' AND Settings['mutations_sync']='1' AND current_database=currentDatabase() AND query={sql:String} AND NOT EXISTS (SELECT 1 FROM system.mutations WHERE database=currentDatabase() AND table={table:String} AND (NOT is_done OR latest_fail_reason!='')) LIMIT 1",
+      { attempt, sql: step.sql, table: step.target },
+    );
+    if (!proof.length)
+      return yield* fault(
+        path,
+        "Cannot prove synchronous rewrite completion. Inspect system.query_log and system.mutations before resolving.",
+      );
+  }
   const resolved = {
     phase: "verified",
     attempt,

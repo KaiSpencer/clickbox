@@ -14,6 +14,7 @@ import {
   drift,
   type Snapshot,
 } from "./schema.ts";
+import { activeNames } from "./model.ts";
 import { projectId, load, type MigrationSteps } from "./source.ts";
 import {
   JournalName,
@@ -314,7 +315,9 @@ export const gate = Effect.fn("Backfill.gate")(function* (
     const projected = before.some(
       (s) =>
         s.kind !== "insert" &&
-        [job.spec.source, job.spec.destination].includes(s.target),
+        [job.spec.source, job.spec.destination].some(
+          (n) => n === s.target || (s.kind === "renameTable" && s.to === n),
+        ),
     )
       ? yield* reconstruct(steps.slice(0, steps.indexOf(step)), undefined, root)
       : undefined;
@@ -369,7 +372,7 @@ export const runJob = Effect.fn("Backfill.run")(function* (
   )
     return yield* fault(name, "Apply prerequisite " + requires + " first.");
   for (const table of [source, destination])
-    if (!applied.some((s) => s.target === table && s.kind === "create"))
+    if (!activeNames(applied).has(table))
       return yield* fault(table, "Backfills require managed tables.");
   const digest = yield* fingerprint(job);
   const total = count(job);

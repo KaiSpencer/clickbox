@@ -1,1 +1,1 @@
-CREATE TABLE defaults (id UInt64 DEFAULT 1) ENGINE = Memory
+CREATE TABLE defaults (id UInt64 DEFAULT rand64()) ENGINE = Memory

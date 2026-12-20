@@ -1,7 +1,7 @@
 import { join } from "node:path";
 import { expect } from "@effect/vitest";
 import { Effect, FileSystem } from "effect";
-import { database, serverTests } from "./server.ts";
+import { database, serverTests, emptyProject } from "./server.ts";
 import { run } from "./fixtures.ts";
 
 const base = "CREATE TABLE m (id UInt64) ENGINE=Memory";
@@ -19,12 +19,10 @@ const deploy = /Unsupported deployment SQL/;
 const probes = [
   { name: "simple", sql: [table("")] },
   { name: "codec", sql: [table(" CODEC(ZSTD(3))")], replay, deploy },
-  { name: "partition", sql: [table("", "PARTITION BY id ")], replay, deploy },
+  { name: "partition", sql: [table("", "PARTITION BY id ")] },
   {
     name: "default",
     sql: [table(", name String DEFAULT 'anon'")],
-    replay,
-    deploy,
   },
   { name: "nested", sql: [table(", n Nested(k String,v UInt64)")], replay },
   { name: "enum", sql: [table(", e Enum8('ok'=1)")], replay, deploy },
@@ -32,13 +30,11 @@ const probes = [
   {
     name: "modify",
     sql: [base, "ALTER TABLE m MODIFY COLUMN id UInt32"],
-    replay: /Expected CREATE TABLE/,
+    replay,
   },
   {
     name: "add default",
     sql: [base, "ALTER TABLE m ADD COLUMN label String DEFAULT 'abc'"],
-    replay,
-    deploy,
   },
 ];
 serverTests("existing schemas", (it) => {
@@ -81,4 +77,74 @@ serverTests("existing schemas", (it) => {
         if (adopted) expect(JSON.parse(adopted.stdout).objects).toEqual(["m"]);
       }),
     );
+});
+
+serverTests("native schema transitions", (it) => {
+  it.effect(
+    "preserves rows through defaults, widening and rename, then explicitly drops",
+    () =>
+      Effect.gen(function* () {
+        const { exec, command, rows, ddl, file } = yield* emptyProject;
+        const apply = Effect.fn("applyReviewed")(function* () {
+          const plan = yield* exec(["migrate", "plan"]);
+          expect(plan.confirmation).toBeTruthy();
+          yield* exec(["migrate", "apply", "--confirm", plan.confirmation]);
+        });
+        yield* ddl(", n UInt8 DEFAULT 7");
+        yield* exec(["migrate", "generate", "initial"]);
+        yield* exec(["migrate", "apply"]);
+        yield* command("INSERT INTO events VALUES (1,255)");
+        yield* ddl(", n UInt8 DEFAULT 8");
+        yield* exec(["migrate", "generate", "change_default"]);
+        yield* apply();
+        yield* command("INSERT INTO events (id) VALUES (2)");
+        yield* ddl(", n UInt16 DEFAULT 8");
+        yield* exec(["migrate", "generate", "widen"], /allow-rewrite/);
+        const widened = yield* exec([
+          "migrate",
+          "generate",
+          "widen",
+          "--allow-rewrite",
+        ]);
+        expect(widened.changes[0].dataImpact).toBe("rewrite");
+        yield* apply();
+        yield* ddl(", n UInt16");
+        yield* exec(["migrate", "generate", "remove_default"]);
+        yield* apply();
+        yield* file(
+          "schema/events.sql",
+          "CREATE TABLE archive (id UInt32,n UInt16) ENGINE=MergeTree ORDER BY id",
+        );
+        yield* exec([
+          "migrate",
+          "generate",
+          "move",
+          "--rename-table",
+          "events=archive",
+        ]);
+        yield* apply();
+        expect(yield* rows("SELECT n FROM archive ORDER BY id")).toEqual([
+          { n: 255 },
+          { n: 8 },
+        ]);
+        yield* ddl("");
+        yield* exec(
+          ["migrate", "generate", "discard", "--drop-table", "archive"],
+          /allow-destructive/,
+        );
+        yield* exec([
+          "migrate",
+          "generate",
+          "discard",
+          "--drop-table",
+          "archive",
+          "--allow-destructive",
+        ]);
+        yield* apply();
+        expect((yield* exec(["schema", "diff"])).changes).toEqual([]);
+        expect((yield* exec(["migrate", "apply"])).applied).toEqual([]);
+        expect((yield* exec(["migrate", "generate", "noop"])).sql).toEqual([]);
+      }),
+    60000,
+  );
 });

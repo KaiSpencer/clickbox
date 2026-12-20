@@ -113,3 +113,61 @@ it.live(
       ).toContain("Type changes");
     }).pipe(Effect.provide(platform)),
 );
+
+it.live(
+  "round-trips literal tokens, partition keys and an explicit primary key",
+  () =>
+    Effect.gen(function* () {
+      const { fs, root, file } = yield* fixture;
+      const table = (extra: string) =>
+        "CREATE TABLE events (id UInt32, d Date" +
+        extra +
+        ") ENGINE=MergeTree PARTITION BY toYYYYMM(d) PRIMARY KEY id ORDER BY (id,d)";
+      yield* fs.writeFileString(file, table(""));
+      yield* generate(root, "init", {});
+      yield* fs.writeFileString(
+        file,
+        table(
+          ", label String DEFAULT 'a; b''s', n UInt64 DEFAULT 18446744073709551615, delta Int8 DEFAULT -128",
+        ),
+      );
+      const result = yield* generate(root, "literals", {});
+      expect(result.sql.join(" ")).toContain("18446744073709551615");
+      expect((yield* generate(root, "again", {})).sql).toEqual([]);
+    }).pipe(Effect.provide(platform)),
+);
+
+it.live.each([
+  [
+    "CREATE TABLE events (id UInt32,country String) ENGINE=MergeTree ORDER BY country",
+    "rebuild_required",
+  ],
+  [
+    "CREATE TABLE events (id UInt32,country String) ENGINE=MergeTree PARTITION BY id ORDER BY id",
+    "rebuild_required",
+  ],
+  [
+    "CREATE TABLE events (id UInt64,country String) ENGINE=MergeTree ORDER BY id",
+    "rebuild_required",
+  ],
+  [
+    "CREATE TABLE events (id UInt32,country String DEFAULT currentUser()) ENGINE=MergeTree ORDER BY id",
+    "Unsupported",
+  ],
+  [
+    "CREATE TABLE events (id UInt32,country String,n UInt8 DEFAULT 256) ENGINE=MergeTree ORDER BY id",
+    "Unsupported",
+  ],
+  ["CREATE TABLE other (id UInt32) ENGINE=Memory", "automatic table deletion"],
+])("leaves history unchanged for %s", ([sql, reason]) =>
+  Effect.gen(function* () {
+    const { fs, root, file } = yield* fixture;
+    yield* generate(root, "init", {});
+    yield* fs.writeFileString(file, sql!);
+    const failure = yield* Effect.flip(
+      generate(root, "unsafe", { destructive: true, rewrite: true }),
+    );
+    expect(String(failure)).toContain(reason);
+    expect(yield* load(root)).toHaveLength(1);
+  }).pipe(Effect.provide(platform)),
+);

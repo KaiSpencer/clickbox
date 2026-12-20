@@ -1,5 +1,6 @@
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
+import { describe, editorTokens, widening } from "./model.ts";
 import type { Snapshot } from "./schema.ts";
 
 export class InvalidMigration extends Schema.TaggedError<InvalidMigration>()(
@@ -19,6 +20,9 @@ export const fault = (path: string, reason: string) =>
 export type Options = {
   noRename?: boolean;
   rename?: string[];
+  renameTable?: string[];
+  dropTable?: string[];
+  rewrite?: boolean;
   destructive?: boolean;
   preserve?: boolean;
   preview?: boolean;
@@ -38,6 +42,34 @@ export const changes = Effect.fn("Schema.changes")(function* (
     views: string[] = [],
     risks: string[] = [];
   const hints = new Set(options.rename);
+  const warnings: string[] = [];
+  const renames = new Map<string, string>(),
+    destinations = new Set<string>();
+  const deletions = new Set(options.dropTable);
+  let rewrite = false;
+  if (
+    deletions.size !== (options.dropTable?.length ?? 0) ||
+    hints.size !== (options.rename?.length ?? 0)
+  )
+    return yield* fault("generation", "Duplicate hints.");
+  for (const hint of options.renameTable ?? []) {
+    const [from, to, ...extra] = hint.split("=");
+    if (
+      !from ||
+      !to ||
+      !identifier.test(from) ||
+      !identifier.test(to) ||
+      extra.length ||
+      renames.has(from) ||
+      destinations.has(to) ||
+      before.some((t) => t.name === to) ||
+      after.some((t) => t.name === from) ||
+      deletions.has(from)
+    )
+      return yield* fault(hint, "Invalid or conflicting table rename.");
+    renames.set(from, to);
+    destinations.add(to);
+  }
   for (const previous of before) {
     const next = after.find((t) => t.name === previous.name);
     if (next?.sql === previous.sql) continue;
@@ -57,15 +89,53 @@ export const changes = Effect.fn("Schema.changes")(function* (
       );
       continue;
     }
+    if (!next && deletions.delete(name)) {
+      risks.push(name + ": all stored rows will be lost.");
+      edits.push("DROP TABLE " + name + ";");
+      continue;
+    }
+    const to = renames.get(name);
+    if (to) {
+      const target = after.find((t) => t.name === to);
+      if (
+        !target ||
+        target.engine !== previous.engine ||
+        target.sql.slice(target.sql.indexOf("(")) !==
+          previous.sql.slice(previous.sql.indexOf("("))
+      )
+        return yield* fault(
+          name,
+          "Rename requires an unchanged table definition. Apply edits separately.",
+        );
+      renames.delete(name);
+      warnings.push(name + ": old table references will break.");
+      edits.push("RENAME TABLE " + name + " TO " + to + ";");
+      continue;
+    }
     if (!next)
       return yield* fault(
         name,
-        "Refusing automatic table deletion. Restore the definition or migrate data explicitly.",
+        "Refusing automatic table deletion. Specify --rename-table old=new or --drop-table name explicitly.",
       );
     if (previous.engine !== next.engine)
       return yield* fault(
         name,
-        "Engine changes require a reviewed table rebuild.",
+        "rebuild_required: engine " +
+          previous.engine +
+          " to " +
+          next.engine +
+          ". Create a replacement and verify a backfill.",
+      );
+    const old = describe(yield* editorTokens(previous.sql)),
+      desired = describe(yield* editorTokens(next.sql));
+    if (old.storage !== desired.storage)
+      return yield* fault(
+        name,
+        "rebuild_required: " +
+          old.storage +
+          " → " +
+          desired.storage +
+          ". Create a replacement and verify a backfill.",
       );
     const oldCols = new Map(previous.columns),
       newCols = new Map(next.columns);
@@ -74,11 +144,51 @@ export const changes = Effect.fn("Schema.changes")(function* (
     for (const [c, type] of previous.columns) {
       if (!identifier.test(c))
         return yield* fault(name, "Unsupported column identifier.");
-      if (newCols.has(c) && newCols.get(c) !== type)
+      const dest = newCols.get(c),
+        was = old.defaults.get(c),
+        value = desired.defaults.get(c);
+      if (old.keys.has(c) && (type !== dest || was !== value))
         return yield* fault(
           name + "." + c,
-          "Type changes can rewrite data. Plan a replacement column and backfill.",
+          "rebuild_required: key column changed. Create a replacement and verify a backfill.",
         );
+      if (!dest || (dest === type && was === value)) continue;
+      const alter = "ALTER TABLE " + name + " MODIFY COLUMN " + c + " ";
+      if (dest !== type) {
+        if (
+          previous.engine !== "MergeTree" ||
+          !widening(type, dest) ||
+          was !== value
+        )
+          return yield* fault(
+            name + "." + c,
+            "Type changes require a separate lossless widening or a replacement column and verified backfill.",
+          );
+        rewrite = true;
+        warnings.push(
+          name +
+            "." +
+            c +
+            ": " +
+            type +
+            " → " +
+            dest +
+            " can rewrite stored data and change query results.",
+        );
+      } else
+        warnings.push(
+          name +
+            "." +
+            c +
+            ": changed default may affect historical rows without stored values.",
+        );
+      edits.push(
+        alter +
+          (was !== undefined && value === undefined
+            ? "REMOVE DEFAULT"
+            : dest + (value === undefined ? "" : " DEFAULT " + value)) +
+          ";",
+      );
     }
     for (const [c, type] of removed) {
       const prefix = name + "." + c + "=";
@@ -126,15 +236,31 @@ export const changes = Effect.fn("Schema.changes")(function* (
     for (const [c, type] of added) {
       if (!identifier.test(c))
         return yield* fault(name, "Unsupported column identifier.");
-      edits.push("ALTER TABLE " + name + " ADD COLUMN " + c + " " + type + ";");
+      const value = desired.defaults.get(c);
+      if (value !== undefined)
+        warnings.push(
+          name + "." + c + ": historical rows may read the default.",
+        );
+      edits.push(
+        "ALTER TABLE " +
+          name +
+          " ADD COLUMN " +
+          c +
+          " " +
+          type +
+          (value === undefined ? "" : " DEFAULT " + value) +
+          ";",
+      );
     }
   }
   for (const t of after) {
     const previous = before.find((o) => o.name === t.name);
     if (t.engine === "MaterializedView" && previous?.sql !== t.sql)
       views.push(t.sql);
-    else if (!previous) edits.push(t.sql);
+    else if (!previous && !destinations.has(t.name)) edits.push(t.sql);
   }
+  if (renames.size || deletions.size)
+    return yield* fault("generation", "Unused table rename or drop hints.");
   if (hints.size)
     return yield* fault(
       "rename",
@@ -146,5 +272,15 @@ export const changes = Effect.fn("Schema.changes")(function* (
       "generation",
       risks.join(" ") + " Review with --preview then pass --allow-destructive.",
     );
-  return { sql, risks };
+  if (rewrite && !options.preview && !options.rewrite)
+    return yield* fault(
+      "generation",
+      warnings.join(" ") + " Review then pass --allow-rewrite.",
+    );
+  return {
+    sql,
+    risks: [...risks, ...warnings],
+    destructive: risks.length > 0,
+    rewrite,
+  };
 });

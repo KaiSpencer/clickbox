@@ -89,6 +89,7 @@ function adapter(
       query: string,
       query_id?: string,
       query_params?: Record<string, string>,
+      synchronousMutation = false,
     ) =>
       request("command", (abort_signal) =>
         client.command({
@@ -96,7 +97,11 @@ function adapter(
           query_id,
           query_params,
           abort_signal,
-          clickhouse_settings: { wait_end_of_query: 1, async_insert: 0 },
+          clickhouse_settings: {
+            wait_end_of_query: 1,
+            async_insert: 0,
+            ...(synchronousMutation ? { mutations_sync: "1" as const } : {}),
+          },
         }),
       ).pipe(Effect.asVoid),
     append: (table: string, event: Record<string, string>) =>

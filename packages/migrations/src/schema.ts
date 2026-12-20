@@ -112,6 +112,7 @@ export const reconstruct = Effect.fn("Schema.reconstruct")(function* (
   for (const step of steps)
     if (
       contracts.has(step.target) ||
+      (step.kind === "renameTable" && contracts.has(step.to)) ||
       (step.kind === "view" && contracts.has(step.destination))
     )
       return yield* fault(step.target, "Cannot write to an external table.");
@@ -122,7 +123,8 @@ export const reconstruct = Effect.fn("Schema.reconstruct")(function* (
     const fs = yield* FileSystem.FileSystem;
     const ddl = steps.filter((s) => s.kind !== "insert");
     const key = hash([
-      "schema-v1",
+      "schema-v2",
+      [...contracts],
       yield* db.rows("SELECT version() AS version"),
       ddl.map((s) => s.sql),
     ]);
@@ -211,11 +213,7 @@ export const drift = Effect.fn("Schema.drift")(function* (
         );
     }
   }
-  const owned = new Set(
-    applied
-      .filter((s) => s.kind === "create" || s.kind === "view")
-      .map((s) => s.target),
-  );
+  const owned = new Set(expected.map((t) => t.name));
   const actual = yield* inspectSchema(owned);
   return { expected, actual, changes: differences(expected, actual) };
 });

@@ -1,5 +1,7 @@
 import { gate } from "./backfill.ts";
-import { preflight } from "./deploy.ts";
+import { classify } from "./model.ts";
+import { drift } from "./schema.ts";
+import { preflight, tableIdentity } from "./deploy.ts";
 import { Database } from "@clickbox/core";
 import { validateDeployment } from "./validate.ts";
 import * as Context from "effect/Context";
@@ -27,10 +29,15 @@ export class ExecutionUncertain extends Schema.TaggedError<ExecutionUncertain>()
 
 const execute = Effect.fn("Migrator.execute")(function* (
   step: MigrationSteps[number],
+  live = false,
 ) {
   const db = yield* Database;
   const journal = yield* MigrationJournal;
-  const attempt = crypto.randomUUID();
+  const identity =
+    live && step.kind === "renameTable"
+      ? yield* tableIdentity(step.target)
+      : undefined;
+  const attempt = crypto.randomUUID() + (identity ? ":" + identity : "");
   const start = performance.now();
   const record = (phase: Event["phase"]) =>
     journal.append({
@@ -44,7 +51,9 @@ const execute = Effect.fn("Migrator.execute")(function* (
     });
   yield* record("started");
   // A durable started event blocks replay after interruption on the server.
-  const result = yield* Effect.result(db.command(step.sql, attempt));
+  const result = yield* Effect.result(
+    db.command(step.sql, attempt, undefined, step.kind === "modifyColumn"),
+  );
   if (result._tag === "Failure") {
     const error = result.failure;
     const cause = error.cause;
@@ -76,6 +85,16 @@ const execute = Effect.fn("Migrator.execute")(function* (
       cause: error,
     });
   }
+  if (
+    identity &&
+    step.kind === "renameTable" &&
+    (yield* tableIdentity(step.to)) !== identity
+  )
+    return yield* new ExecutionUncertain({
+      path: step.path,
+      attempt,
+      cause: "Rename changed table identity.",
+    });
   yield* record("succeeded").pipe(
     Effect.mapError(
       (cause) => new ExecutionUncertain({ path: step.path, attempt, cause }),
@@ -155,7 +174,7 @@ const applyLive = Effect.fn("Migrator.applyLive")(function* (
   for (const [i, step] of pending.entries()) {
     if (!step.requires || (i && pending[i - 1]!.digest === step.digest))
       continue;
-    completed.push(...(yield* executePending(pending.slice(start, i))));
+    completed.push(...(yield* executePending(pending.slice(start, i), true)));
     start = i;
     const blocker = yield* gate(root, id, steps, [step]);
     if (blocker)
@@ -167,15 +186,25 @@ const applyLive = Effect.fn("Migrator.applyLive")(function* (
           (blocker.reason ?? "Run clickbox backfill plan " + blocker.job),
       });
   }
-  return completed.concat(yield* executePending(pending.slice(start)));
+  completed.push(...(yield* executePending(pending.slice(start), true)));
+  if (pending.length && (id || token)) {
+    const result = yield* drift(steps, root);
+    if (result.changes.length)
+      return yield* new InvalidMigration({
+        path: "apply",
+        reason: "Target verification failed after apply. Inspect schema diff.",
+      });
+  }
+  return completed;
 });
 const executePending = Effect.fn("Migrator.executePending")(function* (
   pending: MigrationSteps,
+  live = false,
 ) {
   const journal = yield* MigrationJournal;
   if (!pending.length) return [];
   yield* journal.prepare;
-  return yield* Effect.forEach(pending, (step) => execute(step), {
+  return yield* Effect.forEach(pending, (step) => execute(step, live), {
     concurrency: 1,
   });
 });
@@ -185,7 +214,9 @@ function makeMigrator(lock: Semaphore.Semaphore) {
     root: string,
     operation: (
       steps: MigrationSteps,
-      views: Map<string, { source: string; destination: string }>,
+      views: Map<string, { source: string; destination: string }> & {
+        rewrites: Set<string>;
+      },
       id?: string,
     ) => Effect.Effect<A, E, R>,
   ) =>
@@ -246,6 +277,9 @@ function makeMigrator(lock: Semaphore.Semaphore) {
               ? yield* gate(root, id, steps, pending)
               : undefined,
             pending: pending.length,
+            changes: pending.map((s) =>
+              classify(s, views.rewrites.has(s.path)),
+            ),
             statements: steps.map(({ path, kind, target, sql }, i) => {
               const view = views.get(path);
               return {
@@ -254,7 +288,15 @@ function makeMigrator(lock: Semaphore.Semaphore) {
                 warning:
                   kind === "dropView"
                     ? "Pause ingestion before dropping the view. Inserts before replacement will be missing from the destination."
-                    : undefined,
+                    : kind === "renameTable"
+                      ? "Existing references to the old name will break."
+                      : kind === "dropTable" || kind === "dropColumn"
+                        ? "Stored values will be lost."
+                        : kind === "modifyColumn"
+                          ? views.rewrites.has(path)
+                            ? "This change may rewrite stored data."
+                            : "Historical rows without stored values can read differently."
+                          : undefined,
                 target,
                 sql,
                 state:
