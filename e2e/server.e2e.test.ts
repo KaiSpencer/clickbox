@@ -89,7 +89,7 @@ serverTests("ClickHouse Server", (it) => {
         yield* cli(source.url, ["adopt"], /unrelated/);
         yield* Effect.flatMap(Database, (db) =>
           db.command(
-            "CREATE TABLE logs (id UInt32) ENGINE=MergeTree PARTITION BY id ORDER BY id",
+            "CREATE TABLE logs (id UInt32) ENGINE=MergeTree PARTITION BY intDiv(id, 10) ORDER BY id",
           ),
         ).pipe(Effect.provide(source.db));
         yield* cli(source.url, ["adopt", "--table", "logs"], /logs:.*--table/);
@@ -684,7 +684,7 @@ serverTests("ClickHouse Server", (it) => {
   );
 
   it.effect(
-    "rejects DEFAULT in the migrator even though the server accepts it",
+    "rejects volatile DEFAULT in the migrator even though the server accepts it",
     () =>
       Effect.gen(function* () {
         const { db } = yield* database;

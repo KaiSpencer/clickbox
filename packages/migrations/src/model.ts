@@ -1,0 +1,95 @@
+import { editorTokens, type EditorToken } from "@clickbox/core/lexer";
+import type { MigrationSteps } from "./source.ts";
+
+const integer = /^(U?Int)(8|16|32|64)$/;
+export function widening(from: string, to: string) {
+  const a = integer.exec(from),
+    b = integer.exec(to);
+  return !!a && !!b && a[1] === b[1] && Number(a[2]) < Number(b[2]);
+}
+
+// Keep the original token. WASM's numeric Literal value loses precision for UInt64.
+export function literal(type: string, tokens: readonly EditorToken[]) {
+  const value = tokens.map((t) => t.text).join("");
+  if (type === "String")
+    return tokens.length === 1 && value.startsWith("'") && value.endsWith("'");
+  const match = integer.exec(type);
+  if (!match || !/^-?\d{1,20}$/.test(value)) return false;
+  const signed = match[1] === "Int";
+  const limit = 1n << BigInt(Number(match[2]) - Number(signed));
+  return BigInt(value) >= (signed ? -limit : 0n) && BigInt(value) < limit;
+}
+
+export function activeTables(steps: MigrationSteps) {
+  const names = new Set<string>();
+  for (const s of steps) {
+    if (s.kind === "create") names.add(s.target);
+    if (s.kind === "dropTable" || s.kind === "renameTable")
+      names.delete(s.target);
+    if (s.kind === "renameTable") names.add(s.to);
+  }
+  return names;
+}
+
+export function identifiers(node: unknown, set = new Set<string>()) {
+  if (node && typeof node === "object") {
+    if ("type" in node && node.type === "Identifier" && "name" in node)
+      set.add(String(node.name));
+    for (const child of Object.values(node)) identifiers(child, set);
+  }
+  return set;
+}
+
+export function describe(tokens: readonly EditorToken[]) {
+  const defaults = new Map<string, string>();
+  let depth = 0,
+    column = "",
+    storage = -1;
+  for (const [i, t] of tokens.entries()) {
+    if (t.text === "(") depth++;
+    if (t.text === ")") depth--;
+    if (depth === 1 && ["(", ","].includes(tokens[i - 1]?.text ?? ""))
+      column = t.text.replaceAll("`", "");
+    if (depth === 1 && t.word && t.text.toUpperCase() === "DEFAULT") {
+      const n = tokens[i + 1]?.text;
+      defaults.set(column, n === "-" ? "-" + tokens[i + 2]?.text : (n ?? ""));
+    }
+    if (!depth && t.word && t.text.toUpperCase() === "ENGINE") {
+      storage = i;
+      break;
+    }
+  }
+  const tail = storage < 0 ? [] : tokens.slice(storage);
+  return { defaults, storage: tail.map((t) => t.text).join(" ") };
+}
+export { editorTokens };
+
+export function classify(step: MigrationSteps[number], rewrite = false) {
+  const { kind, target, sql } = step;
+  const destructive = kind === "dropTable" || kind === "dropColumn";
+  const behavioral = kind === "modifyColumn" && !rewrite;
+  const breaking =
+    destructive ||
+    rewrite ||
+    kind === "renameTable" ||
+    kind === "renameColumn" ||
+    kind === "dropView";
+  return {
+    kind,
+    target,
+    sql,
+    ...("column" in step ? { column: step.column } : {}),
+    ...("to" in step ? { to: step.to } : {}),
+    compatibility: breaking
+      ? "breaking"
+      : behavioral
+        ? "behavioral"
+        : "additive",
+    dataImpact: destructive ? "destructive" : rewrite ? "rewrite" : "none",
+    approval:
+      destructive ||
+      kind === "dropView" ||
+      kind === "renameTable" ||
+      kind === "modifyColumn",
+  };
+}

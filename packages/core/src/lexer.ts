@@ -67,12 +67,46 @@ export const classifyMigration = Effect.fn("SQL.classifyMigration")(function* (
   const names = tokens.map((t) => t.text);
   const validName = (i: number) => /^[a-z_]\w*$/i.test(names[i] ?? "");
   if (
+    tokens.length === 5 &&
+    words[0] === "RENAME" &&
+    words[1] === "TABLE" &&
+    words[3] === "TO" &&
+    validName(2) &&
+    validName(4)
+  )
+    return { kind: "renameTable", target: names[2]!, to: names[4]! } as const;
+  if (
+    words[0] === "DROP" &&
+    words[1] === "TABLE" &&
+    validName(2) &&
+    tokens.length === 3
+  )
+    return { kind: "dropTable", target: names[2]! } as const;
+  if (
     words[0] === "ALTER" &&
     words[1] === "TABLE" &&
     words[4] === "COLUMN" &&
     validName(2) &&
     validName(5)
   ) {
+    if (words[3] === "MODIFY") {
+      const remove =
+        words[6] === "REMOVE" && words[7] === "DEFAULT" && tokens.length === 8;
+      if (
+        remove ||
+        (validName(6) &&
+          (tokens.length === 7 ||
+            (words[7] === "DEFAULT" &&
+              (tokens.length === 9 ||
+                (tokens.length === 10 && names[8] === "-")))))
+      )
+        return {
+          kind: "modifyColumn",
+          target: names[2]!,
+          column: names[5]!,
+          dataType: remove ? undefined : names[6],
+        } as const;
+    }
     if (
       words[3] === "RENAME" &&
       words[6] === "TO" &&
