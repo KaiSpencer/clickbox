@@ -1,7 +1,7 @@
 import { NodeRuntime, NodeServices } from "@effect/platform-node";
 import { Console, Effect } from "effect";
 import { Command, Prompt } from "effect/cli";
-import { label, list, publish, validateSelection } from "./stages.ts";
+import { label, list, publish, releaseOrder } from "./stages.ts";
 
 const stages = Command.make("stages", {}, () =>
   Effect.gen(function* () {
@@ -12,7 +12,7 @@ const stages = Command.make("stages", {}, () =>
       for (const stage of releases) yield* Console.log(label(stage), stage.id);
       return;
     }
-    const selected = yield* Prompt.run(
+    const choices = yield* Prompt.run(
       Prompt.MultiSelect({
         message:
           "Publish staged releases? ↑/↓ move · Space toggles · Enter reviews",
@@ -24,8 +24,9 @@ const stages = Command.make("stages", {}, () =>
         })),
       }),
     );
-    if (!selected.length) return yield* Console.log("Nothing selected.");
-    yield* validateSelection(selected);
+    if (!choices.length) return yield* Console.log("Nothing selected.");
+    const selected = releaseOrder(choices);
+    yield* Console.log("Publication order (oldest first per package):");
     for (const stage of selected) yield* Console.log(label(stage), stage.id);
     const confirmed = yield* Prompt.run(
       Prompt.Confirm({
