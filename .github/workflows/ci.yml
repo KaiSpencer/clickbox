@@ -88,31 +88,6 @@ jobs:
       - run: nub run test:unit
       - run: nub run test:integration
 
-  native:
-    needs: changes
-    if: needs.changes.outputs.kind == 'full'
-    name: Native SQL (ClickHouse 26.3)
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 15
-    services:
-      clickhouse:
-        image: clickhouse/clickhouse-server:26.3@sha256:d7081fb8a7aac97313b678696f5b88eb3a7f598c7520297992ac2eced6726577
-        env:
-          CLICKHOUSE_PASSWORD: clickbox
-        ports:
-          - 18123:8123
-        options: >-
-          --health-cmd "clickhouse-client --password clickbox --query 'SELECT 1'"
-          --health-interval 2s --health-timeout 3s --health-retries 40
-    steps:
-      - *checkout
-      - *setup
-      - *install
-      - run: nub run build:tools
-      - run: node_modules/.bin/vitest run --project e2e e2e/native
-        env:
-          CLICKBOX_E2E_URL: http://default:clickbox@127.0.0.1:18123
-
   e2e:
     needs: changes
     if: needs.changes.outputs.kind == 'full'
@@ -164,4 +139,34 @@ jobs:
       - run: nub run test:packaging
         env:
           CLICKBOX_ARTIFACTS: ${{ github.workspace }}/dist/packages
+      - *clickhouse-logs
+
+  # The oldest supported server. Uses the same Compose service as the E2E job.
+  e2e-oldest:
+    needs: changes
+    if: needs.changes.outputs.kind == 'full'
+    name: E2E (ClickHouse 26.3)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    env:
+      CLICKBOX_E2E_IMAGE: clickhouse/clickhouse-server:26.3@sha256:d7081fb8a7aac97313b678696f5b88eb3a7f598c7520297992ac2eced6726577
+    steps:
+      - *checkout
+      - *start-clickhouse
+      - name: Pull the upgrade target image
+        # The upgrade test moves to the main service's default image.
+        run: (env -u CLICKBOX_E2E_IMAGE docker compose -f e2e/compose.yaml pull --quiet clickhouse > "$RUNNER_TEMP/pull.log" 2>&1 &)
+      - *setup
+      - *install
+      - run: nub run build:tools
+      - *wait-clickhouse
+      # New E2E files run here by default. Exclusions:
+      # - packaging: the packages job runs the packed consumers.
+      # - compatibility: pins the 26.8 server of the required pair.
+      - run: >-
+          node_modules/.bin/vitest run --project e2e
+          --exclude e2e/packaging.e2e.test.ts
+          --exclude e2e/compatibility.e2e.test.ts
+      - name: Upgrade ClickHouse 26.3 to 26.8 under a live project
+        run: node_modules/.bin/vitest run --config e2e/upgrade.config.ts
       - *clickhouse-logs
