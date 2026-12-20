@@ -13,14 +13,22 @@ let tables = new Map(),
   debounce,
   ready = false,
   history = [];
-const drafts = new Map([["events", examples[0]]]);
+const drafts = new Map();
+const choices = [...document.querySelectorAll("#examples button")];
+let activeExample = 0;
+function showChoice(index, title) {
+  activeExample = index;
+  choices.forEach((button, i) =>
+    button.setAttribute("aria-pressed", i === index),
+  );
+  document.querySelector("#query h1").textContent = title;
+  output("results");
+}
 let originalQuery = examples[0];
 let queryTable = "events",
   inferred;
 const editor = window.createSqlEditor($("editor"), examples[0], () => {
-  drafts.set(queryTable, sql());
-  $("examples").selectedIndex =
-    examples.indexOf(sql()) < 0 ? examples.length : examples.indexOf(sql());
+  drafts.set(activeExample ?? queryTable, sql());
   clearTimeout(debounce);
   revision++;
   $("run").disabled = true;
@@ -122,7 +130,11 @@ $("tables").onchange = () => {
   select(queryTable);
   originalQuery =
     queryTable === "events" ? examples[0] : "SELECT *\nFROM " + queryTable;
-  replace(editor, drafts.get(queryTable) ?? originalQuery);
+  showChoice(
+    queryTable === "events" ? 0 : null,
+    queryTable === "events" ? "Typed query results" : "Query " + queryTable,
+  );
+  replace(editor, drafts.get(activeExample ?? queryTable) ?? originalQuery);
   clearTimeout(debounce);
   $("params").replaceChildren();
   check(true);
@@ -259,7 +271,7 @@ async function check(auto = false) {
     .find((k) => tables.has(k));
   if (source && source !== queryTable) {
     queryTable = source;
-    drafts.set(source, sql());
+    if (activeExample === null) drafts.set(source, sql());
     if (!$("query").hidden) select(source);
   }
   const previous = values();
@@ -372,26 +384,32 @@ document.onkeydown = (e) => {
     execute();
   }
 };
-$("examples").onchange = () => {
-  const index = $("examples").selectedIndex;
-  queryTable = index === 3 ? "boundaries" : "events";
-  originalQuery = examples[index];
-  replace(editor, originalQuery);
-  clearTimeout(debounce);
-  $("params").replaceChildren();
-  if (ready) {
-    $("tip").textContent = [
-      "Rename label in the SQL and watch the row type change.",
-      "Change workspaceId to count events for another workspace.",
-      "Join events with boundaries and inspect the inferred row.",
-      "Try 9007199254740993 to see how bigint preserves the ID.",
-      "Set the values, insert a row, then check Source rows.",
-      "Use this after renaming name to display_name.",
-    ][index];
-    select(queryTable);
-    check(true);
-  }
-};
+choices.forEach((button, index) => {
+  button.onclick = () => {
+    if (activeExample === index) return;
+    showChoice(
+      index,
+      index === 0 ? "Typed query results" : button.textContent.trim(),
+    );
+    queryTable = index === 3 ? "boundaries" : "events";
+    originalQuery = examples[index];
+    replace(editor, drafts.get(index) ?? originalQuery);
+    clearTimeout(debounce);
+    $("params").replaceChildren();
+    if (ready) {
+      $("tip").textContent = [
+        "Rename label in the SQL and watch the row type change.",
+        "Change workspaceId to count events for another workspace.",
+        "Join events with boundaries and inspect the inferred row.",
+        "Try 9007199254740993 to see how bigint preserves the ID.",
+        "Set the values, insert a row, then check Source rows.",
+        "Use this after renaming name to display_name.",
+      ][index];
+      select(queryTable);
+      check(true);
+    }
+  };
+});
 for (const button of document.querySelectorAll("nav button"))
   button.onclick = () => {
     hideHint();

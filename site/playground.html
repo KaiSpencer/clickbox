@@ -54,65 +54,69 @@
         </button>
       </nav>
       <div id="query">
-        <div class="toolbar">
-          <div>
-            <h1>Typed query results</h1>
-            <p id="tip">
-              Rename <code>label</code> in the SQL and watch the row type
-              change.
-            </p>
-          </div>
-          <select id="examples" aria-label="Query examples">
-            <option>Typed query</option>
-            <option>Grouped counts</option>
-            <option>Join with a CTE</option>
-            <option>Exact UInt64 values</option>
-            <option>Insert a row</option>
-            <option>Renamed column</option>
-            <option disabled>Custom query</option>
-          </select>
-        </div>
-        <div class="panes">
-          <div>
-            <h3>
-              @icon(file-code) query.sql
-              <button id="restore" disabled>
-                @icon(rotate-ccw) Restore SQL
-              </button>
-            </h3>
-            <div class="schemaBar">
-              @icon(database)<select
-                id="tables"
-                aria-label="Query table"
-              ></select>
-              <div id="fields"></div>
+        <aside id="examples" aria-label="Query examples">
+          <strong>Query examples</strong>
+          <button aria-pressed="true">@icon(braces) Typed results</button>
+          <button aria-pressed="false">
+            @icon(chart-column) Grouped counts
+          </button>
+          <button aria-pressed="false">@icon(combine) Join with a CTE</button>
+          <button aria-pressed="false">@icon(hash) Exact UInt64 values</button>
+          <button aria-pressed="false">@icon(list-plus) Insert a row</button>
+          <button aria-pressed="false">@icon(replace) Renamed column</button>
+        </aside>
+        <div class="queryBody">
+          <div class="toolbar">
+            <div>
+              <h1>Typed query results</h1>
+              <p id="tip">
+                Rename <code>label</code> in the SQL and watch the row type
+                change.
+              </p>
             </div>
-            <div id="editor"></div>
           </div>
-          <div>
-            <h3>
-              <b>TS</b> app.ts <small id="typeStatus">Inferred types</small>
-            </h3>
-            <pre id="importCode"></pre>
-            <pre id="types">Checking the query…</pre>
+          <div class="panes">
+            <div>
+              <h3>
+                @icon(file-code) query.sql
+                <button id="restore" disabled>
+                  @icon(rotate-ccw) Restore SQL
+                </button>
+              </h3>
+              <div class="schemaBar">
+                @icon(database)<select
+                  id="tables"
+                  aria-label="Query table"
+                ></select>
+                <div id="fields"></div>
+              </div>
+              <div id="editor"></div>
+            </div>
+            <div>
+              <h3>
+                <b>TS</b> app.ts <small id="typeStatus">Inferred types</small>
+              </h3>
+              <pre id="importCode"></pre>
+              <pre id="types">Checking the query…</pre>
+            </div>
+            <div class="controls">
+              <div id="params"></div>
+              <button class="primary" id="run" disabled>
+                @icon(play)<span id="runLabel">Run query</span>
+              </button>
+            </div>
           </div>
-          <div class="controls">
-            <div id="params"></div>
-            <button class="primary" id="run" disabled>
-              @icon(play)<span id="runLabel">Run query</span>
-            </button>
+          <div class="result">
+            <div class="tabs">
+              <button data-output="results" aria-pressed="true">Results</button>
+              <button data-output="contents" aria-pressed="false">
+                Source rows <span id="sourceCount"></span>
+              </button>
+              <small id="count" role="status"></small>
+            </div>
+            <div class="scroll" id="results"></div>
+            <div class="scroll" id="contents" hidden></div>
           </div>
-        </div>
-        <div class="result">
-          <div class="tabs">
-            <button data-output="results" aria-pressed="true">Results</button>
-            <button data-output="contents" aria-pressed="false">
-              Source rows <span id="sourceCount"></span>
-            </button>
-            <small id="count" role="status"></small>
-          </div>
-          <div class="scroll" id="results"></div>
-          <div class="scroll" id="contents" hidden></div>
         </div>
       </div>
       <div id="migration" hidden>

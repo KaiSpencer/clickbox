@@ -100,7 +100,7 @@ svg {
   background: #429850;
 }
 main {
-  width: min(1120px, 93%);
+  width: min(1290px, 93%);
   margin: 24px auto;
 }
 .result {
@@ -356,9 +356,7 @@ h1 + p {
   .toolbar {
     flex-wrap: wrap;
   }
-  .toolbar select {
-    max-width: 55%;
-  }
+
   button,
   select {
     padding: 8px;
@@ -629,9 +627,6 @@ td.highlight {
   #generate {
     margin-left: 0;
   }
-  #query .toolbar select {
-    max-width: 100%;
-  }
 }
 
 #restore {
@@ -759,8 +754,7 @@ main {
 .skTitle {
   background:
     linear-gradient(#dbdcd5 0 0) left 3px/24% 21px no-repeat,
-    linear-gradient(#e3e3db 0 0) left 37px/42% 12px no-repeat,
-    linear-gradient(#e6e6df 0 0) right center/16% 40px no-repeat;
+    linear-gradient(#e3e3db 0 0) left 37px/42% 12px no-repeat;
 }
 .skEditor {
   grid-template-columns: 1.12fr 1fr;
@@ -895,5 +889,75 @@ nav {
 @media (max-width: 760px) {
   #status:empty {
     display: none;
+  }
+}
+#query {
+  display: grid;
+  grid-template-columns: 184px minmax(0, 1fr);
+  gap: 22px;
+}
+#examples {
+  display: grid;
+  align-content: start;
+  gap: 4px;
+  margin-top: 22px;
+}
+#examples strong {
+  color: var(--muted);
+  font-size: 12px;
+  padding: 0 11px 8px;
+}
+#examples button {
+  background: transparent;
+  border: 1px solid transparent;
+  padding: 11px 9px;
+  text-align: left;
+  font-size: 13px;
+}
+#examples svg {
+  color: var(--muted);
+  width: 16px;
+}
+#examples button:hover {
+  background: #eeeee7;
+}
+#examples button[aria-pressed="true"] {
+  background: #fff7cb;
+  border-color: #ecd97c;
+  color: #201f15;
+}
+#examples button[aria-pressed="true"] svg {
+  color: inherit;
+}
+@media (max-width: 1100px) {
+  #query {
+    display: block;
+  }
+  #examples {
+    grid-template-columns: repeat(3, 1fr);
+    gap: 6px;
+    margin-top: 16px;
+  }
+  #examples strong {
+    grid-column: 1/-1;
+    padding: 0;
+  }
+  #examples button {
+    background: white;
+    border-color: var(--line);
+    padding: 8px;
+  }
+}
+@media (max-width: 600px) {
+  #examples {
+    grid-template-columns: repeat(2, 1fr);
+  }
+  #examples button {
+    font-size: 12px;
+    gap: 6px;
+    padding: 8px 6px;
+  }
+  #examples svg {
+    width: 14px;
   }
 }

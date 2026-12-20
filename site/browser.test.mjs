@@ -78,6 +78,16 @@ try {
   assert.match(await page.innerText("#typeHint"), /title: string/);
   await page.click("#run");
   assert.match(await page.innerText("#results th.highlight"), /title.*string/s);
+  await page.getByRole("button", { name: "Grouped counts" }).click();
+  await page.waitForSelector("#results td");
+  assert.match(await page.innerText("#results"), /total/);
+  assert.equal(
+    await page.innerText("#examples [aria-pressed=true]"),
+    "Grouped counts",
+  );
+  await page.getByRole("button", { name: "Typed results" }).click();
+  await page.waitForSelector("#results td");
+  assert.match(await page.innerText("#results"), /title/);
   await page.click("#restore");
   await page.waitForSelector("#results td");
   await page.click("[data-output=contents]");
@@ -94,10 +104,10 @@ try {
   await table("spans");
   await page.waitForSelector("#results td");
   assert.match(await page.innerText("#results"), /worker/);
-  await page.selectOption("#examples", { index: 4 });
+  await page.locator("#examples button").nth(4).click();
   await page.getByRole("button", { name: "Insert row" }).click();
   await page.getByText("1 row inserted", { exact: true }).waitFor();
-  await page.selectOption("#examples", { index: 0 });
+  await page.locator("#examples button").nth(0).click();
   await page.waitForSelector("#results td");
   await page.click("[data-view=migration]");
   for (const name of ["activity", "usage_events", "spans", "boundaries"]) {
@@ -129,7 +139,7 @@ try {
   await page.locator("#check").filter({ hasText: "query failed" }).waitFor();
   await page.click("[data-view=query]");
   await page.waitForSelector("#types.error");
-  await page.selectOption("#examples", { index: 5 });
+  await page.locator("#examples button").nth(5).click();
   await page.waitForSelector("#results td");
   assert.match(await page.innerText("#types"), /display_name: string/);
   await page.click("[data-view=backfill]");
