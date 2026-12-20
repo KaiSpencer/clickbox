@@ -275,14 +275,23 @@ pre {
 .cm-editor.cm-focused {
   outline: none;
 }
-.cm-tooltip,
-.sql-tip {
+.cm-tooltip {
   color: #222;
+}
+.cm-editor .cm-tooltip:has(.sql-tip),
+#typeHint {
+  background: #343631;
+  color: #f5f4ea;
+  border: 1px solid #61645a;
+  box-shadow: 0 5px 18px #0004;
+  border-radius: 8px;
 }
 .sql-tip {
   white-space: pre-wrap;
-  padding: 7px;
-  font: 12px Plex;
+  padding: 10px 14px;
+  max-width: min(470px, 85vw);
+  overflow-wrap: anywhere;
+  font: 13px/1.55 Plex;
 }
 .cm-editor .cm-selectionBackground,
 .cm-content ::selection {
@@ -881,11 +890,6 @@ main {
   overflow-wrap: anywhere;
   max-width: min(470px, calc(100vw - 20px));
   padding: 12px 15px;
-  background: #fffef5;
-  color: #20221f;
-  border: 1px solid #d2d2c5;
-  box-shadow: 0 5px 18px #0003;
-  border-radius: 8px;
   font:
     13px/1.55 Plex,
     monospace;

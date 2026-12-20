@@ -125,7 +125,8 @@ function inspect(span) {
   tip.hidden = !span;
   if (span) {
     span.classList.add("inspecting");
-    tip.textContent = span.dataset.type;
+    if (span.classList.contains("invalid")) tip.textContent = span.dataset.type;
+    else window.renderHint(tip, span.dataset.type);
     const rect = span.getBoundingClientRect();
     tip.style.left =
       Math.max(8, Math.min(rect.left, innerWidth - tip.offsetWidth - 8)) + "px";

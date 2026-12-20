@@ -42,7 +42,7 @@ const hover = hoverTooltip(
       create() {
         const dom = document.createElement("div");
         dom.className = "sql-tip";
-        dom.textContent = node.text;
+        window.renderHint(dom, node.text);
         return { dom };
       },
     };

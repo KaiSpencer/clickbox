@@ -161,7 +161,7 @@ function bindHint(span, hint) {
     span.onfocus =
     span.onclick =
       () => {
-        tooltip.textContent = hint;
+        window.renderHint(tooltip, hint);
         tooltip.hidden = false;
         const pos = span.getBoundingClientRect();
         tooltip.style.left =

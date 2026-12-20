@@ -20,6 +20,8 @@ try {
       });
     });
   await page.goto(base);
+  await page.locator("#ts [data-type]").first().focus();
+  await page.waitForSelector("#type-tip .hint-name");
   const send = (payload) =>
     page.evaluate((payload) => window.demoRequest(payload), payload);
   for (const path of globSync([
@@ -79,6 +81,7 @@ try {
   assert.match(await page.innerText("#importCode"), /workspaceId: 7n/);
   await page.locator("#importCode .method").hover();
   assert.match(await page.innerText("#typeHint"), /run\(.*Promise<Row\[\]>/);
+  assert.equal(await page.innerText("#typeHint .hint-method"), "run");
   await page.keyboard.press("Escape");
   assert.equal(await page.isVisible("#typeHint"), false);
   const rows = page
@@ -86,6 +89,17 @@ try {
     .filter({ hasText: /^rows$/ });
   await rows.focus();
   assert.match(await page.innerText("#typeHint"), /label: string/);
+  assert.equal(
+    await page.locator("#typeHint .hint-value").first().innerText(),
+    "bigint",
+  );
+  await page
+    .locator("#editor .cm-line")
+    .first()
+    .getByText("SELECT", { exact: true })
+    .hover();
+  await page.waitForSelector(".sql-tip .hint-type");
+  assert.match(await page.innerText(".sql-tip"), /label: string/);
   const edit = async (selector, text) => {
     await page.locator(selector + " .cm-content").click();
     await page.keyboard.press("ControlOrMeta+a");

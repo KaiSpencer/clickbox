@@ -146,6 +146,7 @@ const licenses = `<!-- ${[
   .join("\n")
   .replaceAll("--", "- -")} -->`;
 function emit(path, title, css, body) {
+  const hints = path === "" || path === "playground/";
   writeFileSync(
     "dist/" + path + "index.html",
     shell
@@ -154,7 +155,14 @@ function emit(path, title, css, body) {
         'href="favicon.svg"',
         path ? 'href="../favicon.svg"' : 'href="favicon.svg"',
       )
-      .replace("</style>", () => read(css) + "</style>")
+      .replace(
+        "</style>",
+        () =>
+          read(css) +
+          (hints ? read("hint.css") : "") +
+          "</style>" +
+          (hints ? "<script>" + read("hint.js") + "</script>" : ""),
+      )
       .replace("<!-- licenses -->", () => licenses) +
       (path === "playground/"
         ? body
