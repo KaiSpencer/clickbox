@@ -114,6 +114,21 @@ serverTests("Migration CLI", (it) => {
       }),
   );
   it.effect(
+    "invalidates a schema approval when an identical table replaces the original",
+    () =>
+      Effect.gen(function* () {
+        const { exec, command, ddl } = yield* fixture;
+        yield* ddl(", label String");
+        const { confirmation } = yield* exec(["schema", "push"]);
+        yield* command("CREATE TABLE replacement AS events");
+        yield* command("EXCHANGE TABLES events AND replacement");
+        yield* exec(
+          ["schema", "push", "--confirm", confirmation],
+          /Stale approval/,
+        );
+      }),
+  );
+  it.effect(
     "rebases only unpublished changes and generates forward reversals",
     () =>
       Effect.gen(function* () {

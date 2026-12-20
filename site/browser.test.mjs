@@ -240,7 +240,9 @@ try {
     await table(name);
     await page.click("#suggest");
     await page.click("#generate");
-    await page.waitForSelector("#apply", { timeout: 4000 });
+    await page.waitForSelector("#apply:visible, #plan.error", {
+      timeout: 4000,
+    });
     assert.match(
       await page.innerText("#plan"),
       new RegExp("ALTER TABLE " + name),

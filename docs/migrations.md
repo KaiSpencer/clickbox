@@ -69,9 +69,37 @@ npx clickbox migrate apply
 
 Generation compares chDB replay of history with the desired definitions. It replays the candidate SQL and checks the result before writing a migration. Commit both sides of the change. The disposable DDL cache in `.clickbox/` can be deleted. Run `npx clickbox migrate check` to catch a missing migration and `npx clickbox check` to catch broken application queries.
 
-- For ambiguous column renames, choose interactively or pass `--rename events.label=title`. Types must match. For an intentional drop and add, pass `--no-rename` and review the data loss before adding `--allow-destructive`. Automatic table drops and type changes are unsupported.
+- For ambiguous column renames, choose interactively or pass `--rename events.label=title`. Types must match. For an intentional drop and add, pass `--no-rename` and review the data loss before adding `--allow-destructive`.
 - Review stored data loss before passing `--allow-destructive` to generation. To replace an incremental view while retaining prior results, also pass `--preserve-history`. Rows already in the destination keep the old transformation. Pause writes across view replacement. See [managed backfills](backfills.md) for historical coverage.
 - For destructive deployment, review the live plan and run `npx clickbox migrate apply --confirm <token>`. Replan if the target or SQL changes. Tokens provide stale-plan detection. Serialize writers externally.
+
+### Native table changes
+
+| Desired change | Generate and review |
+| --- | --- |
+| Add a column with a literal default | Review the value read for historical rows. |
+| Set, change or remove a default | Plan and confirm. Parts without a stored value may read differently. This does not materialize old values. |
+| Widen an integer | Preview, then generate with `--allow-rewrite`. Plan and confirm the deployment. |
+| Rename a table | Pass `--rename-table events=archive`. Keep its definition identical and make other edits separately. Update callers of the old name. |
+| Drop a table | Pass `--drop-table archive --allow-destructive`. Verify backups before confirming deployment. A forward revert cannot restore rows. |
+
+Repeat table flags for independent changes. Missing definitions alone never authorize deletion. Keep at least one desired object. Generation verifies the exact migration by replaying it and requiring an empty second diff. Inspect `changes` in JSON for compatibility, stored data impact and approval requirements. Run `clickbox check` separately for application queries.
+
+Use quoted string literals for String and decimal integer literals in range for signed or unsigned 8, 16, 32 and 64-bit integers. Function defaults and computed columns are unsupported. Widening keeps signedness and is limited to ordinary non-key MergeTree columns. Preserve defaults during widening. Change defaults separately. Use replacement columns and verified backfills for other conversions. Handwritten migrations follow the same admission rules.
+
+Table renames and column modifications require nonzero table UUIDs. For a live rename made outside ClickBox, restore the original name before generating the rename. Schema acceptance cannot prove the previous identity. The runner checks the visible view metadata on the server, including explicit materialized-view destinations. Grant metadata visibility for dependent objects and review dependencies outside the account’s visibility separately.
+
+Type rewrites run synchronously during migration application. The CLI allows 30 minutes of inactivity for synchronous column modifications. Progress headers keep active connections open. Borrowed clients retain their own timeout. If acknowledgement is lost, inspect `system.mutations` and `system.query_log`. Resolution requires an exact successful synchronous query record and no outstanding or failed mutations on the table. Missing evidence leaves the attempt blocked. Use journaled migrations for rewrites. Review dependent views before changing their tables and pause ingestion across replacement.
+
+### When a table needs rebuilding
+
+New definitions can use simple identifier or tuple keys and partitioning by `toYYYYMM(date_column)`. Changes to existing sorting, primary and partition keys, engines or key columns require a reviewed rebuild. No approval flag enables automatic reconstruction.
+
+1. Create a side-by-side replacement. Plan explicit column mappings and conversions.
+2. Pause ingestion or establish a separately verified delta strategy. Copy bounded batches where [managed backfills](backfills.md) fit.
+3. Verify coverage, counts and value invariants. Review views, queries and writers before cutover.
+4. Coordinate the cutover separately with the operator. Retain the original table for recovery and reconcile managed history before resuming deployment.
+5. Clean up only after validation and separate destructive approval. ClickBox never starts a copy or swaps tables during generation.
 
 The supported subset includes simple Memory, MergeTree and ReplacingMergeTree tables, column additions, drops and renames, literal inserts and single-source incremental materialized views with explicit destinations. Local replay can adapt supported ReplicatedMergeTree and ReplicatedReplacingMergeTree definitions for chDB. This tests logical SQL only. Deployment rejects unsupported replication and distributed DDL.
 
@@ -93,6 +121,46 @@ New journals include server timestamps, a checksum version, the attempt ID used 
 
 Inspect partial failures before continuing. `npx clickbox migrate resolve <attempt-uuid>` only records an uncertain DDL operation when the live schema proves the expected transition. Uncertain inserts stay blocked. For unpublished branch work, preview `npx clickbox migrate rebase <migration-directory-name>` against a trusted target, verify the migration is unpublished everywhere and repeat with the confirmation token. Use `npx clickbox migrate revert <migration-directory-name>` for a supported forward correction and update desired SQL. Reverting schema cannot recover deleted rows.
 
+## Compare application contracts
+Use these commands before generating a migration. They evaluate the same saved application SQL against each selected schema. They never apply changes to a target or write a migration or journal.
+
+```sh
+npx clickbox check --source desired
+npx clickbox check --source desired --compare history
+npx clickbox check --source desired --compare live --json
+npx clickbox check --source desired --compare history --fail-on-change
+```
+
+The CLI overrides the [editor source](editor.md#preview-saved-schema-changes) for one run. Choose one of `--source`, `--offline` or `--live`. A comparison needs a desired candidate. History replays all local migrations. Live uses read-only metadata for objects named by the project and requires `CLICKBOX_URL`. Use an account with visibility into all managed objects. Objects hidden by database permissions can look absent.
+
+For example, change an ordinary non-key `workspace_id` column in a MergeTree table from `UInt32` to `UInt64`. A direct SELECT and a bulk insert listing that column change from `number` to `bigint`. A single-row insert with `{workspaceId:UInt32}` fails validation until you change its binding to `UInt64`. Update callers to pass values such as `42n`. Review downstream materialized views for conversions into narrower columns. If the change qualifies for [integer widening](#native-table-changes), generate it with `npx clickbox migrate generate widen_workspace --allow-rewrite`. Run `npx clickbox migrate check` and repeat the history comparison to verify that the new migration reproduces the desired schema. For replicated engines adapted during local replay, `columnsOnly` lists tables whose engine and replication settings cannot be compared. Dependency reports are conservative and do not establish historical data safety. Dynamic projections remain indeterminate.
+
+JSON comparisons add a versioned `impact` object containing the baseline, candidate, schema differences, file contracts, affected views, limitations and summary. Exit 0 means candidate checks passed. Exit 1 means candidate validation failed or `--fail-on-change` found a changed contract, including SQL-only changes. Strict mode compares successfully inferred contracts on both sides. Fixed queries, indeterminate dynamic projections, schema-only changes and view review notes do not trigger it. Exit 2 indicates invalid input, an unavailable baseline or incomplete metadata analysis. Use `migrate check` separately to verify that migrations reproduce the desired schema.
+
+## ClickHouse Cloud
+
+Migrations, drift checks, adoption and backfills support ClickHouse Cloud. Write `ENGINE = MergeTree` as usual. Cloud stores such tables as SharedMergeTree and reports `SharedMergeTree('/clickhouse/tables/{uuid}/{shard}', '{replica}')`. ClickBox reads exactly these server-chosen arguments as the logical engine, for example `MergeTree` or `ReplacingMergeTree(ver)`, wherever it inspects live metadata. Adopted schema files and baselines keep the portable form, so one committed baseline works on Cloud and on a self-hosted server. Any other Keeper path or replica name still appears as drift or an unsupported engine. Migrations that name Shared or Replicated engines are still rejected.
+
+A Cloud service can route each request to a different replica.
+
+- Approval tokens bind to the UUID of the journal table, which every replica shares, and the current database. Migration and schema change approvals also include the UUIDs of the managed objects, so replacing a table invalidates an earlier approval even when its definition is unchanged. Before the first apply creates the journal, tokens fall back to the server UUID, so replan if a confirmation is reported as stale.
+- Journal and backfill pause reads use `select_sequential_consistency = 1`, so an acknowledged event is visible from any replica.
+- The single-writer rule still applies. Run one CLI process per target.
+
+To check a release against Cloud, create a disposable development service and run the migration and backfill end-to-end tests against it. The tests create and drop `cb_*` databases and write to `clickbox.migrations` and `clickbox.backfills`. They also create Memory tables, whose rows exist on one replica only, so use a service with a single replica.
+
+```sh
+nub run build:tools
+export CLICKBOX_E2E_URL='https://default:PASSWORD@HOST.clickhouse.cloud:8443'
+node_modules/.bin/vitest run --project e2e e2e/migrations.e2e.test.ts e2e/backfill.e2e.test.ts
+```
+
+## Long-running statements
+
+ClickBox never retries a statement whose response was lost. The CLI connection therefore waits for slow migrations and backfill batches. It allows up to 30 minutes without response bytes for synchronous column modifications and an hour for other migration and backfill work (`request_timeout=3600000`). It asks ClickHouse for a progress header every 10 seconds, which keeps the socket and most load balancers active while a statement runs. It accepts up to 1 MiB of these headers, several hours of progress. Query parameters in `CLICKBOX_URL` override the defaults, for example `?request_timeout=600000` or `?clickhouse_setting_http_headers_progress_interval_ms=5000` behind a proxy with a shorter idle timeout. The client logs a warning for each overridden value. Live analysis keeps the client's 30 second timeout and its own server-side limits.
+
+If the connection still drops, the attempt has an unknown outcome and blocks further runs. Check `system.query_log` for the attempt's query ID before continuing.
+
 ## Optional project configuration
 
 The CLI loads trusted code from `clickbox.config.ts` in the working directory (the selected project root for `check`). Use a Node version that supports TypeScript imports. Keep the mapper's TypeScript project settings aligned separately.
@@ -107,30 +175,6 @@ export default defineConfig({
 ```
 
 Create a custom journal database first. The default journal database is created on first use. Schema, external contracts and backfill directories are siblings of the migrations directory.
-
-## ClickHouse Cloud
-
-Migrations, drift checks, adoption and backfills support ClickHouse Cloud. Write `ENGINE = MergeTree` as usual. Cloud stores such tables as SharedMergeTree and reports `SharedMergeTree('/clickhouse/tables/{uuid}/{shard}', '{replica}')`. ClickBox reads exactly these server-chosen arguments as the logical engine, for example `MergeTree` or `ReplacingMergeTree(ver)`, wherever it inspects live metadata. Adopted schema files and baselines keep the portable form, so one committed baseline works on Cloud and on a self-hosted server. Any other Keeper path or replica name still appears as drift or an unsupported engine. Migrations that name Shared or Replicated engines are still rejected.
-
-A Cloud service can route each request to a different replica.
-
-- Approval tokens bind to the UUID of the journal table, which every replica shares, and the current database. Before the first apply creates the journal, tokens fall back to the server UUID, so replan if a confirmation is reported as stale.
-- Journal and backfill pause reads use `select_sequential_consistency = 1`, so an acknowledged event is visible from any replica.
-- The single-writer rule still applies. Run one CLI process per target.
-
-To check a release against Cloud, create a disposable development service and run the migration and backfill end-to-end tests against it. The tests create and drop `cb_*` databases and write to `clickbox.migrations` and `clickbox.backfills`. They also create Memory tables, whose rows exist on one replica only, so use a service with a single replica.
-
-```sh
-nub run build:tools
-export CLICKBOX_E2E_URL='https://default:PASSWORD@HOST.clickhouse.cloud:8443'
-node_modules/.bin/vitest run --project e2e e2e/migrations.e2e.test.ts e2e/backfill.e2e.test.ts
-```
-
-## Long-running statements
-
-ClickBox never retries a statement whose response was lost. The CLI connection therefore waits for slow migrations and backfill batches. It allows an hour without any response bytes (`request_timeout=3600000`) and asks ClickHouse for a progress header every 10 seconds, which keeps the socket and most load balancers active while a statement runs. It accepts up to 1 MiB of these headers, several hours of progress. Query parameters in `CLICKBOX_URL` override the defaults, for example `?request_timeout=600000` or `?clickhouse_setting_http_headers_progress_interval_ms=5000` behind a proxy with a shorter idle timeout. The client logs a warning for each overridden value. Live analysis keeps the client's 30 second timeout and its own server-side limits.
-
-If the connection still drops, the attempt has an unknown outcome and blocks further runs. Check `system.query_log` for the attempt's query ID before continuing.
 
 ## Target design
 

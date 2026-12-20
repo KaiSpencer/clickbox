@@ -19,6 +19,7 @@ export interface DatabaseShape {
     sql: string,
     queryId?: string,
     parameters?: Record<string, string>,
+    synchronousMutation?: boolean,
   ) => Effect.Effect<void, DatabaseError>;
   readonly append: (
     table: string,

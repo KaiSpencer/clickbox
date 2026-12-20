@@ -17,6 +17,8 @@ import {
   type Snapshot,
 } from "./schema.ts";
 
+import { classify } from "./model.ts";
+import { validateReplay } from "./validate.ts";
 import { changes, type Options } from "./changes.ts";
 export { changes, type Options };
 
@@ -50,7 +52,29 @@ export const verifiedChanges = Effect.fn("Schema.verifyChanges")(function* (
       mismatch.map((m) => m.name).join(", "),
       "Cannot reproduce the desired schema exactly. Check column order, sorting keys and unsupported changes.",
     );
-  return result;
+  // Check the independently inspected column metadata as well as rendered SQL.
+  if (
+    after.some(
+      (t) =>
+        hash(t.columns) !==
+        hash(rebuilt.find((r) => r.name === t.name)?.columns),
+    )
+  )
+    return yield* fault(
+      "generation",
+      "Replaying the candidate produced different column names, order or types.",
+    );
+  const { rewrites } = yield* validateReplay([...history, ...parsed]);
+  return {
+    ...result,
+    changes: parsed.map((s) => ({
+      ...classify(s, rewrites.has(s.path)),
+      before: before.find((t) => t.name === s.target)?.sql,
+      after: after.find(
+        (t) => t.name === (s.kind === "renameTable" ? s.to : s.target),
+      )?.sql,
+    })),
+  };
 });
 
 export const generate = Effect.fn("Schema.generate")(function* (
@@ -73,6 +97,18 @@ export const generate = Effect.fn("Schema.generate")(function* (
     return yield* fault(
       name,
       "Expected an existing schema-only migration. Data writes have no automatic inverse.",
+    );
+  if (
+    revert &&
+    history.some(
+      (s) =>
+        s.path.startsWith(name + "/") &&
+        (s.kind === "dropTable" || s.kind === "dropColumn"),
+    )
+  )
+    return yield* fault(
+      name,
+      "Cannot recover dropped values. Restore data explicitly and create a forward migration.",
     );
   const desired = revert
     ? previous

@@ -1,3 +1,11 @@
+import {
+  readdirSync,
+  existsSync,
+  statSync,
+  mkdtempSync,
+  rmSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
 import { once } from "node:events";
 import { spawn } from "node:child_process";
 import { join } from "node:path";
@@ -15,13 +23,21 @@ class LanguageServer extends Context.Service<
   LanguageServer,
   ReturnType<typeof createMessageConnection>
 >()("tests/LanguageServer") {}
+let markerRoot: string;
 const server = Layer.effect(LanguageServer)(
   Effect.gen(function* () {
     const connection = yield* Effect.acquireRelease(
       Effect.sync(() => {
+        markerRoot = mkdtempSync(join(tmpdir(), "clickbox-host-"));
         const child = spawn(check[0], ["--lsp", "--stdio"], {
           cwd: join(root, ".."),
           stdio: "pipe",
+          env: {
+            ...process.env,
+            TMPDIR: markerRoot,
+            TEMP: markerRoot,
+            TMP: markerRoot,
+          },
         });
         let stderr = "";
         child.stderr.setEncoding("utf8").on("data", (text: string) => {
@@ -45,6 +61,7 @@ const server = Layer.effect(LanguageServer)(
         Effect.sync(() => {
           rpc.dispose();
           child.kill();
+          rmSync(markerRoot, { recursive: true, force: true });
         }),
     );
     const { rpc } = connection;
@@ -211,6 +228,108 @@ layer(Layer.merge(NodeServices.layer, server), { excludeTestServices: true })(
           expect((yield* diagnostics).items.map((item) => item.code)).toEqual([
             1,
           ]);
+        }),
+    );
+    it.effect(
+      "refreshes desired imports for new, edited and removed definitions",
+      () =>
+        Effect.gen(function* () {
+          const rpc = yield* LanguageServer;
+          const fs = yield* FileSystem.FileSystem;
+          const cwd = yield* fs.makeTempDirectoryScoped({
+            directory: root,
+            prefix: ".desired-",
+          });
+          const file = join(cwd, "schema/table.sql"),
+            query = join(cwd, "query.sql");
+          yield* fs.makeDirectory(join(cwd, "schema"));
+          yield* fs.writeFileString(
+            join(cwd, "tsconfig.json"),
+            JSON.stringify({
+              extends: "../../tsconfig.json",
+              contentMappers: [
+                {
+                  package: "clickbox-cli",
+                  extensions: [".sql"],
+                  options: { source: "desired" },
+                },
+              ],
+              include: ["*.ts", "query.sql"],
+            }),
+          );
+          yield* fs.writeFileString(query, "SELECT id FROM events");
+          const consumer = join(cwd, "consumer.ts");
+          const text =
+            'import type {Row} from "./query.sql"; export const test:Row={id:1};';
+          yield* fs.writeFileString(consumer, text);
+          const textDocument = { uri: uri(consumer) };
+          const markers = () =>
+            readdirSync(markerRoot)
+              .filter((d) => d.startsWith("clickbox-watch-"))
+              .map((d) => join(markerRoot, d, "membership"))
+              .filter((f) => existsSync(f));
+          const old = new Set(markers());
+          yield* Effect.tryPromise(() =>
+            rpc.sendNotification("textDocument/didOpen", {
+              textDocument: {
+                ...textDocument,
+                version: 1,
+                languageId: "typescript",
+                text,
+              },
+            }),
+          );
+          const diagnostics = (path: string) =>
+            Effect.tryPromise(() =>
+              rpc.sendRequest<Diagnostics>("textDocument/diagnostic", {
+                textDocument: { uri: uri(path) },
+              }),
+            );
+          expect((yield* diagnostics(query)).items[0]?.message).toContain(
+            "No SQL definitions",
+          );
+          const marker = markers().find((f) => !old.has(f))!;
+          const initial = statSync(marker).mtimeMs;
+          for (const [i, type] of ["UInt32", "UInt64", null].entries()) {
+            if (type)
+              yield* fs.writeFileString(
+                file,
+                "CREATE TABLE events (id " + type + ") ENGINE=Memory",
+              );
+            else yield* fs.remove(file);
+            if (!i)
+              yield* Effect.sync(() => statSync(marker).mtimeMs).pipe(
+                Effect.repeat({
+                  schedule: Schedule.spaced("50 millis"),
+                  until: (m) => m !== initial,
+                }),
+                Effect.timeout("3 seconds"),
+              );
+            yield* Effect.tryPromise(() =>
+              rpc.sendNotification("workspace/didChangeWatchedFiles", {
+                changes: [
+                  { uri: uri(i ? file : marker), type: i === 2 ? 3 : 2 },
+                ],
+              }),
+            );
+            yield* diagnostics(i === 1 ? consumer : query).pipe(
+              Effect.repeat({
+                schedule: Schedule.spaced("100 millis"),
+                until: ({ items }) =>
+                  i === 0
+                    ? !items.length
+                    : items.some((d) =>
+                        d.message.includes(
+                          i === 1 ? "bigint" : "No SQL definitions",
+                        ),
+                      ),
+              }),
+              Effect.timeout("4 seconds"),
+            );
+          }
+          yield* Effect.tryPromise(() =>
+            rpc.sendNotification("textDocument/didClose", { textDocument }),
+          );
         }),
     );
     it.effect.each([

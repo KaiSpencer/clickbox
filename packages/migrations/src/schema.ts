@@ -28,8 +28,16 @@ export const inspectSchema = Effect.fn("Schema.inspect")(function* (
   names?: ReadonlySet<string>,
 ) {
   const db = yield* Database;
+  return yield* readSchema(db, names, false);
+});
+export const readSchema = Effect.fn("Schema.read")(function* (
+  db: Pick<import("@clickbox/core").DatabaseShape, "rows">,
+  names?: ReadonlySet<string>,
+  filter = true,
+) {
   const rows = yield* Schema.decodeUnknownEffect(rowsSchema)(
-    yield* db.rows(`SELECT database, name, engine, create_table_query AS sql, cols AS columns
+    yield* db.rows(
+      `SELECT database, name, engine, create_table_query AS sql, cols AS columns
     FROM system.tables
     ANY LEFT JOIN (
       SELECT table AS name, groupArray((column_name, column_type)) AS cols
@@ -43,9 +51,12 @@ export const inspectSchema = Effect.fn("Schema.inspect")(function* (
     ) AS details USING name
     WHERE database = currentDatabase()
       AND is_temporary = 0
+      ${names && filter ? "AND has(JSONExtract({managed:String}, 'Array(String)'), name)" : ""}
       AND name != '_clickbox_migrations'
       AND NOT (database = 'clickbox' AND name IN ('migrations','backfills'))
-    ORDER BY name`),
+    ORDER BY name`,
+      names && filter ? { managed: JSON.stringify([...names]) } : {},
+    ),
   );
   const result: Snapshot[number][] = [];
   for (const row of rows) {
@@ -112,6 +123,7 @@ export const reconstruct = Effect.fn("Schema.reconstruct")(function* (
   for (const step of steps)
     if (
       contracts.has(step.target) ||
+      (step.kind === "renameTable" && contracts.has(step.to)) ||
       (step.kind === "view" && contracts.has(step.destination))
     )
       return yield* fault(step.target, "Cannot write to an external table.");
@@ -122,7 +134,8 @@ export const reconstruct = Effect.fn("Schema.reconstruct")(function* (
     const fs = yield* FileSystem.FileSystem;
     const ddl = steps.filter((s) => s.kind !== "insert");
     const key = hash([
-      "schema-v1",
+      "schema-v2",
+      [...contracts],
       yield* db.rows("SELECT version() AS version"),
       ddl.map((s) => s.sql),
     ]);
@@ -195,6 +208,7 @@ export function differences(expected: Snapshot, actual: Snapshot) {
 export const drift = Effect.fn("Schema.drift")(function* (
   applied: MigrationSteps,
   root?: string,
+  justApplied: MigrationSteps = [],
 ) {
   const expected = yield* reconstruct(applied, undefined, root);
   if (root) {
@@ -211,11 +225,15 @@ export const drift = Effect.fn("Schema.drift")(function* (
         );
     }
   }
-  const owned = new Set(
-    applied
-      .filter((s) => s.kind === "create" || s.kind === "view")
-      .map((s) => s.target),
-  );
+  const owned = new Set(expected.map((t) => t.name));
+  // Verify removals at dispatch. Later reuse of a retired name is unmanaged.
+  for (const step of justApplied)
+    if (
+      step.kind === "renameTable" ||
+      step.kind === "dropView" ||
+      step.kind === "dropTable"
+    )
+      owned.add(step.target);
   const actual = yield* inspectSchema(owned);
   return { expected, actual, changes: differences(expected, actual) };
 });

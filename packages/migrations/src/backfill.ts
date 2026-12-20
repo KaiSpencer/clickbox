@@ -14,6 +14,7 @@ import {
   drift,
   type Snapshot,
 } from "./schema.ts";
+import { activeTables, describe } from "./model.ts";
 import { projectId, load, type MigrationSteps } from "./source.ts";
 import {
   consistent,
@@ -181,13 +182,20 @@ const fingerprint = Effect.fn("Backfill.fingerprint")(function* (
   const queries = job.sql + "\n" + job.verify;
   const dynamic = /[*"\x60]|\bCOLUMNS\s*\(/i.test(queries);
   const words = new Set(queries.match(/\w+/g));
+  const defaults = describe(
+    yield* editorTokens(objects.find((t) => t.name === source)!.sql),
+  ).defaults;
   const dependencies = objects.map((t) =>
     t.name !== source || dynamic
       ? t
       : {
           name: t.name,
           engine: t.engine,
-          columns: t.columns.filter(([name]) => words.has(name)),
+          columns: t.columns
+            .filter(([name]) => words.has(name))
+            .map((pair) =>
+              defaults.has(pair[0]) ? [...pair, defaults.get(pair[0])] : pair,
+            ),
         },
   );
   return [job.revision, hash(identities), hash(dependencies)].join(":");
@@ -315,7 +323,9 @@ export const gate = Effect.fn("Backfill.gate")(function* (
     const projected = before.some(
       (s) =>
         s.kind !== "insert" &&
-        [job.spec.source, job.spec.destination].includes(s.target),
+        [job.spec.source, job.spec.destination].some(
+          (n) => n === s.target || (s.kind === "renameTable" && s.to === n),
+        ),
     )
       ? yield* reconstruct(steps.slice(0, steps.indexOf(step)), undefined, root)
       : undefined;
@@ -370,7 +380,7 @@ export const runJob = Effect.fn("Backfill.run")(function* (
   )
     return yield* fault(name, "Apply prerequisite " + requires + " first.");
   for (const table of [source, destination])
-    if (!applied.some((s) => s.target === table && s.kind === "create"))
+    if (!activeTables(applied).has(table))
       return yield* fault(table, "Backfills require managed tables.");
   const digest = yield* fingerprint(job);
   const total = count(job);

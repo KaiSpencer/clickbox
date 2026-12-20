@@ -14,6 +14,7 @@ import {
 import { load, projectId, createMigration } from "./source.ts";
 import { MigrationJournal, targetIdentity } from "./journal.ts";
 import { plan } from "./plan.ts";
+import { liveDependencies, deploymentIdentity } from "./deploy.ts";
 import { verifiedChanges, parseChanges, type Options } from "./generate.ts";
 
 export const reconcile = Effect.fn("Schema.reconcile")(function* (
@@ -39,6 +40,23 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
   const { expected, actual } = yield* drift(steps, root);
   const accept = action === "schema-accept";
   const push = action === "schema-push";
+  if (!push && options.renameTable?.length)
+    return yield* fault(
+      action,
+      "Cannot prove the identity of a live rename. Restore the original table name and use migrate generate --rename-table.",
+    );
+  if (
+    !accept &&
+    expected.some(
+      (t) =>
+        t.engine !== "MaterializedView" &&
+        !actual.some((o) => o.name === t.name),
+    )
+  )
+    return yield* fault(
+      action,
+      "Missing managed table. Check for out-of-band renames or restore the original data before reconciliation.",
+    );
   const desired = push
     ? yield* reconstruct(
         yield* definitions(resolve(root, "..", "schema")),
@@ -80,7 +98,14 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
     { ...options, preview: true },
     root,
   );
-  const identity = yield* targetIdentity(id);
+  if (result.rewrite)
+    return yield* fault(action, "Use a journaled migration for type rewrites.");
+  if (!accept && result.sql.length)
+    yield* liveDependencies(
+      yield* Effect.scoped(parseChanges(result.sql)),
+      actual,
+    );
+  const identity = yield* deploymentIdentity(id, actual);
   const token = hash([
     action,
     identity,
@@ -94,7 +119,7 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
     return yield* fault(action, "Stale approval. Preview again.");
   if (!confirm || !result.sql.length)
     return { ...result, confirmation: result.sql.length ? token : null };
-  if (result.risks.length && !options.destructive)
+  if (result.destructive && !options.destructive)
     return yield* fault(
       action,
       "Also pass --allow-destructive after reviewing risks.",

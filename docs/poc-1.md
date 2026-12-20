@@ -2,7 +2,7 @@
 
 [Project spec](project-spec.md) · [Architecture](architecture.md) · [Migration design](migrations.md)
 
-**Partial implementation.** See the [testing guide](testing.md) for verified cases. The milestones below include outstanding work such as broader SQL support, bulk writes and migration recovery.
+**Original milestone plan.** See the [testing guide](testing.md) for current coverage, including [bulk inserts](types.md#bulk-inserts), [migration recovery](migrations.md#ownership-drift-and-recovery) and [application impact analysis](migrations.md#compare-application-contracts).
 
 ## The demonstration
 

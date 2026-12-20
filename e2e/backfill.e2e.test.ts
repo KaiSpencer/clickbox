@@ -34,6 +34,40 @@ serverTests("Backfills", (it) => {
     return { ...f, spec };
   });
   it.effect(
+    "invalidates verified copy prerequisites when a referenced default changes",
+    () =>
+      Effect.gen(function* () {
+        const { exec, fs, file, addMigration } = yield* backfillFixture;
+        yield* addMigration(
+          "default_value",
+          "ALTER TABLE events ADD COLUMN n UInt32 DEFAULT 1",
+        );
+        yield* file(
+          "backfills/copy/backfill.sql",
+          "INSERT INTO copies SELECT n FROM events WHERE id >= {from:UInt64} AND id < {to:UInt64}",
+        );
+
+        yield* exec(["migrate", "apply"]);
+        yield* exec(["backfill", "run", "copy", "--ingestion-paused"]);
+        yield* addMigration(
+          "changed_default",
+          "ALTER TABLE events MODIFY COLUMN n UInt32 DEFAULT 2",
+        );
+        const finish = yield* exec(["migrate", "create", "finish"]);
+        yield* fs.writeFileString(
+          finish.path,
+          "CREATE TABLE finished (id UInt32) ENGINE=Memory",
+        );
+        yield* fs.writeFileString(
+          finish.path.replace("migration.sql", "requires.json"),
+          JSON.stringify({ backfill: "copy" }),
+        );
+        expect((yield* exec(["migrate", "plan"])).blocker.reason).toContain(
+          "Reverify",
+        );
+      }),
+  );
+  it.effect(
     "one resume clears overlapping pause requests without masking the next pause",
     () =>
       Effect.gen(function* () {
