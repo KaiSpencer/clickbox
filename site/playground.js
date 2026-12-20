@@ -189,7 +189,6 @@ async function renderImport(initialTokens) {
   const id = annotation;
   const code = previewCode(inferred, values());
   const types = $("types").textContent;
-  $("importCode").textContent = code;
   const tokens =
     initialTokens ??
     (await send({
@@ -199,6 +198,7 @@ async function renderImport(initialTokens) {
     }));
   if (id !== annotation) return;
   if (!Array.isArray(tokens)) {
+    $("importCode").textContent = code;
     $("typeStatus").textContent = "Hints unavailable";
     return;
   }
@@ -215,19 +215,45 @@ async function send(payload) {
     return { error: e.message };
   }
 }
-function pendingResults() {
+// Start the delay after the editor debounce. Fast checks keep the last
+// preview on screen. A visible placeholder gets time to register.
+async function queryRequest(payload, id) {
   const results = $("results");
-  if (results.ariaBusy === "true") return;
-  const height = results.getBoundingClientRect().height;
-  results.style.minHeight = height ? height + "px" : "";
-  results.classList.remove("error");
-  results.replaceChildren();
   results.ariaBusy = "true";
+  let shown;
+  const timer = setTimeout(() => {
+    if (id !== revision) return;
+    shown = performance.now();
+    if (!payload.action) {
+      $("typeStatus").textContent = "Checking…";
+      $("query").classList.add("checking");
+    }
+    $("count").textContent = payload.action ? "Running…" : "Checking…";
+    if (results.classList.contains("pending")) return;
+    const height = results.getBoundingClientRect().height;
+    results.style.minHeight = height ? height + "px" : "";
+    results.classList.remove("error");
+    results.replaceChildren();
+    results.classList.add("pending");
+  }, 180);
+  const response = await send(payload);
+  clearTimeout(timer);
+  if (shown !== undefined && id === revision) {
+    const remaining = 200 - (performance.now() - shown);
+    if (remaining > 0)
+      await new Promise((resolve) => setTimeout(resolve, remaining));
+  }
+  return response;
+}
+function finishResults() {
+  $("results").ariaBusy = "false";
+  $("results").classList.remove("pending", "error");
 }
 function idleResults(message) {
   const results = $("results");
-  results.ariaBusy = "false";
-  results.classList.remove("error");
+  const height = results.getBoundingClientRect().height;
+  if (height) results.style.minHeight = height + "px";
+  finishResults();
   results.replaceChildren(el("p", message));
   $("count").textContent = "";
 }
@@ -240,15 +266,13 @@ function setPreviewBusy(busy) {
 function checking() {
   clearHints();
   $("run").disabled = true;
-  $("typeStatus").textContent = "Checking…";
-  $("count").textContent = "Checking…";
   setPreviewBusy(true);
-  pendingResults();
+  $("results").ariaBusy = "true";
 }
 async function check(auto = false, sample) {
   const id = ++revision;
   if (!sample) checking();
-  const info = sample?.info ?? (await send({ sql: sql() }));
+  const info = sample?.info ?? (await queryRequest({ sql: sql() }, id));
   if (id !== revision) return;
   const source = [...sql().matchAll(/\b(?:from|into)\s+(\w+)/gi)]
     .map((m) => m[1])
@@ -258,13 +282,12 @@ async function check(auto = false, sample) {
     if (activeExample === null) drafts.set(source, sql());
     if (!$("query").hidden) select(source);
   }
+  $("query").classList.remove("checking");
   setPreviewBusy(false);
   const previous = auto ? {} : values();
   inferred = info;
-  $("typeStatus").textContent = info.error
-    ? "Check failed"
-    : "✓ Types inferred";
   if (info.error) {
+    $("typeStatus").textContent = "Check failed";
     clearHints();
     $("importCode").textContent = "";
     idleResults("Fix the SQL error to run this query.");
@@ -325,11 +348,11 @@ async function execute(initialResult) {
   $("run").disabled = true;
   output("results");
   if (inferred.kind === "command") $("params").inert = true;
-  if (!initialResult) pendingResults();
-  $("count").textContent = "Running…";
+  if ($("results").classList.contains("pending"))
+    $("count").textContent = "Running…";
   const r =
     initialResult ??
-    (await send({ action: "run", sql: sql(), bindings: values() }));
+    (await queryRequest({ action: "run", sql: sql(), bindings: values() }, id));
   if (r.updated) {
     tables = r.tables;
     queryTable = r.updated;
@@ -338,9 +361,8 @@ async function execute(initialResult) {
   if (revision !== id) return;
   $("run").disabled = false;
   $("params").inert = false;
-  $("results").ariaBusy = "false";
+  finishResults();
   $("results").style.minHeight = "";
-  $("results").classList.remove("error");
   if (r.error) {
     $("count").textContent = "Failed";
     error("results", r.error);

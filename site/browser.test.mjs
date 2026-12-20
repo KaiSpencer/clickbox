@@ -88,20 +88,52 @@ try {
     release();
   }
   await page.waitForSelector("#loading", { state: "hidden" });
-  await page.waitForSelector("#results td");
+  await page.waitForSelector('#results[aria-busy="false"] td');
   if (initialLayout) {
     assert.deepEqual(await layout(), initialLayout);
     assert.equal(await page.innerText("#status"), "Starting…");
     const before = await page.innerText("#results");
     const bounds = await page.locator("#results").boundingBox();
-    await page.click("#run");
+    await page.evaluate(() => document.getElementById("run").click());
     assert.equal(await page.getAttribute("#results", "aria-busy"), "true");
+    assert.equal(await page.innerText("#results"), before);
+    await page.waitForSelector("#results.pending");
     assert.deepEqual(await page.locator("#results").boundingBox(), bounds);
     assert.equal(await page.innerText("#count"), "Running…");
     releaseWorker();
     await page.waitForSelector("#status.ok", { state: "attached" });
     await page.waitForSelector("#run:enabled");
     assert.equal(await page.innerText("#results"), before);
+    const flashed = await page.evaluate(async () => {
+      const request = window.demoRequest;
+      const results = document.getElementById("results");
+      const response = await request({
+        action: "run",
+        sql: window.examples[0],
+        bindings: { workspaceId: "7" },
+      });
+      window.demoRequest = async () => response;
+      let sawPlaceholder = false;
+      const observer = new MutationObserver((records) => {
+        if (
+          results.classList.contains("pending") ||
+          records.some((record) => record.oldValue?.includes("pending"))
+        )
+          sawPlaceholder = true;
+      });
+      observer.observe(results, {
+        attributes: true,
+        attributeFilter: ["class"],
+        attributeOldValue: true,
+      });
+      document.getElementById("run").click();
+      await new Promise((resolve) => setTimeout(resolve, 220));
+      window.demoRequest = request;
+      const flashed = results.classList.contains("pending") || sawPlaceholder;
+      observer.disconnect();
+      return Boolean(flashed);
+    });
+    assert.equal(flashed, false);
   }
   assert.equal(await page.locator("#results tr").count(), 5);
   assert.match(await page.innerText("#results th.highlight"), /label.*string/s);
@@ -135,6 +167,17 @@ try {
   await page.evaluate(() => {
     const request = window.demoRequest;
     const pause = new Promise((resolve) => (window.resumeCheck = resolve));
+    const query = document.querySelector("#query");
+    const observer = new MutationObserver(() => {
+      if (query.classList.contains("checking")) {
+        window.shownAt = performance.now();
+        window.resumeCheck();
+      } else {
+        window.visibleFor = performance.now() - window.shownAt;
+        observer.disconnect();
+      }
+    });
+    observer.observe(query, { attributes: true, attributeFilter: ["class"] });
     window.demoRequest = async (data) => {
       if (data.sql === "SELECT name AS title FROM events") await pause;
       return request(data);
@@ -150,8 +193,8 @@ try {
       .evaluate((n) => n.getBoundingClientRect().height),
     codeBounds.height,
   );
-  await page.evaluate(() => window.resumeCheck());
   await page.locator("#types").filter({ hasText: "title: string" }).waitFor();
+  assert.ok(await page.evaluate(() => window.visibleFor >= 190));
   assert.equal(await page.getAttribute("#types", "aria-busy"), "false");
   assert.match(await page.innerText("#results"), /Run the query/);
   await rows.hover();
@@ -159,21 +202,24 @@ try {
   await page.click("#run");
   assert.match(await page.innerText("#results th.highlight"), /title.*string/s);
   await page.getByRole("button", { name: "Grouped counts" }).click();
-  await page.waitForSelector("#results td");
+  await page.waitForSelector('#results[aria-busy="false"] td');
   assert.match(await page.innerText("#results"), /total/);
   assert.equal(
     await page.innerText("#examples [aria-pressed=true]"),
     "Grouped counts",
   );
   await page.getByRole("button", { name: "Typed results" }).click();
-  await page.waitForSelector("#results td");
+  await page.waitForSelector('#results[aria-busy="false"] td');
   assert.match(await page.innerText("#results"), /title/);
   await page.click("#restore");
-  await page.waitForSelector("#results td");
+  await page.waitForSelector('#results[aria-busy="false"] td');
   await page.click("[data-output=contents]");
   assert.equal(await page.locator("#contents tr").count(), 7);
   await page.fill("#params input", "42");
-  assert.match(await page.innerText("#importCode"), /workspaceId: 42n/);
+  await page
+    .locator("#importCode")
+    .filter({ hasText: "workspaceId: 42n" })
+    .waitFor();
   await page.click("#run");
   await page.getByText("1 row", { exact: true }).waitFor();
   const table = async (name) =>
@@ -182,13 +228,13 @@ try {
       name,
     );
   await table("spans");
-  await page.waitForSelector("#results td");
+  await page.waitForSelector('#results[aria-busy="false"] td');
   assert.match(await page.innerText("#results"), /worker/);
   await page.locator("#examples button").nth(4).click();
   await page.getByRole("button", { name: "Insert row" }).click();
   await page.getByText("1 row inserted", { exact: true }).waitFor();
   await page.locator("#examples button").nth(0).click();
-  await page.waitForSelector("#results td");
+  await page.waitForSelector('#results[aria-busy="false"] td');
   await page.click("[data-view=migration]");
   for (const name of ["activity", "usage_events", "spans", "boundaries"]) {
     await table(name);
@@ -220,7 +266,7 @@ try {
   await page.click("[data-view=query]");
   await page.waitForSelector("#types.error");
   await page.locator("#examples button").nth(5).click();
-  await page.waitForSelector("#results td");
+  await page.waitForSelector('#results[aria-busy="false"] td');
   assert.match(await page.innerText("#types"), /display_name: string/);
   await page.click("[data-view=backfill]");
   await edit(
@@ -255,7 +301,7 @@ try {
     ]);
     await page.waitForSelector("#backfill");
     await page.click("[data-view=query]");
-    await page.waitForSelector("#results td");
+    await page.waitForSelector('#results[aria-busy="false"] td');
     assert.equal(await page.locator("#results tr").count(), 5);
     await page.waitForSelector("#status.ok", { state: "attached" });
     assert.equal(downloads.length, 2);
