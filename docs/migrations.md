@@ -121,6 +121,22 @@ New journals include server timestamps, a checksum version, the attempt ID used 
 
 Inspect partial failures before continuing. `npx clickbox migrate resolve <attempt-uuid>` only records an uncertain DDL operation when the live schema proves the expected transition. Uncertain inserts stay blocked. For unpublished branch work, preview `npx clickbox migrate rebase <migration-directory-name>` against a trusted target, verify the migration is unpublished everywhere and repeat with the confirmation token. Use `npx clickbox migrate revert <migration-directory-name>` for a supported forward correction and update desired SQL. Reverting schema cannot recover deleted rows.
 
+## Compare application contracts
+Use these commands before generating a migration. They evaluate the same saved application SQL against each selected schema. They never apply changes to a target or write a migration or journal.
+
+```sh
+npx clickbox check --source desired
+npx clickbox check --source desired --compare history
+npx clickbox check --source desired --compare live --json
+npx clickbox check --source desired --compare history --fail-on-change
+```
+
+The CLI overrides the [editor source](editor.md#preview-saved-schema-changes) for one run. Choose one of `--source`, `--offline` or `--live`. A comparison needs a desired candidate. History replays all local migrations. Live uses read-only metadata for objects named by the project and requires `CLICKBOX_URL`. Use an account with visibility into all managed objects. Objects hidden by database permissions can look absent.
+
+For example, change an ordinary non-key `workspace_id` column in a MergeTree table from `UInt32` to `UInt64`. A direct SELECT and a bulk insert listing that column change from `number` to `bigint`. A single-row insert with `{workspaceId:UInt32}` fails validation until you change its binding to `UInt64`. Update callers to pass values such as `42n`. Review downstream materialized views for conversions into narrower columns. If the change qualifies for [integer widening](#native-table-changes), generate it with `npx clickbox migrate generate widen_workspace --allow-rewrite`. Run `npx clickbox migrate check` and repeat the history comparison to verify that the new migration reproduces the desired schema. For replicated engines adapted during local replay, `columnsOnly` lists tables whose engine and replication settings cannot be compared. Dependency reports are conservative and do not establish historical data safety. Dynamic projections remain indeterminate.
+
+JSON comparisons add a versioned `impact` object containing the baseline, candidate, schema differences, file contracts, affected views, limitations and summary. Exit 0 means candidate checks passed. Exit 1 means candidate validation failed or `--fail-on-change` found a changed contract, including SQL-only changes. Strict mode compares successfully inferred contracts on both sides. Fixed queries, indeterminate dynamic projections, schema-only changes and view review notes do not trigger it. Exit 2 indicates invalid input, an unavailable baseline or incomplete metadata analysis. Use `migrate check` separately to verify that migrations reproduce the desired schema.
+
 ## Optional project configuration
 
 The CLI loads trusted code from `clickbox.config.ts` in the working directory (the selected project root for `check`). Use a Node version that supports TypeScript imports. Keep the mapper's TypeScript project settings aligned separately.
@@ -252,20 +268,3 @@ Only one migrator may run per target. Serialize calls within a runner and requir
 Distributed locking, automatic rollback and general history repair remain out of scope. Review the source and journal formats before any production compatibility commitment.
 
 [Managed backfills](backfills.md) are a first-class feature with a separate execution lifecycle. Migration planning will surface historical data concerns for incremental materialized views. Applying a generated schema migration will never automatically launch a backfill.
-
-## Compare application contracts
-
-Use these commands before generating a migration. They evaluate the same saved application SQL against each selected schema. They never apply changes to a target or write a migration or journal.
-
-```sh
-npx clickbox check --source desired
-npx clickbox check --source desired --compare history
-npx clickbox check --source desired --compare live --json
-npx clickbox check --source desired --compare history --fail-on-change
-```
-
-The CLI overrides the [editor source](editor.md#preview-saved-schema-changes) for one run. Choose one of `--source`, `--offline` or `--live`. A comparison needs a desired candidate. History replays all local migrations. Live uses read-only metadata for objects named by the project and requires `CLICKBOX_URL`. Use an account with visibility into all managed objects. Objects hidden by database permissions can look absent.
-
-For example, save a change from `events.workspace_id UInt32` to `UInt64`. A direct SELECT and a bulk insert listing that column change from `number` to `bigint`. A single-row insert with `{workspaceId:UInt32}` fails validation until you change its binding to `UInt64`. Update callers to pass values such as `42n`. Review downstream materialized views for conversions into narrower columns. For replicated engines adapted during local replay, `columnsOnly` lists tables whose engine and replication settings cannot be compared. Dependency reports are conservative and do not establish historical data safety. Dynamic projections remain indeterminate.
-
-JSON comparisons add a versioned `impact` object containing the baseline, candidate, schema differences, file contracts, affected views, limitations and summary. Exit 0 means candidate checks passed. Exit 1 means candidate validation failed or `--fail-on-change` found a changed contract, including SQL-only changes. Strict mode compares successfully inferred contracts on both sides. Fixed queries, indeterminate dynamic projections, schema-only changes and view review notes do not trigger it. Exit 2 indicates invalid input, an unavailable baseline or incomplete metadata analysis. Use `migrate check` separately to verify that migrations reproduce the desired schema.
