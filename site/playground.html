@@ -2,24 +2,55 @@
   <header>
     <a class="brand" href="/"
       ><img src="/favicon.svg" width="28" alt="" />Clickbox</a
-    ><span class="slash">/</span>Playground<span id="status" role="status"
-      >Preparing sample data…</span
+    ><span class="slash">/</span>Playground<span
+      id="status"
+      aria-hidden="true"
+    ></span
     ><a href="/docs/">Docs @icon(arrow-up-right)</a
     ><button id="reset">@icon(rotate-ccw) Reset</button>
   </header>
   <main>
-    <section>
+    <div id="loading">
+      <div class="skeleton" aria-hidden="true">
+        <div class="skNav"><i></i><i></i><i></i></div>
+        <div class="skTitle"></div>
+        <div class="skEditor">
+          <div></div>
+          <div></div>
+        </div>
+        <div class="skGrid"></div>
+      </div>
+      <div class="loadBox">
+        <div class="spinner" aria-hidden="true"></div>
+        <strong id="loadingText" role="status">Preparing sample data…</strong
+        ><button id="retry" hidden>Try again</button>
+      </div>
+    </div>
+    <section id="workspace" aria-busy="true" inert>
       <nav aria-label="Playground chapters">
         <button data-view="query" aria-pressed="true">
-          <i>01</i><span>Import a query<small>SQL to typed rows</small></span>
+          <i>01</i
+          ><span
+            >No-build TypeScript IntelliSense<small
+              >Import SQL and get typed rows</small
+            ></span
+          >
         </button>
         <button data-view="migration" aria-pressed="false">
           <i>02</i
-          ><span>Change a table<small>Generate a migration</small></span>
+          ><span
+            >SQL schema &amp; migrations<small
+              >Edit a table and review the SQL</small
+            ></span
+          >
         </button>
         <button data-view="backfill" aria-pressed="false">
           <i>03</i
-          ><span>Backfill history<small>Copy rows in batches</small></span>
+          ><span
+            >Materialised view backfills<small
+              >Resume and verify batches</small
+            ></span
+          >
         </button>
       </nav>
       <div id="query">
@@ -172,6 +203,7 @@ Run the backfill to see the commands and progress here.</pre>
     </section>
   </main>
 
+  <div id="typeHint" role="tooltip" hidden></div>
   <script>
     window.examples = /* examples */ [];
     /* bridge */

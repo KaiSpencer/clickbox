@@ -6,9 +6,11 @@ const browser = await chromium.launch({ executablePath: process.env.CHROMIUM });
 try {
   const page = await browser.newPage();
   const base = process.env.SITE_URL || "https://demo.test";
+  let loading;
   if (!process.env.SITE_URL)
-    await page.context().route(base + "/**", (route) => {
+    await page.context().route(base + "/**", async (route) => {
       const path = new URL(route.request().url()).pathname;
+      if (path.endsWith(".bin")) await loading;
       return route.fulfill({
         path:
           process.cwd() +
@@ -39,11 +41,32 @@ try {
       assert.deepEqual(actual, [fixture.columns, fixture.params]);
     }
   }
-  await page.goto(base + "/playground/");
+  let release;
+  if (!process.env.SITE_URL) {
+    loading = new Promise((resolve) => {
+      release = resolve;
+    });
+  }
+  await page.goto(base + "/playground/", { waitUntil: "commit" });
+  if (release) {
+    await page.waitForSelector("#loading .spinner");
+    assert.equal(await page.isVisible("#workspace"), false);
+    release();
+  }
+  await page.waitForSelector("#loading", { state: "hidden" });
   await page.waitForSelector("#results td");
   assert.equal(await page.locator("#results tr").count(), 5);
   assert.match(await page.innerText("#results th.highlight"), /label.*string/s);
   assert.match(await page.innerText("#importCode"), /workspaceId: 7n/);
+  await page.locator("#importCode .method").hover();
+  assert.match(await page.innerText("#typeHint"), /run\(.*Promise<Row\[\]>/);
+  await page.keyboard.press("Escape");
+  assert.equal(await page.isVisible("#typeHint"), false);
+  const rows = page
+    .locator("#importCode [tabindex]")
+    .filter({ hasText: /^rows$/ });
+  await rows.focus();
+  assert.match(await page.innerText("#typeHint"), /label: string/);
   const edit = async (selector, text) => {
     await page.locator(selector + " .cm-content").click();
     await page.keyboard.press("ControlOrMeta+a");
@@ -51,6 +74,8 @@ try {
   };
   await edit("#editor", "SELECT name AS title FROM events");
   await page.locator("#types").filter({ hasText: "title: string" }).waitFor();
+  await rows.hover();
+  assert.match(await page.innerText("#typeHint"), /title: string/);
   await page.click("#run");
   assert.match(await page.innerText("#results th.highlight"), /title.*string/s);
   await page.click("#restore");

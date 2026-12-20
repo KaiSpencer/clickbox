@@ -26,6 +26,7 @@ const editor = window.createSqlEditor($("editor"), examples[0], () => {
   $("run").disabled = true;
   $("results").replaceChildren();
   $("count").textContent = "";
+  clearHints();
   $("types").textContent = "Checking…";
   $("importCode").textContent = "";
   $("typeStatus").textContent = "Checking…";
@@ -39,7 +40,9 @@ const values = () =>
     [...$("params").querySelectorAll("input")].map((i) => [i.name, i.value]),
   );
 window.engineStatus = (status) => {
-  $("status").textContent = status;
+  if (status === "Ready" && !ready) status = "Checking the first query…";
+  $("loadingText").textContent = status;
+  $("status").textContent = status === "Ready" ? status : "";
   $("status").classList.toggle("ok", status === "Ready");
 };
 $("reset").onclick = () => location.reload();
@@ -124,7 +127,63 @@ $("tables").onchange = () => {
   $("params").replaceChildren();
   check(true);
 };
-function renderImport() {
+const tooltip = $("typeHint");
+let annotation = 0;
+function hideHint() {
+  tooltip.hidden = true;
+}
+function clearHints() {
+  annotation++;
+  hideHint();
+}
+window.addEventListener("scroll", hideHint, true);
+window.addEventListener("resize", hideHint);
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") hideHint();
+});
+document.addEventListener("pointerdown", hideHint);
+function bindHint(span, hint) {
+  span.tabIndex = 0;
+  span.setAttribute("aria-describedby", "typeHint");
+  span.onmouseenter =
+    span.onfocus =
+    span.onclick =
+      () => {
+        tooltip.textContent = hint;
+        tooltip.hidden = false;
+        const pos = span.getBoundingClientRect();
+        tooltip.style.left =
+          Math.max(
+            10,
+            Math.min(pos.left, innerWidth - tooltip.offsetWidth - 10),
+          ) + "px";
+        tooltip.style.top =
+          (pos.top > tooltip.offsetHeight + 12
+            ? pos.top - tooltip.offsetHeight - 8
+            : pos.bottom + 8) + "px";
+      };
+  span.onmouseleave = span.onblur = hideHint;
+}
+function decorate(target, text, tokens, offset) {
+  const fragment = document.createDocumentFragment();
+  let at = 0;
+  for (const token of tokens) {
+    const start = token.start - offset,
+      end = token.end - offset;
+    if (start < at || end > text.length) continue;
+    fragment.append(text.slice(at, start));
+    const span = el("span", text.slice(start, end));
+    span.className = token.style;
+    if (token.hint) bindHint(span, token.hint);
+    fragment.append(span);
+    at = end;
+  }
+  fragment.append(text.slice(at));
+  $(target).replaceChildren(fragment);
+}
+async function renderImport() {
+  clearHints();
+  const id = annotation;
   const vals = values(),
     args = [];
   let variable = false;
@@ -156,16 +215,31 @@ function renderImport() {
       : inferred.kind === "insert"
         ? "await query.insert(client, rows);"
         : "const rows = await query.run(client, " + params + ");";
-  paint(
-    "importCode",
+  const code =
     'import query from "./query.sql";\n\n' +
-      (variable
-        ? "declare const params: Params;\n"
-        : inferred.kind === "insert"
-          ? "declare const rows: Row[];\n"
-          : "") +
-      call,
-  );
+    (variable
+      ? "declare const params: Params;\n"
+      : inferred.kind === "insert"
+        ? "declare const rows: Row[];\n"
+        : "") +
+    call;
+  const types = $("types").textContent;
+  $("importCode").textContent = code;
+  const tokens = await send({
+    action: "annotate",
+    code: code + "\n" + types,
+    declaration: inferred.text,
+  });
+  if (id !== annotation) return;
+  if (!Array.isArray(tokens)) {
+    $("typeStatus").textContent = "Hints unavailable";
+    return;
+  }
+  decorate("importCode", code, tokens, 0);
+  decorate("types", types, tokens, code.length + 1);
+  $("typeStatus").textContent = matchMedia("(hover: hover)").matches
+    ? "Hover for types"
+    : "Tap for types";
 }
 async function send(payload) {
   try {
@@ -194,6 +268,7 @@ async function check(auto = false) {
     ? "Check failed"
     : "✓ Types inferred";
   if (info.error) {
+    clearHints();
     $("importCode").textContent = "";
     $("results").replaceChildren();
     error("types", info.error);
@@ -231,7 +306,7 @@ async function check(auto = false) {
     label.append(input);
     $("params").append(label);
   }
-  renderImport();
+  const hints = renderImport();
   $("run").disabled = info.kind === "insert";
 
   $("runLabel").textContent =
@@ -241,6 +316,7 @@ async function check(auto = false) {
         ? "RowBinary client required"
         : "Run query ↵";
   if (auto && info.kind === "query") await execute();
+  await hints;
 }
 async function execute() {
   if ($("run").disabled) return;
@@ -318,6 +394,7 @@ $("examples").onchange = () => {
 };
 for (const button of document.querySelectorAll("nav button"))
   button.onclick = () => {
+    hideHint();
     for (const other of document.querySelectorAll("nav button")) {
       other.setAttribute("aria-pressed", button === other);
       $(other.dataset.view).hidden = other !== button;
@@ -531,18 +608,25 @@ $("batch").onclick = async () => {
         : "All rows match the source";
   $("batchHint").textContent = "Read only";
 };
-const state = await send({ action: "state" });
-if (state.error) {
-  window.engineStatus("Unavailable");
-  error(
-    "tables",
-    "Could not load the samples. Try reloading in a recent version of Chrome.",
-  );
-  error("types", "The sample database is unavailable.");
-} else {
+$("retry").onclick = () => location.reload();
+async function start() {
+  const state = await send({ action: "state" });
+  if (state.error) throw Error(state.error);
   tables = state.tables;
   ready = true;
   select(queryTable);
   $("batch").disabled = false;
   await check(true);
+  $("workspace").inert = false;
+  $("loading").hidden = true;
+  $("workspace").setAttribute("aria-busy", "false");
+  window.engineStatus("Ready");
+  editor.requestMeasure();
 }
+start().catch(() => {
+  window.engineStatus("Couldn’t load the playground");
+  $("status").textContent = "Unavailable";
+  $("loading").classList.add("failed");
+  $("retry").hidden = false;
+  $("workspace").setAttribute("aria-busy", "false");
+});

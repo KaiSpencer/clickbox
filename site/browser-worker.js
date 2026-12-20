@@ -1,3 +1,4 @@
+import { annotate } from "./ts-preview.js";
 import { open, describe, run, tables, migrate, batch } from "./engine.js";
 import { typeOf } from "../packages/clickbox/src/sql.ts";
 import ts from "typescript";
@@ -141,17 +142,19 @@ self.onmessage = ({ data }) => {
       if (sql.length > 4096 || code?.length > 4096)
         throw Error("Keep demo files under 4,096 characters.");
       const value =
-        action === "batch"
-          ? await batch(sql)
-          : action === "state"
-            ? { tables }
-            : action === "run"
-              ? await run(sql, data.bindings)
-              : action === "migrate"
-                ? await migrate(data)
-                : method
-                  ? await lookup(sql, method, at)
-                  : await infer(sql, code);
+        action === "annotate"
+          ? annotate(data)
+          : action === "batch"
+            ? await batch(sql)
+            : action === "state"
+              ? { tables }
+              : action === "run"
+                ? await run(sql, data.bindings)
+                : action === "migrate"
+                  ? await migrate(data)
+                  : method
+                    ? await lookup(sql, method, at)
+                    : await infer(sql, code);
       self.postMessage({ id, value });
     } catch (error) {
       let cause = error;

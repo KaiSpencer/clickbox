@@ -68,7 +68,7 @@ const inputs = {
 await build({
   entryPoints: { worker: "browser-worker.js", "sql-editor": "sql-editor.js" },
   inject: ["./browser-buffer.js"],
-  external: ["@clickhouse/client", "chdb", "/engine/chdb.mjs"],
+  external: ["path", "@clickhouse/client", "chdb", "/engine/chdb.mjs"],
   format: "esm",
   bundle: true,
   minify: true,
@@ -113,6 +113,9 @@ writeFileSync(
     read("node_modules/base64-js/LICENSE"),
     read("../node_modules/effect/LICENSE"),
     read("node_modules/typescript/LICENSE.txt"),
+    ...["twoslash", "twoslash-protocol", "@typescript/vfs"].map((pkg) =>
+      read("node_modules/" + pkg + "/LICENSE"),
+    ),
     read("node_modules/typescript/ThirdPartyNoticeText.txt"),
     ...Object.keys(JSON.parse(read("package-lock.json")).packages)
       .filter((k) =>
