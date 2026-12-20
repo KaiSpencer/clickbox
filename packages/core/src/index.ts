@@ -58,6 +58,7 @@ export const restrictAnalysis = Effect.fn("Analysis.restrict")(function* (
 function adapter(
   client: ClickHouseClient,
   joinUseNulls?: boolean,
+  mutationClient = client,
 ): DatabaseShape {
   return {
     rows: Effect.fn("Database.rows")(function* (
@@ -89,14 +90,19 @@ function adapter(
       query: string,
       query_id?: string,
       query_params?: Record<string, string>,
+      synchronousMutation = false,
     ) =>
       request("command", (abort_signal) =>
-        client.command({
+        (synchronousMutation ? mutationClient : client).command({
           query,
           query_id,
           query_params,
           abort_signal,
-          clickhouse_settings: { wait_end_of_query: 1, async_insert: 0 },
+          clickhouse_settings: {
+            wait_end_of_query: 1,
+            async_insert: 0,
+            ...(synchronousMutation ? { mutations_sync: "1" as const } : {}),
+          },
         }),
       ).pipe(Effect.asVoid),
     append: (table: string, event: Record<string, string>) =>
@@ -119,20 +125,31 @@ export class Database extends Context.Service<Database, DatabaseShape>()(
   static borrow(client: ClickHouseClient) {
     return Layer.succeed(Database)(adapter(client));
   }
-  static connection(quiet: boolean, joinUseNulls?: boolean) {
+  static connection(
+    quiet: boolean,
+    joinUseNulls?: boolean,
+    migrationWrites = false,
+  ) {
     return Layer.effect(Database)(
       Effect.gen(function* () {
         const url = yield* Config.Redacted("CLICKBOX_URL");
         const { connect } = yield* Effect.tryPromise(() => import("./http.ts"));
-        const client = yield* Effect.acquireRelease(
-          Effect.try({
-            try: () => connect(Redacted.value(url), quiet),
-            catch: (cause) =>
-              new DatabaseError({ operation: "connect", cause }),
-          }),
-          (client) => Effect.promise(() => client.close()),
+        const open = (timeout?: number) =>
+          Effect.acquireRelease(
+            Effect.try({
+              try: () => connect(Redacted.value(url), quiet, timeout),
+              catch: (cause) =>
+                new DatabaseError({ operation: "connect", cause }),
+            }),
+            (client) => Effect.promise(() => client.close()),
+          );
+        const client = yield* open();
+        // The driver timeout is per client. Leave reads and ordinary DDL at the driver default.
+        return adapter(
+          client,
+          joinUseNulls,
+          migrationWrites ? yield* open(30 * 60 * 1000) : client,
         );
-        return adapter(client, joinUseNulls);
       }),
     );
   }

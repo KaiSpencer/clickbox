@@ -41,7 +41,7 @@ const usage = `Usage: clickbox migrate <command> [directory] [--json]
   plan            Preview pending SQL and historical data warnings
   apply           Apply pending statements in order [--confirm <plan-token>]
 
-Generation options: --no-rename, --allow-destructive, --preserve-history
+Generation options: --rename-table old=new, --drop-table name, --allow-rewrite, --no-rename, --allow-destructive, --preserve-history
 Schema writes: preview first, then --confirm <token> [--allow-destructive]
 
 clickbox schema diff | push | accept | restore
@@ -123,8 +123,7 @@ const live = Effect.fn("CLI.migrate")(function* (
     );
   if (report.confirmation)
     lines.push(
-      "Destructive changes. After review, pass --confirm " +
-        report.confirmation,
+      "Sensitive changes. After review, pass --confirm " + report.confirmation,
     );
   return {
     data: { ...report, statements },
@@ -158,6 +157,9 @@ const execute = Effect.fn("CLI.execute")(function* (
           "ingestion-paused": { type: "boolean" },
           batches: { type: "string" },
           preview: { type: "boolean" },
+          "rename-table": { type: "string", multiple: true },
+          "drop-table": { type: "string", multiple: true },
+          "allow-rewrite": { type: "boolean" },
           "no-rename": { type: "boolean" },
           rename: { type: "string", multiple: true },
           "allow-destructive": { type: "boolean" },
@@ -183,6 +185,9 @@ const execute = Effect.fn("CLI.execute")(function* (
   )
     return { text: usage, data: { usage } };
   const generation = [
+    "rename-table",
+    "drop-table",
+    "allow-rewrite",
     "no-rename",
     "rename",
     "allow-destructive",
@@ -261,6 +266,9 @@ const execute = Effect.fn("CLI.execute")(function* (
       {
         noRename: values["no-rename"],
         rename: values.rename,
+        renameTable: values["rename-table"],
+        dropTable: values["drop-table"],
+        rewrite: values["allow-rewrite"],
         preview: values.preview,
         chooseRename:
           process.stdin.isTTY && !values.json && !process.env.CI
@@ -404,6 +412,9 @@ const execute = Effect.fn("CLI.execute")(function* (
       {
         noRename: values["no-rename"],
         rename: values.rename,
+        renameTable: values["rename-table"],
+        dropTable: values["drop-table"],
+        rewrite: values["allow-rewrite"],
         destructive: values["allow-destructive"],
         preserve: values["preserve-history"],
       },
@@ -472,7 +483,10 @@ const execute = Effect.fn("CLI.execute")(function* (
     };
   }
   return yield* live(action, root, values.confirm).pipe(
-    Effect.provide([Migrator.layer, Database.connection(true)]),
+    Effect.provide([
+      Migrator.layer,
+      Database.connection(true, undefined, action === "apply"),
+    ]),
   );
 });
 
@@ -533,7 +547,16 @@ export const migrate = (args: string[]) =>
     );
     if (result._tag === "Failure") {
       const error = diagnostic(result.failure);
-      if (json) console.log(JSON.stringify({ error }));
+      if (json)
+        console.log(
+          JSON.stringify({
+            error,
+            ...(result.failure instanceof InvalidMigration &&
+            result.failure.reason.startsWith("rebuild_required:")
+              ? { code: "rebuild_required", target: result.failure.path }
+              : {}),
+          }),
+        );
       else console.error(error);
       process.exitCode = 1;
     } else
