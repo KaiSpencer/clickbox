@@ -410,20 +410,40 @@ choices.forEach((button, index) => {
     }
   };
 });
-for (const button of document.querySelectorAll("nav button"))
+const chapters = [...document.querySelectorAll("nav [data-demo]")];
+function showChapter(button) {
+  if (!$(button.dataset.view).hidden) return;
+  hideHint();
+  for (const other of chapters) {
+    other.setAttribute("aria-pressed", button === other);
+    $(other.dataset.view).hidden = other !== button;
+  }
+  if (!$("migration").hidden) openSchema();
+  if (!$("backfill").hidden) batchEditor.requestMeasure();
+  if (!$("query").hidden) {
+    if (selected !== queryTable) select(queryTable);
+    editor.requestMeasure();
+  }
+}
+function syncChapter() {
+  const url = new URL(location.href);
+  const demo = url.searchParams.get("demo");
+  const chapter = chapters.find((button) => button.dataset.demo === demo);
+  if (!chapter && demo !== null) {
+    url.searchParams.set("demo", chapters[0].dataset.demo);
+    window.history.replaceState(null, "", url);
+  }
+  showChapter(chapter ?? chapters[0]);
+}
+for (const button of chapters) {
   button.onclick = () => {
-    hideHint();
-    for (const other of document.querySelectorAll("nav button")) {
-      other.setAttribute("aria-pressed", button === other);
-      $(other.dataset.view).hidden = other !== button;
-    }
-    if (!$("migration").hidden && ready) openSchema();
-    if (!$("backfill").hidden) batchEditor.requestMeasure();
-    if (!$("query").hidden) {
-      if (ready && selected !== queryTable) select(queryTable);
-      editor.requestMeasure();
-    }
+    const url = new URL(location.href);
+    if (url.searchParams.get("demo") === button.dataset.demo) return;
+    url.searchParams.set("demo", button.dataset.demo);
+    window.history.pushState(null, "", url);
+    showChapter(button);
   };
+}
 function replace(view, insert) {
   view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert } });
 }
@@ -635,6 +655,8 @@ async function start() {
   select(queryTable);
   $("batch").disabled = false;
   await check(true);
+  syncChapter();
+  window.addEventListener("popstate", syncChapter);
   $("workspace").inert = false;
   $("loading").hidden = true;
   $("workspace").setAttribute("aria-busy", "false");

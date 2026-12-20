@@ -19,7 +19,7 @@
     </div>
     <section id="workspace" aria-busy="true" inert>
       <nav aria-label="Playground chapters">
-        <button data-view="query" aria-pressed="true">
+        <button data-view="query" data-demo="queries" aria-pressed="true">
           <i>01</i
           ><span
             >No-build TypeScript IntelliSense<small
@@ -27,7 +27,11 @@
             ></span
           >
         </button>
-        <button data-view="migration" aria-pressed="false">
+        <button
+          data-view="migration"
+          data-demo="migrations"
+          aria-pressed="false"
+        >
           <i>02</i
           ><span
             >SQL schema &amp; migrations<small
@@ -35,7 +39,7 @@
             ></span
           >
         </button>
-        <button data-view="backfill" aria-pressed="false">
+        <button data-view="backfill" data-demo="backfills" aria-pressed="false">
           <i>03</i
           ><span
             >Materialised view backfills<small

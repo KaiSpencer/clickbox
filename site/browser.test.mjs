@@ -216,10 +216,47 @@ try {
       page.waitForEvent("framenavigated"),
       session.send("Page.reload", { ignoreCache: true }),
     ]);
+    await page.waitForSelector("#backfill");
+    await page.click("[data-view=query]");
     await page.waitForSelector("#results td");
     assert.equal(await page.locator("#results tr").count(), 5);
     assert.equal(downloads.length, 2);
   }
+  const expectDemo = async (demo, view) => {
+    await page.waitForSelector("#loading", { state: "hidden" });
+    assert.equal(new URL(page.url()).searchParams.get("demo"), demo);
+    assert.equal(
+      await page.locator("nav [aria-pressed=true]").getAttribute("data-view"),
+      view,
+    );
+    assert.ok(await page.isVisible("#" + view));
+  };
+  for (const [demo, view] of [
+    ["queries", "query"],
+    ["migrations", "migration"],
+    ["backfills", "backfill"],
+  ]) {
+    await page.goto(base + "/playground/?demo=" + demo);
+    await expectDemo(demo, view);
+    await page.reload();
+    await expectDemo(demo, view);
+  }
+  await page.goto(base + "/playground/?source=readme&demo=invalid#example");
+  await expectDemo("queries", "query");
+  await page.click("[data-view=migration]");
+  await expectDemo("migrations", "migration");
+  assert.equal(
+    page.url(),
+    base + "/playground/?source=readme&demo=migrations#example",
+  );
+  await page.click("[data-view=backfill]");
+  await expectDemo("backfills", "backfill");
+  await page.goBack();
+  await expectDemo("migrations", "migration");
+  await page.goForward();
+  await expectDemo("backfills", "backfill");
+  await page.click("[data-view=query]");
+  await expectDemo("queries", "query");
   console.log(
     "Insert, migrations, broken query, repair, backfill and mobile layout passed",
   );
