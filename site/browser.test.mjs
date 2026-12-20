@@ -6,13 +6,14 @@ const browser = await chromium.launch({ executablePath: process.env.CHROMIUM });
 try {
   const page = await browser.newPage();
   const base = process.env.SITE_URL || "https://demo.test";
-  let loading;
+  let loading, workerLoading;
   const downloads = [];
   if (!process.env.SITE_URL)
     await page.context().route(base + "/**", async (route) => {
       const path = new URL(route.request().url()).pathname;
       if (path.endsWith(".bin") || path.endsWith(".wasm")) downloads.push(path);
-      if (path === "/worker.js") await loading;
+      if (path === "/sql-editor.js") await loading;
+      if (path === "/worker.js") await workerLoading;
       return route.fulfill({
         path:
           process.cwd() +
@@ -69,8 +70,11 @@ try {
     }
     return sizes;
   };
-  let release, initialLayout;
+  let release, releaseWorker, initialLayout;
   if (!process.env.SITE_URL) {
+    workerLoading = new Promise((resolve) => {
+      releaseWorker = resolve;
+    });
     loading = new Promise((resolve) => {
       release = resolve;
     });
@@ -85,7 +89,17 @@ try {
   }
   await page.waitForSelector("#loading", { state: "hidden" });
   await page.waitForSelector("#results td");
-  if (initialLayout) assert.deepEqual(await layout(), initialLayout);
+  if (initialLayout) {
+    assert.deepEqual(await layout(), initialLayout);
+    assert.equal(await page.innerText("#status"), "Starting…");
+    const before = await page.innerText("#results");
+    await page.click("#run");
+    assert.equal(await page.innerText("#count"), "Running…");
+    releaseWorker();
+    await page.waitForSelector("#status.ok", { state: "attached" });
+    await page.waitForSelector("#run:enabled");
+    assert.equal(await page.innerText("#results"), before);
+  }
   assert.equal(await page.locator("#results tr").count(), 5);
   assert.match(await page.innerText("#results th.highlight"), /label.*string/s);
   assert.match(await page.innerText("#importCode"), /workspaceId: 7n/);
@@ -220,6 +234,7 @@ try {
     await page.click("[data-view=query]");
     await page.waitForSelector("#results td");
     assert.equal(await page.locator("#results tr").count(), 5);
+    await page.waitForSelector("#status.ok", { state: "attached" });
     assert.equal(downloads.length, 2);
   }
   const expectDemo = async (demo, view) => {

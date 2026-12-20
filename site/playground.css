@@ -83,6 +83,7 @@ svg {
   flex-shrink: 0;
 }
 #status {
+  min-width: 92px;
   margin-left: auto;
   font-size: 13px;
   color: var(--muted);
@@ -352,10 +353,7 @@ h1 + p {
     padding-block: 10px;
     font-size: 13px;
   }
-  #status {
-    order: 5;
-    width: 100%;
-  }
+
   .brand {
     font-size: 17px;
   }
@@ -905,8 +903,7 @@ nav {
   content: "Ready";
 }
 @media (max-width: 760px) {
-  #status:empty,
-  #status.ok {
+  #status {
     display: none;
   }
 }

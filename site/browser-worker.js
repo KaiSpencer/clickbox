@@ -1,10 +1,20 @@
 import { annotate } from "./ts-preview.js";
-import { open, describe, run, tables, migrate, batch } from "./engine.js";
+import {
+  open,
+  describe,
+  fields,
+  queryInfo,
+  run,
+  tables,
+  migrate,
+  batch,
+} from "./engine.js";
 import { typeOf } from "../packages/clickbox/src/sql.ts";
 import ts from "typescript";
 import { query, lib } from "./dist/worker-input.js";
 
-const ready = open().catch((error) => ({ error }));
+import factory from "/engine/chdb.mjs";
+const ready = open(factory).catch((error) => ({ error }));
 const files = new Map([
   ["/lib.d.ts", lib],
   ["/client.d.ts", "declare const client: unknown;"],
@@ -28,32 +38,9 @@ const service = ts.createLanguageService({
   readFile: (path) => files.get(path),
   readDirectory: () => [],
 });
-function fields(map) {
-  return [...map]
-    .map(
-      ([name, type]) =>
-        JSON.stringify(name).replace(/^"(\w+)"$/, "$1") +
-        ": " +
-        typeOf(type) +
-        ";",
-    )
-    .join(" ");
-}
 async function infer(sql, code) {
-  const result = await describe(sql),
-    row = fields(result.row);
-  const info = {
-    row,
-    params: fields(result.params),
-    types: result.params,
-    columns: result.row,
-    rowTypes: new Map([...result.row].map(([name, t]) => [name, typeOf(t)])),
-    paramTypes: new Map(
-      [...result.params].map(([name, t]) => [name, typeOf(t)]),
-    ),
-    kind: result.kind,
-    text: result.text,
-  };
+  const result = await describe(sql);
+  const info = queryInfo(result);
   if (code === undefined) return info;
   files.set("/get_events.sql.ts", result.text.replace(/^import .*$/m, query));
   const file = "/app.ts";

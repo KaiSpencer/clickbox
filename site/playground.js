@@ -1,6 +1,7 @@
+import { initialBindings, previewCode, previewTypes } from "./preview-code.js";
 const $ = (id) => document.getElementById(id);
 const examples = window.examples;
-const defaults = { workspaceId: "7", id: "8", name: "delivered" };
+const defaults = { ...initialBindings, id: "8", name: "delivered" };
 const el = (tag, text) => {
   const node = document.createElement(tag);
   node.textContent = text;
@@ -11,7 +12,6 @@ let tables = new Map(),
   revision = 0,
   planId = 0,
   debounce,
-  ready = false,
   history = [];
 const drafts = new Map();
 const choices = [...document.querySelectorAll("#examples button")];
@@ -48,9 +48,7 @@ const values = () =>
     [...$("params").querySelectorAll("input")].map((i) => [i.name, i.value]),
   );
 window.engineStatus = (status) => {
-  if (status === "Ready" && !ready) status = "Checking the first query…";
-  $("loadingText").textContent = status;
-  $("status").textContent = status === "Ready" ? status : "";
+  $("status").textContent = status === "Ready" ? "Ready" : "Starting…";
   $("status").classList.toggle("ok", status === "Ready");
 };
 $("reset").onclick = () => location.reload();
@@ -193,55 +191,19 @@ function decorate(target, text, tokens, offset) {
   fragment.append(text.slice(at));
   $(target).replaceChildren(fragment);
 }
-async function renderImport() {
+async function renderImport(initialTokens) {
   clearHints();
   const id = annotation;
-  const vals = values(),
-    args = [];
-  let variable = false;
-  for (const [name, type] of inferred.paramTypes) {
-    const value = vals[name];
-    let literal;
-    if (type === "string") literal = JSON.stringify(value);
-    else if (type === "bigint" && /^-?\d+$/.test(value))
-      literal = BigInt(value) + "n";
-    else if (
-      type === "number" &&
-      value.trim() &&
-      Number.isFinite(Number(value))
-    )
-      literal = String(Number(value));
-    else if (type === "boolean" && /^(true|false)$/.test(value))
-      literal = value;
-    else variable = true;
-    args.push("  " + name + ": " + literal);
-  }
-  const params = variable
-    ? "params"
-    : args.length
-      ? "{\n" + args.join(",\n") + "\n}"
-      : "{}";
-  const call =
-    inferred.kind === "command"
-      ? "await query.execute(client, " + params + ");"
-      : inferred.kind === "insert"
-        ? "await query.insert(client, rows);"
-        : "const rows = await query.run(client, " + params + ");";
-  const code =
-    'import query from "./query.sql";\n\n' +
-    (variable
-      ? "declare const params: Params;\n"
-      : inferred.kind === "insert"
-        ? "declare const rows: Row[];\n"
-        : "") +
-    call;
+  const code = previewCode(inferred, values());
   const types = $("types").textContent;
   $("importCode").textContent = code;
-  const tokens = await send({
-    action: "annotate",
-    code: code + "\n" + types,
-    declaration: inferred.text,
-  });
+  const tokens =
+    initialTokens ??
+    (await send({
+      action: "annotate",
+      code: code + "\n" + types,
+      declaration: inferred.text,
+    }));
   if (id !== annotation) return;
   if (!Array.isArray(tokens)) {
     $("typeStatus").textContent = "Hints unavailable";
@@ -260,11 +222,10 @@ async function send(payload) {
     return { error: e.message };
   }
 }
-async function check(auto = false) {
-  if (!ready) return;
+async function check(auto = false, sample) {
   const id = ++revision;
   $("run").disabled = true;
-  const info = await send({ sql: sql() });
+  const info = sample?.info ?? (await send({ sql: sql() }));
   if (id !== revision) return;
   const source = [...sql().matchAll(/\b(?:from|into)\s+(\w+)/gi)]
     .map((m) => m[1])
@@ -288,16 +249,7 @@ async function check(auto = false) {
     $("params").replaceChildren();
     return;
   }
-  const signature = (name, fields) => "type " + name + " = { " + fields + " }";
-  paint(
-    "types",
-    [
-      info.params && signature("Params", info.params),
-      info.row && signature("Row", info.row),
-    ]
-      .filter(Boolean)
-      .join("\n"),
-  );
+  paint("types", previewTypes(info));
   $("params").replaceChildren();
   for (const [name, type] of info.types) {
     const label = el("label", name + " · " + type);
@@ -318,7 +270,7 @@ async function check(auto = false) {
     label.append(input);
     $("params").append(label);
   }
-  const hints = renderImport();
+  const hints = renderImport(sample?.tokens);
   $("run").disabled = info.kind === "insert";
 
   $("runLabel").textContent =
@@ -327,16 +279,18 @@ async function check(auto = false) {
       : info.kind === "insert"
         ? "RowBinary client required"
         : "Run query ↵";
-  if (auto && info.kind === "query") await execute();
+  if (auto && info.kind === "query") await execute(sample?.result);
   await hints;
 }
-async function execute() {
+async function execute(initialResult) {
   if ($("run").disabled) return;
   const id = ++revision;
   $("run").disabled = true;
   output("results");
   $("count").textContent = "Running…";
-  const r = await send({ action: "run", sql: sql(), bindings: values() });
+  const r =
+    initialResult ??
+    (await send({ action: "run", sql: sql(), bindings: values() }));
   if (r.updated) {
     tables = r.tables;
     queryTable = r.updated;
@@ -377,7 +331,7 @@ $("restore").onclick = () => {
   $("params").replaceChildren();
   check(true);
 };
-$("run").onclick = execute;
+$("run").onclick = () => execute();
 document.onkeydown = (e) => {
   if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && !$("query").hidden) {
     e.preventDefault();
@@ -396,18 +350,16 @@ choices.forEach((button, index) => {
     replace(editor, drafts.get(index) ?? originalQuery);
     clearTimeout(debounce);
     $("params").replaceChildren();
-    if (ready) {
-      $("tip").textContent = [
-        "Rename label in the SQL and watch the row type change.",
-        "Change workspaceId to count events for another workspace.",
-        "Join events with boundaries and inspect the inferred row.",
-        "Try 9007199254740993 to see how bigint preserves the ID.",
-        "Set the values, insert a row, then check Source rows.",
-        "Use this after renaming name to display_name.",
-      ][index];
-      select(queryTable);
-      check(true);
-    }
+    $("tip").textContent = [
+      "Rename label in the SQL and watch the row type change.",
+      "Change workspaceId to count events for another workspace.",
+      "Join events with boundaries and inspect the inferred row.",
+      "Try 9007199254740993 to see how bigint preserves the ID.",
+      "Set the values, insert a row, then check Source rows.",
+      "Use this after renaming name to display_name.",
+    ][index];
+    select(queryTable);
+    check(true);
   };
 });
 const chapters = [...document.querySelectorAll("nav [data-demo]")];
@@ -648,23 +600,31 @@ $("batch").onclick = async () => {
 };
 $("retry").onclick = () => location.reload();
 async function start() {
-  const state = await send({ action: "state" });
-  if (state.error) throw Error(state.error);
-  tables = state.tables;
-  ready = true;
+  // Only the first render uses the pristine sample. All user actions go to
+  // the fresh worker, which queues requests while it opens the database.
+  const sample = JSON.parse(INITIAL_SAMPLE, (_, value) =>
+    value?.$map ? new Map(value.$map) : value,
+  );
+  window.engineStatus("Starting…");
+  const live = send({ action: "state" });
+  tables = sample.tables;
   select(queryTable);
   $("batch").disabled = false;
-  await check(true);
+  await check(true, sample);
   syncChapter();
   window.addEventListener("popstate", syncChapter);
   $("workspace").inert = false;
   $("loading").hidden = true;
   $("workspace").setAttribute("aria-busy", "false");
-  window.engineStatus("Ready");
   editor.requestMeasure();
+  const state = await live;
+  if (state.error) throw Error(state.error);
+  window.engineStatus("Ready");
 }
 start().catch(() => {
-  window.engineStatus("Couldn’t load the playground");
+  $("loadingText").textContent = "Couldn’t start the sample database.";
+  $("loading").hidden = false;
+  $("workspace").inert = true;
   $("status").textContent = "Unavailable";
   $("loading").classList.add("failed");
   $("retry").hidden = false;

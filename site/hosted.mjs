@@ -72,7 +72,7 @@ const inputs = {
     "type ClickHouseClient=unknown;type Fields=Record<string,string>;" +
     contracts,
 };
-await build({
+const options = {
   entryPoints: {
     preload: "preload.js",
     worker: "browser-worker.js",
@@ -106,6 +106,14 @@ await build({
       },
     },
   ],
+};
+await build(options);
+await build({
+  ...options,
+  external: [...options.external, "typescript", "twoslash/core"],
+  entryPoints: ["snapshot.js"],
+  outdir: "dist",
+  outExtension: { ".js": ".mjs" },
 });
 writeFileSync(
   out + "index.html",
@@ -148,6 +156,25 @@ const examples = [
 ].map((file) => read("../e2e/" + file + ".sql").trim());
 examples[0] = examples[0].replace("AS label", "AS label, workspace_id");
 examples.push(examples[0].replace("name AS label", "display_name"));
+const { snapshot } = await import("./dist/snapshot.mjs");
+const { default: factory } =
+  await import("./node_modules/chdb-wasm/dist/st/chdb.mjs");
+const initial = await snapshot(
+  factory,
+  readFileSync(engine + "st/chdb.wasm"),
+  readFileSync(parser + "wasm/parser.wasm"),
+  examples[0],
+);
+const serialized = JSON.stringify(initial, (_, value) =>
+  value instanceof Map ? { $map: [...value] } : value,
+);
+const playground = await build({
+  entryPoints: ["playground.js"],
+  bundle: true,
+  format: "esm",
+  write: false,
+  define: { INITIAL_SAMPLE: JSON.stringify(serialized) },
+});
 writeFileSync(
   out + "playground/index.html",
   read("dist/playground/index.html")
@@ -161,5 +188,7 @@ writeFileSync(
       JSON.stringify(examples).replaceAll("<", "\\u003c"),
     )
     .replace("/* bridge */", () => read("browser-bridge.js"))
-    .replace("/* playground */", () => read("playground.js")),
+    .replace("/* playground */", () =>
+      playground.outputFiles[0].text.replaceAll("</script", "<\\/script"),
+    ),
 );

@@ -1,6 +1,6 @@
 import { definition } from "../packages/clickbox/src/sql.ts";
 import { createChdb } from "./node_modules/chdb-wasm/dist/workers.js";
-import factory from "/engine/chdb.mjs";
+import { typeOf } from "../packages/clickbox/src/sql.ts";
 import { migrationStatements } from "../packages/core/src/lexer.ts";
 import { Parser } from "../packages/core/src/wasm.ts";
 import { analyze } from "../packages/analyzer/src/index.ts";
@@ -75,7 +75,7 @@ async function load(url, consume) {
     throw error;
   }
 }
-export async function open() {
+export async function open(factory) {
   progress("Loading sample database…");
   const [database, parser] = runtimeFiles;
   const [module] = await Promise.all([
@@ -85,6 +85,10 @@ export async function open() {
     ),
   ]);
   progress("Preparing tables…");
+  await prepare(factory, module);
+  progress("Ready");
+}
+export async function prepare(factory, module) {
   const db = await createChdb(factory, module);
   connection = await db.connect();
   await connection.query(
@@ -99,7 +103,6 @@ export async function open() {
   ])
     await connection.query(insert);
   for (const { name } of await rows("SHOW TABLES")) await refresh(name);
-  progress("Ready");
 }
 const engine = {
   rows: (sql, bindings) => Effect.tryPromise(() => rows(sql, bindings)),
@@ -267,4 +270,31 @@ export async function batch(sql) {
       return { tables, checkpoint, failed: true };
   }
   return { tables, checkpoint };
+}
+
+export function fields(map) {
+  return [...map]
+    .map(
+      ([name, type]) =>
+        JSON.stringify(name).replace(/^"(\w+)"$/, "$1") +
+        ": " +
+        typeOf(type) +
+        ";",
+    )
+    .join(" ");
+}
+export function queryInfo(result) {
+  const row = fields(result.row);
+  return {
+    row,
+    params: fields(result.params),
+    types: result.params,
+    columns: result.row,
+    rowTypes: new Map([...result.row].map(([name, t]) => [name, typeOf(t)])),
+    paramTypes: new Map(
+      [...result.params].map(([name, t]) => [name, typeOf(t)]),
+    ),
+    kind: result.kind,
+    text: result.text,
+  };
 }
