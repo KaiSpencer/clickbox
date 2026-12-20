@@ -21,6 +21,10 @@ Use `nub run test` to invoke the workspace script. [Vitest](../../vitest.config.
 
 For a full verification run, use `nub run check` and `nub run test`. Compose starts or reuses the local server and waits for readiness. An explicit `CLICKBOX_E2E_URL` skips Compose. Use only a disposable server where the test account can create and drop databases. Test projects clear `CLICKBOX_URL` and supply a unique database explicitly when testing live analysis. Query parameters on `CLICKBOX_E2E_URL` are kept for each test database.
 
+Before any test runs, setup compares `clickbox.migrations` and `clickbox.backfills` with the current journal layout. These tables are shared by every run on the server, and an older build may have created them with fewer columns. On the Compose server setup drops an outdated table and prints one line naming it. The first apply recreates it. On an external server setup stops and shows both column lists. Set `CLICKBOX_E2E_RESET_JOURNAL=1` to drop the outdated tables there. Setup also drops test databases older than 24 hours from the Compose server, but never from an external one. Tests that assert journal columns use a private journal of their own.
+
+Every checkout of this repository shares one Compose container on port 18123. To run an isolated server, set a different project name and port in every shell that runs the tests, for example `COMPOSE_PROJECT_NAME=clickbox-e2e-mine CLICKBOX_E2E_PORT=18223`. Remove it afterwards with `docker compose -f e2e/compose.yaml down -v`. Set `CLICKBOX_E2E_IMAGE` to try another ClickHouse image. The Compose file defines the test accounts inline, which needs Compose 2.23.1 or later.
+
 SharedMergeTree only exists on ClickHouse Cloud. Unit and integration tests feed the Cloud metadata that ClickHouse documents through the same normalisation and compare it with chDB replay. To check a release against a real service, create a disposable development service and run the migration and backfill E2E files against it. The tests create and drop `cb_*` databases and write to `clickbox.migrations` and `clickbox.backfills`. They also create Memory tables, whose rows exist on one replica only, so use a service with a single replica. The other E2E files expect the Compose accounts, a local proxy or server-only fixtures. See [ClickHouse Cloud](../migrations.md#clickhouse-cloud) for the documented behaviour.
 
 ```sh
@@ -192,6 +196,26 @@ The workspace prepare script runs [build-tools.mjs](../../scripts/build-tools.mj
 The mapper and CLI use direct Effect imports, with only the Node filesystem and path layers. The build checks esbuild's dependency graph for broad imports and eager HTTP client loading. The driver, SQL server and optional mapper profiler are separate dynamic imports. Keep the CLI dist directory together. Native chDB and the WASM packages resolve their own assets at runtime.
 
 Run `nub run bench:memory` for the local fixture. For the same schema on a disposable server, set `CLICKBOX_URL` and run `nub run bench:memory --remote`. The remote database must already contain the example events table. The benchmark runs three fresh process pairs under plain Node, removing the workspace preload and compile cache settings. It verifies types, diagnostics, hover and completion before sampling. Ready time covers process startup, protocol initialization and mapper project opening, excluding the first query. Memory excludes VS Code, TypeScript itself and the external database. macOS uses Python 3 to read physical footprint via libproc. On Linux the script reports RSS via ps, which includes shared mappings. Compare results on the same platform.
+
+## Playground tests
+
+The [playground](../../site/README.md#schema-impact-previews) runs the analyzer and planner in the browser on chDB-WASM. Three layers check it.
+
+- **Engine constraints.** [engine.test.mjs](../../site/engine.test.mjs) pins how `chdb-wasm` 0.4.0 handles each schema statement the sandbox runs or only previews. An upgrade that changes this behaviour fails the test.
+- **CLI parity.** [impact.test.mjs](../../site/impact.test.mjs) applies each playground scenario to a temporary project and compares the browser results with `clickbox check --source desired --compare history --json` and `clickbox migrate generate --preview --json`. [inference.test.mjs](../../site/inference.test.mjs) keeps the existing inference checks.
+- **Browser scenarios.** `npm run test:browser` drives the built playground in Chromium at desktop and mobile sizes.
+
+Run `nub install --frozen-lockfile` and `nub run build:tools` at the root, then run the following in `site/`.
+
+```sh
+npm ci --workspaces=false
+npm run build:hosted
+npm test
+npx playwright install chromium
+npm run test:browser
+```
+
+These tests are not yet part of CI.
 
 ## Standalone SQL validation
 

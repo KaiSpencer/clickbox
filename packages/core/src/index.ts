@@ -1,4 +1,4 @@
-export { isSchemaReason } from "./embedded.ts";
+export { isSchemaReason, schemaReason } from "./reasons.ts";
 import { openEmbedded } from "./embedded.ts";
 import type { ClickHouseClient } from "@clickhouse/client";
 import * as Config from "effect/Config";

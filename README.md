@@ -26,7 +26,7 @@ Import `.sql` files directly. Clickbox infers parameters and result types withou
 
 Define your schema in native ClickHouse SQL. Adopt an existing database, generate migrations and preview changes before applying them.
 
-[Try a migration ↗](https://clickbox-dev.vercel.app/playground/?demo=migrations) · [Read the migration guide](https://clickbox-dev.vercel.app/docs/#migrations)
+[Try a migration ↗](https://clickbox-dev.vercel.app/playground/?demo=migrations) · [Preview schema impact ↗](https://clickbox-dev.vercel.app/playground/?demo=impact) · [Read the migration guide](https://clickbox-dev.vercel.app/docs/#migrations)
 
 ### Materialized views and backfills
 

@@ -177,11 +177,7 @@ const run = Effect.fn("Check.run")(function* (
     true,
     base === "live" ? names : undefined,
   );
-  if (!before) return;
-  report.impact = compare(base, before, candidate);
-  // A limitation that this change touches is a failed analysis, not a pass.
-  for (const message of report.impact.limitations)
-    report.add({ code: "CB3002", message });
+  if (before) report.assess(compare(base, before, candidate));
 });
 
 export const check = (args: string[]) =>

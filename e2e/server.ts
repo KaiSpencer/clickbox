@@ -4,8 +4,10 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { createClient } from "@clickhouse/client";
 import { Database } from "@clickbox/core";
 import { apply, Migrator } from "@clickbox/migrations";
+import { backfillTable, JournalName } from "@clickbox/migrations/journal";
 import { createMigration } from "@clickbox/migrations/source";
-import { run } from "./fixtures.ts";
+import { cli, run } from "./fixtures.ts";
+import { databaseName, serverUrl } from "./setup.ts";
 import { basename, dirname, join } from "node:path";
 
 export const connect = (url: string) =>
@@ -13,12 +15,12 @@ export const connect = (url: string) =>
     Effect.sync(() => createClient({ url })),
     (client) => Effect.promise(() => client.close()),
   );
+export { serverUrl };
+export const baseUrl = () => process.env.CLICKBOX_E2E_URL ?? serverUrl;
 export const database = Effect.gen(function* () {
-  const base = new URL(
-    process.env.CLICKBOX_E2E_URL ?? "http://default:clickbox@127.0.0.1:18123",
-  );
+  const base = new URL(baseUrl());
   const admin = yield* connect(base.href);
-  const name = "cb_" + crypto.randomUUID().replaceAll("-", "");
+  const name = databaseName();
   yield* Effect.acquireRelease(
     Effect.tryPromise(() =>
       admin.command({ query: "CREATE DATABASE " + name }),
@@ -44,16 +46,46 @@ export const serverTests = layer(
 const events = (columns: string) =>
   `CREATE TABLE events (id UInt32${columns}) ENGINE=MergeTree ORDER BY id`;
 
-export const emptyProject = Effect.gen(function* () {
+export type ProjectOptions = {
+  // Use a private journal instead of the shared clickbox.migrations table.
+  readonly privateJournal?: boolean;
+};
+
+export const emptyProjectWith = Effect.fn("Fixture.emptyProject")(function* (
+  options: ProjectOptions = {},
+) {
   const fs = yield* FileSystem.FileSystem;
   const dir = yield* fs.makeTempDirectoryScoped();
   const migrations = join(dir, "migrations");
-  const { url, db } = yield* database;
+  const { url, db: borrowed } = yield* database;
+  // cb_deployer can create and write tables in clickbox.*, so keep it there.
+  const journal = options.privateJournal
+    ? "clickbox.j_" + crypto.randomUUID().replaceAll("-", "")
+    : "clickbox.migrations";
+  const backfills = backfillTable(journal);
+  if (options.privateJournal) {
+    const admin = yield* connect(baseUrl());
+    yield* Effect.addFinalizer(() =>
+      Effect.promise(async () => {
+        for (const table of [journal, backfills])
+          await admin.command({
+            query: "DROP TABLE IF EXISTS " + table + " SYNC",
+          });
+      }),
+    );
+    // The CLI reads clickbox.config.ts from its working directory.
+    yield* fs.writeFileString(
+      join(dir, "clickbox.config.ts"),
+      `export default { journal: ${JSON.stringify(journal)} };\n`,
+    );
+  }
+  const db = Layer.merge(borrowed, Layer.succeed(JournalName)(journal));
   const exec = (args: string[], failure?: RegExp) =>
     run(
-      ["node", "../packages/cli/dist/index.js", ...args, migrations, "--json"],
+      ["node", cli, ...args, migrations, "--json"],
       url,
       failure,
+      options.privateJournal ? dir : undefined,
     ).pipe(Effect.map((result) => result && JSON.parse(result.stdout)));
   const command = (sql: string) =>
     Effect.flatMap(Database, (d) => d.command(sql)).pipe(Effect.provide(db));
@@ -80,12 +112,18 @@ export const emptyProject = Effect.gen(function* () {
     file,
     ddl,
     addMigration,
+    journal,
+    backfills,
   };
 });
+export const emptyProject = emptyProjectWith();
 
-export const fixture = Effect.gen(function* () {
-  const project = yield* emptyProject;
+export const fixtureWith = Effect.fn("Fixture.project")(function* (
+  options: ProjectOptions = {},
+) {
+  const project = yield* emptyProjectWith(options);
   const migration = yield* project.addMigration("initial", events(""));
   yield* apply(project.migrations).pipe(Effect.provide(project.db));
   return { ...project, migration };
 });
+export const fixture = fixtureWith();

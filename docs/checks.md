@@ -98,6 +98,10 @@ When the report looks right, [generate the migration](migrations.md#generate-a-m
 
 To see the same preview in your editor as you type, set the mapper's [`source` option](editor.md#preview-saved-schema-changes).
 
+### Try it in the playground
+
+The [playground](https://clickbox-dev.vercel.app/playground/?demo=impact) runs the same comparison and `migrate generate --preview` in the browser on chDB-WASM, which reports ClickHouse 26.5.1.1. Edit the saved schema SQL to see how each saved query, insert and materialized view changes, the generated migration with its risks or refusal, and the matching CLI report. These results are previews. Nothing runs against the sample rows until you apply. The in-browser tables use the Memory engine, so apply only runs statements that behave there as on MergeTree: adding a column without a default, lossless integer widening, creating, dropping or renaming tables, and creating or dropping views. Defaults, column renames and column drops stay preview only. The guided example widens `spans.duration_ms` to `UInt64` and repairs the affected insert and its TypeScript callers.
+
 ## Which files are checked
 
 Run the command once per project. Discovery starts at the nearest `tsconfig.json`.

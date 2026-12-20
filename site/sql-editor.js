@@ -3,6 +3,7 @@ import { defaultKeymap, history, historyKeymap } from "@codemirror/commands";
 import { autocompletion, acceptCompletion } from "@codemirror/autocomplete";
 import { sql } from "@codemirror/lang-sql";
 import { HighlightStyle, syntaxHighlighting } from "@codemirror/language";
+import { StateEffect, StateField } from "@codemirror/state";
 import { tags } from "@lezer/highlight";
 
 async function lookup(state, method, at) {
@@ -49,13 +50,53 @@ const hover = hoverTooltip(
   },
   { hoverTime: 180 },
 );
-window.createSqlEditor = (parent, doc, change, label = "Edit SQL") =>
+// Inline diagnostics from the worker, in editor (UTF-16) positions. An edit
+// clears them: the next analysis decides what is still wrong.
+const setDiagnostics = StateEffect.define();
+const diagnostics = StateField.define({
+  create: () => Decoration.none,
+  update(value, tr) {
+    for (const effect of tr.effects)
+      if (effect.is(setDiagnostics)) return effect.value;
+    return tr.docChanged ? Decoration.none : value;
+  },
+  provide: (field) => EditorView.decorations.from(field),
+});
+window.setEditorDiagnostics = (view, list) => {
+  const length = view.state.doc.length;
+  const marks = [];
+  for (const { from, to, message } of list) {
+    const start = Math.min(Math.max(from, 0), length);
+    let end = Math.min(Math.max(to, start), length);
+    // Mark at least one character so an empty span stays visible.
+    if (end === start)
+      end = Math.min(start + 1, length) > start ? start + 1 : start;
+    if (end === start) continue;
+    marks.push(
+      Decoration.mark({
+        class: "cm-diagnostic",
+        attributes: { title: message },
+      }).range(start, end),
+    );
+  }
+  view.dispatch({
+    effects: setDiagnostics.of(Decoration.set(marks, true)),
+  });
+};
+window.createSqlEditor = (
+  parent,
+  doc,
+  change,
+  label = "Edit SQL",
+  { plain = false } = {},
+) =>
   new EditorView({
     parent,
     doc,
     extensions: [
-      sql(),
+      plain ? [] : sql(),
       history(),
+      diagnostics,
       parent.id === "editor"
         ? EditorView.decorations.compute(["doc"], (state) => {
             const m = state.doc.toString().match(/\bAS\s+(\w+)/i);
@@ -74,13 +115,15 @@ window.createSqlEditor = (parent, doc, change, label = "Edit SQL") =>
           { tag: [tags.string, tags.number, tags.typeName], color: "#abe3b4" },
         ]),
       ),
-      autocompletion({ override: [complete], activateOnTypingDelay: 120 }),
+      plain
+        ? []
+        : autocompletion({ override: [complete], activateOnTypingDelay: 120 }),
       keymap.of([
         { key: "Tab", run: acceptCompletion },
         ...defaultKeymap,
         ...historyKeymap,
       ]),
-      hover,
+      plain ? [] : hover,
       EditorView.updateListener.of((update) => {
         if (update.docChanged) change();
       }),

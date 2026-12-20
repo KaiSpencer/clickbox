@@ -48,6 +48,12 @@ export class Report {
       range: span && sql !== undefined ? range(sql, span) : undefined,
     });
   }
+  // A limitation that the change touches is a failed analysis, not a pass.
+  assess(impact: NonNullable<Report["impact"]>) {
+    this.impact = impact;
+    for (const message of impact.limitations)
+      this.add({ code: "CB3002", message });
+  }
   get status() {
     return this.impact?.limitations.length ||
       this.diagnostics.some((d) => d.code.startsWith("CB3"))

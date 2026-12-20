@@ -9,6 +9,8 @@ import * as Migrator from "@clickbox/migrations";
 
 export const root = import.meta.dirname;
 export const migrations = join(root, "migrations");
+// Absolute, so callers can run the CLI from any working directory.
+export const cli = join(root, "../packages/cli/dist/index.js");
 export const check = [
   join(root, "../node_modules/.bin/tsrs"),
   "--runExternalCode",
@@ -19,11 +21,12 @@ export const check = [
 const execute = (
   [file, ...args]: readonly [string, ...string[]],
   url?: string,
+  cwd = root,
 ) =>
   Effect.tryPromise({
     try: (signal) =>
       promisify(execFile)(file, args, {
-        cwd: root,
+        cwd,
         signal,
         env: { ...process.env, CLICKBOX_URL: url },
       }),
@@ -39,8 +42,9 @@ export const run = Effect.fn("Fixture.run")(function* (
   command: readonly [string, ...string[]],
   url?: string,
   failure?: RegExp | readonly RegExp[],
+  cwd?: string,
 ) {
-  const result = yield* Effect.result(execute(command, url));
+  const result = yield* Effect.result(execute(command, url, cwd));
   if (result._tag === "Failure") {
     if (!failure) return yield* Effect.fail(result.failure);
     const output =
@@ -111,14 +115,7 @@ export const checkSql = Effect.fn("Fixture.checkSql")(function* (
 ) {
   const result = yield* Effect.result(
     execute(
-      [
-        process.execPath,
-        "../packages/cli/dist/index.js",
-        "check",
-        "--" + mode,
-        "--json",
-        ...args,
-      ],
+      [process.execPath, cli, "check", "--" + mode, "--json", ...args],
       url,
     ),
   );

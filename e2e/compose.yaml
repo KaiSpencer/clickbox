@@ -1,14 +1,16 @@
 name: clickbox-e2e
 services:
   clickhouse:
-    image: clickhouse/clickhouse-server:26.8@sha256:9205f6c71a82f334da021f0cabfd8cfab1bdb0e5c249d36dbfc6d99f3801bceb
+    image: ${CLICKBOX_E2E_IMAGE:-clickhouse/clickhouse-server:26.8@sha256:9205f6c71a82f334da021f0cabfd8cfab1bdb0e5c249d36dbfc6d99f3801bceb}
     environment:
       CLICKHOUSE_PASSWORD: clickbox
       CLICKHOUSE_DB: clickbox_test
-    volumes:
-      - ./reader.xml:/etc/clickhouse-server/users.d/clickbox-reader.xml:ro
+    # Inline config keeps the service hash independent of the checkout path.
+    configs:
+      - source: clickbox-reader
+        target: /etc/clickhouse-server/users.d/clickbox-reader.xml
     ports:
-      - "127.0.0.1:18123:8123"
+      - "127.0.0.1:${CLICKBOX_E2E_PORT:-18123}:8123"
     healthcheck:
       test:
         [
@@ -22,3 +24,27 @@ services:
       interval: 2s
       timeout: 3s
       retries: 40
+configs:
+  clickbox-reader:
+    content: |
+      <clickhouse>
+        <users>
+          <cb_reader>
+            <password>clickbox</password>
+            <networks><ip>::/0</ip></networks>
+            <profile>default</profile>
+            <quota>default</quota>
+            <grants><query>GRANT SELECT ON *.*</query></grants>
+          </cb_reader>
+          <cb_deployer>
+            <password>clickbox</password>
+            <networks><ip>::/0</ip></networks>
+            <profile>default</profile>
+            <quota>default</quota>
+            <grants>
+              <query>GRANT SELECT ON *.*</query>
+              <query>GRANT CREATE DATABASE, CREATE TABLE, INSERT ON clickbox.*</query>
+            </grants>
+          </cb_deployer>
+        </users>
+      </clickhouse>
