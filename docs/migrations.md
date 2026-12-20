@@ -108,6 +108,30 @@ export default defineConfig({
 
 Create a custom journal database first. The default journal database is created on first use. Schema, external contracts and backfill directories are siblings of the migrations directory.
 
+## ClickHouse Cloud
+
+Migrations, drift checks, adoption and backfills support ClickHouse Cloud. Write `ENGINE = MergeTree` as usual. Cloud stores such tables as SharedMergeTree and reports `SharedMergeTree('/clickhouse/tables/{uuid}/{shard}', '{replica}')`. ClickBox reads exactly these server-chosen arguments as the logical engine, for example `MergeTree` or `ReplacingMergeTree(ver)`, wherever it inspects live metadata. Adopted schema files and baselines keep the portable form, so one committed baseline works on Cloud and on a self-hosted server. Any other Keeper path or replica name still appears as drift or an unsupported engine. Migrations that name Shared or Replicated engines are still rejected.
+
+A Cloud service can route each request to a different replica.
+
+- Approval tokens bind to the UUID of the journal table, which every replica shares, and the current database. Before the first apply creates the journal, tokens fall back to the server UUID, so replan if a confirmation is reported as stale.
+- Journal and backfill pause reads use `select_sequential_consistency = 1`, so an acknowledged event is visible from any replica.
+- The single-writer rule still applies. Run one CLI process per target.
+
+To check a release against Cloud, create a disposable development service and run the migration and backfill end-to-end tests against it. The tests create and drop `cb_*` databases and write to `clickbox.migrations` and `clickbox.backfills`. They also create Memory tables, whose rows exist on one replica only, so use a service with a single replica.
+
+```sh
+nub run build:tools
+export CLICKBOX_E2E_URL='https://default:PASSWORD@HOST.clickhouse.cloud:8443'
+node_modules/.bin/vitest run --project e2e e2e/migrations.e2e.test.ts e2e/backfill.e2e.test.ts
+```
+
+## Long-running statements
+
+ClickBox never retries a statement whose response was lost. The CLI connection therefore waits for slow migrations and backfill batches. It allows an hour without any response bytes (`request_timeout=3600000`) and asks ClickHouse for a progress header every 10 seconds, which keeps the socket and most load balancers active while a statement runs. It accepts up to 1 MiB of these headers, several hours of progress. Query parameters in `CLICKBOX_URL` override the defaults, for example `?request_timeout=600000` or `?clickhouse_setting_http_headers_progress_interval_ms=5000` behind a proxy with a shorter idle timeout. The client logs a warning for each overridden value. Live analysis keeps the client's 30 second timeout and its own server-side limits.
+
+If the connection still drops, the attempt has an unknown outcome and blocks further runs. Check `system.query_log` for the attempt's query ID before continuing.
+
 ## Target design
 
 The remaining sections describe the intended product, including work beyond the current CLI. Keep the single-writer constraint until cross-process coordination is tested. Multiple statements have no atomicity or exactly-once guarantee.

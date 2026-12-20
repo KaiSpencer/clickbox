@@ -287,3 +287,110 @@ test.each([
   expect(resultType(type)).toBe(ts);
   expect(() => definition(type)).toThrow();
 });
+
+// ClickHouse 25.11+ ends a failed 200 response with this tagged block.
+const tag = "wcfixykxqupenzcj";
+const marker = "\r\n__exception__\r\n";
+const message =
+  "Code: 395. DB::Exception: boom: while executing 'FUNCTION throwIf()'. (FUNCTION_THROW_IF_VALUE_IS_NON_ZERO) (version 26.8.68.13 (official build))";
+const failure = Buffer.from(
+  marker +
+    tag +
+    "\r\n" +
+    message +
+    "\n" +
+    (message.length + 1) +
+    " " +
+    tag +
+    marker,
+);
+async function streamed(chunks: Buffer[], headers: Record<string, string>) {
+  const client = {
+    exec: async () => ({
+      stream: (async function* () {
+        yield* chunks;
+        // The server breaks the connection after the block.
+        throw Error("aborted");
+      })(),
+      response_headers: headers,
+    }),
+  } as unknown as ClickHouseClient;
+  const rows: unknown[] = [];
+  try {
+    for await (const r of query("SELECT 1", {}).stream(client, {}))
+      rows.push(r);
+  } catch (error) {
+    return { rows, error };
+  }
+  return { rows };
+}
+const tagged = { "x-clickhouse-exception-tag": tag };
+const rejected = {
+  _tag: "DatabaseRejected",
+  cause: expect.objectContaining({
+    code: "395",
+    type: "FUNCTION_THROW_IF_VALUE_IS_NON_ZERO",
+    message: expect.stringContaining("boom"),
+  }),
+};
+
+test("never decodes a tagged exception block, wherever the chunks split", async () => {
+  const payload = Buffer.concat([data, failure]);
+  for (let i = 0; i <= payload.length; i++) {
+    const result = await streamed(
+      [payload.subarray(0, i), payload.subarray(i)],
+      tagged,
+    );
+    expect(result).toEqual({
+      rows: [{ id: 2n ** 64n - 1n }],
+      error: expect.anything(),
+    });
+    expect(result.error).toMatchObject(rejected);
+  }
+  const bytewise = await streamed(
+    [...payload].map((b) => Buffer.from([b])),
+    tagged,
+  );
+  expect(bytewise.rows).toEqual([{ id: 2n ** 64n - 1n }]);
+  expect(bytewise.error).toMatchObject(rejected);
+});
+
+test("reports an exception that directly follows the header", async () => {
+  const result = await streamed([Buffer.concat([header, failure])], tagged);
+  expect(result.rows).toEqual([]);
+  expect(result.error).toMatchObject(rejected);
+});
+
+test("a truncated exception block still never reaches the decoder", async () => {
+  const cut = (end: number) =>
+    streamed([Buffer.concat([data, failure.subarray(0, end)])], tagged);
+  const partial = await cut(-20);
+  expect(partial.rows).toEqual([{ id: 2n ** 64n - 1n }]);
+  expect(partial.error).toMatchObject(rejected);
+  const opening = await cut(marker.length + tag.length + 2);
+  expect(opening.rows).toEqual([{ id: 2n ** 64n - 1n }]);
+  expect(opening.error).toMatchObject({ _tag: "TransportError" });
+});
+
+test("String values resembling the block decode as data", async () => {
+  const text = (value: string) =>
+    Buffer.concat([Buffer.from([value.length]), Buffer.from(value)]);
+  const values = [marker + tag.slice(0, 5), marker + "x".repeat(16), "\r"];
+  const payload = Buffer.concat([
+    Buffer.from("\x01\x01s\x06String"),
+    ...values.map(text),
+  ]);
+  const expected = values.map((s) => ({ s }));
+  // Without the 25.11+ tag a marker match would be unsound, so nothing changes.
+  const plain = await streamed([payload, failure], {});
+  expect(plain.rows.slice(0, 3)).toEqual(expected);
+  expect(plain.error).toBeDefined();
+  for (let i = 0; i <= payload.length; i++) {
+    const split = await streamed(
+      [payload.subarray(0, i), payload.subarray(i), failure],
+      tagged,
+    );
+    expect(split.rows).toEqual(expected);
+    expect(split.error).toMatchObject(rejected);
+  }
+});

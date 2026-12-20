@@ -12,7 +12,7 @@ import {
   reconstruct,
 } from "./schema.ts";
 import { load, projectId, createMigration } from "./source.ts";
-import { MigrationJournal } from "./journal.ts";
+import { MigrationJournal, targetIdentity } from "./journal.ts";
 import { plan } from "./plan.ts";
 import { verifiedChanges, parseChanges, type Options } from "./generate.ts";
 
@@ -80,9 +80,7 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
     { ...options, preview: true },
     root,
   );
-  const identity = yield* db.rows(
-    "SELECT serverUUID() AS server,currentDatabase() AS db",
-  );
+  const identity = yield* targetIdentity(id);
   const token = hash([
     action,
     identity,
@@ -199,12 +197,11 @@ export const rebase = Effect.fn("Migration.rebase")(function* (
       name,
       "Reordered history does not match schema/. Reconcile the branch changes first.",
     );
-  const db = yield* Database;
   const token = hash([
     id,
     name,
     all.map((s) => s.digest),
-    yield* db.rows("SELECT serverUUID(),currentDatabase()"),
+    yield* targetIdentity(id),
   ]).slice(0, 20);
   if (!confirm) return { confirmation: token, path: name };
   if (confirm !== token)

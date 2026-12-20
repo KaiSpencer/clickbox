@@ -6,6 +6,7 @@ import { createClient, type WarnLogParams } from "@clickhouse/client";
 import { Deferred, Effect, Fiber, Stream } from "effect";
 import { ClickHouse } from "clickbox/effect";
 import { query } from "clickbox";
+import { connect } from "./server.ts";
 
 it.live(
   "interrupting an Effect stream closes the HTTP response after the first row",
@@ -75,4 +76,41 @@ it.live(
         Effect.timeout("2 seconds"),
       );
     }),
+);
+
+it.live("a mid-stream server error yields only genuine rows", () =>
+  Effect.gen(function* () {
+    const client = yield* connect(
+      process.env.CLICKBOX_E2E_URL ?? "http://default:clickbox@127.0.0.1:18123",
+    );
+    // Only 25.11+ tags the exception block. Older servers stay unchanged.
+    const [probe] = yield* Effect.promise(() =>
+      client
+        .query({
+          query:
+            "SELECT toUInt32(splitByChar('.', version())[1]) * 100 + toUInt32(splitByChar('.', version())[2]) >= 2511 AS tagged",
+          format: "JSONEachRow",
+        })
+        .then((r) => r.json<{ tagged: number }>()),
+    );
+    if (!probe?.tagged) return;
+    let rows = 0;
+    const error = yield* Effect.tryPromise(async () => {
+      for await (const row of query(
+        "SELECT throwIf(number = 3000000, 'boom') AS x FROM system.numbers LIMIT 6000000",
+        {},
+      ).stream(client, {})) {
+        if (row.x !== 0) throw Error("Decoded a row from the exception block");
+        rows++;
+      }
+    }).pipe(Effect.flip);
+    expect(error.cause).toMatchObject({
+      _tag: "DatabaseRejected",
+      cause: expect.objectContaining({
+        code: "395",
+        message: expect.stringContaining("boom"),
+      }),
+    });
+    expect(rows).toBeLessThanOrEqual(3000000);
+  }),
 );

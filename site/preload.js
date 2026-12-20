@@ -1,7 +1,18 @@
 import { runtimeFile, runtimeFiles } from "./runtime-cache.js";
 
+// Phones and tablets would download about 35 MB they may never use. Only
+// Chromium has navigator.connection, and iPadOS reports a Mac user agent.
+function mobile() {
+  return (
+    navigator.userAgentData?.mobile ||
+    /Android|iPhone|iPad|iPod|Mobile/.test(navigator.userAgent) ||
+    (navigator.maxTouchPoints > 1 && /Macintosh/.test(navigator.userAgent)) ||
+    matchMedia("(pointer: coarse)").matches
+  );
+}
+
 function warmPlayground() {
-  if (document.visibilityState !== "visible") return;
+  if (document.visibilityState !== "visible" || mobile()) return;
   const connection = navigator.connection;
   if (
     connection?.saveData ||

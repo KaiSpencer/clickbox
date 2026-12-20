@@ -1,6 +1,7 @@
 import { Effect } from "effect";
 import { expect } from "@effect/vitest";
 import { join } from "node:path";
+import { JournalName, targetIdentity } from "@clickbox/migrations/journal";
 import { emptyProject, serverTests, fixture } from "./server.ts";
 
 serverTests("Migration CLI", (it) => {
@@ -173,6 +174,41 @@ serverTests("Migration CLI", (it) => {
         yield* command("ALTER TABLE events DROP COLUMN extra");
         yield* exec(["migrate", "resolve", attempt!.id]);
         expect((yield* exec(["migrate", "apply"])).applied).toEqual([]);
+      }),
+  );
+  it.effect(
+    "binds approvals to the replicated journal table and falls back to the server",
+    () =>
+      Effect.gen(function* () {
+        const { db, rows, command } = yield* fixture;
+        const value = (sql: string) =>
+          rows(sql).pipe(Effect.map((r) => Object.values(r[0]!)[0]));
+        const server = yield* value("SELECT toString(serverUUID())");
+        const database = yield* value("SELECT currentDatabase()");
+        const identity = (project?: string, journal = "clickbox.migrations") =>
+          targetIdentity(project).pipe(
+            Effect.provideService(JournalName, journal),
+            Effect.provide(db),
+          );
+        expect(yield* identity(crypto.randomUUID())).toEqual({
+          target: yield* value(
+            "SELECT toString(uuid) FROM system.tables WHERE database='clickbox' AND name='migrations'",
+          ),
+          db: database,
+        });
+        expect(
+          yield* identity(crypto.randomUUID(), "clickbox.absent_journal"),
+        ).toEqual({ target: server, db: database });
+        // Legacy projects keep their journal in the current database.
+        expect((yield* identity()).target).toBe(server);
+        yield* command(
+          "CREATE TABLE _clickbox_migrations (path String) ENGINE=MergeTree ORDER BY path",
+        );
+        const legacy = yield* value(
+          "SELECT toString(uuid) FROM system.tables WHERE database=currentDatabase() AND name='_clickbox_migrations'",
+        );
+        expect(legacy).not.toBe(server);
+        expect(yield* identity()).toEqual({ target: legacy, db: database });
       }),
   );
   it.effect(

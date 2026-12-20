@@ -126,7 +126,9 @@ export class Database extends Context.Service<Database, DatabaseShape>()(
         const { connect } = yield* Effect.tryPromise(() => import("./http.ts"));
         const client = yield* Effect.acquireRelease(
           Effect.try({
-            try: () => connect(Redacted.value(url), quiet),
+            // Analysis keeps the client defaults. Its limits stay server-side.
+            try: () =>
+              connect(Redacted.value(url), quiet, joinUseNulls === undefined),
             catch: (cause) =>
               new DatabaseError({ operation: "connect", cause }),
           }),

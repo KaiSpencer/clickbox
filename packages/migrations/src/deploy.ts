@@ -1,4 +1,3 @@
-import { Database } from "@clickbox/core";
 import * as Effect from "effect/Effect";
 import {
   drift,
@@ -10,7 +9,7 @@ import {
 } from "./schema.ts";
 import { approval } from "./generate.ts";
 import { load, projectId, type MigrationSteps } from "./source.ts";
-import { MigrationJournal } from "./journal.ts";
+import { MigrationJournal, targetIdentity } from "./journal.ts";
 import { plan, UnresolvedAttempt } from "./plan.ts";
 import * as Result from "effect/Result";
 
@@ -58,10 +57,7 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
   }
   if (pending.length) yield* reconstruct(steps, undefined, root);
   if (!risky.length) return undefined;
-  const db = yield* Database;
-  const identity = yield* db.rows(
-    "SELECT serverUUID() AS server, currentDatabase() AS db",
-  );
+  const identity = yield* targetIdentity(project);
   return approval(project ?? "legacy", pending, hash([identity, expected]));
 });
 

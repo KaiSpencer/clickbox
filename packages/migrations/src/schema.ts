@@ -55,10 +55,10 @@ export const inspectSchema = Effect.fn("Schema.inspect")(function* (
         row.name,
         "Missing definition. Verify metadata privileges.",
       );
-    const sql = yield* portable(row.sql, row.database);
+    const { sql, engine } = yield* portable(row.sql, row.database, row.engine);
     result.push({
       name: row.name,
-      engine: row.engine,
+      engine,
       sql: sql.replace(
         /, auto_statistics_types = '', default_compression_codec = 'LZ4';$/,
         ";",
