@@ -125,13 +125,14 @@ writeFileSync(
 );
 mkdirSync(out + "playground", { recursive: true });
 const examples = [
-  "queries/get_events",
+  "queries/get_events_alias",
   "queries/ranked-events",
   "queries/event_summary",
   "queries/by_id",
   "commands/insert-event",
 ].map((file) => read("../e2e/" + file + ".sql").trim());
-examples.push(examples[0].replace("id, name", "id, display_name"));
+examples[0] = examples[0].replace("AS label", "AS label, workspace_id");
+examples.push(examples[0].replace("name AS label", "display_name"));
 writeFileSync(
   out + "playground/index.html",
   read("dist/playground/index.html")

@@ -42,11 +42,30 @@ try {
   await page.goto(base + "/playground/");
   await page.waitForSelector("#results td");
   assert.equal(await page.locator("#results tr").count(), 5);
-  const table = (name) =>
-    page
-      .locator("#tables")
-      .getByRole("button", { name: new RegExp("^" + name) })
-      .click();
+  assert.match(await page.innerText("#results th.highlight"), /label.*string/s);
+  assert.match(await page.innerText("#importCode"), /workspaceId: 7n/);
+  const edit = async (selector, text) => {
+    await page.locator(selector + " .cm-content").click();
+    await page.keyboard.press("ControlOrMeta+a");
+    await page.keyboard.insertText(text);
+  };
+  await edit("#editor", "SELECT name AS title FROM events");
+  await page.locator("#types").filter({ hasText: "title: string" }).waitFor();
+  await page.click("#run");
+  assert.match(await page.innerText("#results th.highlight"), /title.*string/s);
+  await page.click("#restore");
+  await page.waitForSelector("#results td");
+  await page.click("[data-output=contents]");
+  assert.equal(await page.locator("#contents tr").count(), 7);
+  await page.fill("#params input", "42");
+  assert.match(await page.innerText("#importCode"), /workspaceId: 42n/);
+  await page.click("#run");
+  await page.getByText("1 row", { exact: true }).waitFor();
+  const table = async (name) =>
+    page.selectOption(
+      (await page.isVisible("#target")) ? "#target" : "#tables",
+      name,
+    );
   await table("spans");
   await page.waitForSelector("#results td");
   assert.match(await page.innerText("#results"), /worker/);
@@ -75,17 +94,13 @@ try {
     .locator("#log")
     .filter({ hasText: "ADD COLUMN country String" })
     .waitFor();
-  const edit = async (selector, text) => {
-    await page.locator(selector + " .cm-content").click();
-    await page.keyboard.press("ControlOrMeta+a");
-    await page.keyboard.insertText(text);
-  };
   await edit(
     "#schema",
     "CREATE TABLE events (id UInt64, workspace_id UInt64, display_name String, country String);",
   );
   await page.click("#generate");
   await page.click("#apply");
+  await page.waitForSelector("#changedRows td");
   await page.locator("#check").filter({ hasText: "query failed" }).waitFor();
   await page.click("[data-view=query]");
   await page.waitForSelector("#types.error");

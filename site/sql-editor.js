@@ -1,4 +1,4 @@
-import { EditorView, hoverTooltip, keymap } from "@codemirror/view";
+import { Decoration, EditorView, hoverTooltip, keymap } from "@codemirror/view";
 import { defaultKeymap, history, historyKeymap } from "@codemirror/commands";
 import { autocompletion, acceptCompletion } from "@codemirror/autocomplete";
 import { sql } from "@codemirror/lang-sql";
@@ -56,6 +56,16 @@ window.createSqlEditor = (parent, doc, change, label = "Edit SQL") =>
     extensions: [
       sql(),
       history(),
+      parent.id === "editor"
+        ? EditorView.decorations.compute(["doc"], (state) => {
+            const m = state.doc.toString().match(/\bAS\s+(\w+)/i);
+            if (!m) return Decoration.none;
+            const end = m.index + m[0].length;
+            return Decoration.set([
+              Decoration.mark({ class: "alias" }).range(end - m[1].length, end),
+            ]);
+          })
+        : [],
       EditorView.lineWrapping,
       EditorView.contentAttributes.of({ "aria-label": label }),
       syntaxHighlighting(

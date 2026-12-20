@@ -14,7 +14,9 @@ let tables = new Map(),
   ready = false,
   history = [];
 const drafts = new Map([["events", examples[0]]]);
-let queryTable = "events";
+let originalQuery = examples[0];
+let queryTable = "events",
+  inferred;
 const editor = window.createSqlEditor($("editor"), examples[0], () => {
   drafts.set(queryTable, sql());
   $("examples").selectedIndex =
@@ -25,6 +27,10 @@ const editor = window.createSqlEditor($("editor"), examples[0], () => {
   $("results").replaceChildren();
   $("count").textContent = "";
   $("types").textContent = "Checking…";
+  $("importCode").textContent = "";
+  $("typeStatus").textContent = "Checking…";
+  $("tip").textContent = "Run the query to refresh the results after editing.";
+  $("restore").disabled = sql() === originalQuery;
   debounce = setTimeout(() => check(), 240);
 });
 const sql = () => editor.state.doc.toString();
@@ -42,10 +48,11 @@ function paint(target, text) {
   node.classList.remove("error");
   node.replaceChildren();
   for (const token of text.split(
-    /(\b(?:type|ALTER|TABLE|ADD|COLUMN|RENAME|TO|INSERT|INTO|SELECT|FROM|WHERE|AND|bigint|string|number|boolean|UInt64|String|Bool|Date|readonly)\b)/g,
+    /(\b(?:type|import|from|const|await|declare|ALTER|TABLE|ADD|COLUMN|RENAME|TO|INSERT|INTO|SELECT|FROM|WHERE|AND|bigint|string|number|boolean|UInt64|String|Bool|Date|readonly)\b)/g,
   )) {
     const span = el("span", token);
-    if (/^(?:type|[A-Z]+)$/.test(token)) span.className = "kw";
+    if (/^(?:type|import|from|const|await|declare|[A-Z]+)$/.test(token))
+      span.className = "kw";
     else if (/^(?:[a-z]+|UInt64|String|Bool|Date)$/.test(token))
       span.className = "ty";
     node.append(span);
@@ -55,52 +62,110 @@ function error(target, message) {
   $(target).textContent = message;
   $(target).classList.add("error");
 }
-function grid(id, data, keys) {
+function grid(id, data, keys, types = new Map(), highlight) {
   const table = el("table", "");
   const head = table.createTHead().insertRow();
-  for (const key of keys) head.append(el("th", key));
+  for (const key of keys) {
+    const th = el("th", key);
+    if (types.has(key)) th.append(el("small", types.get(key)));
+    if (key === highlight) th.className = "highlight";
+    head.append(th);
+  }
   for (const row of data) {
     const tr = table.insertRow();
-    for (const key of keys) tr.insertCell().textContent = row[key] ?? "NULL";
+    for (const key of keys) {
+      const td = tr.insertCell();
+      td.textContent = row[key] ?? "NULL";
+      if (key === highlight) td.className = "highlight";
+    }
   }
   $(id).replaceChildren(table);
 }
+function output(id) {
+  for (const b of document.querySelectorAll("[data-output]")) {
+    const on = b.dataset.output === id;
+    b.setAttribute("aria-pressed", on);
+    $(b.dataset.output).hidden = !on;
+  }
+  $("count").hidden = id !== "results";
+}
+for (const b of document.querySelectorAll("[data-output]"))
+  b.onclick = () => output(b.dataset.output);
 function select(name) {
   selected = name;
-  $("tables").replaceChildren();
-  for (const t of tables.values()) {
-    const b = el("button", t.name);
-    b.prepend($("tableIcon").content.cloneNode(true));
-    b.append(el("small", t.total + (t.total === 1 ? " row" : " rows")));
-    b.setAttribute("aria-pressed", t.name === name);
-    b.onclick = () => {
-      select(t.name);
-      if (!$("query").hidden) {
-        queryTable = t.name;
-        const query = drafts.get(t.name) ?? "SELECT *\nFROM " + t.name;
-        replace(editor, query);
-        clearTimeout(debounce);
-        $("params").replaceChildren();
-        check(true);
-      }
-    };
-    $("tables").append(b);
-    if (t.name !== name) continue;
-    for (const [key, type] of t.columns) {
-      const line = el("div", key);
-      line.className = "field";
-      line.append(el("span", type));
-      $("tables").append(line);
-    }
-    $("caption").textContent =
-      name + (t.total > 50 ? " · First 50 rows" : " · Preview");
-    grid(
-      "contents",
-      t.data,
-      t.columns.map((c) => c[0]),
-    );
+  for (const id of ["tables", "target"]) {
+    $(id).replaceChildren(...[...tables.keys()].map((k) => new Option(k, k)));
+    $(id).value = id === "tables" ? queryTable : name;
   }
+  const t = tables.get(queryTable);
+  $("fields").replaceChildren();
+  for (const [key, type] of t.columns) {
+    const field = el("span", key + " ");
+    field.append(el("em", type));
+    $("fields").append(field);
+  }
+  $("sourceCount").textContent = t.total > 50 ? "50 of " + t.total : t.total;
+  grid(
+    "contents",
+    t.data,
+    t.columns.map((c) => c[0]),
+    new Map(t.columns),
+  );
   if (!$("migration").hidden) openSchema();
+}
+$("target").onchange = () => select($("target").value);
+$("tables").onchange = () => {
+  queryTable = $("tables").value;
+  select(queryTable);
+  originalQuery =
+    queryTable === "events" ? examples[0] : "SELECT *\nFROM " + queryTable;
+  replace(editor, drafts.get(queryTable) ?? originalQuery);
+  clearTimeout(debounce);
+  $("params").replaceChildren();
+  check(true);
+};
+function renderImport() {
+  const vals = values(),
+    args = [];
+  let variable = false;
+  for (const [name, type] of inferred.paramTypes) {
+    const value = vals[name];
+    let literal;
+    if (type === "string") literal = JSON.stringify(value);
+    else if (type === "bigint" && /^-?\d+$/.test(value))
+      literal = BigInt(value) + "n";
+    else if (
+      type === "number" &&
+      value.trim() &&
+      Number.isFinite(Number(value))
+    )
+      literal = String(Number(value));
+    else if (type === "boolean" && /^(true|false)$/.test(value))
+      literal = value;
+    else variable = true;
+    args.push("  " + name + ": " + literal);
+  }
+  const params = variable
+    ? "params"
+    : args.length
+      ? "{\n" + args.join(",\n") + "\n}"
+      : "{}";
+  const call =
+    inferred.kind === "command"
+      ? "await query.execute(client, " + params + ");"
+      : inferred.kind === "insert"
+        ? "await query.insert(client, rows);"
+        : "const rows = await query.run(client, " + params + ");";
+  paint(
+    "importCode",
+    'import query from "./query.sql";\n\n' +
+      (variable
+        ? "declare const params: Params;\n"
+        : inferred.kind === "insert"
+          ? "declare const rows: Row[];\n"
+          : "") +
+      call,
+  );
 }
 async function send(payload) {
   try {
@@ -115,23 +180,28 @@ async function check(auto = false) {
   $("run").disabled = true;
   const info = await send({ sql: sql() });
   if (id !== revision) return;
+  const source = [...sql().matchAll(/\b(?:from|into)\s+(\w+)/gi)]
+    .map((m) => m[1])
+    .find((k) => tables.has(k));
+  if (source && source !== queryTable) {
+    queryTable = source;
+    drafts.set(source, sql());
+    if (!$("query").hidden) select(source);
+  }
   const previous = values();
+  inferred = info;
+  $("typeStatus").textContent = info.error
+    ? "Check failed"
+    : "✓ Types inferred";
   if (info.error) {
+    $("importCode").textContent = "";
+    $("results").replaceChildren();
     error("types", info.error);
     $("count").textContent = "Check failed";
     $("params").replaceChildren();
     return;
   }
-  const signature = (name, fields) =>
-    "type " +
-    name +
-    " = {\n" +
-    fields
-      .replace(/; /g, ";\n")
-      .split("\n")
-      .map((line) => "  " + line)
-      .join("\n") +
-    "\n}";
+  const signature = (name, fields) => "type " + name + " = { " + fields + " }";
   paint(
     "types",
     [
@@ -139,7 +209,7 @@ async function check(auto = false) {
       info.row && signature("Row", info.row),
     ]
       .filter(Boolean)
-      .join("\n\n"),
+      .join("\n"),
   );
   $("params").replaceChildren();
   for (const [name, type] of info.types) {
@@ -154,12 +224,14 @@ async function check(auto = false) {
           ? defaults[name]
           : "");
     input.oninput = () => {
+      if (inferred?.paramTypes) renderImport();
       $("results").replaceChildren();
       $("count").textContent = "Run to update results";
     };
     label.append(input);
     $("params").append(label);
   }
+  renderImport();
   $("run").disabled = info.kind === "insert";
 
   $("runLabel").textContent =
@@ -174,10 +246,12 @@ async function execute() {
   if ($("run").disabled) return;
   const id = ++revision;
   $("run").disabled = true;
+  output("results");
   $("count").textContent = "Running…";
   const r = await send({ action: "run", sql: sql(), bindings: values() });
   if (r.updated) {
     tables = r.tables;
+    queryTable = r.updated;
     select(r.updated);
   }
   if (revision !== id) return;
@@ -191,17 +265,30 @@ async function execute() {
   $("count").textContent = r.updated
     ? "1 row inserted"
     : r.data.length + " " + (r.data.length === 1 ? "row" : "rows");
-  if (r.data.length) grid("results", r.data, Object.keys(r.data[0]));
+  if (r.data.length)
+    grid(
+      "results",
+      r.data,
+      [...inferred.columns.keys()],
+      inferred.rowTypes,
+      sql().match(/\bAS\s+(\w+)/i)?.[1],
+    );
   else
     $("results").replaceChildren(
       el(
         "pre",
         $("runLabel").textContent === "Insert row"
-          ? "Row inserted. Inspect the table preview."
+          ? "Row inserted. Open Source rows to inspect the table."
           : "No matching rows.",
       ),
     );
 }
+$("restore").onclick = () => {
+  replace(editor, originalQuery);
+  clearTimeout(debounce);
+  $("params").replaceChildren();
+  check(true);
+};
 $("run").onclick = execute;
 document.onkeydown = (e) => {
   if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && !$("query").hidden) {
@@ -212,13 +299,20 @@ document.onkeydown = (e) => {
 $("examples").onchange = () => {
   const index = $("examples").selectedIndex;
   queryTable = index === 3 ? "boundaries" : "events";
-  editor.dispatch({
-    changes: { from: 0, to: editor.state.doc.length, insert: examples[index] },
-  });
+  originalQuery = examples[index];
+  replace(editor, originalQuery);
   clearTimeout(debounce);
   $("params").replaceChildren();
   if (ready) {
-    select(index === 3 ? "boundaries" : "events");
+    $("tip").textContent = [
+      "Rename label in the SQL and watch the row type change.",
+      "Change workspaceId to count events for another workspace.",
+      "Join events with boundaries and inspect the inferred row.",
+      "Try 9007199254740993 to see how bigint preserves the ID.",
+      "Set the values, insert a row, then check Source rows.",
+      "Use this after renaming name to display_name.",
+    ][index];
+    select(queryTable);
     check(true);
   }
 };
@@ -256,6 +350,7 @@ function openSchema() {
     " (\n  " +
     t.columns.map((c) => c.join(" ")).join(",\n  ") +
     "\n);";
+  $("changed").hidden = true;
   $("filename").textContent = "schema/" + selected + ".sql";
   schemaEditor?.destroy();
   schemaEditor = window.createSqlEditor(
@@ -331,6 +426,16 @@ $("apply").onclick = async () => {
     .reverse()
     .join("\n");
   select(input.table);
+  const t = tables.get(input.table);
+  $("changedTitle").textContent = input.table + " after migration";
+  $("changed").hidden = false;
+  grid(
+    "changedRows",
+    t.data,
+    t.columns.map((c) => c[0]),
+    new Map(t.columns),
+    result.sql.match(/(?:ADD COLUMN|TO) (\w+)/)?.[1],
+  );
   $("results").replaceChildren();
   $("count").textContent = "";
   const diagnostic = await send({ sql: sql() });
@@ -391,6 +496,7 @@ $("batch").onclick = async () => {
   }
   tables = result.tables;
   completed = result.checkpoint;
+  $("meter").value = completed;
   const table = tables.get("event_history");
   select(table.name);
   grid(

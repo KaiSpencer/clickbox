@@ -46,6 +46,10 @@ async function infer(sql, code) {
     params: fields(result.params),
     types: result.params,
     columns: result.row,
+    rowTypes: new Map([...result.row].map(([name, t]) => [name, typeOf(t)])),
+    paramTypes: new Map(
+      [...result.params].map(([name, t]) => [name, typeOf(t)]),
+    ),
     kind: result.kind,
     text: result.text,
   };

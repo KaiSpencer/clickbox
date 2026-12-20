@@ -8,27 +8,29 @@
     ><button id="reset">@icon(rotate-ccw) Reset</button>
   </header>
   <main>
-    <aside>
-      <h2>@icon(database) Tables <small>Choose a table</small></h2>
-      <div id="tables">Preparing sample tables…</div>
-      <div id="preview">
-        <h3 id="caption">Table preview</h3>
-        <div id="contents" class="scroll"></div>
-      </div>
-    </aside>
     <section>
-      <nav>
+      <nav aria-label="Playground chapters">
         <button data-view="query" aria-pressed="true">
-          @icon(square-terminal) Query</button
-        ><button data-view="migration">@icon(layers) Migrations</button
-        ><button data-view="backfill">@icon(history) Backfill</button>
+          <i>01</i><span>Import a query<small>SQL to typed rows</small></span>
+        </button>
+        <button data-view="migration" aria-pressed="false">
+          <i>02</i
+          ><span>Change a table<small>Generate a migration</small></span>
+        </button>
+        <button data-view="backfill" aria-pressed="false">
+          <i>03</i
+          ><span>Backfill history<small>Copy rows in batches</small></span>
+        </button>
       </nav>
       <div id="query">
-        <p class="intro">
-          Edit the SQL or pick an example. Change a parameter and run the query
-          to see matching rows.
-        </p>
         <div class="toolbar">
+          <div>
+            <h1>Typed query results</h1>
+            <p id="tip">
+              Rename <code>label</code> in the SQL and watch the row type
+              change.
+            </p>
+          </div>
           <select id="examples" aria-label="Query examples">
             <option>Typed query</option>
             <option>Grouped counts</option>
@@ -36,27 +38,50 @@
             <option>Exact UInt64 values</option>
             <option>Insert a row</option>
             <option>Renamed column</option>
-            <option disabled>Custom query</option></select
-          ><button class="primary" id="run" disabled>
-            @icon(play) <span id="runLabel">Run query</span>
-          </button>
+            <option disabled>Custom query</option>
+          </select>
         </div>
         <div class="panes">
           <div>
             <h3>
-              @icon(file-code) query.sql <small>@icon(pencil) Editable</small>
+              @icon(file-code) query.sql
+              <button id="restore" disabled>
+                @icon(rotate-ccw) Restore SQL
+              </button>
             </h3>
+            <div class="schemaBar">
+              @icon(database)<select
+                id="tables"
+                aria-label="Query table"
+              ></select>
+              <div id="fields"></div>
+            </div>
             <div id="editor"></div>
           </div>
           <div>
-            <h3><b>TS</b> Inferred types</h3>
-            <pre id="types">Waiting for ClickHouse…</pre>
+            <h3>
+              <b>TS</b> app.ts <small id="typeStatus">Inferred types</small>
+            </h3>
+            <pre id="importCode"></pre>
+            <pre id="types">Checking the query…</pre>
+          </div>
+          <div class="controls">
+            <div id="params"></div>
+            <button class="primary" id="run" disabled>
+              @icon(play)<span id="runLabel">Run query</span>
+            </button>
           </div>
         </div>
-        <div id="params"></div>
         <div class="result">
-          <h2>@icon(table-2) Results <small id="count"></small></h2>
+          <div class="tabs">
+            <button data-output="results" aria-pressed="true">Results</button>
+            <button data-output="contents" aria-pressed="false">
+              Source rows <span id="sourceCount"></span>
+            </button>
+            <small id="count" role="status"></small>
+          </div>
           <div class="scroll" id="results"></div>
+          <div class="scroll" id="contents" hidden></div>
         </div>
       </div>
       <div id="migration" hidden>
@@ -65,7 +90,8 @@
           a migration to review the change before applying it.
         </p>
         <div class="toolbar">
-          <button id="suggest" disabled>@icon(plus) Try adding country</button
+          <select id="target" aria-label="Table to change"></select
+          ><button id="suggest" disabled>@icon(plus) Try adding country</button
           ><button class="primary" id="generate" disabled>
             @icon(file-code) Generate migration
           </button>
@@ -88,6 +114,10 @@ Your ALTER TABLE statement will appear here.</pre>
           </div>
         </div>
         <div id="check" role="status"></div>
+        <div class="result" id="changed" hidden>
+          <h2 id="changedTitle"></h2>
+          <div id="changedRows" class="scroll"></div>
+        </div>
         <div class="result">
           <h2>@icon(history) Migration history</h2>
           <div id="log">No migrations applied yet.</div>
@@ -125,6 +155,12 @@ Run the backfill to see the commands and progress here.</pre>
             @icon(table-2) event_history
             <small id="progress">0 of 2 batches</small>
           </h2>
+          <progress
+            id="meter"
+            value="0"
+            max="2"
+            aria-label="Batches completed"
+          ></progress>
           <div id="copied" class="scroll">
             <pre>Rows will appear here after the first batch.</pre>
           </div>
@@ -135,7 +171,7 @@ Run the backfill to see the commands and progress here.</pre>
       </p>
     </section>
   </main>
-  <template id="tableIcon">@icon(table-2)</template>
+
   <script>
     window.examples = /* examples */ [];
     /* bridge */
