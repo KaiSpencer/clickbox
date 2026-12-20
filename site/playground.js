@@ -31,13 +31,7 @@ const editor = window.createSqlEditor($("editor"), examples[0], () => {
   drafts.set(activeExample ?? queryTable, sql());
   clearTimeout(debounce);
   revision++;
-  $("run").disabled = true;
-  $("results").replaceChildren();
-  $("count").textContent = "";
-  clearHints();
-  $("types").textContent = "Checking…";
-  $("importCode").textContent = "";
-  $("typeStatus").textContent = "Checking…";
+  checking();
   $("tip").textContent = "Run the query to refresh the results after editing.";
   $("restore").disabled = sql() === originalQuery;
   debounce = setTimeout(() => check(), 240);
@@ -134,7 +128,6 @@ $("tables").onchange = () => {
   );
   replace(editor, drafts.get(activeExample ?? queryTable) ?? originalQuery);
   clearTimeout(debounce);
-  $("params").replaceChildren();
   check(true);
 };
 const tooltip = $("typeHint");
@@ -222,9 +215,39 @@ async function send(payload) {
     return { error: e.message };
   }
 }
+function pendingResults() {
+  const results = $("results");
+  if (results.ariaBusy === "true") return;
+  const height = results.getBoundingClientRect().height;
+  results.style.minHeight = height ? height + "px" : "";
+  results.classList.remove("error");
+  results.replaceChildren();
+  results.ariaBusy = "true";
+}
+function idleResults(message) {
+  const results = $("results");
+  results.ariaBusy = "false";
+  results.classList.remove("error");
+  results.replaceChildren(el("p", message));
+  $("count").textContent = "";
+}
+function setPreviewBusy(busy) {
+  for (const id of ["importCode", "types", "params"]) {
+    $(id).inert = busy;
+    $(id).ariaBusy = String(busy);
+  }
+}
+function checking() {
+  clearHints();
+  $("run").disabled = true;
+  $("typeStatus").textContent = "Checking…";
+  $("count").textContent = "Checking…";
+  setPreviewBusy(true);
+  pendingResults();
+}
 async function check(auto = false, sample) {
   const id = ++revision;
-  $("run").disabled = true;
+  if (!sample) checking();
   const info = sample?.info ?? (await send({ sql: sql() }));
   if (id !== revision) return;
   const source = [...sql().matchAll(/\b(?:from|into)\s+(\w+)/gi)]
@@ -235,7 +258,8 @@ async function check(auto = false, sample) {
     if (activeExample === null) drafts.set(source, sql());
     if (!$("query").hidden) select(source);
   }
-  const previous = values();
+  setPreviewBusy(false);
+  const previous = auto ? {} : values();
   inferred = info;
   $("typeStatus").textContent = info.error
     ? "Check failed"
@@ -243,7 +267,7 @@ async function check(auto = false, sample) {
   if (info.error) {
     clearHints();
     $("importCode").textContent = "";
-    $("results").replaceChildren();
+    idleResults("Fix the SQL error to run this query.");
     error("types", info.error);
     $("count").textContent = "Check failed";
     $("params").replaceChildren();
@@ -264,8 +288,13 @@ async function check(auto = false, sample) {
           : "");
     input.oninput = () => {
       if (inferred?.paramTypes) renderImport();
-      $("results").replaceChildren();
-      $("count").textContent = "Run to update results";
+      revision++;
+      $("run").disabled = info.kind === "insert";
+      idleResults(
+        info.kind === "command"
+          ? "Insert a row to see the outcome."
+          : "Run the query to see updated results.",
+      );
     };
     label.append(input);
     $("params").append(label);
@@ -280,6 +309,14 @@ async function check(auto = false, sample) {
         ? "RowBinary client required"
         : "Run query ↵";
   if (auto && info.kind === "query") await execute(sample?.result);
+  else
+    idleResults(
+      info.kind === "command"
+        ? "Insert a row to see the outcome."
+        : info.kind === "insert"
+          ? "Bulk inserts require a RowBinary client."
+          : "Run the query to see updated results.",
+    );
   await hints;
 }
 async function execute(initialResult) {
@@ -287,6 +324,8 @@ async function execute(initialResult) {
   const id = ++revision;
   $("run").disabled = true;
   output("results");
+  if (inferred.kind === "command") $("params").inert = true;
+  if (!initialResult) pendingResults();
   $("count").textContent = "Running…";
   const r =
     initialResult ??
@@ -298,6 +337,9 @@ async function execute(initialResult) {
   }
   if (revision !== id) return;
   $("run").disabled = false;
+  $("params").inert = false;
+  $("results").ariaBusy = "false";
+  $("results").style.minHeight = "";
   $("results").classList.remove("error");
   if (r.error) {
     $("count").textContent = "Failed";
@@ -328,7 +370,6 @@ async function execute(initialResult) {
 $("restore").onclick = () => {
   replace(editor, originalQuery);
   clearTimeout(debounce);
-  $("params").replaceChildren();
   check(true);
 };
 $("run").onclick = () => execute();
@@ -349,7 +390,6 @@ choices.forEach((button, index) => {
     originalQuery = examples[index];
     replace(editor, drafts.get(index) ?? originalQuery);
     clearTimeout(debounce);
-    $("params").replaceChildren();
     $("tip").textContent = [
       "Rename label in the SQL and watch the row type change.",
       "Change workspaceId to count events for another workspace.",

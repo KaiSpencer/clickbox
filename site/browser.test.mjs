@@ -93,7 +93,10 @@ try {
     assert.deepEqual(await layout(), initialLayout);
     assert.equal(await page.innerText("#status"), "Starting…");
     const before = await page.innerText("#results");
+    const bounds = await page.locator("#results").boundingBox();
     await page.click("#run");
+    assert.equal(await page.getAttribute("#results", "aria-busy"), "true");
+    assert.deepEqual(await page.locator("#results").boundingBox(), bounds);
     assert.equal(await page.innerText("#count"), "Running…");
     releaseWorker();
     await page.waitForSelector("#status.ok", { state: "attached" });
@@ -129,8 +132,28 @@ try {
     await page.keyboard.press("ControlOrMeta+a");
     await page.keyboard.insertText(text);
   };
+  await page.evaluate(() => {
+    const request = window.demoRequest;
+    const pause = new Promise((resolve) => (window.resumeCheck = resolve));
+    window.demoRequest = async (data) => {
+      if (data.sql === "SELECT name AS title FROM events") await pause;
+      return request(data);
+    };
+  });
+  const codeBounds = await page.locator("#importCode").boundingBox();
   await edit("#editor", "SELECT name AS title FROM events");
+  assert.equal(await page.getAttribute("#types", "aria-busy"), "true");
+  assert.equal(await page.getAttribute("#results", "aria-busy"), "true");
+  assert.equal(
+    await page
+      .locator("#importCode")
+      .evaluate((n) => n.getBoundingClientRect().height),
+    codeBounds.height,
+  );
+  await page.evaluate(() => window.resumeCheck());
   await page.locator("#types").filter({ hasText: "title: string" }).waitFor();
+  assert.equal(await page.getAttribute("#types", "aria-busy"), "false");
+  assert.match(await page.innerText("#results"), /Run the query/);
   await rows.hover();
   assert.match(await page.innerText("#typeHint"), /title: string/);
   await page.click("#run");

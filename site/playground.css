@@ -977,3 +977,57 @@ nav {
     width: 14px;
   }
 }
+
+/* Keep each pane in the grid while the next query is being checked. */
+#query :is(#importCode, #types, #params)[aria-busy="true"] {
+  position: relative;
+  visibility: hidden;
+}
+#query :is(#importCode, #types, #params)[aria-busy="true"]::after {
+  content: "";
+  visibility: visible;
+  position: absolute;
+  inset: 0;
+  background:
+    linear-gradient(#575b52 0 0) 18px 23px / 58% 10px no-repeat,
+    linear-gradient(#50554e 0 0) 18px 69px / 73% 10px no-repeat,
+    linear-gradient(#484e47 0 0) 36px 92px / 32% 10px no-repeat,
+    linear-gradient(#50554e 0 0) 18px 115px / 9% 10px no-repeat;
+}
+#query #types[aria-busy="true"]::after {
+  background:
+    linear-gradient(#51574e 0 0) 18px 16px / 44% 9px no-repeat,
+    linear-gradient(#51574e 0 0) 18px 35px / 74% 9px no-repeat;
+}
+#query #params[aria-busy="true"]::after {
+  background: linear-gradient(#51574e 0 0) left center / 85% 10px no-repeat;
+}
+#results[aria-busy="true"] {
+  position: relative;
+  min-height: 201.5px;
+  background:
+    repeating-linear-gradient(90deg, #deded6 0 30%, transparent 30% 100%) 18px
+      15px/33.333% 10px repeat-x,
+    linear-gradient(var(--soft) 0 0) top/100% 40px no-repeat,
+    repeating-linear-gradient(#fff 0 39.5px, #ecece5 39.5px 40.5px);
+}
+#results[aria-busy="true"]::after {
+  content: "";
+  position: absolute;
+  inset: 40px 0 0;
+  background: repeating-linear-gradient(
+      90deg,
+      #e9e9e3 0 22%,
+      transparent 22% 100%
+    )
+    18px 0/33.333% 100%;
+  mask-image: repeating-linear-gradient(
+    transparent 0 15px,
+    black 15px 25px,
+    transparent 25px 40.5px
+  );
+}
+#results > p {
+  padding: 24px 18px;
+  color: var(--muted);
+}
