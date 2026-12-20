@@ -346,7 +346,7 @@ serverTests("Migration recovery", (suite) => {
           const p = yield* project;
           const { a, b } = yield* p.twoMigrations;
           const faulty = yield* proxy(p.url, {
-            rules: [{ match: ADD_A, fault: "hold", once: true }],
+            rules: [{ match: ADD_A, fault: "holdResponse", once: true }],
           });
           const run = start(p, faulty.url, ["migrate", "apply"]);
           // ClickHouse has committed the ALTER and the CLI still waits for it.

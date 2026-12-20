@@ -58,7 +58,7 @@ serverTests("Fault proxy", (it) => {
     Effect.gen(function* () {
       const { url, ids } = yield* setup;
       const faulty = yield* proxy(url, {
-        rules: [{ match: /INSERT INTO t/, fault: "hold" }],
+        rules: [{ match: /INSERT INTO t/, fault: "holdResponse" }],
       });
       const client = yield* connect(faulty.url);
       const pending = yield* Effect.tryPromise(() =>

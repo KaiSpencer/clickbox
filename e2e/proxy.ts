@@ -26,7 +26,7 @@ export type Fault =
   | "loseResponse"
   // Forward, wait for ClickHouse to answer 200, then keep the client waiting
   // without relaying the answer until the proxy closes. `held` reports it.
-  | "hold"
+  | "holdResponse"
   // Never forward. Destroy the client connection.
   | "close"
   // Never forward. Answer with this status and body.
@@ -140,7 +140,7 @@ export const proxy = Effect.fn("Fixture.proxy")(function* (
       if (seen.outcome === "pending") seen.outcome = "relayed";
       client.write(chunk);
     };
-    const keep = seen.fault === "loseResponse" || seen.fault === "hold";
+    const keep = seen.fault === "loseResponse" || seen.fault === "holdResponse";
     upstream.on("data", (chunk: Buffer) => {
       if (keep) held.push(chunk);
       else relay(chunk);
@@ -149,7 +149,7 @@ export const proxy = Effect.fn("Fixture.proxy")(function* (
       if (keep) {
         const response = Buffer.concat(held);
         if (response.toString("latin1", 0, 13) === "HTTP/1.1 200 ") {
-          if (seen.fault === "hold" && seen.outcome === "pending") {
+          if (seen.fault === "holdResponse" && seen.outcome === "pending") {
             seen.outcome = "held";
             for (const listener of listeners) listener();
             return;
@@ -263,7 +263,7 @@ export const proxy = Effect.fn("Fixture.proxy")(function* (
     sent: (match: Match) =>
       requests.filter((seen) => seen.forwarded && matches(match, seen)),
     // Waits until ClickHouse has answered a matching request held by a
-    // "hold" rule. Its client is still waiting.
+    // "holdResponse" rule. Its client is still waiting.
     held: (match: Match) =>
       Effect.promise(
         () =>
