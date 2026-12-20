@@ -203,7 +203,7 @@ export async function migrate({ table, sql, preview }) {
   const snapshot = (columns) => ({
     name: table,
     engine: "Memory",
-    sql: ddl(columns),
+    sql: ddl(columns) + " ENGINE = Memory",
     columns,
   });
   const result = await Effect.runPromise(
