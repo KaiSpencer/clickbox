@@ -28,10 +28,10 @@ export type Fault =
   | "close"
   // Never forward. Answer with this status and body.
   | { readonly status: number; readonly body?: string }
-  // Call `hold` when the request arrives and forward it once the returned
-  // promise resolves. The request then runs to completion even if the client
-  // has gone. A promise that never resolves keeps it from ClickHouse.
-  | { readonly hold: (request: ProxyRequest) => PromiseLike<unknown> };
+  // Call `holdRequest` when the request arrives and forward it once the
+  // returned promise resolves. The request then runs to completion even if the
+  // client has gone. A promise that never resolves keeps it from ClickHouse.
+  | { readonly holdRequest: (request: ProxyRequest) => PromiseLike<unknown> };
 
 export type Rule = {
   readonly match: Match;
@@ -220,9 +220,12 @@ export const proxy = Effect.fn("Fixture.proxy")(function* (
         } else if (rule?.fault === "close") {
           seen.outcome = "closed";
           client.destroy();
-        } else if (typeof rule?.fault === "object" && "hold" in rule.fault) {
-          const { hold } = rule.fault;
-          void Promise.resolve(hold(request)).then(() =>
+        } else if (
+          typeof rule?.fault === "object" &&
+          "holdRequest" in rule.fault
+        ) {
+          const { holdRequest } = rule.fault;
+          void Promise.resolve(holdRequest(request)).then(() =>
             forward(incoming, client, body, seen, true),
           );
         } else if (typeof rule?.fault === "object") {

@@ -390,7 +390,7 @@ serverTests("Backfill faults", (it) => {
             {
               match: append("copy/2", "started"),
               fault: {
-                hold: () => {
+                holdRequest: () => {
                   between.child.kill("SIGKILL");
                   return never();
                 },
@@ -423,7 +423,7 @@ serverTests("Backfill faults", (it) => {
             {
               match: batch(4),
               fault: {
-                hold: async () => {
+                holdRequest: async () => {
                   during.child.kill("SIGKILL");
                   await during.exited;
                 },
@@ -460,7 +460,7 @@ serverTests("Backfill faults", (it) => {
             {
               match: batch(4),
               fault: {
-                hold: () => {
+                holdRequest: () => {
                   held.fire();
                   return release.fired;
                 },

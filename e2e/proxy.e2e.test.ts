@@ -108,7 +108,7 @@ serverTests("Fault proxy", (it) => {
           {
             match: /VALUES \(1\)/,
             fault: {
-              hold: () => {
+              holdRequest: () => {
                 first.fire();
                 return release.fired;
               },
@@ -118,7 +118,7 @@ serverTests("Fault proxy", (it) => {
           {
             match: /VALUES \(2\)/,
             fault: {
-              hold: () => {
+              holdRequest: () => {
                 second.fire();
                 return new Promise(() => {});
               },
