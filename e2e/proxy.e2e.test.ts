@@ -1,6 +1,6 @@
 import { Effect } from "effect";
 import { expect } from "@effect/vitest";
-import { proxy } from "./proxy.ts";
+import { proxy, until } from "./proxy.ts";
 import { connect, database, serverTests } from "./server.ts";
 
 const setup = Effect.gen(function* () {
@@ -90,6 +90,72 @@ serverTests("Fault proxy", (it) => {
         [false, "answered"],
         [false, "closed"],
         [true, "relayed"],
+      ]);
+    }),
+  );
+
+  it.effect("holds a request until released, even after the client goes", () =>
+    Effect.gen(function* () {
+      const { url, ids } = yield* setup;
+      const signal = () => {
+        let fire!: () => void;
+        const fired = new Promise<void>((resolve) => (fire = resolve));
+        return { fire, fired };
+      };
+      const [first, second, release] = [signal(), signal(), signal()];
+      const faulty = yield* proxy(url, {
+        rules: [
+          {
+            match: /VALUES \(1\)/,
+            fault: {
+              hold: () => {
+                first.fire();
+                return release.fired;
+              },
+            },
+          },
+          // Never released, so it never reaches ClickHouse.
+          {
+            match: /VALUES \(2\)/,
+            fault: {
+              hold: () => {
+                second.fire();
+                return new Promise(() => {});
+              },
+            },
+          },
+        ],
+      });
+      const client = yield* connect(faulty.url);
+      // Start an insert and abandon it once the proxy holds it.
+      const abandon = (id: number, held: Promise<void>) =>
+        Effect.promise(async () => {
+          const controller = new AbortController();
+          const insert = client
+            .command({
+              query: "INSERT INTO t VALUES (" + id + ")",
+              abort_signal: controller.signal,
+            })
+            .then(
+              () => "answered",
+              () => "abandoned",
+            );
+          await held;
+          controller.abort();
+          return insert;
+        });
+      expect(yield* abandon(1, first.fired)).toBe("abandoned");
+      expect(faulty.sent(/INSERT/)).toEqual([]);
+      release.fire();
+      yield* until(() => faulty.requests[0]!.outcome !== "pending");
+      expect(yield* ids).toEqual([1]);
+      expect(yield* abandon(2, second.fired)).toBe("abandoned");
+      expect(yield* ids).toEqual([1]);
+      expect(
+        faulty.requests.map(({ forwarded, outcome }) => [forwarded, outcome]),
+      ).toEqual([
+        [true, expect.stringMatching(/^(lost|relayed)$/)],
+        [false, "pending"],
       ]);
     }),
   );

@@ -27,7 +27,11 @@ export type Fault =
   // Never forward. Destroy the client connection.
   | "close"
   // Never forward. Answer with this status and body.
-  | { readonly status: number; readonly body?: string };
+  | { readonly status: number; readonly body?: string }
+  // Call `hold` when the request arrives and forward it once the returned
+  // promise resolves. The request then runs to completion even if the client
+  // has gone. A promise that never resolves keeps it from ClickHouse.
+  | { readonly hold: (request: ProxyRequest) => PromiseLike<unknown> };
 
 export type Rule = {
   readonly match: Match;
@@ -116,6 +120,8 @@ export const proxy = Effect.fn("Fixture.proxy")(function* (
     client: Socket,
     body: Buffer,
     seen: Seen,
+    // Run to completion even if the client leaves.
+    detached = false,
   ) => {
     const secure = upstreamUrl.protocol === "https:";
     const port = Number(upstreamUrl.port || (secure ? 443 : 80));
@@ -150,6 +156,7 @@ export const proxy = Effect.fn("Fixture.proxy")(function* (
         // An error response proves nothing committed, so relay it.
         relay(response);
       }
+      if (client.destroyed && seen.outcome === "pending") seen.outcome = "lost";
       // The response is complete, so a later idle timeout is not a cut.
       active.delete(client);
       client.end();
@@ -159,7 +166,7 @@ export const proxy = Effect.fn("Fixture.proxy")(function* (
       client.destroy();
     });
     upstream.on("close", () => upstreams.delete(upstream));
-    client.on("close", () => upstream.destroy());
+    if (!detached) client.on("close", () => upstream.destroy());
     upstream.write(head(incoming, upstreamUrl.host, body.length));
     upstream.end(body);
   };
@@ -213,6 +220,11 @@ export const proxy = Effect.fn("Fixture.proxy")(function* (
         } else if (rule?.fault === "close") {
           seen.outcome = "closed";
           client.destroy();
+        } else if (typeof rule?.fault === "object" && "hold" in rule.fault) {
+          const { hold } = rule.fault;
+          void Promise.resolve(hold(request)).then(() =>
+            forward(incoming, client, body, seen, true),
+          );
         } else if (typeof rule?.fault === "object") {
           seen.outcome = "answered";
           answer(rule.fault.status, rule.fault.body ?? "");
@@ -253,3 +265,9 @@ export const proxy = Effect.fn("Fixture.proxy")(function* (
       requests.filter((seen) => seen.forwarded && matches(match, seen)),
   };
 });
+
+// Poll a condition the proxy updates outside Effect, such as a request outcome.
+export const until = (condition: () => boolean) =>
+  Effect.promise(async () => {
+    while (!condition()) await new Promise((resolve) => setTimeout(resolve, 5));
+  });

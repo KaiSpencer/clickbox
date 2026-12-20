@@ -9,7 +9,7 @@ import * as Layer from "effect/Layer";
 import * as Semaphore from "effect/Semaphore";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
-import { type Event, plan, UnresolvedAttempt } from "./plan.ts";
+import { type Event, plan, rejectedGrant, UnresolvedAttempt } from "./plan.ts";
 import {
   InvalidMigration,
   projectId,
@@ -57,26 +57,15 @@ const execute = Effect.fn("Migrator.execute")(function* (
   );
   if (result._tag === "Failure") {
     const error = result.failure;
-    const cause = error.cause;
     // A server exception alone does not rule out a partially executed write.
-    if (
-      error.reason === "ACCESS_DENIED" &&
-      cause instanceof Error &&
-      "code" in cause &&
-      String(cause.code) === "497" &&
-      !/while pushing to view/i.test(cause.message) &&
-      /Not enough privileges\. To execute this query, it's necessary to have the grant /.test(
-        cause.message,
-      ) &&
-      cause.message.match(/ ON \w+\.(\w+)\./)?.[1] === step.target &&
-      (step.kind !== "insert" || cause.message.includes("grant INSERT"))
-    ) {
+    const grant = rejectedGrant(error, step.target, step.kind === "insert");
+    if (grant !== undefined) {
       yield* record("failed");
       return yield* new InvalidMigration({
         path: step.path,
         reason:
           "ClickHouse rejected this statement (ACCESS_DENIED). Grant the required permission and retry migrate apply. Missing grant " +
-          (cause.message.match(/grant ([\w ().,]+)\./)?.[1] ?? step.target),
+          grant,
       });
     }
     yield* record("unknown").pipe(Effect.ignore);

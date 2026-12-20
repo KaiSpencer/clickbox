@@ -28,17 +28,33 @@ export class UnresolvedAttempt extends Schema.TaggedError<UnresolvedAttempt>()(
   { path: Schema.String, attempt: Schema.String },
 ) {}
 
-// Journal reads are unordered. An incomplete attempt blocks replay, even if
-// the database may have committed the statement before losing the response.
-export function plan<S extends Step>(
-  source: S[],
-  history: readonly Event[],
-): Result.Result<S[], DivergentHistory | UnresolvedAttempt> {
-  // Proven rejections did not execute. Drop only matching pairs before
-  // comparing history. Any earlier success still pins the whole file digest.
-  const effective = [
-    ...Map.groupBy(history, (e) => e.attempt).values(),
-  ].flatMap((group) => {
+// ClickHouse checks grants before it executes a statement, so a recognised
+// ACCESS_DENIED on the target proves nothing ran. Returns the missing grant.
+export function rejectedGrant(
+  error: { readonly reason?: string; readonly cause: unknown },
+  target: string,
+  insert: boolean,
+) {
+  const cause = error.cause;
+  if (
+    error.reason === "ACCESS_DENIED" &&
+    cause instanceof Error &&
+    "code" in cause &&
+    String(cause.code) === "497" &&
+    !/while pushing to view/i.test(cause.message) &&
+    /Not enough privileges\. To execute this query, it's necessary to have the grant /.test(
+      cause.message,
+    ) &&
+    cause.message.match(/ ON \w+\.(\w+)\./)?.[1] === target &&
+    (!insert || cause.message.includes("grant INSERT"))
+  )
+    return cause.message.match(/grant ([\w ().,]+)\./)?.[1] ?? target;
+}
+
+// Proven rejections did not execute. Drop only matching started and failed
+// pairs before comparing history.
+export const withoutRejections = (history: readonly Event[]) =>
+  [...Map.groupBy(history, (e) => e.attempt).values()].flatMap((group) => {
     const first = group[0]!;
     if (
       group.length === 2 &&
@@ -49,6 +65,15 @@ export function plan<S extends Step>(
       return [];
     return group;
   });
+
+// Journal reads are unordered. An incomplete attempt blocks replay, even if
+// the database may have committed the statement before losing the response.
+export function plan<S extends Step>(
+  source: S[],
+  history: readonly Event[],
+): Result.Result<S[], DivergentHistory | UnresolvedAttempt> {
+  // Any earlier success still pins the whole file digest.
+  const effective = withoutRejections(history);
   const byPath = Map.groupBy(effective, (e) => e.path);
   // A single journal write acknowledges all statements in an accepted file.
   for (const event of effective) {

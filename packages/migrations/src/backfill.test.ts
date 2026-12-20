@@ -38,3 +38,16 @@ test("stops on interrupted, duplicate, missing, stale or conflicting batches", (
   expect(progress([verified, start, done], "v1", 2).state).toBe("blocked");
   expect(progress([start, done], "v2", 1).state).toBe("blocked");
 });
+test("retries a batch whose attempt ClickHouse provably rejected", () => {
+  const rejected = { ...start, attempt: "r", phase: "failed" } as const;
+  const retried = [{ ...start, attempt: "r" }, rejected];
+  expect(progress(retried, "v1", 1)).toEqual({
+    completed: 0,
+    state: "pending",
+  });
+  expect(progress([...retried, start, done], "v1", 1).state).toBe("paused");
+  // A failure recorded beside a success is not a proven rejection.
+  expect(
+    progress([start, done, { ...done, phase: "failed" }], "v1", 1).state,
+  ).toBe("blocked");
+});
