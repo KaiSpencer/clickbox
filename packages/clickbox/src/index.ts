@@ -1,4 +1,4 @@
-import { driverError } from "./driver.ts";
+import { driverError, exceptionTag, withoutException } from "./driver.ts";
 import { parameters } from "./bindings.ts";
 import { type ClickHouseClient } from "@clickhouse/client";
 import { decodeRows } from "./rows.ts";
@@ -121,9 +121,13 @@ export function query(
         abort_signal,
       })
       .catch((cause) => driverError(cause, abort_signal));
+    const tag = exceptionTag(response.response_headers);
     try {
       yield* decodeRows(
-        responseBytes(response.stream, abort_signal),
+        responseBytes(
+          tag ? withoutException(response.stream, tag) : response.stream,
+          abort_signal,
+        ),
         options.expected,
       );
     } catch (cause) {

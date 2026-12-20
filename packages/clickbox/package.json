@@ -9,10 +9,13 @@
     "./effect": "./effect/index.ts"
   },
   "dependencies": {
-    "@clickhouse/client": "1.26.0",
     "@clickhouse/rowbinary": "0.2.1"
   },
+  "devDependencies": {
+    "@clickhouse/client": "1.26.0"
+  },
   "peerDependencies": {
+    "@clickhouse/client": "^1.26.0",
     "effect": "^4.2.1"
   },
   "peerDependenciesMeta": {

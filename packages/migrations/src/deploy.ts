@@ -14,7 +14,7 @@ import { classify } from "./model.ts";
 import { validateDeployment } from "./validate.ts";
 import { approval } from "./generate.ts";
 import { load, projectId, type MigrationSteps } from "./source.ts";
-import { MigrationJournal } from "./journal.ts";
+import { MigrationJournal, targetIdentity } from "./journal.ts";
 import { plan, UnresolvedAttempt } from "./plan.ts";
 import * as Result from "effect/Result";
 
@@ -143,19 +143,20 @@ export const liveDependencies = Effect.fn("Migration.dependencies")(function* (
   }
 });
 
-export const targetIdentity = Effect.fn("Migration.targetIdentity")(function* (
-  expected: readonly { name: string }[],
-) {
-  const db = yield* Database;
-  const identity = yield* db.rows(
-    "SELECT serverUUID() AS server, currentDatabase() AS db",
-  );
-  const objects = yield* db.rows(
-    "SELECT name,toString(uuid) AS uuid FROM system.tables WHERE database=currentDatabase() AND has(JSONExtract({names:String},'Array(String)'),name) ORDER BY name",
-    { names: JSON.stringify(expected.map((t) => t.name)) },
-  );
-  return { identity, objects };
-});
+export const deploymentIdentity = Effect.fn("Migration.deploymentIdentity")(
+  function* (
+    project: string | undefined,
+    expected: readonly { name: string }[],
+  ) {
+    const db = yield* Database;
+    const identity = yield* targetIdentity(project);
+    const objects = yield* db.rows(
+      "SELECT name,toString(uuid) AS uuid FROM system.tables WHERE database=currentDatabase() AND has(JSONExtract({names:String},'Array(String)'),name) ORDER BY name",
+      { names: JSON.stringify(expected.map((t) => t.name)) },
+    );
+    return { identity, objects };
+  },
+);
 
 export const preflight = Effect.fn("Migration.preflight")(function* (
   root: string,
@@ -218,7 +219,7 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
   if (pending.length) yield* reconstruct(steps, undefined, root);
   yield* liveDependencies(pending, expected);
   if (!risky.length) return undefined;
-  const target = yield* targetIdentity(expected);
+  const target = yield* deploymentIdentity(project, expected);
   return approval(project ?? "legacy", pending, hash([target, expected]));
 });
 

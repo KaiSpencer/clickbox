@@ -56,7 +56,11 @@ export function checkExports(dir: string, name: string) {
   }
   if (name === "clickbox-cli")
     assert(existsSync(join(pkg, data.typescript.contentMapper.exec[1])));
-  if (name === "clickbox")
+  if (name === "clickbox") {
+    // Applications own the client. A second copy breaks instanceof checks.
+    assert(data.peerDependencies["@clickhouse/client"]);
+    assert(!data.dependencies["@clickhouse/client"]);
+    assert(!existsSync(join(pkg, "node_modules/@clickhouse/client")));
     for (const path of globSync("**/*.d.ts", { cwd: pkg })) {
       const body = readFileSync(join(pkg, path), "utf8");
       if (!path.startsWith("effect/")) checkRuntime(body, path);
@@ -65,4 +69,5 @@ export function checkExports(dir: string, name: string) {
         "Nonportable declaration " + path,
       );
     }
+  }
 }

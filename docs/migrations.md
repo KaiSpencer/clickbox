@@ -89,7 +89,7 @@ Use quoted string literals for String and decimal integer literals in range for 
 
 Table renames and column modifications require nonzero table UUIDs. For a live rename made outside ClickBox, restore the original name before generating the rename. Schema acceptance cannot prove the previous identity. The runner checks the visible view metadata on the server, including explicit materialized-view destinations. Grant metadata visibility for dependent objects and review dependencies outside the account’s visibility separately.
 
-Type rewrites run synchronously during migration application. The CLI allows 30 minutes per column modification. Borrowed clients retain their own timeout. If acknowledgement is lost, inspect `system.mutations` and `system.query_log`. Resolution requires an exact successful synchronous query record and no outstanding or failed mutations on the table. Missing evidence leaves the attempt blocked. Use journaled migrations for rewrites. Review dependent views before changing their tables and pause ingestion across replacement.
+Type rewrites run synchronously during migration application. The CLI allows 30 minutes of inactivity for synchronous column modifications. Progress headers keep active connections open. Borrowed clients retain their own timeout. If acknowledgement is lost, inspect `system.mutations` and `system.query_log`. Resolution requires an exact successful synchronous query record and no outstanding or failed mutations on the table. Missing evidence leaves the attempt blocked. Use journaled migrations for rewrites. Review dependent views before changing their tables and pause ingestion across replacement.
 
 ### When a table needs rebuilding
 
@@ -136,6 +136,30 @@ The CLI overrides the [editor source](editor.md#preview-saved-schema-changes) fo
 For example, change an ordinary non-key `workspace_id` column in a MergeTree table from `UInt32` to `UInt64`. A direct SELECT and a bulk insert listing that column change from `number` to `bigint`. A single-row insert with `{workspaceId:UInt32}` fails validation until you change its binding to `UInt64`. Update callers to pass values such as `42n`. Review downstream materialized views for conversions into narrower columns. If the change qualifies for [integer widening](#native-table-changes), generate it with `npx clickbox migrate generate widen_workspace --allow-rewrite`. Run `npx clickbox migrate check` and repeat the history comparison to verify that the new migration reproduces the desired schema. For replicated engines adapted during local replay, `columnsOnly` lists tables whose engine and replication settings cannot be compared. Dependency reports are conservative and do not establish historical data safety. Dynamic projections remain indeterminate.
 
 JSON comparisons add a versioned `impact` object containing the baseline, candidate, schema differences, file contracts, affected views, limitations and summary. Exit 0 means candidate checks passed. Exit 1 means candidate validation failed or `--fail-on-change` found a changed contract, including SQL-only changes. Strict mode compares successfully inferred contracts on both sides. Fixed queries, indeterminate dynamic projections, schema-only changes and view review notes do not trigger it. Exit 2 indicates invalid input, an unavailable baseline or incomplete metadata analysis. Use `migrate check` separately to verify that migrations reproduce the desired schema.
+
+## ClickHouse Cloud
+
+Migrations, drift checks, adoption and backfills support ClickHouse Cloud. Write `ENGINE = MergeTree` as usual. Cloud stores such tables as SharedMergeTree and reports `SharedMergeTree('/clickhouse/tables/{uuid}/{shard}', '{replica}')`. ClickBox reads exactly these server-chosen arguments as the logical engine, for example `MergeTree` or `ReplacingMergeTree(ver)`, wherever it inspects live metadata. Adopted schema files and baselines keep the portable form, so one committed baseline works on Cloud and on a self-hosted server. Any other Keeper path or replica name still appears as drift or an unsupported engine. Migrations that name Shared or Replicated engines are still rejected.
+
+A Cloud service can route each request to a different replica.
+
+- Approval tokens bind to the UUID of the journal table, which every replica shares, and the current database. Migration and schema change approvals also include the UUIDs of the managed objects, so replacing a table invalidates an earlier approval even when its definition is unchanged. Before the first apply creates the journal, tokens fall back to the server UUID, so replan if a confirmation is reported as stale.
+- Journal and backfill pause reads use `select_sequential_consistency = 1`, so an acknowledged event is visible from any replica.
+- The single-writer rule still applies. Run one CLI process per target.
+
+To check a release against Cloud, create a disposable development service and run the migration and backfill end-to-end tests against it. The tests create and drop `cb_*` databases and write to `clickbox.migrations` and `clickbox.backfills`. They also create Memory tables, whose rows exist on one replica only, so use a service with a single replica.
+
+```sh
+nub run build:tools
+export CLICKBOX_E2E_URL='https://default:PASSWORD@HOST.clickhouse.cloud:8443'
+node_modules/.bin/vitest run --project e2e e2e/migrations.e2e.test.ts e2e/backfill.e2e.test.ts
+```
+
+## Long-running statements
+
+ClickBox never retries a statement whose response was lost. The CLI connection therefore waits for slow migrations and backfill batches. It allows up to 30 minutes without response bytes for synchronous column modifications and an hour for other migration and backfill work (`request_timeout=3600000`). It asks ClickHouse for a progress header every 10 seconds, which keeps the socket and most load balancers active while a statement runs. It accepts up to 1 MiB of these headers, several hours of progress. Query parameters in `CLICKBOX_URL` override the defaults, for example `?request_timeout=600000` or `?clickhouse_setting_http_headers_progress_interval_ms=5000` behind a proxy with a shorter idle timeout. The client logs a warning for each overridden value. Live analysis keeps the client's 30 second timeout and its own server-side limits.
+
+If the connection still drops, the attempt has an unknown outcome and blocks further runs. Check `system.query_log` for the attempt's query ID before continuing.
 
 ## Optional project configuration
 

@@ -143,8 +143,11 @@ export class Database extends Context.Service<Database, DatabaseShape>()(
             }),
             (client) => Effect.promise(() => client.close()),
           );
-        const client = yield* open();
-        // The driver timeout is per client. Leave reads and ordinary DDL at the driver default.
+        // Keep the driver defaults for analysis.
+        const client = yield* open(
+          joinUseNulls === undefined ? 3_600_000 : undefined,
+        );
+        // Use a separate inactivity timeout for synchronous column mutations.
         return adapter(
           client,
           joinUseNulls,

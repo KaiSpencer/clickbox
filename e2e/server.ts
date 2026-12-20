@@ -28,7 +28,10 @@ export const database = Effect.gen(function* () {
         admin.command({ query: "DROP DATABASE " + name + " SYNC" }),
       ),
   );
-  const url = new URL("/" + name, base).href;
+  // Keep connection settings from the base URL, such as Cloud test options.
+  const target = new URL(base);
+  target.pathname = "/" + name;
+  const url = target.href;
   const client = yield* connect(url);
   return { client, url, db: Database.borrow(client) };
 });

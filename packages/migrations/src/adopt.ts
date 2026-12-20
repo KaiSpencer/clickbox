@@ -61,9 +61,14 @@ const inspect = Effect.fn("Adopt.inspect")(function* (
     )
       continue;
     if (selected.length && !selected.includes(row.name)) continue;
+    const { sql, engine } = yield* portable(
+      row.create_table_query,
+      row.database,
+      row.engine,
+    );
     if (
       !/^[a-z_]\w*$/i.test(row.name) ||
-      !["Memory", "MergeTree", "MaterializedView"].includes(row.engine) ||
+      !["Memory", "MergeTree", "MaterializedView"].includes(engine) ||
       !row.create_table_query
     ) {
       unsupported.push(row.name + " (" + row.engine + ")");
@@ -76,8 +81,7 @@ const inspect = Effect.fn("Adopt.inspect")(function* (
         "Object names would collide on case-insensitive filesystems.",
       );
     files.add(key);
-    const sql = yield* portable(row.create_table_query, row.database);
-    objects.push({ name: row.name, engine: row.engine, sql });
+    objects.push({ name: row.name, engine, sql });
   }
   if (unsupported.length)
     return yield* reject(

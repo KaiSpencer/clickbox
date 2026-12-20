@@ -17,6 +17,7 @@ import {
 import { activeTables, describe } from "./model.ts";
 import { projectId, load, type MigrationSteps } from "./source.ts";
 import {
+  consistent,
   JournalName,
   backfillTable,
   jobJournal,
@@ -468,7 +469,8 @@ export const runJob = Effect.fn("Backfill.run")(function* (
       yield* db.rows(
         "SELECT toUInt32(count()) AS n FROM " +
           backfillTable(yield* JournalName) +
-          " WHERE project={id:UUID} AND database_name=currentDatabase() AND path={key:String}",
+          " WHERE project={id:UUID} AND database_name=currentDatabase() AND path={key:String}" +
+          consistent,
         { id, key: pauseKey },
       ),
     );

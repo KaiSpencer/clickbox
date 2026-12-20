@@ -36,6 +36,8 @@ SELECT arraySort(groupArray(id)) = [1,2,3] AS ok FROM copies
 WHERE id >= {from:UInt64} AND id < {to:UInt64}
 ```
 
+Each batch is one statement. The CLI waits up to an hour without a response and keeps the connection active with progress headers, so a slow batch is not cut off at the client's usual 30 seconds. Override this with `?request_timeout=<ms>` in `CLICKBOX_URL`. See [long-running statements](migrations.md#long-running-statements). A batch whose response is lost stays uncertain and blocks the job.
+
 `npx clickbox backfill pause totals` requests a stop between batches. An idle job also honors the request until you explicitly resume it. Resume skips acknowledged batches and retries failed verification without reinserting. Changed job inputs, table identities or ambiguous writes block replay. Inspect those manually. Never delete progress to force a retry.
 
 To gate a later migration, put `{"backfill":"totals"}` in `requires.json` beside its `migration.sql`. Apply runs the eligible prefix and stops with a nonzero exit until the job verifies. Rerun apply after verification. No deployment runs a job automatically.

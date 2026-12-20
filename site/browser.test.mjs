@@ -1,7 +1,7 @@
 import { cases } from "../e2e/compatibility/cases.ts";
 import { readFileSync, globSync } from "node:fs";
 import assert from "node:assert/strict";
-import { chromium } from "playwright";
+import { chromium, devices } from "playwright";
 const browser = await chromium.launch({ executablePath: process.env.CHROMIUM });
 try {
   const page = await browser.newPage();
@@ -343,6 +343,35 @@ try {
   await expectDemo("backfills", "backfill");
   await page.click("[data-view=query]");
   await expectDemo("queries", "query");
+  // Phones and tablets skip the warm-up but still load the playground runtime.
+  if (!process.env.SITE_URL)
+    for (const device of [
+      devices["iPhone 13"],
+      devices["Pixel 7"],
+      { ...devices["Desktop Safari"], hasTouch: true, isMobile: false },
+    ]) {
+      const context = await browser.newContext(device);
+      const fetched = [];
+      await context.route(base + "/**", (route) => {
+        const path = new URL(route.request().url()).pathname;
+        if (path.endsWith(".bin") || path.endsWith(".wasm")) fetched.push(path);
+        return route.fulfill({
+          path:
+            process.cwd() +
+            "/dist/hosted" +
+            path +
+            (path.endsWith("/") ? "index.html" : ""),
+        });
+      });
+      const mobile = await context.newPage();
+      await mobile.goto(base, { waitUntil: "load" });
+      await mobile.waitForTimeout(3500);
+      assert.deepEqual(fetched, [], device.userAgent);
+      await mobile.goto(base + "/playground/");
+      await mobile.waitForSelector("#status.ok", { state: "attached" });
+      assert.equal(fetched.length, 2);
+      await context.close();
+    }
   console.log(
     "Insert, migrations, broken query, repair, backfill and mobile layout passed",
   );

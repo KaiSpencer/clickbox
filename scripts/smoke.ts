@@ -92,6 +92,14 @@ try {
   npm(cwd, "install", "--prefer-offline");
   npm(cwd, "ls", "--all");
   assert(!existsSync(join(modules, "effect")));
+  // One client copy, or instanceof checks for errors and tuples fail silently.
+  const runtime = manifest(join(modules, "clickbox"));
+  assert.equal(runtime.peerDependencies["@clickhouse/client"], "^1.26.0");
+  assert(!runtime.dependencies["@clickhouse/client"]);
+  assert(existsSync(join(modules, "@clickhouse/client")));
+  assert(
+    !existsSync(join(modules, "clickbox/node_modules/@clickhouse/client")),
+  );
   execFileSync(
     process.execPath,
     [

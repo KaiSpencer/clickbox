@@ -10,6 +10,7 @@ const decodeExists = Schema.decodeUnknownEffect(
 );
 const decodeEvents = Schema.decodeUnknownEffect(Schema.Array(Event));
 
+export const consistent = " SETTINGS select_sequential_consistency = 1";
 export const JournalName = Context.Reference<string>("clickbox/JournalName", {
   defaultValue: () => "clickbox.migrations",
 });
@@ -34,13 +35,15 @@ function persistent(project?: string, jobs = false) {
       yield* db.rows("EXISTS TABLE " + journal),
     );
     if (!table.result) return [];
+    // Cloud replicas may lag behind an acknowledged append. Read the latest.
     return yield* decodeEvents(
       yield* db.rows(
         "SELECT path, digest, attempt, phase FROM " +
           journal +
           (project
             ? " WHERE project = {id:UUID} AND database_name = currentDatabase()"
-            : ""),
+            : "") +
+          consistent,
         project ? { id: project } : {},
       ),
     );
@@ -109,3 +112,31 @@ export class MigrationJournal extends Context.Service<
 }
 
 export const jobJournal = (id: string) => persistent(id, true);
+
+const zero = "00000000-0000-0000-0000-000000000000";
+// Approval target. Cloud replicas each have their own serverUUID() but share
+// replicated table metadata, so prefer the journal table's UUID.
+export const targetIdentity = Effect.fn("Journal.identity")(function* (
+  project?: string,
+) {
+  const db = yield* Database;
+  const journal = project ? yield* JournalName : "_clickbox_migrations";
+  const [row] = yield* Schema.decodeUnknownEffect(
+    Schema.Tuple([
+      Schema.Struct({
+        server: Schema.String,
+        db: Schema.String,
+        journal: Schema.Array(Schema.String),
+      }),
+    ]),
+  )(
+    yield* db.rows(
+      "SELECT toString(serverUUID()) AS server, currentDatabase() AS db, groupArray(toString(uuid)) AS journal FROM system.tables WHERE database=" +
+        (journal.includes(".") ? "{db:String}" : "currentDatabase()") +
+        " AND name={table:String}",
+      { db: journal.split(".")[0]!, table: journal.split(".").at(-1)! },
+    ),
+  );
+  const uuid = row.journal[0];
+  return { target: uuid && uuid !== zero ? uuid : row.server, db: row.db };
+});
