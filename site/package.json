@@ -4,7 +4,9 @@
   "scripts": {
     "build": "node build.mjs",
     "dev": "npm run build:hosted && node serve.mjs",
-    "build:hosted": "node build.mjs && node hosted.mjs"
+    "build:hosted": "node build.mjs && node hosted.mjs",
+    "test": "node --test engine.test.mjs impact.test.mjs inference.test.mjs",
+    "test:browser": "node --test browser.test.mjs"
   },
   "dependencies": {
     "@codemirror/autocomplete": "6.20.4",
