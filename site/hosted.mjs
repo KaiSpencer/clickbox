@@ -10,10 +10,29 @@ mkdirSync(out + "docs", { recursive: true });
 const parser = "../packages/cli/node_modules/@clickhouse/wasm-parser/";
 const parserBinary =
   "parser-" + JSON.parse(read(parser + "package.json")).version + ".wasm";
+const analytics = process.env.VERCEL_ENV === "production";
+if (analytics) {
+  await build({
+    entryPoints: ["analytics.js"],
+    bundle: true,
+    minify: true,
+    format: "esm",
+    outdir: out,
+  });
+}
+function readPage(path) {
+  const html = read("dist/" + path);
+  return analytics
+    ? html.replace(
+        "<title>",
+        '<script type="module" src="/analytics.js"></script><title>',
+      )
+    : html;
+}
 const preload = '<script type="module" src="/preload.js"></script>';
 writeFileSync(
   out + "docs/index.html",
-  read("dist/docs/index.html").replace("</body>", preload + "</body>"),
+  readPage("docs/index.html").replace("</body>", preload + "</body>"),
 );
 copyFileSync("dist/favicon.svg", out + "favicon.svg");
 const png = new Resvg(read("dist/favicon.svg"), {
@@ -117,7 +136,7 @@ await build({
 });
 writeFileSync(
   out + "index.html",
-  read("dist/index.html").replace(
+  readPage("index.html").replace(
     '<body data-live="false">',
     () =>
       `<body data-live="browser">${preload}<script>${read("browser-bridge.js")}</script><script type="module" src="/sql-editor.js"></script>`,
@@ -126,6 +145,7 @@ writeFileSync(
 writeFileSync(
   out + "licenses.txt",
   [
+    read("node_modules/@vercel/analytics/LICENSE"),
     read(parser + "LICENSE"),
     read("node_modules/chdb-wasm/LICENSE"),
     read("node_modules/buffer/LICENSE"),
@@ -177,7 +197,7 @@ const playground = await build({
 });
 writeFileSync(
   out + "playground/index.html",
-  read("dist/playground/index.html")
+  readPage("playground/index.html")
     .replace("/* initial SQL */", () =>
       examples[0]
         .replaceAll("&", "&amp;")
