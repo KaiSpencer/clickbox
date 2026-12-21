@@ -769,6 +769,35 @@ serverTests("Migration recovery", (suite) => {
     );
 
     it.effect(
+      "a rejected CREATE does not promise editable files when the journal is unreadable",
+      () =>
+        Effect.gen(function* () {
+          const p = yield* project;
+          yield* p.addMigration(
+            "label_and_times",
+            "ALTER TABLE events ADD COLUMN label String;\n" + TIMES,
+          );
+          let rejected = false;
+          const faulty = yield* proxy(refusing(p.url), {
+            rules: [
+              {
+                match: ({ sql }) => {
+                  rejected ||= sql.includes("CREATE TABLE times");
+                  return rejected && sql.includes("COLUMNS('^(path|digest");
+                },
+                fault: memory,
+              },
+            ],
+          });
+          const failed = yield* p.migrate(faulty.url)("migrate", "apply");
+          expect(failed.json.error).toContain(rejection);
+          expect(failed.json.error).toContain(
+            "The journal could not be read, so earlier statements in this migration may have run. Correct the target, or change the migration only if none of its statements ran, then run migrate apply again.",
+          );
+        }),
+    );
+
+    it.effect(
       "resolve clears a rejected CREATE from the query log after an unknown outcome",
       () =>
         Effect.gen(function* () {

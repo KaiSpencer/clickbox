@@ -1,6 +1,12 @@
 import { Result, Schema } from "effect";
 import { expect, test, prop } from "@effect/vitest";
-import { pinned, plan, UnresolvedAttempt, type Event } from "./plan.ts";
+import {
+  correction,
+  pinned,
+  plan,
+  UnresolvedAttempt,
+  type Event,
+} from "./plan.ts";
 
 const step = {
   path: "001/a.sql",
@@ -187,4 +193,8 @@ test("pins a migration's files only once a statement has run", () => {
   expect(pinned([{ ...event, phase: "succeeded" }], "other")).toBe(false);
   expect(pinned([{ ...event, phase: "succeeded" }], "d")).toBe(true);
   expect(pinned([{ ...event, phase: "verified" }], "d")).toBe(true);
+  // An unreadable journal is not proof that nothing ran.
+  expect(correction(false)).toBe("Correct the migration or the target");
+  expect(correction(true)).toMatch(/files cannot change/);
+  expect(correction(undefined)).toMatch(/only if none of its statements ran/);
 });

@@ -80,6 +80,15 @@ export const pinned = (history: readonly Event[], digest: string) =>
       (e.phase === "succeeded" || e.phase === "verified"),
   );
 
+// What to do after ClickHouse rejects a CREATE. Without a readable journal,
+// earlier statements may have run, so do not say the files can change.
+export const correction = (pinned: boolean | undefined) =>
+  pinned
+    ? "Earlier statements in this migration already ran, so its files cannot change. Correct the target"
+    : pinned === undefined
+      ? "The journal could not be read, so earlier statements in this migration may have run. Correct the target, or change the migration only if none of its statements ran"
+      : "Correct the migration or the target";
+
 const revision = (event: Event) => Number(event.attempt.split(":")[0]);
 export const byRevision = (a: Event, b: Event) => revision(a) - revision(b);
 

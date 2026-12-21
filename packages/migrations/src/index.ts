@@ -18,6 +18,7 @@ import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import {
   type Event,
+  correction,
   pinned,
   plan,
   rejectedGrant,
@@ -126,9 +127,7 @@ const execute = Effect.fn("Migrator.execute")(function* (
       (yield* createAbsent(attempt, step.target))
     ) {
       yield* record("failed");
-      const history = yield* journal.read.pipe(
-        Effect.catch(() => Effect.succeed([])),
-      );
+      const history = yield* Effect.option(journal.read);
       return yield* new InvalidMigration({
         path: step.path,
         reason:
@@ -138,9 +137,12 @@ const execute = Effect.fn("Migrator.execute")(function* (
           (error.cause instanceof Error
             ? error.cause.message.trim().slice(0, 500) + "\n"
             : "") +
-          (pinned(history, step.digest)
-            ? "Earlier statements in this migration already ran, so its files cannot change. Correct the target, then run migrate apply again."
-            : "Correct the migration or the target, then run migrate apply again."),
+          correction(
+            history._tag === "Some"
+              ? pinned(history.value, step.digest)
+              : undefined,
+          ) +
+          ", then run migrate apply again.",
       });
     }
     // Without a server exception the rewrite may still be running.
@@ -446,4 +448,4 @@ export const apply = (root: string) =>
 export const inspect = (root: string) =>
   Effect.flatMap(Migrator, (m) => m.inspect(root));
 
-export { DivergentHistory, UnresolvedAttempt } from "./plan.ts";
+export { correction, DivergentHistory, UnresolvedAttempt } from "./plan.ts";

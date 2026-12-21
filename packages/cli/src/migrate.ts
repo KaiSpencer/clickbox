@@ -11,6 +11,7 @@ import {
 } from "@clickbox/core";
 import { platform, question } from "@clickbox/core/platform";
 import {
+  correction,
   Migrator,
   DivergentHistory,
   UnresolvedAttempt,
@@ -604,9 +605,8 @@ const execute = Effect.fn("CLI.execute")(function* (
         ? "ClickHouse rejected " +
           data.path +
           " and created nothing. " +
-          (data.pinned
-            ? "Earlier statements in this migration already ran, so its files cannot change. Correct the target, then run clickbox migrate apply."
-            : "Correct the migration or the target, then run clickbox migrate apply.")
+          correction(data.pinned) +
+          ", then run clickbox migrate apply."
         : "Verified " + data.path,
     };
   }
