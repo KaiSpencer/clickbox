@@ -14,8 +14,11 @@ import * as Scope from "effect/Scope";
 import { externalSteps, readSteps, type MigrationSteps } from "./source.ts";
 import { validateReplay } from "./validate.ts";
 import {
+  align,
+  alignLive,
   differences,
   readSchema,
+  replayed,
   replayReason,
   tables,
   type Snapshot,
@@ -24,13 +27,36 @@ import {
 export const hash = (value: unknown) =>
   createHash("sha256").update(JSON.stringify(value)).digest("hex");
 
-export { fault, differences, readSchema, replayReason, type Snapshot };
+export {
+  align,
+  alignLive,
+  fault,
+  differences,
+  readSchema,
+  replayed,
+  replayReason,
+  type Snapshot,
+};
 export const inspectSchema = Effect.fn("Schema.inspect")(function* (
   names?: ReadonlySet<string>,
   identities?: Map<string, string>,
 ) {
   const db = yield* Database;
   return yield* readSchema(db, names, false, identities);
+});
+// Read live objects and give those that match the expected definition its text.
+export const inspectAgainst = Effect.fn("Schema.inspectAgainst")(function* (
+  expected: Snapshot,
+  steps: MigrationSteps,
+  names: ReadonlySet<string>,
+  identities?: Map<string, string>,
+) {
+  return yield* alignLive(
+    yield* Database,
+    expected,
+    steps,
+    yield* inspectSchema(names, identities),
+  );
 });
 // schema/ beside the migrations directory holds the desired definitions.
 export const desiredDirectory = Effect.fn("Schema.desiredDirectory")(function* (
@@ -178,7 +204,9 @@ export const openReplay = Effect.fn("Schema.openReplay")(function* (
       yield* Effect.forEach(external, replayStep, { discard: true });
       return {
         version,
-        contracts: external.length ? yield* inspectSchema() : [],
+        contracts: external.length
+          ? yield* replayed(yield* inspectSchema(), external)
+          : [],
       };
     }).pipe(
       Effect.provideContext(services),
@@ -206,7 +234,7 @@ export const openReplay = Effect.fn("Schema.openReplay")(function* (
         ? yield* snapshotCache(
             root,
             hash([
-              "schema-v3",
+              "schema-v4",
               [...names],
               current.version,
               [...external, ...ddl].map((s) => s.sql),
@@ -224,7 +252,10 @@ export const openReplay = Effect.fn("Schema.openReplay")(function* (
     engine = undefined;
     const state = yield* Effect.gen(function* () {
       yield* Effect.forEach(rest, replayStep, { discard: true });
-      return (yield* inspectSchema()).filter((t) => !names.has(t.name));
+      return (yield* replayed(yield* inspectSchema(), [
+        ...external,
+        ...ddl,
+      ])).filter((t) => !names.has(t.name));
     }).pipe(
       Effect.provideContext(current.services),
       Effect.onError(() => Scope.close(current.scope, Exit.void)),
@@ -241,6 +272,7 @@ export const openReplay = Effect.fn("Schema.openReplay")(function* (
     at: (steps: MigrationSteps) => run(steps, false),
     withSeeds: (steps: MigrationSteps) => run(steps, true),
     contracts,
+    external,
   };
 });
 
@@ -312,13 +344,19 @@ export type Replay = Effect.Success<ReturnType<typeof openReplay>>;
 export type Expected = {
   readonly expected: Snapshot;
   readonly contracts: Snapshot;
+  // The migrations that the contracts were replayed from.
+  readonly external: MigrationSteps;
 };
 export const expectedFrom = Effect.fn("Schema.expected")(function* (
   replay: Replay,
   steps: MigrationSteps,
 ) {
   const expected = yield* replay.at(steps);
-  return { expected, contracts: yield* replay.contracts };
+  return {
+    expected,
+    contracts: yield* replay.contracts,
+    external: replay.external,
+  };
 });
 const expectedSchema = (steps: MigrationSteps, root?: string) =>
   openReplay(root).pipe(
@@ -334,12 +372,16 @@ export const drift = Effect.fn("Schema.drift")(function* (
   events: readonly Event[] = [],
   known?: Expected,
 ) {
-  const { expected, contracts } =
+  const { expected, contracts, external } =
     known ?? (yield* expectedSchema(applied, root));
   if (contracts.length) {
     const mismatches = differences(
       contracts,
-      yield* inspectSchema(new Set(contracts.map((t) => t.name))),
+      yield* inspectAgainst(
+        contracts,
+        external,
+        new Set(contracts.map((t) => t.name)),
+      ),
     );
     if (mismatches.length)
       return yield* fault(
@@ -357,7 +399,7 @@ export const drift = Effect.fn("Schema.drift")(function* (
     )
       owned.add(step.target);
   const live = new Map<string, string>();
-  const actual = yield* inspectSchema(owned, live);
+  const actual = yield* inspectAgainst(expected, applied, owned, live);
   const recorded = yield* recordedIdentities(applied, events);
   const replacements = [...recorded].flatMap(([name, before]) => {
     const after = live.get(name);
