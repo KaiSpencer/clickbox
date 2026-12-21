@@ -4,8 +4,8 @@ import { request as httpsRequest } from "node:https";
 import { expect } from "@effect/vitest";
 import { Effect, Layer, Schedule } from "effect";
 import { Database, type DatabaseShape } from "@clickbox/core";
-import { Migrator } from "@clickbox/migrations";
-import { run } from "./fixtures.ts";
+import { apply, Migrator } from "@clickbox/migrations";
+import { clickbox, run } from "./fixtures.ts";
 import { connect, emptyProject, fixture, serverTests } from "./server.ts";
 
 const cli =
@@ -213,6 +213,70 @@ serverTests("migration safety", (it) => {
         ]);
       }),
   );
+
+  // The expected schema is computed once, before the first statement. The
+  // target is read again afterwards, so a concurrent change is still caught.
+  for (const [name, concurrent, change] of [
+    [
+      "an extra column",
+      ["ALTER TABLE events ADD COLUMN sneaky String"],
+      { name: "events", change: "changed" },
+    ],
+    [
+      "an identical table with another UUID",
+      [
+        "CREATE TABLE replacement AS events",
+        "EXCHANGE TABLES events AND replacement",
+        "DROP TABLE replacement SYNC",
+      ],
+      { name: "events", change: "replaced" },
+    ],
+  ] as const)
+    it.effect(
+      "verification after apply catches " + name + " introduced while it ran",
+      () =>
+        Effect.gen(function* () {
+          const { url, migrations, exec, addMigration, db, rows } =
+            yield* emptyProject;
+          yield* exec(["migrate", "generate", "initial"]);
+          yield* exec(["migrate", "apply"]);
+          yield* addMigration(
+            "extra",
+            "CREATE TABLE extra (id UInt32) ENGINE=MergeTree ORDER BY id",
+          );
+          const interfering = Layer.effect(Database)(
+            Effect.map(Database, (target) => ({
+              ...target,
+              command: (...args: Parameters<typeof target.command>) =>
+                target
+                  .command(...args)
+                  .pipe(
+                    Effect.tap(() =>
+                      args[0].includes("CREATE TABLE extra")
+                        ? Effect.forEach(concurrent, (sql) =>
+                            target.command(sql),
+                          )
+                        : Effect.void,
+                    ),
+                  ),
+            })),
+          ).pipe(Layer.provideMerge(db));
+          const error = yield* Effect.flip(
+            apply(migrations).pipe(Effect.provide(interfering)),
+          );
+          expect(String(error)).toContain(
+            "Target verification failed after apply",
+          );
+          // The statement ran and stays recorded. The drift remains visible.
+          expect(yield* rows("EXISTS TABLE extra")).toEqual([{ result: 1 }]);
+          expect((yield* exec(["migrate", "status"])).pending).toBe(0);
+          const diff = yield* clickbox(
+            ["schema", "diff", migrations, "--json"],
+            url,
+          );
+          expect(JSON.parse(diff.stdout).changes).toMatchObject([change]);
+        }),
+    );
 
   it.effect(
     "waits for a column rewrite that the server continues after the connection is lost",

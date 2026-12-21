@@ -7,7 +7,7 @@ import { series } from "../scripts/server-series.ts";
 import { apply, Migrator } from "@clickbox/migrations";
 import { backfillTable, JournalName } from "@clickbox/migrations/journal";
 import { createMigration } from "@clickbox/migrations/source";
-import { cli, run } from "./fixtures.ts";
+import { clickboxJson } from "./fixtures.ts";
 import { TestServer } from "clickbox/testing/effect";
 import { serverUrl, userName } from "./setup.ts";
 import { basename, dirname, join } from "node:path";
@@ -135,12 +135,12 @@ export const emptyProjectWith = Effect.fn("Fixture.emptyProject")(function* (
   }
   const db = Layer.merge(borrowed, Layer.succeed(JournalName)(journal));
   const exec = (args: string[], failure?: RegExp) =>
-    run(
-      ["node", cli, ...args, migrations, "--json"],
+    clickboxJson(
+      [...args, migrations],
       url,
       failure,
       options.privateJournal ? dir : undefined,
-    ).pipe(Effect.map((result) => result && JSON.parse(result.stdout)));
+    );
   const command = (sql: string) =>
     Effect.flatMap(Database, (d) => d.command(sql)).pipe(Effect.provide(db));
   const rows = (sql: string) =>

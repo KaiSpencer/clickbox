@@ -3,7 +3,7 @@ import { Effect, FileSystem } from "effect";
 import { expect } from "@effect/vitest";
 import { Database } from "@clickbox/core";
 import { journalDdl } from "@clickbox/migrations/journal";
-import { cli, run } from "./fixtures.ts";
+import { clickboxJson } from "./fixtures.ts";
 import {
   database,
   emptyProjectWith,
@@ -23,9 +23,7 @@ const dropLabel = "ALTER TABLE events DROP COLUMN label";
 const cliAt =
   (cwd: string, migrations: string, url: string) =>
   (args: string[], failure?: RegExp) =>
-    run(["node", cli, ...args, migrations, "--json"], url, failure, cwd).pipe(
-      Effect.map((result) => result && JSON.parse(result.stdout)),
-    );
+    clickboxJson([...args, migrations], url, failure, cwd);
 
 type Rows = (sql: string) => Effect.Effect<readonly unknown[], unknown>;
 type Command = (sql: string) => Effect.Effect<void, unknown>;

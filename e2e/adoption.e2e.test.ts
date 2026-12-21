@@ -2,7 +2,7 @@ import { Effect, FileSystem } from "effect";
 import { expect } from "@effect/vitest";
 import type { ClickHouseClient } from "@clickhouse/client";
 import { join } from "node:path";
-import { cli, run } from "./fixtures.ts";
+import { clickboxJson } from "./fixtures.ts";
 import { createUsers, database, role, serverTests } from "./server.ts";
 
 // Adoption as an operator runs it: objects created out of band, then
@@ -23,12 +23,7 @@ const command = (client: ClickHouseClient, query: string) =>
 // Runs the CLI from `dir`, so a clickbox.config.ts there applies.
 const project = (url: string, dir: string) => {
   const exec = (args: string[], failure?: RegExp | readonly RegExp[]) =>
-    run(
-      ["node", cli, ...args, join(dir, "migrations"), "--json"],
-      url,
-      failure,
-      dir,
-    ).pipe(Effect.map((result) => result && JSON.parse(result.stdout)));
+    clickboxJson([...args, join(dir, "migrations")], url, failure, dir);
   return exec;
 };
 
