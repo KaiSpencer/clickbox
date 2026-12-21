@@ -1,0 +1,45 @@
+# Fix schema drift
+
+Drift means the live database no longer matches the migrations applied to it, usually because someone changed a table by hand. Clickbox shows you the difference and helps you keep the change or undo it.
+
+## Check for drift
+
+`schema diff` compares the migrations applied on a target with its live metadata and exits non-zero on drift.
+
+```sh
+npx clickbox schema diff
+```
+
+```text
+No managed drift
+```
+
+## Choose a fix
+
+Finish or set aside pending work first. Each command below previews the SQL. Review it, then repeat with `--confirm <token>` and, where required, `--allow-destructive`.
+
+| Command | Effect |
+| --- | --- |
+| `npx clickbox schema accept` | Captures supported live changes as a forward migration and records it on this target. Update `schema/` to match. |
+| `npx clickbox schema restore` | Applies corrective SQL to return managed objects to the recorded state. |
+| `npx clickbox schema push` | Applies desired SQL directly to a disposable target. This bypasses history and can leave drift. |
+
+## Before you restore
+
+Restore puts missing columns back in their recorded positions. Existing rows read the column defaults. Dropped values cannot be recovered. Restore can also reset extra MergeTree settings to server defaults. Review those defaults before confirming. Clickbox still refuses to accept unsupported settings into history.
+
+To replace a drifted materialized view whose live query cannot be replayed locally, pause ingestion and preview `schema restore --preserve-history --allow-destructive`. The recorded query is verified before replacement. Existing destination rows are preserved.
+
+If a table was renamed outside Clickbox, restore the original name before generating the rename. Accepting a schema cannot prove the previous identity.
+
+`schema accept` can record an integer widening that was made directly on the server, once every stored part holds the new type. While that rewrite is still running, or after it failed, `accept` stops and asks you to wait and inspect `system.mutations`. `restore` and `push` never change a column's type. Use a migration for that.
+
+## What counts as drift
+
+Definitions are compared by meaning, not by text. The order of table settings, the database name in front of a local table and the state versions that newer servers write inside `AggregateFunction` types are not drift. If a migration names a state version, it must match. A setting that exists on only one side is drift, even when its value equals the server default.
+
+If a view migration declares no column list, its live column types may differ from local replay as long as the server infers them from the same query. A declared list must match.
+
+### Replaced tables
+
+A `replaced` difference shows the recorded and live UUIDs of a managed table, even when the definitions match. Check the replacement's data before confirming `schema accept`. This records the new identity on this target only. It creates no migration and restores no data. Run `schema diff` again to review any remaining definition changes.

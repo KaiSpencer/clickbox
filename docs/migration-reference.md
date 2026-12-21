@@ -1,0 +1,59 @@
+# Migration reference
+
+The SQL that migrations accept, how Clickbox behaves on ClickHouse Cloud, and what it records on your database. For everyday use, start with [migrations](migrations.md).
+
+## Supported SQL
+
+Hand-written and generated migrations follow the same admission rules. Both the offline check and deployment validate the whole migration before running anything. A refusal names the clauses that are not supported and the columns that use them, for example `Not supported: CODEC (payload), table TTL`.
+
+- **Tables.** Unqualified `Memory`, `MergeTree` and `ReplacingMergeTree` tables. New definitions can use simple identifier or tuple keys and partitioning by `toYYYYMM(date_column)`.
+- **Columns.** Additions, drops and renames. Defaults must be literals: quoted strings for `String`, and in-range decimal integers for the signed and unsigned 8, 16, 32 and 64-bit types. Function defaults and computed columns are not supported.
+- **Integer widening.** Same signedness only, on ordinary non-key MergeTree columns. Keep the default unchanged while widening and change it separately. Use a replacement column and a verified backfill for other conversions.
+- **Views.** Incremental materialized views with a single source and an explicit `TO` destination. Adoption keeps `DEFINER` and `SQL SECURITY` exactly as rendered. Review the saved identity and its privileges on each target. Deployment checks named accounts in `system.users` before sending DDL. A hand-written `CURRENT_USER` binds to the deploying account.
+- **Data.** `INSERT … VALUES` with literal rows, for seed data.
+- **Replication.** Offline replay adapts supported `ReplicatedMergeTree` and `ReplicatedReplacingMergeTree` definitions for chDB, which tests the logical SQL only. Deployment rejects replicated engines and distributed DDL. [ClickHouse Cloud](#clickhouse-cloud) is supported because it manages replication for you.
+
+## Checks on dependent objects
+
+Table renames and column modifications need tables with non-zero UUIDs, which rules out databases that use the `Ordinary` engine. `plan` and `apply` check this before the first statement runs.
+
+Before a statement renames or drops a table, or changes, renames or drops one of its columns, the runner looks for objects that depend on the table and that Clickbox does not manage:
+
+- materialized views that read from it or write into it, including through a join, subquery, `WITH` or `IN`
+- ordinary views, and `Buffer`, `Merge` and `Distributed` tables, that read it from any database your account can see, including through `merge()`, `cluster()` or `remote()`
+
+Adding a column can also break a view, or change what it returns. Clickbox stops if an unmanaged view reads the table and any of these is true:
+
+- It uses the table after `IN`, or reads it with `SELECT *` after `IN`, as a single value, on one side of a `UNION`, `INTERSECT` or `EXCEPT`, or in a subquery with a list of column aliases.
+- It uses `*` in an expression, such as `tuple(*)`, `* APPLY(f)` or `ORDER BY *`, or in the select list of a query with a join, `GROUP BY` or `DISTINCT`. `count(*)` is not affected.
+- It uses `SELECT *` with a position, such as `ORDER BY 2`.
+- It already uses the new column's name for something else, or selects a column with that name from a joined table without an alias.
+
+Some of these views would keep working, because that can depend on the column's type and on the other tables.
+
+It stops at the first one it finds and names it. Remove that object, apply the migration, then recreate it. Grant metadata visibility for dependent objects, and review dependencies your account cannot see.
+
+## ClickHouse Cloud
+
+Migrations, drift checks, adoption and backfills work against ClickHouse Cloud. Write `ENGINE = MergeTree` as usual.
+
+Cloud stores such tables as SharedMergeTree and reports them as `SharedMergeTree('/clickhouse/tables/{uuid}/{shard}', '{replica}')`. Clickbox reads exactly these server-chosen arguments as the logical engine, for example `MergeTree` or `ReplacingMergeTree(ver)`. Adopted schema files and baselines keep the portable form, so one committed baseline works on Cloud and on a self-hosted server. Any other Keeper path or replica name still appears as drift or as an unsupported engine, and migrations that name Shared or Replicated engines directly are rejected.
+
+A Cloud service can route each request to a different replica.
+
+- Confirmation tokens bind to the journal table's UUID, which every replica shares, and the current database. Migration and schema approvals also include the UUIDs of the managed objects, so replacing a table invalidates an earlier approval even when its definition is unchanged.
+- Before the first `apply` creates the journal, tokens fall back to the server UUID. If a confirmation is reported as stale, plan again.
+- Journal reads, backfill pause checks and the check that a backfill starts with an empty destination use `select_sequential_consistency = 1`, so an acknowledged write is visible from any replica.
+- The single-writer rule still applies. Run one CLI process per target.
+
+## What the journal records
+
+Each event stores the project, database, migration path, checksum, attempt ID and phase. Journals created by current versions also record server timestamps, a checksum version, the attempt ID as the statement's query ID and the elapsed milliseconds for completed attempts. Journals created by earlier versions keep their original columns and continue to work.
+
+New project journals record nonzero table UUIDs at creation or adoption. Renames carry the identity forward and drops retire it. Legacy projects, tables without UUIDs and historical events without recorded identities use definition comparisons only. To enable tracking for future creates and adoptions on an older project journal, run `ALTER TABLE clickbox.migrations ADD COLUMN IF NOT EXISTS table_ids String` with your journal's name. Clickbox cannot infer a past UUID from today's table. Upgrade all runners before accepting a replacement because earlier clients cannot read identity acknowledgements.
+
+Clickbox supports the journal layouts created by published releases. It never alters an existing journal. To record durations in a journal without the `duration_ms` column, run `ALTER TABLE clickbox.migrations ADD COLUMN IF NOT EXISTS duration_ms Nullable(UInt64)` with your journal's name. For a legacy project, run it on `_clickbox_migrations` in each target database. Durations start with the next event. Earlier rows keep working without one.
+
+Clickbox compares the visible row count across all projects with `system.tables.total_rows` before reading migration or backfill history. A mismatch after a second check or missing totals stops the command. Check for row policies and concurrent writes. This check cannot detect a policy that currently hides no rows.
+
+To store the journal somewhere other than `clickbox.migrations`, see [configuration](configuration.md#project-configuration).

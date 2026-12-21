@@ -27,7 +27,7 @@ Clickbox rejects direct calls to user-defined functions, selected sensitive buil
 
 The engine describes each query with sample parameter values. It does not validate every possible input, run the query against your data or guarantee the same answer on a different server. Check against the server version, database and settings you deploy to in CI.
 
-Offline analysis embeds chDB 3.6.0, which is ClickHouse 26.11. Clickbox is tested against ClickHouse Server 26.3 and 26.8. Engines can disagree on a detail. For example, an interval expression can return `DateTime64(9)` on one version and `DateTime` on another. Both map to a TypeScript `string`, so cast to the precision you want when the exact wire type matters.
+Offline analysis embeds chDB 3.6.0, which is ClickHouse 26.11. See the [supported server versions](getting-started.md#clickhouse-compatibility). Engines can disagree on a detail. For example, an interval expression can return `DateTime64(9)` on one version and `DateTime` on another. Both map to a TypeScript `string`, so cast to the precision you want when the exact wire type matters.
 
 ## Parameters and settings
 

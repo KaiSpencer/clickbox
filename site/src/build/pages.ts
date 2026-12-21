@@ -13,6 +13,7 @@ import { Chapters } from "../playground/Chapters.ts";
 import { home } from "./home.ts";
 import { playground } from "./playground.ts";
 import { docs } from "./content.ts";
+import { guideIds } from "../guides.ts";
 
 const attribute = (s: string) =>
   s.replaceAll("&", "&amp;").replaceAll('"', "&quot;").replaceAll("<", "&lt;");
@@ -49,7 +50,6 @@ const bodies = {
     home(readFileSync("logo.svg", "utf8"), island("client-tabs", client)) +
     data("frames", frames) +
     "</div>",
-  Docs: docs,
   Playground:
     playground(
       island("preview-tabs", preview),
@@ -62,23 +62,34 @@ const bodies = {
     data("initial-sample", initial) +
     "</div>",
 };
-export const prerender = ["/", "/docs", "/playground"];
+export const prerender = [
+  "/",
+  "/docs",
+  "/playground",
+  ...guideIds.map((id) => "/docs/" + id),
+];
 export default layerHttp(App, {
   routes: Routes,
   static: true,
   document(rendered) {
     if (rendered.failures.length || !rendered.model)
       throw Error("Could not render site", { cause: rendered.failures });
-    const tag = rendered.model.route._tag;
+    const { route } = rendered.model;
+    const tag = route._tag;
+    const isDocs = tag === "Docs" || tag === "Guide";
     return document({
       ...rendered,
       head:
         rendered.head +
-        (tag === "Docs"
+        (isDocs
           ? '<link rel="expect" href="#docs-ready" blocking="render">'
           : ""),
       html:
-        bodies[tag === "Index" ? "Home" : tag] +
+        (tag === "Guide"
+          ? docs(route.params.id)
+          : tag === "Docs"
+            ? docs("overview")
+            : bodies[tag === "Index" ? "Home" : tag]) +
         '<div id="app">' +
         rendered.html +
         "</div>",

@@ -45,7 +45,9 @@ async function newContext(options = {}) {
             ? "/index.html"
             : path.endsWith("/")
               ? path.slice(0, -1) + ".html"
-              : path),
+              : /^\/docs\/[a-z-]+$/.test(path)
+                ? path + ".html"
+                : path),
       });
     });
   return context;
@@ -1288,12 +1290,63 @@ test("docs search opens on demand, follows a result and resets", async () => {
   await page.goto(base + "/docs/");
   await page.click("#search");
   await page.fill("dialog input", "typed sql imports");
-  await page.waitForSelector('#hits a:first-child[href="#imports"]');
+  await page.waitForSelector('#hits a:first-child[href="/docs/imports"]');
   await page.keyboard.press("Enter");
-  await page.waitForSelector("article#imports:not([hidden])");
+  await page.waitForSelector('article[data-guide="imports"]');
   await page.click("#search");
   assert.equal(await page.inputValue("dialog input"), "");
   await page.close();
+});
+
+test("old docs links open the page and section that replaced them", async () => {
+  const page = await desktop.newPage();
+  try {
+    for (const [old, path] of [
+      ["#getting-started", "/docs/getting-started"],
+      ["#checks/check-offline", "/docs/checks#check-offline"],
+      ["#migrations/supported-sql", "/docs/migration-reference#supported-sql"],
+      ["#migrations/detect-and-repair-drift", "/docs/drift"],
+      ["#cli/bench", "/docs/cli#bench"],
+      ["#cli/run-comparisons", "/docs/benchmarks#compare-two-versions"],
+    ]) {
+      await page.goto("about:blank");
+      await page.goto(base + "/docs/" + old, { waitUntil: "commit" });
+      await page.waitForURL(base + path);
+      const hash = path.split("#")[1];
+      await page.waitForSelector(hash ? `article [id="${hash}"]` : "article");
+    }
+  } finally {
+    await page.close();
+  }
+});
+
+test("a link to a section in another guide scrolls to it", async () => {
+  const page = await desktop.newPage();
+  try {
+    await page.goto(base + "/docs/migrations");
+    await page.waitForSelector("#code-hint", { state: "attached" });
+    await page.click(
+      'article a[href="/docs/migration-reference#supported-sql"]',
+    );
+    await page.waitForSelector('article[data-guide="migration-reference"]');
+    await page.waitForFunction(() => {
+      const top = document
+        .querySelector("#supported-sql")
+        .getBoundingClientRect().top;
+      return top >= 0 && top < 100;
+    });
+    assert.equal(
+      await page.getAttribute('link[rel="canonical"]', "href"),
+      "https://clickbox.dev/docs/migration-reference",
+    );
+    assert.equal(await page.title(), "Migration reference · Clickbox docs");
+    assert.equal(
+      await page.getAttribute("nav .active", "href"),
+      "/docs/migration-reference",
+    );
+  } finally {
+    await page.close();
+  }
 });
 
 test("query columns stay readable without horizontal scrolling", async () => {
@@ -1349,28 +1402,28 @@ for (const width of [1280, 375])
     async () => {
       const context = await newContext({ viewport: { width, height: 800 } });
       const page = await context.newPage();
-      const release = hold(context, "/docs/");
+      const release = hold(context, "/docs/getting-started");
       try {
         await page.goto(base);
         const home = await page.locator("#home").elementHandle();
-        const request = page.waitForRequest(base + "/docs/");
+        const request = page.waitForRequest(base + "/docs/getting-started");
         await page
           .getByRole("link", { name: "Get started", exact: true })
           .click({ noWaitAfter: true });
         assert.equal((await request).resourceType(), "fetch");
         assert.ok(await home.isVisible());
         release();
-        await page.waitForURL(base + "/docs#getting-started");
-        await page.waitForSelector("article#getting-started:not([hidden])");
+        await page.waitForURL(base + "/docs/getting-started");
+        await page.waitForSelector('article[data-guide="getting-started"]');
         assert.equal(await home.evaluate((node) => node.isConnected), false);
-        const guide = page.locator("article:not([hidden])");
+        const guide = page.locator("article");
         assert.equal(
-          await guide.getAttribute("id", { timeout: 2000 }),
+          await guide.getAttribute("data-guide", { timeout: 2000 }),
           "getting-started",
         );
         assert.equal(
           await page.getAttribute("nav .active", "href"),
-          "#getting-started",
+          "/docs/getting-started",
         );
         assert.ok((await page.locator("section a").count()) > 0);
         assert.equal(await guide.locator("h1").innerText(), "Quickstart");
@@ -1383,15 +1436,15 @@ for (const width of [1280, 375])
         );
         assert.equal(await page.evaluate(() => scrollY), 0);
         if (width < 760) await page.click("#menu");
-        await page.click('nav a[href="#imports"]');
-        await page.waitForSelector("article#imports:not([hidden])");
+        await page.click('nav a[href="/docs/imports"]');
+        await page.waitForSelector('article[data-guide="imports"]');
         await page.goBack();
-        await page.waitForSelector("article#getting-started:not([hidden])");
+        await page.waitForSelector('article[data-guide="getting-started"]');
         await page.goBack();
         await page.waitForSelector("#home");
         assert.ok(await home.isVisible());
         await page.goForward();
-        await page.waitForSelector("article#getting-started:not([hidden])");
+        await page.waitForSelector('article[data-guide="getting-started"]');
         await page.click("#search");
         await page.waitForSelector("dialog[open] input");
       } finally {
@@ -1408,10 +1461,13 @@ for (const width of [1280, 375])
     async () => {
       const context = await newContext({ viewport: { width, height: 800 } });
       const page = await context.newPage();
-      const html = readFileSync(join(site, "dist/hosted/docs.html"), "utf8");
+      const html = readFileSync(
+        join(site, "dist/hosted/docs/getting-started.html"),
+        "utf8",
+      );
       // Pause parsing after the sidebar, as if the remaining HTML were
       // still in flight. The first paint must include the selected guide.
-      await page.route(base + "/docs/", (route) =>
+      await page.route(base + "/docs/getting-started", (route) =>
         route.fulfill({
           contentType: "text/html",
           body: html.replace(
@@ -1432,7 +1488,7 @@ for (const width of [1280, 375])
         html.match(/<script type="module"[^>]*src="([^"]+)"/)[1],
       );
       try {
-        await page.goto(base + "/docs/#getting-started", {
+        await page.goto(base + "/docs/getting-started", {
           waitUntil: "commit",
         });
         await page.waitForFunction(
@@ -1446,14 +1502,14 @@ for (const width of [1280, 375])
           ),
           "docs painted while only the sidebar was available",
         );
-        const guide = page.locator("article:not([hidden])");
+        const guide = page.locator("article");
         assert.equal(
-          await guide.getAttribute("id", { timeout: 2000 }),
+          await guide.getAttribute("data-guide", { timeout: 2000 }),
           "getting-started",
         );
         assert.equal(
           await page.getAttribute("nav .active", "href"),
-          "#getting-started",
+          "/docs/getting-started",
         );
         assert.ok((await page.locator("section a").count()) > 0);
         const heading = await guide.locator("h1").elementHandle();
@@ -1476,10 +1532,10 @@ for (const width of [1280, 375])
         assert.ok(await heading.isVisible());
         assert.equal(await page.evaluate(() => scrollY), 0);
         if (width < 760) await page.click("#menu");
-        await page.click('nav a[href="#imports"]');
-        await page.waitForSelector("article#imports:not([hidden])");
+        await page.click('nav a[href="/docs/imports"]');
+        await page.waitForSelector('article[data-guide="imports"]');
         await page.goBack();
-        await page.waitForSelector("article#getting-started:not([hidden])");
+        await page.waitForSelector('article[data-guide="getting-started"]');
       } finally {
         release();
         await context.close();
@@ -1510,7 +1566,7 @@ test(
       const sql = "SELECT name AS draft FROM events";
       await edit(page, "#editor", sql);
       await page.click('header a[href="/docs/"]');
-      await page.waitForSelector("#docs article:not([hidden]) h1");
+      await page.waitForSelector("#docs article h1");
       await page.goBack();
       await page.waitForSelector("#sandbox #editor .cm-content");
       assert.equal(await read(page, "#editor .cm-content"), sql);
@@ -1546,12 +1602,14 @@ test(
     const context = await newContext();
     try {
       const page = await context.newPage();
-      await page.goto(base + "/docs/#checks");
-      const guide = await page.locator("#checks").elementHandle();
+      await page.goto(base + "/docs/checks");
+      const guide = await page
+        .locator('article[data-guide="checks"]')
+        .elementHandle();
       await page.click('a[href="/playground/?demo=impact"]');
       await page.waitForSelector("#migration:not([hidden])");
       await page.goBack();
-      await page.waitForSelector("article#checks:not([hidden])");
+      await page.waitForSelector('article[data-guide="checks"]');
       assert.ok(await guide.isVisible());
     } finally {
       await context.close();
@@ -1576,7 +1634,7 @@ test(
       await page.click('nav a[href="/playground/"]');
       await pending;
       await page.click('nav a[href="/docs/"]');
-      await page.waitForSelector("#app #docs article:not([hidden])");
+      await page.waitForSelector("#app #docs article");
       const received = page.waitForResponse(
         (r) =>
           r.url() === base + "/playground/" &&
@@ -1626,9 +1684,9 @@ test(
       });
       await page.goto(base);
       await page.waitForFunction(() => window.views.length > 0);
-      await page.click('header a[href="/docs/#getting-started"]');
-      await page.click('nav a[href="#imports"]');
-      await page.waitForSelector("article#imports:not([hidden])");
+      await page.click('header a[href="/docs/getting-started"]');
+      await page.click('nav a[href="/docs/imports"]');
+      await page.waitForSelector('article[data-guide="imports"]');
       await page.click('#docs .brand a[href="/"]');
       await page.waitForSelector("#app #home");
       assert.deepEqual(await page.evaluate(() => window.views), [
@@ -1675,11 +1733,11 @@ test("docs switch clients, copy the visible panel and show inferred types", asyn
       await page.evaluate(() => window.copied),
       await code.textContent(),
     );
-    await page.goto(base + "/docs/#inserts");
-    await page.locator("#inserts").waitFor();
+    await page.goto(base + "/docs/inserts");
+    await page.locator('article[data-guide="inserts"]').waitFor();
     await page.reload();
     await tip.waitFor({ state: "attached" });
-    const inserts = page.locator("#inserts");
+    const inserts = page.locator('article[data-guide="inserts"]');
     assert.equal(
       await inserts.locator('[data-api="Effect"]:visible').count(),
       2,

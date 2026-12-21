@@ -1,4 +1,42 @@
 import { icon, repo, installActions } from "./content.ts";
+const features = [
+  [
+    "inserts",
+    "table-2",
+    "Typed inserts",
+    "Write one row or a whole batch. Bad values are caught before anything is sent.",
+  ],
+  [
+    "editor",
+    "code",
+    "Editor support",
+    "Complete column names, hover for types and fix typos inside your SQL files.",
+  ],
+  [
+    "checks#preview-a-schema-change",
+    "git-compare-arrows",
+    "Schema previews",
+    "See which queries a table change breaks before you write the migration.",
+  ],
+  [
+    "existing-database",
+    "database",
+    "Existing databases",
+    "Start from the tables you already have, without running any DDL.",
+  ],
+  [
+    "testing",
+    "flask-conical",
+    "Pipeline tests",
+    "Test materialized views against a real, disposable ClickHouse server.",
+  ],
+  [
+    "benchmarks",
+    "gauge",
+    "Benchmarks",
+    "Compare query speed and memory with your main branch on every pull request.",
+  ],
+] as const;
 export const home = (logo: string, tabs: string) => `<div id="home">
   <nav>
     <a href="#top" class="brand">${icon("box")} Clickbox</a>
@@ -9,11 +47,12 @@ export const home = (logo: string, tabs: string) => `<div id="home">
   <header id="top">
     ${logo}
     <h1>Clickbox</h1>
-    <p class="tag">The ClickHouse toolbox I always wanted.</p>
+    <p class="tag">Type-safe SQL and migrations for ClickHouse.</p>
     <p>
-      Typed SQL imports, offline query checks and migrations for TypeScript.
+      The ClickHouse toolbox I always wanted. Write plain SQL, get TypeScript
+      types and catch broken queries before you deploy.
     </p>
-    ${installActions(`<a href="/docs/#getting-started">Get started ${icon("arrow-right")}</a>`)}
+    ${installActions(`<a href="/docs/getting-started">Get started ${icon("arrow-right")}</a>`)}
   </header>
   <main>
     <section id="imports">
@@ -55,7 +94,7 @@ export const home = (logo: string, tabs: string) => `<div id="home">
       <small
         ><span id="mode">Hover over a column or variable to see its type</span>
         · <a href="/playground/">Open playground ↗</a> ·
-        <a href="/docs/#editor">Editor setup ↗</a></small
+        <a href="/docs/imports#install">Set up typed imports ↗</a></small
       >
     </section>
     <section id="check">
@@ -167,7 +206,7 @@ export const home = (logo: string, tabs: string) => `<div id="home">
         </div>
       </div>
       <small
-        ><a href="/docs/#migrations/generate-a-migration"
+        ><a href="/docs/migrations#generate-a-migration"
           >Generate and review migrations ↗</a
         ></small
       >
@@ -183,7 +222,7 @@ export const home = (logo: string, tabs: string) => `<div id="home">
       </div>
 
       <small
-        ><a href="/docs/#backfills"
+        ><a href="/docs/backfills"
           >Read the backfill requirements ↗</a
         ></small
       >
@@ -191,7 +230,7 @@ export const home = (logo: string, tabs: string) => `<div id="home">
     <section id="clients">
       <h2>First-class clients.</h2>
       <p>
-        Run the same SQL import with Effect or Promises. Both infer the same
+        Run the same SQL import with Promises or Effect. Both infer the same
         parameters and result rows.
       </p>
 
@@ -200,12 +239,24 @@ export const home = (logo: string, tabs: string) => `<div id="home">
           ${tabs}
           <span class="hint">Hover for types</span>
         </div>
-        <pre id="client" role="tabpanel" aria-labelledby="effect-tab"></pre>
+        <pre id="client" role="tabpanel" aria-labelledby="promise-tab"></pre>
       </div>
+    </section>
+    <section id="more">
+      <h2>Everything around your queries.</h2>
+      <p>Use the parts you need. Each one works with plain SQL files.</p>
+      <ul class="features">
+        ${features
+          .map(
+            ([page, symbol, title, text]) =>
+              `<li><a href="/docs/${page}">${icon(symbol)}<strong>${title}</strong><span>${text}</span></a></li>`,
+          )
+          .join("")}
+      </ul>
     </section>
   </main>
   <footer>
-    <a class="primary" href="/docs/#getting-started"
+    <a class="primary" href="/docs/getting-started"
       >Check your first query ${icon("arrow-right")}</a
     ><a href="${repo}">GitHub ↗</a>
   </footer>

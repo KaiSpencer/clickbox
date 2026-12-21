@@ -1,187 +1,218 @@
 # Backfills
 
-A new materialized view only processes rows inserted after it exists. A backfill populates its destination with historical rows in bounded batches that you can pause, resume and verify. A later [migration](migrations.md) can require a verified backfill before it runs.
+A new materialized view only processes rows inserted after it exists. A backfill fills in the older rows. It works in batches, so you can pause it, resume it and check the result.
 
-Deployment and backfills are separate operations. Applying a migration never starts a backfill, and nothing runs a job until you ask.
+A backfill never starts by itself. Applying a [migration](migrations.md) doesn't run one, and nothing happens until you start the job.
 
 > [!WARNING]
-> Clickbox cannot stop your writers or detect late arrivals.
+> Stop writing to the source table before the view is created, and keep writes stopped until the backfill is verified. Rows that arrive in between can be counted twice or missed.
 >
-> - Pause ingestion before the view starts receiving rows and keep it paused through verification. The `--ingestion-paused` flag is your assertion that you did.
-> - Run one coordinator per target, with a stable source and an empty destination reserved for the job.
+> Clickbox cannot pause your writers or detect late rows. The `--ingestion-paused` flag is you confirming that you did.
 
-## Run a bounded backfill
+## Fill a materialized view
 
-Take a managed view such as this one.
+This example counts events per day. The tables and view come from your migrations.
 
 ```sql
-CREATE MATERIALIZED VIEW counts TO totals AS
-SELECT id, count() AS n FROM events GROUP BY id
+CREATE TABLE events (id UInt64, day Date) ENGINE = MergeTree
+PARTITION BY toYYYYMM(day) ORDER BY id;
+
+CREATE TABLE daily_counts (day Date, n UInt64) ENGINE = MergeTree ORDER BY day;
+
+CREATE MATERIALIZED VIEW daily_counts_mv TO daily_counts AS
+SELECT day, count() AS n FROM events GROUP BY day;
 ```
 
-Use an unsigned grouping key and matching destination columns. The scaffold batches on that same key, so each group belongs to exactly one batch.
+The destination must be empty and used only by this job. Run one backfill process per database at a time.
 
-```sh
-npx clickbox backfill create totals --view counts --from 1 --to 4 --batch-size 2
-npx clickbox backfill plan totals
-npx clickbox backfill run totals --ingestion-paused --batches 1
-npx clickbox backfill status totals
-npx clickbox backfill resume totals --ingestion-paused
-```
+### 1. Create the job
 
-`create` writes three files to `backfills/totals/`. Review all of them before you run the job. `run --batches 1` processes one batch and stops, `status` shows saved progress and `resume` continues from the next unacknowledged batch.
-
-## Backfill calendar partitions
-
-For a managed source partitioned by `toYYYYMM(day)` and a view grouped by that same `Date` column, plan a six-month job with two workers.
+Choose a name, the view and the dates to fill. `--from` is included and `--to` is not, so this covers January to June.
 
 ```sh
 npx clickbox backfill create daily_counts --view daily_counts_mv \
-  --from 2025-01-01 --to 2025-07-01 --strategy partition --concurrency 2
-npx clickbox backfill plan daily_counts
-npx clickbox backfill run daily_counts --ingestion-paused
-npx clickbox backfill status daily_counts --json
+  --from 2025-01-01 --to 2025-07-01 --strategy partition
 ```
 
-The generated `backfill.json` uses version 2. Keep the generated migration prerequisite when adapting it.
+This writes three files to `backfills/daily_counts/`. Review them and commit them.
+
+| File | Purpose |
+| --- | --- |
+| `backfill.json` | The tables, range and batch settings |
+| `backfill.sql` | The `INSERT` that runs once per batch |
+| `verify.sql` | A query that checks the copied rows against the source |
+
+`create` can write these files when the view selects one key and `count()`, grouped by that key. The key must be an unsigned integer, a `Date` or a `DateTime`. For anything else, [write the job yourself](#write-a-job-yourself).
+
+### 2. Check the plan
+
+```sh
+npx clickbox backfill plan daily_counts
+```
+
+The plan lists each batch with an estimate of its rows and size. It reads metadata only and never scans your rows.
+
+### 3. Run one batch, then the rest
+
+Try a single batch first, look at the progress, then continue.
+
+```sh
+npx clickbox backfill run daily_counts --ingestion-paused --batches 1
+npx clickbox backfill status daily_counts
+npx clickbox backfill resume daily_counts --ingestion-paused
+```
+
+Clickbox verifies every batch, then the full range. When `status` reports `verified`, you can start writing to the source table again.
+
+## Choose a batch strategy
+
+| Strategy | Use it when | Example |
+| --- | --- | --- |
+| `partition` | The source table is partitioned by the date or time you are filling | `--strategy partition` |
+| `range` | You want fixed-size batches of days, hours, months or integers | `--strategy range --batch-size 7 --unit day` |
+
+A job can have up to 10,000 batches. Partition batches are trimmed to your range, and empty months still get a batch and a check.
+
+| Range column | Partition keys that work with `partition` | Units that work with `range` |
+| --- | --- | --- |
+| `Date` | Column itself, `toDate`, `toYYYYMMDD`, `toYYYYMM` | Days or calendar months |
+| `DateTime` | `toDate`, `toYYYYMMDD`, `toYYYYMM` on `DateTime('UTC')` | UTC hours or days |
+| Unsigned integer | Use `range` | A plain number with no unit |
+
+Write dates as `YYYY-MM-DD`. Write timestamps with whole seconds and an offset, such as `2025-01-01T01:00:00+01:00`. Clickbox converts them to UTC. Integers must be non-negative and within JavaScript's safe integer range.
+
+Always pass `--strategy`, including for integers. Without it, an integer job uses the [older format](#older-integer-jobs), which verifies the whole range only at the end.
+
+## Run batches in parallel
+
+A job runs one batch at a time by default. Set `--concurrency` from 1 to 8 when you create it. To slow a job down later, pass a lower number to `run` or `resume`.
+
+Each batch can use several ClickHouse threads, so set `max_threads`, `max_memory_usage` and account quotas for the combined load.
+
+Parallel jobs have two extra rules, which Clickbox checks before it starts.
+
+- The job copies matching columns including the range column, or groups by that column and writes its count.
+- The destination is a `Memory` or `MergeTree` table that no other view reads from.
+
+## Follow progress
+
+`status` shows each batch with its range, state and attempt ID. Add `--json` for counts per state, estimates and timings.
+
+- **Estimates** come from the size of stored partitions. A partly covered partition counts in full, and estimates are missing when the account can't read `system.parts`.
+- **Worker time** adds up all workers and leaves out pauses.
+- **ETA** is approximate, and appears only while the job is running and some batches have finished.
+- **`running`** means a batch is visible in `system.processes` on the replica you are connected to.
+
+## Pause and resume
+
+```sh
+npx clickbox backfill pause daily_counts
+npx clickbox backfill resume daily_counts --ingestion-paused
+```
+
+A pause lets running batches finish and starts no new ones. Wait for the `run` command to exit before you resume. Keep writes to the source table stopped the whole time, even while the job is idle.
+
+`resume` skips batches that already finished. `--batches N` also stops a job after N new batches.
+
+## Fix a stopped job
+
+| What happened | What to do |
+| --- | --- |
+| Verification failed | Find and correct the data, then `resume`. Finished batches are checked again without inserting twice. |
+| The account lacks permission on the destination | Grant what the error names, then run the job again. |
+| The connection dropped and the batch is uncertain | Use `resolve`, as shown below. |
+| The job files or tables changed | Restore them. Clickbox won't continue a job whose inputs changed. |
+
+Clickbox never repeats an insert that may have worked, because that could duplicate rows. Instead, `resolve` looks for proof in the server's query log.
+
+```sh
+npx clickbox backfill resolve daily_counts --batch 3
+npx clickbox backfill resume daily_counts --ingestion-paused
+```
+
+Leave out `--batch` when only one batch is uncertain. Before you run `resolve`, confirm that the old process has exited, wait for the query log to flush and connect to the replica that ran the batch. If the log has no clear proof, the job stays blocked and you need to inspect the data yourself. A missing log entry does not prove that the batch never ran. Never delete saved progress to force a retry.
+
+A slow batch isn't cut off. The CLI waits up to an hour for a response. See [long-running statements](recovery.md#long-running-statements) to change that.
+
+## Make a migration wait for a backfill
+
+Some migrations are only safe after the backfill, such as dropping an old column once its replacement is filled. Put `requires.json` beside that `migration.sql`.
+
+```json
+{"backfill":"daily_counts"}
+```
+
+`migrate apply` stops with a non-zero exit code until the job is verified. Run it again afterwards.
+
+## After a schema change
+
+Adding an unused column to the source table usually leaves a job valid. If `status` reports `needs verification`, every batch had already finished and been verified, but a table has changed since. Check the change, then run the verification again.
+
+```sh
+npx clickbox backfill reverify daily_counts --ingestion-paused
+npx clickbox migrate apply
+```
+
+`reverify` never inserts rows. It can't approve an uncertain batch, a different range, changed job SQL or a recreated table. If the schema changes before the job is first verified, restore the original schema before you resume.
+
+## Write a job yourself
+
+For a plain copy or a more complex query, write the three files under `backfills/<job>/`. This job copies IDs in batches of 1,000.
+
+`backfill.json` describes the job. `requires` is the directory name of a migration that must be applied first.
 
 ```json
 {
   "version": 2,
   "source": "events",
-  "destination": "daily_counts",
-  "requires": "20261218120000_create_daily_counts",
-  "range": {
-    "column": "day",
-    "type": "Date",
-    "from": "2025-01-01",
-    "to": "2025-07-01"
-  },
-  "strategy": "partition",
-  "concurrency": 2
+  "destination": "copies",
+  "requires": "20261218120000_create_copies",
+  "range": { "column": "id", "type": "UInt64", "from": 0, "to": 100000 },
+  "strategy": "range",
+  "batchSize": 1000
 }
 ```
 
+For dates, use `"type": "Date"` or `"DateTime"`, and a batch size such as `{ "unit": "day", "count": 7 }`. Leave `batchSize` out with the `partition` strategy.
+
+`backfill.sql` is one `INSERT` that uses the `from` and `to` parameters.
+
 ```sql
-INSERT INTO daily_counts (day, n)
-SELECT day, count() AS n FROM events
-WHERE day >= {from:Date} AND day < {to:Date}
-GROUP BY day
+INSERT INTO copies (id) SELECT id FROM events
+WHERE id >= {from:UInt64} AND id < {to:UInt64}
 ```
 
-Every interval includes its lower bound and excludes its upper bound. The planner clips the first and last partitions to your range. Empty months still get a batch and a verification check. The maximum is 10,000 batches.
+`verify.sql` returns one row with an `ok` column that is true or 1. It runs for each batch and again for the full range, so it must use both parameters. This one finds missing, extra and duplicate rows.
 
-| Range type | Partition keys on the range column | Fixed range batching |
-| --- | --- | --- |
-| `Date` | Column itself, `toDate`, `toYYYYMMDD`, `toYYYYMM` | Days or calendar months |
-| `DateTime` | `toDate`, `toYYYYMMDD`, `toYYYYMM` on `DateTime('UTC')` | UTC hours or days |
-| `UInt64` | Use range batching | Integer widths over unsigned columns |
+```sql
+SELECT NOT EXISTS (
+  SELECT id FROM events WHERE id >= {from:UInt64} AND id < {to:UInt64}
+  EXCEPT ALL
+  SELECT id FROM copies WHERE id >= {from:UInt64} AND id < {to:UInt64}
+) AND NOT EXISTS (
+  SELECT id FROM copies WHERE id >= {from:UInt64} AND id < {to:UInt64}
+  EXCEPT ALL
+  SELECT id FROM events WHERE id >= {from:UInt64} AND id < {to:UInt64}
+) AS ok
+```
 
-For fixed windows use `--strategy range --batch-size 7 --unit day`, or set `"strategy": "range"` and `"batchSize": {"unit":"day","count":7}`. Month windows end on the first day of the next selected month. An integer range uses a numeric `batchSize`. Use nonnegative safe integers and the same UInt64 placeholders as the copy example below.
-
-Use `YYYY-MM-DD` for dates. For timestamps supply whole seconds and an offset, such as `2025-01-01T01:00:00+01:00`. Clickbox normalizes the instant to UTC and binds epoch seconds in both SQL files.
+For dates, use `{from:Date}` and `{to:Date}`. For timestamps, Clickbox passes seconds since 1970, so convert them in both SQL files.
 
 ```sql
 WHERE ts >= toDateTime({from:UInt32}, 'UTC')
   AND ts < toDateTime({to:UInt32}, 'UTC')
 ```
 
-Partition plans estimate source rows and compressed and uncompressed bytes from active parts in `system.parts`. A clipped partition contributes its **whole** volume. These estimates describe storage and may differ from actual query reads, memory use and destination size. Missing or inaccessible metadata can leave estimates unavailable. Planning never scans historical application rows.
+## Limits
 
-### Concurrency and progress
+Clickbox doesn't handle continuous ingestion, automatic cutovers, partitions chosen by physical ID, `Date32`, `DateTime64` or local-time calendar boundaries.
 
-Version 2 defaults to one worker. Set `concurrency` from 1 to 8. Parallel jobs must directly copy matching columns including the range key, or group by that key and write its count. Use a Memory or MergeTree destination without downstream dependencies. Keep custom transformations serial. Clickbox checks the actual INSERT and schema.
+### Older integer jobs
 
-Use `--concurrency 1` on run or resume to reduce the configured ceiling without editing the job. Each worker can run a query using several ClickHouse threads. Set account quotas, `max_threads` and `max_memory_usage` for the combined workload. Serialize coordinators and migrations externally. There is no distributed lock.
-
-`--batches N` limits new writes across all workers. A pause stops new dispatches and lets active workers finish. Wait for the coordinator to exit before resuming or resolving. Keep ingestion paused even while the job is idle.
-
-`status` lists zero-based batch numbers, bounds, phases and attempt IDs. Version 2 counts verified batches, including out-of-order completions. JSON includes per-phase counts, estimates and recorded worker time when available. Worker time sums concurrent work and excludes idle pauses. ETA uses completed durations and partition rows when available, falling back to batch counts. It is approximate and appears only while work is visible and there is timing evidence.
-
-### Verification and recovery
-
-Version 2 executes `verify.sql` for **each batch** and again for **the full range**. Write a read-only SELECT with both typed parameters returning one row with `ok` equal to true or 1. The generated query compares both directions with `EXCEPT ALL` to catch missing, extra and duplicate results. The fixed expected IDs in the legacy example below are only appropriate for its full-range check.
-
-If verification fails, inspect and correct the data, then resume. Clickbox checks acknowledged batches before dispatching more inserts. A migration prerequisite stays blocked until full-range verification succeeds.
-
-If several INSERT responses were lost, inspect the attempts and resolve each uncertain batch individually. Omit `--batch` only when one is uncertain.
-
-```sh
-npx clickbox backfill resolve daily_counts --batch 3
-npx clickbox backfill resolve daily_counts --batch 4
-npx clickbox backfill resume daily_counts --ingestion-paused
-```
-
-Resolution only acknowledges a proven INSERT. Resume still verifies it. Missing evidence blocks the job.
-
-## Write a legacy integer job by hand
-
-For a copy that is not a managed view, write the three files yourself.
-
-`backfill.json` describes the range. Use non-negative safe integers and at most 10,000 batches. The optional `requires` names a migration directory that must be applied first.
+Jobs with no `"version"` in `backfill.json` use the original format. They run one batch at a time and verify only the whole range at the end.
 
 ```json
 {"source":"events","destination":"copies","from":1,"to":4,"batchSize":2,"requires":"20261218120000_create_copies"}
 ```
 
-`backfill.sql` holds one bounded statement. Clickbox runs it once per batch with the batch's range.
-
-```sql
-INSERT INTO copies SELECT id FROM events
-WHERE id >= {from:UInt64} AND id < {to:UInt64}
-```
-
-`verify.sql` returns one row whose `ok` column is true or 1 for the entire range. This example assumes exactly one source row per ID from 1 through 3. Write a query that checks your actual business invariant.
-
-```sql
-SELECT arraySort(groupArray(id)) = [1,2,3] AS ok FROM copies
-WHERE id >= {from:UInt64} AND id < {to:UInt64}
-```
-
-## Pause, resume and failures
-
-`npx clickbox backfill pause totals` requests a stop between batches. An idle job also honours the request until you explicitly resume it.
-
-`resume` skips acknowledged batches and retries a failed verification without reinserting. A batch whose response was lost stays uncertain and blocks the job, because repeating an insert could duplicate rows. Changed job inputs, changed table identities and ambiguous writes also block replay. Never delete progress to force a retry.
-
-`status` reports `running` when the current batch is visible in `system.processes`. Visibility is replica-local. If a worker stops or loses a response, confirm it has exited before resolving the batch. Keep ingestion paused.
-
-```sh
-npx clickbox backfill resolve totals
-npx clickbox backfill resume totals --ingestion-paused
-```
-
-`resolve` checks the attempt ID, database and destination in `system.query_log` and acknowledges a single matching `QueryFinish` without sending the INSERT again. It requires the original job and table fingerprints. Wait for logs to flush and use the replica that ran the query. Missing, inaccessible or conflicting evidence leaves the batch blocked. A missing query ID cannot prove the batch never ran.
-
-If ClickHouse rejects a batch because the account lacks a grant on the destination, Clickbox records the batch as failed and names the missing grant. Grant it and run the backfill again to retry that batch.
-
-Each batch is one statement. The CLI waits up to an hour without a response and keeps the connection active with progress headers, so a slow batch is not cut off. See [long-running statements](migrations.md#long-running-statements) to change the timeout.
-
-## Gate a migration on a backfill
-
-To make a later migration wait for the job, put this in `requires.json` beside its `migration.sql`.
-
-```json
-{"backfill":"totals"}
-```
-
-`migrate apply` runs the eligible migrations, then stops with a non-zero exit until the job verifies. Run `apply` again after verification. For example, add a replacement column, backfill and verify it, then let the migration that drops the old column through.
-
-## Recover after a schema change
-
-The plan checks the schema each gate expects. A new, unused source column usually leaves a job valid. Wildcards, quoted identifiers and positional destination writes need more conservative checks. Keep ingestion paused and review the changed table and the verification SQL before you proceed.
-
-If `status` reports `needs verification`, the original batches were fully acknowledged and verified. Run the verification query alone against the new schema, then apply again.
-
-```sh
-npx clickbox backfill reverify totals --ingestion-paused
-npx clickbox migrate apply
-```
-
-`reverify` cannot authorize an uncertain batch, a different range, changed job SQL or a recreated table. If the schema changes before the first successful verification, restore the original schema before resuming. For uncertain writes, investigate the existing data before you plan a new job.
-
-## Limits
-
-Existing unversioned integer jobs retain one worker, their original journal and whole-range verification. Finish them with their original files. Do not convert a partially completed job or reuse its destination for another job.
-
-Continuous ingestion, automatic cutovers, arbitrary physical partition IDs, Date32, DateTime64 and local-time calendar boundaries are outside this workflow.
+These jobs still work. Finish them with their original files. Don't convert a job that has started, and don't reuse its destination for another job.

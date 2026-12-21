@@ -1,6 +1,8 @@
 # Configuration
 
-Clickbox needs very little configuration. A connection URL selects the database, one entry in `tsconfig.json` enables typed imports, and an optional config file moves the migrations directory or the journal.
+Clickbox needs very little configuration. A connection URL selects the database, one entry in `tsconfig.json` enables typed imports, and an optional config file moves the migrations directory or the journal, the table that records which migrations have run.
+
+The mapper is the part of `clickbox-cli` that gives TypeScript the types for each `.sql` file.
 
 ## Environment variables
 
@@ -24,7 +26,7 @@ The variable means different things to different tools, so that a development sh
 | `clickbox migrate`, `schema`, `backfill` | Commands that read or write the target require it. `migrate check`, `create` and `generate` work offline. |
 | Mapper and language server | Use live analysis when the variable is set and no `source` option is configured |
 
-Append query parameters to adjust the connection, for example `?request_timeout=600000`. See [long-running statements](migrations.md#long-running-statements). A parameter the client does not recognise is rejected before any request is sent, and the error names it.
+Append query parameters to adjust the connection, for example `?request_timeout=600000`. See [long-running statements](recovery.md#long-running-statements). A parameter the client does not recognise is rejected before any request is sent, and the error names it.
 
 Keep credentials in your shell or a secret manager, not in committed files. Use a read-only account for checks and editor analysis, and a separate account with DDL rights for migrations.
 
@@ -78,7 +80,7 @@ export default defineConfig({
 | Option | Default | Purpose |
 | --- | --- | --- |
 | `migrations` | `migrations` | Migrations directory, relative to the config file. `schema/`, `external/` and `backfills/` are its siblings, so do not name the migrations directory `schema` if you keep saved definitions. |
-| `benchmarks` | Defaults shown above | [Benchmark](cli.md#bench) directory, paired iterations (4–1,000), warmups (1–100), thresholds and CI enforcement |
+| `benchmarks` | Defaults shown above | [Benchmark](benchmarks.md) directory, paired iterations (4–1,000), warmups (1–100), thresholds and CI enforcement |
 | `journal` | `clickbox.migrations` | Journal table as `database.table`. Create a custom journal database yourself first. The default database is created on first use. |
 
 The file is trusted code that the CLI imports, so use it only in projects you trust. It needs a Node.js version that can import TypeScript, which Node.js 24 does. If you set `migrations` here, set the same path in the mapper's `options.migrations` so the CLI and the editor agree.

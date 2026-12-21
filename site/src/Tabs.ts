@@ -3,8 +3,8 @@ import { Html, HtmlHydrate } from "@effect/ui/html";
 import { Effect, Schema } from "effect";
 
 export const clientTabs = [
-  { id: "effect-tab", label: "Effect", panel: "client" },
   { id: "promise-tab", label: "Promise", panel: "client" },
+  { id: "effect-tab", label: "Effect", panel: "client" },
 ];
 export const previewTabs = [
   { id: "tab-impact", label: "Impact", panel: "impactPanel" },

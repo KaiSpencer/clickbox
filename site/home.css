@@ -896,4 +896,52 @@
   .install [data-feedback] {
     z-index: 1;
   }
+  .features {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 14px;
+    margin: 26px 0 0;
+    padding: 0;
+    list-style: none;
+  }
+  .features a {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    height: 100%;
+    padding: 20px;
+    border: 1px solid var(--line);
+    border-radius: 13px;
+    background: white;
+  }
+  .features a:hover {
+    border-color: #e6b300;
+  }
+  .features svg {
+    width: 32px;
+    height: 32px;
+    padding: 7px;
+    margin-bottom: 8px;
+    border-radius: 8px;
+    background: #ffedab;
+  }
+  .features strong {
+    font-weight: 620;
+  }
+  .features span {
+    color: #62625b;
+    font-size: 15px;
+    line-height: 1.5;
+  }
+  @media (max-width: 1000px) {
+    .features {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+  }
+  @media (max-width: 560px) {
+    .features {
+      grid-template-columns: 1fr;
+      gap: 10px;
+    }
+  }
 }

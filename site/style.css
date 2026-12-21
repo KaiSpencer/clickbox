@@ -173,7 +173,7 @@
   h1 {
     font-size: 38px;
   }
-  #overview h1 {
+  [data-guide="overview"] h1 {
     font-size: 54px;
     letter-spacing: -0.066em;
     margin-bottom: 2px;
@@ -334,6 +334,7 @@
   table {
     display: block;
     overflow: auto;
+    margin: 20px 0;
     border-collapse: collapse;
   }
   td,
@@ -432,7 +433,7 @@
     h1 {
       font-size: 31px;
     }
-    #overview h1 {
+    [data-guide="overview"] h1 {
       font-size: 44px;
     }
     .lead {
@@ -558,17 +559,9 @@
     font-size: 19px;
     margin-top: 32px;
   }
-  article {
-    scroll-margin-top: 40px;
-  }
   @media (max-width: 760px) {
     .brand a.version {
       display: none;
-    }
-    article {
-      /* An article link starts at the top of the document, including the
-       sticky header and main padding, even after the font loads. */
-      scroll-margin-top: 100vh;
     }
   }
   .client-tabs {
