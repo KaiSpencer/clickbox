@@ -282,7 +282,7 @@ npx playwright install chromium
 npm run test:browser
 ```
 
-These tests are not yet part of CI.
+CI runs these tests when a pull request changes a file the site build or its tests read.
 
 ## Standalone SQL validation
 

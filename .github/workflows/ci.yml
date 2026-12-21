@@ -23,6 +23,7 @@ jobs:
     timeout-minutes: 3
     outputs:
       kind: ${{ steps.diff.outputs.kind }}
+      site: ${{ steps.diff.outputs.site }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -170,3 +171,32 @@ jobs:
       - name: Upgrade ClickHouse 26.3 to 26.8 under a live project
         run: node_modules/.bin/vitest run --config e2e/upgrade.config.ts
       - *clickhouse-logs
+
+  # The docs site and playground. scripts/release-diff.mjs lists what they read.
+  site:
+    needs: changes
+    if: needs.changes.outputs.site == 'true'
+    name: Site
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: site
+    steps:
+      - *checkout
+      - *setup
+      - run: nub install --frozen-lockfile
+        working-directory: .
+      - run: nub run build:tools
+        working-directory: .
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.npm
+            ~/.cache/ms-playwright
+          key: site-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('site/package-lock.json') }}
+      - run: npm ci --workspaces=false
+      - run: npm run build:hosted
+      - run: npm test
+      - run: npx playwright install --with-deps --only-shell chromium
+      - run: npm run test:browser
