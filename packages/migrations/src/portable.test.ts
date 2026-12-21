@@ -2,7 +2,8 @@ import { Effect } from "effect";
 import { expect, it } from "@effect/vitest";
 import { portable } from "./portable.ts";
 
-// Renderings reported by ClickHouse Cloud for ENGINE = MergeTree tables.
+// Renderings in the form ClickHouse Cloud documents for MergeTree-family
+// tables. packages/migrations/test/SOURCES.md says where each row comes from.
 const keeper = "'/clickhouse/tables/{uuid}/{shard}', '{replica}'";
 const tail = " ORDER BY id SETTINGS index_granularity = 8192";
 
@@ -27,6 +28,27 @@ it.effect.each([
     "SharedReplacingMergeTree",
     `CREATE TABLE events (\`id\` UInt32) ENGINE = ReplacingMergeTree${tail};`,
     "ReplacingMergeTree",
+  ],
+  [
+    "replacing with version and is_deleted columns",
+    `CREATE TABLE default.events (\`id\` UInt32, \`ver\` UInt64, \`deleted\` UInt8) ENGINE = SharedReplacingMergeTree(${keeper}, ver, deleted)${tail}`,
+    "SharedReplacingMergeTree",
+    `CREATE TABLE events (\`id\` UInt32, \`ver\` UInt64, \`deleted\` UInt8) ENGINE = ReplacingMergeTree(ver, deleted)${tail};`,
+    "ReplacingMergeTree",
+  ],
+  [
+    "documented SHOW CREATE TABLE example",
+    `CREATE TABLE default.myFirstReplacingMT (\`key\` Int64, \`someCol\` String, \`eventTime\` DateTime) ENGINE = SharedReplacingMergeTree(${keeper}) ORDER BY key`,
+    "SharedReplacingMergeTree",
+    "CREATE TABLE myFirstReplacingMT (`key` Int64, `someCol` String, `eventTime` DateTime) ENGINE = ReplacingMergeTree ORDER BY key;",
+    "ReplacingMergeTree",
+  ],
+  [
+    "summing",
+    `CREATE TABLE default.events (\`id\` UInt32, \`n\` UInt64) ENGINE = SharedSummingMergeTree(${keeper})${tail}`,
+    "SharedSummingMergeTree",
+    `CREATE TABLE events (\`id\` UInt32, \`n\` UInt64) ENGINE = SummingMergeTree${tail};`,
+    "SummingMergeTree",
   ],
   [
     "a backtick-quoted database",
@@ -54,6 +76,11 @@ it.effect.each([
   [
     "a view with an inner Shared engine",
     `CREATE MATERIALIZED VIEW default.mv (\`id\` UInt32) ENGINE = SharedMergeTree(${keeper}) ORDER BY id AS SELECT id FROM default.events`,
+    "MaterializedView",
+  ],
+  [
+    "a materialized view with a definer",
+    "CREATE MATERIALIZED VIEW default.mv TO default.totals (`id` UInt32) DEFINER = default SQL SECURITY DEFINER AS SELECT id FROM default.events",
     "MaterializedView",
   ],
   [
