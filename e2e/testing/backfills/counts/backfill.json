@@ -1,0 +1,8 @@
+{
+  "source": "events",
+  "destination": "totals",
+  "from": 1,
+  "to": 4,
+  "batchSize": 2,
+  "requires": "20261218090100_counts"
+}

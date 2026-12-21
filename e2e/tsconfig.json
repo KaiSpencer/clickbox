@@ -10,6 +10,7 @@
     "compatibility-runtime.ts",
     "compatibility-drift.ts",
     "consumer.ts",
+    "testing-consumer.ts",
     "contracts.ts",
     "promise.ts",
     "examples/*.ts",

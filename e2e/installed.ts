@@ -119,7 +119,7 @@ for (const app of ["promise", "consumer", "production", "effect-production"]) {
   for (const name of Object.keys(artifacts)) checkExports(dir, name);
   const contracts =
     app === "promise"
-      ? ["contracts.ts"]
+      ? ["contracts.ts", "testing-consumer.ts"]
       : ["contracts.ts", "effect-contracts.ts"];
   for (const file of [
     "build.ts",
@@ -128,6 +128,7 @@ for (const app of ["promise", "consumer", "production", "effect-production"]) {
     "commands",
     "migrations",
     "without-effect.ts",
+    "testing",
     app + ".ts",
     ...contracts,
   ])
@@ -159,6 +160,21 @@ for (const app of ["promise", "consumer", "production", "effect-production"]) {
     "--noEmit",
   ]);
   console.timeEnd(app + " compile");
+  node(
+    app === "promise"
+      ? [
+          "--import",
+          "./without-effect.ts",
+          "--import",
+          "clickbox-cli/register",
+          "testing-consumer.ts",
+        ]
+      : [
+          "--input-type=module",
+          "-e",
+          'import {TestServer} from "clickbox/testing/effect"; TestServer.layer()',
+        ],
+  );
   console.time(app + " runtime");
   node(
     [
