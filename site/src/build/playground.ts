@@ -242,7 +242,7 @@ type Row = { id: bigint; label: string; workspace_id: bigint; }</pre>
             >Previews run in this browser on ClickHouse
             <span id="engine">…</span>. Apply runs only statements that behave
             here as on MergeTree.
-            <a href="/docs/#migrations/try-it-in-the-playground"
+            <a href="/docs/checks#try-it-in-the-playground"
               >What runs here</a
             ></span
           >

@@ -88,13 +88,21 @@ assertEquivalent(await upgraded.query(counts, {}), await fresh.query(counts, {})
 
 Each fixture is one native SQL statement, supplied as a string or a file URL. Keep raw fixture files outside your application query glob. A file such as `history.sql` can contain `INSERT INTO events VALUES ('GB'), ('US')`.
 
-Migrations run forward through the named directory, inclusive. Without a name they run through the latest migration. The helper plans and confirms changes in the disposable database only. If a later migration requires a verified job, stop before that gate on **both** paths, run the job on an empty destination, then continue. On the fresh path do this before seeding, provided the job can verify an empty source. Run one writer per database and await each operation. The helper asserts paused ingestion while a job runs.
+Migrations run forward through the named directory, inclusive. Without a name they run through the latest migration.
+
+The helper plans and confirms changes in the disposable database only.
+
+If a later migration requires a verified job, stop before that gate on **both** paths, run the job on an empty destination, then continue. On the fresh path do this before seeding, provided the job can verify an empty source. Run one writer per database and await each operation. The helper asserts paused ingestion while a job runs.
 
 ## Compare view definitions
 
 Pass `{ schema: [tables, oldView] }` and `{ schema: [tables, proposedView] }` to two databases, using one statement per entry. Seed both with identical fixtures. For managed revisions, point `migrations` at each checkout's migrations directory instead. Use `external: [createEvents]` to create a local stand-in for an externally managed table before setup. No production connection is needed.
 
-Assert equivalence only where the behaviour should stay the same. For a deliberate change, check the new expected rows directly. Use `compareResults(actual, expected, options)` for structured `changed`, `missing`, `unexpected` and `duplicateKeys` details. Both helpers compare decoded values and preserve duplicate counts. A non-unique key falls back to comparing whole rows. Use `{ ordered: true }` instead of a key when the query specifies a total order. For `ORDER BY rank`, use `{ tieKey: "rank" }` to allow permutations only within each consecutive group of equal ranks. JavaScript Maps compare by content, while arrays of ClickHouse Map entries retain order and duplicate keys.
+Assert equivalence only where the behaviour should stay the same. For a deliberate change, check the new expected rows directly.
+
+Use `compareResults(actual, expected, options)` for structured `changed`, `missing`, `unexpected` and `duplicateKeys` details. Both helpers compare decoded values and preserve duplicate counts.
+
+Both helpers have options for ordering. A non-unique key falls back to comparing whole rows. Use `{ ordered: true }` instead of a key when the query specifies a total order. For `ORDER BY rank`, use `{ tieKey: "rank" }` to allow permutations only within each consecutive group of equal ranks. JavaScript Maps compare by content, while arrays of ClickHouse Map entries retain order and duplicate keys.
 
 Compare the logical values your application reads. Sum partial counts by key for SummingMergeTree, use matching functions such as `countMerge` for AggregatingMergeTree, and choose `FINAL` explicitly when you need replacement semantics. Use deterministic versions, timestamps and rounding. The helpers never force background merges.
 

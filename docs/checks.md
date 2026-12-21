@@ -32,7 +32,7 @@ Offline checks need no server and no credentials. Clickbox validates your migrat
 npx clickbox check --offline queries
 ```
 
-The migrations must be replayable. See the [supported SQL](migrations.md#supported-sql) for what the replay accepts. For tables another team or tool manages, pull their definitions as read-only contracts with `npx clickbox schema pull --external --table events` and review the exported SQL. Keep secrets out of committed DDL.
+The migrations must be replayable. See the [supported SQL](migration-reference.md#supported-sql) for what the replay accepts. For tables another team or tool manages, pull their definitions as read-only contracts with `npx clickbox schema pull --external --table events` and review the exported SQL. Keep secrets out of committed DDL.
 
 Offline analysis uses chDB's native binary, which npm installs as an optional dependency. Keep optional dependencies enabled. Linux and macOS are supported. Windows and musl-based distributions such as Alpine are untested, so use `--live` there.
 
@@ -100,7 +100,11 @@ To see the same preview in your editor as you type, set the mapper's [`source` o
 
 ### Try it in the playground
 
-The [playground](https://clickbox.dev/playground/?demo=impact) runs the same comparison and `migrate generate --preview` in the browser on chDB-WASM, which reports ClickHouse 26.5.1.1. Edit the saved schema SQL to see how each saved query, insert and materialized view changes, the generated migration with its risks or refusal, and the matching CLI report. These results are previews. Nothing runs against the sample rows until you apply. The in-browser tables use the Memory engine, so apply only runs statements that behave there as on MergeTree: adding a column without a default, lossless integer widening, creating, dropping or renaming tables, and creating or dropping views. Defaults, column renames and column drops stay preview only. The guided example widens `spans.duration_ms` to `UInt64` and repairs the affected insert and its TypeScript callers.
+The [playground](https://clickbox.dev/playground/?demo=impact) runs the same comparison in your browser. Edit the saved schema and see which queries, inserts and materialized views change, along with the generated migration and the CLI report.
+
+Start with the guided example. It widens `spans.duration_ms` to `UInt64`, then repairs the insert and the TypeScript that calls it.
+
+Nothing runs against the sample rows until you apply it. The browser uses simpler in-memory tables, so changes to defaults, column renames and column drops can only be previewed.
 
 ## Which files are checked
 

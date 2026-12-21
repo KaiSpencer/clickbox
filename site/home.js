@@ -69,7 +69,7 @@ export async function init(home) {
         transform: "translateX(" + (100 * n) / titles.length + "%)",
       }));
       clock = playhead.animate(keyframes, {
-        duration: 3000,
+        duration: 5500,
         fill: "both",
       });
       clock.onfinish = () => show(index + 1);
