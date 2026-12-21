@@ -844,9 +844,9 @@ test("D10: invalid schemas show the real message, an inline marker and no result
   });
   await settled(reader);
   assert.equal(await read(reader, "#previewState"), "Analysis failed");
-  assert.equal(
+  assert.match(
     await read(reader, "#summary"),
-    "error schema/spans.sql: CB2001 Syntax error (query): failed at position 106 (attributes) (line 5, col 5): attributes Map(String, String)",
+    /^error schema\/spans\.sql: CB2001 Syntax error at line 5, column 5\. Expected one of: /,
   );
   assert.equal(await reader.locator("#impactPanel .fileRow").count(), 0);
   assert.equal(await reader.locator("#impactPanel .status").count(), 0);
@@ -868,7 +868,7 @@ test("D10: invalid schemas show the real message, an inline marker and no result
   assert.deepEqual(await marker(), ["attributes", 5]);
   assert.match(
     await read(reader, "#fileDiagnostics"),
-    /^CB2001 line 5 · Syntax error \(query\)/,
+    /^CB2001 line 5 · Syntax error at line 5, column 5/,
   );
   // Byte offsets from the worker land on the same token after non-ASCII text.
   const broken = applyScenario(sampleProject().files, "syntax-error")[
@@ -880,13 +880,13 @@ test("D10: invalid schemas show the real message, an inline marker and no result
   await scenario(reader, "default-now");
   assert.equal(
     await reader.textContent("#impactPanel .callout pre"),
-    "Unsupported embedded replay. DEFAULT requires a quoted String or an in-range integer literal on a matching type.",
+    "Unsupported embedded replay. Not supported: non-literal DEFAULT (created_at).",
   );
   assert.equal(await reader.inputValue("#file"), "schema/events.sql");
   assert.equal(await reader.locator(".cm-diagnostic").count(), 0);
   assert.equal(
     await read(reader, "#fileDiagnostics"),
-    "CB2001 Unsupported embedded replay. DEFAULT requires a quoted String or an in-range integer literal on a matching type.",
+    "CB2001 Unsupported embedded replay. Not supported: non-literal DEFAULT (created_at).",
   );
   assert.equal(await reader.locator("#impactPanel .fileRow").count(), 0);
   await tab(reader, "plan");

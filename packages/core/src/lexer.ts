@@ -49,22 +49,28 @@ export const classifyMigration = Effect.fn("SQL.classifyMigration")(function* (
   const words = tokens.map((t) =>
     t.type === TokenType.BareWord ? t.text.toUpperCase() : "",
   );
-  if (
-    (words.includes("SETTINGS") &&
-      !(
-        words[0] === "CREATE" &&
-        words[1] === "TABLE" &&
-        words.indexOf("SETTINGS") === words.length - 4 &&
-        words.at(-3) === "INDEX_GRANULARITY" &&
-        tokens.at(-2)?.text === "=" &&
-        tokens.at(-1)?.type === TokenType.Number
-      )) ||
-    words.includes("ASYNC") ||
-    words.join(" ").includes("ON CLUSTER")
-  )
-    return yield* Effect.fail("Unsupported migration settings or cluster");
-  // Consume the entire token sequence. Never admit a trailing ALTER clause.
   const names = tokens.map((t) => t.text);
+  if (
+    words.includes("SETTINGS") &&
+    !(
+      words[0] === "CREATE" &&
+      words[1] === "TABLE" &&
+      words.indexOf("SETTINGS") === words.length - 4 &&
+      words.at(-3) === "INDEX_GRANULARITY" &&
+      tokens.at(-2)?.text === "=" &&
+      tokens.at(-1)?.type === TokenType.Number
+    )
+  )
+    return yield* Effect.fail(refusedSettings(words, names));
+  if (words.join(" ").includes("ON CLUSTER"))
+    return yield* Effect.fail(
+      "ON CLUSTER is not supported. Migrations run against one server",
+    );
+  if (words.includes("ASYNC"))
+    return yield* Effect.fail(
+      "ASYNC is not supported. Quote it with backticks if it is a name",
+    );
+  // Consume the entire token sequence. Never admit a trailing ALTER clause.
   const validName = (i: number) => /^[a-z_]\w*$/i.test(names[i] ?? "");
   if (
     tokens.length === 5 &&
@@ -162,10 +168,99 @@ export const classifyMigration = Effect.fn("SQL.classifyMigration")(function* (
       target: tokens[3]?.text ?? "",
       destination: tokens[5]?.text ?? "",
     } as const;
-  return yield* Effect.fail(
-    "Expected CREATE TABLE, ALTER TABLE ADD COLUMN, CREATE MATERIALIZED VIEW ... TO or literal INSERT",
-  );
+  return yield* Effect.fail(refusedStatement(words, names));
 });
+
+// These only explain a refusal. The checks above decide it.
+function refusedSettings(words: readonly string[], names: readonly string[]) {
+  // The clause is always followed by name = value. Column settings add a
+  // parenthesis. Anything else is an unquoted name.
+  const at = words.findIndex(
+    (word, i) =>
+      word === "SETTINGS" &&
+      (names[i + 2] === "=" || (names[i + 1] === "(" && names[i + 3] === "=")),
+  );
+  if (at < 0) return "Quote names spelled SETTINGS with backticks";
+  if (words[0] !== "CREATE" || words[1] !== "TABLE")
+    return "SETTINGS is only supported on CREATE TABLE";
+  if (names[at + 1] === "(") return "Column SETTINGS are not supported";
+  const unsupported: string[] = [];
+  let i = at + 1;
+  while (names[i + 1] === "=") {
+    if (words[i] !== "INDEX_GRANULARITY") unsupported.push(names[i]!);
+    // Values can be signed, or calls such as disk(...).
+    let depth = 0;
+    for (i += 2; i < names.length; i++) {
+      if (names[i] === "(") depth++;
+      if (names[i] === ")") depth--;
+      if (!depth && (names[i] === "," || words[i] === "COMMENT")) break;
+    }
+    if (names[i] !== ",") break;
+    i++;
+  }
+  if (unsupported.length)
+    return (
+      "Not supported in SETTINGS: " +
+      unsupported.join(", ") +
+      ". Only index_granularity is accepted"
+    );
+  if (words[i] === "COMMENT")
+    return "A table COMMENT after SETTINGS is not supported";
+  return "SETTINGS must end the statement with one numeric index_granularity";
+}
+
+const alterObjects = new Set([
+  "COLUMN",
+  "INDEX",
+  "PROJECTION",
+  "CONSTRAINT",
+  "STATISTICS",
+  "TTL",
+  "SETTING",
+  "QUERY",
+  "REFRESH",
+  "COMMENT",
+  "PARTITION",
+  "PART",
+  "ORDER",
+  "SAMPLE",
+  "DEFINER",
+  "SQL",
+]);
+function refusedStatement(words: readonly string[], names: readonly string[]) {
+  const expected =
+    "Expected CREATE TABLE, ALTER TABLE ADD COLUMN, CREATE MATERIALIZED VIEW ... TO or literal INSERT";
+  const refuse = (what: string) => what + " is not supported. " + expected;
+  const [verb = "", object = ""] = words;
+  if (!verb) return expected;
+  if (verb === "CREATE" && object === "MATERIALIZED") {
+    if (words[3] === "IF")
+      return "CREATE MATERIALIZED VIEW IF NOT EXISTS is not supported";
+    if (names[4] === ".")
+      return "Database qualifiers are not supported on CREATE MATERIALIZED VIEW";
+    if (words[4] === "REFRESH") return "REFRESH is not supported on a view";
+    return "CREATE MATERIALIZED VIEW needs an explicit TO table straight after its name";
+  }
+  if (verb === "CREATE" && object === "OR")
+    return refuse("CREATE OR REPLACE " + (words[3] ?? ""));
+  if (verb === "ALTER" && object === "TABLE") {
+    if (names[3] === ".")
+      return "Database qualifiers are not supported on ALTER TABLE";
+    const [action = "", target = ""] = words.slice(3);
+    if (target === "COLUMN" && action === "MODIFY")
+      return "MODIFY COLUMN supports one plain type with an optional literal DEFAULT";
+    if (target === "COLUMN" && (action === "DROP" || action === "RENAME"))
+      return action + " COLUMN supports one unquoted column without options";
+    return refuse(
+      "ALTER TABLE " + action + (alterObjects.has(target) ? " " + target : ""),
+    );
+  }
+  if ((verb === "DROP" || verb === "RENAME") && object === "TABLE")
+    return verb + " TABLE supports one unqualified table without options";
+  if (verb === "DROP" && object === "VIEW")
+    return "DROP VIEW supports one unqualified view without options";
+  return refuse((verb + " " + object).trim());
+}
 
 // The WASM AST API does not support inline INSERT data. Restrict automatic
 // replay to a bare local target, optional column names and literal VALUES.

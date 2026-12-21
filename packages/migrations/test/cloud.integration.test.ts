@@ -129,7 +129,7 @@ it.live.each([
         sql: totals.sql.replace("8192", "1024, min_bytes_for_wide_part = 0"),
       },
     ],
-    /^InvalidMigration: totals: Unsupported migration settings or cluster\. Select only supported objects/,
+    /^InvalidMigration: totals: Not supported in SETTINGS: min_bytes_for_wide_part\. Only index_granularity is accepted\. Select only supported objects/,
   ],
   [
     "ReplacingMergeTree with an is_deleted column",
@@ -140,7 +140,7 @@ it.live.each([
         ["deleted", "UInt8"],
       ]),
     ],
-    /events: Unsupported deployment SQL/,
+    /events: Unsupported deployment SQL\. Not supported: ENGINE arguments \(ReplacingMergeTree\)\./,
   ],
 ] as const)("adoption refuses %s from Cloud", ([, rows, reason]) =>
   Effect.gen(function* () {
