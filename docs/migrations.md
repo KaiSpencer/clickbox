@@ -330,15 +330,6 @@ When every stored part holds the new type and the table has no unfinished mutati
 
 The attempt is left with an unknown outcome, as for any other statement, if the rewrite fails, if the statement never reached the server, or if the CLI can no longer reach it. The same applies when you stop the CLI while it waits. The rewrite carries on without it. Once it has finished, run `migrate resolve` with the attempt ID. It records a rewrite on the same evidence: the new type in every stored part, and no outstanding or failed mutations on the table.
 
-## Project size
-
-ClickBox is measured on a project with 500 tables, 25,000 columns, a history of 2,000 migration statements and a 1,000-batch backfill. Every command completes correctly at that size. On a recent laptop, the commands that replay the history, such as `migrate check`, `migrate plan` and `schema diff`, take 5 to 15 seconds. Applying the whole history to an empty database takes under a minute. Time grows with the number of schema-changing statements in the history.
-
-Two shapes need care:
-
-- A long run of `ADD COLUMN` statements on one table replays much more slowly, because each one costs time in proportion to the table's width. A history of 5,000 on a single table takes from 7 to about 20 minutes per command.
-- When a destructive change is pending, one request carries every managed table name in its URL. That is about 9.5 KB at 500 tables, more than the 8 KB that some proxies accept by default. Raise that limit on any proxy between the CLI and ClickHouse.
-
 ## What the journal records
 
 Each event stores the project, database, migration path, checksum, attempt ID and phase. Journals created by current versions also record server timestamps, a checksum version, the attempt ID as the statement's query ID and the elapsed milliseconds for completed attempts. Journals created by earlier versions keep their original columns and continue to work.
