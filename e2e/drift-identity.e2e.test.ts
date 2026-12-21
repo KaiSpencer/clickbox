@@ -191,9 +191,18 @@ serverTests("Drift boundaries", (it) => {
       "WITH known AS (SELECT id FROM events) SELECT id FROM raw WHERE id IN (SELECT id FROM known)",
     ],
     ["IN", "SELECT id FROM raw WHERE id IN events_ids"],
+    [
+      "IN with a wildcard",
+      "SELECT id FROM raw WHERE id IN (SELECT * FROM events_ids)",
+    ],
+    [
+      "an ordinary view",
+      "SELECT id FROM raw UNION ALL SELECT * FROM events_ids",
+      "VIEW feed",
+    ],
   ] as const)(
     "an unmanaged view that reads a table through %s blocks",
-    ([, sql]) =>
+    ([, sql, object = "MATERIALIZED VIEW feed TO sink"]) =>
       Effect.gen(function* () {
         const project = yield* drifted([]);
         const table = sql.includes("events_ids") ? "events_ids" : "events";
@@ -220,17 +229,17 @@ serverTests("Drift boundaries", (it) => {
         yield* project.command(
           "CREATE TABLE sink (id UInt32) ENGINE=MergeTree ORDER BY id",
         );
-        yield* project.command(
-          "CREATE MATERIALIZED VIEW feed TO sink AS " + sql,
-        );
-        // Only IN depends on the number of columns.
+        yield* project.command("CREATE " + object + " AS " + sql);
+        // Every query on events_ids depends on its number of columns.
         const added = yield* project.addMigration(
           "add",
           "ALTER TABLE " + table + " ADD COLUMN extra UInt8",
         );
         if (table === "events_ids") {
           const widened = yield* project.refused(["migrate", "plan"]);
-          expect(widened.error).toMatch(/feed uses IN events_ids, which fails/);
+          expect(widened.error).toMatch(
+            /feed needs events_ids to keep its number of columns/,
+          );
           yield* project.setAside(added);
         } else yield* project.exec(["migrate", "apply"]);
         yield* project.addMigration("drop", "DROP TABLE " + table);

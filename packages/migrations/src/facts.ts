@@ -59,16 +59,52 @@ export type Reads = {
   readonly tables: ReadonlySet<string>;
   // Names after IN. Each may be a table, a column or an alias.
   readonly members: ReadonlySet<string>;
+  // Tables that must keep their number of columns: those after IN, and those
+  // read with a wildcard where ClickHouse compares the number of columns.
+  readonly width: ReadonlySet<string>;
   // Every name used as a column, without telling which table has it.
   readonly columns: ReadonlySet<string>;
   // The query selects columns that it does not name.
   readonly star: boolean;
 };
+const wildcard = /^(Qualified)?(Asterisk|Columns\w*Matcher)$/;
+const returnsWildcard = (select: unknown): boolean =>
+  children(select).some(
+    (item) =>
+      wildcard.test(text(item.type)) ||
+      (item.type === "Function" &&
+        item.name === "tuple" &&
+        returnsWildcard(item.arguments)),
+  );
 export function queryReads(query: unknown): Reads {
   const tables = new Set<string>();
   const members = new Set<string>();
+  const width = new Set<string>();
   const columns = new Set<string>();
   let star = false;
+  // Finds the tables that decide how many columns a query returns.
+  const widen = (value: unknown, scope: Scope): void => {
+    const current = node(value);
+    if (current.type === "Subquery")
+      for (const child of children(current)) widen(child, scope);
+    if (current.type === "SelectWithUnionQuery") {
+      const [first, ...rest] = children(current.list_of_selects);
+      widen(first, scope);
+      const shared = first ? within(first, scope) : scope;
+      for (const select of rest) widen(select, shared);
+    }
+    if (current.type !== "SelectQuery" || !returnsWildcard(current.select))
+      return;
+    const inner = within(current, scope);
+    for (const element of children(current.tables)) {
+      const from = node(element.table_expression);
+      if (from.subquery) widen(from.subquery, inner);
+      const name = text(node(from.database_and_table_name).name);
+      const named = inner.get(name);
+      if (named) widen(named.query, named.scope);
+      else if (name) width.add(name);
+    }
+  };
   const walk = (value: unknown, scope: Scope): void => {
     if (!value || typeof value !== "object") return;
     if (Array.isArray(value)) {
@@ -80,6 +116,8 @@ export function queryReads(query: unknown): Reads {
     if (type === "SelectWithUnionQuery") {
       // The first query's WITH also applies to the queries after it.
       const [first, ...rest] = children(current.list_of_selects);
+      // UNION, INTERSECT and EXCEPT need the same number on every side.
+      if (rest.length) widen(current, scope);
       walk(first, scope);
       const shared = first ? within(first, scope) : scope;
       for (const select of rest) walk(select, shared);
@@ -105,9 +143,32 @@ export function queryReads(query: unknown): Reads {
       tables.add(text(current.name));
     if (type === "Function" && membership.test(text(current.name))) {
       const right = children(current.arguments)[1];
-      if (right?.type === "Identifier" && !scope.has(text(right.name)))
-        members.add(text(right.name));
+      if (right?.type === "Identifier") {
+        const name = text(right.name);
+        const named = scope.get(name);
+        if (named) widen(named.query, named.scope);
+        else {
+          members.add(name);
+          width.add(name);
+        }
+      }
     }
+    // These do not compare the number of columns, so skip the check below.
+    const free =
+      type === "Function" && text(current.name).toLowerCase() === "exists"
+        ? children(current.arguments)[0]
+        : type === "TableExpression" || type === "WithElement"
+          ? current.subquery
+          : undefined;
+    if (node(free).type === "Subquery") {
+      walk(children(free), scope);
+      if (type === "Function") return;
+      const { subquery: _, ...rest } = current;
+      walk(Object.values(rest), scope);
+      return;
+    }
+    // Any other subquery is a value or follows IN.
+    if (type === "Subquery") widen(current, scope);
     if (type === "Identifier") {
       // t.a can be a column of t, a nested column or a field of column t.
       const name = text(current.name);
@@ -116,13 +177,13 @@ export function queryReads(query: unknown): Reads {
       for (const [i, part] of path.entries())
         columns.add(part).add(path.slice(i).join("."));
     }
-    if (/^(Qualified)?(Asterisk|Columns\w*Matcher)$/.test(type)) star = true;
+    if (wildcard.test(type)) star = true;
     // NATURAL JOIN compares every column the two tables share.
     if (type === "TableJoin" && current.is_natural) star = true;
     walk(Object.values(current), scope);
   };
   walk(query, none);
-  return { tables, members, columns, star };
+  return { tables, members, width, columns, star };
 }
 
 // The table whose inserts run a materialized view. ClickHouse uses the
@@ -159,9 +220,8 @@ export function breaksView(
   column?: string,
   adding = false,
 ) {
-  // IN table compares every column, so adding one breaks it as well.
+  if (adding) return view.reads.width.has(table);
   if (view.reads.members.has(table)) return true;
-  if (adding) return false;
   if (
     view.reads.tables.has(table) &&
     (!column || view.reads.star || view.reads.columns.has(column))
@@ -176,7 +236,7 @@ export function breaksView(
 // Functions that read or call something outside the database, or that wait.
 // After IN, some of these are table functions.
 const outsideFunctions =
-  /^(file\w*|filesystem|url\w*Cluster|url|s3\w*|gcs|oss|cosn|azureBlobStorage\w*|hdfs\w*|iceberg\w*|deltaLake\w*|hudi\w*|paimon\w*|remote|remoteSecure|cluster|clusterAllReplicas|mysql|postgresql|sqlite|mongodb|redis|jdbc|odbc|mssql|oracle|hive\w*|bigquery|elasticsearch|ytsaurus|arrow\w*|prometheusQuery\w*|executable\w*|input|eval|loop|merge|mergeTree\w+|dictionary|dictGet\w*|dictHas|dictIsIn|joinGet\w*|hasColumnInTable|catboostEvaluate|generateSerialID|naiveBayes\w*|sleep\w*|ai[A-Z]\w*)$/i;
+  /^(file\w*|filesystem|url\w*Cluster|url|s3\w*|gcs|oss|cosn|azureBlobStorage\w*|hdfs\w*|iceberg\w*|deltaLake\w*|hudi\w*|paimon\w*|remote|remoteSecure|cluster|clusterAllReplicas|mysql|postgresql|sqlite|mongodb|redis|jdbc|odbc|mssql|oracle|hive\w*|bigquery|elasticsearch|ytsaurus|arrow\w*|prometheusQuery\w*|executable\w*|input|eval|loop|merge|mergeTree\w+|dictionary|dictGet\w*|dictHas|dictIsIn|joinGet\w*|hasColumnInTable|catboostEvaluate|generateSerialID|naiveBayes\w*|sleep\w*|predict\w*|getMacro|getServerSetting|getMaxTableNameLengthForDatabase|ai[A-Z]\w*)$/i;
 
 // IN also accepts a table function, and servers keep adding them. Allow only
 // functions that build a value there.

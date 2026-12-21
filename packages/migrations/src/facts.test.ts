@@ -100,6 +100,43 @@ it.effect.each([
   }),
 );
 
+// Checked against ClickHouse 26.3 and 26.12: inserts through a view with one of
+// these queries fail, or keep working, after u gets another column.
+it.effect.each([
+  ["SELECT id FROM e WHERE id IN u", ["u"]],
+  ["SELECT id FROM e WHERE id IN (SELECT * FROM u)", ["u"]],
+  ["SELECT id FROM e WHERE id IN (SELECT u.* FROM u)", ["u"]],
+  ["SELECT id FROM e WHERE id IN (SELECT COLUMNS('.') FROM u)", ["u"]],
+  ["SELECT id FROM e WHERE id IN (SELECT * FROM (SELECT * FROM u))", ["u"]],
+  ["WITH a AS (SELECT * FROM u) SELECT id FROM e WHERE id IN a", ["u"]],
+  [
+    "WITH a AS (SELECT * FROM u) SELECT id FROM e WHERE id IN (SELECT * FROM a)",
+    ["u"],
+  ],
+  // The inner name hides the table only after it is declared.
+  ["WITH u AS (SELECT * FROM u) SELECT id FROM e WHERE id IN u", ["u"]],
+  ["SELECT id FROM e WHERE id = (SELECT * FROM u LIMIT 1)", ["u"]],
+  ["SELECT toUInt32((SELECT * FROM u LIMIT 1)) AS id FROM e", ["u"]],
+  ["WITH (SELECT * FROM u) AS x SELECT id FROM e WHERE id = x", ["u"]],
+  ["SELECT id FROM (SELECT id FROM e UNION ALL SELECT * FROM u)", ["u"]],
+  ["SELECT id FROM (SELECT id FROM e INTERSECT SELECT * FROM u)", ["u"]],
+  [
+    "SELECT id FROM e WHERE EXISTS (SELECT 1 FROM e WHERE id IN (SELECT * FROM u))",
+    ["u"],
+  ],
+  ["SELECT id FROM e WHERE EXISTS (SELECT * FROM u)", []],
+  ["SELECT id FROM e WHERE id IN (SELECT count(*) FROM u)", []],
+  ["SELECT id FROM e WHERE id IN (SELECT id FROM (SELECT * FROM u))", []],
+  ["SELECT id FROM e WHERE id IN (SELECT id FROM u)", []],
+  ["SELECT * FROM u", []],
+  ["WITH a AS (SELECT * FROM u) SELECT id FROM a", []],
+  ["SELECT id FROM e JOIN (SELECT * FROM u) AS j USING id", []],
+] as const)("finds the tables whose width matters in %s", ([sql, width]) =>
+  Effect.gen(function* () {
+    expect([...queryReads(yield* select(sql)).width]).toEqual(width);
+  }),
+);
+
 it.effect("collects columns, qualified fields and star selections", () =>
   Effect.gen(function* () {
     const { columns, star } = queryReads(
@@ -197,6 +234,16 @@ it.effect.each([
   [view + "e WHERE dictGet('d', 'a', id) = 1", "function dictGet"],
   [view + "e WHERE joinGet('j', 'a', id) = 1", "function joinGet"],
   [view + "e WHERE sleepEachRow(1) = 0", "function sleepEachRow"],
+  [view + "e WHERE predictXGBoost('m', id) > 0", "function predictXGBoost"],
+  [view + "e WHERE getMacro('shard') = '1'", "function getMacro"],
+  [
+    view + "e WHERE getServerSetting('max_connections') = 1",
+    "function getServerSetting",
+  ],
+  [
+    view + "e WHERE getMaxTableNameLengthForDatabase('other') = 1",
+    "function getMaxTableNameLengthForDatabase",
+  ],
   [view + "e WHERE aiClassify('c', 'x', ['a']) = 'a'", "function aiClassify"],
   [
     view + "e WHERE hasColumnInTable('h', 'u', 'p', 'd', 't', 'c')",

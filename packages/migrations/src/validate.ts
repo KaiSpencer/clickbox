@@ -373,8 +373,7 @@ const validate = Effect.fn("Migration.validate")(function* (
             columns: types,
           });
         } else {
-          // IN table compares every column, so the query stops working once
-          // the table has another one.
+          // Some queries stop working once the table has another column.
           for (const [name, view] of activeViews)
             if (breaksView(view, step.target, undefined, true))
               return yield* dependentView(step.path, name);

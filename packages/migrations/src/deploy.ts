@@ -158,6 +158,7 @@ const viewRows = Schema.decodeUnknownEffect(
       db: Schema.String,
       local: Schema.String,
       name: Schema.String,
+      engine: Schema.String,
       sql: Schema.String,
     }),
   ),
@@ -267,15 +268,15 @@ export const liveDependencies = Effect.fn("Migration.dependencies")(function* (
       ].includes(step.kind)
     )
       targets.set(step.target, step.path);
-  // IN table compares every column, so views that use it break when the table
-  // gets another one. No other read is affected by an added column.
+  // Some queries compare the number of columns, so views that use them break
+  // when the table gets another one. No other read is affected.
   const widened = new Map<string, string>();
   for (const step of pending)
     if (step.kind === "addColumn") widened.set(step.target, step.path);
   if (!targets.size && !widened.size) return;
   const views = yield* viewRows(
     yield* db.rows(
-      "SELECT database AS db,currentDatabase() AS local,name,create_table_query AS sql FROM system.tables WHERE engine='MaterializedView'",
+      "SELECT database AS db,currentDatabase() AS local,name,engine,create_table_query AS sql FROM system.tables WHERE engine='MaterializedView'",
     ),
   );
   for (const row of views) {
@@ -302,28 +303,26 @@ export const liveDependencies = Effect.fn("Migration.dependencies")(function* (
       )
         destinations.set(dest.table_name, row.db + "." + row.name);
   }
-  for (const view of unmanaged)
-    for (const name of queryReads(view.ast).members) {
-      const [table, home] = name.split(".").reverse();
-      const path = widened.get(table!);
-      if (path && (home ?? view.home) === views[0]!.local)
-        return yield* fault(
-          path,
-          "Live dependency from " +
-            view.name +
-            " uses IN " +
-            table +
-            ", which fails once the table has another column. Review and remove dependent objects first.",
-        );
-    }
-  if (!targets.size) return;
   const readers = yield* viewRows(
     yield* db.rows(
-      "SELECT database AS db,currentDatabase() AS local,name,create_table_query AS sql FROM system.tables WHERE engine IN ('View','Buffer','Distributed','Merge') AND database NOT IN ('system','INFORMATION_SCHEMA','information_schema')",
+      "SELECT database AS db,currentDatabase() AS local,name,engine,create_table_query AS sql FROM system.tables WHERE engine IN ('View','Buffer','Distributed','Merge') AND database NOT IN ('system','INFORMATION_SCHEMA','information_schema')",
     ),
   );
+  const wide = [...unmanaged];
   for (const row of readers) {
     const ast = yield* Effect.option(parseSql(row.sql));
+    const name = row.db + "." + row.name;
+    if (row.engine === "View") {
+      if (ast._tag === "Some")
+        wide.push({ name, home: row.db, ast: ast.value });
+      else
+        for (const [table, path] of widened)
+          if (mentions(row.sql, table))
+            return yield* fault(
+              path,
+              "Cannot inspect " + name + ", which may read " + table + ".",
+            );
+    }
     for (const [target, path] of targets)
       if (
         ast._tag === "Some"
@@ -341,6 +340,21 @@ export const liveDependencies = Effect.fn("Migration.dependencies")(function* (
             ". Review and remove dependent objects first.",
         );
   }
+  for (const view of wide)
+    for (const name of queryReads(view.ast).width) {
+      const [table, home] = name.split(".").reverse();
+      const path = widened.get(table!);
+      if (path && (home ?? view.home) === (views[0] ?? readers[0])?.local)
+        return yield* fault(
+          path,
+          "Live dependency from " +
+            view.name +
+            " needs " +
+            table +
+            " to keep its number of columns. Review and remove dependent objects first.",
+        );
+    }
+  if (!targets.size) return;
   for (const [target, path] of targets) {
     if (destinations.has(target))
       return yield* fault(
