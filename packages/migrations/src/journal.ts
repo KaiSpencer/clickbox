@@ -32,7 +32,7 @@ const eventColumns = [
   ["duration_ms", "Nullable(UInt64)"],
 ] as const;
 export const journalColumns = {
-  project: [...projectKey, ...eventColumns],
+  project: [...projectKey, ...eventColumns, ["table_ids", "String"]],
   legacy: eventColumns,
 } as const;
 export const journalOrder = {
@@ -100,7 +100,7 @@ function persistent(project?: string, jobs = false) {
     // Cloud replicas may lag behind an acknowledged append. Read the latest.
     return yield* decodeEvents(
       yield* db.rows(
-        "SELECT path, digest, attempt, phase FROM " +
+        "SELECT COLUMNS('^(path|digest|attempt|phase|table_ids)$') FROM " +
           journal +
           (project
             ? " WHERE project = {id:UUID} AND database_name = currentDatabase()"
@@ -138,22 +138,33 @@ function persistent(project?: string, jobs = false) {
       Effect.gen(function* () {
         const db = yield* Database;
         const journal = yield* name;
-        const { duration_ms, ...base } = event;
+        const { duration_ms, table_ids, ...base } = event;
         const row: Record<string, string> = project
           ? { ...base, project }
           : base;
-        // Keep writing older journal layouts without requiring ALTER privileges.
-        if (
-          duration_ms !== undefined &&
-          (yield* db.rows(
-            "SELECT 1 FROM system.columns WHERE database=" +
+        // Keep writing older layouts without requiring ALTER privileges.
+        if (duration_ms !== undefined || table_ids) {
+          const columns = yield* db.rows(
+            "SELECT name FROM system.columns WHERE database=" +
               (journal.includes(".") ? "{db:String}" : "currentDatabase()") +
-              " AND table={table:String} AND name='duration_ms'",
+              " AND table={table:String} AND name IN ('duration_ms','table_ids')",
             { db: journal.split(".")[0]!, table: journal.split(".").at(-1)! },
-          )).length
-        )
-          row.duration_ms = duration_ms;
-        yield* db.append(journal, row);
+          );
+          for (const column of columns) {
+            if (!column || typeof column !== "object" || !("name" in column))
+              continue;
+            if (column.name === "duration_ms" && duration_ms !== undefined)
+              row.duration_ms = duration_ms;
+            if (column.name === "table_ids" && table_ids)
+              row.table_ids = table_ids;
+          }
+          if (event.phase === "identity" && !row.table_ids)
+            return yield* fault(
+              journal,
+              "Missing table_ids column. Check the migration journal layout.",
+            );
+        }
+        return yield* db.append(journal, row);
       }),
   };
 }

@@ -1,6 +1,7 @@
 import { AnalysisEngine, Database } from "@clickbox/core";
-import { drift, hash } from "./schema.ts";
+import { drift, hash, tableIds } from "./schema.ts";
 import { parseChanges } from "./generate.ts";
+
 import { portable } from "./portable.ts";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -120,7 +121,7 @@ const inspect = Effect.fn("Adopt.inspect")(function* (
         "Object names would collide on case-insensitive filesystems.",
       );
     files.add(key);
-    objects.push({ name: row.name, engine, sql });
+    objects.push({ name: row.name, engine, sql, uuid: row.uuid });
   }
   if (unsupported.length)
     return yield* reject(
@@ -299,6 +300,7 @@ const record = Effect.fn("Adopt.record")(function* (root: string) {
         path: dir,
         digest: steps[0]!.digest,
         phase: "adopted",
+        table_ids: tableIds(objects),
         attempt: crypto.randomUUID(),
       });
     }

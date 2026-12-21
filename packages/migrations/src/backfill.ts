@@ -400,7 +400,8 @@ export const runJob = Effect.fn("Backfill.run")(function* (
   const migrations = yield* MigrationJournal.pipe(
     Effect.provide(MigrationJournal.clickhouse(id)),
   );
-  const pending = yield* Effect.fromResult(plan(steps, yield* migrations.read));
+  const migrationEvents = yield* migrations.read;
+  const pending = yield* Effect.fromResult(plan(steps, migrationEvents));
   const applied = steps.slice(0, steps.length - pending.length);
   const { source, destination, requires, from, to, batchSize } = job.spec;
   if (
@@ -485,7 +486,7 @@ export const runJob = Effect.fn("Backfill.run")(function* (
     );
   if (limit !== undefined && (!Number.isSafeInteger(limit) || limit < 1))
     return yield* fault(name, "Expected positive --batches.");
-  if ((yield* drift(applied, root)).changes.length)
+  if ((yield* drift(applied, root, [], migrationEvents)).changes.length)
     return yield* fault(name, "Schema drift. Run schema diff.");
   if (
     !records.length &&

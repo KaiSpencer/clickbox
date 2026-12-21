@@ -278,31 +278,6 @@ const cases: readonly Case[] = [
       }),
   },
   {
-    name: "a table replaced by one with a different sorting key",
-    drift: [
-      "CREATE TABLE events_new (id UInt32, name String DEFAULT 'none', n UInt32, ts DateTime) ENGINE=MergeTree ORDER BY (n, id)",
-      "INSERT INTO events_new SELECT * FROM events",
-      "EXCHANGE TABLES events AND events_new",
-      "DROP TABLE events_new",
-    ],
-    diff: [
-      {
-        name: "events",
-        change: "changed",
-        before: "ORDER BY id SETTINGS",
-        after: "ORDER BY (n, id) SETTINGS",
-      },
-    ],
-    accept: {
-      refused: /^events: rebuild_required: /,
-      code: "rebuild_required",
-    },
-    restore: {
-      refused: /^events: rebuild_required: /,
-      code: "rebuild_required",
-    },
-  },
-  {
     name: "a table dropped",
     drift: ["DROP VIEW counts", "DROP TABLE totals"],
     diff: [
@@ -616,50 +591,97 @@ serverTests("Drift kinds", (it) => {
   }
 
   it.effect(
-    "a managed table recreated with the same definition is not drift, but invalidates earlier approvals",
+    "a changed sorting key still requires a rebuild after accepting a replacement",
+    () =>
+      Effect.gen(function* () {
+        const project = yield* drifted([
+          "CREATE TABLE events_new (id UInt32, name String DEFAULT 'none', n UInt32, ts DateTime) ENGINE=MergeTree ORDER BY (n, id)",
+          "INSERT INTO events_new SELECT * FROM events",
+          "EXCHANGE TABLES events AND events_new",
+          "DROP TABLE events_new",
+        ]);
+        const diff = yield* project.refused(["schema", "diff"]);
+        expect(diff.changes).toEqual([
+          {
+            name: "events",
+            change: "changed",
+            before: expect.stringContaining("ORDER BY id SETTINGS"),
+            after: expect.stringContaining("ORDER BY (n, id) SETTINGS"),
+          },
+          {
+            name: "events",
+            change: "replaced",
+            before: expect.any(String),
+            after: expect.any(String),
+          },
+        ]);
+        const preview = yield* project.ok(["schema", "accept"]);
+        yield* project.ok([
+          "schema",
+          "accept",
+          "--confirm",
+          preview.confirmation,
+        ]);
+        for (const action of ["accept", "restore"] as const)
+          yield* refusal(project, action, {
+            refused: /^events: rebuild_required: /,
+            code: "rebuild_required",
+          });
+      }),
+  );
+
+  it.effect(
+    "detects repeated replacements and accepts only the reviewed identity",
     () =>
       Effect.gen(function* () {
         const project = yield* drifted([]);
-        yield* project.addMigration(
-          "drop_n",
-          "ALTER TABLE events DROP COLUMN n",
-        );
-        const plan = yield* project.ok(["migrate", "plan"]);
-        expect(plan.confirmation).toMatch(/^[0-9a-f]{20}$/);
-        yield* project.command("CREATE TABLE replacement AS events");
-        yield* project.command("EXCHANGE TABLES events AND replacement");
-        yield* project.command("DROP TABLE replacement");
-        // Drift compares definitions. Identity is bound into approvals instead.
-        expect(yield* project.run(["schema", "diff"])).toEqual({
-          code: 0,
-          out: { changes: [] },
+        const replace = Effect.gen(function* () {
+          yield* project.command("CREATE TABLE replacement AS events");
+          yield* project.command("EXCHANGE TABLES events AND replacement");
+          yield* project.command("DROP TABLE replacement");
         });
+        yield* replace;
+        const diff = yield* project.refused(["schema", "diff"]);
+        expect(diff.changes).toEqual([
+          {
+            name: "events",
+            change: "replaced",
+            before: expect.any(String),
+            after: expect.any(String),
+          },
+        ]);
+        expect(diff.changes[0].before).not.toBe(diff.changes[0].after);
+        expect((yield* project.refused(["migrate", "plan"])).error).toMatch(
+          /Managed schema drift/,
+        );
+        expect((yield* project.refused(["schema", "restore"])).error).toMatch(
+          /Replaced managed table/,
+        );
+        const stale = yield* project.ok(["schema", "accept"]);
+        yield* replace;
         expect(
           (yield* project.refused([
-            "migrate",
-            "apply",
+            "schema",
+            "accept",
             "--confirm",
-            plan.confirmation,
+            stale.confirmation,
           ])).error,
-        ).toMatch(
-          /^apply: Destructive or sensitive changes require current approval/,
-        );
-        expect(yield* project.exists("events")).toBe(1);
-        expect(
-          yield* project.rows(
-            "SELECT name FROM system.columns WHERE database = currentDatabase() AND table = 'events' AND name = 'n'",
-          ),
-        ).toEqual([{ name: "n" }]);
-        const fresh = yield* project.ok(["migrate", "plan"]);
-        expect(fresh.confirmation).not.toBe(plan.confirmation);
-        yield* project.ok([
-          "migrate",
-          "apply",
-          "--confirm",
-          fresh.confirmation,
-        ]);
-        // The original rows went with the old table; nothing reports that.
-        expect(yield* project.rows("SELECT id FROM events")).toEqual([]);
+        ).toMatch(/Stale approval/);
+        for (let i = 0; i < 2; i++) {
+          if (i) yield* replace;
+          const preview = yield* project.ok(["schema", "accept"]);
+          expect(preview.sql).toEqual([]);
+          expect(preview.confirmation).toMatch(/^[0-9a-f]{20}$/);
+          yield* project.ok([
+            "schema",
+            "accept",
+            "--confirm",
+            preview.confirmation,
+          ]);
+          yield* project.ok(["schema", "diff"]);
+        }
+        expect((yield* project.ok(["migrate", "status"])).applied).toBe(3);
+        yield* project.clean();
       }),
   );
 });

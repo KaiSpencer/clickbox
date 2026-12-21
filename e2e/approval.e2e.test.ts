@@ -171,14 +171,16 @@ serverTests("Approval tokens through the CLI", (it) => {
       Effect.gen(function* () {
         const { exec, command, rows, token } = yield* pendingDrop();
         yield* replaceWithCopy(command, rows, "events");
-        // No drift: the definition is unchanged, only the identity differs.
-        yield* exec(["schema", "diff"]);
-        yield* exec(["migrate", "apply", "--confirm", token], stale);
+        yield* exec(["schema", "diff"], /replaced/);
+        yield* exec(
+          ["migrate", "apply", "--confirm", token],
+          /Managed schema drift/,
+        );
         expect(yield* hasLabel(rows)).toBe(true);
         expect(yield* rows("SELECT id, label FROM events")).toEqual([
           { id: 1, label: "kept" },
         ]);
-        expect((yield* exec(["migrate", "plan"])).confirmation).not.toBe(token);
+        yield* exec(["migrate", "plan"], /Managed schema drift/);
       }),
   );
 

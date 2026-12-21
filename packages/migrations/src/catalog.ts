@@ -13,16 +13,21 @@ const table = Schema.Struct({
 export const tables = Schema.Array(table);
 export type Snapshot = typeof tables.Type;
 const rowsSchema = Schema.Array(
-  Schema.Struct({ ...table.fields, database: Schema.String }),
+  Schema.Struct({
+    ...table.fields,
+    database: Schema.String,
+    uuid: Schema.optional(Schema.String),
+  }),
 );
 export const readSchema = Effect.fn("Schema.read")(function* (
   db: Pick<DatabaseShape, "rows">,
   names?: ReadonlySet<string>,
   filter = true,
+  identities?: Map<string, string>,
 ) {
   const rows = yield* Schema.decodeUnknownEffect(rowsSchema)(
     yield* db.rows(
-      `SELECT database, name, engine, create_table_query AS sql, cols AS columns
+      `SELECT database, name, engine, create_table_query AS sql, cols AS columns, toString(uuid) AS uuid
     FROM system.tables
     ANY LEFT JOIN (
       SELECT table AS name, groupArray((column_name, column_type)) AS cols
@@ -52,6 +57,8 @@ export const readSchema = Effect.fn("Schema.read")(function* (
         "Missing definition. Verify metadata privileges.",
       );
     const { sql, engine } = yield* portable(row.sql, row.database, row.engine);
+    if (row.uuid && engine !== "MaterializedView")
+      identities?.set(row.name, row.uuid);
     result.push({
       name: row.name,
       engine,
