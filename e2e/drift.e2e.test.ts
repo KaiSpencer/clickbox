@@ -574,6 +574,23 @@ serverTests("Drift kinds", (it) => {
       yield* project.exec(["schema", "diff"]);
     }),
   );
+  it.effect("restore never drops a drifted view's inner table", () =>
+    Effect.gen(function* () {
+      const project = yield* drifted([
+        "DROP VIEW counts",
+        "CREATE MATERIALIZED VIEW counts ENGINE=MergeTree ORDER BY id AS SELECT id, count() AS c FROM events GROUP BY id",
+      ]);
+      yield* project.command("INSERT INTO events (id) VALUES (3)");
+      const result = yield* project.refused([
+        "schema",
+        "restore",
+        "--preserve-history",
+        "--allow-destructive",
+      ]);
+      expect(result.error).toMatch(/without an explicit TO table/);
+      expect(yield* project.rows("SELECT id FROM counts")).toEqual([{ id: 3 }]);
+    }),
+  );
   for (const c of cases) {
     it.effect(c.name + ": diff names it, apply is blocked, accept", () =>
       Effect.gen(function* () {

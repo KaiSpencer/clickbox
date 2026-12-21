@@ -27,7 +27,6 @@ import {
   nameFaults,
   type Options,
 } from "./generate.ts";
-
 import { editorTokens } from "./model.ts";
 
 // Only undo additional live settings. Keep the recorded index granularity
@@ -174,6 +173,17 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
       )
       .map((t) => t.name),
   );
+  // Dropping a view with its own inner table would also drop its data.
+  // Check the TO clause without interpreting the live SELECT.
+  for (const view of current) {
+    if (!replaced.has(view.name)) continue;
+    const tokens = yield* editorTokens(view.sql);
+    if (!tokens[4]?.word || tokens[4].text.toUpperCase() !== "TO")
+      return yield* fault(
+        view.name,
+        "Refusing to replace a materialized view without an explicit TO table.",
+      );
+  }
   const live = (accept ? current : normalized)
     .filter((t) => !replaced.has(t.name))
     .sort(
