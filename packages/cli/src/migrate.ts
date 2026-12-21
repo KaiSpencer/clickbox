@@ -1,4 +1,5 @@
 import { checkServer } from "./server-version.ts";
+import { Caller } from "./command.ts";
 import { config } from "./config.ts";
 import { JournalName } from "@clickbox/migrations/journal";
 import { parseArgs } from "node:util";
@@ -29,7 +30,11 @@ import {
   projectId,
   InvalidMigration,
 } from "@clickbox/migrations/source";
+import * as Console from "effect/Console";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
+import { resolve } from "node:path";
 import { project } from "./discovery.ts";
 
 const usage = `Usage: clickbox migrate <command> [directory] [--json]
@@ -259,11 +264,14 @@ const execute = Effect.fn("CLI.execute")(function* (
   const name = named ? rest.shift() : undefined;
   if (rest.length > 1 || (named && !name))
     return yield* Effect.fail(new Error(usage));
+  const caller = yield* Caller;
   const root =
-    rest[0] ??
+    (rest[0] !== undefined && caller.cwd !== undefined
+      ? resolve(caller.cwd, rest[0])
+      : rest[0]) ??
     directory ??
     (yield* Effect.try({
-      try: () => project().migrations,
+      try: () => project(undefined, false, caller.cwd).migrations,
       catch: () =>
         new Error("Could not resolve migrations. Pass a directory explicitly."),
     }));
@@ -303,7 +311,7 @@ const execute = Effect.fn("CLI.execute")(function* (
         rewrite: values["allow-rewrite"],
         preview: values.preview,
         chooseRename:
-          process.stdin.isTTY && !values.json && !process.env.CI
+          caller.prompt && !values.json && !caller.env.CI
             ? chooseRename
             : undefined,
         destructive: values["allow-destructive"],
@@ -377,7 +385,7 @@ const execute = Effect.fn("CLI.execute")(function* (
     ].includes(action)
   )
     return yield* Effect.fail(new Error(usage));
-  if (!process.env.CLICKBOX_URL)
+  if (!caller.env.CLICKBOX_URL)
     return yield* Effect.fail(
       new Error(
         "Set CLICKBOX_URL for " +
@@ -385,7 +393,12 @@ const execute = Effect.fn("CLI.execute")(function* (
           " or use clickbox migrate check offline.",
       ),
     );
-  yield* checkServer;
+  // The advisory check has its own connection, so the command does not wait for
+  // it. Its warning still precedes the result, which the caller prints.
+  const check = yield* Effect.forkScoped(checkServer);
+  yield* Effect.addFinalizer((exit) =>
+    Exit.hasInterrupts(exit) ? Fiber.interrupt(check) : Fiber.join(check),
+  );
   if (job && name) {
     const data = yield* runJob(
       root,
@@ -405,7 +418,7 @@ const execute = Effect.fn("CLI.execute")(function* (
             ? undefined
             : Number(values.concurrency),
         report:
-          !values.json && process.stderr.isTTY
+          !values.json && caller.progress
             ? (line) => console.error(line)
             : undefined,
       },
@@ -563,8 +576,8 @@ const execute = Effect.fn("CLI.execute")(function* (
     const { changes } = yield* compareLive(root).pipe(
       Effect.provide(Database.connection(true, undefined, "read")),
     );
-    if (changes.length) process.exitCode = 1;
     return {
+      exitCode: changes.length ? 1 : 0,
       data: { changes },
       text:
         changes
@@ -616,7 +629,7 @@ const execute = Effect.fn("CLI.execute")(function* (
       ),
     ]),
   );
-});
+}, Effect.scoped);
 
 function diagnostic(error: unknown) {
   if (error instanceof InvalidMigration) return error.message;
@@ -656,44 +669,47 @@ function diagnostic(error: unknown) {
   if (error instanceof Error && !("_tag" in error)) return error.message;
   return "Cannot read or write migrations. Check the directory, journal and permissions.";
 }
-export const migrate = (args: string[]) =>
-  Effect.gen(function* () {
-    const json = args.includes("--json");
-    const result = yield* Effect.result(
-      config(process.cwd()).pipe(
-        Effect.mapError(
-          () =>
-            new Error(
-              "Cannot load clickbox.config.ts. Check migrations and journal settings.",
-            ),
-        ),
-        Effect.flatMap((settings) =>
-          execute(args, settings.migrations).pipe(
-            Effect.provideService(
-              JournalName,
-              settings.journal ?? "clickbox.migrations",
-            ),
+
+// Succeeds with the exit code. The caller decides what to do with it.
+export const migrate = Effect.fn("CLI.command")(function* (args: string[]) {
+  const { cwd } = yield* Caller;
+  const json = args.includes("--json");
+  const result = yield* Effect.result(
+    config(cwd ?? process.cwd(), cwd !== undefined).pipe(
+      Effect.mapError(
+        () =>
+          new Error(
+            "Cannot load clickbox.config.ts. Check migrations and journal settings.",
+          ),
+      ),
+      Effect.flatMap((settings) =>
+        execute(args, settings.migrations).pipe(
+          Effect.provideService(
+            JournalName,
+            settings.journal ?? "clickbox.migrations",
           ),
         ),
-        Effect.provide(platform),
       ),
-    );
-    if (result._tag === "Failure") {
-      const error = diagnostic(result.failure);
-      if (json)
-        console.log(
-          JSON.stringify({
-            error,
-            ...(result.failure instanceof InvalidMigration &&
-            result.failure.reason.startsWith("rebuild_required:")
-              ? { code: "rebuild_required", target: result.failure.path }
-              : {}),
-          }),
-        );
-      else console.error(error);
-      process.exitCode = 1;
-    } else
-      console.log(
-        json ? JSON.stringify(result.success.data) : result.success.text,
+      Effect.provide(platform),
+    ),
+  );
+  if (result._tag === "Failure") {
+    const error = diagnostic(result.failure);
+    if (json)
+      yield* Console.log(
+        JSON.stringify({
+          error,
+          ...(result.failure instanceof InvalidMigration &&
+          result.failure.reason.startsWith("rebuild_required:")
+            ? { code: "rebuild_required", target: result.failure.path }
+            : {}),
+        }),
       );
-  });
+    else yield* Console.error(error);
+    return 1;
+  }
+  yield* Console.log(
+    json ? JSON.stringify(result.success.data) : result.success.text,
+  );
+  return "exitCode" in result.success ? (result.success.exitCode ?? 0) : 0;
+});

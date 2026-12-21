@@ -2,16 +2,14 @@ import { Effect } from "effect";
 import { expect } from "@effect/vitest";
 import { cli, run } from "./fixtures.ts";
 import { proxy } from "./proxy.ts";
-import { fixtureWith, serverTests } from "./server.ts";
+import { fixture, serverTests } from "./server.ts";
 
 serverTests("Calendar backfills", (it) => {
   it.effect(
     "uses UTC epoch bounds on a daily DateTime partition and gates migration completion",
     () =>
       Effect.gen(function* () {
-        const { exec, file, command, rows, addMigration } = yield* fixtureWith({
-          privateJournal: true,
-        });
+        const { exec, file, command, rows, addMigration } = yield* fixture;
         yield* file(
           "schema/times.sql",
           "CREATE TABLE times (ts DateTime('UTC')) ENGINE=MergeTree PARTITION BY toDate(ts) ORDER BY ts",
@@ -75,9 +73,7 @@ serverTests("Calendar backfills", (it) => {
     () =>
       Effect.gen(function* () {
         const { exec, file, command, rows, dir, url, migrations, backfills } =
-          yield* fixtureWith({
-            privateJournal: true,
-          });
+          yield* fixture;
         yield* file(
           "schema/history.sql",
           "CREATE TABLE history (day Date) ENGINE=MergeTree PARTITION BY toYYYYMM(day) ORDER BY day",

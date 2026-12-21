@@ -26,7 +26,7 @@ Install the browser once with `site/node_modules/.bin/playwright install --only-
 
 An external server runs only the tests it can support. Set `CLICKBOX_E2E_FIXTURE_USERS=1` when it defines the `cb_reader` and `cb_deployer` accounts from the [Compose file](../../e2e/compose.yaml). Set `CLICKBOX_E2E_CREATE_USERS=1` when the test account may create users and grant privileges, as the default account on ClickHouse Cloud can. Without these variables, tests that need the accounts are skipped. The Compose server provides both.
 
-Before any test runs, setup compares `clickbox.migrations` and `clickbox.backfills` with the current journal layout. These tables are shared by every run on the server, and an older build may have created them with fewer columns. On the Compose server setup drops an outdated table and prints one line naming it. The first apply recreates it. On an external server setup stops and shows both column lists. Set `CLICKBOX_E2E_RESET_JOURNAL=1` to drop the outdated tables there. Setup also drops test databases and test users older than 24 hours from the Compose server, but never from an external one. Tests that assert journal columns use a private journal of their own. The journal tests create each earlier layout from [layouts.ts](../../e2e/journals/layouts.ts) before Clickbox first uses it.
+Before any test runs, setup compares `clickbox.migrations` and `clickbox.backfills` with the current journal layout. These tables are shared by every run on the server, and an older build may have created them with fewer columns. On the Compose server setup drops an outdated table and prints one line naming it. The first apply recreates it. On an external server setup stops and shows both column lists. Set `CLICKBOX_E2E_RESET_JOURNAL=1` to drop the outdated tables there. Setup also drops test databases and test users older than 24 hours from the Compose server, but never from an external one. Test projects record history in a private journal of their own. Reading a journal compares two snapshots of the whole table and gives up after a second mismatch, so tests that append to one shared journal in parallel can fail each other. Only the few tests about the default `clickbox.migrations` journal pass `sharedJournal` in [server.ts](../../e2e/server.ts). The journal tests create each earlier layout from [layouts.ts](../../e2e/journals/layouts.ts) before Clickbox first uses it.
 
 Every checkout of this repository shares one Compose container on port 18123. To run an isolated server, set a different project name and port in every shell that runs the tests, for example `COMPOSE_PROJECT_NAME=clickbox-e2e-mine CLICKBOX_E2E_PORT=18223`. Remove it afterwards with `docker compose -f e2e/compose.yaml down -v`. Set `CLICKBOX_E2E_IMAGE` to try another ClickHouse image. The Compose file defines the test accounts inline, which needs Compose 2.23.1 or later.
 
@@ -39,6 +39,18 @@ node_modules/.bin/vitest run --project e2e e2e/migrations.e2e.test.ts e2e/backfi
 ```
 
 E2E files share one ClickHouse server and run in up to four forks by default. Each live test creates its own database. Keep dependent CLI steps in the same test. To diagnose concurrency issues, run `CLICKBOX_TEST_WORKERS=1 nub run test:e2e`. The same variable controls integration workers.
+
+Setup prints the server version it found and fails if it is not the release this run names, so a reused container cannot stand in for another version. The reference job covers the whole suite. The minimum job runs the same files against `CLICKBOX_E2E_IMAGE`, except `bench.e2e.test.ts` and `compatibility.e2e.test.ts`, which always use the pinned reference image. `clickbox/testing` also provisions the reference image by default, whatever that variable says, so its pipeline tests take the suite's server from `testServer` and one separate test covers provisioning.
+
+### In-process and subprocess commands
+
+`exec` on a test project runs `migrate`, `schema` and `backfill` commands inside the test worker through [executeCommand](../../packages/cli/src/command.ts), the same code the executable calls. It takes its own arguments, directory and environment, returns the exit code and output, and never touches `process`. This saves a Node startup per command. Use it for what a command does.
+
+Use a real process, through `run` and `cli` in [fixtures.ts](../../e2e/fixtures.ts), for what a process does: signals and crashes, concurrent coordinators, environment and credentials, module loading, proxies that count or break its requests, and packaging. The [parity suite](../../e2e/cli.e2e.test.ts) runs one operator session through both and compares stdout, stderr and exit codes, so add a command there when you add one to the CLI. chDB allows one data directory per process, so `exec` runs one command at a time in each worker.
+
+Four workers are the default because the CI runners have four cores. On one runner, five and six workers finished within the noise of four and made every test slower, two took about 40% longer, and eight was no faster. That is why CI adds runners rather than workers.
+
+A file runs its tests in order, so one long file sets the shortest possible run. Split by behaviour when a file outgrows the rest. Drift is split into accepting, restoring and identity, with its cases in [drift](../../e2e/drift). Backfills are split into process faults and job state, with their project in [backfill-jobs.ts](../../e2e/backfill-jobs.ts).
 
 ## Server compatibility
 
@@ -127,7 +139,7 @@ Using [Effect](../../e2e/consumer.ts)? Make the same call with `yield* db.execut
 
 ## Reproducing CI
 
-Full PR runs check types, SQL, lint and formatting alongside tests, ClickHouse E2E on the reference and minimum releases, the server upgrade and package smoke tests. See [which checks run](releasing.md#which-checks-run) for release notes and generated version PRs.
+Full PR runs check types, SQL, lint and formatting alongside tests, ClickHouse E2E on the reference and minimum releases, the server upgrade and package smoke tests. Each E2E version runs as two shards, and `--shard=1/2` reproduces one of them. The upgrade has its own job because it needs its own containers and nothing from the E2E run. See [which checks run](releasing.md#which-checks-run) for release notes and generated version PRs.
 
 To reproduce a failed step, use Node 24 with `CLICKBOX_URL` and `CLICKBOX_E2E_URL` unset. Run `nub install --frozen-lockfile`, then run the command shown in the failed step. CI uses Ubuntu ARM64 because the Linux x64 chDB binary exceeds Nub 0.11.4’s 512 MiB extraction limit.
 
@@ -190,6 +202,12 @@ For timing comparisons, use the same machine and project filter. Run once to war
 
 The [editor scenarios](../editor.md) share one TypeScript process. Each opens a fresh temporary project and closes its documents before cleanup. The first scenario includes cold mapper startup. Run a single case with `nub run test:perf language-server -t "malformed seed"` to measure it in isolation. Keep profiles private because test names can include SQL fixture text.
 
+## Profiling E2E tests
+
+Run `nub run test:perf:e2e` for the E2E project without the packaging suite, or name files after it. [process-probe.ts](../../tests/perf/process-probe.ts) is preloaded into every Node process the run starts. Product code is unchanged. The command prints the slowest tests and suites, then one row per CLI command: processes, wall and CPU time, time before the first request, HTTP requests, chDB sessions, history replays, replayed statements and peak RSS. The `forks.js` row holds the commands that ran inside test workers.
+
+Compare counts first. They do not depend on the machine, unlike the timings. Pass `--baseline .profiles/e2e-EXAMPLE/summary.json` to print the difference from an earlier run. For timings, alternate both versions on one idle machine. Two GitHub runners of the same type have differed by more than twice on identical files, so compare CI timings only within one job. The profile is opt-in and has no timing gate.
+
 ## Measuring real mapper startup and reuse
 
 Run `nub run bench:mapper` separately from the test suite. It creates temporary projects with 1, 10, 50 and 100 MergeTree migrations. Each size gets one warm-up and five measured sessions. Rebuild time covers discovery through the first analyzed query, excluding process startup and teardown. Warm timings cover ten further query edits per measured session. The benchmark clears the remote URL and uses the same project code as the editor.
@@ -244,7 +262,15 @@ Measured on 2026-12-21 on an Apple M3 Pro (12 cores, 18 GiB, macOS 26.4.1) with 
 
 Peak RSS was 166 to 274 MiB for small, 178 to 420 MiB for medium and 230 to 664 MiB for large, highest for `migrate check`. The longest request line was 287 bytes, except for the risky change. There, the deployment identity query binds every managed name: 2,095 bytes for small, 9,535 for medium and 37,435 for large.
 
-Every command that replays history costs one full replay per pass, even when nothing is pending. Each pass takes about 3 ms per DDL statement on this machine. Applying costs four requests per statement, and a backfill costs four per batch. A plan with pending column changes on an empty target sends one dependency query per affected table.
+The table predates two changes. A command now continues one replay instead of starting again for each check, and an unchanged history is read from `.clickbox/cache/`. These are small-tier times on the same machine with other work running. The first two columns are means of two alternating runs, and the middle one has replay reuse alone. The last is one later run with the cache too, which earlier commands in that run had filled.
+
+| Command                           | Before             | One replay per command | With a warm cache  |
+| --------------------------------- | ------------------ | ---------------------- | ------------------ |
+| `migrate apply`, empty target     | 8.8 s, 2 replays   | 7.6 s, 1 replay        | 6.9 s, 0 replays   |
+| `migrate plan`, one risky change  | 2.4 s, 2 replays   | 1.6 s, 1 replay        | 0.8 s, 0 replays   |
+| `migrate apply`, one risky change | 3.4 s, 3 replays   | 1.7 s, 1 replay        | 1.2 s, 0 replays   |
+
+A command whose history is not cached costs one full replay, even when nothing is pending. Each pass takes about 3 ms per DDL statement on this machine. Applying costs four requests per statement, and a backfill costs four per batch. A plan with pending column changes on an empty target sends one dependency query per affected table.
 
 The `wide` shape finished every command in under one second. The `add-columns` shape was measured with `--samples 1 --only "migrate check,plan (applied target)"`. There, `migrate check` took 13.7 minutes and the empty-target plan took 6.9 minutes. Apply reached the 20-minute limit. It had run its preflight replay (6.9 minutes) and executed all 5,002 statements on the server (6.8 minutes). It stopped at 4,903 of 5,001 DDL statements of its verification replay. Each `ADD COLUMN` costs time in proportion to the table's current width, both in chDB and on the server. One replay of this history is therefore quadratic in its length.
 

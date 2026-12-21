@@ -10,6 +10,8 @@ import {
   compareResults,
 } from "clickbox/testing";
 import { TestServer } from "clickbox/testing/effect";
+import range from "../compatibility.json" with { type: "json" };
+import { testServer } from "./server.ts";
 
 const migrations = join(import.meta.dirname, "testing/migrations");
 const history = new URL("./testing/history.sql", import.meta.url);
@@ -29,7 +31,25 @@ const expected = [
   { country: "US", total: 1n },
 ];
 
+const version = query("SELECT version() AS version", {});
+
+// Provisions the pinned container. Its version never depends on the run.
 layer(TestServer.layer(), { excludeTestServices: true })(
+  "Provisioned server",
+  (it) => {
+    it.effect("runs the reference version", () =>
+      Effect.gen(function* () {
+        const db = yield* (yield* TestServer).database({ schema: [] });
+        expect(yield* db.query(version, {})).toEqual([
+          { version: range.pins[range.reference as "26.8"].version },
+        ]);
+      }),
+    );
+  },
+);
+
+// Database behaviour belongs to the server version under test.
+layer(testServer, { excludeTestServices: true })(
   "Pipeline correctness",
   (it) => {
     it.effect("drops the database when its owning fiber is interrupted", () =>

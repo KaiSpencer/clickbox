@@ -9,7 +9,7 @@ import {
   connect,
   createUsers,
   fixtureUsers,
-  fixtureWith,
+  fixture,
   role,
   serverTests,
 } from "./server.ts";
@@ -37,9 +37,7 @@ serverTests("Migration journal", (it) => {
         return Number(row!.ms);
       });
       const started = yield* serverNow;
-      const { url, dir, exec, fs, rows, journal } = yield* fixtureWith({
-        privateJournal: true,
-      });
+      const { url, dir, exec, fs, rows, journal } = yield* fixture;
       expect(journal).toMatch(/^clickbox\.j_[0-9a-f]{32}$/);
       const { path } = yield* exec(["migrate", "create", "insert_row"]);
       yield* fs.writeFileString(path, "INSERT INTO events VALUES (1)");
@@ -93,9 +91,7 @@ serverTests("Concurrent journal writes", (it) => {
     "history reads survive continuous appends from other projects",
     () =>
       Effect.gen(function* () {
-        const { db, journal, command, rows } = yield* fixtureWith({
-          privateJournal: true,
-        });
+        const { db, journal, command, rows } = yield* fixture;
         const count = Effect.map(
           rows("SELECT toUInt32(count()) AS n FROM " + journal),
           (result) => (result as ReadonlyArray<{ n: number }>)[0]!.n,

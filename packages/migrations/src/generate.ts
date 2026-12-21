@@ -52,7 +52,7 @@ export const verifiedChanges = Effect.fn("Schema.verifyChanges")(function* (
   before: Snapshot,
   after: Snapshot,
   options: Options,
-  root?: string,
+  rebuild: (steps: MigrationSteps) => ReturnType<typeof reconstruct>,
   droppedViews: ReadonlySet<string> = new Set(),
 ) {
   const result = yield* changes(before, after, options);
@@ -69,7 +69,7 @@ export const verifiedChanges = Effect.fn("Schema.verifyChanges")(function* (
       (s) => s.kind !== "dropView" || !droppedViews.has(s.target),
     ),
   ];
-  const rebuilt = yield* named(reconstruct(replay, root));
+  const rebuilt = yield* named(rebuild(replay));
   const mismatch = differences(after, rebuilt);
   if (mismatch.length)
     return yield* fault(
@@ -138,7 +138,13 @@ export const generate = Effect.fn("Schema.generate")(function* (
     ? previous
     : yield* definitions(yield* desiredDirectory(root));
   const after = yield* reconstruct(desired, root);
-  const result = yield* verifiedChanges(history, before, after, options, root);
+  const result = yield* verifiedChanges(
+    history,
+    before,
+    after,
+    options,
+    (steps) => reconstruct(steps, root),
+  );
   if (!result.sql.length || options.preview) return { ...result, path: null };
   if (!history.length) yield* initialize(root);
   const path = yield* createMigration(

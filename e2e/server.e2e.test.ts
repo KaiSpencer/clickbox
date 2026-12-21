@@ -31,7 +31,7 @@ import {
   database,
   connect,
   serverTests,
-  fixture,
+  fixtureWith,
   fixtureUsers,
 } from "./server.ts";
 
@@ -343,7 +343,9 @@ serverTests("ClickHouse Server", (it) => {
       "retries direct permission rejections without duplicating earlier writes",
       () =>
         Effect.gen(function* () {
-          const { url, exec, fs, rows, dir } = yield* fixture;
+          const { url, exec, fs, rows, dir } = yield* fixtureWith({
+            sharedJournal: true,
+          });
           const restricted = new URL(url);
           restricted.username = "cb_deployer";
           const denied = () =>

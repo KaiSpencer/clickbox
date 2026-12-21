@@ -60,7 +60,8 @@ serverTests("Migration scaling", (it) => {
         const planRequests = Effect.fn("planRequests")(function* (
           tables: number,
         ) {
-          const { addMigration, exec, url, migrations } = yield* emptyProject;
+          const { addMigration, exec, url, migrations, cwd } =
+            yield* emptyProject;
           yield* addMigration(
             "tables",
             Array.from(
@@ -76,6 +77,8 @@ serverTests("Migration scaling", (it) => {
           const result = yield* run(
             ["node", cli, "migrate", "plan", migrations, "--json"],
             proxy.url,
+            undefined,
+            cwd,
           );
           expect(JSON.parse(result!.stdout)).toMatchObject({
             applied: tables,
@@ -92,6 +95,8 @@ serverTests("Migration scaling", (it) => {
           const risky = yield* run(
             ["node", cli, "migrate", "plan", migrations, "--json"],
             proxy.url,
+            undefined,
+            cwd,
           );
           expect(JSON.parse(risky!.stdout).confirmation).toBeTruthy();
           return {

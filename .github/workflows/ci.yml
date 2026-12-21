@@ -96,9 +96,15 @@ jobs:
   e2e:
     needs: changes
     if: needs.changes.outputs.kind == 'full'
-    name: E2E
+    name: E2E (${{ matrix.shard }})
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 15
+    # Four workers saturate the runner's four cores, so more of them do not
+    # help. Each shard has its own server and runs a disjoint half of the files.
+    strategy: &shards
+      fail-fast: false
+      matrix:
+        shard: [1/2, 2/2]
     steps:
       - *checkout
       - &start-clickhouse
@@ -123,7 +129,7 @@ jobs:
             exit 1
           fi
       # The packages job runs the packed consumers against its tarballs.
-      - run: node_modules/.bin/vitest run --project e2e --exclude e2e/packaging.e2e.test.ts
+      - run: node_modules/.bin/vitest run --project e2e --exclude e2e/packaging.e2e.test.ts --shard=${{ matrix.shard }}
       - &clickhouse-logs
         name: Show ClickHouse logs
         if: failure()
@@ -150,25 +156,38 @@ jobs:
   e2e-oldest:
     needs: changes
     if: needs.changes.outputs.kind == 'full'
-    name: E2E (minimum ClickHouse)
+    name: E2E (minimum ClickHouse, ${{ matrix.shard }})
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 15
+    strategy: *shards
     env:
       CLICKBOX_E2E_IMAGE: ${{ needs.changes.outputs.minimum }}
     steps:
       - *checkout
       - *start-clickhouse
-      - name: Pull the upgrade target image
-        # The upgrade test moves to the main service's default image.
-        run: (env -u CLICKBOX_E2E_IMAGE docker compose -f e2e/compose.yaml pull --quiet clickhouse > "$RUNNER_TEMP/pull.log" 2>&1 &)
       - *setup
       - *install
       - run: nub run build:tools
       - *wait-clickhouse
-      - run: nub run test:server
-      - name: Upgrade minimum to reference under a live project
-        run: node_modules/.bin/vitest run --config e2e/upgrade.config.ts
+      # bench always starts the pinned reference image, which the E2E job covers.
+      - run: nub run test:server --shard=${{ matrix.shard }}
       - *clickhouse-logs
+
+  # Owns its Compose service and data volume, so it needs no other job.
+  upgrade:
+    needs: changes
+    if: needs.changes.outputs.kind == 'full'
+    name: Server upgrade
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    steps:
+      - *checkout
+      - name: Pull both images during dependency setup
+        run: (docker compose -f e2e/compose.yaml --profile upgrade pull --quiet > "$RUNNER_TEMP/pull.log" 2>&1 &)
+      - *setup
+      - *install
+      - name: Upgrade minimum to reference under a live project
+        run: nub run test:upgrade
 
   # The docs site and playground. scripts/release-diff.mjs lists what they read.
   site:
