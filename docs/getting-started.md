@@ -2,6 +2,17 @@
 
 Check a ClickHouse query from the command line, then import it into TypeScript with inferred parameter and row types. You need Node.js 24 or later and npm.
 
+<!-- server-range -->
+
+## ClickHouse compatibility
+
+Clickbox supports ClickHouse Server 26.3 through 26.12. We aim to cover the current and previous LTS releases and newer stable releases. Use the latest patch of a maintained release.
+
+Other versions may work. Live CLI checks and migration commands warn outside this range and continue. Offline inference uses an embedded engine, so check your queries against your server with `npx clickbox check --live` when upgrading.
+
+**Need another version?** [Open an issue](https://github.com/KaiSpencer/clickbox/issues/new) with your ClickHouse version and we'll check compatibility and look into extending support.
+<!-- /server-range -->
+
 ## Check a query
 
 Save a query your application runs under `queries/`. For example, if your database has an `events` table, save this as `queries/events.sql`.

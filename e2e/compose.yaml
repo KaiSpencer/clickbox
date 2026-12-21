@@ -13,11 +13,15 @@ services:
         target: /etc/clickhouse-server/users.d/clickbox-reader.xml
     ports:
       - "127.0.0.1:${CLICKBOX_E2E_PORT:-18123}:8123"
+    # The temporary database initializer can answer on localhost before
+    # the server accepts requests on the Compose network.
     healthcheck:
       test:
         [
           "CMD",
           "clickhouse-client",
+          "--host",
+          "clickhouse",
           "--password",
           "clickbox",
           "--query",

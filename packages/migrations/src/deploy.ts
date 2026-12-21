@@ -1,3 +1,4 @@
+import { insertOutcome } from "./attempt.ts";
 import { parseSql } from "@clickbox/core/parser";
 import * as Schema from "effect/Schema";
 import { Database } from "@clickbox/core";
@@ -439,8 +440,6 @@ export const compareLive = Effect.fn("Schema.compareLive")(function* (
   return yield* drift(steps.slice(0, steps.length - pending.length), root);
 });
 
-// Reconcile only a provable schema transition. A matching schema cannot
-// establish that an INSERT landed, so those attempts stay blocked.
 export const resolveAttempt = Effect.fn("Migration.resolve")(function* (
   root: string,
   attempt: string,
@@ -461,11 +460,6 @@ export const resolveAttempt = Effect.fn("Migration.resolve")(function* (
   const path = result.failure.path;
   const index = steps.findIndex((s) => s.path === path);
   const step = steps[index]!;
-  if (step.kind === "insert")
-    return yield* fault(
-      path,
-      "Cannot prove INSERT delivery from schema. Inspect data manually.",
-    );
   const { rewrites } = yield* validateDeployment(steps);
   if (
     step.kind === "renameTable" &&
@@ -504,6 +498,11 @@ export const resolveAttempt = Effect.fn("Migration.resolve")(function* (
     digest: step.digest,
   } as const;
   yield* Effect.fromResult(plan(steps, [...events, resolved]));
+  if (step.kind === "insert") {
+    yield* insertOutcome(attempt, step.target);
+    yield* journal.append(resolved);
+    return { path, attempt };
+  }
   const before = yield* reconstruct(steps.slice(0, index), undefined, root);
   const after = yield* reconstruct(steps.slice(0, index + 1), undefined, root);
   const names = new Set([...before, ...after].map((t) => t.name));

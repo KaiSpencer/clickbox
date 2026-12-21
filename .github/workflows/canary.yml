@@ -1,17 +1,26 @@
-name: Canary
+name: Server compatibility
 
-# Runs the E2E suite on ClickHouse builds newer than the pinned pair. It never
-# gates a pull request. A failure here means a newer server behaves differently.
 on:
   schedule:
     - cron: "23 3 * * *"
   workflow_dispatch:
+    inputs:
+      version:
+        description: "Optional ClickHouse series or exact build, e.g. 25.8 or 26.12.2.9"
+        type: string
+  pull_request:
+    paths:
+      - compatibility.json
+      - scripts/compatibility*.mjs
+      - scripts/server-series.ts
+      - .github/workflows/canary.yml
+      - e2e/native/transitions.ts
 
 permissions:
   contents: read
 
 concurrency:
-  group: canary
+  group: compatibility-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: false
 
 env:
@@ -19,40 +28,149 @@ env:
   CLICKBOX_PROPERTY_SEED: ${{ github.run_number }}
 
 jobs:
+  discover:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      jobs: ${{ steps.resolve.outputs.jobs }}
+      reference: ${{ steps.resolve.outputs.reference }}
+      maximum: ${{ steps.resolve.outputs.maximum }}
+    steps:
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - &node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: "24"
+          package-manager-cache: false
+      - id: resolve
+        env:
+          REQUEST: ${{ inputs.version }}
+        run: node scripts/compatibility.mjs matrix "$REQUEST"
+
   e2e:
-    name: E2E (ClickHouse ${{ matrix.tag }})
+    needs: discover
+    name: Server ${{ matrix.tag }}
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 20
     strategy:
       fail-fast: false
+      max-parallel: 4
       matrix:
-        # latest is the newest stable release. head is built from master.
-        tag: [latest, head]
+        include: ${{ fromJSON(needs.discover.outputs.jobs) }}
     env:
-      CLICKBOX_E2E_IMAGE: clickhouse/clickhouse-server:${{ matrix.tag }}
+      CLICKBOX_E2E_IMAGE: ${{ matrix.image }}
+      TAG: ${{ matrix.tag }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: nubjs/setup-nub@8c7bade1432a9acf9a7ad169aa7288713d046161 # v0.6.2
+      - *checkout
+      - &setup
+        uses: nubjs/setup-nub@8c7bade1432a9acf9a7ad169aa7288713d046161
         with:
           nub-version: "0.11.4"
           node-version: "24"
           cache: true
-      - run: nub install --frozen-lockfile
+      - &install
+        run: nub install --frozen-lockfile
       - run: nub run build:tools
-      - name: Start ClickHouse
-        run: docker compose -f e2e/compose.yaml up -d --wait clickhouse
-      - name: Show the server build
-        # Set CLICKBOX_E2E_IMAGE to this digest to reproduce a failure.
+      - name: Verify server build
+        env:
+          EXPECTED: ${{ matrix.expected }}
         run: |
-          docker image inspect --format '{{index .RepoDigests 0}}' "$CLICKBOX_E2E_IMAGE"
-          docker compose -f e2e/compose.yaml exec -T clickhouse clickhouse-client --password clickbox --query 'SELECT version()'
-      # The same files as the 26.3 job in ci.yml.
-      - run: >-
-          node_modules/.bin/vitest run --project e2e
-          --exclude e2e/packaging.e2e.test.ts
-          --exclude e2e/compatibility.e2e.test.ts
-      - name: Show ClickHouse logs
-        if: failure()
+          docker compose -f e2e/compose.yaml up -d --wait clickhouse
+          version=$(docker compose -f e2e/compose.yaml exec -T clickhouse clickhouse-client --password clickbox --query 'SELECT version()')
+          echo "$TAG $version $CLICKBOX_E2E_IMAGE"
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          [[ "$TAG" == head || "$TAG" == latest || "$version" == "$TAG" || "$version" == "$TAG".* ]]
+          [[ -z "$EXPECTED" || "$EXPECTED" == "$version" ]]
+      - id: suite
+        run: nub run test:server --reporter=default --reporter=json --outputFile.json=vitest.json
+      - if: always()
+        env:
+          STATUS: ${{ steps.suite.outcome }}
+        run: node scripts/compatibility-report.mjs record
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: server-${{ matrix.tag }}
+          path: server-*.json
+          if-no-files-found: error
+      - if: failure()
         run: docker compose -f e2e/compose.yaml logs --no-color clickhouse
+
+  upgrade:
+    needs: discover
+    if: "!inputs.version && needs.discover.outputs.reference != needs.discover.outputs.maximum"
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    steps:
+      - *checkout
+      - *setup
+      - *install
+      - run: nub run test:upgrade
+        env:
+          CLICKBOX_UPGRADE_FROM: ${{ needs.discover.outputs.reference }}
+          CLICKBOX_UPGRADE_TO: ${{ needs.discover.outputs.maximum }}
+
+  embedded:
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    steps:
+      - *checkout
+      - *setup
+      - *install
+      - run: nub run test:integration
+
+  report:
+    needs: [discover, e2e, upgrade, embedded]
+    if: always() && github.event_name == 'schedule'
+    permissions:
+      contents: read
+      issues: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - *checkout
+      - *node
+      - &download
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: server-*
+          merge-multiple: true
+      - if: always()
+        run: node scripts/compatibility-report.mjs issues
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RESULTS: ${{ toJSON(needs) }}
+
+  propose:
+    needs: [discover, e2e, upgrade, embedded]
+    if: always() && github.event_name == 'schedule' && needs.discover.result == 'success' && needs.embedded.result == 'success' && (needs.upgrade.result == 'success' || needs.upgrade.result == 'skipped')
+    permissions:
+      contents: write
+      pull-requests: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - *node
+      - *download
+      - run: node scripts/compatibility-report.mjs propose
+        env:
+          JOBS: ${{ needs.discover.outputs.jobs }}
+      - name: Propose verified pins for review
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git diff --quiet && exit 0
+          branch=automation/clickhouse-compatibility-$GITHUB_RUN_ID
+          if [[ -n "$(gh pr list --json headRefName --jq '.[].headRefName | select(startswith("automation/clickhouse-compatibility-"))')" ]]; then exit 0; fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git switch -c "$branch"
+          git add compatibility.json README.md packages/{cli,clickbox}/README.md docs/getting-started.md e2e/compose.yaml .changeset/server-compatibility.md
+          git commit -m "Refresh verified ClickHouse builds"
+          git push origin "$branch"
+          gh pr create --draft --base main --title "Refresh verified ClickHouse builds" --body "Scheduled compatibility run $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID. Review the pins and rerun the compatibility suite before merging."
