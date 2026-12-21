@@ -90,7 +90,8 @@ const applies = (item: Node) =>
 // depend on their types. Only count(*) and a plain item in the select list are
 // safe. count(t.*) expands like any other function. With GROUP BY, the select
 // list may not name a column outside the key either. A position such as ORDER
-// BY 2 can point at another column.
+// BY 2 can point at another column. DISTINCT compares every column, also those
+// that the view does not return.
 // Not covered: a wildcard that matches no columns yet, next to an aggregate.
 function compared(value: unknown): readonly Node[] {
   if (Array.isArray(value)) return value.flatMap(compared);
@@ -101,6 +102,7 @@ function compared(value: unknown): readonly Node[] {
   if (type === "SelectQuery") {
     const { select, ...rest } = value;
     const plain =
+      !value.distinct &&
       !value.group_by &&
       !value.group_by_all &&
       !value.order_by_all &&
@@ -240,8 +242,9 @@ export function queryReads(query: unknown): Reads {
       if (children(current.tables).length > 1)
         for (const item of items)
           if (!item.alias)
+            // t.a.b can be field b of column a.
             for (const name of identifiers(item))
-              roots.add(name.split(".").at(-1)!);
+              for (const part of name.split(".")) roots.add(part);
       walk(Object.values(rest), inner);
       return;
     }

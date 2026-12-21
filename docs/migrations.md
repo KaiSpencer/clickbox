@@ -237,7 +237,7 @@ Before a statement renames or drops a table, or changes, renames or drops one of
 Adding a column can also break a view, or change what it returns. Clickbox stops if an unmanaged view reads the table and any of these is true:
 
 - It uses the table after `IN`, or reads it with `SELECT *` after `IN`, as a single value, on one side of a `UNION`, `INTERSECT` or `EXCEPT`, or in a subquery with a list of column aliases.
-- It uses `*` in an expression, such as `tuple(*)`, `* APPLY(f)` or `ORDER BY *`, or in the select list of a query with a join or `GROUP BY`. `count(*)` is not affected.
+- It uses `*` in an expression, such as `tuple(*)`, `* APPLY(f)` or `ORDER BY *`, or in the select list of a query with a join, `GROUP BY` or `DISTINCT`. `count(*)` is not affected.
 - It uses `SELECT *` with a position, such as `ORDER BY 2`.
 - It already uses the new column's name for something else, or selects a column with that name from a joined table without an alias.
 

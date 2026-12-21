@@ -150,6 +150,8 @@ it.effect.each([
   ["SELECT count(* EXCEPT (id)) AS id FROM u", ["u"]],
   ["SELECT * APPLY(abs) FROM u", ["u"]],
   ["SELECT cityHash64(* APPLY(abs)) AS id FROM u", ["u"]],
+  ["SELECT DISTINCT * FROM u", ["u"]],
+  ["SELECT DISTINCT id FROM u", []],
   ["SELECT * FROM u GROUP BY id", ["u"]],
   ["SELECT * FROM u GROUP BY ALL", ["u"]],
   ["SELECT *, -id AS neg FROM u ORDER BY 3, id LIMIT 1", ["u"]],
@@ -199,6 +201,7 @@ it.effect.each([
   // ClickHouse calls the column n, or e.n once u has an n as well.
   ["SELECT u.id, e.n FROM u JOIN e USING id", "n", true],
   ["SELECT sum(e.n) FROM u JOIN e USING id", "n", true],
+  ["SELECT e.payload.n FROM u JOIN e USING id", "payload", true],
   ["SELECT u.id, e.n AS n FROM u JOIN e USING id", "n", false],
   ["SELECT sum(e.n) AS total FROM u JOIN e USING id", "n", false],
   ["SELECT u.id FROM u JOIN e USING id WHERE e.n = 1", "n", false],
