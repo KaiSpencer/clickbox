@@ -1,0 +1,410 @@
+import { Database } from "@clickbox/core";
+import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
+import { insertOutcome, startAttempt } from "../attempt.ts";
+import {
+  consistent,
+  JournalName,
+  backfillTable,
+  jobJournal,
+} from "../journal.ts";
+import { rejectedGrant, type Event } from "../plan.ts";
+import type { MigrationSteps } from "../source.ts";
+import { drift } from "../schema.ts";
+import { fault } from "../changes.ts";
+import { estimate, verified, type Planned } from "./planner.ts";
+import { params } from "./ranges.ts";
+import {
+  checkPath,
+  reduceBatches,
+  writePath,
+  timing,
+  type Detail,
+} from "./progress.ts";
+
+export type Options = {
+  concurrency?: number;
+  batch?: number;
+  report?: (line: string) => void;
+};
+export const executeBatches = Effect.fn("Backfill.executeBatches")(function* (
+  job: Planned,
+  context: {
+    id: string;
+    digest: string;
+    records: Event[];
+    pauses: number;
+    resumes: number;
+    action: string;
+    paused: boolean;
+    limit?: number;
+    options: Options;
+    applied: MigrationSteps;
+    root: string;
+  },
+) {
+  const {
+    id,
+    digest,
+    records,
+    pauses,
+    resumes,
+    action,
+    paused,
+    limit,
+    options,
+    applied,
+    root,
+  } = context;
+  const { name, spec, batches, full } = job;
+  const journal = jobJournal(id);
+  const db = yield* Database;
+  const status = reduceBatches(records, digest, batches);
+  const total = batches.length;
+  const ceiling = spec.concurrency ?? 1,
+    concurrency = options.concurrency ?? ceiling;
+  if (
+    !Number.isSafeInteger(concurrency) ||
+    concurrency < 1 ||
+    concurrency > ceiling
+  )
+    return yield* fault(
+      name,
+      "Choose --concurrency between 1 and " + ceiling + ".",
+    );
+  const requested = pauses > resumes && status.state !== "verified";
+  const uncertain = status.batches.filter((b) => b.phase === "uncertain");
+  const summary = () => ({
+    name,
+    total,
+    concurrency,
+    source: spec.source,
+    destination: spec.destination,
+    strategy: spec.strategy,
+    column: spec.range.column,
+    partition: job.partition,
+    estimates: undefined,
+    elapsedMs: undefined,
+    workMs: undefined,
+    etaMs: undefined,
+    ...status,
+    ...(requested ? { pauseRequested: true } : {}),
+  });
+  const save = (
+    path: string,
+    phase: Event["phase"],
+    attempt: string = crypto.randomUUID(),
+    duration?: number,
+  ) =>
+    journal.append({
+      path: name + "/" + path,
+      phase,
+      digest,
+      attempt,
+      ...(duration === undefined
+        ? {}
+        : { duration_ms: String(Math.round(duration)) }),
+    });
+  if (action === "pause") {
+    if (status.state === "verified") return summary();
+    if (!requested) {
+      yield* journal.prepare;
+      yield* journal.append({
+        path: name + ".pause",
+        digest,
+        attempt: crypto.randomUUID(),
+        phase: "pause",
+      });
+    }
+    return { ...summary(), state: "pause requested", pauseRequested: true };
+  }
+  if (action === "resolve") {
+    const batch =
+      options.batch === undefined && uncertain.length === 1
+        ? uncertain[0]
+        : uncertain.find((b) => b.index === options.batch);
+    if (!batch?.attempt || !status.resolvable)
+      return yield* fault(
+        name,
+        "Select one uncertain batch with --batch N and unchanged job, tables and schema.",
+      );
+    const success = {
+      path: writePath(batch.index),
+      phase: "succeeded",
+      attempt: batch.attempt,
+      digest,
+    } as const;
+    const next = reduceBatches([...records, success], digest, batches);
+    if (next.batches[batch.index]?.phase !== "acknowledged")
+      return yield* fault(name, "Conflicting batch evidence.");
+    yield* insertOutcome(batch.attempt, spec.destination);
+    yield* save(success.path, success.phase, success.attempt);
+    return { ...summary(), ...next, attempt: success.attempt };
+  }
+  if (
+    concurrency > 1 &&
+    ["plan", "run", "resume"].includes(action) &&
+    status.state !== "verified"
+  ) {
+    const [row] = yield* db.rows(
+      "SELECT empty(dependencies_table) AS safe FROM system.tables WHERE database=currentDatabase() AND name={dst:String}",
+      { dst: spec.destination },
+    );
+    if (!Schema.is(Schema.Struct({ safe: Schema.Literals([1, true]) }))(row))
+      return yield* fault(
+        name,
+        "Destination has downstream dependencies. Use --concurrency 1.",
+      );
+  }
+  if (action === "plan" || action === "status") {
+    const estimates = yield* estimate(job).pipe(
+      Effect.catch(() => Effect.succeed(undefined)),
+    );
+    // A missing process is never negative proof. Show only directly observed
+    // work, preserving the blocked state for every other unresolved write.
+    const observing = status.batches.filter(
+      (b) => b.attempt && b.phase !== "verified",
+    );
+    if (observing.length && (status.resolvable || status.state === "paused")) {
+      const active = yield* db
+        .rows(
+          "SELECT query_id FROM system.processes WHERE current_database=currentDatabase() AND is_initial_query AND query_kind IN ('Select','Insert')",
+        )
+        .pipe(Effect.catch(() => Effect.succeed([])));
+      const ids = new Set(
+        active.flatMap((r) =>
+          Schema.is(Schema.Struct({ query_id: Schema.String }))(r)
+            ? [r.query_id]
+            : [],
+        ),
+      );
+      for (const b of observing) {
+        if (b.phase === "uncertain" && ids.has(b.attempt!))
+          b.phase = "inserting";
+        else if (b.phase !== "uncertain" && ids.has("verify-" + b.attempt))
+          b.phase = "verifying";
+      }
+      if (
+        uncertain.every((b) => b.phase === "inserting") &&
+        observing.some(
+          (b) => b.phase === "inserting" || b.phase === "verifying",
+        )
+      ) {
+        status.state = "running";
+        status.reason = undefined;
+        status.resolvable = false;
+      }
+    }
+    const { workMs, etaMs } = timing(
+      status.batches,
+      estimates?.batches,
+      status.state === "running" && !requested,
+    );
+    const counts = Object.fromEntries(
+      Array.from(
+        Map.groupBy(status.batches, (b) => b.phase),
+        ([phase, rows]) => [phase, rows.length],
+      ),
+    );
+    return {
+      ...summary(),
+      counts,
+      estimates: estimates ?? null,
+      workMs,
+      etaMs,
+      ...(action === "plan" ? { sql: job.sql, verify: job.verify, spec } : {}),
+    };
+  }
+  if (status.state === "blocked") return yield* fault(name, status.reason!);
+  if ((status.state === "needs verification") !== (action === "reverify"))
+    return yield* fault(
+      name,
+      "Reverify only a previously verified job after a schema change.",
+    );
+  if (status.state === "verified") return summary();
+  if (requested && action !== "resume" && action !== "reverify")
+    return yield* fault(
+      name,
+      "Pause requested. Use backfill resume to continue.",
+    );
+  if (!paused)
+    return yield* fault(
+      name,
+      "Pause ingestion and confirm with --ingestion-paused.",
+    );
+  if (limit !== undefined && (!Number.isSafeInteger(limit) || limit < 1))
+    return yield* fault(name, "Expected positive --batches.");
+  if ((yield* drift(applied, root)).changes.length)
+    return yield* fault(name, "Schema drift. Run schema diff.");
+  if (
+    status.batches.every(
+      (b) => b.phase === "pending" || b.phase === "rejected",
+    ) &&
+    (yield* db.rows(
+      "SELECT 1 FROM " + spec.destination + " LIMIT 1" + consistent,
+    )).length
+  )
+    return yield* fault(
+      name,
+      "Use an empty isolated destination to avoid double counting.",
+    );
+  yield* journal.prepare;
+  if (action === "resume")
+    for (let n = resumes; n < pauses; n++)
+      yield* journal.append({
+        path: name + ".resume",
+        digest,
+        attempt: crypto.randomUUID(),
+        phase: "pause",
+      });
+  const table = backfillTable(yield* JournalName);
+  const pauseRequested = Effect.gen(function* () {
+    const [row] = yield* db.rows(
+      "SELECT toUInt32(count()) AS n FROM " +
+        table +
+        " WHERE project={id:UUID} AND database_name=currentDatabase() AND path={key:String}" +
+        consistent,
+      { id, key: name + ".pause" },
+    );
+    if (!Schema.is(Schema.Struct({ n: Schema.Number }))(row))
+      return yield* fault(name, "Cannot read pause requests.");
+    return row.n > pauses;
+  });
+  let stopped = false;
+  const started = performance.now();
+  const processBatch = Effect.fn("Backfill.processBatch")(function* (
+    b: Detail,
+  ) {
+    if (stopped || (yield* pauseRequested)) {
+      stopped = true;
+      return;
+    }
+    if (stopped) return;
+    const bindings = params(spec.range.type, b);
+    const path = writePath(b.index);
+    if (b.phase === "pending" || b.phase === "rejected") {
+      const attempt = crypto.randomUUID();
+      b.attempt = attempt;
+      b.phase = "inserting";
+      const start = performance.now();
+      yield* startAttempt(journal, {
+        path: name + "/" + path,
+        digest,
+        attempt,
+      });
+      const grant = yield* db.command(job.sql, attempt, bindings).pipe(
+        Effect.as(undefined),
+        Effect.catch((error) => {
+          const grant = rejectedGrant(error, spec.destination, true);
+          return grant === undefined
+            ? Effect.fail(error)
+            : Effect.succeed(grant);
+        }),
+        Effect.tap((grant) =>
+          save(
+            path,
+            grant ? "failed" : "succeeded",
+            attempt,
+            performance.now() - start,
+          ),
+        ),
+        Effect.mapError(() =>
+          fault(
+            name,
+            "Unknown outcome for batch " +
+              b.index +
+              " (" +
+              attempt +
+              "). Automatic retry blocked.",
+          ),
+        ),
+      );
+      if (grant)
+        return yield* fault(
+          name,
+          "Rejected batch " + b.index + ". Grant " + grant + " and resume.",
+        );
+    }
+    b.phase = "verifying";
+    const check = performance.now();
+    const valid = verified(
+      yield* db.rows(job.verify, bindings, undefined, "verify-" + b.attempt),
+    );
+    yield* save(
+      checkPath(b.index),
+      valid ? "verified" : "failed",
+      undefined,
+      performance.now() - check,
+    );
+    if (!valid)
+      return yield* fault(
+        name,
+        "Verification failed for batch " +
+          b.index +
+          ". Fix the data and resume without reinserting.",
+      );
+    b.phase = "verified";
+    status.completed++;
+    options.report?.(
+      "Batch " +
+        b.index +
+        " verified · " +
+        status.completed +
+        "/" +
+        total +
+        " · " +
+        Math.round((performance.now() - started) / 1000) +
+        "s elapsed",
+    );
+  });
+  // Catch each failure inside its worker. Interrupting siblings could lose a
+  // committed write's acknowledgement. Finish old checks before new inserts.
+  for (const queue of [
+    status.batches.filter(
+      (b) => b.phase === "acknowledged" || b.phase === "verification failed",
+    ),
+    status.batches
+      .filter((b) => b.phase === "pending" || b.phase === "rejected")
+      .slice(0, limit),
+  ]) {
+    const results = yield* Effect.forEach(
+      queue,
+      (b) =>
+        processBatch(b).pipe(
+          Effect.tapError(() =>
+            Effect.sync(() => {
+              stopped = true;
+            }),
+          ),
+          Effect.result,
+          Effect.uninterruptible,
+        ),
+      { concurrency },
+    );
+    for (const r of results)
+      if (r._tag === "Failure") return yield* Effect.fail(r.failure);
+    if (stopped) break;
+  }
+  const result = {
+    ...summary(),
+    pauseRequested: stopped || undefined,
+    state: "paused",
+    elapsedMs: Math.round(performance.now() - started),
+  };
+  if (stopped || status.completed < total) return result;
+  if (yield* pauseRequested) return { ...result, pauseRequested: true };
+  if (!verified(yield* db.rows(job.verify, params(spec.range.type, full))))
+    return yield* fault(
+      name,
+      "Full-range verification failed. Fix the data and resume without reinserting.",
+    );
+  yield* save(
+    action === "reverify" ? "reverified/" + digest : "verified",
+    "verified",
+  );
+  return {
+    ...result,
+    state: "verified",
+    elapsedMs: Math.round(performance.now() - started),
+  };
+});
