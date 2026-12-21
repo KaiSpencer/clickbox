@@ -16,6 +16,7 @@ import {
   runtimeFile,
   discardRuntimeFile,
 } from "./src/services/RuntimeCache.ts";
+import { bounds, insert, job, verify } from "./src/playground/job.js";
 import { seed } from "virtual:clickbox-inputs";
 const progress = (status) => self.postMessage({ status });
 export const tables = new Map();
@@ -187,7 +188,7 @@ export async function prepare(factory, module) {
     await connection.query(insert);
   await reload();
 }
-export async function reload() {
+async function reload() {
   tables.clear();
   for (const { name } of await rows("SHOW TABLES")) await refresh(name);
 }
@@ -221,58 +222,28 @@ export async function run(sql, bindings) {
     ? { data, tables, updated: statement.table }
     : { data };
 }
-let checkpoint = 0,
-  startedSql;
-export async function batch(sql) {
-  if (checkpoint >= 2) throw Error("Backfill already complete.");
-  if (startedSql && startedSql !== sql)
-    throw Error("Resume with the original SQL.");
-  // Keep the bounds and destination fixed while allowing a different projection.
-  const match = sql.match(
-    /^\s*INSERT\s+INTO\s+event_history\s+SELECT\s+([\w,\s]+?)\s+FROM\s+events\s+WHERE\s+id\s*>=\s*\{from:UInt64\}\s+AND\s+id\s*<\s*\{to:UInt64\}\s*;?\s*$/i,
-  );
-  const fields = match?.[1].split(",").map((k) => k.trim()) || [];
-  const source = new Map(tables.get("events").columns);
-  if (
-    !fields.includes("id") ||
-    new Set(fields).size !== fields.length ||
-    fields.some((k) => !source.has(k))
-  )
-    throw Error(
-      "Select id and any other events columns. Keep the destination and ID range unchanged.",
-    );
-  if (!checkpoint) {
-    if (tables.has("event_history"))
-      throw Error("Reset the playground before starting another backfill.");
+// Batch -1 creates the empty destination of the chapter 03 backfill. The others
+// copy their range and verify it. The last one also verifies the full range.
+export async function batch(index) {
+  if (index < 0) {
+    await connection.query("DROP TABLE IF EXISTS " + job);
     await connection.query(
-      "CREATE TABLE event_history (" +
-        fields.map((k) => k + " " + source.get(k)).join(", ") +
-        ") ENGINE = Memory",
+      "CREATE TABLE " +
+        job +
+        " (workspace_id UInt64, events UInt64) ENGINE = Memory",
     );
+    await refresh(job);
+    return { tables };
   }
-  const from = checkpoint * 3 + 1;
-  await rows(sql, { from, to: from + 3 });
-  startedSql = sql;
-  checkpoint++;
-  await refresh("event_history");
-  if (checkpoint === 2) {
-    const projection = fields.join(", ");
-    const expected = await rows(
-      "SELECT " + projection + " FROM events WHERE id >= 1 AND id < 7",
-      {},
-      "JSONStringsEachRow",
-    );
-    const actual = await rows(
-      "SELECT " + projection + " FROM event_history",
-      {},
-      "JSONStringsEachRow",
-    );
-    const sorted = (data) =>
-      JSON.stringify(data.map((row) => JSON.stringify(row)).sort());
-    if (sorted(actual) !== sorted(expected))
-      return { tables, checkpoint, failed: true };
-  }
-  return { tables, checkpoint };
+  const matches = async (from, to) =>
+    !!Number((await rows(verify, { from, to }))[0].ok);
+  const [from, to] = bounds[index];
+  await rows(insert, { from, to });
+  await refresh(job);
+  const last = index === bounds.length - 1;
+  const ok =
+    (await matches(from, to)) && (!last || (await matches(bounds[0][0], to)));
+  return { tables, failed: !ok };
 }
 
 export function fields(map) {

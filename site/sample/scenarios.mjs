@@ -19,15 +19,6 @@ export const scenarios = [
     ],
   },
   {
-    id: "repair-callers",
-    title: "Pass durations as bigint",
-    after: "repair-binding",
-    edits: [
-      ["commands/record-span.ts", "durationMs: 84", "durationMs: 84n"],
-      ["commands/import-spans.ts", "duration_ms: 84", "duration_ms: 84n"],
-    ],
-  },
-  {
     id: "rename-name",
     title: "Rename events.name to display_name",
     edits: [["schema/events.sql", "name String", "display_name String"]],

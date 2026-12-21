@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { globSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
@@ -9,6 +9,8 @@ import { build } from "esbuild";
 import { engineModule, engineWasm, parserWasm } from "./src/build/assets.ts";
 const { default: factory } = await import(engineModule);
 import { demoInput, workerInputs } from "./src/build/inputs.ts";
+import { output, planOptions } from "./src/playground/cli.js";
+import { created, steps, view } from "./src/playground/job.js";
 import { sampleProject, writeProject } from "./sample/project.mjs";
 import { applyScenario, scenarios } from "./sample/scenarios.mjs";
 
@@ -21,7 +23,7 @@ const scratch = () => {
   temporary.push(dir);
   return dir;
 };
-let worker, checker;
+let worker;
 
 // Bundle the worker modules as the hosted build does and run them on
 // chDB-WASM in Node.
@@ -33,9 +35,7 @@ before(async () => {
       contents: [
         'export * from "./engine.js";',
         'export * from "./impact.js";',
-        'export * from "./typescript.js";',
         'export { Parser } from "../packages/core/src/wasm.ts";',
-        'export { lib, query } from "virtual:clickbox-inputs";',
       ].join("\n"),
       resolveDir: site,
     },
@@ -44,18 +44,7 @@ before(async () => {
     format: "esm",
     outfile,
     external: ["chdb", "@clickhouse/client"],
-    plugins: [
-      demoInput(inputs),
-      {
-        name: "typescript",
-        // Load the site's TypeScript from its package rather than bundling it.
-        setup: (b) =>
-          b.onResolve({ filter: /^typescript$/ }, () => ({
-            path: fileURLToPath(import.meta.resolve("typescript")),
-            external: true,
-          })),
-      },
-    ],
+    plugins: [demoInput(inputs)],
     logLevel: "error",
   });
   worker = await import(outfile);
@@ -68,7 +57,6 @@ before(async () => {
     await WebAssembly.compile(readFileSync(engine)),
   );
   worker.load(inputs.sample);
-  checker = worker.typeChecker(worker.lib, worker.query);
 });
 after(() => {
   for (const dir of temporary) rmSync(dir, { recursive: true, force: true });
@@ -77,10 +65,14 @@ after(() => {
 const env = Object.fromEntries(
   Object.entries(process.env).filter(([k]) => !k.startsWith("CLICKBOX_")),
 );
-function clickbox(args, cwd) {
-  const result = spawnSync(process.execPath, [cli, ...args], {
+// An `answer` runs the CLI as if a person were typing at a terminal.
+function clickbox(args, cwd, answer) {
+  const terminal = "data:text/javascript,process.stdin.isTTY=true";
+  const node = answer === undefined ? [] : ["--import", terminal];
+  const result = spawnSync(process.execPath, [...node, cli, ...args], {
     cwd,
-    env,
+    env: answer === undefined ? env : { ...env, CI: "" },
+    input: answer === undefined ? undefined : answer + "\n",
     encoding: "utf8",
   });
   return {
@@ -164,7 +156,7 @@ function assertParity(result, expected) {
 for (const id of [undefined, ...scenarios.map((s) => s.id)])
   test("CLI parity: " + (id ?? "baseline"), async () => {
     const files = id ? applyScenario(sample.files, id) : sample.files;
-    const result = await worker.impact({ files }, checker.callers);
+    const result = await worker.impact({ files });
     assertParity(result, oracle(files));
   });
 
@@ -177,7 +169,113 @@ test("CLI parity: a chosen rename", async () => {
   ]);
   const result = await worker.impact({ files, rename });
   assertParity(result, oracle(files, ["--rename", rename[0]]));
-  assert.equal(result.plan.changes[0].sandbox.class, "Preview only");
+});
+
+// The playground's terminal prints what the CLI prints, including the flags it
+// asks for. Follow those flags until the CLI writes a file or refuses.
+for (const id of [undefined, ...scenarios.map((s) => s.id)])
+  test("terminal parity: " + (id ?? "baseline"), async () => {
+    const files = id ? applyScenario(sample.files, id) : sample.files;
+    const pending = [[]];
+    while (pending.length) {
+      const flags = pending.shift();
+      const dir = scratch();
+      writeProject(dir, { migrations: sample.migrations, files });
+      const cli = clickbox(
+        [
+          "migrate",
+          "generate",
+          "change",
+          ...flags.flatMap((f) => f.split(" ")),
+        ],
+        dir,
+      );
+      const shown = output(
+        await worker.impact({ files, ...planOptions(flags) }),
+        "change",
+      );
+      const label = flags.join(" ");
+      assert.equal(cli.status, shown.error ? 1 : 0, label);
+      // The sample has no .clickbox.json, so the CLI numbers its first file.
+      const normal = (text) =>
+        text
+          .trimEnd()
+          .replace(/^Created .*\/migrations\/\d{14}_/m, "Created ")
+          .replace("001_migration.sql", "migration.sql");
+      assert.equal(
+        normal(shown.error ?? shown.text),
+        normal(cli.stdout || cli.stderr),
+        label,
+      );
+      if (shown.sql) {
+        const [file] = globSync("migrations/*_change/*.sql", { cwd: dir });
+        assert.equal(shown.sql, readFileSync(join(dir, file), "utf8"));
+        const checked = clickbox(["check"], dir);
+        assert.equal(
+          shown.checked,
+          (checked.stdout || checked.stderr).trimEnd(),
+          label,
+        );
+      }
+      for (const flag of shown.next ?? []) pending.push([...flags, flag]);
+    }
+  });
+
+for (const answer of ["display_name", "nope", ""])
+  test(
+    "terminal parity: answering a rename with '" + answer + "'",
+    async () => {
+      const files = applyScenario(sample.files, "rename-name");
+      const dir = scratch();
+      writeProject(dir, { migrations: sample.migrations, files });
+      const cli = clickbox(["migrate", "generate", "change"], dir, answer);
+      const printed = cli.stdout + cli.stderr;
+      const first = output(
+        await worker.impact({ files, ...planOptions([]) }),
+        "change",
+      );
+      assert.ok(printed.includes(first.ask.text), printed);
+      const shown = answer
+        ? output(
+            await worker.impact({
+              files,
+              ...planOptions([]),
+              rename: [first.ask.column + "=" + answer],
+            }),
+            "change",
+          )
+        : first;
+      assert.equal(cli.status, shown.error ? 1 : 0);
+      assert.ok(
+        printed.includes(shown.error ?? shown.text.split("\nCreated ")[0]),
+        printed,
+      );
+    },
+  );
+
+test("terminal parity: backfill create", () => {
+  const dir = scratch();
+  writeProject(dir, {
+    files: sample.files,
+    migrations: [
+      ...sample.migrations,
+      {
+        path: "20261220100000_workspace_counts/migration.sql",
+        sql:
+          "CREATE TABLE workspace_counts (\n    workspace_id UInt64,\n    events UInt64\n) ENGINE = MergeTree ORDER BY workspace_id;\n\n" +
+          view +
+          ";\n",
+      },
+    ],
+  });
+  const cli = clickbox(["backfill", ...steps[0].args.split(" ")], dir);
+  assert.equal(cli.status, 0, cli.stderr);
+  assert.equal(
+    cli.stdout
+      .trimEnd()
+      .replace(/^Created .*\/backfills/, "Created /app/backfills"),
+    created("/app"),
+  );
 });
 
 // Documented limit: the browser cannot run MergeTree, so a new table keeps its
@@ -198,11 +296,10 @@ test("a new table keeps its declared storage clause", async () => {
   assert.deepEqual(result.plan.sql, [
     "CREATE TABLE regions (`id` UInt64, `name` String) ENGINE = MergeTree ORDER BY id;",
   ]);
-  assert.equal(result.plan.changes[0].sandbox.class, "Executable");
 });
 
-test("baseline has no changes and every caller type-checks", async () => {
-  const result = await worker.impact({}, checker.callers);
+test("baseline has no changes", async () => {
+  const result = await worker.impact({});
   assert.deepEqual(result.impact.summary, {
     changed: 0,
     broken: 0,
@@ -211,31 +308,6 @@ test("baseline has no changes and every caller type-checks", async () => {
     views: 0,
   });
   assert.deepEqual(result.plan.sql, []);
-  const callers = Object.values(result.callers);
-  assert.equal(callers.length, 14);
-  for (const caller of callers) assert.deepEqual(caller.diagnostics, []);
-});
-
-test("callers follow the guided example", async () => {
-  const errors = async (id) => {
-    const files = applyScenario(sample.files, id);
-    const { callers } = await worker.impact({ files }, checker.callers);
-    return Object.fromEntries(
-      Object.entries(callers)
-        .filter(([, c]) => c.skipped || c.diagnostics.length)
-        .map(([path, c]) => [path, c.skipped ?? c.diagnostics[0].text]),
-    );
-  };
-  const widened = await errors("widen-duration");
-  assert.deepEqual(Object.keys(widened), [
-    "commands/import-spans.ts",
-    "commands/record-span.ts",
-  ]);
-  assert.match(widened["commands/import-spans.ts"], /number.*bigint/);
-  assert.match(widened["commands/record-span.ts"], /no valid contract/);
-  const bound = await errors("repair-binding");
-  assert.match(bound["commands/record-span.ts"], /number.*bigint/);
-  assert.deepEqual(await errors("repair-callers"), {});
 });
 
 test("a rejected schema or request returns an error, never a result", async () => {
@@ -257,76 +329,4 @@ test("a rejected schema or request returns an error, never a result", async () =
     worker.impact({ files: { "../escape.sql": "SELECT 1" } }),
     /Unsupported project file/,
   );
-});
-
-const names = async () =>
-  (await worker.rows("SELECT id, name FROM events ORDER BY id")).map(
-    (r) => r.id + ":" + r.name,
-  );
-
-test("apply never runs a preview-only statement", async () => {
-  const files = applyScenario(sample.files, "rename-name");
-  const rename = ["events.name=display_name"];
-  const rows = await names();
-  assert.equal(rows.length, 6);
-  const { plan } = await worker.impact({ files, rename });
-  await assert.rejects(
-    worker.apply({ files, rename, sql: plan.sql }),
-    /Preview only/,
-  );
-  assert.deepEqual(await names(), rows);
-  const columns = await worker.rows("DESCRIBE TABLE events");
-  assert.ok(columns.some((c) => c.name === "name"));
-});
-
-test("apply runs the widening and the contract follows", async () => {
-  const files = applyScenario(sample.files, "widen-duration");
-  const { plan } = await worker.impact({ files });
-  await assert.rejects(
-    worker.apply({ files, sql: ["ALTER TABLE spans DROP COLUMN service;"] }),
-    /schema changed/,
-  );
-  const result = await worker.apply({ files, sql: plan.sql });
-  assert.deepEqual(result.applied, plan.sql);
-  assert.equal(result.impact.summary.changed, 0);
-  const slow = result.impact.contracts.find((c) =>
-    c.file.endsWith("slow-traces.sql"),
-  );
-  assert.deepEqual(
-    slow.after.row.find((f) => f.name === "slowest_ms"),
-    { name: "slowest_ms", sql: "UInt64", ts: "bigint" },
-  );
-  assert.deepEqual(
-    (
-      await worker.rows(
-        "SELECT toTypeName(duration_ms) AS t, duration_ms AS d FROM spans ORDER BY d",
-      )
-    ).map((r) => r.t + ":" + r.d),
-    ["UInt64:84", "UInt64:560"],
-  );
-});
-
-test("a failed apply says how many statements ran", async () => {
-  // A table outside the history makes the sandbox differ from the replay.
-  await (
-    await worker.connect()
-  ).query("CREATE TABLE clash (id UInt64) ENGINE = Memory");
-  const create = (name) =>
-    "CREATE TABLE " + name + " (id UInt64) ENGINE = MergeTree ORDER BY id;\n";
-  const files = {
-    "schema/ahead.sql": create("ahead"),
-    "schema/clash.sql": create("clash"),
-  };
-  const { plan } = await worker.impact({ files });
-  assert.equal(plan.sql.length, 2);
-  const failing = plan.sql.findIndex((sql) => sql.includes("clash"));
-  await assert.rejects(
-    worker.apply({ files, sql: plan.sql }),
-    failing
-      ? /Statement 2 of 2 failed after 1 ran\. /
-      : /Statement 1 of 2 failed and nothing ran\. /,
-  );
-  const names = (await worker.rows("SHOW TABLES")).map((r) => r.name);
-  assert.equal(names.includes("ahead"), failing === 1);
-  assert.equal(worker.tables.has("ahead"), failing === 1);
 });

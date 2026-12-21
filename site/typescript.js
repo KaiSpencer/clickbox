@@ -40,34 +40,11 @@ export function typeChecker(lib, contracts) {
       text: ts.flattenDiagnosticMessageText(d.messageText, "\n"),
     }));
   }
-  // Check each caller against the modules generated from the candidate schema.
-  // A caller whose SQL has no contract is skipped, not reported as passing.
-  function callers(project, modules) {
-    for (const path of files.keys())
-      if (path.startsWith("/project/")) files.delete(path);
-    for (const [file, text] of Object.entries(modules))
-      files.set("/project/" + file + ".ts", module(text));
-    const entries = [...project].filter(([p]) => p.endsWith(".ts"));
-    for (const [path, code] of entries) files.set("/project/" + path, code);
-    version++;
-    return Object.fromEntries(
-      entries.map(([path]) => {
-        const sql = path.replace(/\.ts$/, ".sql");
-        return [
-          path,
-          modules[sql] === undefined
-            ? { sql, skipped: "The SQL has no valid contract." }
-            : { sql, diagnostics: diagnostics("/project/" + path) },
-        ];
-      }),
-    );
-  }
   return {
     files,
     service,
     module,
     diagnostics,
-    callers,
     touch: () => version++,
   };
 }

@@ -13,13 +13,13 @@ export const chapters = [
     demo: "migrations",
     view: "migration",
     title: "SQL schema & migrations",
-    detail: "Preview the impact, then migrate",
+    detail: "Edit a table, generate the migration",
   },
   {
     demo: "backfills",
     view: "backfill",
-    title: "Materialised view backfills",
-    detail: "Resume and verify batches",
+    title: "Materialized view backfills",
+    detail: "Fill in the rows a new view missed",
   },
 ] as const;
 const Demo = Schema.Literals(["queries", "migrations", "backfills"]);

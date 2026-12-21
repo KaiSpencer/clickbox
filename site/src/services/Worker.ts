@@ -4,13 +4,15 @@ type Project = {
   files: Record<string, string>;
   rename?: string[];
   noRename?: boolean;
+  rewrite?: boolean;
+  destructive?: boolean;
+  preview?: boolean;
 };
 export type Request =
   | { action: "state" }
-  | ({ action: "impact" | "save" } & Project)
-  | ({ action: "apply"; sql: string } & Project)
+  | ({ action: "impact" } & Project)
   | { action: "annotate"; code: string; declaration: string }
-  | { action: "batch"; sql: string }
+  | { action: "batch"; batch: number }
   | { action: "run"; sql: string; bindings: Record<string, string> }
   | { sql: string; code?: string }
   | { sql: string; method: "hover" | "completion"; at: number };
