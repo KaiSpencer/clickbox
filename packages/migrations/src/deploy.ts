@@ -197,9 +197,20 @@ const pattern = (node: unknown) =>
   )(node) && node.name.toUpperCase() === "REGEXP"
     ? text(node.arguments.children[0])
     : undefined;
+// ClickHouse uses RE2, and JavaScript gives some of its syntax another meaning
+// without an error: [[:digit:]], [^]x], [\d-a], \pN, \z, {01}. Use JavaScript
+// only for plain syntax that both read the same way, and for ASCII names,
+// because they count other characters differently.
+const plainPattern =
+  /^(?:[\w\-.^$|*+?,)]|\{(?:0|[1-9]\d{0,2})(?:,(?:0|[1-9]\d{0,2})?)?\}|\((?:\?:|(?!\?))|\\[dDwW.$_-]|\[\^?-?(?:\w-\w|[\w.]|\\[dw])+-?\])*$/;
 // An expression that cannot be read is treated as a match.
 function matches(expression: string | undefined, value: string) {
-  if (expression === undefined) return true;
+  if (
+    expression === undefined ||
+    !plainPattern.test(expression) ||
+    /[^ -~]/.test(value)
+  )
+    return true;
   try {
     return new RegExp(expression).test(value);
   } catch {
@@ -210,10 +221,16 @@ const mentions = (sql: string, table: string) =>
   new RegExp("(^|\\W)" + table + "(\\W|$)").test(sql);
 const qualified = (name: string, home: string) =>
   name.includes(".") ? name : home + "." + name;
-const merges = (args: readonly unknown[], database: string, table: string) =>
-  (text(args[0]) === database ||
-    (text(args[0]) === undefined && matches(pattern(args[0]), database))) &&
-  matches(text(args[1]), table);
+// An empty database name means the one the reader is connected to, wherever the
+// view is stored.
+const merges = (args: readonly unknown[], database: string, table: string) => {
+  const name = text(args[0]);
+  return (
+    (name === undefined
+      ? matches(pattern(args[0]), database)
+      : name === "" || name === database) && matches(text(args[1]), table)
+  );
+};
 // Whether a function in FROM reads a local table.
 function functionReads(
   { name, arguments: args }: TableFunction,
@@ -232,7 +249,7 @@ function functionReads(
     (arg, i) =>
       text(arg) === database + "." + table ||
       (text(arg) === table &&
-        (i === 0 || [database, undefined].includes(text(rest[i - 1])))),
+        (i === 0 || [database, "", undefined].includes(text(rest[i - 1])))),
   );
 }
 // Says why a view may fail or change once a table has the new columns.
