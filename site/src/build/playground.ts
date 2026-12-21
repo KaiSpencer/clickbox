@@ -1,10 +1,12 @@
+import { choices } from "../playground/Examples.ts";
 import { icon } from "./content.ts";
 export const playground = (
   tabs: string,
   outputs: string,
   chapters: string,
+  examples: string,
   sql: string,
-) => `<body><div id="sandbox">
+) => `<div id="sandbox">
   <header>
     <a class="brand" href="/"
       ><img src="/favicon.svg" width="28" alt="" />Clickbox</a
@@ -26,19 +28,8 @@ export const playground = (
     <section id="workspace" aria-busy="true" inert>
       ${chapters}
       <div id="query">
-        <aside id="examples" aria-label="Query examples">
-          <strong>Query examples</strong>
-          <button aria-pressed="true">${icon("braces")} Typed results</button>
-          <button aria-pressed="false">
-            ${icon("chart-column")} Grouped counts
-          </button>
-          <button aria-pressed="false">${icon("combine")} Join with a CTE</button>
-          <button aria-pressed="false">${icon("hash")} Exact UInt64 values</button>
-          <button aria-pressed="false">${icon("list-plus")} Insert a row</button>
-          <button aria-pressed="false">
-            ${icon("arrow-up-narrow-wide")} Widened column
-          </button>
-        </aside>
+        <svg style="display:none" aria-hidden="true"><defs>${choices.map(([name]) => icon(name).replace("<svg", `<symbol id="example-${name}"`).replace("</svg>", "</symbol>")).join("")}</defs></svg>
+        ${examples}
         <div class="queryBody">
           <div class="toolbar">
             <div>

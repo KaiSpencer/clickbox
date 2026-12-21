@@ -78,7 +78,7 @@
   nav a,
   header,
   footer,
-  .tabs {
+  #example-tabs [role="tablist"] {
     display: flex;
     align-items: center;
     gap: 10px;
@@ -232,7 +232,7 @@
     margin: 0;
     border-radius: 0;
   }
-  .tabs,
+  #example-tabs [role="tablist"],
   header {
     padding: 0 16px;
     height: 43px;
@@ -241,21 +241,21 @@
     border-bottom: 1px solid #383936;
     background: #262725;
   }
-  .tabs {
+  #example-tabs [role="tablist"] {
     gap: 18px;
     background: #191a19;
   }
-  .tabs button {
+  #example-tabs [role="tablist"] button {
     height: 100%;
     border-bottom: 2px solid transparent;
     padding: 0 2px;
   }
-  .tabs button:hover,
+  #example-tabs [role="tablist"] button:hover,
   .copy:hover {
     background: transparent;
     color: white;
   }
-  .tabs button[aria-pressed="true"] {
+  #example-tabs [role="tablist"] button[aria-selected="true"] {
     color: #ffda56;
     border-color: currentColor;
   }
@@ -441,7 +441,7 @@
     .crumb {
       gap: 4px;
     }
-    .tabs {
+    #example-tabs [role="tablist"] {
       gap: 10px;
       font-size: 12px;
     }

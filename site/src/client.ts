@@ -1,3 +1,8 @@
+import "../fonts.css";
+import "../home.css";
+import "../style.css";
+import "../playground.css";
+import "../hint.css";
 import { Router } from "@effect/ui";
 import { BrowserRouter, HtmlHydrate } from "@effect/ui/html";
 import { Effect, Layer } from "effect";

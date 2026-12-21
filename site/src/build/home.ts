@@ -1,5 +1,5 @@
 import { icon, repo, installActions } from "./content.ts";
-export const home = (logo: string, tabs: string) => `<body><div id="home">
+export const home = (logo: string, tabs: string) => `<div id="home">
   <nav>
     <a href="#top" class="brand">${icon("box")} Clickbox</a>
     <a href="/docs/">Docs</a><a href="/playground/">Playground</a

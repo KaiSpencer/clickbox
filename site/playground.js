@@ -1,3 +1,4 @@
+import { examples as queryExamples } from "./src/playground/Examples.ts";
 import { columns } from "./src/playground/Columns.ts";
 import { results } from "./src/playground/Results.ts";
 import { summary } from "./src/playground/Summary.ts";
@@ -5,7 +6,6 @@ import { renderHint } from "./src/services/Hint.ts";
 import { createSqlEditor } from "./src/services/Editor.ts";
 import { mount } from "./src/mount.ts";
 import { hydrateTabs, Preview, previewTabs } from "./src/Tabs.ts";
-import "./fonts.css";
 import { initialBindings, previewCode, previewTypes } from "./preview-code.js";
 import { migrations } from "./src/playground/migrations.js";
 import { backfill } from "./src/playground/Backfill.ts";
@@ -13,8 +13,6 @@ import { navigation } from "./src/playground/navigation.ts";
 
 import { connect } from "./src/services/Worker.ts";
 
-import "./playground.css";
-import "./hint.css";
 export async function init(page, router) {
   connect();
   const $ = (id) => page.querySelector("#" + id);
@@ -37,17 +35,11 @@ export async function init(page, router) {
   };
   let tables = new Map(),
     selected = "events",
-    revision = 0,
-    debounce;
+    revision = 0;
 
   const drafts = new Map();
-  const choices = [...page.querySelectorAll("#examples button")];
-  let activeExample = 0;
-  function showChoice(index, title) {
-    activeExample = index;
-    choices.forEach((button, i) =>
-      button.setAttribute("aria-pressed", i === index),
-    );
+  const choices = await mount(queryExamples($, pickExample));
+  function showChoice(title) {
     page.querySelector("#query h1").textContent = title;
     output.show();
   }
@@ -55,14 +47,14 @@ export async function init(page, router) {
   let queryTable = "events",
     inferred;
   const editor = createSqlEditor($("editor"), examples[0], () => {
-    drafts.set(activeExample ?? queryTable, sql());
-    clearTimeout(debounce);
+    drafts.set(choices.active() ?? queryTable, sql());
+
     revision++;
     checking();
     $("tip").textContent =
       "Run the query to refresh the results after editing.";
     $("restore").disabled = sql() === originalQuery;
-    debounce = setTimeout(() => check(), 240);
+    output.check();
   });
   const sql = () => editor.state.doc.toString();
   const values = () =>
@@ -112,7 +104,9 @@ export async function init(page, router) {
     }
     $(id).replaceChildren(table);
   }
-  const output = await mount(results($));
+  const output = await mount(
+    results($, (auto, signal) => check(auto, undefined, signal)),
+  );
   const showColumns = await mount(columns($));
   function select(name) {
     selected = name;
@@ -135,13 +129,16 @@ export async function init(page, router) {
     select(queryTable);
     originalQuery =
       queryTable === "events" ? examples[0] : "SELECT *\nFROM " + queryTable;
+    choices.table(queryTable === "events" ? 0 : null);
     showChoice(
-      queryTable === "events" ? 0 : null,
       queryTable === "events" ? "Typed query results" : "Query " + queryTable,
     );
-    replace(editor, drafts.get(activeExample ?? queryTable) ?? originalQuery);
-    clearTimeout(debounce);
-    check(true);
+    replace(
+      editor,
+      drafts.get(choices.active() ?? queryTable) ?? originalQuery,
+    );
+
+    output.check(true);
   };
   const tooltip = $("typeHint");
   let annotation = 0;
@@ -152,12 +149,7 @@ export async function init(page, router) {
     annotation++;
     hideHint();
   }
-  window.addEventListener("scroll", hideHint, true);
-  window.addEventListener("resize", hideHint);
-  document.addEventListener("keydown", (e) => {
-    if (e.key === "Escape") hideHint();
-  });
-  document.addEventListener("pointerdown", hideHint);
+  page.addEventListener("dismiss-hints", hideHint);
   function bindHint(span, hint) {
     span.tabIndex = 0;
     span.setAttribute("aria-describedby", "typeHint");
@@ -221,21 +213,21 @@ export async function init(page, router) {
       ? "Hover for types"
       : "Tap for types";
   }
-  async function send(payload) {
+  async function send(payload, signal) {
     try {
-      return await window.demoRequest(payload);
+      return await window.demoRequest(payload, signal);
     } catch (e) {
       return { error: e.message };
     }
   }
   // Start the delay after the editor debounce. Fast checks keep the last
   // preview on screen. A visible placeholder gets time to register.
-  async function queryRequest(payload, id) {
+  async function queryRequest(payload, id, signal) {
     const results = $("results");
     results.ariaBusy = "true";
     let shown;
     const timer = setTimeout(() => {
-      if (id !== revision) return;
+      if (signal?.aborted || id !== revision) return;
       shown = performance.now();
       if (!payload.action) {
         $("typeStatus").textContent = "Checking…";
@@ -249,7 +241,7 @@ export async function init(page, router) {
       results.replaceChildren();
       results.classList.add("pending");
     }, 180);
-    const response = await send(payload);
+    const response = await send(payload, signal);
     clearTimeout(timer);
     if (shown !== undefined && id === revision) {
       const remaining = 200 - (performance.now() - shown);
@@ -282,17 +274,18 @@ export async function init(page, router) {
     setPreviewBusy(true);
     $("results").ariaBusy = "true";
   }
-  async function check(auto = false, sample) {
+  async function check(auto = false, sample, signal) {
     const id = ++revision;
     if (!sample) checking();
-    const info = sample?.info ?? (await queryRequest({ sql: sql() }, id));
-    if (id !== revision) return;
+    const info =
+      sample?.info ?? (await queryRequest({ sql: sql() }, id, signal));
+    if (signal?.aborted || id !== revision) return;
     const source = [...sql().matchAll(/\b(?:from|into)\s+(\w+)/gi)]
       .map((m) => m[1])
       .find((k) => tables.has(k));
     if (source && source !== queryTable) {
       queryTable = source;
-      if (activeExample === null) drafts.set(source, sql());
+      if (choices.active() === null) drafts.set(source, sql());
       if (!$("query").hidden) select(source);
     }
     $("query").classList.remove("checking");
@@ -408,40 +401,19 @@ export async function init(page, router) {
   }
   $("restore").onclick = () => {
     replace(editor, originalQuery);
-    clearTimeout(debounce);
-    check(true);
+
+    output.check(true);
   };
   $("run").onclick = () => execute();
-  page.addEventListener("keydown", (e) => {
-    if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && !$("query").hidden) {
-      e.preventDefault();
-      execute();
-    }
-  });
-  choices.forEach((button, index) => {
-    button.onclick = () => {
-      if (activeExample === index) return;
-      showChoice(
-        index,
-        index === 0 ? "Typed query results" : button.textContent.trim(),
-      );
-      queryTable =
-        index === 3 ? "boundaries" : index === 5 ? "spans" : "events";
-      originalQuery = examples[index];
-      replace(editor, drafts.get(index) ?? originalQuery);
-      clearTimeout(debounce);
-      $("tip").textContent = [
-        "Rename label in the SQL and watch the row type change.",
-        "Change workspaceId to count events for another workspace.",
-        "Join events with boundaries and inspect the inferred row.",
-        "Try 9007199254740993 to see how bigint preserves the ID.",
-        "Set the values, insert a row, then check Source rows.",
-        "Widen spans.duration_ms in chapter 02 and apply it, then run this again.",
-      ][index];
-      select(queryTable);
-      check(true);
-    };
-  });
+  function pickExample(index, title, table, tip) {
+    showChoice(title);
+    queryTable = table;
+    originalQuery = examples[index];
+    replace(editor, drafts.get(index) ?? originalQuery);
+    $("tip").textContent = tip;
+    select(queryTable);
+    output.check(true);
+  }
   function measure(demo) {
     hideHint();
     if (demo === "migrations") migration.measure();
@@ -468,7 +440,7 @@ export async function init(page, router) {
   const migration = migrations({
     $,
     selectTab,
-    summary: await mount(summary($)),
+    summary: await mount(summary($, (signal) => migration.refresh(signal))),
     defaults,
     send,
     grid,

@@ -1,3 +1,5 @@
+import { mount } from "./src/mount.ts";
+import { Examples, exampleTabs, hydrateTabs } from "./src/Tabs.ts";
 import { setup } from "./setup.js";
 
 export function initDocs(root) {
@@ -16,14 +18,17 @@ export function initDocs(root) {
       localStorage.setItem("theme", theme);
     } catch {}
   };
-  all(".tabs button").forEach(
-    (b, i) =>
-      (b.onclick = () => {
-        all(".tabs button").forEach((t) =>
-          t.setAttribute("aria-pressed", t === b),
-        );
-        all(".sample").forEach((s, j) => (s.hidden = i !== j));
-      }),
+  void mount(
+    hydrateTabs(
+      Examples,
+      "example-tabs",
+      exampleTabs,
+      ({ panel }) => {
+        for (const sample of all(".sample"))
+          sample.hidden = sample.id !== panel;
+      },
+      root,
+    ),
   );
   all(".copy").forEach(
     (b) =>
@@ -58,11 +63,4 @@ export function initDocs(root) {
       $("#hits a")?.click();
     }
   };
-  document.addEventListener("keydown", (e) => {
-    if (!root.isConnected) return;
-    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
-      e.preventDefault();
-      $("#search").click();
-    }
-  });
 }

@@ -17,8 +17,6 @@ export function migrations({
     result,
     resultRequest,
     phase = "current",
-    previewSeq = 0,
-    previewTimer,
     openPath = "schema/spans.sql",
     fileView,
     callerView,
@@ -142,23 +140,16 @@ export function migrations({
   $("file").onchange = () => openFile($("file").value);
 
   function schedule(delay = 300) {
-    clearTimeout(previewTimer);
-    // Invalidate any request in flight. Its answer describes older text.
-    previewSeq++;
     phase = "loading";
     renderState();
-    previewTimer = setTimeout(refresh, delay);
+    summary.schedule(delay);
   }
-  async function refresh() {
-    clearTimeout(previewTimer);
-    const id = ++previewSeq;
+  async function refresh(signal) {
     const request = { action: "impact", files: Object.fromEntries(edits) };
     if (choice.rename) request.rename = choice.rename;
     if (choice.noRename) request.noRename = true;
-    phase = "loading";
-    renderState();
-    const response = await send(request);
-    if (id !== previewSeq) return;
+    const response = await send(request, signal);
+    if (signal.aborted) return;
     show(response, request);
   }
   function show(response, request) {
@@ -664,13 +655,11 @@ export function migrations({
   $("apply").onclick = async () => {
     if (applyBlocker()) return;
     const request = { ...resultRequest, action: "apply", sql: result.plan.sql };
-    const id = ++previewSeq;
     phase = "loading";
     $("migration").inert = true;
     renderState();
     const response = await send(request);
     $("migration").inert = false;
-    if (id !== previewSeq) return;
     if (response.error) {
       show(response, request);
       $("applyNote").textContent = "Apply failed. " + response.error;
@@ -959,6 +948,7 @@ export function migrations({
 
   return {
     startImpact,
+    refresh,
     measure() {
       fileView?.requestMeasure();
       callerView?.requestMeasure();

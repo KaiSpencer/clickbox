@@ -76,7 +76,7 @@ export const makeClient = (
 };
 declare global {
   interface Window {
-    demoRequest: (payload: Request) => Promise<unknown>;
+    demoRequest: (payload: Request, signal?: AbortSignal) => Promise<unknown>;
     engineStatus?: (text: string) => void;
   }
 }
@@ -87,5 +87,6 @@ export function connect() {
     () => new Worker("/worker.js", { type: "module" }),
     (text) => window.engineStatus?.(text),
   );
-  window.demoRequest = (payload) => Effect.runPromise(client.request(payload));
+  window.demoRequest = (payload, signal) =>
+    Effect.runPromise(client.request(payload), signal ? { signal } : undefined);
 }

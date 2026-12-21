@@ -1,27 +1,23 @@
+import { plugin } from "@effect/ui/html/HtmlServerVite";
+import { markdown } from "@effect/ui/html/MarkdownVite";
 import { runtimeAssets } from "./src/build/assets.ts";
 import { resolve } from "node:path";
 import { defineConfig } from "vite";
 export default defineConfig({
-  root: resolve("dist/pages"),
   publicDir: resolve("dist/public"),
-  appType: "mpa",
+
   define: { __SITE_ANALYTICS__: process.env.VERCEL_ENV === "production" },
   plugins: [
+    plugin({ entry: "/src/build/pages.ts" }),
     {
-      name: "clickbox-static-paths",
-      // Match the directory indexes served by Vercel for Effect UI's
-      // slashless route URLs. Otherwise /playground resolves to playground.js.
-      configureServer(server) {
-        server.middlewares.use((req, _res, next) => {
-          if (req.url)
-            req.url = req.url.replace(
-              /^\/(docs|playground)(?=\?|$)/,
-              "/$1/index.html",
-            );
-          next();
-        });
+      name: "clickbox-doc-markers",
+      enforce: "pre",
+      transform(source, id) {
+        if (id.endsWith("/docs/getting-started.md"))
+          return source.replace(/^<!-- \/?server-range -->$/gm, "");
       },
     },
+    markdown(),
     {
       name: "clickbox-runtime-assets",
       resolveId(id) {
@@ -41,10 +37,5 @@ export default defineConfig({
     outDir: resolve("dist/hosted"),
     emptyOutDir: true,
     license: { fileName: "client-licenses.md" },
-    rolldownOptions: {
-      input: ["", "docs/", "playground/"].map((path) =>
-        resolve("dist/pages", path + "index.html"),
-      ),
-    },
   },
 });

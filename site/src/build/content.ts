@@ -1,32 +1,32 @@
-import { startGuide } from "../../docs-route.js";
-import { asset } from "./assets.ts";
-import { marked, type Tokens, type Renderer } from "marked";
+/// <reference types="vite/client" />
+/// <reference types="@effect/ui/html/MarkdownContent" />
 import hljs from "highlight.js";
 import { readFileSync } from "node:fs";
+import { pages } from "./guides.ts";
+import { Examples } from "../Tabs.ts";
+import { startGuide } from "../../docs-route.js";
+import { asset } from "./assets.ts";
+
+import { Html, HtmlServer, Markdown } from "@effect/ui/html";
+import { Effect, Schema, Option } from "effect";
+const documents = import.meta.glob<
+  Parameters<typeof Markdown.decodeDocument>[0]
+>("../../../docs/*.md", { eager: true, import: "default" });
 const read = (p: string) => readFileSync(p, "utf8");
 export const icon = (n: string) => {
   const svg = read(asset("lucide-static", "icons/" + n + ".svg"));
   return svg.slice(svg.indexOf("<svg"));
 };
 export const repo = "https://github.com/KaiSpencer/clickbox";
-import { pages } from "./guides.ts";
-const examples: [string, string, string, string, string][] = [
+const examples: [string, string, string, string][] = [
+  ["get_events", "getEvents", "workspaceId: 42n", "id: bigint; name: string"],
   [
-    "Parameters",
-    "get_events",
-    "getEvents",
-    "workspaceId: 42n",
-    "id: bigint; name: string",
-  ],
-  [
-    "Aggregates",
     "observability/slow-traces",
     "slowTraces",
     'environment: "prod", thresholdMs: 450',
     "trace_id: string; slowest_ms: number",
   ],
   [
-    "Arrays",
     "observability/latency-percentiles",
     "percentiles",
     'environment: "prod"',
@@ -52,10 +52,15 @@ function block(text: string, info = "", label?: string) {
   }).value;
   return `<div class="block"><header>${label}${copy}</header><pre><code>${html}</code></pre></div>`;
 }
+const tabs = await Effect.runPromise(
+  HtmlServer.renderToHtml(Examples, {}, { static: true }),
+);
+if (tabs.failures.length)
+  throw Error("Example tabs failed", { cause: tabs.failures });
 const demo = examples
-  .map(([, path, name, args, row], i) => {
+  .map(([path, name, args, row], i) => {
     const file = path.split("/").pop() + ".sql";
-    return `<div class="sample" ${i ? "hidden" : ""}>${block(read("../e2e/queries/" + path + ".sql").trim(), "sql", icon("database") + file)}${block(`import ${name} from "./${file}";\n\nconst rows = await ${name}.run(client, { ${args} });`, "ts", "<b>TS</b> app.ts")}<div class="result">Illustrative row type <code>{ ${row} }</code></div></div>`;
+    return `<div class="sample" role="tabpanel" aria-labelledby="example-tab-${i}" id="sample-${i}" ${i ? "hidden" : ""}>${block(read("../e2e/queries/" + path + ".sql").trim(), "sql", icon("database") + file)}${block(`import ${name} from "./${file}";\n\nconst rows = await ${name}.run(client, { ${args} });`, "ts", "<b>TS</b> app.ts")}<div class="result">Illustrative row type <code>{ ${row} }</code></div></div>`;
   })
   .join("");
 const version = JSON.parse(read("../packages/clickbox/package.json")).version;
@@ -70,7 +75,7 @@ const overview = `<h1>Clickbox</h1><p class="lead">The ClickHouse toolbox I alwa
 <div class="actions"><a href="#getting-started">Quickstart ${icon("arrow-right")}</a><a href="${repo}">${icon("github")} GitHub</a></div>
 ${installActions()}
 <h2 id="overview/examples">Typed SQL imports</h2>
-<div class="demo"><div class="tabs">${examples.map(([title], i) => `<button aria-pressed="${!i}">${title}</button>`).join("")}</div>${demo}</div>
+<div class="demo"><div id="example-tabs">${tabs.html}</div><script type="application/json" id="example-tabs-state">${HtmlServer.serializeState(tabs.state)}</script>${demo}</div>
 <p><a href="#imports">Set up typed imports</a> · <a href="#clients">Promise and Effect clients</a> · <a href="#inserts">Bulk inserts</a></p>
 <h2 id="overview/check">Check a query</h2><p>With Node 24+ and <code>CLICKBOX_URL</code> set to your database, check a folder of SQL files in a trusted project.</p>${block("npm install -D clickbox-cli\nnpx clickbox check --live queries", "sh", "Terminal")}
 <p><a href="#checks">Check queries offline and in CI →</a></p>
@@ -88,34 +93,58 @@ for (const [i, [id, title, symbol, group, markdown]] of pages.entries()) {
   let body = overview;
   if (markdown) {
     const ids = new Set<string>();
-    body = marked
-      .parse(markdown, {
-        async: false,
-        renderer: Object.assign(new marked.Renderer(), {
-          code({ text, lang }: Tokens.Code) {
-            return block(text, lang);
-          },
-          heading(this: Renderer, { tokens, depth }: Tokens.Heading) {
-            const label = this.parser.parseInline(tokens);
-            let slug = label
-              .replace(/<[^>]*>/g, "")
-              .toLowerCase()
-              .replace(/[^\w -]/g, "")
-              .replaceAll(" ", "-");
-            while (ids.has(slug)) slug += "-1";
-            ids.add(slug);
-            anchors.add(id + "/" + slug);
-            return `<h${depth} id="${id}/${slug}">${label}</h${depth}>`;
-          },
-          // GitHub alert syntax, so a note reads the same on both sites.
-          blockquote(this: Renderer, { tokens }: Tokens.Blockquote) {
-            const html = this.parser.parse(tokens);
-            const kind = /^<p>\[!(NOTE|TIP|WARNING)\]\s*/.exec(html);
-            if (!kind) return `<blockquote>${html}</blockquote>`;
-            return `<div class="callout ${kind[1]!.toLowerCase()}" role="note">${icon(callouts[kind[1] as keyof typeof callouts])}<div>${html.replace(kind[0], "<p>")}</div></div>`;
-          },
-        }),
+    const source = documents["../../../docs/" + id + ".md"];
+    const code: string[] = [];
+    const Guide = Html.component({
+      name: "Guide",
+      model: Schema.Struct({}),
+      message: Schema.Never,
+    }).make({
+      init: () => ({}),
+      update: ($) => $.model,
+      view: (h) =>
+        h.div(
+          Markdown.view(h, Markdown.decodeDocument(source!), {
+            views: {
+              CodeBlock: (h, node) => {
+                const info = [
+                  Option.getOrElse(node.language, () => ""),
+                  Option.getOrElse(node.meta, () => ""),
+                ]
+                  .join(" ")
+                  .trim();
+                const index = code.push(block(node.value.trimEnd(), info)) - 1;
+                return h.pre.attr("data-fence", String(index)).children();
+              },
+            },
+          }),
+        ),
+    });
+    const rendered = await Effect.runPromise(
+      HtmlServer.renderToHtml(Guide, {}),
+    );
+    if (rendered.failures.length)
+      throw Error("Guide failed: " + id, { cause: rendered.failures });
+    body = rendered.html
+      .replace(/<!--.*?-->/gs, "")
+      .replace(/^<div>|<\/div>$/g, "")
+      .replace(/<pre data-fence="(\d+)"><\/pre>/g, (_, i) => code[Number(i)]!)
+      .replace(/<h([1-6])>(.*?)<\/h\1>/gs, (_, depth, label) => {
+        let slug = label
+          .replace(/<[^>]*>/g, "")
+          .toLowerCase()
+          .replace(/[^\w -]/g, "")
+          .replaceAll(" ", "-");
+        while (ids.has(slug)) slug += "-1";
+        ids.add(slug);
+        anchors.add(id + "/" + slug);
+        return `<h${depth} id="${id}/${slug}">${label}</h${depth}>`;
       })
+      .replace(
+        /<blockquote><p>\[!(NOTE|TIP|WARNING)\]\s*(.*?)<\/blockquote>/gs,
+        (_, kind, text) =>
+          `<div class="callout ${kind.toLowerCase()}">${icon(callouts[kind as keyof typeof callouts])}<div><p>${text}</div></div>`,
+      )
       .replace(/href="([^"]+)"/g, (_, path) => {
         if (path.startsWith("https://clickbox.dev/playground/"))
           return `href="${path.slice("https://clickbox.dev".length)}"`;
@@ -151,7 +180,7 @@ if (broken.length)
       broken.map(([from, href]) => "  " + from + " → #" + href).join("\n"),
   );
 // Apply a saved or system dark theme before the first paint.
-export const docs = `<body><script>try{if((localStorage.getItem("theme")||(matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light"))==="dark")document.body.classList.add("dark")}catch{}</script>
+export const docs = `<script>try{if((localStorage.getItem("theme")||(matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light"))==="dark")document.body.classList.add("dark")}catch{}</script>
 <div id="docs"><div class="layout"><aside><div class="brand"><a href="/"><span>${icon("box")}</span>Clickbox</a><a class="version" href="${repo}/blob/main/packages/clickbox/CHANGELOG.md" title="Changelog">v${version}</a><button id="theme" aria-label="Toggle theme">${icon("sun-moon")}</button><button id="menu" aria-label="Toggle navigation">${icon("menu")}</button></div>
 <button id="search">${icon("search")} Search docs <kbd>⌘ K</kbd></button>
 <nav>${nav}</nav></aside>

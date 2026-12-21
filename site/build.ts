@@ -1,5 +1,4 @@
-import { Effect } from "effect";
-import { build } from "vite";
-import { generate } from "./src/build/pages.ts";
-await Effect.runPromise(generate);
-await build();
+import { createBuilder } from "vite";
+import { prepare } from "./src/build/prepare.ts";
+await prepare();
+await (await createBuilder()).buildApp();

@@ -41,8 +41,11 @@ async function newContext(options = {}) {
         path:
           site +
           "dist/hosted" +
-          path +
-          (path.endsWith("/") ? "index.html" : ""),
+          (path === "/"
+            ? "/index.html"
+            : path.endsWith("/")
+              ? path.slice(0, -1) + ".html"
+              : path),
       });
     });
   return context;
@@ -203,7 +206,7 @@ test("chapter 01: a cold start keeps its layout, then queries, edits and inserts
   if (local) {
     releaseWorker = hold(desktop, "/worker.js");
     const html = readFileSync(
-      join(site, "dist/hosted/playground/index.html"),
+      join(site, "dist/hosted/playground.html"),
       "utf8",
     );
     release = hold(
@@ -1239,6 +1242,47 @@ test("homepage client tabs hydrate and support keyboard selection", async () => 
   await page.close();
 });
 
+test("home editor checks the latest SQL and restores playback", async () => {
+  const page = await desktop.newPage();
+  try {
+    await page.goto(base);
+    await page.waitForSelector("#diagnostic span");
+    await page.click("#edit");
+    await edit(
+      page,
+      "#sql-editor",
+      "SELECT id AS latest, name FROM events WHERE workspace_id = {workspaceId:UInt64}",
+    );
+    await page.waitForSelector('#diagnostic span:has-text("latest")', {
+      timeout: 8000,
+    });
+    await page.click("#edit");
+    await page.waitForSelector("#sql-editor .cm-editor", { state: "detached" });
+    assert.doesNotMatch(await read(page, "#diagnostic"), /latest/);
+  } finally {
+    await page.close();
+  }
+});
+
+test("docs examples support keyboard selection and the search shortcut", async () => {
+  const page = await desktop.newPage();
+  try {
+    await page.goto(base + "/docs/");
+    await page.waitForSelector("#app #example-tabs");
+    await page.click("#example-tab-0");
+    await page.keyboard.press("ArrowRight");
+    await page.waitForSelector('#example-tab-1[aria-selected="true"]:focus', {
+      timeout: 3000,
+    });
+    assert.ok(await page.isVisible("#sample-1"));
+    assert.ok(await page.isHidden("#sample-0"));
+    await page.keyboard.press("ControlOrMeta+k");
+    await page.waitForSelector("dialog input:focus", { timeout: 3000 });
+  } finally {
+    await page.close();
+  }
+});
+
 test("docs search opens on demand, follows a result and resets", async () => {
   const page = await desktop.newPage();
   await page.goto(base + "/docs/");
@@ -1364,10 +1408,7 @@ for (const width of [1280, 375])
     async () => {
       const context = await newContext({ viewport: { width, height: 800 } });
       const page = await context.newPage();
-      const html = readFileSync(
-        join(site, "dist/hosted/docs/index.html"),
-        "utf8",
-      );
+      const html = readFileSync(join(site, "dist/hosted/docs.html"), "utf8");
       // Pause parsing after the sidebar, as if the remaining HTML were
       // still in flight. The first paint must include the selected guide.
       await page.route(base + "/docs/", (route) =>
@@ -1475,6 +1516,10 @@ test(
       assert.equal(await read(page, "#editor .cm-content"), sql);
       await page.click("#run");
       await page.waitForSelector('#results th:has-text("draft")');
+      await page.locator("#editor .cm-content").focus();
+      await page.keyboard.press("ControlOrMeta+z");
+      assert.doesNotMatch(await read(page, "#editor .cm-content"), /draft/);
+      assert.equal(await page.locator("#editor .cm-editor").count(), 1);
       await page.click("header a.brand");
       await page.waitForSelector("#home");
       assert.ok(await initial.isVisible());

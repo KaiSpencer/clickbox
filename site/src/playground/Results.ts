@@ -1,14 +1,20 @@
-import { UiSchema } from "@effect/ui";
+import { Command, Component, UiSchema } from "@effect/ui";
 import { Html, HtmlHydrate } from "@effect/ui/html";
 import { Effect, Schema } from "effect";
 const Panel = Schema.Literals(["results", "contents"]);
+const checkArgs = { auto: Schema.Boolean };
+class Check extends Command.Service<Check>()("Playground/Check", {
+  args: checkArgs,
+  mode: "switch",
+}) {}
 const Message = UiSchema.TaggedEnum({
   Selected: { panel: Panel },
+  Check: checkArgs,
   ChangedSource: { total: Schema.Number },
   ChangedStatus: { status: Schema.String },
 });
 const Events = UiSchema.TaggedEnum({ Shown: { panel: Panel } });
-export const Results = Html.component({
+const Results = Html.component({
   name: "Results",
   message: Message,
   events: Events,
@@ -20,6 +26,7 @@ export const Results = Html.component({
 }).make({
   init: () => ({ panel: "results", source: "", status: "" }),
   update: {
+    Check: ($, { auto }) => $.run(Check.make({ auto })),
     Selected: ($, { panel }) =>
       $.evolve({ panel }).emit(Events.Shown({ panel })),
     ChangedSource: ($, { total }) =>
@@ -48,10 +55,24 @@ export const Results = Html.component({
         .children(status),
     ),
 });
-export const results = (element: (id: string) => HTMLElement) =>
+// Static rendering never issues editor commands.
+export const StaticResults = Results.pipe(
+  Component.provide(Check.toLayer(() => Effect.void)),
+);
+export const results = (
+  element: (id: string) => HTMLElement,
+  check: (auto: boolean, signal: AbortSignal) => Promise<void>,
+) =>
   Effect.gen(function* () {
+    const layer = Check.toLayer(
+      Effect.succeed(({ auto }) =>
+        Effect.sleep(auto ? 0 : 240).pipe(
+          Effect.andThen(Effect.promise((signal) => check(auto, signal))),
+        ),
+      ),
+    );
     const root = yield* HtmlHydrate.hydrateEffect(
-      Results,
+      Results.pipe(Component.provide(layer)),
       {},
       element("outputs"),
       JSON.parse(element("outputs-state").textContent!),
@@ -64,6 +85,7 @@ export const results = (element: (id: string) => HTMLElement) =>
     );
     yield* root.adopted;
     return {
+      check: (auto = false) => root.send(Message.Check({ auto })),
       show: () => root.send(Message.Selected({ panel: "results" })),
       source: (total: number) => root.send(Message.ChangedSource({ total })),
       status: (status: string) => root.send(Message.ChangedStatus({ status })),

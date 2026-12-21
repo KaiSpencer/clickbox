@@ -1,4 +1,5 @@
-import type { EditorState } from "@codemirror/state";
+import { registerEditor } from "./EditorScope.ts";
+import { EditorState, type TransactionSpec } from "@codemirror/state";
 import type { DecorationSet } from "@codemirror/view";
 import type { CompletionContext, Completion } from "@codemirror/autocomplete";
 import { renderHint } from "./Hint.ts";
@@ -78,7 +79,7 @@ const diagnostics = StateField.define<DecorationSet>({
   provide: (field) => EditorView.decorations.from(field),
 });
 export const setEditorDiagnostics = (
-  view: EditorView,
+  view: ReturnType<typeof createSqlEditor>,
   list: ReadonlyArray<{ from: number; to: number; message: string }>,
 ) => {
   const length = view.state.doc.length;
@@ -107,9 +108,9 @@ export const createSqlEditor = (
   change: () => void,
   label = "Edit SQL",
   { plain = false } = {},
-) =>
-  new EditorView({
-    parent,
+) => {
+  let view: EditorView | undefined;
+  let state = EditorState.create({
     doc,
     extensions: [
       plain ? [] : sql(),
@@ -147,3 +148,29 @@ export const createSqlEditor = (
       }),
     ],
   });
+
+  const destroy = registerEditor(parent, {
+    resume() {
+      view ??= new EditorView({ state, parent });
+    },
+    pause() {
+      if (view) {
+        state = view.state;
+        view.destroy();
+        view = undefined;
+      }
+    },
+  });
+  return {
+    destroy,
+    get state() {
+      return view?.state ?? state;
+    },
+    dispatch(spec: TransactionSpec) {
+      if (view) view.dispatch(spec);
+      else state = state.update(spec).state;
+    },
+    focus: () => view?.focus(),
+    requestMeasure: () => view?.requestMeasure(),
+  };
+};

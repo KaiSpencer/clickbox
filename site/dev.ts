@@ -1,7 +1,6 @@
-import { Effect } from "effect";
 import { createServer } from "vite";
-import { generate } from "./src/build/pages.ts";
-await Effect.runPromise(generate);
+import { prepare } from "./src/build/prepare.ts";
+await prepare();
 const server = await createServer();
 await server.listen();
 server.printUrls();

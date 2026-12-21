@@ -1,7 +1,15 @@
-import { Head, Mount, Route, Router, UiSchema } from "@effect/ui";
-import { Html, HtmlHead } from "@effect/ui/html";
+import {
+  Command,
+  Component,
+  Head,
+  Mount,
+  Route,
+  Router,
+  UiSchema,
+} from "@effect/ui";
+import { Html, HtmlHead, HtmlSubscription } from "@effect/ui/html";
 import { Effect, Schema, Stream } from "effect";
-import { pageHost } from "./pageHost.ts";
+import { Screens } from "./Pages.ts";
 
 export const Routes = Route.union({
   Home: Route.make("/"),
@@ -39,41 +47,110 @@ const pages = {
 } as const;
 
 const current = { route: Routes, hash: Schema.String };
-const Message = UiSchema.TaggedEnum({ ChangedRoute: current });
-
-// The existing editors and hydrated widgets own their DOM inside this mount.
-const Outlet = Mount.makeStream(
-  "PageOutlet",
-  { args: current },
-  (node: HTMLElement, _, changes) =>
-    Stream.unwrap(
-      Effect.gen(function* () {
-        const router = yield* Router.Router;
-        const show = pageHost(node, router);
-        return changes.pipe(
-          Stream.switchMap(({ route }) =>
-            Stream.fromEffectDrain(
-              Effect.promise((signal) => show(pages[route._tag].path, signal)),
-            ),
+const Screen = Schema.Literals(["Home", "Docs", "Playground"]);
+const screenOf = (route: typeof Routes.Type) =>
+  route._tag === "Index" ? "Home" : route._tag;
+const Action = Schema.Literals([
+  "search",
+  "run",
+  "visibilitychange",
+  "dismiss-hints",
+]);
+const Message = UiSchema.TaggedEnum({
+  ChangedRoute: current,
+  Ready: { screen: Screen },
+  Shortcut: { button: Action },
+});
+const Load = Mount.makeStream(
+  "LoadPage",
+  { args: { screen: Screen } },
+  (_: HTMLElement, __, changes) =>
+    changes.pipe(
+      Stream.switchMap(({ screen }) =>
+        Stream.fromEffect(
+          Effect.promise(() => Screens[screen].preload()).pipe(
+            Effect.as(Message.Ready({ screen })),
           ),
-        );
-      }),
+        ),
+      ),
     ),
 );
-
+const Activate = Command.make(
+  "Shortcut",
+  { args: { button: Action } },
+  ({ button }) =>
+    Effect.sync(() => {
+      if (button === "dismiss-hints" || button === "visibilitychange")
+        document
+          .querySelector("#home,#sandbox")
+          ?.dispatchEvent(new Event(button));
+      else document.getElementById(button)?.click();
+      return Component.noop;
+    }),
+);
 export const App = Html.component({
   name: "Site",
   props: Schema.Struct({ route: Routes }),
-  model: Schema.Struct(current),
+  model: Schema.Struct({ ...current, visible: Schema.NullOr(Screen) }),
   message: Message,
 }).make({
-  init: ({ props }) => ({ route: props.route, hash: "" }),
-  update: (_, { route, hash }) => ({ route, hash }),
-  subscriptions: ({ model }) => [
-    Router.subscription(Routes, model.route, (route, location) =>
+  init: ({ props }) => ({ route: props.route, hash: "", visible: null }),
+  update: ($, message) =>
+    Message.match(message, {
+      ChangedRoute: ({ route, hash }) => $.evolve({ route, hash }),
+      Ready: ({ screen }) =>
+        $.evolve({
+          visible:
+            screenOf($.model.route) === screen ? screen : $.model.visible,
+        }),
+      Shortcut: ({ button }) => $.run(Activate.make({ button })),
+    }),
+  subscriptions: ({ model }) => {
+    const route = Router.subscription(Routes, model.route, (route, location) =>
       Message.ChangedRoute({ route, hash: location.hash }),
-    ),
-  ],
+    );
+    const shortcut = (button: typeof Action.Type) =>
+      Message.Shortcut({ button });
+    if (model.visible === "Docs")
+      return [
+        route,
+        HtmlSubscription.shortcuts([
+          { key: "k", mod: true, message: shortcut("search") },
+        ]),
+      ];
+    const dismiss = {
+      key: "Escape",
+      whileTyping: true,
+      preventDefault: false,
+      message: shortcut("dismiss-hints"),
+    };
+    if (model.visible === "Home")
+      return [
+        route,
+        HtmlSubscription.shortcuts([dismiss]),
+        HtmlSubscription.onVisibility(() => shortcut("visibilitychange")),
+      ];
+    const queries =
+      model.visible === "Playground" &&
+      model.route._tag === "Playground" &&
+      (!model.route.search.demo || model.route.search.demo === "queries");
+    return [
+      route,
+      HtmlSubscription.shortcuts(
+        queries
+          ? [
+              dismiss,
+              {
+                key: "Enter",
+                mod: true,
+                whileTyping: true,
+                message: shortcut("run"),
+              },
+            ]
+          : [dismiss],
+      ),
+    ];
+  },
   head: ({ model }) => {
     const { path, title, description } = pages[model.route._tag];
     const url = "https://clickbox.dev" + path;
@@ -89,5 +166,23 @@ export const App = Html.component({
       HtmlHead.meta({ name: "twitter:card", content: "summary" }),
     ];
   },
-  view: (h, model) => h.div.onMount(Outlet(model)).children(),
+  view: (h, model) => {
+    const screen = screenOf(model.route);
+    const props = { hash: model.hash, search: Routes.print(model.route) };
+    const fallback = () =>
+      h.a.attr("href", pages[screen].path).children("Reload page");
+    return h.div
+      .onMount(Load({ screen }))
+      .children(
+        h.keepAlive((s) =>
+          model.visible === "Home"
+            ? Screens.Home(s, { key: "home", props, fallback })
+            : model.visible === "Playground"
+              ? Screens.Playground(s, { key: "playground", props, fallback })
+              : model.visible === "Docs"
+                ? Screens.Docs(s, { key: "docs", props, fallback })
+                : h.span(),
+        ),
+      );
+  },
 });

@@ -1,17 +1,14 @@
+import { diagnostics } from "./src/Diagnostics.ts";
 import { renderHint } from "./src/services/Hint.ts";
 import { createSqlEditor } from "./src/services/Editor.ts";
 import { mount } from "./src/mount.ts";
 import { hydrateTabs, Client, clientTabs } from "./src/Tabs.ts";
-import "./fonts.css";
-
-import "./home.css";
-import "./hint.css";
 
 import { setup } from "./setup.js";
 
 import "./preload.ts";
 import { connect } from "./src/services/Worker.ts";
-export function init(home) {
+export async function init(home) {
   setup(home);
   connect();
   const { frames, clients } = JSON.parse(
@@ -85,7 +82,7 @@ export function init(home) {
       },
       { threshold: 0.35 },
     ).observe(frame);
-    document.addEventListener("visibilitychange", schedule);
+    home.addEventListener("visibilitychange", schedule);
     frame.addEventListener("inspection", schedule);
     frame.addEventListener("focusin", schedule);
     frame.addEventListener("focusout", () => queueMicrotask(schedule));
@@ -109,7 +106,9 @@ export function init(home) {
   let sqlEditor;
   const panes = [$("#sql"), $("#ts")];
   const edit = $("#edit"),
-    statusLine = $("#diagnostic");
+    statusLine = await diagnostics($("#diagnostic"), (data) => {
+      if (sqlEditor) display(tsInput.value, data);
+    });
   edit.hidden = false;
   $("#mode").textContent =
     "Edit the SQL to see how the TypeScript types change";
@@ -153,11 +152,7 @@ export function init(home) {
   function dismiss() {
     inspect(undefined);
   }
-  document.addEventListener("scroll", dismiss, true);
-  window.addEventListener("resize", dismiss);
-  document.addEventListener("keydown", (e) => {
-    if (e.key === "Escape") dismiss();
-  });
+  home.addEventListener("dismiss-hints", dismiss);
   function syncMirror() {
     tsPane.scrollLeft = tsInput.scrollLeft;
     tsPane.scrollTop = tsInput.scrollTop;
@@ -189,10 +184,6 @@ export function init(home) {
   };
   function display(code, data) {
     dismiss();
-    const issue =
-      data.error || data.nodes.find((n) => n.type === "error")?.text;
-    statusLine.className = issue ? "error" : "";
-    statusLine.textContent = issue || "✓  Row = { " + data.row + " }";
     renderTypes(tsPane, code, data);
     if (!tsInput.hidden) syncMirror();
   }
@@ -245,33 +236,15 @@ export function init(home) {
     (i) => {
       const { sql, code, data, sqlNodes } = frames[i];
       renderTypes($("#sql"), sql, { nodes: sqlNodes });
+      statusLine.sample(data);
       display(code, data);
     },
     "Typed SQL examples",
   );
-  let request = 0,
-    debounce;
   function analyze() {
     dismiss();
     tsPane.textContent = tsInput.value;
-    const id = ++request;
-    clearTimeout(debounce);
-    statusLine.textContent = "Checking…";
-    statusLine.className = "";
-    debounce = setTimeout(async () => {
-      const sql = sqlEditor.state.doc.toString(),
-        code = tsInput.value;
-      try {
-        const data = await window.demoRequest({ sql, code });
-        if (request === id) {
-          display(code, data);
-        }
-      } catch {
-        if (request === id)
-          statusLine.textContent =
-            "Could not check this edit. Try a shorter example or reload the page.";
-      }
-    }, 300);
+    statusLine.edit(sqlEditor.state.doc.toString(), tsInput.value);
   }
   tsInput.oninput = analyze;
   edit.onclick = () => {
@@ -289,8 +262,6 @@ export function init(home) {
       sqlEditor.focus();
       analyze();
     } else {
-      request++;
-      clearTimeout(debounce);
       sqlEditor.destroy();
       sqlEditor = undefined;
       playback.reset();

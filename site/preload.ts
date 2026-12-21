@@ -32,12 +32,10 @@ function warmPlayground() {
   for (const url of runtimeFiles) void runtimeFile(url, true).catch(() => {});
 }
 
-window.addEventListener(
-  "load",
-  () => {
-    if (typeof window.requestIdleCallback === "function")
-      requestIdleCallback(warmPlayground, { timeout: 2500 });
-    else setTimeout(warmPlayground, 500);
-  },
-  { once: true },
-);
+function schedule() {
+  if (typeof window.requestIdleCallback === "function")
+    requestIdleCallback(warmPlayground, { timeout: 2500 });
+  else setTimeout(warmPlayground, 500);
+}
+if (document.readyState === "complete") schedule();
+else window.addEventListener("load", schedule, { once: true });

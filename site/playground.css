@@ -933,6 +933,9 @@
     grid-template-columns: 184px minmax(0, 1fr);
     gap: 22px;
   }
+  #query-examples {
+    display: contents;
+  }
   #examples {
     display: grid;
     align-content: start;

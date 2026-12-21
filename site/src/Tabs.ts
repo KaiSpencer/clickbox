@@ -86,3 +86,8 @@ export const hydrateTabs = (
     return (index: number) =>
       root.send(Message.Selected({ index, focus: false }));
   });
+
+export const exampleTabs = ["Parameters", "Aggregates", "Arrays"].map(
+  (label, i) => ({ label, id: "example-tab-" + i, panel: "sample-" + i }),
+);
+export const Examples = tabs("Typed SQL imports", exampleTabs);
