@@ -53,6 +53,7 @@ export const verifiedChanges = Effect.fn("Schema.verifyChanges")(function* (
   after: Snapshot,
   options: Options,
   root?: string,
+  droppedViews: ReadonlySet<string> = new Set(),
 ) {
   const result = yield* changes(before, after, options);
   const parsed = result.sql.length
@@ -62,9 +63,13 @@ export const verifiedChanges = Effect.fn("Schema.verifyChanges")(function* (
     "migration.sql",
     parsed.map((s) => s.target),
   );
-  const rebuilt = yield* named(
-    reconstruct([...history, ...parsed], undefined, root),
-  );
+  const replay = [
+    ...history,
+    ...parsed.filter(
+      (s) => s.kind !== "dropView" || !droppedViews.has(s.target),
+    ),
+  ];
+  const rebuilt = yield* named(reconstruct(replay, undefined, root));
   const mismatch = differences(after, rebuilt);
   if (mismatch.length)
     return yield* fault(
@@ -83,7 +88,7 @@ export const verifiedChanges = Effect.fn("Schema.verifyChanges")(function* (
       "generation",
       "Replaying the candidate produced different column names, order or types.",
     );
-  const { rewrites } = yield* named(validateReplay([...history, ...parsed]));
+  const { rewrites } = yield* named(validateReplay(replay));
   return {
     ...result,
     changes: parsed.map((s) => ({
