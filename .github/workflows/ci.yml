@@ -158,17 +158,29 @@ jobs:
     steps:
       - *checkout
       - *start-clickhouse
-      - name: Pull the upgrade target image
-        # The upgrade test moves to the main service's default image.
-        run: (env -u CLICKBOX_E2E_IMAGE docker compose -f e2e/compose.yaml pull --quiet clickhouse > "$RUNNER_TEMP/pull.log" 2>&1 &)
       - *setup
       - *install
       - run: nub run build:tools
       - *wait-clickhouse
+      # bench always starts the pinned reference image, which the E2E job covers.
       - run: nub run test:server
-      - name: Upgrade minimum to reference under a live project
-        run: node_modules/.bin/vitest run --config e2e/upgrade.config.ts
       - *clickhouse-logs
+
+  # Owns its Compose service and data volume, so it needs no other job.
+  upgrade:
+    needs: changes
+    if: needs.changes.outputs.kind == 'full'
+    name: Server upgrade
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    steps:
+      - *checkout
+      - name: Pull both images during dependency setup
+        run: (docker compose -f e2e/compose.yaml --profile upgrade pull --quiet > "$RUNNER_TEMP/pull.log" 2>&1 &)
+      - *setup
+      - *install
+      - name: Upgrade minimum to reference under a live project
+        run: nub run test:upgrade
 
   # The docs site and playground. scripts/release-diff.mjs lists what they read.
   site:
