@@ -4,12 +4,7 @@ import { expect } from "@effect/vitest";
 import { Database } from "@clickbox/core";
 import { journalDdl } from "@clickbox/migrations/journal";
 import { clickboxJson } from "./fixtures.ts";
-import {
-  database,
-  emptyProjectWith,
-  fixtureWith,
-  serverTests,
-} from "./server.ts";
+import { database, emptyProject, fixture, serverTests } from "./server.ts";
 import { databaseName } from "./setup.ts";
 
 // An operator takes a token from `migrate plan` and passes it to
@@ -72,7 +67,7 @@ const replaceWithCopy = Effect.fn("Approval.replaceWithCopy")(function* (
 
 // A project with events(id, label) applied and a pending DROP COLUMN label.
 const labelled = Effect.fn("Approval.labelled")(function* () {
-  const project = yield* fixtureWith({ privateJournal: true });
+  const project = yield* fixture;
   yield* project.addMigration(
     "add_label",
     "ALTER TABLE events ADD COLUMN label String",
@@ -282,7 +277,7 @@ serverTests("Approval tokens through the CLI", (it) => {
 
   // Before the journal exists the target falls back to serverUUID().
   const firstApply = Effect.fn("Approval.firstApply")(function* () {
-    const project = yield* emptyProjectWith({ privateJournal: true });
+    const project = yield* emptyProject;
     yield* project.addMigration(
       "initial",
       "CREATE TABLE events (id UInt32, label String) ENGINE=MergeTree ORDER BY id",

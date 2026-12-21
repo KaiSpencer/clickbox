@@ -9,7 +9,7 @@ import {
   connect,
   createUsers,
   database,
-  fixtureWith,
+  fixture,
   missingInsert,
   role,
   serverTests,
@@ -53,7 +53,7 @@ const exactCopy = (source: string, destination: string) =>
 const project = Effect.fn("Backfill.project")(function* (
   options: { apply?: boolean } = {},
 ) {
-  const f = yield* fixtureWith({ privateJournal: true });
+  const f = yield* fixture;
   const copies = "CREATE TABLE copies (id UInt32) ENGINE=MergeTree ORDER BY id";
   yield* f.file("schema/copies.sql", copies);
   const migration = yield* f.addMigration("copies", copies);

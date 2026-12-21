@@ -29,7 +29,11 @@ export const drifted = Effect.fn("Drift.project")(function* (
   yield* project.command(seed);
   for (const sql of drift) yield* project.command(sql);
   const run = (args: readonly string[]) =>
-    clickbox([...args, project.migrations, "--json"], project.url).pipe(
+    clickbox(
+      [...args, project.migrations, "--json"],
+      project.url,
+      project.cwd,
+    ).pipe(
       Effect.map(({ exitCode, stdout }) => ({
         code: exitCode,
         out: JSON.parse(stdout) as Output,

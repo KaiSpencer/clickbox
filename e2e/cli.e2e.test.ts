@@ -4,7 +4,7 @@ import { Effect } from "effect";
 import { expect } from "@effect/vitest";
 import { executeCommand } from "../packages/cli/src/command.ts";
 import { cli, clickbox } from "./fixtures.ts";
-import { emptyProjectWith, serverTests } from "./server.ts";
+import { emptyProject, serverTests } from "./server.ts";
 
 // Other suites run project commands inside the test worker. This one proves
 // that the built executable and the shared boundary agree on stdout, stderr
@@ -34,7 +34,7 @@ const subprocess = (
   });
 
 const project = Effect.gen(function* () {
-  const target = yield* emptyProjectWith({ privateJournal: true });
+  const target = yield* emptyProject;
   // Everything that legitimately differs between two equal projects.
   const mask = (text: string) =>
     text
@@ -204,11 +204,12 @@ serverTests("CLI parity", (it) => {
       });
       const binary = yield* project;
       const shared = yield* project;
-      const expected = yield* adopt(binary, (argv) =>
-        subprocess(argv, binary.url, binary.dir),
-      );
-      const actual = yield* adopt(shared, (argv) =>
-        clickbox(argv, shared.url, shared.dir),
+      const [expected, actual] = yield* Effect.all(
+        [
+          adopt(binary, (argv) => subprocess(argv, binary.url, binary.dir)),
+          adopt(shared, (argv) => clickbox(argv, shared.url, shared.dir)),
+        ],
+        { concurrency: 2 },
       );
       expect(actual).toEqual(expected);
       expect(expected.at(-1)?.stdout).toMatch(/External schema changed/);
@@ -272,10 +273,13 @@ serverTests("CLI parity", (it) => {
           "http://default:wrong@127.0.0.1:1/none",
         ],
       ];
-      for (const [argv, url] of cases)
-        expect(yield* clickbox(argv, url, target.dir), argv.join(" ")).toEqual(
-          yield* subprocess(argv, url, target.dir),
+      for (const [argv, url] of cases) {
+        const [shared, binary] = yield* Effect.all(
+          [clickbox(argv, url, target.dir), subprocess(argv, url, target.dir)],
+          { concurrency: 2 },
         );
+        expect(shared, argv.join(" ")).toEqual(binary);
+      }
     }),
   );
 

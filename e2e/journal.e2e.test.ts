@@ -9,7 +9,7 @@ import {
   connect,
   createUsers,
   fixtureUsers,
-  fixtureWith,
+  fixture,
   role,
   serverTests,
 } from "./server.ts";
@@ -37,9 +37,7 @@ serverTests("Migration journal", (it) => {
         return Number(row!.ms);
       });
       const started = yield* serverNow;
-      const { url, dir, exec, fs, rows, journal } = yield* fixtureWith({
-        privateJournal: true,
-      });
+      const { url, dir, exec, fs, rows, journal } = yield* fixture;
       expect(journal).toMatch(/^clickbox\.j_[0-9a-f]{32}$/);
       const { path } = yield* exec(["migrate", "create", "insert_row"]);
       yield* fs.writeFileString(path, "INSERT INTO events VALUES (1)");
