@@ -1,5 +1,11 @@
 # clickbox
 
+## 0.6.0
+
+### Minor Changes
+
+- 9159761: Test ClickHouse pipelines with disposable databases, SQL fixtures, managed migrations and backfills, and result comparisons. Use `clickbox/testing` with promises or `clickbox/testing/effect` with scoped Effect layers.
+
 ## 0.5.0
 
 ### Minor Changes
