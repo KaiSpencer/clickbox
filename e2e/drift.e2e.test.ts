@@ -186,11 +186,7 @@ const cases: readonly Case[] = [
         after: "`n` UInt64",
       },
     ],
-    // Gap: the widening already happened on the server, yet accept refuses it as
-    // a rewrite. The operator has to revert the type by hand.
-    accept: {
-      refused: /^schema-accept: Use a journaled migration for type rewrites\.$/,
-    },
+    accept: { args: [], risks: /events\.n: UInt32 → UInt64/ },
     restore: {
       refused:
         /^events\.n: Type changes require a separate lossless widening or a replacement column/,
@@ -314,7 +310,13 @@ const cases: readonly Case[] = [
       { name: "totals", change: "missing", after: null },
     ],
     accept: {
-      args: ["--drop-table", "totals", "--allow-destructive"],
+      args: [
+        "--drop-view",
+        "counts",
+        "--drop-table",
+        "totals",
+        "--allow-destructive",
+      ],
       risks: /totals: all stored rows will be lost/,
     },
     restore: {
@@ -325,8 +327,13 @@ const cases: readonly Case[] = [
     refusal: (project) =>
       Effect.gen(function* () {
         expect(
-          (yield* project.refused(["schema", "accept", "--allow-destructive"]))
-            .error,
+          (yield* project.refused([
+            "schema",
+            "accept",
+            "--drop-view",
+            "counts",
+            "--allow-destructive",
+          ])).error,
         ).toBe(
           "totals: Refusing automatic table deletion. Specify --rename-table old=new or --drop-table name explicitly.",
         );
@@ -416,9 +423,18 @@ const cases: readonly Case[] = [
         after: null,
       },
     ],
+    refusal: (project) =>
+      Effect.gen(function* () {
+        expect(
+          (yield* project.refused(["schema", "accept", "--allow-destructive"]))
+            .error,
+        ).toBe(
+          "counts: Refusing automatic view deletion. Specify --drop-view name explicitly.",
+        );
+      }),
     accept: {
-      args: ["--allow-destructive"],
-      risks: /counts: view replacement requires paused ingestion/,
+      args: ["--drop-view", "counts", "--allow-destructive"],
+      risks: /counts: new source rows will no longer reach the destination/,
     },
     restore: { args: [] },
     // The view writes again, and the destination kept its earlier results.

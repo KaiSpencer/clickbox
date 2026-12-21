@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { join } from "node:path";
-import { Effect, Layer, Schedule } from "effect";
+import { Effect, Fiber, Layer, Schedule } from "effect";
 import { expect } from "@effect/vitest";
 import { cli } from "./fixtures.ts";
 import { proxy } from "./proxy.ts";
@@ -574,7 +574,9 @@ serverTests("Migration recovery", (suite) => {
           );
           const gateway = yield* proxy(p.url, { idleMs: 2000 });
           // The CLI asks for a progress header every 10 seconds by default.
-          yield* p.migrate(gateway.url)("migrate", "status");
+          expect((yield* p.migrate(gateway.url)("migrate", "apply")).code).toBe(
+            0,
+          );
           expect(
             gateway.requests[0]!.params.get(
               "http_headers_progress_interval_ms",
@@ -643,48 +645,38 @@ serverTests("Migration recovery", (suite) => {
             Effect.ignore(p.command("SYSTEM START MERGES events")),
           );
 
-          const failed = yield* migrate(
+          const apply = yield* migrate(
             "migrate",
             "apply",
             "--confirm",
             confirmation,
+          ).pipe(Effect.forkChild);
+          yield* Effect.sync(
+            () => gateway.sent(/MODIFY COLUMN n UInt64/)[0]?.outcome,
+          ).pipe(
+            Effect.repeat({
+              until: (outcome) => outcome === "cut",
+              schedule: Schedule.spaced("50 millis"),
+            }),
+            Effect.timeout("20 seconds"),
           );
           const [rewrite] = gateway.sent(/MODIFY COLUMN n UInt64/);
-          const attempt = rewrite!.queryId!;
-          // Gap: ClickHouse sends no progress while it waits for a mutation,
+          // ClickHouse sends no progress while it waits for a mutation,
           // so a rewrite longer than a gateway's idle limit is always cut.
           expect(rewrite).toMatchObject({ outcome: "cut" });
           expect(rewrite!.params.get("mutations_sync")).toBe("1");
           expect(rewrite!.params.get("http_headers_progress_interval_ms")).toBe(
             "100",
           );
-          expect(failed).toMatchObject({
-            code: 1,
-            json: { error: unknown(widen, attempt) },
-          });
-          expect(yield* p.phases(widen)).toEqual(["started", "unknown"]);
-
-          // The server finishes the statement after the client is gone.
+          // Apply polls the mutation after the disconnect and records success
+          // without reissuing the ALTER once the server finishes.
           yield* p.command("SYSTEM START MERGES events");
-          yield* Effect.gen(function* () {
-            yield* p.command("SYSTEM FLUSH LOGS");
-            return yield* p.rows(
-              "SELECT 1 FROM system.query_log WHERE query_id = '" +
-                attempt +
-                "' AND type = 'QueryFinish'",
-            );
-          }).pipe(
-            Effect.repeat({
-              until: (rows) => rows.length > 0,
-              schedule: Schedule.spaced("100 millis"),
-            }),
-          );
-          const plain = p.migrate(gateway.url);
-          expect(yield* plain("migrate", "resolve", attempt)).toMatchObject({
+          expect(yield* Fiber.join(apply)).toMatchObject({
             code: 0,
-            json: { path: widen, attempt },
+            json: { applied: [widen] },
           });
-          expect((yield* plain("migrate", "apply")).json).toEqual({
+          expect(yield* p.phases(widen)).toEqual(["started", "succeeded"]);
+          expect((yield* p.migrate()("migrate", "apply")).json).toEqual({
             applied: [],
           });
           expect((yield* p.columns).at(-1)).toEqual({
