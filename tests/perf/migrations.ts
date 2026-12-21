@@ -412,7 +412,7 @@ if (!values.offline && (!only || only.some((c) => !offline.includes(c)))) {
           1,
         );
       // One destructive change on the applied target binds every managed
-      // name in deploymentIdentity, so its request line grows with the schema.
+      // name in deploymentIdentity. Track the request line as the schema grows.
       const risky = join(project.migrations, "29991231000000_bench_drop");
       mkdirSync(risky);
       writeFileSync(join(risky, "migration.sql"), project.risky + ";\n");
