@@ -262,7 +262,7 @@ Measured on 2026-12-21 on an Apple M3 Pro (12 cores, 18 GiB, macOS 26.4.1) with 
 
 Peak RSS was 166 to 274 MiB for small, 178 to 420 MiB for medium and 230 to 664 MiB for large, highest for `migrate check`. The longest request line was 287 bytes, except for the risky change. There, the deployment identity query binds every managed name: 2,095 bytes for small, 9,535 for medium and 37,435 for large.
 
-The table predates two changes. A command now continues one replay instead of starting again for each check, and an unchanged history is read from `.clickbox/cache/`. These are small-tier means on the same machine with other work running. The middle column has replay reuse alone. The last adds the cache, which earlier commands in the run had already filled.
+The table predates two changes. A command now continues one replay instead of starting again for each check, and an unchanged history is read from `.clickbox/cache/`. These are small-tier times on the same machine with other work running. The first two columns are means of two alternating runs, and the middle one has replay reuse alone. The last is one later run with the cache too, which earlier commands in that run had filled.
 
 | Command                           | Before             | One replay per command | With a warm cache  |
 | --------------------------------- | ------------------ | ---------------------- | ------------------ |
