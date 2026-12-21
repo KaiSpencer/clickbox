@@ -162,6 +162,9 @@ layer(Layer.effect(Native)(setup), { excludeTestServices: true })(
           yield* Effect.promise(() =>
             expect(checked.run(client, {})).rejects.toMatchObject({
               _tag: "MalformedResponse",
+              message: expect.stringContaining(
+                "s.name is Nullable(String), expected String",
+              ),
             }),
           );
         }),
