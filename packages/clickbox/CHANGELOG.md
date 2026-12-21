@@ -1,5 +1,11 @@
 # clickbox
 
+## 0.5.0
+
+### Minor Changes
+
+- e4b95c5: Benchmark SQL locally and compare query results, resource usage and ingestion against a Git revision with `clickbox bench`. Define typed workloads with `clickbox/bench` and publish a single updating GitHub pull request report.
+
 ## 0.4.1
 
 ### Patch Changes
