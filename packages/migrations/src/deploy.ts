@@ -17,7 +17,7 @@ import { validateDeployment, viewDefiner } from "./validate.ts";
 import { approval } from "./generate.ts";
 import { load, projectId, type MigrationSteps } from "./source.ts";
 import { MigrationJournal, targetIdentity } from "./journal.ts";
-import { plan, UnresolvedAttempt, type Event } from "./plan.ts";
+import { pinned, plan, UnresolvedAttempt, type Event } from "./plan.ts";
 import * as Result from "effect/Result";
 
 // The stored UUID, all zeros in a database without table UUIDs.
@@ -537,11 +537,16 @@ export const resolveAttempt = Effect.fn("Migration.resolve")(function* (
     return { path, attempt };
   }
   const created = step.kind === "create" || step.kind === "view";
-  if (created && (yield* createRejected(attempt, step.target))) {
+  if (created && (yield* createRejected(attempt, step.target, step.sql))) {
     const rejected = { ...event, phase: "failed" } as const;
     yield* Effect.fromResult(plan(steps, [...events, rejected]));
     yield* journal.append(rejected);
-    return { path, attempt, rejected: true };
+    return {
+      path,
+      attempt,
+      rejected: true,
+      pinned: pinned(events, step.digest),
+    };
   }
   const before = yield* reconstruct(steps.slice(0, index), undefined, root);
   const after = yield* reconstruct(steps.slice(0, index + 1), undefined, root);

@@ -16,7 +16,13 @@ import * as Layer from "effect/Layer";
 import * as Semaphore from "effect/Semaphore";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
-import { type Event, plan, rejectedGrant, UnresolvedAttempt } from "./plan.ts";
+import {
+  type Event,
+  pinned,
+  plan,
+  rejectedGrant,
+  UnresolvedAttempt,
+} from "./plan.ts";
 import {
   InvalidMigration,
   projectId,
@@ -120,14 +126,8 @@ const execute = Effect.fn("Migrator.execute")(function* (
       (yield* createAbsent(attempt, step.target))
     ) {
       yield* record("failed");
-      // One success pins the checksum of every file in the migration.
       const history = yield* journal.read.pipe(
         Effect.catch(() => Effect.succeed([])),
-      );
-      const pinned = history.some(
-        (e) =>
-          e.digest === step.digest &&
-          (e.phase === "succeeded" || e.phase === "verified"),
       );
       return yield* new InvalidMigration({
         path: step.path,
@@ -138,7 +138,7 @@ const execute = Effect.fn("Migrator.execute")(function* (
           (error.cause instanceof Error
             ? error.cause.message.trim().slice(0, 500) + "\n"
             : "") +
-          (pinned
+          (pinned(history, step.digest)
             ? "Earlier statements in this migration already ran, so its files cannot change. Correct the target, then run migrate apply again."
             : "Correct the migration or the target, then run migrate apply again."),
       });

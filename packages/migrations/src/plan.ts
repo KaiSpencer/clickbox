@@ -72,6 +72,14 @@ export const withoutRejections = (history: readonly Event[]) =>
     return group;
   });
 
+// One success pins the checksum of every file in the migration.
+export const pinned = (history: readonly Event[], digest: string) =>
+  history.some(
+    (e) =>
+      e.digest === digest &&
+      (e.phase === "succeeded" || e.phase === "verified"),
+  );
+
 const revision = (event: Event) => Number(event.attempt.split(":")[0]);
 export const byRevision = (a: Event, b: Event) => revision(a) - revision(b);
 

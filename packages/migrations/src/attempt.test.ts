@@ -65,7 +65,7 @@ it.effect.each<readonly [string, boolean, Answers]>([
 ])("a CREATE exception when %s proves absence: %s", ([, proven, answers]) =>
   Effect.gen(function* () {
     expect(yield* createAbsent("a", "t")).toBe(proven);
-    expect(yield* createRejected("a", "t")).toBe(proven);
+    expect(yield* createRejected("a", "t", "CREATE")).toBe(proven);
   }).pipe(Effect.provide(server(answers))),
 );
 
@@ -77,6 +77,6 @@ it.effect.each<readonly [string, Answers["log"]]>([
   ["is ambiguous", [rejected, rejected]],
 ])("an absent object proves nothing when the query log %s", ([, log]) =>
   Effect.gen(function* () {
-    expect(yield* createRejected("a", "t")).toBe(false);
+    expect(yield* createRejected("a", "t", "CREATE")).toBe(false);
   }).pipe(Effect.provide(server({ log }))),
 );

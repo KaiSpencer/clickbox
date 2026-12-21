@@ -589,7 +589,10 @@ const execute = Effect.fn("CLI.execute")(function* (
       text: data.rejected
         ? "ClickHouse rejected " +
           data.path +
-          " and created nothing. Correct the migration or the target, then run clickbox migrate apply."
+          " and created nothing. " +
+          (data.pinned
+            ? "Earlier statements in this migration already ran, so its files cannot change. Correct the target, then run clickbox migrate apply."
+            : "Correct the migration or the target, then run clickbox migrate apply.")
         : "Verified " + data.path,
     };
   }

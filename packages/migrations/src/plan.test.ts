@@ -1,6 +1,6 @@
 import { Result, Schema } from "effect";
 import { expect, test, prop } from "@effect/vitest";
-import { plan, UnresolvedAttempt, type Event } from "./plan.ts";
+import { pinned, plan, UnresolvedAttempt, type Event } from "./plan.ts";
 
 const step = {
   path: "001/a.sql",
@@ -179,4 +179,12 @@ test("identity acknowledgements follow applied history and cannot complete an at
     [start, success, { ...first, digest: "other" }],
   ])
     expect(Result.isFailure(plan([step], events))).toBe(true);
+});
+
+test("pins a migration's files only once a statement has run", () => {
+  const event = { path: "a#1", digest: "d", attempt: "1" };
+  expect(pinned([{ ...event, phase: "failed" }], "d")).toBe(false);
+  expect(pinned([{ ...event, phase: "succeeded" }], "other")).toBe(false);
+  expect(pinned([{ ...event, phase: "succeeded" }], "d")).toBe(true);
+  expect(pinned([{ ...event, phase: "verified" }], "d")).toBe(true);
 });

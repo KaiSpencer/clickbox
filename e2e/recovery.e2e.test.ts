@@ -6,6 +6,7 @@ import { expect } from "@effect/vitest";
 import { cli } from "./fixtures.ts";
 import { proxy } from "./proxy.ts";
 import {
+  connect,
   createUsers,
   fixtureWith,
   missingInsert,
@@ -797,6 +798,7 @@ serverTests("Migration recovery", (suite) => {
             path,
             attempt,
             rejected: true,
+            pinned: false,
           });
           expect(yield* p.phases(path)).toEqual([
             "failed",
@@ -875,6 +877,17 @@ serverTests("Migration recovery", (suite) => {
           r.sql.startsWith("CREATE TABLE times"),
         )!.queryId!;
         expect(failed.json.error).toBe(unknown(path, attempt));
+        // An operator can reuse the query ID. Another statement's exception
+        // says nothing about this one.
+        const client = yield* connect(p.url);
+        yield* Effect.flip(
+          Effect.tryPromise(() =>
+            client.command({
+              query: "CREATE TABLE other (n NoSuchType) ENGINE=Memory",
+              query_id: attempt,
+            }),
+          ),
+        );
         yield* p.command("SYSTEM FLUSH LOGS query_log");
         expect((yield* migrate("migrate", "resolve", attempt)).code).toBe(1);
         expect(yield* p.phases(path)).toEqual(["started", "unknown"]);

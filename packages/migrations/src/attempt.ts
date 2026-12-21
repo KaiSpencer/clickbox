@@ -138,16 +138,19 @@ const createException = Schema.is(
 );
 // The same proof after the response is gone. The query log holds the
 // exception. A missing, inaccessible or conflicting record proves nothing.
+// A query ID can be reused, so the record must also hold this exact statement.
+// The log can shorten a statement or mask it. That proves nothing either.
 export const createRejected = Effect.fn("Attempt.createRejected")(function* (
   attempt: string,
   target: string,
+  sql: string,
 ) {
   const db = yield* Database;
   const rows = yield* db
     .rows(
-      `SELECT type, toUInt8(current_database=currentDatabase() AND query_kind='Create') AS matches
+      `SELECT type, toUInt8(current_database=currentDatabase() AND query_kind='Create' AND replaceRegexpAll(query,'^\\\\s+|[\\\\s;]+$','')={sql:String}) AS matches
     FROM system.query_log WHERE query_id={attempt:String} AND is_initial_query AND type != 'QueryStart' LIMIT 2`,
-      { attempt },
+      { attempt, sql: sql.replace(/^\s+|[\s;]+$/g, "") },
     )
     .pipe(Effect.catch(() => Effect.succeed([])));
   return createException(rows) && (yield* createAbsent(attempt, target));
