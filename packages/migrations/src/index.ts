@@ -10,7 +10,7 @@ import {
   tableUuid,
 } from "./deploy.ts";
 import { Database } from "@clickbox/core";
-import { validateDeployment } from "./validate.ts";
+import { validateDeployment, type ViewEdges } from "./validate.ts";
 import * as Context from "effect/Context";
 import * as Layer from "effect/Layer";
 import * as Semaphore from "effect/Semaphore";
@@ -280,7 +280,7 @@ function makeMigrator(lock: Semaphore.Semaphore) {
     root: string,
     operation: (
       steps: MigrationSteps,
-      views: Map<string, { source: string; destination: string }> & {
+      views: Map<string, ViewEdges> & {
         rewrites: Set<string>;
       },
       id?: string,
@@ -378,7 +378,8 @@ function makeMigrator(lock: Semaphore.Semaphore) {
                 backfill:
                   view && i >= applied
                     ? {
-                        ...view,
+                        source: view.source,
+                        destination: view.destination,
                         message:
                           "Existing rows are not processed by this view. Review historical coverage before backfilling.",
                       }

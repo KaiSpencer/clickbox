@@ -79,7 +79,7 @@ export const desiredSteps = Effect.fn("Replay.desired")(function* (
       });
     if (step.kind === "view") {
       const view = (yield* validateReplay([step])).get(step.path)!;
-      for (const dep of [view.source, view.destination])
+      for (const dep of [...view.sources, view.destination])
         if (!known.has(dep))
           return yield* new InvalidMigration({
             path: step.path,

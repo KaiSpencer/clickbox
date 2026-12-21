@@ -31,13 +31,31 @@ export function activeTables(steps: MigrationSteps) {
   return names;
 }
 
-export function identifiers(node: unknown, set = new Set<string>()) {
-  if (node && typeof node === "object") {
-    if ("type" in node && node.type === "Identifier" && "name" in node)
-      set.add(String(node.name));
-    for (const child of Object.values(node)) identifiers(child, set);
+// The text of a column's DEFAULT, up to the next column or column clause.
+const afterDefault = new Set([
+  "COMMENT",
+  "CODEC",
+  "TTL",
+  "STATISTICS",
+  "SETTINGS",
+  "COLLATE",
+  "PRIMARY",
+]);
+function expression(tokens: readonly EditorToken[], start: number) {
+  let depth = 0,
+    value = "";
+  for (let i = start; i < tokens.length; i++) {
+    const t = tokens[i]!;
+    if (!depth && i > start) {
+      if (t.text === "," || t.text === ")") break;
+      if (t.word && afterDefault.has(t.text.toUpperCase())) break;
+    }
+    if ("([{".includes(t.text)) depth++;
+    if (")]}".includes(t.text)) depth--;
+    // Keep operators and names apart as the engine wrote them.
+    value += (i > start && t.begin > tokens[i - 1]!.end ? " " : "") + t.text;
   }
-  return set;
+  return value;
 }
 
 export function describe(tokens: readonly EditorToken[]) {
@@ -51,8 +69,7 @@ export function describe(tokens: readonly EditorToken[]) {
     if (depth === 1 && ["(", ","].includes(tokens[i - 1]?.text ?? ""))
       column = t.text.replaceAll("`", "");
     if (depth === 1 && t.word && t.text.toUpperCase() === "DEFAULT") {
-      const n = tokens[i + 1]?.text;
-      defaults.set(column, n === "-" ? "-" + tokens[i + 2]?.text : (n ?? ""));
+      defaults.set(column, expression(tokens, i + 1));
     }
     // Rendered definitions always write "ENGINE =". A table may be named engine.
     if (

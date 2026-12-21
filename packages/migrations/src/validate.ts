@@ -3,7 +3,15 @@ import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { InvalidMigration } from "./changes.ts";
 import type { MigrationSteps } from "./source.ts";
-import { editorTokens, literal, widening, identifiers } from "./model.ts";
+import { editorTokens, literal, widening } from "./model.ts";
+import {
+  breaksView,
+  keyColumns,
+  outside,
+  queryReads,
+  trigger,
+  type ViewFacts,
+} from "./facts.ts";
 import { parserLimit, tableClauses, viewClauses } from "./rejection.ts";
 const declaration = Schema.Struct({
   type: Schema.Literal("ColumnDeclaration"),
@@ -243,26 +251,32 @@ const refusedView = (ast: unknown) =>
 const unsupported = (clauses: string) =>
   clauses ? "Not supported: " + clauses + "." : false;
 
+const dependentView = (path: string, view: string) =>
+  new InvalidMigration({
+    path,
+    reason:
+      "Dependent materialized view " +
+      view +
+      " must be removed or replaced first. Pause ingestion, remove the view in a separate migration or update its definition with --preserve-history --allow-destructive, then recreate it after the edit.",
+  });
+
+export type ViewEdges = {
+  // The table whose inserts run the view.
+  source: string;
+  // Every table the query reads, including the source.
+  sources: readonly string[];
+  // Names after IN, which may be tables or columns.
+  members: readonly string[];
+  destination: string;
+};
 type ColumnState = { type: string; value?: string };
 const validate = Effect.fn("Migration.validate")(function* (
   steps: MigrationSteps,
   mode: "local" | "live",
 ) {
   const rewrites = new Set<string>();
-  const views = Object.assign(
-    new Map<string, { source: string; destination: string }>(),
-    { rewrites },
-  );
-  const activeViews = new Map<
-    string,
-    {
-      source: string;
-      destination: string;
-      reads: Set<string>;
-      writes: Set<string>;
-      implicit: boolean;
-    }
-  >();
+  const views = Object.assign(new Map<string, ViewEdges>(), { rewrites });
+  const activeViews = new Map<string, ViewFacts>();
   const tables = new Map<
     string,
     { engine: string; keys: Set<string>; columns: Map<string, ColumnState> }
@@ -282,13 +296,15 @@ const validate = Effect.fn("Migration.validate")(function* (
         path: step.path,
         reason: "Expected a local table name",
       });
-    const allowed = yield* Effect.gen(function* () {
+    let external: string | undefined;
+    const verdict = yield* Effect.gen(function* () {
       if (step.kind === "insert")
         return (
           step.literalSeed ||
           "INSERT needs an unqualified table and literal VALUES rows."
         );
       const ast = yield* parseSql(step.sql);
+      external = outside(ast);
       const table = tables.get(step.target);
       if (step.kind === "dropView") {
         activeViews.delete(step.target);
@@ -357,10 +373,15 @@ const validate = Effect.fn("Migration.validate")(function* (
             );
           tables.set(step.target, {
             engine: ast.storage.engine.name,
-            keys: identifiers(ast.storage),
+            keys: keyColumns(ast.storage),
             columns: types,
           });
-        } else
+        } else {
+          // IN table compares every column, so the query stops working once
+          // the table has another one.
+          for (const [name, view] of activeViews)
+            if (breaksView(view, step.target, undefined, true))
+              return yield* dependentView(step.path, name);
           for (const [name, type] of types) {
             if (table?.columns.has(name))
               return (
@@ -374,23 +395,13 @@ const validate = Effect.fn("Migration.validate")(function* (
               );
             table?.columns.set(name, type);
           }
+        }
         return true;
       }
       if (step.kind !== "view") {
         for (const [name, v] of activeViews)
-          if (
-            (v.source === step.target &&
-              (!step.column || v.reads.has(step.column))) ||
-            (v.destination === step.target &&
-              (!step.column || v.implicit || v.writes.has(step.column)))
-          )
-            return yield* new InvalidMigration({
-              path: step.path,
-              reason:
-                "Dependent materialized view " +
-                name +
-                " must be removed or replaced first. Pause ingestion, remove the view in a separate migration or update its definition with --preserve-history --allow-destructive, then recreate it after the edit.",
-            });
+          if (breaksView(v, step.target, step.column))
+            return yield* dependentView(step.path, name);
         if (step.kind === "dropTable" || step.kind === "renameTable") {
           if (!table)
             return "No table " + step.target + " exists at this point.";
@@ -474,11 +485,14 @@ const validate = Effect.fn("Migration.validate")(function* (
       }
       if (!incrementalView(ast) || ast.table !== step.target || !safeView(ast))
         return refusedView(ast);
-      const source =
-        ast.select.list_of_selects.children[0].tables.children[0]
-          .table_expression.database_and_table_name.name;
+      const reads = queryReads(ast.select);
+      const source = trigger(ast.select);
       const destination = ast.targets.targets[0].table_name;
-      if (!localName(source) || !localName(destination))
+      if (
+        !source ||
+        ![...reads.tables].every(localName) ||
+        !localName(destination)
+      )
         return refusedView(ast);
       if (destination !== step.destination)
         return "Write the TO table name without quotes.";
@@ -489,15 +503,17 @@ const validate = Effect.fn("Migration.validate")(function* (
           (t.type === "Identifier" ? t.name?.split(".").at(-1) : undefined),
       );
       activeViews.set(step.target, {
-        source,
         destination,
-        reads: new Set(
-          [...identifiers(ast.select)].map((n) => n.split(".").at(-1)!),
-        ),
+        reads,
         writes: new Set(writes.filter((n) => n !== undefined)),
         implicit: writes.includes(undefined),
       });
-      views.set(step.path, { source, destination: step.destination });
+      views.set(step.path, {
+        source,
+        sources: [...reads.tables],
+        members: [...reads.members],
+        destination: step.destination,
+      });
       return true;
     }).pipe(
       Effect.mapError((error) =>
@@ -509,6 +525,12 @@ const validate = Effect.fn("Migration.validate")(function* (
           : error,
       ),
     );
+    // Admission names unsupported clauses first. Whatever it accepts must also
+    // stay inside the database, because replay runs it in this process.
+    const allowed =
+      verdict === true && external
+        ? "Migrations cannot reach outside their database: " + external + "."
+        : verdict;
     if (allowed !== true)
       return yield* new InvalidMigration({
         path: step.path,

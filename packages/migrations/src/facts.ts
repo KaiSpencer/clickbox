@@ -1,0 +1,226 @@
+// What a statement depends on, read from the parser's tree. Admission decides
+// which SQL is accepted. These facts must hold for anything it accepts.
+type Node = Readonly<Record<string, unknown>>;
+const isNode = (value: unknown): value is Node =>
+  !!value && typeof value === "object" && !Array.isArray(value);
+const node = (value: unknown): Node => (isNode(value) ? value : {});
+const text = (value: unknown) => (typeof value === "string" ? value : "");
+const children = (value: unknown): readonly Node[] => {
+  const list = node(value).children;
+  return Array.isArray(list) ? list.filter(isNode) : [];
+};
+const parts = (value: Node) =>
+  Array.isArray(value.name_parts) ? value.name_parts.map(String) : [];
+const membership = /^(global)?(not)?(null)?in(ignoreset)?$/i;
+
+function identifiers(value: unknown, found = new Set<string>()) {
+  if (!value || typeof value !== "object") return found;
+  if (node(value).type === "Identifier") found.add(text(node(value).name));
+  for (const child of Object.values(value)) identifiers(child, found);
+  return found;
+}
+
+// Columns that cannot change without rebuilding the table: its keys, and the
+// columns its engine names, such as the version of ReplacingMergeTree.
+// A TTL also names columns, but it can be changed in place.
+export function keyColumns(storage: unknown) {
+  const { order_by, primary_key, partition_by, sample_by, engine } =
+    node(storage);
+  return identifiers([
+    order_by,
+    primary_key,
+    partition_by,
+    sample_by,
+    node(engine).arguments,
+  ]);
+}
+
+// A name in WITH hides a table for the elements after it, for the query and
+// for everything nested in it. An element that reads its own name reads the
+// table, unless the query is recursive.
+type Scope = ReadonlyMap<
+  string,
+  { readonly query: unknown; readonly scope: Scope }
+>;
+const none: Scope = new Map();
+function within(select: Node, outer: Scope): Scope {
+  let scope = outer;
+  for (const element of children(select.with))
+    if (element.type === "WithElement")
+      scope = new Map(scope).set(text(element.name), {
+        query: element.subquery,
+        scope,
+      });
+  return scope;
+}
+
+export type Reads = {
+  // Tables in FROM and JOIN, at any depth.
+  readonly tables: ReadonlySet<string>;
+  // Names after IN. Each may be a table, a column or an alias.
+  readonly members: ReadonlySet<string>;
+  // Every name used as a column, without telling which table has it.
+  readonly columns: ReadonlySet<string>;
+  // The query selects columns that it does not name.
+  readonly star: boolean;
+};
+export function queryReads(query: unknown): Reads {
+  const tables = new Set<string>();
+  const members = new Set<string>();
+  const columns = new Set<string>();
+  let star = false;
+  const walk = (value: unknown, scope: Scope): void => {
+    if (!value || typeof value !== "object") return;
+    if (Array.isArray(value)) {
+      for (const child of value) walk(child, scope);
+      return;
+    }
+    const current = node(value);
+    const type = text(current.type);
+    if (type === "SelectWithUnionQuery") {
+      // The first query's WITH also applies to the queries after it.
+      const [first, ...rest] = children(current.list_of_selects);
+      walk(first, scope);
+      const shared = first ? within(first, scope) : scope;
+      for (const select of rest) walk(select, shared);
+      return;
+    }
+    if (type === "SelectQuery") {
+      const { with: elements, ...rest } = current;
+      let inner = scope;
+      for (const element of children(elements)) {
+        const next = new Map(inner);
+        if (element.type === "WithElement")
+          next.set(text(element.name), {
+            query: element.subquery,
+            scope: inner,
+          });
+        walk(element, current.recursive_with ? next : inner);
+        inner = next;
+      }
+      walk(Object.values(rest), inner);
+      return;
+    }
+    if (type === "TableIdentifier" && !scope.has(text(current.name)))
+      tables.add(text(current.name));
+    if (type === "Function" && membership.test(text(current.name))) {
+      const right = children(current.arguments)[1];
+      if (right?.type === "Identifier" && !scope.has(text(right.name)))
+        members.add(text(right.name));
+    }
+    if (type === "Identifier") {
+      // t.a can be a column of t, a nested column or a field of column t.
+      const name = text(current.name);
+      columns.add(name);
+      const path = parts(current);
+      for (const [i, part] of path.entries())
+        columns.add(part).add(path.slice(i).join("."));
+    }
+    if (/^(Qualified)?(Asterisk|Columns\w*Matcher)$/.test(type)) star = true;
+    // NATURAL JOIN compares every column the two tables share.
+    if (type === "TableJoin" && current.is_natural) star = true;
+    walk(Object.values(current), scope);
+  };
+  walk(query, none);
+  return { tables, members, columns, star };
+}
+
+// The table whose inserts run a materialized view. ClickHouse uses the
+// leftmost table, through subqueries and WITH.
+export function trigger(
+  query: unknown,
+  scope: Scope = none,
+): string | undefined {
+  const current = node(query);
+  if (current.type === "Subquery") return trigger(children(current)[0], scope);
+  if (current.type === "SelectWithUnionQuery")
+    return trigger(children(current.list_of_selects)[0], scope);
+  if (current.type !== "SelectQuery") return undefined;
+  const inner = within(current, scope);
+  const from = node(children(current.tables)[0]?.table_expression);
+  if (from.subquery) return trigger(from.subquery, inner);
+  const name = text(node(from.database_and_table_name).name);
+  const element = inner.get(name);
+  return element ? trigger(element.query, element.scope) : name || undefined;
+}
+
+export type ViewFacts = {
+  readonly reads: Reads;
+  readonly destination: string;
+  readonly writes: ReadonlySet<string>;
+  // Some written columns have no name in the query.
+  readonly implicit: boolean;
+};
+// Whether a change to a table, or to one of its columns, can break a view.
+// ClickHouse allows most of these changes, and later inserts then fail.
+export function breaksView(
+  view: ViewFacts,
+  table: string,
+  column?: string,
+  adding = false,
+) {
+  // IN table compares every column, so adding one breaks it as well.
+  if (view.reads.members.has(table)) return true;
+  if (adding) return false;
+  if (
+    view.reads.tables.has(table) &&
+    (!column || view.reads.star || view.reads.columns.has(column))
+  )
+    return true;
+  return (
+    view.destination === table &&
+    (!column || view.implicit || view.writes.has(column))
+  );
+}
+
+// Functions that read or call something outside the database, or that wait.
+// After IN, some of these are table functions.
+const outsideFunctions =
+  /^(file\w*|filesystem|url\w*Cluster|url|s3\w*|gcs|oss|cosn|azureBlobStorage\w*|hdfs\w*|iceberg\w*|deltaLake\w*|hudi\w*|paimon\w*|remote|remoteSecure|cluster|clusterAllReplicas|mysql|postgresql|sqlite|mongodb|redis|jdbc|odbc|bigquery|elasticsearch|ytsaurus|arrow\w*|prometheusQuery\w*|executable\w*|input|eval|loop|merge|mergeTree\w+|dictionary|dictGet\w*|dictHas|dictIsIn|joinGet\w*|hasColumnInTable|catboostEvaluate|generateSerialID|naiveBayes\w*|sleep\w*|ai[A-Z]\w*)$/i;
+
+// Names the first thing in a statement that reaches outside the target
+// database. Replay runs statements in this process, where file() reads local
+// files and the URL engine opens a connection as soon as it is created.
+export function outside(ast: unknown): string | undefined {
+  // t.a after IN is a column when the statement defines t.
+  const local = new Set<string>();
+  const names = (value: unknown): void => {
+    if (!value || typeof value !== "object") return;
+    const current = node(value);
+    if (current.alias) local.add(text(current.alias));
+    if (current.type === "TableIdentifier") local.add(text(current.name));
+    for (const child of Object.values(value)) names(child);
+  };
+  names(ast);
+  const walk = (value: unknown): string | undefined => {
+    if (!value || typeof value !== "object") return undefined;
+    const current = node(value);
+    const type = text(current.type);
+    const name = text(current.name);
+    for (const key of ["table_function", "as_table_function"])
+      if (current[key])
+        return "table function " + text(node(current[key]).name);
+    for (const key of ["database", "table_database", "as_database"])
+      if (current[key]) return "database " + text(current[key]);
+    if (
+      type === "TableIdentifier" &&
+      (parts(current).length > 1 || name.includes("."))
+    )
+      return "database " + (parts(current)[0] ?? name.split(".")[0]);
+    if (type === "Function") {
+      if (outsideFunctions.test(name)) return "function " + name;
+      const right = children(current.arguments)[1];
+      if (membership.test(name) && right?.type === "Identifier") {
+        const [first, ...rest] = parts(right);
+        if (first && rest.length && !local.has(first))
+          return "database " + first;
+      }
+    }
+    for (const child of Object.values(value)) {
+      const found = walk(child);
+      if (found) return found;
+    }
+    return undefined;
+  };
+  return walk(ast);
+}

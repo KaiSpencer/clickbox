@@ -14,6 +14,7 @@ import {
 } from "./schema.ts";
 import { classify } from "./model.ts";
 import { validateDeployment, viewDefiner } from "./validate.ts";
+import { queryReads } from "./facts.ts";
 import { approval } from "./generate.ts";
 import { load, projectId, type MigrationSteps } from "./source.ts";
 import { MigrationJournal, targetIdentity } from "./journal.ts";
@@ -196,19 +197,6 @@ function matches(expression: string | undefined, value: string) {
     return true;
   }
 }
-function tableNames(node: unknown, names: string[] = []) {
-  if (node && typeof node === "object") {
-    if (
-      "type" in node &&
-      node.type === "TableIdentifier" &&
-      "name" in node &&
-      typeof node.name === "string"
-    )
-      names.push(node.name);
-    for (const child of Object.values(node)) tableNames(child, names);
-  }
-  return names;
-}
 // ClickHouse records no edge for a view, Buffer, Distributed or Merge table.
 // Read the sources from each definition, by name in the object's database.
 export function reads(
@@ -218,8 +206,11 @@ export function reads(
   table: string,
 ) {
   const name = database + "." + table;
+  const read = queryReads(ast);
   if (
-    tableNames(ast).some((n) => (n.includes(".") ? n : home + "." + n) === name)
+    [...read.tables, ...read.members].some(
+      (n) => (n.includes(".") ? n : home + "." + n) === name,
+    )
   )
     return true;
   if (!proxy(ast)) return false;
@@ -250,6 +241,7 @@ export const liveDependencies = Effect.fn("Migration.dependencies")(function* (
   );
   const destinations = new Map<string, string>();
   const targets = new Map<string, string>();
+  const unmanaged: { name: string; home: string; ast: unknown }[] = [];
   for (const step of pending)
     if (
       [
@@ -276,6 +268,7 @@ export const liveDependencies = Effect.fn("Migration.dependencies")(function* (
     );
     if (!destinationView(ast))
       return yield* fault(row.name, "Cannot verify live view dependencies.");
+    unmanaged.push({ name: row.db + "." + row.name, home: row.db, ast });
     for (const dest of ast.targets?.targets ?? [])
       if (
         dest.kind === "To" &&
@@ -334,6 +327,19 @@ export const liveDependencies = Effect.fn("Migration.dependencies")(function* (
         return yield* fault(
           path,
           "Live dependency on " +
+            target +
+            ". Review and remove dependent objects first.",
+        );
+    // The server records only the table that triggers a view. Joined tables
+    // and subqueries appear in its definition alone.
+    const local = views[0]?.local;
+    for (const view of unmanaged)
+      if (local && reads(view.ast, view.home, local, target))
+        return yield* fault(
+          path,
+          "Live dependency from " +
+            view.name +
+            " reads " +
             target +
             ". Review and remove dependent objects first.",
         );

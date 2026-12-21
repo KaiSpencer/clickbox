@@ -1,0 +1,256 @@
+import { Effect } from "effect";
+import { expect, it } from "@effect/vitest";
+import { editorTokens } from "@clickbox/core/lexer";
+import { parseSql } from "@clickbox/core/parser";
+import { reads } from "./deploy.ts";
+import {
+  breaksView,
+  keyColumns,
+  outside,
+  queryReads,
+  trigger,
+} from "./facts.ts";
+import { describe } from "./model.ts";
+
+const select = (sql: string) =>
+  parseSql("CREATE MATERIALIZED VIEW v TO d AS " + sql).pipe(
+    Effect.map((ast) => (ast as unknown as { select: unknown }).select),
+  );
+
+it.effect.each([
+  ["one table", "SELECT id FROM e", ["e"], "e"],
+  ["a join", "SELECT e.id FROM e JOIN u ON u.id = e.id", ["e", "u"], "e"],
+  ["a comma join", "SELECT e.id FROM e, u", ["e", "u"], "e"],
+  [
+    "nested subqueries",
+    "SELECT id FROM (SELECT id FROM (SELECT id FROM e)) AS a LEFT JOIN (SELECT id FROM u) AS b USING id",
+    ["e", "u"],
+    "e",
+  ],
+  [
+    "a subquery in WHERE",
+    "SELECT id FROM e WHERE id IN (SELECT id FROM u)",
+    ["e", "u"],
+    "e",
+  ],
+  [
+    "a scalar WITH",
+    "WITH (SELECT max(id) FROM u) AS m SELECT m FROM e",
+    ["e", "u"],
+    "e",
+  ],
+  [
+    "WITH elements that read each other",
+    "WITH a AS (SELECT id FROM e), b AS (SELECT id FROM a) SELECT id FROM b JOIN u USING id",
+    ["e", "u"],
+    "e",
+  ],
+  [
+    "a WITH name that hides the table it reads",
+    "WITH e AS (SELECT id FROM e) SELECT id FROM e",
+    ["e"],
+    "e",
+  ],
+  [
+    "a name used before WITH defines it",
+    "WITH a AS (SELECT id FROM b), b AS (SELECT id FROM e) SELECT id FROM a",
+    ["b", "e"],
+    "b",
+  ],
+  [
+    "a nested WITH name outside its query",
+    "SELECT id FROM (WITH u AS (SELECT id FROM e) SELECT id FROM u) AS s JOIN u USING id",
+    ["e", "u"],
+    "e",
+  ],
+  [
+    "a WITH shared by a union",
+    "WITH a AS (SELECT id FROM e) SELECT id FROM a UNION ALL SELECT id FROM a UNION ALL SELECT id FROM u",
+    ["e", "u"],
+    "e",
+  ],
+  [
+    "a recursive WITH",
+    "WITH RECURSIVE a AS (SELECT id FROM e UNION ALL SELECT id FROM a) SELECT id FROM a",
+    ["e"],
+    "e",
+  ],
+] as const)("finds every table read by %s", ([, sql, tables, source]) =>
+  Effect.gen(function* () {
+    const query = yield* select(sql);
+    expect([...queryReads(query).tables].sort()).toEqual(tables);
+    expect(trigger(query)).toBe(source);
+  }),
+);
+
+it.effect.each([
+  ["id IN u", ["u"]],
+  ["id IN (u)", ["u"]],
+  ["id NOT IN u", ["u"]],
+  ["id GLOBAL IN u", ["u"]],
+  ["in(id, u)", ["u"]],
+  ["id IN (1, 2)", []],
+  ["id IN a", []],
+] as const)("finds the table in %s", ([condition, members]) =>
+  Effect.gen(function* () {
+    const query = yield* select(
+      "WITH a AS (SELECT id FROM e) SELECT id FROM e WHERE " + condition,
+    );
+    expect([...queryReads(query).members]).toEqual(members);
+  }),
+);
+
+it.effect("collects columns, qualified fields and star selections", () =>
+  Effect.gen(function* () {
+    const { columns, star } = queryReads(
+      yield* select("SELECT e.payload.kind AS k FROM e WHERE n > 1"),
+    );
+    expect([...columns]).toEqual(
+      expect.arrayContaining(["n", "payload", "kind", "payload.kind"]),
+    );
+    expect(star).toBe(false);
+    for (const sql of [
+      "SELECT * FROM e",
+      "SELECT e.* FROM e",
+      "SELECT COLUMNS('a') FROM e",
+      "SELECT id FROM (SELECT * EXCEPT n FROM e)",
+      "SELECT id FROM e NATURAL JOIN u",
+    ])
+      expect(queryReads(yield* select(sql)).star, sql).toBe(true);
+  }),
+);
+
+it.effect("takes keys from key clauses and the engine, not from TTL", () =>
+  Effect.gen(function* () {
+    const ast = yield* parseSql(
+      "CREATE TABLE t (a UInt8) ENGINE = ReplacingMergeTree(ver) PARTITION BY toYYYYMM(day) PRIMARY KEY a ORDER BY (a, cityHash64(b)) SAMPLE BY s TTL expires + INTERVAL 1 DAY DELETE WHERE c = 1 SETTINGS index_granularity = 1024",
+    );
+    expect(
+      [...keyColumns((ast as unknown as { storage: unknown }).storage)].sort(),
+    ).toEqual(["a", "b", "day", "s", "ver"]);
+  }),
+);
+
+it.effect.each([
+  // [query, table, column, breaks]
+  ["SELECT e.id FROM e JOIN u ON u.key = e.id", "u", undefined, true],
+  ["SELECT e.id FROM e JOIN u ON u.key = e.id", "u", "key", true],
+  ["SELECT e.id FROM e JOIN u ON u.key = e.id", "u", "other", false],
+  [
+    "WITH a AS (SELECT id, n FROM u) SELECT id FROM e JOIN a USING id",
+    "u",
+    "n",
+    true,
+  ],
+  [
+    "WITH a AS (SELECT id FROM u) SELECT id FROM e JOIN a USING id",
+    "a",
+    undefined,
+    false,
+  ],
+  ["SELECT id FROM e WHERE id IN (SELECT k FROM u)", "u", "k", true],
+  ["SELECT id FROM e WHERE id IN u", "u", undefined, true],
+  ["SELECT id FROM e WHERE id IN u", "u", "other", true],
+  ["SELECT * FROM e", "e", "other", true],
+  ["SELECT id FROM e", "e", "other", false],
+  ["SELECT id FROM e", "d", undefined, true],
+  ["SELECT id FROM e", "d", "id", true],
+  ["SELECT id FROM e", "d", "other", false],
+  ["SELECT id FROM e", "unrelated", undefined, false],
+] as const)(
+  "decides if %s breaks when %s.%s changes",
+  ([sql, name, column, breaks]) =>
+    Effect.gen(function* () {
+      const facts = {
+        reads: queryReads(yield* select(sql)),
+        destination: "d",
+        writes: new Set(["id"]),
+        implicit: false,
+      };
+      expect(breaksView(facts, name, column)).toBe(breaks);
+      expect(breaksView(facts, name, "added", true)).toBe(sql.endsWith("IN u"));
+    }),
+);
+
+const view = "CREATE MATERIALIZED VIEW v TO d AS SELECT id FROM ";
+const table = (columns: string, engine = "MergeTree ORDER BY id") =>
+  `CREATE TABLE t (${columns}) ENGINE = ${engine}`;
+it.effect.each([
+  [view + "file('/etc/hosts')", "table function file"],
+  [view + "url('http://127.0.0.1/', CSV)", "table function url"],
+  [view + "e JOIN s3('http://127.0.0.1/a') AS s USING id", "table function s3"],
+  [view + "(SELECT id FROM remote('h', d, t))", "table function remote"],
+  [view + "e WHERE id IN url('http://127.0.0.1/')", "function url"],
+  [view + "e WHERE id IN numbers_db.t", "database numbers_db"],
+  [view + "other.e", "database other"],
+  [view + "`other.e`", "database other"],
+  [view + "e WHERE dictGet('d', 'a', id) = 1", "function dictGet"],
+  [view + "e WHERE joinGet('j', 'a', id) = 1", "function joinGet"],
+  [view + "e WHERE sleepEachRow(1) = 0", "function sleepEachRow"],
+  [view + "e WHERE aiClassify('c', 'x', ['a']) = 'a'", "function aiClassify"],
+  [
+    view + "e WHERE hasColumnInTable('h', 'u', 'p', 'd', 't', 'c')",
+    "function hasColumnInTable",
+  ],
+  [
+    "CREATE MATERIALIZED VIEW v TO other.d AS SELECT id FROM e",
+    "database other",
+  ],
+  ["CREATE TABLE other.t (id UInt8) ENGINE = Memory", "database other"],
+  ["CREATE TABLE t AS other.e", "database other"],
+  ["CREATE TABLE t (id UInt8) AS url('http://a/')", "table function url"],
+  [table("id UInt8, a String DEFAULT file('/etc/hosts')"), "function file"],
+  [
+    table("id UInt8, a String MATERIALIZED dictGetString('d', 'a', id)"),
+    "function dictGetString",
+  ],
+  [
+    "ALTER TABLE t ADD COLUMN a String DEFAULT FILE('/etc/hosts')",
+    "function FILE",
+  ],
+] as const)("denies %s", ([sql, found]) =>
+  Effect.gen(function* () {
+    expect(outside(yield* parseSql(sql))).toBe(found);
+  }),
+);
+it.effect.each([
+  view + "e WHERE id IN (SELECT id FROM u)",
+  view + "e AS a WHERE id IN a.tags",
+  view + "e WHERE has(tags, 'file') AND domain(url) = 's3'",
+  "CREATE MATERIALIZED VIEW v TO d AS SELECT url, file, e.input FROM e",
+  table("id UInt8, url String DEFAULT 'url(1)'"),
+])("allows %s", (sql) =>
+  Effect.gen(function* () {
+    expect(outside(yield* parseSql(sql))).toBeUndefined();
+  }),
+);
+
+it.effect("keeps whole DEFAULT expressions apart", () =>
+  Effect.gen(function* () {
+    const defaults = (sql: string) =>
+      editorTokens(sql).pipe(Effect.map((t) => [...describe(t).defaults]));
+    expect(
+      yield* defaults(
+        "CREATE TABLE t (`a` Date DEFAULT toDate(t), `b` Date DEFAULT toDate(id) COMMENT 'x, y', `c` Int8 DEFAULT -5, `d` String DEFAULT 'a, b' CODEC(ZSTD(1)), `e` UInt8 DEFAULT if(id > 1, 2, 3) TTL t + toIntervalDay(1), `f` Array(UInt8) DEFAULT [1, 2]) ENGINE = Memory",
+      ),
+    ).toEqual([
+      ["a", "toDate(t)"],
+      ["b", "toDate(id)"],
+      ["c", "-5"],
+      ["d", "'a, b'"],
+      ["e", "if(id > 1, 2, 3)"],
+      ["f", "[1, 2]"],
+    ]);
+  }),
+);
+
+it.effect("finds a joined table in another object's definition", () =>
+  Effect.gen(function* () {
+    const ast = yield* parseSql(
+      "CREATE MATERIALIZED VIEW other.v TO other.d AS SELECT id FROM other.e JOIN app.users USING id WHERE id IN app.ids",
+    );
+    expect(reads(ast, "other", "app", "users")).toBe(true);
+    expect(reads(ast, "other", "app", "ids")).toBe(true);
+    expect(reads(ast, "other", "app", "e")).toBe(false);
+  }),
+);

@@ -39,9 +39,11 @@ export type Contract = Effect.Success<ReturnType<typeof contract>>;
 type View = {
   name: string;
   source: string;
+  joined?: readonly string[];
   destination: string;
   review: string[];
 };
+const reads = (view: View) => [view.source, ...(view.joined ?? [])];
 // "unsupported" views have no readable source or destination.
 // "undescribed" views have both, but their projection could not be typed.
 type Limitation = { view: string; reason: "unsupported" | "undescribed" };
@@ -101,7 +103,18 @@ export const reviewViews = Effect.fn("Impact.reviewViews")(function* (
               " destination",
           );
       }
-    views.push({ name: table.name, ...edge, review });
+    // Tables read by a join or subquery also affect the destination.
+    const known = new Set(tables.map((t) => t.name));
+    const joined = [...edge.sources, ...edge.members].filter(
+      (name) => name !== edge.source && known.has(name),
+    );
+    views.push({
+      name: table.name,
+      source: edge.source,
+      ...(joined.length ? { joined } : {}),
+      destination: edge.destination,
+      review,
+    });
   }
   return { views, limitations };
 });
@@ -155,7 +168,7 @@ export function compare(base: "history" | "live", before: State, after: State) {
   for (let size = -1; size !== affected.size;) {
     size = affected.size;
     for (const v of edges)
-      if (affected.has(v.source) || affected.has(v.name))
+      if (reads(v).some((t) => affected.has(t)) || affected.has(v.name))
         affected.add(v.destination);
   }
   const views = [
@@ -164,7 +177,7 @@ export function compare(base: "history" | "live", before: State, after: State) {
         .filter(
           (v) =>
             affected.has(v.name) ||
-            affected.has(v.source) ||
+            reads(v).some((t) => affected.has(t)) ||
             affected.has(v.destination),
         )
         .map((v) => v.name),
