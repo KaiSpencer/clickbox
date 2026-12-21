@@ -25,6 +25,7 @@
     "test:packaging": "nub run build:tools && vitest run --project e2e e2e/packaging.e2e.test.ts --reporter=verbose -t \"Packed consumers\"",
     "test:upgrade": "nub run build:tools && vitest run --config e2e/upgrade.config.ts",
     "test:perf": "nub run build:tools && node tests/perf/run.ts --project integration",
+    "test:perf:e2e": "nub run build:tools && node tests/perf/e2e.ts",
     "bench:mapper": "node packages/mapper/test/benchmark.ts",
     "bench:migrations": "nub run build:tools && node tests/perf/migrations.ts",
     "build:tools": "node scripts/build-tools.mjs",
