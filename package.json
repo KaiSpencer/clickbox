@@ -24,6 +24,7 @@
     "test:upgrade": "nub run build:tools && vitest run --config e2e/upgrade.config.ts",
     "test:perf": "nub run build:tools && node tests/perf/run.ts --project integration",
     "bench:mapper": "node packages/mapper/test/benchmark.ts",
+    "bench:migrations": "nub run build:tools && node tests/perf/migrations.ts",
     "build:tools": "node scripts/build-tools.mjs",
     "prepare": "node scripts/build-tools.mjs",
     "bench:memory": "nub run build:tools && node tests/perf/memory.ts",

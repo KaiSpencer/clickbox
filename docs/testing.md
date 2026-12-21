@@ -200,6 +200,56 @@ Save the output paths and compare like-for-like runs with `nub run bench:mapper 
 
 The editor uses an in-memory journal scoped to a disposable database. The direct chDB migration suite and server E2E suite still exercise the durable journal. Regression tests count real session opens and replays, including failure recovery, independently of machine speed.
 
+## Measuring migration commands on large schemas
+
+Run `nub run bench:migrations small`, `medium` or `large`. [schema-gen.ts](../tests/perf/schema-gen.ts) writes a seeded, byte-identical project for the tier. It contains MergeTree and Memory tables with a mix of column types, a materialized view on about a tenth of the tables, a migration history and a matching `schema/` directory. The history creates and seeds every table, then adds, widens, renames and drops columns. Rows stay tiny: three per table. Two further shapes isolate width and history length. `wide` is one table with 2,000 columns, and `add-columns` is one table followed by 5,000 `ADD COLUMN` statements.
+
+| Tier   | Tables (views) | Columns | Statements | DDL replayed | Backfill batches |
+| ------ | -------------- | ------- | ---------- | ------------ | ---------------- |
+| small  | 100 (10)       | 5,000   | 300        | 210          | 100              |
+| medium | 500 (50)       | 25,000  | 2,000      | 1,550        | 1,000            |
+| large  | 2,000 (200)    | 100,000 | 10,000     | 8,200        | 10,000           |
+
+Each command runs in a fresh CLI process with [chdb-probe.ts](../tests/perf/chdb-probe.ts) preloaded. The probe counts embedded chDB sessions and history replays, which are sessions that execute DDL, and records peak RSS. Live commands send their HTTP traffic through a counting proxy in the benchmark process, which records the number of requests and the longest request line. Neither touches product code. Offline commands run first. Live commands then apply the history to an empty database, plan, read status, diff, run a backfill with one-row batches, and plan and apply one destructive follow-up migration. Finally, the benchmark adopts the same schema from a second database. Every command's JSON output is checked, so a wrong result fails the run.
+
+The live part starts the E2E Compose server like the E2E suite and creates two disposable `cb_` databases. Set `CLICKBOX_E2E_URL` to use another disposable server, or pass `--offline` to skip it. To keep the run off a server that other suites share, give it its own Compose project and port:
+
+```sh
+COMPOSE_PROJECT_NAME=clickbox-e2e-bench CLICKBOX_E2E_PORT=18243 nub run bench:migrations medium
+COMPOSE_PROJECT_NAME=clickbox-e2e-bench docker compose -f e2e/compose.yaml down -v
+```
+
+Small and medium take the median of three samples per read-only command, and large takes one. Change this with `--samples N`. `--limit-minutes N` stops one command after N minutes, 20 by default, and records it as failed. `--only "migrate check,plan (applied target)"` measures a subset. It still runs the empty-target plan and apply that live commands need. The JSON goes to `.profiles/migrations-<tier>-*/benchmark.json`. Compare runs with `--baseline <file>` on the same machine and engine versions. There are no timing gates.
+
+### Results
+
+Measured on 2026-12-21 on an Apple M3 Pro (12 cores, 18 GiB, macOS 26.4.1) with Node 26.15.1. The server was ClickHouse 26.8.68.13 in Docker, and the embedded engine was chDB 3.6.0 (engine 26.11.1.1). Times are wall clock per CLI process. Replays count chDB sessions that executed DDL, each a pass over the history or the desired schema. They were the same in every tier.
+
+| Command                                  | Replays | Small | Medium | Large   | Requests (S / M / L)   |
+| ---------------------------------------- | ------- | ----- | ------ | ------- | ---------------------- |
+| `migrate check`                          | 3       | 2.2 s | 13.4 s | 71.7 s  | offline                |
+| `migrate generate --preview`, cold cache | 3       | 1.9 s | 11.5 s | 61.9 s  | offline                |
+| `migrate generate --preview`, warm cache | 1       | 1.1 s | 6.1 s  | 32.0 s  | offline                |
+| `migrate generate --preview`, one change | 2       | 1.4 s | 7.3 s  | 36.6 s  | offline                |
+| `check --offline`                        | 1       | 1.2 s | 7.3 s  | 38.9 s  | offline                |
+| `backfill create`                        | 1       | 0.9 s | 5.3 s  | 28.8 s  | offline                |
+| `migrate plan`, empty target             | 1       | 1.1 s | 6.0 s  | 31.8 s  | 26 / 181 / 877         |
+| `migrate apply`, empty target            | 2       | 6.5 s | 41.3 s | 221.1 s | 1,249 / 8,384 / 42,080 |
+| `migrate plan`, applied target           | 1       | 1.0 s | 5.6 s  | 30.5 s  | 5 / 5 / 5              |
+| `migrate status`                         | 0       | 0.2 s | 0.6 s  | 2.0 s   | 3 / 3 / 3              |
+| `schema diff`                            | 1       | 0.9 s | 5.2 s  | 28.3 s  | 4 / 4 / 4              |
+| `backfill run`                           | 1       | 2.8 s | 19.5 s | 176.3 s | 414 / 4,014 / 40,014   |
+| `migrate plan`, one risky change         | 2       | 1.7 s | 10.5 s | 60.4 s  | 9 / 9 / 9              |
+| `migrate apply`, one risky change        | 3       | 2.3 s | 15.3 s | 87.1 s  | 16 / 16 / 16           |
+| `migrate adopt`                          | 1       | 0.6 s | 2.1 s  | 8.1 s   | 1 / 1 / 1              |
+| `migrate adopt --apply`                  | 0       | 0.3 s | 0.6 s  | 2.0 s   | 7 / 7 / 7              |
+
+Peak RSS was 166 to 274 MiB for small, 178 to 420 MiB for medium and 230 to 664 MiB for large, highest for `migrate check`. The longest request line was 287 bytes, except for the risky change. There, the deployment identity query binds every managed name: 2,095 bytes for small, 9,535 for medium and 37,435 for large.
+
+Every command that replays history costs one full replay per pass, even when nothing is pending. Each pass takes about 3 ms per DDL statement on this machine. Applying costs four requests per statement, and a backfill costs four per batch. A plan with pending column changes on an empty target sends one dependency query per affected table.
+
+The `wide` shape finished every command in under one second. The `add-columns` shape was measured with `--samples 1 --only "migrate check,plan (applied target)"`. There, `migrate check` took 13.7 minutes and the empty-target plan took 6.9 minutes. Apply reached the 20-minute limit. It had run its preflight replay (6.9 minutes) and executed all 5,002 statements on the server (6.8 minutes). It stopped at 4,903 of 5,001 DDL statements of its verification replay. Each `ADD COLUMN` costs time in proportion to the table's current width, both in chDB and on the server. One replay of this history is therefore quadratic in its length.
+
 ## Optional SQL editor tooling
 
 The [SQL protocol test](../tests/integration/sql-lsp.integration.test.ts) launches the CLI over stdio, exercises completion edits and diagnostics, then changes a local migration and verifies the refreshed catalog. A second case holds a local HTTP response open to ensure a warm completion finishes without waiting for remote diagnostics. Both run with the integration suite.
