@@ -26,6 +26,7 @@ const metadata = Schema.decodeUnknownEffect(
       database: Schema.String,
       name: Schema.String,
       engine: Schema.String,
+      uuid: Schema.String,
       create_table_query: Schema.String,
     }),
   ),
@@ -45,7 +46,7 @@ const inspect = Effect.fn("Adopt.inspect")(function* (
 ) {
   const db = yield* Database;
   const rows = yield* metadata(
-    yield* db.rows(`SELECT database, name, engine, create_table_query
+    yield* db.rows(`SELECT database, name, engine, toString(uuid) AS uuid, create_table_query
     FROM system.tables WHERE database = currentDatabase()
     AND database NOT IN ('system', 'information_schema', 'INFORMATION_SCHEMA')
     AND NOT (database = 'clickbox' AND name = 'migrations')
@@ -60,6 +61,20 @@ const inspect = Effect.fn("Adopt.inspect")(function* (
       return yield* reject(
         name,
         "Missing or invisible on this target. Verify the database and metadata privileges.",
+      );
+  for (const row of rows)
+    if (
+      row.engine === "MaterializedView" &&
+      (!selected.length || selected.includes(row.name)) &&
+      rows.some(
+        (inner) =>
+          inner.name === ".inner_id." + row.uuid ||
+          inner.name === ".inner." + row.name,
+      )
+    )
+      return yield* reject(
+        row.name,
+        "Materialized views without an explicit TO table are unsupported. Select supported objects with --table.",
       );
   const unsupported: string[] = [];
   for (const row of rows) {

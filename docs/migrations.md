@@ -221,7 +221,7 @@ Hand-written and generated migrations follow the same admission rules. Both the 
 - **Tables.** Unqualified `Memory`, `MergeTree` and `ReplacingMergeTree` tables. New definitions can use simple identifier or tuple keys and partitioning by `toYYYYMM(date_column)`.
 - **Columns.** Additions, drops and renames. Defaults must be literals: quoted strings for `String`, and in-range decimal integers for the signed and unsigned 8, 16, 32 and 64-bit types. Function defaults and computed columns are not supported.
 - **Integer widening.** Same signedness only, on ordinary non-key MergeTree columns. Keep the default unchanged while widening and change it separately. Use a replacement column and a verified backfill for other conversions.
-- **Views.** Incremental materialized views with a single source and an explicit `TO` destination.
+- **Views.** Incremental materialized views with a single source and an explicit `TO` destination. Adoption keeps `DEFINER` and `SQL SECURITY` exactly as rendered. Review the saved identity and its privileges on each target. Deployment checks named accounts in `system.users` before sending DDL. A hand-written `CURRENT_USER` binds to the deploying account.
 - **Data.** `INSERT … VALUES` with literal rows, for seed data.
 - **Replication.** Offline replay adapts supported `ReplicatedMergeTree` and `ReplicatedReplacingMergeTree` definitions for chDB, which tests the logical SQL only. Deployment rejects replicated engines and distributed DDL. [ClickHouse Cloud](#clickhouse-cloud) is supported because it manages replication for you.
 
