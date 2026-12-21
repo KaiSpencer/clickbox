@@ -26,6 +26,21 @@ import {
 } from "./journal.ts";
 import { plan, rejectedGrant, withoutRejections, type Event } from "./plan.ts";
 
+import {
+  decodeSpec,
+  loadDefinition,
+  planDefinition,
+  type Planned,
+} from "./backfill/planner.ts";
+import { reduceBatches } from "./backfill/progress.ts";
+import { executeBatches, type Options } from "./backfill/executor.ts";
+import { predicate, type Spec } from "./backfill/ranges.ts";
+export {
+  loadDefinition,
+  planDefinition,
+  verified,
+} from "./backfill/planner.ts";
+export { params } from "./backfill/ranges.ts";
 const identifier = Schema.String.check(Schema.isPattern(/^[A-Za-z_]\w*$/));
 const config = Schema.Struct({
   source: identifier,
@@ -102,7 +117,7 @@ export const validateBounds = (
     lower.arguments.children[0].name === upper.arguments.children[0].name
   );
 };
-const readJob = Effect.fn("Backfill.read")(function* (
+export const readJob = Effect.fn("Backfill.read")(function* (
   root: string,
   name: string,
 ) {
@@ -114,8 +129,21 @@ const readJob = Effect.fn("Backfill.read")(function* (
     fs
       .readFileString(resolve(dir, file))
       .pipe(Effect.mapError(() => fault(name, "Missing " + file)));
+  const raw = yield* read("backfill.json");
+  const envelope = yield* Schema.decodeUnknownEffect(
+    Schema.fromJsonString(
+      Schema.Struct({ version: Schema.optional(Schema.Unknown) }),
+    ),
+  )(raw).pipe(Effect.mapError(() => fault(name, "Invalid backfill.json")));
+  if (envelope.version !== undefined)
+    return yield* loadDefinition(
+      name,
+      yield* decodeSpec(raw, name),
+      (yield* read("backfill.sql")).trim(),
+      (yield* read("verify.sql")).trim(),
+    );
   const spec = yield* Schema.decodeUnknownEffect(Schema.fromJsonString(config))(
-    yield* read("backfill.json"),
+    raw,
   ).pipe(Effect.mapError(() => fault(name, "Invalid backfill.json")));
   const { from, to, batchSize, source, destination } = spec;
   if (
@@ -159,9 +187,12 @@ const readJob = Effect.fn("Backfill.read")(function* (
     );
   return { name, spec, sql, verify, revision: hash([spec, sql, verify]) };
 });
-type Job = Effect.Success<ReturnType<typeof readJob>>;
+type Job = Extract<
+  Effect.Success<ReturnType<typeof readJob>>,
+  { revision: string }
+>;
 const fingerprint = Effect.fn("Backfill.fingerprint")(function* (
-  job: Job,
+  job: Job | Planned,
   projected?: Snapshot,
 ) {
   const { source, destination } = job.spec;
@@ -178,6 +209,8 @@ const fingerprint = Effect.fn("Backfill.fingerprint")(function* (
   );
   if (identities.length !== 2)
     return yield* fault(job.name, "Cannot verify table identities.");
+  if ("batches" in job)
+    return [job.revision, hash(identities), hash(objects)].join(":");
   // Positional INSERT depends on every destination column. Keep the
   // entire schema for dynamic projections and quoted identifiers too.
   const queries = job.sql + "\n" + job.verify;
@@ -359,11 +392,21 @@ export const gate = Effect.fn("Backfill.gate")(function* (
     )
       ? yield* reconstruct(steps.slice(0, steps.indexOf(step)), undefined, root)
       : undefined;
-    const status = jobStatus(
-      records,
-      yield* fingerprint(job, projected),
-      count(job),
-    );
+    const prepared =
+      "ast" in job
+        ? yield* planDefinition(
+            job,
+            projected ??
+              (yield* inspectSchema(
+                new Set([job.spec.source, job.spec.destination]),
+              )),
+          )
+        : job;
+    const digest = yield* fingerprint(prepared, projected);
+    const status =
+      "batches" in prepared
+        ? reduceBatches(records, digest, prepared.batches)
+        : jobStatus(records, digest, count(prepared));
     if (status.state !== "verified")
       blocker = {
         path: step.path,
@@ -390,6 +433,7 @@ export const runJob = Effect.fn("Backfill.run")(function* (
   action: string,
   paused: boolean,
   limit?: number,
+  options: Options = {},
 ) {
   const job = yield* readJob(root, name);
   const id = yield* projectId(root);
@@ -403,7 +447,7 @@ export const runJob = Effect.fn("Backfill.run")(function* (
   const migrationEvents = yield* migrations.read;
   const pending = yield* Effect.fromResult(plan(steps, migrationEvents));
   const applied = steps.slice(0, steps.length - pending.length);
-  const { source, destination, requires, from, to, batchSize } = job.spec;
+  const { source, destination, requires } = job.spec;
   if (
     requires &&
     (!applied.some((s) => s.path.startsWith(requires + "/")) ||
@@ -413,13 +457,38 @@ export const runJob = Effect.fn("Backfill.run")(function* (
   for (const table of [source, destination])
     if (!activeTables(applied).has(table))
       return yield* fault(table, "Backfills require managed tables.");
-  const digest = yield* fingerprint(job);
-  const total = count(job);
+
   const history = yield* journal.read;
   const records = eventsFor(history, name);
   const pauseKey = name + ".pause";
   const pauses = history.filter((e) => e.path === pauseKey).length;
   const resumes = history.filter((e) => e.path === name + ".resume").length;
+  if ("ast" in job) {
+    const objects = yield* inspectSchema(new Set([source, destination]));
+    const prepared = yield* planDefinition(job, objects);
+    return yield* executeBatches(prepared, {
+      id,
+      digest: yield* fingerprint(prepared, objects),
+      records,
+      pauses,
+      resumes,
+      action,
+      paused,
+      limit,
+      options,
+      applied,
+      migrationEvents,
+      root,
+    });
+  }
+  if (options.concurrency !== undefined || options.batch !== undefined)
+    return yield* fault(
+      name,
+      "Use a version 2 job for --concurrency or --batch.",
+    );
+  const { from, to, batchSize } = job.spec;
+  const digest = yield* fingerprint(job);
+  const total = count(job);
   const status = jobStatus(records, digest, total);
   const requested = status.state !== "verified" && pauses > resumes;
   if (action === "run" && requested)
@@ -597,22 +666,17 @@ export const scaffoldJob = Effect.fn("Backfill.create")(function* (
   root: string,
   name: string,
   view: string,
-  from: number,
-  to: number,
+  lower: string | number,
+  upper: string | number,
   batchSize: number,
+  strategy?: string,
+  concurrency?: number,
+  unit?: string,
 ) {
-  if (
-    !/^[a-z0-9_]+$/.test(name) ||
-    ![from, to, batchSize].every(Number.isSafeInteger) ||
-    from < 0 ||
-    to <= from ||
-    batchSize <= 0 ||
-    Math.ceil((to - from) / batchSize) > 10000
-  )
-    return yield* fault(
-      name,
-      "Provide a name and a bounded --from, --to, --batch-size range.",
-    );
+  const from = Number(lower),
+    to = Number(upper);
+  if (!/^[a-z0-9_]+$/.test(name) || !view)
+    return yield* fault(name, "Provide a name and managed --view.");
   const history = yield* load(root);
   const definition = history.findLast((s) => s.target === view);
   if (definition?.kind !== "view")
@@ -637,6 +701,9 @@ export const scaffoldJob = Effect.fn("Backfill.create")(function* (
   const key = match?.[1],
     alias = match?.[2];
   const target = snapshot.find((t) => t.name === destination);
+  const columnType = snapshot
+    .find((t) => t.name === source)
+    ?.columns.find(([c]) => c === key)?.[1];
   if (
     !key ||
     !alias ||
@@ -645,17 +712,80 @@ export const scaffoldJob = Effect.fn("Backfill.create")(function* (
     target?.columns.length !== 2 ||
     target.columns[0]?.[0] !== key ||
     target.columns[1]?.[0] !== alias ||
-    !snapshot
-      .find((t) => t.name === source)
-      ?.columns.some(
-        ([c, type]) => c === key && /^UInt(8|16|32|64)$/.test(type),
-      )
+    !columnType
   )
     return yield* fault(
       view,
-      "Automatic backfill requires an unsigned grouping key and count() with matching destination columns.",
+      "Automatic backfill requires an unsigned grouping key and count() with matching destination columns, or a temporal grouping key.",
     );
-  const filter = key + " >= {from:UInt64} AND " + key + " < {to:UInt64}";
+  const numeric = /^UInt(8|16|32|64)$/.test(columnType);
+  const requires = definition.path.split("/")[0]!;
+  let spec: Backfill | Spec;
+  let filter = key + " >= {from:UInt64} AND " + key + " < {to:UInt64}";
+  if (numeric && !strategy && concurrency === undefined && !unit) {
+    if (
+      ![from, to, batchSize].every(Number.isSafeInteger) ||
+      from < 0 ||
+      to <= from ||
+      batchSize <= 0 ||
+      Math.ceil((to - from) / batchSize) > 10000
+    )
+      return yield* fault(
+        name,
+        "Provide a name and a bounded --from, --to, --batch-size range.",
+      );
+    spec = { source, destination, from, to, batchSize, requires };
+  } else {
+    if (
+      !numeric &&
+      !["Date", "DateTime", "DateTime('UTC')"].includes(columnType)
+    )
+      return yield* fault(
+        view,
+        "Automatic backfill requires an unsigned grouping key or a Date or DateTime key.",
+      );
+    if (
+      target.columns[0][1] !== columnType ||
+      target.columns[1][1] !== "UInt64"
+    )
+      return yield* fault(
+        view,
+        "Match the source key type and use a UInt64 count in the destination.",
+      );
+    if (strategy === "partition" && (!Number.isNaN(batchSize) || unit))
+      return yield* fault(
+        name,
+        "Omit --batch-size and --unit for partition batching.",
+      );
+    if (numeric && unit)
+      return yield* fault(name, "Use --unit only for temporal ranges.");
+    spec = yield* decodeSpec(
+      JSON.stringify({
+        version: 2,
+        source,
+        destination,
+        requires,
+        strategy: strategy ?? "range",
+        concurrency,
+        range: numeric
+          ? { column: key, type: "UInt64", from, to }
+          : {
+              column: key,
+              type: columnType === "Date" ? "Date" : "DateTime",
+              from: lower,
+              to: upper,
+            },
+        batchSize:
+          strategy === "partition"
+            ? undefined
+            : numeric
+              ? batchSize
+              : { unit: unit ?? "day", count: batchSize },
+      }),
+      name,
+    );
+    filter = predicate(spec.range);
+  }
   const query =
     "SELECT " +
     key +
@@ -676,7 +806,12 @@ export const scaffoldJob = Effect.fn("Backfill.create")(function* (
     destination +
     " WHERE " +
     filter;
-  const sql = "INSERT INTO " + destination + " " + query;
+  const sql =
+    "INSERT INTO " +
+    destination +
+    ("version" in spec ? " (" + key + ", " + alias + ")" : "") +
+    " " +
+    query;
   const verify =
     "SELECT NOT EXISTS (" +
     query +
@@ -687,14 +822,11 @@ export const scaffoldJob = Effect.fn("Backfill.create")(function* (
     " EXCEPT ALL " +
     query +
     ") AS ok";
-  const spec: Backfill = {
-    source,
-    destination,
-    from,
-    to,
-    batchSize,
-    requires: definition.path.split("/")[0]!,
-  };
+  if ("version" in spec)
+    yield* planDefinition(
+      yield* loadDefinition(name, spec, sql, verify),
+      snapshot,
+    );
   const fs = yield* FileSystem.FileSystem;
   const dir = resolve(root, "..", "backfills", name);
   if (yield* fs.exists(dir)) return yield* fault(name, "Job already exists.");

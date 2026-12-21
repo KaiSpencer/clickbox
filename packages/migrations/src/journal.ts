@@ -98,9 +98,19 @@ function persistent(project?: string, jobs = false) {
         );
     }
     // Cloud replicas may lag behind an acknowledged append. Read the latest.
+    const timing =
+      jobs &&
+      (yield* db.rows(
+        "SELECT 1 FROM system.columns WHERE database={db:String} AND table={table:String} AND name='duration_ms'",
+        { db: journal.split(".")[0]!, table: journal.split(".").at(-1)! },
+      )).length;
     return yield* decodeEvents(
       yield* db.rows(
-        "SELECT COLUMNS('^(path|digest|attempt|phase|table_ids)$') FROM " +
+        "SELECT COLUMNS('^(path|digest|attempt|phase|table_ids)$')" +
+          (timing
+            ? ", ifNull(toString(duration_ms), '0') AS duration_ms"
+            : "") +
+          " FROM " +
           journal +
           (project
             ? " WHERE project = {id:UUID} AND database_name = currentDatabase()"

@@ -65,11 +65,13 @@ function adapter(
       query: string,
       bindings: Record<string, string> = {},
       http?: () => Promise<Record<string, unknown>>,
+      query_id?: string,
     ) {
       const query_params = http ? yield* request("bindings", http) : bindings;
       const response = yield* request("query", (abort_signal) =>
         client.query({
           query,
+          query_id,
           query_params,
           format: "JSONEachRow",
           abort_signal,

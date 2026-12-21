@@ -8,7 +8,7 @@ Deployment and backfills are separate operations. Applying a migration never sta
 > Clickbox cannot stop your writers or detect late arrivals.
 >
 > - Pause ingestion before the view starts receiving rows and keep it paused through verification. The `--ingestion-paused` flag is your assertion that you did.
-> - Use one worker, a stable source and an empty destination reserved for the job.
+> - Run one coordinator per target, with a stable source and an empty destination reserved for the job.
 
 ## Run a bounded backfill
 
@@ -31,7 +31,90 @@ npx clickbox backfill resume totals --ingestion-paused
 
 `create` writes three files to `backfills/totals/`. Review all of them before you run the job. `run --batches 1` processes one batch and stops, `status` shows saved progress and `resume` continues from the next unacknowledged batch.
 
-## Write a job by hand
+## Backfill calendar partitions
+
+For a managed source partitioned by `toYYYYMM(day)` and a view grouped by that same `Date` column, plan a six-month job with two workers.
+
+```sh
+npx clickbox backfill create daily_counts --view daily_counts_mv \
+  --from 2025-01-01 --to 2025-07-01 --strategy partition --concurrency 2
+npx clickbox backfill plan daily_counts
+npx clickbox backfill run daily_counts --ingestion-paused
+npx clickbox backfill status daily_counts --json
+```
+
+The generated `backfill.json` uses version 2. Keep the generated migration prerequisite when adapting it.
+
+```json
+{
+  "version": 2,
+  "source": "events",
+  "destination": "daily_counts",
+  "requires": "20261218120000_create_daily_counts",
+  "range": {
+    "column": "day",
+    "type": "Date",
+    "from": "2025-01-01",
+    "to": "2025-07-01"
+  },
+  "strategy": "partition",
+  "concurrency": 2
+}
+```
+
+```sql
+INSERT INTO daily_counts (day, n)
+SELECT day, count() AS n FROM events
+WHERE day >= {from:Date} AND day < {to:Date}
+GROUP BY day
+```
+
+Every interval includes its lower bound and excludes its upper bound. The planner clips the first and last partitions to your range. Empty months still get a batch and a verification check. The maximum is 10,000 batches.
+
+| Range type | Partition keys on the range column | Fixed range batching |
+| --- | --- | --- |
+| `Date` | Column itself, `toDate`, `toYYYYMMDD`, `toYYYYMM` | Days or calendar months |
+| `DateTime` | `toDate`, `toYYYYMMDD`, `toYYYYMM` on `DateTime('UTC')` | UTC hours or days |
+| `UInt64` | Use range batching | Integer widths over unsigned columns |
+
+For fixed windows use `--strategy range --batch-size 7 --unit day`, or set `"strategy": "range"` and `"batchSize": {"unit":"day","count":7}`. Month windows end on the first day of the next selected month. An integer range uses a numeric `batchSize`. Use nonnegative safe integers and the same UInt64 placeholders as the copy example below.
+
+Use `YYYY-MM-DD` for dates. For timestamps supply whole seconds and an offset, such as `2025-01-01T01:00:00+01:00`. Clickbox normalizes the instant to UTC and binds epoch seconds in both SQL files.
+
+```sql
+WHERE ts >= toDateTime({from:UInt32}, 'UTC')
+  AND ts < toDateTime({to:UInt32}, 'UTC')
+```
+
+Partition plans estimate source rows and compressed and uncompressed bytes from active parts in `system.parts`. A clipped partition contributes its **whole** volume. These estimates describe storage and may differ from actual query reads, memory use and destination size. Missing or inaccessible metadata can leave estimates unavailable. Planning never scans historical application rows.
+
+### Concurrency and progress
+
+Version 2 defaults to one worker. Set `concurrency` from 1 to 8. Parallel jobs must directly copy matching columns including the range key, or group by that key and write its count. Use a Memory or MergeTree destination without downstream dependencies. Keep custom transformations serial. Clickbox checks the actual INSERT and schema.
+
+Use `--concurrency 1` on run or resume to reduce the configured ceiling without editing the job. Each worker can run a query using several ClickHouse threads. Set account quotas, `max_threads` and `max_memory_usage` for the combined workload. Serialize coordinators and migrations externally. There is no distributed lock.
+
+`--batches N` limits new writes across all workers. A pause stops new dispatches and lets active workers finish. Wait for the coordinator to exit before resuming or resolving. Keep ingestion paused even while the job is idle.
+
+`status` lists zero-based batch numbers, bounds, phases and attempt IDs. Version 2 counts verified batches, including out-of-order completions. JSON includes per-phase counts, estimates and recorded worker time when available. Worker time sums concurrent work and excludes idle pauses. ETA uses completed durations and partition rows when available, falling back to batch counts. It is approximate and appears only while work is visible and there is timing evidence.
+
+### Verification and recovery
+
+Version 2 executes `verify.sql` for **each batch** and again for **the full range**. Write a read-only SELECT with both typed parameters returning one row with `ok` equal to true or 1. The generated query compares both directions with `EXCEPT ALL` to catch missing, extra and duplicate results. The fixed expected IDs in the legacy example below are only appropriate for its full-range check.
+
+If verification fails, inspect and correct the data, then resume. Clickbox checks acknowledged batches before dispatching more inserts. A migration prerequisite stays blocked until full-range verification succeeds.
+
+If several INSERT responses were lost, inspect the attempts and resolve each uncertain batch individually. Omit `--batch` only when one is uncertain.
+
+```sh
+npx clickbox backfill resolve daily_counts --batch 3
+npx clickbox backfill resolve daily_counts --batch 4
+npx clickbox backfill resume daily_counts --ingestion-paused
+```
+
+Resolution only acknowledges a proven INSERT. Resume still verifies it. Missing evidence blocks the job.
+
+## Write a legacy integer job by hand
 
 For a copy that is not a managed view, write the three files yourself.
 
@@ -99,4 +182,6 @@ npx clickbox migrate apply
 
 ## Limits
 
-Backfills currently cover a fixed integer range with one worker and paused ingestion. Partition-aware planning, estimates, parallel workers, automatic cutovers and backfilling while ingestion continues are not available yet.
+Existing unversioned integer jobs retain one worker, their original journal and whole-range verification. Finish them with their original files. Do not convert a partially completed job or reuse its destination for another job.
+
+Continuous ingestion, automatic cutovers, arbitrary physical partition IDs, Date32, DateTime64 and local-time calendar boundaries are outside this workflow.
