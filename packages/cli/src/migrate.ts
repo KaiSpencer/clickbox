@@ -321,10 +321,11 @@ const execute = Effect.fn("CLI.execute")(function* (
   if (action === "check") {
     yield* projectId(root);
     const history = yield* load(root);
-    yield* checkDesired(root, history);
+    const checked = yield* checkDesired(root, history);
     const steps = [...(yield* externalSteps(root)), ...history];
     const { local, adaptations } = yield* adaptLocal(steps);
-    yield* AnalysisEngine.pipe(Effect.provide(localAnalysis(local)));
+    if (!checked || adaptations.length)
+      yield* AnalysisEngine.pipe(Effect.provide(localAnalysis(local)));
     return {
       text:
         "Replayed " +

@@ -60,6 +60,8 @@ function persistent(project?: string, jobs = false) {
   const name = Effect.map(JournalName, (value) =>
     jobs ? backfillTable(value) : project ? value : "_clickbox_migrations",
   );
+  // Each persistent journal is scoped to one command and target.
+  let layout: Set<string> | undefined;
   const history = Effect.fn("Journal.read")(function* () {
     const db = yield* Database;
     const journal = yield* name;
@@ -144,20 +146,27 @@ function persistent(project?: string, jobs = false) {
           : base;
         // Keep writing older layouts without requiring ALTER privileges.
         if (duration_ms !== undefined || table_ids) {
-          const columns = yield* db.rows(
-            "SELECT name FROM system.columns WHERE database=" +
-              (journal.includes(".") ? "{db:String}" : "currentDatabase()") +
-              " AND table={table:String} AND name IN ('duration_ms','table_ids')",
-            { db: journal.split(".")[0]!, table: journal.split(".").at(-1)! },
-          );
-          for (const column of columns) {
-            if (!column || typeof column !== "object" || !("name" in column))
-              continue;
-            if (column.name === "duration_ms" && duration_ms !== undefined)
-              row.duration_ms = duration_ms;
-            if (column.name === "table_ids" && table_ids)
-              row.table_ids = table_ids;
+          if (!layout) {
+            const columns = yield* Schema.decodeUnknownEffect(
+              Schema.Array(Schema.Struct({ name: Schema.String })),
+            )(
+              yield* db.rows(
+                "SELECT name FROM system.columns WHERE database=" +
+                  (journal.includes(".")
+                    ? "{db:String}"
+                    : "currentDatabase()") +
+                  " AND table={table:String} AND name IN ('duration_ms','table_ids')",
+                {
+                  db: journal.split(".")[0]!,
+                  table: journal.split(".").at(-1)!,
+                },
+              ),
+            );
+            layout = new Set(columns.map((c) => c.name));
           }
+          if (layout.has("duration_ms") && duration_ms !== undefined)
+            row.duration_ms = duration_ms;
+          if (layout.has("table_ids") && table_ids) row.table_ids = table_ids;
           if (event.phase === "identity" && !row.table_ids)
             return yield* fault(
               journal,

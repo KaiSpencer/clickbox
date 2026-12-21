@@ -1,3 +1,4 @@
+import { replayBatches } from "./replay.ts";
 import { byRevision, type Event } from "./plan.ts";
 import { fault } from "./changes.ts";
 import { Database } from "@clickbox/core";
@@ -77,6 +78,7 @@ export const reconstruct = Effect.fn("Schema.reconstruct")(function* (
   steps: MigrationSteps,
   cacheRoot?: string,
   root = cacheRoot,
+  executeSeeds = false,
 ) {
   const external = root ? yield* externalSteps(root) : [];
   const contracts = new Set(external.map((s) => s.target));
@@ -93,15 +95,21 @@ export const reconstruct = Effect.fn("Schema.reconstruct")(function* (
     const db = yield* Database;
     const fs = yield* FileSystem.FileSystem;
     const ddl = steps.filter((s) => s.kind !== "insert");
+    // A DDL snapshot never proves a seed INSERT will execute.
+    const replay = executeSeeds ? steps : ddl;
     const key = hash([
-      "schema-v2",
+      "schema-v3",
       [...contracts],
       yield* db.rows("SELECT version() AS version"),
       ddl.map((s) => s.sql),
     ]);
     const directory = resolve(cacheRoot ?? ".", "..", ".clickbox", "cache");
     const file = join(directory, key + ".json");
-    if (cacheRoot && (yield* fs.exists(file))) {
+    if (
+      cacheRoot &&
+      replay.length === ddl.length &&
+      (yield* fs.exists(file).pipe(Effect.catch(() => Effect.succeed(false))))
+    ) {
       const cached = yield* Effect.option(
         fs
           .readFileString(file)
@@ -121,7 +129,7 @@ export const reconstruct = Effect.fn("Schema.reconstruct")(function* (
       )
         return cached.value.state;
     }
-    for (const step of ddl)
+    for (const step of replayBatches(replay))
       yield* db
         .command(step.sql)
         .pipe(
@@ -208,7 +216,7 @@ export const drift = Effect.fn("Schema.drift")(function* (
   justApplied: MigrationSteps = [],
   events: readonly Event[] = [],
 ) {
-  const expected = yield* reconstruct(applied, undefined, root);
+  const expected = yield* reconstruct(applied, root);
   if (root) {
     const external = yield* externalSteps(root);
     if (external.length) {
