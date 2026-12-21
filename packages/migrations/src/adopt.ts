@@ -44,6 +44,23 @@ const inspect = Effect.fn("Adopt.inspect")(function* (
   selected: readonly string[],
 ) {
   const db = yield* Database;
+  // SHOW TABLES for the current database covers discovery. Explicit lists
+  // instead require each requested object to be present below.
+  if (!selected.length) {
+    const denied = reject(
+      "adopt",
+      "Cannot verify database-wide SHOW TABLES. Grant SHOW TABLES on this database or select every intended object with --table.",
+    );
+    const grants = yield* db
+      .rows("CHECK GRANT SHOW TABLES ON *")
+      .pipe(Effect.mapError(() => denied));
+    if (
+      !Schema.is(Schema.Tuple([Schema.Struct({ result: Schema.Literal(1) })]))(
+        grants,
+      )
+    )
+      return yield* denied;
+  }
   const rows = yield* metadata(
     yield* db.rows(`SELECT database, name, engine, create_table_query
     FROM system.tables WHERE database = currentDatabase()
