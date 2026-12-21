@@ -1,6 +1,12 @@
 import { Result, Schema } from "effect";
 import { expect, test, prop } from "@effect/vitest";
-import { plan, UnresolvedAttempt, type Event } from "./plan.ts";
+import {
+  correction,
+  pinned,
+  plan,
+  UnresolvedAttempt,
+  type Event,
+} from "./plan.ts";
 
 const step = {
   path: "001/a.sql",
@@ -110,6 +116,17 @@ test("only a complete rejection may be retried and never masks an uncertain atte
     step,
     next,
   ]);
+  const unknown: Event = { ...start, phase: "unknown" };
+  expect(Result.getOrThrow(plan([step], [unknown, failed, start]))).toEqual([
+    step,
+  ]);
+  for (const events of [
+    [unknown, failed],
+    [start, unknown, failed, failed],
+    [start, unknown, failed, success],
+    [start, unknown, { ...failed, digest: "other" }],
+  ])
+    expect(Result.isFailure(plan([step], events))).toBe(true);
   const retry = { ...start, attempt: "retry" };
   expect(Result.isFailure(plan([step], [failed]))).toBe(true);
   expect(Result.isFailure(plan([step], [failed, start, retry]))).toBe(true);
@@ -168,4 +185,16 @@ test("identity acknowledgements follow applied history and cannot complete an at
     [start, success, { ...first, digest: "other" }],
   ])
     expect(Result.isFailure(plan([step], events))).toBe(true);
+});
+
+test("pins a migration's files only once a statement has run", () => {
+  const event = { path: "a#1", digest: "d", attempt: "1" };
+  expect(pinned([{ ...event, phase: "failed" }], "d")).toBe(false);
+  expect(pinned([{ ...event, phase: "succeeded" }], "other")).toBe(false);
+  expect(pinned([{ ...event, phase: "succeeded" }], "d")).toBe(true);
+  expect(pinned([{ ...event, phase: "verified" }], "d")).toBe(true);
+  // An unreadable journal is not proof that nothing ran.
+  expect(correction(false)).toBe("Correct the migration or the target");
+  expect(correction(true)).toMatch(/files cannot change/);
+  expect(correction(undefined)).toMatch(/only if none of its statements ran/);
 });
