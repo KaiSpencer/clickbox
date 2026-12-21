@@ -1,6 +1,7 @@
 import { expect, it } from "@effect/vitest";
 import { classifyMigration } from "@clickbox/core/lexer";
 import { Effect } from "effect";
+import type { MigrationSteps } from "../src/source.ts";
 import { validateDeployment, validateReplay } from "../src/validate.ts";
 
 const table = (columns: string, tail = "ENGINE=MergeTree ORDER BY id") =>
@@ -257,4 +258,39 @@ it.effect.each<readonly [string, string]>([
   Effect.gen(function* () {
     expect(yield* Effect.flip(classifyMigration(sql))).toContain(reason);
   }),
+);
+
+it.live.each([
+  [
+    "CREATE TABLE t (id UInt8)\nENGINE = MySQL('h', 'd', 't', 'u' 'sentinel')",
+    "Syntax error at line 2, column 35. Expected one of: ",
+  ],
+  [
+    "CREATE MATERIALIZED VIEW v TO d AS SELECT id FROM remote('h', d, t, 'u' 'sentinel')",
+    "Syntax error at line 1, column 73. Expected one of: ",
+  ],
+  [
+    "CREATE TABLE t (id UInt8) ENGINE = MergeTree ORDER BY id COMMENT 'é' 'sentinel. Expected one of: sentinel'",
+    "Syntax error at line 1, column 70.",
+  ],
+  [
+    "CREATE TABLE t (id UInt8 ENGINE = URL('http://u:sentinel@h/')",
+    "Syntax error at line 1, column 16. Unmatched parentheses.",
+  ],
+] as const)(
+  "reports a syntax error in %s without quoting it",
+  ([sql, reason]) =>
+    Effect.gen(function* () {
+      const step = { path: "a.sql", digest: "", sql };
+      const steps = [
+        sql.startsWith("CREATE TABLE")
+          ? { ...step, kind: "create", target: "t" }
+          : { ...step, kind: "view", target: "v", destination: "d" },
+      ] as unknown as MigrationSteps;
+      for (const validate of [validateReplay, validateDeployment]) {
+        const error = yield* Effect.flip(validate(steps));
+        expect(error.message).toContain(reason);
+        expect(error.message).not.toContain("sentinel");
+      }
+    }),
 );

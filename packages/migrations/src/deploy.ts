@@ -197,6 +197,8 @@ function matches(expression: string | undefined, value: string) {
     return true;
   }
 }
+const mentions = (sql: string, table: string) =>
+  new RegExp("(^|\\W)" + table + "(\\W|$)").test(sql);
 // ClickHouse records no edge for a view, Buffer, Distributed or Merge table.
 // Read the sources from each definition, by name in the object's database.
 export function reads(
@@ -253,7 +255,12 @@ export const liveDependencies = Effect.fn("Migration.dependencies")(function* (
       ].includes(step.kind)
     )
       targets.set(step.target, step.path);
-  if (!targets.size) return;
+  // IN table compares every column, so views that use it break when the table
+  // gets another one. No other read is affected by an added column.
+  const widened = new Map<string, string>();
+  for (const step of pending)
+    if (step.kind === "addColumn") widened.set(step.target, step.path);
+  if (!targets.size && !widened.size) return;
   const views = yield* viewRows(
     yield* db.rows(
       "SELECT database AS db,currentDatabase() AS local,name,create_table_query AS sql FROM system.tables WHERE engine='MaterializedView'",
@@ -261,11 +268,17 @@ export const liveDependencies = Effect.fn("Migration.dependencies")(function* (
   );
   for (const row of views) {
     if (row.db === row.local && checked.has(row.name)) continue;
-    const ast = yield* parseSql(row.sql).pipe(
-      Effect.mapError(() =>
-        fault(row.name, "Cannot inspect live view dependencies."),
-      ),
-    );
+    const parsed = yield* Effect.option(parseSql(row.sql));
+    // An addition matters only to a view that can name the table.
+    if (
+      parsed._tag === "None" &&
+      !targets.size &&
+      ![...widened.keys()].some((t) => mentions(row.sql, t))
+    )
+      continue;
+    if (parsed._tag === "None")
+      return yield* fault(row.name, "Cannot inspect live view dependencies.");
+    const ast = parsed.value;
     if (!destinationView(ast))
       return yield* fault(row.name, "Cannot verify live view dependencies.");
     unmanaged.push({ name: row.db + "." + row.name, home: row.db, ast });
@@ -277,6 +290,21 @@ export const liveDependencies = Effect.fn("Migration.dependencies")(function* (
       )
         destinations.set(dest.table_name, row.db + "." + row.name);
   }
+  for (const view of unmanaged)
+    for (const name of queryReads(view.ast).members) {
+      const [table, home] = name.split(".").reverse();
+      const path = widened.get(table!);
+      if (path && (home ?? view.home) === views[0]!.local)
+        return yield* fault(
+          path,
+          "Live dependency from " +
+            view.name +
+            " uses IN " +
+            table +
+            ", which fails once the table has another column. Review and remove dependent objects first.",
+        );
+    }
+  if (!targets.size) return;
   const readers = yield* viewRows(
     yield* db.rows(
       "SELECT database AS db,currentDatabase() AS local,name,create_table_query AS sql FROM system.tables WHERE engine IN ('View','Buffer','Distributed','Merge') AND database NOT IN ('system','INFORMATION_SCHEMA','information_schema')",
@@ -288,7 +316,7 @@ export const liveDependencies = Effect.fn("Migration.dependencies")(function* (
       if (
         ast._tag === "Some"
           ? reads(ast.value, row.db, row.local, target)
-          : new RegExp("(^|\\W)" + target + "(\\W|$)").test(row.sql)
+          : mentions(row.sql, target)
       )
         return yield* fault(
           path,

@@ -848,6 +848,16 @@ serverTests("Drift boundaries", (it) => {
         yield* project.command(
           "CREATE MATERIALIZED VIEW feed TO sink AS " + sql,
         );
+        // Only IN depends on the number of columns.
+        const added = yield* project.addMigration(
+          "add",
+          "ALTER TABLE " + table + " ADD COLUMN extra UInt8",
+        );
+        if (table === "events_ids") {
+          const widened = yield* project.refused(["migrate", "plan"]);
+          expect(widened.error).toMatch(/feed uses IN events_ids, which fails/);
+          yield* project.setAside(added);
+        } else yield* project.exec(["migrate", "apply"]);
         yield* project.addMigration("drop", "DROP TABLE " + table);
         const result = yield* project.refused(["migrate", "plan"]);
         expect(result.error).toMatch(

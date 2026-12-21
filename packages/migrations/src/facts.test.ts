@@ -180,8 +180,18 @@ it.effect.each([
   [view + "url('http://127.0.0.1/', CSV)", "table function url"],
   [view + "e JOIN s3('http://127.0.0.1/a') AS s USING id", "table function s3"],
   [view + "(SELECT id FROM remote('h', d, t))", "table function remote"],
-  [view + "e WHERE id IN url('http://127.0.0.1/')", "function url"],
-  [view + "e WHERE id IN numbers_db.t", "database numbers_db"],
+  [view + "e WHERE id IN url('http://127.0.0.1/')", "function url after IN"],
+  [view + "e WHERE id IN numbers_db.t", "qualified name numbers_db.t after IN"],
+  // The server reads the other database here, whatever the output is called.
+  [
+    "CREATE MATERIALIZED VIEW v TO d AS SELECT id AS other FROM e WHERE id IN other.u",
+    "qualified name other.u after IN",
+  ],
+  [view + "e WHERE id IN mssql('h', 'd', 't')", "function mssql after IN"],
+  [view + "e WHERE id IN futureSource('h')", "function futureSource after IN"],
+  [table("id UInt8", "Kafka('h:9092', 't', 'g', 'CSV')"), "ENGINE Kafka"],
+  [table("id UInt8", "Distributed(c, d, t)"), "ENGINE Distributed"],
+  [table("id UInt8", "URL('http://127.0.0.1/', CSV)"), "ENGINE URL"],
   [view + "other.e", "database other"],
   [view + "`other.e`", "database other"],
   [view + "e WHERE dictGet('d', 'a', id) = 1", "function dictGet"],
@@ -215,7 +225,8 @@ it.effect.each([
 );
 it.effect.each([
   view + "e WHERE id IN (SELECT id FROM u)",
-  view + "e AS a WHERE id IN a.tags",
+  view + "e WHERE id IN (1, 2) OR id IN toUInt8(3) OR id IN [4, 5]",
+  table("id UInt8", "AggregatingMergeTree ORDER BY id"),
   view + "e WHERE has(tags, 'file') AND domain(url) = 's3'",
   "CREATE MATERIALIZED VIEW v TO d AS SELECT url, file, e.input FROM e",
   table("id UInt8, url String DEFAULT 'url(1)'"),
@@ -231,7 +242,7 @@ it.effect("keeps whole DEFAULT expressions apart", () =>
       editorTokens(sql).pipe(Effect.map((t) => [...describe(t).defaults]));
     expect(
       yield* defaults(
-        "CREATE TABLE t (`a` Date DEFAULT toDate(t), `b` Date DEFAULT toDate(id) COMMENT 'x, y', `c` Int8 DEFAULT -5, `d` String DEFAULT 'a, b' CODEC(ZSTD(1)), `e` UInt8 DEFAULT if(id > 1, 2, 3) TTL t + toIntervalDay(1), `f` Array(UInt8) DEFAULT [1, 2]) ENGINE = Memory",
+        "CREATE TABLE t (`a` Date DEFAULT toDate(t), `b` Date DEFAULT toDate(id) COMMENT 'x, y', `c` Int8 DEFAULT -5, `d` String DEFAULT 'a, b' CODEC(ZSTD(1)), `e` UInt8 DEFAULT if(id > 1, 2, 3) TTL t + toIntervalDay(1), `f` Array(UInt8) DEFAULT [1, 2], `g` UInt8 DEFAULT id + ttl, `h` UInt8 DEFAULT ttl TTL t, `i` UInt8 DEFAULT NOT comment COMMENT 'c', `j` UInt8 DEFAULT a.1 CODEC(NONE)) ENGINE = Memory",
       ),
     ).toEqual([
       ["a", "toDate(t)"],
@@ -240,6 +251,10 @@ it.effect("keeps whole DEFAULT expressions apart", () =>
       ["d", "'a, b'"],
       ["e", "if(id > 1, 2, 3)"],
       ["f", "[1, 2]"],
+      ["g", "id + ttl"],
+      ["h", "ttl"],
+      ["i", "NOT comment"],
+      ["j", "a.1"],
     ]);
   }),
 );

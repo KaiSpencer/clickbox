@@ -176,51 +176,51 @@ export function breaksView(
 // Functions that read or call something outside the database, or that wait.
 // After IN, some of these are table functions.
 const outsideFunctions =
-  /^(file\w*|filesystem|url\w*Cluster|url|s3\w*|gcs|oss|cosn|azureBlobStorage\w*|hdfs\w*|iceberg\w*|deltaLake\w*|hudi\w*|paimon\w*|remote|remoteSecure|cluster|clusterAllReplicas|mysql|postgresql|sqlite|mongodb|redis|jdbc|odbc|bigquery|elasticsearch|ytsaurus|arrow\w*|prometheusQuery\w*|executable\w*|input|eval|loop|merge|mergeTree\w+|dictionary|dictGet\w*|dictHas|dictIsIn|joinGet\w*|hasColumnInTable|catboostEvaluate|generateSerialID|naiveBayes\w*|sleep\w*|ai[A-Z]\w*)$/i;
+  /^(file\w*|filesystem|url\w*Cluster|url|s3\w*|gcs|oss|cosn|azureBlobStorage\w*|hdfs\w*|iceberg\w*|deltaLake\w*|hudi\w*|paimon\w*|remote|remoteSecure|cluster|clusterAllReplicas|mysql|postgresql|sqlite|mongodb|redis|jdbc|odbc|mssql|oracle|hive\w*|bigquery|elasticsearch|ytsaurus|arrow\w*|prometheusQuery\w*|executable\w*|input|eval|loop|merge|mergeTree\w+|dictionary|dictGet\w*|dictHas|dictIsIn|joinGet\w*|hasColumnInTable|catboostEvaluate|generateSerialID|naiveBayes\w*|sleep\w*|ai[A-Z]\w*)$/i;
+
+// IN also accepts a table function, and servers keep adding them. Allow only
+// functions that build a value there.
+const valueFunctions =
+  /^(tuple|array\w*|map|range|splitBy\w*|extractAll|to[A-Z]\w*|_?cast|materialize|assumeNotNull|identity|coalesce|if|plus|minus|multiply|divide|negate|concat|now\w*|today|yesterday)$/i;
+// Engines that keep their data in this database, or keep none.
+const localEngines =
+  /^(Replacing|Summing|Aggregating|Collapsing|VersionedCollapsing)?MergeTree$|^(Memory|Null)$/;
 
 // Names the first thing in a statement that reaches outside the target
 // database. Replay runs statements in this process, where file() reads local
 // files and the URL engine opens a connection as soon as it is created.
-export function outside(ast: unknown): string | undefined {
-  // t.a after IN is a column when the statement defines t.
-  const local = new Set<string>();
-  const names = (value: unknown): void => {
-    if (!value || typeof value !== "object") return;
-    const current = node(value);
-    if (current.alias) local.add(text(current.alias));
-    if (current.type === "TableIdentifier") local.add(text(current.name));
-    for (const child of Object.values(value)) names(child);
-  };
-  names(ast);
-  const walk = (value: unknown): string | undefined => {
-    if (!value || typeof value !== "object") return undefined;
-    const current = node(value);
-    const type = text(current.type);
-    const name = text(current.name);
-    for (const key of ["table_function", "as_table_function"])
-      if (current[key])
-        return "table function " + text(node(current[key]).name);
-    for (const key of ["database", "table_database", "as_database"])
-      if (current[key]) return "database " + text(current[key]);
-    if (
-      type === "TableIdentifier" &&
-      (parts(current).length > 1 || name.includes("."))
-    )
-      return "database " + (parts(current)[0] ?? name.split(".")[0]);
-    if (type === "Function") {
-      if (outsideFunctions.test(name)) return "function " + name;
-      const right = children(current.arguments)[1];
-      if (membership.test(name) && right?.type === "Identifier") {
-        const [first, ...rest] = parts(right);
-        if (first && rest.length && !local.has(first))
-          return "database " + first;
-      }
+export function outside(value: unknown): string | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  const current = node(value);
+  const type = text(current.type);
+  const name = text(current.name);
+  for (const key of ["table_function", "as_table_function"])
+    if (current[key]) return "table function " + text(node(current[key]).name);
+  for (const key of ["database", "table_database", "as_database"])
+    if (current[key]) return "database " + text(current[key]);
+  if (
+    type === "TableIdentifier" &&
+    (parts(current).length > 1 || name.includes("."))
+  )
+    return "database " + (parts(current)[0] ?? name.split(".")[0]);
+  const engine = text(node(current.engine).name);
+  if (type === "Storage" && engine && !localEngines.test(engine))
+    return "ENGINE " + engine;
+  if (type === "Function") {
+    if (outsideFunctions.test(name)) return "function " + name;
+    const right = children(current.arguments)[1];
+    if (membership.test(name) && right) {
+      // A qualified name is a table in another database unless its first part
+      // is a table alias. An output alias does not count, so allow neither.
+      if (right.type === "Identifier" && parts(right).length > 1)
+        return "qualified name " + text(right.name) + " after IN";
+      if (right.type === "Function" && !valueFunctions.test(text(right.name)))
+        return "function " + text(right.name) + " after IN";
     }
-    for (const child of Object.values(value)) {
-      const found = walk(child);
-      if (found) return found;
-    }
-    return undefined;
-  };
-  return walk(ast);
+  }
+  for (const child of Object.values(value)) {
+    const found = outside(child);
+    if (found) return found;
+  }
+  return undefined;
 }

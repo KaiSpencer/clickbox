@@ -250,14 +250,53 @@ export function viewClauses(
   return String(found);
 }
 
-// The WASM parser reports its own limits in terms of its internals. Returns
-// undefined for an ordinary syntax error.
-export function parserLimit(message: string) {
+// The parser quotes the SQL around an error, which can hold a password from an
+// engine or table function. Say where it stopped, and repeat only text that
+// the parser itself wrote.
+export function syntaxError(
+  sql: string,
+  error: { readonly message: string; readonly start: number },
+  unsupported: string,
+) {
+  const { message, start } = error;
   if (message.startsWith("Stack size too large"))
-    return "The SQL parser ran out of stack. Shorten long operator chains or reduce nested subqueries.";
+    return (
+      unsupported +
+      "The SQL parser ran out of stack. Shorten long operator chains or reduce nested subqueries."
+    );
   if (message.includes("'ASTObjectTypeArgument'"))
-    return "JSON type parameters, such as max_dynamic_paths, are not supported.";
-  if (message.includes("does not support JSON serialization"))
-    return "The SQL parser cannot represent this statement. " + message;
-  return undefined;
+    return (
+      unsupported +
+      "JSON type parameters, such as max_dynamic_paths, are not supported."
+    );
+  if (!message.includes("Syntax error")) {
+    const syntax =
+      /type '(?:AST)?(\w+)' does not support JSON serialization/.exec(message);
+    return (
+      unsupported +
+      "The SQL parser cannot represent this statement" +
+      (syntax ? " (" + syntax[1] + ")" : "") +
+      "."
+    );
+  }
+  const before = Buffer.from(sql).subarray(0, start).toString().split("\n");
+  const position =
+    "line " + before.length + ", column " + (before.at(-1)!.length + 1);
+  const cause =
+    /^([A-Z][a-z -]+ is not closed|Unrecognized token): Syntax error/.exec(
+      message,
+    )?.[1] ??
+    (/Unmatched parentheses: '.' at position \d+ [a-z ]+\.$/.test(message)
+      ? "Unmatched parentheses"
+      : undefined);
+  // The list of expected tokens follows the quoted SQL.
+  const expected = sql.includes("Expected one of")
+    ? undefined
+    : / Expected one of: ([\w ,-]+)$/.exec(message)?.[1];
+  return (
+    "Syntax error at " +
+    position +
+    ". " +
+    (cause ? cause + "." : expected ? "Expected one of: " + expected + "." : "")
+  ).trim();
 }

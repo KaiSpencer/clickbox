@@ -12,7 +12,7 @@ import {
   trigger,
   type ViewFacts,
 } from "./facts.ts";
-import { parserLimit, tableClauses, viewClauses } from "./rejection.ts";
+import { syntaxError, tableClauses, viewClauses } from "./rejection.ts";
 const declaration = Schema.Struct({
   type: Schema.Literal("ColumnDeclaration"),
   name: Schema.String,
@@ -286,10 +286,6 @@ const validate = Effect.fn("Migration.validate")(function* (
     mode === "local"
       ? "Unsupported embedded replay. "
       : "Unsupported deployment SQL. ";
-  const refusedByParser = (message: string) => {
-    const limit = parserLimit(message);
-    return limit ? prefix + limit : message;
-  };
   for (const step of steps) {
     if (!localName(step.target))
       return yield* new InvalidMigration({
@@ -520,7 +516,7 @@ const validate = Effect.fn("Migration.validate")(function* (
         error instanceof SqlSyntaxError
           ? new InvalidMigration({
               path: step.path,
-              reason: refusedByParser(error.message),
+              reason: syntaxError(step.sql, error, prefix),
             })
           : error,
       ),

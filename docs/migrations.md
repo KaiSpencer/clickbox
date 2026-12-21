@@ -232,6 +232,8 @@ Before a statement renames or drops a table, or changes, renames or drops one of
 - materialized views that read from it or write into it, including through a join, subquery, `WITH` or `IN`
 - ordinary views, and `Buffer`, `Merge` and `Distributed` tables, that read it from any database your account can see
 
+Adding a column is checked only against materialized views that use the table directly after `IN`, because those fail once the column count changes.
+
 It stops at the first one it finds and names it. Remove that object, apply the migration, then recreate it. Grant metadata visibility for dependent objects, and review dependencies your account cannot see.
 
 ## Detect and repair drift

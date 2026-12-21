@@ -41,19 +41,26 @@ const afterDefault = new Set([
   "COLLATE",
   "PRIMARY",
 ]);
+// After these a word is an operand, even if it is spelled like a clause.
+const awaitsOperand =
+  /^(AND|OR|NOT|IN|LIKE|ILIKE|BETWEEN|IS|DIV|MOD|GLOBAL|REGEXP|CASE|WHEN|THEN|ELSE|INTERVAL)$/i;
 function expression(tokens: readonly EditorToken[], start: number) {
   let depth = 0,
     value = "";
   for (let i = start; i < tokens.length; i++) {
     const t = tokens[i]!;
+    const previous = tokens[i - 1]!;
     if (!depth && i > start) {
       if (t.text === "," || t.text === ")") break;
-      if (t.word && afterDefault.has(t.text.toUpperCase())) break;
+      const operand = previous.word
+        ? !awaitsOperand.test(previous.text)
+        : previous.number || /^['"`)\]}]/.test(previous.text);
+      if (operand && t.word && afterDefault.has(t.text.toUpperCase())) break;
     }
     if ("([{".includes(t.text)) depth++;
     if (")]}".includes(t.text)) depth--;
     // Keep operators and names apart as the engine wrote them.
-    value += (i > start && t.begin > tokens[i - 1]!.end ? " " : "") + t.text;
+    value += (i > start && t.begin > previous.end ? " " : "") + t.text;
   }
   return value;
 }
