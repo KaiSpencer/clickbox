@@ -20,33 +20,33 @@
 
 Import `.sql` files directly. Clickbox infers parameters and result types without code generation. Rename a column in SQL and TypeScript flags callers that still use the old name.
 
-[Try typed queries ↗](https://clickbox.dev/playground/?demo=queries) · [Set up typed imports](https://clickbox.dev/docs/#imports)
+[Try typed queries ↗](https://clickbox.dev/playground/?demo=queries) · [Set up typed imports](https://clickbox.dev/docs/imports)
 
 ### SQL schemas and migrations
 
 Define your schema in native ClickHouse SQL. Adopt an existing database, generate migrations and preview changes before applying them.
 
-[Try a migration ↗](https://clickbox.dev/playground/?demo=migrations) · [Preview schema impact ↗](https://clickbox.dev/playground/?demo=impact) · [Read the migration guide](https://clickbox.dev/docs/#migrations)
+[Try a migration ↗](https://clickbox.dev/playground/?demo=migrations) · [Preview schema impact ↗](https://clickbox.dev/playground/?demo=impact) · [Read the migration guide](https://clickbox.dev/docs/migrations)
 
 ### Materialized views and backfills
 
 Backfill historical rows in batches, resume interrupted jobs and verify the results before your next migration.
 
-[Try a backfill ↗](https://clickbox.dev/playground/?demo=backfills) · [Read the backfill guide](https://clickbox.dev/docs/#backfills)
+[Try a backfill ↗](https://clickbox.dev/playground/?demo=backfills) · [Read the backfill guide](https://clickbox.dev/docs/backfills)
 
 ### Compare query performance
 
 Run `npx clickbox bench init --github` to scaffold a workload and PR workflow. Edit the generated fixtures, then run `npx clickbox bench --compare main` to compare results, latency, reads and memory in a disposable ClickHouse server.
 
-[Benchmark guide](docs/cli.md#bench) · [Nine example benchmarks](e2e/benchmarks/examples.bench.ts)
+[Benchmark guide](https://clickbox.dev/docs/benchmarks) · [Nine example benchmarks](e2e/benchmarks/examples.bench.ts)
 
 ### Also included
 
-- [ClickHouse type mappings](https://clickbox.dev/docs/#types) that preserve Decimal and DateTime64 precision
-- [Type-safe bulk inserts](https://clickbox.dev/docs/#inserts)
-- [Offline query checks with embedded chDB](https://clickbox.dev/docs/#checks)
-- [VS Code extension and SQL language server](https://clickbox.dev/docs/#editor)
-- [Promise and Effect clients](https://clickbox.dev/docs/#clients)
+- [ClickHouse type mappings](https://clickbox.dev/docs/types) that preserve Decimal and DateTime64 precision
+- [Type-safe bulk inserts](https://clickbox.dev/docs/inserts)
+- [Offline query checks with embedded chDB](https://clickbox.dev/docs/checks)
+- [VS Code extension and SQL language server](https://clickbox.dev/docs/editor)
+- [Promise and Effect clients](https://clickbox.dev/docs/clients)
 
 ## Getting started
 
@@ -57,7 +57,7 @@ npm install clickbox @clickhouse/client@1.26.0
 npm install -D clickbox-cli tsrs@7.1.0 @types/node@24
 ```
 
-[Configure TypeScript and import your first query](https://clickbox.dev/docs/#imports) or [check queries against an existing database](https://clickbox.dev/docs/#getting-started).
+[Configure TypeScript and import your first query](https://clickbox.dev/docs/imports) or [check queries against an existing database](https://clickbox.dev/docs/getting-started).
 
 <!-- server-range -->
 

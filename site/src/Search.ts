@@ -6,7 +6,7 @@ import { Schema, Effect } from "effect";
 type Entry = {
   label: string;
   page: string;
-  hash: string;
+  href: string;
   text: string;
   navTitle: string;
 };
@@ -27,37 +27,10 @@ export function matches(index: Entry[], input: string) {
     : index;
 }
 
-function headings() {
-  return Array.from(
-    document.querySelectorAll<HTMLElement>("article :is(h1,h2,h3)"),
-    (h) => {
-      const page = h.closest("article")!;
-      const top = h.matches("h1");
-      const navTitle = top
-        ? document
-            .querySelector(`nav a[href="#${page.id}"]`)
-            ?.textContent.trim()
-        : "";
-      let text = h.textContent;
-      for (
-        let n = h.nextElementSibling;
-        n && !n.matches("h1,h2,h3");
-        n = n.nextElementSibling
-      )
-        text += " " + n.textContent;
-      return {
-        label: h.textContent,
-        page: top ? "" : page.querySelector("h1")!.textContent,
-        hash: top ? page.id : h.id,
-        text: text.toLowerCase(),
-        navTitle: navTitle?.toLowerCase() ?? "",
-      };
-    },
-  );
-}
-
 export async function startSearch(container: HTMLElement) {
-  const index = headings();
+  const response = await fetch("/docs-search.json");
+  if (!response.ok) throw Error("Search unavailable");
+  const index: Entry[] = await response.json();
   const Message = UiSchema.TaggedEnum({
     ChangedQuery: { query: Schema.String },
   });
@@ -81,9 +54,9 @@ export async function startSearch(container: HTMLElement) {
           .attr("id", "hits")
           .children(
             ...(entries.length
-              ? entries.map(({ hash, label, page }) =>
+              ? entries.map(({ href, label, page }) =>
                   h.a
-                    .attr("href", "#" + hash)
+                    .attr("href", href)
                     .children(label, page ? h.small(page) : ""),
                 )
               : ["No matches. Try “offline” or “imports”."]),

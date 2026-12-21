@@ -10,10 +10,14 @@ import {
 import { Html, HtmlHead, HtmlSubscription } from "@effect/ui/html";
 import { Effect, Schema, Stream } from "effect";
 import { Screens } from "./Pages.ts";
+import { guideIds, guides } from "./guides.ts";
 
 export const Routes = Route.union({
   Home: Route.make("/"),
   Docs: Route.make("/docs"),
+  Guide: Route.make("/docs/:id", {
+    params: { id: Schema.Literals(guideIds) },
+  }),
   Playground: Route.make("/playground", {
     search: {
       source: Schema.optional(Schema.String),
@@ -49,7 +53,21 @@ const pages = {
 const current = { route: Routes, hash: Schema.String };
 const Screen = Schema.Literals(["Home", "Docs", "Playground"]);
 const screenOf = (route: typeof Routes.Type) =>
-  route._tag === "Index" ? "Home" : route._tag;
+  route._tag === "Index"
+    ? "Home"
+    : route._tag === "Guide"
+      ? "Docs"
+      : route._tag;
+
+function pageOf(route: typeof Routes.Type) {
+  if (route._tag !== "Guide") return pages[route._tag];
+  const guide = guides.find(({ id }) => id === route.params.id)!;
+  return {
+    path: "/docs/" + guide.id,
+    title: guide.title + " · Clickbox docs",
+    description: guide.description,
+  };
+}
 const Action = Schema.Literals([
   "search",
   "run",
@@ -152,7 +170,7 @@ export const App = Html.component({
     ];
   },
   head: ({ model }) => {
-    const { path, title, description } = pages[model.route._tag];
+    const { path, title, description } = pageOf(model.route);
     const url = "https://clickbox.dev" + path;
     return [
       HtmlHead.lang("en"),
@@ -170,7 +188,7 @@ export const App = Html.component({
     const screen = screenOf(model.route);
     const props = { hash: model.hash, search: Routes.print(model.route) };
     const fallback = () =>
-      h.a.attr("href", pages[screen].path).children("Reload page");
+      h.a.attr("href", pageOf(model.route).path).children("Reload page");
     return h.div
       .onMount(Load({ screen }))
       .children(

@@ -11,14 +11,19 @@ Read these guides on the [documentation site](https://clickbox.dev/docs/), which
 | [Promise and Effect clients](clients.md) | Running queries, streaming, cancellation and errors |
 | [Inserts](inserts.md) | Single-row and bulk inserts |
 | [Query checks](checks.md) | Offline, live and desired-schema checks, and CI |
-| [Migrations](migrations.md) | Writing, generating, adopting and applying migrations |
-| [Backfills](backfills.md) | Resumable, verified backfills for materialized views |
-| [Testing](testing.md) | Test materialized views with Promise or Effect |
 | [Editor support](editor.md) | TypeScript navigation and the SQL language server |
-| [ClickHouse types](types.md) | How each SQL type maps to TypeScript |
-| [Native SQL analysis](native-sql.md) | What the analyzer supports and how to tune it |
+| [Migrations](migrations.md) | Writing, generating and applying migrations |
+| [Existing databases](existing-database.md) | Adopting a database, and tables you do not manage |
+| [Backfills](backfills.md) | Filling materialized views with historical rows |
+| [Schema drift](drift.md) | Finding and fixing changes made outside migrations |
+| [Recovery](recovery.md) | Failed migrations and long-running statements |
+| [Testing](testing.md) | Test materialized views with Promise or Effect |
+| [Benchmarks](benchmarks.md) | Compare query performance between revisions |
 | [CLI reference](cli.md) | Every command, option and exit code |
 | [Configuration](configuration.md) | Environment variables and config files |
+| [ClickHouse types](types.md) | How each SQL type maps to TypeScript |
+| [Native SQL analysis](native-sql.md) | What the analyzer supports and how to tune it |
+| [Migration reference](migration-reference.md) | Supported SQL, ClickHouse Cloud and the journal |
 
 Every file in this directory is published to the site, so write it for someone installing Clickbox from npm. The site build rejects repository-only commands in these pages.
 

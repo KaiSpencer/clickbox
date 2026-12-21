@@ -59,6 +59,8 @@ npx clickbox init --dry-run
 npx clickbox init
 ```
 
+A content mapper is a small program that TypeScript 7.1 runs to turn another file type into types. Clickbox provides one for `.sql` files.
+
 `init` only edits `tsconfig.json`, or creates one if the package has none. It adds this entry and leaves an existing `include` list alone.
 
 ```json

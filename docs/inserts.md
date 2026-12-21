@@ -103,7 +103,9 @@ Clickbox validates and buffers the entire batch before sending it, so size batch
 
 The first non-empty batch on each client runs `DESCRIBE` on the target table, so the account needs permission for that. Concurrent calls share the lookup. Later calls reuse the prepared encoder and send a single `INSERT` with a binary body.
 
-Each body carries column names and types, so the server rejects a batch encoded for a schema that has since changed. A rejection evicts the cached encoder, and the next call describes the table again without replaying the failed batch. After a schema change you can also call `insertEvents.invalidate(client)` to prepare again on the next batch. This compares the live table with the cached encoder. It cannot detect every difference from your development schema, such as a changed default expression.
+Each body carries column names and types, so the server rejects a batch encoded for a schema that has since changed. After a rejection, the next call looks up the table again. It does not resend the failed batch.
+
+After a schema change you can also call `insertEvents.invalidate(client)` to look the table up again on the next batch. It cannot detect every difference from your development schema, such as a changed default expression.
 
 > [!WARNING]
 > Clickbox never retries a write. After a batch is dispatched, a cancellation, server error or lost acknowledgement can leave some or all rows written. Check the target before replaying an uncertain batch.
