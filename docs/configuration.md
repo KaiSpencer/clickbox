@@ -19,6 +19,7 @@ The variable means different things to different tools, so that a development sh
 
 | Tool | Behaviour |
 | --- | --- |
+| `clickbox bench` | Ignores the URL and starts a local Docker container |
 | `clickbox check` | Uses it only for live analysis: `--live`, `--source live`, `--compare live` or a mapper `source` of `live`. Offline is the default. |
 | `clickbox migrate`, `schema`, `backfill` | Commands that read or write the target require it. `migrate check`, `create` and `generate` work offline. |
 | Mapper and language server | Use live analysis when the variable is set and no `source` option is configured |
@@ -63,12 +64,21 @@ import { defineConfig } from "clickbox";
 export default defineConfig({
   migrations: "db/migrations",
   journal: "ops.migrations",
+  benchmarks: {
+    directory: "benchmarks",
+    iterations: 10,
+    warmup: 2,
+    thresholds: { duration: "25%", memory: "25%", rowsRead: "25%" },
+    failOnRegression: false,
+    failOnChange: false,
+  },
 });
 ```
 
 | Option | Default | Purpose |
 | --- | --- | --- |
 | `migrations` | `migrations` | Migrations directory, relative to the config file. `schema/`, `external/` and `backfills/` are its siblings, so do not name the migrations directory `schema` if you keep saved definitions. |
+| `benchmarks` | Defaults shown above | [Benchmark](cli.md#bench) directory, paired iterations (4–1,000), warmups (1–100), thresholds and CI enforcement |
 | `journal` | `clickbox.migrations` | Journal table as `database.table`. Create a custom journal database yourself first. The default database is created on first use. |
 
 The file is trusted code that the CLI imports, so use it only in projects you trust. It needs a Node.js version that can import TypeScript, which Node.js 24 does. If you set `migrations` here, set the same path in the mapper's `options.migrations` so the CLI and the editor agree.
