@@ -46,7 +46,16 @@ export const run = Effect.fn("Fixture.run")(function* (
 ) {
   const result = yield* Effect.result(execute(command, url, cwd));
   if (result._tag === "Failure") {
-    if (!failure) return yield* Effect.fail(result.failure);
+    if (!failure) {
+      // execFile omits stdout from the error message. The CLI writes its
+      // structured diagnostics there, even when it exits unsuccessfully.
+      if (command[1] === cli && command.includes("--json")) {
+        const line = result.failure.stdout?.trim();
+        if (line?.startsWith('{"error":'))
+          return yield* Effect.fail(new Error(line, { cause: result.failure }));
+      }
+      return yield* Effect.fail(result.failure);
+    }
     const output =
       (result.failure.stdout ?? "") + (result.failure.stderr ?? "");
     for (const pattern of failure instanceof RegExp ? [failure] : failure) {

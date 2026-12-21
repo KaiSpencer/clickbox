@@ -21,14 +21,12 @@ serverTests("migration safety", (it) => {
     "blocks a pending change while a view, Buffer or Merge table reads its target",
     () =>
       Effect.gen(function* () {
-        const { exec, command, rows, ddl } = yield* emptyProject;
+        const { exec, command, database: db, ddl } = yield* emptyProject;
         yield* ddl(", label String");
         yield* exec(["migrate", "generate", "initial"]);
         yield* exec(["migrate", "apply"]);
         yield* ddl("");
         yield* exec(["migrate", "generate", "remove", "--allow-destructive"]);
-        const [current] = yield* rows("SELECT currentDatabase() AS db");
-        const db = String(Object.values(current ?? {})[0]);
         const other = "cb_reader_" + crypto.randomUUID().replaceAll("-", "");
         yield* Effect.acquireRelease(command("CREATE DATABASE " + other), () =>
           Effect.ignore(command("DROP DATABASE " + other + " SYNC")),
@@ -42,6 +40,8 @@ serverTests("migration safety", (it) => {
           `CREATE VIEW ${other}.unrelated AS SELECT id FROM ${db}.events_archive`,
         );
         const { confirmation } = yield* exec(["migrate", "plan"]);
+        // A dynamic database can match events in any parallel test. Scope
+        // both readers to this database while they block plan and apply.
         const buffer = "16, 10, 100, 10000, 1000000, 10000000, 100000000";
         for (const [name, sql] of [
           ["reader", "CREATE VIEW reader AS SELECT id FROM events"],
@@ -51,11 +51,11 @@ serverTests("migration safety", (it) => {
           ],
           [
             "buffered",
-            `CREATE TABLE buffered (id UInt32, label String) ENGINE=Buffer(currentDatabase(), events, ${buffer})`,
+            `CREATE TABLE buffered (id UInt32, label String) ENGINE=Buffer('${db}', 'events', ${buffer})`,
           ],
           [
             "merged",
-            "CREATE TABLE merged (id UInt32) ENGINE=Merge(currentDatabase(), '^events$')",
+            `CREATE TABLE merged (id UInt32) ENGINE=Merge('${db}', '^events$')`,
           ],
         ] as const) {
           yield* command(sql);
