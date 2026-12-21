@@ -251,7 +251,12 @@ export const changes = Effect.fn("Schema.changes")(function* (
         edits.push("ALTER TABLE " + name + " DROP COLUMN " + c + ";");
       }
     }
-    for (const [c, type] of added) {
+    const lastExisting = next.columns.findLastIndex(([c]) => !added.has(c));
+    for (const [index, [c, type]] of next.columns.entries()) {
+      if (!added.has(c)) continue;
+      const anchor = next.columns[index - 1]?.[0];
+      if (anchor && !identifier.test(anchor))
+        return yield* fault(name, "Unsupported column identifier.");
       if (!identifier.test(c))
         return yield* fault(name, "Unsupported column identifier.");
       const value = desired.defaults.get(c);
@@ -267,6 +272,7 @@ export const changes = Effect.fn("Schema.changes")(function* (
           " " +
           type +
           (value === undefined ? "" : " DEFAULT " + value) +
+          (index > lastExisting ? "" : anchor ? " AFTER " + anchor : " FIRST") +
           ";",
       );
     }

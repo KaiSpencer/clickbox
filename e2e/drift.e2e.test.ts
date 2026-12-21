@@ -169,11 +169,7 @@ const cases: readonly Case[] = [
       },
     ],
     accept: { args: ["--allow-destructive"], risks: /events\.n: stored/ },
-    // Gap: restore only appends columns, so a non-final column cannot return to
-    // its recorded position and restore refuses with a generic reason.
-    restore: {
-      refused: /^events: Cannot reproduce the desired schema exactly/,
-    },
+    restore: { args: [] },
   },
   {
     name: "a column's type changed",
@@ -384,13 +380,8 @@ const cases: readonly Case[] = [
         after: "merge_with_ttl_timeout = 3600",
       },
     ],
-    // Gap: a settings change is reported as a rebuild, and restore cannot
-    // read a live definition with settings outside the supported subset.
-    accept: {
-      refused: /^events: rebuild_required: /,
-      code: "rebuild_required",
-    },
-    restore: { refused: /^events: Unsupported migration settings or cluster$/ },
+    accept: { refused: /^events: Unsupported table settings/ },
+    restore: { args: [] },
   },
   {
     name: "a TTL added",
@@ -511,11 +502,9 @@ const cases: readonly Case[] = [
       args: ["--preserve-history", "--allow-destructive"],
       refused: /^counts: Unsupported embedded replay\./,
     },
-    // Gap: restore parses the drifted live view before replacing it, so a live
-    // query outside the subset blocks repair to a supported recorded query.
     restore: {
       args: ["--preserve-history", "--allow-destructive"],
-      refused: /^counts: Unsupported embedded replay\./,
+      risks: /paused ingestion/,
     },
   },
 ];
@@ -560,6 +549,31 @@ const refusal = Effect.fn("Drift.refusal")(function* (
 });
 
 serverTests("Drift kinds", (it) => {
+  it.effect("restores consecutive leading columns with their defaults", () =>
+    Effect.gen(function* () {
+      const project = yield* emptyProject;
+      yield* project.addMigration(
+        "initial",
+        "CREATE TABLE leading (a UInt32, b String DEFAULT 'hello', id UInt32) ENGINE=MergeTree ORDER BY id",
+      );
+      yield* project.exec(["migrate", "apply"]);
+      yield* project.command(
+        "ALTER TABLE leading DROP COLUMN a, DROP COLUMN b",
+      );
+      const preview = yield* project.exec(["schema", "restore"]);
+      expect(preview.sql).toEqual([
+        "ALTER TABLE leading ADD COLUMN a UInt32 FIRST;",
+        "ALTER TABLE leading ADD COLUMN b String DEFAULT 'hello' AFTER a;",
+      ]);
+      yield* project.exec([
+        "schema",
+        "restore",
+        "--confirm",
+        preview.confirmation,
+      ]);
+      yield* project.exec(["schema", "diff"]);
+    }),
+  );
   for (const c of cases) {
     it.effect(c.name + ": diff names it, apply is blocked, accept", () =>
       Effect.gen(function* () {
