@@ -10,6 +10,7 @@ The central contract is that a developer can type check native SQL without a ser
 | `nub run test:integration` | WASM, lexer, chDB, compiler, language server, Oxlint and Rolldown bundle | None external |
 | `nub run test` | All three suites | Disposable ClickHouse Server |
 | `nub run test:e2e` | Cross-engine parity and public workflows through the official HTTP client | Disposable ClickHouse Server |
+| `nub run test:upgrade` | Upgrade ClickHouse 26.3 to 26.8 under a live project | Docker with Compose |
 | `nub run check` | All five checks below | npm or a warm cache |
 | `nub run check:types` | Workspace TypeScript types | None |
 | `nub run check:sql` | Offline SQL validation and consumer types | Mapper uses embedded chDB unless `CLICKBOX_URL` is set |
@@ -30,6 +31,16 @@ Every checkout of this repository shares one Compose container on port 18123. To
 SharedMergeTree only exists on ClickHouse Cloud. Unit and integration tests feed the Cloud metadata that ClickHouse documents through the same normalisation and compare it with chDB replay. To check a real service, run the migration and backfill E2E files against a disposable single-replica Cloud service as described in [ClickHouse Cloud](migrations.md#clickhouse-cloud). The other E2E files expect the Compose accounts, a local proxy or server-only fixtures.
 
 E2E files share one ClickHouse server and run in up to four forks by default. Each live test creates its own database. Keep dependent CLI steps in the same test. To diagnose concurrency issues, run `CLICKBOX_TEST_WORKERS=1 nub run test:e2e`. The same variable controls integration workers.
+
+## Oldest supported server
+
+CI also runs the E2E suite on ClickHouse 26.3, the oldest supported server. It starts the same Compose service with `CLICKBOX_E2E_IMAGE` set to the pinned 26.3 image. Every E2E file runs there unless the job excludes it. It excludes the [compatibility pair](../e2e/compatibility.e2e.test.ts), which pins the 26.8 server, and the packaging file, which the packages job runs. To reproduce it, set `CLICKBOX_E2E_IMAGE` to the image in the `e2e-oldest` job and run the same command.
+
+## Server upgrade
+
+The [upgrade test](../e2e/server-upgrade.test.ts) starts the `clickhouse-upgrade` Compose service on its pinned 26.3 image. Through the CLI it applies migrations including a view, adopts a second database, pauses one backfill after its first batch, verifies another and takes an approval token for a pending destructive migration. It then restarts the service on the main service's 26.8 image with the same data volume. Afterwards it expects identical status, rendered definitions and data, no drift, a valid adoption and the same approval token. The paused backfill must resume to exactly the expected rows.
+
+Run it with `nub run test:upgrade`. It needs Docker with Compose and port 18124. Set `CLICKBOX_E2E_UPGRADE_PORT` to use another port. The test owns its container and volume and removes both afterwards, including after a failure. It never touches the main service. The ordinary E2E run leaves it out because it restarts a server. CI runs it in the 26.3 job.
 
 ## Running the example
 
@@ -114,7 +125,7 @@ Using [Effect](../e2e/consumer.ts)? Make the same call with `yield* db.execute(i
 
 ## Reproducing CI
 
-Full PR runs check types, SQL, lint and formatting alongside tests, native SQL, ClickHouse E2E and package smoke tests. See [which checks run](releasing.md#which-checks-run) for release notes and generated version PRs.
+Full PR runs check types, SQL, lint and formatting alongside tests, ClickHouse E2E on 26.8 and 26.3, the server upgrade and package smoke tests. See [which checks run](releasing.md#which-checks-run) for release notes and generated version PRs.
 
 To reproduce a failed step, use Node 24 with `CLICKBOX_URL` and `CLICKBOX_E2E_URL` unset. Run `nub install --frozen-lockfile`, then run the command shown in the failed step. CI uses Ubuntu ARM64 because the Linux x64 chDB binary exceeds Nub 0.11.4’s 512 MiB extraction limit.
 
@@ -252,7 +263,7 @@ node_modules/.bin/vitest run --project e2e e2e/native
 CLICKBOX_PROPERTY_SEED=42 CLICKBOX_PROPERTY_RUNS=256 node_modules/.bin/vitest run e2e/native-properties.e2e.test.ts
 ```
 
-Every full [PR CI run](../.github/workflows/ci.yml) requires the native suite on ClickHouse 26.3 in a separate job and on 26.8 in the regular E2E job. Both use 256 trials per property and the same CI run number as the seed. Reruns preserve that seed. Local runs default to 32 trials with seed 20261219. To replay a failure use its seed and run count. Reduce the shrunk counterexample to a new permanent case and verify it fails before changing the implementation.
+Every full [PR CI run](../.github/workflows/ci.yml) requires the native suite on ClickHouse 26.3 and 26.8, as part of the E2E suite. Both use 256 trials per property and the same CI run number as the seed. Reruns preserve that seed. Local runs default to 32 trials with seed 20261219. To replay a failure use its seed and run count. Reduce the shrunk counterexample to a new permanent case and verify it fails before changing the implementation.
 
 1. Add a block to a [workload file](../e2e/native/workloads) with a unique header such as `-- case session-duration ordered`. Use `unordered` for a multiset and `ties c` to enforce the sequence of the sort column c while permitting equal-key permutations. Prefer a total order. For LIMIT queries keep seeds small enough to avoid ties straddling the cutoff. SQL may span multiple lines and blank lines. For important seed semantics add a [literal example](../e2e/native/expected.ts) to cross-check the native response.
 2. Add independent [column expectations](../e2e/native/columns.json) and [parameter types and values](../e2e/native/bindings.ts). A separate native value handles differences in driver input formats. Review any new type against the intended JS representation. Add explicit expected rows for lossy JSON formats such as non-UTF-8 binary. Never regenerate expectations to clear a failure.

@@ -26,6 +26,31 @@ services:
       interval: 2s
       timeout: 3s
       retries: 40
+  # Only the server upgrade test starts this service. See docs/testing.md.
+  clickhouse-upgrade:
+    profiles: [upgrade]
+    image: ${CLICKBOX_E2E_UPGRADE_IMAGE:-clickhouse/clickhouse-server:26.3@sha256:d7081fb8a7aac97313b678696f5b88eb3a7f598c7520297992ac2eced6726577}
+    environment:
+      CLICKHOUSE_PASSWORD: clickbox
+    volumes:
+      - clickbox-upgrade:/var/lib/clickhouse
+    ports:
+      - "127.0.0.1:${CLICKBOX_E2E_UPGRADE_PORT:-18124}:8123"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "clickhouse-client",
+          "--password",
+          "clickbox",
+          "--query",
+          "SELECT 1",
+        ]
+      interval: 2s
+      timeout: 3s
+      retries: 40
+volumes:
+  clickbox-upgrade:
 configs:
   clickbox-reader:
     content: |

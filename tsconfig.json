@@ -22,6 +22,8 @@
     "e2e/without-effect.ts",
     "e2e/fixtures.ts",
     "e2e/setup.ts",
+    "e2e/server-upgrade.test.ts",
+    "e2e/upgrade.config.ts",
     "editors/vscode/src/**/*.ts"
   ]
 }
