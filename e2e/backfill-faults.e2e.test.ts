@@ -31,11 +31,6 @@ type Spec = {
 
 const range = (from: number, to: number) =>
   Array.from({ length: to - from }, (_, i) => from + i);
-const signal = () => {
-  let fire!: () => void;
-  const fired = new Promise<void>((resolve) => (fire = resolve));
-  return { fire, fired };
-};
 const never = () => new Promise<never>(() => {});
 const uncertain =
   "Uncertain batch or inconsistent journal. Inspect the destination and batch attempts before retrying.";
@@ -169,7 +164,7 @@ const verified = (completed: number, name = "copy") => ({
 
 serverTests("Backfill faults", (it) => {
   it.effect(
-    "keeps one copy of a batch whose acknowledgement is lost and blocks it until the job is replaced",
+    "keeps one copy of a batch whose acknowledgement is lost and resolves it before resuming",
     () =>
       Effect.gen(function* () {
         const p = yield* project();
@@ -207,20 +202,51 @@ serverTests("Backfill faults", (it) => {
         expect(faulty.sent(batch(4))).toHaveLength(1);
         expect(yield* p.entries).toEqual(blocked);
         expect(yield* p.ids()).toEqual(range(1, 7));
-        // No command settles an uncertain attempt. The documented way on is a
-        // new job over an empty destination.
-        yield* p.writeJob("copy_again", p.spec);
-        expect(yield* p.run("copy_again")).toEqual({
-          code: 1,
-          json: {
-            error:
-              "copy_again: Use an empty isolated destination to avoid double counting.",
-          },
+        yield* p.writeJob("copy", { ...p.spec, to: 12 });
+        expect((yield* p.clickbox(["backfill", "resolve", "copy"])).code).toBe(
+          1,
+        );
+        expect(yield* p.entries).toEqual(blocked);
+        yield* p.writeJob("copy", p.spec);
+        yield* p.command("SYSTEM FLUSH LOGS");
+        expect(
+          (yield* p.clickbox(["backfill", "resolve", "copy"])).json,
+        ).toMatchObject({
+          state: "paused",
+          completed: 2,
+          attempt: lost!.queryId,
         });
-        yield* p.command("TRUNCATE TABLE copies");
-        expect(yield* p.run("copy_again")).toEqual(verified(4, "copy_again"));
+        expect((yield* p.clickbox(["backfill", "resolve", "copy"])).code).toBe(
+          1,
+        );
+        expect(yield* p.resume()).toEqual(verified(4));
         expect(yield* p.ids()).toEqual(range(1, 11));
-        expect((yield* p.status()).json.state).toBe("blocked");
+      }),
+  );
+
+  it.effect(
+    "reconciles a lost started acknowledgement before sending a batch",
+    () =>
+      Effect.gen(function* () {
+        const p = yield* project();
+        const faulty = yield* proxy(p.url, {
+          rules: [
+            {
+              match: append("copy/1", "started"),
+              fault: "loseResponse",
+              once: true,
+            },
+          ],
+        });
+        expect((yield* p.run("copy", faulty.url)).code).toBe(1);
+        expect(faulty.sent(batch(4))).toEqual([]);
+        expect(yield* p.entries).toEqual([
+          ...done(0),
+          "copy/1 failed",
+          "copy/1 started",
+        ]);
+        expect(yield* p.resume()).toEqual(verified(4));
+        expect(yield* p.ids()).toEqual(range(1, 11));
       }),
   );
 
@@ -243,14 +269,17 @@ serverTests("Backfill faults", (it) => {
         });
         expect(yield* p.entries).toEqual([...done(0), "copy/1 started"]);
         expect(yield* p.ids()).toEqual(range(1, 4));
-        // The attempt never reached the server, and its query ID proves it.
+        // The proxy never forwarded this request.
         yield* p.command("SYSTEM FLUSH LOGS");
         expect(
           yield* p.rows(
             `SELECT toUInt32(count()) AS n FROM system.query_log WHERE query_id='${attempt}'`,
           ),
         ).toEqual([{ n: 0 }]);
-        // Gap: nothing was written, yet no command lets the job retry batch 1.
+        // An empty replica-local log cannot prove the batch never ran.
+        expect(
+          (yield* p.clickbox(["backfill", "resolve", "copy"])).json.error,
+        ).toMatch(/Cannot prove INSERT outcome/);
         expect(yield* p.resume()).toEqual({
           code: 1,
           json: { error: "copy: " + uncertain },
@@ -456,34 +485,23 @@ serverTests("Backfill faults", (it) => {
     () =>
       Effect.gen(function* () {
         const p = yield* project();
-        const [held, release] = [signal(), signal()];
-        const faulty = yield* proxy(p.url, {
-          rules: [
-            {
-              match: batch(4),
-              fault: {
-                holdRequest: () => {
-                  held.fire();
-                  return release.fired;
-                },
-              },
-            },
-          ],
-        });
+        // Hold the insert inside ClickHouse so system.processes can observe it.
+        yield* p.command(
+          "CREATE MATERIALIZED VIEW slow ENGINE=Null AS SELECT sleepEachRow(0.9) AS wait FROM copies WHERE id >= 4 AND id < 7",
+        );
+        const faulty = yield* proxy(p.url);
         const running = p.start(
           ["backfill", "run", "copy", "--ingestion-paused"],
           faulty.url,
         );
-        yield* Effect.promise(() => held.fired);
-        // Gap: a batch in flight looks the same as an interrupted one.
+        yield* until(() => faulty.sent(batch(4)).length === 1);
         expect(yield* p.status()).toEqual({
           code: 0,
           json: {
             name: "copy",
             total: 4,
             completed: 1,
-            state: "blocked",
-            reason: uncertain,
+            state: "running",
           },
         });
         expect(yield* p.clickbox(["backfill", "pause", "copy"])).toEqual({
@@ -493,10 +511,8 @@ serverTests("Backfill faults", (it) => {
             total: 4,
             completed: 1,
             state: "pause requested",
-            reason: uncertain,
           },
         });
-        release.fire();
         // Batch 1 was already in flight, so it finishes before the stop.
         expect(yield* Effect.promise(() => running)).toEqual({
           code: 0,

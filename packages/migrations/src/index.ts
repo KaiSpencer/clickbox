@@ -1,3 +1,4 @@
+import { startAttempt } from "./attempt.ts";
 import { gate } from "./backfill.ts";
 import { classify } from "./model.ts";
 import { drift } from "./schema.ts";
@@ -62,11 +63,13 @@ const execute = Effect.fn("Migrator.execute")(function* (
       digest: step.digest,
       attempt,
       phase,
-      ...(phase === "started"
-        ? {}
-        : { duration_ms: String(Math.round(performance.now() - start)) }),
+      duration_ms: String(Math.round(performance.now() - start)),
     });
-  yield* record("started");
+  yield* startAttempt(journal, {
+    path: step.path,
+    digest: step.digest,
+    attempt,
+  });
   // A durable started event blocks replay after interruption on the server.
   const result = yield* Effect.result(
     db.command(step.sql, attempt, undefined, step.kind === "modifyColumn"),
@@ -82,6 +85,20 @@ const execute = Effect.fn("Migrator.execute")(function* (
         reason:
           "ClickHouse rejected this statement (ACCESS_DENIED). Grant the required permission and retry migrate apply. Missing grant " +
           grant,
+      });
+    }
+    if (
+      step.kind === "dropTable" &&
+      error.reason === "TABLE_SIZE_EXCEEDS_MAX_DROP_SIZE_LIMIT" &&
+      error.cause instanceof Error &&
+      "code" in error.cause &&
+      String(error.cause.code) === "359"
+    ) {
+      yield* record("failed");
+      return yield* new InvalidMigration({
+        path: step.path,
+        reason:
+          "ClickHouse refused DROP TABLE (TABLE_SIZE_EXCEEDS_MAX_DROP_SIZE_LIMIT). Review the size guard and plan again.",
       });
     }
     // Without a server exception the rewrite may still be running.
