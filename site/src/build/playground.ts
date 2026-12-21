@@ -128,7 +128,7 @@ type Row = { id: bigint; label: string; workspace_id: bigint; }</pre>
               </h3>
               <div id="cli" role="log" aria-label="Terminal"></div>
             </div>
-            <div>
+            <div id="migrationFile" hidden>
               <h3>${icon("file-code")} <span id="migrationPath"></span></h3>
               <pre id="migrationSql"></pre>
             </div>

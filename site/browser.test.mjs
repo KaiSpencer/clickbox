@@ -516,7 +516,7 @@ test("the terminal asks for a flag before a risky migration", async () => {
     (await terminal(page))[1],
     /can rewrite stored data .* pass --allow-rewrite\.$/,
   );
-  assert.equal(await read(page, "#migrationSql"), "No file was written.");
+  assert.equal(await page.isVisible("#migrationFile"), false);
   assert.deepEqual(await next(), ["--allow-rewrite"]);
   await page.click("#cli .next button");
   await generated(page);
@@ -540,18 +540,38 @@ test("the terminal asks for a flag before a risky migration", async () => {
 
   await generate(page, "Rename a column");
   assert.equal(await page.isVisible("#affects"), false);
-  assert.deepEqual(await next(), [
-    "--rename events.name=display_name",
-    "--no-rename",
-  ]);
-  await page.click("#cli .next button >> nth=0");
-  await generated(page);
+  // The CLI asks about a rename. Its suggestion answers in one click.
+  const question =
+    "Rename events.name to which column? [display_name] Enter to cancel:";
+  assert.equal(await read(page, "#cli .question"), question);
+  assert.deepEqual(await next(), ["display_name"]);
+  await page.click("#cli .next button");
+  await page.waitForSelector("#migrationFile:not([hidden])");
+  assert.equal((await terminal(page))[1], question + " display_name");
   assert.equal(
     await page.textContent("#migrationSql"),
     "ALTER TABLE events RENAME COLUMN name TO display_name;",
   );
-  // Dropping instead loses values, so the CLI asks again.
+  // The question takes focus, so an answer can also be typed.
   await generate(page);
+  await page.keyboard.type("nope");
+  await page.keyboard.press("Enter");
+  await page.waitForFunction(
+    () => document.querySelectorAll("#cli > p").length === 3,
+  );
+  assert.equal(
+    (await terminal(page))[2],
+    "events.name=nope: Rename requires a new column of the same type.",
+  );
+  // Enter cancels. Dropping instead loses values, so the CLI asks again.
+  await generate(page);
+  await page.keyboard.press("Enter");
+  await page.waitForSelector("#cli .next button >> nth=1");
+  assert.match((await terminal(page))[2], /^events\.name: Possible rename\./);
+  assert.deepEqual(await next(), [
+    "--rename events.name=display_name",
+    "--no-rename",
+  ]);
   await page.click("#cli .next button >> nth=1");
   await generated(page);
   assert.deepEqual(await next(), ["--allow-destructive"]);
@@ -580,7 +600,7 @@ test("a rejected schema or request shows an error and no migration", async () =>
     /^spans\.sql: Syntax error at line 6/,
   );
   assert.match(await read(page, "#schemaEditor .cm-diagnostic"), /^attributes/);
-  assert.equal(await read(page, "#migrationSql"), "No file was written.");
+  assert.equal(await page.isVisible("#migrationFile"), false);
   await page.evaluate(() => {
     window.demoRequest = () => Promise.reject(Error("Editor unavailable"));
   });
@@ -633,7 +653,11 @@ for (const [name, device] of phones)
       const context = await newContext(device);
       try {
         const page = await playground(context, "?demo=impact");
-        for (const label of ["Add a column", "Widen a column"]) {
+        for (const label of [
+          "Add a column",
+          "Rename a column",
+          "Widen a column",
+        ]) {
           await page.getByRole("button", { name: label }).tap();
           await page.locator("#generate").tap();
           await generated(page);

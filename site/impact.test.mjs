@@ -78,10 +78,14 @@ after(() => {
 const env = Object.fromEntries(
   Object.entries(process.env).filter(([k]) => !k.startsWith("CLICKBOX_")),
 );
-function clickbox(args, cwd) {
-  const result = spawnSync(process.execPath, [cli, ...args], {
+// An `answer` runs the CLI as if a person were typing at a terminal.
+function clickbox(args, cwd, answer) {
+  const terminal = "data:text/javascript,process.stdin.isTTY=true";
+  const node = answer === undefined ? [] : ["--import", terminal];
+  const result = spawnSync(process.execPath, [...node, cli, ...args], {
     cwd,
-    env,
+    env: answer === undefined ? env : { ...env, CI: "" },
+    input: answer === undefined ? undefined : answer + "\n",
     encoding: "utf8",
   });
   return {
@@ -223,6 +227,38 @@ for (const id of [undefined, ...scenarios.map((s) => s.id)])
       for (const flag of shown.next ?? []) pending.push([...flags, flag]);
     }
   });
+
+for (const answer of ["display_name", "nope", ""])
+  test(
+    "terminal parity: answering a rename with '" + answer + "'",
+    async () => {
+      const files = applyScenario(sample.files, "rename-name");
+      const dir = scratch();
+      writeProject(dir, { migrations: sample.migrations, files });
+      const cli = clickbox(["migrate", "generate", "change"], dir, answer);
+      const printed = cli.stdout + cli.stderr;
+      const first = output(
+        await worker.impact({ files, ...planOptions([]) }),
+        "change",
+      );
+      assert.ok(printed.includes(first.ask.text), printed);
+      const shown = answer
+        ? output(
+            await worker.impact({
+              files,
+              ...planOptions([]),
+              rename: [first.ask.column + "=" + answer],
+            }),
+            "change",
+          )
+        : first;
+      assert.equal(cli.status, shown.error ? 1 : 0);
+      assert.ok(
+        printed.includes(shown.error ?? shown.text.split("\nCreated ")[0]),
+        printed,
+      );
+    },
+  );
 
 // Documented limit: the browser cannot run MergeTree, so a new table keeps its
 // declared storage clause. Native ClickHouse stores the server's default

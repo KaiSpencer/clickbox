@@ -20,7 +20,8 @@ export const command = (name, flags) =>
 export function output(response, name, now = new Date()) {
   const { plan } = response;
   const error = response.refused ?? plan?.error ?? response.error;
-  if (error) return { error, next: nextFlags(error, plan) };
+  if (error)
+    return { error, ask: question(error, plan), next: nextFlags(error, plan) };
   if (!plan.sql.length) return { text: "No schema changes" };
   const path =
     "migrations/" +
@@ -32,6 +33,22 @@ export function output(response, name, now = new Date()) {
     text: [...plan.risks, ...plan.sql, "Created /app/" + path].join("\n"),
     path,
     sql: plan.sql.join("\n\n") + "\n",
+  };
+}
+// A person at a terminal gets a question before the error. An empty answer
+// cancels and prints the error. In CI the CLI prints the error at once.
+function question(error, plan) {
+  if (!/: Possible rename\./.test(error)) return;
+  const { column, candidates } = plan.renames.at(-1);
+  return {
+    column,
+    candidates,
+    text:
+      "Rename " +
+      column +
+      " to which column? [" +
+      candidates.join(", ") +
+      "] Enter to cancel: ",
   };
 }
 // The flags the CLI asks for before it will continue.

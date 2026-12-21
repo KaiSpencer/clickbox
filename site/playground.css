@@ -1107,10 +1107,10 @@
     display: grid;
     grid-template-columns: minmax(0, 1fr) auto minmax(0, 1.25fr);
     gap: 14px;
-    align-items: start;
   }
   .generate .panes {
     grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: 1fr auto;
   }
   .generate .panes > div + div {
     border-left: 0;
@@ -1121,6 +1121,7 @@
     overflow-wrap: anywhere;
   }
   #generate {
+    align-self: start;
     margin-top: 72px;
   }
   #generate svg {
@@ -1168,11 +1169,20 @@
   #cli .next button:hover {
     background: #454941;
   }
-  #migrationSql {
-    min-height: 88px;
+  #cli .question input {
+    width: 16ch;
+    max-width: 100%;
+    padding: 0 4px;
+    border: 0;
+    border-bottom: 1px solid #ffda67;
+    border-radius: 0;
+    background: transparent;
+    font: inherit;
+    font-weight: 400;
   }
-  #migrationSql .hint {
-    color: #a0a398;
+  #cli .question input:focus-visible {
+    outline: none;
+    background: #343731;
   }
   #affectsList {
     list-style: none;
@@ -1215,6 +1225,7 @@
       grid-template-columns: minmax(0, 1fr);
     }
     #generate {
+      align-self: auto;
       justify-content: center;
       margin: 0;
     }
@@ -1234,6 +1245,11 @@
   @media (max-width: 760px), (pointer: coarse) {
     #migration button {
       min-height: 44px;
+    }
+    /* iOS zooms into inputs with smaller text. */
+    #cli .question input {
+      min-height: 44px;
+      font-size: 16px;
     }
   }
 }

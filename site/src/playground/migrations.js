@@ -43,11 +43,10 @@ export function migrations({ $, send, paint }) {
     $("schemaRestore").disabled = text() === saved[path];
     $("generate").disabled = false;
     $("cli").replaceChildren(prompt([], "busy"));
-    empty("The migration file appears here.");
+    noFile();
   }
-  function empty(message) {
-    $("migrationPath").textContent = "migration.sql";
-    $("migrationSql").replaceChildren(node("span", "hint", message));
+  function noFile() {
+    $("migrationFile").hidden = true;
     $("affects").hidden = true;
   }
   const prompt = (flags, className = "") =>
@@ -74,48 +73,97 @@ export function migrations({ $, send, paint }) {
   $("schemaRestore").onclick = () => open(path, saved[path]);
 
   async function generate(flags) {
-    const id = ++run;
-    const terminal = $("cli");
-    $("generate").disabled = true;
     // A rerun with another flag continues the same session.
-    if (!flags.length) terminal.replaceChildren();
-    terminal.querySelector(".next")?.remove();
+    if (!flags.length) $("cli").replaceChildren();
+    $("cli").querySelector(".next")?.remove();
     const line = prompt(flags, "busy");
-    terminal.append(line);
-    empty("Generating…");
+    $("cli").append(line);
+    await plan(flags, [], line);
+  }
+  // `renames` holds the answers given during this command.
+  async function plan(flags, renames, line) {
+    const id = ++run;
+    $("generate").disabled = true;
+    noFile();
+    const options = planOptions(flags);
+    if (renames.length)
+      options.rename = [...(options.rename ?? []), ...renames];
     const response = await send({
       action: "impact",
       files: { [path]: text() },
-      ...planOptions(flags),
+      ...options,
     });
     if (id !== run) return;
     line.classList.remove("busy");
     $("generate").disabled = false;
     const result = output(response, name());
-    terminal.append(
-      node("p", result.error ? "error" : "", result.error ?? result.text),
-    );
-    if (result.next?.length)
-      terminal.append(
-        node(
-          "div",
-          "next",
-          node("span", "", "Run it again with"),
-          ...result.next.map((flag) => {
-            const button = node("button", "", flag);
-            button.onclick = () => generate([...flags, flag]);
-            return button;
-          }),
-        ),
-      );
     showErrors(response.diagnostics);
-    if (!result.sql)
-      return empty(
-        result.error ? "No file was written." : "There is nothing to migrate.",
+    if (!result.ask) return finish(result);
+    const answer = await ask(result.ask);
+    if (id !== run) return;
+    if (!answer.value) return finish(result);
+    answer.line.classList.add("busy");
+    await plan(
+      flags,
+      [...renames, result.ask.column + "=" + answer.value],
+      answer.line,
+    );
+
+    function finish(result) {
+      $("cli").append(node("p", "", result.error ?? result.text));
+      if (result.next?.length)
+        $("cli").append(
+          node(
+            "div",
+            "next",
+            node("span", "", "Run it again with"),
+            ...result.next.map((flag) => {
+              const button = node("button", "", flag);
+              button.onclick = () => generate([...flags, flag]);
+              return button;
+            }),
+          ),
+        );
+      if (!result.sql) return;
+      $("migrationPath").textContent = result.path;
+      paint("migrationSql", result.sql.trimEnd());
+      $("migrationFile").hidden = false;
+      showAffected(response);
+    }
+  }
+  // Type an answer as in the CLI, or pick one of its suggestions.
+  function ask({ text, candidates }) {
+    return new Promise((resolve) => {
+      const input = node("input", "");
+      input.setAttribute("aria-label", text.trim());
+      input.autocapitalize = "none";
+      input.autocomplete = "off";
+      input.spellcheck = false;
+      const line = node("form", "question", text, input);
+      const choices = node(
+        "div",
+        "next",
+        ...candidates.map((name) => {
+          const button = node("button", "", name);
+          button.onclick = () => answer(name);
+          return button;
+        }),
       );
-    $("migrationPath").textContent = result.path;
-    paint("migrationSql", result.sql.trimEnd());
-    showAffected(response);
+      function answer(value) {
+        const done = node("p", "", text + value);
+        line.replaceWith(done);
+        choices.remove();
+        resolve({ value, line: done });
+      }
+      line.onsubmit = (event) => {
+        event.preventDefault();
+        answer(input.value.trim());
+      };
+      $("cli").append(line, choices);
+      // Focusing would open the keyboard over the terminal on a phone.
+      if (matchMedia("(hover: hover)").matches)
+        input.focus({ preventScroll: true });
+    });
   }
   $("generate").onclick = () => generate([]);
 
