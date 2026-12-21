@@ -7,7 +7,7 @@ import {
 } from "vscode-jsonrpc/node.js";
 import { createTwoslasher } from "twoslash";
 import ts from "typescript";
-import { readFileSync } from "node:fs";
+import { query } from "./src/build/contracts.ts";
 const twoslash = createTwoslasher({
   compilerOptions: {
     target: ts.ScriptTarget.ES2022,
@@ -31,10 +31,6 @@ export const workspaceTwoslash = createTwoslasher({
     noEmit: true,
   },
 });
-export const query = readFileSync(
-  "../packages/clickbox/src/index.ts",
-  "utf8",
-).match(/export interface Query<P, R> \{[^}]+\}/)[0];
 export async function mapper() {
   const proc = spawn(
     process.execPath,

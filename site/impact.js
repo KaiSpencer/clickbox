@@ -3,29 +3,21 @@ import {
   classifyMigration,
   editorTokens,
   migrationStatements,
-} from "../packages/core/src/lexer.ts";
-import { parseSql } from "../packages/core/src/parser.ts";
-import { AnalysisEngine } from "../packages/core/src/index.ts";
-import { diagnostic } from "../packages/analyzer/src/diagnostics.ts";
-import {
-  compare,
-  contract,
-  reviewViews,
-} from "../packages/analyzer/src/review.ts";
-import { queryModule } from "../packages/mapper/src/editor.ts";
-import { adaptLocal } from "../packages/migrations/src/adapt.ts";
+} from "@clickbox/core/lexer";
+import { parseSql } from "@clickbox/core/parser";
+import { AnalysisEngine } from "@clickbox/core";
+import { diagnostic } from "@clickbox/analyzer/diagnostics";
+import { compare, contract, reviewViews } from "@clickbox/analyzer/review";
+import { queryModule } from "@clickbox/mapper/editor";
+import { adaptLocal } from "@clickbox/migrations/adapt";
 import {
   differences,
   readSchema,
   replayReason,
-} from "../packages/migrations/src/catalog.ts";
-import {
-  changes,
-  fault,
-  InvalidMigration,
-} from "../packages/migrations/src/changes.ts";
-import { activeTables, classify } from "../packages/migrations/src/model.ts";
-import { validateReplay } from "../packages/migrations/src/validate.ts";
+} from "@clickbox/migrations/catalog";
+import { changes, fault, InvalidMigration } from "@clickbox/migrations/changes";
+import { activeTables, classify } from "@clickbox/migrations/model";
+import { validateReplay } from "@clickbox/migrations/validate";
 import { range, Report } from "../packages/cli/src/report.ts";
 import {
   analysisEngine,

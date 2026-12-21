@@ -13,7 +13,10 @@
     "./source": "./src/source.ts",
     "./local": "./src/local.ts",
     "./changes": "./src/changes.ts",
-    "./validate": "./src/validate.ts"
+    "./validate": "./src/validate.ts",
+    "./adapt": "./src/adapt.ts",
+    "./catalog": "./src/catalog.ts",
+    "./model": "./src/model.ts"
   },
   "dependencies": {
     "@clickbox/core": "workspace:*",

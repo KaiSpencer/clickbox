@@ -1,0 +1,10 @@
+@font-face {
+  font-family: Inter;
+  font-display: swap;
+  src: url("@fontsource-variable/inter/files/inter-latin-wght-normal.woff2?inline");
+}
+@font-face {
+  font-family: Plex;
+  font-display: swap;
+  src: url("@fontsource/ibm-plex-mono/files/ibm-plex-mono-latin-400-normal.woff2?inline");
+}

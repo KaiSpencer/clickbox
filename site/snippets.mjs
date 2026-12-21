@@ -1,6 +1,6 @@
 import hljs from "highlight.js";
 import { readFileSync } from "node:fs";
-import { marked } from "marked";
+
 import { mapper, workspaceTwoslash } from "./inference.mjs";
 import { sqlService } from "./sql-service.mjs";
 
@@ -101,7 +101,9 @@ export async function prepareSnippets(pages, examples) {
   }
   try {
     const guides = pages.map(([, , , , markdown]) =>
-      marked.lexer(markdown || "").filter((t) => t.type === "code"),
+      [...(markdown || "").matchAll(/^```([^\n]*)\n([\s\S]*?)\n```$/gm)].map(
+        ([, lang, text]) => ({ lang, text: text.trimEnd() }),
+      ),
     );
     const events = guides[
       pages.findIndex(([id]) => id === "getting-started")
@@ -146,6 +148,8 @@ export async function prepareSnippets(pages, examples) {
             ),
           );
         }
+        if (lang === "sh" || info === "text Usage")
+          rendered.set(text, highlight(text, "sh"));
         if (lang !== "ts" && lang !== "js") continue;
         const file = text.match(/from "(.+?\.sql)"/)?.[1];
         const extraFiles = {
@@ -185,6 +189,9 @@ export async function prepareSnippets(pages, examples) {
         rendered.set(text, highlight(text, lang, hovers));
       }
     }
+    const install =
+      "npm install -D clickbox-cli\nnpx clickbox check --live queries";
+    rendered.set(install, highlight(install, "sh"));
     return rendered;
   } finally {
     service.close();

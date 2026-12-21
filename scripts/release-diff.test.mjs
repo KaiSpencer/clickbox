@@ -102,7 +102,7 @@ it("runs the site job only when the diff touches what the site reads", ({
   expect(change(".changeset/fast-sql.md")).toBe(false);
   expect(touchesSite(base, cwd)).toBe(false);
   expect(change("site/playground.js")).toBe(true);
-  expect(change("site/package-lock.json")).toBe(true);
+  expect(change("site/package.json")).toBe(true);
   expect(change("packages/core/src/lexer.ts")).toBe(true);
   expect(change("scripts/build-tools.mjs")).toBe(true);
   expect(change("e2e/queries/get_events.sql")).toBe(true);

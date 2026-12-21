@@ -1,6 +1,6 @@
 import ts from "typescript";
 import { createTwoslasher } from "twoslash/core";
-import { lib, query } from "./dist/worker-input.js";
+import { lib, query } from "virtual:clickbox-inputs";
 
 const twoslash = createTwoslasher({
   tsModule: ts,

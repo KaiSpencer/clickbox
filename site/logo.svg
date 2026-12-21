@@ -1,0 +1,21 @@
+<svg
+      class="logo"
+      viewBox="0 0 100 106"
+      fill="#ffd12e"
+      stroke="#191910"
+      stroke-width="3.5"
+      stroke-linejoin="round"
+      aria-hidden="true"
+    >
+      <defs>
+        <g id="layer">
+          <path d="M6 26 50 3 94 26V40L50 64 6 40Z" />
+          <path fill="#ffad00" d="M6 26 50 50V64L6 40Z" />
+          <path fill="#ffca00" d="M94 26 50 50V64L94 40Z" />
+        </g>
+      </defs>
+      <use href="#layer" y="40" />
+      <use href="#layer" y="20" />
+      <use href="#layer" />
+      <path d="m28 15 44 23M72 15 28 38" />
+    </svg>

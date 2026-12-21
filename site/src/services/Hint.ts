@@ -1,6 +1,6 @@
 // Hover text mixes TypeScript signatures with ClickHouse → TypeScript mappings.
 // Preserve offsets, punctuation and whitespace without interpreting SQL as HTML.
-window.renderHint = (target, text) => {
+export const renderHint = (target: HTMLElement, text: string) => {
   const fragment = document.createDocumentFragment();
   let at = 0;
   for (const match of text.matchAll(
