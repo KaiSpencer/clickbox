@@ -1,5 +1,13 @@
 # clickbox
 
+## 0.4.1
+
+### Patch Changes
+
+- ee7a1c8: Link to clickbox.dev from the npm homepage and documentation links for both packages.
+- 96a6a2c: A failed `expectResult` contract now says which columns differ. The `MalformedResponse` message lists each column with the type ClickHouse returned and the type expected, and names columns that are missing or were not expected. For example: `ClickHouse result schema differs from the expected columns: text is LowCardinality(String), expected String`.
+- e106745: Document the supported ClickHouse Server range. Live CLI commands warn and continue when a server is outside the tested range or its version is unknown.
+
 ## 0.4.0
 
 ### Patch Changes
