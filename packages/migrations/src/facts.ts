@@ -71,36 +71,37 @@ const wildcard = /^(Qualified)?(Asterisk|Columns\w*Matcher)$/;
 // COLUMNS(a, b) lists its columns, so it never grows.
 const grows = (type: string) =>
   wildcard.test(type) && !type.endsWith("ListMatcher");
-// Functions that take any number of arguments of any type and return one type.
-const variadic =
-  /^(count|countDistinct|uniq(Exact|Combined(64)?|HLL12)?|(city|farm|metro|sip|murmur|xx)Hash\w*|concat)$/i;
-// Wildcards whose number of columns matters. ClickHouse expands f(*) to one
-// argument for each column, so most functions stop working when a table grows.
-function compared(value: unknown, safe = false): readonly Node[] {
-  if (Array.isArray(value)) return value.flatMap((v) => compared(v, safe));
+// APPLY runs a function on each column, and it may not accept a new one.
+const applies = (item: Node) =>
+  children(item.transformers).some((t) => t.type === "ColumnsApplyTransformer");
+// Wildcards that can stop working when a table gets another column. ClickHouse
+// expands f(*) to one argument for each column, and whether f accepts them can
+// depend on their types. Only count(*) and a plain item in the select list are
+// safe. count(t.*) expands like any other function.
+function compared(value: unknown): readonly Node[] {
+  if (Array.isArray(value)) return value.flatMap(compared);
   if (!isNode(value)) return [];
   const type = text(value.type);
   // These have their own tables.
   if (type === "Subquery" || type === "TableExpression") return [];
   if (type === "SelectQuery") {
-    const { select, group_by, ...rest } = value;
+    const { select, ...rest } = value;
     return [
-      ...compared(children(select), true),
-      ...compared(children(group_by), true),
+      ...children(select).flatMap((item) =>
+        grows(text(item.type)) && !applies(item)
+          ? compared(Object.values(item))
+          : compared(item),
+      ),
       ...compared(Object.values(rest)),
     ];
   }
-  if (type === "Function") {
+  if (type === "Function" && /^count$/i.test(text(value.name))) {
     const { arguments: list, ...rest } = value;
-    return [
-      ...compared(children(list), variadic.test(text(value.name))),
-      ...compared(Object.values(rest)),
-    ];
+    const [only, ...more] = children(list);
+    if (only?.type === "Asterisk" && !only.transformers && !more.length)
+      return compared(Object.values(rest));
   }
-  return [
-    ...(grows(type) && !safe ? [value] : []),
-    ...compared(Object.values(value)),
-  ];
+  return [...(grows(type) ? [value] : []), ...compared(Object.values(value))];
 }
 export function queryReads(query: unknown): Reads {
   const tables = new Set<string>();
@@ -124,11 +125,13 @@ export function queryReads(query: unknown): Reads {
     });
     const used = wildcards.flatMap((item) => {
       const by = text(node(item.qualifier).name);
-      const own = sources.filter(
+      const matches = sources.filter(
         ({ name, alias }) =>
           by && (alias === by || name === by || name.endsWith("." + by)),
       );
-      return own.length ? own : sources;
+      // An alias hides the name of the table it stands for.
+      const own = matches.filter(({ alias }) => !alias || alias === by);
+      return own.length ? own : matches.length ? matches : sources;
     });
     for (const { from, name } of new Set(used)) {
       const named = scope.get(name);
