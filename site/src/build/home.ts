@@ -2,7 +2,7 @@ import { icon, repo, installActions } from "./content.ts";
 export const home = (logo: string, tabs: string) => `<body>
   <nav>
     <a href="#top" class="brand">${icon("box")} Clickbox</a>
-    <a href="docs/index.html">Docs</a><a href="/playground/">Playground</a
+    <a href="/docs/">Docs</a><a href="/playground/">Playground</a
     ><a href="#migrate">Migrations</a>
     <a href="${repo}" aria-label="GitHub">${icon("github")}</a>
   </nav>
@@ -13,7 +13,7 @@ export const home = (logo: string, tabs: string) => `<body>
     <p>
       Typed SQL imports, offline query checks and migrations for TypeScript.
     </p>
-    ${installActions(`<a href="docs/index.html#getting-started">Get started ${icon("arrow-right")}</a>`)}
+    ${installActions(`<a href="/docs/#getting-started">Get started ${icon("arrow-right")}</a>`)}
   </header>
   <main>
     <section id="imports">
@@ -55,7 +55,7 @@ export const home = (logo: string, tabs: string) => `<body>
       <small
         ><span id="mode">Hover over a column or variable to see its type</span>
         · <a href="/playground/">Open playground ↗</a> ·
-        <a href="docs/index.html#editor">Editor setup ↗</a></small
+        <a href="/docs/#editor">Editor setup ↗</a></small
       >
     </section>
     <section id="check">
@@ -167,7 +167,7 @@ export const home = (logo: string, tabs: string) => `<body>
         </div>
       </div>
       <small
-        ><a href="docs/index.html#migrations/generate-a-migration"
+        ><a href="/docs/#migrations/generate-a-migration"
           >Generate and review migrations ↗</a
         ></small
       >
@@ -183,7 +183,7 @@ export const home = (logo: string, tabs: string) => `<body>
       </div>
 
       <small
-        ><a href="docs/index.html#backfills"
+        ><a href="/docs/#backfills"
           >Read the backfill requirements ↗</a
         ></small
       >
@@ -205,7 +205,7 @@ export const home = (logo: string, tabs: string) => `<body>
     </section>
   </main>
   <footer>
-    <a class="primary" href="docs/index.html#getting-started"
+    <a class="primary" href="/docs/#getting-started"
       >Check your first query ${icon("arrow-right")}</a
     ><a href="${repo}">GitHub ↗</a>
   </footer>

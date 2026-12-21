@@ -1288,3 +1288,68 @@ test("query columns stay readable without horizontal scrolling", async () => {
   );
   await page.close();
 });
+
+for (const width of [1280, 375])
+  test(
+    `Get started shows Quickstart before the docs bundle arrives at ${width}px`,
+    { skip },
+    async () => {
+      const context = await newContext({ viewport: { width, height: 800 } });
+      const page = await context.newPage();
+      const html = readFileSync(
+        join(site, "dist/hosted/docs/index.html"),
+        "utf8",
+      );
+      const release = hold(
+        context,
+        html.match(/<script type="module"[^>]*src="([^"]+)"/)[1],
+      );
+      try {
+        await page.goto(base);
+        await page
+          .getByRole("link", { name: "Get started", exact: true })
+          .click({ noWaitAfter: true });
+        await page.waitForURL(base + "/docs/#getting-started", {
+          waitUntil: "commit",
+        });
+        await page.waitForSelector("aside");
+        const guide = page.locator("article:not([hidden])");
+        assert.equal(
+          await guide.getAttribute("id", { timeout: 2000 }),
+          "getting-started",
+        );
+        assert.equal(
+          await page.getAttribute("nav .active", "href"),
+          "#getting-started",
+        );
+        assert.ok((await page.locator("section a").count()) > 0);
+        const heading = await guide.locator("h1").elementHandle();
+        await page.evaluate(() => document.fonts.ready);
+        const top = await heading.evaluate(
+          (h) => h.getBoundingClientRect().top,
+        );
+        release();
+        await page.waitForLoadState("load");
+        await page.evaluate(
+          () =>
+            new Promise((resolve) =>
+              requestAnimationFrame(() => requestAnimationFrame(resolve)),
+            ),
+        );
+        assert.equal(
+          await heading.evaluate((h) => h.getBoundingClientRect().top),
+          top,
+        );
+        assert.ok(await heading.isVisible());
+        assert.equal(await page.evaluate(() => scrollY), 0);
+        if (width < 760) await page.click("#menu");
+        await page.click('nav a[href="#imports"]');
+        await page.waitForSelector("article#imports:not([hidden])");
+        await page.goBack();
+        await page.waitForSelector("article#getting-started:not([hidden])");
+      } finally {
+        release();
+        await context.close();
+      }
+    },
+  );

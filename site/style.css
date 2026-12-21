@@ -565,6 +565,8 @@ article {
     display: none;
   }
   article {
-    scroll-margin-top: 76px;
+    /* An article link starts at the top of the document, including the
+       sticky header and main padding, even after the font loads. */
+    scroll-margin-top: 100vh;
   }
 }
