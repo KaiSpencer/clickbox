@@ -73,6 +73,30 @@ function persistent(project?: string, jobs = false) {
       yield* db.rows("EXISTS TABLE " + journal),
     );
     if (!table.result) return [];
+    // Compare the whole append-only journal, before filtering by project.
+    // A concurrent append can race these two snapshots. Recheck a mismatch.
+    for (let check = 0; check < 2; check++) {
+      const counts = yield* db.rows(
+        "SELECT toUInt8(ifNull(total_rows = (SELECT count() FROM " +
+          journal +
+          "), 0)) AS result FROM system.tables WHERE database = " +
+          (journal.includes(".") ? "{db:String}" : "currentDatabase()") +
+          " AND name = {table:String}" +
+          consistent,
+        { db: journal.split(".")[0]!, table: journal.split(".").at(-1)! },
+      );
+      if (
+        Schema.is(Schema.Tuple([Schema.Struct({ result: Schema.Literal(1) })]))(
+          counts,
+        )
+      )
+        break;
+      if (check)
+        return yield* fault(
+          journal,
+          "Cannot verify complete journal visibility. Check SELECT grants, row policies and system.tables.total_rows before retrying.",
+        );
+    }
     // Cloud replicas may lag behind an acknowledged append. Read the latest.
     return yield* decodeEvents(
       yield* db.rows(

@@ -289,7 +289,7 @@ serverTests("Journal read permissions", (it) => {
   );
 
   it.effect.skipIf(!createUsers)(
-    "a row policy that hides journal rows reads as an empty history",
+    "a row policy that hides journal rows blocks history reads and writes",
     () =>
       Effect.gen(function* () {
         const project = yield* applied("project");
@@ -315,24 +315,15 @@ serverTests("Journal read permissions", (it) => {
               .pipe(Effect.ignore),
         );
         const faulty = yield* proxy(user.url);
-        // Gap: the policy filters out every journal row, the read succeeds and
-        // Clickbox reports the applied history as empty. It should refuse.
-        expect(
-          yield* project.ok(["migrate", "status"], faulty.url),
-        ).toMatchObject({
-          applied: 0,
-          pending: 3,
-        });
-        // Gap: with no applied history there is nothing to compare.
-        expect(yield* project.ok(["schema", "diff"], faulty.url)).toEqual({
-          changes: [],
-        });
-        // Plan and apply would replay from the start. Only the check for
-        // existing objects stops them, before anything is sent or recorded.
-        for (const command of ["plan", "apply"])
+        for (const args of [
+          ["migrate", "status"],
+          ["schema", "diff"],
+          ["migrate", "plan"],
+          ["migrate", "apply"],
+        ])
           yield* project.fails(
-            ["migrate", command],
-            /Existing unmanaged object events/,
+            args,
+            /Cannot verify complete journal visibility.*row policies/,
             faulty.url,
           );
         expect(faulty.sent(migrationSql)).toEqual([]);

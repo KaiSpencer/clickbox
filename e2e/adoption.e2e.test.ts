@@ -339,7 +339,7 @@ serverTests("Adopting existing databases", (it) => {
     );
 
   it.effect.skipIf(!createUsers)(
-    "with a user who cannot see one table, adopts only what it can see",
+    "requires explicit selection when database visibility is incomplete",
     () =>
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
@@ -356,9 +356,19 @@ serverTests("Adopting existing databases", (it) => {
           "SELECT, INSERT, CREATE TABLE, CREATE DATABASE ON clickbox.*",
         ]);
         const restricted = project(user.url, dir);
-        // Gap: nothing tells the user a table was hidden. The baseline omits
-        // it, --apply records it and status and diff report a clean adoption.
-        const captured = yield* restricted(["migrate", "adopt"]);
+        yield* restricted(
+          ["migrate", "adopt"],
+          /database-wide SHOW TABLES.*--table/,
+        );
+        expect(yield* fs.readDirectory(dir)).toEqual([]);
+        const captured = yield* restricted([
+          "migrate",
+          "adopt",
+          "--table",
+          "a",
+          "--table",
+          "b",
+        ]);
         expect(captured.objects).toEqual(["a", "b"]);
         expect(
           (yield* restricted(["migrate", "adopt", "--apply"])).recorded,
