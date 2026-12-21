@@ -18,21 +18,10 @@ export const icon = (n: string) => {
   return svg.slice(svg.indexOf("<svg"));
 };
 export const repo = "https://github.com/KaiSpencer/clickbox";
-const examples: [string, string, string, string][] = [
-  ["get_events", "getEvents", "workspaceId: 42n", "id: bigint; name: string"],
-  [
-    "observability/slow-traces",
-    "slowTraces",
-    'environment: "prod", thresholdMs: 450',
-    "trace_id: string; slowest_ms: number",
-  ],
-  [
-    "observability/latency-percentiles",
-    "percentiles",
-    'environment: "prod"',
-    "service: string; latency_ms: number[]",
-  ],
-];
+import { samples, examples } from "./docs-examples.ts";
+const snippets = new Map<string, string>(
+  JSON.parse(read("dist/snippets.json")),
+);
 const copy =
   '<button aria-label="Copy code" class="copy">' + icon("copy") + "</button>";
 const labels: Record<string, string> = {
@@ -47,9 +36,11 @@ const labels: Record<string, string> = {
 function block(text: string, info = "", label?: string) {
   const [lang = "", ...title] = info.split(" ");
   label ??= title.join(" ") || labels[lang] || lang;
-  const html = hljs.highlight(text, {
-    language: hljs.getLanguage(lang) ? lang : "plaintext",
-  }).value;
+  const html =
+    snippets.get(text) ??
+    hljs.highlight(text, {
+      language: hljs.getLanguage(lang) ? lang : "plaintext",
+    }).value;
   return `<div class="block"><header>${label}${copy}</header><pre><code>${html}</code></pre></div>`;
 }
 const tabs = await Effect.runPromise(
@@ -57,10 +48,14 @@ const tabs = await Effect.runPromise(
 );
 if (tabs.failures.length)
   throw Error("Example tabs failed", { cause: tabs.failures });
-const demo = examples
-  .map(([path, name, args, row], i) => {
+function clients(promise: string, effect: string, label = "TypeScript") {
+  return `<div class="block"><header><div class="client-tabs" role="group" aria-label="Client API"><button data-client="Promise" aria-pressed="true">Promise</button><button data-client="Effect" aria-pressed="false">Effect</button></div><span>${label}</span>${copy}</header><pre data-api="Promise"><code>${snippets.get(promise)}</code></pre><pre data-api="Effect" hidden><code>${snippets.get(effect)}</code></pre></div>`;
+}
+const demo = samples
+  .map(([sql, promise, effect], i) => {
+    const [path, , , row] = examples[i]!;
     const file = path.split("/").pop() + ".sql";
-    return `<div class="sample" role="tabpanel" aria-labelledby="example-tab-${i}" id="sample-${i}" ${i ? "hidden" : ""}>${block(read("../e2e/queries/" + path + ".sql").trim(), "sql", icon("database") + file)}${block(`import ${name} from "./${file}";\n\nconst rows = await ${name}.run(client, { ${args} });`, "ts", "<b>TS</b> app.ts")}<div class="result">Illustrative row type <code>{ ${row} }</code></div></div>`;
+    return `<div class="sample" role="tabpanel" aria-labelledby="example-tab-${i}" id="sample-${i}" ${i ? "hidden" : ""}>${block(sql.text, "sql", icon("database") + file)}${clients(promise.text, effect.text, "<b>TS</b> app.ts")}<div class="result">Illustrative row type <code>{ ${row} }</code></div></div>`;
   })
   .join("");
 const version = JSON.parse(read("../packages/clickbox/package.json")).version;
@@ -95,6 +90,7 @@ for (const [i, [id, title, symbol, group, markdown]] of pages.entries()) {
     const ids = new Set<string>();
     const source = documents["../../../docs/" + id + ".md"];
     const code: string[] = [];
+    let promise: string | undefined;
     const Guide = Html.component({
       name: "Guide",
       model: Schema.Struct({}),
@@ -113,7 +109,19 @@ for (const [i, [id, title, symbol, group, markdown]] of pages.entries()) {
                 ]
                   .join(" ")
                   .trim();
-                const index = code.push(block(node.value.trimEnd(), info)) - 1;
+                const text = node.value.trimEnd();
+                if (info === "ts Promise") {
+                  if (promise) throw Error("Missing Effect example in " + id);
+                  promise = text;
+                  return h.text("");
+                }
+                if ((info === "ts Effect") !== Boolean(promise))
+                  throw Error("Unpaired client example in " + id);
+                const index =
+                  code.push(
+                    promise ? clients(promise, text) : block(text, info),
+                  ) - 1;
+                promise = undefined;
                 return h.pre.attr("data-fence", String(index)).children();
               },
             },
@@ -123,6 +131,7 @@ for (const [i, [id, title, symbol, group, markdown]] of pages.entries()) {
     const rendered = await Effect.runPromise(
       HtmlServer.renderToHtml(Guide, {}),
     );
+    if (promise) throw Error("Missing Effect example in " + id);
     if (rendered.failures.length)
       throw Error("Guide failed: " + id, { cause: rendered.failures });
     body = rendered.html

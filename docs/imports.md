@@ -11,11 +11,26 @@ GROUP BY name
 ORDER BY name
 ```
 
-```ts
+```ts Promise
 import getStats from "./queries/get-stats.sql";
 
 // rows: Array<{ name: string; total: bigint }>
 const rows = await getStats.run(client, { workspaceId: 7n });
+```
+
+```ts Effect
+import { ClickHouse } from "clickbox/effect";
+import { Effect } from "effect";
+import getStats from "./queries/get-stats.sql";
+
+const program = Effect.gen(function* () {
+  const db = yield* ClickHouse;
+  return yield* db.query(getStats, { workspaceId: 7n });
+});
+
+const rows = await Effect.runPromise(
+  program.pipe(Effect.provide(ClickHouse.layer(client))),
+);
 ```
 
 Rename `total` in the SQL and TypeScript flags every caller that still reads the old property. Misspell a column and the error points at the SQL file.

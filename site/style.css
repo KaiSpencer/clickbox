@@ -571,4 +571,69 @@
       scroll-margin-top: 100vh;
     }
   }
+  .client-tabs {
+    display: flex;
+    height: 100%;
+    gap: 16px;
+    margin-right: 8px;
+  }
+  .client-tabs button {
+    padding: 0 2px;
+    border-bottom: 2px solid transparent;
+  }
+  .client-tabs button[aria-pressed="true"] {
+    color: #ffda56;
+    border-color: currentColor;
+  }
+  .client-tabs button:hover {
+    color: white;
+  }
+  @media (max-width: 520px) {
+    .client-tabs + span {
+      display: none;
+    }
+  }
+  [data-hint] {
+    cursor: help;
+    text-decoration: underline dotted #ffffff50;
+    text-underline-offset: 4px;
+  }
+  [data-hint]:hover {
+    background: #ffffff20;
+    text-decoration-color: currentColor;
+  }
+  #code-hint {
+    position: fixed;
+    z-index: 20;
+    max-width: min(580px, calc(100vw - 16px));
+    max-height: 45dvh;
+    overflow: auto;
+    padding: 10px 14px;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    font:
+      13px/1.55 Plex,
+      monospace;
+    color: #eee;
+    background: #191a19;
+    border: 1px solid #50514e;
+    box-shadow: 0 6px 24px #0003;
+    border-radius: 8px;
+  }
+  .hljs-property,
+  .hljs-variable,
+  .hljs-params,
+  .hljs-name {
+    color: #c1dcff;
+  }
+  .hljs-literal,
+  .hljs-symbol {
+    color: #a6daae;
+  }
+  .hljs-title.function_ {
+    color: #daccff;
+  }
+  .hljs-title.class_ {
+    color: #7fe0d1;
+  }
 }
