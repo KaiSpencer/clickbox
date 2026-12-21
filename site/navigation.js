@@ -1,56 +1,106 @@
-import { startGuide } from "./docs-route.js";
-import { initDocs } from "./docs.js";
+const routes = new Map([
+  ["/", { selector: "#home", load: () => import("./home.js") }],
+  ["/docs/", { selector: "#docs", load: () => import("./app.js") }],
+  [
+    "/playground/",
+    { selector: "#sandbox", load: () => import("./playground.js") },
+  ],
+]);
 
-// Keep the existing document (and the live SQL editor) across home/docs
-// navigation. Only adopt the guide markup, never scripts from the response.
-async function loadDocs() {
-  const [response, css] = await Promise.all([
-    fetch("/docs/"),
-    import("./style.css?inline"),
-  ]);
-  if (!response.ok || new URL(response.url).origin !== location.origin)
-    throw Error("Docs unavailable");
-  const page = new DOMParser().parseFromString(
-    await response.text(),
-    "text/html",
-  );
-  const root = page.getElementById("docs");
-  if (!root?.querySelector("article")) throw Error("Missing guides");
-  const style = document.createElement("style");
-  style.textContent = css.default;
-  root.prepend(style);
-  return root;
+function path(url) {
+  return url.pathname.replace(/index\.html$/, "").replace(/\/?$/, "/");
 }
 
-export function enableDocs(home) {
-  const title = document.title;
-  const canonical = document.querySelector('link[rel="canonical"]');
-  const homeUrl = canonical.href;
-  let pending, docs, route, trigger;
-  function showDocs() {
-    home.replaceWith(docs);
-    canonical.href = new URL("/docs/", homeUrl).href;
-    try {
-      document.body.classList.toggle(
-        "dark",
-        (localStorage.getItem("theme") ||
-          (matchMedia("(prefers-color-scheme: dark)").matches
-            ? "dark"
-            : "light")) === "dark",
-      );
-    } catch {}
-    if (!route) {
-      initDocs(docs);
-      route = startGuide();
-    } else route();
-    const heading = docs.querySelector("article:not([hidden]) h1");
-    heading.tabIndex = -1;
-    heading.focus({ preventScroll: true });
+function page(source, route, init) {
+  const root = source.querySelector(route.selector);
+  if (!root) throw Error("Missing page content");
+  return {
+    root,
+    init,
+    title: source.title,
+    canonical: source.querySelector('link[rel="canonical"]').href,
+    description: source.querySelector('meta[name="description"]').content,
+  };
+}
+
+// Each URL is still a standalone HTML page. On a client transition Vite
+// loads its module and styles before we move the page into the document.
+async function load(key) {
+  const route = routes.get(key);
+  const [response, module] = await Promise.all([fetch(key), route.load()]);
+  if (!response.ok || new URL(response.url).origin !== location.origin)
+    throw Error("Page unavailable");
+  return page(
+    new DOMParser().parseFromString(await response.text(), "text/html"),
+    route,
+    module.init,
+  );
+}
+
+export function start(init) {
+  let current = page(document, routes.get(path(location)), init);
+  const pages = new Map([[path(location), Promise.resolve(current)]]);
+  let generation = 0;
+  function mount(target) {
+    target.ready = Promise.resolve(target.init(target.root));
+    return target.ready;
   }
-  home.addEventListener("click", async (event) => {
-    const link = event.target.closest('a[href^="/docs/"]');
+  void mount(current);
+
+  async function visit(url, push) {
+    const request = ++generation;
+    const key = path(url);
+    try {
+      if (!pages.has(key)) pages.set(key, load(key));
+      const next = await pages.get(key);
+      if (request !== generation) return;
+      if (push) history.pushState(null, "", url);
+      if (next === current) {
+        // Hash links stay native. Playground chapters use the query string.
+        if (key === "/playground/") (await next.ready)?.();
+        return;
+      }
+      current.root.querySelector("dialog[open]")?.close();
+      current.root.replaceWith(next.root);
+      current = next;
+      document.title = next.title;
+      document.querySelector('link[rel="canonical"]').href = next.canonical;
+      document.querySelector('meta[name="description"]').content =
+        next.description;
+      document.body.classList.remove("dark");
+      if (key === "/docs/") {
+        try {
+          const theme =
+            localStorage.getItem("theme") ||
+            (matchMedia("(prefers-color-scheme: dark)").matches
+              ? "dark"
+              : "light");
+          document.body.classList.toggle("dark", theme === "dark");
+        } catch {}
+      }
+      if (push) scrollTo(0, 0);
+      if (next.ready) {
+        const sync = await next.ready;
+        if (request === generation) sync?.();
+      } else await mount(next);
+      if (request !== generation) return;
+      const focus =
+        next.root.querySelector("article:not([hidden]) h1, header, h1") ||
+        next.root;
+      focus.tabIndex = -1;
+      focus.focus({ preventScroll: true });
+    } catch {
+      if (request !== generation) return;
+      if (location.href === url.href) location.reload();
+      else location.assign(url.href);
+    }
+  }
+  document.addEventListener("click", (event) => {
+    const link = event.target.closest("a[href]");
     if (
       !link ||
+      link.target ||
+      link.hasAttribute("download") ||
       event.defaultPrevented ||
       event.button !== 0 ||
       event.metaKey ||
@@ -59,33 +109,18 @@ export function enableDocs(home) {
       event.altKey
     )
       return;
+    const url = new URL(link.getAttribute("href"), document.baseURI);
+    if (url.origin !== location.origin || !routes.has(path(url))) return;
+    if (path(url) === path(location)) {
+      // A native anchor can supersede an in-flight page request.
+      generation++;
+      return;
+    }
     event.preventDefault();
-    trigger = link;
-    const from = location.href;
-    try {
-      pending ??= loadDocs();
-      docs = await pending;
-      if (trigger !== link || !home.isConnected || location.href !== from)
-        return;
-      history.pushState(null, "", link.href);
-      showDocs();
-    } catch {
-      if (trigger === link && home.isConnected && location.href === from)
-        location.assign(link.href);
-      else if (location.pathname === "/docs/") location.reload();
-    }
+    void visit(url, true);
   });
-  window.addEventListener("popstate", () => {
-    if (!docs) return;
-    if (location.pathname === "/docs/") {
-      if (!docs.isConnected) showDocs();
-    } else if (docs.isConnected) {
-      docs.querySelector("dialog").close();
-      docs.replaceWith(home);
-      document.body.classList.remove("dark");
-      document.title = title;
-      canonical.href = homeUrl;
-      trigger.focus({ preventScroll: true });
-    }
-  });
+  window.addEventListener(
+    "popstate",
+    () => void visit(new URL(location.href), false),
+  );
 }

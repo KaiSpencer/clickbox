@@ -1434,3 +1434,71 @@ for (const width of [1280, 375])
       }
     },
   );
+
+test(
+  "Home, Playground and Docs share one document and preserve SQL on return",
+  { skip },
+  async () => {
+    const context = await newContext();
+    const page = await context.newPage();
+    const release = hold(context, "/playground/");
+    try {
+      await page.goto(base);
+      const initial = await page.locator("#home").elementHandle();
+      const request = page.waitForRequest(
+        (r) =>
+          r.url() === base + "/playground/" && r.resourceType() === "fetch",
+      );
+      await page.click('nav a[href="/playground/"]');
+      await request;
+      assert.ok(await initial.isVisible());
+      release();
+      await page.waitForSelector("#sandbox #status.ok");
+      assert.equal(await initial.evaluate((el) => el.isConnected), false);
+      const sql = "SELECT name AS draft FROM events";
+      await edit(page, "#editor", sql);
+      await page.click('header a[href="/docs/"]');
+      await page.waitForSelector("#docs article:not([hidden]) h1");
+      await page.goBack();
+      await page.waitForSelector("#sandbox #editor .cm-content");
+      assert.equal(await read(page, "#editor .cm-content"), sql);
+      await page.click("#run");
+      await page.waitForSelector('#results th:has-text("draft")');
+      await page.click("header a.brand");
+      await page.waitForSelector("#home");
+      assert.ok(await initial.isVisible());
+      await page.click('nav a[href="/docs/"]');
+      await page.click('#docs .brand a[href="/"]');
+      await page.waitForSelector("#home");
+      assert.ok(await initial.isVisible());
+      assert.equal(
+        page.workers().filter((worker) => worker.url() === base + "/worker.js")
+          .length,
+        1,
+      );
+    } finally {
+      release();
+      await context.close();
+    }
+  },
+);
+
+test(
+  "Direct docs entry can open the impact playground and return to the guide",
+  { skip },
+  async () => {
+    const context = await newContext();
+    try {
+      const page = await context.newPage();
+      await page.goto(base + "/docs/#checks");
+      const guide = await page.locator("#checks").elementHandle();
+      await page.click('a[href="/playground/?demo=impact"]');
+      await page.waitForSelector("#migration:not([hidden])");
+      await page.goBack();
+      await page.waitForSelector("article#checks:not([hidden])");
+      assert.ok(await guide.isVisible());
+    } finally {
+      await context.close();
+    }
+  },
+);

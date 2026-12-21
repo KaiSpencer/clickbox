@@ -66,18 +66,19 @@ export const hydrateTabs = (
   id: string,
   items: typeof clientTabs,
   select: (tab: (typeof clientTabs)[number]) => void,
+  page: ParentNode = document,
 ) =>
   Effect.gen(function* () {
     const root = yield* HtmlHydrate.hydrateEffect(
       component,
       {},
-      document.getElementById(id)!,
-      JSON.parse(document.getElementById(id + "-state")!.textContent!),
+      page.querySelector<HTMLElement>("#" + id)!,
+      JSON.parse(page.querySelector("#" + id + "-state")!.textContent!),
       {
         onEmit: ({ index, focus }) => {
           const tab = items[index]!;
           select(tab);
-          if (focus) document.getElementById(tab.id)!.focus();
+          if (focus) page.querySelector<HTMLElement>("#" + tab.id)!.focus();
         },
       },
     );

@@ -26,7 +26,12 @@ function page(
   const dir = "dist/pages/" + path;
   mkdirSync(dir, { recursive: true });
   const script = (name: string) => {
-    writeFileSync("dist/pages/" + name + ".js", `import "../../${name}.js"`);
+    writeFileSync(
+      "dist/pages/" + name + ".js",
+      name === entry
+        ? `import { start } from "../../navigation.js"; import { init } from "../../${entry}.js"; start(init);`
+        : `import "../../${name}.js"`,
+    );
     return `<script type="module" src="/${name}.js"></script>`;
   };
   writeFileSync(
@@ -84,7 +89,8 @@ export const generate = Effect.gen(function* () {
     "Clickbox · ClickHouse for TypeScript",
     "The ClickHouse toolbox for TypeScript. Import .sql files with inferred types, check queries offline, and manage schemas, migrations and backfills in native SQL.",
     home(readFileSync("logo.svg", "utf8"), island("client-tabs", client)) +
-      data("frames", frames),
+      data("frames", frames) +
+      "</div>",
   );
   page(
     "docs/",
@@ -105,6 +111,7 @@ export const generate = Effect.gen(function* () {
       attribute(examples[0]!),
     ) +
       data("examples-data", examples) +
-      data("initial-sample", initial),
+      data("initial-sample", initial) +
+      "</div>",
   );
 });

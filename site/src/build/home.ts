@@ -209,5 +209,5 @@ export const home = (logo: string, tabs: string) => `<body><div id="home">
       >Check your first query ${icon("arrow-right")}</a
     ><a href="${repo}">GitHub ↗</a>
   </footer>
-  <div id="type-tip" role="tooltip" hidden></div></div>
+  <div id="type-tip" role="tooltip" hidden></div>
 `;

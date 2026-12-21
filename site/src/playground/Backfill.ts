@@ -91,25 +91,26 @@ type Result =
   | { error: string }
   | { tables: Tables; checkpoint: number; failed?: boolean };
 type Options = {
+  element: (id: string) => HTMLElement;
   send: (payload: { action: "batch"; sql: string }) => Promise<Result>;
   changed: (tables: Tables, name: string) => void;
   grid: (id: string, data: Table["data"], keys: string[]) => void;
 };
-const element = (id: string) => document.getElementById(id)!;
-function line(text: string, style: string) {
-  const output = document.createElement("span");
-  for (const part of text.split(/(--[a-z-]+(?: 1)?)/g)) {
-    if (part.startsWith("--")) {
-      const code = document.createElement("code");
-      code.textContent = part;
-      output.append(code);
-    } else output.append(part);
+export async function backfill({ element, send, changed, grid }: Options) {
+  function line(text: string, style: string) {
+    const output = document.createElement("span");
+    for (const part of text.split(/(--[a-z-]+(?: 1)?)/g)) {
+      if (part.startsWith("--")) {
+        const code = document.createElement("code");
+        code.textContent = part;
+        output.append(code);
+      } else output.append(part);
+    }
+    output.append("\n");
+    output.className = style;
+    element("terminal").append(output);
   }
-  output.append("\n");
-  output.className = style;
-  element("terminal").append(output);
-}
-export async function backfill({ send, changed, grid }: Options) {
+
   const editor = createSqlEditor(
     element("batchEditor"),
     "INSERT INTO event_history\nSELECT id, workspace_id\nFROM events\nWHERE id >= {from:UInt64}\n  AND id < {to:UInt64}",

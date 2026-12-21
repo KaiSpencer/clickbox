@@ -866,7 +866,7 @@ export function migrations({
     renderRunBar();
   }
   // The guided example edits text through the shared scenarios.
-  const steps = [...document.querySelectorAll("#guide [data-step]")];
+  const steps = [...$("guide").querySelectorAll("[data-step]")];
   function markGuide() {
     const index = steps.findIndex(
       (b) =>

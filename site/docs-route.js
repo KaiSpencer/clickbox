@@ -60,5 +60,6 @@ export function startGuide() {
   window.addEventListener("hashchange", route);
   window.addEventListener("scroll", mark);
   route();
+  root.showGuide = route;
   return route;
 }

@@ -41,13 +41,14 @@ const Columns = Html.component({
     ),
 });
 
-export const columns = Effect.gen(function* () {
-  const root = yield* BrowserHost.mountEffect(
-    Columns,
-    {},
-    document.getElementById("columns")!,
-  );
-  yield* root.adopted;
-  return (table: string, fields: typeof Fields.Type) =>
-    root.send(Message.ChangedTable({ table, fields }));
-});
+export const columns = (element: (id: string) => HTMLElement) =>
+  Effect.gen(function* () {
+    const root = yield* BrowserHost.mountEffect(
+      Columns,
+      {},
+      element("columns"),
+    );
+    yield* root.adopted;
+    return (table: string, fields: typeof Fields.Type) =>
+      root.send(Message.ChangedTable({ table, fields }));
+  });

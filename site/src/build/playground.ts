@@ -4,7 +4,7 @@ export const playground = (
   outputs: string,
   chapters: string,
   sql: string,
-) => `<body>
+) => `<body><div id="sandbox">
   <header>
     <a class="brand" href="/"
       ><img src="/favicon.svg" width="28" alt="" />Clickbox</a

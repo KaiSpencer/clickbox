@@ -48,23 +48,24 @@ export const Results = Html.component({
         .children(status),
     ),
 });
-export const results = Effect.gen(function* () {
-  const root = yield* HtmlHydrate.hydrateEffect(
-    Results,
-    {},
-    document.getElementById("outputs")!,
-    JSON.parse(document.getElementById("outputs-state")!.textContent!),
-    {
-      onEmit: ({ panel }) => {
-        document.getElementById("results")!.hidden = panel !== "results";
-        document.getElementById("contents")!.hidden = panel !== "contents";
+export const results = (element: (id: string) => HTMLElement) =>
+  Effect.gen(function* () {
+    const root = yield* HtmlHydrate.hydrateEffect(
+      Results,
+      {},
+      element("outputs"),
+      JSON.parse(element("outputs-state").textContent!),
+      {
+        onEmit: ({ panel }) => {
+          element("results").hidden = panel !== "results";
+          element("contents").hidden = panel !== "contents";
+        },
       },
-    },
-  );
-  yield* root.adopted;
-  return {
-    show: () => root.send(Message.Selected({ panel: "results" })),
-    source: (total: number) => root.send(Message.ChangedSource({ total })),
-    status: (status: string) => root.send(Message.ChangedStatus({ status })),
-  };
-});
+    );
+    yield* root.adopted;
+    return {
+      show: () => root.send(Message.Selected({ panel: "results" })),
+      source: (total: number) => root.send(Message.ChangedSource({ total })),
+      status: (status: string) => root.send(Message.ChangedStatus({ status })),
+    };
+  });

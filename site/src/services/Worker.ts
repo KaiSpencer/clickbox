@@ -80,7 +80,9 @@ declare global {
     engineStatus?: (text: string) => void;
   }
 }
+// One worker per document, including visits through the client router.
 export function connect() {
+  if (typeof window.demoRequest === "function") return;
   const client = makeClient(
     () => new Worker("/worker.js", { type: "module" }),
     (text) => window.engineStatus?.(text),

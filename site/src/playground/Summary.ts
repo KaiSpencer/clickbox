@@ -50,25 +50,29 @@ const Summary = Html.component({
       },
     }),
 });
-export const summary = Effect.gen(function* () {
-  const root = yield* BrowserHost.mountEffect(
-    Summary,
-    {},
-    document.getElementById("summary")!,
-  );
-  yield* root.adopted;
-  return {
-    checking: () => root.send(State.Checking()),
-    failed: (message: string) => root.send(State.Failed({ message })),
-    analyzed: (counts: {
-      changed: number;
-      broken: number;
-      fixed: number;
-      views: number;
-      indeterminate?: number;
-    }) =>
-      root.send(
-        State.Analyzed({ ...counts, indeterminate: counts.indeterminate ?? 0 }),
-      ),
-  };
-});
+export const summary = (element: (id: string) => HTMLElement) =>
+  Effect.gen(function* () {
+    const root = yield* BrowserHost.mountEffect(
+      Summary,
+      {},
+      element("summary"),
+    );
+    yield* root.adopted;
+    return {
+      checking: () => root.send(State.Checking()),
+      failed: (message: string) => root.send(State.Failed({ message })),
+      analyzed: (counts: {
+        changed: number;
+        broken: number;
+        fixed: number;
+        views: number;
+        indeterminate?: number;
+      }) =>
+        root.send(
+          State.Analyzed({
+            ...counts,
+            indeterminate: counts.indeterminate ?? 0,
+          }),
+        ),
+    };
+  });

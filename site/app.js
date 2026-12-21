@@ -3,4 +3,8 @@ import "./style.css";
 import "./preload.ts";
 import { initDocs } from "./docs.js";
 
-initDocs(document.getElementById("docs"));
+import { startGuide } from "./docs-route.js";
+export function init(root) {
+  initDocs(root);
+  return root.showGuide ?? startGuide();
+}
