@@ -1,3 +1,4 @@
+import { columns } from "./src/playground/Columns.ts";
 import { results } from "./src/playground/Results.ts";
 import { summary } from "./src/playground/Summary.ts";
 import { renderHint } from "./src/services/Hint.ts";
@@ -110,6 +111,7 @@ function grid(id, data, keys, types = new Map(), highlight) {
   $(id).replaceChildren(table);
 }
 const output = await mount(results);
+const showColumns = await mount(columns);
 function select(name) {
   selected = name;
   $("tables").replaceChildren(
@@ -117,12 +119,7 @@ function select(name) {
   );
   $("tables").value = queryTable;
   const t = tables.get(queryTable);
-  $("fields").replaceChildren();
-  for (const [key, type] of t.columns) {
-    const field = el("span", key + " ");
-    field.append(el("em", type));
-    $("fields").append(field);
-  }
+  showColumns(queryTable, t.columns);
   output.source(t.total);
   grid(
     "contents",

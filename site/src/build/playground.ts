@@ -62,11 +62,7 @@ export const playground = (
                   id="tables"
                   aria-label="Query table"
                 ></select>
-                <div id="fields">
-                  <span>id <em>UInt64</em></span
-                  ><span>workspace_id <em>UInt64</em></span
-                  ><span>name <em>String</em></span>
-                </div>
+                <div id="columns"></div>
               </div>
               <div id="editor" data-initial-sql="${sql}"></div>
             </div>

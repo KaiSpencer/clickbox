@@ -434,8 +434,6 @@ h1 + p {
   grid-template-columns: minmax(0, 1.12fr) minmax(0, 1fr);
 }
 #query .controls,
-.schemaBar,
-#fields,
 .tabs {
   display: flex;
   align-items: center;
@@ -464,24 +462,70 @@ h1 + p {
   width: 120px;
 }
 .schemaBar {
-  padding: 9px 15px;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 0 9px;
+  padding: 7px 15px;
   border-bottom: 1px solid #40413b;
-  gap: 8px;
 }
 #tables {
+  color-scheme: dark;
   font: 13px Plex;
   padding: 5px;
-  max-width: 42%;
+  min-height: 34px;
+  width: fit-content;
+  max-width: 100%;
+}
+#columns,
+.schemaDetails {
+  display: contents;
+}
+.schemaDetails button {
+  font:
+    500 12px Inter,
+    sans-serif;
+  color: #dddcd1;
+  border: none;
+  background: transparent;
+  min-height: 34px;
+  padding: 0 8px;
+}
+.schemaDetails button::after {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border: solid currentColor;
+  border-width: 0 1.5px 1.5px 0;
+  transform: translateY(-2px) rotate(45deg);
+}
+.schemaDetails button[aria-expanded="true"]::after {
+  transform: translateY(2px) rotate(225deg);
+}
+.schemaDetails button:hover:not(:disabled),
+.schemaDetails button[aria-expanded="true"] {
+  background: #343731;
+  color: #ffda67;
+}
+.schemaBar :focus-visible {
+  outline: 2px solid #ffda67;
+  outline-offset: 2px;
 }
 #fields {
-  overflow: auto;
-  white-space: nowrap;
-  font: 12px Plex;
-  color: #e1dfd4;
-  scrollbar-width: thin;
+  grid-column: 1/-1;
+  display: grid;
+  grid-template-columns: fit-content(50%) minmax(0, 1fr);
+  gap: 4px 20px;
+  margin: 7px 0 0;
+  border-top: 1px solid #40413b;
+  padding: 10px 3px 4px;
+  font:
+    12px/1.55 Plex,
+    monospace;
+  overflow-wrap: anywhere;
 }
-#fields em {
-  font-style: normal;
+#fields dd {
+  margin: 0;
   color: #abe3b4;
 }
 #importCode {
@@ -663,14 +707,15 @@ td.highlight {
 }
 @media (max-width: 600px) {
   .schemaBar {
-    flex-wrap: wrap;
-    gap: 6px;
+    padding-inline: 10px;
+    column-gap: 6px;
+  }
+  .schemaDetails button,
+  #tables {
+    min-height: 40px;
   }
   #fields {
-    flex-basis: 100%;
-    flex-wrap: wrap;
-    gap: 4px 10px;
-    font-size: 11px;
+    column-gap: 12px;
   }
   #query .controls {
     gap: 10px;

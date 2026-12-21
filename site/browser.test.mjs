@@ -1242,3 +1242,49 @@ test("docs search opens on demand, follows a result and resets", async () => {
   assert.equal(await page.inputValue("dialog input"), "");
   await page.close();
 });
+
+test("query columns stay readable without horizontal scrolling", async () => {
+  const page = await playground(desktop);
+  await page.selectOption("#tables", "usage_events");
+  const toggle = page.getByRole("button", { name: "6 columns", exact: true });
+  await toggle.focus();
+  await page.keyboard.press("Enter");
+  await page.waitForSelector("#fields dd");
+  assert.deepEqual(await texts(page, "#fields dt"), [
+    "account_id",
+    "consumer",
+    "occurred_at",
+    "units",
+    "unit_price",
+    "billable",
+  ]);
+  assert.equal(
+    await page.locator("#fields dd").nth(4).textContent(),
+    "Decimal(12, 4)",
+  );
+  for (const width of [1280, 831, 375, 320]) {
+    await page.setViewportSize({ width, height: 800 });
+    assert.ok(
+      await page
+        .locator(".schemaBar, #fields, #fields > *")
+        .evaluateAll((nodes) =>
+          nodes.every((n) => n.scrollWidth <= n.clientWidth),
+        ),
+      "schema fits at " + width,
+    );
+  }
+  await page.selectOption("#tables", "events");
+  await page.getByRole("button", { name: "3 columns", exact: true }).waitFor();
+  assert.deepEqual(await texts(page, "#fields dt"), [
+    "id",
+    "workspace_id",
+    "name",
+  ]);
+  await page.locator("#columns button").press("Space");
+  await page.waitForSelector("#fields", { state: "hidden" });
+  assert.equal(
+    await page.getAttribute("#columns button", "aria-expanded"),
+    "false",
+  );
+  await page.close();
+});
