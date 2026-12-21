@@ -4,6 +4,7 @@ export const Event = Schema.Struct({
   path: Schema.String,
   digest: Schema.String,
   attempt: Schema.String,
+  table_ids: Schema.optional(Schema.String),
   duration_ms: Schema.optional(Schema.String),
   phase: Schema.Literals([
     "started",
@@ -14,6 +15,7 @@ export const Event = Schema.Struct({
     "verified",
     "accepted",
     "pause",
+    "identity",
   ]),
 });
 export type Event = typeof Event.Type;
@@ -66,6 +68,9 @@ export const withoutRejections = (history: readonly Event[]) =>
     return group;
   });
 
+const revision = (event: Event) => Number(event.attempt.split(":")[0]);
+export const byRevision = (a: Event, b: Event) => revision(a) - revision(b);
+
 // Journal reads are unordered. An incomplete attempt blocks replay, even if
 // the database may have committed the statement before losing the response.
 export function plan<S extends Step>(
@@ -73,7 +78,13 @@ export function plan<S extends Step>(
   history: readonly Event[],
 ): Result.Result<S[], DivergentHistory | UnresolvedAttempt> {
   // Any earlier success still pins the whole file digest.
-  const effective = withoutRejections(history);
+  // Identity acknowledgements annotate an already applied step. They never
+  // count as execution or resolve an unfinished attempt.
+  const annotations = history.filter((e) => e.phase === "identity");
+  const effective = withoutRejections(
+    history.filter((e) => e.phase !== "identity"),
+  );
+  const original = source;
   const byPath = Map.groupBy(effective, (e) => e.path);
   // A single journal write acknowledges all statements in an accepted file.
   for (const event of effective) {
@@ -147,5 +158,21 @@ export function plan<S extends Step>(
     )
       return Result.fail(new UnresolvedAttempt({ path, attempt }));
   }
-  return Result.succeed(source.slice(paths.length));
+  const pending = source.slice(paths.length);
+  if (!annotations.length) return Result.succeed(pending);
+  const applied = new Map(
+    original
+      .slice(0, original.length - pending.length)
+      .map((s) => [s.path, s.digest]),
+  );
+  for (const [path, group] of Map.groupBy(annotations, (e) => e.path)) {
+    for (const [index, event] of group.sort(byRevision).entries())
+      if (
+        !event.table_ids ||
+        applied.get(path) !== event.digest ||
+        revision(event) !== index + 1
+      )
+        return Result.fail(new DivergentHistory({ path }));
+  }
+  return Result.succeed(pending);
 }

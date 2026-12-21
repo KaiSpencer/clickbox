@@ -2,7 +2,13 @@ import { startAttempt } from "./attempt.ts";
 import { gate } from "./backfill.ts";
 import { classify } from "./model.ts";
 import { drift } from "./schema.ts";
-import { awaitRewrite, preflight, tableIdentity, tableUuid } from "./deploy.ts";
+import {
+  createdIdentity,
+  awaitRewrite,
+  preflight,
+  tableIdentity,
+  tableUuid,
+} from "./deploy.ts";
 import { Database } from "@clickbox/core";
 import { validateDeployment } from "./validate.ts";
 import * as Context from "effect/Context";
@@ -29,6 +35,7 @@ export class ExecutionUncertain extends Schema.TaggedError<ExecutionUncertain>()
 ) {}
 
 type Live = {
+  track: boolean;
   // Table UUIDs bound into the approval, followed through renames.
   identities: Map<string, string>;
   rewrites: ReadonlySet<string>;
@@ -58,12 +65,17 @@ const execute = Effect.fn("Migrator.execute")(function* (
   const attempt = crypto.randomUUID() + (identity ? ":" + identity : "");
   const start = performance.now();
   const record = (phase: Event["phase"]) =>
-    journal.append({
-      path: step.path,
-      digest: step.digest,
-      attempt,
-      phase,
-      duration_ms: String(Math.round(performance.now() - start)),
+    Effect.gen(function* () {
+      yield* journal.append({
+        ...(phase === "succeeded" && live?.track && step.kind === "create"
+          ? { table_ids: yield* createdIdentity(step.target) }
+          : {}),
+        path: step.path,
+        digest: step.digest,
+        attempt,
+        phase,
+        duration_ms: String(Math.round(performance.now() - start)),
+      });
     });
   yield* startAttempt(journal, {
     path: step.path,
@@ -203,11 +215,16 @@ const applyLive = Effect.fn("Migrator.applyLive")(function* (
   id?: string,
   confirm?: string,
 ) {
-  const pending = yield* pendingSteps(steps);
+  const history = yield* (yield* MigrationJournal).read;
+  const pending = yield* Effect.fromResult(plan(steps, history));
   yield* checkBaseline(pending);
-  const approved = yield* preflight(root, steps, pending, id);
+  const approved = yield* preflight(root, steps, pending, id, history);
   const token = approved?.token;
-  const live = { identities: approved?.identities ?? new Map(), rewrites };
+  const live = {
+    track: !!id,
+    identities: approved?.identities ?? new Map(),
+    rewrites,
+  };
   if (token !== confirm)
     return yield* new InvalidMigration({
       path: "apply",
@@ -237,7 +254,7 @@ const applyLive = Effect.fn("Migrator.applyLive")(function* (
   }
   completed.push(...(yield* executePending(pending.slice(start), live)));
   if (pending.length && (id || token)) {
-    const result = yield* drift(steps, root, pending);
+    const result = yield* drift(steps, root, pending, history);
     if (result.changes.length)
       return yield* new InvalidMigration({
         path: "apply",
@@ -313,7 +330,7 @@ function makeMigrator(lock: Semaphore.Semaphore) {
           );
           if (preview) yield* checkBaseline(pending);
           const confirmation = preview
-            ? (yield* preflight(root, steps, pending, id))?.token
+            ? (yield* preflight(root, steps, pending, id, history))?.token
             : undefined;
           const applied = steps.length - pending.length;
           return {

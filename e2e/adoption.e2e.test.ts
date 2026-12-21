@@ -417,6 +417,10 @@ serverTests("Adopting existing databases", (it) => {
         ),
       ).toEqual(once);
       expect((yield* run(["migrate", "apply"])).applied).toEqual([]);
+      yield* command(source.client, "CREATE TABLE replacement AS t");
+      yield* command(source.client, "EXCHANGE TABLES t AND replacement");
+      yield* run(["schema", "diff"], /replaced/);
+      yield* run(["migrate", "apply"], /Managed schema drift/);
     }),
   );
 

@@ -148,3 +148,24 @@ test("rejected attempts release the checksum only until a statement succeeds", (
     ),
   ).toBe(true);
 });
+
+test("identity acknowledgements follow applied history and cannot complete an attempt", () => {
+  const first: Event = {
+    ...success,
+    phase: "identity",
+    attempt: "1:a",
+    table_ids: '[["events","c14dadf2-04af-4c0c-8675-7814e2117464"]]',
+  };
+  const second = { ...first, attempt: "2:b" };
+  expect(
+    Result.getOrThrow(plan([step, next], [second, success, first, start])),
+  ).toEqual([next]);
+  for (const events of [
+    [first],
+    [start, first],
+    [start, success, second],
+    [start, success, first, first],
+    [start, success, { ...first, digest: "other" }],
+  ])
+    expect(Result.isFailure(plan([step], events))).toBe(true);
+});
