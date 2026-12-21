@@ -12,6 +12,7 @@ import { drift } from "../src/schema.ts";
 // SOURCES.md says where each fixture comes from.
 type Row = {
   database: string;
+  uuid: string;
   name: string;
   engine: string;
   sql: string;
@@ -26,6 +27,7 @@ const cloud = (
   ],
 ): Row => ({
   database: "default",
+  uuid: crypto.randomUUID(),
   name: "events",
   engine,
   sql:
@@ -44,11 +46,7 @@ const metadata = (...rows: Row[]) =>
       Effect.succeed(
         sql.includes("create_table_query AS sql")
           ? rows
-          : rows.map((row) => ({
-              ...row,
-              uuid: crypto.randomUUID(),
-              create_table_query: row.sql,
-            })),
+          : rows.map((row) => ({ ...row, create_table_query: row.sql })),
       ),
     command: () => Effect.die("unexpected write"),
     append: () => Effect.die("unexpected write"),
@@ -103,6 +101,7 @@ it.live.each([
 
 const totals: Row = {
   database: "default",
+  uuid: crypto.randomUUID(),
   name: "totals",
   engine: "SharedMergeTree",
   sql: "CREATE TABLE default.totals (`id` UInt32, `n` UInt64) ENGINE = SharedMergeTree('/clickhouse/tables/{uuid}/{shard}', '{replica}') ORDER BY id SETTINGS index_granularity = 8192",
@@ -164,6 +163,7 @@ it.live("adoption preserves Cloud view security in the portable baseline", () =>
       totals,
       {
         database: "default",
+        uuid: crypto.randomUUID(),
         name: "counts",
         engine: "MaterializedView",
         sql: "CREATE MATERIALIZED VIEW default.counts TO default.totals (`id` UInt32, `n` UInt64) DEFINER = default SQL SECURITY DEFINER AS SELECT id, count() AS n FROM default.events GROUP BY id",
