@@ -10,6 +10,7 @@ import {
   createUsers,
   database,
   fixtureWith,
+  missingInsert,
   role,
   serverTests,
 } from "./server.ts";
@@ -297,9 +298,10 @@ serverTests("Backfill faults", (it) => {
         expect(yield* p.run("copy", user.url)).toEqual({
           code: 1,
           json: {
-            error: expect.stringMatching(
-              /^copy: ClickHouse rejected batch 0 \(ACCESS_DENIED\)\. Grant INSERT\(id\) ON cb_\w+\.copies and run the backfill again\.$/,
-            ),
+            error:
+              "copy: ClickHouse rejected batch 0 (ACCESS_DENIED). Grant " +
+              (yield* missingInsert(p.rows, "id", p.database + ".copies")) +
+              " and run the backfill again.",
           },
         });
         expect(yield* p.entries).toEqual(["copy/0 failed", "copy/0 started"]);

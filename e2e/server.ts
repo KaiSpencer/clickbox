@@ -2,7 +2,8 @@ import { Effect, FileSystem, Layer } from "effect";
 import { layer } from "@effect/vitest";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { createClient } from "@clickhouse/client";
-import { Database } from "@clickbox/core";
+import { Database, type DatabaseShape } from "@clickbox/core";
+import { series } from "../scripts/server-series.ts";
 import { apply, Migrator } from "@clickbox/migrations";
 import { backfillTable, JournalName } from "@clickbox/migrations/journal";
 import { createMigration } from "@clickbox/migrations/source";
@@ -46,6 +47,25 @@ export const database = Effect.gen(function* () {
   const url = target.href;
   const client = yield* connect(url);
   return { client, url, name, db: Database.borrow(client) };
+});
+
+// Since 26.12 the server reports the missing INSERT privilege at table
+// scope for these writes. Earlier releases include the exact column list.
+export const missingInsert = Effect.fn("Fixture.missingInsert")(function* (
+  rows: DatabaseShape["rows"],
+  columns: string,
+  table: string,
+) {
+  const [row] = (yield* rows("SELECT version() AS version")) as [
+    { version: string },
+  ];
+  const release = series(row.version);
+  if (!release) throw Error("Unknown ClickHouse version " + row.version);
+  return (
+    (release >= series("26.12")! ? "INSERT" : "INSERT(" + columns + ")") +
+    " ON " +
+    table
+  );
 });
 
 // Creates a user with only the given grants and drops it on scope exit. Each
