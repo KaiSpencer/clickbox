@@ -128,15 +128,7 @@ const addColumn = Schema.is(
   }),
 );
 
-const sourceTable = Schema.Struct({
-  table_expression: Schema.Struct({
-    database_and_table_name: Schema.Struct({
-      type: Schema.Literal("TableIdentifier"),
-      name: Schema.String,
-    }),
-  }),
-});
-const singleSource = Schema.Struct({
+const outputs = Schema.Struct({
   type: Schema.Literal("SelectQuery"),
   select: Schema.Struct({
     children: Schema.Array(
@@ -147,8 +139,9 @@ const singleSource = Schema.Struct({
       }),
     ),
   }),
-  tables: Schema.Struct({ children: Schema.Tuple([sourceTable]) }),
 });
+// The shape of an incremental view. viewClauses then refuses, by name,
+// anything inside it that has not been reviewed.
 const incrementalView = Schema.is(
   Schema.Struct({
     type: Schema.Literal("CreateQuery"),
@@ -156,6 +149,8 @@ const incrementalView = Schema.is(
     table: Schema.String,
     is_materialized_view: Schema.Literal(true),
     is_populate: Schema.Literal(false),
+    is_create_empty: Schema.Literal(false),
+    refresh_strategy: Schema.optional(Schema.Never),
     sql_security: Schema.optional(
       Schema.Struct({
         type: Schema.Literal("SQLSecurity"),
@@ -183,7 +178,7 @@ const incrementalView = Schema.is(
     }),
     select: Schema.Struct({
       list_of_selects: Schema.Struct({
-        children: Schema.Tuple([singleSource]),
+        children: Schema.Tuple([outputs]),
       }),
     }),
   }),
@@ -192,46 +187,10 @@ const incrementalView = Schema.is(
 export const viewDefiner = (ast: unknown) =>
   incrementalView(ast) ? ast.sql_security?.definer?.username.name : undefined;
 
-// Fail closed on table functions, refresh strategies, nested queries and
-// unreviewed expressions. Dependencies come from the tree, never SQL text.
-const viewNodes = new Set([
-  "CreateQuery",
-  "ViewTargets",
-  "SQLSecurity",
-  "UserNameWithHost",
-  "Columns definition",
-  "ColumnDeclaration",
-  "DataType",
-  "TupleDataType",
-  "SelectWithUnionQuery",
-  "ExpressionList",
-  "SelectQuery",
-  "TablesInSelectQuery",
-  "TablesInSelectQueryElement",
-  "TableExpression",
-  "TableIdentifier",
-  "Identifier",
-  "Literal",
-  "Function",
-]);
-const safeViewNode = (value: object) =>
-  !("type" in value) ||
-  (viewNodes.has(String(value.type)) &&
-    (value.type !== "Function" ||
-      ("name" in value &&
-        ["count", "sum", "min", "max", "toDate"].includes(
-          String(value.name),
-        ))));
-function safeView(value: unknown): boolean {
-  if (!value || typeof value !== "object") return true;
-  return safeViewNode(value) && Object.values(value).every(safeView);
-}
-
 const refusedTable = (ast: unknown) => unsupported(createClauses(ast, engines));
 const refusedColumn = (ast: unknown) =>
   unsupported(alterClauses(ast, { nodes: simpleNodes }));
-const refusedView = (ast: unknown) =>
-  unsupported(viewClauses(ast, { node: safeViewNode, source: localName }));
+const refusedView = (ast: unknown) => unsupported(viewClauses(ast, localName));
 // An empty list falls back to the general description of supported SQL.
 const unsupported = (clauses: string) =>
   clauses ? "Not supported: " + clauses + "." : false;
@@ -529,19 +488,24 @@ const validate = Effect.fn("Migration.validate")(function* (
         table.columns.delete(step.column);
         return true;
       }
-      if (!incrementalView(ast) || ast.table !== step.target || !safeView(ast))
-        return refusedView(ast);
+      const refused = refusedView(ast);
+      if (refused || !incrementalView(ast) || ast.table !== step.target)
+        return refused;
       const reads = queryReads(ast.select);
       const source = trigger(ast.select);
       const destination = ast.targets.targets[0].table_name;
-      if (
-        !source ||
-        ![...reads.tables].every(localName) ||
-        !localName(destination)
-      )
-        return refusedView(ast);
+      if (!source) return "A view needs a table as its first source.";
       if (destination !== step.destination)
         return "Write the TO table name without quotes.";
+      // IF NOT EXISTS would keep the old query without saying so.
+      for (const known of [activeViews, tables])
+        if (known.has(step.target))
+          return step.target + " already exists at this point.";
+      const nested = [...reads.tables, destination].find((t) =>
+        activeViews.has(t),
+      );
+      if (nested)
+        return "Name a table instead of the materialized view " + nested + ".";
       const outputs = ast.select.list_of_selects.children[0].select.children;
       const writes = outputs.map(
         (t) =>

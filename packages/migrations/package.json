@@ -13,6 +13,7 @@
     "./source": "./src/source.ts",
     "./local": "./src/local.ts",
     "./changes": "./src/changes.ts",
+    "./definition": "./src/definition.ts",
     "./validate": "./src/validate.ts",
     "./adapt": "./src/adapt.ts",
     "./catalog": "./src/catalog.ts",

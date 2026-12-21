@@ -1,5 +1,5 @@
 import * as Effect from "effect/Effect";
-import { editorTokens } from "@clickbox/core/lexer";
+import { viewParts } from "@clickbox/migrations/definition";
 import { validateReplay } from "@clickbox/migrations/validate";
 import type { Snapshot } from "@clickbox/migrations/local";
 import type { MigrationSteps } from "@clickbox/migrations/source";
@@ -57,34 +57,27 @@ export const reviewViews = Effect.fn("Impact.reviewViews")(function* (
   for (const table of tables.filter((t) => t.engine === "MaterializedView")) {
     const step = steps.findLast((s) => s.target === table.name);
     const sql = step?.kind === "view" ? step.sql : table.sql;
-    const tokens = yield* editorTokens(sql);
-    const to = tokens.findIndex((t) => t.text.toUpperCase() === "TO");
-    const select = tokens.find((t) => t.text.toUpperCase() === "SELECT");
-    const destination = tokens[to + 1]?.text;
-    const info =
-      destination && to >= 0
-        ? yield* Effect.option(
-            validateReplay([
-              {
-                kind: "view",
-                sql,
-                path: table.name,
-                target: table.name,
-                destination,
-                digest: "",
-              },
-            ]),
-          )
-        : undefined;
+    const parts = yield* viewParts(sql);
+    const info = parts
+      ? yield* Effect.option(
+          validateReplay([
+            {
+              kind: "view",
+              sql,
+              path: table.name,
+              target: table.name,
+              destination: parts.destination,
+              digest: "",
+            },
+          ]),
+        )
+      : undefined;
     const edge = info?._tag === "Some" ? info.value.get(table.name) : undefined;
-    if (!edge || !select) {
+    if (!edge || !parts) {
       limitations.push({ view: table.name, reason: "unsupported" });
       continue;
     }
-    const projection = Buffer.from(sql)
-      .toString("utf8", select.begin)
-      .replace(/;\s*$/, "");
-    const description = yield* Effect.result(analyze(projection));
+    const description = yield* Effect.result(analyze(parts.select));
     const target = new Map(
       tables.find((t) => t.name === edge.destination)?.columns,
     );

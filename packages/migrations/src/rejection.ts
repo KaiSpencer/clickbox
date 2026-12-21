@@ -1,7 +1,7 @@
-// Names what made validation refuse a statement. createClauses also decides:
-// admission accepts a CREATE TABLE only when it finds nothing to name. The
-// others run after a refusal, with admission's own predicates, so that a clause
-// it accepts is not blamed.
+// Names what made validation refuse a statement. createClauses and viewClauses
+// also decide: admission accepts a CREATE only when they find nothing to name.
+// alterClauses runs after a refusal, with admission's own predicates, so that a
+// clause it accepts is not blamed.
 type Node = Readonly<Record<string, unknown>>;
 type Accepts = {
   readonly nodes: (value: unknown) => boolean;
@@ -269,61 +269,58 @@ export function changedClauses(before: unknown, after: unknown) {
   return { fixed: String(fixed), changed: String(changed) };
 }
 
-const operators: Readonly<Record<string, string>> = {
-  and: "AND",
-  or: "OR",
-  not: "NOT",
-  equals: "=",
-  notEquals: "!=",
-  greater: ">",
-  greaterOrEquals: ">=",
-  less: "<",
-  lessOrEquals: "<=",
-  plus: "+",
-  minus: "-",
-  multiply: "*",
-  divide: "/",
-  modulo: "%",
-  concat: "||",
-  in: "IN",
-  notIn: "NOT IN",
-  like: "LIKE",
-  notLike: "NOT LIKE",
-  isNull: "IS NULL",
-  isNotNull: "IS NOT NULL",
-  arrayElement: "[]",
-  tupleElement: ".",
-};
 const syntaxNames: Readonly<Record<string, string>> = {
   WithElement: "WITH",
   Subquery: "subquery",
-  TableJoin: "JOIN",
-  ArrayJoin: "ARRAY JOIN",
-  SampleRatio: "SAMPLE",
-  WindowDefinition: "window",
-  WindowListElement: "window",
-  OrderByElement: "ORDER BY",
-  Asterisk: "SELECT *",
-  QualifiedAsterisk: "SELECT *",
   RefreshStrategy: "REFRESH",
-  NameTypePair: "type Nested",
+  Storage: "ENGINE",
   SetQuery: "SETTINGS",
   ColumnsRegexpMatcher: "COLUMNS",
   ColumnsListMatcher: "COLUMNS",
 };
 
-export function viewClauses(
-  ast: unknown,
-  accepts: {
-    // Whether admission allows this node, ignoring what it contains.
-    readonly node: (value: Node) => boolean;
-    readonly source: (name: string) => boolean;
-  },
-) {
+// The syntax reviewed for a materialized view. Functions are allowed unless
+// they reach outside the database, which is checked for every statement.
+const viewNodes = new Set([
+  "CreateQuery",
+  "ViewTargets",
+  "SQLSecurity",
+  "UserNameWithHost",
+  "Columns definition",
+  "ColumnDeclaration",
+  "DataType",
+  "TupleDataType",
+  "EnumDataType",
+  "NameTypePair",
+  "SelectWithUnionQuery",
+  "SelectIntersectExceptQuery",
+  "ExpressionList",
+  "SelectQuery",
+  "WithElement",
+  "Subquery",
+  "TablesInSelectQuery",
+  "TablesInSelectQueryElement",
+  "TableExpression",
+  "TableIdentifier",
+  "TableJoin",
+  "ArrayJoin",
+  "SampleRatio",
+  "WindowListElement",
+  "WindowDefinition",
+  "OrderByElement",
+  "Asterisk",
+  "QualifiedAsterisk",
+  "Identifier",
+  "Literal",
+  "Function",
+]);
+
+export function viewClauses(ast: unknown, local: (name: string) => boolean) {
   const found = new Clauses();
   const query = node(ast);
   if (query.database) found.add("database qualifier", text(query.database));
   if (query.is_populate) found.add("POPULATE");
+  if (query.is_create_empty) found.add("EMPTY");
   const security = node(query.sql_security);
   if (security.security_type === "INVOKER") found.add("SQL SECURITY INVOKER");
   const definer = node(security.definer);
@@ -336,17 +333,14 @@ export function viewClauses(
   for (const target of Array.isArray(targets) ? targets.map(node) : []) {
     if (target.table_database)
       found.add("database qualifier", text(target.table_database));
-    else if (!accepts.source(text(target.table_name)))
+    else if (!local(text(target.table_name)))
       found.add("table name", text(target.table_name));
   }
   const selects = children(node(query.select).list_of_selects);
   if (selects.length > 1) found.add("UNION");
-  for (const select of selects) {
-    const tables = children(select.tables);
-    if (!tables.length) found.add("SELECT without a source table");
-    if (tables.length > 1 && tables.every((t) => !t.array_join))
-      found.add("JOIN");
-  }
+  for (const select of selects)
+    if (!children(select.tables).length)
+      found.add("SELECT without a source table");
   const walk = (value: unknown) => {
     if (!value || typeof value !== "object") return;
     const current = node(value);
@@ -360,19 +354,14 @@ export function viewClauses(
       const parts = current.name_parts;
       if (Array.isArray(parts) && parts.length > 1)
         found.add("database qualifier", text(parts[0]));
-      else if (!accepts.source(text(current.name)))
+      else if (!local(text(current.name)))
         found.add("table name", text(current.name));
-    } else if (type === "WithElement") {
-      found.add("WITH", text(current.name));
-      for (const subquery of children(current.subquery)) walk(subquery);
+    } else if (type && !viewNodes.has(type)) {
+      const changes = Array.isArray(current.changes) ? current.changes : [];
+      const names = changes.map((change) => text(node(change).name));
+      for (const name of names.length ? names : [""])
+        found.add(syntaxNames[type] ?? "syntax " + type, name);
       return;
-    } else if (type === "EnumDataType") found.add("type " + text(current.name));
-    else if (type && !accepts.node(current)) {
-      const name = text(current.name);
-      if (type !== "Function") found.add(syntaxNames[type] ?? "syntax " + type);
-      else if (current.is_operator && operators[name])
-        found.add("operator " + operators[name]);
-      else found.add("function", name);
     }
     for (const child of Object.values(value)) walk(child);
   };
