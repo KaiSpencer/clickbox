@@ -1,14 +1,9 @@
 import * as Effect from "effect/Effect";
-import {
-  classifyMigration,
-  editorTokens,
-  migrationStatements,
-} from "@clickbox/core/lexer";
+import { classifyMigration, migrationStatements } from "@clickbox/core/lexer";
 import { parseSql } from "@clickbox/core/parser";
 import { AnalysisEngine } from "@clickbox/core";
 import { diagnostic } from "@clickbox/analyzer/diagnostics";
 import { compare, contract, reviewViews } from "@clickbox/analyzer/review";
-import { queryModule } from "@clickbox/mapper/editor";
 import { adaptLocal } from "@clickbox/migrations/adapt";
 import {
   differences,
@@ -24,18 +19,15 @@ import {
   command,
   connect,
   history,
-  reload,
   sandboxSql,
   storageClause,
-  tables,
   version,
 } from "./engine.js";
-import { sandboxClass } from "./fidelity.js";
 
 const fileLimit = 8192;
 const pathPattern =
-  /^(?:schema\/[\w-]+\.sql|(?:queries|commands)\/(?:[\w-]+\/)*[\w-]+\.(?:sql|ts))$/;
-// The saved project: schema files, application SQL and TypeScript callers.
+  /^(?:schema\/[\w-]+\.sql|(?:queries|commands)\/(?:[\w-]+\/)*[\w-]+\.sql)$/;
+// The saved project: schema files and application SQL.
 export const project = new Map();
 export function load(files) {
   project.clear();
@@ -216,30 +208,23 @@ const managed = (steps) => {
 
 const contracts = Effect.fn("Preview.contracts")(function* (files, session) {
   const result = new Map();
-  const details = {};
   for (const [file, sql] of files) {
-    let detail;
     const value = yield* contract(sql).pipe(
-      Effect.provideService(
-        AnalysisEngine,
-        analysisEngine(session, (cause) => (detail = cause?.message)),
-      ),
+      Effect.provideService(AnalysisEngine, analysisEngine(session)),
     );
     result.set(file, value);
-    if (value.error && detail) details[file] = String(detail).slice(0, 500);
   }
-  return { result, details };
+  return result;
 });
-const fields = (list) =>
-  Object.fromEntries((list ?? []).map((f) => [f.name, f.sql]));
-
 // Mirrors `verifiedChanges()`: plan, parse, validate, replay and compare.
 const plan = Effect.fn("Preview.plan")(function* (before, after, options) {
   const renames = [];
   const result = yield* changes(before, after, {
     rename: options.rename,
     noRename: options.noRename,
-    preview: true,
+    rewrite: options.rewrite,
+    destructive: options.destructive,
+    preview: options.preview ?? true,
     // Record the candidates but decide nothing, as the non-interactive CLI.
     chooseRename: (column, candidates) =>
       Effect.sync(() => {
@@ -295,30 +280,15 @@ const plan = Effect.fn("Preview.plan")(function* (before, after, options) {
     );
   const planned = [];
   for (const s of steps) {
-    const change = {
+    planned.push({
       ...classify(s, rewrites.has(s.path)),
       before: before.find((t) => t.name === s.target)?.sql,
       after: after.find(
         (t) => t.name === (s.kind === "renameTable" ? s.to : s.target),
       )?.sql,
-    };
-    const words = (yield* editorTokens(s.sql))
-      .filter((t) => t.word)
-      .map((t) => t.text.toUpperCase());
-    planned.push({ ...change, sandbox: sandboxClass(change, words) });
+    });
   }
-  return {
-    value: {
-      ...result,
-      changes: planned,
-      path: null,
-      renames,
-      executable:
-        planned.length > 0 &&
-        planned.every((c) => c.sandbox.class === "Executable"),
-    },
-    steps,
-  };
+  return { ...result, changes: planned, path: null, renames };
 });
 // The JSON `clickbox migrate generate --preview --json` prints on refusal.
 function refusal(error) {
@@ -332,8 +302,12 @@ function refusal(error) {
   };
 }
 
+// `migrate generate` names schema files relative to the schema directory.
+const refused = (error) => error.message.replace(/^\.\.\/schema\//, "");
+
 // Mirrors `clickbox check --source desired --compare history` and
-// `clickbox migrate generate --preview`, using the sandbox as history.
+// `clickbox migrate generate`, using the sandbox as history. `refused` is the
+// message `migrate generate` prints when it cannot read the edited schema.
 const analyze = Effect.fn("Preview.analyze")(function* (files, options) {
   const report = new Report();
   report.mode = "offline";
@@ -357,6 +331,7 @@ const analyze = Effect.fn("Preview.analyze")(function* (files, options) {
     report.add(entry, file);
     return done({
       error: entry.message,
+      refused: refused(admitted.failure),
       diagnostics: [located(report.diagnostics[0], files, at)],
     });
   }
@@ -380,6 +355,7 @@ const analyze = Effect.fn("Preview.analyze")(function* (files, options) {
       report.add(entry, file);
       return done({
         error: entry.message,
+        refused: refused(error),
         diagnostics: [located(report.diagnostics[0], files, at)],
         detail: String(replayed.failure.cause?.message ?? "").slice(0, 500),
       });
@@ -387,7 +363,7 @@ const analyze = Effect.fn("Preview.analyze")(function* (files, options) {
   }
   const after = yield* contracts(saved, candidate);
   for (const [file, sql] of saved) {
-    const value = after.result.get(file);
+    const value = after.get(file);
     if (value.error) report.add(value.error, file, sql);
     if (value.error?.code === "CB3002")
       return done({
@@ -409,7 +385,7 @@ const analyze = Effect.fn("Preview.analyze")(function* (files, options) {
   );
   const before = yield* contracts(saved, undefined);
   for (const [file, sql] of saved) {
-    const value = before.result.get(file);
+    const value = before.get(file);
     if (value.error?.code === "CB3002") {
       report.add(value.error, file, sql);
       return done({
@@ -430,113 +406,35 @@ const analyze = Effect.fn("Preview.analyze")(function* (files, options) {
         contracts,
       })),
     );
+  // What a plain `clickbox check` prints once the migration exists.
+  const { source } = report;
+  report.source = undefined;
+  const checked = report.text();
+  report.source = source;
   const historyLocal = (yield* adaptLocal(history)).local;
   report.assess(
     compare(
       "history",
-      yield* state(
-        undefined,
-        beforeTables,
-        history,
-        historyLocal,
-        before.result,
-      ),
-      yield* state(candidate, afterTables, desired, local, after.result),
+      yield* state(undefined, beforeTables, history, historyLocal, before),
+      yield* state(candidate, afterTables, desired, local, after),
     ),
   );
   const planned = yield* Effect.result(
     plan(beforeTables, afterTables, options),
   );
-  const modules = {};
-  for (const [file, sql] of saved) {
-    const value = after.result.get(file);
-    if (value.error) continue;
-    const { text } = yield* queryModule(sql, {
-      kind: value.kind,
-      dynamic: value.dynamic,
-      params: fields(value.params),
-      row: fields(value.row),
-    });
-    modules[file] = text;
-  }
   return done({
     impact: report.impact,
+    checked,
     diagnostics: report.diagnostics.map((d) => ({
       ...d,
-      span: after.result.get(d.file)?.error?.span,
+      span: after.get(d.file)?.error?.span,
     })),
-    details: { ...before.details, ...after.details },
     plan:
-      planned._tag === "Success"
-        ? planned.success.value
-        : refusal(planned.failure),
-    steps: planned._tag === "Success" ? planned.success.steps : undefined,
-    modules,
+      planned._tag === "Success" ? planned.success : refusal(planned.failure),
   });
 });
 
-const run = (effect) => Effect.runPromise(effect);
-// `check` type-checks callers against the generated modules (typescript.js).
-async function preview(files, { rename, noRename }, check) {
-  const { steps, modules, ...result } = await run(
-    analyze(files, { rename, noRename }),
-  );
-  if (modules && check) result.callers = check(files, modules);
-  return { result: { ...result, engine: version }, steps };
-}
-export async function impact(request = {}, check) {
-  return (await preview(merge(request.files), request, check)).result;
-}
-export async function save(request, check) {
-  const next = merge(request.files);
-  project.clear();
-  for (const [path, text] of next) project.set(path, text);
-  return impact({ rename: request.rename, noRename: request.noRename }, check);
-}
-let applied = 0;
-// Runs only a plan whose every statement behaves here as on MergeTree, and only
-// the plan just computed for the submitted files.
-export async function apply(request, check) {
-  const next = merge(request.files);
-  const { result, steps } = await preview(next, request);
-  if (result.error) throw Error(result.error);
-  if (!result.plan.sql)
-    throw Error("The planner refused this schema. " + result.plan.error);
-  if (JSON.stringify(result.plan.sql) !== JSON.stringify(request.sql))
-    throw Error("The schema changed. Review the migration again.");
-  if (!result.plan.executable)
-    throw Error(
-      result.plan.changes.length
-        ? "Preview only. " +
-            result.plan.changes
-              .filter((c) => c.sandbox.class !== "Executable")
-              .map((c) => c.sandbox.reason)
-              .join(" ")
-        : "No schema changes to apply.",
-    );
-  const prefix = "playground_" + String(++applied).padStart(4, "0") + "/";
-  for (const [i, step] of steps.entries()) {
-    try {
-      await run(command(await run(sandboxSql(step))));
-    } catch (error) {
-      // Earlier statements stay applied. Say how many, never imply a rollback.
-      await reload();
-      let cause = error;
-      while (cause?.cause) cause = cause.cause;
-      throw Error(
-        "Statement " +
-          (i + 1) +
-          " of " +
-          steps.length +
-          " failed" +
-          (i ? " after " + i + " ran. " : " and nothing ran. ") +
-          String(cause?.message || cause),
-      );
-    }
-    history.push({ ...step, path: prefix + step.path });
-  }
-  project.clear();
-  for (const [path, text] of next) project.set(path, text);
-  await reload();
-  return { applied: result.plan.sql, tables, ...(await impact({}, check)) };
+export async function impact({ files, ...options } = {}) {
+  const result = await Effect.runPromise(analyze(merge(files), options));
+  return { ...result, engine: version };
 }

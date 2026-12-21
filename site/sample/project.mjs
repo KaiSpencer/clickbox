@@ -21,7 +21,7 @@ const read = (root, path) => readFileSync(join(root, path), "utf8");
 const glob = (root, pattern) =>
   globSync(pattern, { cwd: root }).map((p) => p.replaceAll("\\", "/"));
 
-// Migration history, one schema file per object, saved SQL and its callers.
+// Migration history, one schema file per object and saved SQL.
 export function sampleProject() {
   const migrations = [e2e, sample]
     .flatMap((root) =>
@@ -39,7 +39,7 @@ export function sampleProject() {
     if (target) files["schema/" + target + ".sql"] = sql;
   }
   for (const path of saved) files[path] = read(e2e, path);
-  for (const pattern of ["queries/**/*.sql", "commands/**/*.sql", "**/*.ts"])
+  for (const pattern of ["queries/**/*.sql", "commands/**/*.sql"])
     for (const path of glob(sample, pattern)) files[path] = read(sample, path);
   return {
     migrations,

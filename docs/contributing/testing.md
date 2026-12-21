@@ -291,10 +291,10 @@ Run `nub run bench:memory` for the local fixture. For the same schema on a dispo
 
 ## Playground tests
 
-The [playground](../../site/README.md#schema-impact-previews) runs the analyzer and planner in the browser on chDB-WASM. Three layers check it.
+The [playground](../../site/README.md#migrations) runs the analyzer and planner in the browser on chDB-WASM. Three layers check it.
 
-- **Engine constraints.** [engine.test.mjs](../../site/engine.test.mjs) pins how `chdb-wasm` 0.4.0 handles each schema statement the sandbox runs or only previews. An upgrade that changes this behaviour fails the test.
-- **CLI parity.** [impact.test.mjs](../../site/impact.test.mjs) applies each playground scenario to a temporary project and compares the browser results with `clickbox check --source desired --compare history --json` and `clickbox migrate generate --preview --json`. [inference.test.mjs](../../site/inference.test.mjs) keeps the existing inference checks.
+- **Engine constraints.** [engine.test.mjs](../../site/engine.test.mjs) pins the `chdb-wasm` 0.4.0 limits that the previews work around. An upgrade that changes this behaviour fails the test.
+- **CLI parity.** [impact.test.mjs](../../site/impact.test.mjs) applies each playground scenario to a temporary project and compares the browser results with `clickbox check --source desired --compare history --json` and `clickbox migrate generate --preview --json`. It also compares the terminal text with `clickbox migrate generate`, following each flag the CLI asks for and answering its rename question. [inference.test.mjs](../../site/inference.test.mjs) keeps the existing inference checks.
 - **Browser scenarios.** `nub run test:site:browser` drives the built playground in Chromium at desktop and mobile sizes.
 
 From the repository root run
