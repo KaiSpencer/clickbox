@@ -1,5 +1,7 @@
 import { editorTokens, type EditorToken } from "@clickbox/core/lexer";
+import { parseSql } from "@clickbox/core/parser";
 import * as Effect from "effect/Effect";
+import { declaredSettings } from "./facts.ts";
 
 // Compare definitions as an engine renders them, token by token. Only
 // spellings that mean the same in every supported version are equal.
@@ -69,9 +71,14 @@ function storageSettings(tokens: readonly EditorToken[]) {
 export const settingNames = Effect.fn("Definition.settingNames")(function* (
   sql: string,
 ) {
-  return new Set(
+  const names = new Set(
     storageSettings(yield* editorTokens(sql))?.entries.map((e) => e.name),
   );
+  // People can write a name with escapes, which only the parser decodes.
+  const ast = yield* Effect.option(parseSql(sql));
+  if (ast._tag === "Some")
+    for (const name of declaredSettings(ast.value)) names.add(name);
+  return names;
 });
 
 // Embedded chDB adds these to every MergeTree table. Servers do not, and their
@@ -198,9 +205,11 @@ export const sameType = Effect.fn("Definition.sameType")(function* (
 // Servers before 26.8 drop parentheses that enclose a whole expression, so
 // ORDER BY (id) comes back as ORDER BY id. Remove only pairs that cannot group
 // part of a larger expression, make a tuple or belong to a function call.
-const opens = new Set(["BY", "KEY", "TTL"]);
+const opens = new Set(
+  "BY KEY TTL DEFAULT MATERIALIZED ALIAS EPHEMERAL CHECK ASSUME".split(" "),
+);
 const closes = new Set(
-  "TYPE GRANULARITY ORDER PRIMARY PARTITION SAMPLE TTL SETTINGS COMMENT TO DELETE RECOMPRESS GROUP WHERE SET DESC ASC".split(
+  "TYPE GRANULARITY CODEC STATISTICS ORDER PRIMARY PARTITION SAMPLE TTL SETTINGS COMMENT TO DELETE RECOMPRESS GROUP WHERE SET DESC ASC".split(
     " ",
   ),
 );

@@ -52,7 +52,7 @@ serverTests("Table clauses", (it) => {
       const project = yield* emptyProject;
       yield* project.addMigration(
         "initial",
-        "CREATE TABLE t (id UInt32, d Date, n UInt16, m UInt64 MATERIALIZED n + 1, y String TTL d + toIntervalDay(n), INDEX i (n) TYPE minmax, CONSTRAINT c CHECK n < 100) ENGINE = MergeTree ORDER BY (id) TTL d + toIntervalYear(n + 50) SETTINGS ttl_only_drop_parts = 1 COMMENT 'events'",
+        "CREATE TABLE t (id UInt32, d Date, n UInt16, m UInt64 MATERIALIZED (n + 1), y String TTL d + toIntervalDay(n), INDEX i (n) TYPE minmax, CONSTRAINT c CHECK (n < 100)) ENGINE = MergeTree ORDER BY (id) TTL d + toIntervalYear(n + 50) SETTINGS ttl_only_drop_parts = 1 COMMENT 'events'",
       );
       yield* project.exec(["migrate", "apply"]);
       yield* project.command("INSERT INTO t (id, d, n) VALUES (1, today(), 7)");

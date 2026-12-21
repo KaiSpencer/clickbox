@@ -90,6 +90,14 @@ export function columnUses(ast: unknown): readonly ColumnUse[] {
   return uses;
 }
 
+// The settings that a CREATE TABLE names.
+export function declaredSettings(ast: unknown): readonly string[] {
+  const { changes } = node(node(node(ast).storage).settings);
+  return Array.isArray(changes)
+    ? changes.map((change) => text(node(change).name))
+    : [];
+}
+
 // The columns that ALTER TABLE ... ADD COLUMN declares.
 export function declaredColumns(value: unknown): readonly string[] {
   if (!value || typeof value !== "object") return [];

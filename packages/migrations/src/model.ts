@@ -79,7 +79,7 @@ export function describe(tokens: readonly EditorToken[]) {
     if (t.text === "(") depth++;
     if (t.text === ")") depth--;
     if (depth === 1 && ["(", ","].includes(tokens[i - 1]?.text ?? ""))
-      column = t.text.replaceAll("`", "");
+      column = t.text.replace(/^(["`])([^]*)\1$/, "$2");
     if (depth === 1 && t.word && t.text.toUpperCase() === "DEFAULT") {
       defaults.set(column, expression(tokens, i + 1));
     }

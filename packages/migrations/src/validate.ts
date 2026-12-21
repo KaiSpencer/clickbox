@@ -18,6 +18,7 @@ import {
 import {
   alterClauses,
   createClauses,
+  wrappedDefault,
   syntaxError,
   viewClauses,
 } from "./rejection.ts";
@@ -98,15 +99,6 @@ function simpleNodes(value: unknown): boolean {
   if ("type" in value && !simpleTypes.has(String(value.type))) return false;
   return Object.values(value).every(simpleNodes);
 }
-
-const inRange = (type: string, value: string) => {
-  const [, sign, bits] = integer.exec(type)!;
-  const n = BigInt(value);
-  const width = Number(bits);
-  return sign === "Int"
-    ? BigInt.asIntN(width, n) === n
-    : BigInt.asUintN(width, n) === n;
-};
 
 const localName = (name: string) =>
   /^[a-z_]\w*$/i.test(name) && name !== "_clickbox_migrations";
@@ -302,6 +294,11 @@ const validate = Effect.fn("Migration.validate")(function* (
         if (refused || !tableShape(ast) || ast.table !== step.target)
           return refused;
         const defaults = describe(yield* editorTokens(step.sql)).defaults;
+        // The number as written, without parentheses around it.
+        const exact = (name: string) =>
+          (defaults.get(name) ?? "")
+            .replace(/^[( ]+([^()]*)[) ]+$/, "$1")
+            .replace(/^- /, "-");
         const columns = new Map<string, ColumnState>();
         for (const col of ast.columns_list.columns.children) {
           const type = col.null_modifier
@@ -312,21 +309,22 @@ const validate = Effect.fn("Migration.validate")(function* (
           if (col.default_specifier && col.default_specifier !== "DEFAULT")
             state.kind = col.default_specifier;
           else if (col.default_specifier) {
-            const value = (defaults.get(col.name) ?? "").replace(/^- /, "-");
-            state.value = value;
-            // ClickHouse stores a different number instead of refusing it.
-            if (integer.test(type) && /^-?\d+$/.test(value)) {
-              if (!inRange(type, value))
-                return (
-                  "DEFAULT for " +
-                  col.name +
-                  " is out of range for " +
-                  type +
-                  "."
-                );
-              state.value = BigInt(value).toString();
-            }
+            const value = exact(col.name);
+            state.value =
+              integer.test(type) && /^-?\d+$/.test(value)
+                ? BigInt(value).toString()
+                : value;
           }
+          const wrapped = wrappedDefault(col, exact(col.name));
+          if (wrapped)
+            return (
+              (col.default_specifier ?? "") +
+              " for " +
+              col.name +
+              " is out of range for " +
+              wrapped +
+              "."
+            );
         }
         if (tables.has(step.target))
           return (
