@@ -40,6 +40,7 @@ export const executeBatches = Effect.fn("Backfill.executeBatches")(function* (
     limit?: number;
     options: Options;
     applied: MigrationSteps;
+    migrationEvents: readonly Event[];
     root: string;
   },
 ) {
@@ -234,7 +235,7 @@ export const executeBatches = Effect.fn("Backfill.executeBatches")(function* (
     );
   if (limit !== undefined && (!Number.isSafeInteger(limit) || limit < 1))
     return yield* fault(name, "Expected positive --batches.");
-  if ((yield* drift(applied, root)).changes.length)
+  if ((yield* drift(applied, root, [], context.migrationEvents)).changes.length)
     return yield* fault(name, "Schema drift. Run schema diff.");
   if (
     status.batches.every(

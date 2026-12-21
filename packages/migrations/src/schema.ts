@@ -1,3 +1,4 @@
+import { byRevision, type Event } from "./plan.ts";
 import { fault } from "./changes.ts";
 import { Database } from "@clickbox/core";
 import { createHash } from "node:crypto";
@@ -21,9 +22,10 @@ export const hash = (value: unknown) =>
 export { fault, differences, readSchema, replayReason, type Snapshot };
 export const inspectSchema = Effect.fn("Schema.inspect")(function* (
   names?: ReadonlySet<string>,
+  identities?: Map<string, string>,
 ) {
   const db = yield* Database;
-  return yield* readSchema(db, names, false);
+  return yield* readSchema(db, names, false, identities);
 });
 // schema/ beside the migrations directory holds the desired definitions.
 export const desiredDirectory = Effect.fn("Schema.desiredDirectory")(function* (
@@ -146,10 +148,65 @@ export const reconstruct = Effect.fn("Schema.reconstruct")(function* (
   }).pipe(Effect.provide(Database.chdb));
 });
 
+export function tableIds(
+  tables: readonly { name: string; uuid: string; engine?: string }[],
+) {
+  return JSON.stringify(
+    tables
+      .filter(
+        (t) => t.engine !== "MaterializedView" && !/^0[-0]+$/.test(t.uuid),
+      )
+      .map((t) => [t.name, t.uuid]),
+  );
+}
+
+const decodeIds = Schema.decodeUnknownEffect(
+  Schema.fromJsonString(
+    Schema.Array(
+      Schema.Tuple([Schema.String, Schema.String.check(Schema.isUUID())]),
+    ),
+  ),
+);
+
+// Journal rows arrive unordered. Follow table lifetimes in migration order,
+// then apply any explicit acknowledgements at each migration boundary.
+export const recordedIdentities = Effect.fn("Schema.recordedIdentities")(
+  function* (steps: MigrationSteps, events: readonly Event[]) {
+    const ids = new Map<string, string>();
+    const byPath = Map.groupBy(
+      events.filter((e) => e.table_ids),
+      (e) => e.path,
+    );
+    const apply = Effect.fn("Schema.readIds")(function* (event: Event) {
+      for (const [name, uuid] of yield* decodeIds(event.table_ids!))
+        ids.set(name, uuid);
+    });
+    for (const event of events)
+      if (event.phase === "adopted" && event.table_ids) yield* apply(event);
+    for (const step of steps) {
+      if (step.kind === "dropTable" || step.kind === "renameTable") {
+        const uuid = ids.get(step.target);
+        ids.delete(step.target);
+        if (uuid && step.kind === "renameTable") ids.set(step.to, uuid);
+      }
+      const group = byPath.get(step.path) ?? [];
+      for (const event of group)
+        if (event.phase === "succeeded" || event.phase === "verified")
+          yield* apply(event);
+      for (const event of group
+        .filter((e) => e.phase === "identity")
+        .sort(byRevision))
+        yield* apply(event);
+    }
+    return ids;
+  },
+);
+
 export const drift = Effect.fn("Schema.drift")(function* (
   applied: MigrationSteps,
   root?: string,
   justApplied: MigrationSteps = [],
+  events: readonly Event[] = [],
 ) {
   const expected = yield* reconstruct(applied, undefined, root);
   if (root) {
@@ -175,6 +232,19 @@ export const drift = Effect.fn("Schema.drift")(function* (
       step.kind === "dropTable"
     )
       owned.add(step.target);
-  const actual = yield* inspectSchema(owned);
-  return { expected, actual, changes: differences(expected, actual) };
+  const live = new Map<string, string>();
+  const actual = yield* inspectSchema(owned, live);
+  const recorded = yield* recordedIdentities(applied, events);
+  const replacements = [...recorded].flatMap(([name, before]) => {
+    const after = live.get(name);
+    return after && before !== after
+      ? [{ name, change: "replaced", before, after }]
+      : [];
+  });
+  return {
+    expected,
+    actual,
+    replacements,
+    changes: [...differences(expected, actual), ...replacements],
+  };
 });

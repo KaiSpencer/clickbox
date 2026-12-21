@@ -548,11 +548,13 @@ const execute = Effect.fn("CLI.execute")(function* (
         ...data.sql,
         data.confirmation
           ? "Review and pass --confirm " + data.confirmation
-          : data.sql.length
-            ? "path" in data
-              ? "Created " + data.path + "\n" + data.guidance
-              : "Verified"
-            : "No changes",
+          : "identitiesAccepted" in data && data.identitiesAccepted
+            ? "Recorded table identities. Run schema diff to review remaining changes."
+            : data.sql.length
+              ? "path" in data
+                ? "Created " + data.path + "\n" + data.guidance
+                : "Verified"
+              : "No changes",
       ].join("\n"),
     };
   }

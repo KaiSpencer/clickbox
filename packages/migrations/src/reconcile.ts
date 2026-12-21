@@ -107,13 +107,19 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
     Effect.provide(MigrationJournal.clickhouse(id)),
   );
   const steps = yield* load(root);
-  const pending = yield* Effect.fromResult(plan(steps, yield* journal.read));
+  const events = yield* journal.read;
+  const pending = yield* Effect.fromResult(plan(steps, events));
   if (pending.length)
     return yield* fault(
       root,
       "Finish or set aside pending migrations before reconciliation.",
     );
-  const { expected, actual } = yield* drift(steps, root);
+  const { expected, actual, replacements } = yield* drift(
+    steps,
+    root,
+    [],
+    events,
+  );
   const accept = action === "schema-accept";
   const push = action === "schema-push";
   if (!push && options.renameTable?.length)
@@ -133,6 +139,57 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
       action,
       "Missing managed table. Check for out-of-band renames or restore the original data before reconciliation.",
     );
+  // A replacement can have identical DDL and entirely different data.
+  // Acknowledge it separately, without inventing a portable migration.
+  if (replacements.length) {
+    if (!accept)
+      return yield* fault(
+        action,
+        (confirm ? "Stale approval. " : "") +
+          "Replaced managed table. Verify its data and use schema accept before reconciliation.",
+      );
+    const last = steps.at(-1)!;
+    const revision =
+      1 +
+      events.filter((e) => e.path === last.path && e.phase === "identity")
+        .length;
+    const target = yield* targetIdentity(id);
+    const token = hash([
+      action,
+      id,
+      target,
+      steps.map((s) => s.digest),
+      revision,
+      replacements,
+      actual,
+    ]).slice(0, 20);
+    if (confirm && confirm !== token)
+      return yield* fault(action, "Stale approval. Preview again.");
+    const risks = replacements.map(
+      (r) =>
+        r.name +
+        " was replaced (" +
+        r.before +
+        " → " +
+        r.after +
+        "). Verify the data. Only the new identity will be accepted. Review remaining schema drift separately.",
+    );
+    if (confirm)
+      yield* journal.append({
+        path: last.path,
+        digest: last.digest,
+        phase: "identity",
+        attempt: revision + ":" + crypto.randomUUID(),
+        table_ids: JSON.stringify(replacements.map((r) => [r.name, r.after])),
+      });
+    return {
+      sql: [],
+      risks,
+      changes: replacements,
+      confirmation: confirm ? null : token,
+      identitiesAccepted: !!confirm,
+    };
+  }
   const desired = push
     ? yield* reconstruct(
         yield* definitions(yield* desiredDirectory(root)),
@@ -368,7 +425,7 @@ export const rebase = Effect.fn("Migration.rebase")(function* (
       name,
       "Use a trusted target with the entire remaining history applied after the unpublished migration.",
     );
-  if ((yield* drift(rest, root)).changes.length)
+  if ((yield* drift(rest, root, [], history)).changes.length)
     return yield* fault(name, "Reconcile drift first.");
   const next = yield* reconstruct([...rest, ...unpublished], undefined, root);
   const desired = yield* reconstruct(
