@@ -1,26 +1,22 @@
-import { createChdb } from "./node_modules/chdb-wasm/dist/workers.js";
-import { typeOf } from "../packages/clickbox/src/sql.ts";
+import { createChdb } from "chdb-wasm/single-thread";
+import { typeOf } from "clickbox/sql";
 import {
   classifyMigration,
   editorTokens,
   migrationStatements,
-} from "../packages/core/src/lexer.ts";
-import { Parser } from "../packages/core/src/wasm.ts";
-import { analyze } from "../packages/analyzer/src/index.ts";
-import { inspectQuery } from "../packages/analyzer/src/query.ts";
-import {
-  AnalysisEngine,
-  DatabaseError,
-  schemaReason,
-} from "../packages/core/src/index.ts";
-import { queryModule } from "../packages/mapper/src/editor.ts";
+} from "@clickbox/core/lexer";
+import { Parser } from "@clickbox/core/wasm";
+import { analyze } from "@clickbox/analyzer";
+import { inspectQuery } from "@clickbox/analyzer/query";
+import { AnalysisEngine, DatabaseError, schemaReason } from "@clickbox/core";
+import { queryModule } from "@clickbox/mapper/editor";
 import * as Effect from "effect/Effect";
 import {
   runtimeFiles,
   runtimeFile,
   discardRuntimeFile,
-} from "./runtime-cache.js";
-import { seed } from "./dist/worker-input.js";
+} from "./src/services/RuntimeCache.ts";
+import { seed } from "virtual:clickbox-inputs";
 const progress = (status) => self.postMessage({ status });
 export const tables = new Map();
 // Declared migration history of the sandbox, as `clickbox migrate` reads it.

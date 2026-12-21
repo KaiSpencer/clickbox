@@ -8,7 +8,9 @@ The central contract is that a developer can type check native SQL without a ser
 | --- | --- | --- |
 | `nub run test:unit` | Codecs, SQL primitives and migration planning | None |
 | `nub run test:integration` | WASM, lexer, chDB, compiler, language server, Oxlint and Rolldown bundle | None external |
-| `nub run test` | All three suites | Disposable ClickHouse Server |
+| `nub run test` | Workspace suites and site tests | Disposable ClickHouse Server and Playwright Chromium |
+| `nub run test:site` | Site components, browser engine and CLI parity | None external |
+| `nub run test:site:browser` | Desktop and mobile playground scenarios | Built site and Playwright Chromium |
 | `nub run test:e2e` | Cross-engine parity and public workflows through the official HTTP client | Disposable ClickHouse Server |
 | `nub run test:upgrade` | Upgrade minimum to reference under a live project | Docker with Compose |
 | `nub run check` | All five checks below | npm or a warm cache |
@@ -20,7 +22,7 @@ The central contract is that a developer can type check native SQL without a ser
 
 Use `nub run test` to invoke the workspace script. [Vitest](../../vitest.config.ts) runs all three projects under Node. The E2E suite runs SQL imports through Nub and plain Node, then runs a standalone Rolldown bundle under Node. To focus on a single integration test, run `nubx vitest run --project integration language-server`. Use `nub run check:sql` to check the example directly with the current environment.
 
-For a full verification run, use `nub run check` and `nub run test`. Compose starts or reuses the local server and waits for readiness. An explicit `CLICKBOX_E2E_URL` skips Compose. Use only a disposable server where the test account can create and drop databases. Test projects clear `CLICKBOX_URL` and supply a unique database explicitly when testing live analysis. Query parameters on `CLICKBOX_E2E_URL` are kept for each test database.
+Install the browser once with `site/node_modules/.bin/playwright install --only-shell chromium`. For a full verification run, use `nub run check` and `nub run test`. Compose starts or reuses the local server and waits for readiness. An explicit `CLICKBOX_E2E_URL` skips Compose. Use only a disposable server where the test account can create and drop databases. Test projects clear `CLICKBOX_URL` and supply a unique database explicitly when testing live analysis. Query parameters on `CLICKBOX_E2E_URL` are kept for each test database.
 
 An external server runs only the tests it can support. Set `CLICKBOX_E2E_FIXTURE_USERS=1` when it defines the `cb_reader` and `cb_deployer` accounts from the [Compose file](../../e2e/compose.yaml). Set `CLICKBOX_E2E_CREATE_USERS=1` when the test account may create users and grant privileges, as the default account on ClickHouse Cloud can. Without these variables, tests that need the accounts are skipped. The Compose server provides both.
 
@@ -266,16 +268,16 @@ The [playground](../../site/README.md#schema-impact-previews) runs the analyzer 
 
 - **Engine constraints.** [engine.test.mjs](../../site/engine.test.mjs) pins how `chdb-wasm` 0.4.0 handles each schema statement the sandbox runs or only previews. An upgrade that changes this behaviour fails the test.
 - **CLI parity.** [impact.test.mjs](../../site/impact.test.mjs) applies each playground scenario to a temporary project and compares the browser results with `clickbox check --source desired --compare history --json` and `clickbox migrate generate --preview --json`. [inference.test.mjs](../../site/inference.test.mjs) keeps the existing inference checks.
-- **Browser scenarios.** `npm run test:browser` drives the built playground in Chromium at desktop and mobile sizes.
+- **Browser scenarios.** `nub run test:site:browser` drives the built playground in Chromium at desktop and mobile sizes.
 
-Run `nub install --frozen-lockfile` and `nub run build:tools` at the root, then run the following in `site/`.
+From the repository root run
 
 ```sh
-npm ci --workspaces=false
-npm run build:hosted
-npm test
-npx playwright install chromium
-npm run test:browser
+nub install --frozen-lockfile
+nub run build:site
+nub run test:site
+site/node_modules/.bin/playwright install --only-shell chromium
+nub run test:site:browser
 ```
 
 CI runs these tests when a pull request changes a file the site build or its tests read.

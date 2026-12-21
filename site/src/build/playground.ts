@@ -1,4 +1,12 @@
-<body>
+import { choices } from "../playground/Examples.ts";
+import { icon } from "./content.ts";
+export const playground = (
+  tabs: string,
+  outputs: string,
+  chapters: string,
+  examples: string,
+  sql: string,
+) => `<div id="sandbox">
   <header>
     <a class="brand" href="/"
       ><img src="/favicon.svg" width="28" alt="" />Clickbox</a
@@ -6,8 +14,8 @@
       id="status"
       aria-hidden="true"
     ></span
-    ><a href="/docs/">Docs @icon(arrow-up-right)</a
-    ><button id="reset">@icon(rotate-ccw) Reset</button>
+    ><a href="/docs/">Docs ${icon("arrow-up-right")}</a
+    ><button id="reset">${icon("rotate-ccw")} Reset</button>
   </header>
   <main>
     <div id="loading">
@@ -18,50 +26,10 @@
       </div>
     </div>
     <section id="workspace" aria-busy="true" inert>
-      <nav aria-label="Playground chapters">
-        <button data-view="query" data-demo="queries" aria-pressed="true">
-          <i>01</i
-          ><span
-            >No-build TypeScript IntelliSense<small
-              >Import SQL and get typed rows</small
-            ></span
-          >
-        </button>
-        <button
-          data-view="migration"
-          data-demo="migrations"
-          aria-pressed="false"
-        >
-          <i>02</i
-          ><span
-            >SQL schema &amp; migrations<small
-              >Preview the impact, then migrate</small
-            ></span
-          >
-        </button>
-        <button data-view="backfill" data-demo="backfills" aria-pressed="false">
-          <i>03</i
-          ><span
-            >Materialised view backfills<small
-              >Resume and verify batches</small
-            ></span
-          >
-        </button>
-      </nav>
+      ${chapters}
       <div id="query">
-        <aside id="examples" aria-label="Query examples">
-          <strong>Query examples</strong>
-          <button aria-pressed="true">@icon(braces) Typed results</button>
-          <button aria-pressed="false">
-            @icon(chart-column) Grouped counts
-          </button>
-          <button aria-pressed="false">@icon(combine) Join with a CTE</button>
-          <button aria-pressed="false">@icon(hash) Exact UInt64 values</button>
-          <button aria-pressed="false">@icon(list-plus) Insert a row</button>
-          <button aria-pressed="false">
-            @icon(arrow-up-narrow-wide) Widened column
-          </button>
-        </aside>
+        <svg style="display:none" aria-hidden="true"><defs>${choices.map(([name]) => icon(name).replace("<svg", `<symbol id="example-${name}"`).replace("</svg>", "</symbol>")).join("")}</defs></svg>
+        ${examples}
         <div class="queryBody">
           <div class="toolbar">
             <div>
@@ -75,23 +43,19 @@
           <div class="panes">
             <div>
               <h3>
-                @icon(file-code) query.sql
+                ${icon("file-code")} query.sql
                 <button id="restore" disabled>
-                  @icon(rotate-ccw) Restore SQL
+                  ${icon("rotate-ccw")} Restore SQL
                 </button>
               </h3>
               <div class="schemaBar">
-                @icon(database)<select
+                ${icon("database")}<select
                   id="tables"
                   aria-label="Query table"
                 ></select>
-                <div id="fields">
-                  <span>id <em>UInt64</em></span
-                  ><span>workspace_id <em>UInt64</em></span
-                  ><span>name <em>String</em></span>
-                </div>
+                <div id="columns"></div>
               </div>
-              <div id="editor" data-initial-sql="/* initial SQL */"></div>
+              <div id="editor" data-initial-sql="${sql}"></div>
             </div>
             <div>
               <h3>
@@ -112,18 +76,12 @@ type Row = { id: bigint; label: string; workspace_id: bigint; }</pre>
                 <label>workspaceId · UInt64<input disabled /></label>
               </div>
               <button class="primary" id="run" disabled>
-                @icon(play)<span id="runLabel">Run query ↵</span>
+                ${icon("play")}<span id="runLabel">Run query ↵</span>
               </button>
             </div>
           </div>
           <div class="result">
-            <div class="tabs">
-              <button data-output="results" aria-pressed="true">Results</button>
-              <button data-output="contents" aria-pressed="false">
-                Source rows <span id="sourceCount"></span>
-              </button>
-              <small id="count" role="status"></small>
-            </div>
+            ${outputs}
             <div class="scroll" id="results"></div>
             <div class="scroll" id="contents" hidden></div>
           </div>
@@ -137,7 +95,7 @@ type Row = { id: bigint; label: string; workspace_id: bigint; }</pre>
         </p>
         <section id="guide" class="result" aria-labelledby="guideTitle">
           <h2 id="guideTitle">
-            @icon(route) Guided example
+            ${icon("route")} Guided example
             <small>Widen a column and follow the impact</small>
           </h2>
           <ol>
@@ -187,16 +145,16 @@ type Row = { id: bigint; label: string; workspace_id: bigint; }</pre>
             Each step edits the files below. The results come from the analysis.
           </p>
           <button id="runSlow" hidden>
-            @icon(play) Run slow-traces on the sandbox
+            ${icon("play")} Run slow-traces on the sandbox
           </button>
         </section>
         <div class="toolbar">
           <label class="field" for="scenario"
-            >@icon(git-compare-arrows) Try another change<select id="scenario">
+            >${icon("git-compare-arrows")} Try another change<select id="scenario">
               <option value="">Choose a change…</option>
             </select></label
           ><button id="revertAll" disabled>
-            @icon(rotate-ccw) Discard edits
+            ${icon("rotate-ccw")} Discard edits
           </button>
         </div>
         <div class="impact">
@@ -204,11 +162,11 @@ type Row = { id: bigint; label: string; workspace_id: bigint; }</pre>
             <div class="panes">
               <div>
                 <h3>
-                  @icon(file-code)<select
+                  ${icon("file-code")}<select
                     id="file"
                     aria-label="Project file"
                   ></select
-                  ><small id="fileState">@icon(pencil) Editable</small>
+                  ><small id="fileState">${icon("pencil")} Editable</small>
                 </h3>
                 <div id="fileEditor"></div>
                 <ul id="fileDiagnostics" class="diagnostics" hidden></ul>
@@ -223,7 +181,7 @@ type Row = { id: bigint; label: string; workspace_id: bigint; }</pre>
                 <div class="controls" id="runBar" hidden>
                   <div id="runParams"></div>
                   <button class="primary" id="runFile">
-                    @icon(play) Run on sandbox
+                    ${icon("play")} Run on sandbox
                   </button>
                   <p id="runNote"></p>
                 </div>
@@ -231,40 +189,14 @@ type Row = { id: bigint; label: string; workspace_id: bigint; }</pre>
             </div>
             <div class="result" id="runResult" hidden>
               <h2>
-                @icon(table-2) <span id="runTitle">Results</span>
+                ${icon("table-2")} <span id="runTitle">Results</span>
                 <small id="runCount" role="status"></small>
               </h2>
               <div class="scroll" id="runRows"></div>
             </div>
           </div>
           <div class="result" id="preview" aria-busy="false">
-            <div class="tabs" role="tablist" aria-label="Preview">
-              <button
-                role="tab"
-                id="tab-impact"
-                aria-controls="impactPanel"
-                aria-selected="true"
-              >
-                Impact
-              </button>
-              <button
-                role="tab"
-                id="tab-plan"
-                aria-controls="planPanel"
-                aria-selected="false"
-                tabindex="-1"
-              >
-                Migration
-              </button>
-              <button
-                role="tab"
-                id="tab-report"
-                aria-controls="reportPanel"
-                aria-selected="false"
-                tabindex="-1"
-              >
-                CLI report
-              </button>
+            <div class="tabs">${tabs}
               <small id="previewState"></small>
             </div>
             <p id="summary" role="status" aria-live="polite"></p>
@@ -284,7 +216,7 @@ type Row = { id: bigint; label: string; workspace_id: bigint; }</pre>
               <div id="planBody"></div>
               <div class="applyBar">
                 <button class="primary" id="apply" disabled>
-                  @icon(check) Apply to sandbox
+                  ${icon("check")} Apply to sandbox
                 </button>
                 <p id="applyNote"></p>
               </div>
@@ -306,7 +238,7 @@ type Row = { id: bigint; label: string; workspace_id: bigint; }</pre>
           </div>
         </div>
         <p class="note" id="fidelity">
-          @icon(info)<span
+          ${icon("info")}<span
             >Previews run in this browser on ClickHouse
             <span id="engine">…</span>. Apply runs only statements that behave
             here as on MergeTree.
@@ -320,11 +252,11 @@ type Row = { id: bigint; label: string; workspace_id: bigint; }</pre>
           <div id="changedRows" class="scroll"></div>
         </div>
         <div class="result">
-          <h2>@icon(history) Migration history</h2>
+          <h2>${icon("history")} Migration history</h2>
           <div id="log">No migrations applied yet.</div>
         </div>
         <template id="kinds"
-          >@icon(search)@icon(list-plus)@icon(rows-3)@icon(file-code)</template
+          >${icon("search")}${icon("list-plus")}${icon("rows-3")}${icon("file-code")}</template
         >
       </div>
       <div id="backfill" hidden>
@@ -332,23 +264,18 @@ type Row = { id: bigint; label: string; workspace_id: bigint; }</pre>
           Copy past events into <code>event_history</code>. Run the first batch,
           inspect the rows, then resume to copy the rest and verify the result.
         </p>
-        <div class="toolbar">
-          <span id="range">Two batches · Event IDs 1–6</span
-          ><button class="primary" id="batch" disabled>
-            @icon(play) <span id="batchLabel">Run backfill</span>
-          </button>
-        </div>
+        <div id="batch-controls"></div>
         <div class="panes">
           <div>
             <h3>
-              @icon(file-code) backfill.sql
-              <small id="batchHint">@icon(pencil) Editable</small>
+              ${icon("file-code")} backfill.sql
+              <small id="batchHint">${icon("pencil")} Editable</small>
             </h3>
             <div id="batchEditor"></div>
           </div>
           <div>
             <h3>
-              @icon(square-terminal) Terminal <small>CLI simulation</small>
+              ${icon("square-terminal")} Terminal <small>CLI simulation</small>
             </h3>
             <pre id="terminal" role="log">
 Run the backfill to see the commands and progress here.</pre>
@@ -356,7 +283,7 @@ Run the backfill to see the commands and progress here.</pre>
         </div>
         <div class="result">
           <h2>
-            @icon(table-2) event_history
+            ${icon("table-2")} event_history
             <small id="progress">0 of 2 batches</small>
           </h2>
           <progress
@@ -371,19 +298,10 @@ Run the backfill to see the commands and progress here.</pre>
         </div>
       </div>
       <p class="note">
-        @icon(rotate-ccw) Reset or reload to restore the sample data.
+        ${icon("rotate-ccw")} Reset or reload to restore the sample data.
       </p>
     </section>
   </main>
 
   <div id="typeHint" role="tooltip" hidden></div>
-  <script>
-    window.examples = /* examples */ [];
-    /* bridge */
-  </script>
-  <script type="module" src="/sql-editor.js"></script>
-  <script type="module">
-    /* playground */
-  </script>
-</body>
-</html>
+`;
