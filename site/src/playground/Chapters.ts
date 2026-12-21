@@ -18,7 +18,7 @@ export const chapters = [
   {
     demo: "backfills",
     view: "backfill",
-    title: "Materialised view backfills",
+    title: "Materialized view backfills",
     detail: "Resume and verify batches",
   },
 ] as const;

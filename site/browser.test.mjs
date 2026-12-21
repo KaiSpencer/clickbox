@@ -274,14 +274,15 @@ test("chapter 01: a cold start keeps its layout, then queries, edits and inserts
   assert.equal(await page.locator("#results tr").count(), 5);
   assert.match(await page.innerText("#results th.highlight"), /label.*string/s);
   assert.match(await page.innerText("#importCode"), /workspaceId: 7n/);
-  await page.locator("#importCode .method").hover();
+  await page.locator("#importCode .method").first().hover();
   assert.match(await page.innerText("#typeHint"), /run\(.*Promise<Row\[\]>/);
   assert.equal(await page.innerText("#typeHint .hint-method"), "run");
   await page.keyboard.press("Escape");
   assert.equal(await page.isVisible("#typeHint"), false);
   const rows = page
     .locator("#importCode [tabindex]")
-    .filter({ hasText: /^rows$/ });
+    .filter({ hasText: /^rows$/ })
+    .first();
   await rows.focus();
   assert.match(await page.innerText("#typeHint"), /label: string/);
   assert.equal(
@@ -327,7 +328,8 @@ test("chapter 01: a cold start keeps its layout, then queries, edits and inserts
   await page.locator("#types").filter({ hasText: "title: string" }).waitFor();
   assert.ok(await page.evaluate(() => window.visibleFor >= 190));
   assert.equal(await page.getAttribute("#types", "aria-busy"), "false");
-  assert.match(await page.innerText("#results"), /Run the query/);
+  // A valid edit to a sample query runs without another click.
+  await page.locator("#results th.highlight").getByText("title").waitFor();
   await rows.hover();
   assert.match(await page.innerText("#typeHint"), /title: string/);
   await page.click("#run");
@@ -451,6 +453,125 @@ test("D1: deep links, including ?demo=impact, survive reload, back and forward",
   await page.close();
 });
 
+test("renaming a result column breaks app.ts until its caller is updated", async () => {
+  const page = await playground(desktop);
+  const caller = page.locator("#importCode");
+  assert.match(await caller.innerText(), /row\.label/);
+  assert.equal(await page.locator("#importCode .invalid").count(), 0);
+  await page.click("#tryRename");
+  await page.waitForSelector("#importCode .invalid");
+  assert.equal(await read(page, "#importCode .invalid"), "label");
+  assert.equal(await read(page, "#typeStatus"), "1 TypeScript error");
+  assert.match(await read(page, "#tsError p"), /'label' does not exist/);
+  assert.equal(await page.isVisible("#tryRename"), false);
+  await page.locator("#results th.highlight").getByText("title").waitFor();
+  await page
+    .getByRole("button", { name: "Update app.ts to row.title" })
+    .click();
+  await caller.filter({ hasText: "row.title" }).waitFor();
+  assert.equal(await page.locator("#importCode .invalid").count(), 0);
+  assert.equal(await page.locator("#tsError > *").count(), 0);
+  await page.click("#restore");
+  await caller.filter({ hasText: "row.label" }).waitFor();
+  assert.equal(await page.locator("#importCode .invalid").count(), 0);
+  assert.equal(await page.isVisible("#tryRename"), true);
+  // Dropping the alias offers the column that took its place.
+  await edit(page, "#editor", "SELECT id, name, workspace_id FROM events");
+  await page
+    .getByRole("button", { name: "Update app.ts to row.name" })
+    .waitFor();
+  await page.close();
+});
+
+test("Enter runs a query, and only sample tables run on edit", async () => {
+  const page = await playground(desktop);
+  await page.evaluate(() => {
+    const request = window.demoRequest;
+    window.runs = [];
+    window.demoRequest = (payload) => {
+      if (payload.action === "run") window.runs.push(payload.sql);
+      return request(payload);
+    };
+  });
+  await page.fill("#params input", "42");
+  await page.keyboard.press("Enter");
+  await page.getByText("1 row", { exact: true }).waitFor();
+  // Enter replaces the pending automatic run instead of adding to it.
+  await page.waitForTimeout(400);
+  assert.equal(await page.evaluate(() => window.runs.length), 1);
+  const unbounded = "SELECT number AS n FROM system.numbers LIMIT 3";
+  await edit(page, "#editor", unbounded);
+  await page.locator("#types").filter({ hasText: "n: bigint" }).waitFor();
+  await page.locator("#results").getByText("Run the query").waitFor();
+  assert.equal(await page.evaluate(() => window.runs.length), 1);
+  await page.keyboard.press("ControlOrMeta+Enter");
+  await page.getByText("3 rows", { exact: true }).waitFor();
+  assert.equal(await read(page, "#editor .cm-content"), unbounded);
+  await page.close();
+});
+
+test("Reset asks before it discards changes", async () => {
+  const page = await playground(desktop);
+  const asked = [];
+  page.on("dialog", (dialog) => {
+    asked.push(dialog.message());
+    return dialog.dismiss();
+  });
+  await page.click("#tryRename");
+  await page.click("#reset");
+  assert.equal(asked.length, 1);
+  assert.match(await read(page, "#editor .cm-content"), /AS title/);
+  await page.close();
+  const clean = await playground(desktop);
+  clean.on("dialog", (dialog) => {
+    asked.push(dialog.message());
+    return dialog.dismiss();
+  });
+  await Promise.all([clean.waitForEvent("load"), clean.click("#reset")]);
+  assert.equal(asked.length, 1);
+  await clean.close();
+});
+
+test("the guide leads from one step to the next and retires applied changes", async () => {
+  const page = await playground(desktop, "?demo=migrations");
+  const next = async (label) => {
+    await page.locator("#guideNext").getByText(label).click();
+    await settled(page);
+  };
+  await next("Start: widen the column");
+  assert.match(await read(page, "#guideNote"), /^Two things break/);
+  await next("Next: repair the insert");
+  assert.match(await read(page, "#guideNote"), /record-span\.ts/);
+  await next("Next: repair the callers");
+  assert.match(await read(page, "#guideNote"), /^Nothing is broken/);
+  assert.equal(
+    await read(page, "#summary"),
+    "3 changed · 0 broken · 1 fixed · 0 affected views",
+  );
+  await next("Next: review the migration");
+  assert.equal(await page.isVisible("#guideNext"), false);
+  await page.click("#apply");
+  await page.waitForSelector("#runSlow:not([hidden])");
+  // The applied schema no longer holds the text these examples edit.
+  assert.equal(
+    await page.locator('#scenario option[value="syntax-error"]').isDisabled(),
+    true,
+  );
+  assert.equal(
+    await page.locator('#scenario option[value="add-column"]').isDisabled(),
+    false,
+  );
+  assert.equal(await page.locator("[data-step]:disabled").count(), 4);
+  await page.close();
+  // Opening the last step first still reviews the repaired example.
+  const direct = await playground(desktop, "?demo=migrations");
+  await direct.click("[data-step=review]");
+  await settled(direct);
+  assert.equal(await direct.isEnabled("#apply"), true);
+  assert.match(await read(direct, "#summary"), /0 broken · 1 fixed/);
+  await direct.close();
+});
+
 // D2 to D5 follow the guided example on one page, in order.
 let guided;
 test("D2: widening spans.duration_ms reports the worker's statuses and types", async () => {
@@ -459,7 +580,7 @@ test("D2: widening spans.duration_ms reports the worker's statuses and types", a
   assert.equal(await guided.inputValue("#file"), "schema/spans.sql");
   assert.equal(
     await read(guided, "#summary"),
-    "3 changed · 1 broken · 0 fixed · 0 affected views",
+    "3 changed · 1 broken · 0 fixed · 0 affected views · 1 TypeScript error",
   );
   assert.equal(
     await read(guided, "#impactPanel .objects"),
@@ -527,7 +648,7 @@ test("D3: repairing the binding and the callers clears the errors", async () => 
   );
   assert.equal(
     await read(guided, "#summary"),
-    "3 changed · 0 broken · 1 fixed · 0 affected views",
+    "3 changed · 0 broken · 1 fixed · 0 affected views · 2 TypeScript errors",
   );
   assert.equal(await read(guided, "#callerName"), "commands/record-span.ts");
   assert.equal(await read(guided, "#callerState"), "1 TypeScript error");
@@ -771,7 +892,11 @@ test("D8: a defaulted column is preview only, a plain column applies and backfil
   );
   await page.click("#batch");
   await page.getByText("Resume backfill", { exact: true }).click();
-  await page.getByRole("button", { name: "Verified", exact: true }).waitFor();
+  await page.getByRole("button", { name: "Run again", exact: true }).waitFor();
+  assert.equal(
+    await read(page, "#range"),
+    "Verified · All rows match the source",
+  );
   assert.equal(await page.locator("#copied td:first-child").count(), 5);
   assert.deepEqual(
     (await heads(page, "#copied th")).map((t) => t.split(" ")[0]),
@@ -781,6 +906,16 @@ test("D8: a defaulted column is preview only, a plain column applies and backfil
     await page.innerText("#terminal"),
     /paused · 1\/2 batches[\s\S]*resume event_history[\s\S]*verified · 2\/2 batches/,
   );
+  // A finished job can start over, with different SQL, without a reload.
+  await edit(
+    page,
+    "#batchEditor",
+    "INSERT INTO event_history SELECT id FROM events WHERE id >= {from:UInt64} AND id < {to:UInt64}",
+  );
+  await page.click("#batch");
+  await page.getByText("Resume backfill", { exact: true }).waitFor();
+  assert.deepEqual(await heads(page, "#copied th"), ["id"]);
+  assert.equal(await page.locator("#copied td").count(), 2);
   await page.close();
 });
 

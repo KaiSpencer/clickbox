@@ -10,6 +10,7 @@ const State = UiSchema.TaggedEnum({
     fixed: Schema.Number,
     indeterminate: Schema.Number,
     views: Schema.Number,
+    typescript: Schema.Number,
   },
 });
 class Refresh extends Command.Service<Refresh>()("Playground/Impact", {
@@ -39,7 +40,14 @@ const Summary = Html.component({
           " ",
           message,
         ),
-      Analyzed: ({ changed, broken, fixed, indeterminate, views }) => {
+      Analyzed: ({
+        changed,
+        broken,
+        fixed,
+        indeterminate,
+        views,
+        typescript,
+      }) => {
         const parts: [number, string][] = [
           [changed, "changed"],
           [broken, "broken"],
@@ -47,6 +55,11 @@ const Summary = Html.component({
         ];
         if (indeterminate) parts.push([indeterminate, "indeterminate"]);
         parts.push([views, views === 1 ? "affected view" : "affected views"]);
+        if (typescript)
+          parts.push([
+            typescript,
+            typescript === 1 ? "TypeScript error" : "TypeScript errors",
+          ]);
         return h.span(
           ...parts.flatMap(([count, label], i) => [
             i ? " · " : "",
@@ -83,6 +96,7 @@ export const summary = (
         broken: number;
         fixed: number;
         views: number;
+        typescript: number;
         indeterminate?: number;
       }) =>
         root.send(

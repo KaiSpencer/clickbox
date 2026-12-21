@@ -26,6 +26,7 @@ export function annotate({ code, declaration }) {
     },
   });
   const hints = new Map(result.hovers.map((h) => [h.start, h.text]));
+  const errors = new Map(result.errors.map((e) => [e.start, e.text]));
   const row = result.hovers.find((h) => h.text.startsWith("type Row ="));
   if (row)
     for (const [at, hint] of hints) {
@@ -58,7 +59,14 @@ export function annotate({ code, declaration }) {
         : /^[A-Z]/.test(word)
           ? "typename"
           : "identifier";
-    if (style) tokens.push({ start, end, style, hint: hints.get(start) });
+    if (style)
+      tokens.push({
+        start,
+        end,
+        style,
+        hint: hints.get(start),
+        error: errors.get(start),
+      });
   }
   return tokens;
 }

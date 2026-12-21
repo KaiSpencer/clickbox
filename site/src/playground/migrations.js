@@ -175,6 +175,7 @@ export function migrations({
     }
     renderApply();
     renderRunBar();
+    markGuide();
   }
   function render() {
     renderState();
@@ -199,7 +200,13 @@ export function migrations({
       );
       return;
     }
-    summary.analyzed(result.impact.summary);
+    summary.analyzed({
+      ...result.impact.summary,
+      typescript: Object.values(result.callers ?? {}).reduce(
+        (total, caller) => total + (caller.diagnostics?.length ?? 0),
+        0,
+      ),
+    });
   }
   function section(title, ...children) {
     return node("section", "", node("h4", "", title), ...children);
@@ -416,7 +423,7 @@ export function migrations({
     if (views.length)
       parts.push(
         section(
-          "Materialised views",
+          "Materialized views",
           node(
             "ul",
             "views",
@@ -701,10 +708,9 @@ export function migrations({
       applied.length +
       (applied.length === 1 ? " statement" : " statements") +
       " to the sandbox.";
-    if (guideStep === "review" || guideStep === "applied") {
-      guideStep = "applied";
-      markGuide();
-    }
+    guideStep = guideStep === "review" ? "applied" : undefined;
+    showAvailable();
+    markGuide();
   };
   function renderFileDiagnostics() {
     const current = phase !== "loading" && result;
@@ -867,16 +873,60 @@ export function migrations({
     $("runSlow").hidden =
       guideStep !== "applied" ||
       !exists("queries/observability/slow-traces.sql");
-    $("guideNote").textContent =
-      guideStep === undefined
-        ? "Each step edits the files below. The results come from the analysis."
-        : guideStep === "applied"
-          ? "Applied. Run slow-traces to read the widened column from the sandbox."
-          : guideStep === "review"
-            ? "Step 4 of 4. Review the statement and its warnings, then apply."
-            : "Step " +
-              (index + 1) +
-              " of 4 is in the editor. Read the impact.";
+    const [note, next] = guide();
+    $("guideNote").textContent = note;
+    $("guideNext").hidden = !next;
+    $("guideNext").textContent = next ?? "";
+    $("guideDetails").hidden = !guideStep || guideStep === "applied";
+  }
+  // What the analysis of each step shows, and the action that follows it.
+  function guide() {
+    if (guideStep === "applied")
+      return [
+        "Applied. Run slow-traces to read the widened column from the sandbox.",
+      ];
+    if (steps[0].disabled)
+      return ["The sandbox has changed since this example. Reset to run it."];
+    if (!guideStep)
+      return [
+        "Change one column and see everything it affects, before anything runs.",
+        "Start: widen the column",
+      ];
+    if (phase === "loading") return ["Checking every saved file…"];
+    if (phase === "error") return ["The analysis failed. See Impact for why."];
+    return {
+      "widen-duration": [
+        "Two things break. record-span.sql still binds a UInt32, and import-spans.ts still passes a number where a bigint is needed.",
+        "Next: repair the insert",
+      ],
+      "repair-binding": [
+        "record-span.sql matches the column again. Now TypeScript also flags its caller, record-span.ts, which passes a number.",
+        "Next: repair the callers",
+      ],
+      "repair-callers": [
+        "Nothing is broken. Every saved query, insert and caller matches the wider column.",
+        "Next: review the migration",
+      ],
+      review: [
+        "This is the migration the CLI generates. It can rewrite stored data, so the CLI asks for approval. Apply it to the sandbox to finish.",
+      ],
+    }[guideStep];
+  }
+  // An applied change removes the text that some examples edit.
+  function showAvailable() {
+    const available = (id) => {
+      try {
+        return !!applyScenario(saved, id);
+      } catch {
+        return false;
+      }
+    };
+    for (const option of $("scenario").options)
+      if (option.value) option.disabled = !available(option.value);
+    for (const b of steps)
+      b.disabled = !available(
+        b.dataset.step === "review" ? "repair-callers" : b.dataset.step,
+      );
   }
   const opens = {
     "widen-duration": "schema/spans.sql",
@@ -884,14 +934,7 @@ export function migrations({
     "repair-callers": "commands/record-span.sql",
   };
   function useScenario(id) {
-    let next;
-    try {
-      next = applyScenario(saved, id);
-    } catch {
-      $("guideNote").textContent =
-        "This change no longer applies to the saved files. Reset to start again.";
-      return false;
-    }
+    const next = applyScenario(saved, id);
     edits.clear();
     for (const [path, value] of Object.entries(next))
       if (value !== saved[path]) edits.set(path, value);
@@ -899,23 +942,32 @@ export function migrations({
     const first = [...edits.keys()].find((p) => p.endsWith(".sql")) ?? openPath;
     openFile(opens[id] ?? first);
     schedule(0);
-    return true;
   }
   for (const b of steps)
     b.onclick = () => {
       const id = b.dataset.step;
       if (id === "review") {
+        // Review the finished example, even when its repairs were skipped.
+        if (guideStep !== "repair-callers" && guideStep !== "review")
+          useScenario("repair-callers");
         guideStep = "review";
         markGuide();
         selectTab(1);
         $("preview").scrollIntoView({ block: "nearest" });
         return;
       }
-      if (!useScenario(id)) return;
+      useScenario(id);
       guideStep = id;
       markGuide();
       selectTab(0);
     };
+  $("guideNext").onclick = () => {
+    const at = steps.findIndex((b) => b.dataset.step === guideStep);
+    steps[at + 1].click();
+    // The last step hides this button. Keep focus in the guide.
+    if ($("guideNext").hidden && at === 2) steps[3].focus();
+  };
+  $("guideDetails").onclick = () => $("preview").scrollIntoView();
   $("runSlow").onclick = () => {
     openFile("queries/observability/slow-traces.sql");
     runOpenFile();
@@ -942,6 +994,7 @@ export function migrations({
     const guided = new Set(steps.map((b) => b.dataset.step));
     for (const s of sample.scenarios)
       if (!guided.has(s.id)) $("scenario").append(new Option(s.title, s.id));
+    showAvailable();
     openFile(openPath);
     show(sample.impact, { action: "impact", files: {} });
   }
@@ -949,6 +1002,7 @@ export function migrations({
   return {
     startImpact,
     refresh,
+    changed: () => edits.size > 0 || history.length > 0,
     measure() {
       fileView?.requestMeasure();
       callerView?.requestMeasure();

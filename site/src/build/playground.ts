@@ -35,10 +35,11 @@ export const playground = (
             <div>
               <h1>Typed query results</h1>
               <p id="tip">
-                Rename <code>label</code> in the SQL and watch the row type
-                change.
+                Rename <code>label</code> in the SQL. TypeScript shows what
+                breaks in <code>app.ts</code>.
               </p>
             </div>
+            <button id="tryRename">Rename it for me</button>
           </div>
           <div class="panes">
             <div>
@@ -66,16 +67,23 @@ import query from "./query.sql";
 
 const rows = await query.run(client, {
   workspaceId: 7n
-});</pre>
+});
+const values = rows.map((row) => row.label);</pre>
               <pre id="types">
 type Params = { workspaceId: bigint; }
 type Row = { id: bigint; label: string; workspace_id: bigint; }</pre>
+              <div id="tsError" role="status"></div>
             </div>
             <div class="controls">
               <div id="params">
                 <label>workspaceId · UInt64<input disabled /></label>
               </div>
-              <button class="primary" id="run" disabled>
+              <button
+                class="primary"
+                id="run"
+                title="Enter in a value, or Ctrl/⌘ + Enter in the SQL"
+                disabled
+              >
                 ${icon("play")}<span id="runLabel">Run query ↵</span>
               </button>
             </div>
@@ -89,7 +97,7 @@ type Row = { id: bigint; label: string; workspace_id: bigint; }</pre>
       </div>
       <div id="migration" hidden>
         <p class="intro">
-          Edit the saved schema SQL. Every saved query, insert and materialised
+          Edit the saved schema SQL. Every saved query, insert and materialized
           view is checked against your edit before anything runs, using the same
           analyzer and planner as the CLI.
         </p>
@@ -141,12 +149,14 @@ type Row = { id: bigint; label: string; workspace_id: bigint; }</pre>
               </button>
             </li>
           </ol>
-          <p id="guideNote" role="status">
-            Each step edits the files below. The results come from the analysis.
-          </p>
-          <button id="runSlow" hidden>
-            ${icon("play")} Run slow-traces on the sandbox
-          </button>
+          <div class="guideBar">
+            <p id="guideNote" role="status"></p>
+            <button id="guideDetails" hidden>See the impact</button>
+            <button class="primary" id="guideNext" hidden></button>
+            <button class="primary" id="runSlow" hidden>
+              ${icon("play")} Run slow-traces on the sandbox
+            </button>
+          </div>
         </section>
         <div class="toolbar">
           <label class="field" for="scenario"
@@ -242,7 +252,7 @@ type Row = { id: bigint; label: string; workspace_id: bigint; }</pre>
             >Previews run in this browser on ClickHouse
             <span id="engine">…</span>. Apply runs only statements that behave
             here as on MergeTree.
-            <a href="/docs/#migrations/try-it-in-the-playground"
+            <a href="/docs/#checks/try-it-in-the-playground"
               >What runs here</a
             ></span
           >

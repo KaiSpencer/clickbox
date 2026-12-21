@@ -26,7 +26,7 @@ const Controls = Html.component({
   init: () => ({ checkpoint: 0, running: false, failed: false }),
   update: {
     ClickedBatch: ($) =>
-      $.model.running || $.model.checkpoint === 2
+      $.model.running
         ? $.model
         : $.evolve({ running: true }).run(
             CopyBatch.make({ checkpoint: $.model.checkpoint }),
@@ -46,22 +46,20 @@ const Controls = Html.component({
           ? "Next batch · Event IDs 4–6"
           : failed
             ? "Rows differ from the source"
-            : "All rows match the source";
+            : "Verified · All rows match the source";
     const label = running
       ? "Running…"
       : checkpoint === 0
         ? "Run backfill"
         : checkpoint === 1
           ? "Resume backfill"
-          : failed
-            ? "Verification failed"
-            : "Verified";
+          : "Run again";
     return h.div.attr("class", "toolbar").children(
       h.span.attr("id", "range").children(range),
       h.button
         .attr("class", "primary")
         .attr("id", "batch")
-        .disabled(running || checkpoint === 2)
+        .disabled(running)
         .on("click", Message.ClickedBatch())
         .children(
           h.svg
@@ -92,7 +90,11 @@ type Result =
   | { tables: Tables; checkpoint: number; failed?: boolean };
 type Options = {
   element: (id: string) => HTMLElement;
-  send: (payload: { action: "batch"; sql: string }) => Promise<Result>;
+  send: (payload: {
+    action: "batch";
+    sql: string;
+    restart: boolean;
+  }) => Promise<Result>;
   changed: (tables: Tables, name: string) => void;
   grid: (id: string, data: Table["data"], keys: string[]) => void;
 };
@@ -120,16 +122,18 @@ export async function backfill({ element, send, changed, grid }: Options) {
   const copy = CopyBatch.toLayer(
     Effect.succeed(({ checkpoint }) =>
       Effect.gen(function* () {
+        // A finished job starts over with an empty destination.
+        const resuming = checkpoint === 1;
         const terminal = element("terminal");
         const progress = element("progress");
         element("batchEditor").inert = true;
-        progress.textContent = checkpoint
+        progress.textContent = resuming
           ? "Copying IDs 4–6…"
           : "Copying IDs 1–3…";
-        if (!checkpoint) terminal.replaceChildren();
+        if (!resuming) terminal.replaceChildren();
         line(
           "$ npx clickbox backfill " +
-            (checkpoint
+            (resuming
               ? "resume event_history --ingestion-paused"
               : "run event_history --ingestion-paused --batches 1"),
           "kw",
@@ -138,13 +142,17 @@ export async function backfill({ element, send, changed, grid }: Options) {
         if (!matchMedia("(prefers-reduced-motion: reduce)").matches)
           yield* Effect.sleep(650);
         const result = yield* Effect.promise(() =>
-          send({ action: "batch", sql: editor.state.doc.toString() }),
+          send({
+            action: "batch",
+            sql: editor.state.doc.toString(),
+            restart: !resuming,
+          }),
         );
         terminal.classList.remove("busy");
         if ("error" in result) {
           line(result.error, "error");
           progress.textContent = checkpoint + " of 2 batches";
-          element("batchEditor").inert = !!checkpoint;
+          element("batchEditor").inert = resuming;
           return Message.FailedBatch();
         }
         const table = result.tables.get("event_history")!;
@@ -170,7 +178,9 @@ export async function backfill({ element, send, changed, grid }: Options) {
             "/2 batches\n",
           result.failed ? "error" : "ty",
         );
-        element("batchHint").textContent = "Read only";
+        const paused = result.checkpoint === 1;
+        element("batchEditor").inert = paused;
+        element("batchHint").textContent = paused ? "Read only" : "Editable";
         return Message.CompletedBatch({
           checkpoint: result.checkpoint,
           failed: !!result.failed,

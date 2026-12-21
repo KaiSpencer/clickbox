@@ -543,6 +543,33 @@
   #typeStatus {
     color: #abe3b4;
   }
+  #typeStatus.error {
+    color: #ffaaa5;
+  }
+  #importCode .invalid {
+    color: #ffaaa5;
+    background: #5a2b2b;
+    text-decoration: underline wavy #ff8f8f;
+  }
+  #tsError {
+    grid-column: 1/-1;
+  }
+  #tsError:not(:empty) {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px 14px;
+    padding: 12px 18px;
+    border-top: 1px solid #43453e;
+    background: #3a2323;
+  }
+  #tsError p {
+    flex: 1 1 200px;
+    color: #ffd2cf;
+    font: 12px/1.6 Plex;
+    overflow-wrap: anywhere;
+  }
   #query .result {
     margin-top: 16px;
   }
@@ -1112,12 +1139,20 @@
   #migration .caption code {
     font: 12px Plex;
   }
+  .guideBar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px 14px;
+    padding: 14px 18px 16px;
+  }
   #guideNote {
-    padding: 12px 18px 16px;
+    flex: 1 1 320px;
     color: #55554a;
   }
-  #runSlow {
-    margin: 0 18px 16px;
+  /* The impact sits beside the editor until the layout stacks. */
+  #guideDetails {
+    display: none;
   }
   #runSlow svg,
   #runFile svg,
@@ -1622,6 +1657,9 @@
     .impact {
       grid-template-columns: minmax(0, 1fr);
     }
+    #guideDetails:not([hidden]) {
+      display: flex;
+    }
     #guide ol {
       grid-template-columns: repeat(2, minmax(0, 1fr));
     }
@@ -1634,12 +1672,12 @@
     #guide h2 small {
       display: none;
     }
-    #guideNote,
+    .guideBar,
     #preview [role="tabpanel"] {
       padding-inline: 12px;
     }
-    #runSlow {
-      margin-inline: 12px;
+    #guideNote {
+      flex-basis: 100%;
     }
     .compare {
       grid-template-columns: minmax(0, 1fr);

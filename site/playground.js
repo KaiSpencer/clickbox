@@ -6,7 +6,13 @@ import { renderHint } from "./src/services/Hint.ts";
 import { createSqlEditor } from "./src/services/Editor.ts";
 import { mount } from "./src/mount.ts";
 import { hydrateTabs, Preview, previewTabs } from "./src/Tabs.ts";
-import { initialBindings, previewCode, previewTypes } from "./preview-code.js";
+import {
+  initialBindings,
+  previewCode,
+  previewTypes,
+  readColumn,
+  renamedColumn,
+} from "./preview-code.js";
 import { migrations } from "./src/playground/migrations.js";
 import { backfill } from "./src/playground/Backfill.ts";
 import { navigation } from "./src/playground/navigation.ts";
@@ -38,6 +44,11 @@ export async function init(page, router) {
     revision = 0;
 
   const drafts = new Map();
+  // The column app.ts reads, by original query. Only "Update app.ts" and
+  // restoring the SQL change it, so an edited query can break its caller.
+  const reads = new Map();
+  let inserted = false,
+    backfilled = false;
   const choices = await mount(queryExamples($, pickExample));
   function showChoice(title) {
     page.querySelector("#query h1").textContent = title;
@@ -51,12 +62,17 @@ export async function init(page, router) {
 
     revision++;
     checking();
-    $("tip").textContent =
-      "Run the query to refresh the results after editing.";
-    $("restore").disabled = sql() === originalQuery;
+    showActions();
     output.check();
   });
   const sql = () => editor.state.doc.toString();
+  function showActions() {
+    const edited = sql() !== originalQuery;
+    $("restore").disabled = !edited;
+    $("tryRename").hidden = edited || choices.active() !== 0;
+  }
+  $("tryRename").onclick = () =>
+    replace(editor, sql().replace("AS label", "AS title"));
   const values = () =>
     Object.fromEntries(
       [...$("params").querySelectorAll("input")].map((i) => [i.name, i.value]),
@@ -65,7 +81,17 @@ export async function init(page, router) {
     $("status").textContent = status === "Ready" ? "Ready" : "Starting…";
     $("status").classList.toggle("ok", status === "Ready");
   };
-  $("reset").onclick = () => location.reload();
+  $("reset").onclick = () => {
+    const changed =
+      drafts.size || inserted || backfilled || migration.changed();
+    if (
+      !changed ||
+      confirm(
+        "Reset the playground? This discards your changes in every chapter.",
+      )
+    )
+      location.reload();
+  };
   function paint(target, text) {
     const node = $(target);
     node.classList.remove("error");
@@ -150,14 +176,15 @@ export async function init(page, router) {
     hideHint();
   }
   page.addEventListener("dismiss-hints", hideHint);
-  function bindHint(span, hint) {
+  function bindHint(span, hint, plain) {
     span.tabIndex = 0;
     span.setAttribute("aria-describedby", "typeHint");
     span.onmouseenter =
       span.onfocus =
       span.onclick =
         () => {
-          renderHint(tooltip, hint);
+          if (plain) tooltip.textContent = hint;
+          else renderHint(tooltip, hint);
           tooltip.hidden = false;
           const pos = span.getBoundingClientRect();
           tooltip.style.left =
@@ -182,7 +209,9 @@ export async function init(page, router) {
       fragment.append(text.slice(at, start));
       const span = el("span", text.slice(start, end));
       span.className = token.style;
-      if (token.hint) bindHint(span, token.hint);
+      if (token.error) span.classList.add("invalid");
+      if (token.error || token.hint)
+        bindHint(span, token.error ?? token.hint, !!token.error);
       fragment.append(span);
       at = end;
     }
@@ -192,7 +221,8 @@ export async function init(page, router) {
   async function renderImport(initialTokens) {
     clearHints();
     const id = annotation;
-    const code = previewCode(inferred, values());
+    const read = reads.get(originalQuery);
+    const code = previewCode(inferred, values(), read?.name);
     const types = $("types").textContent;
     const tokens =
       initialTokens ??
@@ -205,13 +235,40 @@ export async function init(page, router) {
     if (!Array.isArray(tokens)) {
       $("importCode").textContent = code;
       $("typeStatus").textContent = "Hints unavailable";
+      showBreak();
       return;
     }
     decorate("importCode", code, tokens, 0);
     decorate("types", types, tokens, code.length + 1);
-    $("typeStatus").textContent = matchMedia("(hover: hover)").matches
-      ? "Hover for types"
-      : "Tap for types";
+    const errors = tokens.filter((t) => t.error && t.end <= code.length);
+    $("typeStatus").textContent = errors.length
+      ? errors.length +
+        (errors.length === 1 ? " TypeScript error" : " TypeScript errors")
+      : matchMedia("(hover: hover)").matches
+        ? "Hover for types"
+        : "Tap for types";
+    showBreak(errors[0]?.error, read);
+  }
+  // Explain a broken caller and offer the matching edit to app.ts.
+  function showBreak(message, read) {
+    $("typeStatus").classList.toggle("error", !!message);
+    if (!message) return $("tsError").replaceChildren();
+    const parts = [el("p", message)];
+    const name =
+      read &&
+      !inferred.columns.has(read.name) &&
+      renamedColumn(sql(), inferred.columns, read);
+    if (name) {
+      const fix = el("button", "Update app.ts to row." + name);
+      fix.className = "primary";
+      fix.onclick = () => {
+        reads.set(originalQuery, { ...read, name });
+        renderImport();
+        editor.focus();
+      };
+      parts.push(fix);
+    }
+    $("tsError").replaceChildren(...parts);
   }
   async function send(payload, signal) {
     try {
@@ -253,6 +310,25 @@ export async function init(page, router) {
   function finishResults() {
     $("results").ariaBusy = "false";
     $("results").classList.remove("pending", "error");
+  }
+  // Edits run on their own only when they read the small sample tables. Table
+  // functions and system tables can be unbounded, so those wait for Run.
+  function runsOnEdit(text) {
+    if (
+      /\b(?:system|numbers\w*|zeros\w*|generate\w*|range|sleep\w*)\b/i.test(
+        text,
+      )
+    )
+      return false;
+    const known = new Set([
+      ...tables.keys(),
+      ...[...text.matchAll(/\b(\w+)\s+AS\s*\(/gi)].map((m) => m[1]),
+    ]);
+    return (
+      [...text.matchAll(/\b(?:from|join)\s+([\w.]+)/gi)].every((m) =>
+        known.has(m[1]),
+      ) && [...$("params").querySelectorAll("input")].every((i) => i.value)
+    );
   }
   function idleResults(message) {
     const results = $("results");
@@ -296,12 +372,15 @@ export async function init(page, router) {
       $("typeStatus").textContent = "Check failed";
       clearHints();
       $("importCode").textContent = "";
+      showBreak();
       idleResults("Fix the SQL error to run this query.");
       error("types", info.error);
       output.status("Check failed");
       $("params").replaceChildren();
       return;
     }
+    if (info.kind === "query" && sql() === originalQuery)
+      reads.set(originalQuery, readColumn(sql(), info.columns));
     paint("types", previewTypes(info));
     $("params").replaceChildren();
     for (const [name, type] of info.types) {
@@ -317,8 +396,15 @@ export async function init(page, router) {
             : "");
       input.oninput = () => {
         if (inferred?.paramTypes) renderImport();
-        revision++;
+        const id = ++revision;
         $("run").disabled = info.kind === "insert";
+        if (info.kind === "query" && runsOnEdit(sql())) {
+          $("results").ariaBusy = "true";
+          setTimeout(() => {
+            if (id === revision) execute(undefined, true);
+          }, 300);
+          return;
+        }
         idleResults(
           info.kind === "command"
             ? "Insert a row to see the outcome."
@@ -337,7 +423,8 @@ export async function init(page, router) {
         : info.kind === "insert"
           ? "RowBinary client required"
           : "Run query ↵";
-    if (auto && info.kind === "query") await execute(sample?.result);
+    if (info.kind === "query" && (auto || runsOnEdit(sql())))
+      await execute(sample?.result, true);
     else
       idleResults(
         info.kind === "command"
@@ -348,11 +435,11 @@ export async function init(page, router) {
       );
     await hints;
   }
-  async function execute(initialResult) {
+  async function execute(initialResult, auto = false) {
     if ($("run").disabled) return;
     const id = ++revision;
     $("run").disabled = true;
-    output.show();
+    if (!auto) output.show();
     if (inferred.kind === "command") $("params").inert = true;
     if ($("results").classList.contains("pending")) output.status("Running…");
     const r =
@@ -362,6 +449,7 @@ export async function init(page, router) {
         id,
       ));
     if (r.updated) {
+      inserted = true;
       tables = r.tables;
       queryTable = r.updated;
       select(r.updated);
@@ -405,11 +493,27 @@ export async function init(page, router) {
     output.check(true);
   };
   $("run").onclick = () => execute();
+  // Enter runs from a parameter. The editor needs it for new lines, so it
+  // takes Ctrl or Command there. Capture it before the editor's own binding.
+  $("query").addEventListener(
+    "keydown",
+    (event) => {
+      if (event.key !== "Enter" || event.isComposing) return;
+      const inEditor =
+        $("editor").contains(event.target) && (event.ctrlKey || event.metaKey);
+      if (!inEditor && !event.target.matches("#params input")) return;
+      event.preventDefault();
+      event.stopPropagation();
+      execute();
+    },
+    true,
+  );
   function pickExample(index, title, table, tip) {
     showChoice(title);
     queryTable = table;
     originalQuery = examples[index];
     replace(editor, drafts.get(index) ?? originalQuery);
+    showActions();
     $("tip").textContent = tip;
     select(queryTable);
     output.check(true);
@@ -454,6 +558,7 @@ export async function init(page, router) {
     send,
     grid,
     changed(next, name) {
+      backfilled = true;
       tables = next;
       select(name);
     },

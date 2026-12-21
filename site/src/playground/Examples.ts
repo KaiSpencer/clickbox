@@ -7,7 +7,7 @@ export const choices = [
     "braces",
     "Typed results",
     "events",
-    "Rename label in the SQL and watch the row type change.",
+    "Rename label in the SQL. TypeScript shows what breaks in app.ts.",
   ],
   [
     "chart-column",

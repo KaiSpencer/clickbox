@@ -223,9 +223,9 @@ export async function run(sql, bindings) {
 }
 let checkpoint = 0,
   startedSql;
-export async function batch(sql) {
-  if (checkpoint >= 2) throw Error("Backfill already complete.");
-  if (startedSql && startedSql !== sql)
+export async function batch(sql, restart = false) {
+  if (!restart && checkpoint >= 2) throw Error("Backfill already complete.");
+  if (!restart && startedSql && startedSql !== sql)
     throw Error("Resume with the original SQL.");
   // Keep the bounds and destination fixed while allowing a different projection.
   const match = sql.match(
@@ -241,9 +241,10 @@ export async function batch(sql) {
     throw Error(
       "Select id and any other events columns. Keep the destination and ID range unchanged.",
     );
-  if (!checkpoint) {
-    if (tables.has("event_history"))
-      throw Error("Reset the playground before starting another backfill.");
+  if (restart || !checkpoint) {
+    checkpoint = 0;
+    startedSql = undefined;
+    await connection.query("DROP TABLE IF EXISTS event_history");
     await connection.query(
       "CREATE TABLE event_history (" +
         fields.map((k) => k + " " + source.get(k)).join(", ") +
