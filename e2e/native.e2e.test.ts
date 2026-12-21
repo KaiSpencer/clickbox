@@ -12,7 +12,7 @@ import { cases, ddl, seeds, description } from "./native/corpus.ts";
 import { compare, reference } from "./native/compare.ts";
 import { typesFor, transitions } from "./native/transitions.ts";
 import { series } from "../scripts/server-series.ts";
-import { database } from "./server.ts";
+import { database, testServer } from "./server.ts";
 
 const setup = Effect.gen(function* () {
   const { url } = yield* database;
@@ -47,7 +47,10 @@ const setup = Effect.gen(function* () {
 class Native extends Context.Service<Native, Effect.Success<typeof setup>>()(
   "test/Native",
 ) {}
-layer(Layer.effect(Native)(setup), { excludeTestServices: true })(
+const nativeDatabaseLayer = Layer.effect(Native)(setup).pipe(
+  Layer.provide(testServer),
+);
+layer(nativeDatabaseLayer, { excludeTestServices: true })(
   "native SQL",
   (it) => {
     for (const fixture of cases) {

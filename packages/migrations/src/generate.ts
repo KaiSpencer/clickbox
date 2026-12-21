@@ -53,7 +53,7 @@ export const verifiedChanges = Effect.fn("Schema.verifyChanges")(function* (
   before: Snapshot,
   after: Snapshot,
   options: Options,
-  root?: string,
+  rebuild: (steps: MigrationSteps) => ReturnType<typeof reconstruct>,
   droppedViews: ReadonlySet<string> = new Set(),
 ) {
   const result = yield* changes(before, after, options);
@@ -73,7 +73,7 @@ export const verifiedChanges = Effect.fn("Schema.verifyChanges")(function* (
   // An accepted live schema can use another server's rendering.
   const rebuilt = yield* align(
     after,
-    yield* named(reconstruct(replay, undefined, root)),
+    yield* named(rebuild(replay)),
     replay,
     "second",
   );
@@ -145,7 +145,13 @@ export const generate = Effect.fn("Schema.generate")(function* (
     ? previous
     : yield* definitions(yield* desiredDirectory(root));
   const after = yield* reconstruct(desired, root);
-  const result = yield* verifiedChanges(history, before, after, options, root);
+  const result = yield* verifiedChanges(
+    history,
+    before,
+    after,
+    options,
+    (steps) => reconstruct(steps, root),
+  );
   if (!result.sql.length || options.preview) return { ...result, path: null };
   if (!history.length) yield* initialize(root);
   const path = yield* createMigration(
@@ -165,15 +171,16 @@ export const checkDesired = Effect.fn("Schema.checkDesired")(function* (
   const fs = yield* FileSystem.FileSystem;
   const dir = resolve(root, "..", "schema");
   // A migrations directory named schema has no saved schema beside it.
-  if (dir === resolve(root) || !(yield* fs.exists(dir))) return;
+  if (dir === resolve(root) || !(yield* fs.exists(dir))) return false;
   const desired = yield* definitions(dir);
   const delta = differences(
-    yield* reconstruct(history, undefined, root),
-    yield* reconstruct(desired, undefined, root),
+    yield* reconstruct(history, root, root, true),
+    yield* reconstruct(desired, root),
   );
   if (delta.length)
     return yield* fault(
       delta.map((d) => d.name).join(", "),
       "Desired schema differs from migration history. If you accepted live changes, update schema/ to match first. Otherwise run clickbox migrate generate <name> --preview.",
     );
+  return true;
 });

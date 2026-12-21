@@ -108,7 +108,7 @@ try {
       "clickbox-cli/register",
       "--input-type=module",
       "-e",
-      'import "./queries/test.sql"; import "clickbox";',
+      'import "./queries/test.sql"; import "clickbox"; import "clickbox/testing";',
     ],
     { cwd, timeout: 30000 },
   );

@@ -213,3 +213,24 @@ it.live("removes a view only when it is named and approved", () =>
     expect((yield* generate(root, "noop", {})).path).toBeNull();
   }).pipe(Effect.provide(platform)),
 );
+
+it.live("a warm DDL snapshot cannot hide an invalid seed", () =>
+  Effect.gen(function* () {
+    const { root } = yield* fixture;
+    yield* generate(root, "initial", {});
+    const history = yield* load(root);
+    yield* reconstruct(history, root);
+    const seed = {
+      kind: "insert" as const,
+      literalSeed: true,
+      path: "seed.sql",
+      digest: "test",
+      target: "events",
+      sql: "INSERT INTO events (missing) VALUES (1)",
+    };
+    const failure = yield* Effect.flip(
+      reconstruct([...history, seed], root, root, true),
+    );
+    expect(failure).toMatchObject({ path: "seed.sql" });
+  }).pipe(Effect.provide(platform)),
+);

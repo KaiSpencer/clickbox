@@ -1,47 +1,13 @@
 import * as E from "effect/Effect";
-import * as Schedule from "effect/Schedule";
 import { createClient } from "@clickhouse/client";
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
-import { randomUUID } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { text } from "node:stream/consumers";
-const docker = (...args: string[]) =>
-  E.tryPromise(() =>
-    promisify(execFile)("docker", args).then((r) => r.stdout.trim()),
-  );
-const image =
-  "clickhouse/clickhouse-server:26.8@sha256:9205f6c71a82f334da021f0cabfd8cfab1bdb0e5c249d36dbfc6d99f3801bceb";
+import { startContainer } from "../../clickbox/src/testing/docker.ts";
+
 export const server = E.gen(function* () {
-  const password = randomUUID();
-  const id = yield* E.acquireRelease(
-    docker(
-      "run",
-      "--rm",
-      "-d",
-      "-p",
-      "127.0.0.1::8123",
-      "-e",
-      "CLICKHOUSE_PASSWORD=" + password,
-      image,
-    ),
-    (id) => docker("rm", "-f", id).pipe(E.orDie),
-  );
-  const url = yield* docker("port", id, "8123/tcp").pipe(
-    E.flatMap((line) =>
-      E.tryPromise(() => {
-        if (!/^127\.0\.0\.1:\d+$/.test(line))
-          throw Error("Waiting for local port");
-        const url = "http://" + line;
-        return fetch(url + "/ping", { signal: AbortSignal.timeout(1000) }).then(
-          (res) => {
-            if (!res.ok) throw Error("Waiting for ClickHouse");
-            return url;
-          },
-        );
-      }),
-    ),
-    E.retry({ times: 60, schedule: Schedule.spaced("300 millis") }),
+  const { url, password } = yield* E.acquireRelease(
+    E.tryPromise(() => startContainer()),
+    (container) => E.promise(container.close),
   );
   return yield* E.acquireRelease(
     E.sync(() =>

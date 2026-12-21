@@ -2,10 +2,11 @@ import { globSync } from "node:fs";
 import { execFile } from "node:child_process";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { Effect, FileSystem } from "effect";
+import { Effect, FileSystem, Semaphore } from "effect";
 import { expect } from "vitest";
 import { Database } from "@clickbox/core";
 import * as Migrator from "@clickbox/migrations";
+import { executeCommand } from "../packages/cli/src/command.ts";
 
 export const root = import.meta.dirname;
 export const migrations = join(root, "migrations");
@@ -45,30 +46,66 @@ export const run = Effect.fn("Fixture.run")(function* (
   cwd?: string,
 ) {
   const result = yield* Effect.result(execute(command, url, cwd));
-  if (result._tag === "Failure") {
-    if (!failure) {
-      // execFile omits stdout from the error message. The CLI writes its
-      // structured diagnostics there, even when it exits unsuccessfully.
-      if (command[1] === cli && command.includes("--json")) {
-        const line = result.failure.stdout?.trim();
-        if (line?.startsWith('{"error":'))
-          return yield* Effect.fail(new Error(line, { cause: result.failure }));
-      }
-      return yield* Effect.fail(result.failure);
-    }
-    const output =
-      (result.failure.stdout ?? "") + (result.failure.stderr ?? "");
-    for (const pattern of failure instanceof RegExp ? [failure] : failure) {
-      if (!pattern.test(output))
-        return yield* Effect.fail(Error("Missing diagnostic " + pattern));
-    }
-    return;
+  if (result._tag === "Success") {
+    if (failure) return yield* unexpectedSuccess(failure);
+    return result.success;
   }
-  if (failure)
-    return yield* Effect.fail(
-      new Error("Expected compiler diagnostic " + failure),
-    );
-  return result.success;
+  const { stdout = "", stderr = "" } = result.failure;
+  if (failure) return yield* diagnostics(stdout + stderr, failure);
+  // execFile omits stdout from the error message. The CLI writes its
+  // structured diagnostics there, even when it exits unsuccessfully.
+  return yield* Effect.fail(
+    (command[1] === cli && command.includes("--json") && jsonError(stdout)) ||
+      result.failure,
+  );
+});
+
+const unexpectedSuccess = (failure: RegExp | readonly RegExp[]) =>
+  Effect.fail(new Error("Expected compiler diagnostic " + failure));
+const diagnostics = Effect.fn("Fixture.diagnostics")(function* (
+  output: string,
+  failure: RegExp | readonly RegExp[],
+) {
+  for (const pattern of failure instanceof RegExp ? [failure] : failure)
+    if (!pattern.test(output))
+      return yield* Effect.fail(Error("Missing diagnostic " + pattern));
+});
+const jsonError = (stdout: string) => {
+  const line = stdout.trim();
+  return line.startsWith('{"error":') ? new Error(line) : undefined;
+};
+
+// Run migrate, schema and backfill commands with the executable's own code in
+// this worker, for tests about what a command does. Tests about the process
+// (signals, crashes, environment, credentials, concurrent coordinators, module
+// loading) use `run` with `cli`. cli.e2e.test.ts proves that both agree.
+// chDB binds one data directory per process, so only one command runs at once.
+const oneCommand = Semaphore.makeUnsafe(1);
+export const clickbox = (
+  argv: readonly string[],
+  url: string | undefined,
+  cwd = root,
+) =>
+  oneCommand.withPermits(1)(
+    executeCommand({ argv, cwd, env: { ...process.env, CLICKBOX_URL: url } }),
+  );
+
+// The JSON body of a command, or nothing after checking an expected failure.
+export const clickboxJson = Effect.fn("Fixture.clickbox")(function* (
+  argv: readonly string[],
+  url: string | undefined,
+  failure?: RegExp | readonly RegExp[],
+  cwd?: string,
+) {
+  const { exitCode, stdout, stderr } = yield* clickbox(
+    [...argv, "--json"],
+    url,
+    cwd,
+  );
+  if (!exitCode)
+    return failure ? yield* unexpectedSuccess(failure) : JSON.parse(stdout);
+  if (failure) return yield* diagnostics(stdout + stderr, failure);
+  return yield* Effect.fail(jsonError(stdout) ?? new Error(stdout + stderr));
 });
 
 export const build = Effect.gen(function* () {

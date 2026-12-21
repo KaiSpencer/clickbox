@@ -9,6 +9,14 @@ import { Event } from "./plan.ts";
 const decodeExists = Schema.decodeUnknownEffect(
   Schema.Tuple([Schema.Struct({ result: Schema.Literals([0, 1]) })]),
 );
+const decodeVisibility = Schema.decodeUnknownEffect(
+  Schema.Array(
+    Schema.Struct({
+      total: Schema.NullOr(Schema.String),
+      result: Schema.Literals([0, 1]),
+    }),
+  ),
+);
 const decodeEvents = Schema.decodeUnknownEffect(Schema.Array(Event));
 
 export const consistent = " SETTINGS select_sequential_consistency = 1";
@@ -60,6 +68,8 @@ function persistent(project?: string, jobs = false) {
   const name = Effect.map(JournalName, (value) =>
     jobs ? backfillTable(value) : project ? value : "_clickbox_migrations",
   );
+  // Each persistent journal is scoped to one command and target.
+  let layout: Set<string> | undefined;
   const history = Effect.fn("Journal.read")(function* () {
     const db = yield* Database;
     const journal = yield* name;
@@ -74,28 +84,37 @@ function persistent(project?: string, jobs = false) {
     );
     if (!table.result) return [];
     // Compare the whole append-only journal, before filtering by project.
-    // A concurrent append can race these two snapshots. Recheck a mismatch.
-    for (let check = 0; check < 2; check++) {
-      const counts = yield* db.rows(
-        "SELECT toUInt8(ifNull(total_rows = (SELECT count() FROM " +
-          journal +
-          "), 0)) AS result FROM system.tables WHERE database = " +
-          (journal.includes(".") ? "{db:String}" : "currentDatabase()") +
-          " AND name = {table:String}" +
-          consistent,
-        { db: journal.split(".")[0]!, table: journal.split(".").at(-1)! },
+    // A concurrent append can land between the count and total_rows. Recheck a
+    // mismatch against the first total: every row it covers existed before the
+    // second count started, so later appends cannot fail the recheck.
+    let earlier: string | undefined;
+    for (;;) {
+      const [check] = yield* decodeVisibility(
+        yield* db.rows(
+          "WITH (SELECT count() FROM " +
+            journal +
+            ") AS visible SELECT toString(total_rows) AS total, toUInt8(ifNull(" +
+            (earlier === undefined
+              ? "total_rows = visible"
+              : "visible >= {earlier:UInt64}") +
+            ", 0)) AS result FROM system.tables WHERE database = " +
+            (journal.includes(".") ? "{db:String}" : "currentDatabase()") +
+            " AND name = {table:String}" +
+            consistent,
+          {
+            db: journal.split(".")[0]!,
+            table: journal.split(".").at(-1)!,
+            ...(earlier === undefined ? {} : { earlier }),
+          },
+        ),
       );
-      if (
-        Schema.is(Schema.Tuple([Schema.Struct({ result: Schema.Literal(1) })]))(
-          counts,
-        )
-      )
-        break;
-      if (check)
+      if (check?.result) break;
+      if (earlier !== undefined || !check?.total)
         return yield* fault(
           journal,
           "Cannot verify complete journal visibility. Check SELECT grants, row policies and system.tables.total_rows before retrying.",
         );
+      earlier = check.total;
     }
     // Cloud replicas may lag behind an acknowledged append. Read the latest.
     const timing =
@@ -154,20 +173,27 @@ function persistent(project?: string, jobs = false) {
           : base;
         // Keep writing older layouts without requiring ALTER privileges.
         if (duration_ms !== undefined || table_ids) {
-          const columns = yield* db.rows(
-            "SELECT name FROM system.columns WHERE database=" +
-              (journal.includes(".") ? "{db:String}" : "currentDatabase()") +
-              " AND table={table:String} AND name IN ('duration_ms','table_ids')",
-            { db: journal.split(".")[0]!, table: journal.split(".").at(-1)! },
-          );
-          for (const column of columns) {
-            if (!column || typeof column !== "object" || !("name" in column))
-              continue;
-            if (column.name === "duration_ms" && duration_ms !== undefined)
-              row.duration_ms = duration_ms;
-            if (column.name === "table_ids" && table_ids)
-              row.table_ids = table_ids;
+          if (!layout) {
+            const columns = yield* Schema.decodeUnknownEffect(
+              Schema.Array(Schema.Struct({ name: Schema.String })),
+            )(
+              yield* db.rows(
+                "SELECT name FROM system.columns WHERE database=" +
+                  (journal.includes(".")
+                    ? "{db:String}"
+                    : "currentDatabase()") +
+                  " AND table={table:String} AND name IN ('duration_ms','table_ids')",
+                {
+                  db: journal.split(".")[0]!,
+                  table: journal.split(".").at(-1)!,
+                },
+              ),
+            );
+            layout = new Set(columns.map((c) => c.name));
           }
+          if (layout.has("duration_ms") && duration_ms !== undefined)
+            row.duration_ms = duration_ms;
+          if (layout.has("table_ids") && table_ids) row.table_ids = table_ids;
           if (event.phase === "identity" && !row.table_ids)
             return yield* fault(
               journal,
