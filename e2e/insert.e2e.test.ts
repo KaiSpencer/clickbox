@@ -78,13 +78,10 @@ serverTests("Bulk INSERT", (it) => {
     "preserves exact signed values, Decimal256, repeated numeric keys and escaped text",
     () =>
       Effect.gen(function* () {
-        const { client } = yield* database;
-        yield* Effect.promise(() =>
-          client.command({
-            query:
-              "CREATE TABLE target (id Int64, values_map Map(UInt64, Array(Decimal(76, 3))), text String, stamp DateTime64(0)) ENGINE=Memory",
-          }),
-        );
+        const db = yield* database;
+        yield* db.seed([
+          "CREATE TABLE target (id Int64, values_map Map(UInt64, Array(Decimal(76, 3))), text String, stamp DateTime64(0)) ENGINE=Memory",
+        ]);
         const batch = insert("target", ["text", "values_map", "stamp", "id"]);
         const row = {
           id: -(2n ** 63n),
@@ -102,12 +99,10 @@ serverTests("Bulk INSERT", (it) => {
           );
           expect(failure._tag).toBe("InvalidParameter");
           yield* db.insert(batch, [row]);
-        }).pipe(Effect.provide(ClickHouse.layer(client)));
-        expect(
-          yield* Effect.promise(() =>
-            query("SELECT * FROM target", {}).run(client, {}),
-          ),
-        ).toEqual([row]);
+        }).pipe(Effect.provide(db.layer));
+        expect(yield* db.query(query("SELECT * FROM target", {}), {})).toEqual([
+          row,
+        ]);
       }),
   );
 });

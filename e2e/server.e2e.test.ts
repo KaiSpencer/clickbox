@@ -513,7 +513,7 @@ serverTests("ClickHouse Server", (it) => {
     "interrupts a running server query, ends a stream early and reuses the client",
     () =>
       Effect.gen(function* () {
-        const { client, url } = yield* database;
+        const { client, url, layer } = yield* database;
         const observer = yield* connect(url);
         const marker = "cb_cancel_" + crypto.randomUUID().replaceAll("-", "");
         const slow = query(
@@ -546,7 +546,7 @@ serverTests("ClickHouse Server", (it) => {
           expect(
             yield* Stream.runCollect(Stream.take(api.stream(many, {}), 1)),
           ).toEqual([{ number: 0n }]);
-        }).pipe(Effect.provide(ClickHouse.layer(client)));
+        }).pipe(Effect.provide(layer));
         expect(
           yield* Effect.tryPromise(() =>
             query("SELECT toUInt32(1) AS n", {}).run(client, {}),
