@@ -142,16 +142,22 @@ export async function* decodeRows(
       throw Error("Invalid or duplicate result columns");
     if (expected) {
       const canonical = (type: string) => resultDefinition(type).sql;
-      if (
-        Object.keys(expected).length !== compiled.names.length ||
-        compiled.names.some(
-          (name, i) =>
-            !Object.hasOwn(expected, name) ||
-            canonical(expected[name]!) !== canonical(compiled.types[i]!),
-        )
-      )
+      const differences = compiled.names.flatMap((name, i) => {
+        const actual = compiled.types[i]!;
+        if (!Object.hasOwn(expected, name))
+          return [`${name} is ${actual}, not expected`];
+        const wanted = expected[name]!;
+        return canonical(wanted) === canonical(actual)
+          ? []
+          : [`${name} is ${actual}, expected ${wanted}`];
+      });
+      for (const name of Object.keys(expected))
+        if (!compiled.names.includes(name))
+          differences.push(`${name} is missing, expected ${expected[name]}`);
+      if (differences.length)
         throw new MalformedResponse(
-          "ClickHouse result schema differs from the expected columns",
+          "ClickHouse result schema differs from the expected columns: " +
+            differences.join("; "),
         );
     }
     const remaining = body(header.subarray(cursor.pos), chunks);

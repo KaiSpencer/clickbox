@@ -104,6 +104,27 @@ test("keeps transport, unsupported types and malformed data distinct", async () 
   }
 });
 
+test("a result contract mismatch names each column and both types", async () => {
+  const header = Buffer.from(
+    "\x02\x02id\x04name\x06UInt32\x10Nullable(String)",
+  );
+  const check = (expected: Record<string, string>) =>
+    Array.fromAsync(decodeRows(bytes(header), expected));
+  expect(await check({ id: "UInt32", name: "Nullable(String)" })).toEqual([]);
+  await expect(check({ id: "UInt64", name: "String" })).rejects.toMatchObject({
+    _tag: "MalformedResponse",
+    message:
+      "ClickHouse result schema differs from the expected columns: " +
+      "id is UInt32, expected UInt64; name is Nullable(String), expected String",
+  });
+  await expect(check({ id: "UInt32", total: "UInt8" })).rejects.toMatchObject({
+    _tag: "MalformedResponse",
+    message:
+      "ClickHouse result schema differs from the expected columns: " +
+      "name is Nullable(String), not expected; total is missing, expected UInt8",
+  });
+});
+
 test("enforces signed, unsigned and floating point binding ranges", () => {
   for (const bits of [8, 16, 32]) {
     const signed = definition("Int" + bits),

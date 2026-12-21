@@ -134,6 +134,9 @@ serverTests("native write and drift probes", (it) => {
           );
           await expect(checked.run(client, {})).rejects.toMatchObject({
             _tag: "MalformedResponse",
+            message: expect.stringContaining(
+              "id is UInt32, expected UInt64; name is Nullable(String), expected String",
+            ),
           });
           await run("INSERT INTO events VALUES (1,NULL)");
           await expect(
