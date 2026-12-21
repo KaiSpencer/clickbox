@@ -15,10 +15,17 @@ const membership = /^(global)?(not)?(null)?in(ignoreset)?$/i;
 
 function identifiers(value: unknown, found = new Set<string>()) {
   if (!value || typeof value !== "object") return found;
-  if (node(value).type === "Identifier") found.add(text(node(value).name));
+  const { type, name, column_name } = node(value);
+  if (type === "Identifier") found.add(text(name));
+  if (type === "Assignment") found.add(text(column_name));
   for (const child of Object.values(value)) identifiers(child, found);
   return found;
 }
+
+// Whether an identifier names a column or part of it. A nested column and a
+// field of a tuple are both written column.part.
+export const names = (identifier: string, column: string) =>
+  identifier === column || identifier.startsWith(column + ".");
 
 // Columns that cannot change without rebuilding the table: its keys, and the
 // columns its engine names, such as the version of ReplacingMergeTree.
@@ -33,6 +40,42 @@ export function keyColumns(storage: unknown) {
     sample_by,
     node(engine).arguments,
   ]);
+}
+
+export type ColumnUse = {
+  readonly clause: string;
+  // The column that declares the clause. Dropping it drops the clause too.
+  readonly owner?: string;
+  readonly columns: ReadonlySet<string>;
+  readonly projection?: boolean;
+};
+// Clauses other than the keys that name columns. ClickHouse refuses to drop
+// such a column. It can rename one, except in a projection.
+export function columnUses(ast: unknown): readonly ColumnUse[] {
+  const { columns_list, storage } = node(ast);
+  const list = node(columns_list);
+  const uses: ColumnUse[] = [];
+  const add = (clause: string, value: unknown, owner?: string) => {
+    const columns = identifiers(value);
+    if (columns.size) uses.push({ clause, columns, ...(owner && { owner }) });
+  };
+  for (const column of children(list.columns)) {
+    const name = text(column.name);
+    add(text(column.default_specifier), column.default_expression, name);
+    add("TTL", column.ttl, name);
+  }
+  for (const index of children(list.indices))
+    add("INDEX " + text(index.name), index);
+  for (const constraint of children(list.constraints))
+    add("CONSTRAINT " + text(constraint.name), constraint);
+  for (const projection of children(list.projections))
+    uses.push({
+      clause: "PROJECTION " + text(projection.name),
+      columns: identifiers(projection),
+      projection: true,
+    });
+  add("the table TTL", node(storage).ttl_table);
+  return uses;
 }
 
 // The columns that ALTER TABLE ... ADD COLUMN declares.

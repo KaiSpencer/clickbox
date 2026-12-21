@@ -12,7 +12,11 @@ const upper = (token: EditorToken | undefined) =>
 function storageSettings(tokens: readonly EditorToken[]) {
   if (upper(tokens[0]) !== "CREATE" || upper(tokens[1]) !== "TABLE") return;
   let depth = 0;
-  // A table or a key column may be named settings. The clause has "name =".
+  // A setting may have no value, which means true.
+  const ends = (t: EditorToken | undefined) =>
+    !t || t.text === "," || t.text === ";" || upper(t) === "COMMENT";
+  // A table or a key column may be named settings. The clause has "name =", or
+  // a name on its own.
   const start = tokens.findIndex((t, i) => {
     if (t.text === "(") depth++;
     if (t.text === ")") depth--;
@@ -20,31 +24,34 @@ function storageSettings(tokens: readonly EditorToken[]) {
       !depth &&
       upper(t) === "SETTINGS" &&
       tokens[i + 1]?.word &&
-      tokens[i + 2]?.text === "="
+      (tokens[i + 2]?.text === "=" ||
+        (upper(tokens[i + 1]) !== "COMMENT" && ends(tokens[i + 2])))
     );
   });
   if (start < 0) return;
   const entries: { name: string; value: string; from: number; to: number }[] =
     [];
   let i = start + 1;
-  while (tokens[i]?.word && tokens[i + 1]?.text === "=") {
+  while (
+    tokens[i]?.word &&
+    (tokens[i + 1]?.text === "=" || ends(tokens[i + 1]))
+  ) {
     const from = i;
-    for (i += 2; i < tokens.length; i++) {
+    const bare = ends(tokens[i + 1]);
+    for (i += bare ? 1 : 2; i < tokens.length; i++) {
       const text = tokens[i]!.text;
       if (text === "(") depth++;
       if (text === ")") depth--;
-      if (
-        !depth &&
-        (text === "," || text === ";" || upper(tokens[i]) === "COMMENT")
-      )
-        break;
+      if (!depth && ends(tokens[i])) break;
     }
     entries.push({
       name: tokens[from]!.text,
-      value: tokens
-        .slice(from + 2, i)
-        .map((t) => t.text)
-        .join(" "),
+      value: bare
+        ? "true"
+        : tokens
+            .slice(from + 2, i)
+            .map((t) => t.text)
+            .join(" "),
       from,
       to: i,
     });
@@ -183,6 +190,38 @@ export const sameType = Effect.fn("Definition.sameType")(function* (
   );
 });
 
+// Servers before 26.8 drop parentheses that enclose a whole expression, so
+// ORDER BY (id) comes back as ORDER BY id. Remove only pairs that cannot group
+// part of a larger expression, make a tuple or belong to a function call.
+const opens = new Set(["BY", "KEY", "TTL"]);
+const closes = new Set(
+  "TYPE GRANULARITY ORDER PRIMARY PARTITION SAMPLE TTL SETTINGS COMMENT TO DELETE RECOMPRESS GROUP WHERE SET DESC ASC".split(
+    " ",
+  ),
+);
+function withoutParentheses(tokens: readonly EditorToken[]) {
+  const redundant = new Set<number>();
+  const open: { at: number; comma: boolean }[] = [];
+  for (const [i, { text }] of tokens.entries()) {
+    if (text === "(") open.push({ at: i, comma: false });
+    if (text === "," && open.length) open.at(-1)!.comma = true;
+    if (text !== ")") continue;
+    const { at, comma } = open.pop() ?? { at: -1, comma: true };
+    if (comma || i === at + 1) continue;
+    const previous = tokens[at - 1];
+    const next = tokens[i + 1];
+    const starts =
+      opens.has(upper(previous)) ||
+      previous?.text === "(" ||
+      previous?.text === "," ||
+      upper(tokens[at - 2]) === "INDEX";
+    const stops =
+      !next || [")", ",", ";"].includes(next.text) || closes.has(upper(next));
+    if (starts && stops) redundant.add(at).add(i);
+  }
+  return tokens.filter((_, i) => !redundant.has(i));
+}
+
 export const sameDefinition = Effect.fn("Definition.same")(function* (
   a: string,
   b: string,
@@ -192,11 +231,12 @@ export const sameDefinition = Effect.fn("Definition.same")(function* (
   const split = Effect.fn("Definition.split")(function* (sql: string) {
     const tokens = yield* editorTokens(sql);
     const settings = storageSettings(tokens);
+    const rest = settings
+      ? [...tokens.slice(0, settings.start), ...tokens.slice(settings.end)]
+      : tokens;
     return {
       rest: words(
-        settings
-          ? [...tokens.slice(0, settings.start), ...tokens.slice(settings.end)]
-          : tokens,
+        upper(tokens[1]) === "TABLE" ? withoutParentheses(rest) : rest,
       ),
       settings: new Map(settings?.entries.map((e) => [e.name, e.value])),
     };

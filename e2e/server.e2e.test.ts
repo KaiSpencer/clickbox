@@ -90,7 +90,7 @@ serverTests("ClickHouse Server", (it) => {
         yield* cli(source.url, ["adopt"], /unrelated/);
         yield* Effect.flatMap(Database, (db) =>
           db.command(
-            "CREATE TABLE logs (id UInt32) ENGINE=MergeTree PARTITION BY intDiv(id, 10) ORDER BY id",
+            "CREATE TABLE logs (id UInt32) ENGINE=MergeTree ORDER BY id SETTINGS storage_policy='default'",
           ),
         ).pipe(Effect.provide(source.db));
         yield* cli(source.url, ["adopt", "--table", "logs"], /logs:.*--table/);

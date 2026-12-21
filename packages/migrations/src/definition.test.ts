@@ -40,6 +40,48 @@ it.effect.each([
     false,
   ],
   [
+    "a setting without a value",
+    table(" SETTINGS index_granularity = 8192, async_insert"),
+    table(" SETTINGS async_insert = true, index_granularity = 8192"),
+    true,
+  ],
+  [
+    "a setting without a value that is off on the other side",
+    table(" SETTINGS async_insert"),
+    table(" SETTINGS async_insert = false"),
+    false,
+  ],
+  [
+    "parentheses around whole expressions",
+    "CREATE TABLE t (`id` UInt32, INDEX i (id) TYPE minmax GRANULARITY 1) ENGINE = SummingMergeTree((id)) PARTITION BY (id % 2) PRIMARY KEY (id) ORDER BY (id) TTL (d + 1) SETTINGS a = 1;",
+    "CREATE TABLE t (`id` UInt32, INDEX i id TYPE minmax GRANULARITY 1) ENGINE = SummingMergeTree(id) PARTITION BY id % 2 PRIMARY KEY id ORDER BY id TTL d + 1 SETTINGS a = 1;",
+    true,
+  ],
+  [
+    "parentheses that make a tuple",
+    "CREATE TABLE t (`id` UInt32) ENGINE = MergeTree ORDER BY (id, a);",
+    "CREATE TABLE t (`id` UInt32) ENGINE = MergeTree ORDER BY id, a;",
+    false,
+  ],
+  [
+    "parentheses that group part of an expression",
+    "CREATE TABLE t (`id` UInt32) ENGINE = MergeTree ORDER BY (id + 1) * 2;",
+    "CREATE TABLE t (`id` UInt32) ENGINE = MergeTree ORDER BY id + 1 * 2;",
+    false,
+  ],
+  [
+    "a function call and a column",
+    "CREATE TABLE t (`id` UInt32) ENGINE = MergeTree ORDER BY abs(id);",
+    "CREATE TABLE t (`id` UInt32) ENGINE = MergeTree ORDER BY abs id;",
+    false,
+  ],
+  [
+    "an empty key and none",
+    "CREATE TABLE t (`id` UInt32) ENGINE = MergeTree ORDER BY ();",
+    "CREATE TABLE t (`id` UInt32) ENGINE = MergeTree ORDER BY;",
+    false,
+  ],
+  [
     "another comment after equal settings",
     table(" SETTINGS index_granularity = 8192 COMMENT 'a'"),
     table(" SETTINGS index_granularity = 8192 COMMENT 'b'"),

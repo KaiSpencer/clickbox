@@ -19,46 +19,67 @@ const steps = (statements: readonly string[]) =>
   );
 
 it.effect.each<readonly [string, string]>([
-  // A supported literal default is not blamed for another clause.
+  // Only the clause at fault is named, not the supported ones around it.
   [
     table(
       ", n UInt8 DEFAULT 1, d DateTime CODEC(Delta, ZSTD)",
-      "ENGINE=MergeTree ORDER BY id TTL d + INTERVAL 1 DAY",
+      "ENGINE=MergeTree ORDER BY id TTL d + INTERVAL 1 DAY TO VOLUME 'cold', d + INTERVAL 2 DAY SETTINGS ttl_only_drop_parts=1, storage_policy='tiered'",
     ),
-    "Not supported: CODEC (d), table TTL.",
+    "Not supported: TTL TO VOLUME (cold), SETTINGS (storage_policy).",
   ],
   [
-    table(", d DateTime DEFAULT now()"),
-    "Not supported: non-literal DEFAULT (d).",
-  ],
-  [
-    table(", a UInt8 MATERIALIZED id, b UInt8 ALIAS id, c UInt8 EPHEMERAL"),
-    "Not supported: MATERIALIZED (a), ALIAS (b), EPHEMERAL (c).",
+    table("", "ENGINE=MergeTree ORDER BY id SETTINGS DISK='s3'"),
+    "Not supported: SETTINGS (DISK).",
   ],
   [
     table(
-      ", a String CODEC(LZ4), b String CODEC(LZ4), c String CODEC(LZ4), d String CODEC(LZ4), e String CODEC(LZ4)",
+      "",
+      "ENGINE=MergeTree ORDER BY id SETTINGS disk=disk(type=s3, secret_access_key='hunter2')",
     ),
-    "Not supported: CODEC (a, b, c and 2 more).",
+    "A setting whose value is a call, such as disk(...), is not supported.",
   ],
-  [
-    table(", d DateTime, x String TTL d + INTERVAL 1 DAY"),
-    "Not supported: column TTL (x).",
-  ],
-  [
-    table(", e Enum8('a'=1), l Array(Enum16('b'=2)), n Nested(k String)"),
-    "Not supported: type Enum8 (e), type Enum16 (l), type Nested (n).",
-  ],
-  [table(", s String STATISTICS(tdigest)"), "Not supported: STATISTICS (s)."],
   [
     table(
-      ", INDEX i id TYPE minmax, CONSTRAINT c CHECK id > 0, PROJECTION p (SELECT id ORDER BY id)",
+      "",
+      "ENGINE=MergeTree ORDER BY id SETTINGS index_granularity=1 SETTINGS max_threads=1",
     ),
-    "Not supported: INDEX (i), CONSTRAINT (c), PROJECTION (p).",
+    "Not supported: second SETTINGS clause.",
   ],
   [
-    table("", "ENGINE=SummingMergeTree ORDER BY id"),
-    "Not supported: ENGINE SummingMergeTree.",
+    table(", a UInt8 DEFAULT (SELECT max(id) FROM u)"),
+    "Not supported: subquery.",
+  ],
+  [
+    table(", CONSTRAINT c CHECK id IN (SELECT id FROM u)"),
+    "Not supported: subquery.",
+  ],
+  [
+    table(", a UInt8 MATERIALIZED id IN allowed"),
+    "Not supported: table or column after IN.",
+  ],
+  [
+    table(", a String DEFAULT file('/etc/hosts')"),
+    "Migrations cannot reach outside their database: function file.",
+  ],
+  [
+    table(", PROJECTION p (SELECT dictGetString('d', 'a', id) ORDER BY id)"),
+    "Migrations cannot reach outside their database: function dictGetString.",
+  ],
+  [
+    table(", INDEX i dictGetUInt8('d', 'a', id) TYPE minmax"),
+    "Migrations cannot reach outside their database: function dictGetUInt8.",
+  ],
+  [
+    "CREATE TABLE t UUID '11111111-1111-1111-1111-111111111111' (id UInt32) ENGINE=Memory",
+    "Not supported: UUID.",
+  ],
+  [
+    table("", "ENGINE=MergeTree ORDER BY id UNIQUE KEY id"),
+    "Not supported: UNIQUE KEY.",
+  ],
+  [
+    table("", "ENGINE=ReplicatedSummingMergeTree('/a', 'r') ORDER BY id"),
+    "Not supported: ENGINE ReplicatedSummingMergeTree.",
   ],
   // Engine arguments can hold credentials. Name the engine only.
   [
@@ -66,15 +87,8 @@ it.effect.each<readonly [string, string]>([
     "Not supported: ENGINE URL.",
   ],
   [
-    table(", v UInt8, d UInt8", "ENGINE=ReplacingMergeTree(v, d) ORDER BY id"),
-    "Not supported: ENGINE arguments (ReplacingMergeTree).",
-  ],
-  [
-    table(
-      ", d Date",
-      "ENGINE=MergeTree PARTITION BY toMonday(d) PRIMARY KEY abs(id) ORDER BY abs(id) SAMPLE BY id",
-    ),
-    "Not supported: ORDER BY expression, PRIMARY KEY expression, PARTITION BY expression, SAMPLE BY.",
+    table(", d Date", "ENGINE=MergeTree(d, id, 8192)"),
+    "Not supported: ENGINE arguments (MergeTree).",
   ],
   ["CREATE TABLE t (id UInt32)", "Not supported: table without an ENGINE."],
   [
@@ -95,16 +109,33 @@ it.effect.each<readonly [string, string]>([
     table(", n UInt64 DEFAULT " + Array(40).fill("id").join("+")),
     "The SQL parser ran out of stack. Shorten long operator chains or reduce nested subqueries.",
   ],
-  [table(", default String"), "Quote names spelled DEFAULT with backticks."],
   [
-    table(", n UInt8 DEFAULT 256"),
+    "ALTER TABLE t ADD COLUMN default String",
+    "Quote names spelled DEFAULT with backticks.",
+  ],
+  [
+    "ALTER TABLE t ADD COLUMN n UInt8 DEFAULT 256",
     "DEFAULT for n must be a quoted String or an in-range integer literal on a matching type.",
   ],
+  [table(", n UInt8 DEFAULT 256"), "DEFAULT for n is out of range for UInt8."],
+  [table(", n Int8 DEFAULT -129"), "DEFAULT for n is out of range for Int8."],
   [
     "ALTER TABLE t ADD COLUMN x String, DROP COLUMN y",
     "Not supported: several ALTER actions in one statement.",
   ],
   ["ALTER TABLE t ADD COLUMN x String CODEC(LZ4)", "Not supported: CODEC (x)."],
+  [
+    "ALTER TABLE t ADD COLUMN x DateTime DEFAULT now()",
+    "Not supported: non-literal DEFAULT (x).",
+  ],
+  [
+    "ALTER TABLE t ADD COLUMN x UInt8 MATERIALIZED id TTL d + INTERVAL 1 DAY",
+    "Not supported: MATERIALIZED (x), column TTL (x).",
+  ],
+  [
+    view("SELECT x FROM s SETTINGS max_threads = 1"),
+    "Not supported: SETTINGS.",
+  ],
   [
     "INSERT INTO t SELECT 1",
     "INSERT needs an unqualified table and literal VALUES rows.",
@@ -185,29 +216,78 @@ it.effect.each<readonly [string, string]>([
   }),
 );
 
+const used =
+  "CREATE TABLE t (id UInt32, d Date, n UInt16 DEFAULT 1, s String, m UInt64 MATERIALIZED n + 1, a String ALIAS upper(s), e UInt8 EPHEMERAL, x UInt8 DEFAULT n, p Tuple(q UInt8), l String TTL d + INTERVAL 1 DAY, INDEX i p.q TYPE minmax, CONSTRAINT c CHECK d > '2020-01-01', PROJECTION j (SELECT s, count() GROUP BY s)) ENGINE=MergeTree ORDER BY id";
+it.effect.each<readonly [readonly string[], string]>([
+  [
+    ["DROP COLUMN n"],
+    "Column t.n is used by the MATERIALIZED expression of m.",
+  ],
+  [
+    ["DROP COLUMN m", "DROP COLUMN n"],
+    "Column t.n is used by the DEFAULT expression of x.",
+  ],
+  [["DROP COLUMN d"], "Column t.d is used by the TTL of l."],
+  [["DROP COLUMN l", "DROP COLUMN d"], "Column t.d is used by CONSTRAINT c."],
+  [["DROP COLUMN p"], "Column t.p is used by INDEX i."],
+  [["DROP COLUMN a", "DROP COLUMN s"], "Column t.s is used by PROJECTION j."],
+  [["RENAME COLUMN s TO z"], "Column t.s is used by PROJECTION j."],
+  // The clause follows a rename, and so does its owner.
+  [
+    ["RENAME COLUMN n TO k", "RENAME COLUMN m TO w", "DROP COLUMN k"],
+    "Column t.k is used by the MATERIALIZED expression of w.",
+  ],
+  [
+    ["MODIFY COLUMN m UInt64 DEFAULT 1"],
+    "MODIFY COLUMN does not support MATERIALIZED columns, such as t.m.",
+  ],
+  [
+    ["MODIFY COLUMN a String"],
+    "MODIFY COLUMN does not support ALIAS columns, such as t.a.",
+  ],
+  [
+    ["MODIFY COLUMN e REMOVE DEFAULT"],
+    "MODIFY COLUMN does not support EPHEMERAL columns, such as t.e.",
+  ],
+])("names the clause that keeps a column in %j", ([alters, reason]) =>
+  Effect.gen(function* () {
+    const input = yield* steps([
+      used,
+      ...alters.map((alter) => "ALTER TABLE t " + alter),
+    ]);
+    expect((yield* Effect.flip(validateReplay(input))).message).toBe(
+      alters.length + ": Unsupported embedded replay. " + reason,
+    );
+  }),
+);
+it.effect("columns are free once nothing uses them", () =>
+  Effect.gen(function* () {
+    const input = yield* steps([
+      used,
+      ...[
+        "MODIFY COLUMN n UInt32",
+        "RENAME COLUMN n TO k",
+        "DROP COLUMN m",
+        "MODIFY COLUMN x UInt8 DEFAULT 3",
+        "DROP COLUMN k",
+      ].map((alter) => "ALTER TABLE t " + alter),
+    ]);
+    yield* validateReplay(input);
+  }),
+);
+
 const expected =
   "Expected CREATE TABLE, ALTER TABLE ADD COLUMN, CREATE MATERIALIZED VIEW ... TO or literal INSERT";
 it.effect.each<readonly [string, string]>([
   [
-    table(
-      "",
-      "ENGINE=MergeTree ORDER BY id SETTINGS index_granularity=1024, disk=disk(type=local, path='/x'), min_age=-1",
-    ),
-    "Not supported in SETTINGS: disk, min_age. Only index_granularity is accepted",
-  ],
-  [
-    table(
-      "",
-      "ENGINE=MergeTree ORDER BY id SETTINGS index_granularity=8192 COMMENT 'x'",
-    ),
-    "A table COMMENT after SETTINGS is not supported",
-  ],
-  [
-    table(", s String SETTINGS (min_compress_block_size=1)"),
-    "Column SETTINGS are not supported",
+    "INSERT INTO t SETTINGS async_insert=1 VALUES (1)",
+    "SETTINGS is only supported on CREATE TABLE",
   ],
   // A column can share its name with a clause.
-  [table(", settings String"), "Quote names spelled SETTINGS with backticks"],
+  [
+    "ALTER TABLE t ADD COLUMN settings String",
+    "Quote names spelled SETTINGS with backticks",
+  ],
   [table(", async UInt8"), "Quote it with backticks if it is a name"],
   [
     "CREATE TABLE t ON CLUSTER c (id UInt32) ENGINE=Memory",

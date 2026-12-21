@@ -118,7 +118,7 @@ export const embeddedRows = verifyEmbeddedRows.pipe(
 export const replayRejection = Effect.gen(function* () {
   const steps = yield* load(liveOnly);
   // If replay executes before validating the entire snapshot, this first
-  // statement fails on the missing table instead of reporting the DEFAULT.
+  // statement fails on the missing table instead of reporting the function.
   const seed = (yield* load(migrations)).find(
     (step) => step.kind === "insert",
   )!;
@@ -129,7 +129,7 @@ export const replayRejection = Effect.gen(function* () {
   if (
     !(error instanceof InvalidMigration) ||
     error.path !== steps[0]!.path ||
-    !error.reason.includes("DEFAULT")
+    !error.reason.includes("function sleep")
   )
     throw Error("Expected actionable replay rejection at " + steps[0]!.path);
 });

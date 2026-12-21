@@ -152,7 +152,27 @@ it.live.each([
   ],
   [
     "CREATE TABLE events (id UInt32,country String DEFAULT currentUser()) ENGINE=MergeTree ORDER BY id",
-    "Unsupported",
+    "events.country: Clickbox can only change a DEFAULT to a quoted string or an integer.",
+  ],
+  [
+    "CREATE TABLE events (id UInt32,country String,at DateTime DEFAULT now()) ENGINE=MergeTree ORDER BY id",
+    "events: Unsupported embedded replay. Not supported: non-literal DEFAULT (at).",
+  ],
+  [
+    "CREATE TABLE events (id UInt32,country String CODEC(ZSTD),INDEX i id TYPE minmax) ENGINE=MergeTree ORDER BY id",
+    "events: Clickbox cannot change these clauses on an existing table yet: CODEC (country), INDEX (i).",
+  ],
+  [
+    "CREATE TABLE events (id UInt32,country String,note String COMMENT 'x') ENGINE=MergeTree ORDER BY id",
+    "events: Clickbox cannot change these clauses on an existing table yet: column COMMENT (note).",
+  ],
+  [
+    "CREATE TABLE events (id UInt32,country String DEFAULT 'GB') ENGINE=MergeTree ORDER BY id TTL toDate(id) + INTERVAL 1 DAY SETTINGS ttl_only_drop_parts=1 COMMENT 'x'",
+    "events: Clickbox cannot change these clauses on an existing table yet: table TTL, SETTINGS (ttl_only_drop_parts), table COMMENT.",
+  ],
+  [
+    "CREATE TABLE events (id UInt32,country String MATERIALIZED 'x') ENGINE=MergeTree ORDER BY id",
+    "events: Clickbox cannot change these clauses on an existing table yet: MATERIALIZED (country).",
   ],
   [
     "CREATE TABLE events (id UInt32,country String,n UInt8 DEFAULT 256) ENGINE=MergeTree ORDER BY id",

@@ -879,16 +879,16 @@ test("D10: invalid schemas show the real message, an inline marker and no result
   await edit(reader, "#fileEditor", "-- Durée ✓ 🚀\n" + broken);
   await settled(reader);
   assert.deepEqual(await marker(), ["attributes", 6]);
-  await scenario(reader, "default-now");
+  await scenario(reader, "storage-policy");
   assert.equal(
     await reader.textContent("#impactPanel .callout pre"),
-    "Unsupported embedded replay. Not supported: non-literal DEFAULT (created_at).",
+    "Unsupported embedded replay. Not supported: SETTINGS (storage_policy).",
   );
   assert.equal(await reader.inputValue("#file"), "schema/events.sql");
   assert.equal(await reader.locator(".cm-diagnostic").count(), 0);
   assert.equal(
     await read(reader, "#fileDiagnostics"),
-    "CB2001 Unsupported embedded replay. Not supported: non-literal DEFAULT (created_at).",
+    "CB2001 Unsupported embedded replay. Not supported: SETTINGS (storage_policy).",
   );
   assert.equal(await reader.locator("#impactPanel .fileRow").count(), 0);
   await tab(reader, "plan");

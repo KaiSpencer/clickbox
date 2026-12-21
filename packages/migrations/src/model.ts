@@ -1,7 +1,7 @@
 import { editorTokens, type EditorToken } from "@clickbox/core/lexer";
 import type { MigrationSteps } from "./source.ts";
 
-const integer = /^(U?Int)(8|16|32|64)$/;
+export const integer = /^(U?Int)(8|16|32|64)$/;
 export function widening(from: string, to: string) {
   const a = integer.exec(from),
     b = integer.exec(to);
@@ -65,8 +65,11 @@ function expression(tokens: readonly EditorToken[], start: number) {
   return value;
 }
 
+const computedKind = /^(MATERIALIZED|ALIAS|EPHEMERAL)$/i;
 export function describe(tokens: readonly EditorToken[]) {
   const defaults = new Map<string, string>();
+  // Columns whose value ClickHouse computes, or that only an INSERT reads.
+  const computed = new Set<string>();
   let depth = 0,
     column = "",
     storage = -1;
@@ -78,6 +81,8 @@ export function describe(tokens: readonly EditorToken[]) {
     if (depth === 1 && t.word && t.text.toUpperCase() === "DEFAULT") {
       defaults.set(column, expression(tokens, i + 1));
     }
+    if (depth === 1 && t.word && computedKind.test(t.text))
+      computed.add(column);
     // Rendered definitions always write "ENGINE =". A table may be named engine.
     if (
       !depth &&
@@ -90,7 +95,7 @@ export function describe(tokens: readonly EditorToken[]) {
     }
   }
   const tail = storage < 0 ? [] : tokens.slice(storage);
-  return { defaults, storage: tail.map((t) => t.text).join(" ") };
+  return { defaults, computed, storage: tail.map((t) => t.text).join(" ") };
 }
 export { editorTokens };
 

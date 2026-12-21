@@ -146,13 +146,11 @@ const shapes: readonly Shape[] = [
     name: "a MATERIALIZED column",
     ddl: [tableOf("doubled UInt64 MATERIALIZED 2")],
     seed: seedT,
-    refused: unsupported("MATERIALIZED (doubled)"),
   },
   {
     name: "an ALIAS column",
     ddl: [tableOf("two UInt32 ALIAS 2")],
     seed: seedT,
-    refused: unsupported("ALIAS (two)"),
   },
   {
     name: "Nullable, LowCardinality, Array, Map, Tuple and Nested columns",
@@ -176,7 +174,6 @@ const shapes: readonly Shape[] = [
       "CREATE TABLE t (id UInt32 CODEC(Delta, ZSTD(1)), name String CODEC(ZSTD(3))) ENGINE = MergeTree ORDER BY id",
     ],
     seed: seedT,
-    refused: unsupported("CODEC (id, name)"),
   },
   {
     name: "a table TTL",
@@ -187,7 +184,6 @@ const shapes: readonly Shape[] = [
       ),
     ],
     seed: ["INSERT INTO t VALUES (1, now())"],
-    refused: unsupported("table TTL"),
   },
   {
     name: "non-default table SETTINGS",
@@ -198,8 +194,27 @@ const shapes: readonly Shape[] = [
       ),
     ],
     seed: seedT,
-    refused:
-      /\bt: Not supported in SETTINGS: min_bytes_for_wide_part\. Only index_granularity is accepted\. Select only supported objects with --table\./,
+  },
+  {
+    name: "a SummingMergeTree with an index, a projection and a constraint",
+    ddl: [
+      tableOf(
+        "n UInt64, day Date, INDEX days (day) TYPE minmax, CONSTRAINT positive CHECK n > 0, PROJECTION daily (SELECT day, sum(n) GROUP BY day)",
+        "ENGINE = SummingMergeTree(n) PARTITION BY toMonday(day) ORDER BY (id, day) SETTINGS deduplicate_merge_projection_mode = 'drop'",
+      ),
+    ],
+    seed: ["INSERT INTO t VALUES (1, 2, '2026-01-31')"],
+  },
+  {
+    name: "a table on a named storage policy",
+    ddl: [
+      tableOf(
+        "name String",
+        "ENGINE = MergeTree ORDER BY id SETTINGS storage_policy = 'default'",
+      ),
+    ],
+    seed: seedT,
+    refused: unsupported("SETTINGS (storage_policy)"),
   },
   {
     name: "a column comment",
@@ -212,8 +227,6 @@ const shapes: readonly Shape[] = [
       tableOf("name String", "ENGINE = MergeTree ORDER BY id COMMENT 'events'"),
     ],
     seed: seedT,
-    refused:
-      /\bt: A table COMMENT after SETTINGS is not supported\. Select only supported objects with --table\./,
   },
   {
     name: "a materialized view TO a table",

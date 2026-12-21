@@ -216,11 +216,13 @@ const fingerprint = Effect.fn("Backfill.fingerprint")(function* (
   const queries = job.sql + "\n" + job.verify;
   const dynamic = /[*"\x60]|\bCOLUMNS\s*\(/i.test(queries);
   const words = new Set(queries.match(/\w+/g));
-  const defaults = describe(
+  const { defaults, computed } = describe(
     yield* editorTokens(objects.find((t) => t.name === source)!.sql),
-  ).defaults;
+  );
+  // An ALIAS is evaluated while the job reads it, from other columns.
+  const whole = dynamic || [...computed].some((name) => words.has(name));
   const dependencies = objects.map((t) =>
-    t.name !== source || dynamic
+    t.name !== source || whole
       ? t
       : {
           name: t.name,

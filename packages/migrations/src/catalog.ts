@@ -232,15 +232,34 @@ export function differences(expected: Snapshot, actual: Snapshot) {
         ];
   });
 }
+// Native messages can hold SQL and values. Repeat only the names they give.
+const replayFailures: readonly (readonly [RegExp, (name: string) => string])[] =
+  [
+    [
+      /(?:Unknown (?:expression )?identifier|Missing columns:|Unknown column)[: ]+[`'"]?([\w.]+)/i,
+      (name) => " " + name,
+    ],
+    [/Unknown setting '(\w+)'/, (name) => " (unknown setting " + name + ")"],
+    [/Unknown codec family: (\w+)/, (name) => " (unknown codec " + name + ")"],
+    [
+      /Column\(s\) ([\w.]+(?:, [\w.]+)*) of the AggregatingMergeTree table are neither/,
+      (name) =>
+        " (" +
+        name +
+        ": AggregatingMergeTree keeps an arbitrary value of a column that is neither in ORDER BY nor an aggregate state. ClickHouse refuses this since 26.8 unless the table sets allow_dimensions_outside_sorting_key = 1, which 26.3 does not know)",
+    ],
+    // ClickHouse ends each message with the name of its error.
+    [
+      /\((BAD_ARGUMENTS|BAD_TTL_EXPRESSION|BAD_TYPE_OF_FIELD|DATA_TYPE_CANNOT_BE_USED_IN_KEY|INCORRECT_QUERY|SUPPORT_IS_DISABLED|SUSPICIOUS_TYPE_FOR_LOW_CARDINALITY|UNKNOWN_AGGREGATE_FUNCTION)\)\s*$/,
+      (name) => " (" + name + ")",
+    ],
+  ];
 export function replayReason(e: { reason?: string; cause: unknown }) {
-  return (
-    (e.reason ?? "check SQL and dependencies") +
-    (e.cause instanceof Error
-      ? (e.cause.message
-          .match(
-            /(?:Unknown (?:expression )?identifier|Missing columns:|Unknown column)[: ]+[`'"]?([\w.]+)/i,
-          )?.[1]
-          ?.replace(/^/, " ") ?? "")
-      : "")
-  );
+  const reason = e.reason ?? "check SQL and dependencies";
+  if (!(e.cause instanceof Error)) return reason;
+  for (const [pattern, detail] of replayFailures) {
+    const name = pattern.exec(e.cause.message)?.[1];
+    if (name) return reason + detail(name);
+  }
+  return reason;
 }
