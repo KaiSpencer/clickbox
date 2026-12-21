@@ -1,3 +1,4 @@
+import { insertOutcome, running, startAttempt } from "./attempt.ts";
 import { Database } from "@clickbox/core";
 import { parseSql } from "@clickbox/core/parser";
 import { editorTokens, migrationStatements } from "@clickbox/core/lexer";
@@ -284,6 +285,34 @@ function jobStatus(records: Event[], digest: string, total: number) {
     state: verified ? ("verified" as const) : ("needs verification" as const),
   };
 }
+// Only an isolated started row extending a valid prefix can be resolved.
+// Simulate the acknowledgement before trusting the attempt or changing history.
+function pendingBatch(
+  records: Event[],
+  digest: string,
+  total: number,
+  completed: number,
+) {
+  if (
+    completed >= total ||
+    records.some((e) => e.path.startsWith("reverified/"))
+  )
+    return;
+  const started = withoutRejections(records).find(
+    (e) => e.path === String(completed) && e.phase === "started",
+  );
+  if (
+    !started ||
+    started.digest !== digest ||
+    records.filter((e) => e.attempt === started.attempt).length !== 1
+  )
+    return;
+  const success = { ...started, phase: "succeeded" as const };
+  const next = jobStatus([...records, success], digest, total);
+  if (next.state === "paused" && next.completed === completed + 1)
+    return { success, next };
+}
+
 const count = (job: Job) =>
   Math.ceil((job.spec.to - job.spec.from) / job.spec.batchSize);
 const eventsFor = (events: readonly Event[], name: string) =>
@@ -412,7 +441,26 @@ export const runJob = Effect.fn("Backfill.run")(function* (
         name +
         " --ingestion-paused.",
     );
-  const summary = { name, total, ...status };
+  const candidate =
+    status.state === "blocked" &&
+    ["status", "pause", "resolve"].includes(action)
+      ? pendingBatch(records, digest, total, status.completed)
+      : undefined;
+  if (action === "resolve") {
+    if (!candidate)
+      return yield* fault(
+        name,
+        "Expected one unresolved batch with unchanged job, tables and schema.",
+      );
+    const { success, next } = candidate;
+    yield* insertOutcome(success.attempt, destination);
+    yield* journal.append({ ...success, path: name + "/" + success.path });
+    return { name, total, ...next, attempt: success.attempt };
+  }
+  const summary =
+    candidate && (yield* running(candidate.success.attempt))
+      ? { name, total, completed: status.completed, state: "running" as const }
+      : { name, total, ...status };
   if (action === "status")
     return requested ? { ...summary, pauseRequested: true } : summary;
   if (action === "pause") {
@@ -484,7 +532,11 @@ export const runJob = Effect.fn("Backfill.run")(function* (
       from: String(start),
       to: String(Math.min(to, start + batchSize)),
     };
-    yield* save(String(completed), attempt, "started");
+    yield* startAttempt(journal, {
+      path: name + "/" + completed,
+      attempt,
+      digest,
+    });
     const grant = yield* db.command(job.sql, attempt, params).pipe(
       Effect.as(undefined),
       // Only a recognised rejection proves that the batch wrote nothing.

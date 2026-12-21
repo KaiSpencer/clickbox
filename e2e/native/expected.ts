@@ -82,3 +82,12 @@ export const wireExamples: Record<string, { binary: Rows; json: Rows }> = {
     binary: [{ bytes: new Uint8Array([255, 0]) }],
   },
 };
+
+// The timestamp decoder preserves the exact fractional scale from the header.
+export function exampleFor(name: string, columns: Record<string, string>) {
+  if (name === "dashboard-time-series" && columns.time === "DateTime64(9)")
+    return [
+      { time: "2024-01-01T12:00:00.000000000Z", series: "web", total: 42n },
+    ];
+  return examples[name];
+}

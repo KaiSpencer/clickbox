@@ -1,3 +1,5 @@
+import { versions } from "../compatibility/profile.ts";
+import { typesFor, validateTransitions } from "./transitions.ts";
 import { examples, wireExamples } from "./expected.ts";
 import { readFileSync, globSync } from "node:fs";
 import { resolve, basename } from "node:path";
@@ -11,6 +13,7 @@ const paths = (pattern: string) =>
 const contracts: Record<string, Record<string, string>> = JSON.parse(
   read("columns.json"),
 );
+validateTransitions(contracts);
 export const ddl = [
   ...read("schema.sql").split(/;\n\n/),
   ...paths("../migrations/*_{analytics,billing,observability}/*.sql").map(read),
@@ -63,14 +66,9 @@ export const cases = fixtures.map((fixture) => {
     throw Error("Missing contract or sort key " + name);
   if (Object.keys(inputs).sort().join() !== Object.keys(params).sort().join())
     throw Error("Bindings mismatch " + name);
-  // chDB 26.11 preserves subsecond precision for this interval, unlike 26.3 and 26.8.
-  const offline =
-    name === "dashboard-time-series"
-      ? { ...columns, time: "DateTime64(9)" }
-      : columns;
+  const offline = typesFor(versions.embedded, name, columns);
   return {
     ...fixture,
-    example: examples[name],
     wireExample: wireExamples[name],
     params,
     native,

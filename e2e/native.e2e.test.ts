@@ -1,3 +1,4 @@
+import { exampleFor } from "./native/expected.ts";
 import { Effect, Stream, Layer, Context } from "effect";
 import { layer, expect } from "@effect/vitest";
 import { createClient } from "@clickhouse/client";
@@ -9,7 +10,8 @@ import { query, expectResult } from "clickbox";
 import { ClickHouse } from "clickbox/effect";
 import { cases, ddl, seeds, description } from "./native/corpus.ts";
 import { compare, reference } from "./native/compare.ts";
-import { newerTypes } from "./native/newer-servers.ts";
+import { typesFor, transitions } from "./native/transitions.ts";
+import { series } from "../scripts/server-series.ts";
 import { database } from "./server.ts";
 
 const setup = Effect.gen(function* () {
@@ -28,6 +30,18 @@ const setup = Effect.gen(function* () {
   const [server] = (yield* rows("SELECT version() AS version")) as [
     { version: string },
   ];
+  const settings = (yield* rows(
+    "SELECT name, value FROM system.settings WHERE name IN (" +
+      transitions.map((t) => "'" + t.setting + "'").join(",") +
+      ")",
+  )) as { name: string; value: string }[];
+  for (const { setting, since } of transitions) {
+    const enabled = series(server.version)! >= series(since)!;
+    // A setting can ship disabled before its default changes. For example,
+    // 26.11.26.6 already has the conditional string optimisation.
+    const value = settings.find((s) => s.name === setting)?.value;
+    expect(value ?? "0", setting).toBe(enabled ? "1" : "0");
+  }
   return { client, rows, url, version: server.version };
 });
 class Native extends Context.Service<Native, Effect.Success<typeof setup>>()(
@@ -37,7 +51,7 @@ layer(Layer.effect(Native)(setup), { excludeTestServices: true })(
   "native SQL",
   (it) => {
     for (const fixture of cases) {
-      const { name, group, sql, native, params, columns } = fixture;
+      const { name, group, sql, native, params, columns: recorded } = fixture;
       it.effect(group + " / " + name, () =>
         Effect.gen(function* () {
           const { client, rows, url, version } = yield* Native;
@@ -54,30 +68,24 @@ layer(Layer.effect(Native)(setup), { excludeTestServices: true })(
             }),
           );
           expect(info.params, "live parameters").toEqual(fixture.inputs);
-          const newer = newerTypes(version, group + " / " + name);
-          expect(description(info.row), "live analysis").toEqual({
-            ...columns,
-            ...newer,
-          });
-          const q = expectResult(
-            query(
-              { compiled: compileBindings(text, info.params) },
-              info.params,
-              { joinUseNulls: true },
-            ),
-            columns,
+          const columns = typesFor(version, name, recorded);
+          expect(description(info.row), "live analysis").toEqual(columns);
+          const statement = query(
+            { compiled: compileBindings(text, info.params) },
+            info.params,
+            { joinUseNulls: true },
           );
-          if (newer) {
-            // This server no longer returns the recorded types, so the
-            // contract must refuse the result instead of decoding it.
+          if (columns !== recorded) {
             const refused = yield* Effect.flip(
-              Effect.tryPromise(() => q.run(client, params)),
+              Effect.tryPromise(() =>
+                expectResult(statement, recorded).run(client, params),
+              ),
             );
-            expect(String(refused.cause), "newer server").toContain(
+            expect(String(refused.cause), "reference contract").toContain(
               "ClickHouse result schema differs from the expected columns",
             );
-            return;
           }
+          const q = expectResult(statement, columns);
           const baseline = yield* Effect.promise(async () =>
             (
               await client.query({
@@ -103,8 +111,9 @@ layer(Layer.effect(Native)(setup), { excludeTestServices: true })(
             expect(baseline.data, "native JSON").toStrictEqual(
               fixture.wireExample.json,
             );
-          if (fixture.example)
-            compare(fixture, expected, fixture.example, "seed and reference");
+          const example = exampleFor(name, columns);
+          if (example)
+            compare(fixture, expected, example, "seed and reference");
           compare(
             fixture,
             yield* Effect.promise(() => q.run(client, params)),

@@ -8,7 +8,13 @@
     {
       "source": "/:path*",
       "has": [{ "type": "host", "value": "clickbox-docs-poc.vercel.app" }],
-      "destination": "https://clickbox-dev.vercel.app/:path*",
+      "destination": "https://clickbox.dev/:path*",
+      "permanent": true
+    },
+    {
+      "source": "/:path*",
+      "has": [{ "type": "host", "value": "clickbox-dev.vercel.app" }],
+      "destination": "https://clickbox.dev/:path*",
       "permanent": true
     }
   ],
