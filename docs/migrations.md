@@ -165,15 +165,6 @@ ClickBox never retries a statement whose response was lost. The CLI connection t
 
 If the connection still drops, the attempt has an unknown outcome and blocks further runs. Check `system.query_log` for the attempt's query ID before continuing.
 
-## Project size
-
-ClickBox is measured on a project with 500 tables, 25,000 columns, a history of 2,000 migration statements and a 1,000-batch backfill. Every command completes correctly at that size. On a recent laptop, the commands that replay the history, such as `migrate check`, `migrate plan` and `schema diff`, take 5 to 15 seconds. Applying the whole history to an empty database takes under a minute. Time grows with the number of schema-changing statements in the history.
-
-Two shapes need care:
-
-- A long run of `ADD COLUMN` statements on one table replays much more slowly, because each one costs time in proportion to the table's width. A history of 5,000 on a single table takes from 7 to about 20 minutes per command.
-- When a destructive change is pending, one request carries every managed table name in its URL. That is about 9.5 KB at 500 tables, more than the 8 KB that some proxies accept by default. Raise that limit on any proxy between the CLI and ClickHouse.
-
 ## Optional project configuration
 
 The CLI loads trusted code from `clickbox.config.ts` in the working directory (the selected project root for `check`). Use a Node version that supports TypeScript imports. Keep the mapper's TypeScript project settings aligned separately.
