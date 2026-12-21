@@ -1,140 +1,147 @@
-import { spawnSync } from "node:child_process";
-import {
-  mkdtempSync,
-  mkdirSync,
-  writeFileSync,
-  rmSync,
-  readdirSync,
-  readFileSync,
-} from "node:fs";
-import { tmpdir } from "node:os";
+import { expect, it } from "@effect/vitest";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import { Effect, FileSystem } from "effect";
 import { join, resolve } from "node:path";
-import { test, expect } from "vitest";
-
-function project() {
-  const cwd = mkdtempSync(join(tmpdir(), "cb-workflow-"));
-  const run = (args: string[], code = 0) => {
-    const result = spawnSync(
+import { capture } from "./process.ts";
+const project = Effect.gen(function* () {
+  const fs = yield* FileSystem.FileSystem;
+  const cwd = yield* fs.makeTempDirectoryScoped({ prefix: "cb-workflow-" });
+  const run = Effect.fn(function* (args: string[], code = 0) {
+    const result = yield* capture(
       process.execPath,
       [resolve("packages/cli/dist/index.js"), ...args, "--json"],
-      { cwd, encoding: "utf8", env: { ...process.env, CLICKBOX_URL: "" } },
+      cwd,
+      { CLICKBOX_URL: "" },
     );
     expect(result.status, result.stderr + result.stdout).toBe(code);
     return JSON.parse(result.stdout);
-  };
+  });
   return {
     cwd,
     run,
-    write: (file: string, text: string) => writeFileSync(join(cwd, file), text),
-    close: () => rmSync(cwd, { recursive: true, force: true }),
+    write: (file: string, text: string) =>
+      fs.writeFileString(join(cwd, file), text),
   };
-}
+});
 
-test("the same config drives schema generation, check, and query diagnostics offline", () => {
-  const p = project();
-  try {
-    p.write(
-      "clickbox.config.ts",
-      'export default {migrations:"db/history",journal:"ops.migrations"} as const',
-    );
-    p.run(["migrate", "init"]);
-    mkdirSync(join(p.cwd, "db/schema"));
-    mkdirSync(join(p.cwd, "queries"));
-    p.write(
-      "db/schema/events.sql",
-      "CREATE TABLE events (id UInt32) ENGINE=Memory;",
-    );
-    expect(p.run(["migrate", "check"], 1).error).toContain("generate");
-    const { path } = p.run(["migrate", "generate", "initial"]);
-    expect(path).toContain("db/history/");
-    expect(p.run(["migrate", "check"]).replayed).toBe(1);
-    p.write("queries/example.sql", "SELECT id FROM events");
-    expect(p.run(["check"]).errors).toBe(0);
-    p.write(
-      "db/schema/events.sql",
-      "CREATE TABLE events (new_id UInt32) ENGINE=Memory;",
-    );
-    expect(p.run(["migrate", "generate", "move"], 1).error).toContain(
-      "--rename",
-    );
-    p.run(["migrate", "generate", "move", "--rename", "events.id=new_id"]);
-    expect(p.run(["check"], 1).errors).toBe(1);
-  } finally {
-    p.close();
-  }
-});
-test("rejects misconfigured journal names before creating any project files", () => {
-  const p = project();
-  try {
-    p.write("clickbox.config.ts", 'export default {journal:"bad; statement"}');
-    expect(p.run(["migrate", "init"], 1).error).toContain("config");
-    expect(readdirSync(p.cwd)).toEqual(["clickbox.config.ts"]);
-  } finally {
-    p.close();
-  }
-});
-test("local replication adaptation never rewrites committed SQL", () => {
-  const p = project();
-  try {
-    const { path } = p.run(["migrate", "create", "replication"]);
+it.live(
+  "the same config drives schema generation, check, and query diagnostics offline",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const p = yield* project;
+      yield* p.write(
+        "clickbox.config.ts",
+        'export default {migrations:"db/history",journal:"ops.migrations"} as const',
+      );
+      yield* p.run(["migrate", "init"]);
+      yield* fs.makeDirectory(join(p.cwd, "db/schema"));
+      yield* fs.makeDirectory(join(p.cwd, "queries"));
+      yield* p.write(
+        "db/schema/events.sql",
+        "CREATE TABLE events (id UInt32) ENGINE=Memory;",
+      );
+      expect((yield* p.run(["migrate", "check"], 1)).error).toContain(
+        "generate",
+      );
+      const { path } = yield* p.run(["migrate", "generate", "initial"]);
+      expect(path).toContain("db/history/");
+      expect((yield* p.run(["migrate", "check"])).replayed).toBe(1);
+      yield* p.write("queries/example.sql", "SELECT id FROM events");
+      expect((yield* p.run(["check"])).errors).toBe(0);
+      yield* p.write(
+        "db/schema/events.sql",
+        "CREATE TABLE events (new_id UInt32) ENGINE=Memory;",
+      );
+      expect(
+        (yield* p.run(["migrate", "generate", "move"], 1)).error,
+      ).toContain("--rename");
+      yield* p.run([
+        "migrate",
+        "generate",
+        "move",
+        "--rename",
+        "events.id=new_id",
+      ]);
+      expect((yield* p.run(["check"], 1)).errors).toBe(1);
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+it.live(
+  "rejects misconfigured journal names before creating any project files",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const p = yield* project;
+      yield* p.write(
+        "clickbox.config.ts",
+        'export default {journal:"bad; statement"}',
+      );
+      expect((yield* p.run(["migrate", "init"], 1)).error).toContain("config");
+      expect(yield* fs.readDirectory(p.cwd)).toEqual(["clickbox.config.ts"]);
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+it.live("local replication adaptation never rewrites committed SQL", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const p = yield* project;
+    const { path } = yield* p.run(["migrate", "create", "replication"]);
     const ddl =
       "CREATE TABLE events (id UInt32) ENGINE=ReplicatedMergeTree('/events','{replica}') ORDER BY id;";
-    writeFileSync(path, ddl);
-    expect(p.run(["migrate", "check"]).adaptations[0]).toContain(
+    yield* fs.writeFileString(path, ddl);
+    expect((yield* p.run(["migrate", "check"])).adaptations[0]).toContain(
       "replication unverified",
     );
-    expect(readFileSync(path, "utf8")).toBe(ddl);
-  } finally {
-    p.close();
-  }
-});
-test.each([
+    expect(yield* fs.readFileString(path)).toBe(ddl);
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+it.live.each([
   ["apply", "--preview"],
   ["apply", "--allow-destructive"],
   ["adopt", "--apply", "--table", "foo"],
   ["run", "--confirm", "token"],
-])("rejects accidental option combinations %j", (...args) => {
-  const p = project();
-  try {
-    expect(p.run(["migrate", ...args], 1).error).toContain("Unexpected");
-  } finally {
-    p.close();
-  }
-});
+])("rejects accidental option combinations %j", (args) =>
+  Effect.gen(function* () {
+    const p = yield* project;
+    expect((yield* p.run(["migrate", ...args], 1)).error).toContain(
+      "Unexpected",
+    );
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
 
-test("documents approvals and keeps explicit drop/add separate from rename", () => {
-  const p = project();
-  try {
-    const { usage } = p.run(["migrate", "--help"]);
-    for (const flag of [
-      "--confirm",
-      "--allow-destructive",
-      "--preserve-history",
-      "--no-rename",
-    ])
-      expect(usage).toContain(flag);
-    expect(p.run(["migrate", "apply", "--dry-run"], 1).error).toContain(
-      "--dry-run",
-    );
-    const { path } = p.run(["migrate", "create", "initial"]);
-    writeFileSync(
-      path,
-      "CREATE TABLE events (id UInt32, label String) ENGINE=Memory;",
-    );
-    p.write("migrations/.DS_Store", "ignored");
-    p.write("migrations/README.md", "notes");
-    mkdirSync(join(p.cwd, "schema"));
-    p.write(
-      "schema/events.sql",
-      "CREATE TABLE events (id UInt32, country String) ENGINE=Memory;",
-    );
-    const args = ["migrate", "generate", "replace", "--no-rename"];
-    expect(p.run(args, 1).error).toContain("stored values");
-    expect(p.run([...args, "--preview"]).sql).toEqual([
-      "ALTER TABLE events DROP COLUMN label;",
-      "ALTER TABLE events ADD COLUMN country String;",
-    ]);
-  } finally {
-    p.close();
-  }
-});
+it.live(
+  "documents approvals and keeps explicit drop/add separate from rename",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const p = yield* project;
+      const { usage } = yield* p.run(["migrate", "--help"]);
+      for (const flag of [
+        "--confirm",
+        "--allow-destructive",
+        "--preserve-history",
+        "--no-rename",
+      ])
+        expect(usage).toContain(flag);
+      expect(
+        (yield* p.run(["migrate", "apply", "--dry-run"], 1)).error,
+      ).toContain("--dry-run");
+      const { path } = yield* p.run(["migrate", "create", "initial"]);
+      yield* fs.writeFileString(
+        path,
+        "CREATE TABLE events (id UInt32, label String) ENGINE=Memory;",
+      );
+      yield* p.write("migrations/.DS_Store", "ignored");
+      yield* p.write("migrations/README.md", "notes");
+      yield* fs.makeDirectory(join(p.cwd, "schema"));
+      yield* p.write(
+        "schema/events.sql",
+        "CREATE TABLE events (id UInt32, country String) ENGINE=Memory;",
+      );
+      const args = ["migrate", "generate", "replace", "--no-rename"];
+      expect((yield* p.run(args, 1)).error).toContain("stored values");
+      expect((yield* p.run([...args, "--preview"])).sql).toEqual([
+        "ALTER TABLE events DROP COLUMN label;",
+        "ALTER TABLE events ADD COLUMN country String;",
+      ]);
+    }).pipe(Effect.provide(NodeServices.layer)),
+);

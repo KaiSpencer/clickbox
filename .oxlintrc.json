@@ -130,6 +130,53 @@
           }
         ]
       }
+    },
+    {
+      "files": ["**/*.integration.test.ts"],
+      "rules": {
+        "oxc/no-async-await": "error",
+        "no-restricted-imports": [
+          "error",
+          {
+            "patterns": [
+              {
+                "group": [
+                  "node:child_process",
+                  "child_process",
+                  "node:http",
+                  "http",
+                  "node:https",
+                  "https"
+                ],
+                "message": "Use scoped Effect fixtures for subprocesses and servers."
+              },
+              {
+                "group": ["node:fs", "fs"],
+                "importNames": [
+                  "mkdtemp",
+                  "mkdtempSync",
+                  "mkdirSync",
+                  "writeFileSync",
+                  "rmSync",
+                  "renameSync",
+                  "copyFileSync",
+                  "cpSync"
+                ],
+                "message": "Use Effect FileSystem and makeTempDirectoryScoped."
+              },
+              {
+                "group": ["node:fs/promises", "fs/promises"],
+                "message": "Use Effect FileSystem."
+              },
+              {
+                "group": ["vitest"],
+                "importNames": ["onTestFinished"],
+                "message": "Use an Effect scope for integration test cleanup."
+              }
+            ]
+          }
+        ]
+      }
     }
   ]
 }
