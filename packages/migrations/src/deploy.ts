@@ -197,12 +197,14 @@ const pattern = (node: unknown) =>
   )(node) && node.name.toUpperCase() === "REGEXP"
     ? text(node.arguments.children[0])
     : undefined;
-// ClickHouse uses RE2. JavaScript accepts some of its syntax with another
-// meaning, such as [[:digit:]], \pN, \A, \z, \Q...\E, \a, \C and \x{41}.
-const onlyRe2 = /\[:|\\[pPAzQEaC]|\\x\{|\(\?/;
+// ClickHouse uses RE2, and JavaScript gives some of its syntax another meaning
+// without an error: [[:digit:]], [^]x], \pN, \z. Use JavaScript only for plain
+// syntax that both read the same way.
+const plainPattern =
+  /^(?:[\w\-.^$|*+?{},)]|\((?:\?:|(?!\?))|\\[dDwW.$_-]|\[\^?(?:[\w.-]|\\[dw])+\])*$/;
 // An expression that cannot be read is treated as a match.
 function matches(expression: string | undefined, value: string) {
-  if (expression === undefined || onlyRe2.test(expression)) return true;
+  if (expression === undefined || !plainPattern.test(expression)) return true;
   try {
     return new RegExp(expression).test(value);
   } catch {

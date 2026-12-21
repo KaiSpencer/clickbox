@@ -169,6 +169,18 @@ it.effect.each([
     [],
   ],
   [
+    "a class that starts with ]",
+    "CREATE VIEW app.v (`id` UInt32) AS SELECT id FROM merge('app', '^events[^]]+$')",
+    "app",
+    ["archive", "events", "other"],
+  ],
+  [
+    "a pattern with groups, classes and counts",
+    "CREATE VIEW app.v (`id` UInt32) AS SELECT id FROM merge('app', '^(?:ev|x)[a-z_\\\\d]{2,8}$')",
+    "app",
+    ["events"],
+  ],
+  [
     "a pattern that only RE2 understands",
     "CREATE VIEW app.v (`id` UInt32) AS SELECT id FROM merge('app', '^events[[:digit:]]$')",
     "app",
