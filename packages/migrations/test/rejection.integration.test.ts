@@ -119,6 +119,39 @@ it.effect.each<readonly [string, string]>([
   ],
   [table(", n UInt8 DEFAULT 256"), "DEFAULT for n is out of range for UInt8."],
   [table(", n Int8 DEFAULT -129"), "DEFAULT for n is out of range for Int8."],
+  ...(
+    [
+      ['"n" UInt8 DEFAULT 256', "UInt8"],
+      ['"\\x6e" UInt8 DEFAULT 256', "UInt8"],
+      ["n UInt8 DEFAULT (256)", "UInt8"],
+      ["n UInt8 DEFAULT ((256))", "UInt8"],
+      ["n UInt8 DEFAULT 0x100", "UInt8"],
+      ["n UInt8 DEFAULT 1.5", "UInt8"],
+      ["n UInt8 DEFAULT '300'", "UInt8"],
+      ["n Nullable(UInt8) DEFAULT 256", "UInt8"],
+      ["n UInt8 NULL DEFAULT 256", "UInt8"],
+      ["n Array(Nullable(UInt8)) DEFAULT [1, 256]", "UInt8"],
+      ["n TINYINT DEFAULT 200", "Int8"],
+      ["n INT UNSIGNED DEFAULT -1", "UInt32"],
+      ["n UInt128 DEFAULT -1", "UInt128"],
+      ["n Int64 DEFAULT 9223372036854775808", "Int64"],
+      ["n UInt32 DEFAULT 1e18", "UInt32"],
+    ] as const
+  ).map(
+    ([column, type]) =>
+      [
+        table(", " + column),
+        "DEFAULT for n is out of range for " + type + ".",
+      ] as const,
+  ),
+  [
+    table(", n UInt64 DEFAULT 18446744073709551616"),
+    "The SQL parser cannot represent whole numbers of 2^64 or more.",
+  ],
+  [
+    table(", n UInt8 MATERIALIZED 256"),
+    "MATERIALIZED for n is out of range for UInt8.",
+  ],
   [
     "ALTER TABLE t ADD COLUMN x String, DROP COLUMN y",
     "Not supported: several ALTER actions in one statement.",
@@ -174,6 +207,18 @@ it.effect.each<readonly [string, string]>([
     );
     expect((yield* Effect.flip(validateDeployment(input))).message).toBe(
       "0: Unsupported deployment SQL. " + reason,
+    );
+  }),
+);
+
+it.effect("accepts defaults at the limits of their type", () =>
+  Effect.gen(function* () {
+    yield* validateReplay(
+      yield* steps([
+        table(
+          ", a UInt8 DEFAULT (255), b Int64 DEFAULT 9223372036854775807, c Int64 DEFAULT (-9223372036854775808), d UInt64 DEFAULT 18446744073709551615, e Nullable(Int8) DEFAULT NULL, f UInt8 DEFAULT true, g UInt8 DEFAULT '5', h Array(UInt8) DEFAULT [], i UInt64 DEFAULT 1e18, j UInt8 DEFAULT 256 - 1",
+        ),
+      ]),
     );
   }),
 );

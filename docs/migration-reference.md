@@ -32,6 +32,8 @@ A migration may not reach outside its database, so Clickbox refuses:
 - subqueries, and a table or column name after `IN`
 - `UUID`, `UNIQUE KEY`, `AS SELECT`, `AS table` and `CLONE AS`
 
+Clickbox also refuses a number in a column's `DEFAULT` that does not fit its integer type, such as `UInt8 DEFAULT 256`. ClickHouse accepts it and stores a different number.
+
 `JSON` type parameters, such as `JSON(max_dynamic_paths = 8)`, are also not supported.
 
 A TTL deletes rows. Creating a table with one needs no approval, because the table is empty.

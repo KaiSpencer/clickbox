@@ -198,6 +198,74 @@ export function createClauses(ast: unknown, engines: readonly string[]) {
   return String(found);
 }
 
+// The names ClickHouse gives its integer types.
+const integerAliases = new Map(
+  Object.entries({
+    Int8: "TINYINT|INT1|BYTE",
+    Int16: "SMALLINT",
+    Int32: "INT|INTEGER|MEDIUMINT",
+    Int64: "BIGINT|SIGNED",
+  }).flatMap(([type, names]) =>
+    names.split("|").flatMap((name) => [
+      [name, type],
+      [name + " SIGNED", type],
+      [name + " UNSIGNED", "U" + type],
+    ]),
+  ),
+)
+  .set("UNSIGNED", "UInt64")
+  .set("BIT", "UInt64")
+  .set("SET", "UInt64")
+  .set("YEAR", "UInt16");
+// ClickHouse stores another number, without an error, when a literal does not
+// fit its integer column. Returns the type that is too small. The parser rounds
+// large numbers, so the caller also passes the text.
+export function wrappedDefault(column: unknown, written: string) {
+  const { data_type, default_expression } = node(column);
+  const literal = node(default_expression);
+  return literal.type === "Literal"
+    ? wraps(node(data_type), node(literal.value), written)
+    : undefined;
+}
+function wraps(type: Node, literal: Node, written = ""): string | undefined {
+  const inner = children(type.arguments);
+  const name = text(type.name);
+  if (/^(Nullable|LowCardinality)$/i.test(name) && inner[0])
+    return wraps(inner[0], literal, written);
+  const { field_type: kind, value } = literal;
+  if (/^Array$/i.test(name) && kind === "Array" && inner[0]) {
+    for (const item of Array.isArray(value) ? value : []) {
+      const found = wraps(inner[0], node(item));
+      if (found) return found;
+    }
+    return undefined;
+  }
+  const integer = integerAliases.get(name.toUpperCase()) ?? name;
+  const [, sign, bits] = /^(U?Int)(\d+)$/.exec(integer) ?? [];
+  if (!sign || !bits) return undefined;
+  const digits = /^[+-]?\d+$/;
+  let number: bigint;
+  if (kind === "String") {
+    // ClickHouse refuses any other text itself.
+    if (!digits.test(text(value))) return undefined;
+    number = BigInt(text(value).replace("+", ""));
+  } else if (typeof value === "number") {
+    if (digits.test(written)) number = BigInt(written.replace("+", ""));
+    else if (
+      kind === "Float64" ? Number.isInteger(value) : Number.isSafeInteger(value)
+    )
+      number = BigInt(value);
+    // Not an integer, or rounded by the parser.
+    else return integer;
+  } else return undefined;
+  const width = Number(bits);
+  const kept =
+    sign === "Int"
+      ? BigInt.asIntN(width, number)
+      : BigInt.asUintN(width, number);
+  return kept === number ? undefined : integer;
+}
+
 const literalDefault = (column: Node) =>
   !column.default_specifier ||
   (column.default_specifier === "DEFAULT" &&
@@ -382,6 +450,11 @@ export function syntaxError(
     return (
       unsupported +
       "The SQL parser ran out of stack. Shorten long operator chains or reduce nested subqueries."
+    );
+  if (message.includes("Not a valid unsigned integer"))
+    return (
+      unsupported +
+      "The SQL parser cannot represent whole numbers of 2^64 or more."
     );
   if (message.includes("'ASTObjectTypeArgument'"))
     return (

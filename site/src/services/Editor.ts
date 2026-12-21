@@ -102,20 +102,39 @@ export const setEditorDiagnostics = (
     effects: setDiagnostics.of(Decoration.set(marks, true)),
   });
 };
+// Moving a column changes only its trailing comma.
+const definition = (line: string) => line.trim().replace(/,$/, "");
 export const createSqlEditor = (
   parent: HTMLElement,
   doc: string,
   change: () => void,
   label = "Edit SQL",
-  { plain = false } = {},
+  {
+    // Highlight lines that this text does not have.
+    original,
+  }: { original?: string } = {},
 ) => {
   let view: EditorView | undefined;
   let state = EditorState.create({
     doc,
     extensions: [
-      plain ? [] : sql(),
+      sql(),
       history(),
       diagnostics,
+      original === undefined
+        ? []
+        : EditorView.decorations.compute(["doc"], ({ doc }) => {
+            const known = new Set(original.split("\n").map(definition));
+            const marks = [];
+            for (let i = 1; i <= doc.lines; i++) {
+              const line = doc.line(i);
+              if (!known.has(definition(line.text)))
+                marks.push(
+                  Decoration.line({ class: "cm-changed" }).range(line.from),
+                );
+            }
+            return Decoration.set(marks);
+          }),
       parent.id === "editor"
         ? EditorView.decorations.compute(["doc"], (state) => {
             const m = state.doc.toString().match(/\bAS\s+(\w+)/i);
@@ -134,15 +153,13 @@ export const createSqlEditor = (
           { tag: [tags.string, tags.number, tags.typeName], color: "#abe3b4" },
         ]),
       ),
-      plain
-        ? []
-        : autocompletion({ override: [complete], activateOnTypingDelay: 120 }),
+      autocompletion({ override: [complete], activateOnTypingDelay: 120 }),
       keymap.of([
         { key: "Tab", run: acceptCompletion },
         ...defaultKeymap,
         ...historyKeymap,
       ]),
-      plain ? [] : hover,
+      hover,
       EditorView.updateListener.of((update) => {
         if (update.docChanged) change();
       }),

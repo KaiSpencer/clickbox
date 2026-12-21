@@ -5,20 +5,18 @@ import { Chapters, chapters, Message, type Demo } from "./Chapters.ts";
 
 export function route(url: URL) {
   const requested = url.searchParams.get("demo");
-  const impact = requested === "impact";
+  // Older links use ?demo=impact for the migrations chapter.
   const chapter = chapters.find(
-    (c) => c.demo === (impact ? "migrations" : requested),
+    (c) => c.demo === (requested === "impact" ? "migrations" : requested),
   );
   return {
     demo: chapter?.demo ?? "queries",
-    impact,
     invalid: !chapter && requested !== null,
   };
 }
 export const navigation = (
   element: (id: string) => HTMLElement,
   measure: (demo: Demo) => void,
-  impact: () => void,
   router: Router.Router,
 ) =>
   Effect.gen(function* () {
@@ -55,7 +53,6 @@ export const navigation = (
           router.patchSearch(router.location().route, { demo: target.demo }),
         );
       }
-      if (target.impact) impact();
       root.send(Message.ChangedLocation({ demo: target.demo }));
       show(target.demo);
     }

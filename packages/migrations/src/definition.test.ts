@@ -52,6 +52,18 @@ it.effect.each([
     false,
   ],
   [
+    "parentheses around column expressions and conditions",
+    "CREATE TABLE t (`id` UInt32, `a` UInt32 DEFAULT (id + 1), `b` UInt32 ALIAS (id + 1), `m` UInt32 MATERIALIZED (id + 1) CODEC(LZ4), CONSTRAINT c CHECK (id > 0), CONSTRAINT z ASSUME (id > 0)) ENGINE = Memory;",
+    "CREATE TABLE t (`id` UInt32, `a` UInt32 DEFAULT id + 1, `b` UInt32 ALIAS id + 1, `m` UInt32 MATERIALIZED id + 1 CODEC(LZ4), CONSTRAINT c CHECK id > 0, CONSTRAINT z ASSUME id > 0) ENGINE = Memory;",
+    true,
+  ],
+  [
+    "parentheses that group a part",
+    "CREATE TABLE t (`id` UInt32, `a` UInt32 DEFAULT (id + 1) * 2) ENGINE = Memory;",
+    "CREATE TABLE t (`id` UInt32, `a` UInt32 DEFAULT id + 1 * 2) ENGINE = Memory;",
+    false,
+  ],
+  [
     "a quoted setting name",
     table(" SETTINGS `async_insert` = 1, index_granularity = 8192"),
     table(' SETTINGS index_granularity = 8192, "async_insert" = 1'),
@@ -381,5 +393,15 @@ it.effect.each([
           ") ENGINE = MergeTree ORDER BY id",
       ),
     ).toBe(declared);
+  }),
+);
+
+it.effect("reads declared settings however their names are written", () =>
+  Effect.gen(function* () {
+    const names = yield* settingNames(
+      "CREATE TABLE t (id UInt32) ENGINE=MergeTree ORDER BY id SETTINGS `default_compression_\\x63odec` = 'LZ4', \"async_insert\" = 1",
+    );
+    expect(names.has("default_compression_codec")).toBe(true);
+    expect(names.has("async_insert")).toBe(true);
   }),
 );

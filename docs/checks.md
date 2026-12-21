@@ -100,11 +100,7 @@ To see the same preview in your editor as you type, set the mapper's [`source` o
 
 ### Try it in the playground
 
-The [playground](https://clickbox.dev/playground/?demo=impact) runs the same comparison in your browser. Edit the saved schema and see which queries, inserts and materialized views change, along with the generated migration and the CLI report.
-
-Start with the guided example. It widens `spans.duration_ms` to `UInt64`, then repairs the insert and the TypeScript that calls it.
-
-Nothing runs against the sample rows until you apply it. The browser uses simpler in-memory tables, so changes to defaults, column renames and column drops can only be previewed.
+Edit a table in the [playground](https://clickbox.dev/playground/?demo=impact) and generate its migration. The terminal then runs `clickbox check` to show which saved queries and inserts the change breaks. Everything runs in your browser on sample data.
 
 ## Which files are checked
 

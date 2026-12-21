@@ -1,7 +1,6 @@
 import { choices } from "../playground/Examples.ts";
 import { icon } from "./content.ts";
 export const playground = (
-  tabs: string,
   outputs: string,
   chapters: string,
   examples: string,
@@ -29,271 +28,131 @@ export const playground = (
       ${chapters}
       <div id="query">
         <svg style="display:none" aria-hidden="true"><defs>${choices.map(([name]) => icon(name).replace("<svg", `<symbol id="example-${name}"`).replace("</svg>", "</symbol>")).join("")}</defs></svg>
+        <div class="toolbar">
+          <p class="intro" id="tip">${choices[0][3]}</p>
+          <button id="tryRename">Rename it for me</button>
+        </div>
         ${examples}
-        <div class="queryBody">
-          <div class="toolbar">
-            <div>
-              <h1>Typed query results</h1>
-              <p id="tip">
-                Rename <code>label</code> in the SQL and watch the row type
-                change.
-              </p>
-            </div>
-          </div>
-          <div class="panes">
-            <div>
-              <h3>
-                ${icon("file-code")} query.sql
-                <button id="restore" disabled>
-                  ${icon("rotate-ccw")} Restore SQL
-                </button>
-              </h3>
-              <div class="schemaBar">
-                ${icon("database")}<select
-                  id="tables"
-                  aria-label="Query table"
-                ></select>
-                <div id="columns"></div>
-              </div>
-              <div id="editor" data-initial-sql="${sql}"></div>
-            </div>
-            <div>
-              <h3>
-                <b>TS</b> app.ts <small id="typeStatus">Inferred types</small>
-              </h3>
-              <pre id="importCode">
-import query from "./query.sql";
-
-const rows = await query.run(client, {
-  workspaceId: 7n
-});</pre>
-              <pre id="types">
-type Params = { workspaceId: bigint; }
-type Row = { id: bigint; label: string; workspace_id: bigint; }</pre>
-            </div>
+        <div class="panes workbench">
+          <div>
+            <h3>
+              ${icon("file-code")} query.sql
+              <button class="restore" id="restore" disabled>
+                ${icon("rotate-ccw")} Restore
+              </button>
+            </h3>
+            <div id="editor" data-initial-sql="${sql}"></div>
             <div class="controls">
               <div id="params">
                 <label>workspaceId · UInt64<input disabled /></label>
               </div>
-              <button class="primary" id="run" disabled>
+              <button
+                class="primary"
+                id="run"
+                title="Enter in a value, or Ctrl/⌘ + Enter in the SQL"
+                disabled
+              >
                 ${icon("play")}<span id="runLabel">Run query ↵</span>
               </button>
             </div>
           </div>
+          <div>
+            <h3>
+              <b>TS</b> app.ts <small id="typeStatus">Inferred types</small>
+            </h3>
+            <pre id="importCode">
+import query from "./query.sql";
+
+const rows = await query.run(client, {
+  workspaceId: 7n
+});
+const values = rows.map((row) => row.label);</pre>
+            <pre id="types">
+type Params = { workspaceId: bigint; }
+type Row = { id: bigint; label: string; workspace_id: bigint; }</pre>
+            <div id="tsError" role="status"></div>
+          </div>
+        </div>
           <div class="result">
             ${outputs}
             <div class="scroll" id="results"></div>
             <div class="scroll" id="contents" hidden></div>
           </div>
-        </div>
       </div>
       <div id="migration" hidden>
         <p class="intro">
-          Edit the saved schema SQL. Every saved query, insert and materialised
-          view is checked against your edit before anything runs, using the same
-          analyzer and planner as the CLI.
+          Edit the table, then generate the migration. This runs the same
+          planner as the CLI.
         </p>
-        <section id="guide" class="result" aria-labelledby="guideTitle">
-          <h2 id="guideTitle">
-            ${icon("route")} Guided example
-            <small>Widen a column and follow the impact</small>
-          </h2>
-          <ol>
-            <li>
-              <button data-step="widen-duration">
-                <i>1</i
-                ><span
-                  >Widen the column<small
-                    ><code>spans.duration_ms</code> to
-                    <code>UInt64</code></small
-                  ></span
-                >
-              </button>
-            </li>
-            <li>
-              <button data-step="repair-binding">
-                <i>2</i
-                ><span
-                  >Repair the insert<small
-                    >Bind <code>durationMs</code> as <code>UInt64</code></small
-                  ></span
-                >
-              </button>
-            </li>
-            <li>
-              <button data-step="repair-callers">
-                <i>3</i
-                ><span
-                  >Repair the callers<small
-                    >Pass durations as <code>bigint</code></small
-                  ></span
-                >
-              </button>
-            </li>
-            <li>
-              <button data-step="review">
-                <i>4</i
-                ><span
-                  >Review and apply<small
-                    >Then run <code>slow-traces</code></small
-                  ></span
-                >
-              </button>
-            </li>
-          </ol>
-          <p id="guideNote" role="status">
-            Each step edits the files below. The results come from the analysis.
-          </p>
-          <button id="runSlow" hidden>
-            ${icon("play")} Run slow-traces on the sandbox
-          </button>
-        </section>
-        <div class="toolbar">
-          <label class="field" for="scenario"
-            >${icon("git-compare-arrows")} Try another change<select id="scenario">
-              <option value="">Choose a change…</option>
-            </select></label
-          ><button id="revertAll" disabled>
-            ${icon("rotate-ccw")} Discard edits
-          </button>
+        <div id="changes" class="chips" role="group" aria-label="Example changes">
+          <button data-change="add-column">Add a column</button
+          ><button data-change="rename-name">Rename a column</button
+          ><button data-change="drop-name">Drop a column</button
+          ><button data-change="widen-duration">Widen a column</button>
         </div>
-        <div class="impact">
-          <div class="side">
-            <div class="panes">
-              <div>
-                <h3>
-                  ${icon("file-code")}<select
-                    id="file"
-                    aria-label="Project file"
-                  ></select
-                  ><small id="fileState">${icon("pencil")} Editable</small>
-                </h3>
-                <div id="fileEditor"></div>
-                <ul id="fileDiagnostics" class="diagnostics" hidden></ul>
-                <div id="caller" hidden>
-                  <h3>
-                    <b>TS</b> <span id="callerName">caller.ts</span>
-                    <small id="callerState"></small>
-                  </h3>
-                  <div id="callerEditor"></div>
-                  <ul id="callerDiagnostics" class="diagnostics" hidden></ul>
-                </div>
-                <div class="controls" id="runBar" hidden>
-                  <div id="runParams"></div>
-                  <button class="primary" id="runFile">
-                    ${icon("play")} Run on sandbox
-                  </button>
-                  <p id="runNote"></p>
-                </div>
-              </div>
-            </div>
-            <div class="result" id="runResult" hidden>
-              <h2>
-                ${icon("table-2")} <span id="runTitle">Results</span>
-                <small id="runCount" role="status"></small>
-              </h2>
-              <div class="scroll" id="runRows"></div>
-            </div>
-          </div>
-          <div class="result" id="preview" aria-busy="false">
-            <div class="tabs">${tabs}
-              <small id="previewState"></small>
-            </div>
-            <p id="summary" role="status" aria-live="polite"></p>
-            <div
-              role="tabpanel"
-              id="impactPanel"
-              aria-labelledby="tab-impact"
-              tabindex="0"
-            ></div>
-            <div
-              role="tabpanel"
-              id="planPanel"
-              aria-labelledby="tab-plan"
-              tabindex="0"
-              hidden
-            >
-              <div id="planBody"></div>
-              <div class="applyBar">
-                <button class="primary" id="apply" disabled>
-                  ${icon("check")} Apply to sandbox
+        <div class="panes workbench fixed">
+            <div>
+              <h3>
+                ${icon("file-code")} <span id="schemaPath"></span>
+                <button class="restore" id="schemaRestore" disabled>
+                  ${icon("rotate-ccw")} Restore
                 </button>
-                <p id="applyNote"></p>
+              </h3>
+              <div id="schemaEditor"></div>
+              <div class="controls">
+                <button class="primary" id="generate">
+                  Generate migration ${icon("arrow-right")}
+                </button>
               </div>
             </div>
-            <div
-              role="tabpanel"
-              id="reportPanel"
-              aria-labelledby="tab-report"
-              tabindex="0"
-              hidden
-            >
-              <p class="caption">
-                Rendered from this browser analysis by the report code the CLI
-                uses for
-                <code>clickbox check --source desired --compare history</code>.
-              </p>
-              <pre id="report"></pre>
+            <div>
+              <h3>
+                ${icon("square-terminal")} Terminal
+                <small>CLI simulation</small>
+              </h3>
+              <div id="cli" class="terminal" role="log" aria-label="Terminal" tabindex="0"></div>
+            <div id="migrationFile" hidden>
+              <h3>${icon("file-code")} <span id="migrationPath"></span></h3>
+              <pre id="migrationSql"></pre>
             </div>
           </div>
         </div>
-        <p class="note" id="fidelity">
-          ${icon("info")}<span
-            >Previews run in this browser on ClickHouse
-            <span id="engine">…</span>. Apply runs only statements that behave
-            here as on MergeTree.
-            <a href="/docs/checks#try-it-in-the-playground"
-              >What runs here</a
-            ></span
-          >
-        </p>
-        <div class="result" id="changed" hidden>
-          <h2 id="changedTitle"></h2>
-          <div id="changedRows" class="scroll"></div>
-        </div>
-        <div class="result">
-          <h2>${icon("history")} Migration history</h2>
-          <div id="log">No migrations applied yet.</div>
-        </div>
-        <template id="kinds"
-          >${icon("search")}${icon("list-plus")}${icon("rows-3")}${icon("file-code")}</template
-        >
       </div>
       <div id="backfill" hidden>
         <p class="intro">
-          Copy past events into <code>event_history</code>. Run the first batch,
-          inspect the rows, then resume to copy the rest and verify the result.
+          A new materialized view skips your existing rows. Backfill them in
+          verified batches.
         </p>
-        <div id="batch-controls"></div>
-        <div class="panes">
+        <div class="panes workbench fixed">
           <div>
-            <h3>
-              ${icon("file-code")} backfill.sql
-              <small id="batchHint">${icon("pencil")} Editable</small>
-            </h3>
-            <div id="batchEditor"></div>
+            <h3>${icon("file-code")} workspace_counts_mv.sql</h3>
+            <pre id="viewSql"></pre>
+            <div class="controls">
+              <button class="primary" id="jobNext">
+                <span id="jobLabel">Create backfill</span> ${icon("arrow-right")}
+              </button>
+            </div>
           </div>
           <div>
             <h3>
               ${icon("square-terminal")} Terminal <small>CLI simulation</small>
             </h3>
-            <pre id="terminal" role="log">
-Run the backfill to see the commands and progress here.</pre>
+            <div
+              id="jobTerminal"
+              class="terminal"
+              role="log"
+              aria-label="Terminal"
+              tabindex="0"
+            ></div>
           </div>
         </div>
         <div class="result">
           <h2>
-            ${icon("table-2")} event_history
-            <small id="progress">0 of 2 batches</small>
+            ${icon("table-2")} workspace_counts
+            <small id="jobProgress">0 of 2 batches</small>
           </h2>
-          <progress
-            id="meter"
-            value="0"
-            max="2"
-            aria-label="Batches completed"
-          ></progress>
-          <div id="copied" class="scroll">
-            <pre>Rows will appear here after the first batch.</pre>
+          <div id="jobRows" class="scroll">
+            <p>Empty. The view only counts events added after it.</p>
           </div>
         </div>
       </div>

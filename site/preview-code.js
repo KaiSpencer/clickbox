@@ -1,6 +1,18 @@
 export const initialBindings = { workspaceId: "7" };
 
-export function previewCode(inferred, vals) {
+const alias = (sql) => sql.match(/\bAS\s+(\w+)/i)?.[1];
+// The result column app.ts reads: the first alias, or the first column.
+export function readColumn(sql, columns) {
+  const names = [...columns.keys()];
+  const name = columns.has(alias(sql)) ? alias(sql) : names[0];
+  return { name, index: names.indexOf(name) };
+}
+// The column that replaced `read` after an edit, for a one-click repair.
+export function renamedColumn(sql, columns, read) {
+  return columns.has(alias(sql)) ? alias(sql) : [...columns.keys()][read.index];
+}
+
+export function previewCode(inferred, vals, column) {
   const args = [];
   let variable = false;
   for (const [name, type] of inferred.paramTypes) {
@@ -38,7 +50,10 @@ export function previewCode(inferred, vals) {
       : inferred.kind === "insert"
         ? "declare const rows: Row[];\n"
         : "") +
-    call;
+    call +
+    (inferred.kind === "query" && column
+      ? "\nconst values = rows.map((row) => row." + column + ");"
+      : "");
   return code;
 }
 export function previewTypes(info) {

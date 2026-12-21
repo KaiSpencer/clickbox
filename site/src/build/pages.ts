@@ -5,7 +5,7 @@ import { layerHttp } from "@effect/ui/html/HtmlServerHttp";
 import { App, Routes } from "../App.ts";
 
 import { StaticResults } from "../playground/Results.ts";
-import { Client, Preview } from "../Tabs.ts";
+import { Client } from "../Tabs.ts";
 import { readFileSync } from "node:fs";
 import { HtmlServer } from "@effect/ui/html";
 import { Effect } from "effect";
@@ -31,10 +31,9 @@ const render = (view: Effect.Effect<HtmlServer.Rendered<unknown>>) =>
 const { frames, initial, examples } = JSON.parse(
   readFileSync("dist/samples.json", "utf8"),
 );
-const { client, preview, nav, outputs, choices } = await Effect.runPromise(
+const { client, nav, outputs, choices } = await Effect.runPromise(
   Effect.all({
     client: render(HtmlServer.renderToHtml(Client, {}, { static: true })),
-    preview: render(HtmlServer.renderToHtml(Preview, {}, { static: true })),
     choices: render(HtmlServer.renderToHtml(Examples, {}, { static: true })),
     outputs: render(
       HtmlServer.renderToHtml(StaticResults, {}, { static: true }),
@@ -52,7 +51,6 @@ const bodies = {
     "</div>",
   Playground:
     playground(
-      island("preview-tabs", preview),
       island("outputs", outputs),
       island("chapters", nav),
       island("query-examples", choices),

@@ -6,12 +6,6 @@ export const clientTabs = [
   { id: "promise-tab", label: "Promise", panel: "client" },
   { id: "effect-tab", label: "Effect", panel: "client" },
 ];
-export const previewTabs = [
-  { id: "tab-impact", label: "Impact", panel: "impactPanel" },
-  { id: "tab-plan", label: "Migration", panel: "planPanel" },
-  { id: "tab-report", label: "CLI report", panel: "reportPanel" },
-];
-
 const Message = UiSchema.TaggedEnum({
   Selected: { index: Schema.Number, focus: Schema.Boolean },
 });
@@ -60,7 +54,6 @@ export function tabs(name: string, items: typeof clientTabs) {
   });
 }
 export const Client = tabs("Client", clientTabs);
-export const Preview = tabs("Preview", previewTabs);
 export const hydrateTabs = (
   component: typeof Client,
   id: string,
