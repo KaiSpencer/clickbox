@@ -4,7 +4,6 @@ import { parseSql } from "@clickbox/core/parser";
 import { AnalysisEngine } from "@clickbox/core";
 import { diagnostic } from "@clickbox/analyzer/diagnostics";
 import { compare, contract, reviewViews } from "@clickbox/analyzer/review";
-import { queryModule } from "@clickbox/mapper/editor";
 import { adaptLocal } from "@clickbox/migrations/adapt";
 import {
   differences,
@@ -27,8 +26,8 @@ import {
 
 const fileLimit = 8192;
 const pathPattern =
-  /^(?:schema\/[\w-]+\.sql|(?:queries|commands)\/(?:[\w-]+\/)*[\w-]+\.(?:sql|ts))$/;
-// The saved project: schema files, application SQL and TypeScript callers.
+  /^(?:schema\/[\w-]+\.sql|(?:queries|commands)\/(?:[\w-]+\/)*[\w-]+\.sql)$/;
+// The saved project: schema files and application SQL.
 export const project = new Map();
 export function load(files) {
   project.clear();
@@ -209,23 +208,14 @@ const managed = (steps) => {
 
 const contracts = Effect.fn("Preview.contracts")(function* (files, session) {
   const result = new Map();
-  const details = {};
   for (const [file, sql] of files) {
-    let detail;
     const value = yield* contract(sql).pipe(
-      Effect.provideService(
-        AnalysisEngine,
-        analysisEngine(session, (cause) => (detail = cause?.message)),
-      ),
+      Effect.provideService(AnalysisEngine, analysisEngine(session)),
     );
     result.set(file, value);
-    if (value.error && detail) details[file] = String(detail).slice(0, 500);
   }
-  return { result, details };
+  return result;
 });
-const fields = (list) =>
-  Object.fromEntries((list ?? []).map((f) => [f.name, f.sql]));
-
 // Mirrors `verifiedChanges()`: plan, parse, validate, replay and compare.
 const plan = Effect.fn("Preview.plan")(function* (before, after, options) {
   const renames = [];
@@ -373,7 +363,7 @@ const analyze = Effect.fn("Preview.analyze")(function* (files, options) {
   }
   const after = yield* contracts(saved, candidate);
   for (const [file, sql] of saved) {
-    const value = after.result.get(file);
+    const value = after.get(file);
     if (value.error) report.add(value.error, file, sql);
     if (value.error?.code === "CB3002")
       return done({
@@ -395,7 +385,7 @@ const analyze = Effect.fn("Preview.analyze")(function* (files, options) {
   );
   const before = yield* contracts(saved, undefined);
   for (const [file, sql] of saved) {
-    const value = before.result.get(file);
+    const value = before.get(file);
     if (value.error?.code === "CB3002") {
       report.add(value.error, file, sql);
       return done({
@@ -416,54 +406,35 @@ const analyze = Effect.fn("Preview.analyze")(function* (files, options) {
         contracts,
       })),
     );
+  // What a plain `clickbox check` prints once the migration exists.
+  const { source } = report;
+  report.source = undefined;
+  const checked = report.text();
+  report.source = source;
   const historyLocal = (yield* adaptLocal(history)).local;
   report.assess(
     compare(
       "history",
-      yield* state(
-        undefined,
-        beforeTables,
-        history,
-        historyLocal,
-        before.result,
-      ),
-      yield* state(candidate, afterTables, desired, local, after.result),
+      yield* state(undefined, beforeTables, history, historyLocal, before),
+      yield* state(candidate, afterTables, desired, local, after),
     ),
   );
   const planned = yield* Effect.result(
     plan(beforeTables, afterTables, options),
   );
-  const modules = {};
-  for (const [file, sql] of saved) {
-    const value = after.result.get(file);
-    if (value.error) continue;
-    const { text } = yield* queryModule(sql, {
-      kind: value.kind,
-      dynamic: value.dynamic,
-      params: fields(value.params),
-      row: fields(value.row),
-    });
-    modules[file] = text;
-  }
   return done({
     impact: report.impact,
+    checked,
     diagnostics: report.diagnostics.map((d) => ({
       ...d,
-      span: after.result.get(d.file)?.error?.span,
+      span: after.get(d.file)?.error?.span,
     })),
-    details: { ...before.details, ...after.details },
     plan:
       planned._tag === "Success" ? planned.success : refusal(planned.failure),
-    modules,
   });
 });
 
-// `check` type-checks callers against the generated modules (typescript.js).
-export async function impact({ files, ...options } = {}, check) {
-  const merged = merge(files);
-  const { modules, ...result } = await Effect.runPromise(
-    analyze(merged, options),
-  );
-  if (modules && check) result.callers = check(merged, modules);
+export async function impact({ files, ...options } = {}) {
+  const result = await Effect.runPromise(analyze(merge(files), options));
   return { ...result, engine: version };
 }

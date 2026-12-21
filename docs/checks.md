@@ -100,7 +100,7 @@ To see the same preview in your editor as you type, set the mapper's [`source` o
 
 ### Try it in the playground
 
-Edit a table in the [playground](https://clickbox.dev/playground/?demo=impact) and generate its migration. Below the migration, it lists the saved queries, inserts and TypeScript callers that the change affects. Everything runs in your browser on sample data.
+Edit a table in the [playground](https://clickbox.dev/playground/?demo=impact) and generate its migration. The terminal then runs `clickbox check` to show which saved queries and inserts the change breaks. Everything runs in your browser on sample data.
 
 ## Which files are checked
 

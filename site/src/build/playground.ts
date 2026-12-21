@@ -134,10 +134,6 @@ type Row = { id: bigint; label: string; workspace_id: bigint; }</pre>
             </div>
           </div>
         </div>
-        <div class="result" id="affects" hidden>
-          <h2 id="affectsTitle"></h2>
-          <ul id="affectsList"></ul>
-        </div>
       </div>
       <div id="backfill" hidden>
         <p class="intro">

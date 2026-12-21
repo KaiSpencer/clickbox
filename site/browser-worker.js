@@ -96,7 +96,7 @@ async function lookup(sql, method, at) {
 }
 const operations = {
   state: () => ({ tables }),
-  impact: (data) => impact(data, checker.callers),
+  impact,
   annotate,
   batch,
   run,

@@ -32,6 +32,7 @@ export function output(response, name, now = new Date()) {
   return {
     text: [...plan.risks, ...plan.sql, "Created /app/" + path].join("\n"),
     path,
+    checked: response.checked,
     sql: plan.sql.join("\n\n") + "\n",
   };
 }
@@ -51,6 +52,8 @@ function question(error, plan) {
       "] Enter to cancel: ",
   };
 }
+// Run after a migration, this shows the saved SQL that it breaks.
+export const check = "npx clickbox check";
 // The flags the CLI asks for before it will continue.
 function nextFlags(error, plan) {
   if (/: Possible rename\./.test(error))

@@ -1184,42 +1184,6 @@
     outline: none;
     background: #343731;
   }
-  #affectsList {
-    list-style: none;
-    margin: 0;
-    padding: 0;
-  }
-  #affectsList li {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) 100px minmax(0, 1.25fr);
-    align-items: center;
-    justify-items: start;
-    gap: 4px 16px;
-    padding: 9px 18px;
-    border-top: 1px solid #ecece5;
-    overflow-wrap: anywhere;
-  }
-  #affectsList code {
-    font: 12.5px Plex;
-  }
-  #affectsList p {
-    color: var(--muted);
-    font-size: 13px;
-  }
-  .status {
-    border: 1px solid #ead57a;
-    border-radius: 20px;
-    padding: 0 8px;
-    font: 12px/20px Plex;
-    white-space: nowrap;
-    background: #fff4c2;
-    color: #5c4a00;
-  }
-  .status:is(.broken, .invalid) {
-    background: #fde8e5;
-    border-color: #f0b7b0;
-    color: #a1231c;
-  }
   @media (max-width: 900px) {
     .generate {
       grid-template-columns: minmax(0, 1fr);
@@ -1234,12 +1198,6 @@
     }
     #schemaEditor .cm-editor {
       min-height: 0;
-    }
-    #affectsList li {
-      grid-template-columns: minmax(0, 1fr) auto;
-    }
-    #affectsList p {
-      grid-column: 1/-1;
     }
   }
   @media (max-width: 760px), (pointer: coarse) {

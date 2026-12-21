@@ -26,7 +26,7 @@ The playground loads the E2E schema into Memory tables because the single-thread
 
 Chapter 02 of the playground edits one schema file and runs the code behind `clickbox migrate generate` in the browser worker. Open it with `?demo=migrations`. Older `?demo=impact` links open the same chapter.
 
-The terminal shows the command and what the CLI prints for it. `src/playground/cli.js` builds that text from the worker's plan. When a column may have been renamed, the terminal asks the CLI's question and takes a typed answer. When the CLI asks for a flag, such as `--allow-rewrite`, the terminal offers it as a button that runs the command again. The generated file appears underneath, followed by the saved SQL and TypeScript callers the change affects.
+The terminal shows the command and what the CLI prints for it. `src/playground/cli.js` builds that text from the worker's plan. When a column may have been renamed, the terminal asks the CLI's question and takes a typed answer. When the CLI asks for a flag, such as `--allow-rewrite`, the terminal offers it as a button that runs the command again. Once a migration is generated, the terminal runs `clickbox check` to show the saved SQL it breaks. The generated file appears underneath.
 
 Each run builds a candidate, a scratch database with no rows, from the edited file. Tables are Memory adaptations of the schema because the single-threaded engine cannot create MergeTree tables. The browser engine, `chdb-wasm` 0.4.0, reports ClickHouse 26.5.1.1. The CLI's native chDB 3.6.0 is ClickHouse 26.11.1.1. Storage clauses cannot be replayed in the browser, so a new `CREATE` is shown as written, where the CLI normalizes it through the server.
 

@@ -470,7 +470,11 @@ test("typing in the schema and pressing one button generates its migration", asy
     "$ npx clickbox migrate generate add_region",
   ]);
   await generate(page);
-  const [command, result] = await terminal(page);
+  const [command, result, ...checked] = await terminal(page);
+  assert.deepEqual(checked, [
+    "$ npx clickbox check",
+    "0 errors, 14 files checked (offline)",
+  ]);
   assert.equal(command, "$ npx clickbox migrate generate add_region");
   assert.match(
     result,
@@ -528,18 +532,13 @@ test("the terminal asks for a flag before a risky migration", async () => {
     await page.textContent("#migrationSql"),
     "ALTER TABLE spans MODIFY COLUMN duration_ms UInt64;",
   );
-  assert.equal(
-    await read(page, "#affectsTitle"),
-    "This also affects 5 saved files",
-  );
-  assert.deepEqual((await texts(page, "#affectsList li")).slice(0, 3), [
-    "commands/record-span.sql broken spans.duration_ms expects UInt64, got UInt32",
-    "commands/import-spans.ts type error Type 'number' is not assignable to type 'bigint'.",
-    "commands/import-spans.sql changed duration_ms: number → bigint",
+  // The next command shows the saved SQL that the migration breaks.
+  assert.deepEqual((await terminal(page)).slice(4), [
+    "$ npx clickbox check",
+    "commands/record-span.sql error CB1002 spans.duration_ms expects UInt64, got UInt32 1 error, 14 files checked (offline)",
   ]);
 
   await generate(page, "Rename a column");
-  assert.equal(await page.isVisible("#affects"), false);
   // The CLI asks about a rename. Its suggestion answers in one click.
   const question =
     "Rename events.name to which column? [display_name] Enter to cancel:";
@@ -673,7 +672,7 @@ for (const [name, device] of phones)
         assert.deepEqual(small, []);
         await page.locator("#cli .next button").tap();
         await generated(page);
-        assert.ok(await page.isVisible("#affects"));
+        assert.match(await read(page, "#cli"), /1 error, 14 files checked/);
         assert.equal(await overflow(page), 0);
         for (const view of ["query", "backfill"]) {
           await page.locator("[data-view=" + view + "]").tap();

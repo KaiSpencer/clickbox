@@ -22,7 +22,7 @@ const scratch = () => {
   temporary.push(dir);
   return dir;
 };
-let worker, checker;
+let worker;
 
 // Bundle the worker modules as the hosted build does and run them on
 // chDB-WASM in Node.
@@ -34,9 +34,7 @@ before(async () => {
       contents: [
         'export * from "./engine.js";',
         'export * from "./impact.js";',
-        'export * from "./typescript.js";',
         'export { Parser } from "../packages/core/src/wasm.ts";',
-        'export { lib, query } from "virtual:clickbox-inputs";',
       ].join("\n"),
       resolveDir: site,
     },
@@ -45,18 +43,7 @@ before(async () => {
     format: "esm",
     outfile,
     external: ["chdb", "@clickhouse/client"],
-    plugins: [
-      demoInput(inputs),
-      {
-        name: "typescript",
-        // Load the site's TypeScript from its package rather than bundling it.
-        setup: (b) =>
-          b.onResolve({ filter: /^typescript$/ }, () => ({
-            path: fileURLToPath(import.meta.resolve("typescript")),
-            external: true,
-          })),
-      },
-    ],
+    plugins: [demoInput(inputs)],
     logLevel: "error",
   });
   worker = await import(outfile);
@@ -69,7 +56,6 @@ before(async () => {
     await WebAssembly.compile(readFileSync(engine)),
   );
   worker.load(inputs.sample);
-  checker = worker.typeChecker(worker.lib, worker.query);
 });
 after(() => {
   for (const dir of temporary) rmSync(dir, { recursive: true, force: true });
@@ -169,7 +155,7 @@ function assertParity(result, expected) {
 for (const id of [undefined, ...scenarios.map((s) => s.id)])
   test("CLI parity: " + (id ?? "baseline"), async () => {
     const files = id ? applyScenario(sample.files, id) : sample.files;
-    const result = await worker.impact({ files }, checker.callers);
+    const result = await worker.impact({ files });
     assertParity(result, oracle(files));
   });
 
@@ -223,6 +209,12 @@ for (const id of [undefined, ...scenarios.map((s) => s.id)])
       if (shown.sql) {
         const [file] = globSync("migrations/*_change/*.sql", { cwd: dir });
         assert.equal(shown.sql, readFileSync(join(dir, file), "utf8"));
+        const checked = clickbox(["check"], dir);
+        assert.equal(
+          shown.checked,
+          (checked.stdout || checked.stderr).trimEnd(),
+          label,
+        );
       }
       for (const flag of shown.next ?? []) pending.push([...flags, flag]);
     }
@@ -280,8 +272,8 @@ test("a new table keeps its declared storage clause", async () => {
   ]);
 });
 
-test("baseline has no changes and every caller type-checks", async () => {
-  const result = await worker.impact({}, checker.callers);
+test("baseline has no changes", async () => {
+  const result = await worker.impact({});
   assert.deepEqual(result.impact.summary, {
     changed: 0,
     broken: 0,
@@ -290,31 +282,6 @@ test("baseline has no changes and every caller type-checks", async () => {
     views: 0,
   });
   assert.deepEqual(result.plan.sql, []);
-  const callers = Object.values(result.callers);
-  assert.equal(callers.length, 14);
-  for (const caller of callers) assert.deepEqual(caller.diagnostics, []);
-});
-
-test("callers follow the guided example", async () => {
-  const errors = async (id) => {
-    const files = applyScenario(sample.files, id);
-    const { callers } = await worker.impact({ files }, checker.callers);
-    return Object.fromEntries(
-      Object.entries(callers)
-        .filter(([, c]) => c.skipped || c.diagnostics.length)
-        .map(([path, c]) => [path, c.skipped ?? c.diagnostics[0].text]),
-    );
-  };
-  const widened = await errors("widen-duration");
-  assert.deepEqual(Object.keys(widened), [
-    "commands/import-spans.ts",
-    "commands/record-span.ts",
-  ]);
-  assert.match(widened["commands/import-spans.ts"], /number.*bigint/);
-  assert.match(widened["commands/record-span.ts"], /no valid contract/);
-  const bound = await errors("repair-binding");
-  assert.match(bound["commands/record-span.ts"], /number.*bigint/);
-  assert.deepEqual(await errors("repair-callers"), {});
 });
 
 test("a rejected schema or request returns an error, never a result", async () => {

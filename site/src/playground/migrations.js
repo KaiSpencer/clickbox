@@ -1,6 +1,6 @@
 import { createSqlEditor, setEditorDiagnostics } from "../services/Editor.ts";
 import { applyScenario, scenarios } from "../../sample/scenarios.mjs";
-import { command, output, planOptions } from "./cli.js";
+import { check, command, output, planOptions } from "./cli.js";
 
 // Chapter 02. Edit a schema file, then run `migrate generate` on it. The
 // worker plans the migration with the CLI's own code.
@@ -47,7 +47,6 @@ export function migrations({ $, send, paint }) {
   }
   function noFile() {
     $("migrationFile").hidden = true;
-    $("affects").hidden = true;
   }
   const prompt = (flags, className = "") =>
     node("p", ("command " + className).trim(), "$ " + command(name(), flags));
@@ -128,7 +127,10 @@ export function migrations({ $, send, paint }) {
       $("migrationPath").textContent = result.path;
       paint("migrationSql", result.sql.trimEnd());
       $("migrationFile").hidden = false;
-      showAffected(response);
+      $("cli").append(
+        node("p", "command", "$ " + check),
+        node("p", "", result.checked),
+      );
     }
   }
   // Type an answer as in the CLI, or pick one of its suggestions.
@@ -184,66 +186,6 @@ export function migrations({ $, send, paint }) {
     );
   }
 
-  function showAffected(response) {
-    const items = affected(response);
-    $("affects").hidden = !items.length;
-    $("affectsTitle").textContent =
-      "This also affects " +
-      items.length +
-      (items.length === 1 ? " saved file" : " saved files");
-    $("affectsList").replaceChildren(
-      ...items.map(({ file, status, label = status, detail }) =>
-        node(
-          "li",
-          "",
-          node("code", "", file),
-          node("span", "status " + status, label),
-          node("p", "", detail ?? ""),
-        ),
-      ),
-    );
-  }
-  // One line per affected file, with errors first.
-  function affected({ impact, callers }) {
-    const typedFields = (side) => [
-      ...(side?.params ?? []),
-      ...(side?.row ?? []),
-    ];
-    const files = impact.contracts
-      .filter((c) => c.status !== "unchanged")
-      .map(({ file, status, before, after }) => {
-        const old = new Map(typedFields(before).map((f) => [f.name, f]));
-        const now = typedFields(after);
-        return {
-          file,
-          status,
-          detail:
-            after?.error?.message ??
-            [
-              ...now
-                .filter((f) => old.has(f.name) && old.get(f.name).sql !== f.sql)
-                .map((f) => f.name + ": " + old.get(f.name).ts + " → " + f.ts),
-              ...now
-                .filter((f) => !old.has(f.name))
-                .map((f) => "adds " + f.name + ": " + f.ts),
-              ...[...old.keys()]
-                .filter((key) => !now.some((f) => f.name === key))
-                .map((key) => "removes " + key),
-            ].join(", "),
-        };
-      });
-    const broken = Object.entries(callers ?? {})
-      .filter(([, caller]) => caller.diagnostics?.length)
-      .map(([file, caller]) => ({
-        file,
-        status: "broken",
-        label: "type error",
-        detail: caller.diagnostics[0].text,
-      }));
-    const all = [...files, ...broken];
-    const bad = (item) => ["broken", "invalid"].includes(item.status);
-    return [...all.filter(bad), ...all.filter((item) => !bad(item))];
-  }
   return {
     start(sample) {
       saved = sample.sample;
