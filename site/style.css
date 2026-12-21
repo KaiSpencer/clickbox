@@ -1,4 +1,4 @@
-:where(html:has(body > #docs)) {
+:where(html:has(#docs)) {
   * {
     box-sizing: border-box;
   }

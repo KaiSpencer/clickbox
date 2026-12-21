@@ -57,7 +57,6 @@ export function startGuide() {
         .pop() || links[0];
     links.forEach((a) => a.classList.toggle("active", a === current));
   }
-  window.addEventListener("hashchange", route);
   window.addEventListener("scroll", mark);
   route();
   root.showGuide = route;

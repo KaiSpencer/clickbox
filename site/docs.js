@@ -53,7 +53,10 @@ export function initDocs(root) {
     input.focus();
   };
   modal.onkeydown = (e) => {
-    if (e.key === "Enter" && e.target.matches("input")) $("#hits a")?.click();
+    if (e.key === "Enter" && e.target.matches("input")) {
+      e.preventDefault();
+      $("#hits a")?.click();
+    }
   };
   document.addEventListener("keydown", (e) => {
     if (!root.isConnected) return;

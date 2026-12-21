@@ -1,4 +1,4 @@
-:where(html:has(body > #sandbox)) {
+:where(html:has(#sandbox)) {
   * {
     box-sizing: border-box;
   }

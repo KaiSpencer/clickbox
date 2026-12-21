@@ -24,7 +24,10 @@ async function newContext(options = {}) {
   traffic.set(context, log);
   if (local)
     await context.route(base + "/**", async (route) => {
-      const path = new URL(route.request().url()).pathname;
+      const pathname = new URL(route.request().url()).pathname;
+      const path = ["/docs", "/playground"].includes(pathname)
+        ? pathname + "/"
+        : pathname;
       if (path.endsWith(".bin") || path.endsWith(".wasm"))
         log.downloads.push(path);
       if (path === "/worker.js") log.workers++;
@@ -377,6 +380,7 @@ test("D1: deep links, including ?demo=impact, survive reload, back and forward",
   const page = await desktop.newPage();
   const expectDemo = async (demo, view) => {
     await page.waitForSelector("#loading", { state: "hidden" });
+    await page.waitForSelector("#" + view + ":not([hidden])");
     assert.equal(new URL(page.url()).searchParams.get("demo"), demo);
     assert.equal(
       await page.locator("nav [aria-pressed=true]").getAttribute("data-view"),
@@ -426,7 +430,7 @@ test("D1: deep links, including ?demo=impact, survive reload, back and forward",
   await expectDemo("migrations", "migration");
   assert.equal(
     page.url(),
-    base + "/playground/?source=readme&demo=migrations#example",
+    base + "/playground?source=readme&demo=migrations#example",
   );
   await page.click("[data-view=backfill]");
   await expectDemo("backfills", "backfill");
@@ -1307,7 +1311,8 @@ for (const width of [1280, 375])
         assert.equal((await request).resourceType(), "fetch");
         assert.ok(await home.isVisible());
         release();
-        await page.waitForURL(base + "/docs/#getting-started");
+        await page.waitForURL(base + "/docs#getting-started");
+        await page.waitForSelector("article#getting-started:not([hidden])");
         assert.equal(await home.evaluate((node) => node.isConnected), false);
         const guide = page.locator("article:not([hidden])");
         assert.equal(
@@ -1334,6 +1339,7 @@ for (const width of [1280, 375])
         await page.goBack();
         await page.waitForSelector("article#getting-started:not([hidden])");
         await page.goBack();
+        await page.waitForSelector("#home");
         assert.ok(await home.isVisible());
         await page.goForward();
         await page.waitForSelector("article#getting-started:not([hidden])");
@@ -1498,6 +1504,55 @@ test(
       await page.waitForSelector("article#checks:not([hidden])");
       assert.ok(await guide.isVisible());
     } finally {
+      await context.close();
+    }
+  },
+);
+
+test(
+  "A slow Playground cannot replace a newer Docs route",
+  { skip },
+  async () => {
+    const context = await newContext();
+    const page = await context.newPage();
+    const release = hold(context, "/playground/");
+    try {
+      await page.goto(base);
+      await page.waitForSelector("#app #home");
+      const pending = page.waitForRequest(
+        (r) =>
+          r.url() === base + "/playground/" && r.resourceType() === "fetch",
+      );
+      await page.click('nav a[href="/playground/"]');
+      await pending;
+      await page.click('nav a[href="/docs/"]');
+      await page.waitForSelector("#app #docs article:not([hidden])");
+      const received = page.waitForResponse(
+        (r) =>
+          r.url() === base + "/playground/" &&
+          r.request().resourceType() === "fetch",
+      );
+      release();
+      await (await received).finished();
+      await page.evaluate(
+        () =>
+          new Promise((resolve) =>
+            requestAnimationFrame(() => requestAnimationFrame(resolve)),
+          ),
+      );
+      assert.equal(page.url(), base + "/docs");
+      assert.ok(await page.locator("#docs").isVisible());
+      assert.equal(
+        await page.getAttribute('link[rel="canonical"]', "href"),
+        "https://clickbox.dev/docs/",
+      );
+      await page.goBack();
+      await page.waitForSelector("#app #sandbox #workspace:not([inert])");
+      assert.equal(await page.title(), "Playground · Clickbox");
+      await page.reload();
+      await page.waitForSelector("#app #sandbox #workspace:not([inert])");
+    } finally {
+      release();
       await context.close();
     }
   },

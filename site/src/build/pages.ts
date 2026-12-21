@@ -1,3 +1,5 @@
+import { App, Routes } from "../App.ts";
+import { Router } from "@effect/ui";
 import { Results } from "../playground/Results.ts";
 import { Client, Preview } from "../Tabs.ts";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -15,40 +17,35 @@ const attribute = (s: string) =>
 const data = (id: string, value: unknown) =>
   `<script type="application/json" id="${id}">${JSON.stringify(value, (_, v) => (v instanceof Map ? { $map: [...v] } : v)).replaceAll("<", "\\u003c")}</script>`;
 
-function page(
-  path: string,
-  entry: string,
-  title: string,
-  description: string,
-  body: string,
-) {
-  const url = "https://clickbox.dev/" + path;
+function* page(path: string, entry: string, body: string) {
+  const rendered = yield* render(
+    HtmlServer.renderToHtml(App, Router.props(Routes), { static: true }).pipe(
+      Effect.provide(Router.static({ routes: Routes, url: "/" + path })),
+    ),
+  );
   const dir = "dist/pages/" + path;
   mkdirSync(dir, { recursive: true });
   const script = (name: string) => {
     writeFileSync(
       "dist/pages/" + name + ".js",
       name === entry
-        ? `import { start } from "../../navigation.js"; import { init } from "../../${entry}.js"; start(init);`
+        ? `import "../../${entry}.js"; import "../../src/client.ts";`
         : `import "../../${name}.js"`,
     );
     return `<script type="module" src="/${name}.js"></script>`;
   };
   writeFileSync(
     dir + "index.html",
-    `<!doctype html>
-<html lang="en"><head>
+    HtmlServer.document(
+      `<!doctype html>
+<html><head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>${title}</title><link rel="canonical" href="${url}">
 <link rel="icon" type="image/svg+xml" href="/favicon.svg">
-<meta name="description" content="${attribute(description)}">
-<meta property="og:title" content="${attribute(title)}">
-<meta property="og:description" content="${attribute(description)}">
-<meta property="og:type" content="website"><meta property="og:url" content="${url}">
-<meta name="twitter:card" content="summary">
 ${path === "docs/" ? '<link rel="expect" href="#docs-ready" blocking="render">' : ""}
 ${script(entry)}${process.env.VERCEL_ENV === "production" ? script("analytics") : ""}
-</head>${body}</body></html>`,
+</head>${body}<div id="app"><!--app-html--></div></body></html>`,
+      rendered,
+    ),
   );
 }
 
@@ -83,27 +80,17 @@ export const generate = Effect.gen(function* () {
   const island = (id: string, view: HtmlServer.Rendered<unknown>) =>
     `<div id="${id}">${view.html}</div><script type="application/json" id="${id}-state">${HtmlServer.serializeState(view.state)}</script>`;
 
-  page(
+  yield* page(
     "",
     "home",
-    "Clickbox · ClickHouse for TypeScript",
-    "The ClickHouse toolbox for TypeScript. Import .sql files with inferred types, check queries offline, and manage schemas, migrations and backfills in native SQL.",
     home(readFileSync("logo.svg", "utf8"), island("client-tabs", client)) +
       data("frames", frames) +
       "</div>",
   );
-  page(
-    "docs/",
-    "app",
-    "Clickbox docs",
-    "Guides and reference for Clickbox: typed SQL imports, query checks, migrations and backfills for ClickHouse and TypeScript.",
-    docs,
-  );
-  page(
+  yield* page("docs/", "app", docs);
+  yield* page(
     "playground/",
     "playground",
-    "Playground · Clickbox",
-    "Edit ClickHouse SQL in your browser and watch the TypeScript types change. Try typed queries, schema migrations and resumable backfills.",
     playground(
       island("preview-tabs", preview),
       island("outputs", outputs),

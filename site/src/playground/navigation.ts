@@ -1,3 +1,4 @@
+import type { Router } from "@effect/ui";
 import { HtmlHydrate } from "@effect/ui/html";
 import { Effect } from "effect";
 import { Chapters, chapters, Message, type Demo } from "./Chapters.ts";
@@ -18,6 +19,7 @@ export const navigation = (
   element: (id: string) => HTMLElement,
   measure: (demo: Demo) => void,
   impact: () => void,
+  router: Router.Router,
 ) =>
   Effect.gen(function* () {
     function show(demo: Demo) {
@@ -32,20 +34,26 @@ export const navigation = (
       JSON.parse(element("chapters-state").textContent!),
       {
         onEmit: ({ demo }) => {
-          const url = new URL(location.href);
-          url.searchParams.set("demo", demo);
-          history.pushState(null, "", url);
+          // Keep the visible panel in the same commit as the selected tab.
           show(demo);
+          Effect.runSync(
+            router.patchSearch(
+              router.location().route,
+              { demo },
+              { history: "push" },
+            ),
+          );
         },
       },
     );
     yield* root.adopted;
     function sync() {
-      const url = new URL(location.href);
+      const url = new URL(router.location().url, location.origin);
       const target = route(url);
       if (target.invalid) {
-        url.searchParams.set("demo", target.demo);
-        history.replaceState(null, "", url);
+        Effect.runSync(
+          router.patchSearch(router.location().route, { demo: target.demo }),
+        );
       }
       if (target.impact) impact();
       root.send(Message.ChangedLocation({ demo: target.demo }));

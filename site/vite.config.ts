@@ -7,6 +7,21 @@ export default defineConfig({
   appType: "mpa",
   plugins: [
     {
+      name: "clickbox-static-paths",
+      // Match the directory indexes served by Vercel for Effect UI's
+      // slashless route URLs. Otherwise /playground resolves to playground.js.
+      configureServer(server) {
+        server.middlewares.use((req, _res, next) => {
+          if (req.url)
+            req.url = req.url.replace(
+              /^\/(docs|playground)(?=\?|$)/,
+              "/$1/index.html",
+            );
+          next();
+        });
+      },
+    },
+    {
       name: "clickbox-runtime-assets",
       resolveId(id) {
         if (id === "virtual:clickbox-inputs") return "\0" + id;

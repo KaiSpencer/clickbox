@@ -15,7 +15,7 @@ import { connect } from "./src/services/Worker.ts";
 
 import "./playground.css";
 import "./hint.css";
-export async function init(page) {
+export async function init(page, router) {
   connect();
   const $ = (id) => page.querySelector("#" + id);
   const examples = (window.examples = JSON.parse(
@@ -501,7 +501,7 @@ export async function init(page) {
 
     migration.startImpact(sample);
     await check(true, sample);
-    sync = await mount(navigation($, measure, migration.impact));
+    sync = await mount(navigation($, measure, migration.impact, router));
     if (page.isConnected) sync();
     $("workspace").inert = false;
     $("loading").hidden = true;
