@@ -59,7 +59,16 @@ WHERE id >= {from:UInt64} AND id < {to:UInt64}
 
 `npx clickbox backfill pause totals` requests a stop between batches. An idle job also honours the request until you explicitly resume it.
 
-`resume` skips acknowledged batches and retries a failed verification without reinserting. A batch whose response was lost stays uncertain and blocks the job, because repeating an insert could duplicate rows. Changed job inputs, changed table identities and ambiguous writes also block replay. Inspect those by hand, and never delete progress to force a retry.
+`resume` skips acknowledged batches and retries a failed verification without reinserting. A batch whose response was lost stays uncertain and blocks the job, because repeating an insert could duplicate rows. Changed job inputs, changed table identities and ambiguous writes also block replay. Never delete progress to force a retry.
+
+`status` reports `running` when the current batch is visible in `system.processes`. Visibility is replica-local. If a worker stops or loses a response, confirm it has exited before resolving the batch. Keep ingestion paused.
+
+```sh
+npx clickbox backfill resolve totals
+npx clickbox backfill resume totals --ingestion-paused
+```
+
+`resolve` checks the attempt ID, database and destination in `system.query_log` and acknowledges a single matching `QueryFinish` without sending the INSERT again. It requires the original job and table fingerprints. Wait for logs to flush and use the replica that ran the query. Missing, inaccessible or conflicting evidence leaves the batch blocked. A missing query ID cannot prove the batch never ran.
 
 If ClickHouse rejects a batch because the account lacks a grant on the destination, Clickbox records the batch as failed and names the missing grant. Grant it and run the backfill again to retry that batch.
 

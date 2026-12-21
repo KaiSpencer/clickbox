@@ -297,46 +297,43 @@ serverTests("Migration recovery", (suite) => {
         }),
     );
 
-    it.effect(
-      "a rejected success record after a committed seed blocks every apply",
-      () =>
-        Effect.gen(function* () {
-          const p = yield* project;
-          const seed =
-            (yield* p.addMigration("seed", "INSERT INTO events VALUES (1)")) +
-            "/migration.sql";
-          const faulty = yield* proxy(p.url, {
-            rules: [
-              { match: /"phase":"succeeded"/, fault: memory, once: true },
-            ],
-          });
-          const migrate = p.migrate(faulty.url);
+    it.effect("resolves a committed seed by query ID without replay", () =>
+      Effect.gen(function* () {
+        const p = yield* project;
+        const seed =
+          (yield* p.addMigration("seed", "INSERT INTO events VALUES (1)")) +
+          "/migration.sql";
+        const faulty = yield* proxy(p.url, {
+          rules: [{ match: /"phase":"succeeded"/, fault: memory, once: true }],
+        });
+        const migrate = p.migrate(faulty.url);
 
-          const failed = yield* migrate("migrate", "apply");
-          const attempt = faulty.sent(/INSERT INTO events/)[0]!.queryId!;
-          expect(failed).toMatchObject({
-            code: 1,
-            json: { error: unknown(seed, attempt, "MEMORY_LIMIT_EXCEEDED") },
-          });
-          expect(yield* p.phases(seed)).toEqual(["started"]);
-          expect(yield* migrate("migrate", "apply")).toMatchObject({
-            code: 1,
-            json: { error: unknown(seed, attempt) },
-          });
-          // Gap: resolve cannot prove an INSERT landed, and no command records
-          // it. The operator must edit the journal by hand or rebuild the target.
-          expect(yield* migrate("migrate", "resolve", attempt)).toMatchObject({
-            code: 1,
-            json: {
-              error:
-                seed +
-                ": Cannot prove INSERT delivery from schema. Inspect data manually.",
-            },
-          });
-          expect(yield* p.phases(seed)).toEqual(["started"]);
-          expect(faulty.sent(/INSERT INTO events/)).toHaveLength(1);
-          expect(yield* p.rows("SELECT id FROM events")).toEqual([{ id: 1 }]);
-        }),
+        const failed = yield* migrate("migrate", "apply");
+        const attempt = faulty.sent(/INSERT INTO events/)[0]!.queryId!;
+        expect(failed).toMatchObject({
+          code: 1,
+          json: { error: unknown(seed, attempt, "MEMORY_LIMIT_EXCEEDED") },
+        });
+        expect(yield* p.phases(seed)).toEqual(["started"]);
+        expect(yield* migrate("migrate", "apply")).toMatchObject({
+          code: 1,
+          json: { error: unknown(seed, attempt) },
+        });
+        const denied = yield* proxy(p.url, {
+          rules: [{ match: /FROM system\.query_log/, fault: memory }],
+        });
+        expect(
+          (yield* p.migrate(denied.url)("migrate", "resolve", attempt)).json
+            .error,
+        ).toMatch(/Cannot prove INSERT outcome/);
+        expect(yield* p.phases(seed)).toEqual(["started"]);
+        yield* p.command("SYSTEM FLUSH LOGS");
+        expect((yield* migrate("migrate", "resolve", attempt)).code).toBe(0);
+        expect(yield* p.phases(seed)).toEqual(["started", "verified"]);
+        expect((yield* migrate("migrate", "apply")).json.applied).toEqual([]);
+        expect(faulty.sent(/INSERT INTO events/)).toHaveLength(1);
+        expect(yield* p.rows("SELECT id FROM events")).toEqual([{ id: 1 }]);
+      }),
     );
 
     it.effect(
@@ -373,99 +370,59 @@ serverTests("Migration recovery", (suite) => {
         }),
     );
 
-    it.effect(
-      "a statement the server rejects for a reason other than permissions stays blocked",
-      () =>
-        Effect.gen(function* () {
-          const p = yield* project;
-          yield* p.addMigration(
-            "scratch",
-            "CREATE TABLE scratch (id UInt32) ENGINE=MergeTree ORDER BY id",
-          );
-          expect((yield* p.migrate()("migrate", "apply")).code).toBe(0);
-          yield* p.command("INSERT INTO scratch VALUES (1)");
-          const drop =
-            (yield* p.addMigration("drop_scratch", "DROP TABLE scratch")) +
-            "/migration.sql";
-          const b =
-            (yield* p.addMigration(
-              "add_b",
-              "ALTER TABLE events ADD COLUMN b String",
-            )) + "/migration.sql";
-          const faulty = yield* proxy(p.url);
-          // Stands in for the server's 50 GB max_table_size_to_drop guard
-          // refusing to drop a large table.
-          const guarded = new URL(faulty.url);
-          guarded.searchParams.set(
-            "clickhouse_setting_max_table_size_to_drop",
-            "1",
-          );
-          const migrate = p.migrate(guarded.href);
-          const { confirmation } = (yield* migrate("migrate", "plan")).json;
+    it.effect("a DROP size guard rejection can be retried with approval", () =>
+      Effect.gen(function* () {
+        const p = yield* project;
+        yield* p.addMigration(
+          "scratch",
+          "CREATE TABLE scratch (id UInt32) ENGINE=MergeTree ORDER BY id",
+        );
+        expect((yield* p.migrate()("migrate", "apply")).code).toBe(0);
+        yield* p.command("INSERT INTO scratch VALUES (1)");
+        const drop =
+          (yield* p.addMigration("drop_scratch", "DROP TABLE scratch")) +
+          "/migration.sql";
+        const b =
+          (yield* p.addMigration(
+            "add_b",
+            "ALTER TABLE events ADD COLUMN b String",
+          )) + "/migration.sql";
+        const faulty = yield* proxy(p.url);
+        // Stands in for the server's 50 GB max_table_size_to_drop guard
+        // refusing to drop a large table.
+        const guarded = new URL(faulty.url);
+        guarded.searchParams.set(
+          "clickhouse_setting_max_table_size_to_drop",
+          "1",
+        );
+        const migrate = p.migrate(guarded.href);
+        const { confirmation } = (yield* migrate("migrate", "plan")).json;
 
-          const failed = yield* migrate(
+        const failed = yield* migrate(
+          "migrate",
+          "apply",
+          "--confirm",
+          confirmation,
+        );
+        expect(failed.code).toBe(1);
+        expect(failed.json.error).toMatch(
+          /TABLE_SIZE_EXCEEDS_MAX_DROP_SIZE_LIMIT/,
+        );
+        expect(yield* p.phases(drop)).toEqual(["failed", "started"]);
+        expect(yield* p.rows("SELECT id FROM scratch")).toEqual([{ id: 1 }]);
+        expect(faulty.sent(ADD_B)).toEqual([]);
+        const plain = p.migrate(faulty.url);
+        const plan = yield* plain("migrate", "plan");
+        expect(
+          (yield* plain(
             "migrate",
             "apply",
             "--confirm",
-            confirmation,
-          );
-          const [statement] = faulty.sent(/DROP TABLE scratch/);
-          const attempt = statement!.queryId!;
-          // Gap: a deterministic server rejection is recorded as an unknown
-          // outcome, not as failed, so it blocks every later apply.
-          expect(failed).toMatchObject({
-            code: 1,
-            json: {
-              error: unknown(
-                drop,
-                attempt,
-                "TABLE_SIZE_EXCEEDS_MAX_DROP_SIZE_LIMIT",
-              ),
-            },
-          });
-          expect(yield* p.phases(drop)).toEqual(["started", "unknown"]);
-          expect(yield* p.rows("SELECT id FROM scratch")).toEqual([{ id: 1 }]);
-          expect(faulty.sent(ADD_B)).toEqual([]);
-
-          // Without the guard the next apply is still blocked.
-          const plain = p.migrate(faulty.url);
-          expect(yield* plain("migrate", "apply")).toMatchObject({
-            code: 1,
-            json: { error: unknown(drop, attempt) },
-          });
-          // Gap: resolve proves only that a change is present, never that a
-          // statement did not run.
-          expect(yield* plain("migrate", "resolve", attempt)).toMatchObject({
-            code: 1,
-            json: {
-              error:
-                drop +
-                ": Cannot prove the intended change is present. No history was recorded.",
-            },
-          });
-          // Editing the rejected statement is refused as divergent history.
-          const file = join(p.migrations, drop);
-          const original = yield* p.fs.readFileString(file);
-          yield* p.fs.writeFileString(file, "-- retry\n" + original);
-          expect((yield* plain("migrate", "apply")).json.error).toMatch(
-            /: History differs\./,
-          );
-          yield* p.fs.writeFileString(file, original);
-          expect(yield* p.phases(drop)).toEqual(["started", "unknown"]);
-          expect(faulty.sent(/DROP TABLE scratch/)).toHaveLength(1);
-
-          // The only CLI path today: make the change by hand, then resolve.
-          yield* p.command("DROP TABLE scratch");
-          expect((yield* plain("migrate", "resolve", attempt)).code).toBe(0);
-          expect((yield* plain("migrate", "apply")).json).toEqual({
-            applied: [b],
-          });
-          expect(yield* p.phases(drop)).toEqual([
-            "started",
-            "unknown",
-            "verified",
-          ]);
-        }),
+            plan.json.confirmation,
+          )).json.applied,
+        ).toEqual([drop, b]);
+        expect(faulty.sent(/DROP TABLE scratch/)).toHaveLength(2);
+      }),
     );
 
     it.effect.skipIf(!createUsers)(
@@ -725,7 +682,7 @@ serverTests("Migration recovery", (suite) => {
     );
 
     it.effect(
-      "resolve refuses an attempt whose change never reached the server",
+      "a lost started acknowledgement is reconciled before dispatch",
       () =>
         Effect.gen(function* () {
           const p = yield* project;
@@ -746,36 +703,12 @@ serverTests("Migration recovery", (suite) => {
             },
           });
           expect(faulty.sent(ADD_A)).toEqual([]);
-          expect(yield* p.phases(a)).toEqual(["started"]);
-          expect((yield* p.columns).map((c) => c.name)).toEqual(["id"]);
-
-          const { attempt } = (yield* migrate("migrate", "status")).json;
-          expect(yield* migrate("migrate", "apply")).toMatchObject({
-            code: 1,
-            json: { error: unknown(a, attempt) },
-          });
-          expect(yield* migrate("migrate", "resolve", attempt)).toMatchObject({
-            code: 1,
-            json: {
-              error:
-                a +
-                ": Cannot prove the intended change is present. No history was recorded.",
-            },
-          });
-          expect(yield* p.phases(a)).toEqual(["started"]);
-          expect((yield* migrate("migrate", "status")).json).toMatchObject({
-            blocked: true,
-            attempt,
-          });
-
-          // Gap: nothing ran, yet the only CLI path is to make the change by
-          // hand and then resolve.
-          yield* p.command("ALTER TABLE events ADD COLUMN a String");
-          expect((yield* migrate("migrate", "resolve", attempt)).code).toBe(0);
-          expect((yield* migrate("migrate", "apply")).json).toEqual({
-            applied: [b],
-          });
-          expect(faulty.sent(ADD_A)).toEqual([]);
+          expect(yield* p.phases(a)).toEqual(["failed", "started"]);
+          expect((yield* migrate("migrate", "apply")).json.applied).toEqual([
+            a,
+            b,
+          ]);
+          expect(faulty.sent(ADD_A)).toHaveLength(1);
         }),
     );
   });

@@ -278,8 +278,10 @@ Clickbox never retries a statement whose outcome is unknown. Use `npx clickbox m
 | A migration is rejected before any statement succeeds | Nothing is pinned yet | Edit the migration and apply again. The first successful statement pins the whole migration's checksum. |
 | A DDL statement's response is lost | The attempt is uncertain and blocks further runs | Run `npx clickbox migrate resolve <attempt-id>` with the ID exactly as the error prints it. It records the statement only when the live schema proves the expected transition. |
 | The connection drops during a column type rewrite | `apply` [waits for the server to finish](#long-running-statements), then continues | Nothing, unless the rewrite fails or you stop the CLI. Then use `migrate resolve` as above. |
-| An `INSERT`'s response is lost | The attempt stays blocked | Inspect the target yourself. Clickbox cannot prove whether the rows landed. |
+| An `INSERT`'s response is lost | The attempt stays blocked | Run `npx clickbox migrate resolve <attempt-id>` after the query log flushes. A single matching `QueryFinish` on the executing replica proves the seed completed. Missing, inaccessible or conflicting records leave it blocked. |
 | Other server errors and interrupted writes | The attempt stays blocked | Inspect the target before continuing. |
+
+A DROP refused by the table size guard is recorded as failed. Review the guard and plan again. If the journal loses the acknowledgement for a start record, the same process can mark that attempt failed after reading it back, before dispatching SQL. An interrupted process cannot make that guarantee. An empty query log never authorizes a retry.
 
 Two more commands produce forward corrections.
 
