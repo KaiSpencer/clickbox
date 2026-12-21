@@ -1,0 +1,445 @@
+// What a statement depends on, read from the parser's tree. Admission decides
+// which SQL is accepted. These facts must hold for anything it accepts.
+type Node = Readonly<Record<string, unknown>>;
+const isNode = (value: unknown): value is Node =>
+  !!value && typeof value === "object" && !Array.isArray(value);
+const node = (value: unknown): Node => (isNode(value) ? value : {});
+const text = (value: unknown) => (typeof value === "string" ? value : "");
+const children = (value: unknown): readonly Node[] => {
+  const list = node(value).children;
+  return Array.isArray(list) ? list.filter(isNode) : [];
+};
+const parts = (value: Node) =>
+  Array.isArray(value.name_parts) ? value.name_parts.map(String) : [];
+const membership = /^(global)?(not)?(null)?in(ignoreset)?$/i;
+
+function identifiers(value: unknown, found = new Set<string>()) {
+  if (!value || typeof value !== "object") return found;
+  if (node(value).type === "Identifier") found.add(text(node(value).name));
+  for (const child of Object.values(value)) identifiers(child, found);
+  return found;
+}
+
+// Columns that cannot change without rebuilding the table: its keys, and the
+// columns its engine names, such as the version of ReplacingMergeTree.
+// A TTL also names columns, but it can be changed in place.
+export function keyColumns(storage: unknown) {
+  const { order_by, primary_key, partition_by, sample_by, engine } =
+    node(storage);
+  return identifiers([
+    order_by,
+    primary_key,
+    partition_by,
+    sample_by,
+    node(engine).arguments,
+  ]);
+}
+
+// The columns that ALTER TABLE ... ADD COLUMN declares.
+export function declaredColumns(value: unknown): readonly string[] {
+  if (!value || typeof value !== "object") return [];
+  const current = node(value);
+  if (current.type === "ColumnDeclaration") return [text(current.name)];
+  return Object.values(value).flatMap(declaredColumns);
+}
+
+// A name in WITH hides a table for the elements after it, for the query and
+// for everything nested in it. An element that reads its own name reads the
+// table, unless the query is recursive.
+type Scope = ReadonlyMap<
+  string,
+  { readonly query: unknown; readonly scope: Scope }
+>;
+const none: Scope = new Map();
+function within(select: Node, outer: Scope): Scope {
+  let scope = outer;
+  for (const element of children(select.with))
+    if (element.type === "WithElement")
+      scope = new Map(scope).set(text(element.name), {
+        query: element.subquery,
+        scope,
+      });
+  return scope;
+}
+
+export type TableFunction = {
+  readonly name: string;
+  readonly arguments: readonly unknown[];
+};
+// remote('host', merge('db', 'x')) nests one function in another.
+const tableFunctions = (value: unknown): readonly TableFunction[] => {
+  const current = node(value);
+  if (current.type !== "Function") return [];
+  const args = children(current.arguments);
+  return [
+    { name: text(current.name), arguments: args },
+    ...args.flatMap(tableFunctions),
+  ];
+};
+
+export type Reads = {
+  // Tables in FROM and JOIN, at any depth.
+  readonly tables: ReadonlySet<string>;
+  // Names after IN. Each may be a table, a column or an alias.
+  readonly members: ReadonlySet<string>;
+  // Tables that must keep their number of columns: those after IN, and those
+  // read with a wildcard where ClickHouse compares the number of columns.
+  readonly width: ReadonlySet<string>;
+  // Functions in FROM, such as merge('db', '^events_'), and those of them that
+  // must keep their number of columns. Their arguments can name local tables.
+  readonly functions: ReadonlySet<TableFunction>;
+  readonly functionWidth: ReadonlySet<TableFunction>;
+  // Every name used as a column, without telling which table has it.
+  readonly columns: ReadonlySet<string>;
+  // The first part of each of those names. A new column with one of these names
+  // can change what the query refers to.
+  readonly roots: ReadonlySet<string>;
+  // The query selects columns that it does not name.
+  readonly star: boolean;
+};
+const wildcard = /^(Qualified)?(Asterisk|Columns\w*Matcher)$/;
+// COLUMNS(a, b) lists its columns, so it never grows.
+const grows = (type: string) =>
+  wildcard.test(type) && !type.endsWith("ListMatcher");
+// APPLY runs a function on each column, and it may not accept a new one.
+const applies = (item: Node) =>
+  children(item.transformers).some((t) => t.type === "ColumnsApplyTransformer");
+// Wildcards that can stop working when a table gets another column. ClickHouse
+// expands f(*) to one argument for each column, and whether f accepts them can
+// depend on their types. Only count(*) and a plain item in the select list are
+// safe. count(t.*) expands like any other function. With GROUP BY, the select
+// list may not name a column outside the key either. A position such as ORDER
+// BY 2 can point at another column. DISTINCT compares every column, also those
+// that the view does not return.
+// Not covered: a wildcard that matches no columns yet, next to an aggregate.
+function compared(value: unknown): readonly Node[] {
+  if (Array.isArray(value)) return value.flatMap(compared);
+  if (!isNode(value)) return [];
+  const type = text(value.type);
+  // These have their own tables.
+  if (type === "Subquery" || type === "TableExpression") return [];
+  if (type === "SelectQuery") {
+    const { select, ...rest } = value;
+    const plain =
+      !value.distinct &&
+      !value.group_by &&
+      !value.group_by_all &&
+      !value.order_by_all &&
+      !value.limit_by_all &&
+      ![
+        ...children(value.order_by).map((item) => node(item.expression)),
+        ...children(value.limit_by),
+      ].some((item) => item.type === "Literal");
+    return [
+      ...children(select).flatMap((item) =>
+        plain && grows(text(item.type)) && !applies(item)
+          ? compared(Object.values(item))
+          : compared(item),
+      ),
+      ...compared(Object.values(rest)),
+    ];
+  }
+  if (type === "Function" && /^count$/i.test(text(value.name))) {
+    const { arguments: list, ...rest } = value;
+    const [only, ...more] = children(list);
+    if (only?.type === "Asterisk" && !only.transformers && !more.length)
+      return compared(Object.values(rest));
+  }
+  return [...(grows(type) ? [value] : []), ...compared(Object.values(value))];
+}
+export function queryReads(query: unknown): Reads {
+  const tables = new Set<string>();
+  const members = new Set<string>();
+  const width = new Set<string>();
+  const columns = new Set<string>();
+  const roots = new Set<string>();
+  const functions = new Set<TableFunction>();
+  const functionWidth = new Set<TableFunction>();
+  let star = false;
+  // Adds the tables behind one source of a query.
+  const source = (from: Node, scope: Scope): void => {
+    const name = text(node(from.database_and_table_name).name);
+    const named = scope.get(name);
+    if (from.subquery) widen(from.subquery, scope);
+    else if (named) widen(named.query, named.scope);
+    else if (name) width.add(name);
+    for (const item of tableFunctions(from.table_function)) {
+      functionWidth.add(item);
+      // view(SELECT ...) is a subquery.
+      for (const query of item.arguments) widen(query, scope);
+    }
+  };
+  // Adds the tables that the given wildcards of one query expand.
+  const expand = (
+    select: Node,
+    wildcards: readonly Node[],
+    scope: Scope,
+  ): void => {
+    const sources = children(select.tables).map((element) => {
+      const from = node(element.table_expression);
+      const table = node(from.database_and_table_name);
+      return {
+        from,
+        // NATURAL JOIN compares every column that both sides have.
+        natural: !!node(element.table_join).is_natural,
+        name: text(table.name),
+        alias: text(table.alias) || text(node(from.subquery).alias),
+      };
+    });
+    // Where two sources share a column name, ClickHouse qualifies one of them in
+    // the result, so a new column can rename or replace another one.
+    const joined =
+      children(select.select).some((item) => grows(text(item.type))) &&
+      sources.filter(({ from }) => from.type).length > 1;
+    if (joined || sources.some((s) => s.natural))
+      for (const { from } of sources) source(from, scope);
+    for (const { from } of sources)
+      if (from.column_aliases) source(from, scope);
+    for (const item of wildcards) {
+      const qualifier = node(item.qualifier);
+      const by = text(qualifier.name);
+      // db.t.* names a table. t.* names an alias or a table without one.
+      const own = sources.filter(({ name, alias }) =>
+        parts(qualifier).length > 1
+          ? name === by
+          : by &&
+            (alias ? alias === by : name === by || name.endsWith("." + by)),
+      );
+      for (const { from } of own.length ? own : sources) source(from, scope);
+    }
+  };
+  // Finds the tables that decide how many columns a query returns.
+  const widen = (value: unknown, scope: Scope): void => {
+    const current = node(value);
+    if (current.type === "Subquery")
+      for (const child of children(current)) widen(child, scope);
+    if (current.type === "SelectWithUnionQuery") {
+      const [first, ...rest] = children(current.list_of_selects);
+      widen(first, scope);
+      const shared = first ? within(first, scope) : scope;
+      for (const select of rest) widen(select, shared);
+    }
+    if (current.type === "SelectQuery")
+      expand(
+        current,
+        children(current.select).filter((item) => grows(text(item.type))),
+        within(current, scope),
+      );
+  };
+  const walk = (value: unknown, scope: Scope): void => {
+    if (!value || typeof value !== "object") return;
+    if (Array.isArray(value)) {
+      for (const child of value) walk(child, scope);
+      return;
+    }
+    const current = node(value);
+    const type = text(current.type);
+    if (type === "SelectWithUnionQuery") {
+      // The first query's WITH also applies to the queries after it.
+      const [first, ...rest] = children(current.list_of_selects);
+      // UNION, INTERSECT and EXCEPT need the same number on every side.
+      if (rest.length) widen(current, scope);
+      walk(first, scope);
+      const shared = first ? within(first, scope) : scope;
+      for (const select of rest) walk(select, shared);
+      return;
+    }
+    if (type === "SelectQuery") {
+      const { with: elements, ...rest } = current;
+      let inner = scope;
+      for (const element of children(elements)) {
+        const next = new Map(inner);
+        if (element.type === "WithElement")
+          next.set(text(element.name), {
+            query: element.subquery,
+            scope: inner,
+          });
+        walk(element, current.recursive_with ? next : inner);
+        inner = next;
+      }
+      expand(current, compared(current), inner);
+      // A new column in a wildcard can also repeat the name of another item.
+      const items = children(current.select);
+      if (items.some((item) => grows(text(item.type))))
+        for (const item of items)
+          roots.add(text(item.alias) || (parts(item).at(-1) ?? ""));
+      // In a join, t.a is called a in the result only while no other source has
+      // an a. An alias fixes the name.
+      if (children(current.tables).length > 1)
+        for (const item of items)
+          if (!item.alias)
+            // t.a.b can be field b of column a.
+            for (const name of identifiers(item))
+              for (const part of name.split(".")) roots.add(part);
+      walk(Object.values(rest), inner);
+      return;
+    }
+    if (type === "TableExpression")
+      for (const item of tableFunctions(current.table_function))
+        functions.add(item);
+    // c(a, b) AS (SELECT ...) must list every column.
+    if (type === "WithElement" && current.aliases)
+      widen(current.subquery, scope);
+    if (type === "TableIdentifier" && !scope.has(text(current.name)))
+      tables.add(text(current.name));
+    if (type === "Function" && membership.test(text(current.name))) {
+      const right = children(current.arguments)[1];
+      if (right?.type === "Identifier") {
+        const name = text(right.name);
+        const named = scope.get(name);
+        if (named) widen(named.query, named.scope);
+        else {
+          members.add(name);
+          width.add(name);
+        }
+      }
+    }
+    // These do not compare the number of columns, so skip the check below.
+    const free =
+      type === "Function" && text(current.name).toLowerCase() === "exists"
+        ? children(current.arguments)[0]
+        : type === "TableExpression" || type === "WithElement"
+          ? current.subquery
+          : undefined;
+    if (node(free).type === "Subquery") {
+      walk(children(free), scope);
+      if (type === "Function") return;
+      const { subquery: _, ...rest } = current;
+      walk(Object.values(rest), scope);
+      return;
+    }
+    // Any other subquery is a value or follows IN.
+    if (type === "Subquery") widen(current, scope);
+    if (type === "Identifier") {
+      // t.a can be a column of t, a nested column or a field of column t.
+      const name = text(current.name);
+      columns.add(name);
+      const path = parts(current);
+      roots.add(path[0] ?? name);
+      for (const [i, part] of path.entries())
+        columns.add(part).add(path.slice(i).join("."));
+    }
+    if (wildcard.test(type)) star = true;
+    // NATURAL JOIN compares every column the two tables share.
+    if (type === "TableJoin" && current.is_natural) star = true;
+    walk(Object.values(current), scope);
+  };
+  walk(query, none);
+  return {
+    tables,
+    members,
+    width,
+    functions,
+    functionWidth,
+    columns,
+    roots,
+    star,
+  };
+}
+
+// The table whose inserts run a materialized view. ClickHouse uses the
+// leftmost table, through subqueries and WITH.
+export function trigger(
+  query: unknown,
+  scope: Scope = none,
+): string | undefined {
+  const current = node(query);
+  if (current.type === "Subquery") return trigger(children(current)[0], scope);
+  if (current.type === "SelectWithUnionQuery")
+    return trigger(children(current.list_of_selects)[0], scope);
+  if (current.type !== "SelectQuery") return undefined;
+  const inner = within(current, scope);
+  const from = node(children(current.tables)[0]?.table_expression);
+  if (from.subquery) return trigger(from.subquery, inner);
+  const name = text(node(from.database_and_table_name).name);
+  const element = inner.get(name);
+  return element ? trigger(element.query, element.scope) : name || undefined;
+}
+
+// A nested column a.b can also be read through a.
+export const clashes = ({ roots }: Reads, column: string) =>
+  roots.has(column) || roots.has(column.split(".")[0]!);
+
+export type ViewFacts = {
+  readonly reads: Reads;
+  readonly destination: string;
+  readonly writes: ReadonlySet<string>;
+  // Some written columns have no name in the query.
+  readonly implicit: boolean;
+};
+// Whether a change to a table, or to one of its columns, can break a view.
+// ClickHouse allows most of these changes, and later inserts then fail.
+export function breaksView(
+  view: ViewFacts,
+  table: string,
+  column?: string,
+  adding = false,
+) {
+  if (adding)
+    return (
+      view.reads.width.has(table) ||
+      (!!column && view.reads.tables.has(table) && clashes(view.reads, column))
+    );
+  if (view.reads.members.has(table)) return true;
+  if (
+    view.reads.tables.has(table) &&
+    (!column || view.reads.star || view.reads.columns.has(column))
+  )
+    return true;
+  return (
+    view.destination === table &&
+    (!column || view.implicit || view.writes.has(column))
+  );
+}
+
+// Functions that read or call something outside the database, or that wait.
+// After IN, some of these are table functions.
+const outsideFunctions =
+  /^(file\w*|filesystem|url\w*Cluster|url|s3\w*|gcs|oss|cosn|azureBlobStorage\w*|hdfs\w*|iceberg\w*|deltaLake\w*|hudi\w*|paimon\w*|remote|remoteSecure|cluster|clusterAllReplicas|mysql|postgresql|sqlite|mongodb|redis|jdbc|odbc|mssql|oracle|hive\w*|bigquery|elasticsearch|ytsaurus|arrow\w*|prometheusQuery\w*|executable\w*|input|eval|loop|merge|mergeTree\w+|dictionary|dictGet\w*|dictHas|dictIsIn|joinGet\w*|hasColumnInTable|catboostEvaluate|generateSerialID|naiveBayes\w*|sleep\w*|predict\w*|getMacro|getServerSetting|getMaxTableNameLengthForDatabase|ai[A-Z]\w*)$/i;
+
+// IN also accepts a table function, and servers keep adding them. Allow only
+// functions that build a value there.
+const valueFunctions =
+  /^(tuple|array\w*|map|range|splitBy\w*|extractAll|to[A-Z]\w*|_?cast|materialize|assumeNotNull|identity|coalesce|if|plus|minus|multiply|divide|negate|concat|now\w*|today|yesterday)$/i;
+// Engines that keep their data in this database, or keep none.
+const localEngines =
+  /^(Replacing|Summing|Aggregating|Collapsing|VersionedCollapsing)?MergeTree$|^(Memory|Null)$/;
+
+// Names the first thing in a statement that reaches outside the target
+// database. Replay runs statements in this process, where file() reads local
+// files and the URL engine opens a connection as soon as it is created.
+export function outside(value: unknown): string | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  const current = node(value);
+  const type = text(current.type);
+  const name = text(current.name);
+  for (const key of ["table_function", "as_table_function"])
+    if (current[key]) return "table function " + text(node(current[key]).name);
+  for (const key of ["database", "table_database", "as_database"])
+    if (current[key]) return "database " + text(current[key]);
+  if (
+    type === "TableIdentifier" &&
+    (parts(current).length > 1 || name.includes("."))
+  )
+    return "database " + (parts(current)[0] ?? name.split(".")[0]);
+  const engine = text(node(current.engine).name);
+  if (type === "Storage" && engine && !localEngines.test(engine))
+    return "ENGINE " + engine;
+  if (type === "Function") {
+    if (outsideFunctions.test(name)) return "function " + name;
+    const right = children(current.arguments)[1];
+    if (membership.test(name) && right) {
+      // A qualified name is a table in another database unless its first part
+      // is a table alias. An output alias does not count, so allow neither.
+      if (right.type === "Identifier" && parts(right).length > 1)
+        return "qualified name " + text(right.name) + " after IN";
+      if (right.type === "Function" && !valueFunctions.test(text(right.name)))
+        return "function " + text(right.name) + " after IN";
+    }
+  }
+  for (const child of Object.values(value)) {
+    const found = outside(child);
+    if (found) return found;
+  }
+  return undefined;
+}

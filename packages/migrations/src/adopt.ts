@@ -236,10 +236,12 @@ const verifyDefinitions = Effect.fn("Adopt.verifyDefinitions")(function* (
       return yield* reject(step.path, "Unexpected object in exported DDL.");
     const view = views.get(step.path);
     if (view)
-      for (const dep of [view.source, view.destination])
+      for (const dep of [...view.sources, view.destination])
         if (
           !tables.has(dep) &&
-          !(dep === view.source && external.some((e) => e.target === dep))
+          !(
+            view.sources.includes(dep) && external.some((e) => e.target === dep)
+          )
         )
           return yield* reject(
             step.target,

@@ -1,7 +1,8 @@
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { parseSql } from "@clickbox/core/parser";
-import { identifiers, describe, editorTokens, widening } from "./model.ts";
+import { describe, editorTokens, widening } from "./model.ts";
+import { keyColumns } from "./facts.ts";
 import type { Snapshot } from "./catalog.ts";
 
 export class InvalidMigration extends Schema.TaggedError<InvalidMigration>()(
@@ -154,7 +155,7 @@ export const changes = Effect.fn("Schema.changes")(function* (
     );
     if (typeof ast !== "object" || !("storage" in ast))
       return yield* fault(name, "Cannot verify table engine.");
-    const keys = identifiers(ast.storage);
+    const keys = keyColumns(ast.storage);
     const oldCols = new Map(previous.columns),
       newCols = new Map(next.columns);
     const removed = previous.columns.filter(([c]) => !newCols.has(c));
