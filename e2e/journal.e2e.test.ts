@@ -1,7 +1,7 @@
 import { join } from "node:path";
 import { Effect } from "effect";
 import { expect } from "@effect/vitest";
-import { journalColumns } from "@clickbox/migrations/journal";
+import { journalColumns, MigrationJournal } from "@clickbox/migrations/journal";
 import { cli, run } from "./fixtures.ts";
 import { proxy } from "./proxy.ts";
 import {
@@ -9,7 +9,7 @@ import {
   connect,
   createUsers,
   fixtureUsers,
-  fixtureWith,
+  fixture,
   role,
   serverTests,
 } from "./server.ts";
@@ -37,9 +37,7 @@ serverTests("Migration journal", (it) => {
         return Number(row!.ms);
       });
       const started = yield* serverNow;
-      const { url, dir, exec, fs, rows, journal } = yield* fixtureWith({
-        privateJournal: true,
-      });
+      const { url, dir, exec, fs, rows, journal } = yield* fixture;
       expect(journal).toMatch(/^clickbox\.j_[0-9a-f]{32}$/);
       const { path } = yield* exec(["migrate", "create", "insert_row"]);
       yield* fs.writeFileString(path, "INSERT INTO events VALUES (1)");
@@ -85,6 +83,35 @@ serverTests("Migration journal", (it) => {
         expect(recorded).toBeLessThanOrEqual(finished);
       }
     }),
+  );
+});
+
+serverTests("Concurrent journal writes", (it) => {
+  it.effect(
+    "history reads survive continuous appends from other projects",
+    () =>
+      Effect.gen(function* () {
+        const { db, journal, command, rows } = yield* fixture;
+        const count = Effect.map(
+          rows("SELECT toUInt32(count()) AS n FROM " + journal),
+          (result) => (result as ReadonlyArray<{ n: number }>)[0]!.n,
+        );
+        const before = yield* count;
+        const append = command(
+          "INSERT INTO " +
+            journal +
+            " (project, path, digest, attempt, phase) VALUES (generateUUIDv4(), 'other', '', '', 'started')",
+        );
+        for (let writer = 0; writer < 4; writer++)
+          yield* Effect.forkScoped(Effect.forever(append));
+        const read = Effect.flatMap(MigrationJournal, (j) => j.read).pipe(
+          Effect.provide(MigrationJournal.clickhouse(crypto.randomUUID())),
+          Effect.provide(db),
+        );
+        for (let i = 0; i < 40; i++) expect(yield* read).toEqual([]);
+        // The writers must have raced the reads for this to prove anything.
+        expect(yield* count).toBeGreaterThan(before + 10);
+      }),
   );
 });
 

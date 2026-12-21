@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-import * as NodeRuntime from "@effect/platform-node/NodeRuntime";
+import type { Effect } from "effect/Effect";
+import { projectArgs, projectCommands } from "./args.ts";
 
 // The ClickHouse WASM packages load node:wasi at import time. Keep that
 // one startup notice out of CLI diagnostics, including JSON mode.
@@ -20,6 +21,19 @@ function loadCli<T>(load: () => Promise<T>) {
     process.emitWarning = emit;
   });
 }
+// Load the runtime with the command, so --version and usage stay immediate.
+// A command succeeds with its exit code.
+const run = (command: Effect<number | void, unknown>) =>
+  Promise.all([
+    import("@effect/platform-node/NodeRuntime"),
+    import("effect/Effect"),
+  ]).then(([{ runMain }, { map }]) =>
+    runMain(
+      map(command, (exitCode) => {
+        if (exitCode) process.exitCode = exitCode;
+      }),
+    ),
+  );
 const args = process.argv.slice(3);
 declare const __CLICKBOX_VERSION__: string;
 if (["--version", "-v"].includes(process.argv[2] ?? ""))
@@ -35,22 +49,16 @@ else if (process.argv[2] === "init") {
   }
 } else if (process.argv[2] === "bench") {
   const { benchmark } = await loadCli(() => import("./bench/index.ts"));
-  NodeRuntime.runMain(benchmark(args));
+  await run(benchmark(args));
 } else if (process.argv[2] === "check") {
   const { check } = await loadCli(() => import("./check.ts"));
-  NodeRuntime.runMain(check(args));
+  await run(check(args));
 } else if (process.argv[2] === "lsp") {
   const { start } = await import("@clickbox/lsp");
   start();
-} else if (["migrate", "schema", "backfill"].includes(process.argv[2] ?? "")) {
+} else if (projectCommands.includes(process.argv[2] ?? "")) {
   const { migrate } = await loadCli(() => import("./migrate.ts"));
-  NodeRuntime.runMain(
-    migrate(
-      process.argv[2] === "migrate"
-        ? args
-        : [process.argv[2] + "-" + (args.shift() ?? ""), ...args],
-    ),
-  );
+  await run(migrate(projectArgs(process.argv.slice(2))));
 } else {
   console.log(
     "Usage: clickbox --version | clickbox init [--dry-run] | clickbox bench [options] | clickbox check [options] [paths...] | clickbox lsp | clickbox migrate --help | clickbox schema --help | clickbox backfill --help",

@@ -1,12 +1,9 @@
 import { Effect } from "effect";
 import { expect } from "@effect/vitest";
 import { join } from "node:path";
-import { serverTests, fixtureWith } from "./server.ts";
+import { serverTests, fixture } from "./server.ts";
 
 serverTests("Backfills", (it) => {
-  // Concurrent suites append to the shared journal. These tests need stable
-  // visibility and one deliberately mutates its own acknowledgement.
-  const fixture = fixtureWith({ privateJournal: true });
   const backfillFixture = Effect.gen(function* () {
     const f = yield* fixture;
     const { command, file, addMigration, fs, dir } = f;

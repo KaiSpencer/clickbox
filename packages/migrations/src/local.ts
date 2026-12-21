@@ -1,3 +1,4 @@
+import { replayBatches } from "./replay.ts";
 import { resolve } from "node:path";
 import { definitions, desiredDirectory, replayReason } from "./schema.ts";
 import {
@@ -34,7 +35,7 @@ export const localAnalysis = (steps: MigrationSteps, joinUseNulls?: boolean) =>
       return Layer.effect(AnalysisEngine)(
         Effect.gen(function* () {
           const db = yield* Database;
-          yield* applySteps(local).pipe(
+          yield* applySteps(replayBatches(local)).pipe(
             Effect.catchTag("ExecutionUncertain", (error) =>
               Effect.fail(replayFailure(error)),
             ),

@@ -2,8 +2,14 @@ import { Effect, FileSystem } from "effect";
 import { expect } from "@effect/vitest";
 import type { ClickHouseClient } from "@clickhouse/client";
 import { join } from "node:path";
-import { cli, run } from "./fixtures.ts";
-import { createUsers, database, role, serverTests } from "./server.ts";
+import { clickboxJson } from "./fixtures.ts";
+import {
+  createUsers,
+  database,
+  privateJournal,
+  role,
+  serverTests,
+} from "./server.ts";
 
 // Adoption as an operator runs it: objects created out of band, then
 // `migrate adopt`, `migrate adopt --apply` and a replay of the same baseline
@@ -20,17 +26,25 @@ const rows = <T = Record<string, unknown>>(
 const command = (client: ClickHouseClient, query: string) =>
   Effect.tryPromise(() => client.command({ query }));
 
-// Runs the CLI from `dir`, so a clickbox.config.ts there applies.
-const project = (url: string, dir: string) => {
+// Runs the CLI from `cwd`, so a clickbox.config.ts there applies.
+const project = (url: string, dir: string, cwd = dir) => {
   const exec = (args: string[], failure?: RegExp | readonly RegExp[]) =>
-    run(
-      ["node", cli, ...args, join(dir, "migrations"), "--json"],
-      url,
-      failure,
-      dir,
-    ).pipe(Effect.map((result) => result && JSON.parse(result.stdout)));
+    clickboxJson([...args, join(dir, "migrations")], url, failure, cwd);
   return exec;
 };
+
+// A journal no other test appends to, configured outside the project so tests
+// can still assert what adoption wrote there.
+const ownJournal = Effect.gen(function* () {
+  const fs = yield* FileSystem.FileSystem;
+  const journal = yield* privateJournal;
+  const cwd = yield* fs.makeTempDirectoryScoped();
+  yield* fs.writeFileString(
+    join(cwd, "clickbox.config.ts"),
+    `export default { journal: ${JSON.stringify(journal)} };\n`,
+  );
+  return { journal, cwd };
+});
 
 // Every definition in a database, with its own name and UUIDs masked.
 const definitions = (client: ClickHouseClient, name: string) =>
@@ -48,17 +62,17 @@ const definitions = (client: ClickHouseClient, name: string) =>
     ),
   );
 
-// Adoption events the shared journal holds for one database.
-const journalRows = (client: ClickHouseClient, name: string) =>
+// Adoption events a journal holds for one database.
+const journalRows = (client: ClickHouseClient, journal: string, name: string) =>
   Effect.gen(function* () {
     const [exists] = yield* rows<{ result: number }>(
       client,
-      "EXISTS TABLE clickbox.migrations",
+      "EXISTS TABLE " + journal,
     );
     if (!exists?.result) return 0;
     const [count] = yield* rows<{ n: number }>(
       client,
-      `SELECT toUInt32(count()) AS n FROM clickbox.migrations WHERE database_name='${name}'`,
+      `SELECT toUInt32(count()) AS n FROM ${journal} WHERE database_name='${name}'`,
     );
     return count?.n ?? 0;
   });
@@ -282,7 +296,8 @@ serverTests("Adopting existing databases", (it) => {
           yield* prepare(source.client, shape);
           const counts = `SELECT name, toUInt32(total_rows) AS n FROM system.tables WHERE database='${source.name}' AND total_rows IS NOT NULL ORDER BY name`;
           const before = yield* rows(source.client, counts);
-          const exec = project(source.url, dir);
+          const { journal, cwd } = yield* ownJournal;
+          const exec = project(source.url, dir, cwd);
           if (shape.refused) {
             yield* exec(["migrate", "adopt"], shape.refused);
             yield* exec(
@@ -290,7 +305,9 @@ serverTests("Adopting existing databases", (it) => {
               /Cannot read or write migrations/,
             );
             expect(yield* fs.readDirectory(dir)).toEqual([]);
-            expect(yield* journalRows(source.client, source.name)).toBe(0);
+            expect(
+              yield* journalRows(source.client, journal, source.name),
+            ).toBe(0);
             expect(yield* rows(source.client, counts)).toEqual(before);
             return;
           }
@@ -306,7 +323,9 @@ serverTests("Adopting existing databases", (it) => {
             applied: captured.objects.length,
             pending: 0,
           });
-          expect(yield* journalRows(source.client, source.name)).toBe(1);
+          expect(yield* journalRows(source.client, journal, source.name)).toBe(
+            1,
+          );
           expect(yield* rows(source.client, counts)).toEqual(before);
           // The baseline must name no database, so it replays anywhere.
           const baseline = yield* fs.readFileString(
@@ -315,7 +334,7 @@ serverTests("Adopting existing databases", (it) => {
           expect(baseline).not.toContain(source.name);
 
           const target = yield* database;
-          const replay = project(target.url, dir);
+          const replay = project(target.url, dir, cwd);
           if (shape.name.includes("DEFINER")) {
             const file = join(dir, "migrations", captured.baseline);
             expect(baseline).toMatch(/DEFINER = \S+ SQL SECURITY DEFINER/);
@@ -358,7 +377,8 @@ serverTests("Adopting existing databases", (it) => {
           `SELECT ON ${source.name}.b`,
           "SELECT, INSERT, CREATE TABLE, CREATE DATABASE ON clickbox.*",
         ]);
-        const restricted = project(user.url, dir);
+        const { cwd } = yield* ownJournal;
+        const restricted = project(user.url, dir, cwd);
         yield* restricted(
           ["migrate", "adopt"],
           /database-wide SHOW TABLES.*--table/,
@@ -383,7 +403,9 @@ serverTests("Adopting existing databases", (it) => {
         expect(yield* restricted(["schema", "diff"])).toEqual({ changes: [] });
         // An account that sees everything gets the same clean report, because
         // drift covers managed objects only.
-        expect(yield* project(source.url, dir)(["schema", "diff"])).toEqual({
+        expect(
+          yield* project(source.url, dir, cwd)(["schema", "diff"]),
+        ).toEqual({
           changes: [],
         });
         // Naming the hidden table is refused rather than silently skipped.
@@ -395,6 +417,7 @@ serverTests("Adopting existing databases", (it) => {
       }),
   );
 
+  // Uses the default clickbox.migrations journal, like a project without config.
   it.effect("records adoption once when --apply runs again", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
@@ -490,7 +513,8 @@ serverTests("Adopting existing databases", (it) => {
           "CREATE TABLE src (id UInt32, extra String) ENGINE = MergeTree ORDER BY id",
         );
         yield* command(own.client, "INSERT INTO src VALUES (1, 'x')");
-        const run = project(own.url, dir);
+        const { cwd } = yield* ownJournal;
+        const run = project(own.url, dir, cwd);
         yield* run(["migrate", "adopt"]);
         expect((yield* run(["migrate", "adopt", "--apply"])).recorded).toBe(
           true,
