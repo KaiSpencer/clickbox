@@ -2,7 +2,7 @@
 
 [Project spec](project-spec.md) · [Architecture](architecture.md) · [Migration design](migration-design.md)
 
-**Original milestone plan.** See the [testing guide](testing.md) for current coverage, including [bulk inserts](../inserts.md#bulk-inserts), [migration recovery](../migrations.md#recover-from-a-failed-migration) and [application impact analysis](../checks.md#preview-a-schema-change).
+**Original milestone plan.** See the [testing guide](testing.md) for current coverage, including [bulk inserts](../inserts.md#bulk-inserts), [migration recovery](../recovery.md#recover-from-a-failed-migration) and [application impact analysis](../checks.md#preview-a-schema-change).
 
 ## The demonstration
 

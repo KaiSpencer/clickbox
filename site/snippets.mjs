@@ -107,7 +107,7 @@ export async function prepareSnippets(pages, examples) {
     );
     const events = guides[
       pages.findIndex(([id]) => id === "getting-started")
-    ].find((t) => t.lang === "sql").text;
+    ].find((t) => t.lang === "sql" && t.text.startsWith("SELECT")).text;
     for (const tokens of [...guides, ...examples]) {
       let sql = events;
       for (const { text, lang: info } of tokens) {

@@ -33,72 +33,26 @@ Adds the Clickbox content mapper to the nearest `tsconfig.json`, or creates the 
 
 ## bench
 
-Use Node 24+, Git and a running Docker daemon. Start in a trusted project with Clickbox SQL imports and local migrations or saved table definitions.
-
-```sh
-npx clickbox bench init --github
-npx clickbox bench
-npx clickbox bench --compare main --html bench.html
+```text Usage
+clickbox bench init [--github]
+clickbox bench [query.sql] [--compare <revision>] [--head <revision>]
 ```
 
-`init` finds a supported SELECT, replays local schema SQL in a disposable ClickHouse server and writes an editable first workload and sample data generators. Existing files are kept. Review the values, data distributions and table selection before drawing conclusions. Complex views, unsupported parameters and unusual schemas may need hand-written fixtures.
+| Option | Effect |
+| --- | --- |
+| `--compare <revision>` | Compare the working tree with a Git revision |
+| `--head <revision>` | Compare this revision instead of the working tree. Needs `--compare`. |
+| `-p <directory>` | Use the project in this directory |
+| `--schema <directory>` | Read table definitions from this directory |
+| `--fixture <file>` | Load sample rows for a plain SQL query |
+| `--params <json>` | Pass parameters to a plain SQL query |
+| `--json` | Print one JSON document to stdout |
+| `--html <file>` | Write an offline HTML report |
+| `--fail-on-regression` | Exit 1 when a query gets slower or reads more |
+| `--fail-on-change` | Exit 1 when query results differ |
+| `--no-comment` | Do not comment on the pull request |
 
-### Define a workload
-
-Export an array from `benchmarks/**/*.bench.ts`. Each SQL import identifies an application query and provides parameter types through the existing content mapper. Include the benchmark TypeScript files in your tsconfig to type-check them.
-
-```ts
-import { bench, fixture } from "clickbox/bench";
-import retention from "../queries/retention.sql";
-
-export default [
-  fixture("activity", "./activity.sql", { rows: 100_000 }),
-  bench("Retention", retention, { workspaceId: 1n }),
-];
-```
-
-An optional fourth argument controls result checks. For example, `bench("Retention", retention, { workspaceId: 1n }, { ordered: true, results: "equal" })` checks row order and fails on differences. The default `"report"` surfaces changes. Use `"ignore"` for performance-only queries with volatile outputs.
-
-Declare each fixture table once across the workload. Fixture paths resolve relative to the benchmark module. Supply a deterministic SELECT with the table's column order. Clickbox splits the requested rows across five inserts using `offset` and `size`.
-
-```sql
-SELECT 1, number % 1000,
-       toDateTime('2026-01-01', 'UTC') + number * 10, 'view'
-FROM numbers({offset:UInt64}, {size:UInt64})
-```
-
-A single INSERT or a SELECT without the size placeholder runs once. A local .parquet, .csv (no header), .jsonl or .ndjson file loads once through the driver. Avoid current timestamps and random IDs if results depend on them.
-
-### Run comparisons
-
-```sh
-npx clickbox bench --compare HEAD
-npx clickbox bench --compare main --head feature --json
-npx clickbox bench queries/retention.sql --compare main --json
-npx clickbox bench -p ./app --compare main --fail-on-regression --fail-on-change
-```
-
-For plain SQL without a benchmark module, pass a query and `--params` or `--fixture`. The fixture SQL filename supplies the destination table.
-
-```sh
-npx clickbox bench queries/retention.sql --schema schema \
-  --fixture benchmarks/activity.sql --params '{"workspaceId":1}'
-```
-
-The working tree supplies the workload and fixtures for both sides. By default the candidate uses working-tree SQL. Pass `--compare <base> --head <candidate>` to read both sets of schema and query SQL from Git at the same paths. Neither revision is checked out. Explicit `--head` comparisons skip PR comments. The current workload must reference files present at the candidate revision. New queries are measured on the current side only. Removed benchmarks are outside the current workload. The CLI replays SQL files in lexical path order from the schema directory next to migrations when present, otherwise migrations. Use `--schema DIR` to choose a directory explicitly. Use local, unqualified table names and order dependent objects before their consumers. This replay does not run a deployment or backfill journal.
-
-The runner ignores `CLICKBOX_URL`. It creates fresh databases on one disposable server, loads identical fixture definitions, then alternates executions. The driver sends parameters to ClickHouse. Use stable, bounded results (100,000 rows and 16 MiB per execution). Comparison uses column names, types and unordered serialized rows including duplicates. Unstable outputs stop the run. Floating-point differences count as changes. Plans and SQL appear in JSON and the offline HTML report. Treat these files as sensitive.
-
-Duration, read rows, read bytes and memory are compared pairwise. A signal requires at least 90% of measured pairs to move in the same direction by at least 25% and the metric floor (5 ms, 8,192 rows, 64 KiB or 1 MiB). Opposing signals produce a trade-off. Ingestion includes input generation and storage is sampled after loading. These observations can vary with scheduling and background merges.
-
-The default is informational. Exit 1 signals a regression (including a trade-off with a regression) under `--fail-on-regression` or different outputs under `--fail-on-change`. Exit 2 means the run could not complete. `--json` emits one document on stdout, including on exit 1. `schemaVersion` is 1, `version` identifies ClickHouse, and `revisions.base` and `revisions.head` are full Git SHAs (null for an absent baseline or a working-tree candidate). Each entry in `cases` has a name, result-change flag, plans and raw baseline and candidate samples with numeric ms, rows, bytes, marks and memory. Match `summary` entries by title for the verdict and regression flag. Each query summary includes a `directions` object keyed by metric (for example, `{"rows":"Regression","ms":"Improvement"}`). Metrics without a sustained signal are omitted. Both query result and query condition caches are disabled so warmups cannot hide scan costs.
-
-### GitHub Actions
-
-`bench init --github` adds an npm workflow for a repository-root project. Adapt the installation step for other package managers. Use a full checkout of the PR head with the base commit available. On a pull_request event, `clickbox bench` automatically compares the event's base SHA, writes a job summary and updates one GitHub Actions comment from pending to completed or failed. A live head check skips superseded runs. Pending starts when the CLI starts. Cancellation can leave a pending comment until the next run.
-
-Only pass `GITHUB_TOKEN` with `pull-requests: write` to trusted same-repository runs. Config, benchmark modules and SQL are executable inputs. Keep untrusted contributions on read-only pull_request jobs without secrets. Forks and Dependabot get the summary without comment writes. `--no-comment` suppresses PR writes. An explicit comparison against another revision also suppresses them.
-
+See [benchmarks](benchmarks.md) for workloads, comparisons and GitHub Actions.
 
 ## check
 
@@ -224,24 +178,42 @@ clickbox schema pull --external --table <name>
 | `push` | Apply desired SQL directly to a disposable target, bypassing history |
 | `pull --external` | Save a read-only definition of a table you do not manage |
 
-`accept`, `restore` and `push` preview first. Repeat with `--confirm <token>`, and `--allow-destructive` where required. They take the same `--rename`, `--drop-table` and `--drop-view` options as `migrate generate`. See [detect and repair drift](migrations.md#detect-and-repair-drift).
+`accept`, `restore` and `push` preview first. Repeat with `--confirm <token>`, and `--allow-destructive` where required. They take the same `--rename`, `--drop-table` and `--drop-view` options as `migrate generate`. See [fix schema drift](drift.md).
 
 ## backfill
 
 ```text Usage
-clickbox backfill create <job> --view <name> --from N --to N --batch-size N
-clickbox backfill plan | status | run | pause | resume | reverify <job>
-                       [--ingestion-paused] [--batches N]
+clickbox backfill create <job> --view <name> --from START --to END
+                         [--strategy range|partition] [--batch-size N]
+                         [--unit hour|day|month] [--concurrency N]
+clickbox backfill plan | status | pause <job>
+clickbox backfill run | resume <job> --ingestion-paused
+                      [--batches N] [--concurrency N]
+clickbox backfill resolve <job> [--batch INDEX]
+clickbox backfill reverify <job> --ingestion-paused
 ```
 
 | Command | Purpose |
 | --- | --- |
-| `create` | Scaffold a job for a managed materialized view |
+| `create` | Write the files for a job that fills a managed materialized view |
 | `plan` | Show the batches and the schema the job expects |
-| `run` | Run batches. Needs `--ingestion-paused`. `--batches N` stops after N. |
+| `run` | Run batches |
 | `status` | Show saved progress |
 | `pause` | Request a stop between batches |
-| `resume` | Continue after a pause or failure. Needs `--ingestion-paused`. |
-| `reverify` | Run only the verification query after a schema change. Needs `--ingestion-paused`. |
+| `resume` | Continue after a pause or failure |
+| `resolve` | Check the server's query log for a batch whose response was lost |
+| `reverify` | Run only the verification query after a schema change |
+
+| Option | Applies to | Effect |
+| --- | --- | --- |
+| `--view <name>` | `create` | The materialized view to fill |
+| `--from`, `--to` | `create` | The range to fill. Takes integers, dates or timestamps. `--to` is not included. |
+| `--strategy` | `create` | `partition` runs one batch per table partition. `range` runs fixed-size batches. |
+| `--batch-size N` | `create` | Size of each `range` batch |
+| `--unit` | `create` | Unit of `--batch-size` for dates and timestamps: `hour`, `day` or `month`. Defaults to `day`. |
+| `--concurrency N` | `create`, `run`, `resume` | Batches to run at once, from 1 to 8 |
+| `--batches N` | `run`, `resume` | Stop after N batches |
+| `--batch INDEX` | `resolve` | The batch to check. Needed when more than one is uncertain. |
+| `--ingestion-paused` | `run`, `resume`, `reverify` | Your confirmation that nothing is writing to the source table. Required. |
 
 See [backfills](backfills.md) for the job files and recovery rules.

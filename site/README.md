@@ -12,9 +12,9 @@ The tabs and query examples hydrate from the static HTML. Search loads when open
 
 The landing page introduces typed imports, offline validation, migrations, backfills and client APIs. Open `/docs/` for the searchable guides.
 
-Each docs page is one Markdown file in `docs/`, listed in `src/build/guides.ts`. Contributor notes live in `docs/contributing/` and are not published. The build fails when a published page uses a repository-only command such as `nub run`, or links to a page or heading that does not exist. A fence such as ` ```text Usage ` sets the label on its code block, and GitHub alert blockquotes (`> [!NOTE]`, `> [!WARNING]`) render as callouts.
+Each docs page is one Markdown file in `docs/`, listed in `src/guides.ts` with its title, icon and description. It is published at its own URL, such as `/docs/migrations`. Following a link inside the docs swaps the article without a full page load. Old links such as `/docs/#migrations` redirect. When you move a section to another page, add its old address to `moved` in `src/build/content.ts`. The build also writes the search index and `sitemap.xml`. Contributor notes live in `docs/contributing/` and are not published. The build fails when a published page uses a repository-only command such as `nub run`, or links to a page or heading that does not exist. A fence such as ` ```text Usage ` sets the label on its code block, and GitHub alert blockquotes (`> [!NOTE]`, `> [!WARNING]`) render as callouts.
 
-Try aliasing a column and fixing the TypeScript error. The Types link opens the application values table in the docs. The offline check and migration diagrams use fixed examples. The backfill walkthrough is a simulation. Follow the linked guides for prerequisites and operational details.
+Try aliasing a column and fixing the TypeScript error. The offline check and migration diagrams use fixed examples. The backfill walkthrough is a simulation. Follow the linked guides for prerequisites and operational details.
 
 ## Production build
 

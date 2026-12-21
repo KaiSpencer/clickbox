@@ -37,7 +37,7 @@ it("ranks a matching title above a body reference", () => {
   const entry = {
     label: "Overview",
     text: "read imports",
-    hash: "overview",
+    href: "/docs/",
     navTitle: "",
     page: "",
   };

@@ -20,7 +20,14 @@ function lazyPage(
     const initial = document.getElementById(id);
     const [module, root] = await Promise.all([
       load(),
-      initial ?? markup(path, id),
+      initial ??
+        // Fetch the guide being opened, not the docs overview.
+        markup(
+          id === "docs" && /^\/docs\/./.test(location.pathname)
+            ? location.pathname
+            : path,
+          id,
+        ),
     ]);
     // A kept page's element mount pauses while hidden. Its hydrated islands
     // and editor state survive until the next visit.
@@ -61,16 +68,22 @@ function lazyPage(
               Stream.mapEffect(() =>
                 Effect.promise(async () => {
                   const route = router.location().route._tag;
-                  if ((route === "Index" ? "Home" : route) !== name) return;
+                  const screen =
+                    route === "Index"
+                      ? "Home"
+                      : route === "Guide"
+                        ? "Docs"
+                        : route;
+                  if (screen !== name) return;
                   if (ready) (await ready)?.();
                   else {
                     ready = Promise.resolve(module.init(root, router));
                     await ready;
                   }
                   if (__SITE_ANALYTICS__ && root.isConnected) {
-                    const guide = root.querySelector("article:not([hidden])");
+                    const guide = root.querySelector<HTMLElement>("article");
                     void import("../analytics.js").then(({ track }) =>
-                      track(guide ? "/docs/" + guide.id : path),
+                      track(guide ? "/docs/" + guide.dataset.guide : path),
                     );
                   }
                 }),

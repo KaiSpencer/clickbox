@@ -1,21 +1,27 @@
 # Quickstart
 
-Check a ClickHouse query from the command line, then import it into TypeScript with inferred parameter and row types. You need Node.js 24 or later and npm.
-
-<!-- server-range -->
-
-## ClickHouse compatibility
-
-Clickbox supports ClickHouse Server 26.3 through 26.12. We aim to cover the current and previous LTS releases and newer stable releases. Use the latest patch of a maintained release.
-
-Other versions may work. Live CLI checks and migration commands warn outside this range and continue. Offline inference uses an embedded engine, so check your queries against your server with `npx clickbox check --live` when upgrading.
-
-**Need another version?** [Open an issue](https://github.com/KaiSpencer/clickbox/issues/new) with your ClickHouse version and we'll check compatibility and look into extending support.
-<!-- /server-range -->
+Check a ClickHouse query without a database, then import it into TypeScript with its types worked out for you. You need Node.js 24 or later and npm. See the [supported ClickHouse versions](#clickhouse-compatibility).
 
 ## Check a query
 
-Save a query your application runs under `queries/`. For example, if your database has an `events` table, save this as `queries/events.sql`.
+In your project, install the CLI and create a migration. A migration is a SQL file that describes your tables, so Clickbox can check queries against them.
+
+```sh
+npm install -D clickbox-cli
+npx clickbox migrate create events
+```
+
+Open the new `migration.sql` under `migrations/` and add a table.
+
+```sql
+CREATE TABLE events (
+  id UInt64,
+  workspace_id UInt64,
+  name String
+) ENGINE = MergeTree ORDER BY id;
+```
+
+Save a query as `queries/events.sql`. `{workspaceId:UInt64}` is a parameter that your code will pass in.
 
 ```sql
 SELECT id, name
@@ -23,28 +29,35 @@ FROM events
 WHERE workspace_id = {workspaceId:UInt64}
 ```
 
-Install the CLI and point it at a development database. Clickbox reads metadata to work out the types. It never runs your query.
+Check it.
 
 ```sh
-npm install -D clickbox-cli
+npx clickbox check
+```
+
+```text
+0 errors, 1 file checked (offline)
+```
+
+Now misspell `name` and run the check again. It names the broken file and exits with code 1.
+
+```text
+queries/events.sql error CB1003 UNKNOWN_IDENTIFIER
+1 error, 1 file checked (offline)
+```
+
+Fix the spelling before you continue.
+
+### Check against your own database
+
+Already have a database? You don't need a migration. Set its URL and check your queries against the live schema. Clickbox reads the column names and types. It never runs your query.
+
+```sh
 export CLICKBOX_URL='http://user:password@localhost:8123/my_database'
 npx clickbox check --live queries
 ```
 
-```text
-0 errors, 1 file checked (live)
-```
-
-Misspell a column and the check exits with code 1.
-
-```text
-queries/events.sql error CB1003 UNKNOWN_IDENTIFIER
-1 error, 1 file checked (live)
-```
-
-Use a read-only account, and run the CLI only in projects you trust because it can load local configuration.
-
-No database to hand? [Check offline](checks.md#check-offline) against your migrations or a schema export. Clickbox works alongside your existing migration tool, so you can adopt it one query at a time.
+Use a read-only account, and run the CLI only in projects you trust because it can load local configuration. Clickbox works alongside your existing migration tool, so you can adopt it one query at a time.
 
 ## Import the query from TypeScript
 
@@ -56,9 +69,9 @@ npm install -D clickbox-cli tsrs@7.1.0 @types/node@24
 npx clickbox init
 ```
 
-`init` adds the Clickbox content mapper to `tsconfig.json`, or creates the file if you have none. Preview the change first with `npx clickbox init --dry-run`. See [typed SQL imports](imports.md) if your config extends another file or uses project references.
+`init` updates `tsconfig.json` so TypeScript understands `.sql` imports, or creates the file if you have none. Preview the change first with `npx clickbox init --dry-run`. See [typed SQL imports](imports.md#configure-typescript) if your config extends another file or uses project references.
 
-Use ESM (`"type": "module"` in `package.json`) and save this as `app.ts`. For the Effect version, also run `npm install effect@^4.2.1`.
+Set `"type": "module"` in `package.json` and save this as `app.ts`. For the Effect version, also run `npm install effect@^4.2.1`.
 
 ```ts Promise
 import { createClient } from "@clickhouse/client";
@@ -68,7 +81,7 @@ const client = createClient({ url: process.env.CLICKBOX_URL! });
 try {
   // rows: Array<{ id: bigint; name: string }>
   const rows = await events.run(client, { workspaceId: 42n });
-  console.log(rows);
+  for (const row of rows) console.log(row.name);
 } finally {
   await client.close();
 }
@@ -90,24 +103,45 @@ try {
   const rows = await Effect.runPromise(
     program.pipe(Effect.provide(ClickHouse.layer(client))),
   );
-  console.log(rows);
+  for (const row of rows) console.log(row.name);
 } finally {
   await client.close();
 }
 ```
 
-Type check and run it.
+Check the types.
 
 ```sh
 npx tsrs --noEmit --runExternalCode
+```
+
+`workspaceId` must be a `bigint` because the query declares it as `UInt64`. Now change `name` to `name AS label` in the SQL and check again. TypeScript flags `row.name`, because the column is now called `label`.
+
+## Run it
+
+Set `CLICKBOX_URL` to a ClickHouse database that has the `events` table, then start the app.
+
+```sh
+export CLICKBOX_URL='http://user:password@localhost:8123/my_database'
 node --import clickbox-cli/register app.ts
 ```
 
-`workspaceId` must be a `bigint` because the query declares it as `UInt64`. Rename `name` in the SQL and the type check flags every caller that still reads `row.name`.
+To create the table from your migration in an empty development database, run `npx clickbox migrate apply` first.
 
 ## Next steps
 
 - [Typed SQL imports](imports.md) explains the compiler setup and how to bundle for production.
 - [Promise and Effect clients](clients.md) covers streaming, cancellation and errors.
-- [Query checks](checks.md) shows how to run the same checks in CI without a database.
+- [Query checks](checks.md) shows how to run the same checks in CI.
 - [Migrations](migrations.md) manages your schema in native ClickHouse SQL.
+
+<!-- server-range -->
+
+## ClickHouse compatibility
+
+Clickbox supports ClickHouse Server 26.3 through 26.12. We aim to cover the current and previous LTS releases and newer stable releases. Use the latest patch of a maintained release.
+
+Other versions may work. Live CLI checks and migration commands warn outside this range and continue. Offline inference uses an embedded engine, so check your queries against your server with `npx clickbox check --live` when upgrading.
+
+**Need another version?** [Open an issue](https://github.com/KaiSpencer/clickbox/issues/new) with your ClickHouse version and we'll check compatibility and look into extending support.
+<!-- /server-range -->
