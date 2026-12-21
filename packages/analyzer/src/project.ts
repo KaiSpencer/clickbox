@@ -242,6 +242,17 @@ const makeProjects = Effect.gen(function* () {
     return { configIdentity, watchedFiles };
   });
 
+  // Remember a configuration error so every file in the project reports it.
+  const rejectProject = Effect.fn("Project.reject")(function* (
+    key: string,
+    path: string,
+    reason: string,
+  ) {
+    yield* closeProject(key);
+    projects.set(key, { error: new InvalidMigration({ path, reason }) });
+    return { configIdentity: reason, watchedFiles: [] as string[] };
+  });
+
   const engineFor = Effect.fn("Project.engine")(function* (key: string) {
     if (active?.key === key) return active.context;
     const project = projects.get(key);
@@ -297,6 +308,7 @@ const makeProjects = Effect.gen(function* () {
 
   return {
     openProject,
+    rejectProject,
     closeProject,
     engineFor,
     sources: (key: string) => projects.get(key)?.steps ?? [],
@@ -325,6 +337,8 @@ export const openProject = (
   directory: string,
   mode?: Mode,
 ) => Projects.use((p) => p.openProject(key, config, directory, mode));
+export const rejectProject = (key: string, path: string, reason: string) =>
+  Projects.use((p) => p.rejectProject(key, path, reason));
 export const closeProject = (key: string) =>
   Projects.use((p) => p.closeProject(key));
 export const engineFor = (key: string) => Projects.use((p) => p.engineFor(key));

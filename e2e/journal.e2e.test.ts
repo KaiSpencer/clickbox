@@ -1,15 +1,28 @@
 import { join } from "node:path";
 import { Effect } from "effect";
 import { expect } from "@effect/vitest";
+import { journalColumns } from "@clickbox/migrations/journal";
 import { cli, run } from "./fixtures.ts";
-import { baseUrl, connect, fixtureWith, serverTests } from "./server.ts";
+import { proxy } from "./proxy.ts";
+import {
+  baseUrl,
+  connect,
+  createUsers,
+  fixtureUsers,
+  fixtureWith,
+  role,
+  serverTests,
+} from "./server.ts";
+import { layouts } from "./journals/layouts.ts";
+import {
+  columns,
+  journalEvents,
+  journalProject,
+  tables,
+} from "./journals/project.ts";
 
 // The shared clickbox.migrations table may predate the current layout. Assert
 // the journal columns only on a journal this test creates.
-const fixtureUsers =
-  !process.env.CLICKBOX_E2E_URL ||
-  process.env.CLICKBOX_E2E_FIXTURE_USERS === "1";
-
 serverTests("Migration journal", (it) => {
   it.effect("records timing and identity on a journal Clickbox creates", () =>
     Effect.gen(function* () {
@@ -72,5 +85,263 @@ serverTests("Migration journal", (it) => {
         expect(recorded).toBeLessThanOrEqual(finished);
       }
     }),
+  );
+});
+
+serverTests("Legacy and older journals", (it) => {
+  it.effect(
+    "records timing and identity on a legacy journal Clickbox creates",
+    () =>
+      Effect.gen(function* () {
+        const project = yield* journalProject({ kind: "legacy" });
+        const { operator, journal, name, ok, fails } = project;
+        yield* project.migration(
+          "create_events",
+          "CREATE TABLE events (id UInt32) ENGINE=MergeTree ORDER BY id",
+        );
+        yield* ok(["migrate", "apply"]);
+        expect(yield* columns(operator, journal)).toEqual(
+          journalColumns.legacy.map(
+            ([column, type]) =>
+              column + " " + type.replace(/ (DEFAULT|ALIAS) .*/, ""),
+          ),
+        );
+        yield* project.migration("seed", "INSERT INTO events VALUES (1)");
+        if (createUsers) {
+          const deployer = yield* role(project.url, [
+            "SELECT ON " + name + ".*",
+            "INSERT, CREATE TABLE ON " + journal,
+          ]);
+          yield* fails(
+            ["migrate", "apply"],
+            /Grant the required permission.*Missing grant INSERT\b.* ON \w+\.events/,
+            deployer.url,
+          );
+        }
+        expect((yield* ok(["migrate", "apply"])).applied).toHaveLength(1);
+        const events = yield* journalEvents(project);
+        const phases = events.map((event) => event.phase).sort();
+        expect(phases).toEqual(
+          [
+            ...(createUsers ? ["failed", "started"] : []),
+            "started",
+            "started",
+            "succeeded",
+            "succeeded",
+          ].sort(),
+        );
+        for (const event of events)
+          expect(event).toMatchObject({
+            duration:
+              event.phase === "started" ? null : expect.stringMatching(/^\d+$/),
+            query_id: event.attempt,
+            checksum_version: 1,
+          });
+      }),
+  );
+
+  // The statement docs/migrations.md gives operators for an older journal.
+  const addTiming = (table: string) =>
+    "ALTER TABLE " +
+    table +
+    " ADD COLUMN IF NOT EXISTS duration_ms Nullable(UInt64)";
+  for (const older of layouts.filter((l) => !l.timing))
+    it.effect(
+      "records durations after an operator adds the column to a " +
+        older.name +
+        " journal",
+      () =>
+        Effect.gen(function* () {
+          // Reject unknown JSONEachRow fields, so a premature duration fails.
+          const project = yield* journalProject({
+            kind: older.kind,
+            settings: { input_format_skip_unknown_fields: "0" },
+          });
+          const { operator, journal, ok } = project;
+          if (older.kind === "project")
+            yield* operator.command("CREATE DATABASE IF NOT EXISTS clickbox");
+          yield* operator.command(older.create(journal));
+          yield* project.migration(
+            "create_events",
+            "CREATE TABLE events (id UInt32) ENGINE=MergeTree ORDER BY id",
+          );
+          yield* ok(["migrate", "apply"]);
+          const before = yield* columns(operator, journal);
+          yield* operator.command(addTiming(journal));
+          expect(yield* columns(operator, journal)).toEqual([
+            ...before,
+            "duration_ms Nullable(UInt64)",
+          ]);
+          yield* project.migration("seed", "INSERT INTO events VALUES (1)");
+          expect((yield* ok(["migrate", "apply"])).applied).toHaveLength(1);
+          expect(yield* ok(["migrate", "apply"])).toEqual({ applied: [] });
+          expect(yield* ok(["migrate", "status"])).toMatchObject({
+            applied: 2,
+            pending: 0,
+          });
+          const events = yield* journalEvents(project);
+          const timed = (path: string, phase: string) =>
+            events
+              .filter((e) => e.path.startsWith(path) && e.phase === phase)
+              .map((e) => e.duration !== null);
+          expect(timed("20260101000000_", "started")).toEqual([false]);
+          expect(timed("20260101000000_", "succeeded")).toEqual([false]);
+          expect(timed("20260101000001_", "started")).toEqual([false]);
+          expect(timed("20260101000001_", "succeeded")).toEqual([true]);
+          expect(yield* columns(operator, journal)).toEqual([
+            ...before,
+            "duration_ms Nullable(UInt64)",
+          ]);
+        }),
+    );
+});
+
+// docs/migrations.md: "Permission or connection failures must never be
+// interpreted as empty history." An empty history would replay every applied
+// statement, so each case checks that nothing reached the target.
+serverTests("Journal read permissions", (it) => {
+  // An applied history and one pending statement, read through a proxy.
+  const applied = (kind: "project" | "legacy") =>
+    Effect.gen(function* () {
+      const project = yield* journalProject({ kind });
+      yield* project.migration(
+        "create_events",
+        "CREATE TABLE events (id UInt32) ENGINE=MergeTree ORDER BY id",
+      );
+      yield* project.migration("seed", "INSERT INTO events VALUES (1),(2),(3)");
+      yield* project.ok(["migrate", "apply"]);
+      yield* project.migration(
+        "create_copies",
+        "CREATE TABLE copies (id UInt32) ENGINE=MergeTree ORDER BY id",
+      );
+      const before = yield* journalEvents(project);
+      expect(before).toHaveLength(4);
+      return { ...project, before };
+    });
+  const migrationSql = /CREATE TABLE (events|copies)|INSERT INTO events/;
+  // Checks that no command saw an empty history and nothing was written.
+  const refused = (
+    project: Effect.Success<ReturnType<typeof applied>>,
+    url: string,
+  ) =>
+    Effect.gen(function* () {
+      const faulty = yield* proxy(url);
+      for (const command of [
+        ["migrate", "status"],
+        ["migrate", "plan"],
+        ["schema", "diff"],
+        ["migrate", "apply"],
+      ])
+        yield* project.fails(command, /ACCESS_DENIED/, faulty.url);
+      expect(faulty.sent(migrationSql)).toEqual([]);
+      expect(faulty.sent(/^INSERT INTO /)).toEqual([]);
+      expect(yield* tables(project.operator, project.name)).not.toContain(
+        "copies",
+      );
+      expect(yield* journalEvents(project)).toEqual(project.before);
+      expect(
+        yield* project.operator.rows(
+          "SELECT id FROM " + project.name + ".events",
+        ),
+      ).toHaveLength(3);
+    });
+
+  it.effect.skipIf(!createUsers)(
+    "a user who may write a project journal but not read it is refused before any migration",
+    () =>
+      Effect.gen(function* () {
+        const project = yield* applied("project");
+        const writer = yield* role(project.url, [
+          "SELECT, INSERT, CREATE TABLE ON " + project.name + ".*",
+          "INSERT, CREATE TABLE ON " + project.journal,
+          "INSERT, CREATE TABLE ON " + project.backfills,
+          "CREATE DATABASE ON clickbox.*",
+        ]);
+        yield* refused(project, writer.url);
+      }),
+  );
+
+  it.effect.skipIf(!createUsers)(
+    "a user who may write a legacy journal but not read it is refused before any migration",
+    () =>
+      Effect.gen(function* () {
+        const project = yield* applied("legacy");
+        const writer = yield* role(project.url, [
+          "SELECT, INSERT, CREATE TABLE ON " + project.name + ".*",
+        ]);
+        yield* project.operator.command(
+          "REVOKE SELECT ON " + project.journal + " FROM " + writer.name,
+        );
+        yield* refused(project, writer.url);
+      }),
+  );
+
+  it.effect.skipIf(!createUsers)(
+    "a user without any grant on the journal is refused, not shown an empty history",
+    () =>
+      Effect.gen(function* () {
+        const project = yield* applied("project");
+        const stranger = yield* role(project.url, [
+          "SELECT, INSERT, CREATE TABLE ON " + project.name + ".*",
+        ]);
+        yield* refused(project, stranger.url);
+      }),
+  );
+
+  it.effect.skipIf(!createUsers)(
+    "a row policy that hides journal rows reads as an empty history",
+    () =>
+      Effect.gen(function* () {
+        const project = yield* applied("project");
+        const { operator, journal, name } = project;
+        const user = yield* role(project.url, [
+          "SELECT, INSERT, CREATE TABLE ON " + name + ".*",
+          "SELECT, INSERT, CREATE TABLE ON " + journal,
+          "CREATE DATABASE ON clickbox.*",
+        ]);
+        const policy = "cb_hide_" + user.name.slice(5);
+        yield* Effect.acquireRelease(
+          operator.command(
+            "CREATE ROW POLICY " +
+              policy +
+              " ON " +
+              journal +
+              " FOR SELECT USING 0 AS restrictive TO " +
+              user.name,
+          ),
+          () =>
+            operator
+              .command("DROP ROW POLICY IF EXISTS " + policy + " ON " + journal)
+              .pipe(Effect.ignore),
+        );
+        const faulty = yield* proxy(user.url);
+        // Gap: the policy filters out every journal row, the read succeeds and
+        // Clickbox reports the applied history as empty. It should refuse.
+        expect(
+          yield* project.ok(["migrate", "status"], faulty.url),
+        ).toMatchObject({
+          applied: 0,
+          pending: 3,
+        });
+        // Gap: with no applied history there is nothing to compare.
+        expect(yield* project.ok(["schema", "diff"], faulty.url)).toEqual({
+          changes: [],
+        });
+        // Plan and apply would replay from the start. Only the check for
+        // existing objects stops them, before anything is sent or recorded.
+        for (const command of ["plan", "apply"])
+          yield* project.fails(
+            ["migrate", command],
+            /Existing unmanaged object events/,
+            faulty.url,
+          );
+        expect(faulty.sent(migrationSql)).toEqual([]);
+        expect(faulty.sent(/^INSERT INTO /)).toEqual([]);
+        expect(yield* journalEvents(project)).toEqual(project.before);
+        expect(yield* project.ok(["migrate", "status"])).toMatchObject({
+          applied: 2,
+          pending: 1,
+        });
+      }),
   );
 });

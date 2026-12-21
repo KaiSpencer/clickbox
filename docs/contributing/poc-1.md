@@ -1,8 +1,8 @@
 # POC 1 — From an empty database to typed SQL
 
-[Project spec](project-spec.md) · [Architecture](architecture.md) · [Migration design](migrations.md)
+[Project spec](project-spec.md) · [Architecture](architecture.md) · [Migration design](migration-design.md)
 
-**Original milestone plan.** See the [testing guide](testing.md) for current coverage, including [bulk inserts](types.md#bulk-inserts), [migration recovery](migrations.md#ownership-drift-and-recovery) and [application impact analysis](migrations.md#compare-application-contracts).
+**Original milestone plan.** See the [testing guide](testing.md) for current coverage, including [bulk inserts](../inserts.md#bulk-inserts), [migration recovery](../migrations.md#recover-from-a-failed-migration) and [application impact analysis](../checks.md#preview-a-schema-change).
 
 ## The demonstration
 
@@ -20,7 +20,7 @@ The key technical risk is agreement between virtual compiler types and real runt
 
 ### 2. First migration and client
 
-- Build the shared client adapter and the [forward migration runner](migrations.md). Exercise create, status, plan and apply. Seed two related tables with native SQL.
+- Build the shared client adapter and the [forward migration runner](../migrations.md). Exercise create, status, plan and apply. Seed two related tables with native SQL.
 - Prove that a second apply executes nothing. Check divergent history, a stale plan, a known rejection and a lost acknowledgment after a successful INSERT. The last case must block replay.
 - Verify in-memory planner decisions separately from actual ClickHouse journal persistence.
 
@@ -35,7 +35,7 @@ The key technical risk is agreement between virtual compiler types and real runt
 ### 4. Expand query and write coverage
 
 - Add a join, aggregate expressions, aliases, repeated parameters and nested results. Exercise nullable values and settings that change result types. Unsupported or unsafe statements must yield useful diagnostics.
-- The [single-row INSERT](../e2e/commands/insert-event.sql) works with Promise `execute` and Effect `db.execute`. Evaluate a native `INSERT INTO events (...) FORMAT JSONEachRow` header with a separate request body via `db.insert`. Infer the explicit columns from the target. Test defaults, forbidden columns, row validation and parameter escaping. Never execute the INSERT during analysis.
+- The [single-row INSERT](../../e2e/commands/insert-event.sql) works with Promise `execute` and Effect `db.execute`. Evaluate a native `INSERT INTO events (...) FORMAT JSONEachRow` header with a separate request body via `db.insert`. Infer the explicit columns from the target. Test defaults, forbidden columns, row validation and parameter escaping. Never execute the INSERT during analysis.
 - Test String, Bool, UUID, signed and unsigned integers through 64 bits, floats, Decimal, DateTime and DateTime64. Cover Nullable, LowCardinality, Array, Tuple and Map using representative compositions. Test precision loss, overflow, empty collections and nulls. Document restrictions for each wire format. Reject unrepresentable values rather than coercing them.
 - Add `npx clickbox check` using the same analyzer. Provide minimal setup guidance for the mapper, Node preload and development connection. Keep interactive scaffolding optional.
 
@@ -81,10 +81,10 @@ Declarative schema imports, automatic diffs, shadow databases, distributed deplo
 
 ## Bulk wire experiment
 
-Tested the Node client 1.26.0 and RowBinary writer 0.2.1 against ClickHouse 26.8. The client's typed `insert` accepts JSONEachRow. For binary data, `exec({ query, values })` sends the native header and a separate byte stream. The [bulk insert API](types.md#bulk-inserts) uses this path.
+Tested the Node client 1.26.0 and RowBinary writer 0.2.1 against ClickHouse 26.8. The client's typed `insert` accepts JSONEachRow. For binary data, `exec({ query, values })` sends the native header and a separate byte stream. The [bulk insert API](../inserts.md#bulk-inserts) uses this path.
 
 - JSONEachRow rejected a Map encoded as an array of pairs. A hand-written JSON object with repeated member names preserved both entries on the server, but building that object in JavaScript discards one. Standard JSON serialization also needs conversions for bigint. Supporting this route would require a dedicated serializer.
-- RowBinaryWithNamesAndTypes preserved ordered duplicate keys, nested decimals, bigint boundaries and UTC timestamp fractions in the [live type suite](../e2e/types.e2e.test.ts). The writer emits map entries in sequence. The standard JS Map writer would collapse them.
-- Plain RowBinary lacks a schema header. The [drift test](../e2e/insert.e2e.test.ts) replaces UInt64 with Float64 between calls. With header checks enabled the server rejected the cached UInt64 batch before writing rows. DESCRIBE needs compact type names because the server compares the header with its single-line named tuple spelling.
+- RowBinaryWithNamesAndTypes preserved ordered duplicate keys, nested decimals, bigint boundaries and UTC timestamp fractions in the [live type suite](../../e2e/types.e2e.test.ts). The writer emits map entries in sequence. The standard JS Map writer would collapse them.
+- Plain RowBinary lacks a schema header. The [drift test](../../e2e/insert.e2e.test.ts) replaces UInt64 with Float64 between calls. With header checks enabled the server rejected the cached UInt64 batch before writing rows. DESCRIBE needs compact type names because the server compares the header with its single-line named tuple spelling.
 
 A local smoke run with a Null table, sequential UInt64 IDs and String values of "opened" produced 38, 15,023 and 1,500,023 bytes for 1, 1,000 and 100,000 rows. At 100,000 rows a cold call took 58 ms and a prepared call took 49 ms. These are single observations including local HTTP, not throughput guarantees. The regression test counts metadata requests directly.

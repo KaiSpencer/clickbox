@@ -186,3 +186,9 @@ export function artifactsAt(dir: string): Record<string, string> {
     throw Error("Incomplete release");
   return result;
 }
+
+// Reuse verified artifacts from CLICKBOX_ARTIFACTS, or pack the workspace.
+export function artifactsFor(temp: string) {
+  const dir = process.env.CLICKBOX_ARTIFACTS;
+  return dir ? artifactsAt(dir) : pack(join(temp, "artifacts"));
+}

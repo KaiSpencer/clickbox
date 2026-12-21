@@ -63,7 +63,11 @@ Each example seeds a fresh ClickHouse database and checks the results of three t
 | [Usage billing](e2e/examples/billing.ts)       | [Invoice](e2e/queries/billing/invoice.sql) · [Daily usage](e2e/queries/billing/daily-usage.sql) · [Top consumers](e2e/queries/billing/top-consumers.sql)                                     |
 | [Observability](e2e/examples/observability.ts) | [Latency percentiles](e2e/queries/observability/latency-percentiles.sql) · [Slow traces](e2e/queries/observability/slow-traces.sql) · [Error rate](e2e/queries/observability/error-rate.sql) |
 
-With [the test prerequisites](docs/testing.md#running-the-suites) installed, run `nub run test:e2e examples` from the repository root.
+With [the test prerequisites](docs/contributing/testing.md#running-the-suites) installed, run `nub run test:e2e examples` from the repository root.
+
+## Contributing
+
+See the [contributor notes](docs/contributing) for the test suites, architecture and release process.
 
 ## Inspiration
 

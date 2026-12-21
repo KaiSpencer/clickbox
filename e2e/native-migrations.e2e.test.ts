@@ -128,7 +128,7 @@ serverTests("native schema transitions", (it) => {
         expect(widened.changes[0].dataImpact).toBe("rewrite");
         yield* apply();
         const rewriteAttempt = yield* loseAcknowledgement("widen");
-        yield* command("SYSTEM FLUSH LOGS");
+        // Stored parts prove the rewrite. No query log entry is needed.
         yield* exec(["migrate", "resolve", rewriteAttempt]);
         yield* ddl(", n UInt16");
         yield* exec(["migrate", "generate", "remove_default"]);

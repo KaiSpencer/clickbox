@@ -1,0 +1,552 @@
+import { Effect, FileSystem } from "effect";
+import { expect } from "@effect/vitest";
+import type { ClickHouseClient } from "@clickhouse/client";
+import { join } from "node:path";
+import { cli, run } from "./fixtures.ts";
+import { createUsers, database, role, serverTests } from "./server.ts";
+
+// Adoption as an operator runs it: objects created out of band, then
+// `migrate adopt`, `migrate adopt --apply` and a replay of the same baseline
+// into an empty database. A baseline must reproduce the live schema exactly or
+// be refused with the object and the reason.
+
+const rows = <T = Record<string, unknown>>(
+  client: ClickHouseClient,
+  query: string,
+) =>
+  Effect.tryPromise(async () =>
+    (await client.query({ query, format: "JSONEachRow" })).json<T>(),
+  );
+const command = (client: ClickHouseClient, query: string) =>
+  Effect.tryPromise(() => client.command({ query }));
+
+// Runs the CLI from `dir`, so a clickbox.config.ts there applies.
+const project = (url: string, dir: string) => {
+  const exec = (args: string[], failure?: RegExp | readonly RegExp[]) =>
+    run(
+      ["node", cli, ...args, join(dir, "migrations"), "--json"],
+      url,
+      failure,
+      dir,
+    ).pipe(Effect.map((result) => result && JSON.parse(result.stdout)));
+  return exec;
+};
+
+// Every definition in a database, with its own name and UUIDs masked.
+const definitions = (client: ClickHouseClient, name: string) =>
+  rows<{ name: string; engine: string; sql: string }>(
+    client,
+    `SELECT name, engine, create_table_query AS sql FROM system.tables WHERE database='${name}' ORDER BY name`,
+  ).pipe(
+    Effect.map((all) =>
+      all.map((row) => ({
+        ...row,
+        sql: row.sql
+          .replaceAll(name + ".", "db.")
+          .replace(/[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}/g, "uuid"),
+      })),
+    ),
+  );
+
+// Adoption events the shared journal holds for one database.
+const journalRows = (client: ClickHouseClient, name: string) =>
+  Effect.gen(function* () {
+    const [exists] = yield* rows<{ result: number }>(
+      client,
+      "EXISTS TABLE clickbox.migrations",
+    );
+    if (!exists?.result) return 0;
+    const [count] = yield* rows<{ n: number }>(
+      client,
+      `SELECT toUInt32(count()) AS n FROM clickbox.migrations WHERE database_name='${name}'`,
+    );
+    return count?.n ?? 0;
+  });
+
+type Shape = {
+  readonly name: string;
+  // CREATE statements for the pre-existing database, in dependency order.
+  readonly ddl: readonly string[];
+  // A few rows, so adoption is seen to leave data alone.
+  readonly seed: readonly string[];
+  // Present when Clickbox does not manage the shape: the refusal must name the
+  // object and the reason.
+  readonly refused?: RegExp;
+};
+
+const tableOf = (columns: string, tail = "ENGINE = MergeTree ORDER BY id") =>
+  `CREATE TABLE t (id UInt32, ${columns}) ${tail}`;
+const seedT = ["INSERT INTO t (id) VALUES (1), (2), (3)"];
+const runner =
+  /: Unsupported deployment SQL\. Use a local Memory or MergeTree table.*Select only supported objects with --table\./;
+
+const shapes: readonly Shape[] = [
+  {
+    name: "MergeTree with a compound sorting key",
+    ddl: [
+      "CREATE TABLE t (workspace UInt32, id UInt64, name String) ENGINE = MergeTree ORDER BY (workspace, id)",
+    ],
+    seed: ["INSERT INTO t VALUES (1, 1, 'a'), (1, 2, 'b'), (2, 1, 'c')"],
+  },
+  {
+    name: "an explicit PRIMARY KEY that prefixes ORDER BY",
+    ddl: [
+      "CREATE TABLE t (workspace UInt32, id UInt64) ENGINE = MergeTree PRIMARY KEY workspace ORDER BY (workspace, id)",
+    ],
+    seed: ["INSERT INTO t VALUES (1, 1), (2, 2)"],
+  },
+  {
+    name: "PARTITION BY toYYYYMM",
+    ddl: [
+      tableOf(
+        "day Date",
+        "ENGINE = MergeTree PARTITION BY toYYYYMM(day) ORDER BY id",
+      ),
+    ],
+    seed: ["INSERT INTO t VALUES (1, '2026-01-31'), (2, '2026-02-01')"],
+  },
+  {
+    name: "ReplacingMergeTree with a version column",
+    ddl: [
+      tableOf(
+        "version UInt32",
+        "ENGINE = ReplacingMergeTree(version) ORDER BY id",
+      ),
+    ],
+    seed: ["INSERT INTO t VALUES (1, 1), (1, 2), (2, 1)"],
+  },
+  {
+    name: "ReplacingMergeTree without a version column",
+    ddl: [tableOf("name String", "ENGINE = ReplacingMergeTree ORDER BY id")],
+    seed: ["INSERT INTO t VALUES (1, 'a'), (1, 'b')"],
+  },
+  {
+    name: "literal DEFAULT columns",
+    ddl: [tableOf("name String DEFAULT 'none', n UInt32 DEFAULT 7")],
+    seed: seedT,
+  },
+  {
+    name: "a MATERIALIZED column",
+    ddl: [tableOf("doubled UInt64 MATERIALIZED 2")],
+    seed: seedT,
+    refused: new RegExp("\\bt" + runner.source),
+  },
+  {
+    name: "an ALIAS column",
+    ddl: [tableOf("two UInt32 ALIAS 2")],
+    seed: seedT,
+    refused: new RegExp("\\bt" + runner.source),
+  },
+  {
+    name: "Nullable, LowCardinality, Array, Map, Tuple and Nested columns",
+    ddl: [
+      tableOf(
+        "note Nullable(String), country LowCardinality(String), tags Array(String), attributes Map(String, UInt64), point Tuple(x UInt32, label String), items Nested(sku String, quantity UInt32)",
+      ),
+    ],
+    seed: [
+      "INSERT INTO t VALUES (1, NULL, 'GB', ['a'], {'k': 1}, (1, 'p'), ['s'], [2])",
+    ],
+  },
+  {
+    name: "DateTime64 with a time zone",
+    ddl: [tableOf("at DateTime64(3, 'Europe/London')")],
+    seed: ["INSERT INTO t VALUES (1, '2026-06-01 12:00:00.123')"],
+  },
+  {
+    name: "column CODECs",
+    ddl: [
+      "CREATE TABLE t (id UInt32 CODEC(Delta, ZSTD(1)), name String CODEC(ZSTD(3))) ENGINE = MergeTree ORDER BY id",
+    ],
+    seed: seedT,
+    refused: new RegExp("\\bt" + runner.source),
+  },
+  {
+    name: "a table TTL",
+    ddl: [
+      tableOf(
+        "at DateTime",
+        "ENGINE = MergeTree ORDER BY id TTL at + INTERVAL 1 YEAR",
+      ),
+    ],
+    seed: ["INSERT INTO t VALUES (1, now())"],
+    refused: new RegExp("\\bt" + runner.source),
+  },
+  {
+    name: "non-default table SETTINGS",
+    ddl: [
+      tableOf(
+        "name String",
+        "ENGINE = MergeTree ORDER BY id SETTINGS index_granularity = 1024, min_bytes_for_wide_part = 0",
+      ),
+    ],
+    seed: seedT,
+    refused:
+      /\bt: Unsupported migration settings or cluster\. Select only supported objects with --table\./,
+  },
+  {
+    name: "a column comment",
+    ddl: [tableOf("name String COMMENT 'display name'")],
+    seed: seedT,
+  },
+  {
+    name: "a table comment",
+    ddl: [
+      tableOf("name String", "ENGINE = MergeTree ORDER BY id COMMENT 'events'"),
+    ],
+    seed: seedT,
+    refused:
+      /\bt: Unsupported migration settings or cluster\. Select only supported objects with --table\./,
+  },
+  {
+    name: "a materialized view TO a table",
+    ddl: [
+      tableOf("country String"),
+      "CREATE TABLE totals (country String, n UInt64) ENGINE = MergeTree ORDER BY country",
+      "CREATE MATERIALIZED VIEW counts TO totals AS SELECT country, count() AS n FROM t GROUP BY country",
+    ],
+    seed: ["INSERT INTO t VALUES (1, 'GB'), (2, 'GB'), (3, 'DE')"],
+  },
+  {
+    name: "a materialized view with an inner table",
+    ddl: [
+      tableOf("country String"),
+      "CREATE MATERIALIZED VIEW counts ENGINE = MergeTree ORDER BY country AS SELECT country, count() AS n FROM t GROUP BY country",
+    ],
+    seed: ["INSERT INTO t VALUES (1, 'GB')"],
+    // The refusal names the hidden inner table, not the view that owns it.
+    refused:
+      /\.inner_id\.[0-9a-f-]{36} \(MergeTree\): Unsupported or incomplete definitions\. Select supported objects with --table\./,
+  },
+  {
+    name: "a plain view",
+    ddl: [tableOf("name String"), "CREATE VIEW names AS SELECT name FROM t"],
+    seed: seedT,
+    refused:
+      /\bnames \(View\): Unsupported or incomplete definitions\. Select supported objects with --table\./,
+  },
+  {
+    name: "a dictionary",
+    ddl: [
+      "CREATE TABLE t (id UInt64, name String) ENGINE = MergeTree ORDER BY id",
+      "CREATE DICTIONARY names (id UInt64, name String) PRIMARY KEY id SOURCE(CLICKHOUSE(TABLE 't')) LAYOUT(FLAT()) LIFETIME(0)",
+    ],
+    seed: ["INSERT INTO t VALUES (1, 'a')"],
+    refused:
+      /\bnames \(Dictionary\): Unsupported or incomplete definitions\. Select supported objects with --table\./,
+  },
+  {
+    name: "a Memory table",
+    ddl: ["CREATE TABLE t (id UInt32, name String) ENGINE = Memory"],
+    seed: ["INSERT INTO t VALUES (1, 'a')"],
+  },
+  {
+    name: "a table on an unmanaged engine (Log)",
+    ddl: [
+      tableOf("name String"),
+      "CREATE TABLE audit (id UInt32) ENGINE = Log",
+    ],
+    seed: ["INSERT INTO audit VALUES (1)", ...seedT],
+    refused:
+      /\baudit \(Log\): Unsupported or incomplete definitions\. Select supported objects with --table\./,
+  },
+];
+
+const prepare = (client: ClickHouseClient, shape: Shape) =>
+  Effect.gen(function* () {
+    for (const sql of [...shape.ddl, ...shape.seed])
+      yield* command(client, sql);
+  });
+
+serverTests("Adopting existing databases", (it) => {
+  for (const shape of shapes)
+    it.effect(
+      shape.refused
+        ? `refuses ${shape.name} and records nothing`
+        : `adopts ${shape.name} and replays it identically`,
+      () =>
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const dir = yield* fs.makeTempDirectoryScoped();
+          const source = yield* database;
+          yield* prepare(source.client, shape);
+          const counts = `SELECT name, toUInt32(total_rows) AS n FROM system.tables WHERE database='${source.name}' AND total_rows IS NOT NULL ORDER BY name`;
+          const before = yield* rows(source.client, counts);
+          const exec = project(source.url, dir);
+          if (shape.refused) {
+            yield* exec(["migrate", "adopt"], shape.refused);
+            yield* exec(
+              ["migrate", "adopt", "--apply"],
+              /Cannot read or write migrations/,
+            );
+            expect(yield* fs.readDirectory(dir)).toEqual([]);
+            expect(yield* journalRows(source.client, source.name)).toBe(0);
+            expect(yield* rows(source.client, counts)).toEqual(before);
+            return;
+          }
+          const captured = yield* exec(["migrate", "adopt"]);
+          const live = yield* definitions(source.client, source.name);
+          expect([...captured.objects].sort()).toEqual(live.map((o) => o.name));
+          expect(yield* exec(["migrate", "adopt", "--apply"])).toMatchObject({
+            recorded: true,
+            objects: captured.objects,
+          });
+          expect(yield* exec(["schema", "diff"])).toEqual({ changes: [] });
+          expect(yield* exec(["migrate", "status"])).toMatchObject({
+            applied: captured.objects.length,
+            pending: 0,
+          });
+          expect(yield* journalRows(source.client, source.name)).toBe(1);
+          expect(yield* rows(source.client, counts)).toEqual(before);
+          // The baseline must name no database, so it replays anywhere.
+          const baseline = yield* fs.readFileString(
+            join(dir, "migrations", captured.baseline),
+          );
+          expect(baseline).not.toContain(source.name);
+
+          const target = yield* database;
+          const replay = project(target.url, dir);
+          expect((yield* replay(["migrate", "apply"])).applied).toHaveLength(
+            captured.objects.length,
+          );
+          expect(yield* definitions(target.client, target.name)).toEqual(live);
+          expect(yield* replay(["schema", "diff"])).toEqual({ changes: [] });
+          expect(yield* replay(["migrate", "status"])).toMatchObject({
+            pending: 0,
+          });
+        }),
+    );
+
+  it.effect(
+    "refuses a materialized view with an explicit DEFINER and SQL SECURITY",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const dir = yield* fs.makeTempDirectoryScoped();
+        const source = yield* database;
+        yield* prepare(source.client, {
+          name: "definer",
+          ddl: [
+            tableOf("country String"),
+            "CREATE TABLE totals (country String, n UInt64) ENGINE = MergeTree ORDER BY country",
+            "CREATE MATERIALIZED VIEW counts TO totals DEFINER = CURRENT_USER SQL SECURITY DEFINER AS SELECT country, count() AS n FROM t GROUP BY country",
+          ],
+          seed: ["INSERT INTO t VALUES (1, 'GB')"],
+        });
+        const run = project(source.url, dir);
+        const [view] = yield* definitions(source.client, source.name);
+        expect(view?.sql).toMatch(/ DEFINER = \S+ SQL SECURITY DEFINER AS /);
+        // Gap: the runner and adoption reject any DEFINER clause, so a view
+        // that records one (as Cloud may by default) cannot be adopted at all.
+        yield* run(
+          ["migrate", "adopt"],
+          new RegExp("\\bcounts" + runner.source),
+        );
+        expect(yield* fs.readDirectory(dir)).toEqual([]);
+        // The tables alone still adopt and verify.
+        const tables = yield* run([
+          "migrate",
+          "adopt",
+          "--table",
+          "t",
+          "--table",
+          "totals",
+        ]);
+        expect(tables.objects).toEqual(["t", "totals"]);
+        expect((yield* run(["migrate", "adopt", "--apply"])).recorded).toBe(
+          true,
+        );
+        expect(yield* run(["schema", "diff"])).toEqual({
+          changes: [],
+        });
+      }),
+  );
+
+  it.effect.skipIf(!createUsers)(
+    "with a user who cannot see one table, adopts only what it can see",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const dir = yield* fs.makeTempDirectoryScoped();
+        const source = yield* database;
+        for (const name of ["a", "b", "hidden"])
+          yield* command(
+            source.client,
+            `CREATE TABLE ${name} (id UInt32) ENGINE = MergeTree ORDER BY id`,
+          );
+        const user = yield* role(source.url, [
+          `SELECT ON ${source.name}.a`,
+          `SELECT ON ${source.name}.b`,
+          "SELECT, INSERT, CREATE TABLE, CREATE DATABASE ON clickbox.*",
+        ]);
+        const restricted = project(user.url, dir);
+        // Gap: nothing tells the user a table was hidden. The baseline omits
+        // it, --apply records it and status and diff report a clean adoption.
+        const captured = yield* restricted(["migrate", "adopt"]);
+        expect(captured.objects).toEqual(["a", "b"]);
+        expect(
+          (yield* restricted(["migrate", "adopt", "--apply"])).recorded,
+        ).toBe(true);
+        expect(yield* restricted(["migrate", "status"])).toMatchObject({
+          applied: 2,
+          pending: 0,
+        });
+        expect(yield* restricted(["schema", "diff"])).toEqual({ changes: [] });
+        // An account that sees everything gets the same clean report, because
+        // drift covers managed objects only.
+        expect(yield* project(source.url, dir)(["schema", "diff"])).toEqual({
+          changes: [],
+        });
+        // Naming the hidden table is refused rather than silently skipped.
+        const other = yield* fs.makeTempDirectoryScoped();
+        yield* project(user.url, other)(
+          ["migrate", "adopt", "--table", "hidden"],
+          /hidden: Missing or invisible on this target/,
+        );
+      }),
+  );
+
+  it.effect("records adoption once when --apply runs again", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const dir = yield* fs.makeTempDirectoryScoped();
+      const source = yield* database;
+      yield* command(
+        source.client,
+        "CREATE TABLE t (id UInt32) ENGINE = MergeTree ORDER BY id",
+      );
+      const run = project(source.url, dir);
+      yield* run(["migrate", "adopt"]);
+      expect((yield* run(["migrate", "adopt", "--apply"])).recorded).toBe(true);
+      const once = yield* rows(
+        source.client,
+        `SELECT path, digest, phase, attempt FROM clickbox.migrations WHERE database_name='${source.name}' ORDER BY ALL`,
+      );
+      expect(once).toHaveLength(1);
+      expect((yield* run(["migrate", "adopt", "--apply"])).recorded).toBe(true);
+      expect(
+        yield* rows(
+          source.client,
+          `SELECT path, digest, phase, attempt FROM clickbox.migrations WHERE database_name='${source.name}' ORDER BY ALL`,
+        ),
+      ).toEqual(once);
+      expect((yield* run(["migrate", "apply"])).applied).toEqual([]);
+    }),
+  );
+
+  it.effect(
+    "ignores its own journal in the target database and objects in other databases",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const source = yield* database;
+        const elsewhere = yield* database;
+        yield* command(
+          source.client,
+          "CREATE TABLE t (id UInt32) ENGINE = MergeTree ORDER BY id",
+        );
+        yield* command(
+          elsewhere.client,
+          "CREATE TABLE t (id UInt32, other String) ENGINE = MergeTree ORDER BY id",
+        );
+        yield* command(
+          elsewhere.client,
+          "CREATE TABLE audit (id UInt32) ENGINE = Log",
+        );
+        const config = `export default { journal: "${source.name}.journal" };\n`;
+        const first = yield* fs.makeTempDirectoryScoped();
+        yield* fs.writeFileString(join(first, "clickbox.config.ts"), config);
+        const run = project(source.url, first);
+        expect((yield* run(["migrate", "adopt"])).objects).toEqual(["t"]);
+        expect((yield* run(["migrate", "adopt", "--apply"])).recorded).toBe(
+          true,
+        );
+        expect(
+          (yield* rows<{ name: string }>(
+            source.client,
+            `SELECT name FROM system.tables WHERE database='${source.name}' ORDER BY name`,
+          )).map((r) => r.name),
+        ).toEqual(["journal", "t"]);
+        expect(yield* run(["schema", "diff"])).toEqual({ changes: [] });
+        // A fresh capture with the same configuration skips the journal.
+        const second = yield* fs.makeTempDirectoryScoped();
+        yield* fs.writeFileString(join(second, "clickbox.config.ts"), config);
+        expect(
+          (yield* project(source.url, second)(["migrate", "adopt"])).objects,
+        ).toEqual(["t"]);
+        const baseline = (yield* fs.readDirectory(join(second, "migrations")))
+          .filter((name) => name.endsWith("_adopt"))
+          .map((name) => join(second, "migrations", name, "migration.sql"));
+        expect(baseline).toHaveLength(1);
+        expect(yield* fs.readFileString(baseline[0]!)).not.toMatch(
+          /journal|other|audit/,
+        );
+      }),
+  );
+
+  it.effect(
+    "a materialized view in an unrelated database does not block a change here, but one that reads this database does",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const dir = yield* fs.makeTempDirectoryScoped();
+        const own = yield* database;
+        const unrelated = yield* database;
+        yield* command(
+          own.client,
+          "CREATE TABLE src (id UInt32, extra String) ENGINE = MergeTree ORDER BY id",
+        );
+        yield* command(own.client, "INSERT INTO src VALUES (1, 'x')");
+        const run = project(own.url, dir);
+        yield* run(["migrate", "adopt"]);
+        expect((yield* run(["migrate", "adopt", "--apply"])).recorded).toBe(
+          true,
+        );
+        const change = yield* run(["migrate", "create", "drop_extra"]);
+        yield* fs.writeFileString(
+          change.path,
+          "ALTER TABLE src DROP COLUMN extra",
+        );
+        // Views of shapes Clickbox never manages. Each one reads and writes
+        // only the unrelated database, so other suites never depend on them.
+        for (const sql of [
+          "CREATE TABLE o (id UInt32, c String) ENGINE = MergeTree ORDER BY id",
+          "CREATE TABLE u (c String, label String) ENGINE = MergeTree ORDER BY c",
+          "CREATE TABLE ot (c String, n UInt64) ENGINE = MergeTree ORDER BY c",
+          "CREATE MATERIALIZED VIEW definer TO ot DEFINER = CURRENT_USER SQL SECURITY DEFINER AS SELECT c, count() AS n FROM o GROUP BY c",
+          "CREATE MATERIALIZED VIEW refreshed REFRESH EVERY 1 HOUR TO ot AS SELECT c, count() AS n FROM o GROUP BY c",
+          "CREATE MATERIALIZED VIEW joined TO ot AS SELECT o.c AS c, count() AS n FROM o INNER JOIN u ON o.c = u.c GROUP BY c",
+          "CREATE MATERIALIZED VIEW inner ENGINE = MergeTree ORDER BY c AS WITH x AS (SELECT c FROM o) SELECT c, row_number() OVER (PARTITION BY c) AS n FROM x",
+        ])
+          yield* command(unrelated.client, sql);
+        // A view elsewhere that reads src is a real dependency and blocks.
+        yield* command(
+          unrelated.client,
+          `CREATE MATERIALIZED VIEW reads TO ot AS SELECT extra AS c, count() AS n FROM ${own.name}.src GROUP BY c`,
+        );
+        yield* run(["migrate", "plan"], /Live dependency on src/);
+        yield* command(unrelated.client, "DROP VIEW reads SYNC");
+        // So does a view elsewhere that writes into src.
+        yield* command(
+          unrelated.client,
+          `CREATE MATERIALIZED VIEW writes TO ${own.name}.src AS SELECT id, c AS extra FROM o`,
+        );
+        yield* run(
+          ["migrate", "plan"],
+          new RegExp(
+            "Live dependency from " +
+              unrelated.name +
+              "\\.writes writes into src",
+          ),
+        );
+        yield* command(unrelated.client, "DROP VIEW writes SYNC");
+        const plan = yield* run(["migrate", "plan"]);
+        expect(plan.confirmation).toMatch(/^[0-9a-f]{20}$/);
+        expect(
+          (yield* run(["migrate", "apply", "--confirm", plan.confirmation]))
+            .applied,
+        ).toHaveLength(1);
+        expect(yield* run(["schema", "diff"])).toEqual({ changes: [] });
+      }),
+  );
+});

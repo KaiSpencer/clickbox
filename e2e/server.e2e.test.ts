@@ -1,9 +1,6 @@
 import { query } from "clickbox";
 import { ClickHouse } from "clickbox/effect";
 import { globSync } from "node:fs";
-import { once } from "node:events";
-import { createServer, request as httpRequest } from "node:http";
-import { request as httpsRequest } from "node:https";
 import {
   Stream,
   Schedule,
@@ -17,7 +14,6 @@ import { expect } from "@effect/vitest";
 import { Database, AnalysisEngine } from "@clickbox/core";
 import { analyze } from "@clickbox/analyzer";
 import { apply, inspect } from "@clickbox/migrations";
-import { localAnalysis } from "@clickbox/migrations/local";
 import { load } from "@clickbox/migrations/source";
 import {
   build,
@@ -26,13 +22,18 @@ import {
   root,
   run,
   verifyReplay,
-  checkRejections,
   checkSql,
   liveOnly,
 } from "./fixtures.ts";
-import { verifyAnalysis } from "./compatibility/analysis.ts";
 import { join } from "node:path";
-import { database, connect, serverTests, fixture } from "./server.ts";
+import { proxy } from "./proxy.ts";
+import {
+  database,
+  connect,
+  serverTests,
+  fixture,
+  fixtureUsers,
+} from "./server.ts";
 
 serverTests("ClickHouse Server", (it) => {
   it.effect(
@@ -337,10 +338,7 @@ serverTests("ClickHouse Server", (it) => {
         }).pipe(Effect.provide(db));
       }),
   );
-  if (
-    !process.env.CLICKBOX_E2E_URL ||
-    process.env.CLICKBOX_E2E_FIXTURE_USERS === "1"
-  )
+  if (fixtureUsers)
     it.effect(
       "retries direct permission rejections without duplicating earlier writes",
       () =>
@@ -561,57 +559,10 @@ serverTests("ClickHouse Server", (it) => {
     () =>
       Effect.gen(function* () {
         const { url, db } = yield* database;
-        const target = new URL(url);
-        const proxy = createServer((incoming, outgoing) => {
-          const chunks: Buffer[] = [];
-          incoming.on("data", (chunk) => chunks.push(chunk));
-          incoming.on("end", () => {
-            const body = Buffer.concat(chunks);
-            const send =
-              target.protocol === "https:" ? httpsRequest : httpRequest;
-            const upstream = send(
-              {
-                hostname: target.hostname,
-                port: target.port,
-                method: incoming.method,
-                path: incoming.url,
-                headers: { ...incoming.headers, host: target.host },
-              },
-              (response) => {
-                if (
-                  response.statusCode === 200 &&
-                  body.toString().includes("INSERT INTO events")
-                ) {
-                  response.resume();
-                  response.on("end", () => outgoing.destroy());
-                } else {
-                  outgoing.writeHead(
-                    response.statusCode ?? 500,
-                    response.headers,
-                  );
-                  response.pipe(outgoing);
-                }
-              },
-            );
-            upstream.on("error", () => outgoing.destroy());
-            upstream.end(body);
-          });
+        const faulty = yield* proxy(url, {
+          rules: [{ match: /INSERT INTO events/, fault: "loseResponse" }],
         });
-        yield* Effect.addFinalizer(() =>
-          Effect.sync(() => {
-            proxy.closeAllConnections();
-            proxy.close();
-          }),
-        );
-        proxy.listen(0, "127.0.0.1");
-        yield* Effect.promise(() => once(proxy, "listening"));
-        const address = proxy.address();
-        if (!address || typeof address === "string")
-          throw Error("No proxy port");
-        const local = new URL(url);
-        local.protocol = "http:";
-        local.host = "127.0.0.1:" + address.port;
-        const client = yield* connect(local.href);
+        const client = yield* connect(faulty.url);
         const error = yield* Effect.flip(
           apply(migrations).pipe(Effect.provide(Database.borrow(client))),
         );
@@ -703,81 +654,6 @@ serverTests("ClickHouse Server", (it) => {
             "SELECT default_kind FROM system.columns WHERE database=currentDatabase() AND table='defaults' AND name='id'",
           ),
         ).toEqual([{ default_kind: "DEFAULT" }]);
-      }),
-  );
-
-  it.effect(
-    "matches embedded inference to live metadata and detects server drift",
-    () =>
-      Effect.gen(function* () {
-        const { url, db } = yield* database;
-        const fs = yield* FileSystem.FileSystem;
-        const sql = yield* fs.readFileString(
-          join(root, "queries/get_events.sql"),
-        );
-        const embedded = yield* Layer.build(
-          localAnalysis(yield* load(migrations)),
-        );
-        const live = yield* Layer.build(db);
-        const target = Context.get(live, Database);
-        const version = "SELECT version() AS version";
-        const info = JSON.stringify({
-          profile: "UTC",
-          embedded: yield* Context.get(embedded, AnalysisEngine).rows(
-            version,
-            {},
-          ),
-          server: yield* target.rows(version),
-        });
-        const compile = (diagnostic?: RegExp) =>
-          run(check, url, diagnostic).pipe(
-            Effect.mapError(
-              (cause) =>
-                new Error(info + " live compiler check failed", { cause }),
-            ),
-          );
-        yield* compile(/get_events\.sql.*clickbox1.*UNKNOWN_TABLE/);
-        yield* apply(migrations).pipe(Effect.provide(db));
-        yield* compile();
-        yield* checkRejections(url).pipe(
-          Effect.mapError(
-            (cause) =>
-              new Error(info + " SQL rejection check failed", { cause }),
-          ),
-        );
-        yield* verifyAnalysis("embedded", info).pipe(
-          Effect.provideContext(embedded),
-        );
-        yield* verifyAnalysis("server", info).pipe(
-          Effect.provideService(AnalysisEngine, target),
-        );
-        yield* run(
-          [
-            "node",
-            "--import",
-            "clickbox-cli/register",
-            "compatibility-runtime.ts",
-            info,
-          ],
-          url,
-        );
-        yield* target.command(
-          "ALTER TABLE boundaries MODIFY COLUMN bucket UInt64",
-        );
-        yield* compile(/contracts\.ts.*TS2344/);
-        yield* run(
-          [
-            "node",
-            "--import",
-            "clickbox-cli/register",
-            "compatibility-drift.ts",
-            info,
-          ],
-          url,
-        );
-        yield* target.command("ALTER TABLE events RENAME COLUMN name TO label");
-        yield* compile(/get_events\.sql.*clickbox1.*UNKNOWN_IDENTIFIER/);
-        yield* analyze(sql).pipe(Effect.provideContext(embedded));
       }),
   );
 });

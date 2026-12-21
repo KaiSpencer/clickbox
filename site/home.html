@@ -168,10 +168,10 @@
               <code><em>$</em> npx clickbox migrate generate add_country</code>
               <code
                 >ALTER TABLE events ADD COLUMN country String;<br />Created
-                migrations/20261219222041_add_country/001_migration.sql</code
+                migrations/20261219222041_add_country/migration.sql</code
               >
               <code><em>$</em> npx clickbox migrate check</code>
-              <code>Replayed 2 statements</code>
+              <code>Replayed 2 statements in chDB</code>
               <span class="passed">@icon(circle-check) Passed · exit 0</span>
             </div>
           </div>
@@ -186,7 +186,7 @@
         </div>
       </div>
       <small
-        ><a href="docs/index.html#migrations/generate-and-review-changes"
+        ><a href="docs/index.html#migrations/generate-a-migration"
           >Generate and review migrations ↗</a
         ></small
       >
@@ -208,7 +208,7 @@
       >
     </section>
     <section id="clients">
-      <h2>First class clients</h2>
+      <h2>First-class clients.</h2>
       <p>
         Run the same SQL import with Effect or Promises. Both infer the same
         parameters and result rows.

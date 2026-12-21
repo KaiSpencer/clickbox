@@ -1,6 +1,6 @@
 # Clickbox architecture
 
-[Project spec](project-spec.md) · [Migration design](migrations.md) · [POC 1](poc-1.md)
+[Project spec](project-spec.md) · [Migration design](migration-design.md) · [POC 1](poc-1.md)
 
 **Design direction, pending POC evidence.** Import ordinary ClickHouse SQL, supply an existing client and get typed results. Clickbox adds tooling without owning the application's database connection. No separate generation command, mandatory analysis artifacts or Clickbox-specific SQL syntax.
 
@@ -61,7 +61,7 @@ Setting `CLICKBOX_URL` selects remote analysis and bypasses embedded migration r
 
 **Loading.** TypeScript's virtual module disappears at runtime. The Node preload and build plugin initialize `@clickhouse/wasm-parser` and share the analyzer’s AST checks. The generated module passes SQL and parameter types to `query(sql, fields)`. Bundled applications need neither WASM nor the analyzer. Unbundled imports initialize WASM once per process. They must work before the mapper has ever run, with an empty cache and no credentials. A combined build can type check against embedded chDB or an explicit remote target. Nub discovers the mapper through tsconfig and loads its `./register` export. Plain Node uses `node --import clickbox-cli/register consumer.ts`.
 
-**Execution.** Use `@clickhouse/client` and its raw `exec` stream with `RowBinaryWithNamesAndTypes`. Pass parameter values separately. The runtime reads the header across chunk boundaries. `@clickhouse/rowbinary` compiles and caches column readers and streams batches, carrying incomplete rows across chunks. `query.stream()` yields rows as an async iterable and `db.stream()` exposes the same data as an Effect Stream. `run()` and `db.query()` collect the decoded rows. Check column names and supported types even when there are no rows. Reject incomplete headers and partial rows. RowBinary invokes `@clickhouse/datatype-parser` internally. The mapper and runtime share a recursive [ClickHouse type definition](types.md) and the analyzer validates DESCRIBE results with Effect Schema. Do not retry uncertain writes.
+**Execution.** Use `@clickhouse/client` and its raw `exec` stream with `RowBinaryWithNamesAndTypes`. Pass parameter values separately. The runtime reads the header across chunk boundaries. `@clickhouse/rowbinary` compiles and caches column readers and streams batches, carrying incomplete rows across chunks. `query.stream()` yields rows as an async iterable and `db.stream()` exposes the same data as an Effect Stream. `run()` and `db.query()` collect the decoded rows. Check column names and supported types even when there are no rows. Reject incomplete headers and partial rows. RowBinary invokes `@clickhouse/datatype-parser` internally. The mapper and runtime share a recursive [ClickHouse type definition](../types.md) and the analyzer validates DESCRIBE results with Effect Schema. Do not retry uncertain writes.
 
 **Limit of the guarantee.** Without embedded expected metadata, runtime decoding cannot establish that the deployed database still matches the compiler's assumptions. For example, changing a column from UInt32 to UInt64 can change the returned value from number to bigint even when decoding succeeds. Check queries against the intended schema and settings in CI. Test this drift explicitly. Do not promise automatic detection of every mismatch.
 

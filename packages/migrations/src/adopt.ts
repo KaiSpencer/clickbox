@@ -30,6 +30,13 @@ const metadata = Schema.decodeUnknownEffect(
     }),
   ),
 );
+// The engines the migration runner accepts, plus incremental views.
+const adoptable = [
+  "Memory",
+  "MergeTree",
+  "ReplacingMergeTree",
+  "MaterializedView",
+];
 const reject = (path: string, reason: string) =>
   new InvalidMigration({ path, reason });
 
@@ -68,7 +75,7 @@ const inspect = Effect.fn("Adopt.inspect")(function* (
     );
     if (
       !/^[a-z_]\w*$/i.test(row.name) ||
-      !["Memory", "MergeTree", "MaterializedView"].includes(engine) ||
+      !adoptable.includes(engine) ||
       !row.create_table_query
     ) {
       unsupported.push(row.name + " (" + row.engine + ")");
@@ -125,7 +132,21 @@ const capture = Effect.fn("Adopt.capture")(function* (
   const temp = yield* fs.makeTempDirectoryScoped();
   yield* fs.makeDirectory(path.join(temp, dir));
   yield* fs.writeFileString(path.join(temp, file), sql);
-  const steps = yield* readSteps(temp, [[file]]);
+  // Name the object rather than the temporary baseline when a statement is
+  // outside the supported subset, for example non-default table SETTINGS.
+  const steps = yield* readSteps(temp, [[file]]).pipe(
+    Effect.mapError((error) => {
+      if (!(error instanceof InvalidMigration)) return error;
+      const [path, index = "1"] = error.path.split("#");
+      const object = path === file ? objects[Number(index) - 1] : undefined;
+      return object
+        ? reject(
+            object.name,
+            error.reason + ". Select only supported objects with --table.",
+          )
+        : error;
+    }),
+  );
   const external = yield* externalSteps(root);
   yield* verifyDefinitions(steps, objects, external);
   if (external.length) yield* drift([], root);

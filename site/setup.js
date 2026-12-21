@@ -1,4 +1,4 @@
-const agentPrompt = `Set up Clickbox for this project's ClickHouse queries. Read https://github.com/KaiSpencer/clickbox/blob/main/docs/getting-started.md and inspect the project's package manager, TypeScript configuration, SQL files and migrations first.
+const agentPrompt = `Set up Clickbox for this project's ClickHouse queries. Read https://github.com/KaiSpencer/clickbox/blob/main/docs/getting-started.md and https://github.com/KaiSpencer/clickbox/blob/main/docs/imports.md, then inspect the project's package manager, TypeScript configuration, SQL files and migrations first.
 
 Use Node 24+ and install clickbox-cli as a dev dependency (npm install -D clickbox-cli or the project equivalent). For typed SQL imports, install the matching clickbox runtime and compatible client and compiler versions. Preview npx clickbox init --dry-run before changing the config. Preserve existing settings and migration tooling.
 
