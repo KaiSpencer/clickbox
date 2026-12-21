@@ -7,13 +7,22 @@ export const platform = Layer.merge(NodeFileSystem.layer, NodePath.layer);
 export type Platform = Layer.Success<typeof platform>;
 
 import * as Effect from "effect/Effect";
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import { createInterface } from "node:readline/promises";
 
-export const importConfig = (file: string) =>
-  Effect.tryPromise(() =>
-    import(pathToFileURL(file).href).then((mod): unknown => mod.default),
-  );
+export const importConfig = (file: string, reload = false) =>
+  Effect.tryPromise(() => {
+    const url = pathToFileURL(file);
+    // ECMAScript modules are cached by URL for the life of the process.
+    if (reload)
+      url.searchParams.set(
+        "v",
+        createHash("sha256").update(readFileSync(file)).digest("hex"),
+      );
+    return import(url.href).then((mod): unknown => mod.default);
+  });
 
 export const question = (message: string) =>
   Effect.tryPromise((signal) => {

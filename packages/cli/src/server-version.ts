@@ -1,4 +1,5 @@
 import { Database } from "@clickbox/core";
+import * as Console from "effect/Console";
 import * as Effect from "effect/Effect";
 import range from "../../../compatibility.json" with { type: "json" };
 
@@ -32,7 +33,7 @@ export const checkServer = Effect.gen(function* () {
   Effect.provide(Database.connection(true)),
   Effect.timeout("3 seconds"),
   Effect.catch(() => Effect.succeed(warning(""))),
-  Effect.map((message) => {
-    if (message) console.error("Clickbox: " + message);
-  }),
+  Effect.flatMap((message) =>
+    message ? Console.error("Clickbox: " + message) : Effect.void,
+  ),
 );
