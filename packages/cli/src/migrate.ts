@@ -52,8 +52,8 @@ Schema writes: preview first, then --confirm <token> [--allow-destructive]
 
 clickbox schema diff | push | accept | restore
 clickbox schema pull --external --table <name>
-clickbox backfill create <job> --view <name> --from N --to N --batch-size N
-clickbox backfill plan | status | run | pause | resume | resolve | reverify <job> [--ingestion-paused] [--batches N]
+clickbox backfill create <job> --view <name> --from START --to END [--strategy range|partition] [--batch-size N] [--unit hour|day|month] [--concurrency N]
+clickbox backfill plan | status | run | pause | resume | resolve | reverify <job> [--ingestion-paused] [--batches N] [--concurrency N] [--batch INDEX]
 
 Live commands require CLICKBOX_URL. Only run one writer per target.`;
 
@@ -161,6 +161,10 @@ const execute = Effect.fn("CLI.execute")(function* (
           to: { type: "string" },
           "batch-size": { type: "string" },
           "ingestion-paused": { type: "boolean" },
+          batch: { type: "string" },
+          strategy: { type: "string" },
+          unit: { type: "string" },
+          concurrency: { type: "string" },
           batches: { type: "string" },
           preview: { type: "boolean" },
           "rename-table": { type: "string", multiple: true },
@@ -211,10 +215,19 @@ const execute = Effect.fn("CLI.execute")(function* (
     "schema-accept": [...generation, "confirm"],
     "schema-restore": [...generation, "confirm"],
     "schema-push": [...generation, "confirm"],
-    "backfill-create": ["view", "from", "to", "batch-size"],
+    "backfill-create": [
+      "view",
+      "from",
+      "to",
+      "batch-size",
+      "strategy",
+      "unit",
+      "concurrency",
+    ],
+    "backfill-resolve": ["batch"],
     "backfill-reverify": ["ingestion-paused"],
-    "backfill-run": ["ingestion-paused", "batches"],
-    "backfill-resume": ["ingestion-paused", "batches"],
+    "backfill-run": ["ingestion-paused", "batches", "concurrency"],
+    "backfill-resume": ["ingestion-paused", "batches", "concurrency"],
   };
   for (const flag of Object.keys(values))
     if (
@@ -255,13 +268,22 @@ const execute = Effect.fn("CLI.execute")(function* (
         new Error("Could not resolve migrations. Pass a directory explicitly."),
     }));
   if (action === "backfill-create" && name) {
+    if (!values.from?.trim() || !values.to?.trim())
+      return yield* Effect.fail(new Error("Provide --from and --to bounds."));
+    if (values.strategy === "partition" && values["batch-size"] !== undefined)
+      return yield* Effect.fail(
+        new Error("Omit --batch-size for partition batching."),
+      );
     const data = yield* scaffoldJob(
       root,
       name,
       values.view ?? "",
-      Number(values.from),
-      Number(values.to),
+      values.from,
+      values.to,
       Number(values["batch-size"]),
+      values.strategy,
+      values.concurrency === undefined ? undefined : Number(values.concurrency),
+      values.unit,
     );
     return {
       data,
@@ -371,6 +393,22 @@ const execute = Effect.fn("CLI.execute")(function* (
       action.slice(9),
       !!values["ingestion-paused"],
       values.batches === undefined ? undefined : Number(values.batches),
+      {
+        batch:
+          values.batch === undefined
+            ? undefined
+            : !/^\d+$/.test(values.batch)
+              ? NaN
+              : Number(values.batch),
+        concurrency:
+          values.concurrency === undefined
+            ? undefined
+            : Number(values.concurrency),
+        report:
+          !values.json && process.stderr.isTTY
+            ? (line) => console.error(line)
+            : undefined,
+      },
     ).pipe(
       Effect.provide(
         Database.connection(
@@ -382,23 +420,75 @@ const execute = Effect.fn("CLI.execute")(function* (
         ),
       ),
     );
-    return {
-      data,
-      text:
-        name +
+    const lines = [
+      name +
         " · " +
         data.state +
         " · " +
         data.completed +
         "/" +
         data.total +
-        " batches" +
-        ("reason" in data ? " · " + data.reason : "") +
-        ("pauseRequested" in data ? " · pause requested" : "") +
-        ("sql" in data && "verify" in data
-          ? "\n" + data.sql + "\n" + data.verify
-          : ""),
-    };
+        " batches",
+    ];
+    if ("reason" in data && data.reason) lines[0] += " · " + data.reason;
+    if ("pauseRequested" in data && data.pauseRequested)
+      lines[0] += " · pause requested";
+    if ("batches" in data) {
+      lines[0] += " · concurrency " + data.concurrency;
+      if (data.elapsedMs !== undefined)
+        lines[0] += " · " + Math.ceil(data.elapsedMs / 1000) + "s elapsed";
+      if (data.workMs)
+        lines[0] += " · " + Math.ceil(data.workMs / 1000) + "s worker time";
+      if (data.etaMs)
+        lines[0] += " · ETA ~" + Math.ceil(data.etaMs / 1000) + "s";
+      if (action === "backfill-plan") {
+        const key =
+          data.partition && data.partition !== "Date"
+            ? data.partition + "(" + data.column + ")"
+            : data.column;
+        lines.push(
+          data.source +
+            " → " +
+            data.destination +
+            " · " +
+            data.strategy +
+            " by " +
+            key +
+            " · verify each batch and full range",
+        );
+        lines.push(
+          "Keep ingestion paused through verification. Use one coordinator and an isolated destination.",
+        );
+      }
+      if (data.estimates !== undefined)
+        lines.push(
+          data.estimates
+            ? "Estimated " +
+                data.estimates.rows +
+                " rows · " +
+                data.estimates.bytes +
+                " compressed bytes · " +
+                data.estimates.coverage
+            : "Estimates unavailable",
+        );
+      for (const b of data.batches) {
+        const p = data.estimates?.batches[b.index];
+        lines.push(
+          b.index +
+            "  [" +
+            b.from +
+            ", " +
+            b.to +
+            ")  " +
+            b.phase +
+            (b.attempt ? "  " + b.attempt : "") +
+            (p ? "  ~" + p.rows + " rows · " + p.bytes + " B" : ""),
+        );
+      }
+    }
+    if ("sql" in data && "verify" in data)
+      lines.push(String(data.sql), String(data.verify));
+    return { data, text: lines.join("\n") };
   }
   if (action === "schema-pull") {
     if (!values.external)

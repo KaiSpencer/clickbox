@@ -2,7 +2,7 @@
 
 [Project spec](project-spec.md) · [Migration design](migration-design.md) · [User guide](../backfills.md)
 
-These notes describe the broader design. The CLI currently supports the bounded workflow in the [backfill guide](../backfills.md). Typed partition jobs, estimates, parallel workers, automatic cutovers and ongoing ingestion remain future work.
+These notes describe the broader design. The CLI currently supports the bounded workflow in the [backfill guide](../backfills.md). Version 2 supports bounded calendar partitions, source estimates, independent workers and per-batch checks. Automatic cutovers and ongoing ingestion remain future work.
 
 ## What developers should be able to do
 
@@ -23,18 +23,14 @@ db/
     rebuild_daily_stats/
       backfill.sql
       verify.sql
-      backfill.ts
+      backfill.json
 ```
 
-Keep execution and verification queries in native ClickHouse SQL. An optional typed `backfill.ts` describes execution settings and prerequisites. This example illustrates the planned API for partitioned jobs.
+Keep execution and verification queries in native ClickHouse SQL. JSON describes execution settings and prerequisites. Unversioned jobs retain the original integer planner and journal replay. Version 2 uses the reviewed range and source partition expression to derive a deterministic sequence of half-open intervals. Metadata estimates never decide coverage.
 
-```ts
-export default defineBackfill({
-  requires: "20261218120000_add_daily_stats",
-  strategy: "partition",
-  concurrency: 2,
-})
-```
+For disposable correctness tests, reuse the migrations backfill entry point. Load a job with `readJob`, pass a v2 definition and schema snapshot to `planDefinition`, bind each interval with `params`, and evaluate verification rows with `verified`. Keep production journals and dispatch outside the test adapter. Independently compare fixture results against a fresh rebuild.
+
+Version 2 records insert attempts under `v2/insert/<index>` and checks under `v2/check/<index>` within the job. A matching start and acknowledgement authorizes verification. Only a successful check for every interval and the final whole-range marker can satisfy a gate. Resolve uncertain inserts individually using the executing replica's query log. Neither a successful data check nor an absent log record authorizes replay.
 
 Check `requires` against the project's journal on the selected target before running. If the migration is missing or incomplete, show the prerequisite and block the job. Applying the migration never starts the job. Standalone corrections can omit `requires`.
 
@@ -61,7 +57,7 @@ Start with paused ingestion or a demonstrably isolated range. Later support cont
 | 1. Detect and explain | During migration planning, identify new or changed incremental views, show source, view and destination where known, and explain the historical impact. Include the finding in JSON output. | SQL generation, scanning historical data and executing jobs |
 | 2. Plan and review | Propose native ClickHouse SQL for supported transformations. Show the intended range, destination, ingestion assumptions and verification queries. Explain unsupported cases. | Automatic execution and arbitrary transformation rewrites |
 | 3. Run bounded jobs | Explicitly run reviewed work over a fixed range in batches. Start with one worker, durable progress, status, pause between batches and guarded resume. Verify completed work. | Unattended recovery from ambiguous writes and parallel execution |
-| 4. Operate at scale | Add partition-aware planning, estimates, configurable concurrency and tested strategies for ongoing ingestion. | A universal guarantee of gap-free, exactly-once processing |
+| 4. Operate at scale | Calendar partitions, estimates and bounded concurrency for independent writes. | Ongoing ingestion, cutovers and a universal guarantee of gap-free, exactly-once processing |
 
 **First milestone acceptance test.** Adding a view to an existing source produces a finding that names the affected objects and explains which history may be missing. Changing its aggregation warns about existing results. An unresolved dependency is reported as unknown. Planning issues no writes or historical scans. Applying the generated schema migration starts no backfill.
 
@@ -77,4 +73,4 @@ Start with paused ingestion or a demonstrably isolated range. Later support cont
 
 ## Decisions still open
 
-How should a project prove which rows belong to the backfill while ingestion continues? What evidence should allow an uncertain batch to resume? Resolve these before shipping the corresponding execution features.
+How should a project prove which rows belong to the backfill while ingestion continues? How should a replacement destination catch up before a cutover? Resolve these before shipping continuous ingestion.
