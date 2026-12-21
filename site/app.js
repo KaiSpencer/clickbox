@@ -1,4 +1,5 @@
 import "./fonts.css";
+import "./navigation.css";
 import "./style.css";
 import "./setup.js";
 import "./preload.ts";

@@ -1,0 +1,16 @@
+/* Keep the outgoing page on screen until the new document can replace it.
+   The default cross-fade would briefly superimpose both pages. */
+@view-transition {
+  navigation: auto;
+}
+::view-transition-group(root),
+::view-transition-old(root),
+::view-transition-new(root) {
+  animation: none;
+}
+::view-transition-old(root) {
+  display: none;
+}
+::view-transition-new(root) {
+  mix-blend-mode: normal;
+}

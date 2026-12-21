@@ -1300,6 +1300,19 @@ for (const width of [1280, 375])
         join(site, "dist/hosted/docs/index.html"),
         "utf8",
       );
+      // Inspect the handoff itself. Waiting for document.fonts.ready would
+      // miss a frame with visible icons and blocks but invisible text.
+      await page.addInitScript(() => {
+        window.addEventListener("pagereveal", (event) => {
+          window.reveal = event.viewTransition?.ready.then(() => ({
+            heading: document.querySelector("article:not([hidden]) h1")
+              ?.innerText,
+            fonts: Array.from(document.fonts, (font) =>
+              [font.family, font.status].join(" "),
+            ).sort(),
+          }));
+        });
+      });
       // Pause parsing after the sidebar, as if the remaining HTML were
       // still in flight. The first paint must include the selected guide.
       await page.route(base + "/docs/", (route) =>
@@ -1341,6 +1354,10 @@ for (const width of [1280, 375])
           ),
           "docs painted while only the sidebar was available",
         );
+        assert.deepEqual(await page.evaluate(() => window.reveal), {
+          heading: "Quickstart",
+          fonts: ["Inter loaded", "Plex loaded"],
+        });
         const guide = page.locator("article:not([hidden])");
         assert.equal(
           await guide.getAttribute("id", { timeout: 2000 }),

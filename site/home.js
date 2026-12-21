@@ -3,6 +3,7 @@ import { createSqlEditor } from "./src/services/Editor.ts";
 import { mount } from "./src/mount.ts";
 import { hydrateTabs, Client, clientTabs } from "./src/Tabs.ts";
 import "./fonts.css";
+import "./navigation.css";
 import "./home.css";
 import "./hint.css";
 
