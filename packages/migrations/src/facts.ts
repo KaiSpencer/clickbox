@@ -89,7 +89,8 @@ const applies = (item: Node) =>
 // expands f(*) to one argument for each column, and whether f accepts them can
 // depend on their types. Only count(*) and a plain item in the select list are
 // safe. count(t.*) expands like any other function. With GROUP BY, the select
-// list may not name a column outside the key either.
+// list may not name a column outside the key either. A position such as ORDER
+// BY 2 can point at another column.
 // Not covered: a wildcard that matches no columns yet, next to an aggregate.
 function compared(value: unknown): readonly Node[] {
   if (Array.isArray(value)) return value.flatMap(compared);
@@ -99,7 +100,15 @@ function compared(value: unknown): readonly Node[] {
   if (type === "Subquery" || type === "TableExpression") return [];
   if (type === "SelectQuery") {
     const { select, ...rest } = value;
-    const plain = !value.group_by && !value.group_by_all;
+    const plain =
+      !value.group_by &&
+      !value.group_by_all &&
+      !value.order_by_all &&
+      !value.limit_by_all &&
+      ![
+        ...children(value.order_by).map((item) => node(item.expression)),
+        ...children(value.limit_by),
+      ].some((item) => item.type === "Literal");
     return [
       ...children(select).flatMap((item) =>
         plain && grows(text(item.type)) && !applies(item)
@@ -226,6 +235,13 @@ export function queryReads(query: unknown): Reads {
       if (items.some((item) => grows(text(item.type))))
         for (const item of items)
           roots.add(text(item.alias) || (parts(item).at(-1) ?? ""));
+      // In a join, t.a is called a in the result only while no other source has
+      // an a. An alias fixes the name.
+      if (children(current.tables).length > 1)
+        for (const item of items)
+          if (!item.alias)
+            for (const name of identifiers(item))
+              roots.add(name.split(".").at(-1)!);
       walk(Object.values(rest), inner);
       return;
     }
