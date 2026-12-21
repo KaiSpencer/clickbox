@@ -1,9 +1,12 @@
 import { Effect } from "effect";
 import { expect } from "@effect/vitest";
 import { join } from "node:path";
-import { serverTests, fixture } from "./server.ts";
+import { serverTests, fixtureWith } from "./server.ts";
 
 serverTests("Backfills", (it) => {
+  // Concurrent suites append to the shared journal. These tests need stable
+  // visibility and one deliberately mutates its own acknowledgement.
+  const fixture = fixtureWith({ privateJournal: true });
   const backfillFixture = Effect.gen(function* () {
     const f = yield* fixture;
     const { command, file, addMigration, fs, dir } = f;
@@ -71,14 +74,18 @@ serverTests("Backfills", (it) => {
     "one resume clears overlapping pause requests without masking the next pause",
     () =>
       Effect.gen(function* () {
-        const { exec, command } = yield* backfillFixture;
+        const { exec, command, backfills } = yield* backfillFixture;
         yield* exec(["migrate", "apply"]);
         yield* exec(["backfill", "pause", "copy"]);
         // Reproduce two callers that both read the journal before either appended.
         yield* command(
-          "INSERT INTO clickbox.backfills (project, database_name, path, digest, attempt, phase) " +
+          "INSERT INTO " +
+            backfills +
+            " (project, database_name, path, digest, attempt, phase) " +
             "SELECT project, database_name, path, digest, toString(generateUUIDv4()), phase " +
-            "FROM clickbox.backfills WHERE database_name=currentDatabase() AND path='copy.pause'",
+            "FROM " +
+            backfills +
+            " WHERE database_name=currentDatabase() AND path='copy.pause'",
         );
         yield* exec([
           "backfill",
@@ -221,7 +228,7 @@ serverTests("Backfills", (it) => {
     "does not repeat a committed batch with a lost acknowledgement",
     () =>
       Effect.gen(function* () {
-        const { exec, command, rows } = yield* backfillFixture;
+        const { exec, command, rows, backfills } = yield* backfillFixture;
         yield* exec(["migrate", "apply"]);
         yield* exec([
           "backfill",
@@ -232,10 +239,14 @@ serverTests("Backfills", (it) => {
           "1",
         ]);
         const [attempt] = (yield* rows(
-          "SELECT toString(attempt) AS id FROM clickbox.backfills WHERE database_name=currentDatabase() LIMIT 1",
+          "SELECT toString(attempt) AS id FROM " +
+            backfills +
+            " WHERE database_name=currentDatabase() LIMIT 1",
         )) as { id: string }[];
         yield* command(
-          "ALTER TABLE clickbox.backfills DELETE WHERE attempt='" +
+          "ALTER TABLE " +
+            backfills +
+            " DELETE WHERE attempt='" +
             attempt!.id +
             "' AND phase='succeeded' SETTINGS mutations_sync=1",
         );
