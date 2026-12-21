@@ -23,13 +23,24 @@ function lifetime(stack: AsyncDisposableStack) {
   return { close, [Symbol.asyncDispose]: close };
 }
 
-/** Owns one disposable local ClickHouse instance. Never uses CLICKBOX_URL. */
-export async function createTestServer() {
+export type ServerOptions = { url: string | URL };
+
+/** Only a no-argument call provisions Docker. Never reads CLICKBOX_URL. */
+export async function createTestServer(options?: ServerOptions) {
   await using setup = new AsyncDisposableStack();
-  const container = await startContainer();
-  setup.defer(container.close);
-  const connection = { url: container.url, password: container.password };
-  const admin = createClient(connection);
+  let base: URL;
+  if (options === undefined) {
+    const container = await startContainer();
+    setup.defer(container.close);
+    base = new URL(container.url);
+    base.username = "default";
+    base.password = container.password;
+  } else {
+    base = new URL(options.url);
+    if (!["http:", "https:"].includes(base.protocol))
+      throw Error("Expected a ClickHouse HTTP(S) URL");
+  }
+  const admin = createClient({ url: base.href });
   setup.defer(() => admin.close());
   const databases = new Set<() => Promise<void>>();
   setup.defer(async () => {
@@ -42,7 +53,12 @@ export async function createTestServer() {
     async database(options: DatabaseOptions = {}) {
       if (owner.disposed) throw Error("Test server closed");
       await using cleanup = new AsyncDisposableStack();
-      const name = "cb_" + randomUUID().replaceAll("-", "");
+      // Include UTC creation time so interrupted local suites can identify stale databases.
+      const name =
+        "cb_" +
+        new Date().toISOString().replace(/\D/g, "").slice(0, 14) +
+        "_" +
+        randomUUID().replaceAll("-", "").slice(0, 20);
       async function create(database: string) {
         await admin.command({ query: "CREATE DATABASE " + database });
         cleanup.defer(async () => {
@@ -52,11 +68,9 @@ export async function createTestServer() {
         });
       }
       await create(name);
-      const client = createClient({
-        ...connection,
-        database: name,
-        clickhouse_settings: { async_insert: 0, wait_end_of_query: 1 },
-      });
+      const target = new URL(base);
+      target.pathname = "/" + name;
+      const client = createClient({ url: target.href });
       cleanup.defer(() => client.close());
       async function seed(statements: readonly Sql[], signal?: AbortSignal) {
         for (const source of statements) {
@@ -65,7 +79,11 @@ export async function createTestServer() {
               ? source
               : await readFile(source, { encoding: "utf8", signal });
           try {
-            await client.command({ query, abort_signal: signal });
+            await client.command({
+              query,
+              abort_signal: signal,
+              clickhouse_settings: { async_insert: 0, wait_end_of_query: 1 },
+            });
           } catch (cause) {
             throw Error(
               "Failed to execute " +
@@ -83,9 +101,6 @@ export async function createTestServer() {
       else {
         const journal = name + "_journal";
         await create(journal);
-        const target = new URL("/" + name, connection.url);
-        target.username = "default";
-        target.password = connection.password;
         managed = await project(
           options.migrations ?? "migrations",
           target.href,
@@ -110,6 +125,7 @@ export async function createTestServer() {
       return {
         ...resource,
         name,
+        url: target.href,
         client,
         seed,
         async migrate(through?: string, signal?: AbortSignal) {

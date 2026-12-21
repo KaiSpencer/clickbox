@@ -195,6 +195,19 @@ it("isolates standalone view definitions and reports changed fields", async () =
     /fixture/,
   );
   await proposed.close();
+  // Borrow the already running server, preserving client settings and the original DB.
+  const url = new URL(previous.url);
+  url.searchParams.set("request_timeout", "32100");
+  await using borrowed = await createTestServer({ url });
+  const child = await borrowed.database({ schema: [events] });
+  expect(new URL(child.url).search).toBe(url.search);
+  expect(new URL(child.url).pathname).toBe("/" + child.name);
+  expect(url.pathname).toBe("/" + previous.name);
+  expect(
+    await child.query(query("SELECT currentDatabase() AS db", {}), {}),
+  ).toEqual([{ db: child.name }]);
+  await borrowed.close();
+  await expect(borrowed.database({ schema: [] })).rejects.toThrow(/closed/);
   const databases = await previous.query(
     query("SELECT name FROM system.databases WHERE startsWith(name,'cb_')", {}),
     {},

@@ -1,7 +1,11 @@
 import { inspect } from "node:util";
 
 type Row = Readonly<Record<string, unknown>>;
-export type ComparisonOptions = { ordered?: boolean; key?: readonly string[] };
+export type ComparisonOptions = {
+  ordered?: boolean;
+  key?: readonly string[];
+  tieKey?: string;
+};
 
 // Type tags keep bigint, non-finite floats, byte arrays and decimal text
 // distinct. Object property order is irrelevant, array order is significant.
@@ -14,6 +18,14 @@ function encode(value: unknown): string {
     return JSON.stringify(value);
   if (value instanceof Uint8Array)
     return "bytes:" + Buffer.from(value).toString("hex");
+  if (value instanceof Map)
+    return (
+      "map[" +
+      Array.from(value, (entry) => encode(entry))
+        .sort()
+        .join(",") +
+      "]"
+    );
   if (Array.isArray(value)) return "[" + value.map(encode).join(",") + "]";
   if (
     typeof value === "object" &&
@@ -36,7 +48,9 @@ export function compareResults(
   expected: readonly Row[],
   options: ComparisonOptions = {},
 ) {
-  const { key = [], ordered = false } = options;
+  const { key = [], ordered = false, tieKey } = options;
+  if (tieKey !== undefined && (ordered || key.length))
+    throw Error("Use tieKey alone");
   if (ordered && key.length) throw Error("Choose ordered or keyed comparison");
   function identity(row: Row) {
     return Object.fromEntries(
@@ -60,8 +74,23 @@ export function compareResults(
     keys(expected);
   }
   const keyed = key.length > 0 && !duplicates.size;
-  const index = (row: Row, i: number) =>
-    ordered ? String(i) : encode(keyed ? identity(row) : row);
+  // Each contiguous tie group is a separate multiset, even when a key
+  // appears again later. Include its start position to detect reordered groups.
+  function indexer() {
+    let start = 0,
+      previous: string | undefined;
+    return (row: Row, i: number) => {
+      if (tieKey === undefined)
+        return ordered ? String(i) : encode(keyed ? identity(row) : row);
+      if (!Object.hasOwn(row, tieKey)) throw Error("Missing tie key " + tieKey);
+      const current = encode(row[tieKey]);
+      if (current !== previous) start = i;
+      previous = current;
+      return start + ":" + encode(row);
+    };
+  }
+  const index = indexer(),
+    lookup = indexer();
   const pending = new Map<string, Row[]>();
   expected.forEach((row, i) => {
     const id = index(row, i);
@@ -77,7 +106,7 @@ export function compareResults(
     actual: unknown;
   }[] = [];
   actual.forEach((row, i) => {
-    const other = pending.get(index(row, i))?.pop();
+    const other = pending.get(lookup(row, i))?.pop();
     if (!other) {
       unexpected.push(row);
       return;

@@ -8,7 +8,8 @@ import { apply, Migrator } from "@clickbox/migrations";
 import { backfillTable, JournalName } from "@clickbox/migrations/journal";
 import { createMigration } from "@clickbox/migrations/source";
 import { cli, run } from "./fixtures.ts";
-import { databaseName, serverUrl, userName } from "./setup.ts";
+import { TestServer } from "clickbox/testing/effect";
+import { serverUrl, userName } from "./setup.ts";
 import { basename, dirname, join } from "node:path";
 
 export const connect = (url: string) =>
@@ -28,25 +29,10 @@ export const fixtureUsers =
 export const createUsers =
   !process.env.CLICKBOX_E2E_URL ||
   process.env.CLICKBOX_E2E_CREATE_USERS === "1";
+export const testServer = TestServer.layer({ url: baseUrl() });
 export const database = Effect.gen(function* () {
-  const base = new URL(baseUrl());
-  const admin = yield* connect(base.href);
-  const name = databaseName();
-  yield* Effect.acquireRelease(
-    Effect.tryPromise(() =>
-      admin.command({ query: "CREATE DATABASE " + name }),
-    ),
-    () =>
-      Effect.promise(() =>
-        admin.command({ query: "DROP DATABASE " + name + " SYNC" }),
-      ),
-  );
-  // Keep connection settings from the base URL, such as Cloud test options.
-  const target = new URL(base);
-  target.pathname = "/" + name;
-  const url = target.href;
-  const client = yield* connect(url);
-  return { client, url, name, db: Database.borrow(client) };
+  const target = yield* (yield* TestServer).database({ schema: [] });
+  return { ...target, db: Database.borrow(target.client) };
 });
 
 // Since 26.12 the server reports the missing INSERT privilege at table
@@ -100,7 +86,7 @@ export const role = Effect.fn("Fixture.role")(function* (
 });
 
 export const serverTests = layer(
-  Layer.mergeAll(Migrator.layer, NodeServices.layer),
+  Layer.mergeAll(Migrator.layer, NodeServices.layer, testServer),
   { excludeTestServices: true },
 );
 
