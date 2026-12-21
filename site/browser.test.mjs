@@ -464,6 +464,9 @@ test("Reset asks before it discards changes", async () => {
 
 test("typing in the schema and pressing one button generates its migration", async () => {
   const page = await playground(desktop, "?demo=migrations");
+  const button = () => page.locator("#generate").boundingBox();
+  const placed = await button();
+  assert.ok(placed.y + placed.height <= 720, "the button needs no scrolling");
   // It opens on an example, so the first click already shows a migration.
   assert.equal(await read(page, "#schemaEditor .cm-changed"), "region String");
   assert.deepEqual(await terminal(page), [
@@ -488,6 +491,8 @@ test("typing in the schema and pressing one button generates its migration", asy
     await page.textContent("#migrationSql"),
     "ALTER TABLE events ADD COLUMN region String;",
   );
+  // Output fills the terminal without moving the button.
+  assert.deepEqual(await button(), placed);
   // Typing clears the old run. The next one uses the new text.
   await edit(
     page,

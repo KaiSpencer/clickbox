@@ -1103,32 +1103,40 @@
     background: #fff7cb;
     border-color: #ecd97c;
   }
+  /* A fixed height keeps the button still while the terminal fills up. */
   .generate {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) auto minmax(0, 1.25fr);
-    gap: 14px;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.25fr);
+    height: 440px;
   }
-  .generate .panes {
-    grid-template-columns: minmax(0, 1fr);
-    grid-template-rows: 1fr auto;
-  }
-  .generate .panes > div + div {
-    border-left: 0;
-    border-top: 1px solid #43453e;
+  .generate > div {
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
   }
   .generate h3 span {
     min-width: 0;
     overflow-wrap: anywhere;
   }
-  #generate {
-    align-self: start;
-    margin-top: 72px;
+  .generate :is(#schemaEditor, #cli) {
+    flex: 1;
+    min-height: 0;
+    overflow: auto;
+  }
+  #migrationFile {
+    flex-shrink: 0;
+    max-height: 60%;
+    overflow: auto;
+    border-top: 1px solid #43453e;
+  }
+  .generateBar {
+    display: flex;
+    justify-content: flex-end;
+    padding: 12px 18px;
+    background: #292b28;
+    border-top: 1px solid #45463e;
   }
   #generate svg {
     color: inherit;
-  }
-  #schemaEditor .cm-editor {
-    min-height: 262px;
   }
   .cm-changed {
     background: #594f2e;
@@ -1143,7 +1151,6 @@
     display: grid;
     align-content: start;
     gap: 8px;
-    min-height: 128px;
     padding: 16px 18px;
     font: 12.5px/1.7 Plex;
     white-space: pre-wrap;
@@ -1187,17 +1194,17 @@
   @media (max-width: 900px) {
     .generate {
       grid-template-columns: minmax(0, 1fr);
+      height: auto;
     }
     #generate {
-      align-self: auto;
+      flex: 1;
       justify-content: center;
-      margin: 0;
     }
     #generate svg {
       transform: rotate(90deg);
     }
-    #schemaEditor .cm-editor {
-      min-height: 0;
+    #cli {
+      min-height: 128px;
     }
   }
   @media (max-width: 760px), (pointer: coarse) {

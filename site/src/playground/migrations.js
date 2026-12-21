@@ -15,6 +15,12 @@ export function migrations({ $, send, paint }) {
   let typed = false,
     run = 0;
   const buttons = [...$("changes").querySelectorAll("button")];
+  // Keep the latest output in view, as a terminal does.
+  function print(...lines) {
+    const terminal = $("cli");
+    terminal.append(...lines);
+    terminal.scrollTop = terminal.scrollHeight;
+  }
   const text = () => editor.state.doc.toString();
   function node(tag, className, ...children) {
     const n = document.createElement(tag);
@@ -76,7 +82,7 @@ export function migrations({ $, send, paint }) {
     if (!flags.length) $("cli").replaceChildren();
     $("cli").querySelector(".next")?.remove();
     const line = prompt(flags, "busy");
-    $("cli").append(line);
+    print(line);
     await plan(flags, [], line);
   }
   // `renames` holds the answers given during this command.
@@ -109,9 +115,9 @@ export function migrations({ $, send, paint }) {
     );
 
     function finish(result) {
-      $("cli").append(node("p", "", result.error ?? result.text));
+      print(node("p", "", result.error ?? result.text));
       if (result.next?.length)
-        $("cli").append(
+        print(
           node(
             "div",
             "next",
@@ -127,10 +133,7 @@ export function migrations({ $, send, paint }) {
       $("migrationPath").textContent = result.path;
       paint("migrationSql", result.sql.trimEnd());
       $("migrationFile").hidden = false;
-      $("cli").append(
-        node("p", "command", "$ " + check),
-        node("p", "", result.checked),
-      );
+      print(node("p", "command", "$ " + check), node("p", "", result.checked));
     }
   }
   // Type an answer as in the CLI, or pick one of its suggestions.
@@ -161,7 +164,7 @@ export function migrations({ $, send, paint }) {
         event.preventDefault();
         answer(input.value.trim());
       };
-      $("cli").append(line, choices);
+      print(line, choices);
       // Focusing would open the keyboard over the terminal on a phone.
       if (matchMedia("(hover: hover)").matches)
         input.focus({ preventScroll: true });

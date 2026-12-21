@@ -105,8 +105,7 @@ type Row = { id: bigint; label: string; workspace_id: bigint; }</pre>
           ><button data-change="drop-name">Drop a column</button
           ><button data-change="widen-duration">Widen a column</button>
         </div>
-        <div class="generate">
-          <div class="panes">
+        <div class="panes generate">
             <div>
               <h3>
                 ${icon("file-code")} <span id="schemaPath"></span>
@@ -115,19 +114,18 @@ type Row = { id: bigint; label: string; workspace_id: bigint; }</pre>
                 </button>
               </h3>
               <div id="schemaEditor"></div>
+              <div class="generateBar">
+                <button class="primary" id="generate">
+                  Generate migration ${icon("arrow-right")}
+                </button>
+              </div>
             </div>
-          </div>
-          <button class="primary" id="generate">
-            Generate migration ${icon("arrow-right")}
-          </button>
-          <div class="panes">
             <div>
               <h3>
                 ${icon("square-terminal")} Terminal
                 <small>CLI simulation</small>
               </h3>
-              <div id="cli" role="log" aria-label="Terminal"></div>
-            </div>
+              <div id="cli" role="log" aria-label="Terminal" tabindex="0"></div>
             <div id="migrationFile" hidden>
               <h3>${icon("file-code")} <span id="migrationPath"></span></h3>
               <pre id="migrationSql"></pre>
