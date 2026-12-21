@@ -1291,7 +1291,64 @@ test("query columns stay readable without horizontal scrolling", async () => {
 
 for (const width of [1280, 375])
   test(
-    `Get started shows Quickstart before the docs bundle arrives at ${width}px`,
+    `Get started keeps home visible until Quickstart replaces it in place at ${width}px`,
+    { skip },
+    async () => {
+      const context = await newContext({ viewport: { width, height: 800 } });
+      const page = await context.newPage();
+      const release = hold(context, "/docs/");
+      try {
+        await page.goto(base);
+        const home = await page.locator("#home").elementHandle();
+        const request = page.waitForRequest(base + "/docs/");
+        await page
+          .getByRole("link", { name: "Get started", exact: true })
+          .click({ noWaitAfter: true });
+        assert.equal((await request).resourceType(), "fetch");
+        assert.ok(await home.isVisible());
+        release();
+        await page.waitForURL(base + "/docs/#getting-started");
+        assert.equal(await home.evaluate((node) => node.isConnected), false);
+        const guide = page.locator("article:not([hidden])");
+        assert.equal(
+          await guide.getAttribute("id", { timeout: 2000 }),
+          "getting-started",
+        );
+        assert.equal(
+          await page.getAttribute("nav .active", "href"),
+          "#getting-started",
+        );
+        assert.ok((await page.locator("section a").count()) > 0);
+        assert.equal(await guide.locator("h1").innerText(), "Quickstart");
+        assert.ok(
+          await page.evaluate(
+            () =>
+              document.fonts.check("15px Inter") &&
+              document.fonts.check("14px Plex"),
+          ),
+        );
+        assert.equal(await page.evaluate(() => scrollY), 0);
+        if (width < 760) await page.click("#menu");
+        await page.click('nav a[href="#imports"]');
+        await page.waitForSelector("article#imports:not([hidden])");
+        await page.goBack();
+        await page.waitForSelector("article#getting-started:not([hidden])");
+        await page.goBack();
+        assert.ok(await home.isVisible());
+        await page.goForward();
+        await page.waitForSelector("article#getting-started:not([hidden])");
+        await page.click("#search");
+        await page.waitForSelector("dialog[open] input");
+      } finally {
+        release();
+        await context.close();
+      }
+    },
+  );
+
+for (const width of [1280, 375])
+  test(
+    `Direct links show Quickstart before the docs bundle arrives at ${width}px`,
     { skip },
     async () => {
       const context = await newContext({ viewport: { width, height: 800 } });
@@ -1300,19 +1357,6 @@ for (const width of [1280, 375])
         join(site, "dist/hosted/docs/index.html"),
         "utf8",
       );
-      // Inspect the handoff itself. Waiting for document.fonts.ready would
-      // miss a frame with visible icons and blocks but invisible text.
-      await page.addInitScript(() => {
-        window.addEventListener("pagereveal", (event) => {
-          window.reveal = event.viewTransition?.ready.then(() => ({
-            heading: document.querySelector("article:not([hidden]) h1")
-              ?.innerText,
-            fonts: Array.from(document.fonts, (font) =>
-              [font.family, font.status].join(" "),
-            ).sort(),
-          }));
-        });
-      });
       // Pause parsing after the sidebar, as if the remaining HTML were
       // still in flight. The first paint must include the selected guide.
       await page.route(base + "/docs/", (route) =>
@@ -1336,11 +1380,7 @@ for (const width of [1280, 375])
         html.match(/<script type="module"[^>]*src="([^"]+)"/)[1],
       );
       try {
-        await page.goto(base);
-        await page
-          .getByRole("link", { name: "Get started", exact: true })
-          .click({ noWaitAfter: true });
-        await page.waitForURL(base + "/docs/#getting-started", {
+        await page.goto(base + "/docs/#getting-started", {
           waitUntil: "commit",
         });
         await page.waitForFunction(
@@ -1354,10 +1394,6 @@ for (const width of [1280, 375])
           ),
           "docs painted while only the sidebar was available",
         );
-        assert.deepEqual(await page.evaluate(() => window.reveal), {
-          heading: "Quickstart",
-          fonts: ["Inter loaded", "Plex loaded"],
-        });
         const guide = page.locator("article:not([hidden])");
         assert.equal(
           await guide.getAttribute("id", { timeout: 2000 }),

@@ -1,9 +1,11 @@
-// Runs inline after the guide markup, before deferred modules load.
-(() => {
+// Also inlined in standalone docs before deferred modules load.
+export function startGuide() {
+  const root = document.getElementById("docs");
   const $ = (q) => document.querySelector(q),
     all = (q) => [...document.querySelectorAll(q)];
   const articles = all("article");
   function route() {
+    if (!root.isConnected) return;
     const hash = location.hash.slice(1);
     const [id, slug] = hash.split("/");
     // A section can move to another page. Old links still find its heading.
@@ -43,6 +45,7 @@
     mark();
   }
   function mark() {
+    if (!root.isConnected) return;
     const links = all("section a");
     const current =
       links
@@ -57,4 +60,5 @@
   window.addEventListener("hashchange", route);
   window.addEventListener("scroll", mark);
   route();
-})();
+  return route;
+}

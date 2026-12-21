@@ -1,3 +1,4 @@
+import { startGuide } from "../../docs-route.js";
 import { asset } from "./assets.ts";
 import { marked, type Tokens, type Renderer } from "marked";
 import hljs from "highlight.js";
@@ -149,11 +150,11 @@ if (broken.length)
   );
 // Apply a saved or system dark theme before the first paint.
 export const docs = `<body><script>try{if((localStorage.getItem("theme")||(matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light"))==="dark")document.body.classList.add("dark")}catch{}</script>
-<div class="layout"><aside><div class="brand"><a href="../index.html"><span>${icon("box")}</span>Clickbox</a><a class="version" href="${repo}/blob/main/packages/clickbox/CHANGELOG.md" title="Changelog">v${version}</a><button id="theme" aria-label="Toggle theme">${icon("sun-moon")}</button><button id="menu" aria-label="Toggle navigation">${icon("menu")}</button></div>
+<div id="docs"><div class="layout"><aside><div class="brand"><a href="../index.html"><span>${icon("box")}</span>Clickbox</a><a class="version" href="${repo}/blob/main/packages/clickbox/CHANGELOG.md" title="Changelog">v${version}</a><button id="theme" aria-label="Toggle theme">${icon("sun-moon")}</button><button id="menu" aria-label="Toggle navigation">${icon("menu")}</button></div>
 <button id="search">${icon("search")} Search docs <kbd>⌘ K</kbd></button>
 <nav>${nav}</nav></aside>
 <main>${articles}</main><section></section></div>
-<dialog></dialog>
-<script>${read("docs-route.js")}</script>
+<dialog></dialog></div>
+<script>(${startGuide.toString()})();</script>
 <span hidden id="docs-ready"></span>
 `;

@@ -3,11 +3,14 @@ import { createSqlEditor } from "./src/services/Editor.ts";
 import { mount } from "./src/mount.ts";
 import { hydrateTabs, Client, clientTabs } from "./src/Tabs.ts";
 import "./fonts.css";
-import "./navigation.css";
+import { enableDocs } from "./navigation.js";
 import "./home.css";
 import "./hint.css";
 
-import "./setup.js";
+import { setup } from "./setup.js";
+const home = document.getElementById("home");
+setup(home);
+enableDocs(home);
 
 import "./preload.ts";
 import { connect } from "./src/services/Worker.ts";
@@ -15,7 +18,7 @@ connect();
 const { frames, clients } = JSON.parse(
   document.getElementById("frames").textContent,
 );
-const $ = (s) => document.querySelector(s);
+const $ = (s) => home.querySelector(s);
 function player(target, titles, render, label) {
   const frame = target.closest(".frame");
   const controls = document.createElement("div");

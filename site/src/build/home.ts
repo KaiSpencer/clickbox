@@ -1,5 +1,5 @@
 import { icon, repo, installActions } from "./content.ts";
-export const home = (logo: string, tabs: string) => `<body>
+export const home = (logo: string, tabs: string) => `<body><div id="home">
   <nav>
     <a href="#top" class="brand">${icon("box")} Clickbox</a>
     <a href="/docs/">Docs</a><a href="/playground/">Playground</a
@@ -209,5 +209,5 @@ export const home = (logo: string, tabs: string) => `<body>
       >Check your first query ${icon("arrow-right")}</a
     ><a href="${repo}">GitHub ↗</a>
   </footer>
-  <div id="type-tip" role="tooltip" hidden></div>
+  <div id="type-tip" role="tooltip" hidden></div></div>
 `;
