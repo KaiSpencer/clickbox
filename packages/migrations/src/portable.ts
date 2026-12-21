@@ -6,7 +6,14 @@ import * as Effect from "effect/Effect";
 const shared = /^Shared(\w*MergeTree)$/;
 const keeper = ["'/clickhouse/tables/{uuid}/{shard}'", "'{replica}'"];
 
-// system.tables qualifies the object, the TO target and the FROM source.
+// Words that end the list of tables after FROM.
+const afterTables = new Set(
+  "SELECT WHERE PREWHERE ON USING ARRAY GROUP ORDER HAVING QUALIFY WINDOW LIMIT OFFSET SETTINGS UNION INTERSECT EXCEPT FORMAT".split(
+    " ",
+  ),
+);
+
+// system.tables qualifies the object, the TO target and every table read.
 // Only remove local qualifiers in these positions. Leave literals untouched.
 // Rename the engine column only when its DDL was normalised as well.
 export const portable = Effect.fn("Adopt.portable")(function* (
@@ -21,14 +28,28 @@ export const portable = Effect.fn("Adopt.portable")(function* (
   let local = engine;
   let depth = 0;
   let table = false;
+  const names = new Set([database, "`" + database + "`"]);
+  // IN (name.column) is a column if an alias or table shares the name.
+  const ambiguous = tokens.some(
+    (t, i) => names.has(t.text) && tokens[i + 1]?.text !== ".",
+  );
+  // Parenthesis depths whose FROM list is still open.
+  const lists = new Set<number>();
   for (const [i, t] of tokens.entries()) {
     if (i === 1)
       table =
         tokens[0]!.text.toUpperCase() === "CREATE" &&
         t.word &&
         t.text.toUpperCase() === "TABLE";
+    if (t.text === ")") lists.delete(depth--);
     if (t.text === "(") depth++;
-    if (t.text === ")") depth--;
+    const word = t.word ? t.text.toUpperCase() : "";
+    const previous = tokens[i - 1]?.word
+      ? tokens[i - 1]!.text.toUpperCase()
+      : "";
+    if (word === "FROM") lists.add(depth);
+    else if (afterTables.has(word) && tokens[i - 1]?.text !== ".")
+      lists.delete(depth);
     // A table or database may itself be named engine. The clause has "=".
     if (
       table &&
@@ -61,19 +82,21 @@ export const portable = Effect.fn("Adopt.portable")(function* (
       }
       continue;
     }
+    // Older servers write IN (name.table), newer ones leave it unqualified.
+    const set =
+      !ambiguous &&
+      (word === "IN" ||
+        (t.text === "(" && previous === "IN" && tokens[i + 4]?.text === ")"));
     if (
-      !t.word ||
-      !["TABLE", "VIEW", "TO", "FROM"].includes(t.text.toUpperCase())
+      !set &&
+      !["TABLE", "VIEW", "TO", "FROM"].includes(word) &&
+      !(word === "JOIN" && previous !== "ARRAY") &&
+      !(t.text === "," && lists.has(depth))
     )
       continue;
     const qualifier = tokens[i + 1],
       dot = tokens[i + 2];
-    if (
-      !qualifier ||
-      dot?.text !== "." ||
-      ![database, "`" + database + "`"].includes(qualifier.text)
-    )
-      continue;
+    if (!qualifier || dot?.text !== "." || !names.has(qualifier.text)) continue;
     result += bytes.toString("utf8", start, qualifier.begin);
     start = dot.end;
   }
