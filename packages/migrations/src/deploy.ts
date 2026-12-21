@@ -2,6 +2,7 @@ import { insertOutcome } from "./attempt.ts";
 import { parseSql } from "@clickbox/core/parser";
 import * as Schema from "effect/Schema";
 import { Database } from "@clickbox/core";
+import * as Console from "effect/Console";
 import * as Effect from "effect/Effect";
 import {
   drift,
@@ -9,7 +10,8 @@ import {
   fault,
   hash,
   inspectSchema,
-  reconstruct,
+  openReplay,
+  expectedFrom,
   differences,
 } from "./schema.ts";
 import { classify } from "./model.ts";
@@ -108,7 +110,7 @@ export const awaitRewrite = Effect.fn("Migration.awaitRewrite")(function* (
   attempt: string,
   interval = 5000,
 ) {
-  console.error(
+  yield* Console.error(
     "Connection lost during the rewrite of " +
       table +
       "." +
@@ -388,7 +390,17 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
     !pending.some((s) => s.kind === "renameColumn")
   )
     return undefined;
-  const { changes, expected } = yield* drift(applied, root, [], events);
+  // One engine replays the applied history, then continues with the pending
+  // statements. It closes before any of them reaches the target.
+  const replay = yield* openReplay(root);
+  const current = yield* expectedFrom(replay, applied);
+  const { changes, expected } = yield* drift(
+    applied,
+    root,
+    [],
+    events,
+    current,
+  );
   if (changes.length)
     return yield* fault(
       [...new Set(changes.map((c) => c.name))].join(", "),
@@ -440,12 +452,14 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
       names.add(step.to);
     }
   }
-  if (pending.length) yield* reconstruct(steps, undefined, root);
+  const proposed = pending.length
+    ? yield* expectedFrom(replay, steps)
+    : current;
   yield* liveDependencies(pending, expected);
-  if (!risky.length) return undefined;
-  const target = yield* deploymentIdentity(project, expected);
   // Each statement checks its table against the identity approved here.
   const identities = new Map<string, string>();
+  if (!risky.length) return { token: undefined, identities, proposed };
+  const target = yield* deploymentIdentity(project, expected);
   for (const row of target.objects)
     if (
       Schema.is(Schema.Struct({ name: Schema.String, uuid: Schema.String }))(
@@ -456,8 +470,9 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
   return {
     token: approval(project ?? "legacy", pending, hash([target, expected])),
     identities,
+    proposed,
   };
-});
+}, Effect.scoped);
 
 export const compareLive = Effect.fn("Schema.compareLive")(function* (
   root: string,
@@ -540,8 +555,9 @@ export const resolveAttempt = Effect.fn("Migration.resolve")(function* (
     yield* journal.append(resolved);
     return { path, attempt };
   }
-  const before = yield* reconstruct(steps.slice(0, index), undefined, root);
-  const after = yield* reconstruct(steps.slice(0, index + 1), undefined, root);
+  const replay = yield* openReplay(root);
+  const before = yield* replay.at(steps.slice(0, index));
+  const after = yield* replay.at(steps.slice(0, index + 1));
   const names = new Set([...before, ...after].map((t) => t.name));
   if (
     !differences(before, after).length ||
@@ -558,4 +574,4 @@ export const resolveAttempt = Effect.fn("Migration.resolve")(function* (
       : {}),
   });
   return { path, attempt };
-});
+}, Effect.scoped);

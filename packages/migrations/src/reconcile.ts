@@ -10,7 +10,8 @@ import {
   fault,
   hash,
   inspectSchema,
-  reconstruct,
+  openReplay,
+  expectedFrom,
   type Snapshot,
 } from "./schema.ts";
 import { load, projectId, createMigration } from "./source.ts";
@@ -114,11 +115,13 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
       root,
       "Finish or set aside pending migrations before reconciliation.",
     );
+  const replay = yield* openReplay(root);
   const { expected, actual, replacements } = yield* drift(
     steps,
     root,
     [],
     events,
+    yield* expectedFrom(replay, steps),
   );
   const accept = action === "schema-accept";
   const push = action === "schema-push";
@@ -191,11 +194,7 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
     };
   }
   const desired = push
-    ? yield* reconstruct(
-        yield* definitions(yield* desiredDirectory(root)),
-        undefined,
-        root,
-      )
+    ? yield* replay.at(yield* definitions(yield* desiredDirectory(root)))
     : accept
       ? actual
       : expected;
@@ -271,7 +270,7 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
       accept ? current : normalized,
       desired,
       { ...options, preview: true },
-      root,
+      replay.at,
       replaced,
     ),
   );
@@ -354,7 +353,7 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
       appended.some(
         (s, i) => s.sql.trim() !== result.sql[i] || s.digest !== step.digest,
       ) ||
-      differences(desired, yield* reconstruct(latest, undefined, root)).length
+      differences(desired, yield* replay.at(latest)).length
     )
       return yield* fault(
         path,
@@ -385,7 +384,7 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
       "Target verification failed. Inspect schema diff before retrying.",
     );
   return { ...result, confirmation: null };
-});
+}, Effect.scoped);
 
 export const rebase = Effect.fn("Migration.rebase")(function* (
   root: string,
@@ -425,13 +424,15 @@ export const rebase = Effect.fn("Migration.rebase")(function* (
       name,
       "Use a trusted target with the entire remaining history applied after the unpublished migration.",
     );
-  if ((yield* drift(rest, root, [], history)).changes.length)
+  const replay = yield* openReplay(root);
+  if (
+    (yield* drift(rest, root, [], history, yield* expectedFrom(replay, rest)))
+      .changes.length
+  )
     return yield* fault(name, "Reconcile drift first.");
-  const next = yield* reconstruct([...rest, ...unpublished], undefined, root);
-  const desired = yield* reconstruct(
+  const next = yield* replay.at([...rest, ...unpublished]);
+  const desired = yield* replay.at(
     yield* definitions(yield* desiredDirectory(root)),
-    undefined,
-    root,
   );
   if (differences(next, desired).length)
     return yield* fault(
@@ -459,4 +460,4 @@ export const rebase = Effect.fn("Migration.rebase")(function* (
   if (yield* fs.exists(target)) return yield* fault(target, "Already exists.");
   yield* fs.rename(resolve(root, name), target);
   return { confirmation: null, path: target };
-});
+}, Effect.scoped);
