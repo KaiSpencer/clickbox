@@ -40,12 +40,15 @@ const cloud = (
 });
 const metadata = (...rows: Row[]) =>
   Layer.succeed(Database)({
-    rows: (sql) =>
-      Effect.succeed(
+    rows: (sql) => {
+      if (sql === "CHECK GRANT SHOW TABLES ON *")
+        return Effect.succeed([{ result: 1 }]);
+      return Effect.succeed(
         sql.includes("create_table_query AS sql")
           ? rows
           : rows.map((row) => ({ ...row, create_table_query: row.sql })),
-      ),
+      );
+    },
     command: () => Effect.die("unexpected write"),
     append: () => Effect.die("unexpected write"),
   });
