@@ -4,7 +4,7 @@ The missing toolbox for ClickHouse development in TypeScript.
 
 **Status** — Design review draft, 18 December 2026. The examples describe the intended experience. The first experiment is a proposal. No API, package name or compatibility range is final.
 
-Read the [architecture](architecture.md), [migration design](migrations.md) and [POC 1 plan](poc-1.md) before implementation. The plan lists the open review decisions.
+Read the [architecture](architecture.md), [migration design](migration-design.md) and [POC 1 plan](poc-1.md) before implementation. The plan lists the open review decisions.
 
 ## What a developer should be able to do
 

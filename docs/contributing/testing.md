@@ -1,6 +1,6 @@
 # Clickbox test strategy
 
-The central contract is that a developer can type check native SQL without a server and then run the same query through a borrowed ClickHouse client. The suites share [migration files](../e2e/migrations), [queries](../e2e/queries) and [consumer types](../e2e/contracts.ts).
+The central contract is that a developer can type check native SQL without a server and then run the same query through a borrowed ClickHouse client. The suites share [migration files](../../e2e/migrations), [queries](../../e2e/queries) and [consumer types](../../e2e/contracts.ts).
 
 ## Running the suites
 
@@ -18,7 +18,7 @@ The central contract is that a developer can type check native SQL without a ser
 | `nub run check:packages` | Install the two tarballs and run CLI and loader smoke tests | npm or a warm cache |
 | `nub run check:format` | Formatting without writing files | None |
 
-Use `nub run test` to invoke the workspace script. [Vitest](../vitest.config.ts) runs all three projects under Node. The E2E suite runs SQL imports through Nub and plain Node, then runs a standalone Rolldown bundle under Node. To focus on a single integration test, run `nubx vitest run --project integration language-server`. Use `nub run check:sql` to check the example directly with the current environment.
+Use `nub run test` to invoke the workspace script. [Vitest](../../vitest.config.ts) runs all three projects under Node. The E2E suite runs SQL imports through Nub and plain Node, then runs a standalone Rolldown bundle under Node. To focus on a single integration test, run `nubx vitest run --project integration language-server`. Use `nub run check:sql` to check the example directly with the current environment.
 
 For a full verification run, use `nub run check` and `nub run test`. Compose starts or reuses the local server and waits for readiness. An explicit `CLICKBOX_E2E_URL` skips Compose. Use only a disposable server where the test account can create and drop databases. Test projects clear `CLICKBOX_URL` and supply a unique database explicitly when testing live analysis. Query parameters on `CLICKBOX_E2E_URL` are kept for each test database.
 
@@ -28,7 +28,13 @@ Before any test runs, setup compares `clickbox.migrations` and `clickbox.backfil
 
 Every checkout of this repository shares one Compose container on port 18123. To run an isolated server, set a different project name and port in every shell that runs the tests, for example `COMPOSE_PROJECT_NAME=clickbox-e2e-mine CLICKBOX_E2E_PORT=18223`. Remove it afterwards with `docker compose -f e2e/compose.yaml down -v`. Set `CLICKBOX_E2E_IMAGE` to try another ClickHouse image. The Compose file defines the test accounts inline, which needs Compose 2.23.1 or later.
 
-SharedMergeTree only exists on ClickHouse Cloud. Unit and integration tests feed the Cloud metadata that ClickHouse documents through the same normalisation and compare it with chDB replay. To check a real service, run the migration and backfill E2E files against a disposable single-replica Cloud service as described in [ClickHouse Cloud](migrations.md#clickhouse-cloud). The other E2E files expect the Compose accounts, a local proxy or server-only fixtures.
+SharedMergeTree only exists on ClickHouse Cloud. Unit and integration tests feed the Cloud metadata that ClickHouse documents through the same normalisation and compare it with chDB replay. To check a release against a real service, create a disposable development service and run the migration and backfill E2E files against it. The tests create and drop `cb_*` databases and write to `clickbox.migrations` and `clickbox.backfills`. They also create Memory tables, whose rows exist on one replica only, so use a service with a single replica. The other E2E files expect the Compose accounts, a local proxy or server-only fixtures. See [ClickHouse Cloud](../migrations.md#clickhouse-cloud) for the documented behaviour.
+
+```sh
+nub run build:tools
+export CLICKBOX_E2E_URL='https://default:PASSWORD@HOST.clickhouse.cloud:8443'
+node_modules/.bin/vitest run --project e2e e2e/migrations.e2e.test.ts e2e/backfill.e2e.test.ts
+```
 
 E2E files share one ClickHouse server and run in up to four forks by default. Each live test creates its own database. Keep dependent CLI steps in the same test. To diagnose concurrency issues, run `CLICKBOX_TEST_WORKERS=1 nub run test:e2e`. The same variable controls integration workers.
 
@@ -61,11 +67,11 @@ nub install --frozen-lockfile
 nub run check:sql
 ```
 
-Try changing `42n` to `42` in [the TypeScript example](../e2e/promise.ts) and run `nub run check:sql` again. TypeScript expects a `bigint` because [the query](../e2e/queries/get_events.sql) declares `workspaceId` as `UInt64`. Restore `42n` before continuing.
+Try changing `42n` to `42` in [the TypeScript example](../../e2e/promise.ts) and run `nub run check:sql` again. TypeScript expects a `bigint` because [the query](../../e2e/queries/get_events.sql) declares `workspaceId` as `UInt64`. Restore `42n` before continuing.
 
 ### Run the query with Docker
 
-Start ClickHouse, apply the example migrations and run [the events query](../e2e/queries/get_events.sql).
+Start ClickHouse, apply the example migrations and run [the events query](../../e2e/queries/get_events.sql).
 
 ```sh
 docker compose -f e2e/compose.yaml up -d --wait
@@ -78,11 +84,11 @@ docker compose -f e2e/compose.yaml up -d --wait
 docker compose -f e2e/compose.yaml stop
 ```
 
-The [example](../e2e/promise.ts) checks that workspace `42n` returns one event, `{ id: 2n, name: "failed" }`. It then adds an event to workspace `100n` and checks that the count went up by one. It exits silently on success.
+The [example](../../e2e/promise.ts) checks that workspace `42n` returns one event, `{ id: 2n, name: "failed" }`. It then adds an event to workspace `100n` and checks that the count went up by one. It exits silently on success.
 
 ### Counting events
 
-Save [get-stats.sql](../e2e/queries/get-stats.sql) alongside your other queries.
+Save [get-stats.sql](../../e2e/queries/get-stats.sql) alongside your other queries.
 
 ```sql
 SELECT name, count() AS total
@@ -99,11 +105,11 @@ const rows = await getStats.run(client, { workspaceId: 7n });
 // Array<{ name: string; total: bigint }>
 ```
 
-Give each directly projected aggregate an alias, such as `count(*) AS total`. ClickHouse returns a UInt64 count, so both the Promise and Effect APIs return a bigint. [Order by the alias](../e2e/queries/ranked-events.sql) to show the largest groups first. When no events match, the grouped query returns an empty array and the [standalone count](../e2e/queries/count-events.sql) returns one row with `total: 0n` under the default settings.
+Give each directly projected aggregate an alias, such as `count(*) AS total`. ClickHouse returns a UInt64 count, so both the Promise and Effect APIs return a bigint. [Order by the alias](../../e2e/queries/ranked-events.sql) to show the largest groups first. When no events match, the grouped query returns an empty array and the [standalone count](../../e2e/queries/count-events.sql) returns one row with `total: 0n` under the default settings.
 
 ### Adding an event
 
-Say another event comes in for workspace `7n`. Save [insert-event.sql](../e2e/commands/insert-event.sql) in your `commands` folder.
+Say another event comes in for workspace `7n`. Save [insert-event.sql](../../e2e/commands/insert-event.sql) in your `commands` folder.
 
 ```sql
 INSERT INTO events (id, workspace_id, name)
@@ -119,15 +125,15 @@ await insertEvent.execute(client, event);
 
 Run `getStats` again. With the sample data, the count for `"sent"` goes from `2n` to `3n`. Try leaving out `name` and TypeScript will flag the call.
 
-Using [Effect](../e2e/consumer.ts)? Make the same call with `yield* db.execute(insertEvent, event)`. Clickbox checks the table metadata during analysis and only writes when you call `execute`. If the connection drops before you get a response, the row may already be there. Clickbox won’t retry the write automatically.
+Using [Effect](../../e2e/consumer.ts)? Make the same call with `yield* db.execute(insertEvent, event)`. Clickbox checks the table metadata during analysis and only writes when you call `execute`. If the connection drops before you get a response, the row may already be there. Clickbox won’t retry the write automatically.
 
 ### Supported cases
 
-- **Queries** use [native ClickHouse analysis](native-sql.md) for functions, expressions, joins, windows, CTEs and unions. Use aliases for stable member names. Computed projections with value-dependent names or types can produce a dynamic row.
-- [**Values**](types.md) include exact decimals, UTC timestamps, nullable values, arrays, tuples and ordered map entries. Both 64-bit integer types map to `bigint`.
-- **Commands** accept one local table, explicit unique columns and a single `SELECT` containing only typed parameters. Use a simple table name. Omitted columns use ClickHouse defaults. Explicit columns must be ordinary or DEFAULT columns with exactly matching supported types. The [command fixture](../e2e/commands/insert-event.sql) exercises both APIs, including a denied write with the Compose reader. The Promise example round-trips the maximum UInt64 and a string with quotes, control characters, backslashes and Unicode. Runtime execution does no schema lookup, so recheck imports after schema changes. Inline `VALUES`, expressions, `FROM` and bulk formats are outside this subset.
+- **Queries** use [native ClickHouse analysis](../native-sql.md) for functions, expressions, joins, windows, CTEs and unions. Use aliases for stable member names. Computed projections with value-dependent names or types can produce a dynamic row.
+- [**Values**](../types.md) include exact decimals, UTC timestamps, nullable values, arrays, tuples and ordered map entries. Both 64-bit integer types map to `bigint`.
+- **Commands** accept one local table, explicit unique columns and a single `SELECT` containing only typed parameters. Use a simple table name. Omitted columns use ClickHouse defaults. Explicit columns must be ordinary or DEFAULT columns with exactly matching supported types. The [command fixture](../../e2e/commands/insert-event.sql) exercises both APIs, including a denied write with the Compose reader. The Promise example round-trips the maximum UInt64 and a string with quotes, control characters, backslashes and Unicode. Runtime execution does no schema lookup, so recheck imports after schema changes. Inline `VALUES`, expressions, `FROM` and bulk formats are outside this subset.
 - **Migrations** support simple, unqualified `MergeTree` and `Memory` tables and literal `INSERT VALUES` seeds. Use one writer and a disposable database. An unresolved migration attempt blocks replay.
-- **Schema changes** in saved migrations refresh the mapper. In [desired mode](editor.md#preview-saved-schema-changes), adding, editing or removing a schema definition triggers a refresh. Restart TypeScript after adding migration files or changing a remote schema. Check against the target server in CI because runtime decoding cannot catch every schema difference.
+- **Schema changes** in saved migrations refresh the mapper. In [desired mode](../editor.md#preview-saved-schema-changes), adding, editing or removing a schema definition triggers a refresh. Restart TypeScript after adding migration files or changing a remote schema. Check against the target server in CI because runtime decoding cannot catch every schema difference.
 
 ## Reproducing CI
 
@@ -147,9 +153,9 @@ To inject a network fault, pass the URL from `proxy` in [proxy.ts](../e2e/proxy.
 
 ## Engine boundaries
 
-The [chDB integration test](../packages/core/test/replay.integration.test.ts) provides the same `Database.chdb` layer used for editor analysis. Both engines check MergeTree ordering, seed values and an empty second apply. The [local analysis layer](../packages/migrations/src/local.ts) checks the complete migration snapshot before applying it. Tests cover rejected external sources, literal seed replay, the read-only transition and recovery after fixing malformed SQL or an invalid seed.
+The [chDB integration test](../../packages/core/test/replay.integration.test.ts) provides the same `Database.chdb` layer used for editor analysis. Both engines check MergeTree ordering, seed values and an empty second apply. The [local analysis layer](../../packages/migrations/src/local.ts) checks the complete migration snapshot before applying it. Tests cover rejected external sources, literal seed replay, the read-only transition and recovery after fixing malformed SQL or an invalid seed.
 
-The [server suite](../e2e/server.e2e.test.ts) compiles against the embedded mapper, applies migrations through the CLI and runs the Promise and Effect consumers.
+The [server suite](../../e2e/server.e2e.test.ts) compiles against the embedded mapper, applies migrations through the CLI and runs the Promise and Effect consumers.
 
 One test removes a success record. Another proxies the real INSERT and drops the HTTP response after ClickHouse reports success. Both require the next apply to stop without duplicating data. The [recovery suite](../e2e/recovery.e2e.test.ts) drives the CLI through the proxy for each recovery path: lost DDL and journal acknowledgements, rejected journal writes, a killed CLI, server rejections, partial permission failures, idle gateways and CRLF checksums. The suite also exercises concurrent calls through one runner, changing UInt32 to UInt64, real query interruption and early stream termination. The Compose fixture includes a SELECT-only account for live analysis. External servers skip that account test.
 
@@ -165,16 +171,16 @@ Run `nub run check:packages` for a database-free installation smoke test. It cov
 
 ## Compatibility suite
 
-The required pair is chDB 3.6.0 (ClickHouse 26.11.1.1) and ClickHouse Server 26.8.68.13. [Compose](../e2e/compose.yaml) pins the multi-architecture image by digest. The [profile](../e2e/compatibility/profile.ts) checks the running versions and effective settings, including on reused containers and external servers. Use UTC with the analyzer enabled, join and empty-aggregate null settings off, and textual type names in RowBinary. The embedded execution test explicitly quotes 64-bit JSON integers before parsing to preserve precision. Its separate session leaves mapper behavior unchanged.
+The required pair is chDB 3.6.0 (ClickHouse 26.11.1.1) and ClickHouse Server 26.8.68.13. [Compose](../../e2e/compose.yaml) pins the multi-architecture image by digest. The [profile](../../e2e/compatibility/profile.ts) checks the running versions and effective settings, including on reused containers and external servers. Use UTC with the analyzer enabled, join and empty-aggregate null settings off, and textual type names in RowBinary. The embedded execution test explicitly quotes 64-bit JSON integers before parsing to preserve precision. Its separate session leaves mapper behavior unchanged.
 
-Run `nub run test:integration` for embedded replay, metadata, actual bound rows and compiler diagnostics. Run `nub run test:e2e` for both analyzers, live compiler diagnostics and the Node runtime. Both are required. The [runtime consumer](../e2e/compatibility-runtime.ts) checks RowBinary names and types even for empty results and compares Promise and Effect collection and streaming to the same expected values. A server-only rename breaks live analysis. Changing a supported UInt32 column to UInt64 breaks the live TypeScript contract, while the runtime reads a bigint from the new header. It has no embedded schema to detect stale application types.
+Run `nub run test:integration` for embedded replay, metadata, actual bound rows and compiler diagnostics. Run `nub run test:e2e` for both analyzers, live compiler diagnostics and the Node runtime. Both are required. The [runtime consumer](../../e2e/compatibility-runtime.ts) checks RowBinary names and types even for empty results and compares Promise and Effect collection and streaming to the same expected values. A server-only rename breaks live analysis. Changing a supported UInt32 column to UInt64 breaks the live TypeScript contract, while the runtime reads a bigint from the new header. It has no embedded schema to detect stale application types.
 
 ### Adding a fixture
 
-1. Add native SQL under [queries](../e2e/queries) and deterministic literal seeds under [migrations](../e2e/migrations). Order multi-row results explicitly.
-2. Handwrite parameter types, ordered column pairs, example inputs, expected rows and any invalid inputs in [cases.ts](../e2e/compatibility/cases.ts). Use bigint literals for UInt64. Every query file must have one entry. Never regenerate expectations from an engine, mapper or decoder.
-3. Add the corresponding real import and independent exact type assertions in [contracts.ts](../e2e/contracts.ts). Keep invalid SQL in the [rejection project](../e2e/tsconfig.rejections.json) and check its diagnostic, file and position in [fixtures.ts](../e2e/fixtures.ts).
-4. For unsupported automatic replay, check the offending migration path and rejection reason before any statement executes. The [function DEFAULT example](../e2e/compatibility/live-only) is also rejected by the migrator and runs directly on the server. Keep replication and cluster scenarios separate.
+1. Add native SQL under [queries](../../e2e/queries) and deterministic literal seeds under [migrations](../../e2e/migrations). Order multi-row results explicitly.
+2. Handwrite parameter types, ordered column pairs, example inputs, expected rows and any invalid inputs in [cases.ts](../../e2e/compatibility/cases.ts). Use bigint literals for UInt64. Every query file must have one entry. Never regenerate expectations from an engine, mapper or decoder.
+3. Add the corresponding real import and independent exact type assertions in [contracts.ts](../../e2e/contracts.ts). Keep invalid SQL in the [rejection project](../../e2e/tsconfig.rejections.json) and check its diagnostic, file and position in [fixtures.ts](../../e2e/fixtures.ts).
+4. For unsupported automatic replay, check the offending migration path and rejection reason before any statement executes. The [function DEFAULT example](../../e2e/compatibility/live-only) is also rejected by the migrator and runs directly on the server. Keep replication and cluster scenarios separate.
 
 A missing required run, unexpected acceptance or rejection, profile mismatch, type disagreement or value mismatch blocks release. Investigate infrastructure failures and rerun them. Review the pair and rerun both suites when updating the parser, client, RowBinary reader or either engine. Keep failures attributable to a fixture, phase and example index without logging credentials or returned values. Embedded-only tests label the configured pair. Paired tests capture both running versions.
 
@@ -190,7 +196,7 @@ The summary includes mapper session and replay counts per correlated test. Each 
 
 For timing comparisons, use the same machine and project filter. Run once to warm filesystem caches, then compare the median of at least three ordinary runs per configuration. For example, alternate `CLICKBOX_TEST_WORKERS=2 nub run test:integration` and `CLICKBOX_TEST_WORKERS=4 nub run test:integration`. Compare wall time rather than adding overlapping test durations. Profile separately to explain differences because tracing has its own cost.
 
-The [editor scenarios](editor.md) share one TypeScript process. Each opens a fresh temporary project and closes its documents before cleanup. The first scenario includes cold mapper startup. Run a single case with `nub run test:perf language-server -t "malformed seed"` to measure it in isolation. Keep profiles private because test names can include SQL fixture text.
+The [editor scenarios](../editor.md) share one TypeScript process. Each opens a fresh temporary project and closes its documents before cleanup. The first scenario includes cold mapper startup. Run a single case with `nub run test:perf language-server -t "malformed seed"` to measure it in isolation. Keep profiles private because test names can include SQL fixture text.
 
 ## Measuring real mapper startup and reuse
 
@@ -252,13 +258,13 @@ The `wide` shape finished every command in under one second. The `add-columns` s
 
 ## Optional SQL editor tooling
 
-The [SQL protocol test](../tests/integration/sql-lsp.integration.test.ts) launches the CLI over stdio, exercises completion edits and diagnostics, then changes a local migration and verifies the refreshed catalog. A second case holds a local HTTP response open to ensure a warm completion finishes without waiting for remote diagnostics. Both run with the integration suite.
+The [SQL protocol test](../../tests/integration/sql-lsp.integration.test.ts) launches the CLI over stdio, exercises completion edits and diagnostics, then changes a local migration and verifies the refreshed catalog. A second case holds a local HTTP response open to ensure a warm completion finishes without waiting for remote diagnostics. Both run with the integration suite.
 
 Run `sh editors/vscode/test/smoke.sh` from a graphical session with VS Code on PATH, or set `CODE` to the executable. The script builds the client and uses an isolated VS Code user profile and extensions directory. It disables the trust prompt for this test process, so only run it in a trusted checkout. It checks table and result hover, inlay hints, column completion and navigation to the migration using VS Code's editor commands.
 
 ## Tooling bundles and memory
 
-The workspace prepare script runs [build-tools.mjs](../scripts/build-tools.mjs). The SQL compiler check, integration tests and E2E tests rebuild the same executables shipped in the CLI package. Run `nub run build:tools` when developing the tooling outside those commands. The VS Code client launches the CLI bundle. Applications do not build these tools when importing SQL.
+The workspace prepare script runs [build-tools.mjs](../../scripts/build-tools.mjs). The SQL compiler check, integration tests and E2E tests rebuild the same executables shipped in the CLI package. Run `nub run build:tools` when developing the tooling outside those commands. The VS Code client launches the CLI bundle. Applications do not build these tools when importing SQL.
 
 The mapper and CLI use direct Effect imports, with only the Node filesystem and path layers. The build checks esbuild's dependency graph for broad imports and eager HTTP client loading. The driver, SQL server and optional mapper profiler are separate dynamic imports. Keep the CLI dist directory together. Native chDB and the WASM packages resolve their own assets at runtime.
 
@@ -266,10 +272,10 @@ Run `nub run bench:memory` for the local fixture. For the same schema on a dispo
 
 ## Playground tests
 
-The [playground](../site/README.md#schema-impact-previews) runs the analyzer and planner in the browser on chDB-WASM. Three layers check it.
+The [playground](../../site/README.md#schema-impact-previews) runs the analyzer and planner in the browser on chDB-WASM. Three layers check it.
 
-- **Engine constraints.** [engine.test.mjs](../site/engine.test.mjs) pins how `chdb-wasm` 0.4.0 handles each schema statement the sandbox runs or only previews. An upgrade that changes this behaviour fails the test.
-- **CLI parity.** [impact.test.mjs](../site/impact.test.mjs) applies each playground scenario to a temporary project and compares the browser results with `clickbox check --source desired --compare history --json` and `clickbox migrate generate --preview --json`. [inference.test.mjs](../site/inference.test.mjs) keeps the existing inference checks.
+- **Engine constraints.** [engine.test.mjs](../../site/engine.test.mjs) pins how `chdb-wasm` 0.4.0 handles each schema statement the sandbox runs or only previews. An upgrade that changes this behaviour fails the test.
+- **CLI parity.** [impact.test.mjs](../../site/impact.test.mjs) applies each playground scenario to a temporary project and compares the browser results with `clickbox check --source desired --compare history --json` and `clickbox migrate generate --preview --json`. [inference.test.mjs](../../site/inference.test.mjs) keeps the existing inference checks.
 - **Browser scenarios.** `npm run test:browser` drives the built playground in Chromium at desktop and mobile sizes.
 
 Run `nub install --frozen-lockfile` and `nub run build:tools` at the root, then run the following in `site/`.
@@ -286,30 +292,15 @@ CI runs these tests when a pull request changes a file the site build or its tes
 
 ## Standalone SQL validation
 
-Run `npx clickbox check [-p <directory-or-tsconfig>] [--offline | --live | --source history|desired|live] [--compare history|live [--fail-on-change]] [--json] [paths...]` once per project. For example, from this checkout run `nub run clickbox check -p e2e --json`. Run `nub run build:tools` first after editing the CLI.
-
-- **Offline** is the default when no source is configured, even with `CLICKBOX_URL` set. Use only trusted workspaces. Clickbox validates and replays the supported migrations and literal seeds once in disposable chDB, switches to read-only access and checks each application statement with the mapper's analyzer. No journal is written to a live database.
-- **Live** requires `CLICKBOX_URL` and explicit selection through `--live`, `--source live` or the mapper source. Use a restricted development account. This checks the current database through metadata reads and skips migration replay. Application statements are never executed to infer their types.
-- **Desired** checks saved definitions. See [application impact](migrations.md#compare-application-contracts) for comparisons and strict CI checks.
-- **Discovery** starts at the nearest tsconfig from the current directory. Use `-p` or `--project` to select a specific config or directory. A directory argument only looks for its own `tsconfig.json`. Without a config, Clickbox uses `queries/**/*.sql` and `migrations/` under the project root.
-- **Configured projects** need a `clickbox-cli` entry in `contentMappers`. Clickbox resolves inherited `files`, `include` and `exclude` patterns, using recursive SQL discovery when both `files` and `include` are absent. The mapper's `options.migrations` is relative to the selected config. Include all SQL directories explicitly if using narrow patterns. The CLI does not follow TypeScript imports.
-- **Explicit paths** are files or recursive directories relative to the working directory. They replace the project file selection. Clickbox skips dependency directories, Git metadata and the migration tree during discovery. Targeting a migration directly, selecting no files or passing an invalid path fails the check.
-
-Exit code **0** means all selected SQL passed. **1** means invalid SQL, an incompatible contract or an invalid migration. **2** means an incomplete check, including usage, configuration, filesystem and connection failures. Operational failures take precedence. Human-readable errors go to stderr.
-
-With `--json`, stdout contains one versioned report, including on failure. For example, a standalone check with one invalid query might return
-
-```json
-{"version":1,"mode":"offline","project":null,"checked":1,"errors":1,"diagnostics":[{"code":"CB1003","message":"UNKNOWN_IDENTIFIER","severity":"error","file":"queries/events.sql"}]}
-```
-
-`project` is the config path relative to its project root, or null for standalone projects. Before resolution, mode and project can be null. `checked` counts completed analyses, including rejected statements. Diagnostics are ordered by file, with optional project-relative `file` and `range` fields. Ranges have `start` and exclusive `end` positions with one-based `line` and UTF-16 `column`. Errors without a reliable span apply to the whole file. Codes distinguish syntax (`CB1001`), contract (`CB1002`), database schema (`CB1003`), migration (`CB2001`), input (`CB3001`) and engine (`CB3002`) failures.
+The [CLI reference](../cli.md#check) and [query checks](../checks.md) document `clickbox check`, its exit codes, JSON report and diagnostic codes. From this checkout run `nub run clickbox check -p e2e --json`. Run `nub run build:tools` first after editing the CLI.
 
 CI runs the offline CLI alongside the TypeScript mapper in `nub run check:sql`. Keep the compiler check for application types. The mapper and editor still select live analysis automatically when `CLICKBOX_URL` is set and no source is configured.
 
 ## Native differential tests
 
-The [native workload](../e2e/native/SOURCES.md) complements the hand-authored consumer examples. Each read gets a named offline and live test. The compiler integration test creates a temporary project and checks both exported types for every import against a small [independent type mapping](../tests/integration/native-contracts.ts). The live test uses the query factory with compiled bindings and a checked header. It compares Promise and Effect collection and streaming against the official client's JSON response. These tests use UTC and join_use_nulls=1.
+The [native corpus](../../e2e/native/corpus.ts) checks individual reads against chDB, TypeScript imports and real servers. The [workload notes](../../e2e/native/SOURCES.md) identify the upstream revisions, adaptations and licenses. ClickBench and OpenTelemetry include upstream SQL. The PostHog, Langfuse and Grafana scenarios are independently written reductions of application patterns. Small synthetic seeds exercise query behavior. In particular, the high-offset ClickBench queries test empty results and column metadata. The dashboard interval example returns DateTime64(9) on embedded ClickHouse 26.11 and DateTime on servers 26.3 and 26.8.
+
+The workload complements the hand-authored consumer examples. Each read gets a named offline and live test. The compiler integration test creates a temporary project and checks both exported types for every import against a small [independent type mapping](../../tests/integration/native-contracts.ts). The live test uses the query factory with compiled bindings and a checked header. It compares Promise and Effect collection and streaming against the official client's JSON response. These tests use UTC and join_use_nulls=1.
 
 Run the normal suite with `nub run test`. For focused work after `nub run build:tools` use the following commands.
 
@@ -319,9 +310,20 @@ node_modules/.bin/vitest run --project e2e e2e/native
 CLICKBOX_PROPERTY_SEED=42 CLICKBOX_PROPERTY_RUNS=256 node_modules/.bin/vitest run e2e/native-properties.e2e.test.ts
 ```
 
-Every full [PR CI run](../.github/workflows/ci.yml) requires the native suite on ClickHouse 26.3 and 26.8, as part of the E2E suite. Both use 256 trials per property and the same CI run number as the seed. Reruns preserve that seed. Local runs default to 32 trials with seed 20261219. To replay a failure use its seed and run count. Reduce the shrunk counterexample to a new permanent case and verify it fails before changing the implementation.
+Every full [PR CI run](../../.github/workflows/ci.yml) requires the native suite on ClickHouse 26.3 and 26.8, as part of the E2E suite. Both use 256 trials per property and the same CI run number as the seed. Reruns preserve that seed. Local runs default to 32 trials with seed 20261219. To replay a failure use its seed and run count. Reduce the shrunk counterexample to a new permanent case and verify it fails before changing the implementation.
 
-1. Add a block to a [workload file](../e2e/native/workloads) with a unique header such as `-- case session-duration ordered`. Use `unordered` for a multiset and `ties c` to enforce the sequence of the sort column c while permitting equal-key permutations. Prefer a total order. For LIMIT queries keep seeds small enough to avoid ties straddling the cutoff. SQL may span multiple lines and blank lines. For important seed semantics add a [literal example](../e2e/native/expected.ts) to cross-check the native response.
-2. Add independent [column expectations](../e2e/native/columns.json) and [parameter types and values](../e2e/native/bindings.ts). A separate native value handles differences in driver input formats. Review any new type against the intended JS representation. Add explicit expected rows for lossy JSON formats such as non-UTF-8 binary. Never regenerate expectations to clear a failure.
-3. Keep [schema](../e2e/native/schema.sql) and [seed](../e2e/native/seed.sql) statements separated by a semicolon and a blank line. Use synthetic data and record source revisions and adaptations. The nine application examples reuse their original files.
+1. Add a block to a [workload file](../../e2e/native/workloads) with a unique header such as `-- case session-duration ordered`. Use `unordered` for a multiset and `ties c` to enforce the sequence of the sort column c while permitting equal-key permutations. Prefer a total order. For LIMIT queries keep seeds small enough to avoid ties straddling the cutoff. SQL may span multiple lines and blank lines. For important seed semantics add a [literal example](../../e2e/native/expected.ts) to cross-check the native response.
+2. Add independent [column expectations](../../e2e/native/columns.json) and [parameter types and values](../../e2e/native/bindings.ts). A separate native value handles differences in driver input formats. Review any new type against the intended JS representation. Add explicit expected rows for lossy JSON formats such as non-UTF-8 binary. Never regenerate expectations to clear a failure.
+3. Keep [schema](../../e2e/native/schema.sql) and [seed](../../e2e/native/seed.sql) statements separated by a semicolon and a blank line. Use synthetic data and record source revisions and adaptations. The nine application examples reuse their original files.
 4. Put writes and mutations in isolated databases. The migration probes check replay and adoption separately. Ingestion covers single and bulk writes, omitted defaults and known rejections for INSERT SELECT FROM, JSONEachRow and parameterized VALUES. The last currently reports a syntax error despite working on the server.
+
+## Isolated offline checks
+
+For an isolated offline check from a trusted checkout, build the CLI and mount only the input SQL.
+
+```sh
+nub run pack:packages
+sh scripts/isolated-check.sh /path/to/schema.sql /path/to/queries
+```
+
+The Docker build installs the packed CLI and dependencies before mounting inputs. The check runs as a non-root user with networking disabled, no application credentials, read-only mounts, a temporary filesystem and CPU, memory and process limits. Provide a dedicated query directory containing only SQL and no secrets. This checks SQL only. It does not run the application's TypeScript configuration.

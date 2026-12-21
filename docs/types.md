@@ -1,6 +1,6 @@
 # ClickHouse types
 
-[SQL imports](editor.md) infer the same application values for Promise and Effect. The SQL type controls validation, native parameter binding and binary result decoding. The supported parameter types also work in [single-row INSERTs](testing.md#adding-an-event) with matching column types.
+Every ClickHouse type maps to one TypeScript type, whether you use the Promise or the Effect client. The SQL type controls how [typed SQL imports](imports.md) validate inputs, bind native parameters and decode binary results. The same parameter types work in [single-row inserts](inserts.md#insert-one-row) with matching column types.
 
 ```sql
 SELECT id, balance, tags, received_at
@@ -39,7 +39,7 @@ const row = {
 | Tuple(x A, y B) | `{ readonly x: A; readonly y: B }` | All fields named, unique simple identifiers, exact keys |
 | Map(K, V) | `ReadonlyArray<readonly [K, V]>` | Ordered entries with duplicates. Keys can be String, UUID or a supported integer. |
 
-The [compatibility query](../e2e/queries/types.sql) and [examples](../e2e/compatibility/types.ts) show the native parameter syntax and expected values. Use `as const` for tuple literals stored in variables. A JavaScript Map would discard repeated keys.
+Use `as const` for tuple literals stored in variables. Map values are arrays of entries because a JavaScript `Map` would discard repeated keys. The [example query](../e2e/queries/types.sql) and its [expected values](../e2e/compatibility/types.ts) show the parameter syntax for every type.
 
 ## Precision and time zones
 
@@ -53,37 +53,11 @@ Decimal precision ranges from 1 to 76, with scale from zero through precision. W
 
 - For Decimal inside Array, Tuple or Map, SQL imports bind the decimal leaves as strings and use a native CAST to the declared type. For example, `{prices:Array(Decimal(18, 2))}` becomes `CAST({prices:Array(String)} AS Array(Decimal(18, 2)))`. The imported query’s `.sql` shows the executable SQL. Its `.params` retains the declared types. The low-level query and command factories reject raw statements whose declared parameters need these conversions. Use a SQL import for those statements.
 - Use Array(Nullable(T)) for optional elements. Nullable cannot surround a container, another Nullable or LowCardinality. Types can be nested up to 32 levels.
-- The analyzer rejects unsupported bindings before execution. INSERT columns must match the complete declared type, including wrappers, tuple names and time zone. Whitespace and equivalent Decimal aliases are normalized.
-- Runtime reads use RowBinaryWithNamesAndTypes. JSON objects cannot preserve duplicate map keys. Embedded tests project ordered key-value pairs and exact decimal text before parsing JSON. Live tests verify the original binary rows.
-- Bindings remain limited to the input table and simple column Identifier parameters. Result decoding additionally supports 128/256-bit integers as bigint, IPv4 and IPv6 as text, Enum labels as strings, FixedString as Uint8Array (including NUL padding), Point as a readonly number pair, and LowCardinality(String) map keys.
+- The analyzer rejects unsupported bindings before execution. `INSERT` columns must match the complete declared type, including wrappers, tuple names and time zone. Whitespace and equivalent Decimal aliases are normalized.
+- Results are read as `RowBinaryWithNamesAndTypes`, which preserves duplicate map keys and exact decimals. JSON formats cannot.
+- Parameters are limited to the types in the table above, plus `Identifier` for a simple column name. Result decoding additionally supports 128/256-bit integers as bigint, IPv4 and IPv6 as text, Enum labels as strings, FixedString as Uint8Array (including NUL padding), Point as a readonly number pair, and LowCardinality(String) map keys.
 - Other results with an available RowBinary reader, including Dynamic, plain JSON and Variant, use `unknown` for that field. Narrow the decoded value before use. Plain JSON uses a Map of flattened paths. These opaque values use the upstream reader directly. Inside Dynamic, JSON and Variant a timestamp can be a Date, a decimal a bigint and scale pair, and a string can use replacement characters for invalid UTF-8. Project a value to a concrete supported type when those distinctions matter. Typed JSON paths, unsupported map layouts and results without a safe binary reader require an explicit projection to a supported type. [Native analysis](native-sql.md) explains dynamic rows and optional schema checks.
 
-## Bulk inserts
+## Writing values
 
-Put the header in [insert-events.sql](../e2e/commands/insert-events.sql). End the file after the format name, without a semicolon or inline data.
-
-```sql
-INSERT INTO events (id, workspace_id, name)
-FORMAT RowBinaryWithNamesAndTypes
-```
-
-```ts
-import insertEvents, { type Row } from "./commands/insert-events.sql";
-
-const rows = [
-  { id: 9007199254740993n, workspace_id: 42n, name: "opened" },
-  { id: 9007199254740994n, workspace_id: 42n, name: "clicked" },
-] satisfies readonly Row[];
-
-await insertEvents.insert(client, rows);
-```
-
-With Effect, use `yield* db.insert(insertEvents, rows)`. Both APIs take a readonly array. The Promise API accepts an optional third argument for an AbortSignal. Effect forwards interruption to the same implementation.
-
-Use a local table and list each writable column once. Each row must have exactly those properties. Include an explicit `null` for a nullable value. Omit a column from the SQL to use its server default across the batch. A listed DEFAULT column requires a value in every row. Generated columns such as ALIAS and MATERIALIZED cannot be listed. Clickbox also excludes EPHEMERAL columns. Float32 inputs round to binary32 as in single-row inserts.
-
-The mapper infers `Row` from the development schema. Loading or bundling the SQL needs no credentials. The first nonempty batch on each borrowed client needs permission to DESCRIBE the target. Concurrent calls share that lookup. Later calls reuse the encoder and send a single INSERT with a separate binary body. Empty arrays send nothing.
-
-A server rejection evicts the cached encoder. The next call describes the table again without replaying the failed batch. After changing the schema, recheck your SQL and call `insertEvents.invalidate(client)` to prepare again on the next batch. Each body includes column names and types so the server can reject a stale encoder. This checks the live schema against the cached writer. It cannot detect every difference from the development schema or a change in a default expression.
-
-Clickbox validates and buffers the entire batch before sending it. Use plain data for nested values. Clickbox snapshots containers before validation. Size batches to fit memory and keep the input unchanged until the call completes. Invalid input produces an `InvalidParameter` with a row index and field path. After dispatch, cancellation, a server error or a lost acknowledgement may leave some or all rows written. Clickbox never retries a write. Check the target before replaying an uncertain batch.
+The same rules apply to rows you write. See [inserts](inserts.md) for single-row and bulk inserts.

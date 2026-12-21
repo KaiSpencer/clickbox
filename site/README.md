@@ -10,6 +10,8 @@ Run `npm run build` to produce the standalone page at `dist/index.html`. It repl
 
 The landing page introduces typed imports, offline validation, migrations, backfills and client APIs. Open `dist/docs/index.html` for the searchable guides.
 
+Each docs page is one Markdown file in `docs/`, listed in `guides.mjs`. Contributor notes live in `docs/contributing/` and are not published. The build fails when a published page uses a repository-only command such as `nub run`, or links to a page or heading that does not exist. A fence such as ` ```text Usage ` sets the label on its code block, and GitHub alert blockquotes (`> [!NOTE]`, `> [!WARNING]`) render as callouts.
+
 Try aliasing a column and fixing the TypeScript error. The Types link opens the application values table in the docs. The offline check and migration diagrams use fixed examples. The backfill walkthrough is a simulation. Follow the linked guides for prerequisites and operational details.
 
 ## Production build
