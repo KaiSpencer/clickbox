@@ -324,16 +324,6 @@
   .panes .error {
     color: #ffaaaa;
   }
-  h1 {
-    font-size: 24px;
-    letter-spacing: -0.055em;
-    margin: 0 0 3px;
-  }
-  h1 + p {
-    max-width: 68ch;
-    color: #66665d;
-    margin-bottom: 22px;
-  }
   @media (max-width: 760px) {
     main {
       grid-template-columns: 1fr;
@@ -399,13 +389,6 @@
   #migration .result {
     margin-top: 20px;
   }
-  #terminal code {
-    white-space: nowrap;
-    font: inherit;
-  }
-  #terminal {
-    font-size: 12px;
-  }
   .busy:after {
     content: "";
     display: inline-block;
@@ -419,29 +402,23 @@
       animation: none;
     }
   }
-  #query .panes {
-    grid-template-columns: minmax(0, 1.12fr) minmax(0, 1fr);
-  }
-  #query .controls,
+  .controls,
   .tabs {
     display: flex;
     align-items: center;
     gap: 14px;
   }
-  #query .controls {
-    grid-column: 1/-1;
+  .controls {
     background: #292b28;
-    border: 0;
     border-top: 1px solid #45463e;
     padding: 12px 18px;
-    justify-content: space-between;
+    justify-content: flex-end;
     flex-wrap: wrap;
   }
   #params {
     margin: 0;
   }
-  #params input,
-  #tables {
+  #params input {
     background: #1e201c;
     color: #f5f5ed;
     border: 1px solid #53544b;
@@ -449,73 +426,6 @@
   #params input {
     color: #aee2b4;
     width: 120px;
-  }
-  .schemaBar {
-    display: grid;
-    grid-template-columns: auto minmax(0, 1fr) auto;
-    align-items: center;
-    gap: 0 9px;
-    padding: 7px 15px;
-    border-bottom: 1px solid #40413b;
-  }
-  #tables {
-    color-scheme: dark;
-    font: 13px Plex;
-    padding: 5px;
-    min-height: 34px;
-    width: fit-content;
-    max-width: 100%;
-  }
-  #columns,
-  .schemaDetails {
-    display: contents;
-  }
-  .schemaDetails button {
-    font:
-      500 12px Inter,
-      sans-serif;
-    color: #dddcd1;
-    border: none;
-    background: transparent;
-    min-height: 34px;
-    padding: 0 8px;
-  }
-  .schemaDetails button::after {
-    content: "";
-    width: 6px;
-    height: 6px;
-    border: solid currentColor;
-    border-width: 0 1.5px 1.5px 0;
-    transform: translateY(-2px) rotate(45deg);
-  }
-  .schemaDetails button[aria-expanded="true"]::after {
-    transform: translateY(2px) rotate(225deg);
-  }
-  .schemaDetails button:hover:not(:disabled),
-  .schemaDetails button[aria-expanded="true"] {
-    background: #343731;
-    color: #ffda67;
-  }
-  .schemaBar :focus-visible {
-    outline: 2px solid #ffda67;
-    outline-offset: 2px;
-  }
-  #fields {
-    grid-column: 1/-1;
-    display: grid;
-    grid-template-columns: fit-content(50%) minmax(0, 1fr);
-    gap: 4px 20px;
-    margin: 7px 0 0;
-    border-top: 1px solid #40413b;
-    padding: 10px 3px 4px;
-    font:
-      12px/1.55 Plex,
-      monospace;
-    overflow-wrap: anywhere;
-  }
-  #fields dd {
-    margin: 0;
-    color: #abe3b4;
   }
   #importCode {
     padding-bottom: 12px;
@@ -598,27 +508,6 @@
   td.highlight {
     background: #fffbdf;
   }
-  #tip {
-    font-size: 14px;
-  }
-  #tip code {
-    background: #eeeee8;
-    padding: 2px 4px;
-  }
-  #meter {
-    width: 100%;
-    height: 5px;
-    display: block;
-    appearance: none;
-    border: none;
-    accent-color: #eac000;
-  }
-  #meter::-webkit-progress-bar {
-    background: #efefe8;
-  }
-  #meter::-webkit-progress-value {
-    background: var(--gold);
-  }
   @media (max-width: 830px) {
     nav button {
       font-size: 14px;
@@ -628,26 +517,12 @@
     nav small {
       font-size: 11px;
     }
-    #query .panes,
     .panes {
       grid-template-columns: minmax(0, 1fr);
     }
     .panes > div + div {
       border: 0;
       border-top: 1px solid #40413b;
-    }
-    #query .panes > div:nth-child(2) {
-      display: grid;
-      grid-template-columns: 1fr 1fr;
-    }
-    #query .panes > div:nth-child(2) h3 {
-      grid-column: 1/-1;
-    }
-    #types {
-      border-top: 0;
-    }
-    #editor .cm-editor {
-      min-height: 142px;
     }
   }
   @media (max-width: 600px) {
@@ -665,12 +540,6 @@
       padding: 4px;
       font-size: 11px;
     }
-    #query .panes > div:nth-child(2) {
-      display: block;
-    }
-    #types {
-      border-top: 1px solid #40413b;
-    }
     #params label {
       flex-wrap: wrap;
     }
@@ -681,7 +550,7 @@
     }
   }
 
-  :is(#restore, #schemaRestore) {
+  .restore {
     margin-left: auto;
     background: transparent;
     color: #deded5;
@@ -689,7 +558,7 @@
     font: 12px Inter;
     padding: 0;
   }
-  :is(#restore, #schemaRestore) svg {
+  .restore svg {
     width: 13px;
     color: inherit;
   }
@@ -704,15 +573,15 @@
     border-bottom: 2px solid #ffda67;
   }
   #query .toolbar {
-    margin-block: 16px;
+    gap: 6px 20px;
+    min-height: 41px;
+    margin: 14px 0 12px;
   }
-  #query .toolbar p {
+  #query .intro {
     margin: 0;
   }
-  #query .controls {
-    padding-block: 10px;
-  }
-  #query .controls #params {
+  .controls #params {
+    flex: 1;
     min-width: 0;
   }
   #run {
@@ -722,35 +591,11 @@
     overflow-wrap: anywhere;
   }
   @media (max-width: 600px) {
-    .schemaBar {
-      padding-inline: 10px;
-      column-gap: 6px;
-    }
-    .schemaDetails button,
-    #tables {
-      min-height: 40px;
-    }
-    #fields {
-      column-gap: 12px;
-    }
-    #query .controls {
-      gap: 10px;
-    }
     #params input {
       width: 88px;
     }
     #typeStatus {
       font-size: 11px;
-    }
-    #query .panes > div:nth-child(2) {
-      grid-row: 3;
-      grid-column: 1;
-    }
-    #query .controls {
-      grid-row: 2;
-    }
-    #query .panes > div:nth-child(2) h3 {
-      border-top: 1px solid #45463e;
     }
   }
   nav button {
@@ -837,14 +682,6 @@
       monospace;
     white-space: pre-wrap;
     overflow-wrap: anywhere;
-  }
-  #editor:empty {
-    min-height: 152px;
-  }
-  @media (max-width: 830px) {
-    #editor:empty {
-      min-height: 142px;
-    }
   }
   #workspace[inert] .result::after {
     border: 1px solid var(--line);
@@ -948,78 +785,28 @@
       display: none;
     }
   }
-  #query {
-    display: grid;
-    grid-template-columns: 184px minmax(0, 1fr);
-    gap: 22px;
-  }
   #query-examples {
     display: contents;
   }
-  #examples {
-    display: grid;
-    align-content: start;
-    gap: 4px;
-    margin-top: 22px;
+  .chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-bottom: 14px;
   }
-  #examples strong {
-    color: var(--muted);
-    font-size: 12px;
-    padding: 0 11px 8px;
-  }
-  #examples button {
-    background: transparent;
-    border: 1px solid transparent;
-    padding: 11px 9px;
-    text-align: left;
+  .chips button {
+    padding: 7px 13px;
     font-size: 13px;
   }
-  #examples svg {
+  .chips svg {
+    width: 15px;
+    height: 15px;
     color: var(--muted);
-    width: 16px;
   }
-  #examples button:hover {
-    background: #eeeee7;
-  }
-  #examples button[aria-pressed="true"] {
+  .chips [aria-pressed="true"],
+  .chips [aria-pressed="true"]:hover {
     background: #fff7cb;
     border-color: #ecd97c;
-    color: #201f15;
-  }
-  #examples button[aria-pressed="true"] svg {
-    color: inherit;
-  }
-  @media (max-width: 1100px) {
-    #query {
-      display: block;
-    }
-    #examples {
-      grid-template-columns: repeat(3, 1fr);
-      gap: 6px;
-      margin-top: 16px;
-    }
-    #examples strong {
-      grid-column: 1/-1;
-      padding: 0;
-    }
-    #examples button {
-      background: white;
-      border-color: var(--line);
-      padding: 8px;
-    }
-  }
-  @media (max-width: 600px) {
-    #examples {
-      grid-template-columns: repeat(2, 1fr);
-    }
-    #examples button {
-      font-size: 12px;
-      gap: 6px;
-      padding: 8px 6px;
-    }
-    #examples svg {
-      width: 14px;
-    }
   }
 
   /* Keep each pane in the grid while the next query is being checked. */
@@ -1071,7 +858,7 @@
       transparent 25px 40.5px
     );
   }
-  #results > p {
+  .result .scroll > p {
     padding: 24px 18px;
     color: var(--muted);
   }
@@ -1088,39 +875,38 @@
     }
   }
 
-  /* Chapter 02: edit the schema, generate, read the terminal. */
-  #changes {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 8px;
-    margin-bottom: 14px;
-  }
-  #changes button {
-    padding: 7px 13px;
-    font-size: 13px;
-  }
-  #changes [aria-pressed="true"] {
-    background: #fff7cb;
-    border-color: #ecd97c;
+  /* Each chapter: a file and its button on the left, the outcome on the right. */
+  .workbench {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr);
+    min-height: 380px;
   }
   /* A fixed height keeps the button still while the terminal fills up. */
-  .generate {
-    grid-template-columns: minmax(0, 1fr) minmax(0, 1.25fr);
+  .fixed {
     height: 440px;
   }
-  .generate > div {
+  #backfill .fixed {
+    height: 380px;
+  }
+  .workbench > div {
     display: flex;
     flex-direction: column;
     min-height: 0;
   }
-  .generate h3 span {
+  .workbench h3 span {
     min-width: 0;
     overflow-wrap: anywhere;
   }
-  .generate :is(#schemaEditor, #cli) {
+  .workbench :is(#editor, #schemaEditor, #viewSql, .terminal) {
     flex: 1;
     min-height: 0;
     overflow: auto;
+  }
+  /* The same height before and after the editor loads. */
+  .workbench #editor {
+    min-height: 152px;
+  }
+  #tsError {
+    margin-top: auto;
   }
   #migrationFile {
     flex-shrink: 0;
@@ -1128,14 +914,7 @@
     overflow: auto;
     border-top: 1px solid #43453e;
   }
-  .generateBar {
-    display: flex;
-    justify-content: flex-end;
-    padding: 12px 18px;
-    background: #292b28;
-    border-top: 1px solid #45463e;
-  }
-  #generate svg {
+  .controls .primary svg {
     color: inherit;
   }
   .cm-changed {
@@ -1147,7 +926,7 @@
     text-underline-offset: 3px;
     background: #5a2b2b;
   }
-  #cli {
+  .terminal {
     display: grid;
     align-content: start;
     gap: 8px;
@@ -1156,27 +935,27 @@
     white-space: pre-wrap;
     overflow-wrap: anywhere;
   }
-  #cli .command {
+  .terminal .command {
     color: #ffda67;
   }
-  #cli .next {
+  .terminal .next {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
     gap: 8px;
     color: #c3c4ba;
   }
-  #cli .next button {
+  .terminal .next button {
     padding: 5px 11px;
     background: #343731;
     border-color: #61645a;
     font: 12.5px Plex;
     text-align: left;
   }
-  #cli .next button:hover {
+  .terminal .next button:hover {
     background: #454941;
   }
-  #cli .question input {
+  .terminal .question input {
     width: 16ch;
     max-width: 100%;
     padding: 0 4px;
@@ -1187,32 +966,35 @@
     font: inherit;
     font-weight: 400;
   }
-  #cli .question input:focus-visible {
+  .terminal .question input:focus-visible {
     outline: none;
     background: #343731;
   }
   @media (max-width: 900px) {
-    .generate {
+    .workbench,
+    #backfill .workbench {
       grid-template-columns: minmax(0, 1fr);
       height: auto;
+      min-height: 0;
     }
-    #generate {
+    .workbench > div + div {
+      border-left: 0;
+      border-top: 1px solid #43453e;
+    }
+    :is(#generate, #jobNext) {
       flex: 1;
       justify-content: center;
     }
-    #generate svg {
-      transform: rotate(90deg);
-    }
-    #cli {
+    .terminal {
       min-height: 128px;
     }
   }
   @media (max-width: 760px), (pointer: coarse) {
-    #migration button {
+    :is(#migration, #backfill, #query) button {
       min-height: 44px;
     }
     /* iOS zooms into inputs with smaller text. */
-    #cli .question input {
+    .terminal .question input {
       min-height: 44px;
       font-size: 16px;
     }

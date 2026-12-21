@@ -19,7 +19,7 @@ export const chapters = [
     demo: "backfills",
     view: "backfill",
     title: "Materialized view backfills",
-    detail: "Resume and verify batches",
+    detail: "Fill in the rows a new view missed",
   },
 ] as const;
 const Demo = Schema.Literals(["queries", "migrations", "backfills"]);

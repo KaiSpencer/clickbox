@@ -40,10 +40,9 @@ export const choices = [
     "Lower thresholdMs to include faster traces.",
   ],
 ] as const;
-const selection = { index: Schema.NullOr(Schema.Number) };
+const selection = { index: Schema.Number };
 const Message = UiSchema.TaggedEnum({
   Picked: { index: Schema.Number },
-  ChangedTable: selection,
 });
 const Picked = Schema.TaggedStruct("Picked", { index: Schema.Number });
 export const Examples = Html.component({
@@ -58,14 +57,14 @@ export const Examples = Html.component({
       $.model.index === index
         ? $.model
         : $.evolve({ index }).emit(Picked.make({ index })),
-    ChangedTable: ($, { index }) => $.evolve({ index }),
   },
   view: (h, { index }) =>
-    h.aside
+    h.div
       .attr("id", "examples")
+      .attr("class", "chips")
+      .attr("role", "group")
       .attr("aria-label", "Query examples")
       .children(
-        h.strong("Query examples"),
         ...choices.map(([icon, label], i) =>
           h.button
             .attr("aria-pressed", i === index ? "true" : "false")
@@ -82,7 +81,7 @@ export const Examples = Html.component({
 });
 export const examples = (
   element: (id: string) => HTMLElement,
-  select: (index: number, title: string, table: string, tip: string) => void,
+  select: (index: number, table: string, tip: string) => void,
 ) =>
   Effect.gen(function* () {
     const root = yield* HtmlHydrate.hydrateEffect(
@@ -92,20 +91,13 @@ export const examples = (
       JSON.parse(element("query-examples-state").textContent!),
       {
         onEmit: ({ index }) => {
-          const [, label, table, tip] = choices[index]!;
-          select(
-            index,
-            index === 0 ? "Typed query results" : label,
-            table,
-            tip,
-          );
+          const [, , table, tip] = choices[index]!;
+          select(index, table, tip);
         },
       },
     );
     yield* root.adopted;
     return {
-      active: () => root.model()?.index,
-      table: (index: number | null) =>
-        root.send(Message.ChangedTable({ index })),
+      active: () => root.model()?.index ?? 0,
     };
   });

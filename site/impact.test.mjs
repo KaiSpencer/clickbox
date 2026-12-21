@@ -10,6 +10,7 @@ import { engineModule, engineWasm, parserWasm } from "./src/build/assets.ts";
 const { default: factory } = await import(engineModule);
 import { demoInput, workerInputs } from "./src/build/inputs.ts";
 import { output, planOptions } from "./src/playground/cli.js";
+import { created, steps, view } from "./src/playground/job.js";
 import { sampleProject, writeProject } from "./sample/project.mjs";
 import { applyScenario, scenarios } from "./sample/scenarios.mjs";
 
@@ -251,6 +252,31 @@ for (const answer of ["display_name", "nope", ""])
       );
     },
   );
+
+test("terminal parity: backfill create", () => {
+  const dir = scratch();
+  writeProject(dir, {
+    files: sample.files,
+    migrations: [
+      ...sample.migrations,
+      {
+        path: "20261220100000_workspace_counts/migration.sql",
+        sql:
+          "CREATE TABLE workspace_counts (\n    workspace_id UInt64,\n    events UInt64\n) ENGINE = MergeTree ORDER BY workspace_id;\n\n" +
+          view +
+          ";\n",
+      },
+    ],
+  });
+  const cli = clickbox(["backfill", ...steps[0].args.split(" ")], dir);
+  assert.equal(cli.status, 0, cli.stderr);
+  assert.equal(
+    cli.stdout
+      .trimEnd()
+      .replace(/^Created .*\/backfills/, "Created /app/backfills"),
+    created("/app"),
+  );
+});
 
 // Documented limit: the browser cannot run MergeTree, so a new table keeps its
 // declared storage clause. Native ClickHouse stores the server's default

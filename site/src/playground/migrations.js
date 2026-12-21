@@ -1,6 +1,7 @@
 import { createSqlEditor, setEditorDiagnostics } from "../services/Editor.ts";
 import { applyScenario, scenarios } from "../../sample/scenarios.mjs";
 import { check, command, output, planOptions } from "./cli.js";
+import { node, print, prompt } from "./terminal.js";
 
 // Chapter 02. Edit a schema file, then run `migrate generate` on it. The
 // worker plans the migration with the CLI's own code.
@@ -15,19 +16,7 @@ export function migrations({ $, send, paint }) {
   let typed = false,
     run = 0;
   const buttons = [...$("changes").querySelectorAll("button")];
-  // Keep the latest output in view, as a terminal does.
-  function print(...lines) {
-    const terminal = $("cli");
-    terminal.append(...lines);
-    terminal.scrollTop = terminal.scrollHeight;
-  }
   const text = () => editor.state.doc.toString();
-  function node(tag, className, ...children) {
-    const n = document.createElement(tag);
-    if (className) n.className = className;
-    n.append(...children);
-    return n;
-  }
   const edited = (id) => {
     const [file] = scenarios.find((s) => s.id === id).edits[0];
     return [file, applyScenario(saved, id)[file]];
@@ -48,14 +37,12 @@ export function migrations({ $, send, paint }) {
       );
     $("schemaRestore").disabled = text() === saved[path];
     $("generate").disabled = false;
-    $("cli").replaceChildren(prompt([], "busy"));
+    $("cli").replaceChildren(prompt(command(name(), []), "busy"));
     noFile();
   }
   function noFile() {
     $("migrationFile").hidden = true;
   }
-  const prompt = (flags, className = "") =>
-    node("p", ("command " + className).trim(), "$ " + command(name(), flags));
 
   function open(file, value) {
     path = file;
@@ -81,8 +68,8 @@ export function migrations({ $, send, paint }) {
     // A rerun with another flag continues the same session.
     if (!flags.length) $("cli").replaceChildren();
     $("cli").querySelector(".next")?.remove();
-    const line = prompt(flags, "busy");
-    print(line);
+    const line = prompt(command(name(), flags), "busy");
+    print($("cli"), line);
     await plan(flags, [], line);
   }
   // `renames` holds the answers given during this command.
@@ -115,9 +102,10 @@ export function migrations({ $, send, paint }) {
     );
 
     function finish(result) {
-      print(node("p", "", result.error ?? result.text));
+      print($("cli"), node("p", "", result.error ?? result.text));
       if (result.next?.length)
         print(
+          $("cli"),
           node(
             "div",
             "next",
@@ -133,7 +121,7 @@ export function migrations({ $, send, paint }) {
       $("migrationPath").textContent = result.path;
       paint("migrationSql", result.sql.trimEnd());
       $("migrationFile").hidden = false;
-      print(node("p", "command", "$ " + check), node("p", "", result.checked));
+      print($("cli"), prompt(check), node("p", "", result.checked));
     }
   }
   // Type an answer as in the CLI, or pick one of its suggestions.
@@ -164,7 +152,7 @@ export function migrations({ $, send, paint }) {
         event.preventDefault();
         answer(input.value.trim());
       };
-      print(line, choices);
+      print($("cli"), line, choices);
       // Focusing would open the keyboard over the terminal on a phone.
       if (matchMedia("(hover: hover)").matches)
         input.focus({ preventScroll: true });

@@ -28,51 +28,20 @@ export const playground = (
       ${chapters}
       <div id="query">
         <svg style="display:none" aria-hidden="true"><defs>${choices.map(([name]) => icon(name).replace("<svg", `<symbol id="example-${name}"`).replace("</svg>", "</symbol>")).join("")}</defs></svg>
+        <div class="toolbar">
+          <p class="intro" id="tip">${choices[0][3]}</p>
+          <button id="tryRename">Rename it for me</button>
+        </div>
         ${examples}
-        <div class="queryBody">
-          <div class="toolbar">
-            <div>
-              <h1>Typed query results</h1>
-              <p id="tip">
-                Rename <code>label</code> in the SQL. TypeScript shows what
-                breaks in <code>app.ts</code>.
-              </p>
-            </div>
-            <button id="tryRename">Rename it for me</button>
-          </div>
-          <div class="panes">
-            <div>
-              <h3>
-                ${icon("file-code")} query.sql
-                <button id="restore" disabled>
-                  ${icon("rotate-ccw")} Restore SQL
-                </button>
-              </h3>
-              <div class="schemaBar">
-                ${icon("database")}<select
-                  id="tables"
-                  aria-label="Query table"
-                ></select>
-                <div id="columns"></div>
-              </div>
-              <div id="editor" data-initial-sql="${sql}"></div>
-            </div>
-            <div>
-              <h3>
-                <b>TS</b> app.ts <small id="typeStatus">Inferred types</small>
-              </h3>
-              <pre id="importCode">
-import query from "./query.sql";
-
-const rows = await query.run(client, {
-  workspaceId: 7n
-});
-const values = rows.map((row) => row.label);</pre>
-              <pre id="types">
-type Params = { workspaceId: bigint; }
-type Row = { id: bigint; label: string; workspace_id: bigint; }</pre>
-              <div id="tsError" role="status"></div>
-            </div>
+        <div class="panes workbench">
+          <div>
+            <h3>
+              ${icon("file-code")} query.sql
+              <button class="restore" id="restore" disabled>
+                ${icon("rotate-ccw")} Restore
+              </button>
+            </h3>
+            <div id="editor" data-initial-sql="${sql}"></div>
             <div class="controls">
               <div id="params">
                 <label>workspaceId · UInt64<input disabled /></label>
@@ -87,34 +56,50 @@ type Row = { id: bigint; label: string; workspace_id: bigint; }</pre>
               </button>
             </div>
           </div>
+          <div>
+            <h3>
+              <b>TS</b> app.ts <small id="typeStatus">Inferred types</small>
+            </h3>
+            <pre id="importCode">
+import query from "./query.sql";
+
+const rows = await query.run(client, {
+  workspaceId: 7n
+});
+const values = rows.map((row) => row.label);</pre>
+            <pre id="types">
+type Params = { workspaceId: bigint; }
+type Row = { id: bigint; label: string; workspace_id: bigint; }</pre>
+            <div id="tsError" role="status"></div>
+          </div>
+        </div>
           <div class="result">
             ${outputs}
             <div class="scroll" id="results"></div>
             <div class="scroll" id="contents" hidden></div>
           </div>
-        </div>
       </div>
       <div id="migration" hidden>
         <p class="intro">
           Edit the table, then generate the migration. This runs the same
           planner as the CLI.
         </p>
-        <div id="changes" role="group" aria-label="Example changes">
+        <div id="changes" class="chips" role="group" aria-label="Example changes">
           <button data-change="add-column">Add a column</button
           ><button data-change="rename-name">Rename a column</button
           ><button data-change="drop-name">Drop a column</button
           ><button data-change="widen-duration">Widen a column</button>
         </div>
-        <div class="panes generate">
+        <div class="panes workbench fixed">
             <div>
               <h3>
                 ${icon("file-code")} <span id="schemaPath"></span>
-                <button id="schemaRestore" disabled>
+                <button class="restore" id="schemaRestore" disabled>
                   ${icon("rotate-ccw")} Restore
                 </button>
               </h3>
               <div id="schemaEditor"></div>
-              <div class="generateBar">
+              <div class="controls">
                 <button class="primary" id="generate">
                   Generate migration ${icon("arrow-right")}
                 </button>
@@ -125,7 +110,7 @@ type Row = { id: bigint; label: string; workspace_id: bigint; }</pre>
                 ${icon("square-terminal")} Terminal
                 <small>CLI simulation</small>
               </h3>
-              <div id="cli" role="log" aria-label="Terminal" tabindex="0"></div>
+              <div id="cli" class="terminal" role="log" aria-label="Terminal" tabindex="0"></div>
             <div id="migrationFile" hidden>
               <h3>${icon("file-code")} <span id="migrationPath"></span></h3>
               <pre id="migrationSql"></pre>
@@ -135,39 +120,39 @@ type Row = { id: bigint; label: string; workspace_id: bigint; }</pre>
       </div>
       <div id="backfill" hidden>
         <p class="intro">
-          Copy past events into <code>event_history</code>. Run the first batch,
-          inspect the rows, then resume to copy the rest and verify the result.
+          A new materialized view skips your existing rows. Backfill them in
+          verified batches.
         </p>
-        <div id="batch-controls"></div>
-        <div class="panes">
+        <div class="panes workbench fixed">
           <div>
-            <h3>
-              ${icon("file-code")} backfill.sql
-              <small id="batchHint">${icon("pencil")} Editable</small>
-            </h3>
-            <div id="batchEditor"></div>
+            <h3>${icon("file-code")} workspace_counts_mv.sql</h3>
+            <pre id="viewSql"></pre>
+            <div class="controls">
+              <button class="primary" id="jobNext">
+                <span id="jobLabel">Create backfill</span> ${icon("arrow-right")}
+              </button>
+            </div>
           </div>
           <div>
             <h3>
               ${icon("square-terminal")} Terminal <small>CLI simulation</small>
             </h3>
-            <pre id="terminal" role="log">
-Run the backfill to see the commands and progress here.</pre>
+            <div
+              id="jobTerminal"
+              class="terminal"
+              role="log"
+              aria-label="Terminal"
+              tabindex="0"
+            ></div>
           </div>
         </div>
         <div class="result">
           <h2>
-            ${icon("table-2")} event_history
-            <small id="progress">0 of 2 batches</small>
+            ${icon("table-2")} workspace_counts
+            <small id="jobProgress">0 of 2 batches</small>
           </h2>
-          <progress
-            id="meter"
-            value="0"
-            max="2"
-            aria-label="Batches completed"
-          ></progress>
-          <div id="copied" class="scroll">
-            <pre>Rows will appear here after the first batch.</pre>
+          <div id="jobRows" class="scroll">
+            <p>Empty. The view only counts events added after it.</p>
           </div>
         </div>
       </div>

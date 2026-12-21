@@ -303,9 +303,11 @@ test("chapter 01: a cold start keeps its layout, then queries, edits and inserts
     .waitFor();
   await page.click("#run");
   await page.getByText("1 row", { exact: true }).waitFor();
-  await page.selectOption("#tables", "spans");
-  await page.waitForSelector('#results[aria-busy="false"] td');
-  assert.match(await page.innerText("#results"), /worker/);
+  // Source rows follow the table that the query reads.
+  await edit(page, "#editor", "SELECT service FROM spans");
+  await page.locator("#results").getByText("worker").first().waitFor();
+  await page.click("[data-output=contents]");
+  assert.match(await page.innerText("#contents"), /duration_ms/);
   await page.locator("#examples button").nth(4).click();
   await page.getByRole("button", { name: "Insert row" }).click();
   await page.getByText("1 row inserted", { exact: true }).waitFor();
@@ -637,6 +639,51 @@ test("an edit during a run discards its result", async () => {
   await page.close();
 });
 
+test("one button creates, runs and resumes a materialized view backfill", async () => {
+  const page = await playground(desktop, "?demo=backfills");
+  const rows = () => texts(page, "#jobRows tr");
+  const next = async (label) => {
+    assert.equal(await read(page, "#jobNext"), label);
+    await page.click("#jobNext");
+    await page.waitForSelector("#jobNext:enabled");
+    return (await texts(page, "#jobTerminal > p")).slice(-2);
+  };
+  const button = await page.locator("#jobNext").boundingBox();
+  assert.ok(button.y + button.height <= 720, "the button needs no scrolling");
+  const [create, files] = await next("Create backfill");
+  assert.match(create, /^\$ npx clickbox backfill create workspace_counts /);
+  assert.match(files, /^Created \/app\/backfills\/workspace_counts INSERT/);
+  assert.match(await read(page, "#jobRows"), /^Empty\./);
+  const id = "[0-9a-f-]{36}";
+  const [run, first] = await next("Run first batch");
+  assert.equal(
+    run,
+    "$ npx clickbox backfill run workspace_counts --ingestion-paused --batches 1",
+  );
+  assert.match(
+    first,
+    new RegExp(
+      "^Batch 0 verified · 1/2 · \\d+s elapsed workspace_counts · paused · 1/2 batches · concurrency 1 · \\d+s elapsed 0 \\[0, 25\\) verified " +
+        id +
+        " 1 \\[25, 50\\) pending$",
+    ),
+  );
+  assert.deepEqual(await rows(), ["workspace_id events", "7 4"]);
+  const [, second] = await next("Resume");
+  assert.match(second, /workspace_counts · verified · 2\/2 batches/);
+  assert.deepEqual(await rows(), ["workspace_id events", "7 4", "42 1"]);
+  assert.equal(await read(page, "#jobProgress"), "2 of 2 batches");
+  // Output fills the terminal without moving the button.
+  const { y } = await page.locator("#jobNext").boundingBox();
+  assert.equal(y, button.y);
+  // Starting again empties the destination, so nothing is counted twice.
+  await page.click("#jobNext");
+  await next("Create backfill");
+  await next("Run first batch");
+  assert.deepEqual(await rows(), ["workspace_id events", "7 4"]);
+  await page.close();
+});
+
 const phones = [
   ["iPhone 13", devices["iPhone 13"]],
   ["Pixel 7", devices["Pixel 7"]],
@@ -682,6 +729,13 @@ for (const [name, device] of phones)
         for (const view of ["query", "backfill"]) {
           await page.locator("[data-view=" + view + "]").tap();
           assert.equal(await overflow(page), 0, view);
+          if (view !== "backfill") continue;
+          for (let step = 0; step < 3; step++) {
+            await page.locator("#jobNext").tap();
+            await page.waitForSelector("#jobNext:enabled");
+          }
+          assert.match(await read(page, "#jobTerminal"), /2\/2 batches/);
+          assert.equal(await overflow(page), 0, "after the backfill");
         }
         // M3: type hints open on tap.
         await page.locator("[data-view=query]").tap();
@@ -877,52 +931,6 @@ test("a link to a section in another guide scrolls to it", async () => {
   } finally {
     await page.close();
   }
-});
-
-test("query columns stay readable without horizontal scrolling", async () => {
-  const page = await playground(desktop);
-  await page.selectOption("#tables", "usage_events");
-  const toggle = page.getByRole("button", { name: "6 columns", exact: true });
-  await toggle.focus();
-  await page.keyboard.press("Enter");
-  await page.waitForSelector("#fields dd");
-  assert.deepEqual(await texts(page, "#fields dt"), [
-    "account_id",
-    "consumer",
-    "occurred_at",
-    "units",
-    "unit_price",
-    "billable",
-  ]);
-  assert.equal(
-    await page.locator("#fields dd").nth(4).textContent(),
-    "Decimal(12, 4)",
-  );
-  for (const width of [1280, 831, 375, 320]) {
-    await page.setViewportSize({ width, height: 800 });
-    assert.ok(
-      await page
-        .locator(".schemaBar, #fields, #fields > *")
-        .evaluateAll((nodes) =>
-          nodes.every((n) => n.scrollWidth <= n.clientWidth),
-        ),
-      "schema fits at " + width,
-    );
-  }
-  await page.selectOption("#tables", "events");
-  await page.getByRole("button", { name: "3 columns", exact: true }).waitFor();
-  assert.deepEqual(await texts(page, "#fields dt"), [
-    "id",
-    "workspace_id",
-    "name",
-  ]);
-  await page.locator("#columns button").press("Space");
-  await page.waitForSelector("#fields", { state: "hidden" });
-  assert.equal(
-    await page.getAttribute("#columns button", "aria-expanded"),
-    "false",
-  );
-  await page.close();
 });
 
 for (const width of [1280, 375])

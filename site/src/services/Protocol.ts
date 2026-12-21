@@ -3,7 +3,7 @@ type Operations = {
   state: () => unknown;
   impact: (data: Extract<Request, { files: unknown }>) => unknown;
   annotate: (data: Extract<Request, { action: "annotate" }>) => unknown;
-  batch: (sql: string, restart?: boolean) => unknown;
+  batch: (batch: number) => unknown;
   run: (sql: string, bindings: Record<string, string>) => unknown;
   infer: (sql: string, code?: string) => unknown;
   lookup: (sql: string, method: "hover" | "completion", at: number) => unknown;
@@ -27,7 +27,7 @@ export function dispatch(operations: Operations, data: Request) {
     case "annotate":
       return operations.annotate(data);
     case "batch":
-      return operations.batch(data.sql, data.restart);
+      return operations.batch(data.batch);
     case "run":
       return operations.run(data.sql, data.bindings);
   }

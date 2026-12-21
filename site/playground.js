@@ -1,5 +1,4 @@
 import { examples as queryExamples } from "./src/playground/Examples.ts";
-import { columns } from "./src/playground/Columns.ts";
 import { results } from "./src/playground/Results.ts";
 import { renderHint } from "./src/services/Hint.ts";
 import { createSqlEditor } from "./src/services/Editor.ts";
@@ -12,7 +11,8 @@ import {
   renamedColumn,
 } from "./preview-code.js";
 import { migrations } from "./src/playground/migrations.js";
-import { backfill } from "./src/playground/Backfill.ts";
+import { backfill } from "./src/playground/backfill.js";
+import { view } from "./src/playground/job.js";
 import { navigation } from "./src/playground/navigation.ts";
 
 import { connect } from "./src/services/Worker.ts";
@@ -45,18 +45,13 @@ export async function init(page, router) {
   // The column app.ts reads, by original query. Only "Update app.ts" and
   // restoring the SQL change it, so an edited query can break its caller.
   const reads = new Map();
-  let inserted = false,
-    backfilled = false;
+  let inserted = false;
   const choices = await mount(queryExamples($, pickExample));
-  function showChoice(title) {
-    page.querySelector("#query h1").textContent = title;
-    output.show();
-  }
   let originalQuery = examples[0];
   let queryTable = "events",
     inferred;
   const editor = createSqlEditor($("editor"), examples[0], () => {
-    drafts.set(choices.active() ?? queryTable, sql());
+    drafts.set(choices.active(), sql());
 
     revision++;
     checking();
@@ -81,7 +76,7 @@ export async function init(page, router) {
   };
   $("reset").onclick = () => {
     const changed =
-      drafts.size || inserted || backfilled || migration.changed();
+      drafts.size || inserted || job.started() || migration.changed();
     if (
       !changed ||
       confirm(
@@ -95,7 +90,7 @@ export async function init(page, router) {
     node.classList.remove("error");
     node.replaceChildren();
     for (const token of text.split(
-      /(\b(?:type|import|from|const|await|declare|ALTER|TABLE|ADD|MODIFY|DROP|COLUMN|RENAME|TO|INSERT|INTO|SELECT|FROM|WHERE|AND|bigint|string|number|boolean|UInt64|String|Bool|Date|readonly)\b)/g,
+      /(\b(?:type|import|from|const|await|declare|CREATE|MATERIALIZED|VIEW|AS|GROUP|BY|ALTER|TABLE|ADD|MODIFY|DROP|COLUMN|RENAME|TO|INSERT|INTO|SELECT|FROM|WHERE|AND|bigint|string|number|boolean|UInt64|String|Bool|Date|readonly)\b)/g,
     )) {
       const span = el("span", token);
       if (/^(?:type|import|from|const|await|declare|[A-Z]+)$/.test(token))
@@ -131,15 +126,9 @@ export async function init(page, router) {
   const output = await mount(
     results($, (auto, signal) => check(auto, undefined, signal)),
   );
-  const showColumns = await mount(columns($));
   function select(name) {
     selected = name;
-    $("tables").replaceChildren(
-      ...[...tables.keys()].map((k) => new Option(k, k)),
-    );
-    $("tables").value = queryTable;
     const t = tables.get(queryTable);
-    showColumns(queryTable, t.columns);
     output.source(t.total);
     grid(
       "contents",
@@ -148,22 +137,6 @@ export async function init(page, router) {
       new Map(t.columns),
     );
   }
-  $("tables").onchange = () => {
-    queryTable = $("tables").value;
-    select(queryTable);
-    originalQuery =
-      queryTable === "events" ? examples[0] : "SELECT *\nFROM " + queryTable;
-    choices.table(queryTable === "events" ? 0 : null);
-    showChoice(
-      queryTable === "events" ? "Typed query results" : "Query " + queryTable,
-    );
-    replace(
-      editor,
-      drafts.get(choices.active() ?? queryTable) ?? originalQuery,
-    );
-
-    output.check(true);
-  };
   const tooltip = $("typeHint");
   let annotation = 0;
   function hideHint() {
@@ -359,7 +332,6 @@ export async function init(page, router) {
       .find((k) => tables.has(k));
     if (source && source !== queryTable) {
       queryTable = source;
-      if (choices.active() === null) drafts.set(source, sql());
       if (!$("query").hidden) select(source);
     }
     $("query").classList.remove("checking");
@@ -506,8 +478,8 @@ export async function init(page, router) {
     },
     true,
   );
-  function pickExample(index, title, table, tip) {
-    showChoice(title);
+  function pickExample(index, table, tip) {
+    output.show();
     queryTable = table;
     originalQuery = examples[index];
     replace(editor, drafts.get(index) ?? originalQuery);
@@ -519,7 +491,6 @@ export async function init(page, router) {
   function measure(demo) {
     hideHint();
     if (demo === "migrations") migration.measure();
-    if (demo === "backfills") batchEditor.requestMeasure();
     if (demo === "queries") {
       if (selected !== queryTable) select(queryTable);
       editor.requestMeasure();
@@ -529,15 +500,12 @@ export async function init(page, router) {
     view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert } });
   }
   const migration = migrations({ $, send, paint });
-  const batchEditor = await backfill({
-    element: $,
+  paint("viewSql", view);
+  const job = backfill({
+    $,
     send,
     grid,
-    changed(next, name) {
-      backfilled = true;
-      tables = next;
-      select(name);
-    },
+    changed: (next) => (tables = next),
   });
   $("retry").onclick = () => location.reload();
   let sync;

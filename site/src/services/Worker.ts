@@ -12,7 +12,7 @@ export type Request =
   | { action: "state" }
   | ({ action: "impact" } & Project)
   | { action: "annotate"; code: string; declaration: string }
-  | { action: "batch"; sql: string; restart?: boolean }
+  | { action: "batch"; batch: number }
   | { action: "run"; sql: string; bindings: Record<string, string> }
   | { sql: string; code?: string }
   | { sql: string; method: "hover" | "completion"; at: number };
