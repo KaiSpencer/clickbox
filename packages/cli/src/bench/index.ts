@@ -20,6 +20,7 @@ export const benchmark = (args: string[]) =>
       options: {
         project: { type: "string", short: "p" },
         compare: { type: "string" },
+        head: { type: "string" },
         schema: { type: "string" },
         html: { type: "string" },
         json: { type: "boolean" },
@@ -34,7 +35,7 @@ export const benchmark = (args: string[]) =>
     });
     if (v.help) {
       console.log(
-        "clickbox bench [init [--github] | query.sql] [-p project] [--schema dir] [--compare ref] [--json] [--html file] [--fail-on-regression] [--fail-on-change] [--no-comment] [--fixture table.sql --params json]",
+        "clickbox bench [init [--github] | query.sql] [-p project] [--schema dir] [--compare ref [--head ref]] [--json] [--html file] [--fail-on-regression] [--fail-on-change] [--no-comment] [--fixture table.sql --params json]",
       );
       return;
     }
@@ -43,8 +44,12 @@ export const benchmark = (args: string[]) =>
       throw Error("Expected bench init [--github] or bench [query.sql]");
     const pr = creating ? undefined : pullRequest();
     const ref = v.compare ?? pr?.base.sha;
+    if (v.compare === "" || v.head === "" || (v.head && !ref))
+      throw Error("Expected --compare <base> [--head <candidate>]");
     const skip =
-      !!v["no-comment"] || (!!v.compare && v.compare !== pr?.base.sha);
+      !!v.head ||
+      !!v["no-comment"] ||
+      (!!v.compare && v.compare !== pr?.base.sha);
     yield* notify(
       pr,
       "⏳ **Running benchmarks** · Results for this commit are pending.",
@@ -72,7 +77,12 @@ export const benchmark = (args: string[]) =>
         );
       const file = positionals[0] ? resolve(positionals[0]) : undefined;
       const work = yield* workload(dir, file, v.fixture, v.params);
-      const head = snapshot(target.root, directory, work.tests);
+      const head = snapshot(target.root, directory, work.tests, v.head);
+      const missing = head.queries.findIndex((sql) => sql === undefined);
+      if (missing >= 0)
+        throw Error(
+          "Missing query at " + v.head + ": " + work.tests[missing]!.file,
+        );
       const base = ref
         ? snapshot(target.root, directory, work.tests, ref)
         : undefined;
@@ -89,8 +99,19 @@ export const benchmark = (args: string[]) =>
         writeFileSync(v.html, yield* render(r, items));
       }
       const message = markdown(r, items);
-      jobSummary(pr, message);
-      if (v.json) console.log(JSON.stringify({ ...r, summary: items }));
+      jobSummary(v.head || v.compare ? undefined : pr, message);
+      if (v.json)
+        console.log(
+          JSON.stringify({
+            schemaVersion: 1,
+            ...r,
+            revisions: {
+              base: base?.commit ?? null,
+              head: head.commit ?? null,
+            },
+            summary: items,
+          }),
+        );
       else console.log(message);
       yield* notify(pr, message, skip);
       if (

@@ -149,7 +149,10 @@ export function snapshot(
   const commit = ref
     ? git("rev-parse", "--verify", "--end-of-options", ref + "^{commit}").trim()
     : undefined;
-  const repo = commit ? git("rev-parse", "--show-toplevel").trim() : root;
+  // Preserve the caller's path spelling (e.g. /var vs /private/var on macOS).
+  const repo = commit
+    ? resolve(root, git("rev-parse", "--show-cdup").trim())
+    : root;
   function path(file: string) {
     const name = relative(repo, file).split(sep).join("/");
     if (name.startsWith("../")) throw Error("Expected input inside " + repo);
@@ -160,7 +163,15 @@ export function snapshot(
       ? git("show", commit + ":" + path(file))
       : readFileSync(file, "utf8");
   const files = commit
-    ? git("ls-tree", "-r", "--name-only", "-z", commit, "--", directory)
+    ? git(
+        "ls-tree",
+        "-r",
+        "--name-only",
+        "-z",
+        commit,
+        "--",
+        relative(root, directory) || ".",
+      )
         .split("\0")
         .filter((f) => f.endsWith(".sql"))
         .map((f) => resolve(root, f))
@@ -180,13 +191,14 @@ export function snapshot(
           "--name-only",
           commit,
           "--",
-          ...tests.map((t) => t.file),
+          ...tests.map((t) => relative(root, t.file)),
         )
           .split("\0")
           .map((f) => resolve(root, f)),
       )
     : undefined;
   return {
+    commit,
     label: commit?.slice(0, 10) ?? "working tree",
     ddl: files.sort().map(read),
     queries: tests.map((t) =>

@@ -49,7 +49,12 @@ export const server = E.gen(function* () {
         url,
         password,
         request_timeout: 60000,
-        clickhouse_settings: { max_threads: 2, use_query_cache: 0 },
+        // Repeated predicates otherwise reuse warmup granule exclusions and mask full scans.
+        clickhouse_settings: {
+          max_threads: 2,
+          use_query_cache: 0,
+          use_query_condition_cache: 0,
+        },
       }),
     ),
     (c) => E.promise(() => c.close()),

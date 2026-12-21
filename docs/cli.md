@@ -73,6 +73,7 @@ A single INSERT or a SELECT without the size placeholder runs once. A local .par
 
 ```sh
 npx clickbox bench --compare HEAD
+npx clickbox bench --compare main --head feature --json
 npx clickbox bench queries/retention.sql --compare main --json
 npx clickbox bench -p ./app --compare main --fail-on-regression --fail-on-change
 ```
@@ -84,13 +85,13 @@ npx clickbox bench queries/retention.sql --schema schema \
   --fixture benchmarks/activity.sql --params '{"workspaceId":1}'
 ```
 
-The working tree supplies the workload and fixtures for both sides. The baseline reads SQL directly from Git at the same paths. New queries are measured on the current side only. Removed benchmarks are outside the current workload. The CLI replays SQL files in lexical path order from the schema directory next to migrations when present, otherwise migrations. Use `--schema DIR` to choose a directory explicitly. Use local, unqualified table names and order dependent objects before their consumers. This replay does not run a deployment or backfill journal.
+The working tree supplies the workload and fixtures for both sides. By default the candidate uses working-tree SQL. Pass `--compare <base> --head <candidate>` to read both sets of schema and query SQL from Git at the same paths. Neither revision is checked out. Explicit `--head` comparisons skip PR comments. The current workload must reference files present at the candidate revision. New queries are measured on the current side only. Removed benchmarks are outside the current workload. The CLI replays SQL files in lexical path order from the schema directory next to migrations when present, otherwise migrations. Use `--schema DIR` to choose a directory explicitly. Use local, unqualified table names and order dependent objects before their consumers. This replay does not run a deployment or backfill journal.
 
 The runner ignores `CLICKBOX_URL`. It creates fresh databases on one disposable server, loads identical fixture definitions, then alternates executions. The driver sends parameters to ClickHouse. Use stable, bounded results (100,000 rows and 16 MiB per execution). Comparison uses column names, types and unordered serialized rows including duplicates. Unstable outputs stop the run. Floating-point differences count as changes. Plans and SQL appear in JSON and the offline HTML report. Treat these files as sensitive.
 
 Duration, read rows, read bytes and memory are compared pairwise. A signal requires at least 90% of measured pairs to move in the same direction by at least 25% and the metric floor (5 ms, 8,192 rows, 64 KiB or 1 MiB). Opposing signals produce a trade-off. Ingestion includes input generation and storage is sampled after loading. These observations can vary with scheduling and background merges.
 
-The default is informational. Exit 1 signals a regression (including a trade-off with a regression) under `--fail-on-regression` or different outputs under `--fail-on-change`. Exit 2 means the run could not complete. `--json` emits the measurements and verdicts to stdout.
+The default is informational. Exit 1 signals a regression (including a trade-off with a regression) under `--fail-on-regression` or different outputs under `--fail-on-change`. Exit 2 means the run could not complete. `--json` emits one document on stdout, including on exit 1. `schemaVersion` is 1, `version` identifies ClickHouse, and `revisions.base` and `revisions.head` are full Git SHAs (null for an absent baseline or a working-tree candidate). Each entry in `cases` has a name, result-change flag, plans and raw baseline and candidate samples with numeric ms, rows, bytes, marks and memory. Match `summary` entries by title for the verdict and regression flag. Each query summary includes a `directions` object keyed by metric (for example, `{"rows":"Regression","ms":"Improvement"}`). Metrics without a sustained signal are omitted. Both query result and query condition caches are disabled so warmups cannot hide scan costs.
 
 ### GitHub Actions
 

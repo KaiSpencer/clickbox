@@ -22,7 +22,11 @@ export function verdict(
   head: Sample[],
   thresholds: Options["thresholds"] = {},
 ) {
-  if (!base.length) return { regression: false, status: "Measured" };
+  const directions: Partial<
+    Record<keyof Sample, "Regression" | "Improvement">
+  > = {};
+  if (!base.length)
+    return { regression: false, status: "Measured", directions };
   const signals = new Set<string>();
   let noisy = false;
   for (const [key, min, limit] of [
@@ -40,11 +44,15 @@ export function verdict(
     });
     for (const sign of [1, -1]) {
       const share = signs.filter((v) => v === sign).length / base.length;
-      if (share >= 0.9) signals.add(sign === 1 ? "Regression" : "Improvement");
-      else if (share >= 0.5) noisy = true;
+      if (share >= 0.9) {
+        const direction = sign === 1 ? "Regression" : "Improvement";
+        directions[key] = direction;
+        signals.add(direction);
+      } else if (share >= 0.5) noisy = true;
     }
   }
   return {
+    directions,
     regression: signals.has("Regression"),
     status:
       signals.size > 1
@@ -84,6 +92,7 @@ export function summary(r: Report, options: Options) {
     );
     return {
       title: c.name,
+      directions: check.directions,
       status,
       regression,
       metrics,
