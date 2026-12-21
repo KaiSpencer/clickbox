@@ -1,3 +1,4 @@
+import { dispatch } from "./src/services/Protocol.ts";
 import { annotate } from "./ts-preview.js";
 import {
   open,
@@ -8,9 +9,9 @@ import {
   tables,
   batch,
 } from "./engine.js";
-import { typeOf } from "../packages/clickbox/src/sql.ts";
+import { typeOf } from "clickbox/sql";
 import ts from "typescript";
-import { query, lib, sample } from "./dist/worker-input.js";
+import { query, lib, sample } from "virtual:clickbox-inputs";
 import { apply, impact, load, save } from "./impact.js";
 import { typeChecker } from "./typescript.js";
 
@@ -93,34 +94,26 @@ async function lookup(sql, method, at) {
   }
   return text ? [{ start: from, length: to - from, text }] : [];
 }
+const operations = {
+  state: () => ({ tables }),
+  apply: (data) => apply(data, checker.callers),
+  impact: (data) => impact(data, checker.callers),
+  save: (data) => save(data, checker.callers),
+  annotate,
+  batch,
+  run,
+  lookup,
+  infer,
+};
 // A connection owns its SET parameters. Keep each request atomic.
 let queue = Promise.resolve();
 self.onmessage = ({ data }) => {
   queue = queue.then(async () => {
-    const { id, sql = "", code, method, at, action } = data;
+    const { id, method } = data;
     try {
       const failure = await ready;
       if (failure) throw failure.error;
-      if (sql.length > 4096 || code?.length > 4096)
-        throw Error("Keep demo files under 4,096 characters.");
-      const value =
-        action === "impact"
-          ? await impact(data, checker.callers)
-          : action === "save"
-            ? await save(data, checker.callers)
-            : action === "apply"
-              ? await apply(data, checker.callers)
-              : action === "annotate"
-                ? annotate(data)
-                : action === "batch"
-                  ? await batch(sql)
-                  : action === "state"
-                    ? { tables }
-                    : action === "run"
-                      ? await run(sql, data.bindings)
-                      : method
-                        ? await lookup(sql, method, at)
-                        : await infer(sql, code);
+      const value = await dispatch(operations, data);
       self.postMessage({ id, value });
     } catch (error) {
       let cause = error;

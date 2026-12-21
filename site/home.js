@@ -1,3 +1,19 @@
+import { renderHint } from "./src/services/Hint.ts";
+import { createSqlEditor } from "./src/services/Editor.ts";
+import { mount } from "./src/mount.ts";
+import { hydrateTabs, Client, clientTabs } from "./src/Tabs.ts";
+import "./fonts.css";
+import "./home.css";
+import "./hint.css";
+
+import "./setup.js";
+
+import "./preload.ts";
+import { connect } from "./src/services/Worker.ts";
+connect();
+const { frames, clients } = JSON.parse(
+  document.getElementById("frames").textContent,
+);
 const $ = (s) => document.querySelector(s);
 function player(target, titles, render, label) {
   const frame = target.closest(".frame");
@@ -87,19 +103,12 @@ function player(target, titles, render, label) {
     },
   };
 }
-const live = document.body.dataset.live === "true";
 let sqlEditor;
 const panes = [$("#sql"), $("#ts")];
 const edit = $("#edit"),
   statusLine = $("#diagnostic");
-const hosted = document.body.dataset.live === "browser";
-edit.hidden = !live && !hosted;
-if (hosted)
-  $("#mode").textContent =
-    "Edit the SQL to see how the TypeScript types change";
-if (live)
-  $("#mode").textContent =
-    "Edit the SQL to see how the TypeScript types change";
+edit.hidden = false;
+$("#mode").textContent = "Edit the SQL to see how the TypeScript types change";
 function highlight(parent, source) {
   let start = 0;
   for (const m of source.matchAll(
@@ -126,7 +135,7 @@ function inspect(span) {
   if (span) {
     span.classList.add("inspecting");
     if (span.classList.contains("invalid")) tip.textContent = span.dataset.type;
-    else window.renderHint(tip, span.dataset.type);
+    else renderHint(tip, span.dataset.type);
     const rect = span.getBoundingClientRect();
     tip.style.left =
       Math.max(8, Math.min(rect.left, innerWidth - tip.offsetWidth - 8)) + "px";
@@ -246,13 +255,7 @@ function analyze() {
     const sql = sqlEditor.state.doc.toString(),
       code = tsInput.value;
     try {
-      const data = hosted
-        ? await window.demoRequest({ sql, code })
-        : await fetch("/infer", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ sql, code }),
-          }).then((res) => res.json());
+      const data = await window.demoRequest({ sql, code });
       if (request === id) {
         display(code, data);
       }
@@ -275,9 +278,9 @@ edit.onclick = () => {
   if (entering) {
     playback.stop();
     tsInput.value = tsPane.textContent;
-    sqlEditor = window.createSqlEditor(host, panes[0].textContent, analyze);
+    sqlEditor = createSqlEditor(host, panes[0].textContent, analyze);
     sqlEditor.focus();
-    if (hosted) {
+    {
       window.engineStatus = (text) => {
         if (sqlEditor) statusLine.textContent = text;
       };
@@ -318,28 +321,12 @@ player(
   },
   "Backfill examples",
 );
-const clientTabs = [...document.querySelectorAll("#clients [role=tab]")];
 function selectClient(tab) {
   dismiss();
-  for (const item of clientTabs) {
-    item.tabIndex = item === tab ? 0 : -1;
-    item.setAttribute("aria-selected", String(item === tab));
-  }
   const panel = $("#client");
   panel.setAttribute("aria-labelledby", tab.id);
   const { code, data } = clients[tab.id.split("-")[0]];
   renderTypes(panel, code, data);
 }
-clientTabs.forEach((tab, i) => {
-  tab.onclick = () => selectClient(tab);
-  tab.onkeydown = (e) => {
-    const next = { ArrowLeft: 1 - i, ArrowRight: 1 - i, Home: 0, End: 1 }[
-      e.key
-    ];
-    if (next === undefined) return;
-    e.preventDefault();
-    clientTabs[next].focus();
-    selectClient(clientTabs[next]);
-  };
-});
 selectClient(clientTabs[0]);
+void mount(hydrateTabs(Client, "client-tabs", clientTabs, selectClient));

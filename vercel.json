@@ -1,19 +1,29 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "framework": null,
-  "installCommand": "unset npm_config_cache_dir NPM_CONFIG_CACHE_DIR && npm ci --prefix site --workspaces=false && ESBUILD_BINARY_PATH=$PWD/site/node_modules/.bin/esbuild npx --yes @nubjs/nub@0.11.4 install --frozen-lockfile --no-optional",
-  "buildCommand": "unset npm_config_cache_dir NPM_CONFIG_CACHE_DIR && cd site && npm run build:hosted",
+  "installCommand": "npx --yes pnpm@10.34.10 install --frozen-lockfile",
+  "buildCommand": "cd site && node build.ts",
   "outputDirectory": "site/dist/hosted",
   "redirects": [
     {
       "source": "/:path*",
-      "has": [{ "type": "host", "value": "clickbox-docs-poc.vercel.app" }],
+      "has": [
+        {
+          "type": "host",
+          "value": "clickbox-docs-poc.vercel.app"
+        }
+      ],
       "destination": "https://clickbox.dev/:path*",
       "permanent": true
     },
     {
       "source": "/:path*",
-      "has": [{ "type": "host", "value": "clickbox-dev.vercel.app" }],
+      "has": [
+        {
+          "type": "host",
+          "value": "clickbox-dev.vercel.app"
+        }
+      ],
       "destination": "https://clickbox.dev/:path*",
       "permanent": true
     }

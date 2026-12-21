@@ -1,3 +1,8 @@
+import type { EditorState } from "@codemirror/state";
+import type { DecorationSet } from "@codemirror/view";
+import type { CompletionContext, Completion } from "@codemirror/autocomplete";
+import { renderHint } from "./Hint.ts";
+
 import { Decoration, EditorView, hoverTooltip, keymap } from "@codemirror/view";
 import { defaultKeymap, history, historyKeymap } from "@codemirror/commands";
 import { autocompletion, acceptCompletion } from "@codemirror/autocomplete";
@@ -6,26 +11,36 @@ import { HighlightStyle, syntaxHighlighting } from "@codemirror/language";
 import { StateEffect, StateField } from "@codemirror/state";
 import { tags } from "@lezer/highlight";
 
-async function lookup(state, method, at) {
-  if (window.demoRequest)
-    return window
-      .demoRequest({ sql: state.doc.toString(), method, at })
-      .catch(() => []);
-  const response = await fetch("/sql", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ sql: state.doc.toString(), method, at }),
-  });
-  return response.ok ? response.json() : [];
+type Hover = { start: number; length: number; text: string };
+type Suggestion = Completion & { from: number; to: number };
+function lookup(
+  state: EditorState,
+  method: "hover",
+  at: number,
+): Promise<Hover[]>;
+function lookup(
+  state: EditorState,
+  method: "completion",
+  at: number,
+): Promise<Suggestion[]>;
+async function lookup(
+  state: EditorState,
+  method: "hover" | "completion",
+  at: number,
+) {
+  const items = await window
+    .demoRequest({ sql: state.doc.toString(), method, at })
+    .catch(() => []);
+  return Array.isArray(items) ? items : [];
 }
-async function complete(ctx) {
+async function complete(ctx: CompletionContext) {
   if (
     !ctx.explicit &&
     !ctx.matchBefore(/(?:\w+|[.{]|(?:select|from|where|by|join)\s+)$/i)
   )
     return null;
   const items = await lookup(ctx.state, "completion", ctx.pos);
-  if (!items.length || ctx.aborted) return null;
+  if (!items[0] || ctx.aborted) return null;
   return { from: items[0].from, to: items[0].to, options: items };
 }
 const hover = hoverTooltip(
@@ -43,7 +58,7 @@ const hover = hoverTooltip(
       create() {
         const dom = document.createElement("div");
         dom.className = "sql-tip";
-        window.renderHint(dom, node.text);
+        renderHint(dom, node.text);
         return { dom };
       },
     };
@@ -52,8 +67,8 @@ const hover = hoverTooltip(
 );
 // Inline diagnostics from the worker, in editor (UTF-16) positions. An edit
 // clears them: the next analysis decides what is still wrong.
-const setDiagnostics = StateEffect.define();
-const diagnostics = StateField.define({
+const setDiagnostics = StateEffect.define<DecorationSet>();
+const diagnostics = StateField.define<DecorationSet>({
   create: () => Decoration.none,
   update(value, tr) {
     for (const effect of tr.effects)
@@ -62,7 +77,10 @@ const diagnostics = StateField.define({
   },
   provide: (field) => EditorView.decorations.from(field),
 });
-window.setEditorDiagnostics = (view, list) => {
+export const setEditorDiagnostics = (
+  view: EditorView,
+  list: ReadonlyArray<{ from: number; to: number; message: string }>,
+) => {
   const length = view.state.doc.length;
   const marks = [];
   for (const { from, to, message } of list) {
@@ -83,10 +101,10 @@ window.setEditorDiagnostics = (view, list) => {
     effects: setDiagnostics.of(Decoration.set(marks, true)),
   });
 };
-window.createSqlEditor = (
-  parent,
-  doc,
-  change,
+export const createSqlEditor = (
+  parent: HTMLElement,
+  doc: string,
+  change: () => void,
   label = "Edit SQL",
   { plain = false } = {},
 ) =>
@@ -100,7 +118,7 @@ window.createSqlEditor = (
       parent.id === "editor"
         ? EditorView.decorations.compute(["doc"], (state) => {
             const m = state.doc.toString().match(/\bAS\s+(\w+)/i);
-            if (!m) return Decoration.none;
+            if (!m?.[1] || m.index === undefined) return Decoration.none;
             const end = m.index + m[0].length;
             return Decoration.set([
               Decoration.mark({ class: "alias" }).range(end - m[1].length, end),

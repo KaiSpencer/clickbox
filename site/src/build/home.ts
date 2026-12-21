@@ -1,38 +1,19 @@
-<body data-live="false">
+import { icon, repo, installActions } from "./content.ts";
+export const home = (logo: string, tabs: string) => `<body>
   <nav>
-    <a href="#top" class="brand">@icon(box) Clickbox</a>
+    <a href="#top" class="brand">${icon("box")} Clickbox</a>
     <a href="docs/index.html">Docs</a><a href="/playground/">Playground</a
     ><a href="#migrate">Migrations</a>
-    <a href="@repo" aria-label="GitHub">@icon(github)</a>
+    <a href="${repo}" aria-label="GitHub">${icon("github")}</a>
   </nav>
   <header id="top">
-    <svg
-      class="logo"
-      viewBox="0 0 100 106"
-      fill="#ffd12e"
-      stroke="#191910"
-      stroke-width="3.5"
-      stroke-linejoin="round"
-      aria-hidden="true"
-    >
-      <defs>
-        <g id="layer">
-          <path d="M6 26 50 3 94 26V40L50 64 6 40Z" />
-          <path fill="#ffad00" d="M6 26 50 50V64L6 40Z" />
-          <path fill="#ffca00" d="M94 26 50 50V64L94 40Z" />
-        </g>
-      </defs>
-      <use href="#layer" y="40" />
-      <use href="#layer" y="20" />
-      <use href="#layer" />
-      <path d="m28 15 44 23M72 15 28 38" />
-    </svg>
+    ${logo}
     <h1>Clickbox</h1>
     <p class="tag">The ClickHouse toolbox I always wanted.</p>
     <p>
       Typed SQL imports, offline query checks and migrations for TypeScript.
     </p>
-    @install
+    ${installActions(`<a href="docs/index.html#getting-started">Get started ${icon("arrow-right")}</a>`)}
   </header>
   <main>
     <section id="imports">
@@ -45,7 +26,7 @@
         <div class="pair">
           <div>
             <div class="bar">
-              @icon(database) get_events.sql
+              ${icon("database")} get_events.sql
               <span class="hint" id="sql-hint">Hover for types</span>
             </div>
             <pre id="sql"></pre>
@@ -68,7 +49,7 @@
         </div>
         <div class="status">
           <span id="diagnostic"></span
-          ><button id="edit">Edit code @icon(pencil)</button>
+          ><button id="edit">Edit code ${icon("pencil")}</button>
         </div>
       </div>
       <small
@@ -96,9 +77,9 @@
               <code><em>$</em> npx clickbox check --offline queries</code>
 
               <code>0 errors, 1 file checked (offline)</code>
-              <span class="passed">@icon(circle-check) Passed · exit 0</span>
+              <span class="passed">${icon("circle-check")} Passed · exit 0</span>
             </div>
-            @icon(arrow-right)
+            ${icon("arrow-right")}
           </li>
           <li>
             <strong>Column renamed</strong>
@@ -115,9 +96,9 @@
                 >queries/events.sql error<br />CB1003 UNKNOWN_IDENTIFIER</code
               >
               <code>1 error, 1 file checked (offline)</code>
-              <span class="error">@icon(circle-x) Failed · exit 1</span>
+              <span class="error">${icon("circle-x")} Failed · exit 1</span>
             </div>
-            @icon(arrow-right)
+            ${icon("arrow-right")}
           </li>
           <li>
             <strong>Query updated</strong>
@@ -130,7 +111,7 @@
               <code><em>$</em> npx clickbox check --offline queries</code>
 
               <code>0 errors, 1 file checked (offline)</code>
-              <span class="passed">@icon(circle-check) Passed · exit 0</span>
+              <span class="passed">${icon("circle-check")} Passed · exit 0</span>
             </div>
           </li>
         </ol>
@@ -146,7 +127,7 @@
       <div class="frame migration-flow">
         <div class="migration-pair">
           <div>
-            <strong>@icon(database) schema/events.sql</strong>
+            <strong>${icon("database")} schema/events.sql</strong>
             <pre><em>CREATE TABLE</em> events (
   id UInt64,
   <mark>country String</mark>
@@ -156,12 +137,12 @@
               <code class="error"
                 >events: Desired schema differs from migration history.</code
               >
-              <span class="error">@icon(circle-x) Failed · exit 1</span>
+              <span class="error">${icon("circle-x")} Failed · exit 1</span>
             </div>
           </div>
-          @icon(arrow-right)
+          ${icon("arrow-right")}
           <div>
-            <strong>@icon(file-code) Generated migration</strong>
+            <strong>${icon("file-code")} Generated migration</strong>
             <pre><em>ALTER TABLE</em> events
 <em>ADD COLUMN</em> <mark>country String</mark>;</pre>
             <div class="check-terminal">
@@ -172,12 +153,12 @@
               >
               <code><em>$</em> npx clickbox migrate check</code>
               <code>Replayed 2 statements in chDB</code>
-              <span class="passed">@icon(circle-check) Passed · exit 0</span>
+              <span class="passed">${icon("circle-check")} Passed · exit 0</span>
             </div>
           </div>
         </div>
         <div class="migration-note">
-          @icon(circle-check)
+          ${icon("circle-check")}
           <span
             >Run <code>npx clickbox migrate check</code> in CI to catch schema
             edits that are missing a migration. Commit the generated SQL
@@ -197,7 +178,7 @@
         result.
       </p>
       <div class="frame">
-        <div class="bar">@icon(history) totals · simulation</div>
+        <div class="bar">${icon("history")} totals · simulation</div>
         <pre id="progress"></pre>
       </div>
 
@@ -216,25 +197,7 @@
 
       <div class="frame">
         <div class="bar">
-          <div role="tablist" aria-label="Client">
-            <button
-              role="tab"
-              id="effect-tab"
-              aria-controls="client"
-              aria-selected="true"
-            >
-              Effect
-            </button>
-            <button
-              role="tab"
-              id="promise-tab"
-              aria-controls="client"
-              aria-selected="false"
-              tabindex="-1"
-            >
-              Promise
-            </button>
-          </div>
+          ${tabs}
           <span class="hint">Hover for types</span>
         </div>
         <pre id="client" role="tabpanel" aria-labelledby="effect-tab"></pre>
@@ -243,10 +206,8 @@
   </main>
   <footer>
     <a class="primary" href="docs/index.html#getting-started"
-      >Check your first query @icon(arrow-right)</a
-    ><a href="@repo">GitHub ↗</a>
+      >Check your first query ${icon("arrow-right")}</a
+    ><a href="${repo}">GitHub ↗</a>
   </footer>
   <div id="type-tip" role="tooltip" hidden></div>
-  <script>@script</script>
-</body>
-</html>
+`;

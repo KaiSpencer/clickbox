@@ -1671,3 +1671,8 @@ nav {
     align-items: center;
   }
 }
+
+#preview-tabs,
+#preview-tabs [role="tablist"] {
+  display: contents;
+}

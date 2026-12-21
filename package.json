@@ -4,17 +4,18 @@
   "workspaces": [
     "packages/*",
     "e2e",
-    "editors/vscode"
+    "editors/vscode",
+    "site"
   ],
   "type": "module",
   "scripts": {
     "stages": "node packages/dev/src/index.ts stages",
     "check": "nub run check:types && nub run check:sql && nub run check:lint && nub run check:format && nub run check:packages",
-    "check:types": "node scripts/compatibility.mjs check && tsrs --noEmit",
+    "check:types": "node scripts/compatibility.mjs check && tsrs --noEmit && tsrs -p site",
     "check:sql": "nub run build:tools && node packages/cli/dist/index.js check -p e2e --offline && tsrs -p e2e --noEmit --runExternalCode",
-    "check:lint": "oxlint --deny-warnings packages scripts editors e2e tests vitest.config.ts",
+    "check:lint": "oxlint --deny-warnings packages scripts editors e2e tests vitest.config.ts site --ignore-pattern site/sample",
     "check:format": "oxfmt --check .",
-    "test": "nub run build:tools && vitest run",
+    "test": "nub run build:tools && vitest run && nub run test:site && nub run build:site && nub run test:site:browser",
     "clickbox": "node packages/cli/dist/index.js",
     "format": "oxfmt --write .",
     "test:unit": "vitest run --project unit",
@@ -33,7 +34,11 @@
     "pack:packages": "nub run build:tools && node scripts/packages.ts pack",
     "check:packages": "nub run pack:packages && node scripts/smoke.ts",
     "changeset": "changeset",
-    "version:packages": "changeset version && oxfmt --write packages/clickbox/package.json packages/clickbox/CHANGELOG.md packages/cli/package.json packages/cli/CHANGELOG.md"
+    "version:packages": "changeset version && oxfmt --write packages/clickbox/package.json packages/clickbox/CHANGELOG.md packages/cli/package.json packages/cli/CHANGELOG.md",
+    "dev:site": "cd site && nub run dev",
+    "build:site": "cd site && nub run build",
+    "test:site": "cd site && nub run test",
+    "test:site:browser": "cd site && nub run test:browser"
   },
   "devDependencies": {
     "@changesets/cli": "3.2.0",

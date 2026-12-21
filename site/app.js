@@ -1,8 +1,11 @@
+import "./fonts.css";
+import "./style.css";
+import "./setup.js";
+import "./preload.ts";
 const $ = (q) => document.querySelector(q),
   all = (q) => [...document.querySelectorAll(q)];
 const articles = all("article"),
-  modal = $("dialog"),
-  input = $("input");
+  modal = $("dialog");
 function route() {
   const hash = location.hash.slice(1);
   const [id, slug] = hash.split("/");
@@ -91,67 +94,20 @@ all(".copy").forEach(
       setTimeout(() => (b.innerHTML = original), 1500);
     }),
 );
-const index = all("article :is(h1,h2,h3)").map((h) => {
-  const page = h.closest("article");
-  const navTitle = h.matches("h1")
-    ? $("nav a[href='#" + page.id + "']")?.textContent.trim()
-    : "";
-  let text = h.textContent;
-  for (
-    let n = h.nextElementSibling;
-    n && !n.matches("h1,h2,h3");
-    n = n.nextElementSibling
-  )
-    text += " " + n.textContent;
-  return {
-    text: text.toLowerCase(),
-    navTitle: navTitle?.toLowerCase(),
-    label: h.textContent,
-    // Several pages share headings such as Limits, so name the page too.
-    page: h.matches("h1") ? "" : page.querySelector("h1").textContent,
-    hash: h.matches("h1") ? h.closest("article").id : h.id,
-  };
-});
-function results() {
-  const hits = $("#hits");
-  hits.replaceChildren();
-  const query = input.value.trim().toLowerCase();
-  const score = (entry) =>
-    entry.navTitle === query || entry.label.toLowerCase() === query
-      ? 3
-      : entry.label.toLowerCase().includes(query) ||
-          entry.navTitle?.includes(query)
-        ? 2
-        : entry.text.includes(query)
-          ? 1
-          : 0;
-  const matches = query
-    ? index.filter(score).sort((a, b) => score(b) - score(a))
-    : index;
-  for (const { label, page, hash } of matches) {
-    const a = document.createElement("a");
-    a.href = "#" + hash;
-    a.textContent = label;
-    if (page) {
-      const context = document.createElement("small");
-      context.textContent = page;
-      a.append(context);
-    }
-    hits.append(a);
-  }
-  if (!hits.children.length)
-    hits.textContent = "No matches. Try “offline” or “imports”.";
-  hits.scrollTop = 0;
-}
-input.oninput = results;
-input.onkeydown = (e) => {
-  if (e.key === "Enter") $("#hits a")?.click();
-};
-$("#search").onclick = () => {
+let search;
+$("#search").onclick = async () => {
+  search ??= import("./src/Search.ts").then(({ startSearch }) =>
+    startSearch(modal),
+  );
+  await search;
+  const input = modal.querySelector("input");
   input.value = "";
-  results();
+  input.dispatchEvent(new Event("input", { bubbles: true }));
   modal.showModal();
   input.focus();
+};
+modal.onkeydown = (e) => {
+  if (e.key === "Enter" && e.target.matches("input")) $("#hits a")?.click();
 };
 document.onkeydown = (e) => {
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {

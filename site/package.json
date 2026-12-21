@@ -1,20 +1,26 @@
 {
-  "name": "clickbox-docs",
+  "name": "@clickbox/site",
   "private": true,
+  "type": "module",
   "scripts": {
-    "build": "node build.mjs",
-    "dev": "npm run build:hosted && node serve.mjs",
-    "build:hosted": "node build.mjs && node hosted.mjs",
-    "test": "node --test engine.test.mjs impact.test.mjs inference.test.mjs",
+    "dev": "node dev.ts",
+    "build": "node build.ts",
+    "test": "vitest run --config vitest.config.ts && node --test engine.test.mjs impact.test.mjs inference.test.mjs",
     "test:browser": "node --test browser.test.mjs"
   },
   "dependencies": {
+    "@clickbox/analyzer": "workspace:*",
+    "@clickbox/core": "workspace:*",
+    "@clickbox/mapper": "workspace:*",
+    "@clickbox/migrations": "workspace:*",
+    "@clickhouse/wasm-parser": "github:ClickHouse/clickhouse-parser#f2d427c8ae285cf1607827f0c6a9bfc8333efdb9",
     "@codemirror/autocomplete": "6.20.4",
     "@codemirror/commands": "6.11.2",
     "@codemirror/lang-sql": "6.10.0",
     "@codemirror/language": "6.13.1",
     "@codemirror/state": "6.7.6",
     "@codemirror/view": "6.44.3",
+    "@effect/ui": "https://pkg.pr.new/Effect-TS/ui/@effect/ui@9a74c8278e18ceea2ef0aa153d1b78fb69a8694a",
     "@fontsource-variable/inter": "5.3.2",
     "@fontsource/ibm-plex-mono": "5.3.2",
     "@lezer/highlight": "1.2.5",
@@ -22,6 +28,9 @@
     "@vercel/speed-insights": "^2.1.1",
     "buffer": "6.0.3",
     "chdb-wasm": "0.4.0",
+    "clickbox": "workspace:*",
+    "clickbox-cli": "workspace:*",
+    "effect": "4.2.1",
     "esbuild": "0.25.12",
     "highlight.js": "11.13.0",
     "lucide-static": "0.468.0",
@@ -32,17 +41,11 @@
   },
   "devDependencies": {
     "@clickhouse/client": "1.26.0",
+    "@effect/vitest": "4.2.1",
     "@resvg/resvg-js": "2.6.2",
     "chdb": "3.6.0",
-    "playwright": "1.66.1"
-  },
-  "overrides": {
-    "chdb@3.6.0": {
-      "@clickhouse/client-common": "npm:@clickhouse/client@1.26.0"
-    }
-  },
-  "allowScripts": {
-    "chdb": false,
-    "esbuild": true
+    "playwright": "1.66.1",
+    "vite": "8.4.4",
+    "vitest": "5.1.2"
   }
 }

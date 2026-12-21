@@ -1,10 +1,14 @@
-import { runtimeFile, runtimeFiles } from "./runtime-cache.js";
+import { runtimeFile, runtimeFiles } from "./src/services/RuntimeCache.ts";
 
 // Phones and tablets would download about 35 MB they may never use. Only
 // Chromium has navigator.connection, and iPadOS reports a Mac user agent.
+const device = navigator as Navigator & {
+  userAgentData?: { mobile: boolean };
+  connection?: { saveData?: boolean; effectiveType?: string };
+};
 function mobile() {
   return (
-    navigator.userAgentData?.mobile ||
+    device.userAgentData?.mobile ||
     /Android|iPhone|iPad|iPod|Mobile/.test(navigator.userAgent) ||
     (navigator.maxTouchPoints > 1 && /Macintosh/.test(navigator.userAgent)) ||
     matchMedia("(pointer: coarse)").matches
@@ -13,10 +17,10 @@ function mobile() {
 
 function warmPlayground() {
   if (document.visibilityState !== "visible" || mobile()) return;
-  const connection = navigator.connection;
+  const connection = device.connection;
   if (
     connection?.saveData ||
-    ["slow-2g", "2g", "3g"].includes(connection?.effectiveType)
+    ["slow-2g", "2g", "3g"].includes(connection?.effectiveType ?? "")
   )
     return;
   for (const href of ["/playground/", "/worker.js"]) {
@@ -31,7 +35,7 @@ function warmPlayground() {
 window.addEventListener(
   "load",
   () => {
-    if (window.requestIdleCallback)
+    if (typeof window.requestIdleCallback === "function")
       requestIdleCallback(warmPlayground, { timeout: 2500 });
     else setTimeout(warmPlayground, 500);
   },

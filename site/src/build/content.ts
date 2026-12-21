@@ -1,15 +1,15 @@
-import { examples as demoFrames } from "./demos.mjs";
-import { readFileSync, mkdirSync, writeFileSync } from "node:fs";
-import { marked } from "marked";
+import { asset } from "./assets.ts";
+import { marked, type Tokens, type Renderer } from "marked";
 import hljs from "highlight.js";
-const read = (p) => readFileSync(p, "utf8");
-const icon = (n) => {
-  const svg = read("node_modules/lucide-static/icons/" + n + ".svg");
+import { readFileSync } from "node:fs";
+const read = (p: string) => readFileSync(p, "utf8");
+export const icon = (n: string) => {
+  const svg = read(asset("lucide-static", "icons/" + n + ".svg"));
   return svg.slice(svg.indexOf("<svg"));
 };
-const repo = "https://github.com/KaiSpencer/clickbox";
-import { pages } from "./guides.mjs";
-const examples = [
+export const repo = "https://github.com/KaiSpencer/clickbox";
+import { pages } from "./guides.ts";
+const examples: [string, string, string, string, string][] = [
   [
     "Parameters",
     "get_events",
@@ -34,7 +34,7 @@ const examples = [
 ];
 const copy =
   '<button aria-label="Copy code" class="copy">' + icon("copy") + "</button>";
-const labels = {
+const labels: Record<string, string> = {
   sh: "Terminal",
   text: "Output",
   sql: "SQL",
@@ -43,8 +43,8 @@ const labels = {
   json: "JSON",
 };
 // A fence such as `text Usage` names its own label after the language.
-function block(text, info = "", label) {
-  const [lang, ...title] = info.split(" ");
+function block(text: string, info = "", label?: string) {
+  const [lang = "", ...title] = info.split(" ");
   label ??= title.join(" ") || labels[lang] || lang;
   const html = hljs.highlight(text, {
     language: hljs.getLanguage(lang) ? lang : "plaintext",
@@ -52,14 +52,14 @@ function block(text, info = "", label) {
   return `<div class="block"><header>${label}${copy}</header><pre><code>${html}</code></pre></div>`;
 }
 const demo = examples
-  .map(([title, path, name, args, row], i) => {
+  .map(([, path, name, args, row], i) => {
     const file = path.split("/").pop() + ".sql";
     return `<div class="sample" ${i ? "hidden" : ""}>${block(read("../e2e/queries/" + path + ".sql").trim(), "sql", icon("database") + file)}${block(`import ${name} from "./${file}";\n\nconst rows = await ${name}.run(client, { ${args} });`, "ts", "<b>TS</b> app.ts")}<div class="result">Illustrative row type <code>{ ${row} }</code></div></div>`;
   })
   .join("");
 const version = JSON.parse(read("../packages/clickbox/package.json")).version;
 const command = "npm install -D clickbox-cli";
-const installActions = (cta = "") => `<div class="install">
+export const installActions = (cta = "") => `<div class="install">
 <button data-setup="command" aria-label="Copy install command"><span>$</span><code>${command}</code>${icon("copy")}</button>
 ${cta}
 <button data-setup="agent">${icon("bot")} Copy agent prompt ${icon("copy")}</button>
@@ -78,22 +78,23 @@ ${installActions()}
 let nav = "",
   articles = "";
 const callouts = { NOTE: "info", TIP: "lightbulb", WARNING: "triangle-alert" };
-const anchors = new Set();
-const links = [];
+const anchors = new Set<string>();
+const links: [string, string][] = [];
 for (const [i, [id, title, symbol, group, markdown]] of pages.entries()) {
   if (group) nav += "<strong>" + group + "</strong>";
   nav += `<a href="#${id}">${icon(symbol)}${title}</a>`;
   anchors.add(id);
   let body = overview;
   if (markdown) {
-    const ids = new Set();
+    const ids = new Set<string>();
     body = marked
       .parse(markdown, {
+        async: false,
         renderer: Object.assign(new marked.Renderer(), {
-          code({ text, lang }) {
+          code({ text, lang }: Tokens.Code) {
             return block(text, lang);
           },
-          heading({ tokens, depth }) {
+          heading(this: Renderer, { tokens, depth }: Tokens.Heading) {
             const label = this.parser.parseInline(tokens);
             let slug = label
               .replace(/<[^>]*>/g, "")
@@ -106,11 +107,11 @@ for (const [i, [id, title, symbol, group, markdown]] of pages.entries()) {
             return `<h${depth} id="${id}/${slug}">${label}</h${depth}>`;
           },
           // GitHub alert syntax, so a note reads the same on both sites.
-          blockquote({ tokens }) {
+          blockquote(this: Renderer, { tokens }: Tokens.Blockquote) {
             const html = this.parser.parse(tokens);
             const kind = /^<p>\[!(NOTE|TIP|WARNING)\]\s*/.exec(html);
             if (!kind) return `<blockquote>${html}</blockquote>`;
-            return `<div class="callout ${kind[1].toLowerCase()}" role="note">${icon(callouts[kind[1]])}<div>${html.replace(kind[0], "<p>")}</div></div>`;
+            return `<div class="callout ${kind[1]!.toLowerCase()}" role="note">${icon(callouts[kind[1] as keyof typeof callouts])}<div>${html.replace(kind[0], "<p>")}</div></div>`;
           },
         }),
       })
@@ -135,7 +136,7 @@ for (const [i, [id, title, symbol, group, markdown]] of pages.entries()) {
     .filter((j) => pages[j])
     .map(
       (j) =>
-        `<a href="#${pages[j][0]}">${j < i ? "← " : ""}${pages[j][1]}${j > i ? " →" : ""}</a>`,
+        `<a href="#${pages[j]![0]}">${j < i ? "← " : ""}${pages[j]![1]}${j > i ? " →" : ""}</a>`,
     )
     .join("")}</footer></article>`;
 }
@@ -146,120 +147,11 @@ if (broken.length)
     "Broken docs links:\n" +
       broken.map(([from, href]) => "  " + from + " → #" + href).join("\n"),
   );
-const font = (path) =>
-  readFileSync("node_modules/" + path + ".woff2").toString("base64");
-mkdirSync("dist/docs", { recursive: true });
-const logo = read("home.html")
-  .match(/<svg[\s\S]*?<\/svg>/)[0]
-  .replace("0 0 100 106", "-3 0 106 106")
-  .replace("<svg", '<svg xmlns="http://www.w3.org/2000/svg"');
-writeFileSync("dist/favicon.svg", logo);
-const shell = `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Clickbox docs</title><!-- meta --><link rel="icon" type="image/svg+xml" href="favicon.svg"><style>
-@font-face{font-family:Inter;src:url(data:font/woff2;base64,${font("@fontsource-variable/inter/files/inter-latin-wght-normal")})}
-@font-face{font-family:Plex;src:url(data:font/woff2;base64,${font("@fontsource/ibm-plex-mono/files/ibm-plex-mono-latin-400-normal")})}
-</style>
-<!-- licenses -->`;
 // Apply a saved or system dark theme before the first paint.
-const docs = `<body><script>try{if((localStorage.getItem("theme")||(matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light"))==="dark")document.body.classList.add("dark")}catch{}</script>
+export const docs = `<body><script>try{if((localStorage.getItem("theme")||(matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light"))==="dark")document.body.classList.add("dark")}catch{}</script>
 <div class="layout"><aside><div class="brand"><a href="../index.html"><span>${icon("box")}</span>Clickbox</a><a class="version" href="${repo}/blob/main/packages/clickbox/CHANGELOG.md" title="Changelog">v${version}</a><button id="theme" aria-label="Toggle theme">${icon("sun-moon")}</button><button id="menu" aria-label="Toggle navigation">${icon("menu")}</button></div>
 <button id="search">${icon("search")} Search docs <kbd>⌘ K</kbd></button>
 <nav>${nav}</nav></aside>
 <main>${articles}</main><section></section></div>
-<dialog><input type="search" placeholder="Search docs…" aria-label="Search docs"><div id="hits"></div></dialog>
-<script>${read("app.js")}</script></body></html>`;
-const licenses = `<!-- ${[
-  "lucide-static",
-  "@fontsource-variable/inter",
-  "@fontsource/ibm-plex-mono",
-]
-  .map((pkg) => read("node_modules/" + pkg + "/LICENSE"))
-  .join("\n")
-  .replaceAll("--", "- -")} -->`;
-const site = "https://clickbox.dev/";
-const attribute = (text) =>
-  text.replaceAll("&", "&amp;").replaceAll('"', "&quot;");
-function emit(path, title, css, body, description) {
-  const url = site + path;
-  const meta = [
-    ["name", "description", description],
-    ["property", "og:title", title],
-    ["property", "og:description", description],
-    ["property", "og:type", "website"],
-    ["property", "og:url", url],
-    ["name", "twitter:card", "summary"],
-  ]
-    .map(
-      ([key, name, content]) =>
-        `<meta ${key}="${name}" content="${attribute(content)}">`,
-    )
-    .join("");
-  const hints = path === "" || path === "playground/";
-  writeFileSync(
-    "dist/" + path + "index.html",
-    shell
-      .replace("Clickbox docs", title)
-      .replace(
-        "<!-- meta -->",
-        () => `<link rel="canonical" href="${attribute(url)}">` + meta,
-      )
-      .replace(
-        'href="favicon.svg"',
-        path ? 'href="../favicon.svg"' : 'href="favicon.svg"',
-      )
-      .replace(
-        "</style>",
-        () =>
-          read(css) +
-          (hints ? read("hint.css") : "") +
-          "</style>" +
-          (hints ? "<script>" + read("hint.js") + "</script>" : ""),
-      )
-      .replace("<!-- licenses -->", () => licenses) +
-      (path === "playground/"
-        ? body
-        : body.replace(
-            "</body>",
-            () => `<script>${read("setup.js")}</script></body>`,
-          )),
-  );
-}
-mkdirSync("dist/playground", { recursive: true });
-emit(
-  "playground/",
-  "Playground · Clickbox",
-  "playground.css",
-  read("playground.html").replace(/@icon\(([\w-]+)\)/g, (_, name) =>
-    icon(name),
-  ),
-  "Edit ClickHouse SQL in your browser and watch the TypeScript types change. Try typed queries, schema migrations and resumable backfills.",
-);
-const demos = await demoFrames();
-emit(
-  "docs/",
-  "Clickbox docs",
-  "style.css",
-  docs,
-  "Guides and reference for Clickbox: typed SQL imports, query checks, migrations and backfills for ClickHouse and TypeScript.",
-);
-emit(
-  "",
-  "Clickbox · ClickHouse for TypeScript",
-  "home.css",
-  read("home.html")
-    .replace("@install", () =>
-      installActions(
-        `<a href="docs/index.html#getting-started">Get started ${icon("arrow-right")}</a>`,
-      ),
-    )
-    .replace(/@icon\(([\w-]+)\)/g, (_, name) => icon(name))
-    .replaceAll("@repo", repo)
-    .replace(
-      "@script",
-      () =>
-        "const {frames,clients}=" +
-        JSON.stringify(demos).replaceAll("<", "\\u003c") +
-        ";\n" +
-        read("home.js"),
-    ),
-  "The ClickHouse toolbox for TypeScript. Import .sql files with inferred types, check queries offline, and manage schemas, migrations and backfills in native SQL.",
-);
+<dialog></dialog>
+`;

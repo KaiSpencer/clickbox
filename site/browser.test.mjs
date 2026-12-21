@@ -194,7 +194,14 @@ test("chapter 01: a cold start keeps its layout, then queries, edits and inserts
   let release, releaseWorker, initialLayout;
   if (local) {
     releaseWorker = hold(desktop, "/worker.js");
-    release = hold(desktop, "/sql-editor.js");
+    const html = readFileSync(
+      join(site, "dist/hosted/playground/index.html"),
+      "utf8",
+    );
+    release = hold(
+      desktop,
+      html.match(/<script type="module"[^>]*src="([^"]+)"/)[1],
+    );
   }
   await page.goto(base + "/playground/", { waitUntil: "commit" });
   if (release) {
@@ -1210,3 +1217,28 @@ test(
     }
   },
 );
+
+test("homepage client tabs hydrate and support keyboard selection", async () => {
+  const page = await desktop.newPage();
+  await page.goto(base);
+  await page.click("#promise-tab");
+  await page.waitForSelector('#promise-tab[aria-selected="true"]');
+  assert.match(await page.innerText("#client"), /loadEvents/);
+  await page.keyboard.press("ArrowLeft");
+  await page.waitForSelector('#effect-tab[aria-selected="true"]:focus');
+  assert.match(await page.innerText("#client"), /Effect/);
+  await page.close();
+});
+
+test("docs search opens on demand, follows a result and resets", async () => {
+  const page = await desktop.newPage();
+  await page.goto(base + "/docs/");
+  await page.click("#search");
+  await page.fill("dialog input", "typed sql imports");
+  await page.waitForSelector('#hits a:first-child[href="#imports"]');
+  await page.keyboard.press("Enter");
+  await page.waitForSelector("article#imports:not([hidden])");
+  await page.click("#search");
+  assert.equal(await page.inputValue("dialog input"), "");
+  await page.close();
+});
