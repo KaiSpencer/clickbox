@@ -262,15 +262,15 @@ Measured on 2026-12-21 on an Apple M3 Pro (12 cores, 18 GiB, macOS 26.4.1) with 
 
 Peak RSS was 166 to 274 MiB for small, 178 to 420 MiB for medium and 230 to 664 MiB for large, highest for `migrate check`. The longest request line was 287 bytes, except for the risky change. There, the deployment identity query binds every managed name: 2,095 bytes for small, 9,535 for medium and 37,435 for large.
 
-The table predates replay reuse. `migrate apply` and `migrate plan` now replay the history once however much is pending: one pass instead of two for an apply on an empty target, one instead of two for a risky plan and one instead of three for a risky apply. Other commands are unchanged. Two alternating runs of the small tier against each version, on the same machine with other work running, gave these means:
+The table predates two changes. A command now continues one replay instead of starting again for each check, and an unchanged history is read from `.clickbox/cache/`. These are small-tier means on the same machine with other work running. The middle column has replay reuse alone. The last adds the cache, which earlier commands in the run had already filled.
 
-| Command                           | Replays | Before | After |
-| --------------------------------- | ------- | ------ | ----- |
-| `migrate apply`, empty target     | 2 → 1   | 8.8 s  | 7.6 s |
-| `migrate plan`, one risky change  | 2 → 1   | 2.4 s  | 1.6 s |
-| `migrate apply`, one risky change | 3 → 1   | 3.4 s  | 1.7 s |
+| Command                           | Before             | One replay per command | With a warm cache  |
+| --------------------------------- | ------------------ | ---------------------- | ------------------ |
+| `migrate apply`, empty target     | 8.8 s, 2 replays   | 7.6 s, 1 replay        | 6.9 s, 0 replays   |
+| `migrate plan`, one risky change  | 2.4 s, 2 replays   | 1.6 s, 1 replay        | 0.8 s, 0 replays   |
+| `migrate apply`, one risky change | 3.4 s, 3 replays   | 1.7 s, 1 replay        | 1.2 s, 0 replays   |
 
-Every command that replays history costs one full replay per pass, even when nothing is pending. Each pass takes about 3 ms per DDL statement on this machine. Applying costs four requests per statement, and a backfill costs four per batch. A plan with pending column changes on an empty target sends one dependency query per affected table.
+A command whose history is not cached costs one full replay, even when nothing is pending. Each pass takes about 3 ms per DDL statement on this machine. Applying costs four requests per statement, and a backfill costs four per batch. A plan with pending column changes on an empty target sends one dependency query per affected table.
 
 The `wide` shape finished every command in under one second. The `add-columns` shape was measured with `--samples 1 --only "migrate check,plan (applied target)"`. There, `migrate check` took 13.7 minutes and the empty-target plan took 6.9 minutes. Apply reached the 20-minute limit. It had run its preflight replay (6.9 minutes) and executed all 5,002 statements on the server (6.8 minutes). It stopped at 4,903 of 5,001 DDL statements of its verification replay. Each `ADD COLUMN` costs time in proportion to the table's current width, both in chDB and on the server. One replay of this history is therefore quadratic in its length.
 
