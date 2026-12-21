@@ -24,6 +24,9 @@ export type Fault =
   // Forward, wait for ClickHouse to answer 200, then destroy the client
   // connection without relaying the answer.
   | "loseResponse"
+  // Forward, wait for ClickHouse to answer 200, then keep the client waiting
+  // without relaying the answer until the proxy closes. `held` reports it.
+  | "holdResponse"
   // Never forward. Destroy the client connection.
   | "close"
   // Never forward. Answer with this status and body.
@@ -53,6 +56,7 @@ export type Seen = ProxyRequest & {
     // ClickHouse's answer reached the client.
     | "relayed"
     | "lost"
+    | "held"
     | "closed"
     | "answered"
     | "uriTooLong"
@@ -110,6 +114,7 @@ export const proxy = Effect.fn("Fixture.proxy")(function* (
   const requests: Seen[] = [];
   const active = new Map<Socket, Seen>();
   const upstreams = new Set<Socket>();
+  const listeners = new Set<() => void>();
 
   const forward = (
     incoming: IncomingMessage,
@@ -135,14 +140,20 @@ export const proxy = Effect.fn("Fixture.proxy")(function* (
       if (seen.outcome === "pending") seen.outcome = "relayed";
       client.write(chunk);
     };
+    const keep = seen.fault === "loseResponse" || seen.fault === "holdResponse";
     upstream.on("data", (chunk: Buffer) => {
-      if (seen.fault === "loseResponse") held.push(chunk);
+      if (keep) held.push(chunk);
       else relay(chunk);
     });
     upstream.on("end", () => {
-      if (seen.fault === "loseResponse") {
+      if (keep) {
         const response = Buffer.concat(held);
         if (response.toString("latin1", 0, 13) === "HTTP/1.1 200 ") {
+          if (seen.fault === "holdResponse" && seen.outcome === "pending") {
+            seen.outcome = "held";
+            for (const listener of listeners) listener();
+            return;
+          }
           if (seen.outcome === "pending") seen.outcome = "lost";
           client.destroy();
           return;
@@ -251,5 +262,23 @@ export const proxy = Effect.fn("Fixture.proxy")(function* (
     // Requests that reached ClickHouse and match.
     sent: (match: Match) =>
       requests.filter((seen) => seen.forwarded && matches(match, seen)),
+    // Waits until ClickHouse has answered a matching request held by a
+    // "holdResponse" rule. Its client is still waiting.
+    held: (match: Match) =>
+      Effect.promise(
+        () =>
+          new Promise<Seen>((resolve) => {
+            const check = () => {
+              const seen = requests.find(
+                (r) => r.outcome === "held" && matches(match, r),
+              );
+              if (!seen) return;
+              listeners.delete(check);
+              resolve(seen);
+            };
+            listeners.add(check);
+            check();
+          }),
+      ),
   };
 });

@@ -126,7 +126,7 @@ Use plain Vitest assertions for pure code and `@effect/vitest` for Effect progra
 - **Integration** files live in `packages/*/test/**/*.integration.test.ts` and `tests/integration/**/*.integration.test.ts`. Use isolated Node forks for native dependencies and keep one active chDB session per process. The compiler checks positive and negative types. The language server test edits a temporary migration, observes a consumer diagnostic and restores the column in one session.
 - **E2E** files live in `e2e/**/*.e2e.test.ts`. Share a server and acquire a fresh database per scenario. Release clients and drop each generated database on scope exit. Keep server-specific assertions here.
 
-To inject a network fault, pass the URL from `proxy` in [proxy.ts](../e2e/proxy.ts) to a client or the CLI. Its rules match the statement text, never timing or request order. It can lose a committed response, fail a request before it reaches ClickHouse, cut idle connections and reject long URLs. It also records each request, so a test can check what reached the server. To act as a restricted user, call `role` in [server.ts](../e2e/server.ts). The user gets exactly the given grants and is dropped on scope exit.
+To inject a network fault, pass the URL from `proxy` in [proxy.ts](../e2e/proxy.ts) to a client or the CLI. Its rules match the statement text, never timing or request order. It can lose a committed response, hold one while the test acts, for example to kill a CLI process, fail a request before it reaches ClickHouse, cut idle connections and reject long URLs. It also records each request, so a test can check what reached the server. To act as a restricted user, call `role` in [server.ts](../e2e/server.ts). The user gets exactly the given grants and is dropped on scope exit.
 
 ## Engine boundaries
 
@@ -134,7 +134,7 @@ The [chDB integration test](../packages/core/test/replay.integration.test.ts) pr
 
 The [server suite](../e2e/server.e2e.test.ts) compiles against the embedded mapper, applies migrations through the CLI and runs the Promise and Effect consumers.
 
-One test removes a success record. Another proxies the real INSERT and drops the HTTP response after ClickHouse reports success. Both require the next apply to stop without duplicating data. The suite also exercises concurrent calls through one runner, changing UInt32 to UInt64, real query interruption and early stream termination. The Compose fixture includes a SELECT-only account for live analysis. External servers skip that account test.
+One test removes a success record. Another proxies the real INSERT and drops the HTTP response after ClickHouse reports success. Both require the next apply to stop without duplicating data. The [recovery suite](../e2e/recovery.e2e.test.ts) drives the CLI through the proxy for each recovery path: lost DDL and journal acknowledgements, rejected journal writes, a killed CLI, server rejections, partial permission failures, idle gateways and CRLF checksums. The suite also exercises concurrent calls through one runner, changing UInt32 to UInt64, real query interruption and early stream termination. The Compose fixture includes a SELECT-only account for live analysis. External servers skip that account test.
 
 ## Packed consumers
 
