@@ -1,0 +1,173 @@
+import { withoutRejections, type Event } from "../plan.ts";
+import type { Batch } from "./ranges.ts";
+
+type Phase =
+  | "pending"
+  | "acknowledged"
+  | "uncertain"
+  | "verified"
+  | "rejected"
+  | "verification failed"
+  | "inserting"
+  | "verifying";
+export type Detail = Batch & {
+  index: number;
+  phase: Phase;
+  attempt?: string;
+  durationMs?: number;
+};
+export const writePath = (index: number) => "v2/insert/" + index;
+export const checkPath = (index: number) => "v2/check/" + index;
+
+// Journal rows are unordered. Require one unambiguous attempt per interval,
+// even for intervals beyond the first gap. Never repair malformed history.
+export function reduceBatches(
+  events: Event[],
+  digest: string,
+  batches: Batch[],
+) {
+  const details: Detail[] = batches.map((b, index) => ({
+    ...b,
+    index,
+    phase: "pending",
+  }));
+  const result = (state: string, reason?: string, resolvable = false) => ({
+    state,
+    reason,
+    resolvable,
+    batches: details,
+    completed: details.filter((b) => b.phase === "verified").length,
+  });
+  const blocked = (
+    reason = "Inconsistent journal. Inspect batch attempts before retrying.",
+  ) => result("blocked", reason);
+  const base = events.filter((e) => !e.path.startsWith("reverified/"));
+  const original = base[0]?.digest ?? digest;
+  if (base.some((e) => e.digest !== original)) return blocked();
+  const [revision, identity] = digest.split(":");
+  if (revision !== original.split(":")[0])
+    return blocked(
+      "Changed job SQL, settings or range. Restore the original job.",
+    );
+  if (identity !== original.split(":")[1])
+    return blocked(
+      "Changed table identity. Inspect the replacement before planning a new job.",
+    );
+  const seen = new Map<string, string>();
+  for (const e of events) {
+    if (!e.attempt || (seen.has(e.attempt) && seen.get(e.attempt) !== e.path))
+      return blocked();
+    seen.set(e.attempt, e.path);
+  }
+  const groups = Map.groupBy(base, (e) => e.path);
+  for (const b of details) {
+    const path = writePath(b.index);
+    const writes = groups.get(path) ?? [];
+    const checks = groups.get(checkPath(b.index)) ?? [];
+    groups.delete(path);
+    groups.delete(checkPath(b.index));
+    const effective = withoutRejections(writes);
+    if (!effective.length) {
+      if (checks.length) return blocked();
+      if (writes.length) b.phase = "rejected";
+      continue;
+    }
+    const start = effective.find((e) => e.phase === "started");
+    if (!start || effective.some((e) => e.attempt !== start.attempt))
+      return blocked();
+    b.attempt = start.attempt;
+    if (effective.length === 1 && !checks.length) {
+      b.phase = "uncertain";
+      continue;
+    }
+    const ack = effective.find((e) => e.phase === "succeeded");
+    if (effective.length !== 2 || !ack) return blocked();
+    const passed = checks.filter((e) => e.phase === "verified");
+    if (
+      passed.length > 1 ||
+      checks.some((e) => e.phase !== "failed" && e.phase !== "verified") ||
+      new Set(checks.map((e) => e.attempt)).size !== checks.length
+    )
+      return blocked();
+    b.phase = passed.length
+      ? "verified"
+      : checks.length
+        ? "verification failed"
+        : "acknowledged";
+    if (ack.duration_ms !== undefined && passed[0]?.duration_ms !== undefined)
+      b.durationMs = Number(ack.duration_ms) + Number(passed[0].duration_ms);
+  }
+  const final = groups.get("verified");
+  groups.delete("verified");
+  if (
+    groups.size ||
+    (final &&
+      (final.length !== 1 ||
+        final[0]?.phase !== "verified" ||
+        details.some((b) => b.phase !== "verified")))
+  )
+    return blocked();
+  const again = events.filter((e) => e.path.startsWith("reverified/"));
+  if (
+    again.some(
+      (e) =>
+        !final ||
+        e.phase !== "verified" ||
+        e.path !== "reverified/" + e.digest ||
+        !e.digest.startsWith(revision + ":" + identity + ":"),
+    ) ||
+    new Set(again.map((e) => e.path)).size !== again.length
+  )
+    return blocked();
+  if (digest !== original) {
+    if (!final)
+      return blocked(
+        "Schema changed before verification. Restore the original schema.",
+      );
+    if (!again.some((e) => e.digest === digest))
+      return result("needs verification");
+  }
+  if (final) return result("verified");
+  if (details.some((b) => b.phase === "uncertain"))
+    return result(
+      "blocked",
+      "Uncertain writes. Confirm the coordinator has exited and resolve each attempt.",
+      true,
+    );
+  return result(events.length ? "paused" : "pending");
+}
+
+// Use observed parallelism because a resume can lower the worker ceiling. Do
+// not count time spent paused or waiting for an operator as processing time.
+export function timing(
+  batches: Detail[],
+  estimates: readonly ({ rows: string } | null)[] | undefined,
+  running: boolean,
+) {
+  const weighted =
+    estimates?.length === batches.length &&
+    estimates.every((p) => p && p.rows !== "0");
+  let workMs = 0,
+    measured = 0,
+    left = 0,
+    active = 0;
+  for (const b of batches) {
+    const weight = weighted ? Number(estimates[b.index]!.rows) : 1;
+    if (b.phase === "verified") {
+      if (b.durationMs) {
+        workMs += b.durationMs;
+        measured += weight;
+      }
+    } else {
+      left += weight;
+      if (b.phase === "inserting" || b.phase === "verifying") active++;
+    }
+  }
+  return {
+    workMs,
+    etaMs:
+      running && active && measured
+        ? Math.round((workMs * left) / measured / active)
+        : null,
+  };
+}

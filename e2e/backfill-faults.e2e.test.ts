@@ -162,7 +162,208 @@ const verified = (completed: number, name = "copy") => ({
   json: { name, total: 4, completed, state: "verified" },
 });
 
+const parallelProject = Effect.gen(function* () {
+  const p = yield* project();
+  yield* p.file(
+    "backfills/copy/backfill.json",
+    JSON.stringify({
+      version: 2,
+      source: "events",
+      destination: "copies",
+      strategy: "range",
+      range: { type: "UInt64", column: "id", from: 1, to: 11 },
+      batchSize: 3,
+      concurrency: 2,
+    }),
+  );
+  return p;
+});
 serverTests("Backfill faults", (it) => {
+  it.effect(
+    "requires both per-batch checks and a final check without repeating any inserts",
+    () =>
+      Effect.gen(function* () {
+        const p = yield* parallelProject;
+        const finish = yield* p.addMigration(
+          "finish",
+          "CREATE TABLE finished (id UInt32) ENGINE=Memory",
+        );
+        yield* p.file(
+          "migrations/" + finish + "/requires.json",
+          JSON.stringify({ backfill: "copy" }),
+        );
+        // Introduce an independently controlled check failure, leaving job SQL unchanged.
+        yield* p.command(
+          "CREATE TABLE checks (lower UInt64, upper UInt64) ENGINE=Memory",
+        );
+        yield* p.command("INSERT INTO checks VALUES (1,4),(1,11)");
+        yield* p.file(
+          "backfills/copy/verify.sql",
+          exactCopy("events", "copies").replace(
+            " AS ok",
+            " AND NOT EXISTS (SELECT 1 FROM checks WHERE lower={from:UInt64} AND upper={to:UInt64}) AS ok",
+          ),
+        );
+        const network = yield* proxy(p.url, {});
+        const first = yield* p.run("copy", network.url, "--concurrency", "1");
+        expect(first.json.error).toContain("Verification failed for batch 0");
+        expect((yield* p.status()).json.batches[0].phase).toBe(
+          "verification failed",
+        );
+        yield* p.command("TRUNCATE TABLE checks");
+        yield* p.command("INSERT INTO checks VALUES (1,11)");
+        expect((yield* p.resume("copy", network.url)).json.error).toContain(
+          "Full-range verification failed",
+        );
+        expect((yield* p.status()).json).toMatchObject({
+          state: "paused",
+          completed: 4,
+        });
+        expect((yield* p.exec(["migrate", "plan"])).blocker.job).toBe("copy");
+        yield* p.command("TRUNCATE TABLE checks");
+        expect((yield* p.resume("copy", network.url)).json.state).toBe(
+          "verified",
+        );
+        for (const n of [1, 4, 7, 10])
+          expect(network.sent(batch(n))).toHaveLength(1);
+        yield* p.exec(["migrate", "apply"]);
+        expect(yield* p.ids()).toEqual(range(1, 11));
+      }),
+  );
+  it.effect("drains both reserved writes on SIGINT before a safe resume", () =>
+    Effect.gen(function* () {
+      const p = yield* parallelProject;
+      const release = Promise.withResolvers<void>();
+      const network = yield* proxy(p.url, {
+        rules: [
+          {
+            match: /^INSERT INTO copies SELECT/,
+            fault: { holdRequest: () => release.promise },
+          },
+        ],
+      });
+      const run = p.spawned(
+        ["backfill", "run", "copy", "--ingestion-paused"],
+        network.url,
+      );
+      yield* until(
+        () =>
+          network.requests.some(batch(1)) && network.requests.some(batch(4)),
+      );
+      run.child.kill("SIGINT");
+      release.resolve();
+      yield* Effect.promise(() => run.exited);
+      expect((yield* p.status()).json).toMatchObject({
+        state: "paused",
+        completed: 2,
+      });
+      expect(network.sent(batch(7))).toHaveLength(0);
+      expect((yield* p.resume()).json.state).toBe("verified");
+      expect(yield* p.ids()).toEqual(range(1, 11));
+    }),
+  );
+  it.effect(
+    "drains two workers on pause and remembers out-of-order verification",
+    () =>
+      Effect.gen(function* () {
+        const p = yield* parallelProject;
+        const hold = Promise.withResolvers<void>();
+        const other = Promise.withResolvers<void>();
+        const proxyServer = yield* proxy(p.url, {
+          rules: [
+            { match: batch(1), fault: { holdRequest: () => hold.promise } },
+            { match: batch(7), fault: { holdRequest: () => other.promise } },
+          ],
+        });
+        const running = p.start(
+          ["backfill", "run", "copy", "--ingestion-paused"],
+          proxyServer.url,
+        );
+        yield* until(() => proxyServer.requests.some(batch(7)));
+        expect(proxyServer.sent(batch(10))).toHaveLength(0);
+        expect((yield* p.status()).json.batches[1].phase).toBe("verified");
+        yield* p.clickbox(["backfill", "pause", "copy"]);
+        hold.resolve();
+        other.resolve();
+        expect((yield* Effect.promise(() => running)).json).toMatchObject({
+          state: "paused",
+          completed: 3,
+        });
+        expect(proxyServer.sent(batch(10))).toHaveLength(0);
+        expect((yield* p.resume()).json.state).toBe("verified");
+        expect(yield* p.ids()).toEqual(range(1, 11));
+      }),
+  );
+  it.effect(
+    "resolves multiple ambiguous writes separately and verifies without replay",
+    () =>
+      Effect.gen(function* () {
+        const p = yield* parallelProject;
+        const faulty = yield* proxy(p.url, {
+          rules: [
+            { match: batch(1), fault: "loseResponse" },
+            { match: batch(4), fault: "loseResponse" },
+          ],
+        });
+        expect((yield* p.run("copy", faulty.url)).code).toBe(1);
+        const status = yield* p.status();
+        expect(
+          status.json.batches
+            .slice(0, 2)
+            .map((b: { phase: string }) => b.phase),
+        ).toEqual(["uncertain", "uncertain"]);
+        expect((yield* p.resume()).code).toBe(1);
+        expect((yield* p.clickbox(["backfill", "resolve", "copy"])).code).toBe(
+          1,
+        );
+        yield* p.command("SYSTEM FLUSH LOGS");
+        for (const index of ["1", "0"])
+          expect(
+            (yield* p.clickbox([
+              "backfill",
+              "resolve",
+              "copy",
+              "--batch",
+              index,
+            ])).code,
+          ).toBe(0);
+        expect((yield* p.resume()).json.state).toBe("verified");
+        expect(yield* p.ids()).toEqual(range(1, 11));
+      }),
+  );
+  it.effect(
+    "retries an interrupted check and rejects parallel custom transformations",
+    () =>
+      Effect.gen(function* () {
+        const p = yield* parallelProject;
+        const check = yield* proxy(p.url, {
+          rules: [
+            {
+              match: /^SELECT \(SELECT arraySort/,
+              fault: "loseResponse",
+              once: true,
+            },
+          ],
+        });
+        expect((yield* p.run("copy", check.url, "--batches", "1")).code).toBe(
+          1,
+        );
+        expect((yield* p.status()).json.batches[0].phase).toBe("acknowledged");
+        expect((yield* p.resume("copy", check.url)).json.state).toBe(
+          "verified",
+        );
+        expect(check.sent(batch(1))).toHaveLength(1);
+        expect(yield* p.ids()).toEqual(range(1, 11));
+        yield* p.file(
+          "backfills/copy/backfill.sql",
+          copySql("events", "copies").replace("SELECT id", "SELECT id+1"),
+        );
+        expect((yield* p.status()).json.error).toContain(
+          "Parallel execution requires",
+        );
+      }),
+  );
+
   it.effect(
     "keeps one copy of a batch whose acknowledgement is lost and resolves it before resuming",
     () =>

@@ -14,6 +14,7 @@ export interface DatabaseShape {
     sql: string,
     bindings?: Record<string, string>,
     http?: () => Promise<Record<string, unknown>>,
+    queryId?: string,
   ) => Effect.Effect<unknown[], DatabaseError>;
   readonly command: (
     sql: string,

@@ -52,7 +52,7 @@ const localTable = Schema.is(
           orderKey,
           Schema.Struct({
             type: Schema.Literal("Function"),
-            name: Schema.Literal("toYYYYMM"),
+            name: Schema.Literals(["toYYYYMM", "toYYYYMMDD", "toDate"]),
             arguments: Schema.Struct({ children: Schema.Tuple([identifier]) }),
           }),
         ]),
@@ -105,6 +105,8 @@ function simpleNodes(value: unknown, alter = false): boolean {
         "ReplacingMergeTree",
         "tuple",
         "toYYYYMM",
+        "toYYYYMMDD",
+        "toDate",
       ].includes(String(value.name))
     )
   )
