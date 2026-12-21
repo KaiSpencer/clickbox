@@ -68,3 +68,9 @@ nub run test:site:browser
 [clickbox-dev](https://vercel.com/kaispencers-projects/clickbox-dev) is linked to [KaiSpencer/clickbox](https://github.com/KaiSpencer/clickbox). Branch pushes produce previews. Merging to `main` updates [production](https://clickbox.dev). Vercel builds from the repository root using `vercel.json` and publishes only `site/dist/hosted`.
 
 Linux x64 libchdb exceeds the 512 MiB file limit in Nub 0.11.4 and 0.11.5. Vercel uses pnpm 10 with the same frozen workspace lockfile. The workspace allowlist permits the pinned ClickHouse parser build and esbuild. The optional Effect peer of clickbox is also a development dependency so both installers agree on the workspace importers.
+
+### Code examples in the guides
+
+Use adjacent `ts Promise` and `ts Effect` fences for the same operation. Both examples appear in Markdown. The site groups them in one block and remembers the selected API across guides. Ordinary fences stay independent.
+
+The build asks the offline SQL language server for hovers and checks TypeScript examples with Twoslash. A relative SQL import uses the preceding SQL example in the guide. The shared `./queries/events.sql` import and snippets that assume `events` use the quickstart query. A borrowed `client` is available to shorter examples. Plain text output stays literal.

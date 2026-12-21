@@ -2,11 +2,11 @@
 
 A [typed SQL import](imports.md) runs through either API with the same parameters and the same decoded rows. Clickbox borrows the `@clickhouse/client` instance you create. Your application keeps ownership of credentials, connection settings and shutdown, and Clickbox never closes the client.
 
-The examples use the `events` query from the [quickstart](getting-started.md).
+For the Effect examples, install `effect@^4.2.1`. The examples use the `events` query from the [quickstart](getting-started.md).
 
-## Promise client
+## Running a query
 
-```ts
+```ts Promise
 import { createClient } from "@clickhouse/client";
 import events from "./queries/events.sql";
 
@@ -19,33 +19,64 @@ try {
 }
 ```
 
-`run()` collects every row into an array. Use `stream()` to process a large result one row at a time.
+```ts Effect
+import { ClickHouse } from "clickbox/effect";
+import { Effect } from "effect";
+import { createClient } from "@clickhouse/client";
+import events from "./queries/events.sql";
 
-```ts
+const client = createClient({ url: process.env.CLICKBOX_URL! });
+try {
+  const program = Effect.gen(function* () {
+    const db = yield* ClickHouse;
+    return yield* db.query(events, { workspaceId: 42n });
+  });
+
+  const rows = await Effect.runPromise(
+    program.pipe(Effect.provide(ClickHouse.layer(client))),
+  );
+  console.log(rows);
+} finally {
+  await client.close();
+}
+```
+
+## Promise client
+
+`run()` collects every row into an array. With Effect, `db.query()` returns the same array when the program runs. Use `stream()` to process a large result one row at a time.
+
+```ts Promise
 for await (const row of events.stream(client, { workspaceId: 42n })) {
   console.log(row.id, row.name);
 }
 ```
 
-Both accept an `AbortSignal` as the last argument. Aborting rejects with the signal's reason, an `AbortError` by default, and cancels the request.
+```ts Effect
+import { ClickHouse } from "clickbox/effect";
+import { Effect, Stream } from "effect";
 
-```ts
+const program = Effect.gen(function* () {
+  const db = yield* ClickHouse;
+  yield* Stream.runForEach(
+    db.stream(events, { workspaceId: 42n }),
+    (row) => Effect.sync(() => console.log(row.id, row.name)),
+  );
+});
+
+await Effect.runPromise(
+  program.pipe(Effect.provide(ClickHouse.layer(client))),
+);
+```
+
+Promise `run()` and `stream()` accept an `AbortSignal` as the last argument. Aborting rejects with the signal's reason, an `AbortError` by default, and cancels the request. With Effect, use `Effect.timeout` to interrupt the query.
+
+```ts Promise
 const rows = await events.run(client, { workspaceId: 42n }, AbortSignal.timeout(5_000));
 ```
 
-The Promise API has no dependency on Effect.
-
-## Effect client
-
-The adapter ships in the same package. Install Effect with `npm install effect@^4.2.1`, then provide the borrowed client as a layer.
-
-```ts
-import { createClient } from "@clickhouse/client";
+```ts Effect
 import { ClickHouse } from "clickbox/effect";
 import { Effect } from "effect";
-import events from "./queries/events.sql";
-
-const client = createClient({ url: process.env.CLICKBOX_URL! });
 
 const program = Effect.gen(function* () {
   const db = yield* ClickHouse;
@@ -53,9 +84,15 @@ const program = Effect.gen(function* () {
 });
 
 const rows = await Effect.runPromise(
-  program.pipe(Effect.provide(ClickHouse.layer(client))),
+  program.pipe(Effect.timeout("5 seconds"), Effect.provide(ClickHouse.layer(client))),
 );
 ```
+
+The Promise API has no dependency on Effect.
+
+## Effect client
+
+The adapter ships in the same package. Provide the borrowed client as a layer.
 
 | Method | Returns | Promise equivalent |
 | --- | --- | --- |
@@ -79,7 +116,7 @@ Both APIs fail with the same tagged errors. With Promises, check `error._tag` or
 | `TransportError` | The request failed before a complete response arrived. |
 | `MalformedResponse` | The response did not match the expected binary format or [result contract](native-sql.md#catch-schema-drift). |
 
-```ts
+```ts Promise
 import { isQueryError } from "clickbox";
 
 try {
@@ -91,6 +128,24 @@ try {
 }
 ```
 
+```ts Effect
+import { ClickHouse } from "clickbox/effect";
+import { Effect } from "effect";
+
+const program = Effect.gen(function* () {
+  const db = yield* ClickHouse;
+  return yield* db.query(events, { workspaceId: -1n });
+}).pipe(
+  Effect.catchTag("InvalidParameter", () => {
+    // Report the bad input to the caller.
+    return Effect.void;
+  }),
+  Effect.provide(ClickHouse.layer(client)),
+);
+
+await Effect.runPromise(program);
+```
+
 On ClickHouse 25.11 and later, a query that fails part way through a result rejects with `DatabaseRejected` and the server's error. Rows already yielded by `stream()` stay yielded, so treat a failed stream as incomplete.
 
 > [!NOTE]
@@ -100,7 +155,7 @@ On ClickHouse 25.11 and later, a query that fails part way through a result reje
 
 The `query` and `command` factories accept SQL text and a map of parameter types. They skip analysis, so rows are typed as `Record<string, unknown>`.
 
-```ts
+```ts Promise
 import { query } from "clickbox";
 
 const events = query(
@@ -108,6 +163,25 @@ const events = query(
   { workspaceId: "UInt64" },
 );
 const rows = await events.run(client, { workspaceId: 42n });
+```
+
+```ts Effect
+import { ClickHouse } from "clickbox/effect";
+import { Effect } from "effect";
+import { query } from "clickbox";
+
+const events = query(
+  "SELECT id, name FROM events WHERE workspace_id = {workspaceId:UInt64}",
+  { workspaceId: "UInt64" },
+);
+const program = Effect.gen(function* () {
+  const db = yield* ClickHouse;
+  return yield* db.query(events, { workspaceId: 42n });
+});
+
+const rows = await Effect.runPromise(
+  program.pipe(Effect.provide(ClickHouse.layer(client))),
+);
 ```
 
 Prefer a SQL import where you can. It checks the statement against your schema and gives you exact row types.
