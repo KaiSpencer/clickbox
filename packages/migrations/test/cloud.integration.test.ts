@@ -44,7 +44,11 @@ const metadata = (...rows: Row[]) =>
       Effect.succeed(
         sql.includes("create_table_query AS sql")
           ? rows
-          : rows.map((row) => ({ ...row, create_table_query: row.sql })),
+          : rows.map((row) => ({
+              ...row,
+              uuid: crypto.randomUUID(),
+              create_table_query: row.sql,
+            })),
       ),
     command: () => Effect.die("unexpected write"),
     append: () => Effect.die("unexpected write"),
@@ -136,11 +140,26 @@ it.live.each([
     ],
     /events: Unsupported deployment SQL/,
   ],
-  [
-    // Gap: a view that records DEFINER and SQL SECURITY is outside the
-    // runner's subset, so it cannot be adopted.
-    "a materialized view with a definer",
-    [
+] as const)("adoption refuses %s from Cloud", ([, rows, reason]) =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const dir = yield* fs.makeTempDirectoryScoped();
+    const error = yield* Effect.flip(
+      adopt(join(dir, "migrations"), false, []).pipe(
+        Effect.provide(metadata(...rows)),
+      ),
+    );
+    expect(String(error)).toMatch(reason);
+    expect(yield* fs.readDirectory(dir)).toEqual([]);
+  }).pipe(Effect.scoped, Effect.provide(platform)),
+);
+
+it.live("adoption preserves Cloud view security in the portable baseline", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const dir = yield* fs.makeTempDirectoryScoped();
+    const root = join(dir, "migrations");
+    const fixture = [
       cloud("SharedMergeTree", ""),
       totals,
       {
@@ -153,19 +172,12 @@ it.live.each([
           ["n", "UInt64"],
         ],
       },
-    ],
-    /counts: Unsupported deployment SQL/,
-  ],
-] as const)("adoption refuses %s from Cloud", ([, rows, reason]) =>
-  Effect.gen(function* () {
-    const fs = yield* FileSystem.FileSystem;
-    const dir = yield* fs.makeTempDirectoryScoped();
-    const error = yield* Effect.flip(
-      adopt(join(dir, "migrations"), false, []).pipe(
-        Effect.provide(metadata(...rows)),
-      ),
+    ] as const;
+    const { baseline } = yield* adopt(root, false, []).pipe(
+      Effect.provide(metadata(...fixture)),
     );
-    expect(String(error)).toMatch(reason);
-    expect(yield* fs.readDirectory(dir)).toEqual([]);
+    const sql = yield* fs.readFileString(join(root, baseline));
+    expect(sql).toContain("DEFINER = default SQL SECURITY DEFINER AS SELECT");
+    expect(sql).not.toContain("default.counts");
   }).pipe(Effect.scoped, Effect.provide(platform)),
 );
