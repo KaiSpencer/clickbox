@@ -175,6 +175,18 @@ it.effect.each([
     ["archive", "events", "other"],
   ],
   [
+    "a class with a hyphen after \\d",
+    "CREATE VIEW app.v (`id` UInt32) AS SELECT id FROM merge('app', '^event[\\\\d-a-z]$')",
+    "app",
+    ["archive", "events", "other"],
+  ],
+  [
+    "a class with a hyphen at the end",
+    "CREATE VIEW app.v (`id` UInt32) AS SELECT id FROM merge('app', '^event[a-z0-9_-]$')",
+    "app",
+    ["events"],
+  ],
+  [
     "a class that starts with ]",
     "CREATE VIEW app.v (`id` UInt32) AS SELECT id FROM merge('app', '^events[^]]+$')",
     "app",
