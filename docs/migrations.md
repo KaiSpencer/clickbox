@@ -119,6 +119,8 @@ Use `npx clickbox migrate status --json` to inspect a blocked attempt. A direct 
 
 New journals include server timestamps, a checksum version, the attempt ID used as the statement query ID and elapsed milliseconds for completed migration attempts. Existing journals keep their original columns.
 
+Clickbox supports the journal layouts created by published releases. It never alters an existing journal. To record durations in a journal without the `duration_ms` column, run `ALTER TABLE clickbox.migrations ADD COLUMN IF NOT EXISTS duration_ms Nullable(UInt64)` with your journal's name. For a legacy project, run it on `_clickbox_migrations` in each target database. Durations start with the next event. Earlier rows keep working without one.
+
 Inspect partial failures before continuing. `npx clickbox migrate resolve <attempt-uuid>` only records an uncertain DDL operation when the live schema proves the expected transition. Uncertain inserts stay blocked. For unpublished branch work, preview `npx clickbox migrate rebase <migration-directory-name>` against a trusted target, verify the migration is unpublished everywhere and repeat with the confirmation token. Use `npx clickbox migrate revert <migration-directory-name>` for a supported forward correction and update desired SQL. Reverting schema cannot recover deleted rows.
 
 ## Compare application contracts
@@ -178,7 +180,7 @@ export default defineConfig({
 })
 ```
 
-Create a custom journal database first. The default journal database is created on first use. Schema, external contracts and backfill directories are siblings of the migrations directory.
+Create a custom journal database first. Apply stops before writing anything if it is missing. The default journal database is created on first use. Schema, external contracts and backfill directories are siblings of the migrations directory.
 
 ## Target design
 

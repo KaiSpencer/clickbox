@@ -3,6 +3,7 @@ import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
+import { fault } from "./changes.ts";
 import { Event } from "./plan.ts";
 
 const decodeExists = Schema.decodeUnknownEffect(
@@ -91,10 +92,24 @@ function persistent(project?: string, jobs = false) {
     prepare: Effect.gen(function* () {
       const db = yield* Database;
       const journal = yield* name;
-      if (project && journal.startsWith("clickbox."))
+      const database = journal.split(".")[0]!;
+      if (project && database === "clickbox")
         yield* db.command("CREATE DATABASE IF NOT EXISTS clickbox");
+      else if (project) {
+        // Only the default journal database is created on first use.
+        const [exists] = yield* decodeExists(
+          yield* db.rows("EXISTS DATABASE " + database),
+        );
+        if (!exists.result)
+          return yield* fault(
+            journal,
+            "Journal database " +
+              database +
+              " does not exist. Create it before the first apply.",
+          );
+      }
       yield* db.command(journalDdl(journal, project ? "project" : "legacy"));
-    }),
+    }).pipe(Effect.asVoid),
     append: (event: Event) =>
       Effect.gen(function* () {
         const db = yield* Database;
