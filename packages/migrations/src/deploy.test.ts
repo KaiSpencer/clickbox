@@ -145,6 +145,66 @@ it.effect.each([
     [],
   ],
   [
+    "merge() with an empty database name",
+    "CREATE VIEW app.v (`id` UInt32) AS SELECT id FROM merge('', '^events$')",
+    "app",
+    ["events"],
+  ],
+  [
+    "merge() with an empty database name, stored in another database",
+    "CREATE VIEW reports.v (`id` UInt32) AS SELECT id FROM merge('', '^events$')",
+    "reports",
+    ["events"],
+  ],
+  [
+    "a Merge table with an empty database name",
+    "CREATE TABLE app.m (`id` UInt32) ENGINE = Merge('', '^events$')",
+    "app",
+    ["events"],
+  ],
+  [
+    "merge() over databases that do not match",
+    "CREATE VIEW app.v (`id` UInt32) AS SELECT id FROM merge(REGEXP('^reports$'), '^ev')",
+    "app",
+    [],
+  ],
+  [
+    "a count with a leading zero",
+    "CREATE VIEW app.v (`id` UInt32) AS SELECT id FROM merge('app', '^events{01}$')",
+    "app",
+    ["archive", "events", "other"],
+  ],
+  [
+    "a class with a hyphen after \\d",
+    "CREATE VIEW app.v (`id` UInt32) AS SELECT id FROM merge('app', '^event[\\\\d-a-z]$')",
+    "app",
+    ["archive", "events", "other"],
+  ],
+  [
+    "a class with a hyphen at the end",
+    "CREATE VIEW app.v (`id` UInt32) AS SELECT id FROM merge('app', '^event[a-z0-9_-]$')",
+    "app",
+    ["events"],
+  ],
+  [
+    "a class that starts with ]",
+    "CREATE VIEW app.v (`id` UInt32) AS SELECT id FROM merge('app', '^events[^]]+$')",
+    "app",
+    ["archive", "events", "other"],
+  ],
+  [
+    "a pattern with groups, classes and counts",
+    "CREATE VIEW app.v (`id` UInt32) AS SELECT id FROM merge('app', '^(?:ev|x)[a-z_\\\\d]{2,8}$')",
+    "app",
+    ["events"],
+  ],
+  [
+    "a pattern that only RE2 understands",
+    "CREATE VIEW app.v (`id` UInt32) AS SELECT id FROM merge('app', '^events[[:digit:]]$')",
+    "app",
+    ["archive", "events", "other"],
+  ],
+  [
     "an ordinary table",
     "CREATE TABLE app.t (`events` UInt32) ENGINE = MergeTree ORDER BY events",
     "app",
@@ -194,5 +254,15 @@ it.effect.each([
   Effect.gen(function* () {
     const ast = yield* parseSql("CREATE VIEW app.v AS SELECT " + sql);
     expect(!!additionBreaks(ast, "app", "app", table, ["region"])).toBe(breaks);
+  }),
+);
+
+it.effect("does not rely on JavaScript patterns for other alphabets", () =>
+  Effect.gen(function* () {
+    const ast = yield* parseSql(
+      "CREATE VIEW x.v AS SELECT id FROM merge(REGEXP('^app.$'), '^events$')",
+    );
+    expect(reads(ast, "x", "app😀", "events")).toBe(true);
+    expect(reads(ast, "x", "app12", "events")).toBe(false);
   }),
 );

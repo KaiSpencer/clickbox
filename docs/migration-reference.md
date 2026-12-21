@@ -29,7 +29,7 @@ Adding a column can also break a view, or change what it returns. Clickbox stops
 - It uses `SELECT *` with a position, such as `ORDER BY 2`.
 - It already uses the new column's name for something else, or selects a column with that name from a joined table without an alias.
 
-Some of these views would keep working, because that can depend on the column's type and on the other tables.
+Some of these views would keep working, because that can depend on the column's type and on the other tables. One case is not checked: `SELECT * FROM merge(…)` fails if another matching table already has the new column with a type that ClickHouse cannot convert.
 
 It stops at the first one it finds and names it. Remove that object, apply the migration, then recreate it. Grant metadata visibility for dependent objects, and review dependencies your account cannot see.
 

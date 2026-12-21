@@ -1,5 +1,25 @@
 # clickbox-cli
 
+## 0.6.0
+
+### Minor Changes
+
+- 54d0028: Plan bounded historical backfills by calendar partition or typed range, estimate source volume and verify each batch. Run independent copies and grouped counts with bounded concurrency, inspect progress and reconcile individual uncertain inserts.
+- 9159761: Test ClickHouse pipelines with disposable databases, SQL fixtures, managed migrations and backfills, and result comparisons. Use `clickbox/testing` with promises or `clickbox/testing/effect` with scoped Effect layers.
+
+### Patch Changes
+
+- 58cb948: Continue one schema replay through a whole command instead of starting again for each check, so uncached `migrate plan`, `migrate apply`, `schema push`, `schema accept` and `schema restore` finish sooner. The live target is still read again before and after every apply. Commands also start faster and check the server version without delaying the first request.
+- d6a5871: Detect replaced managed tables by UUID on new project journals. Review and accept replacement identities separately from schema changes.
+- 55ec3c1: Stop a migration that drops, renames or changes a table when a view reads it through `merge()` with an empty database name, or when a view or `Merge` table matches it with a pattern that JavaScript reads differently from ClickHouse, such as `[[:digit:]]`.
+- 6ab67d9: Reuse cached DDL snapshots during migration planning and verification, batch consecutive column additions in chDB, and keep dependency and approval requests bounded as projects grow.
+- af0a147: Name the clauses and columns that make a migration unsupported instead of blaming an unrelated DEFAULT or giving a general message. Explain parser limits, unsupported ALTER actions and names that need quoting. Syntax errors give the line and column and no longer quote the SQL, which could contain a password.
+- e176133: Restore missing columns in order, reset extra MergeTree settings and replace drifted materialized views whose live queries cannot be replayed locally.
+- 64323b7: Stop migration and backfill commands failing with "Cannot verify complete journal visibility" while other projects write to the same journal.
+- 92b0f71: Compare live and recorded definitions by structure. Setting order, `AggregateFunction` state versions, inferred view column types and local database names after `JOIN` no longer appear as drift between ClickHouse versions. An explicit `auto_statistics_types = ''` or `default_compression_codec = 'LZ4'` on a live table is now reported instead of ignored.
+- 203009c: Record a failed attempt when ClickHouse rejects a CREATE and nothing was created, so the migration can be corrected and applied again. `migrate resolve` clears earlier blocked attempts from the query log.
+- e18aebf: Stop a migration that renames, drops or changes a table when an unmanaged materialized view reads that table through a join, subquery, `WITH` or `IN`. Before, only the table that triggers the view was checked. Adding a column is also stopped when an unmanaged view may fail or change once the table has another column, for example with `IN (SELECT * FROM t)`, `UNION ALL SELECT * FROM t` or `tuple(*)`.
+
 ## 0.5.0
 
 ### Minor Changes
