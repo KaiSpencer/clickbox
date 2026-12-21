@@ -127,7 +127,7 @@ After recording, use `migrate status` and `migrate apply` as usual. Objects outs
 
 The runner applies the committed migration SQL, not the files in `schema/`. After editing an exported definition, [generate a migration](#generate-a-migration) before you deploy.
 
-- Use an account that can see the whole database. Adoption silently omits objects hidden from that account.
+- Full adoption checks database-wide `SHOW TABLES` with `CHECK GRANT`. With narrower permissions, name each intended object using `--table`. Missing or invisible names stop capture.
 - Adoption covers one database and the [supported SQL](#supported-sql). Select specific objects to leave out unsupported engines and ordinary views.
 - For a materialized view, include its destination, and either select its source or [pull it as an external contract](#tables-you-do-not-manage) first.
 - Database qualifiers are removed, so the target database can have a different name in each environment.
@@ -337,5 +337,7 @@ The attempt is left with an unknown outcome, as for any other statement, if the 
 Each event stores the project, database, migration path, checksum, attempt ID and phase. Journals created by current versions also record server timestamps, a checksum version, the attempt ID as the statement's query ID and the elapsed milliseconds for completed attempts. Journals created by earlier versions keep their original columns and continue to work.
 
 Clickbox supports the journal layouts created by published releases. It never alters an existing journal. To record durations in a journal without the `duration_ms` column, run `ALTER TABLE clickbox.migrations ADD COLUMN IF NOT EXISTS duration_ms Nullable(UInt64)` with your journal's name. For a legacy project, run it on `_clickbox_migrations` in each target database. Durations start with the next event. Earlier rows keep working without one.
+
+Clickbox compares the visible row count across all projects with `system.tables.total_rows` before reading migration or backfill history. A mismatch after a second check or missing totals stops the command. Check for row policies and concurrent writes. This check cannot detect a policy that currently hides no rows.
 
 To store the journal somewhere other than `clickbox.migrations`, see [configuration](configuration.md#project-configuration).
