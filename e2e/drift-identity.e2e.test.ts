@@ -179,6 +179,93 @@ serverTests("Drift boundaries", (it) => {
       }),
   );
 
+  // The server's own dependency columns list only the table that triggers a
+  // view, so these reads come from the definition.
+  it.effect.each([
+    [
+      "a join",
+      "SELECT m.id AS id FROM raw AS m JOIN events AS e ON e.id = m.id",
+    ],
+    [
+      "a subquery in WITH",
+      "WITH known AS (SELECT id FROM events) SELECT id FROM raw WHERE id IN (SELECT id FROM known)",
+    ],
+    ["IN", "SELECT id FROM raw WHERE id IN events_ids"],
+    [
+      "IN with a wildcard",
+      "SELECT id FROM raw WHERE id IN (SELECT * FROM events_ids)",
+    ],
+    [
+      "a join that uses the new name",
+      "SELECT id FROM (SELECT id, 1 AS extra FROM raw) AS r JOIN events_ids AS i ON r.id = i.id WHERE extra = 1",
+      "VIEW feed",
+    ],
+    [
+      "merge()",
+      "SELECT id FROM raw UNION ALL SELECT * FROM merge(currentDatabase(), '^events_ids$')",
+      "VIEW feed",
+    ],
+    [
+      "a wildcard argument",
+      "SELECT toUInt32(COLUMNS('.')) AS id FROM events_ids",
+      "VIEW feed",
+    ],
+    [
+      "an ordinary view",
+      "SELECT id FROM raw UNION ALL SELECT * FROM events_ids",
+      "VIEW feed",
+    ],
+  ] as const)(
+    "an unmanaged view that reads a table through %s blocks",
+    ([, sql, object = "MATERIALIZED VIEW feed TO sink"]) =>
+      Effect.gen(function* () {
+        const project = yield* drifted([]);
+        const table = sql.includes("events_ids") ? "events_ids" : "events";
+        if (table !== "events") {
+          yield* project.addMigration(
+            "ids",
+            "CREATE TABLE events_ids (id UInt32) ENGINE=MergeTree ORDER BY id",
+          );
+          yield* project.exec(["migrate", "apply"]);
+        } else {
+          // Leave the unmanaged view as the only dependency.
+          yield* project.addMigration("drop_counts", "DROP VIEW counts");
+          const plan = yield* project.ok(["migrate", "plan"]);
+          yield* project.ok([
+            "migrate",
+            "apply",
+            "--confirm",
+            plan.confirmation,
+          ]);
+        }
+        yield* project.command(
+          "CREATE TABLE raw (id UInt32) ENGINE=MergeTree ORDER BY id",
+        );
+        yield* project.command(
+          "CREATE TABLE sink (id UInt32) ENGINE=MergeTree ORDER BY id",
+        );
+        yield* project.command("CREATE " + object + " AS " + sql);
+        // Every query on events_ids fails or changes with another column.
+        const added = yield* project.addMigration(
+          "add",
+          "ALTER TABLE " + table + " ADD COLUMN extra UInt8",
+        );
+        if (table === "events_ids") {
+          const widened = yield* project.refused(["migrate", "plan"]);
+          expect(widened.error).toMatch(
+            /feed (needs events_ids to keep its number of columns|reads events_ids and already uses the name extra)/,
+          );
+          yield* project.setAside(added);
+        } else yield* project.exec(["migrate", "apply"]);
+        yield* project.addMigration("drop", "DROP TABLE " + table);
+        const result = yield* project.refused(["migrate", "plan"]);
+        expect(result.error).toMatch(
+          new RegExp("Live dependency from \\S+\\.feed reads " + table),
+        );
+        expect(yield* project.exists(table)).toBe(1);
+      }),
+  );
+
   // liveDependencies reads every materialized view on the server, including
   // those other tests create in parallel. Only views that write into this
   // database may block.

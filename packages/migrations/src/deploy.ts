@@ -17,6 +17,12 @@ import {
 } from "./schema.ts";
 import { classify } from "./model.ts";
 import { validateDeployment, viewDefiner } from "./validate.ts";
+import {
+  clashes,
+  declaredColumns,
+  queryReads,
+  type TableFunction,
+} from "./facts.ts";
 import { approval } from "./generate.ts";
 import { load, projectId, type MigrationSteps } from "./source.ts";
 import { MigrationJournal, targetIdentity } from "./journal.ts";
@@ -158,6 +164,7 @@ const viewRows = Schema.decodeUnknownEffect(
       db: Schema.String,
       local: Schema.String,
       name: Schema.String,
+      engine: Schema.String,
       sql: Schema.String,
     }),
   ),
@@ -199,18 +206,56 @@ function matches(expression: string | undefined, value: string) {
     return true;
   }
 }
-function tableNames(node: unknown, names: string[] = []) {
-  if (node && typeof node === "object") {
-    if (
-      "type" in node &&
-      node.type === "TableIdentifier" &&
-      "name" in node &&
-      typeof node.name === "string"
-    )
-      names.push(node.name);
-    for (const child of Object.values(node)) tableNames(child, names);
+const mentions = (sql: string, table: string) =>
+  new RegExp("(^|\\W)" + table + "(\\W|$)").test(sql);
+const qualified = (name: string, home: string) =>
+  name.includes(".") ? name : home + "." + name;
+const merges = (args: readonly unknown[], database: string, table: string) =>
+  (text(args[0]) === database ||
+    (text(args[0]) === undefined && matches(pattern(args[0]), database))) &&
+  matches(text(args[1]), table);
+// Whether a function in FROM reads a local table.
+function functionReads(
+  { name, arguments: args }: TableFunction,
+  home: string,
+  database: string,
+  table: string,
+) {
+  if (/^merge$/i.test(name))
+    return args.length === 1
+      ? home === database && matches(text(args[0]), table)
+      : merges(args, database, table);
+  if (!/^(remote|cluster|loop$|mergeTree)/i.test(name)) return false;
+  // These start with an address or a cluster name.
+  const rest = /^(remote|cluster)/i.test(name) ? args.slice(1) : args;
+  return rest.some(
+    (arg, i) =>
+      text(arg) === database + "." + table ||
+      (text(arg) === table &&
+        (i === 0 || [database, undefined].includes(text(rest[i - 1])))),
+  );
+}
+// Says why a view may fail or change once a table has the new columns.
+export function additionBreaks(
+  ast: unknown,
+  home: string,
+  database: string,
+  table: string,
+  columns: readonly string[],
+) {
+  const read = queryReads(ast);
+  // The database name can contain dots, so compare whole names.
+  const names = (list: ReadonlySet<string>) =>
+    [...list].some((n) => qualified(n, home) === database + "." + table);
+  const functions = (list: ReadonlySet<TableFunction>) =>
+    [...list].some((f) => functionReads(f, home, database, table));
+  if (names(read.tables) || functions(read.functions)) {
+    const clash = columns.find((c) => clashes(read, c));
+    if (clash) return "reads " + table + " and already uses the name " + clash;
   }
-  return names;
+  return names(read.width) || functions(read.functionWidth)
+    ? "needs " + table + " to keep its number of columns"
+    : undefined;
 }
 // ClickHouse records no edge for a view, Buffer, Distributed or Merge table.
 // Read the sources from each definition, by name in the object's database.
@@ -221,19 +266,18 @@ export function reads(
   table: string,
 ) {
   const name = database + "." + table;
+  const read = queryReads(ast);
   if (
-    tableNames(ast).some((n) => (n.includes(".") ? n : home + "." + n) === name)
+    [...read.tables, ...read.members].some(
+      (n) => qualified(n, home) === name,
+    ) ||
+    [...read.functions].some((f) => functionReads(f, home, database, table))
   )
     return true;
   if (!proxy(ast)) return false;
   const engine = ast.storage.engine.name;
   const args = ast.storage.engine.arguments.children;
-  if (engine === "Merge")
-    return (
-      (text(args[0]) === database ||
-        (text(args[0]) === undefined && matches(pattern(args[0]), database))) &&
-      matches(text(args[1]), table)
-    );
+  if (engine === "Merge") return merges(args, database, table);
   const [source, target] = engine === "Buffer" ? args : args.slice(1);
   return (
     (text(target) ?? table) === table &&
@@ -263,6 +307,7 @@ export const liveDependencies = Effect.fn("Migration.dependencies")(function* (
   );
   const destinations = new Map<string, string>();
   const targets = new Map<string, string>();
+  const unmanaged: { name: string; home: string; ast: unknown }[] = [];
   for (const step of pending)
     if (
       [
@@ -274,21 +319,39 @@ export const liveDependencies = Effect.fn("Migration.dependencies")(function* (
       ].includes(step.kind)
     )
       targets.set(step.target, step.path);
-  if (!targets.size) return;
+  // Some queries fail once a table has another column, or read that column
+  // where they meant something else with the same name.
+  const added: { table: string; path: string; columns: readonly string[] }[] =
+    [];
+  for (const step of pending)
+    if (step.kind === "addColumn")
+      added.push({
+        table: step.target,
+        path: step.path,
+        columns: declaredColumns(yield* parseSql(step.sql)),
+      });
+  if (!targets.size && !added.length) return;
   const views = yield* viewRows(
     yield* db.rows(
-      "SELECT database AS db,currentDatabase() AS local,name,create_table_query AS sql FROM system.tables WHERE engine='MaterializedView'",
+      "SELECT database AS db,currentDatabase() AS local,name,engine,create_table_query AS sql FROM system.tables WHERE engine='MaterializedView'",
     ),
   );
   for (const row of views) {
     if (row.db === row.local && checked.has(row.name)) continue;
-    const ast = yield* parseSql(row.sql).pipe(
-      Effect.mapError(() =>
-        fault(row.name, "Cannot inspect live view dependencies."),
-      ),
-    );
+    const parsed = yield* Effect.option(parseSql(row.sql));
+    // An addition matters only to a view that can name the table.
+    if (
+      parsed._tag === "None" &&
+      !targets.size &&
+      !added.some(({ table }) => mentions(row.sql, table))
+    )
+      continue;
+    if (parsed._tag === "None")
+      return yield* fault(row.name, "Cannot inspect live view dependencies.");
+    const ast = parsed.value;
     if (!destinationView(ast))
       return yield* fault(row.name, "Cannot verify live view dependencies.");
+    unmanaged.push({ name: row.db + "." + row.name, home: row.db, ast });
     for (const dest of ast.targets?.targets ?? [])
       if (
         dest.kind === "To" &&
@@ -299,16 +362,29 @@ export const liveDependencies = Effect.fn("Migration.dependencies")(function* (
   }
   const readers = yield* viewRows(
     yield* db.rows(
-      "SELECT database AS db,currentDatabase() AS local,name,create_table_query AS sql FROM system.tables WHERE engine IN ('View','Buffer','Distributed','Merge') AND database NOT IN ('system','INFORMATION_SCHEMA','information_schema')",
+      "SELECT database AS db,currentDatabase() AS local,name,engine,create_table_query AS sql FROM system.tables WHERE engine IN ('View','Buffer','Distributed','Merge') AND database NOT IN ('system','INFORMATION_SCHEMA','information_schema')",
     ),
   );
+  const wide = [...unmanaged];
   for (const row of readers) {
     const ast = yield* Effect.option(parseSql(row.sql));
+    const name = row.db + "." + row.name;
+    if (row.engine === "View") {
+      if (ast._tag === "Some")
+        wide.push({ name, home: row.db, ast: ast.value });
+      else
+        for (const { table, path } of added)
+          if (mentions(row.sql, table))
+            return yield* fault(
+              path,
+              "Cannot inspect " + name + ", which may read " + table + ".",
+            );
+    }
     for (const [target, path] of targets)
       if (
         ast._tag === "Some"
           ? reads(ast.value, row.db, row.local, target)
-          : new RegExp("(^|\\W)" + target + "(\\W|$)").test(row.sql)
+          : mentions(row.sql, target)
       )
         return yield* fault(
           path,
@@ -321,6 +397,29 @@ export const liveDependencies = Effect.fn("Migration.dependencies")(function* (
             ". Review and remove dependent objects first.",
         );
   }
+  const database = (views[0] ?? readers[0])?.local;
+  for (const view of wide) {
+    if (!database) break;
+    for (const { table, path, columns } of added) {
+      const reason = additionBreaks(
+        view.ast,
+        view.home,
+        database,
+        table,
+        columns,
+      );
+      if (reason)
+        return yield* fault(
+          path,
+          "Live dependency from " +
+            view.name +
+            " " +
+            reason +
+            ". Review and remove dependent objects first.",
+        );
+    }
+  }
+  if (!targets.size) return;
   for (const [target, path] of targets) {
     if (destinations.has(target))
       return yield* fault(
@@ -353,6 +452,19 @@ export const liveDependencies = Effect.fn("Migration.dependencies")(function* (
           dep.name +
           ". Review and remove dependent objects first.",
       );
+  // The server records only the table that triggers a view. Joined tables and
+  // subqueries appear in its definition alone.
+  for (const [target, path] of targets)
+    for (const view of unmanaged)
+      if (database && reads(view.ast, view.home, database, target))
+        return yield* fault(
+          path,
+          "Live dependency from " +
+            view.name +
+            " reads " +
+            target +
+            ". Review and remove dependent objects first.",
+        );
 });
 
 export const deploymentIdentity = Effect.fn("Migration.deploymentIdentity")(
