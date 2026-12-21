@@ -2,6 +2,7 @@ import { insertOutcome } from "./attempt.ts";
 import { parseSql } from "@clickbox/core/parser";
 import * as Schema from "effect/Schema";
 import { Database } from "@clickbox/core";
+import * as Console from "effect/Console";
 import * as Effect from "effect/Effect";
 import {
   drift,
@@ -9,7 +10,8 @@ import {
   fault,
   hash,
   inspectSchema,
-  reconstruct,
+  openReplay,
+  expectedFrom,
   differences,
 } from "./schema.ts";
 import { classify } from "./model.ts";
@@ -108,7 +110,7 @@ export const awaitRewrite = Effect.fn("Migration.awaitRewrite")(function* (
   attempt: string,
   interval = 5000,
 ) {
-  console.error(
+  yield* Console.error(
     "Connection lost during the rewrite of " +
       table +
       "." +
@@ -238,6 +240,16 @@ export function reads(
   );
 }
 
+// The HTTP client puts query parameters in the URL. Keep large sets in
+// the SQL body. Hex literals cannot introduce SQL syntax, even for live names.
+function nameFilter(names: Iterable<string>) {
+  const values = Array.from(
+    names,
+    (name) => "'" + Buffer.from(name).toString("hex").toUpperCase() + "'",
+  );
+  return values.length ? "hex(name) IN (" + values.join(",") + ")" : "0";
+}
+
 export const liveDependencies = Effect.fn("Migration.dependencies")(function* (
   pending: MigrationSteps,
   managed: readonly { name: string; engine: string }[],
@@ -318,26 +330,28 @@ export const liveDependencies = Effect.fn("Migration.dependencies")(function* (
           target +
           ".",
       );
-    const deps = yield* db.rows(
-      `SELECT arrayJoin(arrayDistinct(arrayConcat(arrayZip(dependencies_database,dependencies_table),arrayZip(loading_dependent_database,loading_dependent_table)))) AS dep, dep.2 AS dependency, dep.1=currentDatabase() AS local_db FROM system.tables WHERE database=currentDatabase() AND name={name:String}`,
-      { name: target },
-    );
-    for (const dep of deps)
-      if (
-        !dep ||
-        typeof dep !== "object" ||
-        !("local_db" in dep) ||
-        !dep.local_db ||
-        !("dependency" in dep) ||
-        !checked.has(String(dep.dependency))
-      )
-        return yield* fault(
-          path,
-          "Live dependency on " +
-            target +
-            ". Review and remove dependent objects first.",
-        );
   }
+  const deps = yield* Schema.decodeUnknownEffect(
+    Schema.Array(
+      Schema.Struct({
+        name: Schema.String,
+        dependency: Schema.String,
+        local_db: Schema.Number,
+      }),
+    ),
+  )(
+    yield* db.rows(
+      `SELECT name, arrayJoin(arrayDistinct(arrayConcat(arrayZip(dependencies_database,dependencies_table),arrayZip(loading_dependent_database,loading_dependent_table)))) AS dep, dep.2 AS dependency, dep.1=currentDatabase() AS local_db FROM system.tables WHERE database=currentDatabase() AND ${nameFilter(targets.keys())}`,
+    ),
+  );
+  for (const dep of deps)
+    if (!dep.local_db || !checked.has(dep.dependency))
+      return yield* fault(
+        targets.get(dep.name) ?? dep.name,
+        "Live dependency on " +
+          dep.name +
+          ". Review and remove dependent objects first.",
+      );
 });
 
 export const deploymentIdentity = Effect.fn("Migration.deploymentIdentity")(
@@ -348,8 +362,7 @@ export const deploymentIdentity = Effect.fn("Migration.deploymentIdentity")(
     const db = yield* Database;
     const identity = yield* targetIdentity(project);
     const objects = yield* db.rows(
-      "SELECT name,toString(uuid) AS uuid FROM system.tables WHERE database=currentDatabase() AND has(JSONExtract({names:String},'Array(String)'),name) ORDER BY name",
-      { names: JSON.stringify(expected.map((t) => t.name)) },
+      `SELECT name,toString(uuid) AS uuid FROM system.tables WHERE database=currentDatabase() AND ${nameFilter(expected.map((t) => t.name))} ORDER BY name`,
     );
     return { identity, objects };
   },
@@ -388,7 +401,17 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
     !pending.some((s) => s.kind === "renameColumn")
   )
     return undefined;
-  const { changes, expected } = yield* drift(applied, root, [], events);
+  // One engine replays the applied history, then continues with the pending
+  // statements. It closes before any of them reaches the target.
+  const replay = yield* openReplay(root);
+  const current = yield* expectedFrom(replay, applied);
+  const { changes, expected } = yield* drift(
+    applied,
+    root,
+    [],
+    events,
+    current,
+  );
   if (changes.length)
     return yield* fault(
       [...new Set(changes.map((c) => c.name))].join(", "),
@@ -440,12 +463,14 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
       names.add(step.to);
     }
   }
-  if (pending.length) yield* reconstruct(steps, undefined, root);
+  const proposed = pending.length
+    ? yield* expectedFrom(replay, steps)
+    : current;
   yield* liveDependencies(pending, expected);
-  if (!risky.length) return undefined;
-  const target = yield* deploymentIdentity(project, expected);
   // Each statement checks its table against the identity approved here.
   const identities = new Map<string, string>();
+  if (!risky.length) return { token: undefined, identities, proposed };
+  const target = yield* deploymentIdentity(project, expected);
   for (const row of target.objects)
     if (
       Schema.is(Schema.Struct({ name: Schema.String, uuid: Schema.String }))(
@@ -456,8 +481,9 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
   return {
     token: approval(project ?? "legacy", pending, hash([target, expected])),
     identities,
+    proposed,
   };
-});
+}, Effect.scoped);
 
 export const compareLive = Effect.fn("Schema.compareLive")(function* (
   root: string,
@@ -540,8 +566,9 @@ export const resolveAttempt = Effect.fn("Migration.resolve")(function* (
     yield* journal.append(resolved);
     return { path, attempt };
   }
-  const before = yield* reconstruct(steps.slice(0, index), undefined, root);
-  const after = yield* reconstruct(steps.slice(0, index + 1), undefined, root);
+  const replay = yield* openReplay(root);
+  const before = yield* replay.at(steps.slice(0, index));
+  const after = yield* replay.at(steps.slice(0, index + 1));
   const names = new Set([...before, ...after].map((t) => t.name));
   if (
     !differences(before, after).length ||
@@ -558,4 +585,4 @@ export const resolveAttempt = Effect.fn("Migration.resolve")(function* (
       : {}),
   });
   return { path, attempt };
-});
+}, Effect.scoped);

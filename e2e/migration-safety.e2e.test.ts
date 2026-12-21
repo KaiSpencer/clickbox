@@ -4,17 +4,14 @@ import { request as httpsRequest } from "node:https";
 import { expect } from "@effect/vitest";
 import { Effect, Layer, Schedule } from "effect";
 import { Database, type DatabaseShape } from "@clickbox/core";
-import { Migrator } from "@clickbox/migrations";
-import { run } from "./fixtures.ts";
+import { apply, Migrator } from "@clickbox/migrations";
+import { cli as executable, clickbox, run } from "./fixtures.ts";
 import { connect, emptyProject, fixture, serverTests } from "./server.ts";
 
 const cli =
-  (migrations: string, url: string) => (args: string[], failure?: RegExp) =>
-    run(
-      ["node", "../packages/cli/dist/index.js", ...args, migrations, "--json"],
-      url,
-      failure,
-    );
+  (migrations: string, url: string, cwd: string) =>
+  (args: string[], failure?: RegExp) =>
+    run(["node", executable, ...args, migrations, "--json"], url, failure, cwd);
 
 serverTests("migration safety", (it) => {
   it.effect(
@@ -110,7 +107,7 @@ serverTests("migration safety", (it) => {
                 );
             return { ...live, command };
           }),
-        ).pipe(Layer.provide(db));
+        ).pipe(Layer.provideMerge(db));
         const error = yield* Effect.flip(
           migrator
             .apply(migrations, confirmation)
@@ -139,7 +136,7 @@ serverTests("migration safety", (it) => {
     "accepts a finished live widening and resolves a rewrite only after its mutation",
     () =>
       Effect.gen(function* () {
-        const { url, exec, command, rows, ddl } = yield* emptyProject;
+        const { url, exec, command, rows, ddl, journal } = yield* emptyProject;
         const admin = yield* connect(url);
         const settled = rows(
           "SELECT 1 FROM system.mutations WHERE database=currentDatabase() AND table='events' AND NOT is_done",
@@ -190,11 +187,15 @@ serverTests("migration safety", (it) => {
         const plan = yield* exec(["migrate", "plan"]);
         yield* exec(["migrate", "apply", "--confirm", plan.confirmation]);
         const [row] = yield* rows(
-          "SELECT attempt FROM clickbox.migrations WHERE database_name=currentDatabase() AND phase='succeeded' AND endsWith(path,'_widen/migration.sql')",
+          "SELECT attempt FROM " +
+            journal +
+            " WHERE database_name=currentDatabase() AND phase='succeeded' AND endsWith(path,'_widen/migration.sql')",
         );
         const attempt = String(Object.values(row ?? {})[0]);
         yield* command(
-          "ALTER TABLE clickbox.migrations DELETE WHERE attempt='" +
+          "ALTER TABLE " +
+            journal +
+            " DELETE WHERE attempt='" +
             attempt +
             "' AND phase='succeeded' SETTINGS mutations_sync=1",
         );
@@ -214,11 +215,76 @@ serverTests("migration safety", (it) => {
       }),
   );
 
+  // The expected schema is computed once, before the first statement. The
+  // target is read again afterwards, so a concurrent change is still caught.
+  for (const [name, concurrent, change] of [
+    [
+      "an extra column",
+      ["ALTER TABLE events ADD COLUMN sneaky String"],
+      { name: "events", change: "changed" },
+    ],
+    [
+      "an identical table with another UUID",
+      [
+        "CREATE TABLE replacement AS events",
+        "EXCHANGE TABLES events AND replacement",
+        "DROP TABLE replacement SYNC",
+      ],
+      { name: "events", change: "replaced" },
+    ],
+  ] as const)
+    it.effect(
+      "verification after apply catches " + name + " introduced while it ran",
+      () =>
+        Effect.gen(function* () {
+          const { url, migrations, exec, addMigration, db, rows, cwd } =
+            yield* emptyProject;
+          yield* exec(["migrate", "generate", "initial"]);
+          yield* exec(["migrate", "apply"]);
+          yield* addMigration(
+            "extra",
+            "CREATE TABLE extra (id UInt32) ENGINE=MergeTree ORDER BY id",
+          );
+          const interfering = Layer.effect(Database)(
+            Effect.map(Database, (target) => ({
+              ...target,
+              command: (...args: Parameters<typeof target.command>) =>
+                target
+                  .command(...args)
+                  .pipe(
+                    Effect.tap(() =>
+                      args[0].includes("CREATE TABLE extra")
+                        ? Effect.forEach(concurrent, (sql) =>
+                            target.command(sql),
+                          )
+                        : Effect.void,
+                    ),
+                  ),
+            })),
+          ).pipe(Layer.provideMerge(db));
+          const error = yield* Effect.flip(
+            apply(migrations).pipe(Effect.provide(interfering)),
+          );
+          expect(String(error)).toContain(
+            "Target verification failed after apply",
+          );
+          // The statement ran and stays recorded. The drift remains visible.
+          expect(yield* rows("EXISTS TABLE extra")).toEqual([{ result: 1 }]);
+          expect((yield* exec(["migrate", "status"])).pending).toBe(0);
+          const diff = yield* clickbox(
+            ["schema", "diff", migrations, "--json"],
+            url,
+            cwd,
+          );
+          expect(JSON.parse(diff.stdout).changes).toMatchObject([change]);
+        }),
+    );
+
   it.effect(
     "waits for a column rewrite that the server continues after the connection is lost",
     () =>
       Effect.gen(function* () {
-        const { url, migrations, exec, command, rows, ddl } =
+        const { url, migrations, exec, command, rows, ddl, journal, cwd } =
           yield* emptyProject;
         yield* ddl(", n UInt8");
         yield* exec(["migrate", "generate", "initial"]);
@@ -290,6 +356,7 @@ serverTests("migration safety", (it) => {
         const result = yield* cli(
           migrations,
           local.href,
+          cwd,
         )(["migrate", "apply", "--confirm", confirmation]);
         expect(dropped).toBe(1);
         expect(result?.stderr).toContain(
@@ -301,7 +368,9 @@ serverTests("migration safety", (it) => {
         ).toEqual([{ n: 255, type: "UInt16" }]);
         expect(
           yield* rows(
-            "SELECT phase FROM clickbox.migrations WHERE database_name=currentDatabase() AND endsWith(path,'_widen/migration.sql') ORDER BY phase",
+            "SELECT phase FROM " +
+              journal +
+              " WHERE database_name=currentDatabase() AND endsWith(path,'_widen/migration.sql') ORDER BY phase",
           ),
         ).toEqual([{ phase: "started" }, { phase: "succeeded" }]);
         expect(yield* exec(["migrate", "status"])).toMatchObject({
@@ -316,7 +385,7 @@ serverTests("migration safety", (it) => {
       "refuses a rename before any statement when the database has no table UUIDs",
       () =>
         Effect.gen(function* () {
-          const { url, migrations, file } = yield* emptyProject;
+          const { url, migrations, file, cwd } = yield* emptyProject;
           const admin = yield* connect(url);
           const name = "cb_ordinary_" + crypto.randomUUID().replaceAll("-", "");
           yield* Effect.acquireRelease(
@@ -333,7 +402,7 @@ serverTests("migration safety", (it) => {
           );
           const target = new URL(url);
           target.pathname = "/" + name;
-          const exec = cli(migrations, target.href);
+          const exec = cli(migrations, target.href, cwd);
           yield* exec(["migrate", "generate", "initial"]);
           yield* exec(["migrate", "apply"]);
           // An earlier pending statement must not run when a later rename

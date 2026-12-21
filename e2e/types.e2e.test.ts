@@ -59,13 +59,13 @@ serverTests("Native types", (it) => {
     "checks INSERT metadata and reads back duplicate keys and exact values",
     () =>
       Effect.gen(function* () {
-        const { client, db } = yield* database;
+        const target = yield* database;
         const entries = Object.entries(fields);
         const ddl =
           "CREATE TABLE native_types (" +
           entries.map(([name, type]) => name + " " + type).join(", ") +
           ") ENGINE=Memory";
-        yield* Effect.promise(() => client.command({ query: ddl }));
+        yield* target.seed([ddl]);
         const sql =
           "INSERT INTO native_types (" +
           Object.keys(fields).join(", ") +
@@ -75,7 +75,7 @@ serverTests("Native types", (it) => {
             .join(", ");
         const metadata = yield* Effect.flatMap(Database, (target) =>
           analyze(sql).pipe(Effect.provideService(AnalysisEngine, target)),
-        ).pipe(Effect.provide(db));
+        ).pipe(Effect.provide(target.db));
         const insert = command(
           { compiled: compileBindings(sql, metadata.params) },
           metadata.params,
@@ -89,24 +89,22 @@ serverTests("Native types", (it) => {
           counts: [],
           pair: ["a'\n\\b", 0n],
         };
-        yield* Effect.promise(async () => {
-          await insert.execute(client, row);
-          await insert.execute(client, other);
-          expect(await select.run(client, {})).toEqual([other, row]);
-          const batch = bulk("native_types", Object.keys(fields).reverse());
-          await batch.insert(client, [row, other]);
-          expect(await select.run(client, {})).toEqual([
-            other,
-            other,
-            row,
-            row,
-          ]);
-        });
+        yield* target.execute(insert, row);
+        yield* target.execute(insert, other);
+        expect(yield* target.query(select, {})).toEqual([other, row]);
+        const batch = bulk("native_types", Object.keys(fields).reverse());
+        yield* target.insert(batch, [row, other]);
+        expect(yield* target.query(select, {})).toEqual([
+          other,
+          other,
+          row,
+          row,
+        ]);
       }),
   );
   it.effect("reads nested exact decimals and non-UTC instants", () =>
     Effect.gen(function* () {
-      const { client } = yield* database;
+      const db = yield* database;
       const select = query(
         `SELECT
       CAST([('550e8400-e29b-41d4-a716-446655440000', [NULL, '1.20'], map('a','b'))], 'Array(Tuple(id UUID, amounts Array(Nullable(Decimal(18,2))), metadata Map(String, String)))') AS nested,
@@ -117,7 +115,7 @@ serverTests("Native types", (it) => {
       CAST(map(1,['ok']), 'Map(UInt64, Array(String))') AS labels`,
         {},
       );
-      expect(yield* Effect.promise(() => select.run(client, {}))).toEqual([
+      expect(yield* db.query(select, {})).toEqual([
         {
           nested: [
             { id: row.uid, amounts: [null, "1.20"], metadata: [["a", "b"]] },

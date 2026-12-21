@@ -11,12 +11,15 @@ const countingProxy = (target: string) =>
     Effect.callback<{
       url: string;
       requests: () => number;
+      longest: () => number;
       close: () => void;
     }>((resume) => {
       let requests = 0;
+      let longest = 0;
       const upstream = new URL(target);
       const server = createServer((req, res) => {
         requests++;
+        longest = Math.max(longest, req.url?.length ?? 0);
         const forward = request(
           {
             host: upstream.hostname,
@@ -40,6 +43,7 @@ const countingProxy = (target: string) =>
           Effect.succeed({
             url: url.href,
             requests: () => requests,
+            longest: () => longest,
             close: () => server.close(),
           }),
         );
@@ -50,13 +54,14 @@ const countingProxy = (target: string) =>
 
 serverTests("Migration scaling", (it) => {
   it.effect(
-    "sends the same number of requests for migrate plan on an applied target with 5 or 25 tables",
+    "keeps request counts and URL lengths bounded for applied and risky plans",
     () =>
       Effect.gen(function* () {
         const planRequests = Effect.fn("planRequests")(function* (
           tables: number,
         ) {
-          const { addMigration, exec, url, migrations } = yield* emptyProject;
+          const { addMigration, exec, url, migrations, cwd } =
+            yield* emptyProject;
           yield* addMigration(
             "tables",
             Array.from(
@@ -72,17 +77,38 @@ serverTests("Migration scaling", (it) => {
           const result = yield* run(
             ["node", cli, "migrate", "plan", migrations, "--json"],
             proxy.url,
+            undefined,
+            cwd,
           );
           expect(JSON.parse(result!.stdout)).toMatchObject({
             applied: tables,
             pending: 0,
           });
-          return proxy.requests();
+          const applied = proxy.requests();
+          yield* addMigration(
+            "drops",
+            Array.from(
+              { length: tables },
+              (_, i) => "ALTER TABLE t" + i + " DROP COLUMN name",
+            ).join(";\n"),
+          );
+          const risky = yield* run(
+            ["node", cli, "migrate", "plan", migrations, "--json"],
+            proxy.url,
+            undefined,
+            cwd,
+          );
+          expect(JSON.parse(risky!.stdout).confirmation).toBeTruthy();
+          return {
+            applied,
+            risky: proxy.requests() - applied,
+            longest: proxy.longest(),
+          };
         });
         const small = yield* planRequests(5);
         const larger = yield* planRequests(25);
-        expect(small).toBeGreaterThan(0);
-        expect(larger).toBe(small);
+        expect(small.applied).toBeGreaterThan(0);
+        expect(larger).toEqual(small);
       }),
   );
 });

@@ -1,5 +1,4 @@
-import { expect } from "vitest";
-import { isDeepStrictEqual } from "node:util";
+import { assertEquivalent } from "clickbox/testing";
 import type { cases } from "./corpus.ts";
 
 type Row = Record<string, unknown>;
@@ -52,18 +51,12 @@ export function compare(
   expected: Row[],
   stage: string,
 ) {
-  if (order === "ordered") return expect(actual, stage).toStrictEqual(expected);
-  if (tieKey)
-    expect(
-      actual.map((row) => row[tieKey]),
-      stage,
-    ).toStrictEqual(expected.map((row) => row[tieKey]));
-  // Bounded fixtures. Remove each match exactly once, retaining multiplicity.
-  const remaining = [...expected];
-  for (const row of actual) {
-    const i = remaining.findIndex((item) => isDeepStrictEqual(item, row));
-    if (i < 0) expect.fail(row, remaining, stage + " unmatched row");
-    remaining.splice(i, 1);
+  try {
+    assertEquivalent(actual, expected, {
+      ordered: order === "ordered",
+      tieKey,
+    });
+  } catch (cause) {
+    throw Error(stage + ": " + String(cause), { cause });
   }
-  expect(remaining, stage).toStrictEqual([]);
 }

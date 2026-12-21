@@ -13,6 +13,7 @@ Read these guides on the [documentation site](https://clickbox.dev/docs/), which
 | [Query checks](checks.md) | Offline, live and desired-schema checks, and CI |
 | [Migrations](migrations.md) | Writing, generating, adopting and applying migrations |
 | [Backfills](backfills.md) | Resumable, verified backfills for materialized views |
+| [Testing](testing.md) | Test materialized views with Promise or Effect |
 | [Editor support](editor.md) | TypeScript navigation and the SQL language server |
 | [ClickHouse types](types.md) | How each SQL type maps to TypeScript |
 | [Native SQL analysis](native-sql.md) | What the analyzer supports and how to tune it |

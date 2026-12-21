@@ -60,3 +60,32 @@ test("retains string content, integer width, duplicate keys and binary padding",
     ).toThrow();
   }
 });
+
+test("keeps separate tie groups and compares decoded JSON maps by content", () => {
+  const x = {
+    rank: 1,
+    payload: new Map([
+      ["x", 1],
+      ["y", 2],
+    ]),
+  };
+  const y = {
+    rank: 1,
+    payload: new Map([
+      ["y", 2],
+      ["x", 1],
+    ]),
+  };
+  compare(ties, [x, a, c], [a, y, c], "same group");
+  expect(() => compare(ties, [x, c, a], [a, c, y], "separate groups")).toThrow(
+    /separate groups/,
+  );
+  expect(() =>
+    compare(
+      unordered,
+      [x],
+      [{ ...x, payload: new Map([["x", 1]]) }],
+      "missing field",
+    ),
+  ).toThrow(/missing field/);
+});
