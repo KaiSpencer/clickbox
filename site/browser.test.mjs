@@ -880,13 +880,13 @@ test("D10: invalid schemas show the real message, an inline marker and no result
   await scenario(reader, "default-now");
   assert.equal(
     await reader.textContent("#impactPanel .callout pre"),
-    "Unsupported embedded replay. DEFAULT requires a quoted String or an in-range integer literal on a matching type.",
+    "Unsupported embedded replay. Not supported: non-literal DEFAULT (created_at).",
   );
   assert.equal(await reader.inputValue("#file"), "schema/events.sql");
   assert.equal(await reader.locator(".cm-diagnostic").count(), 0);
   assert.equal(
     await read(reader, "#fileDiagnostics"),
-    "CB2001 Unsupported embedded replay. DEFAULT requires a quoted String or an in-range integer literal on a matching type.",
+    "CB2001 Unsupported embedded replay. Not supported: non-literal DEFAULT (created_at).",
   );
   assert.equal(await reader.locator("#impactPanel .fileRow").count(), 0);
   await tab(reader, "plan");

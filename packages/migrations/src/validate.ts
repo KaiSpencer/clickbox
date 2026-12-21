@@ -4,6 +4,7 @@ import * as Schema from "effect/Schema";
 import { InvalidMigration } from "./changes.ts";
 import type { MigrationSteps } from "./source.ts";
 import { editorTokens, literal, widening, identifiers } from "./model.ts";
+import { parserLimit, tableClauses, viewClauses } from "./rejection.ts";
 const declaration = Schema.Struct({
   type: Schema.Literal("ColumnDeclaration"),
   name: Schema.String,
@@ -32,6 +33,15 @@ const orderKey = Schema.Union([
     }),
   }),
 ]);
+const partitionKey = Schema.Union([
+  orderKey,
+  Schema.Struct({
+    type: Schema.Literal("Function"),
+    name: Schema.Literals(["toYYYYMM", "toYYYYMMDD", "toDate"]),
+    arguments: Schema.Struct({ children: Schema.Tuple([identifier]) }),
+  }),
+]);
+const engines = ["MergeTree", "Memory", "ReplacingMergeTree"] as const;
 const localTable = Schema.is(
   Schema.Struct({
     type: Schema.Literal("CreateQuery"),
@@ -41,22 +51,13 @@ const localTable = Schema.is(
     select: Schema.optional(Schema.Never),
     storage: Schema.Struct({
       engine: Schema.Struct({
-        name: Schema.Literals(["MergeTree", "Memory", "ReplacingMergeTree"]),
+        name: Schema.Literals(engines),
         arguments: Schema.optional(
           Schema.Struct({ children: Schema.Tuple([identifier]) }),
         ),
       }),
       order_by: Schema.optional(orderKey),
-      partition_by: Schema.optional(
-        Schema.Union([
-          orderKey,
-          Schema.Struct({
-            type: Schema.Literal("Function"),
-            name: Schema.Literals(["toYYYYMM", "toYYYYMMDD", "toDate"]),
-            arguments: Schema.Struct({ children: Schema.Tuple([identifier]) }),
-          }),
-        ]),
-      ),
+      partition_by: Schema.optional(partitionKey),
       primary_key: Schema.optional(orderKey),
       sample_by: Schema.optional(Schema.Never),
       ttl_table: Schema.optional(Schema.Never),
@@ -99,15 +100,9 @@ function simpleNodes(value: unknown, alter = false): boolean {
     value.type === "Function" &&
     !(
       "name" in value &&
-      [
-        "MergeTree",
-        "Memory",
-        "ReplacingMergeTree",
-        "tuple",
-        "toYYYYMM",
-        "toYYYYMMDD",
-        "toDate",
-      ].includes(String(value.name))
+      [...engines, "tuple", "toYYYYMM", "toYYYYMMDD", "toDate"].includes(
+        String(value.name),
+      )
     )
   )
     return false;
@@ -220,21 +215,33 @@ const viewNodes = new Set([
   "Literal",
   "Function",
 ]);
+const safeViewNode = (value: object) =>
+  !("type" in value) ||
+  (viewNodes.has(String(value.type)) &&
+    (value.type !== "Function" ||
+      ("name" in value &&
+        ["count", "sum", "min", "max", "toDate"].includes(
+          String(value.name),
+        ))));
 function safeView(value: unknown): boolean {
   if (!value || typeof value !== "object") return true;
-  if ("type" in value) {
-    if (!viewNodes.has(String(value.type))) return false;
-    if (
-      value.type === "Function" &&
-      !(
-        "name" in value &&
-        ["count", "sum", "min", "max", "toDate"].includes(String(value.name))
-      )
-    )
-      return false;
-  }
-  return Object.values(value).every(safeView);
+  return safeViewNode(value) && Object.values(value).every(safeView);
 }
+
+const refusedTable = (ast: unknown) =>
+  unsupported(
+    tableClauses(ast, {
+      nodes: simpleNodes,
+      engines,
+      key: Schema.is(orderKey),
+      partition: Schema.is(partitionKey),
+    }),
+  );
+const refusedView = (ast: unknown) =>
+  unsupported(viewClauses(ast, { node: safeViewNode, source: localName }));
+// An empty list falls back to the general description of supported SQL.
+const unsupported = (clauses: string) =>
+  clauses ? "Not supported: " + clauses + "." : false;
 
 type ColumnState = { type: string; value?: string };
 const validate = Effect.fn("Migration.validate")(function* (
@@ -261,6 +268,14 @@ const validate = Effect.fn("Migration.validate")(function* (
     { engine: string; keys: Set<string>; columns: Map<string, ColumnState> }
   >();
 
+  const prefix =
+    mode === "local"
+      ? "Unsupported embedded replay. "
+      : "Unsupported deployment SQL. ";
+  const refusedByParser = (message: string) => {
+    const limit = parserLimit(message);
+    return limit ? prefix + limit : message;
+  };
   for (const step of steps) {
     if (!localName(step.target))
       return yield* new InvalidMigration({
@@ -268,7 +283,11 @@ const validate = Effect.fn("Migration.validate")(function* (
         reason: "Expected a local table name",
       });
     const allowed = yield* Effect.gen(function* () {
-      if (step.kind === "insert") return step.literalSeed;
+      if (step.kind === "insert")
+        return (
+          step.literalSeed ||
+          "INSERT needs an unqualified table and literal VALUES rows."
+        );
       const ast = yield* parseSql(step.sql);
       const table = tables.get(step.target);
       if (step.kind === "dropView") {
@@ -286,27 +305,13 @@ const validate = Effect.fn("Migration.validate")(function* (
               ? [ast.command_list.children[0].col_decl]
               : undefined;
         if (
-          !columns &&
-          (yield* editorTokens(step.sql)).some(
-            (t) => t.word && t.text.toUpperCase() === "DEFAULT",
-          )
-        )
-          return yield* new InvalidMigration({
-            path: step.path,
-            reason:
-              (mode === "local"
-                ? "Unsupported embedded replay"
-                : "Unsupported deployment SQL") +
-              ". DEFAULT requires a quoted String or an in-range integer literal on a matching type.",
-          });
-        if (
           !columns ||
           typeof ast !== "object" ||
           !("table" in ast) ||
           ast.table !== step.target ||
           !simpleNodes(ast, step.kind === "addColumn")
         )
-          return false;
+          return refusedTable(ast);
         const tokens = yield* editorTokens(step.sql);
         const defaults = tokens.flatMap((t, i) =>
           t.word && t.text.toUpperCase() === "DEFAULT" ? [i + 1] : [],
@@ -328,16 +333,11 @@ const validate = Effect.fn("Migration.validate")(function* (
                 tokens.slice(pos, pos + (tokens[pos]?.text === "-" ? 2 : 1)),
               )
             )
-              return yield* new InvalidMigration({
-                path: step.path,
-                reason:
-                  (mode === "local"
-                    ? "Unsupported embedded replay"
-                    : "Unsupported deployment SQL") +
-                  ". DEFAULT for " +
-                  col.name +
-                  " must be a quoted String or an in-range integer literal on a matching type.",
-              });
+              return (
+                "DEFAULT for " +
+                col.name +
+                " must be a quoted String or an in-range integer literal on a matching type."
+              );
             if (type !== "String")
               state.value = BigInt(
                 tokens
@@ -347,9 +347,14 @@ const validate = Effect.fn("Migration.validate")(function* (
               ).toString();
           }
         }
-        if (defaults.length) return false;
+        if (defaults.length)
+          return "Quote names spelled DEFAULT with backticks.";
         if (step.kind === "create" && localTable(ast)) {
-          if (tables.has(step.target)) return ast.if_not_exists;
+          if (tables.has(step.target))
+            return (
+              ast.if_not_exists ||
+              "Table " + step.target + " already exists at this point."
+            );
           tables.set(step.target, {
             engine: ast.storage.engine.name,
             keys: identifiers(ast.storage),
@@ -359,7 +364,13 @@ const validate = Effect.fn("Migration.validate")(function* (
           for (const [name, type] of types) {
             if (table?.columns.has(name))
               return (
-                addColumn(ast) && ast.command_list.children[0].if_not_exists
+                (addColumn(ast) &&
+                  ast.command_list.children[0].if_not_exists) ||
+                "Column " +
+                  step.target +
+                  "." +
+                  name +
+                  " already exists at this point."
               );
             table?.columns.set(name, type);
           }
@@ -381,23 +392,36 @@ const validate = Effect.fn("Migration.validate")(function* (
                 " must be removed or replaced first. Pause ingestion, remove the view in a separate migration or update its definition with --preserve-history --allow-destructive, then recreate it after the edit.",
             });
         if (step.kind === "dropTable" || step.kind === "renameTable") {
-          if (!table) return false;
+          if (!table)
+            return "No table " + step.target + " exists at this point.";
           if (step.kind === "renameTable") {
-            if (!localName(step.to) || tables.has(step.to)) return false;
+            if (!localName(step.to)) return "Expected a local table name.";
+            if (tables.has(step.to))
+              return "Table " + step.to + " already exists at this point.";
             tables.set(step.to, table);
           }
           tables.delete(step.target);
           return true;
         }
-        if (table?.keys.has(step.column)) return false;
+        const column = step.target + "." + step.column;
+        if (table?.keys.has(step.column))
+          return (
+            "Column " +
+            column +
+            " is used by the table's engine, sorting key or partition key."
+          );
         if (step.kind === "modifyColumn") {
           const previous = table?.columns.get(step.column);
-          if (
-            !table ||
-            !previous ||
-            !/^(String|U?Int(8|16|32|64))$/.test(previous.type)
-          )
-            return false;
+          if (!table || !previous)
+            return "No column " + column + " exists at this point.";
+          if (!/^(String|U?Int(8|16|32|64))$/.test(previous.type))
+            return (
+              "MODIFY COLUMN supports String and integer columns. " +
+              column +
+              " is " +
+              previous.type +
+              "."
+            );
           if (!step.dataType) {
             delete previous.value;
             return true;
@@ -406,19 +430,32 @@ const validate = Effect.fn("Migration.validate")(function* (
           const valueTokens = tokens.slice(8).filter((t) => t.text !== ";");
           let value = previous.value;
           if (tokens[7]?.text.toUpperCase() === "DEFAULT") {
-            if (!literal(step.dataType, valueTokens)) return false;
+            if (!literal(step.dataType, valueTokens))
+              return (
+                "DEFAULT for " +
+                step.column +
+                " must be a quoted String or an in-range integer literal on a matching type."
+              );
             if (step.dataType !== "String")
               value = BigInt(
                 valueTokens.map((t) => t.text).join(""),
               ).toString();
           }
           if (previous.type !== step.dataType) {
-            if (
-              table.engine !== "MergeTree" ||
-              !widening(previous.type, step.dataType) ||
-              value !== previous.value
-            )
-              return false;
+            if (!widening(previous.type, step.dataType))
+              return (
+                "Cannot change " +
+                column +
+                " from " +
+                previous.type +
+                " to " +
+                step.dataType +
+                ". Only integers of the same signedness can be widened."
+              );
+            if (table.engine !== "MergeTree")
+              return "Widening a column needs a MergeTree table.";
+            if (value !== previous.value)
+              return "Change the type and the DEFAULT in separate statements.";
             rewrites.add(step.path);
           }
           table.columns.set(step.column, {
@@ -436,17 +473,15 @@ const validate = Effect.fn("Migration.validate")(function* (
         return true;
       }
       if (!incrementalView(ast) || ast.table !== step.target || !safeView(ast))
-        return false;
+        return refusedView(ast);
       const source =
         ast.select.list_of_selects.children[0].tables.children[0]
           .table_expression.database_and_table_name.name;
       const destination = ast.targets.targets[0].table_name;
-      if (
-        !localName(source) ||
-        !localName(destination) ||
-        destination !== step.destination
-      )
-        return false;
+      if (!localName(source) || !localName(destination))
+        return refusedView(ast);
+      if (destination !== step.destination)
+        return "Write the TO table name without quotes.";
       const outputs = ast.select.list_of_selects.children[0].select.children;
       const writes = outputs.map(
         (t) =>
@@ -467,17 +502,22 @@ const validate = Effect.fn("Migration.validate")(function* (
     }).pipe(
       Effect.mapError((error) =>
         error instanceof SqlSyntaxError
-          ? new InvalidMigration({ path: step.path, reason: error.message })
+          ? new InvalidMigration({
+              path: step.path,
+              reason: refusedByParser(error.message),
+            })
           : error,
       ),
     );
-    if (!allowed)
+    if (allowed !== true)
       return yield* new InvalidMigration({
         path: step.path,
         reason:
-          mode === "local"
-            ? "Unsupported embedded replay. Use a simple local table, supported column DDL, single-source view or literal INSERT VALUES."
-            : "Unsupported deployment SQL. Use a local Memory or MergeTree table, supported column DDL, single-source materialized view with TO, or literal INSERT VALUES.",
+          prefix +
+          (allowed ||
+            (mode === "local"
+              ? "Use a simple local table, supported column DDL, single-source view or literal INSERT VALUES."
+              : "Use a local Memory or MergeTree table, supported column DDL, single-source materialized view with TO, or literal INSERT VALUES.")),
       });
   }
   return views;

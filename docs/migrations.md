@@ -216,7 +216,7 @@ Changes to an existing sorting key, primary key, partition key, engine or key co
 
 ## Supported SQL
 
-Hand-written and generated migrations follow the same admission rules. Both the offline check and deployment validate the whole migration before running anything.
+Hand-written and generated migrations follow the same admission rules. Both the offline check and deployment validate the whole migration before running anything. A refusal names the clauses that are not supported and the columns that use them, for example `Not supported: CODEC (payload), table TTL`.
 
 - **Tables.** Unqualified `Memory`, `MergeTree` and `ReplacingMergeTree` tables. New definitions can use simple identifier or tuple keys and partitioning by `toYYYYMM(date_column)`.
 - **Columns.** Additions, drops and renames. Defaults must be literals: quoted strings for `String`, and in-range decimal integers for the signed and unsigned 8, 16, 32 and 64-bit types. Function defaults and computed columns are not supported.
