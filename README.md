@@ -5,9 +5,9 @@
 <p align="center">Type-safe SQL, declarative schemas and resumable backfills for ClickHouse.</p>
 
 <p align="center">
-  <a href="https://clickbox-dev.vercel.app/">Website</a> ·
-  <a href="https://clickbox-dev.vercel.app/docs/">Documentation</a> ·
-  <a href="https://clickbox-dev.vercel.app/playground/"><strong>Try the playground ↗</strong></a>
+  <a href="https://clickbox.dev/">Website</a> ·
+  <a href="https://clickbox.dev/docs/">Documentation</a> ·
+  <a href="https://clickbox.dev/playground/"><strong>Try the playground ↗</strong></a>
 </p>
 
 <p align="center">
@@ -20,27 +20,27 @@
 
 Import `.sql` files directly. Clickbox infers parameters and result types without code generation. Rename a column in SQL and TypeScript flags callers that still use the old name.
 
-[Try typed queries ↗](https://clickbox-dev.vercel.app/playground/?demo=queries) · [Set up typed imports](https://clickbox-dev.vercel.app/docs/#imports)
+[Try typed queries ↗](https://clickbox.dev/playground/?demo=queries) · [Set up typed imports](https://clickbox.dev/docs/#imports)
 
 ### SQL schemas and migrations
 
 Define your schema in native ClickHouse SQL. Adopt an existing database, generate migrations and preview changes before applying them.
 
-[Try a migration ↗](https://clickbox-dev.vercel.app/playground/?demo=migrations) · [Preview schema impact ↗](https://clickbox-dev.vercel.app/playground/?demo=impact) · [Read the migration guide](https://clickbox-dev.vercel.app/docs/#migrations)
+[Try a migration ↗](https://clickbox.dev/playground/?demo=migrations) · [Preview schema impact ↗](https://clickbox.dev/playground/?demo=impact) · [Read the migration guide](https://clickbox.dev/docs/#migrations)
 
 ### Materialized views and backfills
 
 Backfill historical rows in batches, resume interrupted jobs and verify the results before your next migration.
 
-[Try a backfill ↗](https://clickbox-dev.vercel.app/playground/?demo=backfills) · [Read the backfill guide](https://clickbox-dev.vercel.app/docs/#backfills)
+[Try a backfill ↗](https://clickbox.dev/playground/?demo=backfills) · [Read the backfill guide](https://clickbox.dev/docs/#backfills)
 
 ### Also included
 
-- [ClickHouse type mappings](https://clickbox-dev.vercel.app/docs/#types) that preserve Decimal and DateTime64 precision
-- [Type-safe bulk inserts](https://clickbox-dev.vercel.app/docs/#inserts)
-- [Offline query checks with embedded chDB](https://clickbox-dev.vercel.app/docs/#checks)
-- [VS Code extension and SQL language server](https://clickbox-dev.vercel.app/docs/#editor)
-- [Promise and Effect clients](https://clickbox-dev.vercel.app/docs/#clients)
+- [ClickHouse type mappings](https://clickbox.dev/docs/#types) that preserve Decimal and DateTime64 precision
+- [Type-safe bulk inserts](https://clickbox.dev/docs/#inserts)
+- [Offline query checks with embedded chDB](https://clickbox.dev/docs/#checks)
+- [VS Code extension and SQL language server](https://clickbox.dev/docs/#editor)
+- [Promise and Effect clients](https://clickbox.dev/docs/#clients)
 
 ## Getting started
 
@@ -51,7 +51,7 @@ npm install clickbox @clickhouse/client@1.26.0
 npm install -D clickbox-cli tsrs@7.1.0 @types/node@24
 ```
 
-[Configure TypeScript and import your first query](https://clickbox-dev.vercel.app/docs/#imports) or [check queries against an existing database](https://clickbox-dev.vercel.app/docs/#getting-started).
+[Configure TypeScript and import your first query](https://clickbox.dev/docs/#imports) or [check queries against an existing database](https://clickbox.dev/docs/#getting-started).
 
 <!-- server-range -->
 
