@@ -31,6 +31,7 @@ try {
     manifest(join(modules, "clickbox-cli")).version,
   );
   assert.match(run("--help"), /clickbox init/);
+  assert.match(run("bench", "--help"), /--compare/);
   assert.match(run("migrate", "--help"), /migrate/);
   const server = spawn(bin, ["lsp"], { cwd, timeout: 15000 });
   try {

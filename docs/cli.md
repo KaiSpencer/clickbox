@@ -14,6 +14,7 @@ For a one-off check without installing, use `npx --package=clickbox-cli clickbox
 | Command | Purpose |
 | --- | --- |
 | [`clickbox init`](#init) | Configure typed SQL imports in `tsconfig.json` |
+| [`clickbox bench`](#bench) | Measure workloads and compare Git revisions |
 | [`clickbox check`](#check) | Validate SQL files against a schema |
 | [`clickbox migrate`](#migrate) | Create, generate, check, plan and apply migrations |
 | [`clickbox schema`](#schema) | Detect drift and manage external definitions |
@@ -29,6 +30,74 @@ clickbox init [--dry-run]
 ```
 
 Adds the Clickbox content mapper to the nearest `tsconfig.json`, or creates the file. `--dry-run` prints the result without writing. See [typed SQL imports](imports.md#configure-typescript).
+
+## bench
+
+Use Node 24+, Git and a running Docker daemon. Start in a trusted project with Clickbox SQL imports and local migrations or saved table definitions.
+
+```sh
+npx clickbox bench init --github
+npx clickbox bench
+npx clickbox bench --compare main --html bench.html
+```
+
+`init` finds a supported SELECT, replays local schema SQL in a disposable ClickHouse server and writes an editable first workload and sample data generators. Existing files are kept. Review the values, data distributions and table selection before drawing conclusions. Complex views, unsupported parameters and unusual schemas may need hand-written fixtures.
+
+### Define a workload
+
+Export an array from `benchmarks/**/*.bench.ts`. Each SQL import identifies an application query and provides parameter types through the existing content mapper. Include the benchmark TypeScript files in your tsconfig to type-check them.
+
+```ts
+import { bench, fixture } from "clickbox/bench";
+import retention from "../queries/retention.sql";
+
+export default [
+  fixture("activity", "./activity.sql", { rows: 100_000 }),
+  bench("Retention", retention, { workspaceId: 1n }),
+];
+```
+
+An optional fourth argument controls result checks. For example, `bench("Retention", retention, { workspaceId: 1n }, { ordered: true, results: "equal" })` checks row order and fails on differences. The default `"report"` surfaces changes. Use `"ignore"` for performance-only queries with volatile outputs.
+
+Declare each fixture table once across the workload. Fixture paths resolve relative to the benchmark module. Supply a deterministic SELECT with the table's column order. Clickbox splits the requested rows across five inserts using `offset` and `size`.
+
+```sql
+SELECT 1, number % 1000,
+       toDateTime('2026-01-01', 'UTC') + number * 10, 'view'
+FROM numbers({offset:UInt64}, {size:UInt64})
+```
+
+A single INSERT or a SELECT without the size placeholder runs once. A local .parquet, .csv (no header), .jsonl or .ndjson file loads once through the driver. Avoid current timestamps and random IDs if results depend on them.
+
+### Run comparisons
+
+```sh
+npx clickbox bench --compare HEAD
+npx clickbox bench queries/retention.sql --compare main --json
+npx clickbox bench -p ./app --compare main --fail-on-regression --fail-on-change
+```
+
+For plain SQL without a benchmark module, pass a query and `--params` or `--fixture`. The fixture SQL filename supplies the destination table.
+
+```sh
+npx clickbox bench queries/retention.sql --schema schema \
+  --fixture benchmarks/activity.sql --params '{"workspaceId":1}'
+```
+
+The working tree supplies the workload and fixtures for both sides. The baseline reads SQL directly from Git at the same paths. New queries are measured on the current side only. Removed benchmarks are outside the current workload. The CLI replays SQL files in lexical path order from the schema directory next to migrations when present, otherwise migrations. Use `--schema DIR` to choose a directory explicitly. Use local, unqualified table names and order dependent objects before their consumers. This replay does not run a deployment or backfill journal.
+
+The runner ignores `CLICKBOX_URL`. It creates fresh databases on one disposable server, loads identical fixture definitions, then alternates executions. The driver sends parameters to ClickHouse. Use stable, bounded results (100,000 rows and 16 MiB per execution). Comparison uses column names, types and unordered serialized rows including duplicates. Unstable outputs stop the run. Floating-point differences count as changes. Plans and SQL appear in JSON and the offline HTML report. Treat these files as sensitive.
+
+Duration, read rows, read bytes and memory are compared pairwise. A signal requires at least 90% of measured pairs to move in the same direction by at least 25% and the metric floor (5 ms, 8,192 rows, 64 KiB or 1 MiB). Opposing signals produce a trade-off. Ingestion includes input generation and storage is sampled after loading. These observations can vary with scheduling and background merges.
+
+The default is informational. Exit 1 signals a regression (including a trade-off with a regression) under `--fail-on-regression` or different outputs under `--fail-on-change`. Exit 2 means the run could not complete. `--json` emits the measurements and verdicts to stdout.
+
+### GitHub Actions
+
+`bench init --github` adds an npm workflow for a repository-root project. Adapt the installation step for other package managers. Use a full checkout of the PR head with the base commit available. On a pull_request event, `clickbox bench` automatically compares the event's base SHA, writes a job summary and updates one GitHub Actions comment from pending to completed or failed. A live head check skips superseded runs. Pending starts when the CLI starts. Cancellation can leave a pending comment until the next run.
+
+Only pass `GITHUB_TOKEN` with `pull-requests: write` to trusted same-repository runs. Config, benchmark modules and SQL are executable inputs. Keep untrusted contributions on read-only pull_request jobs without secrets. Forks and Dependabot get the summary without comment writes. `--no-comment` suppresses PR writes. An explicit comparison against another revision also suppresses them.
+
 
 ## check
 

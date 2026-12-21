@@ -34,6 +34,12 @@ Backfill historical rows in batches, resume interrupted jobs and verify the resu
 
 [Try a backfill ↗](https://clickbox.dev/playground/?demo=backfills) · [Read the backfill guide](https://clickbox.dev/docs/#backfills)
 
+### Compare query performance
+
+Run `npx clickbox bench init --github` to scaffold a workload and PR workflow. Edit the generated fixtures, then run `npx clickbox bench --compare main` to compare results, latency, reads and memory in a disposable ClickHouse server.
+
+[Benchmark guide](docs/cli.md#bench) · [Nine example benchmarks](e2e/benchmarks/examples.bench.ts)
+
 ### Also included
 
 - [ClickHouse type mappings](https://clickbox.dev/docs/#types) that preserve Decimal and DateTime64 precision

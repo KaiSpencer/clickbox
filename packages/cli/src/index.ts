@@ -33,6 +33,9 @@ else if (process.argv[2] === "init") {
     );
     process.exitCode = 1;
   }
+} else if (process.argv[2] === "bench") {
+  const { benchmark } = await loadCli(() => import("./bench/index.ts"));
+  NodeRuntime.runMain(benchmark(args));
 } else if (process.argv[2] === "check") {
   const { check } = await loadCli(() => import("./check.ts"));
   NodeRuntime.runMain(check(args));
@@ -50,7 +53,7 @@ else if (process.argv[2] === "init") {
   );
 } else {
   console.log(
-    "Usage: clickbox --version | clickbox init [--dry-run] | clickbox check [options] [paths...] | clickbox lsp | clickbox migrate --help | clickbox schema --help | clickbox backfill --help",
+    "Usage: clickbox --version | clickbox init [--dry-run] | clickbox bench [options] | clickbox check [options] [paths...] | clickbox lsp | clickbox migrate --help | clickbox schema --help | clickbox backfill --help",
   );
   if (!["--help", "-h"].includes(process.argv[2] ?? "")) process.exitCode = 1;
 }

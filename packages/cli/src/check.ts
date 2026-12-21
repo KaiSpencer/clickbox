@@ -230,7 +230,11 @@ export const check = (args: string[]) =>
       const { root, config } = target;
       report.project = config ? display(root, config) : null;
       failure = "Could not discover SQL files";
-      const files = discover(target, positionals);
+      const files = discover(
+        target,
+        positionals,
+        settings.benchmarks?.directory,
+      );
       if (mode === "live" || base === "live") yield* checkServer;
       yield* run(target, files, mode, report, base).pipe(
         Effect.provide(Layer.merge(platform, Projects.layer)),

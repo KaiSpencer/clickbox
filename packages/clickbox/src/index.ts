@@ -207,6 +207,18 @@ export async function describe<P, R>(
 
 /** Optional CLI configuration. Paths resolve relative to clickbox.config.ts. */
 export interface ClickBoxConfig {
+  readonly benchmarks?: {
+    directory?: string;
+    iterations?: number;
+    warmup?: number;
+    failOnRegression?: boolean;
+    failOnChange?: boolean;
+    thresholds?: {
+      duration?: `${number}%`;
+      memory?: `${number}%`;
+      rowsRead?: `${number}%`;
+    };
+  };
   readonly migrations?: string;
   readonly journal?: `${string}.${string}`;
 }
