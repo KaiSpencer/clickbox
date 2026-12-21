@@ -4,6 +4,7 @@ import type { DatabaseShape } from "@clickbox/core";
 import { align, alignLive, replayed, type Snapshot } from "./catalog.ts";
 import {
   keepSettings,
+  namesStateVersion,
   sameDefinition,
   sameType,
   settingNames,
@@ -312,5 +313,25 @@ it.effect("keeps a view difference when the server cannot describe it", () =>
     } as unknown as Pick<DatabaseShape, "rows">;
     const live = view("UInt64");
     expect(yield* alignLive(db, view("Float64"), source(), live)).toEqual(live);
+  }),
+);
+
+it.effect.each([
+  ["a AggregateFunction(2, uniq, UInt64)", true],
+  ["a `AggregateFunction`(2, uniq, UInt64)", true],
+  ['a "AggregateFunction"(0, uniq, UInt64)', true],
+  ["a AggregateFunction(/* v */ 0x2, uniq, UInt64)", true],
+  ["a AggregateFunction(uniq, UInt64)", false],
+  ["a AggregateFunction(quantiles(0.5, 0.9), UInt64)", false],
+  ["a Decimal(9, 2)", false],
+] as const)("finds a declared state version in %s", ([column, declared]) =>
+  Effect.gen(function* () {
+    expect(
+      yield* namesStateVersion(
+        "CREATE TABLE t (id UInt8, " +
+          column +
+          ") ENGINE = MergeTree ORDER BY id",
+      ),
+    ).toBe(declared);
   }),
 );

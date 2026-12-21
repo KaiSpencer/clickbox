@@ -139,7 +139,7 @@ serverTests("Rendered definitions", (it) => {
         const project = yield* emptyProject;
         yield* project.addMigration(
           "initial",
-          "CREATE TABLE t (id UInt32, a AggregateFunction(2, uniq, UInt64)) ENGINE = MergeTree ORDER BY id",
+          "CREATE TABLE t (id UInt32, a `AggregateFunction`(2, uniq, UInt64)) ENGINE = MergeTree ORDER BY id",
         );
         yield* project.exec(["migrate", "apply"]);
         yield* project.exec(["schema", "diff"]);

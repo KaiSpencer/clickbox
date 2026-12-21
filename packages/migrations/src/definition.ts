@@ -153,10 +153,17 @@ const stateVersion = (list: readonly string[], i: number) =>
   list[i - 1] === "(" &&
   /^\d+$/.test(list[i] ?? "") &&
   list[i + 1] === ",";
+// ClickHouse also accepts a quoted type name, so count any quoted name here. A
+// false match only makes the comparison exact.
+const declaresVersion = (list: readonly string[], i: number) =>
+  /^([`"]|AggregateFunction$)/.test(list[i - 2] ?? "") &&
+  list[i - 1] === "(" &&
+  /^\d/.test(list[i] ?? "") &&
+  list[i + 1] === ",";
 export const namesStateVersion = Effect.fn("Definition.namesStateVersion")(
   function* (sql: string) {
     const list = words(yield* editorTokens(sql));
-    return list.some((_, i) => stateVersion(list, i));
+    return list.some((_, i) => declaresVersion(list, i));
   },
 );
 const words = (tokens: readonly EditorToken[]) => tokens.map((t) => t.text);
