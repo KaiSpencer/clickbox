@@ -17,7 +17,7 @@ import {
 } from "./schema.ts";
 import { classify } from "./model.ts";
 import { validateDeployment, viewDefiner } from "./validate.ts";
-import { queryReads } from "./facts.ts";
+import { clashes, declaredColumns, queryReads } from "./facts.ts";
 import { approval } from "./generate.ts";
 import { load, projectId, type MigrationSteps } from "./source.ts";
 import { MigrationJournal, targetIdentity } from "./journal.ts";
@@ -269,12 +269,18 @@ export const liveDependencies = Effect.fn("Migration.dependencies")(function* (
       ].includes(step.kind)
     )
       targets.set(step.target, step.path);
-  // Some queries compare the number of columns, so views that use them break
-  // when the table gets another one. No other read is affected.
-  const widened = new Map<string, string>();
+  // Some queries fail once a table has another column, or read that column
+  // where they meant something else with the same name.
+  const added: { table: string; path: string; columns: readonly string[] }[] =
+    [];
   for (const step of pending)
-    if (step.kind === "addColumn") widened.set(step.target, step.path);
-  if (!targets.size && !widened.size) return;
+    if (step.kind === "addColumn")
+      added.push({
+        table: step.target,
+        path: step.path,
+        columns: declaredColumns(yield* parseSql(step.sql)),
+      });
+  if (!targets.size && !added.length) return;
   const views = yield* viewRows(
     yield* db.rows(
       "SELECT database AS db,currentDatabase() AS local,name,engine,create_table_query AS sql FROM system.tables WHERE engine='MaterializedView'",
@@ -287,7 +293,7 @@ export const liveDependencies = Effect.fn("Migration.dependencies")(function* (
     if (
       parsed._tag === "None" &&
       !targets.size &&
-      ![...widened.keys()].some((t) => mentions(row.sql, t))
+      !added.some(({ table }) => mentions(row.sql, table))
     )
       continue;
     if (parsed._tag === "None")
@@ -317,7 +323,7 @@ export const liveDependencies = Effect.fn("Migration.dependencies")(function* (
       if (ast._tag === "Some")
         wide.push({ name, home: row.db, ast: ast.value });
       else
-        for (const [table, path] of widened)
+        for (const { table, path } of added)
           if (mentions(row.sql, table))
             return yield* fault(
               path,
@@ -343,22 +349,24 @@ export const liveDependencies = Effect.fn("Migration.dependencies")(function* (
   }
   const database = (views[0] ?? readers[0])?.local;
   for (const view of wide) {
-    const { width } = queryReads(view.ast);
-    for (const [table, path] of widened)
+    const read = queryReads(view.ast);
+    for (const { table, path, columns } of added) {
       // The database name can contain dots, so compare whole names.
-      if (
-        [...width].some(
-          (n) => qualified(n, view.home) === database + "." + table,
-        )
-      )
+      const is = (n: string) =>
+        qualified(n, view.home) === database + "." + table;
+      const clash =
+        [...read.tables].some(is) && columns.find((c) => clashes(read, c));
+      if (clash || [...read.width].some(is))
         return yield* fault(
           path,
           "Live dependency from " +
             view.name +
-            " needs " +
-            table +
-            " to keep its number of columns. Review and remove dependent objects first.",
+            (clash
+              ? " reads " + table + " and already uses the name " + clash
+              : " needs " + table + " to keep its number of columns") +
+            ". Review and remove dependent objects first.",
         );
+    }
   }
   if (!targets.size) return;
   for (const [target, path] of targets) {

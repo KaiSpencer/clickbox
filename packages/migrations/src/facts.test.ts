@@ -5,6 +5,7 @@ import { parseSql } from "@clickbox/core/parser";
 import { reads } from "./deploy.ts";
 import {
   breaksView,
+  declaredColumns,
   keyColumns,
   outside,
   queryReads,
@@ -129,16 +130,16 @@ it.effect.each([
   ["SELECT tuple(*) AS id FROM u", ["u"]],
   ["SELECT javaHash(*) AS id FROM u", ["u"]],
   ["SELECT cityHash64(toUInt32(*)) AS id FROM u", ["u"]],
-  ["SELECT * REPLACE (toUInt32(u.*) AS id) FROM u JOIN e USING id", ["u"]],
+  ["SELECT * REPLACE (toUInt32(u.*) AS id) FROM u JOIN e USING id", ["e", "u"]],
   ["SELECT id FROM u ORDER BY *", ["u"]],
   ["WITH a AS (SELECT * FROM u) SELECT toUInt32(*) AS id FROM a", ["u"]],
   [
     "SELECT id FROM e WHERE id IN (SELECT b.* FROM u AS b JOIN d AS c USING id)",
-    ["u"],
+    ["d", "u"],
   ],
   [
     "SELECT id FROM e WHERE id IN (SELECT c.* FROM u AS b JOIN d AS c USING id)",
-    ["d"],
+    ["d", "u"],
   ],
   // How these take another column depends on the function or on its type.
   ["SELECT cityHash64(*) AS id FROM u", ["u"]],
@@ -149,6 +150,19 @@ it.effect.each([
   ["SELECT count(* EXCEPT (id)) AS id FROM u", ["u"]],
   ["SELECT * APPLY(abs) FROM u", ["u"]],
   ["SELECT cityHash64(* APPLY(abs)) AS id FROM u", ["u"]],
+  ["SELECT * FROM u GROUP BY id", ["u"]],
+  ["SELECT * FROM u GROUP BY ALL", ["u"]],
+  ["SELECT a FROM (SELECT * FROM u) AS c(a)", ["u"]],
+  ["WITH c(a) AS (SELECT * FROM u) SELECT a FROM c", ["u"]],
+  ["SELECT id FROM e NATURAL JOIN u", ["e", "u"]],
+  // Both sides can have the new name, and then one of them is renamed.
+  ["SELECT * FROM u CROSS JOIN d", ["d", "u"]],
+  ["SELECT d.* FROM u JOIN d USING id", ["d", "u"]],
+  // db.u.* names the table, whatever the aliases are.
+  [
+    "SELECT toUInt32(db.u.*) AS n FROM db.u AS b JOIN db.e AS `db.u` USING id",
+    ["db.u"],
+  ],
   // The alias u stands for e and hides the table u.
   ["SELECT toUInt32(u.*) AS n FROM u AS b JOIN e AS u USING id", ["e"]],
   ["SELECT toUInt32(u.*) AS n FROM u JOIN e AS c USING id", ["u"]],
@@ -164,7 +178,46 @@ it.effect.each([
   ["SELECT id FROM e JOIN (SELECT * FROM u) AS j USING id", []],
 ] as const)("finds the tables whose width matters in %s", ([sql, width]) =>
   Effect.gen(function* () {
-    expect([...queryReads(yield* select(sql)).width]).toEqual(width);
+    expect([...queryReads(yield* select(sql)).width].sort()).toEqual(width);
+  }),
+);
+
+// [query, new column of u, breaks]
+it.effect.each([
+  [
+    "SELECT id FROM (SELECT * FROM u) AS a JOIN (SELECT 1 AS s) AS b ON a.id = s",
+    "s",
+    true,
+  ],
+  ["SELECT id FROM u JOIN e USING id WHERE n = 1", "n", true],
+  ["SELECT id FROM u WHERE pair.a = 1", "pair.b", true],
+  ["SELECT *, toDate(id) AS day FROM u", "day", true],
+  ["SELECT u.id FROM u JOIN e USING id WHERE e.n = 1", "n", false],
+  ["SELECT toDate(id) AS day FROM u", "day", false],
+  ["SELECT id FROM e WHERE n = 1", "n", false],
+  ["SELECT * FROM u", "n", false],
+] as const)("checks %s against a new column %s", ([sql, column, breaks]) =>
+  Effect.gen(function* () {
+    const reads = queryReads(yield* select(sql));
+    const view = {
+      reads,
+      destination: "d",
+      writes: new Set(["id"]),
+      implicit: true,
+    };
+    expect(breaksView(view, "u", column, true)).toBe(breaks);
+  }),
+);
+
+it.effect("finds the columns that ADD COLUMN declares", () =>
+  Effect.gen(function* () {
+    expect(
+      declaredColumns(
+        yield* parseSql(
+          "ALTER TABLE t ADD COLUMN `a b` Tuple(x UInt8, y String) DEFAULT (1, 'z')",
+        ),
+      ),
+    ).toEqual(["a b"]);
   }),
 );
 

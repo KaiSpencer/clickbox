@@ -375,8 +375,9 @@ const validate = Effect.fn("Migration.validate")(function* (
         } else {
           // Some queries stop working once the table has another column.
           for (const [name, view] of activeViews)
-            if (breaksView(view, step.target, undefined, true))
-              return yield* dependentView(step.path, name);
+            for (const column of types.keys())
+              if (breaksView(view, step.target, column, true))
+                return yield* dependentView(step.path, name);
           for (const [name, type] of types) {
             if (table?.columns.has(name))
               return (

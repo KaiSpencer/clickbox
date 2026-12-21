@@ -234,7 +234,13 @@ Before a statement renames or drops a table, or changes, renames or drops one of
 - materialized views that read from it or write into it, including through a join, subquery, `WITH` or `IN`
 - ordinary views, and `Buffer`, `Merge` and `Distributed` tables, that read it from any database your account can see
 
-Adding a column is checked only against views that fail once the column count changes: those that use the table directly after `IN`, or read it with `SELECT *` after `IN`, as a single value, or on one side of a `UNION`, `INTERSECT` or `EXCEPT`, or pass `*` to a function such as `tuple(*)`. `count(*)` is not affected.
+Adding a column can also break a view, or change what it returns. Clickbox stops if an unmanaged view reads the table and any of these is true:
+
+- It uses the table after `IN`, or reads it with `SELECT *` after `IN`, as a single value, on one side of a `UNION`, `INTERSECT` or `EXCEPT`, or in a subquery with a list of column aliases.
+- It uses `*` in an expression, such as `tuple(*)`, `* APPLY(f)` or `ORDER BY *`, or in the select list of a query with a join or `GROUP BY`. `count(*)` is not affected.
+- It already uses the new column's name for something else.
+
+Some of these views would keep working, because that can depend on the column's type and on the other tables.
 
 It stops at the first one it finds and names it. Remove that object, apply the migration, then recreate it. Grant metadata visibility for dependent objects, and review dependencies your account cannot see.
 

@@ -35,6 +35,14 @@ export function keyColumns(storage: unknown) {
   ]);
 }
 
+// The columns that ALTER TABLE ... ADD COLUMN declares.
+export function declaredColumns(value: unknown): readonly string[] {
+  if (!value || typeof value !== "object") return [];
+  const current = node(value);
+  if (current.type === "ColumnDeclaration") return [text(current.name)];
+  return Object.values(value).flatMap(declaredColumns);
+}
+
 // A name in WITH hides a table for the elements after it, for the query and
 // for everything nested in it. An element that reads its own name reads the
 // table, unless the query is recursive.
@@ -64,6 +72,9 @@ export type Reads = {
   readonly width: ReadonlySet<string>;
   // Every name used as a column, without telling which table has it.
   readonly columns: ReadonlySet<string>;
+  // The first part of each of those names. A new column with one of these names
+  // can change what the query refers to.
+  readonly roots: ReadonlySet<string>;
   // The query selects columns that it does not name.
   readonly star: boolean;
 };
@@ -77,7 +88,9 @@ const applies = (item: Node) =>
 // Wildcards that can stop working when a table gets another column. ClickHouse
 // expands f(*) to one argument for each column, and whether f accepts them can
 // depend on their types. Only count(*) and a plain item in the select list are
-// safe. count(t.*) expands like any other function.
+// safe. count(t.*) expands like any other function. With GROUP BY, the select
+// list may not name a column outside the key either.
+// Not covered: a wildcard that matches no columns yet, next to an aggregate.
 function compared(value: unknown): readonly Node[] {
   if (Array.isArray(value)) return value.flatMap(compared);
   if (!isNode(value)) return [];
@@ -86,9 +99,10 @@ function compared(value: unknown): readonly Node[] {
   if (type === "Subquery" || type === "TableExpression") return [];
   if (type === "SelectQuery") {
     const { select, ...rest } = value;
+    const plain = !value.group_by && !value.group_by_all;
     return [
       ...children(select).flatMap((item) =>
-        grows(text(item.type)) && !applies(item)
+        plain && grows(text(item.type)) && !applies(item)
           ? compared(Object.values(item))
           : compared(item),
       ),
@@ -108,36 +122,53 @@ export function queryReads(query: unknown): Reads {
   const members = new Set<string>();
   const width = new Set<string>();
   const columns = new Set<string>();
+  const roots = new Set<string>();
   let star = false;
+  // Adds the tables behind one source of a query.
+  const source = (from: Node, scope: Scope): void => {
+    const name = text(node(from.database_and_table_name).name);
+    const named = scope.get(name);
+    if (from.subquery) widen(from.subquery, scope);
+    else if (named) widen(named.query, named.scope);
+    else if (name) width.add(name);
+  };
   // Adds the tables that the given wildcards of one query expand.
   const expand = (
     select: Node,
     wildcards: readonly Node[],
     scope: Scope,
   ): void => {
-    if (!wildcards.length) return;
-    const sources = children(select.tables).flatMap((element) => {
+    const sources = children(select.tables).map((element) => {
       const from = node(element.table_expression);
       const table = node(from.database_and_table_name);
-      const name = text(table.name);
-      const alias = text(table.alias) || text(node(from.subquery).alias);
-      return name || from.subquery ? [{ from, name, alias }] : [];
+      return {
+        from,
+        // NATURAL JOIN compares every column that both sides have.
+        natural: !!node(element.table_join).is_natural,
+        name: text(table.name),
+        alias: text(table.alias) || text(node(from.subquery).alias),
+      };
     });
-    const used = wildcards.flatMap((item) => {
-      const by = text(node(item.qualifier).name);
-      const matches = sources.filter(
-        ({ name, alias }) =>
-          by && (alias === by || name === by || name.endsWith("." + by)),
+    // Where two sources share a column name, ClickHouse qualifies one of them in
+    // the result, so a new column can rename or replace another one.
+    const joined =
+      children(select.select).some((item) => grows(text(item.type))) &&
+      sources.filter(({ from }) => from.type).length > 1;
+    if (joined || sources.some((s) => s.natural))
+      for (const { from } of sources) source(from, scope);
+    for (const { from } of sources)
+      if (from.column_aliases) source(from, scope);
+    for (const item of wildcards) {
+      const qualifier = node(item.qualifier);
+      const by = text(qualifier.name);
+      // db.t.* names a table. t.* names an alias or a table without one.
+      const own = sources.filter(({ name, alias }) =>
+        parts(qualifier).length > 1
+          ? name === by
+          : by &&
+            (alias ? alias === by : name === by || name.endsWith("." + by)),
       );
-      // An alias hides the name of the table it stands for.
-      const own = matches.filter(({ alias }) => !alias || alias === by);
-      return own.length ? own : matches.length ? matches : sources;
-    });
-    for (const { from, name } of new Set(used)) {
-      const named = scope.get(name);
-      if (from.subquery) widen(from.subquery, scope);
-      else if (named) widen(named.query, named.scope);
-      else width.add(name);
+      for (const { from } of own.length ? own : sources) source(from, scope);
     }
   };
   // Finds the tables that decide how many columns a query returns.
@@ -190,9 +221,17 @@ export function queryReads(query: unknown): Reads {
         inner = next;
       }
       expand(current, compared(current), inner);
+      // A new column in a wildcard can also repeat the name of another item.
+      const items = children(current.select);
+      if (items.some((item) => grows(text(item.type))))
+        for (const item of items)
+          roots.add(text(item.alias) || (parts(item).at(-1) ?? ""));
       walk(Object.values(rest), inner);
       return;
     }
+    // c(a, b) AS (SELECT ...) must list every column.
+    if (type === "WithElement" && current.aliases)
+      widen(current.subquery, scope);
     if (type === "TableIdentifier" && !scope.has(text(current.name)))
       tables.add(text(current.name));
     if (type === "Function" && membership.test(text(current.name))) {
@@ -228,6 +267,7 @@ export function queryReads(query: unknown): Reads {
       const name = text(current.name);
       columns.add(name);
       const path = parts(current);
+      roots.add(path[0] ?? name);
       for (const [i, part] of path.entries())
         columns.add(part).add(path.slice(i).join("."));
     }
@@ -237,7 +277,7 @@ export function queryReads(query: unknown): Reads {
     walk(Object.values(current), scope);
   };
   walk(query, none);
-  return { tables, members, width, columns, star };
+  return { tables, members, width, columns, roots, star };
 }
 
 // The table whose inserts run a materialized view. ClickHouse uses the
@@ -259,6 +299,10 @@ export function trigger(
   return element ? trigger(element.query, element.scope) : name || undefined;
 }
 
+// A nested column a.b can also be read through a.
+export const clashes = ({ roots }: Reads, column: string) =>
+  roots.has(column) || roots.has(column.split(".")[0]!);
+
 export type ViewFacts = {
   readonly reads: Reads;
   readonly destination: string;
@@ -274,7 +318,11 @@ export function breaksView(
   column?: string,
   adding = false,
 ) {
-  if (adding) return view.reads.width.has(table);
+  if (adding)
+    return (
+      view.reads.width.has(table) ||
+      (!!column && view.reads.tables.has(table) && clashes(view.reads, column))
+    );
   if (view.reads.members.has(table)) return true;
   if (
     view.reads.tables.has(table) &&

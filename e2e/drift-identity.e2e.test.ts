@@ -196,6 +196,11 @@ serverTests("Drift boundaries", (it) => {
       "SELECT id FROM raw WHERE id IN (SELECT * FROM events_ids)",
     ],
     [
+      "a join that uses the new name",
+      "SELECT id FROM (SELECT id, 1 AS extra FROM raw) AS r JOIN events_ids AS i ON r.id = i.id WHERE extra = 1",
+      "VIEW feed",
+    ],
+    [
       "a wildcard argument",
       "SELECT toUInt32(COLUMNS('.')) AS id FROM events_ids",
       "VIEW feed",
@@ -235,7 +240,7 @@ serverTests("Drift boundaries", (it) => {
           "CREATE TABLE sink (id UInt32) ENGINE=MergeTree ORDER BY id",
         );
         yield* project.command("CREATE " + object + " AS " + sql);
-        // Every query on events_ids depends on its number of columns.
+        // Every query on events_ids fails or changes with another column.
         const added = yield* project.addMigration(
           "add",
           "ALTER TABLE " + table + " ADD COLUMN extra UInt8",
@@ -243,7 +248,7 @@ serverTests("Drift boundaries", (it) => {
         if (table === "events_ids") {
           const widened = yield* project.refused(["migrate", "plan"]);
           expect(widened.error).toMatch(
-            /feed needs events_ids to keep its number of columns/,
+            /feed (needs events_ids to keep its number of columns|reads events_ids and already uses the name extra)/,
           );
           yield* project.setAside(added);
         } else yield* project.exec(["migrate", "apply"]);
