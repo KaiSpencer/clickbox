@@ -1,7 +1,7 @@
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { parseSql } from "@clickbox/core/parser";
-import { describe, editorTokens, widening } from "./model.ts";
+import { describe, editorTokens, literalText, widening } from "./model.ts";
 import { keyColumns, names } from "./facts.ts";
 import { changedClauses } from "./rejection.ts";
 import type { Snapshot } from "./catalog.ts";
@@ -55,7 +55,6 @@ export type Options = {
   ) => Effect.Effect<string | undefined, unknown>;
 };
 const identifier = /^[a-z_]\w*$/i;
-const literalText = /^('[^]*'|-?\d+)$/;
 export const changes = Effect.fn("Schema.changes")(function* (
   before: Snapshot,
   after: Snapshot,
@@ -131,6 +130,8 @@ export const changes = Effect.fn("Schema.changes")(function* (
     const to = renames.get(name);
     if (to) {
       const target = after.find((t) => t.name === to);
+      const other =
+        target && (yield* unsupportedChange(previous.sql, target.sql));
       if (
         !target ||
         target.engine !== previous.engine ||
@@ -139,7 +140,8 @@ export const changes = Effect.fn("Schema.changes")(function* (
       )
         return yield* fault(
           name,
-          "Rename requires an unchanged table definition. Apply edits separately.",
+          "Rename requires an unchanged table definition. Apply edits separately." +
+            (other?.reason ? " " + other.reason : ""),
         );
       renames.delete(name);
       warnings.push(name + ": old table references will break.");

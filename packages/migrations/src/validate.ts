@@ -429,7 +429,8 @@ const validate = Effect.fn("Migration.validate")(function* (
             use.owner !== step.column &&
             (step.kind === "dropColumn" ||
               (step.kind === "renameColumn" && use.projection)) &&
-            [...use.columns].some((c) => names(c, step.column)),
+            ((step.kind === "renameColumn" && use.star) ||
+              [...use.columns].some((c) => names(c, step.column))),
         );
         if (used)
           return (

@@ -276,6 +276,28 @@ it.effect("columns are free once nothing uses them", () =>
   }),
 );
 
+it.effect("a projection of every column prevents renames, not drops", () =>
+  Effect.gen(function* () {
+    const history = (projection: string, alter: string) =>
+      steps([
+        `CREATE TABLE t (id UInt32, s String, PROJECTION j (${projection})) ENGINE=MergeTree ORDER BY id`,
+        "ALTER TABLE t " + alter,
+      ]);
+    const star = "SELECT * ORDER BY id";
+    expect(
+      (yield* Effect.flip(
+        validateReplay(yield* history(star, "RENAME COLUMN s TO z")),
+      )).message,
+    ).toBe(
+      "1: Unsupported embedded replay. Column t.s is used by PROJECTION j.",
+    );
+    yield* validateReplay(yield* history(star, "DROP COLUMN s"));
+    yield* validateReplay(
+      yield* history("SELECT id, count(*) GROUP BY id", "RENAME COLUMN s TO z"),
+    );
+  }),
+);
+
 const expected =
   "Expected CREATE TABLE, ALTER TABLE ADD COLUMN, CREATE MATERIALIZED VIEW ... TO or literal INSERT";
 it.effect.each<readonly [string, string]>([

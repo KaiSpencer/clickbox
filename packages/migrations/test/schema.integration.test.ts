@@ -192,6 +192,37 @@ it.live.each([
   }).pipe(Effect.provide(platform)),
 );
 
+it.live("sees a quoted setting that repeats an embedded default", () =>
+  Effect.gen(function* () {
+    const { fs, root, file, sql } = yield* fixture;
+    yield* generate(root, "init", {});
+    yield* fs.writeFileString(
+      file,
+      sql.replace(";", " SETTINGS `default_compression_codec` = 'LZ4';"),
+    );
+    expect(String(yield* Effect.flip(generate(root, "codec", {})))).toContain(
+      "SETTINGS (default_compression_codec)",
+    );
+  }).pipe(Effect.provide(platform)),
+);
+
+it.live("a table rename names the other clause that changed", () =>
+  Effect.gen(function* () {
+    const { fs, root, file, sql } = yield* fixture;
+    yield* generate(root, "init", {});
+    yield* fs.writeFileString(
+      file,
+      sql.replace("events", "logs").replace("String", "String CODEC(ZSTD(1))"),
+    );
+    const error = yield* Effect.flip(
+      generate(root, "rename", { renameTable: ["events=logs"] }),
+    );
+    expect(String(error)).toContain(
+      "Apply edits separately. Clickbox cannot change these clauses on an existing table yet: CODEC (country).",
+    );
+  }).pipe(Effect.provide(platform)),
+);
+
 it.live("removes a view only when it is named and approved", () =>
   Effect.gen(function* () {
     const { root, fs, schema } = yield* fixture;

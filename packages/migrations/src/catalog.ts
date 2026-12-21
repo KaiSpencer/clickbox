@@ -232,17 +232,19 @@ export function differences(expected: Snapshot, actual: Snapshot) {
         ];
   });
 }
-// Native messages can hold SQL and values. Repeat only the names they give.
+// Native messages can hold SQL and values. Repeat only the names they give, and
+// only from the start of a message, because a quoted query can contain text that
+// looks like another error.
 const replayFailures: readonly (readonly [RegExp, (name: string) => string])[] =
   [
     [
-      /(?:Unknown (?:expression )?identifier|Missing columns:|Unknown column)[: ]+[`'"]?([\w.]+)/i,
+      /^(?:Unknown (?:expression )?(?:or function )?identifier|Missing columns:|Unknown column)[: ]+[`'"]?([\w.]+)/i,
       (name) => " " + name,
     ],
-    [/Unknown setting '(\w+)'/, (name) => " (unknown setting " + name + ")"],
-    [/Unknown codec family: (\w+)/, (name) => " (unknown codec " + name + ")"],
+    [/^Unknown setting '(\w+)'/, (name) => " (unknown setting " + name + ")"],
+    [/^Unknown codec family: (\w+)/, (name) => " (unknown codec " + name + ")"],
     [
-      /Column\(s\) ([\w.]+(?:, [\w.]+)*) of the AggregatingMergeTree table are neither/,
+      /^Column\(s\) ([\w.]+(?:, [\w.]+)*) of the AggregatingMergeTree table are neither/,
       (name) =>
         " (" +
         name +
@@ -257,8 +259,12 @@ const replayFailures: readonly (readonly [RegExp, (name: string) => string])[] =
 export function replayReason(e: { reason?: string; cause: unknown }) {
   const reason = e.reason ?? "check SQL and dependencies";
   if (!(e.cause instanceof Error)) return reason;
+  const message = e.cause.message.replace(
+    /^(?:Query failed: )?Code: \d+\. DB::Exception: /,
+    "",
+  );
   for (const [pattern, detail] of replayFailures) {
-    const name = pattern.exec(e.cause.message)?.[1];
+    const name = pattern.exec(message)?.[1];
     if (name) return reason + detail(name);
   }
   return reason;

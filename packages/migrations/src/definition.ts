@@ -6,6 +6,11 @@ import * as Effect from "effect/Effect";
 
 const upper = (token: EditorToken | undefined) =>
   token?.word ? token.text.toUpperCase() : "";
+// A setting's name may be quoted. An empty string means it is not a name.
+const settingName = (token: EditorToken | undefined) =>
+  token?.word
+    ? token.text
+    : (/^(["`])(\w+)\1$/.exec(token?.text ?? "")?.[2] ?? "");
 
 // The settings of a CREATE TABLE, with each value's span including the comma
 // that separates it from its neighbour.
@@ -23,7 +28,7 @@ function storageSettings(tokens: readonly EditorToken[]) {
     return (
       !depth &&
       upper(t) === "SETTINGS" &&
-      tokens[i + 1]?.word &&
+      settingName(tokens[i + 1]) &&
       (tokens[i + 2]?.text === "=" ||
         (upper(tokens[i + 1]) !== "COMMENT" && ends(tokens[i + 2])))
     );
@@ -33,7 +38,7 @@ function storageSettings(tokens: readonly EditorToken[]) {
     [];
   let i = start + 1;
   while (
-    tokens[i]?.word &&
+    settingName(tokens[i]) &&
     (tokens[i + 1]?.text === "=" || ends(tokens[i + 1]))
   ) {
     const from = i;
@@ -45,7 +50,7 @@ function storageSettings(tokens: readonly EditorToken[]) {
       if (!depth && ends(tokens[i])) break;
     }
     entries.push({
-      name: tokens[from]!.text,
+      name: settingName(tokens[from]),
       value: bare
         ? "true"
         : tokens

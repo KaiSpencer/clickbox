@@ -1,6 +1,8 @@
 import { editorTokens, type EditorToken } from "@clickbox/core/lexer";
 import type { MigrationSteps } from "./source.ts";
 
+// A DEFAULT that is the same for every row.
+export const literalText = /^('[^]*'|-?\d+)$/;
 export const integer = /^(U?Int)(8|16|32|64)$/;
 export function widening(from: string, to: string) {
   const a = integer.exec(from),

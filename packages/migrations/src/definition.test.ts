@@ -52,6 +52,12 @@ it.effect.each([
     false,
   ],
   [
+    "a quoted setting name",
+    table(" SETTINGS `async_insert` = 1, index_granularity = 8192"),
+    table(' SETTINGS index_granularity = 8192, "async_insert" = 1'),
+    true,
+  ],
+  [
     "parentheses around whole expressions",
     "CREATE TABLE t (`id` UInt32, INDEX i (id) TYPE minmax GRANULARITY 1) ENGINE = SummingMergeTree((id)) PARTITION BY (id % 2) PRIMARY KEY (id) ORDER BY (id) TTL (d + 1) SETTINGS a = 1;",
     "CREATE TABLE t (`id` UInt32, INDEX i id TYPE minmax GRANULARITY 1) ENGINE = SummingMergeTree(id) PARTITION BY id % 2 PRIMARY KEY id ORDER BY id TTL d + 1 SETTINGS a = 1;",
