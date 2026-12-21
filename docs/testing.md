@@ -209,7 +209,7 @@ npx playwright install chromium
 npm run test:browser
 ```
 
-CI runs these steps in the Site job on Ubuntu ARM64, with the headless Chromium shell that the pinned Playwright installs. The job runs only when a pull request changes a file the site build or its tests read: `site/`, `packages/`, `e2e/`, the guides the docs pages include, the workspace manifests and lockfile, the root `tsconfig.json`, the tools build script, the CI workflow or the script that selects jobs. [scripts/release-diff.mjs](../scripts/release-diff.mjs) holds the full list. Other pull requests skip it.
+CI runs these tests when a pull request changes a file the site build or its tests read.
 
 ## Standalone SQL validation
 
