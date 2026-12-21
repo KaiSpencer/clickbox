@@ -1,3 +1,4 @@
+import { checkServer } from "./server-version.ts";
 import { config } from "./config.ts";
 import { JournalName } from "@clickbox/migrations/journal";
 import { parseArgs } from "node:util";
@@ -360,6 +361,7 @@ const execute = Effect.fn("CLI.execute")(function* (
           " or use clickbox migrate check offline.",
       ),
     );
+  yield* checkServer;
   if (job && name) {
     const data = yield* runJob(
       root,

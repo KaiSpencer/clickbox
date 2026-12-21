@@ -43,6 +43,18 @@ it.effect.each([
     ["events"],
   ],
   [
+    "a Buffer table with a dynamic database",
+    "CREATE TABLE reports.b (id UInt32) ENGINE = Buffer(currentDatabase(), events, 16, 10, 100, 10000, 1000000, 10000000, 100000000)",
+    "reports",
+    ["events"],
+  ],
+  [
+    "a Merge table with a dynamic database",
+    "CREATE TABLE reports.m (id UInt32) ENGINE = Merge(currentDatabase(), '^events$')",
+    "reports",
+    ["events"],
+  ],
+  [
     "a Buffer table over another database",
     "CREATE TABLE app.b (`id` UInt32) ENGINE = Buffer('reports', 'events', 16, 10, 100, 10000, 1000000, 10000000, 100000000)",
     "app",

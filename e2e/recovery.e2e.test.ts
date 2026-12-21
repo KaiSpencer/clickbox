@@ -4,7 +4,13 @@ import { Effect, Fiber, Layer, Schedule } from "effect";
 import { expect } from "@effect/vitest";
 import { cli } from "./fixtures.ts";
 import { proxy } from "./proxy.ts";
-import { createUsers, fixtureWith, role, serverTests } from "./server.ts";
+import {
+  createUsers,
+  fixtureWith,
+  missingInsert,
+  role,
+  serverTests,
+} from "./server.ts";
 
 // Each case causes a real fault between the CLI and the server, then checks
 // what the operator is told, what the journal holds and what ran on the
@@ -495,9 +501,12 @@ serverTests("Migration recovery", (suite) => {
             json: {
               error:
                 seed +
-                ": ClickHouse rejected this statement (ACCESS_DENIED). Grant the required permission and retry migrate apply. Missing grant INSERT(id, label) ON " +
-                p.database +
-                ".events",
+                ": ClickHouse rejected this statement (ACCESS_DENIED). Grant the required permission and retry migrate apply. Missing grant " +
+                (yield* missingInsert(
+                  p.rows,
+                  "id, label",
+                  p.database + ".events",
+                )),
             },
           });
           expect(yield* p.phases(label)).toEqual(["started", "succeeded"]);

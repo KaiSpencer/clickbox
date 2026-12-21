@@ -10,7 +10,7 @@
   "scripts": {
     "stages": "node packages/dev/src/index.ts stages",
     "check": "nub run check:types && nub run check:sql && nub run check:lint && nub run check:format && nub run check:packages",
-    "check:types": "tsrs --noEmit",
+    "check:types": "node scripts/compatibility.mjs check && tsrs --noEmit",
     "check:sql": "nub run build:tools && node packages/cli/dist/index.js check -p e2e --offline && tsrs -p e2e --noEmit --runExternalCode",
     "check:lint": "oxlint --deny-warnings packages scripts editors e2e tests vitest.config.ts",
     "check:format": "oxfmt --check .",
@@ -20,6 +20,7 @@
     "test:unit": "vitest run --project unit",
     "test:integration": "nub run build:tools && vitest run --project integration",
     "test:e2e": "nub run build:tools && vitest run --project e2e",
+    "test:server": "vitest run --project e2e --exclude e2e/packaging.e2e.test.ts --exclude e2e/compatibility.e2e.test.ts",
     "test:packaging": "nub run build:tools && vitest run --project e2e e2e/packaging.e2e.test.ts --reporter=verbose -t \"Packed consumers\"",
     "test:upgrade": "nub run build:tools && vitest run --config e2e/upgrade.config.ts",
     "test:perf": "nub run build:tools && node tests/perf/run.ts --project integration",

@@ -1,6 +1,12 @@
 import { isDeepStrictEqual } from "node:util";
 
-export const versions = { embedded: "26.11.1.1", server: "26.8.68.13" };
+import range from "../../compatibility.json" with { type: "json" };
+export const pins: Record<string, { version: string; digest: string }> =
+  range.pins;
+export const versions = {
+  embedded: range.embedded.clickhouse,
+  server: pins[range.reference]!.version,
+};
 export const baseline = {
   enable_analyzer: 1,
   join_use_nulls: 0,
