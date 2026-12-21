@@ -170,3 +170,52 @@ it.live("replays external contracts once and keeps them out of history", () =>
     );
   }).pipe(Effect.provide(platform)),
 );
+
+it.live("a cached snapshot keeps a shared engine correct", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const dir = yield* fs.makeTempDirectoryScoped();
+    const root = join(dir, "migrations");
+    const steps = yield* parseChanges(statements);
+    const [first, second, third] = [1, 4, 5].map((n) => steps.slice(0, n));
+    const fresh = {
+      second: yield* reconstruct(second!),
+      third: yield* reconstruct(third!),
+    };
+    yield* reconstruct(second!, root);
+    const { result, count } = yield* sessions(
+      Effect.gen(function* () {
+        const replay = yield* openReplay(root);
+        // Replayed, then read from the cache, then replayed past both.
+        yield* replay.at(first!);
+        return {
+          second: yield* replay.at(second!),
+          third: yield* replay.at(third!),
+        };
+      }),
+    );
+    expect(result).toEqual(fresh);
+    expect(count).toBe(1);
+  }).pipe(Effect.provide(platform)),
+);
+
+it.live("a shared engine still executes seeds after a DDL replay", () =>
+  Effect.gen(function* () {
+    const steps = (yield* parseChanges(statements)).slice(0, 1);
+    const seed = {
+      kind: "insert" as const,
+      literalSeed: true,
+      path: "seed.sql",
+      digest: "test",
+      target: "events",
+      sql: "INSERT INTO events (missing) VALUES (1)",
+    };
+    const replay = yield* openReplay();
+    const expected = yield* replay.at(steps);
+    expect(yield* replay.at([...steps, seed])).toEqual(expected);
+    expect(
+      yield* Effect.flip(replay.withSeeds([...steps, seed])),
+    ).toMatchObject({ path: "seed.sql" });
+    expect(yield* replay.at(steps)).toEqual(expected);
+  }).pipe(Effect.provide(platform)),
+);

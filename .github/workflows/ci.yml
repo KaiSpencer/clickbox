@@ -96,9 +96,15 @@ jobs:
   e2e:
     needs: changes
     if: needs.changes.outputs.kind == 'full'
-    name: E2E
+    name: E2E (${{ matrix.shard }})
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 15
+    # Four workers saturate the runner's four cores, so more of them do not
+    # help. Each shard has its own server and runs a disjoint half of the files.
+    strategy: &shards
+      fail-fast: false
+      matrix:
+        shard: [1/2, 2/2]
     steps:
       - *checkout
       - &start-clickhouse
@@ -123,7 +129,7 @@ jobs:
             exit 1
           fi
       # The packages job runs the packed consumers against its tarballs.
-      - run: node_modules/.bin/vitest run --project e2e --exclude e2e/packaging.e2e.test.ts
+      - run: node_modules/.bin/vitest run --project e2e --exclude e2e/packaging.e2e.test.ts --shard=${{ matrix.shard }}
       - &clickhouse-logs
         name: Show ClickHouse logs
         if: failure()
@@ -150,9 +156,10 @@ jobs:
   e2e-oldest:
     needs: changes
     if: needs.changes.outputs.kind == 'full'
-    name: E2E (minimum ClickHouse)
+    name: E2E (minimum ClickHouse, ${{ matrix.shard }})
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 15
+    strategy: *shards
     env:
       CLICKBOX_E2E_IMAGE: ${{ needs.changes.outputs.minimum }}
     steps:
@@ -163,7 +170,7 @@ jobs:
       - run: nub run build:tools
       - *wait-clickhouse
       # bench always starts the pinned reference image, which the E2E job covers.
-      - run: nub run test:server
+      - run: nub run test:server --shard=${{ matrix.shard }}
       - *clickhouse-logs
 
   # Owns its Compose service and data volume, so it needs no other job.

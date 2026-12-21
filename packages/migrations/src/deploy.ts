@@ -240,6 +240,16 @@ export function reads(
   );
 }
 
+// The HTTP client puts query parameters in the URL. Keep large sets in
+// the SQL body. Hex literals cannot introduce SQL syntax, even for live names.
+function nameFilter(names: Iterable<string>) {
+  const values = Array.from(
+    names,
+    (name) => "'" + Buffer.from(name).toString("hex").toUpperCase() + "'",
+  );
+  return values.length ? "hex(name) IN (" + values.join(",") + ")" : "0";
+}
+
 export const liveDependencies = Effect.fn("Migration.dependencies")(function* (
   pending: MigrationSteps,
   managed: readonly { name: string; engine: string }[],
@@ -320,26 +330,28 @@ export const liveDependencies = Effect.fn("Migration.dependencies")(function* (
           target +
           ".",
       );
-    const deps = yield* db.rows(
-      `SELECT arrayJoin(arrayDistinct(arrayConcat(arrayZip(dependencies_database,dependencies_table),arrayZip(loading_dependent_database,loading_dependent_table)))) AS dep, dep.2 AS dependency, dep.1=currentDatabase() AS local_db FROM system.tables WHERE database=currentDatabase() AND name={name:String}`,
-      { name: target },
-    );
-    for (const dep of deps)
-      if (
-        !dep ||
-        typeof dep !== "object" ||
-        !("local_db" in dep) ||
-        !dep.local_db ||
-        !("dependency" in dep) ||
-        !checked.has(String(dep.dependency))
-      )
-        return yield* fault(
-          path,
-          "Live dependency on " +
-            target +
-            ". Review and remove dependent objects first.",
-        );
   }
+  const deps = yield* Schema.decodeUnknownEffect(
+    Schema.Array(
+      Schema.Struct({
+        name: Schema.String,
+        dependency: Schema.String,
+        local_db: Schema.Number,
+      }),
+    ),
+  )(
+    yield* db.rows(
+      `SELECT name, arrayJoin(arrayDistinct(arrayConcat(arrayZip(dependencies_database,dependencies_table),arrayZip(loading_dependent_database,loading_dependent_table)))) AS dep, dep.2 AS dependency, dep.1=currentDatabase() AS local_db FROM system.tables WHERE database=currentDatabase() AND ${nameFilter(targets.keys())}`,
+    ),
+  );
+  for (const dep of deps)
+    if (!dep.local_db || !checked.has(dep.dependency))
+      return yield* fault(
+        targets.get(dep.name) ?? dep.name,
+        "Live dependency on " +
+          dep.name +
+          ". Review and remove dependent objects first.",
+      );
 });
 
 export const deploymentIdentity = Effect.fn("Migration.deploymentIdentity")(
@@ -350,8 +362,7 @@ export const deploymentIdentity = Effect.fn("Migration.deploymentIdentity")(
     const db = yield* Database;
     const identity = yield* targetIdentity(project);
     const objects = yield* db.rows(
-      "SELECT name,toString(uuid) AS uuid FROM system.tables WHERE database=currentDatabase() AND has(JSONExtract({names:String},'Array(String)'),name) ORDER BY name",
-      { names: JSON.stringify(expected.map((t) => t.name)) },
+      `SELECT name,toString(uuid) AS uuid FROM system.tables WHERE database=currentDatabase() AND ${nameFilter(expected.map((t) => t.name))} ORDER BY name`,
     );
     return { identity, objects };
   },

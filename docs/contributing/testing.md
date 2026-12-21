@@ -48,6 +48,8 @@ Setup prints the server version it found and fails if it is not the release this
 
 Use a real process, through `run` and `cli` in [fixtures.ts](../../e2e/fixtures.ts), for what a process does: signals and crashes, concurrent coordinators, environment and credentials, module loading, proxies that count or break its requests, and packaging. The [parity suite](../../e2e/cli.e2e.test.ts) runs one operator session through both and compares stdout, stderr and exit codes, so add a command there when you add one to the CLI. chDB allows one data directory per process, so `exec` runs one command at a time in each worker.
 
+Four workers are the default because the CI runners have four cores. On one runner, five and six workers finished within the noise of four and made every test slower, two took about 40% longer, and eight was no faster. That is why CI adds runners rather than workers.
+
 A file runs its tests in order, so one long file sets the shortest possible run. Split by behaviour when a file outgrows the rest. Drift is split into accepting, restoring and identity, with its cases in [drift](../../e2e/drift). Backfills are split into process faults and job state, with their project in [backfill-jobs.ts](../../e2e/backfill-jobs.ts).
 
 ## Server compatibility
@@ -137,7 +139,7 @@ Using [Effect](../../e2e/consumer.ts)? Make the same call with `yield* db.execut
 
 ## Reproducing CI
 
-Full PR runs check types, SQL, lint and formatting alongside tests, ClickHouse E2E on the reference and minimum releases, the server upgrade and package smoke tests. The upgrade has its own job because it needs its own containers and nothing from the E2E run. See [which checks run](releasing.md#which-checks-run) for release notes and generated version PRs.
+Full PR runs check types, SQL, lint and formatting alongside tests, ClickHouse E2E on the reference and minimum releases, the server upgrade and package smoke tests. Each E2E version runs as two shards, and `--shard=1/2` reproduces one of them. The upgrade has its own job because it needs its own containers and nothing from the E2E run. See [which checks run](releasing.md#which-checks-run) for release notes and generated version PRs.
 
 To reproduce a failed step, use Node 24 with `CLICKBOX_URL` and `CLICKBOX_E2E_URL` unset. Run `nub install --frozen-lockfile`, then run the command shown in the failed step. CI uses Ubuntu ARM64 because the Linux x64 chDB binary exceeds Nub 0.11.4’s 512 MiB extraction limit.
 

@@ -1,3 +1,4 @@
+import { replayBatches } from "./replay.ts";
 import { byRevision, type Event } from "./plan.ts";
 import { fault } from "./changes.ts";
 import { Database } from "@clickbox/core";
@@ -100,13 +101,58 @@ const replayStep = (step: MigrationSteps[number]) =>
     ),
   );
 
+// A snapshot is reused only for the same DDL, contracts and engine version.
+const snapshotCache = Effect.fn("Schema.snapshotCache")(function* (
+  root: string,
+  key: string,
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const directory = resolve(root, "..", ".clickbox", "cache");
+  const file = join(directory, key + ".json");
+  const read = Effect.option(
+    fs
+      .readFileString(file)
+      .pipe(
+        Effect.flatMap(
+          Schema.decodeUnknownEffect(
+            Schema.fromJsonString(
+              Schema.Struct({ digest: Schema.String, state: tables }),
+            ),
+          ),
+        ),
+      ),
+  ).pipe(
+    Effect.map((cached) =>
+      cached._tag === "Some" &&
+      cached.value.digest === hash([key, cached.value.state])
+        ? cached.value.state
+        : undefined,
+    ),
+  );
+  const write = (state: Snapshot) =>
+    fs
+      .makeDirectory(directory, { recursive: true })
+      .pipe(
+        Effect.andThen(
+          fs.writeFileString(
+            file,
+            JSON.stringify({ digest: hash([key, state]), state }),
+          ),
+        ),
+        Effect.ignore,
+      );
+  return { read, write };
+});
+
 // Expected schemas for one operation. Steps and contracts are immutable once
 // read, so a longer history continues in the engine that replayed its prefix
 // and an equal one returns the same snapshot. Any other history starts an
-// empty engine. Nothing here describes the live target, which callers inspect
-// again whenever they need it. Never keep one across operations.
+// empty engine. A cached snapshot leaves the engine where it was. Nothing here
+// describes the live target, which callers inspect again whenever they need
+// it. Never keep one across operations.
 export const openReplay = Effect.fn("Schema.openReplay")(function* (
   root?: string,
+  useCache = true,
 ) {
   const external = root ? yield* externalSteps(root) : [];
   const names = new Set(external.map((s) => s.target));
@@ -114,6 +160,7 @@ export const openReplay = Effect.fn("Schema.openReplay")(function* (
   type Engine = {
     scope: Scope.Closeable;
     services: Context.Context<Database>;
+    version: unknown;
     contracts: Snapshot;
     done: MigrationSteps;
     state?: Snapshot;
@@ -125,29 +172,54 @@ export const openReplay = Effect.fn("Schema.openReplay")(function* (
     engine = undefined;
     const scope = yield* Scope.fork(parent);
     const services = yield* Layer.buildWithScope(Database.chdb, scope);
-    const contracts = yield* Effect.gen(function* () {
+    const { version, contracts } = yield* Effect.gen(function* () {
+      const db = yield* Database;
+      const version = yield* db.rows("SELECT version() AS version");
       yield* Effect.forEach(external, replayStep, { discard: true });
-      return external.length ? yield* inspectSchema() : [];
+      return {
+        version,
+        contracts: external.length ? yield* inspectSchema() : [],
+      };
     }).pipe(
       Effect.provideContext(services),
       Effect.onError(() => Scope.close(scope, Exit.void)),
     );
-    return (engine = { scope, services, contracts, done: [] });
+    return (engine = { scope, services, version, contracts, done: [] });
   });
-  const at = Effect.fn("Schema.reconstruct")(function* (steps: MigrationSteps) {
+  const run = Effect.fn("Schema.reconstruct")(function* (
+    steps: MigrationSteps,
+    executeSeeds: boolean,
+  ) {
     yield* checkReplay(external, steps);
     const ddl = steps.filter((s) => s.kind !== "insert");
+    const replay = executeSeeds ? steps : ddl;
     // An empty history has no schema. Contracts still have to replay.
-    if (!ddl.length && !external.length) return [];
-    let current = engine;
-    if (
-      !current ||
-      current.done.length > ddl.length ||
-      current.done.some((s, i) => s.sql.trim() !== ddl[i]!.sql.trim())
-    )
-      current = yield* start();
-    const rest = ddl.slice(current.done.length);
-    if (current.state && !rest.length) return current.state;
+    if (!replay.length && !external.length) return [];
+    let current: Engine = engine ?? (yield* start());
+    const continues =
+      current.done.length <= replay.length &&
+      current.done.every((s, i) => s.sql.trim() === replay[i]!.sql.trim());
+    if (continues && current.state && current.done.length === replay.length)
+      return current.state;
+    const cache =
+      root && useCache
+        ? yield* snapshotCache(
+            root,
+            hash([
+              "schema-v3",
+              [...names],
+              current.version,
+              [...external, ...ddl].map((s) => s.sql),
+            ]),
+          )
+        : undefined;
+    // A DDL snapshot never proves a seed INSERT will execute.
+    if (cache && replay.length === ddl.length) {
+      const cached = yield* cache.read;
+      if (cached) return cached;
+    }
+    if (!continues) current = yield* start();
+    const rest = replayBatches(replay.slice(current.done.length));
     // A failed statement leaves an engine that matches no history.
     engine = undefined;
     const state = yield* Effect.gen(function* () {
@@ -157,75 +229,29 @@ export const openReplay = Effect.fn("Schema.openReplay")(function* (
       Effect.provideContext(current.services),
       Effect.onError(() => Scope.close(current.scope, Exit.void)),
     );
-    engine = { ...current, done: ddl, state };
+    engine = { ...current, done: replay, state };
+    if (cache) yield* cache.write(state);
     return state;
   });
   const contracts = Effect.gen(function* () {
     if (!external.length) return [];
     return (engine ?? (yield* start())).contracts;
   });
-  return { at, contracts };
+  return {
+    at: (steps: MigrationSteps) => run(steps, false),
+    withSeeds: (steps: MigrationSteps) => run(steps, true),
+    contracts,
+  };
 });
 
 export const reconstruct = Effect.fn("Schema.reconstructOnce")(function* (
   steps: MigrationSteps,
   cacheRoot?: string,
   root = cacheRoot,
+  executeSeeds = false,
 ) {
-  if (!cacheRoot) return yield* (yield* openReplay(root)).at(steps);
-  const external = root ? yield* externalSteps(root) : [];
-  const contracts = new Set(external.map((s) => s.target));
-  yield* checkReplay(external, steps);
-  steps = [...external, ...steps];
-  return yield* Effect.gen(function* () {
-    const db = yield* Database;
-    const fs = yield* FileSystem.FileSystem;
-    const ddl = steps.filter((s) => s.kind !== "insert");
-    const key = hash([
-      "schema-v2",
-      [...contracts],
-      yield* db.rows("SELECT version() AS version"),
-      ddl.map((s) => s.sql),
-    ]);
-    const directory = resolve(cacheRoot, "..", ".clickbox", "cache");
-    const file = join(directory, key + ".json");
-    if (yield* fs.exists(file)) {
-      const cached = yield* Effect.option(
-        fs
-          .readFileString(file)
-          .pipe(
-            Effect.flatMap(
-              Schema.decodeUnknownEffect(
-                Schema.fromJsonString(
-                  Schema.Struct({ digest: Schema.String, state: tables }),
-                ),
-              ),
-            ),
-          ),
-      );
-      if (
-        cached._tag === "Some" &&
-        cached.value.digest === hash([key, cached.value.state])
-      )
-        return cached.value.state;
-    }
-    yield* Effect.forEach(ddl, replayStep, { discard: true });
-    const state = (yield* inspectSchema()).filter(
-      (t) => !contracts.has(t.name),
-    );
-    yield* fs
-      .makeDirectory(directory, { recursive: true })
-      .pipe(
-        Effect.andThen(
-          fs.writeFileString(
-            file,
-            JSON.stringify({ digest: hash([key, state]), state }),
-          ),
-        ),
-        Effect.ignore,
-      );
-    return state;
-  }).pipe(Effect.provide(Database.chdb));
+  const replay = yield* openReplay(root, cacheRoot !== undefined);
+  return yield* executeSeeds ? replay.withSeeds(steps) : replay.at(steps);
 }, Effect.scoped);
 
 export function tableIds(
