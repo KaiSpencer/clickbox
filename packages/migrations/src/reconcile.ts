@@ -15,7 +15,12 @@ import { load, projectId, createMigration } from "./source.ts";
 import { MigrationJournal, targetIdentity } from "./journal.ts";
 import { plan } from "./plan.ts";
 import { liveDependencies, deploymentIdentity } from "./deploy.ts";
-import { verifiedChanges, parseChanges, type Options } from "./generate.ts";
+import {
+  verifiedChanges,
+  parseChanges,
+  nameFaults,
+  type Options,
+} from "./generate.ts";
 
 export const reconcile = Effect.fn("Schema.reconcile")(function* (
   root: string,
@@ -76,27 +81,36 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
         );
   }
   const current = accept ? expected : actual;
+  const live = [...current].sort(
+    (a, b) =>
+      Number(a.engine === "MaterializedView") -
+      Number(b.engine === "MaterializedView"),
+  );
+  // Faults in a live definition name the object, not the temporary file.
+  const named = nameFaults(
+    "live.sql",
+    live.map((t) => t.name),
+  );
   const base = accept
     ? steps
     : current.length
-      ? yield* Effect.scoped(
-          parseChanges(
-            [...current]
-              .sort(
-                (a, b) =>
-                  Number(a.engine === "MaterializedView") -
-                  Number(b.engine === "MaterializedView"),
-              )
-              .map((t) => t.sql),
+      ? yield* named(
+          Effect.scoped(
+            parseChanges(
+              live.map((t) => t.sql),
+              "live.sql",
+            ),
           ),
         )
       : [];
-  const result = yield* verifiedChanges(
-    base,
-    current,
-    desired,
-    { ...options, preview: true },
-    root,
+  const result = yield* named(
+    verifiedChanges(
+      base,
+      current,
+      desired,
+      { ...options, preview: true },
+      root,
+    ),
   );
   if (result.rewrite)
     return yield* fault(action, "Use a journaled migration for type rewrites.");
