@@ -23,3 +23,25 @@ export const question = (message: string) =>
     });
     return prompt.question(message, { signal }).finally(() => prompt.close());
   });
+
+export const loadModule = <T>(load: () => Promise<T>) =>
+  Effect.tryPromise(load);
+export const githubRequest = (path: string, method = "GET", body?: string) =>
+  Effect.tryPromise((signal) =>
+    fetch(
+      "https://api.github.com/repos/" + process.env.GITHUB_REPOSITORY + path,
+      {
+        signal,
+        method,
+        redirect: "error",
+        headers: {
+          Authorization: "Bearer " + process.env.GITHUB_TOKEN,
+          "Content-Type": "application/json",
+        },
+        ...(body === undefined ? {} : { body: JSON.stringify({ body }) }),
+      },
+    ).then((response) => {
+      if (!response.ok) throw Error("GitHub API " + response.status);
+      return response.json() as Promise<unknown>;
+    }),
+  );

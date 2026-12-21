@@ -44,6 +44,7 @@ export function project(input?: string, explicitPaths = false) {
 export function discover(
   { root, config, migrations, patterns }: ReturnType<typeof project>,
   paths: string[],
+  benchmarks = "benchmarks",
 ) {
   const files = new Set<string>();
   const ignored = (file: string) =>
@@ -51,6 +52,7 @@ export function discover(
       resolve(config ? dirname(config) : root, process.env.CLICKBOX_SCHEMA) ===
         file) ||
     inside(migrations, file) ||
+    inside(resolve(root, benchmarks), file) ||
     ["schema", "external", "backfills"].some((name) =>
       inside(join(dirname(migrations), name), file),
     ) ||

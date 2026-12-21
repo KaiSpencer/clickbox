@@ -13,6 +13,7 @@
     "contracts.ts",
     "promise.ts",
     "examples/*.ts",
+    "benchmarks/*.bench.ts",
     "rejected-write.ts",
     "effect-contracts.ts",
     "queries/**/*.sql",
