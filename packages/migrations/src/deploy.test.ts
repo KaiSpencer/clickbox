@@ -145,6 +145,36 @@ it.effect.each([
     [],
   ],
   [
+    "merge() with an empty database name",
+    "CREATE VIEW app.v (`id` UInt32) AS SELECT id FROM merge('', '^events$')",
+    "app",
+    ["events"],
+  ],
+  [
+    "merge() with an empty database name, stored in another database",
+    "CREATE VIEW reports.v (`id` UInt32) AS SELECT id FROM merge('', '^events$')",
+    "reports",
+    ["events"],
+  ],
+  [
+    "a Merge table with an empty database name",
+    "CREATE TABLE app.m (`id` UInt32) ENGINE = Merge('', '^events$')",
+    "app",
+    ["events"],
+  ],
+  [
+    "merge() over databases that do not match",
+    "CREATE VIEW app.v (`id` UInt32) AS SELECT id FROM merge(REGEXP('^reports$'), '^ev')",
+    "app",
+    [],
+  ],
+  [
+    "a pattern that only RE2 understands",
+    "CREATE VIEW app.v (`id` UInt32) AS SELECT id FROM merge('app', '^events[[:digit:]]$')",
+    "app",
+    ["archive", "events", "other"],
+  ],
+  [
     "an ordinary table",
     "CREATE TABLE app.t (`events` UInt32) ENGINE = MergeTree ORDER BY events",
     "app",
