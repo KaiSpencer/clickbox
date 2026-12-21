@@ -187,7 +187,7 @@ export async function prepare(factory, module) {
     await connection.query(insert);
   await reload();
 }
-export async function reload() {
+async function reload() {
   tables.clear();
   for (const { name } of await rows("SHOW TABLES")) await refresh(name);
 }

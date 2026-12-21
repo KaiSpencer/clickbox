@@ -13,7 +13,7 @@ export const chapters = [
     demo: "migrations",
     view: "migration",
     title: "SQL schema & migrations",
-    detail: "Preview the impact, then migrate",
+    detail: "Edit a table, generate the migration",
   },
   {
     demo: "backfills",

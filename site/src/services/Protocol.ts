@@ -2,8 +2,6 @@ import type { Request } from "./Worker.ts";
 type Operations = {
   state: () => unknown;
   impact: (data: Extract<Request, { files: unknown }>) => unknown;
-  save: (data: Extract<Request, { files: unknown }>) => unknown;
-  apply: (data: Extract<Request, { action: "apply" }>) => unknown;
   annotate: (data: Extract<Request, { action: "annotate" }>) => unknown;
   batch: (sql: string, restart?: boolean) => unknown;
   run: (sql: string, bindings: Record<string, string>) => unknown;
@@ -24,12 +22,8 @@ export function dispatch(operations: Operations, data: Request) {
   switch (data.action) {
     case "state":
       return operations.state();
-    case "apply":
-      return operations.apply(data);
     case "impact":
       return operations.impact(data);
-    case "save":
-      return operations.save(data);
     case "annotate":
       return operations.annotate(data);
     case "batch":

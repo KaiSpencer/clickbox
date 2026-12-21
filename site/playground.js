@@ -1,11 +1,9 @@
 import { examples as queryExamples } from "./src/playground/Examples.ts";
 import { columns } from "./src/playground/Columns.ts";
 import { results } from "./src/playground/Results.ts";
-import { summary } from "./src/playground/Summary.ts";
 import { renderHint } from "./src/services/Hint.ts";
 import { createSqlEditor } from "./src/services/Editor.ts";
 import { mount } from "./src/mount.ts";
-import { hydrateTabs, Preview, previewTabs } from "./src/Tabs.ts";
 import {
   initialBindings,
   previewCode,
@@ -97,7 +95,7 @@ export async function init(page, router) {
     node.classList.remove("error");
     node.replaceChildren();
     for (const token of text.split(
-      /(\b(?:type|import|from|const|await|declare|ALTER|TABLE|ADD|COLUMN|RENAME|TO|INSERT|INTO|SELECT|FROM|WHERE|AND|bigint|string|number|boolean|UInt64|String|Bool|Date|readonly)\b)/g,
+      /(\b(?:type|import|from|const|await|declare|ALTER|TABLE|ADD|MODIFY|DROP|COLUMN|RENAME|TO|INSERT|INTO|SELECT|FROM|WHERE|AND|bigint|string|number|boolean|UInt64|String|Bool|Date|readonly)\b)/g,
     )) {
       const span = el("span", token);
       if (/^(?:type|import|from|const|await|declare|[A-Z]+)$/.test(token))
@@ -530,29 +528,7 @@ export async function init(page, router) {
   function replace(view, insert) {
     view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert } });
   }
-  const selectTab = await mount(
-    hydrateTabs(
-      Preview,
-      "preview-tabs",
-      previewTabs,
-      (tab) => {
-        for (const item of previewTabs) $(item.panel).hidden = item !== tab;
-      },
-      page,
-    ),
-  );
-  const migration = migrations({
-    $,
-    selectTab,
-    summary: await mount(summary($, (signal) => migration.refresh(signal))),
-    defaults,
-    send,
-    grid,
-    changed(next) {
-      tables = next;
-      select(queryTable);
-    },
-  });
+  const migration = migrations({ $, send, paint });
   const batchEditor = await backfill({
     element: $,
     send,
@@ -576,9 +552,9 @@ export async function init(page, router) {
     tables = sample.tables;
     select(queryTable);
 
-    migration.startImpact(sample);
+    migration.start(sample);
     await check(true, sample);
-    sync = await mount(navigation($, measure, migration.impact, router));
+    sync = await mount(navigation($, measure, router));
     if (page.isConnected) sync();
     $("workspace").inert = false;
     $("loading").hidden = true;

@@ -24,12 +24,10 @@ it("keeps legacy impact links and normalises unknown chapters", () => {
     route(new URL("https://clickbox.dev/playground/?demo=" + name));
   expect(target("impact")).toEqual({
     demo: "migrations",
-    impact: true,
     invalid: false,
   });
   expect(target("missing")).toEqual({
     demo: "queries",
-    impact: false,
     invalid: true,
   });
 });

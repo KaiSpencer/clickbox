@@ -12,7 +12,7 @@ import {
 import { typeOf } from "clickbox/sql";
 import ts from "typescript";
 import { query, lib, sample } from "virtual:clickbox-inputs";
-import { apply, impact, load, save } from "./impact.js";
+import { impact, load } from "./impact.js";
 import { typeChecker } from "./typescript.js";
 
 import factory from "/engine/chdb.mjs";
@@ -96,9 +96,7 @@ async function lookup(sql, method, at) {
 }
 const operations = {
   state: () => ({ tables }),
-  apply: (data) => apply(data, checker.callers),
   impact: (data) => impact(data, checker.callers),
-  save: (data) => save(data, checker.callers),
   annotate,
   batch,
   run,

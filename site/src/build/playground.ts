@@ -1,7 +1,6 @@
 import { choices } from "../playground/Examples.ts";
 import { icon } from "./content.ts";
 export const playground = (
-  tabs: string,
   outputs: string,
   chapters: string,
   examples: string,
@@ -95,138 +94,50 @@ type Row = { id: bigint; label: string; workspace_id: bigint; }</pre>
           </div>
         </div>
       </div>
-      <div id="migration" data-mode="guide" hidden>
-        <div class="introBar">
-          <p class="intro">
-            Change a column and see every query, insert and caller it breaks,
-            before anything runs.
-          </p>
-          <button class="link" id="modeToggle">Edit the schema yourself</button>
-        </div>
-        <section id="guide" class="result" aria-label="Walkthrough">
-          <ol>
-            <li><i>1</i> Widen the column</li>
-            <li><i>2</i> Repair the insert</li>
-            <li><i>3</i> Repair the callers</li>
-            <li><i>4</i> Apply the migration</li>
-          </ol>
-          <div class="guideBar">
-            <p id="guideNote" role="status"></p>
-            <button class="primary" id="guideNext"></button>
-          </div>
-        </section>
-        <div class="toolbar">
-          <label class="field" for="scenario"
-            >${icon("git-compare-arrows")} Try a change<select id="scenario">
-              <option value="">Choose a change…</option>
-            </select></label
-          ><button id="revertAll" disabled>
-            ${icon("rotate-ccw")} Discard edits
-          </button>
-        </div>
-        <div class="impact">
-          <div class="side">
-            <div class="panes">
-              <div>
-                <h3>
-                  ${icon("file-code")}<select
-                    id="file"
-                    aria-label="Project file"
-                  ></select
-                  ><span id="fileName"></span
-                  ><small id="fileState">${icon("pencil")} Editable</small>
-                </h3>
-                <div id="fileEditor"></div>
-                <ul id="fileDiagnostics" class="diagnostics" hidden></ul>
-                <div id="caller" hidden>
-                  <h3>
-                    <b>TS</b> <span id="callerName">caller.ts</span>
-                    <small id="callerState"></small>
-                  </h3>
-                  <div id="callerEditor"></div>
-                  <ul id="callerDiagnostics" class="diagnostics" hidden></ul>
-                </div>
-                <div class="controls" id="runBar" hidden>
-                  <div id="runParams"></div>
-                  <button class="primary" id="runFile">
-                    ${icon("play")} Run on sandbox
-                  </button>
-                  <p id="runNote"></p>
-                </div>
-              </div>
-            </div>
-            <div class="result" id="runResult" hidden>
-              <h2>
-                ${icon("table-2")} <span id="runTitle">Results</span>
-                <small id="runCount" role="status"></small>
-              </h2>
-              <div class="scroll" id="runRows"></div>
-            </div>
-          </div>
-          <div class="result" id="guidePanel"></div>
-          <div class="result" id="preview" aria-busy="false">
-            <div class="tabs">${tabs}
-              <small id="previewState"></small>
-            </div>
-            <p id="summary" role="status" aria-live="polite"></p>
-            <div
-              role="tabpanel"
-              id="impactPanel"
-              aria-labelledby="tab-impact"
-              tabindex="0"
-            ></div>
-            <div
-              role="tabpanel"
-              id="planPanel"
-              aria-labelledby="tab-plan"
-              tabindex="0"
-              hidden
-            >
-              <div id="planBody"></div>
-              <div class="applyBar">
-                <button class="primary" id="apply" disabled>
-                  ${icon("check")} Apply to sandbox
-                </button>
-                <p id="applyNote"></p>
-              </div>
-            </div>
-            <div
-              role="tabpanel"
-              id="reportPanel"
-              aria-labelledby="tab-report"
-              tabindex="0"
-              hidden
-            >
-              <p class="caption">
-                Rendered from this browser analysis by the report code the CLI
-                uses for
-                <code>clickbox check --source desired --compare history</code>.
-              </p>
-              <pre id="report"></pre>
-            </div>
-          </div>
-        </div>
-        <p class="note" id="fidelity">
-          ${icon("info")}<span
-            >Previews run in this browser on ClickHouse
-            <span id="engine">…</span>. Apply runs only statements that behave
-            here as on MergeTree.
-            <a href="/docs/checks#try-it-in-the-playground"
-              >What runs here</a
-            ></span
-          >
+      <div id="migration" hidden>
+        <p class="intro">
+          Edit the table, then generate the migration. This runs the same
+          planner as the CLI.
         </p>
-        <div class="result" id="changed" hidden>
-          <h2 id="changedTitle"></h2>
-          <div id="changedRows" class="scroll"></div>
+        <div id="changes" role="group" aria-label="Example changes">
+          <button data-change="add-column">Add a column</button
+          ><button data-change="rename-name">Rename a column</button
+          ><button data-change="drop-name">Drop a column</button
+          ><button data-change="widen-duration">Widen a column</button>
         </div>
-        <div class="result" id="applied">
-          <h2>${icon("history")} Migration history</h2>
-          <div id="log">No migrations applied yet.</div>
+        <div class="generate">
+          <div class="panes">
+            <div>
+              <h3>
+                ${icon("file-code")} <span id="schemaPath"></span>
+                <button id="schemaRestore" disabled>
+                  ${icon("rotate-ccw")} Restore
+                </button>
+              </h3>
+              <div id="schemaEditor"></div>
+            </div>
+          </div>
+          <button class="primary" id="generate">
+            Generate migration ${icon("arrow-right")}
+          </button>
+          <div class="panes">
+            <div>
+              <h3>
+                ${icon("square-terminal")} Terminal
+                <small>CLI simulation</small>
+              </h3>
+              <div id="cli" role="log" aria-label="Terminal"></div>
+            </div>
+            <div>
+              <h3>${icon("file-code")} <span id="migrationPath"></span></h3>
+              <pre id="migrationSql"></pre>
+            </div>
+          </div>
         </div>
-        <template id="kinds"
-          >${icon("search")}${icon("list-plus")}${icon("rows-3")}${icon("file-code")}</template
-        >
+        <div class="result" id="affects" hidden>
+          <h2 id="affectsTitle"></h2>
+          <ul id="affectsList"></ul>
+        </div>
       </div>
       <div id="backfill" hidden>
         <p class="intro">

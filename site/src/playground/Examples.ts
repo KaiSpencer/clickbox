@@ -35,9 +35,9 @@ export const choices = [
   ],
   [
     "arrow-up-narrow-wide",
-    "Widened column",
+    "Slowest traces",
     "spans",
-    "Widen spans.duration_ms in chapter 02 and apply it, then run this again.",
+    "Lower thresholdMs to include faster traces.",
   ],
 ] as const;
 const selection = { index: Schema.NullOr(Schema.Number) };

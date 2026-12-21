@@ -3,7 +3,6 @@ import { asset, runtimeAssets } from "./assets.ts";
 import { readFileSync } from "node:fs";
 import { contracts } from "./contracts.ts";
 import { sampleProject } from "../../sample/project.mjs";
-import { scenarios } from "../../sample/scenarios.mjs";
 
 // Shared by the live worker, the build snapshot and CLI parity tests.
 export function workerInputs() {
@@ -25,7 +24,6 @@ export function workerInputs() {
     seed: migrations,
     lib,
     sample: files,
-    scenarios,
     ...runtimeAssets,
     query:
       "type ClickHouseClient=unknown;type Fields=Record<string,string>;" +

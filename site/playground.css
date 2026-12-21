@@ -334,13 +334,6 @@
     color: #66665d;
     margin-bottom: 22px;
   }
-  #log {
-    padding: 14px 18px;
-    background: var(--soft);
-    font: 13px/2 Plex;
-    white-space: pre-wrap;
-    overflow-wrap: anywhere;
-  }
   @media (max-width: 760px) {
     main {
       grid-template-columns: 1fr;
@@ -688,7 +681,7 @@
     }
   }
 
-  #restore {
+  :is(#restore, #schemaRestore) {
     margin-left: auto;
     background: transparent;
     color: #deded5;
@@ -696,7 +689,7 @@
     font: 12px Inter;
     padding: 0;
   }
-  #restore svg {
+  :is(#restore, #schemaRestore) svg {
     width: 13px;
     color: inherit;
   }
@@ -1095,723 +1088,153 @@
     }
   }
 
-  /* Chapter 02: schema impact preview. The walkthrough and the full editor
-     share the files, and each hides the other's controls. */
-  #migration[data-mode="guide"]
-    :is(
-      .toolbar,
-      #file,
-      #fileState,
-      #runBar,
-      #runResult,
-      #preview,
-      #fidelity,
-      #changed,
-      #applied
-    ),
-  #migration[data-mode="explore"] :is(#guide, #guidePanel, #fileName) {
-    display: none;
-  }
-  .introBar {
+  /* Chapter 02: edit the schema, generate, read the terminal. */
+  #changes {
     display: flex;
     flex-wrap: wrap;
-    align-items: center;
-    justify-content: space-between;
-    gap: 6px 20px;
-    margin: 20px 0;
+    gap: 8px;
+    margin-bottom: 14px;
   }
-  .introBar .intro {
-    margin: 0;
-  }
-  #modeToggle {
-    font-size: 14px;
-  }
-  #migration #guide {
-    margin: 0 0 20px;
-  }
-  #guide ol {
-    display: grid;
-    grid-template-columns: repeat(4, minmax(0, 1fr));
-    list-style: none;
-    margin: 0;
-    padding: 14px 18px;
-    border-bottom: 1px solid var(--line);
-    color: var(--muted);
+  #changes button {
+    padding: 7px 13px;
     font-size: 13px;
   }
-  #guide li {
-    display: flex;
-    align-items: center;
-    gap: 8px;
+  #changes [aria-pressed="true"] {
+    background: #fff7cb;
+    border-color: #ecd97c;
   }
-  #guide i {
-    font: 12px/1 Plex;
-    background: var(--soft);
-    border-radius: 50%;
-    padding: 6px 8px;
+  .generate {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto minmax(0, 1.25fr);
+    gap: 14px;
+    align-items: start;
   }
-  #guide li:is(.done, [aria-current]) {
-    color: #20201b;
+  .generate .panes {
+    grid-template-columns: minmax(0, 1fr);
   }
-  #guide [aria-current] {
-    font-weight: 620;
+  .generate .panes > div + div {
+    border-left: 0;
+    border-top: 1px solid #43453e;
   }
-  #guide [aria-current] i {
-    background: var(--gold);
-  }
-  #guide .done i {
-    background: #cfe8d2;
-  }
-  .guideBar {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 12px 20px;
-    padding: 16px 18px;
-  }
-  #guideNote {
-    flex: 1 1 320px;
-    font-size: 15px;
-  }
-  #fileName {
+  .generate h3 span {
     min-width: 0;
     overflow-wrap: anywhere;
+  }
+  #generate {
+    margin-top: 72px;
+  }
+  #generate svg {
+    color: inherit;
+  }
+  #schemaEditor .cm-editor {
+    min-height: 262px;
   }
   .cm-changed {
     background: #594f2e;
     box-shadow: inset 3px 0 var(--gold);
-  }
-  #migration #guidePanel {
-    margin-top: 0;
-    padding-bottom: 14px;
-  }
-  #guidePanel.stale {
-    opacity: 0.45;
-  }
-  #guidePanel ul {
-    list-style: none;
-    margin: 0;
-    padding: 0;
-  }
-  #guidePanel li {
-    padding: 10px 18px;
-  }
-  #guidePanel li + li {
-    border-top: 1px solid #ecece5;
-  }
-  #guidePanel li p:first-child {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    justify-content: space-between;
-    gap: 4px 10px;
-  }
-  #guidePanel code {
-    font: 12.5px Plex;
-    overflow-wrap: anywhere;
-  }
-  #guidePanel .why {
-    margin-top: 3px;
-    color: var(--muted);
-    font-size: 13px;
-    overflow-wrap: anywhere;
-  }
-  #guidePanel > p {
-    padding: 12px 18px 0;
-    font-size: 14px;
-  }
-  #guidePanel > pre {
-    margin: 16px 18px 4px;
-    border-radius: 9px;
-    background: #20221f;
-    color: #f5f4ea;
-    padding: 14px 16px;
-  }
-  #migration .caption code {
-    font: 12px Plex;
-  }
-  #runFile svg,
-  #apply svg {
-    color: inherit;
-  }
-  #migration .toolbar {
-    justify-content: flex-start;
-    flex-wrap: wrap;
-  }
-  #migration .field {
-    font-weight: 550;
-    min-width: 0;
-  }
-  #migration .field svg {
-    color: var(--muted);
-  }
-  #scenario {
-    max-width: 100%;
-    min-width: 0;
-  }
-  #revertAll {
-    margin-left: auto;
-  }
-  .impact {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) minmax(0, 1.12fr);
-    gap: 16px;
-    align-items: start;
-  }
-  .impact .side {
-    display: grid;
-    gap: 16px;
-    min-width: 0;
-  }
-  #migration .panes {
-    grid-template-columns: minmax(0, 1fr);
-  }
-  #migration .panes h3 {
-    min-width: 0;
-  }
-  #file {
-    font: 13px Plex;
-    padding: 5px;
-    min-width: 0;
-    max-width: 100%;
-    background: #1e201c;
-    color: #f5f5ed;
-    border: 1px solid #53544b;
-  }
-  #fileState,
-  #callerState {
-    white-space: nowrap;
-  }
-  #callerState.ok {
-    color: #abe3b4;
-  }
-  #caller h3 {
-    border-top: 1px solid #43453e;
-  }
-  #caller h3 span {
-    min-width: 0;
-    overflow-wrap: anywhere;
   }
   .cm-diagnostic {
     text-decoration: underline wavy #ff8f8f;
     text-underline-offset: 3px;
     background: #5a2b2b;
   }
-  .diagnostics {
-    list-style: none;
-    margin: 0;
-    padding: 10px 18px 12px;
-    border-top: 1px solid #43453e;
-    color: #ffaaa5;
-    font: 12px/1.6 Plex;
+  #cli {
+    display: grid;
+    align-content: start;
+    gap: 8px;
+    min-height: 128px;
+    padding: 16px 18px;
+    font: 12.5px/1.7 Plex;
     white-space: pre-wrap;
     overflow-wrap: anywhere;
   }
-  .diagnostics b {
-    color: #ffd2cf;
-    font-weight: 600;
+  #cli .command {
+    color: #ffda67;
   }
-  #runBar {
+  #cli .next {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
-    gap: 10px 14px;
-    padding: 12px 18px;
-    background: #292b28;
-    border-top: 1px solid #45463e;
-  }
-  #runParams {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 10px 15px;
-  }
-  #runParams label {
-    display: flex;
-    align-items: center;
-    gap: 9px;
-    font: 13px Plex;
-    overflow-wrap: anywhere;
-  }
-  #runParams input {
-    width: 110px;
-    background: #1e201c;
-    color: #aee2b4;
-    border: 1px solid #53544b;
-  }
-  #runFile {
-    margin-left: auto;
-  }
-  #runNote {
-    flex-basis: 100%;
+    gap: 8px;
     color: #c3c4ba;
-    font-size: 12px;
   }
-  #runResult pre {
-    color: #b42727;
+  #cli .next button {
+    padding: 5px 11px;
+    background: #343731;
+    border-color: #61645a;
+    font: 12.5px Plex;
+    text-align: left;
   }
-  #preview .tabs {
-    flex-wrap: wrap;
-    row-gap: 0;
+  #cli .next button:hover {
+    background: #454941;
   }
-  #preview .tabs small {
-    white-space: nowrap;
+  #migrationSql {
+    min-height: 88px;
   }
-  #preview .tabs button:focus-visible,
-  .fileRow:focus-visible {
-    outline: 2px solid #20201b;
-    outline-offset: 2px;
+  #migrationSql .hint {
+    color: #a0a398;
   }
-  #summary {
-    padding: 12px 18px;
-    border-bottom: 1px solid var(--line);
-    background: var(--soft);
-    font-size: 13px;
-    color: #55554a;
-    overflow-wrap: anywhere;
-  }
-  #summary .count b {
-    font: 600 13px Plex;
-    color: #20201b;
-  }
-  #summary .count.some {
-    color: #20201b;
-    font-weight: 560;
-  }
-  #preview.stale [role="tabpanel"] {
-    opacity: 0.45;
-  }
-  #migration #preview {
-    margin-top: 0;
-  }
-  #preview [role="tabpanel"] {
-    padding: 4px 18px 18px;
-    overflow-wrap: anywhere;
-  }
-  #preview [role="tabpanel"]:focus-visible {
-    outline: 2px solid #20201b;
-    outline-offset: -2px;
-  }
-  #preview section + section {
-    border-top: 1px solid #ecece5;
-  }
-  #preview h4 {
-    margin: 16px 0 10px;
-    color: var(--muted);
-    font-size: 12px;
-    font-weight: 600;
-  }
-  #preview h5,
-  #preview h6 {
-    margin: 0;
-    font-size: 12px;
-    font-weight: 600;
-  }
-  #preview h6 {
-    color: var(--muted);
-    font-weight: 500;
-    margin-top: 8px;
-  }
-  #preview .half .none {
-    margin: 2px 6px 0;
-  }
-  #preview ul,
-  #preview ol {
+  #affectsList {
     list-style: none;
     margin: 0;
     padding: 0;
   }
-  #preview code,
-  #preview .sql,
-  #preview .ts {
+  #affectsList li {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 100px minmax(0, 1.25fr);
+    align-items: center;
+    justify-items: start;
+    gap: 4px 16px;
+    padding: 9px 18px;
+    border-top: 1px solid #ecece5;
+    overflow-wrap: anywhere;
+  }
+  #affectsList code {
     font: 12.5px Plex;
   }
-  #preview .muted,
-  #preview .none {
+  #affectsList p {
     color: var(--muted);
-  }
-  #preview .none {
     font-size: 13px;
-    margin-bottom: 12px;
-  }
-  .objects li {
-    padding-bottom: 12px;
-  }
-  .objects p {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 4px 8px;
-  }
-  .delta {
-    margin-top: 4px;
-    padding-left: 14px;
   }
   .status {
-    display: inline-block;
-    border: 1px solid var(--line);
+    border: 1px solid #ead57a;
     border-radius: 20px;
     padding: 0 8px;
     font: 12px/20px Plex;
     white-space: nowrap;
-    background: var(--soft);
-    color: #55554a;
-  }
-  .status.changed,
-  .status.preview {
     background: #fff4c2;
-    border-color: #ead57a;
     color: #5c4a00;
   }
-  .status.broken,
-  .status.invalid,
-  .status.error,
-  .status.removed {
+  .status:is(.broken, .invalid) {
     background: #fde8e5;
     border-color: #f0b7b0;
     color: #a1231c;
   }
-  .status.fixed,
-  .status.runs,
-  .status.added {
-    background: #e3f3e5;
-    border-color: #a9d6b0;
-    color: #1f6232;
-  }
-  .status.indeterminate {
-    border-style: dashed;
-  }
-  .files {
-    display: grid;
-    gap: 6px;
-  }
-  .fileRow {
-    width: 100%;
-    min-height: 44px;
-    display: grid;
-    grid-template-columns: 112px minmax(0, 1fr) auto;
-    gap: 10px;
-    text-align: left;
-    padding: 8px 10px;
-    font-weight: 500;
-  }
-  .fileRow[aria-expanded="true"] {
-    border-color: #c9c9bf;
-    background: var(--soft);
-    border-bottom-left-radius: 0;
-    border-bottom-right-radius: 0;
-  }
-  .fileRow .path {
-    min-width: 0;
-    overflow-wrap: anywhere;
-  }
-  .kind {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    color: var(--muted);
-    font-size: 12px;
-  }
-  .kind svg {
-    width: 14px;
-    height: 14px;
-  }
-  .detail {
-    border: 1px solid #c9c9bf;
-    border-top: 0;
-    border-radius: 0 0 7px 7px;
-    padding: 12px;
-    display: grid;
-    gap: 12px;
-    justify-items: start;
-  }
-  .compare {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 12px;
-    width: 100%;
-  }
-  .compare .half {
-    min-width: 0;
-  }
-  .compare .error {
-    margin-top: 6px;
-    font: 12.5px/1.5 Plex;
-    white-space: pre-wrap;
-  }
-  .fields li {
-    padding: 3px 6px;
-    margin-top: 2px;
-    border-radius: 4px;
-    font: 12.5px/1.5 Plex;
-  }
-  .fields .name {
-    display: block;
-    font-weight: 600;
-  }
-  .fields li.differs {
-    background: #fff4c2;
-  }
-  .fields .ts {
-    color: #357047;
-  }
-  .callerLine {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 4px 8px;
-    font-size: 13px;
-  }
-  .callerLine b {
-    font-size: 12px;
-  }
-  .more {
-    margin-top: 8px;
-    min-height: 44px;
-    font-size: 13px;
-  }
-  .views li {
-    padding-bottom: 12px;
-  }
-  .views p {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 4px 8px;
-  }
-  .review li {
-    font-size: 13px;
-    margin-top: 4px;
-  }
-  .callout {
-    margin-top: 16px;
-    border: 1px solid var(--line);
-    border-radius: 9px;
-    padding: 4px 14px 14px;
-  }
-  .callout h4 {
-    color: #20201b !important;
-    font-size: 14px !important;
-  }
-  .callout.error,
-  .callout.refused {
-    border-color: #f0b7b0;
-    background: #fff8f6;
-  }
-  .callout pre {
-    padding: 8px 0 0;
-    color: #8f1f19;
-    font-size: 12.5px;
-  }
-  .callout p {
-    font-size: 13px;
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 4px 8px;
-  }
-  .callout .detail {
-    display: block;
-    border: 0;
-    padding: 8px 0 0;
-    color: var(--muted);
-  }
-  .link {
-    border: 0;
-    padding: 0;
-    background: none;
-    text-decoration: underline;
-    font-weight: 550;
-    display: inline;
-  }
-  .choice {
-    margin-top: 16px;
-    font-size: 13px;
-  }
-  .renames {
-    margin: 14px 0 0;
-    border: 1px solid var(--line);
-    border-radius: 9px;
-    padding: 10px 14px 14px;
-  }
-  .renames legend {
-    font-size: 13px;
-    font-weight: 560;
-    padding: 0 4px;
-  }
-  .renames .options {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 8px;
-    margin-top: 8px;
-  }
-  .renames button {
-    min-height: 44px;
-  }
-  #planBody pre.sql {
-    margin-top: 16px;
-    border-radius: 9px;
-    background: #20221f;
-    color: #f5f4ea;
-    padding: 14px 16px;
-  }
-  .risks li {
-    margin-top: 10px;
-    padding: 8px 12px;
-    border-radius: 7px;
-    background: #fff8dc;
-    border: 1px solid #f0de8e;
-    font-size: 13px;
-  }
-  .changes li {
-    margin-top: 12px;
-    border: 1px solid var(--line);
-    border-radius: 9px;
-    padding: 12px 14px;
-  }
-  .changes .statement {
-    display: block;
-    white-space: pre-wrap;
-    margin-bottom: 8px;
-  }
-  .changes dl {
-    display: grid;
-    grid-template-columns: max-content minmax(0, 1fr);
-    gap: 4px 14px;
-    margin: 0;
-    font-size: 13px;
-  }
-  .changes dt {
-    color: var(--muted);
-  }
-  .changes dd {
-    margin: 0;
-  }
-  .applyBar {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 10px 14px;
-    margin: 16px 0 0;
-    padding: 14px 0 18px;
-    border-top: 1px solid #ecece5;
-  }
-  .applyBar p {
-    flex: 1 1 200px;
-    color: var(--muted);
-    font-size: 13px;
-  }
-  #planPanel {
-    padding-bottom: 0 !important;
-  }
-  .caption {
-    color: var(--muted);
-    font-size: 13px;
-    margin-top: 14px;
-  }
-  #report {
-    margin-top: 12px;
-    border-radius: 9px;
-    background: #20221f;
-    color: #f5f4ea;
-    font-size: 12px;
-    line-height: 1.7;
-  }
-  #fidelity {
-    align-items: start;
-  }
-  #fidelity svg {
-    margin-top: 2px;
-  }
-  #fidelity a {
-    display: inline;
-    text-decoration: underline;
-  }
-  #engine {
-    font: 12px Plex;
-  }
-  @media (max-width: 1100px) {
-    .impact {
+  @media (max-width: 900px) {
+    .generate {
       grid-template-columns: minmax(0, 1fr);
     }
-    /* Keep the outcome next to the button that caused it. */
-    #guidePanel {
-      order: -1;
+    #generate {
+      justify-content: center;
+      margin: 0;
     }
-  }
-  @media (max-width: 600px) {
-    /* Only the current step needs its name on a phone. */
-    #guide ol {
-      display: flex;
-      gap: 8px;
-      padding-inline: 12px;
+    #generate svg {
+      transform: rotate(90deg);
     }
-    #guide li:not([aria-current]) {
-      font-size: 0;
-      gap: 0;
+    #schemaEditor .cm-editor {
+      min-height: 0;
     }
-    .guideBar,
-    #preview [role="tabpanel"] {
-      padding-inline: 12px;
-    }
-    #guideNote {
-      flex-basis: 100%;
-    }
-    .compare {
-      grid-template-columns: minmax(0, 1fr);
-    }
-    .fileRow {
+    #affectsList li {
       grid-template-columns: minmax(0, 1fr) auto;
     }
-    .fileRow .path {
+    #affectsList p {
       grid-column: 1/-1;
-      grid-row: 2;
-    }
-    #preview .tabs button {
-      min-height: 44px;
-    }
-    #revertAll {
-      margin-left: 0;
-    }
-    #runFile {
-      margin-left: 0;
-    }
-  }
-  .risks b,
-  .review b {
-    color: inherit;
-    font-weight: 620;
-  }
-  .changes dd code {
-    background: var(--soft);
-    border-radius: 4px;
-    padding: 1px 5px;
-    white-space: nowrap;
-  }
-  #planBody > .none {
-    margin-top: 16px;
-  }
-  .callout + p {
-    margin-top: 12px;
-  }
-  @media (max-width: 600px) {
-    #fileState {
-      display: none;
     }
   }
   @media (max-width: 760px), (pointer: coarse) {
-    #migration button,
-    #migration select,
-    #runParams input {
+    #migration button {
       min-height: 44px;
     }
-    #migration .link {
-      display: inline-flex;
-      align-items: center;
-    }
-  }
-
-  #preview-tabs,
-  #preview-tabs [role="tablist"] {
-    display: contents;
   }
 }
 @keyframes blink {
