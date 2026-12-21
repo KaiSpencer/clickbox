@@ -3,12 +3,15 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import { resolve } from "node:path";
 import {
+  align,
+  alignLive,
   definitions,
   desiredDirectory,
   differences,
   drift,
   fault,
   hash,
+  inspectAgainst,
   inspectSchema,
   reconstruct,
   type Snapshot,
@@ -114,12 +117,9 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
       root,
       "Finish or set aside pending migrations before reconciliation.",
     );
-  const { expected, actual, replacements } = yield* drift(
-    steps,
-    root,
-    [],
-    events,
-  );
+  const observed = yield* drift(steps, root, [], events);
+  const { expected, replacements } = observed;
+  let actual: Snapshot = observed.actual;
   const accept = action === "schema-accept";
   const push = action === "schema-push";
   if (!push && options.renameTable?.length)
@@ -190,12 +190,11 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
       identitiesAccepted: !!confirm,
     };
   }
+  const source = push
+    ? yield* definitions(yield* desiredDirectory(root))
+    : steps;
   const desired = push
-    ? yield* reconstruct(
-        yield* definitions(yield* desiredDirectory(root)),
-        undefined,
-        root,
-      )
+    ? yield* reconstruct(source, undefined, root)
     : accept
       ? actual
       : expected;
@@ -207,6 +206,8 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
           t.name,
           "Existing unmanaged object. Adopt explicitly before changing it.",
         );
+    // The live state may already match the desired definitions.
+    actual = yield* alignLive(db, desired, source, actual);
   }
   const current = accept ? expected : actual;
   const { base: normalized, resets } = yield* restorationBase(
@@ -354,7 +355,10 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
       appended.some(
         (s, i) => s.sql.trim() !== result.sql[i] || s.digest !== step.digest,
       ) ||
-      differences(desired, yield* reconstruct(latest, undefined, root)).length
+      differences(
+        desired,
+        yield* align(desired, yield* reconstruct(latest, undefined, root)),
+      ).length
     )
       return yield* fault(
         path,
@@ -379,7 +383,9 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
   }
   for (const sql of result.sql) yield* db.command(sql);
   const managed = new Set([...current, ...desired].map((t) => t.name));
-  if (differences(desired, yield* inspectSchema(managed)).length)
+  if (
+    differences(desired, yield* inspectAgainst(desired, source, managed)).length
+  )
     return yield* fault(
       action,
       "Target verification failed. Inspect schema diff before retrying.",

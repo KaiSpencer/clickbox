@@ -130,3 +130,31 @@ it.effect.each([
       });
     }),
 );
+
+it.effect.each([
+  ["JOIN d.b ON 1", "JOIN b ON 1"],
+  ["AS a, d.b AS b, (SELECT 1 FROM d.c, d.e) AS f, d.g", undefined],
+  ["ARRAY JOIN d.b", "ARRAY JOIN d.b"],
+  ["LEFT ARRAY JOIN d.b", "LEFT ARRAY JOIN d.b"],
+  ["ARRAY JOIN d.b, d.c", "ARRAY JOIN d.b, d.c"],
+  ["WHERE id IN (d.b)", "WHERE id IN (b)"],
+  ["WHERE id IN d.b", "WHERE id IN b"],
+  ["WHERE id IN (d.b, d.c)", "WHERE id IN (d.b, d.c)"],
+  ["GROUP BY d.b, d.c", "GROUP BY d.b, d.c"],
+  ["WHERE x = 'JOIN d.b'", "WHERE x = 'JOIN d.b'"],
+  ["WHERE d.b.id = 1", "WHERE d.b.id = 1"],
+  ["JOIN other.b ON 1", "JOIN other.b ON 1"],
+  // The database name doubles as an alias here, so d.b is a column.
+  ["AS d WHERE id IN (d.b)", "AS d WHERE id IN (d.b)"],
+] as const)("unqualifies local tables only in FROM d.t %s", ([from, to]) =>
+  Effect.gen(function* () {
+    const expected = to ?? "AS a, b AS b, (SELECT 1 FROM c, e) AS f, g";
+    const { sql } = yield* portable(
+      "CREATE MATERIALIZED VIEW d.v TO d.o AS SELECT id FROM d.t " + from,
+      "d",
+    );
+    expect(sql).toBe(
+      `CREATE MATERIALIZED VIEW v TO o AS SELECT id FROM t ${expected};`,
+    );
+  }),
+);

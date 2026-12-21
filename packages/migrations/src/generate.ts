@@ -9,6 +9,7 @@ import {
   type MigrationSteps,
 } from "./source.ts";
 import {
+  align,
   definitions,
   desiredDirectory,
   differences,
@@ -69,7 +70,11 @@ export const verifiedChanges = Effect.fn("Schema.verifyChanges")(function* (
       (s) => s.kind !== "dropView" || !droppedViews.has(s.target),
     ),
   ];
-  const rebuilt = yield* named(reconstruct(replay, undefined, root));
+  // An accepted live schema can use another server's rendering.
+  const rebuilt = yield* align(
+    after,
+    yield* named(reconstruct(replay, undefined, root)),
+  );
   const mismatch = differences(after, rebuilt);
   if (mismatch.length)
     return yield* fault(

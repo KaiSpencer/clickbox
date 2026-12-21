@@ -90,4 +90,4 @@ export const desiredSteps = Effect.fn("Replay.desired")(function* (
   return [...external, ...steps];
 });
 
-export { readSchema, type Snapshot } from "./schema.ts";
+export { readSchema, replayed, type Snapshot } from "./schema.ts";

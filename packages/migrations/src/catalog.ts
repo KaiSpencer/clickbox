@@ -3,6 +3,15 @@ import * as Schema from "effect/Schema";
 import type { DatabaseShape } from "@clickbox/core";
 import { fault } from "./changes.ts";
 import { portable } from "./portable.ts";
+import {
+  sameDefinition,
+  sameType,
+  sameViewQuery,
+  settingNames,
+  viewParts,
+  withoutInjected,
+} from "./definition.ts";
+import type { MigrationSteps } from "./source.ts";
 
 const table = Schema.Struct({
   name: Schema.String,
@@ -62,15 +71,125 @@ export const readSchema = Effect.fn("Schema.read")(function* (
     result.push({
       name: row.name,
       engine,
-      sql: sql.replace(
-        /, auto_statistics_types = '', default_compression_codec = 'LZ4';$/,
-        ";",
-      ),
+      sql,
       columns: row.columns,
     });
   }
   return result;
 });
+// Local replay writes settings that no migration declared. Remove those, and
+// keep the ones a CREATE TABLE names itself.
+export const replayed = Effect.fn("Schema.replayed")(function* (
+  snapshot: Snapshot,
+  steps: MigrationSteps,
+) {
+  const declared = new Map<string, ReadonlySet<string>>();
+  for (const step of steps) {
+    if (step.kind === "create")
+      declared.set(step.target, yield* settingNames(step.sql));
+    if (step.kind === "renameTable") {
+      const names = declared.get(step.target);
+      declared.delete(step.target);
+      if (names) declared.set(step.to, names);
+    }
+  }
+  return yield* Effect.forEach(snapshot, (t) =>
+    withoutInjected(t.sql, declared.get(t.name)).pipe(
+      Effect.map((sql) => ({ ...t, sql })),
+    ),
+  );
+});
+
+// Servers and local replay can render one definition differently. Where the
+// two mean the same, give the actual object the expected text. Every later
+// comparison can then stay exact.
+export const align = Effect.fn("Schema.align")(function* (
+  expected: Snapshot,
+  actual: Snapshot,
+) {
+  return yield* Effect.forEach(actual, (table) =>
+    Effect.gen(function* () {
+      const other = expected.find((t) => t.name === table.name);
+      if (!other) return table;
+      const types = new Map(other.columns);
+      const columns = yield* Effect.forEach(table.columns, ([name, type]) =>
+        Effect.gen(function* () {
+          const wanted = types.get(name);
+          return [
+            name,
+            wanted !== undefined && (yield* sameType(wanted, type))
+              ? wanted
+              : type,
+          ] as const;
+        }),
+      );
+      const same = yield* sameDefinition(other.sql, table.sql);
+      return { ...table, columns, sql: same ? other.sql : table.sql };
+    }),
+  );
+});
+
+// Without a declared column list, a TO view stores the types its own server
+// inferred. These can differ from local replay for the same query. Accept
+// them only if the server still infers exactly the stored list. A list that
+// the migration declares must match as written.
+export const alignLive = Effect.fn("Schema.alignLive")(function* (
+  db: Pick<DatabaseShape, "rows">,
+  expected: Snapshot,
+  steps: MigrationSteps,
+  actual: Snapshot,
+) {
+  const inferredList = new Set<string>();
+  for (const step of steps)
+    if (step.kind === "view") {
+      if ((yield* viewParts(step.sql))?.columns.length === 0)
+        inferredList.add(step.target);
+      else inferredList.delete(step.target);
+    }
+  return yield* Effect.forEach(yield* align(expected, actual), (view) =>
+    Effect.gen(function* () {
+      const other = expected.find((t) => t.name === view.name);
+      if (
+        !other ||
+        other.sql === view.sql ||
+        !inferredList.has(view.name) ||
+        view.engine !== "MaterializedView" ||
+        other.engine !== view.engine
+      )
+        return view;
+      const wanted = yield* viewParts(other.sql);
+      const live = yield* viewParts(view.sql);
+      // The query must match first, so only replayed SQL is ever described.
+      if (
+        !wanted ||
+        !live ||
+        !live.columns.length ||
+        !sameViewQuery(wanted, live) ||
+        wanted.columns.length !== live.columns.length ||
+        wanted.columns.some((c, i) => c.name !== live.columns[i]!.name)
+      )
+        return view;
+      const inferred = yield* db
+        .rows("DESCRIBE TABLE (" + live.select + ")")
+        .pipe(
+          Effect.flatMap(Schema.decodeUnknownEffect(described)),
+          Effect.orElseSucceed(() => []),
+        );
+      if (inferred.length !== live.columns.length) return view;
+      for (const [i, column] of live.columns.entries())
+        if (
+          inferred[i]!.name !== column.name ||
+          !(yield* sameType(inferred[i]!.type, column.type))
+        )
+          return view;
+      return { ...view, sql: other.sql, columns: other.columns };
+    }),
+  );
+});
+const described = Schema.Array(
+  Schema.Struct({ name: Schema.String, type: Schema.String }),
+);
+
 export function differences(expected: Snapshot, actual: Snapshot) {
   const names = new Set([...expected, ...actual].map((t) => t.name));
   return [...names].flatMap((name) => {

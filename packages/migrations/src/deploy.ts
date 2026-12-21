@@ -8,6 +8,7 @@ import {
   tableIds,
   fault,
   hash,
+  inspectAgainst,
   inspectSchema,
   reconstruct,
   differences,
@@ -545,7 +546,10 @@ export const resolveAttempt = Effect.fn("Migration.resolve")(function* (
   const names = new Set([...before, ...after].map((t) => t.name));
   if (
     !differences(before, after).length ||
-    differences(after, yield* inspectSchema(names)).length
+    differences(
+      after,
+      yield* inspectAgainst(after, steps.slice(0, index + 1), names),
+    ).length
   )
     return yield* fault(
       path,

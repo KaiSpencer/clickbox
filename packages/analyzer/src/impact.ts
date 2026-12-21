@@ -3,6 +3,7 @@ import { AnalysisEngine } from "@clickbox/core";
 import {
   adaptLocal,
   readSchema,
+  replayed,
   type Snapshot,
 } from "@clickbox/migrations/local";
 import type { MigrationSteps } from "@clickbox/migrations/source";
@@ -20,9 +21,12 @@ export const inspect = Effect.fn("Impact.inspect")(function* (
   names?: ReadonlySet<string>,
 ) {
   const db = yield* AnalysisEngine;
-  const tables: Snapshot = yield* readSchema(
-    { rows: (query, bindings) => db.rows(query, bindings ?? {}) },
-    names,
+  const tables: Snapshot = yield* replayed(
+    yield* readSchema(
+      { rows: (query, bindings) => db.rows(query, bindings ?? {}) },
+      names,
+    ),
+    steps,
   );
   // Local replay erases replication details. Compare columns only for these
   // objects so neither engine equivalence nor an engine change is inferred.
