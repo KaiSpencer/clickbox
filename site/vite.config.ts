@@ -5,6 +5,7 @@ export default defineConfig({
   root: resolve("dist/pages"),
   publicDir: resolve("dist/public"),
   appType: "mpa",
+  define: { __SITE_ANALYTICS__: process.env.VERCEL_ENV === "production" },
   plugins: [
     {
       name: "clickbox-static-paths",

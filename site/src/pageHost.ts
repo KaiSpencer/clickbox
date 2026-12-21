@@ -1,5 +1,7 @@
 import type { Router } from "@effect/ui";
 
+declare const __SITE_ANALYTICS__: boolean;
+
 const modules = {
   "/": () => import("../home.js"),
   "/docs/": () => import("../app.js"),
@@ -72,6 +74,11 @@ export function pageHost(outlet: HTMLElement, router: Router.Router) {
       } else {
         page.ready = Promise.resolve(page.init(page.root, router));
         await page.ready;
+      }
+      if (__SITE_ANALYTICS__ && !signal.aborted) {
+        const guide = page.root.querySelector("article:not([hidden])");
+        const visiblePath = guide ? "/docs/" + guide.id : path;
+        void import("../analytics.js").then(({ track }) => track(visiblePath));
       }
     } catch (cause) {
       // Fall back to the static document when a lazy asset fails. Never

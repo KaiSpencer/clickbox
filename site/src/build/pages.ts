@@ -25,15 +25,10 @@ function* page(path: string, entry: string, body: string) {
   );
   const dir = "dist/pages/" + path;
   mkdirSync(dir, { recursive: true });
-  const script = (name: string) => {
-    writeFileSync(
-      "dist/pages/" + name + ".js",
-      name === entry
-        ? `import "../../${entry}.js"; import "../../src/client.ts";`
-        : `import "../../${name}.js"`,
-    );
-    return `<script type="module" src="/${name}.js"></script>`;
-  };
+  writeFileSync(
+    "dist/pages/" + entry + ".js",
+    `import "../../${entry}.js"; import "../../src/client.ts";`,
+  );
   writeFileSync(
     dir + "index.html",
     HtmlServer.document(
@@ -42,7 +37,7 @@ function* page(path: string, entry: string, body: string) {
 <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <link rel="icon" type="image/svg+xml" href="/favicon.svg">
 ${path === "docs/" ? '<link rel="expect" href="#docs-ready" blocking="render">' : ""}
-${script(entry)}${process.env.VERCEL_ENV === "production" ? script("analytics") : ""}
+<script type="module" src="/${entry}.js"></script>
 </head>${body}<div id="app"><!--app-html--></div></body></html>`,
       rendered,
     ),

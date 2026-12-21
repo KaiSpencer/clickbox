@@ -25,6 +25,11 @@ async function newContext(options = {}) {
   if (local)
     await context.route(base + "/**", async (route) => {
       const pathname = new URL(route.request().url()).pathname;
+      if (pathname.startsWith("/_vercel/"))
+        return route.fulfill({
+          contentType: "application/javascript",
+          body: "",
+        });
       const path = ["/docs", "/playground"].includes(pathname)
         ? pathname + "/"
         : pathname;
@@ -1553,6 +1558,41 @@ test(
       await page.waitForSelector("#app #sandbox #workspace:not([inert])");
     } finally {
       release();
+      await context.close();
+    }
+  },
+);
+
+test(
+  "production pageviews follow visible guides once per page",
+  {
+    skip:
+      skip || !globSync(join(site, "dist/hosted/assets/analytics-*.js")).length,
+  },
+  async () => {
+    const context = await newContext();
+    try {
+      const page = await context.newPage();
+      await page.addInitScript(() => {
+        window.views = [];
+        window.va = (type, data) => {
+          if (type === "pageview") window.views.push(data.path);
+        };
+      });
+      await page.goto(base);
+      await page.waitForFunction(() => window.views.length > 0);
+      await page.click('header a[href="/docs/#getting-started"]');
+      await page.click('nav a[href="#imports"]');
+      await page.waitForSelector("article#imports:not([hidden])");
+      await page.click('#docs .brand a[href="/"]');
+      await page.waitForSelector("#app #home");
+      assert.deepEqual(await page.evaluate(() => window.views), [
+        "/",
+        "/docs/getting-started",
+        "/docs/imports",
+        "/",
+      ]);
+    } finally {
       await context.close();
     }
   },
