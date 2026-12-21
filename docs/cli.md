@@ -189,7 +189,7 @@ clickbox migrate <command> [directory] [--json]
 | `apply` | Apply pending statements in order | Yes |
 | `adopt` | Export a baseline from an existing database | Yes |
 | `adopt --apply` | Verify and record the baseline without running its DDL | Yes |
-| `resolve <attempt-id>` | Verify an uncertain DDL attempt against live metadata | Yes |
+| `resolve <attempt-id>` | Verify or clear an uncertain attempt against the live target | Yes |
 | `revert <name>` | Generate a forward correction for a migration | No |
 | `rebase <name>` | Preview reordering an unpublished migration against a trusted target | Yes |
 
