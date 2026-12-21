@@ -3,6 +3,7 @@ import { expect, it } from "@effect/vitest";
 import type { DatabaseShape } from "@clickbox/core";
 import { align, alignLive, replayed, type Snapshot } from "./catalog.ts";
 import {
+  keepSettings,
   sameDefinition,
   sameType,
   settingNames,
@@ -15,6 +16,7 @@ const table = (tail: string, columns = "`id` UInt32") =>
   `CREATE TABLE t (${columns}) ENGINE = MergeTree ORDER BY id${tail};`;
 const injected =
   "auto_statistics_types = '', default_compression_codec = 'LZ4'";
+const inferred = { replayed: "first", versions: "inferred" } as const;
 const state = (args: string) => `\`u\` AggregateFunction(${args})`;
 
 it.effect.each([
@@ -86,17 +88,26 @@ it.effect.each([
   ],
 ] as const)("compares %s", ([, a, b, same]) =>
   Effect.gen(function* () {
-    expect(yield* sameDefinition(a, b)).toBe(same);
-    expect(yield* sameDefinition(b, a)).toBe(same);
+    expect(yield* sameDefinition(a, b, inferred)).toBe(same);
+    // Order carries no meaning, except that only replay can add a version.
+    expect(
+      yield* sameDefinition(b, a, { ...inferred, replayed: "second" }),
+    ).toBe(same);
   }),
 );
 
 it.effect("compares nested aggregate state types", () =>
   Effect.gen(function* () {
     const nested = (v: string) => `Map(String, AggregateFunction(${v}uniq, A))`;
-    expect(yield* sameType(nested("1, "), nested(""))).toBe(true);
-    expect(yield* sameType(nested("1, "), nested("2, "))).toBe(false);
-    expect(yield* sameType("UInt8", "UInt16")).toBe(false);
+    const same = (a: string, b: string, versions?: "declared") =>
+      sameType(a, b, versions ? { ...inferred, versions } : inferred);
+    expect(yield* same(nested("1, "), nested(""))).toBe(true);
+    expect(yield* same(nested("1, "), nested("2, "))).toBe(false);
+    // Only replay adds a version, and only if the migration names none.
+    expect(yield* same(nested(""), nested("2, "))).toBe(false);
+    expect(yield* same(nested("2, "), nested(""), "declared")).toBe(false);
+    expect(yield* same(nested("2, "), nested("2, "), "declared")).toBe(true);
+    expect(yield* same("UInt8", "UInt16")).toBe(false);
   }),
 );
 
@@ -115,8 +126,8 @@ it.effect.each([
   ["as the only settings", ` SETTINGS ${injected}`, ""],
   [
     "only with the values that replay adds",
-    " SETTINGS default_compression_codec = 'ZSTD(3)', auto_statistics_types = 'tdigest'",
-    " SETTINGS default_compression_codec = 'ZSTD(3)', auto_statistics_types = 'tdigest'",
+    " SETTINGS auto_statistics_types = 'tdigest', default_compression_codec = 'ZSTD(3)'",
+    " SETTINGS auto_statistics_types = 'tdigest', default_compression_codec = 'ZSTD(3)'",
   ],
 ] as const)(
   "removes injected settings %s",
@@ -124,6 +135,61 @@ it.effect.each([
     Effect.gen(function* () {
       expect(yield* withoutInjected(table(tail))).toBe(table(expected));
     }),
+);
+
+it.effect("compares state versions exactly where a migration names one", () =>
+  Effect.gen(function* () {
+    const make = (version: string): Snapshot => [
+      {
+        name: "t",
+        engine: "MergeTree",
+        sql: table("", state(version + "uniq, UInt64")),
+        columns: [["u", `AggregateFunction(${version}uniq, UInt64)`]],
+      },
+    ];
+    const steps = [
+      {
+        kind: "create",
+        target: "a",
+        sql: `CREATE TABLE a (${state("2, uniq, UInt64")}) ENGINE = Memory`,
+      },
+      { kind: "renameTable", target: "a", to: "t", sql: "RENAME TABLE a TO t" },
+    ] as unknown as MigrationSteps;
+    expect(yield* align(make("2, "), make(""), steps)).toEqual(make(""));
+    expect(yield* align(make("2, "), make("2, "), steps)).toEqual(make("2, "));
+    // A live definition can also be the expected side.
+    expect(yield* align(make(""), make("1, "), [], "second")).toEqual(make(""));
+  }),
+);
+
+it.effect(
+  "reads declared settings with and without the engine equals sign",
+  () =>
+    Effect.gen(function* () {
+      for (const engine of ["ENGINE = MergeTree", "ENGINE MergeTree"])
+        for (const setting of [
+          "auto_statistics_types = ''",
+          "default_compression_codec = 'LZ4'",
+        ])
+          expect([
+            ...(yield* settingNames(
+              `CREATE TABLE settings (id UInt32, settings String) ${engine} ORDER BY settings SETTINGS ${setting}`,
+            )),
+          ]).toEqual([setting.split(" ")[0]]);
+    }),
+);
+
+it.effect("writes settings in one order", () =>
+  Effect.gen(function* () {
+    const sorted = table(
+      " SETTINGS index_granularity = 1, a = 'x, y', b = 2 COMMENT 'c'",
+    );
+    for (const tail of [
+      " SETTINGS b = 2, a = 'x, y', index_granularity = 1 COMMENT 'c'",
+      " SETTINGS index_granularity = 1, a = 'x, y', b = 2 COMMENT 'c'",
+    ])
+      expect(yield* keepSettings(table(tail))).toBe(sorted);
+  }),
 );
 
 it.effect("keeps an injected setting that the migration declares", () =>
@@ -164,9 +230,9 @@ it.effect("gives an equal object the expected text, and only that one", () =>
         columns: [["u", `AggregateFunction(${version}uniq, UInt64)`]],
       },
     ];
-    expect(yield* align(make("1, "), make(""))).toEqual(make("1, "));
+    expect(yield* align(make("1, "), make(""), [])).toEqual(make("1, "));
     // A drifted table keeps its text but not a spurious column difference.
-    const [drifted] = yield* align(make("1, "), make("", " COMMENT 'x'"));
+    const [drifted] = yield* align(make("1, "), make("", " COMMENT 'x'"), []);
     expect(drifted!.sql).toBe(make("", " COMMENT 'x'")[0]!.sql);
     expect(drifted!.columns).toEqual(make("1, ")[0]!.columns);
   }),

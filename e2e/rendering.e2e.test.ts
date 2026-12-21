@@ -132,6 +132,49 @@ serverTests("Rendered definitions", (it) => {
     }),
   );
 
+  it.effect(
+    "restores settings in any order and compares named state versions",
+    () =>
+      Effect.gen(function* () {
+        const project = yield* emptyProject;
+        yield* project.addMigration(
+          "initial",
+          "CREATE TABLE t (id UInt32, a AggregateFunction(2, uniq, UInt64)) ENGINE = MergeTree ORDER BY id",
+        );
+        yield* project.exec(["migrate", "apply"]);
+        yield* project.exec(["schema", "diff"]);
+        // A server keeps the written order, so index_granularity comes last.
+        yield* project.command("DROP TABLE t SYNC");
+        yield* project.command(
+          "CREATE TABLE t (id UInt32, a AggregateFunction(2, uniq, UInt64)) ENGINE = MergeTree ORDER BY id SETTINGS ttl_only_drop_parts = 1, index_granularity = 8192",
+        );
+        const accepted = yield* project.exec(["schema", "accept"]);
+        yield* project.exec([
+          "schema",
+          "accept",
+          "--confirm",
+          accepted.confirmation,
+        ]);
+        const preview = yield* project.exec(["schema", "restore"]);
+        expect(preview.sql).toEqual([
+          "ALTER TABLE t RESET SETTING ttl_only_drop_parts;",
+        ]);
+        yield* project.exec([
+          "schema",
+          "restore",
+          "--confirm",
+          preview.confirmation,
+        ]);
+        yield* project.exec(["schema", "diff"]);
+        // A migration that names a state version must match it exactly.
+        yield* project.command("ALTER TABLE t DROP COLUMN a");
+        yield* project.command(
+          "ALTER TABLE t ADD COLUMN a AggregateFunction(0, uniq, UInt64)",
+        );
+        yield* project.exec(["schema", "diff"], /"change":"changed"/);
+      }),
+  );
+
   it.effect("reports and restores a setting that replay would inject", () =>
     Effect.gen(function* () {
       const project = yield* emptyProject;

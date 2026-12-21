@@ -74,6 +74,8 @@ export const verifiedChanges = Effect.fn("Schema.verifyChanges")(function* (
   const rebuilt = yield* align(
     after,
     yield* named(reconstruct(replay, undefined, root)),
+    replay,
+    "second",
   );
   const mismatch = differences(after, rebuilt);
   if (mismatch.length)

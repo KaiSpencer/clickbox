@@ -4,12 +4,15 @@ import type { DatabaseShape } from "@clickbox/core";
 import { fault } from "./changes.ts";
 import { portable } from "./portable.ts";
 import {
+  keepSettings,
+  namesStateVersion,
   sameDefinition,
   sameType,
   sameViewQuery,
   settingNames,
   viewParts,
   withoutInjected,
+  type Rendering,
 } from "./definition.ts";
 import type { MigrationSteps } from "./source.ts";
 
@@ -71,7 +74,7 @@ export const readSchema = Effect.fn("Schema.read")(function* (
     result.push({
       name: row.name,
       engine,
-      sql,
+      sql: yield* keepSettings(sql),
       columns: row.columns,
     });
   }
@@ -100,15 +103,35 @@ export const replayed = Effect.fn("Schema.replayed")(function* (
   );
 });
 
+const declaredVersions = Effect.fn("Schema.declaredVersions")(function* (
+  steps: MigrationSteps,
+) {
+  const names = new Set<string>();
+  for (const step of steps) {
+    if (step.kind === "renameTable" && names.delete(step.target))
+      names.add(step.to);
+    if (yield* namesStateVersion(step.sql)) names.add(step.target);
+  }
+  return names;
+});
+
 // Servers and local replay can render one definition differently. Where the
 // two mean the same, give the actual object the expected text. Every later
 // comparison can then stay exact.
 export const align = Effect.fn("Schema.align")(function* (
   expected: Snapshot,
   actual: Snapshot,
+  // The migrations that were replayed, and which snapshot they produced.
+  steps: MigrationSteps,
+  replayed: Rendering["replayed"] = "first",
 ) {
+  const declared = yield* declaredVersions(steps);
   return yield* Effect.forEach(actual, (table) =>
     Effect.gen(function* () {
+      const rendering: Rendering = {
+        replayed,
+        versions: declared.has(table.name) ? "declared" : "inferred",
+      };
       const other = expected.find((t) => t.name === table.name);
       if (!other) return table;
       const types = new Map(other.columns);
@@ -117,13 +140,13 @@ export const align = Effect.fn("Schema.align")(function* (
           const wanted = types.get(name);
           return [
             name,
-            wanted !== undefined && (yield* sameType(wanted, type))
+            wanted !== undefined && (yield* sameType(wanted, type, rendering))
               ? wanted
               : type,
           ] as const;
         }),
       );
-      const same = yield* sameDefinition(other.sql, table.sql);
+      const same = yield* sameDefinition(other.sql, table.sql, rendering);
       return { ...table, columns, sql: same ? other.sql : table.sql };
     }),
   );
@@ -146,7 +169,7 @@ export const alignLive = Effect.fn("Schema.alignLive")(function* (
         inferredList.add(step.target);
       else inferredList.delete(step.target);
     }
-  return yield* Effect.forEach(yield* align(expected, actual), (view) =>
+  return yield* Effect.forEach(yield* align(expected, actual, steps), (view) =>
     Effect.gen(function* () {
       const other = expected.find((t) => t.name === view.name);
       if (
@@ -164,7 +187,7 @@ export const alignLive = Effect.fn("Schema.alignLive")(function* (
         !wanted ||
         !live ||
         !live.columns.length ||
-        !sameViewQuery(wanted, live) ||
+        !sameViewQuery(wanted, live, exact) ||
         wanted.columns.length !== live.columns.length ||
         wanted.columns.some((c, i) => c.name !== live.columns[i]!.name)
       )
@@ -179,13 +202,15 @@ export const alignLive = Effect.fn("Schema.alignLive")(function* (
       for (const [i, column] of live.columns.entries())
         if (
           inferred[i]!.name !== column.name ||
-          !(yield* sameType(inferred[i]!.type, column.type))
+          !(yield* sameType(inferred[i]!.type, column.type, exact))
         )
           return view;
       return { ...view, sql: other.sql, columns: other.columns };
     }),
   );
 });
+// Both sides come from one server here, or from a query without types.
+const exact: Rendering = { replayed: "first", versions: "declared" };
 const described = Schema.Array(
   Schema.Struct({ name: Schema.String, type: Schema.String }),
 );

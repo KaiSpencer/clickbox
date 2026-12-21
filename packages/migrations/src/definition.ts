@@ -12,18 +12,17 @@ const upper = (token: EditorToken | undefined) =>
 function storageSettings(tokens: readonly EditorToken[]) {
   if (upper(tokens[0]) !== "CREATE" || upper(tokens[1]) !== "TABLE") return;
   let depth = 0;
-  let engine = false;
-  let start = -1;
-  for (const [i, t] of tokens.entries()) {
+  // A table or a key column may be named settings. The clause has "name =".
+  const start = tokens.findIndex((t, i) => {
     if (t.text === "(") depth++;
     if (t.text === ")") depth--;
-    if (depth) continue;
-    if (upper(t) === "ENGINE" && tokens[i + 1]?.text === "=") engine = true;
-    if (engine && upper(t) === "SETTINGS") {
-      start = i;
-      break;
-    }
-  }
+    return (
+      !depth &&
+      upper(t) === "SETTINGS" &&
+      tokens[i + 1]?.word &&
+      tokens[i + 2]?.text === "="
+    );
+  });
   if (start < 0) return;
   const entries: { name: string; value: string; from: number; to: number }[] =
     [];
@@ -69,68 +68,118 @@ const injected = new Map([
   ["auto_statistics_types", "''"],
   ["default_compression_codec", "'LZ4'"],
 ]);
-export const withoutInjected = Effect.fn("Definition.withoutInjected")(
-  function* (sql: string, declared: ReadonlySet<string> = new Set()) {
-    const tokens = yield* editorTokens(sql);
-    const settings = storageSettings(tokens);
-    if (!settings) return sql;
-    const kept = settings.entries.filter(
-      (e) => declared.has(e.name) || injected.get(e.name) !== e.value,
-    );
-    if (kept.length === settings.entries.length) return sql;
-    const bytes = Buffer.from(sql);
-    const before = tokens[settings.start]!;
-    const after = tokens[settings.end];
-    const text = kept.map((e) =>
+type Setting = { readonly name: string; readonly value: string };
+export const withoutInjected = (
+  sql: string,
+  declared: ReadonlySet<string> = new Set(),
+) =>
+  keepSettings(
+    sql,
+    (e) => declared.has(e.name) || injected.get(e.name) !== e.value,
+  );
+
+export const readSettings = Effect.fn("Definition.readSettings")(function* (
+  sql: string,
+) {
+  return new Map(
+    storageSettings(yield* editorTokens(sql))?.entries.map((e) => [
+      e.name,
+      e.value,
+    ]),
+  );
+});
+
+// Servers keep settings in the order they were written. The order has no
+// meaning, so write one order everywhere.
+const rank = (e: Setting) => (e.name === "index_granularity" ? "" : e.name);
+export const keepSettings = Effect.fn("Definition.keepSettings")(function* (
+  sql: string,
+  keep: (setting: Setting) => boolean = () => true,
+) {
+  const tokens = yield* editorTokens(sql);
+  const settings = storageSettings(tokens);
+  if (!settings) return sql;
+  const bytes = Buffer.from(sql);
+  const kept = settings.entries
+    .filter(keep)
+    .sort((a, b) => (rank(a) < rank(b) ? -1 : rank(a) > rank(b) ? 1 : 0))
+    .map((e) =>
       bytes.toString("utf8", tokens[e.from]!.begin, tokens[e.to - 1]!.end),
     );
-    const tail = after ? bytes.toString("utf8", after.begin) : "";
-    return (
-      bytes.toString("utf8", 0, before.begin).trimEnd() +
-      (text.length ? " SETTINGS " + text.join(", ") : "") +
-      (tail && tail !== ";" ? " " : "") +
-      tail
-    );
-  },
-);
+  const after = tokens[settings.end];
+  const tail = after ? bytes.toString("utf8", after.begin) : "";
+  return (
+    bytes.toString("utf8", 0, tokens[settings.start]!.begin).trimEnd() +
+    (kept.length ? " SETTINGS " + kept.join(", ") : "") +
+    (tail && tail !== ";" ? " " : "") +
+    tail
+  );
+});
 
-// 26.12 writes the version of an aggregate state that older servers omit, as
-// in AggregateFunction(1, uniq, UInt64). Two written versions must agree.
-function sameTokens(a: readonly string[], b: readonly string[]) {
-  const versioned = (list: readonly string[], i: number) =>
-    /^\d+$/.test(list[i] ?? "") && list[i + 1] === ",";
+// How two renderings may differ. Replay runs a newer ClickHouse than most
+// servers. Where a migration names no version for an aggregate state, replay
+// writes the version it chose and an older server writes none:
+// AggregateFunction(1, uniq, T) and AggregateFunction(uniq, T).
+// On 26.12 a missing version means version 0, which such a table also has
+// after a server upgrade. If the migration names a version, compare exactly.
+export type Rendering = {
+  // Which side was replayed.
+  readonly replayed: "first" | "second";
+  readonly versions: "inferred" | "declared";
+};
+function sameTokens(
+  a: readonly string[],
+  b: readonly string[],
+  { replayed, versions }: Rendering,
+) {
+  const [replay, live] = replayed === "first" ? [a, b] : [b, a];
   let i = 0;
   let j = 0;
-  while (i < a.length || j < b.length) {
+  while (i < replay.length || j < live.length) {
     if (
-      a[i - 1] === "(" &&
-      a[i - 2] === "AggregateFunction" &&
-      versioned(a, i) !== versioned(b, j)
-    ) {
-      if (versioned(a, i)) i += 2;
-      else j += 2;
-    }
-    if (a[i] !== b[j]) return false;
+      versions === "inferred" &&
+      stateVersion(replay, i) &&
+      !stateVersion(live, j)
+    )
+      i += 2;
+    if (replay[i] !== live[j]) return false;
     i++;
     j++;
   }
   return true;
 }
+const stateVersion = (list: readonly string[], i: number) =>
+  list[i - 2] === "AggregateFunction" &&
+  list[i - 1] === "(" &&
+  /^\d+$/.test(list[i] ?? "") &&
+  list[i + 1] === ",";
+export const namesStateVersion = Effect.fn("Definition.namesStateVersion")(
+  function* (sql: string) {
+    const list = words(yield* editorTokens(sql));
+    return list.some((_, i) => stateVersion(list, i));
+  },
+);
 const words = (tokens: readonly EditorToken[]) => tokens.map((t) => t.text);
 
 export const sameType = Effect.fn("Definition.sameType")(function* (
   a: string,
   b: string,
+  rendering: Rendering,
 ) {
   return (
     a === b ||
-    sameTokens(words(yield* editorTokens(a)), words(yield* editorTokens(b)))
+    sameTokens(
+      words(yield* editorTokens(a)),
+      words(yield* editorTokens(b)),
+      rendering,
+    )
   );
 });
 
 export const sameDefinition = Effect.fn("Definition.same")(function* (
   a: string,
   b: string,
+  rendering: Rendering,
 ) {
   if (a === b) return true;
   const split = Effect.fn("Definition.split")(function* (sql: string) {
@@ -150,7 +199,7 @@ export const sameDefinition = Effect.fn("Definition.same")(function* (
   return (
     left.settings.size === right.settings.size &&
     [...left.settings].every(([k, v]) => right.settings.get(k) === v) &&
-    sameTokens(left.rest, right.rest)
+    sameTokens(left.rest, right.rest, rendering)
   );
 });
 
@@ -205,4 +254,5 @@ export const viewParts = Effect.fn("Definition.viewParts")(function* (
 export const sameViewQuery = (
   a: { rest: readonly string[] },
   b: { rest: readonly string[] },
-) => sameTokens(a.rest, b.rest);
+  rendering: Rendering,
+) => sameTokens(a.rest, b.rest, rendering);

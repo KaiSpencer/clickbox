@@ -16,6 +16,7 @@ import {
   reconstruct,
   type Snapshot,
 } from "./schema.ts";
+import { keepSettings, readSettings } from "./definition.ts";
 import { load, projectId, createMigration } from "./source.ts";
 import { MigrationJournal, targetIdentity } from "./journal.ts";
 import { plan } from "./plan.ts";
@@ -32,8 +33,8 @@ import {
 } from "./generate.ts";
 import { editorTokens } from "./model.ts";
 
-// Only undo additional live settings. Keep the recorded index granularity
-// and every other storage clause in the independently replayed definition.
+// Only undo settings that the recorded definition lacks. Keep every other
+// storage clause in the independently replayed definition.
 const restorationBase = Effect.fn("Schema.restorationBase")(function* (
   current: Snapshot,
   desired: Snapshot,
@@ -51,17 +52,11 @@ const restorationBase = Effect.fn("Schema.restorationBase")(function* (
       base.push(table);
       continue;
     }
-    const tokens = (yield* editorTokens(table.sql)).filter(
-      (t) => t.text !== ";",
+    const kept = yield* readSettings(recorded.sql);
+    const extra = [...(yield* readSettings(table.sql)).keys()].filter(
+      (name) => !kept.has(name),
     );
-    const start = tokens.findLastIndex(
-      (t) => t.word && t.text.toUpperCase() === "SETTINGS",
-    );
-    if (
-      start < 0 ||
-      tokens[start + 1]?.text !== "index_granularity" ||
-      tokens[start + 4]?.text !== ","
-    ) {
+    if (!extra.length) {
       base.push(table);
       continue;
     }
@@ -70,27 +65,16 @@ const restorationBase = Effect.fn("Schema.restorationBase")(function* (
         table.name,
         "Unsupported table settings in migration history. Restore the recorded settings first.",
       );
-    const extra = tokens.slice(start + 4);
-    for (let i = 0; i < extra.length; i += 4) {
-      const key = extra[i + 1]?.text;
-      if (
-        extra[i]?.text !== "," ||
-        !key ||
-        !/^[a-z_]\w*$/i.test(key) ||
-        key === "index_granularity" ||
-        extra[i + 2]?.text !== "=" ||
-        !extra[i + 3] ||
-        !/^[a-z_]\w*$/i.test(table.name)
-      )
-        return yield* fault(table.name, "Cannot safely reset table settings.");
+    if ([table.name, ...extra].some((name) => !/^[a-z_]\w*$/i.test(name)))
+      return yield* fault(table.name, "Cannot safely reset table settings.");
+    for (const key of extra)
       resets.push({
         target: table.name,
         sql: "ALTER TABLE " + table.name + " RESET SETTING " + key + ";",
       });
-    }
     base.push({
       ...table,
-      sql: Buffer.from(table.sql).toString("utf8", 0, extra[0]!.begin) + ";",
+      sql: yield* keepSettings(table.sql, (e) => kept.has(e.name)),
     });
   }
   return { base, resets };
@@ -357,7 +341,12 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
       ) ||
       differences(
         desired,
-        yield* align(desired, yield* reconstruct(latest, undefined, root)),
+        yield* align(
+          desired,
+          yield* reconstruct(latest, undefined, root),
+          latest,
+          "second",
+        ),
       ).length
     )
       return yield* fault(
