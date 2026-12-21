@@ -1,5 +1,5 @@
 import { resolve } from "node:path";
-import { definitions, replayReason } from "./schema.ts";
+import { definitions, desiredDirectory, replayReason } from "./schema.ts";
 import {
   restrictAnalysis,
   AnalysisEngine,
@@ -51,7 +51,7 @@ export const desiredSteps = Effect.fn("Replay.desired")(function* (
   root: string,
   external: MigrationSteps,
 ) {
-  const directory = resolve(root, "..", "schema");
+  const directory = yield* desiredDirectory(root);
   const managed = yield* definitions(directory).pipe(
     Effect.mapError((e) =>
       e instanceof InvalidMigration

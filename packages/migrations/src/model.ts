@@ -54,7 +54,13 @@ export function describe(tokens: readonly EditorToken[]) {
       const n = tokens[i + 1]?.text;
       defaults.set(column, n === "-" ? "-" + tokens[i + 2]?.text : (n ?? ""));
     }
-    if (!depth && t.word && t.text.toUpperCase() === "ENGINE") {
+    // Rendered definitions always write "ENGINE =". A table may be named engine.
+    if (
+      !depth &&
+      t.word &&
+      t.text.toUpperCase() === "ENGINE" &&
+      tokens[i + 1]?.text === "="
+    ) {
       storage = i;
       break;
     }

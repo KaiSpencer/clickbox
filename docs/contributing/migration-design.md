@@ -1,0 +1,120 @@
+# Migration design
+
+[Project spec](project-spec.md) · [Architecture](architecture.md) · [POC 1](poc-1.md) · [User guide](../migrations.md)
+
+These notes describe the intended product, including work beyond the current CLI. The [migration guide](../migrations.md) documents what ships today.
+
+Keep the single-writer constraint until cross-process coordination is tested. Multiple statements have no atomicity or exactly-once guarantee.
+
+## Project and source format
+
+```text
+db/
+  schema/
+    ingestion/events.sql
+    analytics/daily_stats.sql
+  external/
+    upstream/users.sql
+  migrations/
+    .clickbox.json
+    20261218090000_initial/
+      migration.sql
+    20261218100000_daily_stats/
+      001_destination.sql
+      002_view.sql
+  backfills/
+    rebuild_daily_stats/
+      backfill.sql
+      verify.sql
+```
+
+`init` or `adopt` creates a stable project UUID in the committed `migrations/.clickbox.json`. One ordered history covers related databases. Support native `CREATE DATABASE`, qualified references and the configured default database for unqualified names. Share optional typed `clickbox.config.ts` settings across the CLI, mapper and editor.
+
+Developers can write migrations directly or maintain a desired schema in native SQL. Discover schema files recursively and order objects by dependency. File moves alone produce no DDL. Migration order, by contrast, is explicit. Use UTC timestamp directories and either a single `migration.sql` by default or numbered SQL files. Reject mixed layouts, duplicate prefixes and malformed entries before dispatch.
+
+Each file can contain multiple statements. Identify a statement by migration, relative file path and ordinal. Preserve source ranges and submit the validated SQL bytes. Use ClickHouse-aware boundaries and reject ambiguous input before execution, especially inline data. Never split on raw semicolons.
+
+A migration is the review unit. A statement is the execution and recovery unit. Example seed data uses ordinary INSERT statements in the fixture project. Never add sample data to a user's database by default.
+
+Use SHA-256 over UTF-8 SQL with CRLF normalized to LF. Record the checksum scheme version. Also record a digest of each directory's ordered paths and checksums at first execution. Once started, the directory is immutable, including its remaining files. Fix an applied schema with a new migration.
+
+## Adoption and ownership
+
+1. `npx clickbox migrate adopt` previews selected databases and objects, resolves dependencies and writes native schema files plus a replayable baseline. It makes no target writes. Exclude system objects and ClickBox metadata. Review exported definitions for secrets and environment-specific settings before writing files.
+2. On an existing target, `adopt --apply` checks the committed baseline against the selected live objects before recording it without executing baseline DDL. Block mismatches and incomplete inspection. Verify each environment independently. On an empty target, use normal migration application.
+3. Include and exclude patterns limit scope. Widening a pattern cannot silently claim existing objects. Removing an object from scope never implies a drop. Block changes outside ownership, including a database drop that would remove unmanaged children.
+4. Capture referenced external definitions as native SQL under `external/` for offline analysis. Refresh explicitly with `npx clickbox schema pull --external`. Report incompatible dependency changes and block affected operations. Never generate deployment DDL for external objects.
+
+## Schema comparison and replay
+
+Keep four inputs separate. Generate compares the desired schema with all committed migrations replayed in order. Drift detection compares live managed objects with the successfully applied prefix on that target. The journal alone cannot establish either comparison. Resolve interrupted attempts before treating a partial migration as drift.
+
+Cache reconstructed states locally under ignored `.clickbox/`. Invalidate from the first changed migration and include external definitions, configuration, engine version and adapter version in cache identity. A cold replay must give the same answer. Never run operational backfills or arbitrary data writes during schema reconstruction.
+
+Preserve original engine arguments, cluster clauses and settings for comparison and deployment. A separate embedded adapter may map supported replicated engines to local equivalents or substitute fixture sources. Allow typed engine overrides that inherit columns and expressions. Report adaptations and unverified behavior. If the original semantics cannot be reconstructed, require an explicitly isolated compatible server for verification or block the affected diff. Never derive production changes solely from adapted DDL.
+
+## CLI behavior
+
+| Operation | Contract |
+| --- | --- |
+| `npx clickbox migrate create` / `generate` | Scaffold SQL or calculate a reviewed diff. Resolve ambiguous renames interactively or through explicit hints. Fail unattended generation on ambiguity. |
+| `npx clickbox migrate status` / `plan` | Show history and progress in status. Explain ordered SQL, affected objects, risks, dependencies and blockers in plan. Both are read-only. |
+| `npx clickbox migrate check` / `check` | Validate history and replay. Project checks also report affected queries, changed result types and materialized view dependencies. |
+| `npx clickbox migrate apply` | Revalidate the plan, enforce approvals and [backfill prerequisites](backfill-design.md#deployment-dependencies), then execute in order. |
+| `npx clickbox migrate rebase` | Reconcile unpublished changes against a trusted base, replay and compare the result. Refuse to rewrite started history or guess publication status. |
+| `npx clickbox migrate revert` | Propose a new forward migration. Preserve intervening changes and flag lost data or ambiguous inverses for manual resolution. |
+| `npx clickbox schema diff` | Block deployment on managed drift. Offer a reviewed forward migration to accept verified live changes or a target-specific repair plan to restore the recorded state. Never replay already accepted changes on that target. |
+| `npx clickbox schema push` | Preview a direct development sync and require explicit confirmation. Leave migration history unchanged and report resulting drift. |
+
+Require separate destructive approvals at generation and deployment. Bind approval to the reviewed changes and target where applicable. Distinguish irreversible loss from expensive work. Provide structured JSON diagnostics and an actionable recovery path for blockers.
+
+## Module boundary
+
+Keep migration decisions in the workspace's migrations package. The CLI supplies configuration and renders results. It never queries journal internals.
+
+| Component | Responsibility |
+| --- | --- |
+| Source | Load and validate immutable statement bytes from disk or a test fixture |
+| Journal | Read ordered attempts and append acknowledged events for the target database |
+| Planner | Pure comparison of the source and observed journal, returning pending work or blockers |
+| Executor | Revalidate a plan, run one statement at a time and record outcomes |
+| Migrator | Effect service exposing status, plan and apply with typed failures and a structured report |
+
+Use Effect Schema for journal records and tagged outcomes. Provide filesystem and ClickHouse implementations through Layers. The pure planner must be testable with in-memory values. Keep schema snapshots separate from the journal. A clean history does not prove the live schema has no drift.
+
+## Plan before writing
+
+1. Load the entire source and journal. A missing journal on a new target means empty history. Permission or connection failures must never be interpreted as empty history.
+2. Require completed migrations to form an exact prefix. Block missing, edited, renamed or reordered history, including an earlier timestamp introduced by another branch. The only acceptable incomplete directory is the next one with a verified completed statement prefix.
+3. Report completed and pending statements, known failures and unresolved attempts. Status and plan are read-only. A fresh plan must not create the journal.
+4. Bind a plan to the target, source digest and journal revision. Before apply, re-read and reject stale plans. Apply the validated bytes. Create the journal on first apply and treat an empty plan as a no-op.
+
+Reject invalid source and dependency cycles before writing. At a runtime failure or unmet prerequisite, stop in order and report completed work, the blocker and the next safe action.
+
+## Execution and recovery
+
+Use a configurable append-only journal defaulting to `clickbox.migrations`. Scope reads and writes by project UUID. Each event includes format version, migration and statement identity, digests, attempt ID, ClickHouse query ID, phase and timestamp. Record duration and a sanitized error code when available. Resolve attempts by identity and explicit transitions. Do not rely on timestamp order or background table merges for uniqueness.
+
+| Observed state | Runner action |
+| --- | --- |
+| No attempt | Append a started event and wait for acknowledgment before submitting SQL |
+| Started, server acknowledges completion | Append succeeded and wait for acknowledgment before advancing |
+| Proven rejection before execution | Record failed, stop and report the reason |
+| Timeout, interruption, lost response or possible partial write | Record unknown if possible and stop |
+| Started without a terminal event | Treat as unknown on the next run, including a crash after SQL success |
+| Succeeded with matching history | Skip that statement |
+| Conflicting events or changed digests | Block execution |
+
+A failed journal write before dispatch means no SQL is sent. A failed journal write after dispatch leaves the attempt unresolved. Never infer that an INSERT was harmless from a transport failure or a query ID. Disable automatic write retries. Initially restrict execution to tested synchronous operations. Defer asynchronous mutations and distributed DDL.
+
+**Recovery example.** The table creation succeeded, then the connection dropped during the seed INSERT. The next plan reports the table as complete and the INSERT as unresolved. It prints the attempt and query IDs. An operator must inspect the target before deciding whether the data landed. POC 1 stops here. Reconciliation commands, their evidence requirements and auditing need a separate design. Recreate a disposable fixture database for a clean test run.
+
+Only one migrator may run per target. Serialize calls within a runner and require external serialization across processes. Stale-plan detection does not provide a distributed lock. Do not advertise concurrent deployment support.
+
+## Design influences and future work
+
+[Drizzle](https://orm.drizzle.team/docs/upgrade-v1) informed the directory layout, [Kysely](https://github.com/kysely-org/kysely/blob/master/src/migration/migrator.ts) the source boundary and ordering checks, and [Reylo](https://reylo.dev/docs/migrate/cli) the separation of reviewable history and deployment. Clickbox owns its planner and execution semantics.
+
+Distributed locking, automatic rollback and general history repair remain out of scope. Review the source and journal formats before any production compatibility commitment.
+
+[Managed backfills](../backfills.md) are a first-class feature with a separate execution lifecycle. Migration planning will surface historical data concerns for incremental materialized views. Applying a generated schema migration will never automatically launch a backfill.

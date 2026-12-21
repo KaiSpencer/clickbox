@@ -2,12 +2,14 @@ import { subscribe, unsubscribe } from "./membership.ts";
 import { platform } from "@clickbox/core/platform";
 import {
   Projects,
-  MapperOptions,
+  isSource,
   migrationDirectory,
   rootsFor,
   openProject,
+  rejectProject,
   closeProject,
   engineFor,
+  sourceError,
 } from "@clickbox/analyzer/project";
 import { diagnostic } from "@clickbox/analyzer/diagnostics";
 import {
@@ -27,7 +29,14 @@ const Request = Schema.Struct({
   params: Schema.Struct({
     configFileName: Schema.optional(Schema.String),
     projectHandle: Schema.optional(Schema.String),
-    options: Schema.optional(MapperOptions),
+    // Accept any source here so a mistyped value gets its own diagnostic
+    // instead of failing every request.
+    options: Schema.optional(
+      Schema.Struct({
+        migrations: Schema.optional(Schema.String),
+        source: Schema.optional(Schema.Unknown),
+      }),
+    ),
     protocolVersion: Schema.optional(Schema.Number),
     content: Schema.optional(Schema.String),
   }),
@@ -47,16 +56,29 @@ const dispatch = Effect.fn("Mapper.dispatch")(function* ({
         diagnosticSource: "clickbox",
       };
     case "openProject": {
-      if (params.options?.source !== "desired") unsubscribe(key);
+      const source = params.options?.source;
+      const migrations = params.options?.migrations;
+      if (source !== undefined && !isSource(source)) {
+        unsubscribe(key);
+        const config = yield* rejectProject(key, "tsconfig.json", sourceError);
+        return {
+          ...config,
+          optionDiagnostics: [
+            { path: ["source"], messageText: sourceError, code: 1 },
+          ],
+        };
+      }
+      if (source !== "desired") unsubscribe(key);
+      // Without a marker the project still opens. Only new and removed
+      // definition files go unnoticed until the next change.
       const marker =
-        params.options?.source === "desired"
+        source === "desired"
           ? subscribe(
               key,
               rootsFor(
-                migrationDirectory(
-                  params.configFileName ?? "tsconfig.json",
-                  params.options,
-                ),
+                migrationDirectory(params.configFileName ?? "tsconfig.json", {
+                  migrations,
+                }),
                 "desired",
               ),
             )
@@ -64,8 +86,8 @@ const dispatch = Effect.fn("Mapper.dispatch")(function* ({
       const config = yield* openProject(
         key,
         params.configFileName ?? "tsconfig.json",
-        params.options?.migrations ?? "migrations",
-        params.options?.source,
+        migrations ?? "migrations",
+        source,
       );
       if (marker) config.watchedFiles.push(marker);
       return { ...config, optionDiagnostics: [] };
@@ -153,11 +175,18 @@ const serve = Stream.callback<unknown, Error>((queue) =>
         return;
       }
       const request = decoded.success;
+      // One failed request must not end the process and with it every
+      // other project the compiler has open.
       const payload = yield* dispatch(request).pipe(
         Effect.match({
           onSuccess: (result) => ({ result }),
           onFailure: (message) => ({ error: { code: -32603, message } }),
         }),
+        Effect.catchDefect(() =>
+          Effect.succeed({
+            error: { code: -32603, message: "Clickbox request failed" },
+          }),
+        ),
       );
       const response = { jsonrpc: "2.0", id: request.id, ...payload };
       yield* Effect.tryPromise(() => writer.write(response));

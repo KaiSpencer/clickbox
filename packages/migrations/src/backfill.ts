@@ -23,7 +23,7 @@ import {
   jobJournal,
   MigrationJournal,
 } from "./journal.ts";
-import { plan, type Event } from "./plan.ts";
+import { plan, rejectedGrant, withoutRejections, type Event } from "./plan.ts";
 
 const identifier = Schema.String.check(Schema.isPattern(/^[A-Za-z_]\w*$/));
 const config = Schema.Struct({
@@ -207,7 +207,8 @@ export function progress(
   total: number,
 ) {
   let completed = 0;
-  const groups = Map.groupBy(events, (e) => e.path);
+  // A rejected batch wrote nothing, so the job may run it again.
+  const groups = Map.groupBy(withoutRejections(events), (e) => e.path);
   for (let i = 0; i < total; i++) {
     const group = groups.get(String(i));
     if (!group) break;
@@ -440,7 +441,9 @@ export const runJob = Effect.fn("Backfill.run")(function* (
     return yield* fault(name, "Schema drift. Run schema diff.");
   if (
     !records.length &&
-    (yield* db.rows("SELECT 1 FROM " + destination + " LIMIT 1")).length
+    // Another replica may hold rows this one has not fetched yet.
+    (yield* db.rows("SELECT 1 FROM " + destination + " LIMIT 1" + consistent))
+      .length
   )
     return yield* fault(
       name,
@@ -482,8 +485,16 @@ export const runJob = Effect.fn("Backfill.run")(function* (
       to: String(Math.min(to, start + batchSize)),
     };
     yield* save(String(completed), attempt, "started");
-    yield* db.command(job.sql, attempt, params).pipe(
-      Effect.andThen(save(String(completed), attempt, "succeeded")),
+    const grant = yield* db.command(job.sql, attempt, params).pipe(
+      Effect.as(undefined),
+      // Only a recognised rejection proves that the batch wrote nothing.
+      Effect.catch((error) => {
+        const grant = rejectedGrant(error, destination, true);
+        return grant === undefined ? Effect.fail(error) : Effect.succeed(grant);
+      }),
+      Effect.tap((grant) =>
+        save(String(completed), attempt, grant ? "failed" : "succeeded"),
+      ),
       Effect.mapError(() =>
         fault(
           name,
@@ -495,6 +506,15 @@ export const runJob = Effect.fn("Backfill.run")(function* (
         ),
       ),
     );
+    if (grant)
+      return yield* fault(
+        name,
+        "ClickHouse rejected batch " +
+          completed +
+          " (ACCESS_DENIED). Grant " +
+          grant +
+          " and run the backfill again.",
+      );
     completed++;
   }
   if (completed < total) return { ...summary, completed, state: "paused" };

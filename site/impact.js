@@ -439,10 +439,18 @@ const analyze = Effect.fn("Preview.analyze")(function* (files, options) {
       })),
     );
   const historyLocal = (yield* adaptLocal(history)).local;
-  report.impact = compare(
-    "history",
-    yield* state(undefined, beforeTables, history, historyLocal, before.result),
-    yield* state(candidate, afterTables, desired, local, after.result),
+  report.assess(
+    compare(
+      "history",
+      yield* state(
+        undefined,
+        beforeTables,
+        history,
+        historyLocal,
+        before.result,
+      ),
+      yield* state(candidate, afterTables, desired, local, after.result),
+    ),
   );
   const planned = yield* Effect.result(
     plan(beforeTables, afterTables, options),

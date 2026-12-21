@@ -118,6 +118,21 @@ function adapter(
   };
 }
 
+// The driver rejects a bad URL before any request. Name only the parameter,
+// never a value, so a mistyped secret cannot reach the terminal.
+export function connectionHint(cause: unknown) {
+  const message = cause instanceof Error ? cause.message : "";
+  const unknown = /^Unknown URL parameters: ([\w.]+(?:, [\w.]+)*)$/.exec(
+    message,
+  )?.[1];
+  if (unknown) return "Unknown CLICKBOX_URL parameters: " + unknown + ".";
+  const key = /^"([\w.]+)" (?:has invalid|value) /.exec(message)?.[1];
+  if (key) return "Invalid CLICKBOX_URL value for " + key + ".";
+  if (/^ClickHouse URL (?:is malformed|protocol must be)/.test(message))
+    return "Expected CLICKBOX_URL as http[s]://user:password@host:port/database.";
+  return undefined;
+}
+
 export class Database extends Context.Service<Database, DatabaseShape>()(
   "@clickbox/Database",
 ) {
@@ -125,10 +140,13 @@ export class Database extends Context.Service<Database, DatabaseShape>()(
   static borrow(client: ClickHouseClient) {
     return Layer.succeed(Database)(adapter(client));
   }
+  // "read" inspects and plans with the driver's default timeout, so a stalled
+  // server fails fast. "write" waits for migration and backfill statements.
+  // "apply" adds a client for synchronous column rewrites.
   static connection(
     quiet: boolean,
     joinUseNulls?: boolean,
-    migrationWrites = false,
+    work: "read" | "write" | "apply" = "write",
   ) {
     return Layer.effect(Database)(
       Effect.gen(function* () {
@@ -145,13 +163,13 @@ export class Database extends Context.Service<Database, DatabaseShape>()(
           );
         // Keep the driver defaults for analysis.
         const client = yield* open(
-          joinUseNulls === undefined ? 3_600_000 : undefined,
+          joinUseNulls === undefined && work !== "read" ? 3_600_000 : undefined,
         );
         // Use a separate inactivity timeout for synchronous column mutations.
         return adapter(
           client,
           joinUseNulls,
-          migrationWrites ? yield* open(30 * 60 * 1000) : client,
+          work === "apply" ? yield* open(30 * 60 * 1000) : client,
         );
       }),
     );

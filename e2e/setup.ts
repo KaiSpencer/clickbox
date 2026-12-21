@@ -6,15 +6,34 @@ export const serverUrl =
   "http://default:clickbox@127.0.0.1:" +
   (process.env.CLICKBOX_E2E_PORT || "18123");
 
-// Test databases carry their UTC creation time so a sweep can read their age.
-export const databaseName = (now = new Date()) =>
-  "cb_" +
+// Test databases and users carry their UTC creation time so a sweep can read
+// their age.
+const stampedName = (prefix: string, now: Date) =>
+  prefix +
   now.toISOString().replace(/\D/g, "").slice(0, 14) +
   "_" +
   crypto.randomUUID().replaceAll("-", "").slice(0, 20);
-const stamped = /^cb_(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})_[0-9a-f]{20}$/;
+export const databaseName = (now = new Date()) => stampedName("cb_", now);
+export const userName = (now = new Date()) => stampedName("cb_u_", now);
+const stampedDatabase =
+  /^cb_(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})_[0-9a-f]{20}$/;
+const stampedUser =
+  /^cb_u_(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})_[0-9a-f]{20}$/;
 const unstamped = "^cb_[0-9a-f]{32}$";
 const maxAge = 24 * 60 * 60 * 1000;
+const expired = (pattern: RegExp, now: number) => (name: string) => {
+  const parts = pattern.exec(name)?.slice(1).map(Number);
+  if (!parts) return false;
+  const [year, month, day, hour, minute, second] = parts as [
+    number,
+    number,
+    number,
+    number,
+    number,
+    number,
+  ];
+  return now - Date.UTC(year, month - 1, day, hour, minute, second) > maxAge;
+};
 
 const rows = async <T>(
   client: ClickHouseClient,
@@ -58,7 +77,7 @@ async function checkJournals(client: ClickHouseClient, managed: boolean) {
     );
 }
 
-// Interrupted runs can leak databases. Only sweep the Compose server.
+// Interrupted runs can leak databases and users. Only sweep the Compose server.
 async function sweepDatabases(client: ClickHouseClient) {
   const now = Date.now();
   const old = (
@@ -68,21 +87,7 @@ async function sweepDatabases(client: ClickHouseClient) {
     )
   )
     .map((row) => row.name)
-    .filter((name) => {
-      const parts = stamped.exec(name)?.slice(1).map(Number);
-      if (!parts) return false;
-      const [year, month, day, hour, minute, second] = parts as [
-        number,
-        number,
-        number,
-        number,
-        number,
-        number,
-      ];
-      return (
-        now - Date.UTC(year, month - 1, day, hour, minute, second) > maxAge
-      );
-    });
+    .filter(expired(stampedDatabase, now));
   // Older names have no timestamp. An empty one may belong to a run that just
   // started on an older branch, so only drop databases whose tables are all old.
   for (const row of await rows<{ database: string }>(
@@ -97,6 +102,21 @@ async function sweepDatabases(client: ClickHouseClient) {
     });
   if (old.length)
     console.log(`Dropped test databases older than 24 hours: ${old.length}.`);
+}
+
+async function sweepUsers(client: ClickHouseClient) {
+  const old = (
+    await rows<{ name: string }>(
+      client,
+      "SELECT name FROM system.users WHERE startsWith(name, 'cb_u_')",
+    )
+  )
+    .map((row) => row.name)
+    .filter(expired(stampedUser, Date.now()));
+  for (const name of old)
+    await client.command({ query: "DROP USER IF EXISTS " + name });
+  if (old.length)
+    console.log(`Dropped test users older than 24 hours: ${old.length}.`);
 }
 
 export default async function setup() {
@@ -120,7 +140,10 @@ export default async function setup() {
   const client = createClient({ url: external ?? serverUrl });
   try {
     await checkJournals(client, external === undefined);
-    if (external === undefined) await sweepDatabases(client);
+    if (external === undefined) {
+      await sweepDatabases(client);
+      await sweepUsers(client);
+    }
   } finally {
     await client.close();
   }

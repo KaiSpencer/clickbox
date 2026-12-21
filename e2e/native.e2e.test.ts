@@ -37,9 +37,10 @@ const setup = Effect.gen(function* () {
   )) as { name: string; value: string }[];
   for (const { setting, since } of transitions) {
     const enabled = series(server.version)! >= series(since)!;
-    expect(settings.find((s) => s.name === setting)?.value, setting).toBe(
-      enabled ? "1" : undefined,
-    );
+    // A setting can ship disabled before its default changes. For example,
+    // 26.11.26.6 already has the conditional string optimisation.
+    const value = settings.find((s) => s.name === setting)?.value;
+    expect(value ?? "0", setting).toBe(enabled ? "1" : "0");
   }
   return { client, rows, url, version: server.version };
 });

@@ -369,8 +369,15 @@ input {
   margin-top: 10px;
 }
 #hits a {
-  display: block;
+  display: flex;
+  justify-content: space-between;
+  gap: 16px;
   text-decoration: none;
+}
+#hits small {
+  flex: none;
+  font-size: 12px;
+  opacity: 0.7;
 }
 #menu {
   display: none;
@@ -485,5 +492,79 @@ input {
   }
   .install code {
     font-size: 13px;
+  }
+}
+
+.brand a.version {
+  margin-right: 0;
+  font-size: 12px;
+  font-weight: 560;
+  letter-spacing: 0;
+  color: var(--dim);
+  border: 1px solid var(--border);
+  border-radius: 20px;
+  padding: 1px 8px;
+  text-decoration: none;
+}
+.brand a.version:hover {
+  color: var(--fg);
+  background: var(--soft);
+}
+.callout {
+  display: flex;
+  gap: 12px;
+  margin: 22px 0;
+  padding: 14px 16px;
+  border: 1px solid var(--border);
+  border-left: 3px solid #5b8def;
+  border-radius: 9px;
+  background: var(--soft);
+}
+.callout.warning {
+  border-left-color: #e5b109;
+}
+.callout.tip {
+  border-left-color: #3fa66b;
+}
+.callout svg {
+  margin-top: 4px;
+  color: var(--dim);
+}
+.callout p,
+.callout li {
+  font-size: 15px;
+  line-height: 1.62;
+}
+.callout p:first-child {
+  margin-top: 0;
+}
+.callout :last-child {
+  margin-bottom: 0;
+}
+.callout ul {
+  padding-left: 20px;
+  margin: 8px 0;
+}
+.callout code {
+  background: var(--bg);
+}
+li {
+  font-size: 16px;
+  line-height: 1.72;
+  margin: 4px 0;
+}
+h3 {
+  font-size: 19px;
+  margin-top: 32px;
+}
+article {
+  scroll-margin-top: 40px;
+}
+@media (max-width: 760px) {
+  .brand a.version {
+    display: none;
+  }
+  article {
+    scroll-margin-top: 76px;
   }
 }

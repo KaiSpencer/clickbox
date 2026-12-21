@@ -4,6 +4,7 @@ import * as FileSystem from "effect/FileSystem";
 import { resolve } from "node:path";
 import {
   definitions,
+  desiredDirectory,
   differences,
   drift,
   fault,
@@ -14,8 +15,17 @@ import {
 import { load, projectId, createMigration } from "./source.ts";
 import { MigrationJournal, targetIdentity } from "./journal.ts";
 import { plan } from "./plan.ts";
-import { liveDependencies, deploymentIdentity } from "./deploy.ts";
-import { verifiedChanges, parseChanges, type Options } from "./generate.ts";
+import {
+  liveDependencies,
+  deploymentIdentity,
+  rewriteState,
+} from "./deploy.ts";
+import {
+  verifiedChanges,
+  parseChanges,
+  nameFaults,
+  type Options,
+} from "./generate.ts";
 
 export const reconcile = Effect.fn("Schema.reconcile")(function* (
   root: string,
@@ -59,7 +69,7 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
     );
   const desired = push
     ? yield* reconstruct(
-        yield* definitions(resolve(root, "..", "schema")),
+        yield* definitions(yield* desiredDirectory(root)),
         undefined,
         root,
       )
@@ -76,30 +86,57 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
         );
   }
   const current = accept ? expected : actual;
+  const live = [...current].sort(
+    (a, b) =>
+      Number(a.engine === "MaterializedView") -
+      Number(b.engine === "MaterializedView"),
+  );
+  // Faults in a live definition name the object, not the temporary file.
+  const named = nameFaults(
+    "live.sql",
+    live.map((t) => t.name),
+  );
   const base = accept
     ? steps
     : current.length
-      ? yield* Effect.scoped(
-          parseChanges(
-            [...current]
-              .sort(
-                (a, b) =>
-                  Number(a.engine === "MaterializedView") -
-                  Number(b.engine === "MaterializedView"),
-              )
-              .map((t) => t.sql),
+      ? yield* named(
+          Effect.scoped(
+            parseChanges(
+              live.map((t) => t.sql),
+              "live.sql",
+            ),
           ),
         )
       : [];
-  const result = yield* verifiedChanges(
-    base,
-    current,
-    desired,
-    { ...options, preview: true },
-    root,
+  const result = yield* named(
+    verifiedChanges(
+      base,
+      current,
+      desired,
+      { ...options, preview: true },
+      root,
+    ),
   );
-  if (result.rewrite)
-    return yield* fault(action, "Use a journaled migration for type rewrites.");
+  if (result.rewrite) {
+    if (!accept)
+      return yield* fault(
+        action,
+        "Use a journaled migration for type rewrites.",
+      );
+    // Accepting records a widening that already happened. Require every
+    // part to store the new type, so no rewrite is left unobserved.
+    for (const step of yield* Effect.scoped(parseChanges(result.sql)))
+      if (
+        step.kind === "modifyColumn" &&
+        step.dataType &&
+        (yield* rewriteState(step.target, step.column, step.dataType, "")) !==
+          "done"
+      )
+        return yield* fault(
+          step.target + "." + step.column,
+          "The live type change is still being rewritten or has failed. Wait for mutations to finish, then inspect system.mutations.",
+        );
+  }
   if (!accept && result.sql.length)
     yield* liveDependencies(
       yield* Effect.scoped(parseChanges(result.sql)),
@@ -213,7 +250,7 @@ export const rebase = Effect.fn("Migration.rebase")(function* (
     return yield* fault(name, "Reconcile drift first.");
   const next = yield* reconstruct([...rest, ...unpublished], undefined, root);
   const desired = yield* reconstruct(
-    yield* definitions(resolve(root, "..", "schema")),
+    yield* definitions(yield* desiredDirectory(root)),
     undefined,
     root,
   );

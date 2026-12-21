@@ -18,7 +18,8 @@ import { MigrationJournal, targetIdentity } from "./journal.ts";
 import { plan, UnresolvedAttempt } from "./plan.ts";
 import * as Result from "effect/Result";
 
-export const tableIdentity = Effect.fn("Migration.tableIdentity")(function* (
+// The stored UUID, all zeros in a database without table UUIDs.
+export const tableUuid = Effect.fn("Migration.tableUuid")(function* (
   name: string,
 ) {
   const db = yield* Database;
@@ -26,18 +27,98 @@ export const tableIdentity = Effect.fn("Migration.tableIdentity")(function* (
     "SELECT toString(uuid) AS uuid FROM system.tables WHERE database=currentDatabase() AND name={name:String}",
     { name },
   );
-  if (
-    !row ||
-    typeof row !== "object" ||
-    !("uuid" in row) ||
-    typeof row.uuid !== "string" ||
-    /^0[-0]+$/.test(row.uuid)
-  )
+  return row &&
+    typeof row === "object" &&
+    "uuid" in row &&
+    typeof row.uuid === "string"
+    ? row.uuid
+    : undefined;
+});
+export const tableIdentity = Effect.fn("Migration.tableIdentity")(function* (
+  name: string,
+) {
+  const uuid = yield* tableUuid(name);
+  if (!uuid || /^0[-0]+$/.test(uuid))
     return yield* fault(
       name,
       "Cannot prove table identity. A database with nonzero table UUIDs is required.",
     );
-  return row.uuid;
+  return uuid;
+});
+
+const rewriteCounts = Schema.decodeUnknownEffect(
+  Schema.Tuple([
+    Schema.Struct({
+      declared: Schema.Number,
+      stale: Schema.Number,
+      running: Schema.Number,
+      failed: Schema.Number,
+      active: Schema.Number,
+    }),
+  ]),
+);
+// Parts record the type they store, so completion is visible without the
+// original response or a log entry. The declared type changes immediately.
+export const rewriteState = Effect.fn("Migration.rewriteState")(function* (
+  table: string,
+  column: string,
+  type: string,
+  attempt: string,
+) {
+  const db = yield* Database;
+  const [row] = yield* rewriteCounts(
+    yield* db.rows(
+      `SELECT
+        (SELECT toUInt32(count()) FROM system.columns WHERE database=currentDatabase() AND table={table:String} AND name={column:String} AND type={type:String}) AS declared,
+        (SELECT toUInt32(count()) FROM system.parts_columns WHERE database=currentDatabase() AND table={table:String} AND column={column:String} AND active AND type!={type:String}) AS stale,
+        (SELECT toUInt32(count()) FROM system.mutations WHERE database=currentDatabase() AND table={table:String} AND NOT is_done) AS running,
+        (SELECT toUInt32(count()) FROM system.mutations WHERE database=currentDatabase() AND table={table:String} AND latest_fail_reason!='') AS failed,
+        (SELECT toUInt32(count()) FROM system.processes WHERE query_id={attempt:String}) AS active`,
+      { table, column, type, attempt },
+    ),
+  );
+  return row.failed
+    ? "failed"
+    : row.running || row.active
+      ? "running"
+      : row.declared && !row.stale
+        ? "done"
+        : "absent";
+});
+
+// A synchronous rewrite sends nothing until it ends, so a proxy or the
+// client's own timeout can drop the connection while the server continues.
+export const awaitRewrite = Effect.fn("Migration.awaitRewrite")(function* (
+  table: string,
+  column: string,
+  type: string,
+  attempt: string,
+  interval = 5000,
+) {
+  console.error(
+    "Connection lost during the rewrite of " +
+      table +
+      "." +
+      column +
+      ". Waiting for the server to finish it.",
+  );
+  let idle = 0;
+  let errors = 0;
+  while (idle < 3 && errors < 3) {
+    yield* Effect.sleep(interval);
+    const state = yield* Effect.result(
+      rewriteState(table, column, type, attempt),
+    );
+    if (state._tag === "Failure") {
+      errors++;
+      continue;
+    }
+    errors = 0;
+    if (state.success === "done") return true;
+    if (state.success === "failed") return false;
+    idle = state.success === "running" ? 0 : idle + 1;
+  }
+  return false;
 });
 
 const destinationView = Schema.is(
@@ -65,6 +146,85 @@ const viewRows = Schema.decodeUnknownEffect(
     }),
   ),
 );
+const proxy = Schema.is(
+  Schema.Struct({
+    storage: Schema.Struct({
+      engine: Schema.Struct({
+        name: Schema.Literals(["Buffer", "Distributed", "Merge"]),
+        arguments: Schema.Struct({ children: Schema.Array(Schema.Unknown) }),
+      }),
+    }),
+  }),
+);
+const text = (node: unknown) =>
+  Schema.is(Schema.Struct({ value: Schema.Struct({ value: Schema.String }) }))(
+    node,
+  )
+    ? node.value.value
+    : Schema.is(Schema.Struct({ name: Schema.String }))(node) &&
+        !("arguments" in node)
+      ? node.name
+      : undefined;
+const pattern = (node: unknown) =>
+  Schema.is(
+    Schema.Struct({
+      name: Schema.String,
+      arguments: Schema.Struct({ children: Schema.Tuple([Schema.Unknown]) }),
+    }),
+  )(node) && node.name.toUpperCase() === "REGEXP"
+    ? text(node.arguments.children[0])
+    : undefined;
+// An expression that cannot be read is treated as a match.
+function matches(expression: string | undefined, value: string) {
+  if (expression === undefined) return true;
+  try {
+    return new RegExp(expression).test(value);
+  } catch {
+    return true;
+  }
+}
+function tableNames(node: unknown, names: string[] = []) {
+  if (node && typeof node === "object") {
+    if (
+      "type" in node &&
+      node.type === "TableIdentifier" &&
+      "name" in node &&
+      typeof node.name === "string"
+    )
+      names.push(node.name);
+    for (const child of Object.values(node)) tableNames(child, names);
+  }
+  return names;
+}
+// ClickHouse records no edge for a view, Buffer, Distributed or Merge table.
+// Read the sources from each definition, by name in the object's database.
+export function reads(
+  ast: unknown,
+  home: string,
+  database: string,
+  table: string,
+) {
+  const name = database + "." + table;
+  if (
+    tableNames(ast).some((n) => (n.includes(".") ? n : home + "." + n) === name)
+  )
+    return true;
+  if (!proxy(ast)) return false;
+  const engine = ast.storage.engine.name;
+  const args = ast.storage.engine.arguments.children;
+  if (engine === "Merge")
+    return (
+      (text(args[0]) === database ||
+        (text(args[0]) === undefined && matches(pattern(args[0]), database))) &&
+      matches(text(args[1]), table)
+    );
+  const [source, target] = engine === "Buffer" ? args : args.slice(1);
+  return (
+    (text(target) ?? table) === table &&
+    [database, "", undefined].includes(text(source))
+  );
+}
+
 export const liveDependencies = Effect.fn("Migration.dependencies")(function* (
   pending: MigrationSteps,
   managed: readonly { name: string; engine: string }[],
@@ -110,6 +270,30 @@ export const liveDependencies = Effect.fn("Migration.dependencies")(function* (
         (dest.table_database || row.db) === row.local
       )
         destinations.set(dest.table_name, row.db + "." + row.name);
+  }
+  const readers = yield* viewRows(
+    yield* db.rows(
+      "SELECT database AS db,currentDatabase() AS local,name,create_table_query AS sql FROM system.tables WHERE engine IN ('View','Buffer','Distributed','Merge') AND database NOT IN ('system','INFORMATION_SCHEMA','information_schema')",
+    ),
+  );
+  for (const row of readers) {
+    const ast = yield* Effect.option(parseSql(row.sql));
+    for (const [target, path] of targets)
+      if (
+        ast._tag === "Some"
+          ? reads(ast.value, row.db, row.local, target)
+          : new RegExp("(^|\\W)" + target + "(\\W|$)").test(row.sql)
+      )
+        return yield* fault(
+          path,
+          "Live dependency from " +
+            row.db +
+            "." +
+            row.name +
+            " reads " +
+            target +
+            ". Review and remove dependent objects first.",
+        );
   }
   for (const [target, path] of targets) {
     if (destinations.has(target))
@@ -179,6 +363,14 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
       "Managed schema drift. Run clickbox schema diff before deploying.",
     );
   const names = new Set(expected.map((o) => o.name));
+  // Renames and column changes prove identity by UUID. Refuse before the
+  // first statement, not after part of the migration has run.
+  for (const target of new Set(
+    pending
+      .filter((s) => s.kind === "renameTable" || s.kind === "modifyColumn")
+      .map((s) => s.target),
+  ))
+    if (names.has(target)) yield* tableIdentity(target);
   // Compare ownership against the initial live snapshot. A pending DROP VIEW
   // removes the name from the simulated state before its replacement CREATE.
   const unmanaged = new Set(
@@ -220,7 +412,19 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
   yield* liveDependencies(pending, expected);
   if (!risky.length) return undefined;
   const target = yield* deploymentIdentity(project, expected);
-  return approval(project ?? "legacy", pending, hash([target, expected]));
+  // Each statement checks its table against the identity approved here.
+  const identities = new Map<string, string>();
+  for (const row of target.objects)
+    if (
+      Schema.is(Schema.Struct({ name: Schema.String, uuid: Schema.String }))(
+        row,
+      )
+    )
+      identities.set(row.name, row.uuid);
+  return {
+    token: approval(project ?? "legacy", pending, hash([target, expected])),
+    identities,
+  };
 });
 
 export const compareLive = Effect.fn("Schema.compareLive")(function* (
@@ -276,18 +480,23 @@ export const resolveAttempt = Effect.fn("Migration.resolve")(function* (
       path,
       "Cannot prove column change on the original table.",
     );
-  if (rewrites.has(path)) {
-    const db = yield* Database;
-    const proof = yield* db.rows(
-      "SELECT 1 FROM system.query_log WHERE query_id={attempt:String} AND type='QueryFinish' AND Settings['mutations_sync']='1' AND current_database=currentDatabase() AND query={sql:String} AND NOT EXISTS (SELECT 1 FROM system.mutations WHERE database=currentDatabase() AND table={table:String} AND (NOT is_done OR latest_fail_reason!='')) LIMIT 1",
-      { attempt, sql: step.sql, table: step.target },
+  if (
+    rewrites.has(path) &&
+    (step.kind !== "modifyColumn" ||
+      !step.dataType ||
+      (yield* rewriteState(
+        step.target,
+        step.column,
+        step.dataType,
+        attempt,
+      )) !== "done")
+  )
+    return yield* fault(
+      path,
+      "Cannot prove rewrite completion. Wait for mutations on " +
+        step.target +
+        " to finish, then inspect system.mutations before resolving.",
     );
-    if (!proof.length)
-      return yield* fault(
-        path,
-        "Cannot prove synchronous rewrite completion. Inspect system.query_log and system.mutations before resolving.",
-      );
-  }
   const resolved = {
     phase: "verified",
     attempt,

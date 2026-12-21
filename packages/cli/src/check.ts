@@ -1,5 +1,5 @@
 import { checkServer } from "./server-version.ts";
-import { DatabaseError } from "@clickbox/core";
+import { DatabaseError, connectionHint } from "@clickbox/core";
 import { config as loadConfig } from "./config.ts";
 import * as FileSystem from "effect/FileSystem";
 import { resolve } from "node:path";
@@ -69,7 +69,14 @@ const validate = Effect.fn("Check.validate")(function* (
   const engine = yield* Effect.result(engineFor(root));
   if (engine._tag === "Failure") {
     const error = engine.failure;
-    if (baseline)
+    // The driver rejects a bad URL before any request is sent.
+    const url =
+      error instanceof DatabaseError && error.operation === "connect"
+        ? "Cannot use CLICKBOX_URL. " +
+          (connectionHint(error.cause) ?? "Check its format and parameters.")
+        : undefined;
+    if (url) report.add({ code: "CB3002", message: url });
+    else if (baseline)
       report.add({
         code: "CB3002",
         message:
@@ -171,7 +178,7 @@ const run = Effect.fn("Check.run")(function* (
     true,
     base === "live" ? names : undefined,
   );
-  if (before) report.impact = compare(base, before, candidate);
+  if (before) report.assess(compare(base, before, candidate));
 });
 
 export const check = (args: string[]) =>
