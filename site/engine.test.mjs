@@ -4,10 +4,9 @@ import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { createChdb } from "./node_modules/chdb-wasm/dist/workers.js";
-import factory from "./node_modules/chdb-wasm/dist/st/chdb.mjs";
-
-const dist = new URL("node_modules/chdb-wasm/dist/", import.meta.url);
+const dist = new URL("./", import.meta.resolve("chdb-wasm"));
+const { createChdb } = await import(new URL("workers.js", dist));
+const { default: factory } = await import(new URL("st/chdb.mjs", dist));
 const bundle = new URL("st/", dist);
 const wasm = await WebAssembly.compile(
   readFileSync(new URL("chdb.wasm", bundle)),

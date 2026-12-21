@@ -6,8 +6,9 @@ import { join } from "node:path";
 import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
-import factory from "./node_modules/chdb-wasm/dist/st/chdb.mjs";
-import { demoInput, parserPackage, workerInputs } from "./inputs.mjs";
+import { engineModule, engineWasm, parserWasm } from "./src/build/assets.ts";
+const { default: factory } = await import(engineModule);
+import { demoInput, workerInputs } from "./src/build/inputs.ts";
 import { sampleProject, writeProject } from "./sample/project.mjs";
 import { applyScenario, scenarios } from "./sample/scenarios.mjs";
 
@@ -34,7 +35,7 @@ before(async () => {
         'export * from "./impact.js";',
         'export * from "./typescript.js";',
         'export { Parser } from "../packages/core/src/wasm.ts";',
-        'export { lib, query } from "./dist/worker-input.js";',
+        'export { lib, query } from "virtual:clickbox-inputs";',
       ].join("\n"),
       resolveDir: site,
     },
@@ -50,7 +51,7 @@ before(async () => {
         // Load the site's TypeScript from its package rather than bundling it.
         setup: (b) =>
           b.onResolve({ filter: /^typescript$/ }, () => ({
-            path: join(site, "node_modules/typescript/lib/typescript.js"),
+            path: fileURLToPath(import.meta.resolve("typescript")),
             external: true,
           })),
       },
@@ -58,9 +59,9 @@ before(async () => {
     logLevel: "error",
   });
   worker = await import(outfile);
-  const engine = join(site, "node_modules/chdb-wasm/dist/st/chdb.wasm");
+  const engine = engineWasm;
   await worker.Parser.init({
-    bytes: readFileSync(join(site, parserPackage, "wasm/parser.wasm")),
+    bytes: readFileSync(parserWasm),
   });
   await worker.prepare(
     factory,
@@ -148,7 +149,7 @@ function assertParity(result, expected) {
     return;
   }
   if (expected.plan.error) {
-    const { renames, ...refusal } = result.plan;
+    const { renames: _renames, ...refusal } = result.plan;
     assert.deepEqual(refusal, expected.plan);
     return;
   }

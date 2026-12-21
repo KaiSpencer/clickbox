@@ -5,7 +5,8 @@
   "exports": {
     ".": "./src/index.ts",
     "./plugin": "./src/plugin.ts",
-    "./register": "./src/index.ts"
+    "./register": "./src/index.ts",
+    "./editor": "./src/editor.ts"
   },
   "dependencies": {
     "@clickbox/analyzer": "workspace:*",

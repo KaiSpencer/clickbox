@@ -43,7 +43,7 @@ export function typeChecker(lib, contracts) {
   // Check each caller against the modules generated from the candidate schema.
   // A caller whose SQL has no contract is skipped, not reported as passing.
   function callers(project, modules) {
-    for (const path of [...files.keys()])
+    for (const path of files.keys())
       if (path.startsWith("/project/")) files.delete(path);
     for (const [file, text] of Object.entries(modules))
       files.set("/project/" + file + ".ts", module(text));

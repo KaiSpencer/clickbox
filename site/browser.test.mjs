@@ -24,7 +24,15 @@ async function newContext(options = {}) {
   traffic.set(context, log);
   if (local)
     await context.route(base + "/**", async (route) => {
-      const path = new URL(route.request().url()).pathname;
+      const pathname = new URL(route.request().url()).pathname;
+      if (pathname.startsWith("/_vercel/"))
+        return route.fulfill({
+          contentType: "application/javascript",
+          body: "",
+        });
+      const path = ["/docs", "/playground"].includes(pathname)
+        ? pathname + "/"
+        : pathname;
       if (path.endsWith(".bin") || path.endsWith(".wasm"))
         log.downloads.push(path);
       if (path === "/worker.js") log.workers++;
@@ -33,8 +41,11 @@ async function newContext(options = {}) {
         path:
           site +
           "dist/hosted" +
-          path +
-          (path.endsWith("/") ? "index.html" : ""),
+          (path === "/"
+            ? "/index.html"
+            : path.endsWith("/")
+              ? path.slice(0, -1) + ".html"
+              : path),
       });
     });
   return context;
@@ -194,7 +205,14 @@ test("chapter 01: a cold start keeps its layout, then queries, edits and inserts
   let release, releaseWorker, initialLayout;
   if (local) {
     releaseWorker = hold(desktop, "/worker.js");
-    release = hold(desktop, "/sql-editor.js");
+    const html = readFileSync(
+      join(site, "dist/hosted/playground.html"),
+      "utf8",
+    );
+    release = hold(
+      desktop,
+      html.match(/<script type="module"[^>]*src="([^"]+)"/)[1],
+    );
   }
   await page.goto(base + "/playground/", { waitUntil: "commit" });
   if (release) {
@@ -370,6 +388,7 @@ test("D1: deep links, including ?demo=impact, survive reload, back and forward",
   const page = await desktop.newPage();
   const expectDemo = async (demo, view) => {
     await page.waitForSelector("#loading", { state: "hidden" });
+    await page.waitForSelector("#" + view + ":not([hidden])");
     assert.equal(new URL(page.url()).searchParams.get("demo"), demo);
     assert.equal(
       await page.locator("nav [aria-pressed=true]").getAttribute("data-view"),
@@ -419,7 +438,7 @@ test("D1: deep links, including ?demo=impact, survive reload, back and forward",
   await expectDemo("migrations", "migration");
   assert.equal(
     page.url(),
-    base + "/playground/?source=readme&demo=migrations#example",
+    base + "/playground?source=readme&demo=migrations#example",
   );
   await page.click("[data-view=backfill]");
   await expectDemo("backfills", "backfill");
@@ -1207,6 +1226,419 @@ test(
       } finally {
         await context.close();
       }
+    }
+  },
+);
+
+test("homepage client tabs hydrate and support keyboard selection", async () => {
+  const page = await desktop.newPage();
+  await page.goto(base);
+  await page.click("#promise-tab");
+  await page.waitForSelector('#promise-tab[aria-selected="true"]');
+  assert.match(await page.innerText("#client"), /loadEvents/);
+  await page.keyboard.press("ArrowLeft");
+  await page.waitForSelector('#effect-tab[aria-selected="true"]:focus');
+  assert.match(await page.innerText("#client"), /Effect/);
+  await page.close();
+});
+
+test("home editor checks the latest SQL and restores playback", async () => {
+  const page = await desktop.newPage();
+  try {
+    await page.goto(base);
+    await page.waitForSelector("#diagnostic span");
+    await page.click("#edit");
+    await edit(
+      page,
+      "#sql-editor",
+      "SELECT id AS latest, name FROM events WHERE workspace_id = {workspaceId:UInt64}",
+    );
+    await page.waitForSelector('#diagnostic span:has-text("latest")', {
+      timeout: 8000,
+    });
+    await page.click("#edit");
+    await page.waitForSelector("#sql-editor .cm-editor", { state: "detached" });
+    assert.doesNotMatch(await read(page, "#diagnostic"), /latest/);
+  } finally {
+    await page.close();
+  }
+});
+
+test("docs examples support keyboard selection and the search shortcut", async () => {
+  const page = await desktop.newPage();
+  try {
+    await page.goto(base + "/docs/");
+    await page.waitForSelector("#app #example-tabs");
+    await page.click("#example-tab-0");
+    await page.keyboard.press("ArrowRight");
+    await page.waitForSelector('#example-tab-1[aria-selected="true"]:focus', {
+      timeout: 3000,
+    });
+    assert.ok(await page.isVisible("#sample-1"));
+    assert.ok(await page.isHidden("#sample-0"));
+    await page.keyboard.press("ControlOrMeta+k");
+    await page.waitForSelector("dialog input:focus", { timeout: 3000 });
+  } finally {
+    await page.close();
+  }
+});
+
+test("docs search opens on demand, follows a result and resets", async () => {
+  const page = await desktop.newPage();
+  await page.goto(base + "/docs/");
+  await page.click("#search");
+  await page.fill("dialog input", "typed sql imports");
+  await page.waitForSelector('#hits a:first-child[href="#imports"]');
+  await page.keyboard.press("Enter");
+  await page.waitForSelector("article#imports:not([hidden])");
+  await page.click("#search");
+  assert.equal(await page.inputValue("dialog input"), "");
+  await page.close();
+});
+
+test("query columns stay readable without horizontal scrolling", async () => {
+  const page = await playground(desktop);
+  await page.selectOption("#tables", "usage_events");
+  const toggle = page.getByRole("button", { name: "6 columns", exact: true });
+  await toggle.focus();
+  await page.keyboard.press("Enter");
+  await page.waitForSelector("#fields dd");
+  assert.deepEqual(await texts(page, "#fields dt"), [
+    "account_id",
+    "consumer",
+    "occurred_at",
+    "units",
+    "unit_price",
+    "billable",
+  ]);
+  assert.equal(
+    await page.locator("#fields dd").nth(4).textContent(),
+    "Decimal(12, 4)",
+  );
+  for (const width of [1280, 831, 375, 320]) {
+    await page.setViewportSize({ width, height: 800 });
+    assert.ok(
+      await page
+        .locator(".schemaBar, #fields, #fields > *")
+        .evaluateAll((nodes) =>
+          nodes.every((n) => n.scrollWidth <= n.clientWidth),
+        ),
+      "schema fits at " + width,
+    );
+  }
+  await page.selectOption("#tables", "events");
+  await page.getByRole("button", { name: "3 columns", exact: true }).waitFor();
+  assert.deepEqual(await texts(page, "#fields dt"), [
+    "id",
+    "workspace_id",
+    "name",
+  ]);
+  await page.locator("#columns button").press("Space");
+  await page.waitForSelector("#fields", { state: "hidden" });
+  assert.equal(
+    await page.getAttribute("#columns button", "aria-expanded"),
+    "false",
+  );
+  await page.close();
+});
+
+for (const width of [1280, 375])
+  test(
+    `Get started keeps home visible until Quickstart replaces it in place at ${width}px`,
+    { skip },
+    async () => {
+      const context = await newContext({ viewport: { width, height: 800 } });
+      const page = await context.newPage();
+      const release = hold(context, "/docs/");
+      try {
+        await page.goto(base);
+        const home = await page.locator("#home").elementHandle();
+        const request = page.waitForRequest(base + "/docs/");
+        await page
+          .getByRole("link", { name: "Get started", exact: true })
+          .click({ noWaitAfter: true });
+        assert.equal((await request).resourceType(), "fetch");
+        assert.ok(await home.isVisible());
+        release();
+        await page.waitForURL(base + "/docs#getting-started");
+        await page.waitForSelector("article#getting-started:not([hidden])");
+        assert.equal(await home.evaluate((node) => node.isConnected), false);
+        const guide = page.locator("article:not([hidden])");
+        assert.equal(
+          await guide.getAttribute("id", { timeout: 2000 }),
+          "getting-started",
+        );
+        assert.equal(
+          await page.getAttribute("nav .active", "href"),
+          "#getting-started",
+        );
+        assert.ok((await page.locator("section a").count()) > 0);
+        assert.equal(await guide.locator("h1").innerText(), "Quickstart");
+        assert.ok(
+          await page.evaluate(
+            () =>
+              document.fonts.check("15px Inter") &&
+              document.fonts.check("14px Plex"),
+          ),
+        );
+        assert.equal(await page.evaluate(() => scrollY), 0);
+        if (width < 760) await page.click("#menu");
+        await page.click('nav a[href="#imports"]');
+        await page.waitForSelector("article#imports:not([hidden])");
+        await page.goBack();
+        await page.waitForSelector("article#getting-started:not([hidden])");
+        await page.goBack();
+        await page.waitForSelector("#home");
+        assert.ok(await home.isVisible());
+        await page.goForward();
+        await page.waitForSelector("article#getting-started:not([hidden])");
+        await page.click("#search");
+        await page.waitForSelector("dialog[open] input");
+      } finally {
+        release();
+        await context.close();
+      }
+    },
+  );
+
+for (const width of [1280, 375])
+  test(
+    `Direct links show Quickstart before the docs bundle arrives at ${width}px`,
+    { skip },
+    async () => {
+      const context = await newContext({ viewport: { width, height: 800 } });
+      const page = await context.newPage();
+      const html = readFileSync(join(site, "dist/hosted/docs.html"), "utf8");
+      // Pause parsing after the sidebar, as if the remaining HTML were
+      // still in flight. The first paint must include the selected guide.
+      await page.route(base + "/docs/", (route) =>
+        route.fulfill({
+          contentType: "text/html",
+          body: html.replace(
+            "<main>",
+            '<script src="/pause.js"></script><main>',
+          ),
+        }),
+      );
+      await page.route(base + "/pause.js", async (route) => {
+        await new Promise((resolve) => setTimeout(resolve, 200));
+        await route.fulfill({
+          contentType: "application/javascript",
+          body: 'performance.mark("resume-parsing")',
+        });
+      });
+      const release = hold(
+        context,
+        html.match(/<script type="module"[^>]*src="([^"]+)"/)[1],
+      );
+      try {
+        await page.goto(base + "/docs/#getting-started", {
+          waitUntil: "commit",
+        });
+        await page.waitForFunction(
+          () => performance.getEntriesByType("paint").length > 0,
+        );
+        assert.ok(
+          await page.evaluate(
+            () =>
+              performance.getEntriesByType("paint")[0].startTime >=
+              performance.getEntriesByName("resume-parsing")[0].startTime,
+          ),
+          "docs painted while only the sidebar was available",
+        );
+        const guide = page.locator("article:not([hidden])");
+        assert.equal(
+          await guide.getAttribute("id", { timeout: 2000 }),
+          "getting-started",
+        );
+        assert.equal(
+          await page.getAttribute("nav .active", "href"),
+          "#getting-started",
+        );
+        assert.ok((await page.locator("section a").count()) > 0);
+        const heading = await guide.locator("h1").elementHandle();
+        await page.evaluate(() => document.fonts.ready);
+        const top = await heading.evaluate(
+          (h) => h.getBoundingClientRect().top,
+        );
+        release();
+        await page.waitForLoadState("load");
+        await page.evaluate(
+          () =>
+            new Promise((resolve) =>
+              requestAnimationFrame(() => requestAnimationFrame(resolve)),
+            ),
+        );
+        assert.equal(
+          await heading.evaluate((h) => h.getBoundingClientRect().top),
+          top,
+        );
+        assert.ok(await heading.isVisible());
+        assert.equal(await page.evaluate(() => scrollY), 0);
+        if (width < 760) await page.click("#menu");
+        await page.click('nav a[href="#imports"]');
+        await page.waitForSelector("article#imports:not([hidden])");
+        await page.goBack();
+        await page.waitForSelector("article#getting-started:not([hidden])");
+      } finally {
+        release();
+        await context.close();
+      }
+    },
+  );
+
+test(
+  "Home, Playground and Docs share one document and preserve SQL on return",
+  { skip },
+  async () => {
+    const context = await newContext();
+    const page = await context.newPage();
+    const release = hold(context, "/playground/");
+    try {
+      await page.goto(base);
+      const initial = await page.locator("#home").elementHandle();
+      const request = page.waitForRequest(
+        (r) =>
+          r.url() === base + "/playground/" && r.resourceType() === "fetch",
+      );
+      await page.click('nav a[href="/playground/"]');
+      await request;
+      assert.ok(await initial.isVisible());
+      release();
+      await page.waitForSelector("#sandbox #status.ok");
+      assert.equal(await initial.evaluate((el) => el.isConnected), false);
+      const sql = "SELECT name AS draft FROM events";
+      await edit(page, "#editor", sql);
+      await page.click('header a[href="/docs/"]');
+      await page.waitForSelector("#docs article:not([hidden]) h1");
+      await page.goBack();
+      await page.waitForSelector("#sandbox #editor .cm-content");
+      assert.equal(await read(page, "#editor .cm-content"), sql);
+      await page.click("#run");
+      await page.waitForSelector('#results th:has-text("draft")');
+      await page.locator("#editor .cm-content").focus();
+      await page.keyboard.press("ControlOrMeta+z");
+      assert.doesNotMatch(await read(page, "#editor .cm-content"), /draft/);
+      assert.equal(await page.locator("#editor .cm-editor").count(), 1);
+      await page.click("header a.brand");
+      await page.waitForSelector("#home");
+      assert.ok(await initial.isVisible());
+      await page.click('nav a[href="/docs/"]');
+      await page.click('#docs .brand a[href="/"]');
+      await page.waitForSelector("#home");
+      assert.ok(await initial.isVisible());
+      assert.equal(
+        page.workers().filter((worker) => worker.url() === base + "/worker.js")
+          .length,
+        1,
+      );
+    } finally {
+      release();
+      await context.close();
+    }
+  },
+);
+
+test(
+  "Direct docs entry can open the impact playground and return to the guide",
+  { skip },
+  async () => {
+    const context = await newContext();
+    try {
+      const page = await context.newPage();
+      await page.goto(base + "/docs/#checks");
+      const guide = await page.locator("#checks").elementHandle();
+      await page.click('a[href="/playground/?demo=impact"]');
+      await page.waitForSelector("#migration:not([hidden])");
+      await page.goBack();
+      await page.waitForSelector("article#checks:not([hidden])");
+      assert.ok(await guide.isVisible());
+    } finally {
+      await context.close();
+    }
+  },
+);
+
+test(
+  "A slow Playground cannot replace a newer Docs route",
+  { skip },
+  async () => {
+    const context = await newContext();
+    const page = await context.newPage();
+    const release = hold(context, "/playground/");
+    try {
+      await page.goto(base);
+      await page.waitForSelector("#app #home");
+      const pending = page.waitForRequest(
+        (r) =>
+          r.url() === base + "/playground/" && r.resourceType() === "fetch",
+      );
+      await page.click('nav a[href="/playground/"]');
+      await pending;
+      await page.click('nav a[href="/docs/"]');
+      await page.waitForSelector("#app #docs article:not([hidden])");
+      const received = page.waitForResponse(
+        (r) =>
+          r.url() === base + "/playground/" &&
+          r.request().resourceType() === "fetch",
+      );
+      release();
+      await (await received).finished();
+      await page.evaluate(
+        () =>
+          new Promise((resolve) =>
+            requestAnimationFrame(() => requestAnimationFrame(resolve)),
+          ),
+      );
+      assert.equal(page.url(), base + "/docs");
+      assert.ok(await page.locator("#docs").isVisible());
+      assert.equal(
+        await page.getAttribute('link[rel="canonical"]', "href"),
+        "https://clickbox.dev/docs/",
+      );
+      await page.goBack();
+      await page.waitForSelector("#app #sandbox #workspace:not([inert])");
+      assert.equal(await page.title(), "Playground · Clickbox");
+      await page.reload();
+      await page.waitForSelector("#app #sandbox #workspace:not([inert])");
+    } finally {
+      release();
+      await context.close();
+    }
+  },
+);
+
+test(
+  "production pageviews follow visible guides once per page",
+  {
+    skip:
+      skip || !globSync(join(site, "dist/hosted/assets/analytics-*.js")).length,
+  },
+  async () => {
+    const context = await newContext();
+    try {
+      const page = await context.newPage();
+      await page.addInitScript(() => {
+        window.views = [];
+        window.va = (type, data) => {
+          if (type === "pageview") window.views.push(data.path);
+        };
+      });
+      await page.goto(base);
+      await page.waitForFunction(() => window.views.length > 0);
+      await page.click('header a[href="/docs/#getting-started"]');
+      await page.click('nav a[href="#imports"]');
+      await page.waitForSelector("article#imports:not([hidden])");
+      await page.click('#docs .brand a[href="/"]');
+      await page.waitForSelector("#app #home");
+      assert.deepEqual(await page.evaluate(() => window.views), [
+        "/",
+        "/docs/getting-started",
+        "/docs/imports",
+        "/",
+      ]);
+    } finally {
+      await context.close();
     }
   },
 );

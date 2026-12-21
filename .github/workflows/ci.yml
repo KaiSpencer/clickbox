@@ -177,27 +177,18 @@ jobs:
     name: Site
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 20
-    defaults:
-      run:
-        working-directory: site
     steps:
       - *checkout
       - *setup
-      - run: nub install --frozen-lockfile
-        working-directory: .
-      - run: nub run build:tools
-        working-directory: .
+      - *install
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: |
-            ~/.npm
-            ~/.cache/ms-playwright
-          key: site-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('site/package-lock.json') }}
-      - run: npm ci --workspaces=false
-      - run: npm run build:hosted
-      - run: npm test
-      - run: npx playwright install --with-deps --only-shell chromium
-      - run: npm run test:browser
+          path: ~/.cache/ms-playwright
+          key: site-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pnpm-lock.yaml') }}
+      - run: nub run build:site
+      - run: nub run test:site
+      - run: site/node_modules/.bin/playwright install --with-deps --only-shell chromium
+      - run: nub run test:site:browser
 
   benchmarks:
     name: Benchmark E2E examples
