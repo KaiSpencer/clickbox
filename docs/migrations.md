@@ -256,6 +256,10 @@ Finish or set aside pending work first. Each command below previews the SQL. Rev
 | `npx clickbox schema restore` | Applies corrective SQL to return managed objects to the recorded state. |
 | `npx clickbox schema push` | Applies desired SQL directly to a disposable target. This bypasses history and can leave drift. |
 
+Restore puts missing columns back in their recorded positions. Existing rows read the column defaults. Dropped values cannot be recovered. Restore can also reset extra MergeTree settings to server defaults. Review those defaults before confirming. Clickbox still refuses to accept unsupported settings into history.
+
+To replace a drifted materialized view whose live query cannot be replayed locally, pause ingestion and preview `schema restore --preserve-history --allow-destructive`. The recorded query is verified before replacement. Existing destination rows are preserved.
+
 If a table was renamed outside Clickbox, restore the original name before generating the rename. Accepting a schema cannot prove the previous identity.
 
 `schema accept` can record an integer widening that was made directly on the server, once every stored part holds the new type. While that rewrite is still running, or after it failed, `accept` stops and asks you to wait and inspect `system.mutations`. `restore` and `push` never change a column's type. Use a migration for that.

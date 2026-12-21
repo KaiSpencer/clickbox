@@ -11,6 +11,7 @@ import {
   hash,
   inspectSchema,
   reconstruct,
+  type Snapshot,
 } from "./schema.ts";
 import { load, projectId, createMigration } from "./source.ts";
 import { MigrationJournal, targetIdentity } from "./journal.ts";
@@ -26,6 +27,71 @@ import {
   nameFaults,
   type Options,
 } from "./generate.ts";
+import { editorTokens } from "./model.ts";
+
+// Only undo additional live settings. Keep the recorded index granularity
+// and every other storage clause in the independently replayed definition.
+const restorationBase = Effect.fn("Schema.restorationBase")(function* (
+  current: Snapshot,
+  desired: Snapshot,
+  restore: boolean,
+) {
+  const resets: { target: string; sql: string }[] = [];
+  const base: Snapshot[number][] = [];
+  for (const table of current) {
+    const recorded = desired.find((t) => t.name === table.name);
+    if (
+      !recorded ||
+      recorded.sql === table.sql ||
+      !table.engine.endsWith("MergeTree")
+    ) {
+      base.push(table);
+      continue;
+    }
+    const tokens = (yield* editorTokens(table.sql)).filter(
+      (t) => t.text !== ";",
+    );
+    const start = tokens.findLastIndex(
+      (t) => t.word && t.text.toUpperCase() === "SETTINGS",
+    );
+    if (
+      start < 0 ||
+      tokens[start + 1]?.text !== "index_granularity" ||
+      tokens[start + 4]?.text !== ","
+    ) {
+      base.push(table);
+      continue;
+    }
+    if (!restore)
+      return yield* fault(
+        table.name,
+        "Unsupported table settings in migration history. Restore the recorded settings first.",
+      );
+    const extra = tokens.slice(start + 4);
+    for (let i = 0; i < extra.length; i += 4) {
+      const key = extra[i + 1]?.text;
+      if (
+        extra[i]?.text !== "," ||
+        !key ||
+        !/^[a-z_]\w*$/i.test(key) ||
+        key === "index_granularity" ||
+        extra[i + 2]?.text !== "=" ||
+        !extra[i + 3] ||
+        !/^[a-z_]\w*$/i.test(table.name)
+      )
+        return yield* fault(table.name, "Cannot safely reset table settings.");
+      resets.push({
+        target: table.name,
+        sql: "ALTER TABLE " + table.name + " RESET SETTING " + key + ";",
+      });
+    }
+    base.push({
+      ...table,
+      sql: Buffer.from(table.sql).toString("utf8", 0, extra[0]!.begin) + ";",
+    });
+  }
+  return { base, resets };
+});
 
 export const reconcile = Effect.fn("Schema.reconcile")(function* (
   root: string,
@@ -143,11 +209,45 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
         );
   }
   const current = accept ? expected : actual;
-  const live = [...current].sort(
-    (a, b) =>
-      Number(a.engine === "MaterializedView") -
-      Number(b.engine === "MaterializedView"),
+  const { base: normalized, resets } = yield* restorationBase(
+    actual,
+    accept ? expected : desired,
+    !accept && !push,
   );
+  // A replaced view is dropped before any edits. Verify from the state
+  // immediately after that drop, without executing the old query locally.
+  const replaced = new Set(
+    current
+      .filter(
+        (t) =>
+          !accept &&
+          !push &&
+          t.engine === "MaterializedView" &&
+          desired.some(
+            (d) =>
+              d.name === t.name && d.engine === t.engine && d.sql !== t.sql,
+          ),
+      )
+      .map((t) => t.name),
+  );
+  // Dropping a view with its own inner table would also drop its data.
+  // Check the TO clause without interpreting the live SELECT.
+  for (const view of current) {
+    if (!replaced.has(view.name)) continue;
+    const tokens = yield* editorTokens(view.sql);
+    if (!tokens[4]?.word || tokens[4].text.toUpperCase() !== "TO")
+      return yield* fault(
+        view.name,
+        "Refusing to replace a materialized view without an explicit TO table.",
+      );
+  }
+  const live = (accept ? current : normalized)
+    .filter((t) => !replaced.has(t.name))
+    .sort(
+      (a, b) =>
+        Number(a.engine === "MaterializedView") -
+        Number(b.engine === "MaterializedView"),
+    );
   // Faults in a live definition name the object, not the temporary file.
   const named = nameFaults(
     "live.sql",
@@ -155,7 +255,7 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
   );
   const base = accept
     ? steps
-    : current.length
+    : live.length
       ? yield* named(
           Effect.scoped(
             parseChanges(
@@ -165,15 +265,31 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
           ),
         )
       : [];
-  const result = yield* named(
+  const verified = yield* named(
     verifiedChanges(
       base,
-      current,
+      accept ? current : normalized,
       desired,
       { ...options, preview: true },
       root,
+      replaced,
     ),
   );
+  const result = {
+    ...verified,
+    changes: [
+      ...verified.changes,
+      ...resets.map((reset) => ({
+        ...reset,
+        kind: "resetSetting",
+        compatibility: "behavioral",
+        dataImpact: "none",
+        approval: true,
+        before: actual.find((t) => t.name === reset.target)?.sql,
+        after: desired.find((t) => t.name === reset.target)?.sql,
+      })),
+    ],
+  };
   if (result.rewrite) {
     if (!accept)
       return yield* fault(
@@ -199,6 +315,12 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
       yield* Effect.scoped(parseChanges(result.sql)),
       actual,
     );
+  for (const reset of resets) {
+    result.sql.push(reset.sql);
+    result.risks.push(
+      reset.target + ": resetting a table setting restores the server default.",
+    );
+  }
   const identity = yield* deploymentIdentity(id, actual);
   const token = hash([
     action,
