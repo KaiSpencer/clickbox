@@ -1655,6 +1655,7 @@ test("docs switch clients, copy the visible panel and show inferred types", asyn
       });
     });
     await page.goto(base + "/docs/");
+    await page.locator("#code-hint").waitFor({ state: "attached" });
     const sample = page.locator(".sample:visible");
     const tip = page.locator("#code-hint");
     await sample
@@ -1675,7 +1676,9 @@ test("docs switch clients, copy the visible panel and show inferred types", asyn
       await code.textContent(),
     );
     await page.goto(base + "/docs/#inserts");
+    await page.locator("#inserts").waitFor();
     await page.reload();
+    await tip.waitFor({ state: "attached" });
     const inserts = page.locator("#inserts");
     assert.equal(
       await inserts.locator('[data-api="Effect"]:visible').count(),
@@ -1703,6 +1706,7 @@ test("docs expose hints on touch screens and keep long types scrollable", async 
   try {
     const page = await context.newPage();
     await page.goto(base + "/docs/");
+    await page.locator("#code-hint").waitFor({ state: "attached" });
     const sample = page.locator(".sample:visible");
     await sample.locator('[data-client="Effect"]').tap();
     const code = sample.locator('pre[data-api="Effect"]');
