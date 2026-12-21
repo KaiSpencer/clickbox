@@ -12,7 +12,7 @@ import {
   differences,
 } from "./schema.ts";
 import { classify } from "./model.ts";
-import { validateDeployment } from "./validate.ts";
+import { validateDeployment, viewDefiner } from "./validate.ts";
 import { approval } from "./generate.ts";
 import { load, projectId, type MigrationSteps } from "./source.ts";
 import { MigrationJournal, targetIdentity } from "./journal.ts";
@@ -349,6 +349,24 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
   pending: MigrationSteps,
   project?: string,
 ) {
+  for (const step of pending) {
+    if (step.kind !== "view") continue;
+    const user = viewDefiner(yield* parseSql(step.sql));
+    if (!user) continue;
+    const db = yield* Database;
+    const missing = fault(
+      step.path,
+      "Cannot verify materialized view DEFINER " +
+        user +
+        ". Check the target account and system.users visibility before deploying.",
+    );
+    if (
+      !(yield* db
+        .rows("SELECT 1 FROM system.users WHERE name = {user:String}", { user })
+        .pipe(Effect.mapError(() => missing))).length
+    )
+      return yield* missing;
+  }
   const applied = steps.slice(0, steps.length - pending.length);
   const risky = pending.filter((s) => classify(s).approval);
   if (
