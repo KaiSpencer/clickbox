@@ -19,10 +19,26 @@ WHERE workspace_id = {workspaceId:UInt64}
 
 and a caller
 
-```ts
+```ts Promise
 import events from "./events.sql";
 
 const rows = await events.run(client, { workspaceId: 42n });
+const label = rows[0]?.label;
+```
+
+```ts Effect
+import { ClickHouse } from "clickbox/effect";
+import { Effect } from "effect";
+import events from "./events.sql";
+
+const program = Effect.gen(function* () {
+  const db = yield* ClickHouse;
+  return yield* db.query(events, { workspaceId: 42n });
+});
+
+const rows = await Effect.runPromise(
+  program.pipe(Effect.provide(ClickHouse.layer(client))),
+);
 const label = rows[0]?.label;
 ```
 

@@ -16,10 +16,25 @@ INSERT INTO events (id, workspace_id, name)
 SELECT {id:UInt64}, {workspaceId:UInt64}, {name:String}
 ```
 
-```ts
+```ts Promise
 import insertEvent from "./commands/insert-event.sql";
 
 await insertEvent.execute(client, { id: 8n, workspaceId: 7n, name: "sent" });
+```
+
+```ts Effect
+import { ClickHouse } from "clickbox/effect";
+import { Effect } from "effect";
+import insertEvent from "./commands/insert-event.sql";
+
+const program = Effect.gen(function* () {
+  const db = yield* ClickHouse;
+  return yield* db.execute(insertEvent, { id: 8n, workspaceId: 7n, name: "sent" });
+});
+
+await Effect.runPromise(
+  program.pipe(Effect.provide(ClickHouse.layer(client))),
+);
 ```
 
 With Effect, use `yield* db.execute(insertEvent, event)`. Leave out `name` and TypeScript flags the call. Declare `{id:String}` for a `UInt64` column and the analyzer rejects the file.
@@ -40,7 +55,7 @@ INSERT INTO events (id, workspace_id, name)
 FORMAT RowBinaryWithNamesAndTypes
 ```
 
-```ts
+```ts Promise
 import insertEvents, { type Row } from "./commands/insert-events.sql";
 
 const rows = [
@@ -49,6 +64,26 @@ const rows = [
 ] satisfies readonly Row[];
 
 await insertEvents.insert(client, rows);
+```
+
+```ts Effect
+import { ClickHouse } from "clickbox/effect";
+import { Effect } from "effect";
+import insertEvents, { type Row } from "./commands/insert-events.sql";
+
+const rows = [
+  { id: 9007199254740993n, workspace_id: 42n, name: "opened" },
+  { id: 9007199254740994n, workspace_id: 42n, name: "clicked" },
+] satisfies readonly Row[];
+
+const program = Effect.gen(function* () {
+  const db = yield* ClickHouse;
+  return yield* db.insert(insertEvents, rows);
+});
+
+await Effect.runPromise(
+  program.pipe(Effect.provide(ClickHouse.layer(client))),
+);
 ```
 
 With Effect, use `yield* db.insert(insertEvents, rows)`. Both APIs take a readonly array. The Promise API accepts an `AbortSignal` as an optional third argument, and Effect forwards interruption to the same implementation.

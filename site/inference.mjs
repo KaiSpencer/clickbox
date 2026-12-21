@@ -19,7 +19,7 @@ const twoslash = createTwoslasher({
   handbookOptions: { noErrorValidation: true },
 });
 // Resolve the static client examples against the workspace's actual client and service.
-const workspaceTwoslash = createTwoslasher({
+export const workspaceTwoslash = createTwoslasher({
   vfsRoot: resolve("../e2e"),
   compilerOptions: {
     target: ts.ScriptTarget.ESNext,
@@ -60,6 +60,7 @@ export async function mapper() {
       rpc.dispose();
       proc.kill();
     },
+    transform: (content) => send("transform", { content }),
     async infer(sql, code, { workspace = false } = {}) {
       const { text, diagnostics } = await send("transform", { content: sql });
       if (diagnostics?.length) return { error: diagnostics[0].messageText };
