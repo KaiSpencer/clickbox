@@ -2,7 +2,8 @@ import { readFileSync } from "node:fs";
 
 // Each page is one Markdown file in docs/, the same text GitHub readers see.
 // Contributor notes live in docs/contributing/ and never reach the site.
-const guides = [
+type Guide = [id: string, title: string, icon: string, group?: string | null];
+const guides: Guide[] = [
   ["getting-started", "Quickstart", "zap", null],
   ["imports", "Typed SQL imports", "file-code", "Guides"],
   ["clients", "Promise & Effect", "plug"],
@@ -22,9 +23,10 @@ const guides = [
 const internal =
   /\b(?:nub|nubx|vitest|POC)\b|this checkout|repository root|build:tools|pack:packages/;
 
-export const pages = [
+type Page = [...Guide, markdown?: string];
+export const pages: Page[] = [
   ["overview", "Overview", "box", "Start here"],
-  ...guides.map(([id, title, symbol, group = null]) => {
+  ...guides.map(([id, title, symbol, group = null]): Page => {
     const markdown = readFileSync("../docs/" + id + ".md", "utf8");
     let fence = false;
     for (const [index, line] of markdown.split("\n").entries()) {

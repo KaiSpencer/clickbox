@@ -2,3 +2,9 @@ packages:
   - "packages/*"
   - e2e
   - editors/vscode
+  - site
+
+# Vercel's Linux x64 builder uses pnpm with the same lockfile.
+onlyBuiltDependencies:
+  - "@clickhouse/wasm-parser@https://codeload.github.com/ClickHouse/clickhouse-parser/tar.gz/f2d427c8ae285cf1607827f0c6a9bfc8333efdb9"
+  - esbuild

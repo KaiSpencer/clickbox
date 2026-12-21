@@ -1,4 +1,4 @@
-import { binary, parserBinary } from "./dist/worker-input.js";
+import { binary, parserBinary } from "virtual:clickbox-inputs";
 
 export const runtimeFiles = ["/engine/" + binary, "/engine/" + parserBinary];
 const cacheName = "clickbox-playground-v1";
@@ -13,7 +13,7 @@ async function storage() {
   }
 }
 
-async function save(cache, url, response) {
+async function save(cache: Cache, url: string, response: Response) {
   try {
     await cache.put(url, response);
     for (const key of await cache.keys()) {
@@ -25,7 +25,7 @@ async function save(cache, url, response) {
   }
 }
 
-export async function runtimeFile(url, preload = false) {
+export async function runtimeFile(url: string, preload = false) {
   const cache = await storage();
   const hit = await cache?.match(url).catch(() => null);
   if (hit) return hit;
@@ -47,7 +47,7 @@ export async function runtimeFile(url, preload = false) {
   return response;
 }
 
-export async function discardRuntimeFile(url) {
+export async function discardRuntimeFile(url: string) {
   const cache = await storage();
   await cache?.delete(url).catch(() => {});
 }
