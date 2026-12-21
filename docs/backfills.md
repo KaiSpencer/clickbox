@@ -36,7 +36,7 @@ SELECT arraySort(groupArray(id)) = [1,2,3] AS ok FROM copies
 WHERE id >= {from:UInt64} AND id < {to:UInt64}
 ```
 
-Each batch is one statement. The CLI waits up to an hour without a response and keeps the connection active with progress headers, so a slow batch is not cut off at the client's usual 30 seconds. Override this with `?request_timeout=<ms>` in `CLICKBOX_URL`. See [long-running statements](migrations.md#long-running-statements). A batch whose response is lost stays uncertain and blocks the job.
+Each batch is one statement. The CLI waits up to an hour without a response and keeps the connection active with progress headers, so a slow batch is not cut off at the client's usual 30 seconds. Override this with `?request_timeout=<ms>` in `CLICKBOX_URL`. See [long-running statements](migrations.md#long-running-statements). A batch whose response is lost stays uncertain and blocks the job. A batch that ClickHouse rejects because the account lacks a grant on the destination wrote nothing. ClickBox records it as failed and names the missing grant. Grant it and run the backfill again to retry that batch.
 
 `npx clickbox backfill pause totals` requests a stop between batches. An idle job also honors the request until you explicitly resume it. Resume skips acknowledged batches and retries failed verification without reinserting. Changed job inputs, table identities or ambiguous writes block replay. Inspect those manually. Never delete progress to force a retry.
 
