@@ -95,7 +95,7 @@ it("runs the site job only when the diff touches what the site reads", ({
     commit();
     return touchesSite("HEAD^", cwd);
   };
-  expect(change("docs/releasing.md")).toBe(false);
+  expect(change("docs/contributing/releasing.md")).toBe(false);
   expect(change("docs/assets/logo.svg")).toBe(false);
   expect(change("editors/vscode/src/extension.ts")).toBe(false);
   expect(change(".github/workflows/release.yml")).toBe(false);
@@ -107,7 +107,7 @@ it("runs the site job only when the diff touches what the site reads", ({
   expect(change("scripts/build-tools.mjs")).toBe(true);
   expect(change("e2e/queries/get_events.sql")).toBe(true);
   expect(change("tsconfig.json")).toBe(true);
-  expect(change("docs/testing.md")).toBe(true);
+  expect(change("docs/clients.md")).toBe(true);
   expect(change("docs/getting-started.md")).toBe(true);
   expect(change("package.json")).toBe(true);
   expect(change("pnpm-lock.yaml")).toBe(true);
@@ -115,7 +115,7 @@ it("runs the site job only when the diff touches what the site reads", ({
   expect(change("scripts/release-diff.mjs")).toBe(true);
   // Directory entries do not match lookalike names.
   expect(change("sitemap.xml")).toBe(false);
-  expect(change("docs/testing.md.bak")).toBe(false);
+  expect(change("docs/clients.md.bak")).toBe(false);
   // Renaming a file out of a site path still counts.
   git("mv", "site/playground.js", "playground.js");
   commit();

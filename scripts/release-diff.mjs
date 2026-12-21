@@ -86,13 +86,6 @@ const sitePaths = [
   // language server use e2e/tsconfig.json, which extends the root one.
   "e2e/",
   "tsconfig.json",
-  // guides.mjs builds the docs pages from these guides.
-  "docs/getting-started.md",
-  "docs/editor.md",
-  "docs/types.md",
-  "docs/testing.md",
-  "docs/migrations.md",
-  "docs/backfills.md",
   // The workspace install provides the parser package and licenses.
   "package.json",
   "pnpm-lock.yaml",
@@ -108,10 +101,13 @@ export function touchesSite(base, cwd = process.cwd()) {
     ["diff", "--name-only", "--no-renames", "-z", base, "HEAD", "--"],
     { cwd, encoding: "utf8" },
   ).split("\0");
-  return files.some((file) =>
-    sitePaths.some((path) =>
-      path.endsWith("/") ? file.startsWith(path) : file === path,
-    ),
+  // The site reads top-level guides, excluding contributor notes.
+  return files.some(
+    (file) =>
+      /^docs\/[^/]+\.md$/.test(file) ||
+      sitePaths.some((path) =>
+        path.endsWith("/") ? file.startsWith(path) : file === path,
+      ),
   );
 }
 
