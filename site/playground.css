@@ -1095,66 +1095,141 @@
     }
   }
 
-  /* Chapter 02: schema impact preview. */
-  #guide {
-    margin-bottom: 20px;
+  /* Chapter 02: schema impact preview. The walkthrough and the full editor
+     share the files, and each hides the other's controls. */
+  #migration[data-mode="guide"]
+    :is(
+      .toolbar,
+      #file,
+      #fileState,
+      #runBar,
+      #runResult,
+      #preview,
+      #fidelity,
+      #changed,
+      #applied
+    ),
+  #migration[data-mode="explore"] :is(#guide, #guidePanel, #fileName) {
+    display: none;
+  }
+  .introBar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px 20px;
+    margin: 20px 0;
+  }
+  .introBar .intro {
+    margin: 0;
+  }
+  #modeToggle {
+    font-size: 14px;
+  }
+  #migration #guide {
+    margin: 0 0 20px;
   }
   #guide ol {
     display: grid;
     grid-template-columns: repeat(4, minmax(0, 1fr));
-    gap: 8px;
     list-style: none;
     margin: 0;
-    padding: 14px 18px 0;
+    padding: 14px 18px;
+    border-bottom: 1px solid var(--line);
+    color: var(--muted);
+    font-size: 13px;
   }
-  #guide [data-step] {
-    width: 100%;
-    height: 100%;
-    min-height: 44px;
-    align-items: start;
-    text-align: left;
-    gap: 10px;
-    padding: 10px 12px;
-    font-weight: 620;
+  #guide li {
+    display: flex;
+    align-items: center;
+    gap: 8px;
   }
-  #guide [data-step] i {
+  #guide i {
     font: 12px/1 Plex;
     background: var(--soft);
     border-radius: 50%;
     padding: 6px 8px;
-    flex-shrink: 0;
   }
-  #guide [data-step][aria-pressed="true"] {
-    background: #fff7cb;
-    border-color: #ecd97c;
+  #guide li:is(.done, [aria-current]) {
+    color: #20201b;
   }
-  #guide [data-step][aria-pressed="true"] i {
+  #guide [aria-current] {
+    font-weight: 620;
+  }
+  #guide [aria-current] i {
     background: var(--gold);
   }
-  #guide [data-step] small {
-    display: block;
-    margin-top: 2px;
-  }
-  #guide small code,
-  #migration .caption code {
-    font: 12px Plex;
+  #guide .done i {
+    background: #cfe8d2;
   }
   .guideBar {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
-    gap: 10px 14px;
-    padding: 14px 18px 16px;
+    gap: 12px 20px;
+    padding: 16px 18px;
   }
   #guideNote {
     flex: 1 1 320px;
-    color: #55554a;
+    font-size: 15px;
   }
-  /* The impact sits beside the editor until the layout stacks. */
-  #guideDetails {
-    display: none;
+  #fileName {
+    min-width: 0;
+    overflow-wrap: anywhere;
   }
-  #runSlow svg,
+  .cm-changed {
+    background: #594f2e;
+    box-shadow: inset 3px 0 var(--gold);
+  }
+  #migration #guidePanel {
+    margin-top: 0;
+    padding-bottom: 14px;
+  }
+  #guidePanel.stale {
+    opacity: 0.45;
+  }
+  #guidePanel ul {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+  }
+  #guidePanel li {
+    padding: 10px 18px;
+  }
+  #guidePanel li + li {
+    border-top: 1px solid #ecece5;
+  }
+  #guidePanel li p:first-child {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 4px 10px;
+  }
+  #guidePanel code {
+    font: 12.5px Plex;
+    overflow-wrap: anywhere;
+  }
+  #guidePanel .why {
+    margin-top: 3px;
+    color: var(--muted);
+    font-size: 13px;
+    overflow-wrap: anywhere;
+  }
+  #guidePanel > p {
+    padding: 12px 18px 0;
+    font-size: 14px;
+  }
+  #guidePanel > pre {
+    margin: 16px 18px 4px;
+    border-radius: 9px;
+    background: #20221f;
+    color: #f5f4ea;
+    padding: 14px 16px;
+  }
+  #migration .caption code {
+    font: 12px Plex;
+  }
   #runFile svg,
   #apply svg {
     color: inherit;
@@ -1657,20 +1732,21 @@
     .impact {
       grid-template-columns: minmax(0, 1fr);
     }
-    #guideDetails:not([hidden]) {
-      display: flex;
-    }
-    #guide ol {
-      grid-template-columns: repeat(2, minmax(0, 1fr));
+    /* Keep the outcome next to the button that caused it. */
+    #guidePanel {
+      order: -1;
     }
   }
   @media (max-width: 600px) {
+    /* Only the current step needs its name on a phone. */
     #guide ol {
-      grid-template-columns: minmax(0, 1fr);
+      display: flex;
+      gap: 8px;
       padding-inline: 12px;
     }
-    #guide h2 small {
-      display: none;
+    #guide li:not([aria-current]) {
+      font-size: 0;
+      gap: 0;
     }
     .guideBar,
     #preview [role="tabpanel"] {

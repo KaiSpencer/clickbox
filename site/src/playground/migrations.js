@@ -21,7 +21,14 @@ export function migrations({
     fileView,
     callerView,
     showUnchanged = false,
-    guideStep;
+    // The walkthrough drives read-only files with one button. Exploring opens
+    // the pickers, editors and tabs.
+    mode = "guide",
+    // Walkthrough position: -1 before it starts, then 0 to 3, and 4 once applied.
+    step = -1,
+    sandbox;
+  // Edits made while exploring, kept during a visit to the walkthrough.
+  let own = new Map();
   const edits = new Map();
   const expanded = new Set();
   const text = (path) => (edits.has(path) ? edits.get(path) : saved[path]);
@@ -101,20 +108,31 @@ export function migrations({
     if (value === saved[path]) edits.delete(path);
     else edits.set(path, value);
     if (path.startsWith("schema/")) choice = {};
-    guideStep = undefined;
-    markGuide();
     fileOptions();
     schedule();
   }
   function openFile(path, focus) {
     openPath = path;
     fileOptions();
+    $("fileName").textContent = path;
+    const view = (file) => {
+      if (mode !== "guide") return {};
+      const before = (saved[file] ?? "").split("\n");
+      return {
+        readOnly: true,
+        changed: text(file)
+          .split("\n")
+          .flatMap((line, i) => (line === before[i] ? [] : i + 1)),
+      };
+    };
+    const label = mode === "guide" ? "" : "Edit ";
     fileView?.destroy();
     fileView = createSqlEditor(
       $("fileEditor"),
       text(path),
       () => setText(path, fileView.state.doc.toString()),
-      "Edit " + path,
+      label + path,
+      view(path),
     );
     callerView?.destroy();
     callerView = undefined;
@@ -126,8 +144,8 @@ export function migrations({
         $("callerEditor"),
         text(caller),
         () => setText(caller, callerView.state.doc.toString()),
-        "Edit " + caller,
-        { plain: true },
+        label + caller,
+        { plain: true, ...view(caller) },
       );
     }
     $("runResult").hidden = true;
@@ -175,7 +193,7 @@ export function migrations({
     }
     renderApply();
     renderRunBar();
-    markGuide();
+    renderGuide();
   }
   function render() {
     renderState();
@@ -659,7 +677,7 @@ export function migrations({
         (result.plan.sql.length === 1 ? "this statement" : "these statements") +
         " against the sandbox rows.";
   }
-  $("apply").onclick = async () => {
+  async function applyPlan() {
     if (applyBlocker()) return;
     const request = { ...resultRequest, action: "apply", sql: result.plan.sql };
     phase = "loading";
@@ -673,7 +691,10 @@ export function migrations({
       return;
     }
     const { applied, tables: next, ...rest } = response;
-    for (const [path, value] of edits) saved[path] = value;
+    for (const [path, value] of edits) {
+      saved[path] = value;
+      own.delete(path);
+    }
     edits.clear();
     choice = {};
     const tables = next;
@@ -689,6 +710,8 @@ export function migrations({
     const name =
       target?.[1] ?? /^CREATE TABLE (\w+)/.exec(applied[0] ?? "")?.[1];
     if (name && tables.has(name)) {
+      if (mode === "guide")
+        sandbox = { name, column: target?.[2], ...tables.get(name) };
       const t = tables.get(name);
       $("changedTitle").textContent = name + " in the sandbox";
       $("changed").hidden = false;
@@ -700,6 +723,10 @@ export function migrations({
         target?.[2],
       );
     }
+    if (mode === "guide") {
+      step = 4;
+      openPath = "schema/spans.sql";
+    }
     show(rest, { action: "impact", files: {} });
     fileOptions();
     openFile(openPath);
@@ -708,10 +735,10 @@ export function migrations({
       applied.length +
       (applied.length === 1 ? " statement" : " statements") +
       " to the sandbox.";
-    guideStep = guideStep === "review" ? "applied" : undefined;
     showAvailable();
-    markGuide();
-  };
+    renderGuide();
+  }
+  $("apply").onclick = applyPlan;
   function renderFileDiagnostics() {
     const current = phase !== "loading" && result;
     const list = $("fileDiagnostics");
@@ -860,140 +887,240 @@ export function migrations({
     renderFileDiagnostics();
     renderRunBar();
   }
-  // The guided example edits text through the shared scenarios.
-  const steps = [...$("guide").querySelectorAll("[data-step]")];
-  function markGuide() {
-    const index = steps.findIndex(
-      (b) =>
-        b.dataset.step === (guideStep === "applied" ? "review" : guideStep),
-    );
-    steps.forEach((b, i) =>
-      b.setAttribute("aria-pressed", String(i === index)),
-    );
-    $("runSlow").hidden =
-      guideStep !== "applied" ||
-      !exists("queries/observability/slow-traces.sql");
-    const [note, next] = guide();
-    $("guideNote").textContent = note;
-    $("guideNext").hidden = !next;
-    $("guideNext").textContent = next ?? "";
-    $("guideDetails").hidden = !guideStep || guideStep === "applied";
-  }
-  // What the analysis of each step shows, and the action that follows it.
-  function guide() {
-    if (guideStep === "applied")
-      return [
-        "Applied. Run slow-traces to read the widened column from the sandbox.",
-      ];
-    if (steps[0].disabled)
-      return ["The sandbox has changed since this example. Reset to run it."];
-    if (!guideStep)
-      return [
-        "Change one column and see everything it affects, before anything runs.",
-        "Start: widen the column",
-      ];
-    if (phase === "loading") return ["Checking every saved file…"];
-    if (phase === "error") return ["The analysis failed. See Impact for why."];
-    return {
-      "widen-duration": [
-        "Two things break. record-span.sql still binds a UInt32, and import-spans.ts still passes a number where a bigint is needed.",
-        "Next: repair the insert",
-      ],
-      "repair-binding": [
-        "record-span.sql matches the column again. Now TypeScript also flags its caller, record-span.ts, which passes a number.",
-        "Next: repair the callers",
-      ],
-      "repair-callers": [
-        "Nothing is broken. Every saved query, insert and caller matches the wider column.",
-        "Next: review the migration",
-      ],
-      review: [
-        "This is the migration the CLI generates. It can rewrite stored data, so the CLI asks for approval. Apply it to the sandbox to finish.",
-      ],
-    }[guideStep];
-  }
+  const available = (id) => {
+    try {
+      return !!applyScenario(saved, id);
+    } catch {
+      return false;
+    }
+  };
   // An applied change removes the text that some examples edit.
   function showAvailable() {
-    const available = (id) => {
-      try {
-        return !!applyScenario(saved, id);
-      } catch {
-        return false;
-      }
-    };
     for (const option of $("scenario").options)
       if (option.value) option.disabled = !available(option.value);
-    for (const b of steps)
-      b.disabled = !available(
-        b.dataset.step === "review" ? "repair-callers" : b.dataset.step,
-      );
   }
-  const opens = {
-    "widen-duration": "schema/spans.sql",
-    "repair-binding": "commands/record-span.sql",
-    "repair-callers": "commands/record-span.sql",
-  };
-  function useScenario(id) {
+  function useScenario(id, path) {
     const next = applyScenario(saved, id);
     edits.clear();
-    for (const [path, value] of Object.entries(next))
-      if (value !== saved[path]) edits.set(path, value);
+    for (const [file, value] of Object.entries(next))
+      if (value !== saved[file]) edits.set(file, value);
     choice = {};
-    const first = [...edits.keys()].find((p) => p.endsWith(".sql")) ?? openPath;
-    openFile(opens[id] ?? first);
+    openFile(path ?? [...edits.keys()].find((p) => p.endsWith(".sql")));
     schedule(0);
   }
-  for (const b of steps)
-    b.onclick = () => {
-      const id = b.dataset.step;
-      if (id === "review") {
-        // Review the finished example, even when its repairs were skipped.
-        if (guideStep !== "repair-callers" && guideStep !== "review")
-          useScenario("repair-callers");
-        guideStep = "review";
-        markGuide();
-        selectTab(1);
-        $("preview").scrollIntoView({ block: "nearest" });
-        return;
-      }
-      useScenario(id);
-      guideStep = id;
-      markGuide();
-      selectTab(0);
-    };
-  $("guideNext").onclick = () => {
-    const at = steps.findIndex((b) => b.dataset.step === guideStep);
-    steps[at + 1].click();
-    // The last step hides this button. Keep focus in the guide.
-    if ($("guideNext").hidden && at === 2) steps[3].focus();
+
+  // The walkthrough. Each step edits files through a shared scenario. The
+  // panel lists what the worker reports. Browser tests check the notes.
+  const guided = [
+    {
+      scenario: "widen-duration",
+      file: "schema/spans.sql",
+      next: "Widen the column",
+      note: "duration_ms is now a UInt64, so TypeScript sees a bigint. An insert and a caller still use the old type.",
+    },
+    {
+      scenario: "repair-binding",
+      file: "commands/record-span.sql",
+      next: "Repair the insert",
+      note: "The insert now sends a UInt64. Both callers still pass a number, and TypeScript says so.",
+    },
+    {
+      scenario: "repair-callers",
+      file: "commands/record-span.sql",
+      next: "Repair the callers",
+      note: "Both callers now pass a bigint. Every saved file checks against the new column.",
+    },
+    {
+      scenario: "repair-callers",
+      file: "schema/spans.sql",
+      next: "See the migration",
+      note: "Clickbox wrote this migration from your schema edit.",
+    },
+  ];
+  const progress = [...$("guide").querySelectorAll("li")];
+  function renderGuide() {
+    if (mode !== "guide") return;
+    const loading = phase === "loading";
+    const blocked = step < 4 && !available("widen-duration");
+    progress.forEach((item, i) => {
+      item.classList.toggle("done", i < step);
+      if (i === step) item.setAttribute("aria-current", "step");
+      else item.removeAttribute("aria-current");
+    });
+    $("guideNote").textContent = blocked
+      ? "You already changed this column in the sandbox. Reset to run the walkthrough."
+      : loading
+        ? "Checking every saved file…"
+        : phase === "error"
+          ? "The analysis failed. " +
+            (result.diagnostics?.[0]?.message ?? result.error)
+          : step === 4
+            ? "Done. The sandbox rows now read as UInt64, and every saved file still checks."
+            : (guided[step]?.note ??
+              "This table stores durations as UInt32. Widen the column to see what depends on it.");
+    $("guideNext").hidden = blocked;
+    $("guideNext").disabled = loading;
+    $("guideNext").textContent =
+      phase === "error"
+        ? "Try again"
+        : step === 4
+          ? "Try your own change"
+          : step === 3
+            ? "Apply to the sandbox"
+            : guided[step + 1].next;
+    $("guidePanel").classList.toggle("stale", loading);
+    if (!loading) renderGuidePanel();
+  }
+  const heading = (value) => node("h2", "", value);
+  function renderGuidePanel() {
+    const panel = $("guidePanel");
+    if (phase === "error") return panel.replaceChildren();
+    if (step === 4 && sandbox) {
+      const rows = node("div", "scroll");
+      rows.id = "guideRows";
+      panel.replaceChildren(heading(sandbox.name + " in the sandbox"), rows);
+      return grid(
+        "guideRows",
+        sandbox.data,
+        sandbox.columns.map((c) => c[0]),
+        new Map(sandbox.columns),
+        sandbox.column,
+      );
+    }
+    if (step === 3) {
+      const { sql, risks, changes } = result.plan;
+      const needs = [...new Set(changes.flatMap(flags))];
+      return panel.replaceChildren(
+        heading("Generated migration"),
+        node("pre", "sql", sql.join("\n")),
+        ...risks.map((risk) => node("p", "", risk)),
+        needs.length
+          ? node(
+              "p",
+              "",
+              "To deploy it, the CLI needs ",
+              ...needs.flatMap((flag, i) => [i ? " and " : "", code(flag)]),
+              ".",
+            )
+          : "",
+      );
+    }
+    const items = affected();
+    panel.replaceChildren(
+      heading(items.length ? "What this affects" : "Nothing affected yet"),
+      items.length
+        ? node(
+            "ul",
+            "",
+            ...items.map(({ file, status, label = status, detail }) =>
+              node(
+                "li",
+                "",
+                node(
+                  "p",
+                  "",
+                  code(file),
+                  node("span", "status " + status, label),
+                ),
+                node("p", "why", detail),
+              ),
+            ),
+          )
+        : node(
+            "p",
+            "",
+            result.impact.contracts.length +
+              " saved queries and inserts match the current schema.",
+          ),
+    );
+  }
+  // One line per affected file, with errors first.
+  function affected() {
+    const typed = (side) => [...(side?.params ?? []), ...(side?.row ?? [])];
+    const files = result.impact.contracts
+      .filter((c) => c.status !== "unchanged")
+      .map(({ file, status, before, after }) => {
+        const old = new Map(typed(before).map((f) => [f.name, f]));
+        return {
+          file,
+          status,
+          detail:
+            after?.error?.message ??
+            typed(after)
+              .filter((f) => old.has(f.name) && old.get(f.name).sql !== f.sql)
+              .map((f) => f.name + ": " + old.get(f.name).ts + " → " + f.ts)
+              .join(", "),
+        };
+      });
+    const callers = Object.entries(result.callers ?? {})
+      .filter(([, caller]) => caller.diagnostics?.length)
+      .map(([file, caller]) => ({
+        file,
+        status: "broken",
+        label: "type error",
+        detail: caller.diagnostics[0].text,
+      }));
+    const all = [...files, ...callers];
+    const bad = (item) => ["broken", "invalid"].includes(item.status);
+    return [...all.filter(bad), ...all.filter((item) => !bad(item))];
+  }
+  function showStep() {
+    const current = guided[step];
+    if (current && available(current.scenario))
+      return useScenario(current.scenario, current.file);
+    if (current) step = -1;
+    choice = {};
+    openFile("schema/spans.sql");
+  }
+  $("guideNext").onclick = async () => {
+    if (phase === "error") return schedule(0);
+    if (step === 4) return setMode("explore");
+    if (step === 3) {
+      await applyPlan();
+      $("guideNext").focus({ preventScroll: true });
+      return;
+    }
+    step++;
+    showStep();
   };
-  $("guideDetails").onclick = () => $("preview").scrollIntoView();
-  $("runSlow").onclick = () => {
-    openFile("queries/observability/slow-traces.sql");
-    runOpenFile();
-    $("runResult").scrollIntoView({ block: "nearest" });
-  };
+  function setMode(next) {
+    if (mode === next) return;
+    mode = next;
+    $("migration").dataset.mode = next;
+    $("modeToggle").textContent =
+      next === "guide" ? "Edit the schema yourself" : "Back to the walkthrough";
+    const had = edits.size;
+    if (next === "guide") own = new Map(edits);
+    edits.clear();
+    if (next === "guide") showStep();
+    else {
+      for (const [path, value] of own) edits.set(path, value);
+      choice = {};
+      openFile("schema/spans.sql");
+    }
+    // A cold link keeps the prerendered baseline until something changes.
+    if (had || edits.size) schedule(0);
+    else renderState();
+  }
+  $("modeToggle").onclick = () =>
+    setMode(mode === "guide" ? "explore" : "guide");
   $("scenario").onchange = () => {
     const id = $("scenario").value;
     if (!id) return;
-    guideStep = undefined;
-    markGuide();
     useScenario(id);
     $("scenario").value = "";
   };
   $("revertAll").onclick = () => {
     edits.clear();
     choice = {};
-    guideStep = undefined;
-    markGuide();
     openFile(openPath);
     schedule(0);
   };
   function startImpact(sample) {
     saved = { ...sample.sample };
-    const guided = new Set(steps.map((b) => b.dataset.step));
+    // Repairs only make sense after the change they follow.
     for (const s of sample.scenarios)
-      if (!guided.has(s.id)) $("scenario").append(new Option(s.title, s.id));
+      if (!s.after) $("scenario").append(new Option(s.title, s.id));
     showAvailable();
     openFile(openPath);
     show(sample.impact, { action: "impact", files: {} });
@@ -1002,12 +1129,13 @@ export function migrations({
   return {
     startImpact,
     refresh,
-    changed: () => edits.size > 0 || history.length > 0,
+    changed: () => edits.size + own.size + history.length > 0,
     measure() {
       fileView?.requestMeasure();
       callerView?.requestMeasure();
     },
     impact() {
+      setMode("explore");
       selectTab(0);
     },
   };

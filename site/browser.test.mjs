@@ -87,11 +87,25 @@ const heads = (page, selector) =>
     );
 const texts = async (page, selector) =>
   (await page.locator(selector).allInnerTexts()).map(words);
-async function scenario(page, id, tap = false) {
-  const step = page.locator(`[data-step="${id}"]`);
-  if (await step.count()) await (tap ? step.tap() : step.click());
-  else await page.selectOption("#scenario", id);
+async function scenario(page, id) {
+  await page.selectOption("#scenario", id);
   await settled(page);
+}
+// Type the difference between two scenarios into the project's editors.
+async function repair(page, from, to) {
+  const { files } = sampleProject();
+  const before = applyScenario(files, from);
+  for (const [path, value] of Object.entries(applyScenario(files, to))) {
+    if (value === before[path]) continue;
+    await page.selectOption("#file", path.replace(/\.ts$/, ".sql"));
+    await edit(
+      page,
+      path.endsWith(".ts") ? "#callerEditor" : "#fileEditor",
+      value,
+    );
+    await settled(page);
+  }
+  await page.selectOption("#file", "commands/record-span.sql");
 }
 const tab = async (page, name, tap = false) => {
   const button = page.locator("#tab-" + name);
@@ -534,47 +548,84 @@ test("Reset asks before it discards changes", async () => {
   await clean.close();
 });
 
-test("the guide leads from one step to the next and retires applied changes", async () => {
+test("the walkthrough needs one button from the first change to the sandbox", async () => {
   const page = await playground(desktop, "?demo=migrations");
+  const affected = () => texts(page, "#guidePanel li");
   const next = async (label) => {
-    await page.locator("#guideNext").getByText(label).click();
+    assert.equal(await read(page, "#guideNext"), label);
+    await page.click("#guideNext");
     await settled(page);
   };
-  await next("Start: widen the column");
-  assert.match(await read(page, "#guideNote"), /^Two things break/);
-  await next("Next: repair the insert");
-  assert.match(await read(page, "#guideNote"), /record-span\.ts/);
-  await next("Next: repair the callers");
-  assert.match(await read(page, "#guideNote"), /^Nothing is broken/);
-  assert.equal(
-    await read(page, "#summary"),
-    "3 changed · 0 broken · 1 fixed · 0 affected views",
+  // Nothing else on the screen can change the schema.
+  assert.deepEqual(
+    await page
+      .locator("#migration")
+      .locator("button:visible, select:visible, [contenteditable=true]:visible")
+      .evaluateAll((nodes) => nodes.map((n) => n.id)),
+    ["modeToggle", "guideNext"],
   );
-  await next("Next: review the migration");
-  assert.equal(await page.isVisible("#guideNext"), false);
-  await page.click("#apply");
-  await page.waitForSelector("#runSlow:not([hidden])");
+  await next("Widen the column");
+  assert.equal(
+    await read(page, "#fileEditor .cm-changed"),
+    "duration_ms UInt64,",
+  );
+  assert.deepEqual(await affected(), [
+    "commands/record-span.sql broken spans.duration_ms expects UInt64, got UInt32",
+    "commands/import-spans.ts type error Type 'number' is not assignable to type 'bigint'.",
+    "commands/import-spans.sql changed duration_ms: number → bigint",
+    "queries/observability/latency-percentiles.sql changed latency_ms: ReadonlyArray<number> → ReadonlyArray<bigint>",
+    "queries/observability/slow-traces.sql changed slowest_ms: number → bigint",
+  ]);
+  await next("Repair the insert");
+  assert.deepEqual(
+    (await affected()).filter((t) => /broken|type error/.test(t)).length,
+    2,
+  );
+  await next("Repair the callers");
+  assert.doesNotMatch(await read(page, "#guidePanel"), /broken|type error/);
+  await next("See the migration");
+  assert.equal(
+    await read(page, "#guidePanel pre"),
+    "ALTER TABLE spans MODIFY COLUMN duration_ms UInt64;",
+  );
+  assert.match(await read(page, "#guidePanel"), /--allow-rewrite/);
+  await next("Apply to the sandbox");
+  await page.waitForSelector("#guideRows td.highlight");
+  assert.equal(
+    (await heads(page, "#guideRows th.highlight"))[0],
+    "duration_ms UInt64",
+  );
+  assert.equal(await page.isVisible("#preview"), false);
+  await next("Try your own change");
+  assert.equal(await page.isVisible("#guide"), false);
+  assert.ok(await page.isVisible("#scenario"));
+  assert.match(await page.innerText("#log"), /duration_ms UInt64/);
   // The applied schema no longer holds the text these examples edit.
-  assert.equal(
-    await page.locator('#scenario option[value="syntax-error"]').isDisabled(),
-    true,
-  );
-  assert.equal(
-    await page.locator('#scenario option[value="add-column"]').isDisabled(),
-    false,
-  );
-  assert.equal(await page.locator("[data-step]:disabled").count(), 4);
+  const disabled = (id) =>
+    page.locator(`#scenario option[value="${id}"]`).isDisabled();
+  assert.equal(await disabled("syntax-error"), true);
+  assert.equal(await disabled("add-column"), false);
   await page.close();
-  // Opening the last step first still reviews the repaired example.
-  const direct = await playground(desktop, "?demo=migrations");
-  await direct.click("[data-step=review]");
-  await settled(direct);
-  assert.equal(await direct.isEnabled("#apply"), true);
-  assert.match(await read(direct, "#summary"), /0 broken · 1 fixed/);
-  await direct.close();
 });
 
-// D2 to D5 follow the guided example on one page, in order.
+test("switching to the walkthrough keeps edits made in the full editor", async () => {
+  const page = await playground(desktop, "?demo=impact");
+  await scenario(page, "add-column");
+  await page.click("#modeToggle");
+  await settled(page);
+  assert.equal(await read(page, "#guideNext"), "Widen the column");
+  assert.match(await read(page, "#guidePanel"), /^Nothing affected yet/);
+  await page.click("#modeToggle");
+  await settled(page);
+  await tab(page, "plan");
+  assert.equal(
+    await page.textContent("#planBody pre.sql"),
+    "ALTER TABLE events ADD COLUMN region String;",
+  );
+  await page.close();
+});
+
+// D2 to D5 make one change in the full editor on one page, in order.
 let guided;
 test("D2: widening spans.duration_ms reports the worker's statuses and types", async () => {
   guided = await playground(desktop, "?demo=impact");
@@ -642,7 +693,7 @@ test("D2: widening spans.duration_ms reports the worker's statuses and types", a
 });
 
 test("D3: repairing the binding and the callers clears the errors", async () => {
-  await scenario(guided, "repair-binding");
+  await repair(guided, "widen-duration", "repair-binding");
   assert.equal(await guided.inputValue("#file"), "commands/record-span.sql");
   assert.equal(
     (await contracts(guided))["commands/record-span.sql"],
@@ -662,7 +713,7 @@ test("D3: repairing the binding and the callers clears the errors", async () => 
     await read(guided, "#callerEditor .cm-diagnostic"),
     "durationMs",
   );
-  await scenario(guided, "repair-callers");
+  await repair(guided, "repair-binding", "repair-callers");
   assert.equal(await read(guided, "#callerState"), "Type-checks");
   assert.equal(await guided.isVisible("#callerDiagnostics"), false);
   assert.equal(await guided.locator(".cm-diagnostic").count(), 0);
@@ -677,7 +728,7 @@ test("D3: repairing the binding and the callers clears the errors", async () => 
 });
 
 test("D4: the Migration tab shows the widening, its warning and flags", async () => {
-  await guided.click("[data-step=review]");
+  await tab(guided, "plan");
   assert.equal(await guided.getAttribute("#tab-plan", "aria-selected"), "true");
   assert.equal(
     await guided.textContent("#planBody pre.sql"),
@@ -716,7 +767,8 @@ test("D5: applying, then running slow-traces, reads bigint from the sandbox", as
     (await heads(guided, "#changedRows th.highlight"))[0],
     "duration_ms UInt64",
   );
-  await guided.click("#runSlow");
+  await guided.selectOption("#file", "queries/observability/slow-traces.sql");
+  await guided.click("#runFile");
   await guided.waitForSelector("#runRows td");
   assert.deepEqual(await heads(guided, "#runRows th"), [
     "trace_id string",
@@ -754,6 +806,7 @@ test("D6: renaming events.name is preview only and the sandbox keeps its values"
     };
   });
   await page.click("[data-view=migration]");
+  await page.click("#modeToggle");
   await scenario(page, "rename-name");
   const shown = await contracts(page);
   assert.equal(shown["queries/get-stats.sql"], "Query · broken");
@@ -1228,7 +1281,7 @@ const phones = [
 ];
 for (const [name, device] of phones)
   test(
-    "M1–M4 on " + name + ": no overflow, guided example by tap, two downloads",
+    "M1–M4 on " + name + ": no overflow, walkthrough by tap, two downloads",
     async () => {
       const context = await newContext(device);
       try {
@@ -1237,10 +1290,10 @@ for (const [name, device] of phones)
           await tab(page, id, true);
           assert.equal(await overflow(page), 0, id);
         }
-        await scenario(page, "widen-duration", true);
+        await scenario(page, "widen-duration");
         const small = await page
           .locator(
-            "#guide [data-step], #preview [role=tab], #impactPanel .fileRow:visible, #impactPanel .more, #revertAll, #scenario",
+            "#modeToggle, #preview [role=tab], #impactPanel .fileRow:visible, #impactPanel .more, #revertAll, #scenario",
           )
           .evaluateAll((nodes) =>
             nodes
@@ -1258,26 +1311,17 @@ for (const [name, device] of phones)
         if (device.viewport.width <= 600)
           assert.ok(halves[1].top >= halves[0].bottom, "before/after stack");
         assert.equal(await overflow(page), 0);
-        await scenario(page, "repair-binding", true);
-        await scenario(page, "repair-callers", true);
-        assert.equal(await read(page, "#callerState"), "Type-checks");
-        await page.locator("[data-step=review]").tap();
-        for (const id of ["apply"]) {
-          const box = await page.locator("#" + id).boundingBox();
-          assert.ok(box.height >= 44, id);
+        await page.locator("#modeToggle").tap();
+        await settled(page);
+        for (let step = 0; step < 5; step++) {
+          const next = page.locator("#guideNext");
+          assert.ok((await next.boundingBox()).height >= 44);
+          await next.tap();
+          await settled(page);
+          assert.equal(await overflow(page), 0, "step " + step);
         }
-        await page.locator("#apply").tap();
-        await page
-          .locator("#log")
-          .filter({ hasText: "duration_ms UInt64" })
-          .waitFor();
-        assert.ok((await page.locator("#runSlow").boundingBox()).height >= 44);
-        await page.locator("#runSlow").tap();
-        await page.waitForSelector("#runRows td");
-        assert.deepEqual(await heads(page, "#runRows th"), [
-          "trace_id string",
-          "slowest_ms bigint",
-        ]);
+        await page.waitForSelector("#guideRows td");
+        await page.locator("#guideNext").tap();
         for (const id of ["plan", "report", "impact"]) {
           await tab(page, id, true);
           assert.equal(await overflow(page), 0, id);

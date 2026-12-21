@@ -95,72 +95,29 @@ type Row = { id: bigint; label: string; workspace_id: bigint; }</pre>
           </div>
         </div>
       </div>
-      <div id="migration" hidden>
-        <p class="intro">
-          Edit the saved schema SQL. Every saved query, insert and materialized
-          view is checked against your edit before anything runs, using the same
-          analyzer and planner as the CLI.
-        </p>
-        <section id="guide" class="result" aria-labelledby="guideTitle">
-          <h2 id="guideTitle">
-            ${icon("route")} Guided example
-            <small>Widen a column and follow the impact</small>
-          </h2>
+      <div id="migration" data-mode="guide" hidden>
+        <div class="introBar">
+          <p class="intro">
+            Change a column and see every query, insert and caller it breaks,
+            before anything runs.
+          </p>
+          <button class="link" id="modeToggle">Edit the schema yourself</button>
+        </div>
+        <section id="guide" class="result" aria-label="Walkthrough">
           <ol>
-            <li>
-              <button data-step="widen-duration">
-                <i>1</i
-                ><span
-                  >Widen the column<small
-                    ><code>spans.duration_ms</code> to
-                    <code>UInt64</code></small
-                  ></span
-                >
-              </button>
-            </li>
-            <li>
-              <button data-step="repair-binding">
-                <i>2</i
-                ><span
-                  >Repair the insert<small
-                    >Bind <code>durationMs</code> as <code>UInt64</code></small
-                  ></span
-                >
-              </button>
-            </li>
-            <li>
-              <button data-step="repair-callers">
-                <i>3</i
-                ><span
-                  >Repair the callers<small
-                    >Pass durations as <code>bigint</code></small
-                  ></span
-                >
-              </button>
-            </li>
-            <li>
-              <button data-step="review">
-                <i>4</i
-                ><span
-                  >Review and apply<small
-                    >Then run <code>slow-traces</code></small
-                  ></span
-                >
-              </button>
-            </li>
+            <li><i>1</i> Widen the column</li>
+            <li><i>2</i> Repair the insert</li>
+            <li><i>3</i> Repair the callers</li>
+            <li><i>4</i> Apply the migration</li>
           </ol>
           <div class="guideBar">
             <p id="guideNote" role="status"></p>
-            <button id="guideDetails" hidden>See the impact</button>
-            <button class="primary" id="guideNext" hidden></button>
-            <button class="primary" id="runSlow" hidden>
-              ${icon("play")} Run slow-traces on the sandbox
-            </button>
+            <button class="primary" id="guideNext"></button>
           </div>
         </section>
         <div class="toolbar">
           <label class="field" for="scenario"
-            >${icon("git-compare-arrows")} Try another change<select id="scenario">
+            >${icon("git-compare-arrows")} Try a change<select id="scenario">
               <option value="">Choose a change…</option>
             </select></label
           ><button id="revertAll" disabled>
@@ -176,6 +133,7 @@ type Row = { id: bigint; label: string; workspace_id: bigint; }</pre>
                     id="file"
                     aria-label="Project file"
                   ></select
+                  ><span id="fileName"></span
                   ><small id="fileState">${icon("pencil")} Editable</small>
                 </h3>
                 <div id="fileEditor"></div>
@@ -205,6 +163,7 @@ type Row = { id: bigint; label: string; workspace_id: bigint; }</pre>
               <div class="scroll" id="runRows"></div>
             </div>
           </div>
+          <div class="result" id="guidePanel"></div>
           <div class="result" id="preview" aria-busy="false">
             <div class="tabs">${tabs}
               <small id="previewState"></small>
@@ -261,7 +220,7 @@ type Row = { id: bigint; label: string; workspace_id: bigint; }</pre>
           <h2 id="changedTitle"></h2>
           <div id="changedRows" class="scroll"></div>
         </div>
-        <div class="result">
+        <div class="result" id="applied">
           <h2>${icon("history")} Migration history</h2>
           <div id="log">No migrations applied yet.</div>
         </div>

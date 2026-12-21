@@ -107,7 +107,12 @@ export const createSqlEditor = (
   doc: string,
   change: () => void,
   label = "Edit SQL",
-  { plain = false } = {},
+  {
+    plain = false,
+    readOnly = false,
+    // Lines to highlight, counted from 1, in a document that never changes.
+    changed = [],
+  }: { plain?: boolean; readOnly?: boolean; changed?: number[] } = {},
 ) => {
   let view: EditorView | undefined;
   let state = EditorState.create({
@@ -116,6 +121,19 @@ export const createSqlEditor = (
       plain ? [] : sql(),
       history(),
       diagnostics,
+      EditorState.readOnly.of(readOnly),
+      EditorView.editable.of(!readOnly),
+      changed.length
+        ? EditorView.decorations.of((view) =>
+            Decoration.set(
+              changed.map((line) =>
+                Decoration.line({ class: "cm-changed" }).range(
+                  view.state.doc.line(line).from,
+                ),
+              ),
+            ),
+          )
+        : [],
       parent.id === "editor"
         ? EditorView.decorations.compute(["doc"], (state) => {
             const m = state.doc.toString().match(/\bAS\s+(\w+)/i);
