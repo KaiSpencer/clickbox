@@ -1,13 +1,5 @@
-import {
-  readdirSync,
-  existsSync,
-  statSync,
-  mkdtempSync,
-  rmSync,
-} from "node:fs";
-import { tmpdir } from "node:os";
-import { once } from "node:events";
-import { spawn } from "node:child_process";
+import { readdirSync, existsSync, statSync } from "node:fs";
+import { rpcServer } from "./rpc.ts";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { createMessageConnection } from "vscode-jsonrpc/node.js";
@@ -26,45 +18,23 @@ class LanguageServer extends Context.Service<
 let markerRoot: string;
 const server = Layer.effect(LanguageServer)(
   Effect.gen(function* () {
-    const connection = yield* Effect.acquireRelease(
-      Effect.sync(() => {
-        markerRoot = mkdtempSync(join(tmpdir(), "clickbox-host-"));
-        const child = spawn(check[0], ["--lsp", "--stdio"], {
-          cwd: join(root, ".."),
-          stdio: "pipe",
-          env: {
-            ...process.env,
-            TMPDIR: markerRoot,
-            TEMP: markerRoot,
-            TMP: markerRoot,
-          },
-        });
-        let stderr = "";
-        child.stderr.setEncoding("utf8").on("data", (text: string) => {
-          stderr += text;
-        });
-        const rpc = createMessageConnection(child.stdout, child.stdin);
-        rpc.onRequest(
-          "workspace/configuration",
-          ({ items }: { items: unknown[] }) =>
-            items.map(() => ({ contentMappers: { enabled: true } })),
-        );
-        rpc.listen();
-        return {
-          child,
-          rpc,
-          exited: once(child, "close"),
-          stderr: () => stderr.trim(),
-        };
-      }),
-      ({ child, rpc }) =>
-        Effect.sync(() => {
-          rpc.dispose();
-          child.kill();
-          rmSync(markerRoot, { recursive: true, force: true });
-        }),
+    const fs = yield* FileSystem.FileSystem;
+    markerRoot = yield* fs.makeTempDirectoryScoped({
+      prefix: "clickbox-host-",
+    });
+    const connection = yield* rpcServer(
+      ["--lsp", "--stdio"],
+      { TMPDIR: markerRoot, TEMP: markerRoot, TMP: markerRoot },
+      check[0],
+      join(root, ".."),
     );
     const { rpc } = connection;
+    rpc.onRequest(
+      "workspace/configuration",
+      ({ items }: { items: unknown[] }) =>
+        items.map(() => ({ contentMappers: { enabled: true } })),
+    );
+    rpc.listen();
     yield* Effect.tryPromise(() =>
       rpc.sendRequest("initialize", {
         initializationOptions: {
@@ -82,7 +52,7 @@ const server = Layer.effect(LanguageServer)(
       Effect.gen(function* () {
         yield* Effect.tryPromise(() => rpc.sendRequest("shutdown"));
         yield* Effect.tryPromise(() => rpc.sendNotification("exit"));
-        const [status] = yield* Effect.tryPromise(() => connection.exited);
+        const status = yield* connection.exit;
         // TypeScript 7.1.2 can report cancellation after acknowledging shutdown.
         const stderr = connection.stderr();
         if (status !== 1 || stderr !== "context canceled")
@@ -93,7 +63,8 @@ const server = Layer.effect(LanguageServer)(
   }),
 );
 
-layer(Layer.merge(NodeServices.layer, server), { excludeTestServices: true })(
+const liveServer = server.pipe(Layer.provideMerge(NodeServices.layer));
+layer(liveServer, { excludeTestServices: true })(
   "TypeScript language server",
   (it) => {
     it.effect(

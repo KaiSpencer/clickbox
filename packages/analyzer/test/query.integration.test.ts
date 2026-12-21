@@ -6,9 +6,7 @@ import { beforeAll, expect, test } from "vitest";
 import { Parser } from "@clickbox/core/wasm";
 import { inspectQuery } from "../src/query.ts";
 
-beforeAll(async () => {
-  await Parser.init();
-});
+beforeAll(() => Parser.init());
 function inspect(sql: string) {
   const result = Parser.parse(sql);
   if (result.error) throw Error(result.error.message);

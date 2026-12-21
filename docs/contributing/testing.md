@@ -145,6 +145,8 @@ To reproduce a failed step, use Node 24 with `CLICKBOX_URL` and `CLICKBOX_E2E_UR
 
 Use plain Vitest assertions for pure code and `@effect/vitest` for Effect programs. Use `it.effect` for scoped programs with test services and `it.live` for real timers and subprocesses. For suites with dependencies, provide a Layer. Use `excludeTestServices` when the layer needs live services and `buildPerTest` for mutable state. Let the test runner close scopes. Oxlint rejects manual Effect runners in tests.
 
+In `*.integration.test.ts`, use Effect for I/O. Use `FileSystem.makeTempDirectoryScoped` for temporary projects, [capture](../../tests/integration/process.ts) for command output and [rpcServer](../../tests/integration/rpc.ts) for JSON-RPC processes. Keep Node-specific adapters in scoped fixtures. Oxlint rejects async functions, direct subprocess and HTTP imports, common filesystem mutations and `onTestFinished` in these suites. Pure assertions can still use plain Vitest.
+
 - **Unit** files live in `packages/*/src/**/*.test.ts`. Keep these independent of engines and network access. Property tests exercise migration journal ordering across generated histories.
 - **Integration** files live in `packages/*/test/**/*.integration.test.ts` and `tests/integration/**/*.integration.test.ts`. Use isolated Node forks for native dependencies and keep one active chDB session per process. The compiler checks positive and negative types. The language server test edits a temporary migration, observes a consumer diagnostic and restores the column in one session.
 - **E2E** files live in `e2e/**/*.e2e.test.ts`. Share a server and acquire a fresh database per scenario. Release clients and drop each generated database on scope exit. Keep server-specific assertions here.
