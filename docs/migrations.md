@@ -232,7 +232,7 @@ Table renames and column modifications need tables with non-zero UUIDs, which ru
 Before a statement renames or drops a table, or changes, renames or drops one of its columns, the runner looks for objects that depend on the table and that Clickbox does not manage:
 
 - materialized views that read from it or write into it, including through a join, subquery, `WITH` or `IN`
-- ordinary views, and `Buffer`, `Merge` and `Distributed` tables, that read it from any database your account can see
+- ordinary views, and `Buffer`, `Merge` and `Distributed` tables, that read it from any database your account can see, including through `merge()`, `cluster()` or `remote()`
 
 Adding a column can also break a view, or change what it returns. Clickbox stops if an unmanaged view reads the table and any of these is true:
 

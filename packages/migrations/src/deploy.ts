@@ -17,7 +17,12 @@ import {
 } from "./schema.ts";
 import { classify } from "./model.ts";
 import { validateDeployment, viewDefiner } from "./validate.ts";
-import { clashes, declaredColumns, queryReads } from "./facts.ts";
+import {
+  clashes,
+  declaredColumns,
+  queryReads,
+  type TableFunction,
+} from "./facts.ts";
 import { approval } from "./generate.ts";
 import { load, projectId, type MigrationSteps } from "./source.ts";
 import { MigrationJournal, targetIdentity } from "./journal.ts";
@@ -205,6 +210,53 @@ const mentions = (sql: string, table: string) =>
   new RegExp("(^|\\W)" + table + "(\\W|$)").test(sql);
 const qualified = (name: string, home: string) =>
   name.includes(".") ? name : home + "." + name;
+const merges = (args: readonly unknown[], database: string, table: string) =>
+  (text(args[0]) === database ||
+    (text(args[0]) === undefined && matches(pattern(args[0]), database))) &&
+  matches(text(args[1]), table);
+// Whether a function in FROM reads a local table.
+function functionReads(
+  { name, arguments: args }: TableFunction,
+  home: string,
+  database: string,
+  table: string,
+) {
+  if (/^merge$/i.test(name))
+    return args.length === 1
+      ? home === database && matches(text(args[0]), table)
+      : merges(args, database, table);
+  if (!/^(remote|cluster|loop$|mergeTree)/i.test(name)) return false;
+  // These start with an address or a cluster name.
+  const rest = /^(remote|cluster)/i.test(name) ? args.slice(1) : args;
+  return rest.some(
+    (arg, i) =>
+      text(arg) === database + "." + table ||
+      (text(arg) === table &&
+        (i === 0 || [database, undefined].includes(text(rest[i - 1])))),
+  );
+}
+// Says why a view may fail or change once a table has the new columns.
+export function additionBreaks(
+  ast: unknown,
+  home: string,
+  database: string,
+  table: string,
+  columns: readonly string[],
+) {
+  const read = queryReads(ast);
+  // The database name can contain dots, so compare whole names.
+  const names = (list: ReadonlySet<string>) =>
+    [...list].some((n) => qualified(n, home) === database + "." + table);
+  const functions = (list: ReadonlySet<TableFunction>) =>
+    [...list].some((f) => functionReads(f, home, database, table));
+  if (names(read.tables) || functions(read.functions)) {
+    const clash = columns.find((c) => clashes(read, c));
+    if (clash) return "reads " + table + " and already uses the name " + clash;
+  }
+  return names(read.width) || functions(read.functionWidth)
+    ? "needs " + table + " to keep its number of columns"
+    : undefined;
+}
 // ClickHouse records no edge for a view, Buffer, Distributed or Merge table.
 // Read the sources from each definition, by name in the object's database.
 export function reads(
@@ -216,18 +268,16 @@ export function reads(
   const name = database + "." + table;
   const read = queryReads(ast);
   if (
-    [...read.tables, ...read.members].some((n) => qualified(n, home) === name)
+    [...read.tables, ...read.members].some(
+      (n) => qualified(n, home) === name,
+    ) ||
+    [...read.functions].some((f) => functionReads(f, home, database, table))
   )
     return true;
   if (!proxy(ast)) return false;
   const engine = ast.storage.engine.name;
   const args = ast.storage.engine.arguments.children;
-  if (engine === "Merge")
-    return (
-      (text(args[0]) === database ||
-        (text(args[0]) === undefined && matches(pattern(args[0]), database))) &&
-      matches(text(args[1]), table)
-    );
+  if (engine === "Merge") return merges(args, database, table);
   const [source, target] = engine === "Buffer" ? args : args.slice(1);
   return (
     (text(target) ?? table) === table &&
@@ -349,21 +399,22 @@ export const liveDependencies = Effect.fn("Migration.dependencies")(function* (
   }
   const database = (views[0] ?? readers[0])?.local;
   for (const view of wide) {
-    const read = queryReads(view.ast);
+    if (!database) break;
     for (const { table, path, columns } of added) {
-      // The database name can contain dots, so compare whole names.
-      const is = (n: string) =>
-        qualified(n, view.home) === database + "." + table;
-      const clash =
-        [...read.tables].some(is) && columns.find((c) => clashes(read, c));
-      if (clash || [...read.width].some(is))
+      const reason = additionBreaks(
+        view.ast,
+        view.home,
+        database,
+        table,
+        columns,
+      );
+      if (reason)
         return yield* fault(
           path,
           "Live dependency from " +
             view.name +
-            (clash
-              ? " reads " + table + " and already uses the name " + clash
-              : " needs " + table + " to keep its number of columns") +
+            " " +
+            reason +
             ". Review and remove dependent objects first.",
         );
     }

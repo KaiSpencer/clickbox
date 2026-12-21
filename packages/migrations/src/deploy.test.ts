@@ -1,7 +1,7 @@
 import { parseSql } from "@clickbox/core/parser";
 import { expect, it } from "@effect/vitest";
 import { Effect } from "effect";
-import { reads } from "./deploy.ts";
+import { additionBreaks, reads } from "./deploy.ts";
 
 // Definitions as system.tables renders them. Each row lists the object's
 // own database, then the app.<table> names it reads and one it does not.
@@ -91,6 +91,60 @@ it.effect.each([
     [],
   ],
   [
+    "merge() with a table pattern",
+    "CREATE VIEW x.v (`id` UInt32) AS SELECT id FROM merge('app', '^ev')",
+    "app",
+    ["events"],
+  ],
+  [
+    "merge() with a database pattern",
+    "CREATE VIEW x.v (`id` UInt32) AS SELECT id FROM merge(REGEXP('^a'), '^(events|archive)$')",
+    "reports",
+    ["archive", "events"],
+  ],
+  [
+    "merge() over another database",
+    "CREATE VIEW x.v (`id` UInt32) AS SELECT id FROM merge('reports', '^ev')",
+    "app",
+    [],
+  ],
+  [
+    "cluster()",
+    "CREATE VIEW x.v (`id` UInt32) AS SELECT id FROM cluster('main', app, events)",
+    "reports",
+    ["events"],
+  ],
+  [
+    "cluster() over another database",
+    "CREATE VIEW x.v (`id` UInt32) AS SELECT id FROM cluster('main', reports, events)",
+    "app",
+    [],
+  ],
+  [
+    "remote() with a qualified name",
+    "CREATE VIEW x.v (`id` UInt32) AS SELECT id FROM remote('127.0.0.1', app.events)",
+    "reports",
+    ["events"],
+  ],
+  [
+    "remote() around merge()",
+    "CREATE VIEW x.v (`id` UInt32) AS SELECT id FROM remote('127.0.0.1', merge('app', '^ev'))",
+    "reports",
+    ["events"],
+  ],
+  [
+    "view()",
+    "CREATE VIEW x.v (`id` UInt32) AS SELECT id FROM view(SELECT id FROM app.events)",
+    "reports",
+    ["events"],
+  ],
+  [
+    "a function that reads no table",
+    "CREATE VIEW x.v (`id` UInt32) AS SELECT id FROM s3('http://127.0.0.1/events', 'CSV')",
+    "app",
+    [],
+  ],
+  [
     "an ordinary table",
     "CREATE TABLE app.t (`events` UInt32) ENGINE = MergeTree ORDER BY events",
     "app",
@@ -104,5 +158,41 @@ it.effect.each([
         reads(ast, home, "app", table),
       ),
     ).toEqual(expected);
+  }),
+);
+
+it.effect.each([
+  // [select, the changed table, breaks]
+  [
+    "* FROM merge('app', '^events_') UNION ALL SELECT * FROM app.live",
+    "events_1",
+    true,
+  ],
+  [
+    "* FROM merge('app', '^events_') UNION ALL SELECT * FROM app.live",
+    "live",
+    true,
+  ],
+  [
+    "* FROM merge('app', '^events_') UNION ALL SELECT * FROM app.live",
+    "users",
+    false,
+  ],
+  [
+    "* FROM view(SELECT * FROM app.events_1) UNION ALL SELECT * FROM app.live",
+    "events_1",
+    true,
+  ],
+  [
+    "* FROM cluster('c', app, events_1) UNION ALL SELECT * FROM app.live",
+    "events_1",
+    true,
+  ],
+  ["id FROM merge('app', '^events_')", "events_1", false],
+  ["id, region FROM merge('app', '^events_')", "events_1", true],
+] as const)("checks SELECT %s when %s gets a column", ([sql, table, breaks]) =>
+  Effect.gen(function* () {
+    const ast = yield* parseSql("CREATE VIEW app.v AS SELECT " + sql);
+    expect(!!additionBreaks(ast, "app", "app", table, ["region"])).toBe(breaks);
   }),
 );

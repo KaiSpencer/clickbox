@@ -201,6 +201,11 @@ serverTests("Drift boundaries", (it) => {
       "VIEW feed",
     ],
     [
+      "merge()",
+      "SELECT id FROM raw UNION ALL SELECT * FROM merge(currentDatabase(), '^events_ids$')",
+      "VIEW feed",
+    ],
+    [
       "a wildcard argument",
       "SELECT toUInt32(COLUMNS('.')) AS id FROM events_ids",
       "VIEW feed",

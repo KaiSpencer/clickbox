@@ -62,6 +62,21 @@ function within(select: Node, outer: Scope): Scope {
   return scope;
 }
 
+export type TableFunction = {
+  readonly name: string;
+  readonly arguments: readonly unknown[];
+};
+// remote('host', merge('db', 'x')) nests one function in another.
+const tableFunctions = (value: unknown): readonly TableFunction[] => {
+  const current = node(value);
+  if (current.type !== "Function") return [];
+  const args = children(current.arguments);
+  return [
+    { name: text(current.name), arguments: args },
+    ...args.flatMap(tableFunctions),
+  ];
+};
+
 export type Reads = {
   // Tables in FROM and JOIN, at any depth.
   readonly tables: ReadonlySet<string>;
@@ -70,6 +85,10 @@ export type Reads = {
   // Tables that must keep their number of columns: those after IN, and those
   // read with a wildcard where ClickHouse compares the number of columns.
   readonly width: ReadonlySet<string>;
+  // Functions in FROM, such as merge('db', '^events_'), and those of them that
+  // must keep their number of columns. Their arguments can name local tables.
+  readonly functions: ReadonlySet<TableFunction>;
+  readonly functionWidth: ReadonlySet<TableFunction>;
   // Every name used as a column, without telling which table has it.
   readonly columns: ReadonlySet<string>;
   // The first part of each of those names. A new column with one of these names
@@ -134,6 +153,8 @@ export function queryReads(query: unknown): Reads {
   const width = new Set<string>();
   const columns = new Set<string>();
   const roots = new Set<string>();
+  const functions = new Set<TableFunction>();
+  const functionWidth = new Set<TableFunction>();
   let star = false;
   // Adds the tables behind one source of a query.
   const source = (from: Node, scope: Scope): void => {
@@ -142,6 +163,11 @@ export function queryReads(query: unknown): Reads {
     if (from.subquery) widen(from.subquery, scope);
     else if (named) widen(named.query, named.scope);
     else if (name) width.add(name);
+    for (const item of tableFunctions(from.table_function)) {
+      functionWidth.add(item);
+      // view(SELECT ...) is a subquery.
+      for (const query of item.arguments) widen(query, scope);
+    }
   };
   // Adds the tables that the given wildcards of one query expand.
   const expand = (
@@ -248,6 +274,9 @@ export function queryReads(query: unknown): Reads {
       walk(Object.values(rest), inner);
       return;
     }
+    if (type === "TableExpression")
+      for (const item of tableFunctions(current.table_function))
+        functions.add(item);
     // c(a, b) AS (SELECT ...) must list every column.
     if (type === "WithElement" && current.aliases)
       widen(current.subquery, scope);
@@ -296,7 +325,16 @@ export function queryReads(query: unknown): Reads {
     walk(Object.values(current), scope);
   };
   walk(query, none);
-  return { tables, members, width, columns, roots, star };
+  return {
+    tables,
+    members,
+    width,
+    functions,
+    functionWidth,
+    columns,
+    roots,
+    star,
+  };
 }
 
 // The table whose inserts run a materialized view. ClickHouse uses the
