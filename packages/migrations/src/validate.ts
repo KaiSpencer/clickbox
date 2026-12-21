@@ -160,6 +160,22 @@ const incrementalView = Schema.is(
     table: Schema.String,
     is_materialized_view: Schema.Literal(true),
     is_populate: Schema.Literal(false),
+    sql_security: Schema.optional(
+      Schema.Struct({
+        type: Schema.Literal("SQLSecurity"),
+        security_type: Schema.Literals(["DEFINER", "NONE"]),
+        definer: Schema.optional(
+          Schema.Struct({
+            type: Schema.Literal("UserNameWithHost"),
+            username: Schema.Struct({
+              type: Schema.Literal("Identifier"),
+              name: Schema.String,
+            }),
+            host_pattern: Schema.optional(Schema.Never),
+          }),
+        ),
+      }),
+    ),
     targets: Schema.Struct({
       targets: Schema.Tuple([
         Schema.Struct({
@@ -177,11 +193,16 @@ const incrementalView = Schema.is(
   }),
 );
 
+export const viewDefiner = (ast: unknown) =>
+  incrementalView(ast) ? ast.sql_security?.definer?.username.name : undefined;
+
 // Fail closed on table functions, refresh strategies, nested queries and
 // unreviewed expressions. Dependencies come from the tree, never SQL text.
 const viewNodes = new Set([
   "CreateQuery",
   "ViewTargets",
+  "SQLSecurity",
+  "UserNameWithHost",
   "Columns definition",
   "ColumnDeclaration",
   "DataType",

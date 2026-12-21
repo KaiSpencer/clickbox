@@ -12,6 +12,7 @@ import { drift } from "../src/schema.ts";
 // SOURCES.md says where each fixture comes from.
 type Row = {
   database: string;
+  uuid: string;
   name: string;
   engine: string;
   sql: string;
@@ -26,6 +27,7 @@ const cloud = (
   ],
 ): Row => ({
   database: "default",
+  uuid: crypto.randomUUID(),
   name: "events",
   engine,
   sql:
@@ -102,6 +104,7 @@ it.live.each([
 
 const totals: Row = {
   database: "default",
+  uuid: crypto.randomUUID(),
   name: "totals",
   engine: "SharedMergeTree",
   sql: "CREATE TABLE default.totals (`id` UInt32, `n` UInt64) ENGINE = SharedMergeTree('/clickhouse/tables/{uuid}/{shard}', '{replica}') ORDER BY id SETTINGS index_granularity = 8192",
@@ -139,26 +142,6 @@ it.live.each([
     ],
     /events: Unsupported deployment SQL/,
   ],
-  [
-    // Gap: a view that records DEFINER and SQL SECURITY is outside the
-    // runner's subset, so it cannot be adopted.
-    "a materialized view with a definer",
-    [
-      cloud("SharedMergeTree", ""),
-      totals,
-      {
-        database: "default",
-        name: "counts",
-        engine: "MaterializedView",
-        sql: "CREATE MATERIALIZED VIEW default.counts TO default.totals (`id` UInt32, `n` UInt64) DEFINER = default SQL SECURITY DEFINER AS SELECT id, count() AS n FROM default.events GROUP BY id",
-        columns: [
-          ["id", "UInt32"],
-          ["n", "UInt64"],
-        ],
-      },
-    ],
-    /counts: Unsupported deployment SQL/,
-  ],
 ] as const)("adoption refuses %s from Cloud", ([, rows, reason]) =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
@@ -170,5 +153,34 @@ it.live.each([
     );
     expect(String(error)).toMatch(reason);
     expect(yield* fs.readDirectory(dir)).toEqual([]);
+  }).pipe(Effect.scoped, Effect.provide(platform)),
+);
+
+it.live("adoption preserves Cloud view security in the portable baseline", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const dir = yield* fs.makeTempDirectoryScoped();
+    const root = join(dir, "migrations");
+    const fixture = [
+      cloud("SharedMergeTree", ""),
+      totals,
+      {
+        database: "default",
+        uuid: crypto.randomUUID(),
+        name: "counts",
+        engine: "MaterializedView",
+        sql: "CREATE MATERIALIZED VIEW default.counts TO default.totals (`id` UInt32, `n` UInt64) DEFINER = default SQL SECURITY DEFINER AS SELECT id, count() AS n FROM default.events GROUP BY id",
+        columns: [
+          ["id", "UInt32"],
+          ["n", "UInt64"],
+        ],
+      },
+    ] as const;
+    const { baseline } = yield* adopt(root, false, []).pipe(
+      Effect.provide(metadata(...fixture)),
+    );
+    const sql = yield* fs.readFileString(join(root, baseline));
+    expect(sql).toContain("DEFINER = default SQL SECURITY DEFINER AS SELECT");
+    expect(sql).not.toContain("default.counts");
   }).pipe(Effect.scoped, Effect.provide(platform)),
 );

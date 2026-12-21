@@ -208,15 +208,22 @@ const shapes: readonly Shape[] = [
     seed: ["INSERT INTO t VALUES (1, 'GB'), (2, 'GB'), (3, 'DE')"],
   },
   {
+    name: "a materialized view with an explicit DEFINER and SQL SECURITY",
+    ddl: [
+      tableOf("country String"),
+      "CREATE TABLE totals (country String, n UInt64) ENGINE = MergeTree ORDER BY country",
+      "CREATE MATERIALIZED VIEW counts TO totals DEFINER = CURRENT_USER SQL SECURITY DEFINER AS SELECT country, count() AS n FROM t GROUP BY country",
+    ],
+    seed: ["INSERT INTO t VALUES (1, 'GB')"],
+  },
+  {
     name: "a materialized view with an inner table",
     ddl: [
       tableOf("country String"),
       "CREATE MATERIALIZED VIEW counts ENGINE = MergeTree ORDER BY country AS SELECT country, count() AS n FROM t GROUP BY country",
     ],
     seed: ["INSERT INTO t VALUES (1, 'GB')"],
-    // The refusal names the hidden inner table, not the view that owns it.
-    refused:
-      /\.inner_id\.[0-9a-f-]{36} \(MergeTree\): Unsupported or incomplete definitions\. Select supported objects with --table\./,
+    refused: /counts: Materialized views without an explicit TO table/,
   },
   {
     name: "a plain view",
@@ -306,6 +313,20 @@ serverTests("Adopting existing databases", (it) => {
 
           const target = yield* database;
           const replay = project(target.url, dir);
+          if (shape.name.includes("DEFINER")) {
+            const file = join(dir, "migrations", captured.baseline);
+            expect(baseline).toMatch(/DEFINER = \S+ SQL SECURITY DEFINER/);
+            yield* fs.writeFileString(
+              file,
+              baseline.replace(/DEFINER = \S+/, "DEFINER = cb_missing_definer"),
+            );
+            yield* replay(
+              ["migrate", "apply"],
+              /Cannot verify materialized view DEFINER cb_missing_definer/,
+            );
+            expect(yield* definitions(target.client, target.name)).toEqual([]);
+            yield* fs.writeFileString(file, baseline);
+          }
           expect((yield* replay(["migrate", "apply"])).applied).toHaveLength(
             captured.objects.length,
           );
@@ -316,51 +337,6 @@ serverTests("Adopting existing databases", (it) => {
           });
         }),
     );
-
-  it.effect(
-    "refuses a materialized view with an explicit DEFINER and SQL SECURITY",
-    () =>
-      Effect.gen(function* () {
-        const fs = yield* FileSystem.FileSystem;
-        const dir = yield* fs.makeTempDirectoryScoped();
-        const source = yield* database;
-        yield* prepare(source.client, {
-          name: "definer",
-          ddl: [
-            tableOf("country String"),
-            "CREATE TABLE totals (country String, n UInt64) ENGINE = MergeTree ORDER BY country",
-            "CREATE MATERIALIZED VIEW counts TO totals DEFINER = CURRENT_USER SQL SECURITY DEFINER AS SELECT country, count() AS n FROM t GROUP BY country",
-          ],
-          seed: ["INSERT INTO t VALUES (1, 'GB')"],
-        });
-        const run = project(source.url, dir);
-        const [view] = yield* definitions(source.client, source.name);
-        expect(view?.sql).toMatch(/ DEFINER = \S+ SQL SECURITY DEFINER AS /);
-        // Gap: the runner and adoption reject any DEFINER clause, so a view
-        // that records one (as Cloud may by default) cannot be adopted at all.
-        yield* run(
-          ["migrate", "adopt"],
-          new RegExp("\\bcounts" + runner.source),
-        );
-        expect(yield* fs.readDirectory(dir)).toEqual([]);
-        // The tables alone still adopt and verify.
-        const tables = yield* run([
-          "migrate",
-          "adopt",
-          "--table",
-          "t",
-          "--table",
-          "totals",
-        ]);
-        expect(tables.objects).toEqual(["t", "totals"]);
-        expect((yield* run(["migrate", "adopt", "--apply"])).recorded).toBe(
-          true,
-        );
-        expect(yield* run(["schema", "diff"])).toEqual({
-          changes: [],
-        });
-      }),
-  );
 
   it.effect.skipIf(!createUsers)(
     "requires explicit selection when database visibility is incomplete",
