@@ -246,6 +246,8 @@ npx clickbox schema diff
 No managed drift
 ```
 
+A `replaced` difference shows the recorded and live UUIDs of a managed table, even when the definitions match. Check the replacement's data before confirming `schema accept`. This records the new identity on this target only. It creates no migration and restores no data. Run `schema diff` again to review any remaining definition changes.
+
 Finish or set aside pending work first. Each command below previews the SQL. Review it, then repeat with `--confirm <token>` and, where required, `--allow-destructive`.
 
 | Command | Effect |
@@ -339,6 +341,8 @@ The attempt is left with an unknown outcome, as for any other statement, if the 
 ## What the journal records
 
 Each event stores the project, database, migration path, checksum, attempt ID and phase. Journals created by current versions also record server timestamps, a checksum version, the attempt ID as the statement's query ID and the elapsed milliseconds for completed attempts. Journals created by earlier versions keep their original columns and continue to work.
+
+New project journals record nonzero table UUIDs at creation or adoption. Renames carry the identity forward and drops retire it. Legacy projects, tables without UUIDs and historical events without recorded identities use definition comparisons only. To enable tracking for future creates and adoptions on an older project journal, run `ALTER TABLE clickbox.migrations ADD COLUMN IF NOT EXISTS table_ids String` with your journal's name. Clickbox cannot infer a past UUID from today's table. Upgrade all runners before accepting a replacement because earlier clients cannot read identity acknowledgements.
 
 Clickbox supports the journal layouts created by published releases. It never alters an existing journal. To record durations in a journal without the `duration_ms` column, run `ALTER TABLE clickbox.migrations ADD COLUMN IF NOT EXISTS duration_ms Nullable(UInt64)` with your journal's name. For a legacy project, run it on `_clickbox_migrations` in each target database. Durations start with the next event. Earlier rows keep working without one.
 

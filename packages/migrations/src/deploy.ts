@@ -5,6 +5,7 @@ import { Database } from "@clickbox/core";
 import * as Effect from "effect/Effect";
 import {
   drift,
+  tableIds,
   fault,
   hash,
   inspectSchema,
@@ -16,7 +17,7 @@ import { validateDeployment, viewDefiner } from "./validate.ts";
 import { approval } from "./generate.ts";
 import { load, projectId, type MigrationSteps } from "./source.ts";
 import { MigrationJournal, targetIdentity } from "./journal.ts";
-import { plan, UnresolvedAttempt } from "./plan.ts";
+import { plan, UnresolvedAttempt, type Event } from "./plan.ts";
 import * as Result from "effect/Result";
 
 // The stored UUID, all zeros in a database without table UUIDs.
@@ -35,6 +36,17 @@ export const tableUuid = Effect.fn("Migration.tableUuid")(function* (
     ? row.uuid
     : undefined;
 });
+export const createdIdentity = Effect.fn("Migration.createdIdentity")(
+  function* (name: string) {
+    const uuid = yield* tableUuid(name);
+    if (!uuid)
+      return yield* fault(
+        name,
+        "Cannot read the newly created table identity.",
+      );
+    return tableIds([{ name, uuid }]);
+  },
+);
 export const tableIdentity = Effect.fn("Migration.tableIdentity")(function* (
   name: string,
 ) {
@@ -348,6 +360,7 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
   steps: MigrationSteps,
   pending: MigrationSteps,
   project?: string,
+  events: readonly Event[] = [],
 ) {
   for (const step of pending) {
     if (step.kind !== "view") continue;
@@ -375,10 +388,10 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
     !pending.some((s) => s.kind === "renameColumn")
   )
     return undefined;
-  const { changes, expected } = yield* drift(applied, root);
+  const { changes, expected } = yield* drift(applied, root, [], events);
   if (changes.length)
     return yield* fault(
-      changes.map((c) => c.name).join(", "),
+      [...new Set(changes.map((c) => c.name))].join(", "),
       "Managed schema drift. Run clickbox schema diff before deploying.",
     );
   const names = new Set(expected.map((o) => o.name));
@@ -454,8 +467,14 @@ export const compareLive = Effect.fn("Schema.compareLive")(function* (
   const journal = yield* MigrationJournal.pipe(
     Effect.provide(MigrationJournal.clickhouse(id)),
   );
-  const pending = yield* Effect.fromResult(plan(steps, yield* journal.read));
-  return yield* drift(steps.slice(0, steps.length - pending.length), root);
+  const events = yield* journal.read;
+  const pending = yield* Effect.fromResult(plan(steps, events));
+  return yield* drift(
+    steps.slice(0, steps.length - pending.length),
+    root,
+    [],
+    events,
+  );
 });
 
 export const resolveAttempt = Effect.fn("Migration.resolve")(function* (
@@ -532,6 +551,11 @@ export const resolveAttempt = Effect.fn("Migration.resolve")(function* (
       path,
       "Cannot prove the intended change is present. No history was recorded.",
     );
-  yield* journal.append(resolved);
+  yield* journal.append({
+    ...resolved,
+    ...(id && step.kind === "create"
+      ? { table_ids: yield* createdIdentity(step.target) }
+      : {}),
+  });
   return { path, attempt };
 });

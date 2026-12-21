@@ -24,12 +24,21 @@ export type JournalLayout = {
 
 export const layouts: ReadonlyArray<JournalLayout> = [
   {
-    name: "project (10 columns)",
+    name: "project (11 columns)",
     kind: "project",
     support: "published",
     source: "journalDdl",
     timing: true,
     create: (table) => journalDdl(table, "project"),
+  },
+  {
+    name: "project (10 columns)",
+    kind: "project",
+    support: "published",
+    source: "284c914",
+    timing: true,
+    create: (table) =>
+      journalDdl(table, "project").replace(", table_ids String", ""),
   },
   {
     name: "legacy (8 columns)",
