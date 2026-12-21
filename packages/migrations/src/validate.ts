@@ -16,6 +16,8 @@ const declaration = Schema.Struct({
   default_expression: Schema.optional(
     Schema.Struct({ type: Schema.Literal("Literal") }),
   ),
+  // A column TTL deletes stored values, like the table TTL rejected below.
+  ttl: Schema.optional(Schema.Never),
 });
 // This is an admission policy for trusted projects, not a SQL sandbox.
 // Inspect the upstream AST but always send the original statement to chDB.

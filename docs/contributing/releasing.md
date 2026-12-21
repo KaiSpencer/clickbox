@@ -56,7 +56,7 @@ For an interrupted batch, use `npm stage list`, `npm stage view` and `npm stage 
 
 Only after separate approval, a maintainer runs `npm stage approve <stage-id>` with 2FA for each artifact. This publishes immediately. Approve clickbox first, then clickbox-cli. Confirm each registry version, integrity and dist-tag, then repeat the [getting started](../getting-started.md) flow in an empty directory using the published tag. For candidates specify the exact candidate version. Record the previous working tags and use a coordinated corrective version for defects.
 
-After publication, add the new stable version to [e2e/releases.json](../e2e/releases.json) in a PR. The release upgrade test then checks that later builds continue its state.
+After publication, add the new stable version to [e2e/releases.json](../../e2e/releases.json) in a PR. The release upgrade test then checks that later builds continue its state.
 
 ### Interactive approval
 

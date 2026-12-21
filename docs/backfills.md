@@ -61,6 +61,8 @@ WHERE id >= {from:UInt64} AND id < {to:UInt64}
 
 `resume` skips acknowledged batches and retries a failed verification without reinserting. A batch whose response was lost stays uncertain and blocks the job, because repeating an insert could duplicate rows. Changed job inputs, changed table identities and ambiguous writes also block replay. Inspect those by hand, and never delete progress to force a retry.
 
+If ClickHouse rejects a batch because the account lacks a grant on the destination, Clickbox records the batch as failed and names the missing grant. Grant it and run the backfill again to retry that batch.
+
 Each batch is one statement. The CLI waits up to an hour without a response and keeps the connection active with progress headers, so a slow batch is not cut off. See [long-running statements](migrations.md#long-running-statements) to change the timeout.
 
 ## Gate a migration on a backfill

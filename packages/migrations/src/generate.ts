@@ -10,6 +10,7 @@ import {
 } from "./source.ts";
 import {
   definitions,
+  desiredDirectory,
   differences,
   fault,
   hash,
@@ -130,7 +131,7 @@ export const generate = Effect.fn("Schema.generate")(function* (
     );
   const desired = revert
     ? previous
-    : yield* definitions(resolve(root, "..", "schema"));
+    : yield* definitions(yield* desiredDirectory(root));
   const after = yield* reconstruct(desired, root);
   const result = yield* verifiedChanges(history, before, after, options, root);
   if (!result.sql.length || options.preview) return { ...result, path: null };
@@ -151,7 +152,8 @@ export const checkDesired = Effect.fn("Schema.checkDesired")(function* (
 ) {
   const fs = yield* FileSystem.FileSystem;
   const dir = resolve(root, "..", "schema");
-  if (!(yield* fs.exists(dir))) return;
+  // A migrations directory named schema has no saved schema beside it.
+  if (dir === resolve(root) || !(yield* fs.exists(dir))) return;
   const desired = yield* definitions(dir);
   const delta = differences(
     yield* reconstruct(history, undefined, root),
