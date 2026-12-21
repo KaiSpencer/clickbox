@@ -48,6 +48,8 @@ Setup prints the server version it found and fails if it is not the release this
 
 Use a real process, through `run` and `cli` in [fixtures.ts](../../e2e/fixtures.ts), for what a process does: signals and crashes, concurrent coordinators, environment and credentials, module loading, proxies that count or break its requests, and packaging. The [parity suite](../../e2e/cli.e2e.test.ts) runs one operator session through both and compares stdout, stderr and exit codes, so add a command there when you add one to the CLI. chDB allows one data directory per process, so `exec` runs one command at a time in each worker.
 
+A file runs its tests in order, so one long file sets the shortest possible run. Split by behaviour when a file outgrows the rest. Drift is split into accepting, restoring and identity, with its cases in [drift](../../e2e/drift). Backfills are split into process faults and job state, with their project in [backfill-jobs.ts](../../e2e/backfill-jobs.ts).
+
 ## Server compatibility
 
 See the [compatibility guide](../../SERVER-COMPATIBILITY.md) for the release matrix, upgrades and how to reproduce a failure.
