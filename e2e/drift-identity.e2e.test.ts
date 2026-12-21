@@ -196,6 +196,11 @@ serverTests("Drift boundaries", (it) => {
       "SELECT id FROM raw WHERE id IN (SELECT * FROM events_ids)",
     ],
     [
+      "a wildcard argument",
+      "SELECT toUInt32(COLUMNS('.')) AS id FROM events_ids",
+      "VIEW feed",
+    ],
+    [
       "an ordinary view",
       "SELECT id FROM raw UNION ALL SELECT * FROM events_ids",
       "VIEW feed",

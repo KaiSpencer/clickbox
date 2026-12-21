@@ -68,20 +68,75 @@ export type Reads = {
   readonly star: boolean;
 };
 const wildcard = /^(Qualified)?(Asterisk|Columns\w*Matcher)$/;
-const returnsWildcard = (select: unknown): boolean =>
-  children(select).some(
-    (item) =>
-      wildcard.test(text(item.type)) ||
-      (item.type === "Function" &&
-        item.name === "tuple" &&
-        returnsWildcard(item.arguments)),
-  );
+// COLUMNS(a, b) lists its columns, so it never grows.
+const grows = (type: string) =>
+  wildcard.test(type) && !type.endsWith("ListMatcher");
+// Functions that take any number of arguments of any type and return one type.
+const variadic =
+  /^(count|countDistinct|uniq(Exact|Combined(64)?|HLL12)?|(city|farm|metro|sip|murmur|xx)Hash\w*|concat)$/i;
+// Wildcards whose number of columns matters. ClickHouse expands f(*) to one
+// argument for each column, so most functions stop working when a table grows.
+function compared(value: unknown, safe = false): readonly Node[] {
+  if (Array.isArray(value)) return value.flatMap((v) => compared(v, safe));
+  if (!isNode(value)) return [];
+  const type = text(value.type);
+  // These have their own tables.
+  if (type === "Subquery" || type === "TableExpression") return [];
+  if (type === "SelectQuery") {
+    const { select, group_by, ...rest } = value;
+    return [
+      ...compared(children(select), true),
+      ...compared(children(group_by), true),
+      ...compared(Object.values(rest)),
+    ];
+  }
+  if (type === "Function") {
+    const { arguments: list, ...rest } = value;
+    return [
+      ...compared(children(list), variadic.test(text(value.name))),
+      ...compared(Object.values(rest)),
+    ];
+  }
+  return [
+    ...(grows(type) && !safe ? [value] : []),
+    ...compared(Object.values(value)),
+  ];
+}
 export function queryReads(query: unknown): Reads {
   const tables = new Set<string>();
   const members = new Set<string>();
   const width = new Set<string>();
   const columns = new Set<string>();
   let star = false;
+  // Adds the tables that the given wildcards of one query expand.
+  const expand = (
+    select: Node,
+    wildcards: readonly Node[],
+    scope: Scope,
+  ): void => {
+    if (!wildcards.length) return;
+    const sources = children(select.tables).flatMap((element) => {
+      const from = node(element.table_expression);
+      const table = node(from.database_and_table_name);
+      const name = text(table.name);
+      const alias = text(table.alias) || text(node(from.subquery).alias);
+      return name || from.subquery ? [{ from, name, alias }] : [];
+    });
+    const used = wildcards.flatMap((item) => {
+      const by = text(node(item.qualifier).name);
+      const own = sources.filter(
+        ({ name, alias }) =>
+          by && (alias === by || name === by || name.endsWith("." + by)),
+      );
+      return own.length ? own : sources;
+    });
+    for (const { from, name } of new Set(used)) {
+      const named = scope.get(name);
+      if (from.subquery) widen(from.subquery, scope);
+      else if (named) widen(named.query, named.scope);
+      else width.add(name);
+    }
+  };
   // Finds the tables that decide how many columns a query returns.
   const widen = (value: unknown, scope: Scope): void => {
     const current = node(value);
@@ -93,17 +148,12 @@ export function queryReads(query: unknown): Reads {
       const shared = first ? within(first, scope) : scope;
       for (const select of rest) widen(select, shared);
     }
-    if (current.type !== "SelectQuery" || !returnsWildcard(current.select))
-      return;
-    const inner = within(current, scope);
-    for (const element of children(current.tables)) {
-      const from = node(element.table_expression);
-      if (from.subquery) widen(from.subquery, inner);
-      const name = text(node(from.database_and_table_name).name);
-      const named = inner.get(name);
-      if (named) widen(named.query, named.scope);
-      else if (name) width.add(name);
-    }
+    if (current.type === "SelectQuery")
+      expand(
+        current,
+        children(current.select).filter((item) => grows(text(item.type))),
+        within(current, scope),
+      );
   };
   const walk = (value: unknown, scope: Scope): void => {
     if (!value || typeof value !== "object") return;
@@ -136,6 +186,7 @@ export function queryReads(query: unknown): Reads {
         walk(element, current.recursive_with ? next : inner);
         inner = next;
       }
+      expand(current, compared(current), inner);
       walk(Object.values(rest), inner);
       return;
     }

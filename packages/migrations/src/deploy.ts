@@ -202,6 +202,8 @@ function matches(expression: string | undefined, value: string) {
 }
 const mentions = (sql: string, table: string) =>
   new RegExp("(^|\\W)" + table + "(\\W|$)").test(sql);
+const qualified = (name: string, home: string) =>
+  name.includes(".") ? name : home + "." + name;
 // ClickHouse records no edge for a view, Buffer, Distributed or Merge table.
 // Read the sources from each definition, by name in the object's database.
 export function reads(
@@ -213,9 +215,7 @@ export function reads(
   const name = database + "." + table;
   const read = queryReads(ast);
   if (
-    [...read.tables, ...read.members].some(
-      (n) => (n.includes(".") ? n : home + "." + n) === name,
-    )
+    [...read.tables, ...read.members].some((n) => qualified(n, home) === name)
   )
     return true;
   if (!proxy(ast)) return false;
@@ -340,11 +340,16 @@ export const liveDependencies = Effect.fn("Migration.dependencies")(function* (
             ". Review and remove dependent objects first.",
         );
   }
-  for (const view of wide)
-    for (const name of queryReads(view.ast).width) {
-      const [table, home] = name.split(".").reverse();
-      const path = widened.get(table!);
-      if (path && (home ?? view.home) === (views[0] ?? readers[0])?.local)
+  const database = (views[0] ?? readers[0])?.local;
+  for (const view of wide) {
+    const { width } = queryReads(view.ast);
+    for (const [table, path] of widened)
+      // The database name can contain dots, so compare whole names.
+      if (
+        [...width].some(
+          (n) => qualified(n, view.home) === database + "." + table,
+        )
+      )
         return yield* fault(
           path,
           "Live dependency from " +
@@ -353,7 +358,7 @@ export const liveDependencies = Effect.fn("Migration.dependencies")(function* (
             table +
             " to keep its number of columns. Review and remove dependent objects first.",
         );
-    }
+  }
   if (!targets.size) return;
   for (const [target, path] of targets) {
     if (destinations.has(target))
@@ -389,10 +394,9 @@ export const liveDependencies = Effect.fn("Migration.dependencies")(function* (
       );
   // The server records only the table that triggers a view. Joined tables and
   // subqueries appear in its definition alone.
-  const local = views[0]?.local;
   for (const [target, path] of targets)
     for (const view of unmanaged)
-      if (local && reads(view.ast, view.home, local, target))
+      if (database && reads(view.ast, view.home, database, target))
         return yield* fault(
           path,
           "Live dependency from " +
