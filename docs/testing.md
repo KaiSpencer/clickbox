@@ -142,6 +142,8 @@ Run `nub run test:packaging` for the isolated installation test alone. Local `nu
 
 The harness installs both release tarballs produced by `nub run pack:packages` with scripts disabled and without dependency overrides. Separate Promise and Effect projects type check and execute SQL through the loader and Rolldown. Each runs again in an isolated production install. The standalone CLI checks local migrations and a live database without requiring a mapper. Set `CLICKBOX_ARTIFACTS` to an absolute directory containing the inventory and tarballs to reuse verified artifacts.
 
+The [release upgrade test](../e2e/release-upgrade.ts) installs each version in [releases.json](../e2e/releases.json) from the npm registry. With that version it applies migrations, adopts a second database, pauses one backfill and verifies another. The packed CLI must then continue the same state, and the published CLI must still read it without repeating work. It needs the npm registry or a warm npm cache.
+
 Run `nub run check:packages` for a database-free installation smoke test. It covers setup, the LSP, native replay and missing native dependencies. See [releasing](releasing.md) for the staged publication process.
 
 ## Compatibility suite
