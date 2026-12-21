@@ -1,0 +1,74 @@
+# Configuration
+
+Clickbox needs very little configuration. A connection URL selects the database, one entry in `tsconfig.json` enables typed imports, and an optional config file moves the migrations directory or the journal.
+
+## Environment variables
+
+| Variable | Used by | Purpose |
+| --- | --- | --- |
+| `CLICKBOX_URL` | CLI, mapper, language server | HTTP URL of the database, such as `http://user:password@localhost:8123/my_database` |
+| `CLICKBOX_SCHEMA` | CLI, mapper, language server | Path to a [schema export](checks.md#check-against-a-schema-export) to analyze against, relative to the project config |
+| `CLICKBOX_JOIN_USE_NULLS` | Analysis, loader, bundler | Sets [`join_use_nulls`](native-sql.md#parameters-and-settings) to 0 or 1 for SQL imports. Defaults to 0. |
+| `CLICKBOX_SAMPLES` | Analysis | JSON object of [sample parameter values](native-sql.md#parameters-and-settings) for dynamic queries |
+
+Your application does not read these. It creates its own `@clickhouse/client` instance and passes it to each query.
+
+### How `CLICKBOX_URL` is used
+
+The variable means different things to different tools, so that a development shell cannot turn a check into a live operation by accident.
+
+| Tool | Behaviour |
+| --- | --- |
+| `clickbox check` | Uses it only for live analysis: `--live`, `--source live`, `--compare live` or a mapper `source` of `live`. Offline is the default. |
+| `clickbox migrate`, `schema`, `backfill` | Commands that read or write the target require it. `migrate check`, `create` and `generate` work offline. |
+| Mapper and language server | Use live analysis when the variable is set and no `source` option is configured |
+
+Append query parameters to adjust the connection, for example `?request_timeout=600000`. See [long-running statements](migrations.md#long-running-statements). A parameter the client does not recognise is rejected before any request is sent, and the error names it.
+
+Keep credentials in your shell or a secret manager, not in committed files. Use a read-only account for checks and editor analysis, and a separate account with DDL rights for migrations.
+
+## TypeScript configuration
+
+Typed SQL imports are enabled by one `contentMappers` entry, which [`clickbox init`](imports.md#configure-typescript) adds for you.
+
+```json
+{
+  "contentMappers": [
+    {
+      "package": "clickbox-cli",
+      "extensions": [".sql"],
+      "options": {
+        "migrations": "db/migrations",
+        "source": "desired"
+      }
+    }
+  ]
+}
+```
+
+| Option | Default | Purpose |
+| --- | --- | --- |
+| `migrations` | `migrations` | Migrations directory, relative to this config file |
+| `source` | not set | `desired`, `history` or `live`. See [preview saved schema changes](editor.md#preview-saved-schema-changes). |
+
+Both options are optional. The mapper and the SQL language server read them from the same entry.
+
+## Project configuration
+
+The CLI loads an optional `clickbox.config.ts` from the working directory, or from the selected project root for `clickbox check`.
+
+```ts
+import { defineConfig } from "clickbox";
+
+export default defineConfig({
+  migrations: "db/migrations",
+  journal: "ops.migrations",
+});
+```
+
+| Option | Default | Purpose |
+| --- | --- | --- |
+| `migrations` | `migrations` | Migrations directory, relative to the config file. `schema/`, `external/` and `backfills/` are its siblings, so do not name the migrations directory `schema` if you keep saved definitions. |
+| `journal` | `clickbox.migrations` | Journal table as `database.table`. Create a custom journal database yourself first. The default database is created on first use. |
+
+The file is trusted code that the CLI imports, so use it only in projects you trust. It needs a Node.js version that can import TypeScript, which Node.js 24 does. If you set `migrations` here, set the same path in the mapper's `options.migrations` so the CLI and the editor agree.

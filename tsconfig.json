@@ -17,10 +17,13 @@
     "e2e/*.e2e.test.ts",
     "e2e/build.ts",
     "e2e/installed.ts",
+    "e2e/release-upgrade.ts",
     "e2e/packaging/*.ts",
     "e2e/without-effect.ts",
     "e2e/fixtures.ts",
     "e2e/setup.ts",
+    "e2e/server-upgrade.test.ts",
+    "e2e/upgrade.config.ts",
     "editors/vscode/src/**/*.ts"
   ]
 }

@@ -42,13 +42,16 @@ type View = {
   destination: string;
   review: string[];
 };
+// "unsupported" views have no readable source or destination.
+// "undescribed" views have both, but their projection could not be typed.
+type Limitation = { view: string; reason: "unsupported" | "undescribed" };
 // Browser-safe: callers supply the schema snapshot and definitions.
 export const reviewViews = Effect.fn("Impact.reviewViews")(function* (
   tables: Snapshot,
   steps: MigrationSteps,
 ) {
   const views: View[] = [];
-  const limitations: string[] = [];
+  const limitations: Limitation[] = [];
   for (const table of tables.filter((t) => t.engine === "MaterializedView")) {
     const step = steps.findLast((s) => s.target === table.name);
     const sql = step?.kind === "view" ? step.sql : table.sql;
@@ -73,7 +76,7 @@ export const reviewViews = Effect.fn("Impact.reviewViews")(function* (
         : undefined;
     const edge = info?._tag === "Some" ? info.value.get(table.name) : undefined;
     if (!edge || !select) {
-      limitations.push("Unsupported view definition: " + table.name);
+      limitations.push({ view: table.name, reason: "unsupported" });
       continue;
     }
     const projection = Buffer.from(sql)
@@ -85,7 +88,7 @@ export const reviewViews = Effect.fn("Impact.reviewViews")(function* (
     );
     const review: string[] = [];
     if (description._tag === "Failure")
-      limitations.push("Cannot describe view: " + table.name);
+      limitations.push({ view: table.name, reason: "undescribed" });
     else
       for (const [name, type] of Object.entries(description.success.row)) {
         if (target.get(name) !== type)
@@ -140,7 +143,13 @@ function delta(before: Snapshot, after: Snapshot, adapted: Set<string>) {
 }
 export function compare(base: "history" | "live", before: State, after: State) {
   const adapted = new Set([...before.adapted, ...after.adapted]);
-  const objects = delta(before.tables, after.tables, adapted);
+  // Both sides of a history comparison are adapted the same way, so their
+  // definitions stay comparable. Live definitions keep replication details.
+  const objects = delta(
+    before.tables,
+    after.tables,
+    base === "live" ? adapted : new Set(),
+  );
   const affected = new Set(objects.map((o) => o.name));
   const edges = [...before.views, ...after.views];
   for (let size = -1; size !== affected.size;) {
@@ -192,10 +201,28 @@ export function compare(base: "history" | "live", before: State, after: State) {
     columnsOnly: [...adapted].sort(),
     contracts,
     views,
+    // Report only what this change makes uncertain. An undescribed view
+    // matters once the change reaches it. A view without readable edges
+    // could depend on any changed object.
     limitations: [
-      ...before.limitations.map((m) => base + " " + m),
-      ...after.limitations.map((m) => "desired " + m),
-    ],
+      ...new Set(
+        [...before.limitations, ...after.limitations]
+          .filter((l) =>
+            l.reason === "undescribed"
+              ? views.some((v) => v.name === l.view)
+              : objects.length > 0,
+          )
+          .map((l) =>
+            l.reason === "undescribed"
+              ? "Cannot describe view " +
+                l.view +
+                ". Review its destination columns manually."
+              : "Unsupported view definition " +
+                l.view +
+                ". Its dependencies are unknown. Review it manually.",
+          ),
+      ),
+    ].sort(),
     summary: {
       changed: count("changed"),
       broken: count("broken"),

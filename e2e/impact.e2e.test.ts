@@ -2,7 +2,7 @@ import { Effect } from "effect";
 import { expect } from "@effect/vitest";
 import { join } from "node:path";
 import { command, insert } from "clickbox";
-import { emptyProject, serverTests, connect } from "./server.ts";
+import { emptyProject, serverTests, connect, fixtureUsers } from "./server.ts";
 import { run } from "./fixtures.ts";
 
 serverTests("Application impact", (it) => {
@@ -42,10 +42,7 @@ serverTests("Application impact", (it) => {
               base,
               "--json",
             ],
-            process.env.CLICKBOX_E2E_URL &&
-              process.env.CLICKBOX_E2E_FIXTURE_USERS !== "1"
-              ? url
-              : reader.href,
+            fixtureUsers ? reader.href : url,
           ).pipe(Effect.map((r) => JSON.parse(r!.stdout).impact));
         const impact = yield* check("live");
         expect(impact.objects).toMatchObject([

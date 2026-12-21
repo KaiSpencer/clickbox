@@ -1,7 +1,12 @@
 import { config } from "./config.ts";
 import { JournalName } from "@clickbox/migrations/journal";
 import { parseArgs } from "node:util";
-import { AnalysisEngine, Database, DatabaseError } from "@clickbox/core";
+import {
+  AnalysisEngine,
+  connectionHint,
+  Database,
+  DatabaseError,
+} from "@clickbox/core";
 import { platform, question } from "@clickbox/core/platform";
 import {
   Migrator,
@@ -41,7 +46,7 @@ const usage = `Usage: clickbox migrate <command> [directory] [--json]
   plan            Preview pending SQL and historical data warnings
   apply           Apply pending statements in order [--confirm <plan-token>]
 
-Generation options: --rename-table old=new, --drop-table name, --allow-rewrite, --no-rename, --allow-destructive, --preserve-history
+Generation options: --rename-table old=new, --drop-table name, --drop-view name, --allow-rewrite, --no-rename, --allow-destructive, --preserve-history
 Schema writes: preview first, then --confirm <token> [--allow-destructive]
 
 clickbox schema diff | push | accept | restore
@@ -159,6 +164,7 @@ const execute = Effect.fn("CLI.execute")(function* (
           preview: { type: "boolean" },
           "rename-table": { type: "string", multiple: true },
           "drop-table": { type: "string", multiple: true },
+          "drop-view": { type: "string", multiple: true },
           "allow-rewrite": { type: "boolean" },
           "no-rename": { type: "boolean" },
           rename: { type: "string", multiple: true },
@@ -187,6 +193,7 @@ const execute = Effect.fn("CLI.execute")(function* (
   const generation = [
     "rename-table",
     "drop-table",
+    "drop-view",
     "allow-rewrite",
     "no-rename",
     "rename",
@@ -268,6 +275,7 @@ const execute = Effect.fn("CLI.execute")(function* (
         rename: values.rename,
         renameTable: values["rename-table"],
         dropTable: values["drop-table"],
+        dropView: values["drop-view"],
         rewrite: values["allow-rewrite"],
         preview: values.preview,
         chooseRename:
@@ -359,7 +367,17 @@ const execute = Effect.fn("CLI.execute")(function* (
       action.slice(9),
       !!values["ingestion-paused"],
       values.batches === undefined ? undefined : Number(values.batches),
-    ).pipe(Effect.provide(Database.connection(true)));
+    ).pipe(
+      Effect.provide(
+        Database.connection(
+          true,
+          undefined,
+          ["run", "resume", "reverify"].includes(action.slice(9))
+            ? "write"
+            : "read",
+        ),
+      ),
+    );
     return {
       data,
       text:
@@ -387,7 +405,7 @@ const execute = Effect.fn("CLI.execute")(function* (
       root,
       values.table ?? [],
       values.confirm,
-    ).pipe(Effect.provide(Database.connection(true)));
+    ).pipe(Effect.provide(Database.connection(true, undefined, "read")));
     return {
       data,
       text: data.files.join("\n") || "External contracts unchanged",
@@ -395,7 +413,7 @@ const execute = Effect.fn("CLI.execute")(function* (
   }
   if (action === "rebase" && name) {
     const data = yield* rebase(root, name, values.confirm).pipe(
-      Effect.provide(Database.connection(true)),
+      Effect.provide(Database.connection(true, undefined, "read")),
     );
     return {
       data,
@@ -414,12 +432,22 @@ const execute = Effect.fn("CLI.execute")(function* (
         rename: values.rename,
         renameTable: values["rename-table"],
         dropTable: values["drop-table"],
+        dropView: values["drop-view"],
         rewrite: values["allow-rewrite"],
         destructive: values["allow-destructive"],
         preserve: values["preserve-history"],
       },
       values.confirm,
-    ).pipe(Effect.provide(Database.connection(true)));
+    ).pipe(
+      Effect.provide(
+        Database.connection(
+          true,
+          undefined,
+          // Only a confirmed push or restore runs DDL.
+          values.confirm && action !== "schema-accept" ? "write" : "read",
+        ),
+      ),
+    );
     return {
       data,
       text: [
@@ -437,7 +465,7 @@ const execute = Effect.fn("CLI.execute")(function* (
   }
   if (action === "schema-diff") {
     const { changes } = yield* compareLive(root).pipe(
-      Effect.provide(Database.connection(true)),
+      Effect.provide(Database.connection(true, undefined, "read")),
     );
     if (changes.length) process.exitCode = 1;
     return {
@@ -459,13 +487,13 @@ const execute = Effect.fn("CLI.execute")(function* (
   }
   if (action === "resolve" && name) {
     const data = yield* resolveAttempt(root, name).pipe(
-      Effect.provide(Database.connection(true)),
+      Effect.provide(Database.connection(true, undefined, "read")),
     );
     return { data, text: "Verified " + data.path };
   }
   if (action === "adopt") {
     const data = yield* adopt(root, !!values.apply, values.table ?? []).pipe(
-      Effect.provide(Database.connection(true)),
+      Effect.provide(Database.connection(true, undefined, "read")),
     );
     return {
       data,
@@ -485,7 +513,11 @@ const execute = Effect.fn("CLI.execute")(function* (
   return yield* live(action, root, values.confirm).pipe(
     Effect.provide([
       Migrator.layer,
-      Database.connection(true, undefined, action === "apply"),
+      Database.connection(
+        true,
+        undefined,
+        action === "apply" ? "apply" : "read",
+      ),
     ]),
   );
 });
@@ -514,6 +546,11 @@ function diagnostic(error: unknown) {
       ". Inspect the target before retrying."
     );
   }
+  if (error instanceof DatabaseError && error.operation === "connect")
+    return (
+      "Cannot use CLICKBOX_URL. " +
+      (connectionHint(error.cause) ?? "Check its format and parameters.")
+    );
   if (error instanceof DatabaseError)
     return (
       "ClickHouse request failed" +

@@ -75,8 +75,47 @@ export function classify(base, cwd = process.cwd()) {
   return "version";
 }
 
+// What the docs site build and its tests read. A trailing slash matches a directory.
+const sitePaths = [
+  "site/",
+  // engine.js, impact.js and the worker bundle package sources. The tests
+  // run packages/cli/dist, which scripts/build-tools.mjs builds.
+  "packages/",
+  "scripts/build-tools.mjs",
+  // SQL fixtures, migrations and compatibility cases. Inference and the SQL
+  // language server use e2e/tsconfig.json, which extends the root one.
+  "e2e/",
+  "tsconfig.json",
+  // The workspace install provides the parser package and licenses.
+  "package.json",
+  "pnpm-lock.yaml",
+  "pnpm-workspace.yaml",
+  // The CI job itself.
+  ".github/workflows/ci.yml",
+  "scripts/release-diff.mjs",
+];
+
+export function touchesSite(base, cwd = process.cwd()) {
+  const files = execFileSync(
+    "git",
+    ["diff", "--name-only", "--no-renames", "-z", base, "HEAD", "--"],
+    { cwd, encoding: "utf8" },
+  ).split("\0");
+  // The site reads top-level guides, excluding contributor notes.
+  return files.some(
+    (file) =>
+      /^docs\/[^/]+\.md$/.test(file) ||
+      sitePaths.some((path) =>
+        path.endsWith("/") ? file.startsWith(path) : file === path,
+      ),
+  );
+}
+
 if (import.meta.main) {
   const kind = classify(process.argv[2]);
   console.log("Change type", kind);
   appendFileSync(process.env.GITHUB_OUTPUT, "kind=" + kind + "\n");
+  const site = touchesSite(process.argv[2]);
+  console.log("Site affected", site);
+  appendFileSync(process.env.GITHUB_OUTPUT, "site=" + site + "\n");
 }

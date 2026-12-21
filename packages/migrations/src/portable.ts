@@ -29,14 +29,20 @@ export const portable = Effect.fn("Adopt.portable")(function* (
         t.text.toUpperCase() === "TABLE";
     if (t.text === "(") depth++;
     if (t.text === ")") depth--;
-    if (table && !depth && t.word && t.text.toUpperCase() === "ENGINE") {
+    // A table or database may itself be named engine. The clause has "=".
+    if (
+      table &&
+      !depth &&
+      t.word &&
+      t.text.toUpperCase() === "ENGINE" &&
+      tokens[i + 1]?.text === "="
+    ) {
       // Only the first top-level ENGINE of CREATE TABLE is the table engine.
       table = false;
       const name = tokens[i + 2],
         args = tokens.slice(i + 3, i + 8);
       const logical = name?.word && shared.exec(name.text)?.[1];
       if (
-        tokens[i + 1]?.text === "=" &&
         logical &&
         args[0]?.text === "(" &&
         args[1]?.text === keeper[0] &&

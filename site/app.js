@@ -6,14 +6,10 @@ const articles = all("article"),
 function route() {
   const hash = location.hash.slice(1);
   const [id, slug] = hash.split("/");
-  // Old links used the Markdown filename even for sections now on separate pages.
+  // A section can move to another page. Old links still find its heading.
   const target =
     document.getElementById(hash) ||
-    (slug &&
-      articles
-        .filter((a) => a.dataset.source === id)
-        .map((a) => document.getElementById(a.id + "/" + slug))
-        .find(Boolean));
+    (slug && all("article [id]").find((h) => h.id.endsWith("/" + slug)));
   const page =
     target?.closest("article") ||
     articles.find((a) => a.id === id) ||
@@ -65,7 +61,12 @@ document.addEventListener("click", (e) => {
   if (!e.target.closest("#menu")) $("nav").classList.remove("open");
   if (e.target.closest("a") || e.target === modal) modal.close();
 });
-$("#theme").onclick = () => document.body.classList.toggle("dark");
+$("#theme").onclick = () => {
+  const theme = document.body.classList.toggle("dark") ? "dark" : "light";
+  try {
+    localStorage.setItem("theme", theme);
+  } catch {}
+};
 all(".tabs button").forEach(
   (b, i) =>
     (b.onclick = () => {
@@ -106,6 +107,8 @@ const index = all("article :is(h1,h2,h3)").map((h) => {
     text: text.toLowerCase(),
     navTitle: navTitle?.toLowerCase(),
     label: h.textContent,
+    // Several pages share headings such as Limits, so name the page too.
+    page: h.matches("h1") ? "" : page.querySelector("h1").textContent,
     hash: h.matches("h1") ? h.closest("article").id : h.id,
   };
 });
@@ -125,10 +128,15 @@ function results() {
   const matches = query
     ? index.filter(score).sort((a, b) => score(b) - score(a))
     : index;
-  for (const { label, hash } of matches) {
+  for (const { label, page, hash } of matches) {
     const a = document.createElement("a");
     a.href = "#" + hash;
     a.textContent = label;
+    if (page) {
+      const context = document.createElement("small");
+      context.textContent = page;
+      a.append(context);
+    }
     hits.append(a);
   }
   if (!hits.children.length)

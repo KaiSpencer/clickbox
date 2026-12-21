@@ -25,6 +25,18 @@ export const inspectSchema = Effect.fn("Schema.inspect")(function* (
   const db = yield* Database;
   return yield* readSchema(db, names, false);
 });
+// schema/ beside the migrations directory holds the desired definitions.
+export const desiredDirectory = Effect.fn("Schema.desiredDirectory")(function* (
+  root: string,
+) {
+  const directory = resolve(root, "..", "schema");
+  if (directory === resolve(root))
+    return yield* fault(
+      root,
+      "The migrations directory cannot be named schema when a saved schema is used. Move the migrations or the definitions.",
+    );
+  return directory;
+});
 export const definitions = Effect.fn("Schema.definitions")(function* (
   directory: string,
 ) {

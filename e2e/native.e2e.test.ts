@@ -9,6 +9,7 @@ import { query, expectResult } from "clickbox";
 import { ClickHouse } from "clickbox/effect";
 import { cases, ddl, seeds, description } from "./native/corpus.ts";
 import { compare, reference } from "./native/compare.ts";
+import { newerTypes } from "./native/newer-servers.ts";
 import { database } from "./server.ts";
 
 const setup = Effect.gen(function* () {
@@ -24,7 +25,10 @@ const setup = Effect.gen(function* () {
   const { rows } = yield* Database.pipe(
     Effect.provide(Database.borrow(client)),
   );
-  return { client, rows, url };
+  const [server] = (yield* rows("SELECT version() AS version")) as [
+    { version: string },
+  ];
+  return { client, rows, url, version: server.version };
 });
 class Native extends Context.Service<Native, Effect.Success<typeof setup>>()(
   "test/Native",
@@ -36,7 +40,7 @@ layer(Layer.effect(Native)(setup), { excludeTestServices: true })(
       const { name, group, sql, native, params, columns } = fixture;
       it.effect(group + " / " + name, () =>
         Effect.gen(function* () {
-          const { client, rows, url } = yield* Native;
+          const { client, rows, url, version } = yield* Native;
           const text = withoutTerminator(
             sql.replace(
               "default.events",
@@ -50,7 +54,11 @@ layer(Layer.effect(Native)(setup), { excludeTestServices: true })(
             }),
           );
           expect(info.params, "live parameters").toEqual(fixture.inputs);
-          expect(description(info.row), "live analysis").toEqual(columns);
+          const newer = newerTypes(version, group + " / " + name);
+          expect(description(info.row), "live analysis").toEqual({
+            ...columns,
+            ...newer,
+          });
           const q = expectResult(
             query(
               { compiled: compileBindings(text, info.params) },
@@ -59,6 +67,17 @@ layer(Layer.effect(Native)(setup), { excludeTestServices: true })(
             ),
             columns,
           );
+          if (newer) {
+            // This server no longer returns the recorded types, so the
+            // contract must refuse the result instead of decoding it.
+            const refused = yield* Effect.flip(
+              Effect.tryPromise(() => q.run(client, params)),
+            );
+            expect(String(refused.cause), "newer server").toContain(
+              "ClickHouse result schema differs from the expected columns",
+            );
+            return;
+          }
           const baseline = yield* Effect.promise(async () =>
             (
               await client.query({
