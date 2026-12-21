@@ -1,4 +1,4 @@
-import { insertOutcome } from "./attempt.ts";
+import { createRejected, insertOutcome } from "./attempt.ts";
 import { parseSql } from "@clickbox/core/parser";
 import * as Schema from "effect/Schema";
 import { Database } from "@clickbox/core";
@@ -528,17 +528,20 @@ export const resolveAttempt = Effect.fn("Migration.resolve")(function* (
         step.target +
         " to finish, then inspect system.mutations before resolving.",
     );
-  const resolved = {
-    phase: "verified",
-    attempt,
-    path,
-    digest: step.digest,
-  } as const;
+  const event = { attempt, path, digest: step.digest };
+  const resolved = { ...event, phase: "verified" } as const;
   yield* Effect.fromResult(plan(steps, [...events, resolved]));
   if (step.kind === "insert") {
     yield* insertOutcome(attempt, step.target);
     yield* journal.append(resolved);
     return { path, attempt };
+  }
+  const created = step.kind === "create" || step.kind === "view";
+  if (created && (yield* createRejected(attempt, step.target))) {
+    const rejected = { ...event, phase: "failed" } as const;
+    yield* Effect.fromResult(plan(steps, [...events, rejected]));
+    yield* journal.append(rejected);
+    return { path, attempt, rejected: true };
   }
   const before = yield* reconstruct(steps.slice(0, index), undefined, root);
   const after = yield* reconstruct(steps.slice(0, index + 1), undefined, root);
@@ -549,7 +552,13 @@ export const resolveAttempt = Effect.fn("Migration.resolve")(function* (
   )
     return yield* fault(
       path,
-      "Cannot prove the intended change is present. No history was recorded.",
+      "Cannot prove the intended change is present." +
+        (created
+          ? " A rejected CREATE can be cleared once " +
+            step.target +
+            " is absent and system.query_log on the executing server holds its exception. This needs SHOW TABLES and access to system.query_log and system.processes, and is not possible on ClickHouse Cloud or a Replicated database."
+          : "") +
+        " No history was recorded.",
     );
   yield* journal.append({
     ...resolved,

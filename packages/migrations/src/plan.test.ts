@@ -110,6 +110,17 @@ test("only a complete rejection may be retried and never masks an uncertain atte
     step,
     next,
   ]);
+  const unknown: Event = { ...start, phase: "unknown" };
+  expect(Result.getOrThrow(plan([step], [unknown, failed, start]))).toEqual([
+    step,
+  ]);
+  for (const events of [
+    [unknown, failed],
+    [start, unknown, failed, failed],
+    [start, unknown, failed, success],
+    [start, unknown, { ...failed, digest: "other" }],
+  ])
+    expect(Result.isFailure(plan([step], events))).toBe(true);
   const retry = { ...start, attempt: "retry" };
   expect(Result.isFailure(plan([step], [failed]))).toBe(true);
   expect(Result.isFailure(plan([step], [failed, start, retry]))).toBe(true);

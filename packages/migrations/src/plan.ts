@@ -54,15 +54,19 @@ export function rejectedGrant(
 }
 
 // Proven rejections did not execute. Drop only matching started and failed
-// pairs before comparing history.
+// pairs before comparing history. Resolving an attempt adds the proof after an
+// unknown outcome was recorded.
 export const withoutRejections = (history: readonly Event[]) =>
   [...Map.groupBy(history, (e) => e.attempt).values()].flatMap((group) => {
     const first = group[0]!;
     if (
-      group.length === 2 &&
       group.every((e) => e.path === first.path && e.digest === first.digest) &&
-      group.some((e) => e.phase === "started") &&
-      group.some((e) => e.phase === "failed")
+      ["failed,started", "failed,started,unknown"].includes(
+        group
+          .map((e) => e.phase)
+          .sort()
+          .join(","),
+      )
     )
       return [];
     return group;

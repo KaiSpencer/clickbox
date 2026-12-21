@@ -37,7 +37,7 @@ const usage = `Usage: clickbox migrate <command> [directory] [--json]
   rebase <name>   Preview reordering an unpublished migration against a trusted target
   generate <name> Compare schema/ with replayed migrations [--preview] [--rename table.old=new]
   revert <name>   Generate a forward correction for a migration directory
-  resolve <id>    Verify an uncertain DDL attempt against live metadata
+  resolve <id>    Verify or clear an uncertain attempt against the live target
   adopt           Export a baseline from CLICKBOX_URL [--table name ...]
   adopt --apply [directory]   Verify and record the baseline without running its DDL
   init            Create a project ID in the migrations directory
@@ -584,7 +584,14 @@ const execute = Effect.fn("CLI.execute")(function* (
     const data = yield* resolveAttempt(root, name).pipe(
       Effect.provide(Database.connection(true, undefined, "read")),
     );
-    return { data, text: "Verified " + data.path };
+    return {
+      data,
+      text: data.rejected
+        ? "ClickHouse rejected " +
+          data.path +
+          " and created nothing. Correct the migration or the target, then run clickbox migrate apply."
+        : "Verified " + data.path,
+    };
   }
   if (action === "adopt") {
     const data = yield* adopt(root, !!values.apply, values.table ?? []).pipe(

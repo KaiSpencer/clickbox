@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { Effect, Fiber, Layer, Schedule } from "effect";
 import { expect } from "@effect/vitest";
@@ -687,6 +688,196 @@ serverTests("Migration recovery", (suite) => {
           code: 1,
           json: { error: expect.stringMatching(/: History differs\./) },
         });
+      }),
+    );
+
+    // Valid offline, and refused by every server version with this setting.
+    const TIMES =
+      "CREATE TABLE times (id UInt32, at Time) ENGINE=MergeTree ORDER BY id";
+    const refusing = (url: string) => {
+      const target = new URL(url);
+      target.searchParams.set(
+        "clickhouse_setting_enable_time_time64_type",
+        "0",
+      );
+      return target.href;
+    };
+    const rejection =
+      ": ClickHouse rejected this statement (ILLEGAL_COLUMN) and created nothing. ";
+
+    it.effect("a rejected CREATE can be corrected and applied", () =>
+      Effect.gen(function* () {
+        const p = yield* project;
+        const dir = yield* p.addMigration("times", TIMES);
+        const path = dir + "/migration.sql";
+        const faulty = yield* proxy(refusing(p.url));
+        const migrate = p.migrate(faulty.url);
+
+        const failed = yield* migrate("migrate", "apply");
+        expect(failed.code).toBe(1);
+        expect(failed.json.error).toContain(path + rejection);
+        expect(failed.json.error).toContain("Time type is not allowed");
+        expect(failed.json.error).toContain(
+          "Correct the migration or the target, then run migrate apply again.",
+        );
+        expect(yield* p.phases(path)).toEqual(["failed", "started"]);
+        expect((yield* migrate("migrate", "status")).json).toMatchObject({
+          pending: 1,
+        });
+
+        writeFileSync(
+          join(p.migrations, path),
+          TIMES.replace("at Time", "at DateTime") + ";\n",
+        );
+        expect((yield* migrate("migrate", "apply")).json).toEqual({
+          applied: [path],
+        });
+        expect(yield* p.phases(path)).toEqual([
+          "failed",
+          "started",
+          "started",
+          "succeeded",
+        ]);
+      }),
+    );
+
+    it.effect(
+      "a rejected CREATE after an applied statement asks for a target change",
+      () =>
+        Effect.gen(function* () {
+          const p = yield* project;
+          const dir = yield* p.addMigration(
+            "label_and_times",
+            "ALTER TABLE events ADD COLUMN label String;\n" + TIMES,
+          );
+          const [label, times] = [1, 2].map(
+            (i) => dir + "/migration.sql#0000000" + i,
+          ) as [string, string];
+          const failed = yield* p.migrate(refusing(p.url))("migrate", "apply");
+          expect(failed.json.error).toContain(times + rejection);
+          expect(failed.json.error).toContain(
+            "its files cannot change. Correct the target",
+          );
+          expect(yield* p.phases(label)).toEqual(["started", "succeeded"]);
+          expect(yield* p.phases(times)).toEqual(["failed", "started"]);
+          // The same files apply once the server accepts the type.
+          expect((yield* p.migrate()("migrate", "apply")).json).toEqual({
+            applied: [times],
+          });
+        }),
+    );
+
+    it.effect(
+      "resolve clears a rejected CREATE from the query log after an unknown outcome",
+      () =>
+        Effect.gen(function* () {
+          const p = yield* project;
+          const path =
+            (yield* p.addMigration("times", TIMES)) + "/migration.sql";
+          // Older versions always stopped here.
+          const faulty = yield* proxy(refusing(p.url), {
+            rules: [
+              {
+                match: /CHECK GRANT SHOW TABLES ON times/,
+                fault: memory,
+                once: true,
+              },
+            ],
+          });
+          const migrate = p.migrate(faulty.url);
+          const failed = yield* migrate("migrate", "apply");
+          const attempt = faulty.sent(/CREATE TABLE times/)[0]!.queryId!;
+          expect(failed.json.error).toBe(
+            unknown(path, attempt, "ILLEGAL_COLUMN"),
+          );
+          expect(yield* p.phases(path)).toEqual(["started", "unknown"]);
+
+          yield* p.command("SYSTEM FLUSH LOGS query_log");
+          expect((yield* migrate("migrate", "resolve", attempt)).json).toEqual({
+            path,
+            attempt,
+            rejected: true,
+          });
+          expect(yield* p.phases(path)).toEqual([
+            "failed",
+            "started",
+            "unknown",
+          ]);
+          expect((yield* p.migrate()("migrate", "apply")).json).toEqual({
+            applied: [path],
+          });
+        }),
+    );
+
+    it.effect(
+      "a rejected CREATE stays blocked while another table holds its name",
+      () =>
+        Effect.gen(function* () {
+          const p = yield* project;
+          const path =
+            (yield* p.addMigration("times", TIMES)) + "/migration.sql";
+          const context = yield* Effect.context<never>();
+          // Another writer takes the name after the preflight checks.
+          const faulty = yield* proxy(p.url, {
+            rules: [
+              {
+                match: /^CREATE TABLE times/,
+                fault: {
+                  holdRequest: () =>
+                    Effect.runPromiseWith(context)(
+                      p.command("CREATE TABLE times (n UInt8) ENGINE=Memory"),
+                    ),
+                },
+                once: true,
+              },
+            ],
+          });
+          const migrate = p.migrate(faulty.url);
+          const failed = yield* migrate("migrate", "apply");
+          const attempt = faulty.sent(/^CREATE TABLE times/)[0]!.queryId!;
+          expect(failed.json.error).toBe(
+            unknown(path, attempt, "TABLE_ALREADY_EXISTS"),
+          );
+          yield* p.command("SYSTEM FLUSH LOGS query_log");
+          const blocked = yield* migrate("migrate", "resolve", attempt);
+          expect(blocked.code).toBe(1);
+          expect(blocked.json.error).toMatch(
+            /Cannot prove the intended change is present\. A rejected CREATE can be cleared once times is absent.*No history was recorded\./,
+          );
+          expect(yield* p.phases(path)).toEqual(["started", "unknown"]);
+
+          yield* p.command("DROP TABLE times SYNC");
+          expect(
+            (yield* migrate("migrate", "resolve", attempt)).json.rejected,
+          ).toBe(true);
+          expect((yield* migrate("migrate", "apply")).json).toEqual({
+            applied: [path],
+          });
+        }),
+    );
+
+    it.effect("a CREATE that never reached the server stays unknown", () =>
+      Effect.gen(function* () {
+        const p = yield* project;
+        const path = (yield* p.addMigration("times", TIMES)) + "/migration.sql";
+        const faulty = yield* proxy(p.url, {
+          rules: [
+            {
+              match: /^CREATE TABLE times/,
+              fault: { status: 502, body: "Bad gateway" },
+            },
+          ],
+        });
+        const migrate = p.migrate(faulty.url);
+        const failed = yield* migrate("migrate", "apply");
+        expect(faulty.sent(/^CREATE TABLE times/)).toEqual([]);
+        const attempt = faulty.requests.find((r) =>
+          r.sql.startsWith("CREATE TABLE times"),
+        )!.queryId!;
+        expect(failed.json.error).toBe(unknown(path, attempt));
+        yield* p.command("SYSTEM FLUSH LOGS query_log");
+        expect((yield* migrate("migrate", "resolve", attempt)).code).toBe(1);
+        expect(yield* p.phases(path)).toEqual(["started", "unknown"]);
       }),
     );
 

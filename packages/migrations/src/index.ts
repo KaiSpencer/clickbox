@@ -1,4 +1,4 @@
-import { startAttempt } from "./attempt.ts";
+import { createAbsent, serverException, startAttempt } from "./attempt.ts";
 import { gate } from "./backfill.ts";
 import { classify } from "./model.ts";
 import { drift } from "./schema.ts";
@@ -111,6 +111,36 @@ const execute = Effect.fn("Migrator.execute")(function* (
         path: step.path,
         reason:
           "ClickHouse refused DROP TABLE (TABLE_SIZE_EXCEEDS_MAX_DROP_SIZE_LIMIT). Review the size guard and plan again.",
+      });
+    }
+    if (
+      live &&
+      (step.kind === "create" || step.kind === "view") &&
+      serverException(error) &&
+      (yield* createAbsent(attempt, step.target))
+    ) {
+      yield* record("failed");
+      // One success pins the checksum of every file in the migration.
+      const history = yield* journal.read.pipe(
+        Effect.catch(() => Effect.succeed([])),
+      );
+      const pinned = history.some(
+        (e) =>
+          e.digest === step.digest &&
+          (e.phase === "succeeded" || e.phase === "verified"),
+      );
+      return yield* new InvalidMigration({
+        path: step.path,
+        reason:
+          "ClickHouse rejected this statement (" +
+          error.reason +
+          ") and created nothing. " +
+          (error.cause instanceof Error
+            ? error.cause.message.trim().slice(0, 500) + "\n"
+            : "") +
+          (pinned
+            ? "Earlier statements in this migration already ran, so its files cannot change. Correct the target, then run migrate apply again."
+            : "Correct the migration or the target, then run migrate apply again."),
       });
     }
     // Without a server exception the rewrite may still be running.
