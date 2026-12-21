@@ -198,13 +198,19 @@ const pattern = (node: unknown) =>
     ? text(node.arguments.children[0])
     : undefined;
 // ClickHouse uses RE2, and JavaScript gives some of its syntax another meaning
-// without an error: [[:digit:]], [^]x], \pN, \z. Use JavaScript only for plain
-// syntax that both read the same way.
+// without an error: [[:digit:]], [^]x], \pN, \z, {01}. Use JavaScript only for plain
+// syntax that both read the same way, and for ASCII names, because they count
+// other characters differently.
 const plainPattern =
-  /^(?:[\w\-.^$|*+?{},)]|\((?:\?:|(?!\?))|\\[dDwW.$_-]|\[\^?(?:[\w.-]|\\[dw])+\])*$/;
+  /^(?:[\w\-.^$|*+?,)]|\{(?:0|[1-9]\d{0,2})(?:,(?:0|[1-9]\d{0,2})?)?\}|\((?:\?:|(?!\?))|\\[dDwW.$_-]|\[\^?(?:[\w.-]|\\[dw])+\])*$/;
 // An expression that cannot be read is treated as a match.
 function matches(expression: string | undefined, value: string) {
-  if (expression === undefined || !plainPattern.test(expression)) return true;
+  if (
+    expression === undefined ||
+    !plainPattern.test(expression) ||
+    /[^ -~]/.test(value)
+  )
+    return true;
   try {
     return new RegExp(expression).test(value);
   } catch {

@@ -169,6 +169,12 @@ it.effect.each([
     [],
   ],
   [
+    "a count with a leading zero",
+    "CREATE VIEW app.v (`id` UInt32) AS SELECT id FROM merge('app', '^events{01}$')",
+    "app",
+    ["archive", "events", "other"],
+  ],
+  [
     "a class that starts with ]",
     "CREATE VIEW app.v (`id` UInt32) AS SELECT id FROM merge('app', '^events[^]]+$')",
     "app",
@@ -236,5 +242,15 @@ it.effect.each([
   Effect.gen(function* () {
     const ast = yield* parseSql("CREATE VIEW app.v AS SELECT " + sql);
     expect(!!additionBreaks(ast, "app", "app", table, ["region"])).toBe(breaks);
+  }),
+);
+
+it.effect("does not rely on JavaScript patterns for other alphabets", () =>
+  Effect.gen(function* () {
+    const ast = yield* parseSql(
+      "CREATE VIEW x.v AS SELECT id FROM merge(REGEXP('^app.$'), '^events$')",
+    );
+    expect(reads(ast, "x", "app😀", "events")).toBe(true);
+    expect(reads(ast, "x", "app12", "events")).toBe(false);
   }),
 );
