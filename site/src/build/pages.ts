@@ -41,6 +41,7 @@ function page(
 <meta property="og:description" content="${attribute(description)}">
 <meta property="og:type" content="website"><meta property="og:url" content="${url}">
 <meta name="twitter:card" content="summary">
+${path === "docs/" ? '<link rel="expect" href="#docs-ready" blocking="render">' : ""}
 ${script(entry)}${process.env.VERCEL_ENV === "production" ? script("analytics") : ""}
 </head>${body}</body></html>`,
   );

@@ -155,4 +155,5 @@ export const docs = `<body><script>try{if((localStorage.getItem("theme")||(match
 <main>${articles}</main><section></section></div>
 <dialog></dialog>
 <script>${read("docs-route.js")}</script>
+<span hidden id="docs-ready"></span>
 `;

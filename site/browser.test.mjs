@@ -1300,6 +1300,24 @@ for (const width of [1280, 375])
         join(site, "dist/hosted/docs/index.html"),
         "utf8",
       );
+      // Pause parsing after the sidebar, as if the remaining HTML were
+      // still in flight. The first paint must include the selected guide.
+      await page.route(base + "/docs/", (route) =>
+        route.fulfill({
+          contentType: "text/html",
+          body: html.replace(
+            "<main>",
+            '<script src="/pause.js"></script><main>',
+          ),
+        }),
+      );
+      await page.route(base + "/pause.js", async (route) => {
+        await new Promise((resolve) => setTimeout(resolve, 200));
+        await route.fulfill({
+          contentType: "application/javascript",
+          body: 'performance.mark("resume-parsing")',
+        });
+      });
       const release = hold(
         context,
         html.match(/<script type="module"[^>]*src="([^"]+)"/)[1],
@@ -1312,7 +1330,17 @@ for (const width of [1280, 375])
         await page.waitForURL(base + "/docs/#getting-started", {
           waitUntil: "commit",
         });
-        await page.waitForSelector("aside");
+        await page.waitForFunction(
+          () => performance.getEntriesByType("paint").length > 0,
+        );
+        assert.ok(
+          await page.evaluate(
+            () =>
+              performance.getEntriesByType("paint")[0].startTime >=
+              performance.getEntriesByName("resume-parsing")[0].startTime,
+          ),
+          "docs painted while only the sidebar was available",
+        );
         const guide = page.locator("article:not([hidden])");
         assert.equal(
           await guide.getAttribute("id", { timeout: 2000 }),
