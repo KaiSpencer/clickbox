@@ -1,5 +1,15 @@
 # clickbox-cli
 
+## 0.4.1
+
+### Patch Changes
+
+- 23b8007: Resolve completed seed inserts and backfill batches from ClickHouse query logs, report visible running batches, and allow retries after proven pre-execution failures.
+- ee7a1c8: Link to clickbox.dev from the npm homepage and documentation links for both packages.
+- e106745: Document the supported ClickHouse Server range. Live CLI commands warn and continue when a server is outside the tested range or its version is unknown.
+- 538bda4: Preserve materialized view security clauses during adoption and deployment, verify named definers and identify unsupported inner tables by their owning view.
+- 47a9b0c: Refuse incomplete journal reads and require database-wide table visibility for adoption without an explicit object list.
+
 ## 0.4.0
 
 ### Minor Changes
