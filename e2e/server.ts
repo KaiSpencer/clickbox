@@ -7,7 +7,7 @@ import { series } from "../scripts/server-series.ts";
 import { apply, Migrator } from "@clickbox/migrations";
 import { backfillTable, JournalName } from "@clickbox/migrations/journal";
 import { createMigration } from "@clickbox/migrations/source";
-import { cli, run } from "./fixtures.ts";
+import { clickboxJson, root } from "./fixtures.ts";
 import { TestServer } from "clickbox/testing/effect";
 import { serverUrl, userName } from "./setup.ts";
 import { basename, dirname, join } from "node:path";
@@ -109,8 +109,11 @@ const events = (columns: string) =>
   `CREATE TABLE events (id UInt32${columns}) ENGINE=MergeTree ORDER BY id`;
 
 export type ProjectOptions = {
-  // Use a private journal instead of the shared clickbox.migrations table.
-  readonly privateJournal?: boolean;
+  // Record history in the default clickbox.migrations table, which every test
+  // on the server shares. A read compares two snapshots of the whole journal
+  // and gives up after a second mismatch, so parallel appends can fail it. Only
+  // tests about the default journal opt in.
+  readonly sharedJournal?: boolean;
 };
 
 export const emptyProjectWith = Effect.fn("Fixture.emptyProject")(function* (
@@ -122,11 +125,11 @@ export const emptyProjectWith = Effect.fn("Fixture.emptyProject")(function* (
   const target = yield* database;
   const { url, db: borrowed } = target;
   // cb_deployer can create and write tables in clickbox.*, so keep it there.
-  const journal = options.privateJournal
-    ? yield* privateJournal
-    : "clickbox.migrations";
+  const journal = options.sharedJournal
+    ? "clickbox.migrations"
+    : yield* privateJournal;
   const backfills = backfillTable(journal);
-  if (options.privateJournal) {
+  if (!options.sharedJournal) {
     // The CLI reads clickbox.config.ts from its working directory.
     yield* fs.writeFileString(
       join(dir, "clickbox.config.ts"),
@@ -134,13 +137,9 @@ export const emptyProjectWith = Effect.fn("Fixture.emptyProject")(function* (
     );
   }
   const db = Layer.merge(borrowed, Layer.succeed(JournalName)(journal));
+  const cwd = options.sharedJournal ? root : dir;
   const exec = (args: string[], failure?: RegExp) =>
-    run(
-      ["node", cli, ...args, migrations, "--json"],
-      url,
-      failure,
-      options.privateJournal ? dir : undefined,
-    ).pipe(Effect.map((result) => result && JSON.parse(result.stdout)));
+    clickboxJson([...args, migrations], url, failure, cwd);
   const command = (sql: string) =>
     Effect.flatMap(Database, (d) => d.command(sql)).pipe(Effect.provide(db));
   const rows = (sql: string) =>
@@ -161,6 +160,8 @@ export const emptyProjectWith = Effect.fn("Fixture.emptyProject")(function* (
     db,
     migrations,
     dir,
+    // Run the CLI here, so it finds the journal in clickbox.config.ts.
+    cwd,
     fs,
     exec,
     command,

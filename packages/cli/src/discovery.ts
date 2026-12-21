@@ -14,8 +14,12 @@ export class InputError extends Error {}
 export const display = (root: string, file: string) =>
   relative(root, file).split(sep).join("/") || ".";
 
-export function project(input?: string, explicitPaths = false) {
-  const path = resolve(input ?? ".");
+export function project(
+  input?: string,
+  explicitPaths = false,
+  cwd = process.cwd(),
+) {
+  const path = resolve(cwd, input ?? ".");
   if (!existsSync(path))
     throw new InputError("Project does not exist: " + path);
   const directory = statSync(path).isDirectory();

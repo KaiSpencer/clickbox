@@ -1,6 +1,8 @@
 import { execFileSync } from "node:child_process";
 import { createClient, type ClickHouseClient } from "@clickhouse/client";
 import { journalColumns } from "@clickbox/migrations/journal";
+import range from "../compatibility.json" with { type: "json" };
+import { series } from "../scripts/server-series.ts";
 
 export const serverUrl =
   "http://default:clickbox@127.0.0.1:" +
@@ -43,6 +45,23 @@ const rows = async <T>(
   (
     await client.query({ query, query_params, format: "JSONEachRow" })
   ).json<T>();
+
+// Compose recreates a container when its image changes. Fail rather than test
+// another release than the one this run names. Tags like "head" have no series.
+async function checkVersion(client: ClickHouseClient) {
+  const image = process.env.CLICKBOX_E2E_IMAGE;
+  const tag = image ? image.split("@")[0]!.split(":")[1] : range.reference;
+  const expected = tag && series(tag);
+  const [row] = await rows<{ version: string }>(
+    client,
+    "SELECT version() AS version",
+  );
+  if (expected && series(row!.version) !== expected)
+    throw new Error(
+      `Expected ClickHouse ${tag}, but the test server runs ${row!.version}.`,
+    );
+  console.log("Testing against ClickHouse " + row!.version);
+}
 
 // Every test, run and checkout shares these server-wide journals. A table left
 // by an older build keeps its layout because prepare never alters it.
@@ -139,6 +158,7 @@ export default async function setup() {
     }
   const client = createClient({ url: external ?? serverUrl });
   try {
+    if (external === undefined) await checkVersion(client);
     await checkJournals(client, external === undefined);
     if (external === undefined) {
       await sweepDatabases(client);

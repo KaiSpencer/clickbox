@@ -84,7 +84,7 @@ serverTests("native schema transitions", (it) => {
     "preserves rows through defaults, widening and rename, then explicitly drops",
     () =>
       Effect.gen(function* () {
-        const { exec, command, rows, ddl, file } = yield* emptyProject;
+        const { exec, command, rows, ddl, file, journal } = yield* emptyProject;
         const apply = Effect.fn("applyReviewed")(function* () {
           const plan = yield* exec(["migrate", "plan"]);
           expect(plan.confirmation).toBeTruthy();
@@ -94,7 +94,9 @@ serverTests("native schema transitions", (it) => {
           name: string,
         ) {
           const [row] = yield* rows(
-            "SELECT attempt FROM clickbox.migrations WHERE database_name=currentDatabase() AND phase='succeeded' AND endsWith(path,'_" +
+            "SELECT attempt FROM " +
+              journal +
+              " WHERE database_name=currentDatabase() AND phase='succeeded' AND endsWith(path,'_" +
               name +
               "/migration.sql')",
           );
@@ -102,7 +104,9 @@ serverTests("native schema transitions", (it) => {
             throw new Error("Missing acknowledgement");
           const attempt = String(row.attempt);
           yield* command(
-            "ALTER TABLE clickbox.migrations DELETE WHERE attempt='" +
+            "ALTER TABLE " +
+              journal +
+              " DELETE WHERE attempt='" +
               attempt +
               "' AND phase='succeeded' SETTINGS mutations_sync=1",
           );

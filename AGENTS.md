@@ -37,7 +37,7 @@ Several agents often share this machine, and a full E2E run uses about five core
 
 - `build:tools` deletes and recreates `packages/cli/dist`. In a shared checkout this breaks another agent's running tests, so use your own worktree for parallel work.
 - All worktrees share one ClickHouse container on port 18123. To isolate a run, set `COMPOSE_PROJECT_NAME` and `CLICKBOX_E2E_PORT`, then remove the container with `docker compose -f e2e/compose.yaml down -v` using the same values.
-- Tests that assert on journal contents or layout need `privateJournal` from `e2e/server.ts`. The default `clickbox.migrations` table is shared by every run.
+- E2E fixtures from `e2e/server.ts` create a private journal for each test. Pass the fixture's `cwd` when you call `run` directly, so the CLI finds it. Use `sharedJournal` only for tests about the default `clickbox.migrations` table, which every run shares.
 
 ## Code rules
 
