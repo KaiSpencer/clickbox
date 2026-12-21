@@ -55,12 +55,29 @@ A computed projection that depends on a parameter can also have a variable name 
 
 Type checking uses your development schema. To make a query fail loudly when the deployed schema differs, attach a result contract.
 
-```ts
+```ts Promise
 import { expectResult } from "clickbox";
 import events from "./queries/events.sql";
 
 const checked = expectResult(events, { id: "UInt64", name: "String" });
 const rows = await checked.run(client, { workspaceId: 42n });
+```
+
+```ts Effect
+import { ClickHouse } from "clickbox/effect";
+import { Effect } from "effect";
+import { expectResult } from "clickbox";
+import events from "./queries/events.sql";
+
+const checked = expectResult(events, { id: "UInt64", name: "String" });
+const program = Effect.gen(function* () {
+  const db = yield* ClickHouse;
+  return yield* db.query(checked, { workspaceId: 42n });
+});
+
+const rows = await Effect.runPromise(
+  program.pipe(Effect.provide(ClickHouse.layer(client))),
+);
 ```
 
 The contract compares the column names and types in the binary response header with your expectation before any row is returned, even for an empty result. A mismatch fails with `MalformedResponse`. It costs no extra request and works with both clients.

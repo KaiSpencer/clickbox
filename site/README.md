@@ -67,3 +67,9 @@ npm run test:browser
 The Linux x64 chDB binary exceeds Nub 0.11.4’s per-file limit. The site installs the native chDB and esbuild binaries with npm. Nub installs the workspace from the frozen lockfile without optional dependencies and runs the existing prepare script. The mapper and language server use the site dependencies for native module resolution during the build.
 
 chDB 3.6.0 still imports `parseError` from the deprecated `@clickhouse/client-common`. The site overrides that dependency with the official `@clickhouse/client` package, which exports the same function. Recheck the override when upgrading chDB.
+
+### Code examples in the guides
+
+Use adjacent `ts Promise` and `ts Effect` fences for the same operation. Both examples appear in Markdown. The site groups them in one block and remembers the selected API across guides. Ordinary fences stay independent.
+
+The build asks the offline SQL language server for hovers and checks TypeScript examples with Twoslash. A relative SQL import uses the preceding SQL example in the guide. The shared `./queries/events.sql` import and snippets that assume `events` use the quickstart query. A borrowed `client` is available to shorter examples. Plain text output stays literal.

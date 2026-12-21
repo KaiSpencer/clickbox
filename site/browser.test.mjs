@@ -1210,3 +1210,97 @@ test(
     }
   },
 );
+
+test("docs switch clients, copy the visible panel and show inferred types", async () => {
+  const page = await desktop.newPage();
+  try {
+    await page.addInitScript(() => {
+      Object.defineProperty(navigator, "clipboard", {
+        value: {
+          writeText: async (text) => {
+            window.copied = text;
+          },
+        },
+      });
+    });
+    await page.goto(base + "/docs/");
+    const sample = page.locator(".sample:visible");
+    const tip = page.locator("#code-hint");
+    await sample
+      .locator("pre")
+      .first()
+      .getByText("id", { exact: true })
+      .first()
+      .hover();
+    assert.match(await tip.innerText(), /UInt64/);
+    await sample.locator('[data-client="Effect"]').click();
+    await page.getByRole("button", { name: "Aggregates" }).click();
+    const code = sample.locator('pre[data-api="Effect"]:visible');
+    await code.getByText("rows", { exact: true }).hover();
+    assert.match(await tip.innerText(), /slowest_ms/);
+    await sample.locator(".copy").last().click();
+    assert.equal(
+      await page.evaluate(() => window.copied),
+      await code.textContent(),
+    );
+    await page.goto(base + "/docs/#inserts");
+    await page.reload();
+    const inserts = page.locator("#inserts");
+    assert.equal(
+      await inserts.locator('[data-api="Effect"]:visible').count(),
+      2,
+    );
+    await inserts.locator('[data-client="Promise"]').last().click();
+    assert.equal(
+      await inserts.locator('[data-api="Promise"]:visible').count(),
+      2,
+    );
+    assert.equal(
+      await page.locator("pre[data-api]:not(:has([data-hint]))").count(),
+      0,
+    );
+  } finally {
+    await page.close();
+  }
+});
+
+test("docs expose hints on touch screens and keep long types scrollable", async () => {
+  const context = await newContext({
+    viewport: { width: 375, height: 680 },
+    hasTouch: true,
+  });
+  try {
+    const page = await context.newPage();
+    await page.goto(base + "/docs/");
+    const sample = page.locator(".sample:visible");
+    await sample.locator('[data-client="Effect"]').tap();
+    const code = sample.locator('pre[data-api="Effect"]');
+    await code.getByText("rows", { exact: true }).tap();
+    const hint = page.locator("#code-hint");
+    assert.match(await hint.innerText(), /id.*bigint/);
+    await code.getByText("db", { exact: true }).first().tap();
+    await hint.evaluate((el) => (el.scrollTop = el.scrollHeight));
+    await page.waitForFunction(
+      () => document.querySelector("#code-hint").scrollTop > 0,
+    );
+    const box = await hint.boundingBox();
+    assert.ok(
+      box.x >= 0 &&
+        box.x + box.width <= 375 &&
+        box.y >= 0 &&
+        box.y + box.height <= 680,
+    );
+    assert.equal(
+      await page
+        .locator(".block:not(:has([data-hint])) header")
+        .evaluateAll(
+          (headers) =>
+            headers.filter((h) => !/^(Output|Layout)/.test(h.textContent))
+              .length,
+        ),
+      0,
+    );
+  } finally {
+    await context.close();
+  }
+});

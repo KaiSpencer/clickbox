@@ -58,9 +58,9 @@ npx clickbox init
 
 `init` adds the Clickbox content mapper to `tsconfig.json`, or creates the file if you have none. Preview the change first with `npx clickbox init --dry-run`. See [typed SQL imports](imports.md) if your config extends another file or uses project references.
 
-Use ESM (`"type": "module"` in `package.json`) and save this as `app.ts`.
+Use ESM (`"type": "module"` in `package.json`) and save this as `app.ts`. For the Effect version, also run `npm install effect@^4.2.1`.
 
-```ts
+```ts Promise
 import { createClient } from "@clickhouse/client";
 import events from "./queries/events.sql";
 
@@ -68,6 +68,28 @@ const client = createClient({ url: process.env.CLICKBOX_URL! });
 try {
   // rows: Array<{ id: bigint; name: string }>
   const rows = await events.run(client, { workspaceId: 42n });
+  console.log(rows);
+} finally {
+  await client.close();
+}
+```
+
+```ts Effect
+import { ClickHouse } from "clickbox/effect";
+import { Effect } from "effect";
+import { createClient } from "@clickhouse/client";
+import events from "./queries/events.sql";
+
+const client = createClient({ url: process.env.CLICKBOX_URL! });
+try {
+  const program = Effect.gen(function* () {
+    const db = yield* ClickHouse;
+    return yield* db.query(events, { workspaceId: 42n });
+  });
+
+  const rows = await Effect.runPromise(
+    program.pipe(Effect.provide(ClickHouse.layer(client))),
+  );
   console.log(rows);
 } finally {
   await client.close();

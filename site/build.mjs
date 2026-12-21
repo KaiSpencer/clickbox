@@ -1,7 +1,7 @@
 import { examples as demoFrames } from "./demos.mjs";
 import { readFileSync, mkdirSync, writeFileSync } from "node:fs";
 import { marked } from "marked";
-import hljs from "highlight.js";
+import { highlight, prepareSnippets } from "./snippets.mjs";
 const read = (p) => readFileSync(p, "utf8");
 const icon = (n) => {
   const svg = read("node_modules/lucide-static/icons/" + n + ".svg");
@@ -46,15 +46,46 @@ const labels = {
 function block(text, info = "", label) {
   const [lang, ...title] = info.split(" ");
   label ??= title.join(" ") || labels[lang] || lang;
-  const html = hljs.highlight(text, {
-    language: hljs.getLanguage(lang) ? lang : "plaintext",
-  }).value;
+  const html =
+    snippets.get(text) ?? highlight(text, info === "text Usage" ? "sh" : lang);
   return `<div class="block"><header>${label}${copy}</header><pre><code>${html}</code></pre></div>`;
 }
-const demo = examples
-  .map(([title, path, name, args, row], i) => {
+function clients(promise, effect, label = "TypeScript") {
+  return `<div class="block"><header><div class="client-tabs" role="group" aria-label="Client API"><button data-client="Promise" aria-pressed="true">Promise</button><button data-client="Effect" aria-pressed="false">Effect</button></div><span>${label}</span>${copy}</header><pre data-api="Promise"><code>${snippets.get(promise)}</code></pre><pre data-api="Effect" hidden><code>${snippets.get(effect)}</code></pre></div>`;
+}
+const samples = examples.map(([, path, name, args]) => {
+  const file = path.split("/").pop() + ".sql";
+  return [
+    { lang: "sql", text: read("../e2e/queries/" + path + ".sql").trim() },
+    {
+      lang: "ts",
+      text: `import ${name} from "./${file}";
+
+const rows = await ${name}.run(client, { ${args} });`,
+    },
+    {
+      lang: "ts",
+      text: `import { ClickHouse } from "clickbox/effect";
+import { Effect } from "effect";
+import ${name} from "./${file}";
+
+const program = Effect.gen(function* () {
+  const db = yield* ClickHouse;
+  return yield* db.query(${name}, { ${args} });
+});
+
+const rows = await Effect.runPromise(
+  program.pipe(Effect.provide(ClickHouse.layer(client))),
+);`,
+    },
+  ];
+});
+const snippets = await prepareSnippets(pages, samples);
+const demo = samples
+  .map(([sql, promise, effect], i) => {
+    const [, path, , , row] = examples[i];
     const file = path.split("/").pop() + ".sql";
-    return `<div class="sample" ${i ? "hidden" : ""}>${block(read("../e2e/queries/" + path + ".sql").trim(), "sql", icon("database") + file)}${block(`import ${name} from "./${file}";\n\nconst rows = await ${name}.run(client, { ${args} });`, "ts", "<b>TS</b> app.ts")}<div class="result">Illustrative row type <code>{ ${row} }</code></div></div>`;
+    return `<div class="sample" ${i ? "hidden" : ""}>${block(sql.text, "sql", icon("database") + file)}${clients(promise.text, effect.text, "<b>TS</b> app.ts")}<div class="result">Illustrative row type <code>{ ${row} }</code></div></div>`;
   })
   .join("");
 const version = JSON.parse(read("../packages/clickbox/package.json")).version;
@@ -87,10 +118,22 @@ for (const [i, [id, title, symbol, group, markdown]] of pages.entries()) {
   let body = overview;
   if (markdown) {
     const ids = new Set();
+    let promise;
     body = marked
       .parse(markdown, {
         renderer: Object.assign(new marked.Renderer(), {
           code({ text, lang }) {
+            if (lang === "ts Promise") {
+              if (promise) throw Error("Missing Effect example in " + id);
+              promise = text;
+              return "";
+            }
+            if (lang === "ts Effect") {
+              if (!promise) throw Error("Missing Promise example in " + id);
+              const html = clients(promise, text);
+              promise = undefined;
+              return html;
+            }
             return block(text, lang);
           },
           heading({ tokens, depth }) {
@@ -125,6 +168,7 @@ for (const [i, [id, title, symbol, group, markdown]] of pages.entries()) {
         }
         return `href="${new URL(path, repo + "/blob/main/docs/")}"`;
       });
+    if (promise) throw Error("Missing Effect example in " + id);
   }
   if (id === "getting-started")
     body = body.replace("</p>", () => "</p>" + installActions());
@@ -193,7 +237,7 @@ function emit(path, title, css, body, description) {
         `<meta ${key}="${name}" content="${attribute(content)}">`,
     )
     .join("");
-  const hints = path === "" || path === "playground/";
+
   writeFileSync(
     "dist/" + path + "index.html",
     shell
@@ -210,9 +254,9 @@ function emit(path, title, css, body, description) {
         "</style>",
         () =>
           read(css) +
-          (hints ? read("hint.css") : "") +
+          read("hint.css") +
           "</style>" +
-          (hints ? "<script>" + read("hint.js") + "</script>" : ""),
+          ("<script>" + read("hint.js") + "</script>"),
       )
       .replace("<!-- licenses -->", () => licenses) +
       (path === "playground/"
