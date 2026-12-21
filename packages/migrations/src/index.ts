@@ -1,4 +1,4 @@
-import { startAttempt } from "./attempt.ts";
+import { createAbsent, serverException, startAttempt } from "./attempt.ts";
 import { gate } from "./backfill.ts";
 import { classify } from "./model.ts";
 import { drift } from "./schema.ts";
@@ -16,7 +16,14 @@ import * as Layer from "effect/Layer";
 import * as Semaphore from "effect/Semaphore";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
-import { type Event, plan, rejectedGrant, UnresolvedAttempt } from "./plan.ts";
+import {
+  type Event,
+  correction,
+  pinned,
+  plan,
+  rejectedGrant,
+  UnresolvedAttempt,
+} from "./plan.ts";
 import {
   InvalidMigration,
   projectId,
@@ -111,6 +118,31 @@ const execute = Effect.fn("Migrator.execute")(function* (
         path: step.path,
         reason:
           "ClickHouse refused DROP TABLE (TABLE_SIZE_EXCEEDS_MAX_DROP_SIZE_LIMIT). Review the size guard and plan again.",
+      });
+    }
+    if (
+      live &&
+      (step.kind === "create" || step.kind === "view") &&
+      serverException(error) &&
+      (yield* createAbsent(attempt, step.target))
+    ) {
+      yield* record("failed");
+      const history = yield* Effect.option(journal.read);
+      return yield* new InvalidMigration({
+        path: step.path,
+        reason:
+          "ClickHouse rejected this statement (" +
+          error.reason +
+          ") and created nothing. " +
+          (error.cause instanceof Error
+            ? error.cause.message.trim().slice(0, 500) + "\n"
+            : "") +
+          correction(
+            history._tag === "Some"
+              ? pinned(history.value, step.digest)
+              : undefined,
+          ) +
+          ", then run migrate apply again.",
       });
     }
     // Without a server exception the rewrite may still be running.
@@ -416,4 +448,4 @@ export const apply = (root: string) =>
 export const inspect = (root: string) =>
   Effect.flatMap(Migrator, (m) => m.inspect(root));
 
-export { DivergentHistory, UnresolvedAttempt } from "./plan.ts";
+export { correction, DivergentHistory, UnresolvedAttempt } from "./plan.ts";

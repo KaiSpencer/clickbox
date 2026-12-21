@@ -75,3 +75,83 @@ export const insertOutcome = Effect.fn("Attempt.insertOutcome")(function* (
   )
     return yield* uncertain;
 });
+
+// ClickHouse answered with an exception, so the request reached a verdict.
+// Transport errors and gateway responses carry no numeric server code.
+export const serverException = (error: {
+  readonly reason?: string;
+  readonly cause: unknown;
+}) =>
+  error.reason !== undefined &&
+  error.cause instanceof Error &&
+  "code" in error.cause &&
+  /^\d+$/.test(String(error.cause.code));
+
+const absence = Schema.is(
+  Schema.Tuple([
+    Schema.Struct({
+      // Other database engines apply DDL on several replicas. One replica
+      // cannot prove what the rest hold or still run.
+      engine: Schema.Literals(["Atomic", "Ordinary"]),
+      present: Schema.Literal(0),
+      active: Schema.Literal(0),
+    }),
+  ]),
+);
+const granted = Schema.is(
+  Schema.Tuple([Schema.Struct({ result: Schema.Literal(1) })]),
+);
+// Proves that a CREATE which ended in a server exception left nothing behind.
+// The caller supplies the exception. An existing object, IF NOT EXISTS
+// included, may or may not come from this attempt and proves nothing.
+export const createAbsent = Effect.fn("Attempt.createAbsent")(function* (
+  attempt: string,
+  target: string,
+) {
+  const db = yield* Database;
+  return yield* Effect.gen(function* () {
+    // Without this grant an existing table looks absent.
+    if (!granted(yield* db.rows("CHECK GRANT SHOW TABLES ON " + target)))
+      return false;
+    return absence(
+      yield* db.rows(
+        `SELECT
+        (SELECT engine FROM system.databases WHERE name=currentDatabase()) AS engine,
+        (SELECT toUInt32(count()) FROM system.processes WHERE query_id={attempt:String}) AS active,
+        (SELECT toUInt32(count()) FROM system.tables WHERE database=currentDatabase() AND name={target:String}) AS present`,
+        { attempt, target },
+      ),
+    );
+  }).pipe(Effect.catch(() => Effect.succeed(false)));
+});
+
+const createException = Schema.is(
+  Schema.Tuple([
+    Schema.Struct({
+      type: Schema.Literals([
+        "ExceptionBeforeStart",
+        "ExceptionWhileProcessing",
+      ]),
+      matches: Schema.Literal(1),
+    }),
+  ]),
+);
+// The same proof after the response is gone. The query log holds the
+// exception. A missing, inaccessible or conflicting record proves nothing.
+// A query ID can be reused, so the record must also hold this exact statement.
+// The log can shorten a statement or mask it. That proves nothing either.
+export const createRejected = Effect.fn("Attempt.createRejected")(function* (
+  attempt: string,
+  target: string,
+  sql: string,
+) {
+  const db = yield* Database;
+  const rows = yield* db
+    .rows(
+      `SELECT type, toUInt8(current_database=currentDatabase() AND query_kind='Create' AND replaceRegexpAll(query,'^\\\\s+|[\\\\s;]+$','')={sql:String}) AS matches
+    FROM system.query_log WHERE query_id={attempt:String} AND is_initial_query AND type != 'QueryStart' LIMIT 2`,
+      { attempt, sql: sql.replace(/^\s+|[\s;]+$/g, "") },
+    )
+    .pipe(Effect.catch(() => Effect.succeed([])));
+  return createException(rows) && (yield* createAbsent(attempt, target));
+});

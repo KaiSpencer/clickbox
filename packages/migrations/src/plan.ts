@@ -54,19 +54,40 @@ export function rejectedGrant(
 }
 
 // Proven rejections did not execute. Drop only matching started and failed
-// pairs before comparing history.
+// pairs before comparing history. Resolving an attempt adds the proof after an
+// unknown outcome was recorded.
 export const withoutRejections = (history: readonly Event[]) =>
   [...Map.groupBy(history, (e) => e.attempt).values()].flatMap((group) => {
     const first = group[0]!;
     if (
-      group.length === 2 &&
       group.every((e) => e.path === first.path && e.digest === first.digest) &&
-      group.some((e) => e.phase === "started") &&
-      group.some((e) => e.phase === "failed")
+      ["failed,started", "failed,started,unknown"].includes(
+        group
+          .map((e) => e.phase)
+          .sort()
+          .join(","),
+      )
     )
       return [];
     return group;
   });
+
+// One success pins the checksum of every file in the migration.
+export const pinned = (history: readonly Event[], digest: string) =>
+  history.some(
+    (e) =>
+      e.digest === digest &&
+      (e.phase === "succeeded" || e.phase === "verified"),
+  );
+
+// What to do after ClickHouse rejects a CREATE. Without a readable journal,
+// earlier statements may have run, so do not say the files can change.
+export const correction = (pinned: boolean | undefined) =>
+  pinned
+    ? "Earlier statements in this migration already ran, so its files cannot change. Correct the target"
+    : pinned === undefined
+      ? "The journal could not be read, so earlier statements in this migration may have run. Correct the target, or change the migration only if none of its statements ran"
+      : "Correct the migration or the target";
 
 const revision = (event: Event) => Number(event.attempt.split(":")[0]);
 export const byRevision = (a: Event, b: Event) => revision(a) - revision(b);
