@@ -175,16 +175,17 @@ const licenses = `<!-- ${[
   .map((pkg) => read("node_modules/" + pkg + "/LICENSE"))
   .join("\n")
   .replaceAll("--", "- -")} -->`;
-const site = "https://clickbox-dev.vercel.app/";
+const site = "https://clickbox.dev/";
 const attribute = (text) =>
   text.replaceAll("&", "&amp;").replaceAll('"', "&quot;");
 function emit(path, title, css, body, description) {
+  const url = site + path;
   const meta = [
     ["name", "description", description],
     ["property", "og:title", title],
     ["property", "og:description", description],
     ["property", "og:type", "website"],
-    ["property", "og:url", site + path],
+    ["property", "og:url", url],
     ["name", "twitter:card", "summary"],
   ]
     .map(
@@ -197,7 +198,10 @@ function emit(path, title, css, body, description) {
     "dist/" + path + "index.html",
     shell
       .replace("Clickbox docs", title)
-      .replace("<!-- meta -->", () => meta)
+      .replace(
+        "<!-- meta -->",
+        () => `<link rel="canonical" href="${attribute(url)}">` + meta,
+      )
       .replace(
         'href="favicon.svg"',
         path ? 'href="../favicon.svg"' : 'href="favicon.svg"',

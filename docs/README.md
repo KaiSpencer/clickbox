@@ -1,6 +1,6 @@
 # Clickbox documentation
 
-Read these guides on the [documentation site](https://clickbox-dev.vercel.app/docs/), which adds search and navigation.
+Read these guides on the [documentation site](https://clickbox.dev/docs/), which adds search and navigation.
 
 ## Using Clickbox
 

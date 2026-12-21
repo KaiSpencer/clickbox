@@ -1,3 +1,4 @@
+import { checkServer } from "./server-version.ts";
 import { config } from "./config.ts";
 import { JournalName } from "@clickbox/migrations/journal";
 import { parseArgs } from "node:util";
@@ -52,7 +53,7 @@ Schema writes: preview first, then --confirm <token> [--allow-destructive]
 clickbox schema diff | push | accept | restore
 clickbox schema pull --external --table <name>
 clickbox backfill create <job> --view <name> --from N --to N --batch-size N
-clickbox backfill plan | status | run | pause | resume | reverify <job> [--ingestion-paused] [--batches N]
+clickbox backfill plan | status | run | pause | resume | resolve | reverify <job> [--ingestion-paused] [--batches N]
 
 Live commands require CLICKBOX_URL. Only run one writer per target.`;
 
@@ -225,6 +226,7 @@ const execute = Effect.fn("CLI.execute")(function* (
       );
   const job = [
     "backfill-reverify",
+    "backfill-resolve",
     "backfill-plan",
     "backfill-pause",
     "backfill-run",
@@ -360,6 +362,7 @@ const execute = Effect.fn("CLI.execute")(function* (
           " or use clickbox migrate check offline.",
       ),
     );
+  yield* checkServer;
   if (job && name) {
     const data = yield* runJob(
       root,

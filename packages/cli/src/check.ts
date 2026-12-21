@@ -1,3 +1,4 @@
+import { checkServer } from "./server-version.ts";
 import { DatabaseError, connectionHint } from "@clickbox/core";
 import { config as loadConfig } from "./config.ts";
 import * as FileSystem from "effect/FileSystem";
@@ -230,6 +231,7 @@ export const check = (args: string[]) =>
       report.project = config ? display(root, config) : null;
       failure = "Could not discover SQL files";
       const files = discover(target, positionals);
+      if (mode === "live" || base === "live") yield* checkServer;
       yield* run(target, files, mode, report, base).pipe(
         Effect.provide(Layer.merge(platform, Projects.layer)),
         Effect.catchCause(() =>

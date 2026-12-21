@@ -87,6 +87,7 @@ function build(temp: string) {
       type: "module",
       license: "Apache-2.0",
       engines: { node: ">=24" },
+      homepage: "https://clickbox.dev/",
       repository: {
         type: "git",
         url: "git+https://github.com/KaiSpencer/clickbox.git",
