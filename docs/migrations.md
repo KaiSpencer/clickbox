@@ -158,7 +158,9 @@ npx clickbox migrate plan
 npx clickbox migrate apply
 ```
 
-`migrate check` fails when `schema/` and the migrations disagree, so run it in CI to catch a schema edit that is missing its migration. `clickbox check` [validates your application queries](checks.md) against the result. The DDL cache in `.clickbox/` is disposable. Add it to `.gitignore`.
+`migrate check` fails when `schema/` and the migrations disagree, so run it in CI to catch a schema edit that is missing its migration. `clickbox check` [validates your application queries](checks.md) against the result. Clickbox reuses DDL snapshots in `.clickbox/cache/` when the ordered SQL, external contracts and chDB version match. Live commands still inspect the target. `migrate check` still executes seed inserts locally. The cache is disposable. Add `.clickbox/` to `.gitignore`.
+
+During embedded replay, Clickbox can combine consecutive plain `ADD COLUMN` statements on the same table. Live deployment executes and journals each original statement separately. A long sequence of alterations on one wide table can still be expensive on the server.
 
 ### Changes that need a decision
 

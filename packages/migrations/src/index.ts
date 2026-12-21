@@ -284,7 +284,15 @@ const applyLive = Effect.fn("Migrator.applyLive")(function* (
   }
   completed.push(...(yield* executePending(pending.slice(start), live)));
   if (pending.length && (id || token)) {
-    const result = yield* drift(steps, root, pending, history);
+    // Compare the target as it is now with the schema validated before the
+    // first statement. The inputs of that schema were read once.
+    const result = yield* drift(
+      steps,
+      root,
+      pending,
+      history,
+      approved?.proposed,
+    );
     if (result.changes.length)
       return yield* new InvalidMigration({
         path: "apply",

@@ -8,7 +8,7 @@ import { proxy } from "./proxy.ts";
 import {
   connect,
   createUsers,
-  fixtureWith,
+  fixture,
   missingInsert,
   role,
   serverTests,
@@ -66,7 +66,7 @@ const clickbox =
     });
 
 const project = Effect.gen(function* () {
-  const project = yield* fixtureWith({ privateJournal: true });
+  const project = yield* fixture;
   const events = Effect.map(
     project.rows(
       "SELECT path, phase FROM " +

@@ -1,8 +1,12 @@
-import { Effect } from "effect";
+import { Effect, Schedule } from "effect";
 import { expect } from "@effect/vitest";
 import { join } from "node:path";
 import { JournalName, targetIdentity } from "@clickbox/migrations/journal";
-import { emptyProject, serverTests, fixture } from "./server.ts";
+import { emptyProjectWith, serverTests, fixtureWith } from "./server.ts";
+
+// The default clickbox.migrations journal, without any configuration.
+const emptyProject = emptyProjectWith({ sharedJournal: true });
+const fixture = fixtureWith({ sharedJournal: true });
 
 serverTests("Migration CLI", (it) => {
   it.effect(
@@ -141,6 +145,16 @@ serverTests("Migration CLI", (it) => {
         );
         yield* ddl(", label String");
         yield* exec(["migrate", "plan"], /History differs/);
+        // A rebased migration takes the current second, which must follow the
+        // latest published one.
+        yield* Effect.sync(() =>
+          new Date().toISOString().replace(/\D/g, ""),
+        ).pipe(
+          Effect.repeat({
+            until: (now) => now.slice(0, 14) > migration.slice(0, 14),
+            schedule: Schedule.spaced("50 millis"),
+          }),
+        );
         const preview = yield* exec(["migrate", "rebase", branch]);
         const moved = yield* exec([
           "migrate",

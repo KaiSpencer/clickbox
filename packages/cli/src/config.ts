@@ -31,9 +31,16 @@ const valid = Schema.is(
     ),
   }),
 );
-export const config = Effect.fn("CLI.config")(function* (directory: string) {
+// A process that outlives one command must not see a config module it loaded
+// earlier, so `reload` keys the import by the file's current contents.
+export const config = Effect.fn("CLI.config")(function* (
+  directory: string,
+  reload = false,
+) {
   const file = resolve(directory, "clickbox.config.ts");
-  const data: unknown = existsSync(file) ? yield* importConfig(file) : {};
+  const data: unknown = existsSync(file)
+    ? yield* importConfig(file, reload)
+    : {};
   if (
     !valid(data) ||
     Object.keys(data).some(

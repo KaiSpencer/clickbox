@@ -7,6 +7,8 @@
     ".": "./src/index.ts",
     "./sql": "./src/sql.ts",
     "./effect": "./effect/index.ts",
+    "./testing": "./src/testing/index.ts",
+    "./testing/effect": "./effect/testing.ts",
     "./bench": "./src/bench.ts"
   },
   "dependencies": {
