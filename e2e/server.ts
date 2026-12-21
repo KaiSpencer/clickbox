@@ -7,7 +7,7 @@ import { apply, Migrator } from "@clickbox/migrations";
 import { backfillTable, JournalName } from "@clickbox/migrations/journal";
 import { createMigration } from "@clickbox/migrations/source";
 import { cli, run } from "./fixtures.ts";
-import { databaseName, serverUrl } from "./setup.ts";
+import { databaseName, serverUrl, userName } from "./setup.ts";
 import { basename, dirname, join } from "node:path";
 
 export const connect = (url: string) =>
@@ -17,6 +17,16 @@ export const connect = (url: string) =>
   );
 export { serverUrl };
 export const baseUrl = () => process.env.CLICKBOX_E2E_URL ?? serverUrl;
+// The Compose server defines the static cb_reader and cb_deployer accounts. An
+// external server only has them when CLICKBOX_E2E_FIXTURE_USERS=1.
+export const fixtureUsers =
+  !process.env.CLICKBOX_E2E_URL ||
+  process.env.CLICKBOX_E2E_FIXTURE_USERS === "1";
+// The Compose account may create users for `role`. An external server only
+// promises database administration unless CLICKBOX_E2E_CREATE_USERS=1.
+export const createUsers =
+  !process.env.CLICKBOX_E2E_URL ||
+  process.env.CLICKBOX_E2E_CREATE_USERS === "1";
 export const database = Effect.gen(function* () {
   const base = new URL(baseUrl());
   const admin = yield* connect(base.href);
@@ -35,7 +45,38 @@ export const database = Effect.gen(function* () {
   target.pathname = "/" + name;
   const url = target.href;
   const client = yield* connect(url);
-  return { client, url, db: Database.borrow(client) };
+  return { client, url, name, db: Database.borrow(client) };
+});
+
+// Creates a user with only the given grants and drops it on scope exit. Each
+// grant is the text between GRANT and TO, for example "SELECT ON db.*". The
+// returned URL keeps the path and parameters of `url` with the new credentials.
+export const role = Effect.fn("Fixture.role")(function* (
+  url: string,
+  grants: ReadonlyArray<string>,
+) {
+  const admin = yield* connect(baseUrl());
+  const name = userName();
+  const password = crypto.randomUUID();
+  yield* Effect.acquireRelease(
+    Effect.tryPromise(() =>
+      admin.command({
+        query: `CREATE USER ${name} IDENTIFIED BY '${password}'`,
+      }),
+    ),
+    () =>
+      Effect.promise(() =>
+        admin.command({ query: "DROP USER IF EXISTS " + name }),
+      ),
+  );
+  for (const grant of grants)
+    yield* Effect.tryPromise(() =>
+      admin.command({ query: `GRANT ${grant} TO ${name}` }),
+    );
+  const target = new URL(url);
+  target.username = name;
+  target.password = password;
+  return { name, password, url: target.href };
 });
 
 export const serverTests = layer(
@@ -57,7 +98,8 @@ export const emptyProjectWith = Effect.fn("Fixture.emptyProject")(function* (
   const fs = yield* FileSystem.FileSystem;
   const dir = yield* fs.makeTempDirectoryScoped();
   const migrations = join(dir, "migrations");
-  const { url, db: borrowed } = yield* database;
+  const target = yield* database;
+  const { url, db: borrowed } = target;
   // cb_deployer can create and write tables in clickbox.*, so keep it there.
   const journal = options.privateJournal
     ? "clickbox.j_" + crypto.randomUUID().replaceAll("-", "")
@@ -102,6 +144,8 @@ export const emptyProjectWith = Effect.fn("Fixture.emptyProject")(function* (
   yield* ddl("");
   return {
     url,
+    // The test database name, for grants and qualified names.
+    database: target.name,
     db,
     migrations,
     dir,

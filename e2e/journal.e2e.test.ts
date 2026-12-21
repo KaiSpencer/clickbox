@@ -2,14 +2,16 @@ import { join } from "node:path";
 import { Effect } from "effect";
 import { expect } from "@effect/vitest";
 import { cli, run } from "./fixtures.ts";
-import { baseUrl, connect, fixtureWith, serverTests } from "./server.ts";
+import {
+  baseUrl,
+  connect,
+  fixtureUsers,
+  fixtureWith,
+  serverTests,
+} from "./server.ts";
 
 // The shared clickbox.migrations table may predate the current layout. Assert
 // the journal columns only on a journal this test creates.
-const fixtureUsers =
-  !process.env.CLICKBOX_E2E_URL ||
-  process.env.CLICKBOX_E2E_FIXTURE_USERS === "1";
-
 serverTests("Migration journal", (it) => {
   it.effect("records timing and identity on a journal Clickbox creates", () =>
     Effect.gen(function* () {
