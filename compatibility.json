@@ -1,0 +1,20 @@
+{
+  "minimum": "26.3",
+  "reference": "26.8",
+  "testedThrough": "26.12",
+  "pins": {
+    "26.3": {
+      "version": "26.3.80.13",
+      "digest": "sha256:d7081fb8a7aac97313b678696f5b88eb3a7f598c7520297992ac2eced6726577"
+    },
+    "26.8": {
+      "version": "26.8.68.13",
+      "digest": "sha256:9205f6c71a82f334da021f0cabfd8cfab1bdb0e5c249d36dbfc6d99f3801bceb"
+    },
+    "26.12": {
+      "version": "26.12.2.9",
+      "digest": "sha256:03f7c05aa9016fdb7abd05305a19a7cbd62d63e63d741f1f0f0899c36933b4d1"
+    }
+  },
+  "embedded": { "chdb": "3.6.0", "clickhouse": "26.11.1.1" }
+}

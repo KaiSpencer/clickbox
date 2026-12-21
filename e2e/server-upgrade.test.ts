@@ -4,7 +4,8 @@ import { promisify } from "node:util";
 import { Effect, FileSystem } from "effect";
 import { expect } from "@effect/vitest";
 import { cli, root, run } from "./fixtures.ts";
-import { versions } from "./compatibility/profile.ts";
+import range from "../compatibility.json" with { type: "json" };
+import { pins } from "./compatibility/profile.ts";
 import { connect, serverTests } from "./server.ts";
 
 // Upgrades ClickHouse under a live project on one data volume. It restarts its
@@ -30,21 +31,21 @@ const compose = (
     ),
   );
 
-// Resolve the defaults from compose.yaml, ignoring image overrides in the
-// shell: the upgrade starts on its pinned 26.3 image and ends on the main
-// service's pinned 26.8 image.
+const source = process.env.CLICKBOX_UPGRADE_FROM ?? range.minimum;
+const target = process.env.CLICKBOX_UPGRADE_TO ?? range.reference;
+const imageFor = (release: string) =>
+  "clickhouse/clickhouse-server:" + release + "@" + pins[release]!.digest;
 const resolveConfig = Effect.gen(function* () {
   const { stdout } = yield* compose(["config", "--format", "json"], {
     CLICKBOX_E2E_IMAGE: undefined,
     CLICKBOX_E2E_UPGRADE_IMAGE: undefined,
   });
   const config = JSON.parse(stdout) as {
-    services: Record<string, { image: string }>;
     volumes: Record<string, { name: string }>;
   };
   return {
-    from: config.services[service]!.image,
-    to: config.services.clickhouse!.image,
+    from: imageFor(source),
+    to: imageFor(target),
     volume: config.volumes["clickbox-upgrade"]!.name,
   };
 });
@@ -69,7 +70,10 @@ type Json = Record<string, any>;
 
 serverTests("ClickHouse Server upgrade", (it) => {
   it.effect(
-    "keeps migrations, adoption, backfills and approvals across 26.3 to 26.8",
+    "keeps migrations, adoption, backfills and approvals across " +
+      source +
+      " to " +
+      target,
     () =>
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
@@ -132,8 +136,8 @@ serverTests("ClickHouse Server upgrade", (it) => {
             };
           });
         const before = yield* queries;
-        expect((yield* before.rows("SELECT version() AS v"))[0]!.v).toMatch(
-          /^26\.3\./,
+        expect((yield* before.rows("SELECT version() AS v"))[0]!.v).toBe(
+          pins[source]!.version,
         );
 
         // Project 1: migrations through the CLI, including a view added after
@@ -256,7 +260,7 @@ serverTests("ClickHouse Server upgrade", (it) => {
         yield* start(images.to);
         const after = yield* queries;
         expect((yield* after.rows("SELECT version() AS v"))[0]!.v).toBe(
-          versions.server,
+          pins[target]!.version,
         );
         // Drift, adoption and backfill fingerprints compare this text exactly.
         // If a new pin renders it differently, check those still hold.
@@ -278,7 +282,7 @@ serverTests("ClickHouse Server upgrade", (it) => {
           (yield* exec(crm, ["migrate", "adopt", "--apply"])).recorded,
         ).toBe(true);
 
-        // The approval taken on 26.3 still authorizes the same change. Tokens
+        // The approval taken before the upgrade still authorizes the same change. Tokens
         // bind to the journal and object UUIDs and the chDB replay, all of
         // which survive the upgrade.
         yield* exec(app, ["migrate", "apply"], /Destructive/);

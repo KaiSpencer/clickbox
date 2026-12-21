@@ -53,6 +53,17 @@ npm install -D clickbox-cli tsrs@7.1.0 @types/node@24
 
 [Configure TypeScript and import your first query](https://clickbox-dev.vercel.app/docs/#imports) or [check queries against an existing database](https://clickbox-dev.vercel.app/docs/#getting-started).
 
+<!-- server-range -->
+
+## ClickHouse compatibility
+
+Clickbox supports ClickHouse Server 26.3 through 26.12. We aim to cover the current and previous LTS releases and newer stable releases. Use the latest patch of a maintained release.
+
+Other versions may work. Live CLI checks and migration commands warn outside this range and continue. Offline inference uses an embedded engine, so check your queries against your server with `npx clickbox check --live` when upgrading.
+
+**Need another version?** [Open an issue](https://github.com/KaiSpencer/clickbox/issues/new) with your ClickHouse version and we'll check compatibility and look into extending support.
+<!-- /server-range -->
+
 ## Real-world examples
 
 Each example seeds a fresh ClickHouse database and checks the results of three typed SQL imports.
