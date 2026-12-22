@@ -169,7 +169,7 @@ function withoutOverrides(text: string) {
   if (!URL.canParse(text)) return text;
   const url = new URL(text);
   const overrides = [...url.searchParams.keys()].filter((name) =>
-    /^(log_level$|ch_|clickhouse_setting_)/.test(name),
+    /^((log_level|compression_response)$|ch_|clickhouse_setting_)/.test(name),
   );
   for (const name of overrides) url.searchParams.delete(name);
   return url.href;
@@ -188,10 +188,12 @@ export const reader = Effect.gen(function* () {
         query,
         abort_signal,
         clickhouse_settings,
-        format: "JSONEachRow",
+        // Unlike JSONEachRow, no setting changes the layout of its rows.
+        format: "JSON",
       }),
     );
-    return yield* request("read", () => response.json<unknown>());
+    const { data } = yield* request("read", () => response.json<unknown>());
+    return data;
   });
 });
 

@@ -167,8 +167,7 @@ const statement = (period: number) => `SELECT
       AND ${setting("read_overflow_mode_leaf")} != 'throw')
     OR (${isSet("max_rows_to_group_by")} AND ${setting("group_by_overflow_mode")} != 'throw')
     ? '1' : '0' AS mayStopEarly,
-  arrayStringConcat(groupArray(line), '\n') AS lines
-FROM (
+  (SELECT arrayStringConcat(groupArray(line), '\n') FROM (
   SELECT arrayStringConcat([
     ${measures}
   ], ' ') AS line
@@ -178,9 +177,10 @@ FROM (
     AND type != 'QueryStart' AND is_initial_query
     AND current_database = currentDatabase()
   GROUP BY hash
-)`;
+)) AS lines`;
 
-type Row = Record<keyof Server | "lines", string>;
+// A setting can make lines null instead of empty when nothing is logged.
+type Row = Record<keyof Server, string> & { lines: string | null };
 
 export const readLog = Effect.fn("Insights.readLog")(function* (
   period: number,

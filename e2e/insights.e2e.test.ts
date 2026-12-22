@@ -142,6 +142,7 @@ serverTests("clickbox insights", (it) => {
         yield* p.flush;
         const { url, name } = yield* p.account;
         const other = yield* p.account;
+        const idle = yield* database;
         for (const [readonly, limited] of [
           [0, true],
           [2, true],
@@ -156,7 +157,7 @@ serverTests("clickbox insights", (it) => {
             ["--json"],
             // Neither may reach the server or turn on driver logs.
             url +
-              "?ch_max_threads=4&clickhouse_setting_max_threads=4&log_level=TRACE",
+              "?ch_max_threads=4&clickhouse_setting_max_threads=4&compression_response=1&log_level=TRACE",
           );
           expect(status, stdout + stderr).toBe(0);
           const found = JSON.parse(stdout);
@@ -172,7 +173,7 @@ serverTests("clickbox insights", (it) => {
         // Settings that change how JSON looks, or cut a result short.
         for (const [extra, partial] of [
           [
-            "output_format_json_named_tuples_as_objects=0, output_format_json_quote_64bit_floats=1, output_format_json_quote_64bit_integers=1",
+            "output_format_json_named_tuples_as_objects=0, output_format_json_quote_64bit_floats=1, output_format_json_quote_64bit_integers=1, output_format_json_array_of_rows=1, empty_result_for_aggregation_by_empty_set=1",
             false,
           ],
           ["max_rows_to_group_by=1, group_by_overflow_mode='any'", true],
@@ -197,6 +198,12 @@ serverTests("clickbox insights", (it) => {
               { files: ["queries/small.sql"], runs: 1 },
             ]);
             expect(typeof found.untagged.totalMs).toBe("number");
+            const unused = new URL(other.url);
+            unused.pathname = "/" + idle.name;
+            const empty = p.start([], unused.href);
+            expect(empty.stdout, empty.stderr).toContain(
+              "The log has no queries",
+            );
           }
         const log = yield* Effect.promise(async () => {
           const result = await p.admin.query({
