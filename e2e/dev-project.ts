@@ -58,15 +58,12 @@ async function stop(child: ChildProcess) {
 async function removeProject(root: string) {
   const name = containerName(root);
   await docker("rm", "-f", "-v", name).catch(() => {});
-  const volumes = await docker(
-    "volume",
-    "ls",
-    "-q",
-    "--filter",
-    "name=" + name,
-  );
-  for (const volume of volumes.split("\n").filter(Boolean))
-    await docker("volume", "rm", "-f", volume);
+  const volumes = await docker("volume", "ls", "-q");
+  // The names that these tests create. Any other one, such as a copy, stays.
+  const created = /^-(\d+\.\d+|other|passing)$/;
+  for (const volume of volumes.split("\n"))
+    if (volume.startsWith(name) && created.test(volume.slice(name.length)))
+      await docker("volume", "rm", "-f", volume);
   await rm(root, { recursive: true, force: true });
   for (const suffix of ["", "-journal"])
     await rm(lockPath(root) + suffix, { force: true });
@@ -76,6 +73,15 @@ async function removeProject(root: string) {
 const projects = join(tmpdir(), "clickbox-e2e-dev-projects");
 const ours = ".clickbox-e2e-project";
 const isDirectory = async (path: string) => (await lstat(path)).isDirectory();
+/** Whether these tests made this directory. Follows no links. */
+async function isOurs(root: string) {
+  const marker = join(root, ours);
+  return (
+    (await isDirectory(root)) &&
+    (await lstat(marker)).isFile() &&
+    (await readFile(marker, "utf8")) === root
+  );
+}
 // A run that was killed removes nothing, so the next one does it.
 async function removeAbandoned() {
   await mkdir(projects, { recursive: true });
@@ -88,10 +94,8 @@ async function removeAbandoned() {
     if (!pid || isAlive(Number(pid))) continue;
     const root = join(directory, name);
     // Another run can remove the same project at the same time.
-    const owned =
-      (await isDirectory(root).catch(() => false)) &&
-      (await readFile(join(root, ours), "utf8").catch(() => "")) === root;
-    if (owned) await removeProject(root).catch(() => {});
+    if (await isOurs(root).catch(() => false))
+      await removeProject(root).catch(() => {});
   }
 }
 
