@@ -102,6 +102,26 @@ To see the same preview in your editor as you type, set the mapper's [`source` o
 
 Edit a table in the [playground](https://clickbox.dev/playground/?demo=impact) and generate its migration. The terminal then runs `clickbox check` to show which saved queries and inserts the change breaks. Everything runs in your browser on sample data.
 
+## Find filters that miss the sorting key
+
+Add `--performance` to list filters that cannot use their table's sorting key, or any other index.
+
+```sh
+npx clickbox check --performance
+```
+
+```text
+queries/signups.sql:1:37 note sorting-key This filter doesn't use the sorting key of events (workspace_id, name).
+0 errors, 1 note, 23 files checked (offline)
+```
+
+These are the same notes as [in the editor](editor.md#sorting-key-notes), which lists what they cover and how to silence one. They come from your schema alone, so they say nothing about how much data a query reads.
+
+- Notes are not errors and never change the exit code.
+- Notes need a schema from local files: your migrations, a schema export or `--source desired`. With `--live`, the command stops with a usage error.
+- If Clickbox cannot plan the queries, it prints `Could not work out performance notes` and the rest of the check still counts.
+- With `--compare`, notes describe the desired schema and not the baseline.
+
 ## Which files are checked
 
 Run the command once per project. Discovery starts at the nearest `tsconfig.json`.

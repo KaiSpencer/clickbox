@@ -35,6 +35,9 @@ export const question = (message: string) =>
 
 export const loadModule = <T>(load: () => Promise<T>) =>
   Effect.tryPromise(load);
+// An answer from a child process, or its exit.
+export const processResult = <T>(wait: () => Promise<T>) =>
+  Effect.tryPromise(wait);
 export const githubRequest = (path: string, method = "GET", body?: string) =>
   Effect.tryPromise((signal) =>
     fetch(

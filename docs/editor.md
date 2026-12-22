@@ -138,6 +138,8 @@ There are no notes for
 - tables whose `CHECK` constraint rejects the placeholder row
 - filters that use only a later column of the key. Whether those are slow depends on your data.
 
+To list the notes for a whole project, for example in CI, run [`clickbox check --performance`](checks.md#find-filters-that-miss-the-sorting-key).
+
 The planner is the embedded ClickHouse version, so another server version may use a key differently. Your server may also skip some data with column statistics, which the note ignores. The copies run in a separate process that starts with the first filtered query and uses about 180 MB of memory.
 
 ### Limits
