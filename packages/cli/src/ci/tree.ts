@@ -116,6 +116,8 @@ export function checkoutSql(
   const wanted = names.filter(
     (name) => name.endsWith(".sql") || name.startsWith(history + "/"),
   );
+  // This applies the filters of the user's Git, like any checkout. Without them
+  // LFS and git-crypt files would differ from the working tree.
   git(
     ["checkout-index", "-q", "-z", "--stdin", "--prefix=" + files + "/"],
     wanted.join("\0"),

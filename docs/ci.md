@@ -27,7 +27,7 @@ Adds `daily_mv`. Changes `events`. 3 queries checked, 1 with changed types.
 Compared with `f976bece` without connecting to a database.
 ```
 
-It compares your working tree with the commit where the branch started, so later changes on `main` are not reported as yours. Both schemas are replayed in embedded chDB, as for [`clickbox check`](checks.md#check-offline).
+It compares your working tree with the commit where the branch started, so later changes on `main` are not reported as yours. When a workflow checks out the merge commit that GitHub makes for a pull request, it compares with the base branch in that commit. Both schemas are replayed in embedded chDB, as for [`clickbox check`](checks.md#check-offline).
 
 [`clickbox check --compare history`](checks.md#preview-a-schema-change) answers a different question. It previews a schema edit before you write its migration, and reports nothing once the migration exists.
 
@@ -37,6 +37,7 @@ It compares your working tree with the commit where the branch started, so later
 | --- | --- | --- |
 | Invalid migrations | [`migrate check`](migrations.md#generate-a-migration) fails, or `schema/` and the migrations disagree | 1 |
 | Edited or removed migration | The migration is already on the base branch, so a database that ran it refuses to deploy. Moving the whole migrations directory is fine. | 1 |
+| Missing backfill job | A new migration [waits for a backfill](backfills.md) that does not exist or cannot run | 1 |
 | Migration out of order | A new migration sorts before one that is already on the base branch, or has the same name or timestamp as a different one there | 1 |
 | Invalid query | The query does not work with the new schema. Queries that were already broken are listed separately. | 1 |
 | Data loss, rewrite | A statement deletes or rewrites stored data | 0 |

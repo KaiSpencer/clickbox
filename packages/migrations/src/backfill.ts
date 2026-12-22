@@ -373,6 +373,36 @@ const refuseReplaced = (
   return Effect.void;
 };
 
+/**
+ * Read a job and check everything about it that needs no server. `tables` is
+ * the schema after every step.
+ */
+export const checkJob = Effect.fn("Backfill.check")(function* (
+  root: string,
+  name: string,
+  steps: MigrationSteps,
+  tables?: Snapshot,
+) {
+  const job = yield* readJob(root, name);
+  const { source, destination, requires } = job.spec;
+  // The job runs before the first migration that waits for it.
+  const gated = steps.findIndex((s) => s.requires === name);
+  const waiting = steps[gated]?.path.split("/")[0];
+  const before = waiting
+    ? steps.filter((s) => s.path.split("/")[0]! < waiting)
+    : steps;
+  if (requires && !before.some((s) => s.path.startsWith(requires + "/")))
+    return yield* fault(name, "Missing or cyclic prerequisite " + requires);
+  for (const table of [source, destination])
+    if (!activeTables(before).has(table))
+      return yield* fault(table, "Backfills require managed tables.");
+  yield* refuseReplaced(name, job.spec, replacedBy(before));
+  // Later steps can remove what the job reads, so only the schema at that
+  // point could tell.
+  if (tables && !waiting && "ast" in job) yield* planDefinition(job, tables);
+  return job.spec;
+});
+
 const count = (job: Job) =>
   Math.ceil((job.spec.to - job.spec.from) / job.spec.batchSize);
 const eventsFor = (events: readonly Event[], name: string) =>

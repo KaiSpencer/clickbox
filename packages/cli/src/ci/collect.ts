@@ -1,7 +1,8 @@
 import { contract, compare, inspect } from "@clickbox/analyzer/impact";
 import type { Contract } from "@clickbox/analyzer/impact";
 import { engineFor, openProject, Projects } from "@clickbox/analyzer/project";
-import { readJob } from "@clickbox/migrations/backfill";
+import { checkJob } from "@clickbox/migrations/backfill";
+import type { Snapshot } from "@clickbox/migrations/local";
 import { classify } from "@clickbox/migrations/model";
 import { review } from "@clickbox/migrations/review";
 import {
@@ -124,25 +125,21 @@ function fieldChanges(before: Contract, after: Contract) {
 const backfillJobs = Effect.fn("CI.jobs")(function* (
   migrations: string,
   steps: MigrationSteps,
-  external: ReadonlySet<string>,
+  tables: Snapshot | undefined,
 ) {
   const jobs: { name: string; source: string; destination: string }[] = [];
   const id = yield* Effect.result(projectId(migrations));
   if (id._tag === "Failure" || !id.success) return jobs;
-  const known = new Set(steps.map((s) => s.path.split("/")[0]));
   for (const file of globSync("*/backfill.json", {
     cwd: resolve(migrations, "../backfills"),
   }).sort()) {
-    const job = yield* Effect.result(readJob(migrations, dirname(file)));
-    if (job._tag === "Success") {
-      const { source, destination, requires } = job.success.spec;
-      if (
-        (!requires || known.has(requires)) &&
-        // Backfills need managed tables.
-        !external.has(source) &&
-        !external.has(destination)
-      )
-        jobs.push({ name: dirname(file), source, destination });
+    const name = dirname(file);
+    const spec = yield* Effect.result(
+      checkJob(migrations, name, steps, tables),
+    );
+    if (spec._tag === "Success") {
+      const { source, destination } = spec.success;
+      jobs.push({ name, source, destination });
     }
   }
   return jobs;
@@ -162,11 +159,12 @@ function withRows(
   const filled = new Set(tables);
   const active = new Map<string, ViewEdges>();
   // Views pass inserted rows on, also to other views.
-  const fill = (table: string) => {
-    if (filled.has(table)) return;
+  const fill = (table: string, seen = new Set<string>()) => {
+    if (seen.has(table)) return;
+    seen.add(table);
     filled.add(table);
     for (const view of active.values())
-      if (!view.refresh && view.source === table) fill(view.destination);
+      if (!view.refresh && view.source === table) fill(view.destination, seen);
   };
   return new Map(
     steps.map((step) => {
@@ -178,11 +176,7 @@ function withRows(
         if (view.refresh && pending.has(step)) fill(view.destination);
       }
       if (step.kind === "dropView") active.delete(step.target);
-      if (step.kind === "insert" && pending.has(step)) {
-        // Rows already in this table did not pass through later views.
-        filled.delete(step.target);
-        fill(step.target);
-      }
+      if (step.kind === "insert" && pending.has(step)) fill(step.target);
       if (
         (step.kind === "create" || step.kind === "dropTable") &&
         pending.has(step)
@@ -378,9 +372,8 @@ export const collect = Effect.fn("CI.collect")(function* (
       if (!error) continue;
       const old = previous?.contracts.get(file)?.error;
       const same =
-        old &&
-        (old.message === error.message ||
-          files.get(file) === oldFiles?.get(file));
+        old?.message === error.message &&
+        files.get(file) === oldFiles?.get(file);
       report.problems.push({
         kind: "query",
         subject: file,
@@ -488,12 +481,42 @@ export const collect = Effect.fn("CI.collect")(function* (
       externalSteps(target.migrations),
       invalid,
     );
-    const names = new Set(external?.map((s) => s.target));
-    const jobs = yield* backfillJobs(target.migrations, steps, names);
+    const jobs = yield* backfillJobs(target.migrations, steps, after?.tables);
+    // Deploying stops at a migration whose backfill cannot run.
+    const gates = new Map(
+      pending.flatMap((s): [string, string][] =>
+        s.requires ? [[s.path.split("/")[0]!, s.requires]] : [],
+      ),
+    );
+    for (const [migration, name] of gates) {
+      const gate = yield* Effect.result(
+        projectId(target.migrations).pipe(
+          Effect.flatMap((id) =>
+            id
+              ? checkJob(target.migrations, name, steps)
+              : Effect.fail(new Error("The project has no ID.")),
+          ),
+        ),
+      );
+      if (gate._tag === "Failure")
+        report.problems.push({
+          kind: "migration",
+          subject: migration,
+          message: "waits for the backfill job " + name + ", which cannot run.",
+          details: [
+            gate.failure instanceof Error
+              ? gate.failure.message
+              : String(gate.failure),
+          ],
+        });
+    }
     const filled =
       previous && external && views
         ? withRows(
-            [...previous.tables.map((t) => t.name), ...names],
+            [
+              ...previous.tables.map((t) => t.name),
+              ...external.map((s) => s.target),
+            ],
             steps,
             new Set(pending),
             views,

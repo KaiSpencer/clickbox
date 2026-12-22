@@ -7,6 +7,7 @@ import { capture } from "./process.ts";
 
 const cli = resolve("packages/cli/dist/index.js");
 const first = "migrations/20260101000000_initial/migration.sql";
+const second = "migrations/20260102000000_second/migration.sql";
 const events =
   "CREATE TABLE events (id UInt32, day Date, size UInt32, note String) ENGINE = MergeTree ORDER BY id;";
 const totals =
@@ -84,18 +85,19 @@ const job = (
   name: string,
   source: string,
   requires = "20260102000000_change",
+  column = "id",
 ) => ({
   [`backfills/${name}/backfill.json`]: JSON.stringify({
     version: 2,
     source,
     destination: "totals",
     requires,
-    range: { column: "id", type: "UInt64", from: 0, to: 10 },
+    range: { column, type: "UInt64", from: 0, to: 10 },
     strategy: "range",
     batchSize: 5,
   }),
   [`backfills/${name}/backfill.sql`]: `INSERT INTO totals (day, n) SELECT day, count() FROM ${source}
-WHERE id >= {from:UInt64} AND id < {to:UInt64} GROUP BY day`,
+WHERE ${column} >= {from:UInt64} AND ${column} < {to:UInt64} GROUP BY day`,
   [`backfills/${name}/verify.sql`]: "SELECT {from:UInt64} < {to:UInt64} AS ok",
 });
 const kinds = (findings: Report["reviews"]) =>
@@ -150,10 +152,23 @@ CREATE MATERIALIZED VIEW fresh TO later AS SELECT id FROM copies;`,
         '{"source":"events","destination":"totals"}',
       ...job("elsewhere", "later"),
       ...job("blocked", "events", "20260102000000_missing"),
+      ...job("stale", "events", "20260102000000_change", "missing"),
     });
     const fixed = yield* report(1, "--fail-on", "backfill");
     expect(fixed.problems).toEqual([]);
     expect(kinds(fixed.reviews)).toContainEqual(["backfill", "daily"]);
+    const gated = "migrations/20260103000000_gated/";
+    yield* commit({
+      [gated + "migration.sql"]: "ALTER TABLE totals ADD COLUMN more UInt32;",
+      [gated + "requires.json"]: '{"backfill":"history"}',
+    });
+    expect((yield* report(1)).problems).toMatchObject([
+      {
+        kind: "migration",
+        subject: "20260103000000_gated",
+        message: expect.stringContaining("history, which cannot run"),
+      },
+    ]);
     yield* commit(job("history", "events"));
     const covered = yield* report(0, "--fail-on", "backfill");
     expect(covered.reviews.at(-1)).toMatchObject({
@@ -172,22 +187,30 @@ it.live("separates problems that the base commit already has", () =>
       [first]: events,
       "queries/old.sql": "SELECT missing FROM events",
       "queries/fixed.sql": "SELECT missing FROM events",
+      "queries/other.sql": "SELECT missing FROM events",
+      "queries/dropped.sql": "SELECT missing FROM totals",
+      [second]: totals,
       "queries/worse.sql": "SELECT missing FROM events",
     });
     yield* commit({
       "queries/fixed.sql": "SELECT id FROM events",
       "queries/new.sql": "SELECT\n  )",
       "queries/worse.sql": "SELECT )",
+      "queries/other.sql": "SELECT unrelated FROM events",
+      "migrations/20260103000000_drop/migration.sql": "DROP TABLE totals;",
     });
     const { problems } = yield* report(1);
     expect(problems).toMatchObject([
+      // Its table is gone, which is another error than before.
+      { subject: "queries/dropped.sql" },
       { subject: "queries/new.sql", details: [expect.stringMatching(/^2:3 /)] },
       { subject: "queries/old.sql", existing: true },
+      { subject: "queries/other.sql" },
       { subject: "queries/worse.sql" },
     ]);
-    expect(problems[0]).not.toHaveProperty("existing");
-    expect(problems[2]).not.toHaveProperty("existing");
+    expect(problems.filter((p) => p.existing)).toHaveLength(1);
     const text = (yield* run(["--base", "main"])).stdout;
+    expect(text).toContain("queries/new.sql");
     expect(text.indexOf("queries/new.sql")).toBeLessThan(
       text.indexOf("Already broken before this change"),
     );
@@ -419,7 +442,6 @@ it.live("notices removed, moved and conflicting migrations", () =>
     // Both branches added the same directory.
     yield* git("checkout", "-q", "main");
     yield* git("checkout", "-q", "-b", "other");
-    const second = "migrations/20260102000000_second/migration.sql";
     const add = (column: string) => ({
       [second]: `ALTER TABLE events ADD COLUMN ${column} String;`,
       "schema/events.sql": events.replace(")", `, ${column} String)`),
@@ -467,7 +489,9 @@ ${copy("seeds", "seeded")}
 CREATE TABLE raw (id UInt32) ENGINE = MergeTree ORDER BY id;
 ${copy("stage", "raw")}
 INSERT INTO raw VALUES (1);
-${copy("final", "stage_rows")}`,
+${copy("final", "stage_rows")}
+INSERT INTO raw VALUES (2);
+${copy("last", "final_rows")}`,
       "queries/read.sql": "SELECT id FROM events",
       "queries/note.sql": "SELECT note FROM archived",
     });
@@ -478,6 +502,7 @@ ${copy("final", "stage_rows")}`,
       ["backfill", "seeds"],
       // The view before it already passed a row on.
       ["backfill", "final"],
+      ["backfill", "last"],
     ]);
   }).pipe(Effect.provide(NodeServices.layer)),
 );
