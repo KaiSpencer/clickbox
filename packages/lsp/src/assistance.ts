@@ -208,11 +208,13 @@ export const warnings = Effect.fn("SQL.warnings")(function* (
           outer.push(type.kind);
           type = type.children[0]!;
         }
-        return { outer, inner: type.sql };
+        // Text and an Enum compare by name.
+        const text = type.kind === "Enum" || type.kind === "String";
+        return { outer, inner: type.sql, text };
       };
       const target = wrappers(expected),
         input = wrappers(actual);
-      if (target.inner === input.inner) continue;
+      if (target.inner === input.inner || (target.text && input.text)) continue;
       replacement = input.outer.reduceRight(
         (inner, wrapper) => wrapper + "(" + inner + ")",
         target.inner,
