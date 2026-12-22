@@ -22,7 +22,11 @@ import { runJob, scaffoldJob } from "@clickbox/migrations/backfill";
 import { checkDesired, generate } from "@clickbox/migrations/generate";
 import { compareLive, resolveAttempt } from "@clickbox/migrations/deploy";
 import { adopt, pullExternal } from "@clickbox/migrations/adopt";
-import { adaptLocal, localAnalysis } from "@clickbox/migrations/local";
+import {
+  adaptLocal,
+  checkOwnership,
+  localAnalysis,
+} from "@clickbox/migrations/local";
 import {
   initialize,
   externalSteps,
@@ -353,10 +357,14 @@ const execute = Effect.fn("CLI.execute")(function* (
     yield* projectId(root);
     const history = yield* load(root);
     const checked = yield* checkDesired(root, history);
-    const steps = [...(yield* externalSteps(root)), ...history];
+    const external = yield* externalSteps(root);
+    yield* checkOwnership(external, history);
+    const steps = [...external, ...history];
     const { local, adaptations } = yield* adaptLocal(steps);
     if (!checked || adaptations.length)
-      yield* AnalysisEngine.pipe(Effect.provide(localAnalysis(local)));
+      yield* AnalysisEngine.pipe(
+        Effect.provide(localAnalysis(local, undefined, true)),
+      );
     return {
       text:
         "Replayed " +

@@ -197,6 +197,17 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
     // The live state may already match the desired definitions.
     actual = yield* alignLive(db, desired, source, actual);
   }
+  // Refuse to create a view that cannot write. Leave existing ones alone.
+  if (!accept)
+    yield* replay.checked(
+      source,
+      source.filter(
+        (s) =>
+          s.kind === "view" &&
+          desired.find((t) => t.name === s.target)?.sql !==
+            actual.find((t) => t.name === s.target)?.sql,
+      ),
+    );
   const current = accept ? expected : actual;
   const { base: normalized, resets } = yield* restorationBase(
     actual,

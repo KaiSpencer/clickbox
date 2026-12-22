@@ -304,11 +304,13 @@ export const sameDefinition = Effect.fn("Definition.same")(function* (
   );
 });
 
-// CREATE MATERIALIZED VIEW name TO target (columns) … AS SELECT …
+// CREATE MATERIALIZED VIEW [IF NOT EXISTS] name TO target (columns) … AS SELECT …
 export const viewParts = Effect.fn("Definition.viewParts")(function* (
   sql: string,
 ) {
-  const tokens = yield* editorTokens(sql);
+  const tokens = [...(yield* editorTokens(sql))];
+  if (["IF", "NOT", "EXISTS"].every((w, i) => upper(tokens[i + 3]) === w))
+    tokens.splice(3, 3);
   if (
     ["CREATE", "MATERIALIZED", "VIEW"].some((w, i) => upper(tokens[i]) !== w) ||
     upper(tokens[4]) !== "TO"
@@ -340,20 +342,32 @@ export const viewParts = Effect.fn("Definition.viewParts")(function* (
   const as = tokens.findIndex((t, i) => i >= end && upper(t) === "AS");
   const select = tokens[as + 1];
   if (as < 0 || !select) return undefined;
-  const last = tokens.at(-1)!;
+  if (tokens.at(-1)!.text === ";") tokens.pop();
+  // The comment of a view can also follow its query.
+  const comment =
+    upper(tokens.at(-2)) === "COMMENT" && tokens.at(-1)!.text.startsWith("'");
   return {
+    destination: tokens[5]!.text,
     columns,
+    commentAfterQuery: comment,
     // Everything except the column list.
     rest: words([...tokens.slice(0, 6), ...tokens.slice(end)]),
     select: bytes.toString(
       "utf8",
       select.begin,
-      last.text === ";" ? last.begin : last.end,
+      tokens.at(comment ? -3 : -1)!.end,
     ),
   };
 });
-export const sameViewQuery = (
-  a: { rest: readonly string[] },
-  b: { rest: readonly string[] },
+type ViewQuery = { readonly rest: readonly string[]; readonly select: string };
+export const sameViewQuery = Effect.fn("Definition.sameViewQuery")(function* (
+  a: ViewQuery,
+  b: ViewQuery,
   rendering: Rendering,
-) => sameTokens(a.rest, b.rest, rendering);
+) {
+  return (
+    sameTokens(a.rest, b.rest, rendering) ||
+    (sameTokens(a.rest, b.rest, rendering, true) &&
+      (yield* sameShape(a.select, b.select)))
+  );
+});

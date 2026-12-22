@@ -357,7 +357,7 @@ export const cases: readonly Case[] = [
   {
     name: "a materialized view's query changed outside the supported subset",
     drift: [
-      "ALTER TABLE counts MODIFY QUERY SELECT id, count() AS c FROM events WHERE n > 0 GROUP BY id",
+      "ALTER TABLE counts MODIFY QUERY SELECT id, count() AS c FROM events WHERE n > 0 GROUP BY id SETTINGS max_threads = 1",
     ],
     diff: [
       {

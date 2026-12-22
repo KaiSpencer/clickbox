@@ -35,6 +35,16 @@ function identifiers(value: unknown, found = new Set<string>()) {
 export const names = (identifier: string, column: string) =>
   identifier === column || identifier.startsWith(column + ".");
 
+// Every name that part of an identifier can stand for. In t.a.b, t can be a
+// table and a.b a nested column, or b a field of column a. Quotes do not
+// change this: ClickHouse also reads `a.b` as field b of column a.
+export function columnsIn(identifier: string): readonly string[] {
+  const path = identifier.split(".");
+  return path.flatMap((_, from) =>
+    path.slice(from).map((_, i) => path.slice(from, from + i + 1).join(".")),
+  );
+}
+
 // Columns that cannot change without rebuilding the table: its keys, and the
 // columns its engine names, such as the version of ReplacingMergeTree.
 // A TTL also names columns, but it can be changed in place.
@@ -105,6 +115,17 @@ export function columnUses(ast: unknown): readonly ColumnUse[] {
   return uses;
 }
 
+// The columns whose value depends on a column, directly or through another one.
+export function computedFrom(uses: readonly ColumnUse[], column: string) {
+  const found = new Set([column]);
+  for (const name of found)
+    for (const { owner, clause, columns } of uses)
+      if (owner && clause !== "TTL")
+        if ([...columns].some((c) => names(c, name))) found.add(owner);
+  found.delete(column);
+  return [...found];
+}
+
 // The settings that a CREATE TABLE names.
 export function declaredSettings(ast: unknown): readonly string[] {
   const { changes } = node(node(node(ast).storage).settings);
@@ -123,7 +144,8 @@ export function declaredColumns(value: unknown): readonly string[] {
 
 // A name in WITH hides a table for the elements after it, for the query and
 // for everything nested in it. An element that reads its own name reads the
-// table, unless the query is recursive.
+// table. With RECURSIVE it reads itself, but only in a UNION and only after the
+// first query of that UNION.
 type Scope = ReadonlyMap<
   string,
   { readonly query: unknown; readonly scope: Scope }
@@ -332,7 +354,12 @@ export function queryReads(query: unknown): Reads {
             query: element.subquery,
             scope: inner,
           });
-        walk(element, current.recursive_with ? next : inner);
+        const selects = children(
+          node(children(element.subquery)[0]).list_of_selects,
+        );
+        const recursive = !!current.recursive_with && selects.length > 1;
+        if (recursive) walk(selects[0], inner);
+        walk(element, recursive ? next : inner);
         inner = next;
       }
       expand(current, compared(current), inner);
@@ -389,13 +416,9 @@ export function queryReads(query: unknown): Reads {
     // Any other subquery is a value or follows IN.
     if (type === "Subquery") widen(current, scope);
     if (type === "Identifier") {
-      // t.a can be a column of t, a nested column or a field of column t.
       const name = text(current.name);
-      columns.add(name);
-      const path = parts(current);
-      roots.add(path[0] ?? name);
-      for (const [i, part] of path.entries())
-        columns.add(part).add(path.slice(i).join("."));
+      for (const column of columnsIn(name)) columns.add(column);
+      roots.add(parts(current)[0] ?? name).add(name.split(".")[0]!);
     }
     if (wildcard.test(type)) star = true;
     // NATURAL JOIN compares every column the two tables share.
@@ -434,6 +457,156 @@ export function trigger(
   return element ? trigger(element.query, element.scope) : name || undefined;
 }
 
+// Clauses on the way to the table whose inserts run the view that ClickHouse
+// refuses there, in any branch of a UNION. It accepts them in other subqueries.
+export function sourceClauses(
+  query: unknown,
+  scope: Scope = none,
+): readonly string[] {
+  const current = node(query);
+  if (current.type === "Subquery" || current.type === "SelectWithUnionQuery") {
+    const modes = current.list_of_modes;
+    const own = (Array.isArray(modes) ? modes : [])
+      .map((mode) => text(mode).split("_")[0]!)
+      .filter((mode) => mode !== "UNION");
+    const [first, ...rest] =
+      current.type === "Subquery"
+        ? children(current)
+        : children(current.list_of_selects);
+    // The first query's WITH also applies to the queries after it.
+    const shared = first ? within(first, scope) : scope;
+    return [
+      ...own,
+      ...sourceClauses(first, scope),
+      ...rest.flatMap((branch) => sourceClauses(branch, shared)),
+    ];
+  }
+  if (current.type !== "SelectQuery") return [];
+  const inner = within(current, scope);
+  const from = node(children(current.tables)[0]?.table_expression);
+  const element = inner.get(text(node(from.database_and_table_name).name));
+  return [
+    ...storedClauses(current, from),
+    ...(from.subquery
+      ? sourceClauses(from.subquery, inner)
+      : element
+        ? sourceClauses(element.query, element.scope)
+        : []),
+  ];
+}
+// Clauses that need a stored table.
+const storedClauses = (select: Node, from: Node) => [
+  ...(from.final ? ["FINAL"] : []),
+  ...(from.sample_size ? ["SAMPLE"] : []),
+  ...(select.prewhere ? ["PREWHERE"] : []),
+];
+
+// The virtual columns of MergeTree and Memory tables, from DESCRIBE TABLE with
+// describe_include_virtual_columns. _partition_value needs a PARTITION BY.
+const virtualColumn =
+  /^_(block_number|block_offset|database|disk_name|distance|part|part_data_version|part_granule_offset|part_index|part_offset|part_starting_offset|part_uuid|partition_id|partition_value|row_exists|sample_factor|table)$/;
+// The columns that a query names, with or without those of its subqueries.
+const columnNames = (value: unknown, nested: boolean): readonly Node[] => {
+  if (Array.isArray(value)) return value.flatMap((v) => columnNames(v, nested));
+  const current = node(value);
+  if (current.type === "Subquery" && !nested) return [];
+  return current.type === "Identifier"
+    ? [current]
+    : Object.values(current).flatMap((v) => columnNames(v, nested));
+};
+// The names that a query gives to its columns, without those of SELECT *.
+const outputNames = (query: unknown): readonly string[] =>
+  children(node(children(node(node(query).list_of_selects))[0]).select).map(
+    (item) => text(item.alias) || (parts(item).at(-1) ?? ""),
+  );
+// What a view uses on its source table, anywhere in the query, that needs a
+// stored table. ClickHouse puts the inserted rows in place of that table, so
+// it can create such a view and then refuse every insert.
+export function storedUses(
+  query: unknown,
+  source: string,
+  declares: (table: string, column: string) => boolean,
+): readonly string[] {
+  const found: string[] = [];
+  // The names that a column of the source table can be qualified with.
+  const owners = new Set([source]);
+  const walk = (value: unknown, scope: Scope): void => {
+    if (Array.isArray(value)) {
+      for (const item of value) walk(item, scope);
+      return;
+    }
+    const current = node(value);
+    if (current.type === "SelectWithUnionQuery") {
+      const [first, ...rest] = children(current.list_of_selects);
+      walk(first, scope);
+      walk(rest, first ? within(first, scope) : scope);
+      return;
+    }
+    if (current.type !== "SelectQuery") {
+      walk(Object.values(current), scope);
+      return;
+    }
+    const { with: elements, ...rest } = current;
+    let inner = scope;
+    for (const element of children(elements)) {
+      walk(element, inner);
+      inner = within({ with: { children: [element] } }, inner);
+    }
+    // The names that WITH x AS name or a subquery in FROM gives to a value.
+    const given = new Set(
+      children(elements)
+        .filter((e) => {
+          const alias = text(e.alias);
+          return !columnNames(e, true).some((c) => text(c.name) === alias);
+        })
+        .map((e) => text(e.alias)),
+    );
+    const others: string[] = [];
+    const returned = new Set<string>();
+    let own = false;
+    for (const item of children(current.tables)) {
+      const from = node(item.table_expression);
+      const { name, alias } = node(from.database_and_table_name);
+      const query = from.subquery
+        ? children(from.subquery)[0]
+        : children(inner.get(text(name))?.query)[0];
+      for (const output of outputNames(query)) returned.add(output);
+      if (!name || inner.has(text(name))) continue;
+      if (name !== source) {
+        others.push(text(name));
+        continue;
+      }
+      own = true;
+      if (alias) owners.add(text(alias));
+      found.push(...storedClauses(current, from));
+    }
+    // Without a qualifier, the name can belong to a query further out. Only a
+    // declared column of another table here is certain to come first.
+    for (const column of columnNames(current, false)) {
+      const name = text(column.name);
+      if (
+        parts(column).length < 2 &&
+        virtualColumn.test(name) &&
+        !given.has(name) &&
+        (own ||
+          !(
+            returned.has(name) || others.some((table) => declares(table, name))
+          ))
+      )
+        found.push(name);
+    }
+    walk(Object.values(rest), inner);
+  };
+  walk(query, none);
+  // A subquery can also name a column of the query around it.
+  for (const column of columnNames(query, true)) {
+    const [owner, name] = parts(column).slice(-2);
+    if (name && owner && owners.has(owner) && virtualColumn.test(name))
+      found.push(name);
+  }
+  return found;
+}
+
 // A nested column a.b can also be read through a.
 export const clashes = ({ roots }: Reads, column: string) =>
   roots.has(column) || roots.has(column.split(".")[0]!);
@@ -447,6 +620,40 @@ export type ViewFacts = {
 };
 // Whether a change to a table, or to one of its columns, can break a view.
 // ClickHouse allows most of these changes, and later inserts then fail.
+// A renamed column can also take a name that the query uses for something else.
+export const renameBreaksView = (view: ViewFacts, table: string, to: string) =>
+  (view.reads.tables.has(table) && clashes(view.reads, to)) ||
+  (view.destination === table && view.writes.has(to));
+// ClickHouse matches what a view returns to its destination by name and ignores
+// the rest. A new column on one side can complete a pair, so that the view
+// starts to write a column that had its default until now. This includes a
+// MATERIALIZED column, although a new view cannot name one.
+// Has says whether a table has the column, and returns whether SELECT * would
+// return it too.
+export type Wildcard = {
+  // Every alias in the query, if the view returns SELECT *.
+  readonly wildcard: ReadonlySet<string> | undefined;
+};
+export const startsWriting = (
+  view: ViewFacts & Wildcard,
+  table: string,
+  column: string,
+  has: (table: string, column: string) => boolean,
+  returns: (table: string, column: string) => boolean,
+) =>
+  (!!view.wildcard &&
+    view.reads.tables.has(table) &&
+    has(view.destination, column)) ||
+  (view.destination === table &&
+    (view.writes.has(column) ||
+      (!!view.wildcard &&
+        (view.wildcard.has(column) ||
+          [...view.reads.tables].some((source) => returns(source, column))))));
+export function aliases(value: unknown): readonly string[] {
+  if (!value || typeof value !== "object") return [];
+  const own = text(node(value).alias);
+  return [...(own ? [own] : []), ...Object.values(value).flatMap(aliases)];
+}
 export function breaksView(
   view: ViewFacts,
   table: string,

@@ -204,7 +204,7 @@ export const alignLive = Effect.fn("Schema.alignLive")(function* (
         !wanted ||
         !live ||
         !live.columns.length ||
-        !sameViewQuery(wanted, live, exact) ||
+        !(yield* sameViewQuery(wanted, live, exact)) ||
         wanted.columns.length !== live.columns.length ||
         wanted.columns.some((c, i) => c.name !== live.columns[i]!.name)
       )
@@ -269,7 +269,7 @@ const replayFailures: readonly (readonly [RegExp, (name: string) => string])[] =
     ],
     // ClickHouse ends each message with the name of its error.
     [
-      /\((BAD_ARGUMENTS|BAD_TTL_EXPRESSION|BAD_TYPE_OF_FIELD|DATA_TYPE_CANNOT_BE_USED_IN_KEY|INCORRECT_QUERY|SUPPORT_IS_DISABLED|SUSPICIOUS_TYPE_FOR_LOW_CARDINALITY|UNKNOWN_AGGREGATE_FUNCTION)\)\s*$/,
+      /\((BAD_ARGUMENTS|BAD_TTL_EXPRESSION|BAD_TYPE_OF_FIELD|DATA_TYPE_CANNOT_BE_USED_IN_KEY|ILLEGAL_PREWHERE|INCORRECT_QUERY|SUPPORT_IS_DISABLED|SUSPICIOUS_TYPE_FOR_LOW_CARDINALITY|UNKNOWN_AGGREGATE_FUNCTION)\)\s*$/,
       (name) => " (" + name + ")",
     ],
   ];

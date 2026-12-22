@@ -1,7 +1,7 @@
 import { Database } from "@clickbox/core";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
-import { settingNames } from "./definition.ts";
+import { settingNames, viewParts } from "./definition.ts";
 import { editorTokens } from "./model.ts";
 import type { MigrationSteps } from "./source.ts";
 
@@ -35,8 +35,11 @@ export const olderServer = Effect.fn("OlderServer.warnings")(
     const warnings = new Map<string, string>();
     const declared = new Map<string, readonly string[]>();
     for (const step of steps)
-      if (step.kind === "create")
-        declared.set(step.path, [...(yield* settingNames(step.sql))]);
+      if (step.kind === "create" || step.kind === "view")
+        declared.set(
+          step.path,
+          step.kind === "create" ? [...(yield* settingNames(step.sql))] : [],
+        );
     if (!declared.size) return warnings;
     const db = yield* Database;
     const names = [...new Set([...declared.values()].flat())];
@@ -67,6 +70,12 @@ export const olderServer = Effect.fn("OlderServer.warnings")(
         beforeOrder &&
         (yield* commentAfterCodec(step.sql))
           ? ["needs a column's COMMENT before its CODEC"]
+          : []),
+        // Also before 26.8.
+        ...(step.kind === "view" &&
+        beforeOrder &&
+        (yield* viewParts(step.sql))?.commentAfterQuery
+          ? ["needs a view's COMMENT before AS"]
           : []),
       ];
       if (reasons.length)

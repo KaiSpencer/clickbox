@@ -236,8 +236,177 @@ it.live("a shared engine still executes seeds after a DDL replay", () =>
     const expected = yield* replay.at(steps);
     expect(yield* replay.at([...steps, seed])).toEqual(expected);
     expect(
-      yield* Effect.flip(replay.withSeeds([...steps, seed])),
+      yield* Effect.flip(replay.checked([...steps, seed], [seed])),
     ).toMatchObject({ path: "seed.sql" });
     expect(yield* replay.at(steps)).toEqual(expected);
   }).pipe(Effect.provide(platform)),
+);
+
+const written = [
+  "CREATE TABLE s (id UInt32, n Nullable(UInt32), arr Array(UInt32), e UInt32 EPHEMERAL) ENGINE=MergeTree ORDER BY id",
+  "CREATE TABLE d (id UInt32, `odd ``name` String) ENGINE=MergeTree ORDER BY id",
+];
+const view = (query: string) => "CREATE MATERIALIZED VIEW v TO d AS " + query;
+it.live.each<readonly [string, string | undefined]>([
+  ["SELECT groupArray(id) AS id FROM s", "id as Array(UInt32)"],
+  ["SELECT arr AS id FROM s", "id as Array(UInt32)"],
+  ["SELECT (id, 1) AS id FROM s", "id as Tuple(UInt32, UInt8)"],
+  ["SELECT map(id, 1) AS id FROM s", "id as Map(UInt32, UInt8)"],
+  ["SELECT sumState(id) AS id FROM s", "id as AggregateFunction(sum, UInt32)"],
+  ["SELECT id, id AS `odd ``name` FROM s", undefined],
+  ["SELECT toString(id) AS id FROM s", undefined],
+  ["SELECT n AS id FROM s", undefined],
+  [
+    "WITH w AS (SELECT id FROM s) SELECT id + 0.5 AS id FROM w WHERE id > (SELECT max(id) FROM s)",
+    undefined,
+  ],
+])("a view must be able to write what %s returns", ([query, refused]) =>
+  Effect.gen(function* () {
+    const steps = yield* parseChanges([...written, view(query)]);
+    const replay = yield* openReplay();
+    const result = yield* Effect.result(replay.checked(steps));
+    expect(
+      result._tag === "Failure" ? String(result.failure) : undefined,
+    ).toEqual(
+      refused &&
+        expect.stringContaining(
+          `View v returns ${refused}, which ClickHouse cannot convert to UInt32 in d.`,
+        ),
+    );
+  }).pipe(Effect.scoped, Effect.provide(platform)),
+);
+
+it.live.each<readonly [string, string]>([
+  ["SELECT arr AS id FROM s", "View v returns id"],
+  ["SELECT e AS id FROM s", "A view cannot read s.e"],
+  ["SELECT id FROM s WHERE _part != ''", "A view cannot use _part"],
+])("%s does not block its own removal", ([query, reason]) =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const root = join(yield* fs.makeTempDirectoryScoped(), "migrations");
+    const all = yield* parseChanges([...written, view(query), "DROP VIEW v"]);
+    const history = all.slice(0, -1);
+    const replay = yield* openReplay(root);
+    // Generation reads the history first, and caches it.
+    yield* replay.at(history);
+    // Only the pending views count when a migration is applied.
+    yield* replay.checked(history, history.slice(0, 2));
+    expect(yield* Effect.flip(replay.checked(history))).toMatchObject({
+      reason: expect.stringContaining(reason),
+    });
+    yield* replay.checked(all);
+  }).pipe(Effect.scoped, Effect.provide(platform)),
+);
+
+it.live("a seed cannot run through a broken view that is dropped later", () =>
+  Effect.gen(function* () {
+    const all = yield* parseChanges([
+      ...written,
+      view("SELECT arr AS id FROM s"),
+      "INSERT INTO s (id) VALUES (1)",
+      "DROP VIEW v",
+    ]);
+    const replay = yield* openReplay();
+    expect(yield* Effect.flip(replay.checked(all, all.slice(2)))).toMatchObject(
+      { path: all[3]!.path },
+    );
+    // The seed was applied before.
+    yield* replay.checked(all, all.slice(4));
+  }).pipe(Effect.scoped, Effect.provide(platform)),
+);
+
+it.live("a view may return columns that its destination lacks", () =>
+  Effect.gen(function* () {
+    const replay = yield* openReplay();
+    yield* replay.checked(
+      yield* parseChanges([
+        "CREATE TABLE a (id UInt32) ENGINE=MergeTree ORDER BY id",
+        "CREATE TABLE b (id UInt32) ENGINE=MergeTree ORDER BY id",
+        "CREATE MATERIALIZED VIEW v TO b AS SELECT * FROM a",
+        "ALTER TABLE a ADD COLUMN extra UInt32",
+      ]),
+    );
+  }).pipe(Effect.scoped, Effect.provide(platform)),
+);
+
+it.live.each<readonly [string, readonly string[], string]>([
+  [
+    "a view whose query cannot run",
+    [
+      "CREATE MATERIALIZED VIEW wrong TO d AS SELECT id FROM s WHERE id IN (SELECT id FROM (SELECT id FROM s) AS a PREWHERE id = 1)",
+    ],
+    "ClickHouse cannot run the query of view wrong: check SQL and dependencies (ILLEGAL_PREWHERE).",
+  ],
+  [
+    "a column that only an EPHEMERAL destination column takes",
+    [
+      "CREATE TABLE e (id UInt32 EPHEMERAL, x UInt32 DEFAULT id) ENGINE=MergeTree ORDER BY x",
+      "CREATE MATERIALIZED VIEW wrong TO e AS SELECT [id] AS id FROM s",
+    ],
+    "View wrong returns id as Array(UInt32), which ClickHouse cannot convert to UInt32 in e.",
+  ],
+  [
+    "a later view in a chain",
+    [
+      "CREATE MATERIALIZED VIEW first TO d AS SELECT id FROM s",
+      "CREATE TABLE e (id UInt32) ENGINE=MergeTree ORDER BY id",
+      "CREATE MATERIALIZED VIEW second TO e AS SELECT groupArray(id) AS id FROM d",
+    ],
+    "View second returns id as Array(UInt32)",
+  ],
+  [
+    "a view that writes into its own source",
+    ["CREATE MATERIALIZED VIEW loop TO s AS SELECT id FROM s"],
+    "View loop writes to s, which cannot take new rows.",
+  ],
+])("names %s", ([, statements, reason]) =>
+  Effect.gen(function* () {
+    const steps = yield* parseChanges([...written, ...statements]);
+    const replay = yield* openReplay();
+    expect(yield* Effect.flip(replay.checked(steps))).toMatchObject({
+      reason: expect.stringContaining(reason),
+    });
+  }).pipe(Effect.scoped, Effect.provide(platform)),
+);
+
+it.live("a new seed can need the rows of an applied one", () =>
+  Effect.gen(function* () {
+    const all = yield* parseChanges([
+      "CREATE TABLE raw (id UInt32) ENGINE=MergeTree ORDER BY id",
+      "CREATE TABLE lookup (id UInt32, divisor UInt32) ENGINE=MergeTree ORDER BY id",
+      "CREATE TABLE out (id UInt32) ENGINE=MergeTree ORDER BY id",
+      "INSERT INTO lookup VALUES (1, 2)",
+      "CREATE MATERIALIZED VIEW mv TO out AS SELECT intDiv(raw.id, lookup.divisor) AS id FROM raw LEFT JOIN lookup USING (id)",
+      "INSERT INTO raw VALUES (1)",
+      "INSERT INTO raw VALUES (5)",
+    ]);
+    const replay = yield* openReplay();
+    yield* replay.checked(all.slice(0, 6), all.slice(5, 6));
+    // No lookup row matches 5, so this one divides by zero.
+    expect(yield* Effect.flip(replay.checked(all, all.slice(6)))).toMatchObject(
+      { path: all[6]!.path },
+    );
+  }).pipe(Effect.scoped, Effect.provide(platform)),
+);
+
+it.live("a new seed can fail because of the rows of an applied one", () =>
+  Effect.gen(function* () {
+    const all = yield* parseChanges([
+      "CREATE TABLE s (id UInt32) ENGINE=Memory",
+      "CREATE TABLE l (id UInt32, val String) ENGINE=Memory",
+      "CREATE TABLE d (id UInt32) ENGINE=Memory",
+      "INSERT INTO l VALUES (1, 'bad')",
+      "CREATE MATERIALIZED VIEW v TO d AS SELECT toUInt32(l.val) AS id FROM s INNER JOIN l ON s.id = l.id",
+      "INSERT INTO s VALUES (1)",
+      "DROP VIEW v",
+      "INSERT INTO s VALUES (1)",
+    ]);
+    const replay = yield* openReplay();
+    expect(
+      yield* Effect.flip(replay.checked(all.slice(0, 6), all.slice(5, 6))),
+    ).toMatchObject({ path: all[5]!.path });
+    // The first insert into s has failed on the server. A migration that drops
+    // the view and inserts again still applies.
+    yield* replay.checked(all, all.slice(6));
+  }).pipe(Effect.scoped, Effect.provide(platform)),
 );

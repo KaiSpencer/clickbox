@@ -152,14 +152,16 @@ export const classifyMigration = Effect.fn("SQL.classifyMigration")(function* (
   if (
     words[0] === "CREATE" &&
     words[1] === "MATERIALIZED" &&
-    words[2] === "VIEW" &&
-    words[4] === "TO"
-  )
-    return {
-      kind: "view",
-      target: tokens[3]?.text ?? "",
-      destination: tokens[5]?.text ?? "",
-    } as const;
+    words[2] === "VIEW"
+  ) {
+    const name = words.slice(3, 6).join(" ") === "IF NOT EXISTS" ? 6 : 3;
+    if (words[name + 1] === "TO")
+      return {
+        kind: "view",
+        target: names[name] ?? "",
+        destination: names[name + 2] ?? "",
+      } as const;
+  }
   return yield* Effect.fail(refusedStatement(words, names));
 });
 
@@ -204,11 +206,10 @@ function refusedStatement(words: readonly string[], names: readonly string[]) {
   const [verb = "", object = ""] = words;
   if (!verb) return expected;
   if (verb === "CREATE" && object === "MATERIALIZED") {
-    if (words[3] === "IF")
-      return "CREATE MATERIALIZED VIEW IF NOT EXISTS is not supported";
-    if (names[4] === ".")
+    const next = words[3] === "IF" ? 7 : 4;
+    if (names[next] === ".")
       return "Database qualifiers are not supported on CREATE MATERIALIZED VIEW";
-    if (words[4] === "REFRESH") return "REFRESH is not supported on a view";
+    if (words[next] === "REFRESH") return "REFRESH is not supported on a view";
     return "CREATE MATERIALIZED VIEW needs an explicit TO table straight after its name";
   }
   if (verb === "CREATE" && object === "OR")

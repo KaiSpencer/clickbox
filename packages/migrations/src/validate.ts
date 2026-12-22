@@ -13,7 +13,14 @@ import {
 } from "./model.ts";
 import { defaultMisfit, readLiteral } from "./literals.ts";
 import {
+  columnsIn,
   breaksView,
+  renameBreaksView,
+  startsWriting,
+  aliases,
+  computedFrom,
+  storedUses,
+  type Wildcard,
   columnUses,
   keyColumns,
   names,
@@ -127,15 +134,7 @@ const addColumn = Schema.is(
   }),
 );
 
-const sourceTable = Schema.Struct({
-  table_expression: Schema.Struct({
-    database_and_table_name: Schema.Struct({
-      type: Schema.Literal("TableIdentifier"),
-      name: Schema.String,
-    }),
-  }),
-});
-const singleSource = Schema.Struct({
+const outputs = Schema.Struct({
   type: Schema.Literal("SelectQuery"),
   select: Schema.Struct({
     children: Schema.Array(
@@ -146,8 +145,9 @@ const singleSource = Schema.Struct({
       }),
     ),
   }),
-  tables: Schema.Struct({ children: Schema.Tuple([sourceTable]) }),
 });
+// The shape of an incremental view. viewClauses then refuses, by name,
+// anything inside it that has not been reviewed.
 const incrementalView = Schema.is(
   Schema.Struct({
     type: Schema.Literal("CreateQuery"),
@@ -155,6 +155,8 @@ const incrementalView = Schema.is(
     table: Schema.String,
     is_materialized_view: Schema.Literal(true),
     is_populate: Schema.Literal(false),
+    is_create_empty: Schema.Literal(false),
+    refresh_strategy: Schema.optional(Schema.Never),
     sql_security: Schema.optional(
       Schema.Struct({
         type: Schema.Literal("SQLSecurity"),
@@ -182,7 +184,7 @@ const incrementalView = Schema.is(
     }),
     select: Schema.Struct({
       list_of_selects: Schema.Struct({
-        children: Schema.Tuple([singleSource]),
+        children: Schema.Tuple([outputs]),
       }),
     }),
   }),
@@ -191,46 +193,10 @@ const incrementalView = Schema.is(
 export const viewDefiner = (ast: unknown) =>
   incrementalView(ast) ? ast.sql_security?.definer?.username.name : undefined;
 
-// Fail closed on table functions, refresh strategies, nested queries and
-// unreviewed expressions. Dependencies come from the tree, never SQL text.
-const viewNodes = new Set([
-  "CreateQuery",
-  "ViewTargets",
-  "SQLSecurity",
-  "UserNameWithHost",
-  "Columns definition",
-  "ColumnDeclaration",
-  "DataType",
-  "TupleDataType",
-  "SelectWithUnionQuery",
-  "ExpressionList",
-  "SelectQuery",
-  "TablesInSelectQuery",
-  "TablesInSelectQueryElement",
-  "TableExpression",
-  "TableIdentifier",
-  "Identifier",
-  "Literal",
-  "Function",
-]);
-const safeViewNode = (value: object) =>
-  !("type" in value) ||
-  (viewNodes.has(String(value.type)) &&
-    (value.type !== "Function" ||
-      ("name" in value &&
-        ["count", "sum", "min", "max", "toDate"].includes(
-          String(value.name),
-        ))));
-function safeView(value: unknown): boolean {
-  if (!value || typeof value !== "object") return true;
-  return safeViewNode(value) && Object.values(value).every(safeView);
-}
-
 const refusedTable = (ast: unknown) => unsupported(createClauses(ast, engines));
 const refusedColumn = (ast: unknown) =>
   unsupported(alterClauses(ast, { nodes: simpleNodes }));
-const refusedView = (ast: unknown) =>
-  unsupported(viewClauses(ast, { node: safeViewNode, source: localName }));
+const refusedView = (ast: unknown) => unsupported(viewClauses(ast, localName));
 // An empty list falls back to the general description of supported SQL.
 const unsupported = (clauses: string) =>
   clauses ? "Not supported: " + clauses + "." : false;
@@ -252,6 +218,10 @@ export type ViewEdges = {
   // Names after IN, which may be tables or columns.
   members: readonly string[];
   destination: string;
+  // Why inserts through the view fail, although ClickHouse creates it. An
+  // applied migration can hold such a view, and a later one must be able to
+  // drop it, so checkViewWrites decides when this is an error.
+  broken?: string;
 };
 // kind is MATERIALIZED, ALIAS or EPHEMERAL.
 type ColumnState = { type: string; value?: string; kind?: string };
@@ -261,7 +231,7 @@ const validate = Effect.fn("Migration.validate")(function* (
 ) {
   const rewrites = new Set<string>();
   const views = Object.assign(new Map<string, ViewEdges>(), { rewrites });
-  const activeViews = new Map<string, ViewFacts>();
+  const activeViews = new Map<string, ViewFacts & Wildcard>();
   const tables = new Map<
     string,
     {
@@ -272,6 +242,14 @@ const validate = Effect.fn("Migration.validate")(function* (
     }
   >();
 
+  // SELECT * leaves out computed columns. Assume that an unknown table has any.
+  const has = (name: string, column: string) =>
+    tables.get(name)?.columns.has(column) ?? true;
+  const returned = (name: string, column: string) => {
+    const table = tables.get(name);
+    const found = table?.columns.get(column);
+    return !table || (!!found && !found.kind);
+  };
   const prefix =
     mode === "local"
       ? "Unsupported embedded replay. "
@@ -400,12 +378,7 @@ const validate = Effect.fn("Migration.validate")(function* (
         }
         if (defaults.length)
           return "Quote names spelled DEFAULT with backticks.";
-        // Some queries stop working once the table has another column.
-        for (const [name, view] of activeViews)
-          for (const column of types.keys())
-            if (breaksView(view, step.target, column, true))
-              return yield* dependentView(step.path, name);
-        for (const [name, type] of types) {
+        for (const name of types.keys())
           if (table?.columns.has(name))
             return (
               ast.command_list.children[0].if_not_exists ||
@@ -415,13 +388,30 @@ const validate = Effect.fn("Migration.validate")(function* (
                 name +
                 " already exists at this point."
             );
-          table?.columns.set(name, type);
-        }
+        // Some queries stop working once the table has another column.
+        for (const [name, view] of activeViews)
+          for (const column of types.keys())
+            if (
+              breaksView(view, step.target, column, true) ||
+              startsWriting(view, step.target, column, has, returned)
+            )
+              return yield* dependentView(step.path, name);
+        for (const [name, type] of types) table?.columns.set(name, type);
         return true;
       }
       if (step.kind !== "view") {
         for (const [name, v] of activeViews)
-          if (breaksView(v, step.target, step.column))
+          if (
+            breaksView(v, step.target, step.column) ||
+            // A new default also changes the columns computed from it.
+            (step.kind === "modifyColumn" &&
+              v.reads.tables.has(step.target) &&
+              computedFrom(table?.uses ?? [], step.column).some((c) =>
+                v.reads.columns.has(c),
+              )) ||
+            (step.kind === "renameColumn" &&
+              renameBreaksView(v, step.target, step.to))
+          )
             return yield* dependentView(step.path, name);
         if (step.kind === "dropTable" || step.kind === "renameTable") {
           if (!table)
@@ -554,29 +544,89 @@ const validate = Effect.fn("Migration.validate")(function* (
         table.columns.delete(step.column);
         return true;
       }
-      if (!incrementalView(ast) || ast.table !== step.target || !safeView(ast))
-        return refusedView(ast);
+      const refused = refusedView(ast);
+      if (refused || !incrementalView(ast) || ast.table !== step.target)
+        return refused;
       const reads = queryReads(ast.select);
       const source = trigger(ast.select);
       const destination = ast.targets.targets[0].table_name;
-      if (
-        !source ||
-        ![...reads.tables].every(localName) ||
-        !localName(destination)
-      )
-        return refusedView(ast);
+      if (!source) return "A view needs a table as its first source.";
       if (destination !== step.destination)
         return "Write the TO table name without quotes.";
+      // IF NOT EXISTS would keep the old query without saying so.
+      for (const known of [activeViews, tables])
+        if (known.has(step.target))
+          return step.target + " already exists at this point.";
+      const nested = [...reads.tables, ...reads.members, destination].find(
+        (t) => activeViews.has(t),
+      );
+      if (nested)
+        return "Name a table instead of the materialized view " + nested + ".";
+      // ClickHouse stores IN b as IN (db.b). If a table or an alias has the
+      // name of the database, that is column b instead.
+      const [member] = reads.members;
+      if (member !== undefined && !external)
+        return (
+          "Not supported: table, column or alias after IN (" +
+          member +
+          "). Use a subquery, such as IN (SELECT id FROM " +
+          member +
+          ")."
+        );
+      const stored = new Set(
+        storedUses(
+          ast.select,
+          source,
+          (table, column) => !!tables.get(table)?.columns.has(column),
+        ).filter((use) => !use.startsWith("_") || !has(source, use)),
+      );
+      let broken: string | undefined;
+      if (stored.size)
+        broken =
+          "A view cannot use " +
+          [...stored].join(", ") +
+          " on its source table " +
+          source +
+          ", because it reads the inserted rows instead of the stored table." +
+          ([...stored].some((use) => use.startsWith("_"))
+            ? " To read a virtual column of another table, write the table name before it."
+            : "");
+      // ClickHouse gives a view neither an EPHEMERAL column nor an ALIAS that
+      // uses one, even if the insert names it. A MATERIALIZED column is stored.
+      for (const name of reads.tables) {
+        const table = tables.get(name);
+        const missing = [...(table?.columns ?? [])]
+          .filter(([, { kind }]) => kind === "EPHEMERAL")
+          .flatMap(([column]) => [
+            column,
+            ...computedFrom(
+              table!.uses.filter(
+                ({ owner }) =>
+                  owner && table!.columns.get(owner)?.kind === "ALIAS",
+              ),
+              column,
+            ),
+          ])
+          .find((column) => reads.columns.has(column));
+        if (missing)
+          broken ??=
+            "A view cannot read " +
+            name +
+            "." +
+            missing +
+            ", because ClickHouse does not store EPHEMERAL columns. Read a MATERIALIZED or DEFAULT column computed from it instead.";
+      }
       const outputs = ast.select.list_of_selects.children[0].select.children;
       const writes = outputs.map(
-        (t) =>
-          t.alias ??
-          (t.type === "Identifier" ? t.name?.split(".").at(-1) : undefined),
+        (t) => t.alias ?? (t.type === "Identifier" ? t.name : undefined),
       );
       activeViews.set(step.target, {
         destination,
         reads,
-        writes: new Set(writes.filter((n) => n !== undefined)),
+        writes: new Set(writes.flatMap((n) => columnsIn(n ?? ""))),
+        wildcard: outputs.some((t) => t.type.endsWith("Asterisk"))
+          ? new Set(aliases(ast.select))
+          : undefined,
         implicit: writes.includes(undefined),
       });
       views.set(step.path, {
@@ -584,6 +634,7 @@ const validate = Effect.fn("Migration.validate")(function* (
         sources: [...reads.tables],
         members: [...reads.members],
         destination: step.destination,
+        ...(broken && { broken }),
       });
       return true;
     }).pipe(
@@ -609,8 +660,8 @@ const validate = Effect.fn("Migration.validate")(function* (
           prefix +
           (allowed ||
             (mode === "local"
-              ? "Use a simple local table, supported column DDL, single-source view or literal INSERT VALUES."
-              : "Use a local Memory or MergeTree table, supported column DDL, single-source materialized view with TO, or literal INSERT VALUES.")),
+              ? "Use a simple local table, supported column DDL, incremental materialized view or literal INSERT VALUES."
+              : "Use a local Memory or MergeTree table, supported column DDL, incremental materialized view with TO, or literal INSERT VALUES.")),
       });
   }
   return views;

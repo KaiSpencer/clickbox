@@ -283,24 +283,98 @@ it.effect.each<readonly [string, string]>([
   ],
   [
     view("SELECT x FROM s SETTINGS max_threads = 1"),
-    "Not supported: SETTINGS.",
+    "Not supported: SETTINGS (max_threads).",
   ],
   [
     "INSERT INTO t SELECT 1",
     "INSERT needs an unqualified table and literal VALUES rows.",
   ],
   [
-    view("SELECT upper(x) AS x FROM s WHERE n > 0"),
-    "Not supported: function (upper), operator >.",
+    view(
+      "SELECT x FROM s JOIN (SELECT dictGet('d', 'a', x) AS x FROM r) USING x",
+    ),
+    "Migrations cannot reach outside their database: function dictGet.",
   ],
   [
-    view("WITH a AS (SELECT x FROM r) SELECT x FROM s JOIN a ON s.x = a.x"),
-    "Not supported: JOIN, WITH (a), operator =.",
+    view(
+      "WITH (SELECT max(x) FROM url('http://a/')) AS m SELECT x + m AS x FROM s",
+    ),
+    "Not supported: table function (url).",
+  ],
+  [
+    view("SELECT x FROM s WHERE x IN remote('h', d, t)"),
+    "Migrations cannot reach outside their database: function remote after IN.",
+  ],
+  [
+    view("SELECT x FROM s WHERE x IN other.r"),
+    "Migrations cannot reach outside their database: qualified name other.r after IN.",
+  ],
+  [view("SELECT COLUMNS('x') FROM s"), "Not supported: COLUMNS."],
+  ...["x IN r", "x NOT IN (r)", "x IN (SELECT y FROM q WHERE y IN r)"].map(
+    (condition) =>
+      [
+        view("SELECT x FROM s WHERE " + condition),
+        "Not supported: table, column or alias after IN (r). Use a subquery, such as IN (SELECT id FROM r).",
+      ] as const,
+  ),
+  ...[
+    "SELECT db.s.x AS x FROM s",
+    "SELECT x FROM s WHERE db.s.x > 0",
+    "SELECT db.s.* FROM s",
+    "SELECT db.s.x AS x FROM s WHERE x IN (SELECT y AS db FROM r AS db)",
+    "SELECT db.s.x AS x FROM s CROSS JOIN (SELECT 1 AS y) AS db",
+    "SELECT db.s.x AS x FROM s AS db",
+  ].map(
+    (query) =>
+      [view(query), "Not supported: database qualifier (db)."] as const,
+  ),
+  [
+    view("SELECT x FROM (SELECT 1 AS x)"),
+    "A view needs a table as its first source.",
   ],
   [
     view("SELECT x FROM (SELECT x FROM s) UNION ALL SELECT x FROM db.r"),
-    "Not supported: UNION, subquery, database qualifier (db).",
+    "Not supported: UNION, database qualifier (db).",
   ],
+  ...(
+    [
+      ["INTERSECT", "SELECT x FROM s INTERSECT SELECT x FROM s"],
+      ["EXCEPT", "SELECT x FROM (SELECT x FROM s EXCEPT SELECT x FROM r)"],
+      [
+        "INTERSECT",
+        "WITH a AS (SELECT x FROM s INTERSECT DISTINCT SELECT x FROM r) SELECT x FROM (SELECT x FROM a)",
+      ],
+      [
+        "EXCEPT",
+        "SELECT x FROM (SELECT x FROM s UNION ALL SELECT x FROM (SELECT x FROM s EXCEPT SELECT x FROM r))",
+      ],
+      [
+        "EXCEPT",
+        "SELECT x FROM (WITH a AS (SELECT x FROM s EXCEPT SELECT x FROM r) SELECT x FROM s UNION ALL SELECT x FROM a)",
+      ],
+    ] as const
+  ).map(
+    ([operation, query]) =>
+      [view(query), "Not supported: " + operation + "."] as const,
+  ),
+  ...(
+    [
+      ["FINAL", "SELECT x FROM (SELECT x FROM s FINAL)"],
+      ["SAMPLE", "SELECT x FROM s SAMPLE 1"],
+      [
+        "PREWHERE",
+        "WITH a AS (SELECT x FROM s PREWHERE x > 0) SELECT x FROM a",
+      ],
+      [
+        "FINAL",
+        "SELECT x FROM (SELECT x FROM s UNION ALL SELECT x FROM r FINAL)",
+      ],
+      ["PREWHERE", "SELECT x FROM s JOIN r USING (x) PREWHERE x > 0"],
+    ] as const
+  ).map(
+    ([clause, query]) =>
+      [view(query), "Not supported: " + clause + "."] as const,
+  ),
   // Function arguments can hold credentials too.
   [
     view("SELECT x FROM url('https://user:secret@example.invalid', CSV)"),
@@ -480,6 +554,422 @@ it.effect("a projection of every column prevents renames, not drops", () =>
   }),
 );
 
+const sources = [
+  "CREATE TABLE e (id UInt32, k UInt32, v UInt64, extra String) ENGINE=MergeTree ORDER BY id",
+  "CREATE TABLE u (id UInt32, w UInt64, extra String) ENGINE=MergeTree ORDER BY id",
+  "CREATE TABLE ids (id UInt32) ENGINE=MergeTree ORDER BY id",
+  "CREATE TABLE d (id UInt32, total UInt64, spare String) ENGINE=MergeTree ORDER BY id",
+];
+const to = (query: string) => "CREATE MATERIALIZED VIEW v TO d AS " + query;
+const joined = to(
+  "WITH recent AS (SELECT id, sum(v) AS s FROM e WHERE k > 1 GROUP BY id) SELECT recent.id AS id, s + u.w AS total FROM recent LEFT JOIN u ON u.id = recent.id WHERE recent.id IN (SELECT id FROM ids)",
+);
+const blocked =
+  "Dependent materialized view v must be removed or replaced first.";
+it.effect.each<readonly [string, string, string | undefined]>([
+  ["a column read inside WITH", "ALTER TABLE e DROP COLUMN k", blocked],
+  [
+    "a renamed column inside WITH",
+    "ALTER TABLE e RENAME COLUMN v TO n",
+    blocked,
+  ],
+  [
+    "a widened column",
+    "ALTER TABLE u MODIFY COLUMN w UInt64 DEFAULT 1",
+    blocked,
+  ],
+  ["a joined column", "ALTER TABLE u DROP COLUMN w", blocked],
+  ["a joined table", "DROP TABLE u", blocked],
+  ["a table after IN", "RENAME TABLE ids TO keys", blocked],
+  ["the destination", "DROP TABLE d", blocked],
+  ["a written column", "ALTER TABLE d RENAME COLUMN total TO sum", blocked],
+  [
+    "a name the query already uses",
+    "ALTER TABLE u ADD COLUMN s String",
+    blocked,
+  ],
+  [
+    "an unused column of the source",
+    "ALTER TABLE e DROP COLUMN extra",
+    undefined,
+  ],
+  ["an unused joined column", "ALTER TABLE u DROP COLUMN extra", undefined],
+  [
+    "an unwritten destination column",
+    "ALTER TABLE d DROP COLUMN spare",
+    undefined,
+  ],
+  ["a new unrelated column", "ALTER TABLE e ADD COLUMN note String", undefined],
+  [
+    "a rename to a name the query already uses",
+    "ALTER TABLE e RENAME COLUMN extra TO s",
+    blocked,
+  ],
+  [
+    "a rename to an unused name",
+    "ALTER TABLE e RENAME COLUMN extra TO note",
+    undefined,
+  ],
+])("a view with WITH, JOIN and IN guards %s", ([, change, reason]) =>
+  Effect.gen(function* () {
+    const input = yield* steps([...sources, joined, change]);
+    const result = yield* Effect.result(validateReplay(input));
+    expect(
+      result._tag === "Failure" ? String(result.failure) : undefined,
+    ).toEqual(reason && expect.stringContaining(reason));
+    // Removing the view first always allows the change.
+    yield* validateReplay(
+      yield* steps([...sources, joined, "DROP VIEW v", change]),
+    );
+  }),
+);
+
+it.effect.each<readonly [string, string, string, boolean]>([
+  [
+    "a source column that the destination has",
+    "SELECT * FROM ids",
+    "ALTER TABLE ids ADD COLUMN total UInt64",
+    true,
+  ],
+  [
+    "a source column that the destination lacks",
+    "SELECT * FROM ids",
+    "ALTER TABLE ids ADD COLUMN note UInt64",
+    false,
+  ],
+  [
+    "a source column beside named outputs",
+    "SELECT id, count() FROM ids GROUP BY id",
+    "ALTER TABLE ids ADD COLUMN total UInt64",
+    false,
+  ],
+  [
+    "a destination column that the source has",
+    "SELECT * FROM e",
+    "ALTER TABLE d ADD COLUMN extra String",
+    true,
+  ],
+  [
+    "a destination column that a subquery names",
+    "SELECT * FROM (SELECT id, id + 1 AS next FROM ids)",
+    "ALTER TABLE d ADD COLUMN next UInt64",
+    true,
+  ],
+  [
+    "a destination column that the view returns",
+    "SELECT id, id + 1 AS next FROM ids",
+    "ALTER TABLE d ADD COLUMN next UInt64",
+    true,
+  ],
+  [
+    "a destination column with a new name",
+    "SELECT * FROM e",
+    "ALTER TABLE d ADD COLUMN note UInt64",
+    false,
+  ],
+  [
+    "a renamed destination column that the view returns",
+    "SELECT id, id + 1 AS next FROM ids",
+    "ALTER TABLE d RENAME COLUMN spare TO next",
+    true,
+  ],
+])("a view must not start to write %s", ([, query, change, refused]) =>
+  Effect.gen(function* () {
+    const input = yield* steps([...sources, to(query), change]);
+    const result = yield* Effect.result(validateReplay(input));
+    expect(
+      result._tag === "Failure" ? String(result.failure) : undefined,
+    ).toEqual(refused ? expect.stringContaining(blocked) : undefined);
+  }),
+);
+
+// Why ClickHouse would create the last view and then refuse its inserts.
+const brokenView = (statements: readonly string[]) =>
+  Effect.map(
+    Effect.flatMap(steps(statements), validateReplay),
+    (views) => [...views.values()].at(-1)?.broken,
+  );
+const lookup = "id NOT IN (SELECT id FROM ";
+it.effect.each<readonly [string, string | undefined]>([
+  [lookup + "u PREWHERE id > 0)", "PREWHERE"],
+  [
+    lookup + "u AS a FINAL SAMPLE 1 WHERE a._part = '')",
+    "FINAL, SAMPLE, _part",
+  ],
+  [lookup + "ids JOIN u USING (id) PREWHERE id > 0)", "PREWHERE"],
+  ["_part_offset > 0", "_part_offset"],
+  ["_row_exists", undefined],
+  [
+    "id IN (WITH u AS (SELECT id FROM u PREWHERE id > 0) SELECT id FROM u)",
+    "PREWHERE",
+  ],
+  ["s._part != '' AND id IN (SELECT 1 AS _part)", "_part"],
+  ["EXISTS (SELECT 1 FROM ids WHERE ids.id = s._part_offset)", "_part_offset"],
+  ["id IN (SELECT 1 FROM (SELECT 1 AS a) WHERE _part != '')", "_part"],
+  ["lower(_part AS _part) != ''", "_part"],
+  // A Memory table has no _part, so the name belongs to the outer query.
+  ["EXISTS (SELECT 1 FROM memory WHERE _part != '')", "_part"],
+  ["id IN (SELECT _part FROM (SELECT _part FROM u))", "_part"],
+  ["id IN (WITH lower(_part) AS _part SELECT 1 WHERE _part != '')", "_part"],
+  // The query gives the name to something else.
+  ["id IN (SELECT _part FROM (SELECT id AS _part FROM u))", undefined],
+  [
+    "id IN (WITH u2 AS (SELECT id AS _part FROM u) SELECT _part FROM u2)",
+    undefined,
+  ],
+  ["id IN (WITH 1 AS _part SELECT _part)", undefined],
+  // These read another table.
+  ["id IN (1, 2) AND (id, 1) IN ((1, 1), (2, 1))", undefined],
+  [
+    lookup + "ids FINAL SAMPLE 1 PREWHERE id > 0 WHERE ids._part = '')",
+    undefined,
+  ],
+  [lookup + "declared WHERE _table = '')", undefined],
+  [
+    "id IN (WITH u AS (SELECT id FROM ids) SELECT id FROM u PREWHERE id > 0)",
+    undefined,
+  ],
+  [lookup + "ids AS a WHERE a._part = '')", undefined],
+])("a view reads its own source with %s", ([condition, refused]) =>
+  Effect.gen(function* () {
+    const broken = yield* brokenView([
+      "CREATE TABLE u (id UInt32, _row_exists UInt8) ENGINE=MergeTree ORDER BY id",
+      sources[2]!,
+      "CREATE TABLE memory (id UInt32) ENGINE=Memory",
+      "CREATE TABLE declared (id UInt32, _table String) ENGINE=MergeTree ORDER BY id",
+      "CREATE TABLE d (id UInt32) ENGINE=MergeTree ORDER BY id",
+      "CREATE MATERIALIZED VIEW v TO d AS SELECT id FROM u AS s WHERE " +
+        condition,
+    ]);
+    expect(broken).toEqual(
+      refused &&
+        expect.stringContaining(
+          "A view cannot use " + refused + " on its source table u, because",
+        ),
+    );
+  }),
+);
+
+it.effect("adding a column that is already there changes no view", () =>
+  Effect.gen(function* () {
+    const add = (options: string) =>
+      steps([
+        ...sources,
+        to("SELECT id, count() AS total FROM ids GROUP BY id"),
+        `ALTER TABLE d ADD COLUMN ${options}total UInt64`,
+      ]);
+    yield* validateReplay(yield* add("IF NOT EXISTS "));
+    expect(
+      String(yield* Effect.flip(validateReplay(yield* add("")))),
+    ).toContain("Column d.total already exists at this point.");
+  }),
+);
+
+it.effect.each(["MATERIALIZED id + 1", "DEFAULT id + 1", "ALIAS id + 1"])(
+  "a view must not start to write a column with %s",
+  (computed) =>
+    Effect.gen(function* () {
+      const history = [
+        "CREATE TABLE c (id UInt32, extra UInt32 " +
+          computed +
+          ") ENGINE=MergeTree ORDER BY id",
+        "CREATE MATERIALIZED VIEW v TO c AS SELECT * FROM ids WHERE id NOT IN (SELECT id FROM u INTERSECT SELECT id FROM e)",
+      ];
+      const add = (name: string) =>
+        steps([
+          ...sources,
+          ...history,
+          "ALTER TABLE ids ADD COLUMN " + name + " UInt32",
+        ]);
+      expect(
+        String(yield* Effect.flip(validateReplay(yield* add("extra")))),
+      ).toContain(blocked);
+      yield* validateReplay(yield* add("other"));
+    }),
+);
+
+it.effect.each<readonly [string, string, boolean]>([
+  ["SELECT id, y AS total FROM c", "b UInt8 DEFAULT 8", true],
+  ["SELECT id, x AS total FROM c", "b REMOVE DEFAULT", true],
+  ["SELECT id FROM c", "b UInt8 DEFAULT 8", false],
+  ["SELECT id, y AS total FROM c", "other UInt8 DEFAULT 8", false],
+])("a view with %s and a change to %s", ([query, change, refused]) =>
+  Effect.gen(function* () {
+    const input = yield* steps([
+      ...sources,
+      "CREATE TABLE c (id UInt32, b UInt8 DEFAULT 3, other UInt8, x UInt8 ALIAS b + 1, y UInt8 MATERIALIZED x + 1) ENGINE=MergeTree ORDER BY id",
+      to(query),
+      "ALTER TABLE c MODIFY COLUMN " + change,
+    ]);
+    const result = yield* Effect.result(validateReplay(input));
+    expect(
+      result._tag === "Failure" ? String(result.failure) : undefined,
+    ).toEqual(refused ? expect.stringContaining(blocked) : undefined);
+  }),
+);
+
+const ephemeral = (columns: string) =>
+  `CREATE TABLE raw (id UInt32, line UInt32 EPHEMERAL, ${columns}) ENGINE=MergeTree ORDER BY id`;
+it.effect.each<readonly [string, string, string | undefined]>([
+  ["SELECT line AS id FROM raw", "n UInt8", "raw.line"],
+  ["SELECT b AS id FROM raw", "a UInt32 ALIAS line, b UInt32 ALIAS a", "raw.b"],
+  [
+    "SELECT id FROM ids WHERE id IN (SELECT line FROM raw)",
+    "n UInt8",
+    "raw.line",
+  ],
+  [
+    "SELECT id FROM ids JOIN raw AS r USING (id) WHERE r.`line` = 1",
+    "n UInt8",
+    "raw.line",
+  ],
+  ["SELECT n AS id FROM raw", "n UInt32 MATERIALIZED line", undefined],
+  [
+    "SELECT b AS id FROM raw",
+    "n UInt32 MATERIALIZED line, b UInt32 ALIAS n",
+    undefined,
+  ],
+  ["SELECT n AS id FROM raw", "n UInt32 DEFAULT line", undefined],
+  ["SELECT id FROM raw", "a UInt32 ALIAS line", undefined],
+])("%s with %s", ([query, columns, missing]) =>
+  Effect.gen(function* () {
+    expect(
+      yield* brokenView([...sources, ephemeral(columns), to(query)]),
+    ).toEqual(
+      missing && expect.stringContaining(`A view cannot read ${missing},`),
+    );
+  }),
+);
+
+it.effect.each([
+  ["* EXCEPT (k)", "SELECT * EXCEPT"],
+  ["e.* EXCEPT k", "SELECT * EXCEPT"],
+  ["* REPLACE (k + 1 AS k)", "SELECT * REPLACE"],
+  ["* APPLY (toString)", "SELECT * APPLY"],
+  ["* EXCEPT (k) APPLY toString", "SELECT * EXCEPT, SELECT * APPLY"],
+])("names the wildcard clause in %s", ([columns, clause]) =>
+  Effect.gen(function* () {
+    const input = yield* steps([...sources, to(`SELECT ${columns} FROM e`)]);
+    expect(String(yield* Effect.flip(validateReplay(input)))).toContain(
+      `Not supported: ${clause}.`,
+    );
+  }),
+);
+
+const fields = [
+  "CREATE TABLE f (id UInt32, payload Tuple(active UInt8, user_id UInt32), n Nested(x UInt8, y UInt8), spare String) ENGINE=MergeTree ORDER BY id",
+  "CREATE TABLE g (id UInt32, n Nested(x UInt8, y UInt8), spare String) ENGINE=MergeTree ORDER BY id",
+];
+const onto = (query: string) => "CREATE MATERIALIZED VIEW v TO g AS " + query;
+const lookupField = (condition: string) =>
+  onto(
+    "SELECT ids.id AS id FROM ids JOIN f AS p USING (id) WHERE " + condition,
+  );
+it.effect.each<readonly [string, string, boolean]>([
+  [lookupField("p.payload.active = 1"), "f DROP COLUMN payload", true],
+  [lookupField("p.`payload.active` = 1"), "f DROP COLUMN payload", true],
+  [lookupField("`p.payload.active` = 1"), "f DROP COLUMN payload", true],
+  [lookupField("p.`payload.active` = 1"), "f DROP COLUMN spare", false],
+  [lookupField("length(p.n.x) = 1"), "f DROP COLUMN n", true],
+  [
+    onto("SELECT `payload.user_id` AS id FROM f"),
+    "f RENAME COLUMN payload TO data",
+    true,
+  ],
+  [onto("SELECT id, `n.x` FROM f"), "g DROP COLUMN n", true],
+  [onto("SELECT id, n.x AS `n.x` FROM f"), "g DROP COLUMN n", true],
+  [onto("SELECT id, n.x FROM f"), "g DROP COLUMN spare", false],
+])("%s with ALTER TABLE %s", ([view, change, refused]) =>
+  Effect.gen(function* () {
+    const input = yield* steps([
+      ...sources,
+      ...fields,
+      view,
+      "ALTER TABLE " + change,
+    ]);
+    const result = yield* Effect.result(validateReplay(input));
+    expect(
+      result._tag === "Failure" ? String(result.failure) : undefined,
+    ).toEqual(refused ? expect.stringContaining(blocked) : undefined);
+  }),
+);
+
+it.effect("a rename cannot take over a column of a joined table", () =>
+  Effect.gen(function* () {
+    const input = yield* steps([
+      ...sources,
+      to("SELECT e.id AS id, w AS total FROM e LEFT JOIN u ON e.id = u.id"),
+      "ALTER TABLE e RENAME COLUMN extra TO w",
+    ]);
+    expect(String(yield* Effect.flip(validateReplay(input)))).toContain(
+      blocked,
+    );
+  }),
+);
+
+it.effect("a view can use a WITH query after IN", () =>
+  Effect.gen(function* () {
+    yield* validateReplay(
+      yield* steps([
+        ...sources,
+        to("WITH k AS (SELECT id FROM ids) SELECT id FROM u WHERE id IN k"),
+      ]),
+    );
+  }),
+);
+
+it.effect("a view can read a field of a qualified column", () =>
+  Effect.gen(function* () {
+    yield* validateReplay(
+      yield* steps([
+        ...sources,
+        "CREATE TABLE n (id UInt32, f Tuple(id UInt32)) ENGINE=MergeTree ORDER BY id",
+        to("SELECT a.id AS id FROM n AS a JOIN u ON u.id = a.f.id"),
+      ]),
+    );
+  }),
+);
+
+it.effect.each<readonly [string, string, string]>([
+  [
+    to("SELECT id, w AS total FROM u"),
+    "CREATE MATERIALIZED VIEW IF NOT EXISTS v TO d AS SELECT id, v AS total FROM e",
+    "v already exists at this point.",
+  ],
+  [
+    to("SELECT id, w AS total FROM u"),
+    "CREATE MATERIALIZED VIEW x TO d AS SELECT id, total FROM v",
+    "Name a table instead of the materialized view v.",
+  ],
+  [
+    to("SELECT id, w AS total FROM u"),
+    "CREATE MATERIALIZED VIEW x TO d AS SELECT id, v AS total FROM e WHERE id IN v",
+    "Name a table instead of the materialized view v.",
+  ],
+  [
+    to("SELECT id, w AS total FROM u"),
+    "CREATE MATERIALIZED VIEW x TO d AS WITH RECURSIVE u AS (SELECT id FROM u) SELECT id FROM u",
+    "Not supported: WITH RECURSIVE.",
+  ],
+])("refuses an ambiguous view after %s", ([first, second, reason]) =>
+  Effect.gen(function* () {
+    const error = yield* Effect.flip(
+      validateReplay(yield* steps([...sources, first, second])),
+    );
+    expect(error.message).toBe("5: Unsupported embedded replay. " + reason);
+  }),
+);
+
+it.effect("reads the names of a view with IF NOT EXISTS", () =>
+  Effect.gen(function* () {
+    expect(
+      yield* classifyMigration(
+        "CREATE MATERIALIZED VIEW IF NOT EXISTS v TO d AS SELECT id FROM e",
+      ),
+    ).toEqual({ kind: "view", target: "v", destination: "d" });
+  }),
+);
+
 const expected =
   "Expected CREATE TABLE, ALTER TABLE ADD COLUMN, CREATE MATERIALIZED VIEW ... TO or literal INSERT";
 it.effect.each<readonly [string, string]>([
@@ -527,8 +1017,12 @@ it.effect.each<readonly [string, string]>([
   ],
   ["CREATE VIEW v AS SELECT 1", "CREATE VIEW is not supported. " + expected],
   [
-    "CREATE MATERIALIZED VIEW IF NOT EXISTS v TO t AS SELECT x FROM s",
-    "CREATE MATERIALIZED VIEW IF NOT EXISTS is not supported",
+    "CREATE MATERIALIZED VIEW IF NOT EXISTS v REFRESH EVERY 1 HOUR TO t AS SELECT x FROM s",
+    "REFRESH is not supported on a view",
+  ],
+  [
+    "CREATE MATERIALIZED VIEW IF NOT EXISTS db.v TO t AS SELECT x FROM s",
+    "Database qualifiers are not supported on CREATE MATERIALIZED VIEW",
   ],
   [
     "CREATE MATERIALIZED VIEW v REFRESH EVERY 1 HOUR TO t AS SELECT x FROM s",

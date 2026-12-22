@@ -13,6 +13,7 @@ import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import { externalSteps, readSteps, type MigrationSteps } from "./source.ts";
 import { validateReplay } from "./validate.ts";
+import { checkViewWrites } from "./view-writes.ts";
 import {
   align,
   alignLive,
@@ -106,7 +107,7 @@ export const definitions = Effect.fn("Schema.definitions")(function* (
 
 // Contracts are never written by migrations. Validate the whole history
 // before any of it reaches an engine.
-const checkReplay = Effect.fn("Schema.checkReplay")(function* (
+export const checkOwnership = Effect.fn("Schema.checkOwnership")(function* (
   external: MigrationSteps,
   steps: MigrationSteps,
 ) {
@@ -118,7 +119,13 @@ const checkReplay = Effect.fn("Schema.checkReplay")(function* (
       (step.kind === "view" && contracts.has(step.destination))
     )
       return yield* fault(step.target, "Cannot write to an external table.");
-  yield* validateReplay([...external, ...steps]);
+});
+const checkReplay = Effect.fn("Schema.checkReplay")(function* (
+  external: MigrationSteps,
+  steps: MigrationSteps,
+) {
+  yield* checkOwnership(external, steps);
+  return yield* validateReplay([...external, ...steps]);
 });
 const replayStep = (step: MigrationSteps[number]) =>
   Effect.flatMap(Database, (db) => db.command(step.sql)).pipe(
@@ -216,18 +223,30 @@ export const openReplay = Effect.fn("Schema.openReplay")(function* (
   });
   const run = Effect.fn("Schema.reconstruct")(function* (
     steps: MigrationSteps,
-    executeSeeds: boolean,
+    // Seeds here also run, because an insert can fail in a view that a later
+    // statement drops. Views here must be able to write if they still exist at
+    // the end.
+    created: MigrationSteps = [],
   ) {
-    yield* checkReplay(external, steps);
+    const edges = yield* checkReplay(external, steps);
+    const paths = new Set(created.map((s) => s.path));
+    const views = created.filter((s) => s.kind === "view");
     const ddl = steps.filter((s) => s.kind !== "insert");
-    const replay = executeSeeds ? steps : ddl;
+    const replay = steps.filter(
+      (s) => s.kind !== "insert" || paths.has(s.path),
+    );
     // An empty history has no schema. Contracts still have to replay.
     if (!replay.length && !external.length) return [];
     let current: Engine = engine ?? (yield* start());
     const continues =
       current.done.length <= replay.length &&
       current.done.every((s, i) => s.sql.trim() === replay[i]!.sql.trim());
-    if (continues && current.state && current.done.length === replay.length)
+    if (
+      !views.length &&
+      continues &&
+      current.state &&
+      current.done.length === replay.length
+    )
       return current.state;
     const cache =
       root && useCache
@@ -238,6 +257,7 @@ export const openReplay = Effect.fn("Schema.openReplay")(function* (
               [...names],
               current.version,
               [...external, ...ddl].map((s) => s.sql),
+              ...(views.length ? [views.map((s) => s.sql)] : []),
             ]),
           )
         : undefined;
@@ -252,6 +272,7 @@ export const openReplay = Effect.fn("Schema.openReplay")(function* (
     engine = undefined;
     const state = yield* Effect.gen(function* () {
       yield* Effect.forEach(rest, replayStep, { discard: true });
+      yield* checkViewWrites(views, edges);
       return (yield* replayed(yield* inspectSchema(), [
         ...external,
         ...ddl,
@@ -269,8 +290,25 @@ export const openReplay = Effect.fn("Schema.openReplay")(function* (
     return (engine ?? (yield* start())).contracts;
   });
   return {
-    at: (steps: MigrationSteps) => run(steps, false),
-    withSeeds: (steps: MigrationSteps) => run(steps, true),
+    at: (steps: MigrationSteps) => run(steps),
+    // Also runs the seeds and checks the views among the created steps. What a
+    // new seed does can depend on the rows of earlier ones, so run those too.
+    // One of them can fail, in a view that a created step drops. Its outcome is
+    // already known, so leave the earlier seeds out then.
+    checked: (steps: MigrationSteps, created: MigrationSteps = steps) => {
+      const paths = new Set(created.map((s) => s.path));
+      const seeds = created.some((s) => s.kind === "insert")
+        ? steps.filter((s) => s.kind === "insert" && !paths.has(s.path))
+        : [];
+      return run(steps, [...seeds, ...created]).pipe(
+        Effect.catchIf(
+          (error) =>
+            error._tag === "InvalidMigration" &&
+            seeds.some((s) => s.path === error.path),
+          () => run(steps, created),
+        ),
+      );
+    },
     contracts,
     external,
   };
@@ -280,11 +318,18 @@ export const reconstruct = Effect.fn("Schema.reconstructOnce")(function* (
   steps: MigrationSteps,
   cacheRoot?: string,
   root = cacheRoot,
-  executeSeeds = false,
 ) {
   const replay = yield* openReplay(root, cacheRoot !== undefined);
-  return yield* executeSeeds ? replay.withSeeds(steps) : replay.at(steps);
+  return yield* replay.at(steps);
 }, Effect.scoped);
+// The same, for a schema that is about to be used.
+export const reconstructChecked = Effect.fn("Schema.reconstructChecked")(
+  function* (steps: MigrationSteps, root: string) {
+    const replay = yield* openReplay(root);
+    return yield* replay.checked(steps);
+  },
+  Effect.scoped,
+);
 
 export function tableIds(
   tables: readonly { name: string; uuid: string; engine?: string }[],
@@ -350,8 +395,9 @@ export type Expected = {
 export const expectedFrom = Effect.fn("Schema.expected")(function* (
   replay: Replay,
   steps: MigrationSteps,
+  created: MigrationSteps = [],
 ) {
-  const expected = yield* replay.at(steps);
+  const expected = yield* replay.checked(steps, created);
   return {
     expected,
     contracts: yield* replay.contracts,

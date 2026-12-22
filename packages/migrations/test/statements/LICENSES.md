@@ -1,8 +1,8 @@
 # Statements from other projects
 
-These `CREATE TABLE` statements come from public repositories. Tests replay them, apply them to a server and check that no drift appears. They are test data and are not part of any published package. Each file names its commit, and each statement names its path.
+These `CREATE TABLE` and `CREATE MATERIALIZED VIEW` statements come from public repositories. Tests replay them, apply them to a server and check that no drift appears. They are test data and are not part of any published package. Each file names its commit, and each statement names its path. In `views/`, the path is that of the view, and the tables it needs come from the same commit.
 
-We changed the statements so that one server can run them: removed `ON CLUSTER`, database qualifiers and replication, filled in template placeholders, and removed comment lines and blank lines.
+We changed the statements so that one server can run them: removed `ON CLUSTER`, database qualifiers and replication, filled in template placeholders, and removed blank lines and most comments.
 
 Every file listed here comes from a part of its repository that is covered by the licence shown. Do not add statements from directories with another licence, such as `ee/`.
 
