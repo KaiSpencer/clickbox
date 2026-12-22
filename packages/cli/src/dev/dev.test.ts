@@ -3,13 +3,15 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { Database } from "@clickbox/core";
 import { Effect, FileSystem } from "effect";
 import { fork } from "node:child_process";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import { test } from "vitest";
 import range from "../../../../compatibility.json" with { type: "json" };
 import { family } from "./child.ts";
 import { containerName, serverImage } from "./container.ts";
 import { acquire, lockPath } from "./lock.ts";
-import { complete } from "./schema.ts";
+import { apply, complete, connected } from "./schema.ts";
 
 test("the reference release and other pins use their tested digest", () => {
   const { reference, minimum, pins } = range;
@@ -77,6 +79,54 @@ it.effect("a reset between two reads hides the address", () =>
     expect(yield* answer(row(2, "applied"), row(2, "applied"))).toBe(true);
     expect(yield* answer(row(2, "applied"), row(3, "creating"))).toBe(false);
     expect(yield* answer(row(2, "applied"), row(4, "applied"))).toBe(false);
+  }),
+);
+
+it.live("a write without an answer is reported and not repeated", () =>
+  Effect.gen(function* () {
+    const writes: string[] = [];
+    const server = yield* Effect.acquireRelease(
+      Effect.callback<ReturnType<typeof createServer>>((resume) => {
+        const server = createServer((request, response) => {
+          let body = "";
+          request.on("data", (data) => (body += data));
+          request.on("end", () => {
+            const sql =
+              (new URL(request.url!, "http://a").searchParams.get("query") ??
+                "") + body;
+            // A new server with a history table and nothing else.
+            if (sql.startsWith("SELECT"))
+              return response.end(
+                sql.includes("system.tables") ? '{"name":"applied"}\n' : "",
+              );
+            writes.push(sql.slice(0, 15));
+            if (sql.startsWith("CREATE DATABASE")) request.socket.destroy();
+            else response.end();
+          });
+        }).listen(0, "127.0.0.1", () => resume(Effect.succeed(server)));
+      }),
+      (server) =>
+        Effect.sync(() => {
+          server.close();
+          server.closeAllConnections();
+        }),
+    );
+    const { port } = server.address() as AddressInfo;
+    const target = {
+      id: "",
+      port: String(port),
+      password: "",
+      url: new URL("http://default@127.0.0.1:" + port),
+      marker: { id: "", project: "" },
+    };
+    const failure = yield* apply(
+      target,
+      { statements: [], notes: [] },
+      false,
+    ).pipe(connected(target), Effect.flip);
+    expect(String(failure)).toContain("may have run this statement");
+    expect(String(failure)).toContain("clickbox dev --reset");
+    expect(writes).toEqual(["INSERT INTO cli", "CREATE DATABASE"]);
   }),
 );
 

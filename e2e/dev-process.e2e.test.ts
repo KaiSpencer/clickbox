@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 import { expect, test } from "vitest";
 import {
@@ -17,6 +18,7 @@ import {
   start,
   until,
 } from "./dev-project.ts";
+import { lockPath } from "../packages/cli/src/dev/lock.ts";
 import { cli } from "./fixtures.ts";
 
 // Starts a grandchild and exits with 3 once it is asked to stop.
@@ -75,9 +77,15 @@ test("leaves no process or running container behind", async () => {
 
   // Nothing in the process itself can react to SIGKILL.
   const killed = await startApplication(project);
+  const exit = new Promise((resolve) => killed.child.once("exit", resolve));
   killed.child.kill("SIGKILL");
+  // A new session can hold the lock before the clean-up is done.
+  await exit;
+  const next = new DatabaseSync(lockPath(project.root));
+  next.exec("BEGIN EXCLUSIVE");
   await until("its children", () => !killed.pids.some(isAlive));
   await until("the container", async () => !(await isRunning(project.name)));
+  next.close();
 
   const orphaned = await startApplication(project);
   await docker("stop", project.name);

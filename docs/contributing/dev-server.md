@@ -47,7 +47,7 @@ A table that somebody drops by hand is not noticed. Tables with the `Memory` eng
 - When the command ends, its remaining processes in that group are stopped too. In a terminal the group can also hold a surrounding script, so only descendants of the command and processes that inherited its `CLICKBOX_DEV_PROCESS` mark count. macOS hides the mark of its own tools, such as `sleep`. If one of those lost its parent, the command names it instead of killing it.
 - A process that moved to another group did so on purpose, like a daemon, and is left alone.
 - In a terminal, SIGINT is not passed on, because the command has already received it. To stop the command from another process, send SIGTERM.
-- A guard process waits for the end of a pipe from the main process. If that ends without a goodbye, for example after SIGKILL, the guard stops the command and the container. It takes the lock first, so it never stops a container that a new `clickbox dev` uses. A `docker start` that is still under way keeps the pipe open, so the guard acts only after it.
+- A guard process waits for the end of a pipe from the main process. If that ends without a goodbye, for example after SIGKILL, the guard stops the command and the container. Every session has its own container, so the guard never stops one that a new `clickbox dev` uses. A `docker start` that is still under way keeps the pipe open, so the guard acts only after it.
 
 ## One server is not a cluster
 

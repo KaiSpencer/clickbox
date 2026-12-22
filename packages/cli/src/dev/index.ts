@@ -89,7 +89,7 @@ const serve = Effect.fn("Dev.serve")(function* (
   const wanted = yield* desired(migrations);
   for (const note of wanted.notes) yield* say(note);
   const image = serverImage(dev?.version);
-  const guarding = yield* startGuard(lockPath(root));
+  const guarding = yield* startGuard;
   yield* pull(image.image, guarding.owns);
 
   let container: string | undefined;
