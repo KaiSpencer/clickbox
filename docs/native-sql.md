@@ -157,7 +157,7 @@ ClickHouse does not run the query itself, but it can run some subqueries to work
 | --- | --- |
 | Scalar subquery, such as `(SELECT max(id) FROM events)`, including one in `WITH` that the query uses | Runs, and reads the rows it needs |
 | `EXISTS (SELECT …)` | Runs, and reads the rows it needs |
-| `IN (SELECT …)`, a subquery in `FROM` or a named CTE | Does not run |
+| `IN (SELECT …)`, a subquery in `FROM` or a named CTE | Does not run on its own, but can run as part of a scalar subquery |
 
 A subquery that uses a column of the outer query does not run. A scalar subquery inside an `IN`, `FROM` or CTE still can.
 
