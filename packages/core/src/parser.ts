@@ -73,18 +73,17 @@ export const readInsert = Effect.fn("SQL.readInsert")(function* (sql: string) {
   let target: string[] | undefined;
   // A function or a parameter has another type.
   if (start >= 0 && !error && first?.type === "identifier")
-    // The second name can be the table, or else something after it.
-    for (const { end } of second?.type === "identifier"
-      ? [second, first]
-      : [first]) {
+    // What follows can be the table, or a parameter for it, or something else.
+    for (const { end } of second ? [second, first] : [first]) {
       const tree = yield* parseSql(
         "INSERT INTO " + text(first.begin, end) + " VALUES",
       ).pipe(Effect.orElseSucceed(() => undefined));
-      if (!insertInto(tree)) continue;
-      target = [
-        ...(tree.database ? [tree.database.name] : []),
-        tree.table.name,
-      ];
+      if (!tree) continue;
+      if (insertInto(tree))
+        target = [
+          ...(tree.database ? [tree.database.name] : []),
+          tree.table.name,
+        ];
       break;
     }
 
