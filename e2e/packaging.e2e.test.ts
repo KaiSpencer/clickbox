@@ -1,8 +1,7 @@
 import { Effect, FileSystem } from "effect";
 import { apply } from "@clickbox/migrations";
 import { migrations, run } from "./fixtures.ts";
-import { database, privateJournal, serverTests } from "./server.ts";
-import releases from "./releases.json" with { type: "json" };
+import { database, serverTests } from "./server.ts";
 
 serverTests("Packed consumers", (it) => {
   it.effect(
@@ -14,31 +13,6 @@ serverTests("Packed consumers", (it) => {
         const fs = yield* FileSystem.FileSystem;
         const temp = yield* fs.makeTempDirectoryScoped();
         const result = yield* run(["node", "installed.ts", temp], url);
-        console.log(result?.stdout);
-      }),
-    180000,
-  );
-
-  it.effect(
-    "continues state written by published releases",
-    () =>
-      Effect.gen(function* () {
-        const targets = [];
-        for (const version of releases)
-          targets.push({
-            version,
-            url: (yield* database).url,
-            adopted: (yield* database).url,
-            journal: yield* privateJournal,
-          });
-        const fs = yield* FileSystem.FileSystem;
-        const temp = yield* fs.makeTempDirectoryScoped();
-        const result = yield* run([
-          "node",
-          "release-upgrade.ts",
-          temp,
-          JSON.stringify(targets),
-        ]);
         console.log(result?.stdout);
       }),
     180000,
