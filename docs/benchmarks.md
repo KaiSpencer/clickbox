@@ -124,9 +124,11 @@ npx clickbox bench --compare main --fail-on-regression --fail-on-change
 
 ## Run on pull requests
 
-`npx clickbox bench init --github` adds a GitHub Actions workflow for an npm project at the top level of your repository. Change the install step if you use another package manager. The workflow needs a full checkout of the pull request with its base commit available.
+`npx clickbox bench init --github` adds a GitHub Actions workflow for an npm project at the top level of your repository. Change the install step if you use another package manager.
 
-On a pull request, `clickbox bench` compares against the base commit, writes a job summary and keeps one comment up to date.
+On a pull request, `clickbox bench` compares against the commit the branch started from, writes a job summary and keeps one comment up to date. Later changes on the base branch don't affect the result. If you merge the base branch into the pull request, it compares against the merged commit instead.
+
+The workflow needs the full Git history, so keep `fetch-depth: 0` on the checkout step. Without it the run stops with exit code 2. If you check out GitHub's merge commit rather than the pull request branch, the comparison uses the base commit it contains, and `fetch-depth: 2` is enough. The report then also names the merge commit it measured.
 
 > [!WARNING]
 > Pass `GITHUB_TOKEN` with `pull-requests: write` only to trusted runs from the same repository. Run contributions from forks as read-only `pull_request` jobs without secrets.

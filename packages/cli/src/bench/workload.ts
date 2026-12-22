@@ -133,22 +133,77 @@ export const workload = Effect.fn("Bench.workload")(function* (
     throw Error("Duplicate fixture table");
   return { tests, fixtures };
 });
+const execGit = (root: string, args: string[]) =>
+  execFileSync("git", args, {
+    cwd: root,
+    encoding: "utf8",
+    maxBuffer: 32 * 1024 * 1024,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+
+export const revision = (root: string, name: string) =>
+  execGit(root, [
+    "rev-parse",
+    "--verify",
+    "--end-of-options",
+    name + "^{commit}",
+  ]).trim();
+
+/**
+ * The commit a pull request changes. The tip of its base branch can hold work
+ * that the pull request does not have, which would look like the opposite change.
+ */
+export function pullRequestBase(
+  root: string,
+  pr: { base: { sha: string }; head: { sha: string } },
+  ref = "HEAD",
+) {
+  const head = revision(root, ref);
+  // GitHub's merge ref joins the base branch and the pull request. Its first
+  // parent is the base it contains, which can be newer than the event's.
+  const [, ...parents] = execGit(root, ["rev-list", "--parents", "-n1", head])
+    .trim()
+    .split(" ");
+  if (parents.length === 2 && parents[1] === pr.head.sha) return parents[0]!;
+  const full =
+    " Check out the full history, for example with fetch-depth: 0, or pass --compare <revision>.";
+  // Missing history can hide the right commit behind an older one.
+  if (
+    execGit(root, ["rev-parse", "--is-shallow-repository"]).trim() !== "false"
+  )
+    throw Error(
+      "Cannot find where this pull request branched off in a shallow clone." +
+        full,
+    );
+  let tip;
+  try {
+    tip = revision(root, pr.base.sha);
+  } catch (cause) {
+    throw Error(
+      "The base commit " + pr.base.sha + " is not in this clone." + full,
+      { cause },
+    );
+  }
+  try {
+    return execGit(root, ["merge-base", tip, head]).trim();
+  } catch (cause) {
+    // Git exits 1 without a message when there is no common commit.
+    if ((cause as { status?: number }).status !== 1) throw cause;
+    throw Error(
+      "This pull request shares no history with its base branch. Pass --compare <revision> to choose what to compare with.",
+      { cause },
+    );
+  }
+}
+
 export function snapshot(
   root: string,
   directory: string,
   tests: Trial[],
   ref?: string,
 ) {
-  const git = (...args: string[]) =>
-    execFileSync("git", args, {
-      cwd: root,
-      encoding: "utf8",
-      maxBuffer: 32 * 1024 * 1024,
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-  const commit = ref
-    ? git("rev-parse", "--verify", "--end-of-options", ref + "^{commit}").trim()
-    : undefined;
+  const git = (...args: string[]) => execGit(root, args);
+  const commit = ref ? revision(root, ref) : undefined;
   // Preserve the caller's path spelling (e.g. /var vs /private/var on macOS).
   const repo = commit
     ? resolve(root, git("rev-parse", "--show-cdup").trim())
