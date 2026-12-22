@@ -3,7 +3,12 @@ import * as Schema from "effect/Schema";
 import type { DatabaseShape } from "@clickbox/core";
 import { parseSql } from "@clickbox/core/parser";
 import { fault } from "./changes.ts";
-import { alteredSettings, names, storedColumns } from "./facts.ts";
+import {
+  alteredSettings,
+  declaredColumns,
+  names,
+  storedColumns,
+} from "./facts.ts";
 import { portable } from "./portable.ts";
 import {
   keepSettings,
@@ -148,10 +153,14 @@ const addsNothing = Effect.fn("Schema.addsNothing")(function* (
   if (step.kind === "renameColumn" && table?.delete(step.column))
     table.add(step.to);
   if (step.kind !== "create" && step.kind !== "addColumn") return false;
-  const declared = storedColumns(yield* parseSql(step.sql));
+  const ast = yield* parseSql(step.sql);
+  const declared = storedColumns(ast);
   if (step.kind === "create") tables.set(step.target, new Set(declared));
   else {
-    if (declared.every((name) => table?.has(name))) return true;
+    // The name is also taken if a field of a Nested column starts with it.
+    const taken = (column: string) =>
+      [...(table ?? [])].some((name) => names(name, column));
+    if (declaredColumns(ast).every(taken)) return true;
     for (const name of declared) table?.add(name);
   }
   return false;

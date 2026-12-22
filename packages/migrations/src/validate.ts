@@ -341,9 +341,9 @@ function addedColumn(
   const mark = (text: string) => ({ ...tokens[0]!, text, word: false });
   return [mark("("), ...tokens.slice(start, end), mark(")")];
 }
-// What DROP COLUMN removes: the column of that name, or else every field of a
-// Nested column, which ClickHouse stores as columns such as n.x.
-function droppedColumns(
+// What a name stands for in ADD COLUMN and DROP COLUMN: the column of that name,
+// or else every field of a Nested column, stored as columns such as n.x.
+function namedColumns(
   columns: ReadonlyMap<string, ColumnState>,
   column: string,
 ) {
@@ -434,7 +434,7 @@ const validate = Effect.fn("Migration.validate")(function* (
       }
       if (step.kind === "dropColumn" && step.ifExists) {
         if (!table) return "No table " + step.target + " exists at this point.";
-        const { group, all } = droppedColumns(table.columns, step.column);
+        const { group, all } = namedColumns(table.columns, step.column);
         if (!all.length) {
           absent.add(step.path);
           return true;
@@ -483,7 +483,7 @@ const validate = Effect.fn("Migration.validate")(function* (
         );
         if (typeof types === "string") return types;
         for (const name of types.keys())
-          if (table?.columns.has(name))
+          if (table && namedColumns(table.columns, name).all.length)
             return (
               command.if_not_exists ||
               "Column " +
@@ -642,7 +642,13 @@ const validate = Effect.fn("Migration.validate")(function* (
           return true;
         }
         const column = step.target + "." + step.column;
-        if ([...(table?.keys ?? [])].some((key) => names(key, step.column)))
+        // With a column n, another column can be called n.x and is not part of it.
+        const alone =
+          !!table && !namedColumns(table.columns, step.column).group;
+        const includes = (name: string) =>
+          names(name, step.column) &&
+          (name === step.column || !alone || !table.columns.has(name));
+        if ([...(table?.keys ?? [])].some(includes))
           return (
             "Column " +
             column +
@@ -661,7 +667,7 @@ const validate = Effect.fn("Migration.validate")(function* (
               (widens && !use.plain) ||
               (step.kind === "renameColumn" && use.projection)) &&
             ((step.kind === "renameColumn" && use.star) ||
-              [...use.columns].some((c) => names(c, step.column))),
+              [...use.columns].some(includes)),
         );
         if (used)
           return (
@@ -760,7 +766,7 @@ const validate = Effect.fn("Migration.validate")(function* (
           table.columns.delete(column);
           return true;
         }
-        const gone = new Set(droppedColumns(table.columns, step.column).all);
+        const gone = new Set(namedColumns(table.columns, step.column).all);
         table.uses = table.uses.filter(
           ({ owner }) => owner === undefined || !gone.has(owner),
         );

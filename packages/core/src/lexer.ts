@@ -44,7 +44,6 @@ export function waitSettings(
     (t, i) =>
       t.word &&
       t.text.toUpperCase() === "SETTINGS" &&
-      tokens[i + 1]?.word &&
       tokens[i + 2]?.text === "=",
   );
   return tokens[0]?.text.toUpperCase() === "ALTER" && start > 0
@@ -55,7 +54,8 @@ export function waitSettings(
 // is done, and Clickbox would record it as done.
 function refusedWaitSettings(names: readonly string[]) {
   for (let i = 0; i < names.length; i += 4) {
-    const [name = "", , value = "", next] = names.slice(i, i + 4);
+    const [quoted = "", , value = "", next] = names.slice(i, i + 4);
+    const name = quoted.replace(/^([`"])(.*)\1$/, "$2");
     if (!/^(alter|mutations)_sync$/.test(name))
       return (
         "ALTER TABLE supports only alter_sync and mutations_sync in SETTINGS, not " +

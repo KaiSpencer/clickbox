@@ -1411,6 +1411,10 @@ it.effect.each<readonly [string, string]>([
     "ALTER TABLE supports only alter_sync and mutations_sync in SETTINGS, not max_threads",
   ],
   [
+    "ALTER TABLE t DROP COLUMN s SETTINGS `max_threads` = 1",
+    "in SETTINGS, not max_threads",
+  ],
+  [
     "ALTER TABLE v MODIFY QUERY SELECT id FROM t SETTINGS alter_sync = 2",
     "SETTINGS is only supported on CREATE TABLE and after ALTER TABLE",
   ],
@@ -1505,6 +1509,41 @@ it.effect.each<readonly [readonly string[], true | "absent" | string]>([
       "ALTER TABLE t DROP COLUMN IF EXISTS nested",
     ],
     "absent",
+  ],
+  // The name of a group is taken, so nothing is added here.
+  [
+    [
+      "ALTER TABLE t ADD COLUMN `n.x` Array(UInt8)",
+      "ALTER TABLE t ADD COLUMN IF NOT EXISTS n UInt8",
+      "ALTER TABLE t DROP COLUMN IF EXISTS n",
+    ],
+    "Leave out IF EXISTS",
+  ],
+  [
+    [
+      "ALTER TABLE t ADD COLUMN `n.x` Array(UInt8)",
+      "ALTER TABLE t ADD COLUMN n UInt8",
+      "ALTER TABLE t DROP COLUMN n",
+    ],
+    "t.n already exists at this point",
+  ],
+  // What uses n.x does not use a separate column n, but can use a field of one.
+  [
+    [
+      "ALTER TABLE t ADD COLUMN n UInt8",
+      "ALTER TABLE t ADD COLUMN `n.x` Array(UInt8)",
+      "ALTER TABLE t ADD COLUMN a UInt8 DEFAULT length(`n.x`)",
+      "ALTER TABLE t DROP COLUMN IF EXISTS n",
+    ],
+    true,
+  ],
+  [
+    [
+      "ALTER TABLE t ADD COLUMN n Tuple(x UInt8)",
+      "ALTER TABLE t ADD COLUMN a UInt8 DEFAULT n.x",
+      "ALTER TABLE t DROP COLUMN IF EXISTS n",
+    ],
+    "is used by the DEFAULT expression of a",
   ],
   // A column goes before the fields of a group with its name.
   [
@@ -1632,6 +1671,7 @@ it.effect.each<string>([
     for (const tail of [
       " SETTINGS alter_sync = 2",
       " settings mutations_sync=1, alter_sync=2;",
+      " SETTINGS `alter_sync` = 1",
     ]) {
       const [created, step] = yield* steps([before, plain + tail]);
       const [, same] = yield* steps([before, plain]);
