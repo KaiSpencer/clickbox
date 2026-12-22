@@ -100,7 +100,7 @@ serverTests("clickbox insights", (it) => {
           server: { host: new URL(p.url).host, database: p.database },
           since: "7d",
           by: "rows",
-          limited: true,
+          limits: { time: true, memory: true, threads: true },
           queries: [
             {
               files: ["queries/big.sql"],
@@ -187,9 +187,13 @@ serverTests("clickbox insights", (it) => {
           expect(found.queries).toMatchObject([
             { files: ["queries/small.sql"] },
           ]);
-          expect(found.limited).toBe(limited);
+          expect(found.limits).toEqual({
+            time: limited,
+            memory: limited,
+            threads: limited,
+          });
           expect(
-            found.notes.join("\n").includes("read without at least one"),
+            found.notes.join("\n").includes("on: time, memory, threads."),
           ).toBe(!limited);
         }
         yield* p.flush;
@@ -234,8 +238,8 @@ serverTests("clickbox insights", (it) => {
         // One refused setting does not cost the others, and the output tells
         // which limits really applied.
         const own = "max_execution_time=9, max_memory_usage=500000000";
-        for (const [settings, limited] of [
-          [`readonly=1, ${own}`, false],
+        for (const [settings, threads] of [
+          [`readonly=1, ${own}, max_result_rows=1`, false],
           [`readonly=1, ${own}, max_threads=1`, true],
           ["readonly=0, max_threads=8 MIN 8", false],
           ["readonly=0 MAX 0", true],
@@ -250,7 +254,11 @@ serverTests("clickbox insights", (it) => {
             }),
           );
           const { stdout } = p.start(["--json"], other.url);
-          expect(JSON.parse(stdout).limited, settings + stdout).toBe(limited);
+          expect(JSON.parse(stdout).limits, settings + stdout).toEqual({
+            time: true,
+            memory: true,
+            threads,
+          });
         }
         yield* p.flush;
         const log = yield* Effect.promise(async () => {

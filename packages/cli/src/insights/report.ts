@@ -25,7 +25,7 @@ export type Insights = {
   since: string;
   by: Order;
   /** Whether at most 20 seconds, 1 GB and two threads were allowed. */
-  limited: boolean;
+  limits: Log["limits"];
   queries: (Cost & { files: string[]; hash: string })[];
   /** Tagged queries that --limit left out. */
   omitted: number;
@@ -54,7 +54,7 @@ const cost = (u: Usage): Cost => ({
 });
 
 export function summarize(
-  { server, limited, usage }: Log,
+  { server, limits, usage }: Log,
   files: ReadonlyMap<string, string[]>,
   options: {
     host: string;
@@ -108,9 +108,12 @@ export function summarize(
     notes.push(
       "This account's settings let ClickHouse stop early and return part of the log, so queries can be missing here and the totals can be too low.",
     );
-  if (!limited)
+  const missing = Object.entries(limits).flatMap(([name, applied]) =>
+    applied ? [] : [name],
+  );
+  if (missing.length)
     notes.push(
-      "This account does not accept all of Clickbox's limits on time, memory and threads, so the log was read without at least one of them.",
+      `This account does not accept all of Clickbox's limits. The log was read without a limit of ours on: ${missing.join(", ")}.`,
     );
   const unknown = tagged.filter((u) => !files.has(u.hash)).length;
   if (unknown)
@@ -131,7 +134,7 @@ export function summarize(
     },
     since,
     by,
-    limited,
+    limits,
     queries: tagged.slice(0, limit).map((u) => ({
       files: files.get(u.hash) ?? [],
       hash: u.hash,

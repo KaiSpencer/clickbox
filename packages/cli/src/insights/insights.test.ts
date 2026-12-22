@@ -29,7 +29,7 @@ const log = (rows: Usage[], server: Partial<Log["server"]> = {}): Log => ({
     mayStopEarly: false,
     ...server,
   },
-  limited: true,
+  limits: { time: true, memory: true, threads: true },
   usage: rows,
 });
 const options = {
@@ -134,9 +134,14 @@ test("says when the totals can be too low", () => {
   expect(notes({}, now - week / 2)).toEqual([
     expect.stringContaining("part of the log is missing"),
   ]);
-  expect(
-    summarize({ ...log([usage("a")]), limited: false }, files, options).notes,
-  ).toContainEqual(expect.stringContaining("read without at least one"));
+  const without = (time: boolean, memory: boolean, threads: boolean) =>
+    summarize(
+      { ...log([usage("a")]), limits: { time, memory, threads } },
+      files,
+      options,
+    ).notes[0];
+  expect(without(false, false, false)).toContain("on: time, memory, threads.");
+  expect(without(true, true, false)).toContain("on: threads.");
 });
 
 test("formats durations", () => {

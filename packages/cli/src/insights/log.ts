@@ -30,7 +30,7 @@ export type Server = {
 export type Log = {
   server: Server;
   /** Whether these limits or tighter ones applied, ours or the account's. */
-  limited: boolean;
+  limits: { time: boolean; memory: boolean; threads: boolean };
   usage: Usage[];
 };
 
@@ -69,12 +69,23 @@ const wanted = {
 } as const;
 type Settings = { [name: string]: string | number };
 
-// What this account may change, and between which values.
-const describeSettings = `SELECT name, toString(min) AS min, toString(max) AS max,
-  toString(readonly) AS readonly
+// What this account may change, and between which values. One row, because an
+// account can be limited to that.
+const describeSettings = `SELECT arrayStringConcat(groupArray(concat(
+    name, ' ', toString(readonly), ' ', ifNull(toString(min), ''), ' ', ifNull(toString(max), '')
+  )), '\\n') AS lines
 FROM system.settings WHERE name IN (${Object.keys(wanted)
   .map((name) => `'${name}'`)
   .join(", ")})`;
+const parseConstraint = (line: string): Constraint => {
+  const [name, readonly, min, max] = line.split(" ");
+  return {
+    name: name!,
+    readonly: readonly!,
+    min: min || null,
+    max: max || null,
+  };
+};
 type Constraint = {
   name: string;
   min: string | null;
@@ -203,9 +214,9 @@ const statement = (period: number) => `SELECT
       AND ${setting("read_overflow_mode_leaf")} != 'throw')
     OR (${isSet("max_rows_to_group_by")} AND ${setting("group_by_overflow_mode")} != 'throw')
     ? '1' : '0' AS mayStopEarly,
-  ${isWithin("max_execution_time", seconds)} AND ${isWithin("max_memory_usage", memory)}
-    AND ${isWithin("max_threads", threads)}
-    ? '1' : '0' AS limited,
+  ${isWithin("max_execution_time", seconds)} ? '1' : '0' AS timeLimit,
+  ${isWithin("max_memory_usage", memory)} ? '1' : '0' AS memoryLimit,
+  ${isWithin("max_threads", threads)} ? '1' : '0' AS threadLimit,
   (SELECT arrayStringConcat(groupArray(line), '\n') FROM (
   SELECT arrayStringConcat([
     ${measures}
@@ -219,7 +230,10 @@ const statement = (period: number) => `SELECT
 )) AS lines`;
 
 // A setting can make lines null instead of empty when nothing is logged.
-type Row = Record<keyof Server | "limited", string> & { lines: string | null };
+type Row = Record<
+  keyof Server | "timeLimit" | "memoryLimit" | "threadLimit",
+  string
+> & { lines: string | null };
 
 export const readLog = Effect.fn("Insights.readLog")(function* (
   period: number,
@@ -232,8 +246,9 @@ export const readLog = Effect.fn("Insights.readLog")(function* (
     const [row] = (yield* attempt.pipe(
       Effect.catchIf(refused, () =>
         read(describeSettings, {}).pipe(
-          Effect.flatMap((constraints) => {
-            settings = fit(constraints as Constraint[]);
+          Effect.flatMap((rows) => {
+            const [{ lines }] = rows as [{ lines: string }];
+            settings = fit(lines.split("\n").map(parseConstraint));
             return attempt;
           }),
         ),
@@ -255,7 +270,11 @@ export const readLog = Effect.fn("Insights.readLog")(function* (
         logMinType: row.logMinType,
         mayStopEarly: row.mayStopEarly === "1",
       },
-      limited: row.limited === "1",
+      limits: {
+        time: row.timeLimit === "1",
+        memory: row.memoryLimit === "1",
+        threads: row.threadLimit === "1",
+      },
       usage: row.lines ? row.lines.split("\n").map(parseUsage) : [],
     } satisfies Log;
   });
