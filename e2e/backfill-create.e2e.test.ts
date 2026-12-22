@@ -184,10 +184,11 @@ serverTests("Generated backfills", (it) => {
       yield* exec(["migrate", "generate", "counts"]);
       const create = (name: string, ...args: string[]) =>
         Effect.gen(function* () {
-          yield* exec([
-            ...["backfill", "create", name, "--view", "counts_mv"],
-            ...["--from", "1", "--to", "9", "--batch-size", "4", ...args],
-          ]);
+          yield* exec(
+            `backfill create ${name} --view counts_mv --from 1 --to 9 --batch-size 4`
+              .split(" ")
+              .concat(args),
+          );
           const read = (path: string) =>
             fs.readFileString(join(dir, "backfills", name, path));
           return [yield* read("backfill.sql"), yield* read("verify.sql")];
