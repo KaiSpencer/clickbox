@@ -22,6 +22,10 @@ If you installed the CLI while VS Code was open, run **Clickbox: Restart SQL Lan
 
 Follow the [getting started guide](https://clickbox.dev/docs/getting-started) to set up migrations and queries.
 
+## SQL imports in TypeScript files
+
+This extension covers `.sql` files. If VS Code reports `Cannot find module` when a TypeScript file imports one, install Microsoft's [TypeScript 7 extension](https://marketplace.visualstudio.com/items?itemName=TypeScriptTeam.native-preview). You need it until VS Code includes TypeScript 7.
+
 ## If nothing happens in a SQL file
 
 Run **Clickbox: Restart SQL Language Server**. It warns you if no open folder has the CLI. Then check these:
