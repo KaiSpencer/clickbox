@@ -156,6 +156,16 @@ it.live.each<readonly [string, string, string]>([
     "n UInt64 DEFAULT 9007199254740992",
     "n UInt64 DEFAULT 9007199254740993",
   ],
+  [
+    "large default of another type",
+    "n UInt64 DEFAULT cityHash64(9007199254740993)",
+    "n UInt64 DEFAULT cityHash64('9007199254740993')",
+  ],
+  [
+    "large hexadecimal default",
+    "n UInt64 DEFAULT 0x20000000000000",
+    "n UInt64 DEFAULT 0x20000000000001",
+  ],
   ["expression", "n UInt32 MATERIALIZED 1", "n UInt32 MATERIALIZED 2"],
 ])("a view does not get another %s without notice", ([, a, b]) =>
   Effect.gen(function* () {

@@ -80,18 +80,24 @@ const execute = Effect.fn("Migrator.execute")(function* (
   // Such a view deletes the rows of its table.
   const table =
     step.kind === "view" && step.replaces ? step.destination : step.target;
-  for (const name of step.kind === "exchangeTables"
-    ? [step.target, step.to]
-    : [table]) {
+  const unchanged = Effect.fnUntraced(function* (
+    name: string,
+    uuid: string | undefined,
+  ) {
     const wanted = live?.identities.get(name);
-    if (wanted !== undefined && (yield* tableUuid(name)) !== wanted)
+    if (wanted !== undefined && uuid !== wanted)
       return yield* new InvalidMigration({
         path: step.path,
         reason:
           name +
           " was replaced after approval. This statement did not run. Review migrate plan again.",
       });
-  }
+  });
+  for (const name of step.kind === "exchangeTables"
+    ? [step.target, step.to]
+    : [table])
+    if (live?.identities.has(name))
+      yield* unchanged(name, yield* tableUuid(name));
   const nothing = live?.absent.has(step.path);
   if (nothing) yield* provenAbsent(step);
   // Keep the pre-DDL UUID with the durable attempt, even on older journals.
@@ -104,6 +110,10 @@ const execute = Effect.fn("Migrator.execute")(function* (
     identity && step.kind === "exchangeTables"
       ? yield* tableIdentity(step.to)
       : undefined;
+  // The attempt proves its outcome with these, so they must be the approved
+  // ones even if a table was replaced since the check above.
+  if (identity) yield* unchanged(step.target, identity);
+  if (other && step.kind === "exchangeTables") yield* unchanged(step.to, other);
   const attempt = [crypto.randomUUID(), identity, other]
     .filter(Boolean)
     .join(":");

@@ -385,14 +385,16 @@ serverTests("EXCHANGE TABLES", (it) => {
       }),
   );
 
-  it.effect.each([
+  // With a number, the replacement waits for that read of its UUID.
+  it.effect.each<readonly [string, string, string, number?]>([
     ["approval", "events_new", ""],
+    ["the approval check", "events_new", "", 2],
     [
       "an earlier statement created it",
       "fresh",
       "CREATE TABLE fresh (id UInt32) ENGINE=MergeTree ORDER BY id;\n",
     ],
-  ])("refuses a table replaced after %s", ([, name, create]) =>
+  ])("refuses a table replaced after %s", ([, name, create, read]) =>
     Effect.gen(function* () {
       const p = yield* project();
       yield* p.addMigration(
@@ -403,10 +405,21 @@ serverTests("EXCHANGE TABLES", (it) => {
       const gate = new Promise<void>((done) => (release = done));
       let arrived = () => {};
       const waiting = new Promise<void>((done) => (arrived = done));
+      let altered = false;
+      let reads = 0;
       const faulty = yield* proxy(p.url, {
         rules: [
           {
-            match: /ALTER TABLE events ADD/,
+            match: (request) => {
+              altered ||= /ALTER TABLE events ADD/.test(request.sql);
+              if (!read) return altered;
+              return (
+                altered &&
+                /toString\(uuid\)/.test(request.sql) &&
+                request.params.get("param_name") === name &&
+                ++reads === read
+              );
+            },
             fault: {
               holdRequest: () => {
                 arrived();
