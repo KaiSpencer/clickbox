@@ -4,7 +4,10 @@ import { Effect, FileSystem } from "effect";
 import { join, resolve } from "node:path";
 import { capture } from "./process.ts";
 import { history } from "./bench-fixture.ts";
-import { snapshot } from "../../packages/cli/src/bench/workload.ts";
+import {
+  pullRequestBase,
+  snapshot,
+} from "../../packages/cli/src/bench/workload.ts";
 
 it.live(
   "resolves each Git tree independently without mutating the checkout",
@@ -114,4 +117,118 @@ it.live(
       );
       expect(yield* (yield* FileSystem.FileSystem).exists(path)).toBe(false);
     }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.live("compares a pull request with the commit it branched from", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const root = yield* fs.makeTempDirectoryScoped({
+      prefix: "clickbox-bench-base-",
+    });
+    const git = Effect.fn(function* (cwd: string, ...args: string[]) {
+      const config = [
+        "user.name=Clickbox",
+        "user.email=test@example.invalid",
+        "commit.gpgsign=false",
+        "core.hooksPath=/dev/null",
+      ].flatMap((value) => ["-c", value]);
+      const result = yield* capture("git", [...config, ...args], cwd);
+      if (result.status !== 0) throw Error(result.stderr);
+      return result.stdout.trim();
+    });
+    const origin = join(root, "origin");
+    yield* fs.makeDirectory(origin);
+    yield* git(origin, "init", "-q", "-b", "main");
+    const commit = Effect.fn(function* (name: string) {
+      yield* git(origin, "commit", "-q", "--allow-empty", "-m", name);
+      return yield* git(origin, "rev-parse", "HEAD");
+    });
+    yield* commit("Start");
+    const fork = yield* commit("Fork");
+    yield* git(origin, "checkout", "-q", "-b", "feature");
+    yield* commit("First change");
+    const head = yield* commit("Second change");
+    yield* git(origin, "checkout", "-q", "main");
+    const event = yield* commit("Main moves on");
+    const pr = { base: { sha: event }, head: { sha: head } };
+
+    expect(pullRequestBase(origin, pr, "feature")).toBe(fork);
+    // Nothing on main since the branch started.
+    expect(
+      pullRequestBase(origin, { ...pr, base: { sha: fork } }, "feature"),
+    ).toBe(fork);
+
+    // GitHub can merge into a newer base than the event names.
+    const newer = yield* commit("Main moves again");
+    yield* git(origin, "checkout", "-q", "-b", "merge");
+    yield* git(origin, "merge", "-q", "--no-ff", "-m", "Merge PR", "feature");
+    expect(pullRequestBase(origin, pr)).toBe(newer);
+
+    // Merging main into the branch moves the comparison to that commit.
+    yield* git(origin, "checkout", "-q", "-b", "updated", "feature");
+    yield* git(origin, "merge", "-q", "--no-ff", "-m", "Update", event);
+    const updated = yield* git(origin, "rev-parse", "HEAD");
+    expect(
+      pullRequestBase(origin, { base: { sha: newer }, head: { sha: updated } }),
+    ).toBe(event);
+
+    const clone = Effect.fn(function* (name: string, ...args: string[]) {
+      const path = join(root, name);
+      yield* git(root, "clone", "-q", ...args, "file://" + origin, path);
+      return path;
+    });
+    // A merge commit needs only its parents.
+    const pair = yield* clone("pair", "--depth=2", "--branch=merge");
+    expect(pullRequestBase(pair, pr)).toBe(newer);
+    const single = yield* clone("single", "--depth=1", "--branch=merge");
+    expect(() => pullRequestBase(single, pr)).toThrow(
+      /shallow.*fetch-depth: 0/,
+    );
+    const shallow = yield* clone(
+      "shallow",
+      "--depth=2",
+      "--no-single-branch",
+      "--branch=feature",
+    );
+    expect(() => pullRequestBase(shallow, pr)).toThrow(/shallow clone/);
+    const eventPath = join(root, "event.json");
+    yield* fs.writeFileString(
+      eventPath,
+      JSON.stringify({ pull_request: { number: 1, ...pr } }),
+    );
+    const bench = (...args: string[]) =>
+      capture(
+        process.execPath,
+        [resolve("packages/cli/dist/index.js"), "bench", ...args],
+        shallow,
+        {
+          GITHUB_ACTIONS: "true",
+          GITHUB_TOKEN: "",
+          GITHUB_EVENT_NAME: "pull_request",
+          GITHUB_EVENT_PATH: eventPath,
+          DOCKER_HOST: "unix:///does-not-exist",
+        },
+      );
+    const stopped = yield* bench();
+    expect(stopped.status).toBe(2);
+    expect(stopped.stderr).toMatch(/shallow clone.*fetch-depth: 0/);
+    // An explicit revision is used as given, so it needs no history.
+    const explicit = yield* bench("--compare", event);
+    expect(explicit.stderr).toMatch(/No matching benchmarks/);
+    expect(explicit.stderr).not.toContain("shallow clone");
+
+    const branch = yield* clone(
+      "branch",
+      "--single-branch",
+      "--branch=feature",
+    );
+    expect(() => pullRequestBase(branch, pr)).toThrow(
+      new RegExp(event + " is not in this clone"),
+    );
+    yield* git(origin, "checkout", "-q", "--orphan", "unrelated");
+    const unrelated = yield* commit("Unrelated");
+    expect(() =>
+      pullRequestBase(origin, { ...pr, head: { sha: unrelated } }),
+    ).toThrow(/shares no history/);
+  }).pipe(Effect.provide(NodeServices.layer)),
 );
