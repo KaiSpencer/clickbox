@@ -391,6 +391,94 @@ it.live(
 );
 
 it.live(
+  "a project directory that closes for a moment costs nothing",
+  () =>
+    Effect.gen(function* () {
+      const { root, save, reads, writes, heard } = yield* session((_, answer) =>
+        answer(),
+      );
+      yield* Effect.addFinalizer(() =>
+        Effect.sync(() => files.mode(root, 0o755)),
+      );
+      files.mode(root, 0o600);
+      yield* heard("Clickbox cannot read this.");
+      files.mode(root, 0o755);
+      yield* Effect.sleep("600 millis");
+
+      // Close it again after the history entry, before the change itself.
+      reads.on = () => {
+        if (writes.length !== 1) return;
+        reads.on = undefined;
+        files.mode(root, 0o600);
+        setTimeout(() => files.mode(root, 0o755), 1000);
+      };
+      yield* save(table("id UInt64, a String"));
+      yield* heard("ADD COLUMN a String");
+      expect(writes).toEqual([
+        "INSERT INTO",
+        "INSERT INTO",
+        "INSERT INTO",
+        "ALTER TABLE",
+        "INSERT INTO",
+      ]);
+    }).pipe(Effect.provide(NodeServices.layer)),
+  20_000,
+);
+
+it.live(
+  "stopping before the first write does not recommend a reset",
+  () =>
+    Effect.gen(function* () {
+      const [one, two] = [table("id UInt64"), table("id UInt64, a String")].map(
+        (sql) => [{ path: "events.sql", sql }],
+      );
+      const said: string[] = [];
+      const { error } = console;
+      yield* Effect.acquireRelease(
+        Effect.sync(() => {
+          console.error = (line: string) => void said.push(line);
+        }),
+        () => Effect.sync(() => void (console.error = error)),
+      );
+      for (const [from, to] of [
+        [one, two],
+        [two, one],
+      ]) {
+        // The fifth request is the first look at the marker. Planning is done.
+        for (const written of [false, true]) {
+          said.length = 0;
+          const { server, writes, reads, replace } = yield* devServer(
+            "/project",
+            from!,
+            () => {},
+          );
+          // A reset writes its history table before the first entry.
+          const entries = from === one ? 1 : 2;
+          let stop = () => {};
+          reads.on = (count) => {
+            if (written ? writes.length < entries : count < 5) return;
+            reads.on = undefined;
+            // Before the answer, so the change can go no further than this.
+            replace();
+            stop();
+          };
+          const fiber = yield* apply(
+            server,
+            { statements: to!, notes: [] },
+            "resetRisky",
+            () => true,
+          ).pipe(connected(server), Effect.forkScoped);
+          stop = () => fiber.interruptUnsafe();
+          yield* Fiber.await(fiber);
+          expect(writes.length > 0).toBe(written);
+          expect(said.join("\n").includes("Stopped before")).toBe(written);
+        }
+      }
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  20_000,
+);
+
+it.live(
   "a dropped round is read again, even if the files change back",
   () =>
     Effect.gen(function* () {

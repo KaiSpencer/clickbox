@@ -18,6 +18,15 @@ export type Files = {
   readonly contents: ReadonlyMap<string, string | undefined>;
 };
 
+/** Not being able to tell counts as there, so that nothing looks deleted. */
+function present(path: string) {
+  try {
+    return lstatSync(path, { throwIfNoEntry: false }) !== undefined;
+  } catch {
+    return true;
+  }
+}
+
 /**
  * Looking is more reliable here than file events, which stop when a directory
  * is replaced, as a Git checkout does, and need every directory to exist first.
@@ -32,8 +41,7 @@ export function take(migrations: string): Files {
       names = readdirSync(directory, { recursive: true }).map(String).sort();
     } catch {
       // Only a directory that is really missing means that it defines nothing.
-      if (lstatSync(directory, { throwIfNoEntry: false }))
-        contents.set(directory, undefined);
+      if (present(directory)) contents.set(directory, undefined);
       continue;
     }
     const definitions: string[] = [];

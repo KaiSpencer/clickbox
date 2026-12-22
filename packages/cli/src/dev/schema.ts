@@ -263,12 +263,24 @@ const entry = (
 
 const stopped = Effect.sync(() =>
   console.error(
-    "clickbox: Stopped before the database was complete. Run clickbox dev --reset to create it again.",
+    "clickbox: Stopped before the database was complete. Run clickbox dev --reset to delete all local rows and create it again.",
   ),
 );
 
+/** From its first history entry until its last, a change is incomplete. */
+type Progress = { begun: boolean };
+const begin = (
+  progress: Progress,
+  creating: Effect.Effect<void, DatabaseError>,
+) =>
+  Effect.suspend(() => {
+    progress.begun = true;
+    return run("history", creating);
+  });
+
 const recreate = Effect.fn("Dev.recreate")(
   function* (
+    progress: Progress,
     server: Server,
     wanted: Desired,
     position: number,
@@ -284,7 +296,8 @@ const recreate = Effect.fn("Dev.recreate")(
     const creating = entry(db, statements, position + 1, "creating");
     if (reset) {
       yield* run("history", db.command(history));
-      yield* write(server, "history", creating);
+      yield* identified(server, "history");
+      yield* begin(progress, creating);
       // The last moment to notice that the user has changed their mind.
       yield* identified(server, "database");
       if (!current()) {
@@ -301,7 +314,7 @@ const recreate = Effect.fn("Dev.recreate")(
         "database",
         db.command(`DROP DATABASE IF EXISTS ${database} SYNC`),
       );
-    } else yield* run("history", creating);
+    } else yield* begin(progress, creating);
     yield* write(server, "database", db.command(`CREATE DATABASE ${database}`));
     yield* Effect.gen(function* () {
       const target = yield* Database;
@@ -315,14 +328,18 @@ const recreate = Effect.fn("Dev.recreate")(
     );
     return true;
   },
-  Effect.onInterrupt(() => stopped),
+  (effect, progress) =>
+    Effect.onInterrupt(effect, () => (progress.begun ? stopped : Effect.void)),
 );
 
 /**
  * Half of a change costs the user all local rows, so let it finish when the
  * session ends. A server that no longer answers must not hold up the exit.
  */
-const finishing = <A, E, R>(change: Effect.Effect<A, E, R>) =>
+const finishing = <A, E, R>(
+  change: Effect.Effect<A, E, R>,
+  progress: Progress,
+) =>
   Effect.uninterruptibleMask((restore) =>
     Effect.gen(function* () {
       const fiber = yield* Effect.forkDetach(change);
@@ -333,7 +350,7 @@ const finishing = <A, E, R>(change: Effect.Effect<A, E, R>) =>
               yield* Effect.sleep("100 millis");
             yield* Fiber.interrupt(fiber);
             const exit = yield* Fiber.await(fiber);
-            if (exit._tag === "Failure") yield* stopped;
+            if (exit._tag === "Failure" && progress.begun) yield* stopped;
           }),
         ),
       );
@@ -342,6 +359,7 @@ const finishing = <A, E, R>(change: Effect.Effect<A, E, R>) =>
 
 /** Run statements that keep every row. */
 const alter = Effect.fn("Dev.alter")(function* (
+  progress: Progress,
   server: Server,
   wanted: Desired,
   position: number,
@@ -358,7 +376,10 @@ const alter = Effect.fn("Dev.alter")(function* (
     yield* run("history", applied);
     return true;
   }
-  yield* run("history", entry(db, wanted.statements, position + 1, "creating"));
+  yield* begin(
+    progress,
+    entry(db, wanted.statements, position + 1, "creating"),
+  );
   const done = yield* Effect.gen(function* () {
     const target = yield* Database;
     for (const [i, sql] of statements.entries()) {
@@ -402,6 +423,7 @@ export const apply = Effect.fn("Dev.apply")(function* (
   current: () => boolean,
 ) {
   const reset = mode === "reset";
+  const progress: Progress = { begun: false };
   const outcome = (value: Outcome) => value;
   const known = yield* hasHistory;
   if (!known && !reset) return outcome({ is: "damaged" });
@@ -420,6 +442,7 @@ export const apply = Effect.fn("Dev.apply")(function* (
         return outcome({ is: "risky", reasons: plan.reasons });
       const done = plan.safe
         ? yield* alter(
+            progress,
             server,
             wanted,
             position,
@@ -427,7 +450,15 @@ export const apply = Effect.fn("Dev.apply")(function* (
             current,
             whole,
           )
-        : yield* recreate(server, wanted, position, true, current, whole);
+        : yield* recreate(
+            progress,
+            server,
+            wanted,
+            position,
+            true,
+            current,
+            whole,
+          );
       if (!done) return outcome({ is: "superseded" });
       return outcome(
         plan.safe
@@ -440,7 +471,17 @@ export const apply = Effect.fn("Dev.apply")(function* (
     // may know the address from an earlier run. Only a reset deletes it.
     if (state || present) return outcome({ is: "damaged" });
   }
-  if (!(yield* recreate(server, wanted, position, reset, current, whole)))
+  if (
+    !(yield* recreate(
+      progress,
+      server,
+      wanted,
+      position,
+      reset,
+      current,
+      whole,
+    ))
+  )
     return outcome({ is: "superseded" });
   return outcome({ is: reset && present ? "reset" : "created", reasons: [] });
 });
