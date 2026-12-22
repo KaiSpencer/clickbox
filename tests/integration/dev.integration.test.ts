@@ -9,6 +9,7 @@ import {
   connected,
   desired,
 } from "../../packages/cli/src/dev/schema.ts";
+import { readSeeds, seedKey } from "../../packages/cli/src/dev/seeds.ts";
 import { devServer, files } from "./dev-server.ts";
 
 const table = (columns: string) =>
@@ -53,7 +54,8 @@ const session = Effect.fn(function* (
     server,
     migrations,
     files: take(migrations),
-    applied: { statements: applied, notes: [] },
+    seeds: seedKey(migrations),
+    applied: { statements: applied, notes: [], tables: [] },
     damaged: false,
     notes: new Set(),
     // Even this must not delete rows after a failure.
@@ -307,7 +309,7 @@ it.live(
           };
           const outcome = yield* apply(
             server,
-            { statements: to!, notes: [] },
+            { statements: to!, notes: [], tables: [] },
             mode,
             () => current,
           ).pipe(connected(server));
@@ -339,7 +341,7 @@ it.live(
       );
       const outcome = yield* apply(
         server,
-        { statements, notes: [] },
+        { statements, notes: [], tables: [] },
         "keep",
         () => false,
       ).pipe(connected(server));
@@ -464,7 +466,7 @@ it.live(
           };
           const fiber = yield* apply(
             server,
-            { statements: to!, notes: [] },
+            { statements: to!, notes: [], tables: [] },
             "resetRisky",
             () => true,
           ).pipe(connected(server), Effect.forkScoped);
@@ -594,12 +596,194 @@ it.live(
       replace();
       const failure = yield* apply(
         server,
-        { statements, notes: [] },
+        { statements, notes: [], tables: [] },
         "reset",
         () => true,
       ).pipe(connected(server), Effect.flip);
       expect(String(failure)).toContain("Nothing was changed");
       expect(writes).toEqual([]);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  20_000,
+);
+
+/** A project with these seed files, and the tables it can fill. */
+const seeded = Effect.fn(function* (seeds: Record<string, string>) {
+  const fs = yield* FileSystem.FileSystem;
+  const root = yield* fs.makeTempDirectoryScoped();
+  yield* fs.makeDirectory(join(root, "seed"));
+  for (const [name, text] of Object.entries(seeds))
+    yield* fs.writeFileString(join(root, "seed", name), text);
+  return {
+    root,
+    seeds: readSeeds(join(root, "migrations"), ["events", "users"]),
+  };
+});
+
+it.live(
+  "a mistake in seed/ is found before a reset deletes anything",
+  () =>
+    Effect.gen(function* () {
+      const old = [{ path: "events.sql", sql: table("id UInt64") }];
+      const wanted = { statements: old, notes: [], tables: ["events"] };
+      for (const [name, reason] of [
+        ["event.sql", "There is no table event in schema/."],
+        ["events.json", "Expected <table>.sql"],
+        ["events", "Expected <table>.sql"],
+      ] as const) {
+        const { seeds } = yield* seeded({ [name]: "SELECT 1" });
+        const { server, writes } = yield* devServer("/project", old, () => {});
+        const failure = yield* apply(
+          server,
+          wanted,
+          "reset",
+          () => true,
+          seeds,
+        ).pipe(connected(server), Effect.flip);
+        expect(String(failure)).toContain("seed/" + name);
+        expect(String(failure)).toContain(reason);
+        expect(writes).toEqual([]);
+      }
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  20_000,
+);
+
+it.live(
+  "loads seed/ in the order of its names, and only for a new database",
+  () =>
+    Effect.gen(function* () {
+      const old = [{ path: "events.sql", sql: table("id UInt64") }];
+      const wanted = { statements: old, notes: [], tables: ["events"] };
+      const { root, seeds } = yield* seeded({
+        "02_events.csv": "2\n",
+        "01_users.sql": "SELECT 1",
+        "events.sql":
+          "SELECT number FROM numbers({offset:UInt64}, {size:UInt64})",
+        ".DS_Store": "",
+      });
+      const kept = yield* devServer("/project", old, () => {});
+      const unchanged = yield* apply(
+        kept.server,
+        wanted,
+        "keep",
+        () => true,
+        seeds,
+      ).pipe(connected(kept.server));
+      expect(unchanged.is).toBe("unchanged");
+      expect(kept.writes).toEqual([]);
+
+      const { server, history, loads } = yield* devServer(
+        "/project",
+        old,
+        () => {},
+      );
+      const reset = yield* apply(
+        server,
+        wanted,
+        "reset",
+        () => true,
+        seeds,
+      ).pipe(connected(server));
+      expect(loads).toEqual([
+        "INSERT INTO users SELECT 1",
+        // The query is in the address and the file is the body.
+        "INSERT INTO events FORMAT CSV2",
+        ...[0, 200, 400, 600, 800].map(
+          (offset) =>
+            "INSERT INTO events SELECT number FROM numbers({offset:UInt64}, {size:UInt64}) " +
+            offset +
+            " 200",
+        ),
+      ]);
+      expect(reset).toMatchObject({
+        is: "reset",
+        seeded: ["users (3 rows)", "events (3 rows)"],
+      });
+      expect(history.at(-1)!.phase).toBe("applied");
+
+      // One that fails leaves an incomplete database, never a second attempt.
+      const broken = yield* devServer("/project", old, () => {});
+      broken.fail("users");
+      const failure = yield* apply(
+        broken.server,
+        wanted,
+        "reset",
+        () => true,
+        seeds,
+      ).pipe(connected(broken.server), Effect.flip);
+      expect(String(failure)).toContain("seed/01_users.sql");
+      expect(String(failure)).toContain("The database is incomplete.");
+      expect(broken.loads).toHaveLength(1);
+      expect(broken.history.at(-1)!.phase).toBe("creating");
+
+      const fs = yield* FileSystem.FileSystem;
+      yield* fs.remove(join(root, "seed"), { recursive: true });
+      expect(yield* seeds).toEqual([]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  20_000,
+);
+
+it.live(
+  "a changed seed file only offers a reset",
+  () =>
+    Effect.gen(function* () {
+      const { root, writes, keys, heard } = yield* session(() => {});
+      const fs = yield* FileSystem.FileSystem;
+      yield* fs.makeDirectory(join(root, "seed"));
+      yield* fs.writeFileString(join(root, "seed/events.sql"), "SELECT 1");
+      yield* heard("seed/ has changed.");
+      yield* Effect.sleep("600 millis");
+      expect(writes).toEqual([]);
+      keys.reset = true;
+      yield* heard("Created 1 object · seeded events");
+    }).pipe(Effect.provide(NodeServices.layer)),
+  20_000,
+);
+
+it.live(
+  "a directory link to itself does not keep the session busy",
+  () =>
+    Effect.gen(function* () {
+      const { root, save, heard, fiber } = yield* session((_, answer) =>
+        answer(),
+      );
+      const fs = yield* FileSystem.FileSystem;
+      const links = ["one", "two"].map((name) => join(root, "schema", name));
+      for (const link of links) yield* fs.symlink(join(root, "schema"), link);
+      yield* heard("one: Clickbox cannot read this.");
+      for (const link of links) yield* fs.remove(link);
+      yield* save(table("id UInt64, a String"));
+      yield* heard("ADD COLUMN a String");
+      yield* Fiber.interrupt(fiber);
+    }).pipe(Effect.provide(NodeServices.layer)),
+  20_000,
+);
+
+it.live(
+  "says again that queries are not checked if the problem comes back",
+  () =>
+    Effect.gen(function* () {
+      const { root, save, heard } = yield* session((_, answer) => answer());
+      const fs = yield* FileSystem.FileSystem;
+      yield* fs.makeDirectory(join(root, "queries"));
+      yield* fs.writeFileString(
+        join(root, "queries/ids.sql"),
+        "SELECT id FROM events\n",
+      );
+      const cwd = process.cwd();
+      yield* Effect.acquireRelease(
+        Effect.sync(() => process.chdir(root)),
+        () => Effect.sync(() => process.chdir(cwd)),
+      );
+      const broken = join(root, "queries/broken.sql");
+      yield* fs.symlink(join(root, "gone.sql"), broken);
+      yield* save(table("id UInt64, a String"));
+      yield* heard("Queries are not checked.");
+      yield* fs.remove(broken);
+      yield* save(table("id UInt64, a String, b String"));
+      yield* heard("no errors");
+      yield* fs.symlink(join(root, "gone.sql"), broken);
+      yield* save(table("id UInt64, a String, b String, c String"));
+      yield* heard("Queries are not checked.");
+    }).pipe(Effect.provide(NodeServices.layer)),
   20_000,
 );

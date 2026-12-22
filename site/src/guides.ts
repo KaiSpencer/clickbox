@@ -66,6 +66,13 @@ export const guides = [
       "Manage your ClickHouse schema in SQL. Generate, check, review and apply migrations.",
   },
   {
+    id: "dev",
+    title: "Local development",
+    icon: "server",
+    description:
+      "Run a local ClickHouse with your tables and seed data. Schema changes apply when you save them.",
+  },
+  {
     id: "existing-database",
     title: "Existing databases",
     icon: "database",

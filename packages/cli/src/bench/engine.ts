@@ -2,6 +2,7 @@ import { database } from "@clickbox/core/benchmark";
 import * as E from "effect/Effect";
 import { migrationStatements } from "@clickbox/core/lexer";
 import { randomUUID } from "node:crypto";
+import { inserts } from "../fixtures.ts";
 import type { Snapshot, Workload } from "./workload.ts";
 
 // Preserve decimal and integer text without a lossy JSON number round trip.
@@ -44,41 +45,26 @@ export const run = (
             yield* cmd(db, sql);
       }
       const loads = [];
-      for (const { table, source, format, rows: count } of work.fixtures) {
+      for (const fixture of work.fixtures) {
+        const { table, rows: count } = fixture;
         const rates = { baseline: [] as number[], candidate: [] as number[] };
-        if (format || !source.includes("{size:UInt64}")) {
-          let loaded = 0;
-          for (const db of sides) {
+        let loaded: number | undefined;
+        for (const [i, load] of inserts(fixture).entries()) {
+          const batch = "sql" in load ? load.batch : undefined;
+          for (const db of batch ? ordered(i) : sides) {
             const start = performance.now();
-            const result = format
-              ? yield* insert(db, table, source, format)
-              : yield* cmd(
-                  db,
-                  /^\s*INSERT\s/i.test(source)
-                    ? source
-                    : "INSERT INTO " + table + " " + source,
-                );
+            const result =
+              "file" in load
+                ? yield* insert(db, table, load.file, load.format)
+                : yield* cmd(db, load.sql, batch);
             const elapsed = performance.now() - start;
-            loaded = Number(result.summary?.written_rows ?? 0);
-            rates[db].push((loaded * 1000) / elapsed);
-          }
-          loads.push({ table, count: loaded, ...rates });
-          continue;
-        }
-        const batch = Math.ceil(count / 5);
-        for (let offset = 0; offset < count; offset += batch) {
-          const size = Math.min(batch, count - offset);
-          for (const db of ordered(offset / batch)) {
-            const start = performance.now();
-            yield* cmd(db, "INSERT INTO " + table + " " + source, {
-              offset,
-              size,
-            });
-            const elapsed = performance.now() - start;
-            if (offset || count === 1) rates[db].push((size * 1000) / elapsed);
+            if (!batch) loaded = Number(result.summary?.written_rows ?? 0);
+            // The first batch of several only warms up.
+            if (!batch || i || count === 1)
+              rates[db].push(((batch?.size ?? loaded!) * 1000) / elapsed);
           }
         }
-        loads.push({ table, count, ...rates });
+        loads.push({ table, count: loaded ?? count, ...rates });
       }
       const sizes = { baseline: 0, candidate: 0 };
       for (const db of sides)

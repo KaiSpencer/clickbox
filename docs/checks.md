@@ -132,7 +132,7 @@ Run the command once per project. Discovery starts at the nearest `tsconfig.json
 - **Without a config**, Clickbox checks `queries/**/*.sql` against `migrations/` under the project root.
 - **Explicit paths**, such as `npx clickbox check queries reports/daily.sql`, replace the project selection. They are files or recursive directories relative to the working directory.
 
-Use `-p` or `--project` to select a specific config file or directory. Clickbox skips dependency directories, Git metadata and the migration tree. Selecting no files, passing an invalid path or targeting a migration directly fails the check.
+Use `-p` or `--project` to select a specific config file or directory. Clickbox skips dependency directories, Git metadata, the migration tree and the directories next to it that hold definitions, backfills and [seed data](dev.md#add-seed-data). Selecting no files, passing an invalid path or targeting a migration directly fails the check.
 
 ## Run in CI
 

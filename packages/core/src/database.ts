@@ -1,5 +1,8 @@
 import type * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
+import type { Readable } from "node:stream";
+
+export type FileFormat = "CSV" | "JSONEachRow" | "Parquet";
 export class DatabaseError extends Schema.TaggedError<DatabaseError>()(
   "DatabaseError",
   {
@@ -25,5 +28,11 @@ export interface DatabaseShape {
   readonly append: (
     table: string,
     event: Record<string, string>,
+  ) => Effect.Effect<void, DatabaseError>;
+  /** Every server has this, and embedded chDB does not. */
+  readonly insert?: (
+    table: string,
+    values: Readable,
+    format: FileFormat,
   ) => Effect.Effect<void, DatabaseError>;
 }

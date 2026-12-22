@@ -1,5 +1,11 @@
-import { lstatSync, readdirSync, readFileSync, statSync } from "node:fs";
-import { basename, dirname, join, resolve, sep } from "node:path";
+import {
+  lstatSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  statSync,
+} from "node:fs";
+import { dirname, join, relative, resolve, sep } from "node:path";
 import { fault } from "@clickbox/migrations/changes";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -35,34 +41,39 @@ export function take(migrations: string): Files {
   const directories = new Map<string, string[]>();
   const contents = new Map<string, string | undefined>();
   for (const name of ["schema", "external"]) {
-    const directory = join(dirname(migrations), name);
-    let names: string[];
+    const root = join(dirname(migrations), name);
+    const definitions: string[] = [];
+    // Anything that this cannot examine may hold definitions, so it is part of
+    // the copy without a text. Its removal can fix a save.
+    const walk = (directory: string, parents: readonly string[]) => {
+      const real = realpathSync(directory);
+      // A link to one of its own parents would never end.
+      if (parents.includes(real)) throw Error("Directory contains itself");
+      for (const entry of readdirSync(directory).sort()) {
+        const path = join(directory, entry);
+        const wanted = entry.endsWith(".sql") || entry === "requires.json";
+        if (wanted) definitions.push(relative(root, path));
+        try {
+          const stat = statSync(path);
+          // Reading a named pipe would block the whole process.
+          if (wanted)
+            contents.set(
+              path,
+              stat.isFile() ? readFileSync(path, "utf8") : undefined,
+            );
+          else if (stat.isDirectory()) walk(path, [...parents, real]);
+        } catch {
+          contents.set(path, undefined);
+        }
+      }
+    };
     try {
-      names = readdirSync(directory, { recursive: true }).map(String).sort();
+      walk(root, []);
+      directories.set(root, definitions.sort());
     } catch {
       // Only a directory that is really missing means that it defines nothing.
-      if (present(directory)) contents.set(directory, undefined);
-      continue;
+      if (present(root)) contents.set(root, undefined);
     }
-    const definitions: string[] = [];
-    for (const name of names) {
-      const path = join(directory, name);
-      const wanted =
-        name.endsWith(".sql") || basename(name) === "requires.json";
-      if (wanted) definitions.push(name);
-      try {
-        // Node leaves out what is in a directory that it cannot enter or whose
-        // link is broken, so every entry must at least be known.
-        const file = statSync(path).isFile();
-        // Reading a named pipe would block the whole process.
-        if (wanted)
-          contents.set(path, file ? readFileSync(path, "utf8") : undefined);
-      } catch {
-        // Its removal can fix a save, so it is part of the copy.
-        contents.set(path, undefined);
-      }
-    }
-    directories.set(directory, definitions);
   }
   const key = JSON.stringify([
     [...directories.keys()],

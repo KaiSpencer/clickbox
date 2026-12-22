@@ -25,6 +25,7 @@ import {
 import { settled, take, using } from "./files.ts";
 import { guard, startGuard } from "./guard.ts";
 import { acquire, lockPath } from "./lock.ts";
+import { readSeeds, seedKey } from "./seeds.ts";
 import {
   explain,
   follow,
@@ -51,8 +52,8 @@ const usage = `Usage: clickbox dev [--reset] [--reset-on-change] [-- command]
        clickbox dev remove [--yes]
 
   Starts a local ClickHouse in Docker for this project and creates the objects in
-  schema/. The command after -- runs with CLICKBOX_URL set to that database.
-  Saved changes that keep all rows are applied at once. For any other change it
+  schema/ and loads the rows in seed/. The command after -- runs with CLICKBOX_URL
+  set to that database. Saved changes that keep all rows are applied at once. For any other change it
   explains why and waits. Ctrl+C stops the server and keeps its data.
 
   --reset            Delete all local rows and create the database again
@@ -151,6 +152,7 @@ const serve = Effect.fn("Dev.serve")(function* (
   // With a command the terminal is the command's to read.
   const keys =
     command.length || !readsTerminal() ? undefined : yield* resetRequests;
+  const seeds = seedKey(migrations);
   const outcome = yield* Effect.gen(function* () {
     yield* ready;
     yield* verify(server, true);
@@ -161,6 +163,7 @@ const serve = Effect.fn("Dev.serve")(function* (
         resets.now ? "reset" : resets.onChange ? "resetRisky" : "keep",
         // Starting can take minutes, and an old version must not delete rows.
         () => take(migrations).key === files.key,
+        readSeeds(migrations, wanted.tables),
       );
       if (outcome.is !== "superseded") return outcome;
       files = yield* settled(migrations);
@@ -207,6 +210,7 @@ const serve = Effect.fn("Dev.serve")(function* (
     server,
     migrations,
     files,
+    seeds,
     applied: waiting ? undefined : wanted,
     damaged: outcome.is === "damaged",
     notes,

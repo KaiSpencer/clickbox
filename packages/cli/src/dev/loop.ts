@@ -3,6 +3,7 @@ import * as Effect from "effect/Effect";
 import { checkSaved } from "../check.ts";
 import type { Server } from "./container.ts";
 import { interval, take, using, type Files } from "./files.ts";
+import { readSeeds, seedKey } from "./seeds.ts";
 import {
   apply,
   connected,
@@ -93,8 +94,11 @@ const next = Effect.fn("Dev.next")(function* (
   reset: () => boolean,
   /** Runs as soon as any file is different, even if it changes back. */
   changed: () => void,
+  /** The seed files that the user already knows about. */
+  seeds: string,
 ) {
   let previous = seen;
+  let seeding = seeds;
   for (;;) {
     yield* Effect.sleep(interval);
     const files = take(migrations);
@@ -106,6 +110,10 @@ const next = Effect.fn("Dev.next")(function* (
     }
     if (!same && files.key === previous?.key) return { reset: false, files };
     previous = files;
+    const key = seedKey(migrations);
+    if (same && key !== seeds && key === seeding)
+      return { reset: false, seeds: key, files };
+    seeding = key;
   }
 });
 
@@ -128,7 +136,8 @@ export const report = Effect.fn("Dev.report")(function* (
     return yield* say(
       (outcome.is === "reset" ? "Deleted all local rows · " : "") +
         "Created " +
-        objects(wanted),
+        objects(wanted) +
+        (outcome.seeded.length ? " · seeded " + outcome.seeded.join(", ") : ""),
     );
   }
   if (outcome.is === "unchanged" || !outcome.statements.length)
@@ -162,6 +171,7 @@ export const pause = Effect.fn("Dev.pause")(function* (
   yield* say("Nothing was changed. " + remedy(keys));
 });
 
+const unchecked = "Queries are not checked. ";
 const checkQueries = Effect.fn("Dev.checkQueries")(function* (
   files: Files,
   notes: Set<string>,
@@ -171,11 +181,13 @@ const checkQueries = Effect.fn("Dev.checkQueries")(function* (
   );
   if (result._tag === "Failure") {
     // The configuration does not change with a save, so say this once.
-    const note = "Queries are not checked. " + explain(result.failure);
+    const note = unchecked + explain(result.failure);
     if (notes.has(note)) return;
     notes.add(note);
     return yield* say(note);
   }
+  // It worked, so the same problem is news if it comes back.
+  for (const note of notes) if (note.startsWith(unchecked)) notes.delete(note);
   const found = result.success;
   if (!found) return;
   if (found.errors) return yield* print(found.text());
@@ -193,6 +205,8 @@ export const follow = Effect.fn("Dev.follow")(function* (session: {
   readonly migrations: string;
   /** The files that `applied` was read from. */
   readonly files: Files;
+  /** The seed files before anything was loaded from them. */
+  readonly seeds: string;
   /** The definitions in the database, unless it is waiting for a reset. */
   readonly applied: Desired | undefined;
   readonly damaged: boolean;
@@ -204,7 +218,7 @@ export const follow = Effect.fn("Dev.follow")(function* (session: {
   readonly usable: Effect.Effect<void>;
 }) {
   const { server, migrations, notes, keys } = session;
-  let { applied, damaged } = session;
+  let { applied, damaged, seeds } = session;
   let seen: Files | undefined = session.files;
   let hinted = false;
   // A reset must answer an offer, and nothing may have changed since. So an `r`
@@ -237,6 +251,7 @@ export const follow = Effect.fn("Dev.follow")(function* (session: {
       applied = before;
       return;
     }
+    const loading = seedKey(migrations);
     const outcome = yield* verify(server, false).pipe(
       Effect.andThen(
         apply(
@@ -244,6 +259,7 @@ export const follow = Effect.fn("Dev.follow")(function* (session: {
           wanted,
           reset ? "reset" : session.resetRisky ? "resetRisky" : "keep",
           () => take(migrations).key === files.key,
+          readSeeds(migrations, wanted.tables),
         ),
       ),
       connected(server),
@@ -263,6 +279,7 @@ export const follow = Effect.fn("Dev.follow")(function* (session: {
       return;
     }
     applied = wanted;
+    if (outcome.is === "created" || outcome.is === "reset") seeds = loading;
     yield* report(outcome, wanted);
     yield* session.usable;
     if (!hinted && outcome.is !== "unchanged") {
@@ -273,13 +290,22 @@ export const follow = Effect.fn("Dev.follow")(function* (session: {
     }
   });
   for (;;) {
-    const event: { reset: boolean; files: Files } = yield* next(
+    const event: { reset: boolean; seeds?: string; files: Files } = yield* next(
       migrations,
       seen,
       () => keys?.take() ?? false,
       () => void (offered = false),
+      seeds,
     );
     seen = event.files;
+    if (event.seeds !== undefined) {
+      seeds = event.seeds;
+      yield* offer(
+        "seed/ has changed. Seed files are loaded only when the database is created. " +
+          remedy(keys),
+      );
+      continue;
+    }
     if (event.reset && !offered) {
       yield* offer(
         "This deletes all local rows and creates the database again. To confirm, type r and press Enter.",

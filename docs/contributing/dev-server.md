@@ -1,6 +1,6 @@
 # Development server design
 
-`clickbox dev` runs a local ClickHouse for one project. It is not in the public docs, the usage text or a changeset yet. The first release that includes seed data announces it.
+`clickbox dev` runs a local ClickHouse for one project. The public guide is [dev.md](../dev.md). This page explains the design.
 
 The code is in [packages/cli/src/dev](../../packages/cli/src/dev).
 
@@ -8,7 +8,7 @@ The code is in [packages/cli/src/dev](../../packages/cli/src/dev).
 
 | Command | Effect |
 | --- | --- |
-| `clickbox dev [-- command]` | Start the server, create the objects in `external/` and `schema/`, then run the command with `CLICKBOX_URL` set |
+| `clickbox dev [-- command]` | Start the server, create the objects in `external/` and `schema/`, load `seed/`, then run the command with `CLICKBOX_URL` set |
 | `clickbox dev --reset` | Delete all local rows and create the database again |
 | `clickbox dev --reset-on-change` | Do that whenever a saved change cannot keep all rows |
 | `clickbox dev url` | Print the address of the running database |
@@ -17,13 +17,13 @@ The code is in [packages/cli/src/dev](../../packages/cli/src/dev).
 
 `dev: { version: "26.3" }` in `clickbox.config.ts` selects a release or an exact version. The default is the reference release. Each release has its own data volume.
 
-Still to come: seed data in `seed/`, and projects that only have migrations.
+Still to come: projects that only have migrations.
 
 ## Apply every save
 
 [loop.ts](../../packages/cli/src/dev/loop.ts) looks at `schema/` and `external/` four times a second and acts once the files stop changing. File events are not used, because they stop when a directory is replaced, as a Git checkout does. An edit that arrives while another one is applied changes the files again, so the next round picks it up.
 
-Each round takes one copy of the contents of all files ([files.ts](../../packages/cli/src/dev/files.ts)) and starts once two copies in a row are equal, because a single copy can mix two versions. Reading, planning and the query check use only that copy, so they always describe the same save. The files are compared with it again right before the first write, and once more right before the first statement that changes the database or deletes it. If they differ by then, the round is dropped, the history says again what the database holds, and the files are read afresh. A directory or file that exists but cannot be read makes the save invalid. It never counts as deleted. The start of a session does the same, because downloading the image can take minutes. Several quick saves can end up in one round.
+Each round takes one copy of the contents of all files ([files.ts](../../packages/cli/src/dev/files.ts)) and starts once two copies in a row are equal, because a single copy can mix two versions. Reading, planning and the query check use only that copy, so they always describe the same save. The files are compared with it again right before the first write, and once more right before the first statement that changes the database or deletes it. If they differ by then, the round is dropped, the history says again what the database holds, and the files are read afresh. A directory or file that exists but cannot be read makes the save invalid. It never counts as deleted. The same goes for a link to one of its own parent directories, which would never end. The start of a session does the same, because downloading the image can take minutes. Several quick saves can end up in one round.
 
 `inPlaceChanges` in [desired.ts](../../packages/migrations/src/desired.ts) compares the last applied statements with the saved ones. It uses the planner behind `migrate generate`, including the replay that proves the result. The outcome decides what happens:
 
@@ -41,6 +41,16 @@ A reset always deletes all local rows, so it needs a decision:
 - A background job such as `clickbox dev &` has no key either, because the system suspends a background job that reads the terminal.
 
 A change to `dev.version` or `migrations` in `clickbox.config.ts` needs a restart.
+
+## Load seed data
+
+[seeds.ts](../../packages/cli/src/dev/seeds.ts) finds the files, and [fixtures.ts](../../packages/cli/src/fixtures.ts) turns each into inserts. Benchmarks use the same code.
+
+- **Only for a new database:** seeds load as the last part of a creation or a reset. Loading them into an existing database could repeat rows.
+- **A mistake must cost nothing:** names, tables and SQL files are read before the first write of a reset. Data files are only opened when they load, because they can be large.
+- **A failure leaves an incomplete database:** some rows may be there, so only a reset continues. The history says `applied` after the last insert, so `dev url` prints nothing before that.
+- **A saved seed file never deletes rows:** the loop watches names, sizes and times in `seed/`, says when seeds load and offers a reset. `--reset-on-change` does not cover it, because no schema change needs the reset.
+- **The marker is checked before each insert,** as before every other statement. A seed query can still name another server itself, for example with `remote()`. Seed files are trusted code, like the definitions.
 
 ## Never touch another server
 

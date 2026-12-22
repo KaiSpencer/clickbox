@@ -130,6 +130,7 @@ To create the table from your migration in an empty development database, run `n
 
 ## Next steps
 
+- [Local development](dev.md) runs a local ClickHouse with your tables and sample rows.
 - [Typed SQL imports](imports.md) explains the compiler setup and how to bundle for production.
 - [Promise and Effect clients](clients.md) covers streaming, cancellation and errors.
 - [Query checks](checks.md) shows how to run the same checks in CI.

@@ -17,6 +17,7 @@ For a one-off check without installing, use `npx --package=clickbox-cli clickbox
 | [`clickbox bench`](#bench) | Measure workloads and compare Git revisions |
 | [`clickbox check`](#check) | Validate SQL files against a schema |
 | [`clickbox ci`](#ci) | Report what a branch changes, for pull requests |
+| [`clickbox dev`](#dev) | Run a local ClickHouse with your tables and seed data |
 | [`clickbox explain`](#explain) | Show how much of each table a query would read on your server |
 | [`clickbox migrate`](#migrate) | Create, generate, check, plan and apply migrations |
 | [`clickbox schema`](#schema) | Detect drift and manage external definitions |
@@ -153,6 +154,27 @@ Needs `clickbox-cli` 0.9.0 or later.
 | 2 | Part of the report could not be produced |
 
 Never connects to a database. See the [pull request report](ci.md).
+
+## dev
+
+```text Usage
+clickbox dev [--reset] [--reset-on-change] [-- command]
+clickbox dev url | list
+clickbox dev remove [--yes]
+```
+
+Needs `clickbox-cli` 0.9.0 or later, and Docker.
+
+| Command or option | Effect |
+| --- | --- |
+| `-- command` | Run this with `CLICKBOX_URL` set to the local database. Clickbox exits with its exit code. |
+| `--reset` | Delete all local rows, then create the tables and load `seed/` again |
+| `--reset-on-change` | Do that whenever a saved change cannot keep all rows |
+| `dev url` | Print the address of the running database, with its password |
+| `dev list` | Show the development databases on this machine |
+| `dev remove` | Delete this project's container and data. `--yes` skips the question. |
+
+Never connects to the database in your own `CLICKBOX_URL`. See [local development](dev.md).
 
 ## explain
 

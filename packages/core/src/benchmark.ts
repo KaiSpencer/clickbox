@@ -1,8 +1,10 @@
 import * as E from "effect/Effect";
 import { createClient } from "@clickhouse/client";
-import { createReadStream } from "node:fs";
 import { text } from "node:stream/consumers";
 import { startContainer } from "../../clickbox/src/testing/docker.ts";
+import { withFile } from "./data-file.ts";
+import type { FileFormat } from "./database.ts";
+import { sendRows } from "./send-rows.ts";
 
 export const server = E.gen(function* () {
   const { url, password } = yield* E.acquireRelease(
@@ -70,16 +72,12 @@ export const database = E.gen(function* () {
     database: string,
     table: string,
     file: string,
-    format: "CSV" | "JSONEachRow" | "Parquet",
+    format: FileFormat,
   ) =>
-    E.tryPromise((abort_signal) =>
-      client.insert({
-        table,
-        format,
-        values: createReadStream(file),
-        abort_signal,
-        clickhouse_settings: { database },
-      }),
+    withFile(file, (values) =>
+      E.tryPromise((abort_signal) =>
+        sendRows(client, table, values, format, abort_signal, { database }),
+      ),
     );
   return { cmd, rows, execute, insert };
 });
