@@ -236,7 +236,7 @@ With `--json`, a failure prints `error` with a [diagnostic code](#diagnostic-cod
 | --- | --- |
 | `server` | `host` from `CLICKBOX_URL`, the server's own `name`, `database` and `version` |
 | `since`, `by` | The options used |
-| `limited` | False when the account did not accept time and memory limits |
+| `limited` | False when the account did not accept the limits on time or memory |
 | `queries` | One entry for each file version, highest cost first, with `files`, `hash`, `runs`, `failed`, `totalMs`, `p95Ms`, `readRows`, `readBytes` and `peakMemory` (bytes) |
 | `queries[].files` | Paths of the files with that text. Empty when no file in the working tree has it. |
 | `omitted` | How many versions `--limit` left out |

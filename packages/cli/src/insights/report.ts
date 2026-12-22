@@ -24,7 +24,7 @@ export type Insights = {
   server: { host: string; name: string; database: string; version: string };
   since: string;
   by: Order;
-  /** False when the account did not accept time and memory limits. */
+  /** False when the account did not accept the limits on time and memory. */
   limited: boolean;
   queries: (Cost & { files: string[]; hash: string })[];
   /** Tagged queries that --limit left out. */
@@ -110,7 +110,7 @@ export function summarize(
     );
   if (!limited)
     notes.push(
-      "This account does not accept time and memory limits, so the log was read without them.",
+      "This account does not accept Clickbox's limits on time and memory, so the log was read without at least one of them.",
     );
   const unknown = tagged.filter((u) => !files.has(u.hash)).length;
   if (unknown)

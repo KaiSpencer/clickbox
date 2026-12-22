@@ -125,6 +125,29 @@ serverTests("clickbox insights", (it) => {
           for (const hidden of [secret, name, password])
             expect(output.stdout + output.stderr).not.toContain(hidden);
 
+        // Runs that fail before and while they run both count.
+        const broken = "SELECT throwIf(number = 1) AS x FROM numbers(2)\n";
+        yield* p.file("queries/broken.sql", broken);
+        for (const sql of [broken, "SELECT missing FROM people"])
+          yield* Effect.promise(() =>
+            expect(
+              p.app.query({
+                query: sql,
+                query_id: `clickbox-${sourceHash(broken)}-${crypto.randomUUID()}`,
+              }),
+            ).rejects.toThrow(),
+          );
+        yield* p.flush;
+        expect(
+          JSON.parse(p.start(["--json"], url).stdout).queries,
+        ).toContainEqual(
+          expect.objectContaining({
+            files: ["queries/broken.sql"],
+            runs: 2,
+            failed: 2,
+          }),
+        );
+
         // An edited file is a new version.
         yield* p.file("queries/big.sql", big + "-- edited\n");
         const edited = p.start(["--by", "rows"], url);
@@ -165,9 +188,9 @@ serverTests("clickbox insights", (it) => {
             { files: ["queries/small.sql"] },
           ]);
           expect(found.limited).toBe(limited);
-          expect(found.notes.join("\n").includes("read without them")).toBe(
-            !limited,
-          );
+          expect(
+            found.notes.join("\n").includes("read without at least one"),
+          ).toBe(!limited);
         }
         yield* p.flush;
         // Settings that change how JSON looks, or cut a result short.
@@ -208,17 +231,27 @@ serverTests("clickbox insights", (it) => {
               "The log has no queries",
             );
           }
+        // Tighter limits than ours are kept, not dropped with the rest.
+        yield* Effect.promise(() =>
+          p.admin.command({
+            query: `ALTER USER ${other.name} SETTINGS readonly=2, max_threads=1 MAX 1, max_execution_time=9 MAX 9, max_memory_usage=0 MAX 2000000000`,
+          }),
+        );
+        const tight = p.start(["--json"], other.url);
+        expect(JSON.parse(tight.stdout)).toMatchObject({ limited: true });
+        yield* p.flush;
         const log = yield* Effect.promise(async () => {
           const result = await p.admin.query({
             query: `SELECT query_kind AS kind,
                 has(columns, 'system.query_log.query_id') AS reads,
                 Settings['max_execution_time'] AS seconds,
-                Settings['readonly'] AS readonly
+                Settings['readonly'] AS readonly,
+                Settings['max_threads'] AS threads, user
               FROM system.query_log
               WHERE event_date >= today() - 1 AND type = 'QueryFinish'
-                AND user = {name:String}
+                AND user IN ({name:String}, {other:String})
               ORDER BY event_time_microseconds`,
-            query_params: { name },
+            query_params: { name, other: other.name },
             format: "JSONEachRow",
           });
           return result.json<{
@@ -226,6 +259,8 @@ serverTests("clickbox insights", (it) => {
             reads: number;
             seconds: string;
             readonly: string;
+            threads: string;
+            user: string;
           }>();
         });
         expect(new Set(log.map((row) => row.kind))).toEqual(
@@ -233,13 +268,16 @@ serverTests("clickbox insights", (it) => {
         );
         expect(
           log
-            .filter((row) => row.reads)
+            .filter((row) => row.reads && row.user === name)
             .map((row) => [row.readonly, row.seconds]),
         ).toEqual([
           ["1", "20"],
           ["2", "20"],
           ["1", ""],
         ]);
+        expect(
+          log.findLast((row) => row.reads && row.user === other.name),
+        ).toMatchObject({ readonly: "2", seconds: "9", threads: "1" });
       }),
   );
 

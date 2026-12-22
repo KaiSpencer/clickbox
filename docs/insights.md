@@ -70,7 +70,7 @@ New queries reach the log within a few seconds.
 
 One `SELECT` reads the log, limited to 20 seconds, two threads and 1 GB of memory. It reads only the days in the period. ClickHouse settings, `log_level` and `compression_response` in the `CLICKBOX_URL` parameters are ignored.
 
-An account with `readonly=1` cannot accept limits. ClickHouse refuses the statement before it runs, and the command sends it again without them, so only the account's own limits apply. The command tells you when it does this, and when those limits could have cut the result short. Use `readonly=2` or a [settings profile](https://clickhouse.com/docs/operations/settings/settings-profiles) to keep the limits.
+If the account does not accept these limits, ClickHouse refuses the statement before it runs. The command then reads which values the account allows from `system.settings` and tries again with limits that fit. An account with `readonly=1` accepts none, so only its own limits apply. The command tells you when the log was read without its limit on time or memory, and when the account's own limits could have cut the result short. Use `readonly=2` or a [settings profile](https://clickhouse.com/docs/operations/settings/settings-profiles) to keep the limits.
 
 ## Sharing the output
 

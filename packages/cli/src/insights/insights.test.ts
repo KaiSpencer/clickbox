@@ -1,5 +1,5 @@
 import { expect, test } from "vitest";
-import { explainFailure, type Log, type Usage } from "./log.ts";
+import { explainFailure, fit, type Log, type Usage } from "./log.ts";
 import { duration, period, summarize, text } from "./report.ts";
 
 const now = 1_800_000_000;
@@ -136,7 +136,7 @@ test("says when the totals can be too low", () => {
   ]);
   expect(
     summarize({ ...log([usage("a")]), limited: false }, files, options).notes,
-  ).toContainEqual(expect.stringContaining("read without them"));
+  ).toContainEqual(expect.stringContaining("read without at least one"));
 });
 
 test("formats durations", () => {
@@ -176,4 +176,26 @@ test("prints no text from a server error", () => {
     expect(error({ code, type: "PROD_READER" })).toBe(
       "Could not connect to ClickHouse.",
     );
+});
+
+test("fits the limits to what an account may set", () => {
+  const row = (
+    name: string,
+    values: { min?: string; max?: string; readonly?: string } = {},
+  ) => ({ name, min: null, max: null, readonly: "0", ...values });
+  expect(
+    fit([
+      row("readonly", { readonly: "1" }),
+      row("max_threads", { max: "1" }),
+      row("max_execution_time", { min: "1", max: "5" }),
+      row("max_memory_usage", { min: "2000000000" }),
+      row("timeout_overflow_mode"),
+      row("something_else"),
+    ]),
+  ).toEqual({
+    max_threads: "1",
+    max_execution_time: "5",
+    max_memory_usage: "2000000000",
+    timeout_overflow_mode: "throw",
+  });
 });

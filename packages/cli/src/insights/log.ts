@@ -27,7 +27,12 @@ export type Server = {
   /** The account lets ClickHouse return part of a result as if complete. */
   mayStopEarly: boolean;
 };
-export type Log = { server: Server; limited: boolean; usage: Usage[] };
+export type Log = {
+  server: Server;
+  /** Whether the limits on time and memory applied. */
+  limited: boolean;
+  usage: Usage[];
+};
 
 /** A message that is safe to print. */
 export class LogError extends Error {}
@@ -48,9 +53,11 @@ export const columns = [
 ];
 
 const seconds = 20;
-const limits = {
+const memory = 1_000_000_000;
+const wanted = {
+  readonly: "1",
   max_execution_time: seconds,
-  max_memory_usage: "1000000000",
+  max_memory_usage: String(memory),
   max_threads: 2,
   // An account's own profile could otherwise return part of the log.
   timeout_overflow_mode: "throw",
@@ -59,10 +66,33 @@ const limits = {
   group_by_overflow_mode: "throw",
   use_query_cache: 0,
 } as const;
-type Settings = Partial<typeof limits> & { readonly?: "1" };
-// An account with readonly=2 cannot change readonly, and one with readonly=1
-// or with constraints cannot take the limits either.
-const attempts: Settings[] = [{ ...limits, readonly: "1" }, limits, {}];
+type Settings = { [name: string]: string | number };
+
+// What this account may change, and between which values.
+const describeSettings = `SELECT name, toString(min) AS min, toString(max) AS max,
+  toString(readonly) AS readonly
+FROM system.settings WHERE name IN (${Object.keys(wanted)
+  .map((name) => `'${name}'`)
+  .join(", ")})`;
+type Constraint = {
+  name: string;
+  min: string | null;
+  max: string | null;
+  readonly: string;
+};
+/** The wanted settings that an account accepts, moved into its allowed range. */
+export function fit(constraints: Constraint[]) {
+  const settings: Settings = {};
+  for (const { name, min, max, readonly } of constraints) {
+    const value = (wanted as Settings)[name];
+    if (value === undefined || readonly !== "0") continue;
+    if (!name.startsWith("max_")) settings[name] = value;
+    else if (max !== null && Number(max) < Number(value)) settings[name] = max;
+    else if (min !== null && Number(min) > Number(value)) settings[name] = min;
+    else settings[name] = value;
+  }
+  return settings;
+}
 
 const code = (cause: unknown) =>
   cause instanceof Error && "code" in cause ? String(cause.code) : "";
@@ -148,6 +178,8 @@ function parseUsage(line: string): Usage {
 
 const setting = (name: string) => `toString(getSetting('${name}'))`;
 const isSet = (name: string) => `toFloat64(getSetting('${name}')) > 0`;
+const isWithin = (name: string, most: number) =>
+  `toFloat64(getSetting('${name}')) > 0 AND toFloat64(getSetting('${name}')) <= ${most}`;
 
 // One statement, because a load balancer can send two to different servers.
 // Everything is text, because settings of the account change how JSON shows
@@ -167,6 +199,8 @@ const statement = (period: number) => `SELECT
       AND ${setting("read_overflow_mode_leaf")} != 'throw')
     OR (${isSet("max_rows_to_group_by")} AND ${setting("group_by_overflow_mode")} != 'throw')
     ? '1' : '0' AS mayStopEarly,
+  ${isWithin("max_execution_time", seconds)} AND ${isWithin("max_memory_usage", memory)}
+    ? '1' : '0' AS limited,
   (SELECT arrayStringConcat(groupArray(line), '\n') FROM (
   SELECT arrayStringConcat([
     ${measures}
@@ -180,43 +214,52 @@ const statement = (period: number) => `SELECT
 )) AS lines`;
 
 // A setting can make lines null instead of empty when nothing is logged.
-type Row = Record<keyof Server, string> & { lines: string | null };
+type Row = Record<keyof Server | "limited", string> & { lines: string | null };
 
 export const readLog = Effect.fn("Insights.readLog")(function* (
   period: number,
 ) {
   const read = yield* reader;
-  let limited = true;
+  let settings: Settings = wanted;
   const query = Effect.gen(function* () {
-    for (const settings of attempts) {
-      limited = "max_execution_time" in settings;
-      const answer = yield* Effect.result(read(statement(period), settings));
-      if (answer._tag === "Failure") {
-        if (limited && refusesSettings(answer.failure.cause)) continue;
-        return yield* Effect.fail(answer.failure);
-      }
-      const [row] = answer.success as [Row];
-      return {
-        server: {
-          name: row.name,
-          database: row.database,
-          version: row.version,
-          now: Number(row.now),
-          logQueries: row.logQueries === "1",
-          logProbability: Number(row.logProbability),
-          logMinMs: Number(row.logMinMs),
-          logMinType: row.logMinType,
-          mayStopEarly: row.mayStopEarly === "1",
-        },
-        limited,
-        usage: row.lines ? row.lines.split("\n").map(parseUsage) : [],
-      } satisfies Log;
-    }
-    return yield* Effect.die(new Error("No settings left to try"));
+    const attempt = Effect.suspend(() => read(statement(period), settings));
+    const refused = (error: { cause: unknown }) => refusesSettings(error.cause);
+    const [row] = (yield* attempt.pipe(
+      Effect.catchIf(refused, () =>
+        read(describeSettings, {}).pipe(
+          Effect.flatMap((constraints) => {
+            settings = fit(constraints as Constraint[]);
+            return attempt;
+          }),
+        ),
+      ),
+      Effect.catchIf(refused, () => {
+        settings = {};
+        return attempt;
+      }),
+    )) as [Row];
+    return {
+      server: {
+        name: row.name,
+        database: row.database,
+        version: row.version,
+        now: Number(row.now),
+        logQueries: row.logQueries === "1",
+        logProbability: Number(row.logProbability),
+        logMinMs: Number(row.logMinMs),
+        logMinType: row.logMinType,
+        mayStopEarly: row.mayStopEarly === "1",
+      },
+      limited: row.limited === "1",
+      usage: row.lines ? row.lines.split("\n").map(parseUsage) : [],
+    } satisfies Log;
   });
   return yield* query.pipe(
     Effect.mapError(
-      (error) => new LogError(explainFailure(error.cause, limited)),
+      (error) =>
+        new LogError(
+          explainFailure(error.cause, "max_execution_time" in settings),
+        ),
     ),
   );
 });
