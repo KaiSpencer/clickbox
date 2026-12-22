@@ -219,6 +219,16 @@ serverTests("Setting changes", (it) => {
         "x UInt8 TTL d",
       );
       yield* column.exec(["schema", "restore"], reason);
+      // A default that only mentions a TTL has none.
+      const text = yield* drifted(
+        "",
+        "SETTINGS storage_policy = 'default'",
+        "label String DEFAULT 'TTL'",
+      );
+      expect((yield* text.exec(["schema", "restore"])).sql).toEqual([
+        "ALTER TABLE t RESET SETTING storage_policy;",
+        "ALTER TABLE t ADD COLUMN label String DEFAULT 'TTL';",
+      ]);
     }),
   );
 

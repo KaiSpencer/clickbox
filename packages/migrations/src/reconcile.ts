@@ -1,4 +1,5 @@
 import { Database } from "@clickbox/core";
+import { parseSql } from "@clickbox/core/parser";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import { resolve } from "node:path";
@@ -18,6 +19,7 @@ import {
   type Snapshot,
 } from "./schema.ts";
 import { keepSettings, readSettings } from "./definition.ts";
+import { declarations } from "./facts.ts";
 import { placement } from "./rejection.ts";
 import { load, projectId, createMigration } from "./source.ts";
 import { MigrationJournal, targetIdentity } from "./journal.ts";
@@ -291,10 +293,17 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
     ),
   );
   // Such a setting may decide what a TTL deletes, so neither order is safe.
+  const expires = new Set<string>();
+  if (resets.length)
+    for (const { kind, target, sql } of verified.changes)
+      if (
+        kind.endsWith("TTL") ||
+        (kind === "addColumn" &&
+          declarations(yield* parseSql(sql)).some((column) => column.ttl))
+      )
+        expires.add(target);
   for (const { target, sql } of resets)
-    if (
-      verified.changes.some((c) => c.target === target && /\bTTL\b/.test(c.sql))
-    )
+    if (expires.has(target))
       return yield* fault(
         target,
         "Cannot restore a TTL together with a setting that local replay does not support. Review and run this first: " +
