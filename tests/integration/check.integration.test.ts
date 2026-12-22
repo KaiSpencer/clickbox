@@ -376,6 +376,65 @@ it.live(
     }).pipe(Effect.provide(NodeServices.layer)),
 );
 
+it.live("reads views that replace their table from the desired schema", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const root = yield* fixture;
+    const tables = (id: string) =>
+      `CREATE TABLE events (id ${id}) ENGINE=MergeTree ORDER BY id; CREATE TABLE sink (id UInt32) ENGINE=MergeTree ORDER BY id; CREATE TABLE next (id UInt32) ENGINE=MergeTree ORDER BY id;`;
+    // The first view waits for the second.
+    const views = (source: string) =>
+      `CREATE MATERIALIZED VIEW a REFRESH EVERY 1 DAY DEPENDS ON b TO next EMPTY AS SELECT id FROM sink; CREATE MATERIALIZED VIEW b REFRESH EVERY 1 DAY TO sink EMPTY AS SELECT id FROM ${source};`;
+    yield* fs.writeFileString(
+      join(root, "migrations/20260101000000_example/001_table.sql"),
+      tables("UInt32") + views("events"),
+    );
+    yield* fs.makeDirectory(join(root, "schema"));
+    const check = Effect.fn(function* (id: string, source: string) {
+      yield* fs.writeFileString(
+        join(root, "schema/all.sql"),
+        views(source) + tables(id),
+      );
+      const result = yield* run(root, [
+        "--source",
+        "desired",
+        "--compare",
+        "history",
+        "--json",
+      ]);
+      return { status: result.status, ...JSON.parse(result.stdout) };
+    });
+    expect(yield* check("UInt32", "events")).toMatchObject({
+      status: 0,
+      diagnostics: [],
+    });
+    expect(yield* check("UInt64", "events")).toMatchObject({
+      status: 0,
+      diagnostics: [],
+      impact: {
+        limitations: [],
+        views: [
+          { name: "a", after: { source: "sink", destination: "next" } },
+          {
+            name: "b",
+            after: {
+              source: "events",
+              destination: "sink",
+              review: ["id UInt64 → UInt32 destination"],
+            },
+          },
+        ],
+      },
+    });
+    expect((yield* check("UInt32", "gone")).diagnostics).toMatchObject([
+      {
+        code: "CB2001",
+        message: expect.stringContaining("Missing view dependency gone"),
+      },
+    ]);
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
 it.live("explains a rejected live URL without repeating it", () =>
   Effect.gen(function* () {
     const root = yield* fixture;
