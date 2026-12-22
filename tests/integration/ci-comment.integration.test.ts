@@ -63,12 +63,17 @@ it.live("keeps values of queries out of changed types", () =>
         "SELECT untuple(CAST((1, 2), concat('Tuple(', 'private Int8, b Int8)'))) AS t",
         "1 absent → Int8",
       ],
+      // Not even a name that is also a keyword of the query.
+      [
+        "SELECT untuple(CAST((1, 2), 'Tuple(FROM Int8, b Int8)')) AS t FROM events",
+        "1 absent → Int8",
+      ],
       ["SELECT day AS `total`, * FROM events", "total absent → Date"],
     ] as const) {
       yield* pr.write({ [read]: sql });
       const text = (yield* pr.run(0)).writes[0]!;
       expect(text).toContain("column " + column);
-      expect(text).not.toMatch(/private|concat|1234567|true/);
+      expect(text).not.toMatch(/private|concat|1234567|true|FROM/);
     }
     // So can types, and ClickHouse can compute their text.
     for (const [sql, type] of [

@@ -65,7 +65,7 @@ npx clickbox ci init
 
 This writes `.github/workflows/clickbox.yml` for an npm project. Change the install step if you use another package manager, then commit the file. An existing file is kept.
 
-On each push to a pull request, the workflow runs `clickbox ci`, writes the report to the job summary and keeps one comment up to date. Clickbox reads the base branch from the pull request, so it needs no `--base`. When a pull request changes nothing that the report covers, there is no comment.
+On each push to a pull request, the workflow runs `clickbox ci`, writes the report to the job summary and keeps one comment up to date. Clickbox reads the base branch from the pull request, so it needs no `--base`. When a pull request changes nothing that the report covers, it gets no comment, and one from an earlier push is updated.
 
 Do not set `ref` on the checkout step. GitHub then checks out the pull request merged into its base branch, so the report also finds a query that only breaks together with a change on `main`. Keep `fetch-depth: 0`, because Clickbox reads the history of both branches.
 
@@ -74,7 +74,7 @@ Pull requests from forks and Dependabot get the job summary without a comment, b
 Run your TypeScript check as well. It finds the code that still uses an old column name or type.
 
 > [!WARNING]
-> `clickbox ci` runs the `clickbox.config.ts` of the branch. The report contains file, table and column names, and messages about your SQL. Values in your queries are left out, and a column without an alias is shown by its position. Comments, job summaries and logs of a public repository are public.
+> `clickbox ci` runs the `clickbox.config.ts` of the branch. The report contains file, table and column names, and messages about your SQL. Values in your queries are left out. A column that your query and schema do not name is shown by its position. Comments, job summaries and logs of a public repository are public.
 
 ### Benchmarks
 

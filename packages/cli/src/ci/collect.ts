@@ -175,17 +175,20 @@ const describeError = (sql: string, error: NonNullable<Contract["error"]>) => {
   return (at ? at.line + ":" + at.column + " " : "") + text;
 };
 
-// The identifiers in a query. Its strings, numbers and comments are not names.
-const namesIn = (sql: string) =>
-  editorTokens(sql).pipe(
-    Effect.map((tokens) =>
-      tokens.flatMap(({ text }) =>
-        /^[\p{L}_][\p{L}\p{N}_]*$/u.test(text)
-          ? text
-          : (/^([`"])(.*)\1$/s.exec(text)?.[2] ?? []),
-      ),
-    ),
-  );
+// The columns and aliases that a query names. Its syntax tree tells them apart
+// from keywords and values.
+function namesIn(tree: unknown): string[] {
+  if (Array.isArray(tree)) return tree.flatMap(namesIn);
+  if (!tree || typeof tree !== "object") return [];
+  const { type, name, alias } = tree as Record<string, unknown>;
+  return [
+    ...(typeof alias === "string" ? [alias] : []),
+    ...(type === "Identifier" && typeof name === "string"
+      ? [name, ...name.split(".")]
+      : []),
+    ...Object.values(tree).flatMap(namesIn),
+  ];
+}
 
 function fieldChanges(
   before: Contract,
@@ -219,8 +222,8 @@ function fieldChanges(
       const at = (b ? right.indexOf(b) : left.indexOf(a!)) + 1;
       const known =
         key === "params" ||
-        (!/(^|\.)(null|true|false|inf|nan)$/i.test(name) &&
-          (names.has(name) || name.split(".").every((n) => names.has(n))));
+        names.has(name) ||
+        name.split(".").every((n) => names.has(n));
       const shown = known ? name : at;
       lines.push(label + " " + shown + " " + type(a) + " → " + type(b));
     }
@@ -920,8 +923,8 @@ export const collect = Effect.fn("CI.collect")(function* (
           c.after,
           new Set([
             ...columns,
-            ...(yield* namesIn(oldFiles!.get(c.file)!)),
-            ...(yield* namesIn(files!.get(c.file)!)),
+            ...namesIn(yield* parseSql(oldFiles!.get(c.file)!)),
+            ...namesIn(yield* parseSql(files!.get(c.file)!)),
           ]),
         ),
       });
