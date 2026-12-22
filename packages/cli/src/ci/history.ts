@@ -1,6 +1,7 @@
 import {
   InvalidMigration,
   migrationFiles,
+  type MigrationSteps,
   readSteps,
 } from "@clickbox/migrations/source";
 import * as Effect from "effect/Effect";
@@ -12,12 +13,11 @@ export const isMigration = (name: string) => /^\d{14}_[a-z0-9_]+$/.test(name);
 // cannot read it.
 type Digests = ReadonlyMap<string, string | undefined>;
 
-/**
- * The digest of each migration, as `migrate apply` records it. One invalid
- * migration does not hide the others.
- */
-export const digests = Effect.fn("CI.digests")(function* (directory: string) {
-  const found = new Map<string, string | undefined>();
+/** The statements of each migration. One invalid one does not hide the others. */
+export const readHistory = Effect.fn("CI.history")(function* (
+  directory: string,
+) {
+  const found = new Map<string, MigrationSteps | undefined>();
   if (!existsSync(directory)) return found;
   for (const name of readdirSync(directory).filter(isMigration).sort()) {
     const result = yield* Effect.result(
@@ -26,13 +26,19 @@ export const digests = Effect.fn("CI.digests")(function* (directory: string) {
         return yield* readSteps(directory, [files]);
       }),
     );
-    if (result._tag === "Success") found.set(name, result.success[0]?.digest);
+    if (result._tag === "Success") found.set(name, result.success);
     else if (result.failure instanceof InvalidMigration)
       found.set(name, undefined);
     else return yield* Effect.fail(result.failure);
   }
   return found;
 });
+
+/** The digest of each migration, as `migrate apply` records it. */
+export const digests = (
+  history: ReadonlyMap<string, MigrationSteps | undefined>,
+): Digests =>
+  new Map([...history].map(([n, steps]) => [n, steps?.[0]?.digest]));
 
 /**
  * Changes to migrations that `migrate apply` refuses on a database which has

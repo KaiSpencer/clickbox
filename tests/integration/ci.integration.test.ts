@@ -607,6 +607,15 @@ it.live("does not confuse two projects of one repository", () =>
     expect(kinds((yield* twins.report(1)).problems)).toEqual([
       ["history", ".clickbox.json"],
     ]);
+    // Nor when the other project has only its ID so far.
+    const fresh = projectId.replaceAll("1", "3");
+    yield* twins.git("checkout", "-q", "main");
+    yield* twins.commit({ "../c/migrations/.clickbox.json": fresh });
+    yield* twins.git("checkout", "-q", "-b", "next");
+    yield* twins.commit({ "migrations/.clickbox.json": fresh });
+    expect(kinds((yield* twins.report(1)).problems)).toEqual([
+      ["history", ".clickbox.json"],
+    ]);
   }).pipe(Effect.provide(NodeServices.layer)),
 );
 
@@ -655,14 +664,14 @@ it.live("compares queries outside the project and queries that moved", () =>
   }).pipe(Effect.provide(NodeServices.layer)),
 );
 
-it.live("remembers rows that main inserted after a backfill", () =>
+it.live("does not run a finished backfill again for a new view", () =>
   Effect.gen(function* () {
     const gate = '{"backfill":"history"}';
     const { commit, report } = yield* repository({
       [first]: events + "\n" + totals,
       ...job("history", "events", "20260101000000_initial"),
       "migrations/20260102000000_second/requires.json": gate,
-      [second]: "INSERT INTO events VALUES (1, '2026-01-01', 1, 'a');",
+      [second]: "ALTER TABLE events ADD COLUMN more UInt32;",
     });
     yield* commit({
       "migrations/20260103000000_view/requires.json": gate,
@@ -769,6 +778,14 @@ it.live("reviews SQL that Clickbox can analyse and not deploy", () =>
       { part: "Deployment", failed: false },
       { part: "Deployment", failed: false },
     ]);
+    // It can still repair a migration.
+    yield* bare.git("checkout", "-q", "main");
+    yield* bare.commit({ [second]: "ALTER TABLE (" });
+    yield* bare.git("checkout", "-q", "-b", "fix");
+    yield* bare.commit({
+      [second]: "ALTER TABLE events ADD COLUMN x UInt32;",
+    });
+    expect(yield* bare.report(0)).toMatchObject({ problems: [] });
     // Legacy files need no ID until the current format joins them.
     const legacy = yield* repository({
       "migrations/20260101000000_initial/001_events.sql": events,

@@ -26,7 +26,7 @@ import { isDeepStrictEqual } from "node:util";
 import { executeCommand } from "../command.ts";
 import { discover, display, InputError, project } from "../discovery.ts";
 import { range } from "../report.ts";
-import { digests, historyFaults } from "./history.ts";
+import { digests, historyFaults, readHistory } from "./history.ts";
 import type { Finding, Report } from "./report.ts";
 import { checkoutSql } from "./tree.ts";
 
@@ -512,10 +512,15 @@ export const collect = Effect.fn("CI.collect")(function* (
   }
 
   // This compares files, so it also works when a schema is not valid.
-  const applied =
-    before && (yield* attempt("Migration history", digests(before.migrations)));
+  const history =
+    before &&
+    (yield* attempt("Migration history", readHistory(before.migrations)));
+  const applied = history && digests(history);
   if (before && applied) {
-    const own = yield* attempt("Migration history", digests(target.migrations));
+    const own = yield* attempt(
+      "Migration history",
+      readHistory(target.migrations).pipe(Effect.map(digests)),
+    );
     const latest =
       tip === base
         ? applied
@@ -524,10 +529,10 @@ export const collect = Effect.fn("CI.collect")(function* (
             Effect.suspend(() => {
               const directory = join(scratch, "tip");
               mkdirSync(directory);
-              return digests(
+              return readHistory(
                 checkoutSql(target.root, target.migrations, tip, directory)
                   .migrations,
-              );
+              ).pipe(Effect.map(digests));
             }),
           );
     for (const fault of own
@@ -591,9 +596,7 @@ export const collect = Effect.fn("CI.collect")(function* (
     const needsId = (s: MigrationSteps[number]) =>
       s.path.includes("/migration.sql") || s.path.includes("#");
     const deployed = new Set(steps.filter((s) => !pending.includes(s)));
-    const old = yield* load(before!.migrations).pipe(
-      Effect.orElseSucceed((): MigrationSteps => []),
-    );
+    const old = [...history!.values()].flatMap((found) => found ?? []);
     // Something else deploys a project that Clickbox could not deploy before,
     // so more of the same is no mistake there.
     const analysed =
@@ -740,13 +743,16 @@ export const collect = Effect.fn("CI.collect")(function* (
         (filled?.get(step.path)?.before.has(backfill.source) ?? true)
       ) {
         const { source, destination } = backfill;
-        const job = jobs.find((j) =>
-          covers(
-            j,
-            backfill,
-            steps.slice(finishes(j.name), steps.indexOf(step) + 1),
-            filled,
-          ),
+        const job = jobs.find(
+          (j) =>
+            // A job runs once. This one has finished for deployed migrations.
+            ![...deployed].some((s) => s.requires === j.name) &&
+            covers(
+              j,
+              backfill,
+              steps.slice(finishes(j.name), steps.indexOf(step) + 1),
+              filled,
+            ),
         );
         const effect =
           "only processes new rows. Rows already in " +

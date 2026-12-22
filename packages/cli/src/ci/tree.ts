@@ -79,7 +79,11 @@ export function checkoutSql(
         .map((name) => dirname(name))
         .filter((history) => idOf(history) === id);
       if (same.includes(current)) return current;
-      const from = same.find((history) => !remains(history));
+      const from = same.find(
+        (history) =>
+          !remains(history) &&
+          !existsSync(join(repo, history, ".clickbox.json")),
+      );
       if (from !== undefined) return from;
     }
     // The new place can already hold other files.
