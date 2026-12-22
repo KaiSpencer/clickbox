@@ -153,11 +153,16 @@ export const generate = Effect.fn("Schema.generate")(function* (
     );
   if (
     revert &&
-    history.some(
-      (s) =>
-        s.path.startsWith(name + "/") &&
-        (s.kind === "dropTable" || s.kind === "dropColumn"),
-    )
+    (yield* validateReplay(history).pipe(
+      Effect.map(({ absent }) =>
+        history.some(
+          (s) =>
+            s.path.startsWith(name + "/") &&
+            (s.kind === "dropTable" || s.kind === "dropColumn") &&
+            !absent.has(s.path),
+        ),
+      ),
+    ))
   )
     return yield* fault(
       name,

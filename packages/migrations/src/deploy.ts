@@ -1,4 +1,4 @@
-import { createRejected, insertOutcome } from "./attempt.ts";
+import { createRejected, granted, insertOutcome } from "./attempt.ts";
 import { editorTokens } from "@clickbox/core/lexer";
 import { parseSql } from "@clickbox/core/parser";
 import * as Schema from "effect/Schema";
@@ -46,6 +46,43 @@ export const tableUuid = Effect.fn("Migration.tableUuid")(function* (
     typeof row.uuid === "string"
     ? row.uuid
     : undefined;
+});
+// Without this grant an existing table or column looks absent.
+const canSeeDrop = Effect.fn("Migration.canSeeDrop")(function* (
+  step: MigrationSteps[number],
+) {
+  const db = yield* Database;
+  const grant =
+    (step.kind === "dropColumn" ? "SHOW COLUMNS" : "SHOW TABLES") +
+    " ON " +
+    step.target;
+  if (!granted(yield* db.rows("CHECK GRANT " + grant)))
+    return yield* fault(
+      step.path,
+      "Cannot check that there is nothing to drop. This statement did not run. Missing grant " +
+        grant,
+    );
+});
+// DROP … IF EXISTS of something that no earlier migration has is never sent, so
+// it cannot remove what someone else created. Refuse it if there is one.
+export const provenAbsent = Effect.fn("Migration.provenAbsent")(function* (
+  step: MigrationSteps[number],
+) {
+  yield* canSeeDrop(step);
+  const db = yield* Database;
+  const column = step.kind === "dropColumn" ? step.column : undefined;
+  const found = yield* db.rows(
+    column === undefined
+      ? "SELECT 1 FROM system.tables WHERE database=currentDatabase() AND name={table:String}"
+      : "SELECT 1 FROM system.columns WHERE database=currentDatabase() AND table={table:String} AND (name={column:String} OR startsWith(name,concat({column:String},'.'))) LIMIT 1",
+    { table: step.target, ...(column !== undefined && { column }) },
+  );
+  if (found.length)
+    return yield* fault(
+      step.path,
+      (column === undefined ? step.target : step.target + "." + column) +
+        " exists, but no migration created it. This statement did not run. Review ownership before applying.",
+    );
 });
 export const createdIdentity = Effect.fn("Migration.createdIdentity")(
   function* (name: string) {
@@ -805,10 +842,17 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
     (yield* liveNames).filter((name) => !names.has(name)),
   );
   for (const step of pending) {
+    if (reviewed.absent.has(step.path)) yield* canSeeDrop(step);
     if (step.kind === "create" || step.kind === "view") {
       if (unmanaged.has(step.target))
         return yield* occupied(step.path, step.target);
       names.add(step.target);
+    } else if (
+      reviewed.absent.has(step.path) &&
+      (step.kind === "dropTable" || step.kind === "dropView")
+    ) {
+      if (unmanaged.has(step.target))
+        return yield* occupied(step.path, step.target);
     } else if (!names.has(step.target))
       return yield* fault(
         step.path,
@@ -832,7 +876,10 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
   const proposed = pending.length
     ? yield* expectedFrom(replay, steps, pending)
     : current;
-  yield* liveDependencies(pending, expected);
+  yield* liveDependencies(
+    pending.filter((s) => !reviewed.absent.has(s.path)),
+    expected,
+  );
   // Each statement checks its table against the identity approved here.
   const identities = new Map<string, string>();
   if (!risky.length) return { token: undefined, identities, proposed };
@@ -889,7 +936,20 @@ export const resolveAttempt = Effect.fn("Migration.resolve")(function* (
   const path = result.failure.path;
   const index = steps.findIndex((s) => s.path === path);
   const step = steps[index]!;
-  const { rewrites } = yield* validateDeployment(steps);
+  const { rewrites, absent } = yield* validateDeployment(steps);
+  if (absent.has(path)) {
+    // It was never sent, so there is nothing to compare.
+    const verified = {
+      attempt,
+      path,
+      digest: step.digest,
+      phase: "verified",
+    } as const;
+    yield* provenAbsent(step);
+    yield* Effect.fromResult(plan(steps, [...events, verified]));
+    yield* journal.append(verified);
+    return { path, attempt };
+  }
   if (
     step.kind === "renameTable" &&
     !attempt.endsWith(":" + (yield* tableIdentity(step.to)))

@@ -2,6 +2,7 @@ import { expect, it } from "@effect/vitest";
 import { classifyMigration } from "@clickbox/core/lexer";
 import { Effect } from "effect";
 import type { MigrationSteps } from "../src/source.ts";
+import { classify } from "../src/model.ts";
 import { validateDeployment, validateReplay } from "../src/validate.ts";
 
 const table = (columns: string, tail = "ENGINE=MergeTree ORDER BY id") =>
@@ -1382,12 +1383,48 @@ it.effect.each<readonly [string, string]>([
     "COMMENT COLUMN supports one unquoted column without options",
   ],
   [
-    "ALTER TABLE t DROP COLUMN IF EXISTS s",
-    "DROP COLUMN supports one unquoted column without options",
+    "ALTER TABLE t DROP COLUMN IF EXISTS s, DROP COLUMN n",
+    "DROP COLUMN supports one unquoted column, and only IF EXISTS as an option",
   ],
   [
     "DROP TABLE t SYNC",
-    "DROP TABLE supports one unqualified table without options",
+    "DROP TABLE supports one unqualified table, and only IF EXISTS as an option",
+  ],
+  [
+    "DROP VIEW IF EXISTS db.v",
+    "DROP VIEW supports one unqualified view, and only IF EXISTS as an option",
+  ],
+  [
+    "RENAME TABLE IF EXISTS t TO u",
+    "RENAME TABLE supports one unqualified table without options",
+  ],
+  [
+    "ALTER TABLE t DROP COLUMN s SETTINGS alter_sync = 0",
+    "alter_sync must be 1 or 2",
+  ],
+  [
+    "ALTER TABLE t DROP COLUMN s SETTINGS alter_sync = 2, mutations_sync = '1'",
+    "mutations_sync must be 1 or 2",
+  ],
+  [
+    "ALTER TABLE t DROP COLUMN s SETTINGS alter_sync = 2, max_threads = 1",
+    "ALTER TABLE supports only alter_sync and mutations_sync in SETTINGS, not max_threads",
+  ],
+  [
+    "ALTER TABLE t DROP COLUMN s SETTINGS `max_threads` = 1",
+    "in SETTINGS, not max_threads",
+  ],
+  [
+    "ALTER TABLE v MODIFY QUERY SELECT id FROM t SETTINGS alter_sync = 2",
+    "SETTINGS is only supported on CREATE TABLE and after ALTER TABLE",
+  ],
+  [
+    "DROP TABLE t SETTINGS alter_sync = 2",
+    "SETTINGS is only supported on CREATE TABLE and after ALTER TABLE",
+  ],
+  [
+    "ALTER TABLE t DROP COLUMN s SETTINGS alter_sync = 2 SETTINGS alter_sync = 2",
+    "SETTINGS is only supported on CREATE TABLE and after ALTER TABLE",
   ],
   [
     "CREATE OR REPLACE TABLE t (id UInt32) ENGINE=Memory",
@@ -1449,4 +1486,198 @@ it.live.each([
         expect(error.message).not.toContain("sentinel");
       }
     }),
+);
+
+// Each history ends in the statement to check. "absent" means that it has
+// nothing to drop.
+it.effect.each<readonly [readonly string[], true | "absent" | string]>([
+  [["DROP TABLE IF EXISTS t"], true],
+  [["DROP TABLE IF EXISTS other"], "absent"],
+  [["DROP TABLE t", "DROP TABLE IF EXISTS t"], "absent"],
+  [["RENAME TABLE t TO u", "DROP TABLE IF EXISTS t"], "absent"],
+  [["RENAME TABLE t TO u", "DROP TABLE IF EXISTS u"], true],
+  [["DROP VIEW IF EXISTS v"], "absent"],
+  [["DROP VIEW IF EXISTS t"], "t is a table. Use DROP TABLE."],
+  [["ALTER TABLE t DROP COLUMN IF EXISTS s"], true],
+  [["ALTER TABLE t DROP COLUMN IF EXISTS s;"], true],
+  [["ALTER TABLE t DROP COLUMN IF EXISTS other"], "absent"],
+  // ClickHouse removes nothing here, and says nothing.
+  [["ALTER TABLE t DROP COLUMN IF EXISTS nested"], "Leave out IF EXISTS"],
+  [
+    [
+      "ALTER TABLE t DROP COLUMN nested",
+      "ALTER TABLE t DROP COLUMN IF EXISTS nested",
+    ],
+    "absent",
+  ],
+  // The name of a group is taken, so nothing is added here.
+  [
+    [
+      "ALTER TABLE t ADD COLUMN `n.x` Array(UInt8)",
+      "ALTER TABLE t ADD COLUMN IF NOT EXISTS n UInt8",
+      "ALTER TABLE t DROP COLUMN IF EXISTS n",
+    ],
+    "Leave out IF EXISTS",
+  ],
+  [
+    [
+      "ALTER TABLE t ADD COLUMN `n.x` Array(UInt8)",
+      "ALTER TABLE t ADD COLUMN n UInt8",
+      "ALTER TABLE t DROP COLUMN n",
+    ],
+    "t.n already exists at this point",
+  ],
+  // What uses n.x does not use a separate column n, but can use a field of one.
+  [
+    [
+      "ALTER TABLE t ADD COLUMN n UInt8",
+      "ALTER TABLE t ADD COLUMN `n.x` Array(UInt8)",
+      "ALTER TABLE t ADD COLUMN a UInt8 DEFAULT length(`n.x`)",
+      "ALTER TABLE t DROP COLUMN IF EXISTS n",
+    ],
+    true,
+  ],
+  [
+    [
+      "ALTER TABLE t ADD COLUMN n Tuple(x UInt8)",
+      "ALTER TABLE t ADD COLUMN a UInt8 DEFAULT n.x",
+      "ALTER TABLE t DROP COLUMN IF EXISTS n",
+    ],
+    "is used by the DEFAULT expression of a",
+  ],
+  // A column goes before the fields of a group with its name.
+  [
+    [
+      "ALTER TABLE t ADD COLUMN n UInt8",
+      "ALTER TABLE t ADD COLUMN `n.x` Array(UInt8)",
+      "ALTER TABLE t DROP COLUMN IF EXISTS n",
+    ],
+    true,
+  ],
+  [
+    [
+      "ALTER TABLE t ADD COLUMN n UInt8",
+      "ALTER TABLE t ADD COLUMN `n.x` Array(UInt8)",
+      "ALTER TABLE t DROP COLUMN n",
+      "ALTER TABLE t DROP COLUMN IF EXISTS n",
+    ],
+    "Leave out IF EXISTS",
+  ],
+  [
+    [
+      "ALTER TABLE t ADD COLUMN a UInt8",
+      "ALTER TABLE t ADD COLUMN `n.x` Array(UInt8) DEFAULT [a]",
+      "ALTER TABLE t DROP COLUMN n",
+      "ALTER TABLE t DROP COLUMN IF EXISTS a",
+    ],
+    true,
+  ],
+  [
+    [
+      "ALTER TABLE t ADD COLUMN `n.x` Array(UInt8)",
+      "ALTER TABLE t DROP COLUMN n",
+      "ALTER TABLE t DROP COLUMN IF EXISTS n",
+    ],
+    "absent",
+  ],
+  [
+    [
+      "ALTER TABLE t DROP COLUMN s",
+      "ALTER TABLE t DROP COLUMN IF EXISTS s SETTINGS alter_sync = 2",
+    ],
+    "absent",
+  ],
+  [["ALTER TABLE t DROP COLUMN IF EXISTS id"], "sorting key"],
+  [["ALTER TABLE other DROP COLUMN IF EXISTS s"], "No table other exists"],
+  [
+    [
+      "CREATE MATERIALIZED VIEW v TO d AS SELECT id FROM t",
+      "DROP VIEW IF EXISTS v",
+    ],
+    true,
+  ],
+  [
+    [
+      "CREATE MATERIALIZED VIEW v TO d AS SELECT id FROM t",
+      "DROP TABLE IF EXISTS v",
+    ],
+    "v is a materialized view. Use DROP VIEW.",
+  ],
+  [
+    [
+      "CREATE MATERIALIZED VIEW v TO d AS SELECT id FROM t",
+      "DROP TABLE IF EXISTS d",
+    ],
+    "Dependent materialized view v must be removed",
+  ],
+])("knows whether there is anything to drop in %j", ([changes, expected]) =>
+  Effect.gen(function* () {
+    const checked = Effect.flatMap(
+      steps([
+        table(", s String, nested Nested(a UInt8)"),
+        "CREATE TABLE d (id UInt32) ENGINE=MergeTree ORDER BY id",
+        ...changes,
+      ]),
+      (all) =>
+        Effect.map(validateReplay(all), (reviewed) => ({
+          absent: reviewed.absent.has(all.at(-1)!.path),
+          ...classify(all.at(-1)!, reviewed),
+        })),
+    );
+    if (expected !== true && expected !== "absent")
+      return void expect(String(yield* Effect.flip(checked))).toContain(
+        expected,
+      );
+    const absent = expected === "absent";
+    expect(yield* checked).toMatchObject({
+      absent,
+      approval: !absent,
+      compatibility: absent ? "additive" : "breaking",
+    });
+  }),
+);
+
+// The settings must not become part of the change.
+it.effect.each<string>([
+  "ADD COLUMN x UInt8",
+  "ADD COLUMN x UInt8 DEFAULT 1",
+  "ADD COLUMN x UInt8 DEFAULT `settings`",
+  "ADD COLUMN x UInt8 AFTER s",
+  "ADD COLUMN x UInt8 FIRST",
+  "ADD COLUMN x String SETTINGS (max_compress_block_size = 1)",
+  "ADD INDEX i s TYPE set(0)",
+  "DROP INDEX IF EXISTS i",
+  "DROP COLUMN s",
+  "RENAME COLUMN s TO x",
+  "MODIFY COLUMN n UInt16",
+  "MODIFY COLUMN n UInt8 DEFAULT 2",
+  "MODIFY COLUMN n REMOVE DEFAULT",
+  "MODIFY COLUMN s CODEC(ZSTD)",
+  "MODIFY COLUMN s REMOVE COMMENT",
+  "COMMENT COLUMN s 'x'",
+  "MODIFY COMMENT 'x'",
+  "MODIFY TTL d + INTERVAL 1 DAY",
+  "REMOVE TTL",
+  "MODIFY COLUMN s TTL d + INTERVAL 1 DAY",
+  "MODIFY SETTING merge_with_ttl_timeout = 1",
+  "RESET SETTING merge_with_ttl_timeout",
+])("accepts how long to wait after %s", (action) =>
+  Effect.gen(function* () {
+    const before = table(
+      ", s String COMMENT 'c', n UInt8 DEFAULT 1, d DateTime, `settings` UInt8",
+      "ENGINE=MergeTree ORDER BY id TTL d + INTERVAL 1 YEAR SETTINGS merge_with_ttl_timeout = 2",
+    );
+    const plain = "ALTER TABLE t " + action;
+    for (const tail of [
+      " SETTINGS alter_sync = 2",
+      " settings mutations_sync=1, alter_sync=2;",
+      " SETTINGS `alter_sync` = 1",
+    ]) {
+      const [created, step] = yield* steps([before, plain + tail]);
+      const [, same] = yield* steps([before, plain]);
+      expect({ ...step, sql: "" }).toEqual({ ...same, sql: "" });
+      yield* validateReplay([created!, step!]);
+      yield* validateDeployment([created!, step!]);
+    }
+  }),
 );

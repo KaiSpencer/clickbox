@@ -1,4 +1,4 @@
-import type { EditorToken } from "@clickbox/core/lexer";
+import { waitSettings, type EditorToken } from "@clickbox/core/lexer";
 import { parseSql, SqlSyntaxError } from "@clickbox/core/parser";
 import * as Effect from "effect/Effect";
 import { definedViews } from "./definition.ts";
@@ -329,7 +329,9 @@ function addedColumn(
   command: { if_not_exists: boolean; first?: boolean; column?: unknown },
 ) {
   const start = command.if_not_exists ? 8 : 5;
-  let end = tokens.length - (tokens.at(-1)?.text === ";" ? 1 : 0);
+  let end =
+    waitSettings(tokens) ??
+    tokens.length - (tokens.at(-1)?.text === ";" ? 1 : 0);
   if (command.first) end--;
   if (command.column) {
     // Step back over AFTER and a name, which can be dotted.
@@ -339,15 +341,30 @@ function addedColumn(
   const mark = (text: string) => ({ ...tokens[0]!, text, word: false });
   return [mark("("), ...tokens.slice(start, end), mark(")")];
 }
+// What a name stands for in ADD COLUMN and DROP COLUMN: the column of that name,
+// or else every field of a Nested column, stored as columns such as n.x.
+function namedColumns(
+  columns: ReadonlyMap<string, ColumnState>,
+  column: string,
+) {
+  const exact = columns.get(column);
+  if (exact && exact.type !== "Nested") return { group: false, all: [column] };
+  return {
+    group: true,
+    all: [...columns.keys()].filter((name) => names(name, column)),
+  };
+}
 const validate = Effect.fn("Migration.validate")(function* (
   steps: MigrationSteps,
   mode: "local" | "live",
 ) {
   const rewrites = new Set<string>();
   const expiring = new Map<string, boolean>();
+  const absent = new Set<string>();
   const views = Object.assign(new Map<string, ViewEdges>(), {
     rewrites,
     expiring,
+    absent,
   });
   const activeViews = new Map<string, ViewFacts & Wildcard>();
   const tables = new Map<
@@ -402,8 +419,34 @@ const validate = Effect.fn("Migration.validate")(function* (
       external = outside(ast);
       const table = tables.get(step.target);
       if (step.kind === "dropView") {
-        activeViews.delete(step.target);
+        if (step.ifExists && tables.has(step.target))
+          return step.target + " is a table. Use DROP TABLE.";
+        if (!activeViews.delete(step.target) && step.ifExists)
+          absent.add(step.path);
         return true;
+      }
+      // ClickHouse would drop the view.
+      if (step.kind === "dropTable" && activeViews.has(step.target))
+        return step.target + " is a materialized view. Use DROP VIEW.";
+      if (step.kind === "dropTable" && step.ifExists && !table) {
+        absent.add(step.path);
+        return true;
+      }
+      if (step.kind === "dropColumn" && step.ifExists) {
+        if (!table) return "No table " + step.target + " exists at this point.";
+        const { group, all } = namedColumns(table.columns, step.column);
+        if (!all.length) {
+          absent.add(step.path);
+          return true;
+        }
+        if (group)
+          return (
+            "ClickHouse ignores DROP COLUMN IF EXISTS for a Nested column, such as " +
+            step.target +
+            "." +
+            step.column +
+            ". Leave out IF EXISTS."
+          );
       }
       if (step.kind === "create") {
         const refused = refusedTable(ast);
@@ -440,7 +483,7 @@ const validate = Effect.fn("Migration.validate")(function* (
         );
         if (typeof types === "string") return types;
         for (const name of types.keys())
-          if (table?.columns.has(name))
+          if (table && namedColumns(table.columns, name).all.length)
             return (
               command.if_not_exists ||
               "Column " +
@@ -599,7 +642,13 @@ const validate = Effect.fn("Migration.validate")(function* (
           return true;
         }
         const column = step.target + "." + step.column;
-        if ([...(table?.keys ?? [])].some((key) => names(key, step.column)))
+        // With a column n, another column can be called n.x and is not part of it.
+        const alone =
+          !!table && !namedColumns(table.columns, step.column).group;
+        const includes = (name: string) =>
+          names(name, step.column) &&
+          (name === step.column || !alone || !table.columns.has(name));
+        if ([...(table?.keys ?? [])].some(includes))
           return (
             "Column " +
             column +
@@ -618,7 +667,7 @@ const validate = Effect.fn("Migration.validate")(function* (
               (widens && !use.plain) ||
               (step.kind === "renameColumn" && use.projection)) &&
             ((step.kind === "renameColumn" && use.star) ||
-              [...use.columns].some((c) => names(c, step.column))),
+              [...use.columns].some(includes)),
         );
         if (used)
           return (
@@ -664,7 +713,9 @@ const validate = Effect.fn("Migration.validate")(function* (
             return true;
           }
           const tokens = yield* editorTokens(step.sql);
-          const valueTokens = tokens.slice(8).filter((t) => t.text !== ";");
+          const valueTokens = tokens
+            .slice(8, waitSettings(tokens))
+            .filter((t) => t.text !== ";");
           let value = previous.value;
           if (tokens[7]?.text.toUpperCase() === "DEFAULT") {
             if (!literal(step.dataType, valueTokens))
@@ -712,9 +763,14 @@ const validate = Effect.fn("Migration.validate")(function* (
             ...(owner && { owner: renamed(owner) }),
             columns: new Set([...use.columns].map(renamed)),
           }));
-        } else
-          table.uses = table.uses.filter((use) => use.owner !== step.column);
-        table.columns.delete(step.column);
+          table.columns.delete(column);
+          return true;
+        }
+        const gone = new Set(namedColumns(table.columns, step.column).all);
+        table.uses = table.uses.filter(
+          ({ owner }) => owner === undefined || !gone.has(owner),
+        );
+        for (const name of gone) table.columns.delete(name);
         return true;
       }
       const refused = refusedView(ast);

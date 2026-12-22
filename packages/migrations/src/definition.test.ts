@@ -339,6 +339,7 @@ it.effect("compares state versions exactly where a migration names one", () =>
     for (const [columns, addition] of [
       ["n Nested(k UInt8)", "`n.k` Array(AggregateFunction(2, uniq, UInt64))"],
       ["x UInt8", "x UInt8 DEFAULT `plus`(1, 2)"],
+      ["`n.k` Array(UInt8)", "n AggregateFunction(2, uniq, UInt64)"],
     ]) {
       const added = [
         {
