@@ -23,6 +23,50 @@ Joins, windows, CTEs, unions and parametric aggregates are all described by the 
 
 Clickbox rejects direct calls to user-defined functions, selected sensitive built-ins, dynamic table names and external table functions. Local generators such as `numbers` are allowed.
 
+## Optional filters
+
+A list page or dashboard often has filters that a user can leave empty. Give each one a `Nullable` parameter and let the condition pass when the value is `null`. For a list of values, let an empty array pass.
+
+```sql
+SELECT id, name, created_at
+FROM events
+WHERE workspace_id = {workspaceId:UInt64}
+  AND ({name:Nullable(String)} IS NULL OR name = {name:Nullable(String)})
+  AND ({from:Nullable(DateTime)} IS NULL OR created_at >= {from:Nullable(DateTime)})
+  AND (empty({ids:Array(UInt64)}) OR id IN {ids:Array(UInt64)})
+ORDER BY id
+```
+
+```ts
+const rows = await listEvents.run(client, {
+  workspaceId: 42n,
+  name: "failed",
+  from: null, // no filter
+  ids: [], // no filter
+});
+```
+
+ClickHouse puts the values in before it plans the query. A filter with a value selects the same data through the sorting key, partitions and skipping indexes as a fixed condition would. A filter without one is left out of the plan.
+
+> [!WARNING]
+> Don't wrap the filter in `coalesce`, `ifNull` or `if`. ClickHouse can then no longer use the sorting key for that column and reads more rows. For example, avoid `name = coalesce({name:Nullable(String)}, name)`.
+
+Pass every parameter, even when it is `null`. A missing one is a type error, and fails with `InvalidParameter` at runtime, so a forgotten filter can't silently return more rows.
+
+### Filter for missing values
+
+`null` means "no filter", so it can't also mean "rows where the column is `NULL`". Add a separate `Bool` parameter for that. Here `country` is a `Nullable(String)` column.
+
+```sql
+SELECT id, country
+FROM events
+WHERE ({country:Nullable(String)} IS NULL OR country = {country:Nullable(String)})
+  AND (NOT {countryMissing:Bool} OR country IS NULL)
+ORDER BY id
+```
+
+Set `countryMissing` to `true` and `country` to `null` to get only the rows without a country.
+
 ## What analysis does not prove
 
 The engine describes each query with sample parameter values. It does not validate every possible input, run the query against your data or guarantee the same answer on a different server. Check against the server version, database and settings you deploy to in CI.
