@@ -169,7 +169,7 @@ describe("checkDestination", () => {
     "SummingMergeTree ORDER BY (day, country)",
     "SummingMergeTree ORDER BY (day, country) TTL day + INTERVAL 1 YEAR",
     "SummingMergeTree ORDER BY (day DESC, country) SETTINGS allow_experimental_reverse_key = 1",
-    "SummingMergeTree PARTITION BY (toYear(day), toQuarter(day)) ORDER BY (day, country) TTL if(country = 'de', toDate('2100-01-01'), day + INTERVAL 1 YEAR)",
+    "SummingMergeTree PARTITION BY (toYear(day), toQuarter(day)) ORDER BY (day, country) TTL if(day > '2020-01-01', toDate('2100-01-01'), day + INTERVAL 1 YEAR)",
     "SummingMergeTree PARTITION BY toStartOfInterval(day, INTERVAL 1 MONTH) ORDER BY (day, country, cityHash64(country) % 8)",
     "SummingMergeTree ORDER BY (day, country) TTL day + INTERVAL 1 YEAR SETTINGS ttl_only_drop_parts = 0",
     "SummingMergeTree ORDER BY (day, country) TTL toDateTime(day) + toIntervalMonth(3) DELETE WHERE country != 'de'",
@@ -240,13 +240,23 @@ describe("checkDestination", () => {
     ],
     [
       columns,
+      "MergeTree ORDER BY day TTL day + INTERVAL 1 DAY GROUP BY day SET total = sum(total)",
+      /TTL that changes values/,
+    ],
+    [
+      columns,
+      "SummingMergeTree PARTITION BY day = '12-22' ORDER BY (day, country)",
+      /keep rows of one group apart/,
+    ],
+    [
+      columns,
       "SummingMergeTree ORDER BY (day, country, extra.null)",
       /does not merge extra. Remove it/,
     ],
     [
       columns,
       "SummingMergeTree ORDER BY (day, country) TTL day + INTERVAL 1 DAY GROUP BY day",
-      /TTL that can treat rows/,
+      /TTL that changes values/,
     ],
   ] as const)("refuses %o in %s", ([types, storage, message]) =>
     Effect.gen(function* () {
@@ -317,7 +327,7 @@ describe("checkDestination", () => {
             ),
           }),
         ),
-      ).toMatch(/Use a TTL for whole rows/);
+      ).toMatch(/Use a TTL that deletes whole rows/);
     }),
   );
   it.effect.each([
@@ -580,9 +590,18 @@ describe("checkStored", () => {
       "parsed",
       "cast_",
       "number",
+      "implicit",
+      "stamped",
+      "many",
     ].map((name): [string, string] => [
       name,
-      name === "day" ? "Date" : name === "label" ? "String" : "UInt32",
+      {
+        day: "Date",
+        label: "String",
+        implicit: "DateTime",
+        stamped: "DateTime",
+        many: "Array(DateTime)",
+      }[name] ?? "UInt32",
     ]),
     sql: `CREATE TABLE events (day Date, fixed UInt32 DEFAULT 7,
       sum_ UInt32 ALIAS toUInt32(fixed) + 1, chain UInt32 MATERIALIZED sum_ * 2,
@@ -590,7 +609,9 @@ describe("checkStored", () => {
       dict UInt32 DEFAULT dictGet('d', 'v', 1), deep UInt32 ALIAS noisy + 1,
       label String, parsed UInt32 ALIAS toYear(toDateTime(label)),
       cast_ UInt32 ALIAS toYear(CAST(lower(label), 'DateTime')),
-      number UInt32 ALIAS CAST(label, 'UInt32') + toYear(toDate('2025-01-01')))
+      number UInt32 ALIAS CAST(label, 'UInt32') + 1,
+      implicit DateTime ALIAS label, stamped DateTime ALIAS CAST(label, 'Timestamp'),
+      many Array(DateTime) ALIAS CAST([label], 'Array(DateTime)'))
       ENGINE = MergeTree ORDER BY day`,
   };
   const use = (column: string, original: string[] = []) =>
@@ -608,6 +629,9 @@ describe("checkStored", () => {
     ["deep", /ALIAS column/],
     ["parsed", /ALIAS column/],
     ["cast_", /ALIAS column/],
+    ["implicit", /ALIAS column/],
+    ["stamped", /ALIAS column/],
+    ["many", /ALIAS column/],
   ] as const)("refuses %s", ([column, message]) =>
     Effect.gen(function* () {
       expect(yield* reason(use(column))).toMatch(message);
