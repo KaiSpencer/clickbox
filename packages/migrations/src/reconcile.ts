@@ -562,6 +562,22 @@ export const rebase = Effect.fn("Migration.rebase")(function* (
     );
   }
   const jobs = yield* jobsRequiring(root, name);
+  // This target passed that gate already. A new one could never reach it.
+  const earlier = rest.find((s) => s.requires && jobs.includes(s.requires));
+  if (earlier)
+    return yield* fault(
+      name,
+      directory(earlier) +
+        " waited for backfill " +
+        earlier.requires +
+        ", which now requires this migration. A rebase would put it after " +
+        directory(earlier) +
+        ", so a new database could never run either. Nothing was changed. Set requires in backfills/" +
+        earlier.requires +
+        "/backfill.json back to a migration before " +
+        directory(earlier) +
+        ".",
+    );
   const [{ requires } = {}] = unpublished;
   if (requires) yield* checkJobTables(root, requires, rest);
   // The gates of applied migrations opened before they ran. A migration that

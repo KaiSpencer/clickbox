@@ -32,6 +32,8 @@ Two more commands produce forward corrections.
 
 A migration with its own `requires.json` keeps it. If the job is not verified, the preview shows it under `waiting`. `migrate apply` always checks the job again at the new position. The preview also lists `jobs` whose `backfill.json` names the migration. Set `requires` in those files to the new directory name after the rebase. Until then, the jobs refuse to run. If the applied migrations no longer have a table that the job uses, `rebase` stops, because the migration could never run.
 
+`rebase` also stops if a job names your migration in `requires` and an applied migration already waited for that job. Your migration would come after the one that waited, so a new database could never run either. Set `requires` back to an earlier migration.
+
 ### Rebase while other migrations are pending
 
 `rebase` moves a migration to the end, so it needs every other migration to be applied. If some are pending and yours comes before a migration that is already applied, `rebase` stops and changes nothing. `migrate plan`, `migrate apply` and the `backfill` commands do not work either until the order is fixed.

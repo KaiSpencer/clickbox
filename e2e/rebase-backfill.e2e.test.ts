@@ -441,6 +441,38 @@ serverTests("Rebase and backfills", (it) => {
     }),
   );
 
+  it.effect("refuses an order that a new database could never run", () =>
+    Effect.gen(function* () {
+      const p = yield* project;
+      const waited = yield* p.waiting;
+      yield* p.run;
+      const plan = yield* p.exec(["migrate", "plan"]);
+      yield* p.exec(["migrate", "apply"]);
+      const late = yield* p.early(
+        "late",
+        "ALTER TABLE events MODIFY COMMENT 'late'",
+      );
+      yield* p.file("schema/events.sql", events("", " COMMENT 'late'"));
+      yield* p.job(late);
+      yield* p.exec(
+        ["migrate", "rebase", late],
+        new RegExp(
+          `${waited} waited for backfill copy, which now requires this migration.* Nothing was changed`,
+        ),
+      );
+      yield* p.job();
+      // A token from migrate plan never approves a rebase.
+      expect(plan.token).toMatch(/^[0-9a-f]{20}$/);
+      yield* p.exec(
+        ["migrate", "rebase", late, "--confirm", plan.token],
+        /Stale approval/,
+      );
+      yield* p.rebase(late);
+      yield* p.exec(["migrate", "apply"]);
+      yield* p.clean;
+    }),
+  );
+
   it.effect("reports jobs that name the migration, and refuses a cycle", () =>
     Effect.gen(function* () {
       const p = yield* project;
