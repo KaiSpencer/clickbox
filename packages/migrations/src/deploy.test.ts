@@ -1,7 +1,8 @@
 import { parseSql } from "@clickbox/core/parser";
 import { expect, it } from "@effect/vitest";
-import { Effect } from "effect";
-import { additionBreaks, reads } from "./deploy.ts";
+import { Database } from "@clickbox/core";
+import { Effect, Layer } from "effect";
+import { additionBreaks, liveDependencies, reads } from "./deploy.ts";
 
 // Definitions as system.tables renders them. Each row lists the object's
 // own database, then the app.<table> names it reads and one it does not.
@@ -264,5 +265,98 @@ it.effect("does not rely on JavaScript patterns for other alphabets", () =>
     );
     expect(reads(ast, "x", "app😀", "events")).toBe(true);
     expect(reads(ast, "x", "app12", "events")).toBe(false);
+  }),
+);
+
+const step = (kind: "dropColumn" | "addColumn" | "modifyQuery", sql: string) =>
+  ({ kind, target: "t", column: "n", path: "m", digest: "", sql }) as never;
+const drop = step("dropColumn", "ALTER TABLE t DROP COLUMN n");
+const reader = (engine: string, sql: string) => ({
+  db: "other",
+  local: "app",
+  name: "o",
+  engine,
+  sql,
+  uuid: "",
+  sources: [["app", "t"]],
+});
+// Gives an empty definition for the first reads of one kind of object.
+const creating = (
+  engine: "MaterializedView" | "View",
+  hidden: number,
+  sql: string,
+) => {
+  let reads = 0;
+  return Layer.succeed(Database)({
+    rows: (query: string) =>
+      Effect.sync(() =>
+        query.includes(engine === "View" ? "'Buffer'" : "'MaterializedView'")
+          ? [reader(engine, reads++ < hidden ? "" : sql)]
+          : [],
+      ),
+    command: () => Effect.die("Unexpected write"),
+    append: () => Effect.die("Unexpected write"),
+  });
+};
+const materialized = "CREATE MATERIALIZED VIEW other.o TO other.d AS SELECT id";
+it.live.each<
+  readonly [
+    string,
+    never,
+    "MaterializedView" | "View",
+    number,
+    string,
+    string | undefined,
+  ]
+>([
+  [
+    "a view that is being created",
+    drop,
+    "MaterializedView",
+    2,
+    materialized + " FROM other.s",
+    undefined,
+  ],
+  [
+    "a view that is being created and reads the table",
+    drop,
+    "MaterializedView",
+    2,
+    materialized + " FROM app.t",
+    "Live dependency from other.o reads t",
+  ],
+  [
+    "an ordinary view that is being created and reads the table",
+    drop,
+    "View",
+    2,
+    "CREATE VIEW other.o AS SELECT n FROM app.t",
+    "Live dependency from other.o reads t",
+  ],
+  ["a hidden view", drop, "MaterializedView", 99, "", "grant SHOW on it"],
+  ["a hidden ordinary view", drop, "View", 99, "", "other.o: Cannot read"],
+  [
+    "a hidden view when a column is added",
+    step("addColumn", "ALTER TABLE t ADD COLUMN n UInt8"),
+    "MaterializedView",
+    99,
+    "",
+    "other.o: Cannot read",
+  ],
+  [
+    "a hidden view when a query changes",
+    step("modifyQuery", "ALTER TABLE t MODIFY QUERY SELECT 1"),
+    "MaterializedView",
+    99,
+    "",
+    "other.o: Cannot read",
+  ],
+])("live dependencies with %s", ([, change, engine, hidden, sql, reason]) =>
+  Effect.gen(function* () {
+    const checked = liveDependencies([change], []).pipe(
+      Effect.provide(creating(engine, hidden, sql)),
+    );
+    if (!reason) return yield* checked;
+    expect(String(yield* Effect.flip(checked))).toContain(reason);
   }),
 );
