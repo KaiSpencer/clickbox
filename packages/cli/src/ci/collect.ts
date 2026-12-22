@@ -86,7 +86,19 @@ const inspectSide = Effect.fn("CI.side")(function* (
     const result = yield* contract(sql).pipe(Effect.provideContext(engine));
     if (result.error?.code === "CB3002")
       failures.set(file, result.error.message);
-    else contracts.set(file, result);
+    // Callers pass parameters by name, so their order means nothing.
+    else
+      contracts.set(
+        file,
+        result.error
+          ? result
+          : {
+              ...result,
+              params: result.params.toSorted((a, b) =>
+                a.name < b.name ? -1 : 1,
+              ),
+            },
+      );
   }
   return { ...state, contracts, failures };
 });
@@ -154,6 +166,7 @@ function covers(
   view: { source: string; destination: string },
   // Steps from when the job can have finished until the view exists.
   since: MigrationSteps,
+  rows: ReturnType<typeof withRows> | undefined,
 ) {
   const tables = [job.source, job.destination];
   return (
@@ -161,6 +174,8 @@ function covers(
     job.destination === view.destination &&
     !since.some(
       (s) =>
+        // The job is too early for these rows, and the view too late.
+        rows?.get(s.path)?.arrived.has(job.source) ||
         ((s.kind === "create" || s.kind === "dropTable") &&
           tables.includes(s.target)) ||
         (s.kind === "renameTable" &&
@@ -172,8 +187,8 @@ function covers(
 const summarize = ([first, ...rest]: readonly (readonly [string, string])[]) =>
   first!.join(": ") + (rest.length ? " and " + rest.length + " more" : "");
 
-// The tables that can hold rows before each pending statement runs. `tables`
-// already reflects the applied ones, which only tell which views exist.
+// The tables that can hold rows before each pending statement runs, and those
+// that get rows while it does or from a job it waits for. `tables` already reflects the applied ones, which only tell which views exist.
 function withRows(
   tables: Iterable<string>,
   steps: MigrationSteps,
@@ -185,7 +200,7 @@ function withRows(
   const filled = new Set(tables);
   const active = new Map<string, ViewEdges>();
   // Views pass inserted rows on, also to other views.
-  const fill = (table: string, seen = new Set<string>()) => {
+  const fill = (table: string, seen: Set<string>) => {
     if (seen.has(table)) return;
     seen.add(table);
     filled.add(table);
@@ -194,17 +209,19 @@ function withRows(
   };
   return new Map(
     steps.map((step) => {
+      const arrived = new Set<string>();
       const job = finished.get(step);
-      if (job && filled.has(job.source)) fill(job.destination);
+      if (job && filled.has(job.source)) fill(job.destination, arrived);
       const before = new Set(filled);
       const view = views.get(step.path);
       if (view) {
         active.set(step.target, view);
         // Its schedule can run at any time.
-        if (view.refresh && pending.has(step)) fill(view.destination);
+        if (view.refresh && pending.has(step)) fill(view.destination, arrived);
       }
       if (step.kind === "dropView") active.delete(step.target);
-      if (step.kind === "insert" && pending.has(step)) fill(step.target);
+      if (step.kind === "insert" && pending.has(step))
+        fill(step.target, arrived);
       if (
         (step.kind === "create" || step.kind === "dropTable") &&
         pending.has(step)
@@ -222,7 +239,7 @@ function withRows(
         if (pending.has(step) && filled.delete(step.target))
           filled.add(step.to);
       }
-      return [step.path, before];
+      return [step.path, { before, arrived }];
     }),
   );
 }
@@ -521,7 +538,7 @@ export const collect = Effect.fn("CI.collect")(function* (
         projectId(target.migrations).pipe(
           Effect.flatMap((id) =>
             id
-              ? checkJob(target.migrations, name, steps)
+              ? checkJob(target.migrations, name, steps, after?.tables)
               : Effect.fail(new Error("The project has no ID.")),
           ),
         ),
@@ -594,13 +611,17 @@ export const collect = Effect.fn("CI.collect")(function* (
             warnings.join(" ") || "Deploying this needs explicit approval.",
         });
       // A table that this branch creates has no older rows.
-      if (backfill && (filled?.get(step.path)?.has(backfill.source) ?? true)) {
+      if (
+        backfill &&
+        (filled?.get(step.path)?.before.has(backfill.source) ?? true)
+      ) {
         const { source, destination } = backfill;
         const job = jobs.find((j) =>
           covers(
             j,
             backfill,
             steps.slice(finishes(j.name), steps.indexOf(step)),
+            filled,
           ),
         );
         const effect =

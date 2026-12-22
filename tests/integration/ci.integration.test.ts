@@ -584,11 +584,18 @@ it.live("compares queries outside the project and queries that moved", () =>
           { include: ["queries/**/*.sql", "../shared/**/*.sql"] },
         ),
         "../shared/read.sql": "SELECT id AS value FROM events",
+        "queries/params.sql":
+          "SELECT id FROM events WHERE size > {min:UInt32} AND id = {key:UInt32}",
         "queries/a.sql": "SELECT missing FROM events",
       },
       "app",
     );
-    yield* commit({ "../shared/read.sql": "SELECT note AS value FROM events" });
+    yield* commit({
+      "../shared/read.sql": "SELECT note AS value FROM events",
+      // The same parameters in another order.
+      "queries/params.sql":
+        "SELECT id FROM events WHERE id = {key:UInt32} AND size > {min:UInt32}",
+    });
     yield* git("mv", "app/queries/a.sql", "app/queries/b.sql");
     const result = yield* report(1);
     expect(result.problems).toMatchObject([
@@ -596,7 +603,7 @@ it.live("compares queries outside the project and queries that moved", () =>
     ]);
     expect(kinds(result.reviews)).toEqual([["contract", "../shared/read.sql"]]);
     expect(result.queries).toEqual({
-      checked: 2,
+      checked: 3,
       added: 0,
       removed: 0,
       changed: 1,
@@ -636,14 +643,11 @@ it.live("knows when a backfill job runs and which tables it fills", () =>
     const replace = `DROP TABLE totals;
 ${totals}
 ${view("fresh", "totals", count)}`;
-    const { commit, report } = yield* repository();
+    const { commit, report } = yield* repository({ [first]: events });
     const history = job("history", "events");
     yield* commit({
-      "migrations/20260102000000_change/migration.sql": view(
-        "daily",
-        "totals",
-        count,
-      ),
+      "migrations/20260102000000_change/migration.sql":
+        totals + "\n" + view("daily", "totals", count),
       ...history,
       [next + "requires.json"]: '{"backfill":"history"}',
       [next + "migration.sql"]: `${totals.replace("totals", "archive")}
@@ -661,8 +665,25 @@ ${view("archiver", "archive", "SELECT day, n FROM totals")}`,
     const replaced = yield* report(1, "--fail-on", "backfill");
     expect(replaced.problems).toEqual([]);
     expect(kinds(replaced.reviews)).toContainEqual(["backfill", "fresh"]);
-    // Nothing can run a job with empty batches.
+    // It is too early for a row that arrives before the view.
+    yield* commit({
+      "migrations/20260102000000_change/migration.sql": totals,
+      [next + "migration.sql"]:
+        "INSERT INTO events VALUES (1, '2026-01-01', 1, 'a');\n" +
+        view("late", "totals", count),
+    });
+    const late = yield* report(1, "--fail-on", "backfill");
+    expect(late.problems).toEqual([]);
+    expect(kinds(late.reviews)).toEqual([["backfill", "late"]]);
+    // This query cannot run in parallel.
     const file = "backfills/history/backfill.json";
+    yield* commit({
+      [file]: history[file]!.replace("{", '{"concurrency":2,'),
+    });
+    expect((yield* report(1)).problems).toMatchObject([
+      { kind: "migration", details: [expect.stringContaining("Parallel")] },
+    ]);
+    // Nothing can run a job with empty batches.
     yield* commit({
       [file]: history[file]!.replace('"batchSize":5', '"batchSize":0'),
     });

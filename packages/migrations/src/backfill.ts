@@ -398,9 +398,18 @@ export const checkJob = Effect.fn("Backfill.check")(function* (
       return yield* fault(table, "Backfills require managed tables.");
   yield* refuseReplaced(name, job.spec, replacedBy(before));
   if ("ast" in job) {
-    if (tables && !waiting) yield* planDefinition(job, tables);
-    // Later steps can remove what the job reads, so this schema cannot tell.
-    // Any supported partition key shows whether the range itself is valid.
+    const changed = steps
+      .slice(before.length)
+      .some(
+        (s) =>
+          s.kind !== "insert" &&
+          [s.target, s.kind === "renameTable" ? s.to : s.target].some(
+            (table) => table === source || table === destination,
+          ),
+      );
+    if (tables && !changed) yield* planDefinition(job, tables);
+    // The job runs on tables that a later step changes, so this schema cannot
+    // tell. Any supported partition key shows whether the range is valid.
     else
       yield* Effect.try({
         try: () =>
