@@ -56,10 +56,10 @@ const count = (server: 0 | 1, table: string) =>
     }
   });
 // Creates the database on one server. Every name has its own path in Keeper.
-const replica = (server: 0 | 1, name: string) =>
+const replica = (server: 0 | 1, name: string, shard = 1) =>
   send(
     server,
-    `CREATE DATABASE ${name} ENGINE = Replicated('/clickbox/${name}', '1', '{replica}')`,
+    `CREATE DATABASE ${name} ENGINE = Replicated('/clickbox/${name}', '${shard}', '{replica}')`,
   );
 
 const ranges = {
@@ -219,7 +219,8 @@ it.effect("refuses a history that is split when the target is not", () =>
     const { migrations, dir, fs } = yield* project;
     yield* send(0, "CREATE DATABASE local ENGINE = Atomic");
     yield* replica(0, "ops");
-    yield* replica(1, "ops");
+    // Rows are split between shards too.
+    yield* replica(1, "ops", 2);
     yield* fs.writeFileString(
       join(dir, "clickbox.config.ts"),
       'export default { journal: "ops.migrations" };\n',
