@@ -55,7 +55,7 @@ async function stop(child: ChildProcess) {
 }
 async function removeProject(root: string) {
   const name = containerName(root);
-  await docker("rm", "-f", name).catch(() => {});
+  await docker("rm", "-f", "-v", name).catch(() => {});
   const volumes = await docker(
     "volume",
     "ls",
@@ -69,13 +69,15 @@ async function removeProject(root: string) {
   for (const suffix of ["", "-journal"])
     await rm(lockPath(root) + suffix, { force: true });
 }
-// A run that was killed removes nothing, so the next one does it. The name of
-// each project holds the process that made it.
-const prefix = "clickbox-dev-";
+// Only these tests use this directory. The name of each project in it starts
+// with the process that made it.
+const projects = join(tmpdir(), "clickbox-e2e-dev-projects");
+// A run that was killed removes nothing, so the next one does it.
 async function removeAbandoned() {
-  const directory = await realpath(tmpdir());
+  await mkdir(projects, { recursive: true });
+  const directory = await realpath(projects);
   for (const name of await readdir(directory)) {
-    const [, pid] = /^clickbox-dev-(\d+)-/.exec(name) ?? [];
+    const [, pid] = /^(\d+)-\w{6}$/.exec(name) ?? [];
     // Another run can remove the same project at the same time.
     if (pid && !isAlive(Number(pid)))
       await removeProject(join(directory, name)).catch(() => {});
@@ -106,9 +108,7 @@ afterAll(async () => {
 export async function createProject(
   schema: Record<string, string> = { events },
 ) {
-  const root = await realpath(
-    await mkdtemp(join(tmpdir(), prefix + process.pid + "-")),
-  );
+  const root = await realpath(await mkdtemp(join(projects, process.pid + "-")));
   roots.push(root);
   await mkdir(join(root, "schema"));
   for (const [name, sql] of Object.entries(schema))

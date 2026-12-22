@@ -635,6 +635,11 @@ it.live(
           "This INSERT is into users, but the file is named after events.",
           "INSERT INTO users VALUES (1)",
         ],
+        [
+          "events.sql",
+          "This INSERT is into `dev.events`, but",
+          "INSERT INTO `dev.events` VALUES (1)",
+        ],
       ] as const) {
         const { seeds } = yield* seeded({ [name]: source });
         const { server, writes } = yield* devServer("/project", old, () => {});

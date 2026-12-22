@@ -39,6 +39,8 @@ export function seedKey(migrations: string) {
   }
 }
 
+const quoted = (name: string) => (/^\w+$/.test(name) ? name : "`" + name + "`");
+
 /** Read this before anything is deleted, so that a mistake costs nothing. */
 export const readSeeds = Effect.fn("Dev.seeds")(function* (
   migrations: string,
@@ -77,11 +79,12 @@ export const readSeeds = Effect.fn("Dev.seeds")(function* (
       if (
         "sql" in insert &&
         insert.target &&
-        ![table, database + "." + table].includes(insert.target)
+        (insert.target.at(-1) !== table ||
+          insert.target.slice(0, -1).some((name) => name !== database))
       )
         return yield* fault(
           shown,
-          `This INSERT is into ${insert.target}, but the file is named after ${table}. Give the file the name of the table that it fills.`,
+          `This INSERT is into ${insert.target.map(quoted).join(".")}, but the file is named after ${table}. Give the file the name of the table that it fills.`,
         );
     seeds.push({ path: shown, table, inserts: requests });
   }

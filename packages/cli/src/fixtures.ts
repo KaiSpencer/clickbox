@@ -41,8 +41,11 @@ export type Insert =
       readonly sql: string;
       /** Settings for this request only. */
       readonly settings?: Record<string, string>;
-      /** The table that a whole INSERT names, if that is plain to see. */
-      readonly target?: string;
+      /**
+       * The table that a whole INSERT names, after its database if it has one.
+       * Nothing if that is not plain to see.
+       */
+      readonly target?: readonly string[];
       /** Only for a query that Clickbox splits. */
       readonly batch?: { readonly offset: number; readonly size: number };
     };
@@ -70,8 +73,11 @@ function insertHead(tokens: readonly string[]) {
     if (tokens[++i] !== ".") break;
     i++;
   }
-  // The columns, unless this is a query.
-  if (tokens[i] === "(" && !/^(SELECT|WITH|\()$/i.test(tokens[i + 1] ?? "")) {
+  // The columns, unless this is a query. A column can be called select.
+  const query =
+    /^(SELECT|WITH|\()$/i.test(tokens[i + 1] ?? "") &&
+    !/^[,)]$/.test(tokens[i + 2] ?? "");
+  if (tokens[i] === "(" && !query) {
     let depth = 0;
     do {
       if (tokens[i] === "(") depth++;
@@ -80,19 +86,19 @@ function insertHead(tokens: readonly string[]) {
   }
   const next = upper(tokens[i]);
   // Otherwise a word such as FUNCTION was not the name.
-  if (!["VALUES", "FORMAT", "SETTINGS", "SELECT", "WITH", "("].includes(next))
-    return {};
+  if (!/^(VALUES|FORMAT|SETTINGS|SELECT|WITH|FROM|\()$/.test(next)) return {};
   if (next === "SETTINGS")
     while (
       i < tokens.length &&
-      !["VALUES", "FORMAT", "SELECT", "WITH", "("].includes(upper(tokens[i]))
+      !/^(VALUES|FORMAT|SELECT|WITH|\()$/.test(upper(tokens[i]))
     )
       i++;
-  return {
-    target: names.join("."),
-    // A query can read files of its own, and those may have headers.
-    settings: upper(tokens[i]) === "FORMAT" ? everyRow : undefined,
-  };
+  // Rows follow FORMAT, or a query reads them with input(). Any other query can
+  // read files of its own, and those may have headers.
+  const inline =
+    upper(tokens[i]) === "FORMAT" ||
+    tokens.some((t, at) => at >= i && t === "input" && tokens[at + 1] === "(");
+  return { target: names, settings: inline ? everyRow : undefined };
 }
 
 const once = (insert: Insert): Insert[] => [insert];

@@ -51,12 +51,15 @@ it.effect("runs a whole INSERT as it is, even after comments", () =>
 it.effect("reads the table that an INSERT names, if that is plain", () =>
   Effect.gen(function* () {
     for (const [source, target] of [
-      ["INSERT INTO events VALUES (1)", "events"],
-      ["insert into table `events` (id, `a)`) values (1)", "events"],
-      ['INSERT INTO "dev".events SELECT 1', "dev.events"],
-      ["INSERT events FORMAT CSV\n1", "events"],
-      ["INSERT INTO events (SELECT 1)", "events"],
-      ["INSERT INTO events (* EXCEPT(b)) SETTINGS a = 1 SELECT 1", "events"],
+      ["INSERT INTO events VALUES (1)", ["events"]],
+      ["insert into table `events` (id, `a)`) values (1)", ["events"]],
+      ['INSERT INTO "dev".events SELECT 1', ["dev", "events"]],
+      ["INSERT events FORMAT CSV\n1", ["events"]],
+      ["INSERT INTO events (SELECT 1)", ["events"]],
+      ["INSERT INTO events (* EXCEPT(b)) SETTINGS a = 1 SELECT 1", ["events"]],
+      ["INSERT INTO `dev.events` VALUES (1)", ["dev.events"]],
+      ["INSERT INTO events (select, b) VALUES (1, 2)", ["events"]],
+      ["INSERT INTO events FROM INFILE 'a.csv' FORMAT CSV", ["events"]],
       ["INSERT INTO table VALUES (1)", undefined],
       ["INSERT INTO FUNCTION file('a.csv') SELECT 1", undefined],
       ["INSERT INTO TABLE FUNCTION null('a Int8') VALUES (1)", undefined],
@@ -65,7 +68,9 @@ it.effect("reads the table that an INSERT names, if that is plain", () =>
       ["INSERT INTO", undefined],
     ] as const) {
       const [insert] = yield* from(source);
-      expect(insert && "sql" in insert && insert.target, source).toBe(target);
+      expect(insert && "sql" in insert && insert.target, source).toEqual(
+        target,
+      );
     }
   }),
 );
@@ -78,6 +83,8 @@ it.effect("looks for no header in the rows of an INSERT", () =>
     });
     for (const source of [
       "INSERT INTO events FORMAT CSV\nv\nhello",
+      "INSERT INTO events (select) FORMAT CSV\nselect\nhello",
+      "INSERT INTO events SELECT v FROM input('v String') FORMAT CSV\nv",
       "INSERT INTO events (v) SETTINGS async_insert = 0 FORMAT TSV\nv\n'",
     ])
       expect(yield* settings(source), source).toMatchObject({
