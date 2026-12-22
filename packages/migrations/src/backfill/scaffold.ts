@@ -829,8 +829,10 @@ export function render(
   // are equal: it holds the values of both. A large uniq state holds only every
   // 2nd, 4th, ... value and multiplies its size, so different sizes can give one
   // result. The length of a state shows how many values it holds. The same
-  // length and result mean the same sample rate, so merging dropped nothing. The
-  // bytes themselves can have another order.
+  // length and result mean the same sample rate, so merging dropped nothing. An
+  // empty sample proves nothing. It has at most 4 bytes, which is a length of 8.
+  // The bytes themselves can have another order. In a table from before 26.12,
+  // they also have another flag, even after a correct copy.
   const sets = values.filter(isSet);
   const approximate = sets.some((v) => v.fn === "uniq");
   const size = (state: string) => `length(hex(${state}))`;
@@ -859,6 +861,7 @@ export function render(
             ...(v.fn === "uniq"
               ? [
                   `groupUniqArray(${size(quote(v.name))}) != [${size(call("uniqMergeState", v.name))}]`,
+                  `(max(finalizeAggregation(${quote(v.name)})) > 0 AND min(${size(quote(v.name))}) <= 8)`,
                 ]
               : []),
           ])

@@ -597,6 +597,7 @@ describe("AggregatingMergeTree", () => {
           GROUP BY day
           HAVING uniqMerge(users) != max(finalizeAggregation(users))
             OR groupUniqArray(length(hex(users))) != [length(hex(uniqMergeState(users)))]
+            OR (max(finalizeAggregation(users)) > 0 AND min(length(hex(users))) <= 8)
         ) AS ok"
       `);
     }),

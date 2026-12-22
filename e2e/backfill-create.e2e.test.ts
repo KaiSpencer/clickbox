@@ -580,6 +580,29 @@ serverTests("Generated backfills", (it) => {
           `INSERT INTO ${name} SELECT id, uniqState(${column}) FROM visits GROUP BY id, user % 7`,
         );
         expect(yield* ok, name).toEqual([{ ok: 1 }]);
+
+        // Only values that no sample keeps. Both samples are then empty, at two
+        // rates, with the same estimate and length. The end of a state with one
+        // value is its hash.
+        const missed = (last: string) =>
+          `SELECT 1 AS id, number AS user, user AS guest FROM (SELECT number, hex(initializeAggregation('uniqState', number)) AS state FROM numbers(400000)) WHERE length(state) <= 14 AND position('${last}', substring(state, -7, 1)) > 0`;
+        yield* command("TRUNCATE TABLE visits");
+        yield* command("INSERT INTO visits " + missed("1235679ABDEF"));
+        yield* command(`TRUNCATE TABLE ${name}`);
+        yield* command(
+          `INSERT INTO ${name} SELECT id, uniqState(${name === "plain" ? "user" : "toNullable(guest)"}) FROM (${missed("13579BDF")}) GROUP BY id`,
+        );
+        const state = (value: string, table: string) =>
+          rows(
+            `SELECT toString(finalizeAggregation(s)) AS n, toString(length(hex(s))) AS size FROM (SELECT ${value} AS s FROM ${table})`,
+          );
+        expect(yield* state("uniqMergeState(u)", name), name).toEqual(
+          yield* state(`uniqState(${column})`, "visits"),
+        );
+        expect(yield* ok, name).toEqual([{ ok: 0 }]);
+        for (const table of ["visits", "plain", "nulls"])
+          yield* command("TRUNCATE TABLE " + table);
+        yield* command("INSERT INTO visits " + visits(65700));
       }
     }),
   );
