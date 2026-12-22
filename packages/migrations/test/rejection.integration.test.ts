@@ -301,6 +301,34 @@ it.effect.each<readonly [string, string]>([
     "Not supported: COLLATE (x).",
   ],
   [
+    "ALTER TABLE t MODIFY SETTING storage_policy = 'x', DISK = 'y'",
+    "Not supported: SETTINGS (storage_policy, DISK).",
+  ],
+  [
+    "ALTER TABLE t RESET SETTING ttl_only_drop_parts, storage_policy",
+    "Not supported: SETTINGS (storage_policy).",
+  ],
+  [
+    "ALTER TABLE t MODIFY SETTING index_granularity = 1024",
+    "Not supported: SETTINGS that only a new table can have (index_granularity).",
+  ],
+  [
+    "ALTER TABLE t RESET SETTING enable_block_number_column",
+    "Not supported: SETTINGS that only a new table can have (enable_block_number_column).",
+  ],
+  [
+    "ALTER TABLE t MODIFY SETTING ttl_only_drop_parts = DEFAULT",
+    "Not supported: SETTING = DEFAULT instead of RESET SETTING (ttl_only_drop_parts).",
+  ],
+  [
+    "ALTER TABLE t MODIFY SETTING param_x = 1",
+    "Not supported: SETTING param_*.",
+  ],
+  [
+    "ALTER TABLE t MODIFY SETTING disk = disk(type = s3, secret_access_key = 'hunter2')",
+    "A setting whose value is a call, such as disk(...), is not supported.",
+  ],
+  [
     "ALTER TABLE t ADD COLUMN x String SETTINGS (storage_policy = 'x')",
     "Not supported: SETTINGS (storage_policy).",
   ],

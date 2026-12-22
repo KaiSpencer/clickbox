@@ -16,7 +16,7 @@ const settingName = (token: EditorToken | undefined) =>
 
 // The settings of a CREATE TABLE, with each value's span including the comma
 // that separates it from its neighbour.
-function storageSettings(tokens: readonly EditorToken[]) {
+export function storageSettings(tokens: readonly EditorToken[]) {
   if (upper(tokens[0]) !== "CREATE" || upper(tokens[1]) !== "TABLE") return;
   let depth = 0;
   // A setting may have no value, which means true.
@@ -97,13 +97,23 @@ export const withoutInjected = (
     (e) => declared.has(e.name) || injected.get(e.name) !== e.value,
   );
 
+// The value of each setting of a CREATE TABLE, and how the setting is written.
 export const readSettings = Effect.fn("Definition.readSettings")(function* (
   sql: string,
 ) {
+  const tokens = yield* editorTokens(sql);
+  const bytes = Buffer.from(sql);
   return new Map(
-    storageSettings(yield* editorTokens(sql))?.entries.map((e) => [
+    storageSettings(tokens)?.entries.map((e) => [
       e.name,
-      e.value,
+      {
+        value: e.value,
+        sql: bytes.toString(
+          "utf8",
+          tokens[e.from]!.begin,
+          tokens[e.to - 1]!.end,
+        ),
+      },
     ]),
   );
 });

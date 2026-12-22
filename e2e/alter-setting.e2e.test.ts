@@ -1,0 +1,136 @@
+import { Effect } from "effect";
+import { expect } from "@effect/vitest";
+import { emptyProject, serverTests } from "./server.ts";
+
+const table =
+  "CREATE TABLE t (id UInt32, d Date) ENGINE = MergeTree ORDER BY id TTL d + INTERVAL 1 YEAR";
+
+serverTests("Setting changes", (it) => {
+  it.effect("settings change in place without approval", () =>
+    Effect.gen(function* () {
+      const project = yield* emptyProject;
+      yield* project.addMigration("initial", table);
+      yield* project.exec(["migrate", "apply"]);
+      yield* project.command("INSERT INTO t VALUES (1, '2099-01-01')");
+      yield* project.addMigration(
+        "set",
+        "ALTER TABLE t MODIFY SETTING ttl_only_drop_parts = 1, merge_with_ttl_timeout = 3600, default_compression_codec = 'LZ4';\nALTER TABLE t MODIFY SETTING merge_with_ttl_timeout = 7200, materialize_ttl_recalculate_only",
+      );
+      yield* project.exec(["migrate", "apply"]);
+      expect((yield* project.exec(["schema", "diff"])).changes).toEqual([]);
+      yield* project.addMigration(
+        "rename",
+        "ALTER TABLE t RESET SETTING default_compression_codec, ttl_only_drop_parts, min_bytes_for_wide_part;\nRENAME TABLE t TO u",
+      );
+      const plan = yield* project.exec(["migrate", "plan"]);
+      yield* project.exec(["migrate", "apply", "--confirm", plan.confirmation]);
+      expect((yield* project.exec(["schema", "diff"])).changes).toEqual([]);
+      expect(yield* project.rows("SELECT id FROM u")).toEqual([{ id: 1 }]);
+      expect(
+        yield* project.rows(
+          "SELECT count() AS n FROM system.mutations WHERE database = currentDatabase()",
+        ),
+      ).toEqual([{ n: 0 }]);
+    }),
+  );
+
+  it.effect("generated changes keep rows that only the old TTL expires", () =>
+    Effect.gen(function* () {
+      const project = yield* emptyProject;
+      const schema = (tail: string) =>
+        project.file(
+          "schema/events.sql",
+          `CREATE TABLE t (id UInt32, d Date) ENGINE = MergeTree ORDER BY id TTL ${tail};`,
+        );
+      yield* schema("d + INTERVAL 1 YEAR SETTINGS ttl_only_drop_parts = 1");
+      yield* project.exec(["migrate", "generate", "initial"]);
+      yield* project.exec(["migrate", "apply"]);
+      yield* project.command("SYSTEM STOP TTL MERGES t");
+      yield* project.command(
+        "INSERT INTO t VALUES (1, '2020-01-01'), (2, '2099-01-01')",
+      );
+      const rows = "SELECT id FROM t ORDER BY id";
+      expect(yield* project.rows(rows)).toHaveLength(2);
+      yield* schema("d + INTERVAL 50 YEAR");
+      const { sql } = yield* project.exec([
+        "migrate",
+        "generate",
+        "settings",
+        "--allow-destructive",
+      ]);
+      expect(sql).toEqual([
+        "ALTER TABLE t REMOVE TTL;",
+        "ALTER TABLE t RESET SETTING ttl_only_drop_parts;",
+        "ALTER TABLE t MODIFY TTL d + toIntervalYear(50);",
+      ]);
+      const plan = yield* project.exec(["migrate", "plan"]);
+      yield* project.exec(["migrate", "apply", "--confirm", plan.confirmation]);
+      yield* project.command("SYSTEM START TTL MERGES t");
+      yield* project.command("OPTIMIZE TABLE t FINAL");
+      expect(yield* project.rows(rows)).toHaveLength(2);
+      expect((yield* project.exec(["schema", "diff"])).changes).toEqual([]);
+    }),
+  );
+
+  it.effect("limiting a Memory table needs approval", () =>
+    Effect.gen(function* () {
+      const project = yield* emptyProject;
+      yield* project.addMigration(
+        "initial",
+        "CREATE TABLE t (id UInt32) ENGINE = Memory",
+      );
+      yield* project.exec(["migrate", "apply"]);
+      for (const id of [1, 2, 3])
+        yield* project.command(`INSERT INTO t VALUES (${id})`);
+      yield* project.addMigration(
+        "limit",
+        "ALTER TABLE t MODIFY SETTING max_rows_to_keep = 2",
+      );
+      yield* project.exec(["migrate", "apply"], /require current approval/);
+      const rows = "SELECT id FROM t ORDER BY id";
+      expect(yield* project.rows(rows)).toHaveLength(3);
+      const plan = yield* project.exec(["migrate", "plan"]);
+      expect(plan.statements.at(-1).warning).toBe(
+        "ClickHouse deletes the oldest rows beyond the new limit at once.",
+      );
+      yield* project.exec(["migrate", "apply", "--confirm", plan.confirmation]);
+      expect(yield* project.rows(rows)).toEqual([{ id: 2 }, { id: 3 }]);
+      expect((yield* project.exec(["schema", "diff"])).changes).toEqual([]);
+    }),
+  );
+
+  it.effect("a setting that the server does not know can be corrected", () =>
+    Effect.gen(function* () {
+      const project = yield* emptyProject;
+      yield* project.addMigration("initial", table);
+      yield* project.exec(["migrate", "apply"]);
+      const setting = "allow_dimensions_outside_sorting_key";
+      const known = yield* project.rows(
+        `SELECT 1 FROM system.merge_tree_settings WHERE name = '${setting}'`,
+      );
+      const name = yield* project.addMigration(
+        "set",
+        `ALTER TABLE t MODIFY SETTING ${setting} = 1`,
+      );
+      const plan = yield* project.exec(["migrate", "plan"]);
+      if (known.length) {
+        expect(plan.statements.at(-1).warning).toBeUndefined();
+        yield* project.exec(["migrate", "apply"]);
+      } else {
+        expect(plan.statements.at(-1).warning).toContain(
+          "does not know the setting " + setting,
+        );
+        yield* project.exec(
+          ["migrate", "apply"],
+          /rejected this statement .* and changed nothing/,
+        );
+        yield* project.file(
+          `migrations/${name}/migration.sql`,
+          "ALTER TABLE t MODIFY SETTING ttl_only_drop_parts = 1",
+        );
+        yield* project.exec(["migrate", "apply"]);
+      }
+      expect((yield* project.exec(["schema", "diff"])).changes).toEqual([]);
+    }),
+  );
+});

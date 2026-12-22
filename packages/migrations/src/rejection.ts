@@ -1,6 +1,6 @@
 // Names what made validation refuse a statement. createClauses and viewClauses
 // also decide: admission accepts a CREATE only when they find nothing to name.
-import { sourceClauses } from "./facts.ts";
+import { alteredSettings, sourceClauses } from "./facts.ts";
 
 type Node = Readonly<Record<string, unknown>>;
 
@@ -39,15 +39,39 @@ const columnClauses: Readonly<Record<string, string>> = {
   settings: "column SETTINGS",
   statistics_desc: "STATISTICS",
 };
+// Servers refuse to change these on an existing table. Replay accepts some of
+// them, and finds any others.
+const fixedSettings = new Set([
+  "index_granularity",
+  "index_granularity_bytes",
+  "enable_mixed_granularity_parts",
+  "enable_block_number_column",
+  "enable_block_offset_column",
+  "escape_index_filenames",
+]);
 export function alterClauses(ast: unknown) {
   const found = new Clauses();
   const query = node(ast);
   if (query.database) found.add("database qualifier", text(query.database));
   const commands = children(query.command_list);
   if (commands.length > 1) found.add("several ALTER actions in one statement");
+  const { set, reset } = alteredSettings(ast);
+  for (const name of reset)
+    if (placement.test(name)) found.add("SETTINGS", name);
+  for (const name of [...set, ...reset])
+    if (fixedSettings.has(name))
+      found.add("SETTINGS that only a new table can have", name);
   for (const command of commands) {
     tableSyntax(found, command.index_decl);
     tableSyntax(found, command.ttl);
+    tableSyntax(found, command.settings_changes);
+    // ClickHouse accepts both of these, and then does nothing.
+    const { default_settings, query_parameters } = node(
+      command.settings_changes,
+    );
+    for (const name of Array.isArray(default_settings) ? default_settings : [])
+      found.add("SETTING = DEFAULT instead of RESET SETTING", text(name));
+    if (query_parameters) found.add("SETTING param_*");
     const column = node(command.col_decl);
     if (!column.type) continue;
     if (command.command_type === "MODIFY_COLUMN") {
@@ -204,7 +228,7 @@ const literalDefault = (column: Node) =>
     node(column.default_expression).type === "Literal");
 
 // The clauses that differ between two renderings of one table. A key, an engine
-// argument or the partitioning is fixed when the table is created.
+// argument, the partitioning or one of a few settings is fixed when the table is created.
 export function changedClauses(before: unknown, after: unknown) {
   const fixed = new Clauses();
   const changed = new Clauses();
@@ -261,7 +285,8 @@ export function changedClauses(before: unknown, after: unknown) {
   };
   const [was, now] = [settings(from.settings), settings(to.settings)];
   for (const name of new Set([...was.keys(), ...now.keys()]))
-    if (!same(was.get(name), now.get(name))) changed.add("SETTINGS", name);
+    if (fixedSettings.has(name) && !same(was.get(name), now.get(name)))
+      fixed.add("SETTINGS", name);
   if (!same(a.comment, b.comment)) changed.add("table COMMENT");
   return { fixed: String(fixed), changed: String(changed) };
 }

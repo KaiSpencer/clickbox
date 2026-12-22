@@ -87,6 +87,19 @@ export const serverException = (error: {
   "code" in error.cause &&
   /^\d+$/.test(String(error.cause.code));
 
+// ClickHouse checks every setting before it changes the table, so an unknown
+// or read-only one proves that nothing ran. The error of another replica has the
+// same code but another message, and this one may have changed.
+export const settingRefused = (
+  kind: string,
+  error: Parameters<typeof serverException>[0],
+) =>
+  kind === "modifySetting" &&
+  error.cause instanceof Error &&
+  "code" in error.cause &&
+  ["115", "472"].includes(String(error.cause.code)) &&
+  /^(Unknown setting|Setting) '/.test(error.cause.message);
+
 const absence = Schema.is(
   Schema.Tuple([
     Schema.Struct({

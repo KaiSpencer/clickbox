@@ -249,7 +249,7 @@ export const cases: readonly Case[] = [
         after: "merge_with_ttl_timeout = 3600",
       },
     ],
-    accept: { refused: /^events: Unsupported table settings/ },
+    accept: { args: [] },
     restore: { args: [] },
   },
   {

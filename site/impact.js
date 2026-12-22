@@ -157,8 +157,20 @@ const storage = Effect.fn("Preview.storage")(function* (sql) {
     tree: JSON.stringify(ast.storage),
   };
 });
-// Follow declared storage through CREATE, RENAME TABLE and DROP TABLE.
-const declared = Effect.fn("Preview.declared")(function* (steps, base) {
+// The sandbox runs Memory tables, which have neither a TTL nor these settings.
+const storageOnly = new Set([
+  "modifyTTL",
+  "removeTTL",
+  "modifySetting",
+  "resetSetting",
+]);
+// Follow declared storage through CREATE, RENAME TABLE and DROP TABLE. A
+// statement that only changes storage gives the table its desired storage.
+const declared = Effect.fn("Preview.declared")(function* (
+  steps,
+  base,
+  desired = [],
+) {
   const clauses = new Map();
   for (const step of steps) {
     if (step.kind === "create") {
@@ -169,6 +181,9 @@ const declared = Effect.fn("Preview.declared")(function* (steps, base) {
         previous?.tree === clause.tree ? previous : clause,
       );
     }
+    const wanted =
+      storageOnly.has(step.kind) && desired.find((t) => t.name === step.target);
+    if (wanted) clauses.set(step.target, yield* storage(wanted.sql));
     if (step.kind === "renameTable")
       clauses.set(step.to, clauses.get(step.target));
     if (step.kind === "renameTable" || step.kind === "dropTable")
@@ -251,7 +266,9 @@ const plan = Effect.fn("Preview.plan")(function* (before, after, options) {
   const reviewed = yield* validateReplay(replay);
   verify ??= yield* Effect.promise(connect);
   yield* database("verify", verify);
-  for (const step of replay.filter((s) => s.kind !== "insert"))
+  for (const step of replay.filter(
+    (s) => s.kind !== "insert" && !storageOnly.has(s.kind),
+  ))
     yield* command(yield* sandboxSql(step), verify).pipe(
       Effect.mapError((e) =>
         fault(step.path, "Schema replay failed: " + replayReason(e)),
@@ -259,7 +276,7 @@ const plan = Effect.fn("Preview.plan")(function* (before, after, options) {
     );
   const rebuilt = yield* snapshot(
     verify,
-    yield* declared(replay, yield* declared(history)),
+    yield* declared(replay, yield* declared(history), after),
   );
   const mismatch = differences(after, rebuilt);
   if (mismatch.length)

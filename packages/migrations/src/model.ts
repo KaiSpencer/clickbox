@@ -1,4 +1,5 @@
 import { editorTokens, type EditorToken } from "@clickbox/core/lexer";
+import { storageSettings } from "./definition.ts";
 import type { MigrationSteps } from "./source.ts";
 
 // A DEFAULT that is the same for every row.
@@ -238,15 +239,18 @@ export function describe(tokens: readonly EditorToken[]) {
       break;
     }
   }
-  // The TTL can change in place, unlike the rest.
-  const ttl = storage < 0 ? undefined : ttlRange(tokens, storage);
-  const tail =
-    storage < 0
-      ? []
-      : ttl
-        ? [...tokens.slice(storage, ttl[0] - 1), ...tokens.slice(ttl[1])]
-        : tokens.slice(storage);
-  return { defaults, computed, storage: tail.map((t) => t.text).join(" ") };
+  if (storage < 0) return { defaults, computed, storage: "" };
+  // The TTL and the settings can change in place, unlike the rest.
+  const [from, to] = ttlRange(tokens, storage) ?? [0, 0];
+  const { start, end } = storageSettings(tokens) ?? { start: 0, end: 0 };
+  const fixed = tokens.filter(
+    (t, i) =>
+      i >= storage &&
+      t.text !== ";" &&
+      !(i >= from - 1 && i < to) &&
+      !(i >= start && i < end),
+  );
+  return { defaults, computed, storage: fixed.map((t) => t.text).join(" ") };
 }
 export { editorTokens };
 
@@ -254,7 +258,8 @@ export { editorTokens };
 export type Reviewed = {
   // Type changes that rewrite stored values.
   rewrites: ReadonlySet<string>;
-  // Statements that set a TTL, and whether the table can have older rows.
+  // Statements that can delete what is stored, because they set a TTL or limit
+  // a Memory table, and whether the table can have older rows.
   expiring: ReadonlyMap<string, boolean>;
 };
 
@@ -269,11 +274,14 @@ export function classify(
     kind === "dropColumn" ||
     // ClickHouse deletes what has expired as soon as the TTL changes.
     ((kind === "modifyTTL" || kind === "modifyColumnTTL") &&
-      expiring?.get(step.path) !== false);
+      expiring?.get(step.path) !== false) ||
+    (kind === "modifySetting" && !!expiring?.get(step.path));
   const behavioral =
     kind === "dropIndex" ||
     kind === "removeTTL" ||
     kind === "removeColumnTTL" ||
+    kind === "modifySetting" ||
+    kind === "resetSetting" ||
     (kind === "modifyColumn" && !rewrite);
   const breaking =
     destructive ||
@@ -298,7 +306,7 @@ export function classify(
       kind === "dropView" ||
       kind === "renameTable" ||
       kind === "modifyColumn" ||
-      // A TTL deletes values that are older than it allows.
+      // This deletes values that are older than it allows.
       !!expiring?.get(step.path),
   };
 }

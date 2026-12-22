@@ -39,7 +39,6 @@ import { editorTokens } from "./model.ts";
 const restorationBase = Effect.fn("Schema.restorationBase")(function* (
   current: Snapshot,
   desired: Snapshot,
-  restore: boolean,
 ) {
   const resets: { target: string; sql: string }[] = [];
   const base: Snapshot[number][] = [];
@@ -61,11 +60,6 @@ const restorationBase = Effect.fn("Schema.restorationBase")(function* (
       base.push(table);
       continue;
     }
-    if (!restore)
-      return yield* fault(
-        table.name,
-        "Unsupported table settings in migration history. Restore the recorded settings first.",
-      );
     if ([table.name, ...extra].some((name) => !/^[a-z_]\w*$/i.test(name)))
       return yield* fault(table.name, "Cannot safely reset table settings.");
     for (const key of extra)
@@ -209,11 +203,10 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
       ),
     );
   const current = accept ? expected : actual;
-  const { base: normalized, resets } = yield* restorationBase(
-    actual,
-    accept ? expected : desired,
-    !accept && !push,
-  );
+  const { base: normalized, resets } =
+    accept || push
+      ? { base: actual, resets: [] }
+      : yield* restorationBase(actual, desired);
   // A replaced view is dropped before any edits. Verify from the state
   // immediately after that drop, without executing the old query locally.
   const replaced = new Set(

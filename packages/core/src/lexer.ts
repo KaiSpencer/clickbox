@@ -178,6 +178,12 @@ export const classifyMigration = Effect.fn("SQL.classifyMigration")(function* (
     if (words[3] === "ADD") return { kind: "addIndex", target } as const;
     if (words[3] === "DROP") return { kind: "dropIndex", target } as const;
   }
+  if (words[0] === "ALTER" && words[1] === "TABLE" && words[4] === "SETTING") {
+    const target = tokens[2]?.text ?? "";
+    if (words[3] === "MODIFY")
+      return { kind: "modifySetting", target } as const;
+    if (words[3] === "RESET") return { kind: "resetSetting", target } as const;
+  }
   if (
     words[0] === "CREATE" &&
     words[1] === "MATERIALIZED" &&

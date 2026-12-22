@@ -80,7 +80,7 @@ export const pinned = (history: readonly Event[], digest: string) =>
       (e.phase === "succeeded" || e.phase === "verified"),
   );
 
-// What to do after ClickHouse rejects a CREATE. Without a readable journal,
+// What to do after ClickHouse rejects a CREATE or a setting. Without a readable journal,
 // earlier statements may have run, so do not say the files can change.
 export const correction = (pinned: boolean | undefined) =>
   pinned

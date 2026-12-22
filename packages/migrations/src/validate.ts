@@ -24,6 +24,8 @@ import {
   type Wildcard,
   columnUses,
   indexClause,
+  alteredSettings,
+  memoryLimit,
   tableTTL,
   keyColumns,
   names,
@@ -128,6 +130,19 @@ const alterTTL = Schema.is(
               ttl: Schema.optional(Schema.Unknown),
             }),
           ),
+        }),
+      ]),
+    }),
+  }),
+);
+const alterSettings = Schema.is(
+  Schema.Struct({
+    type: Schema.Literal("AlterQuery"),
+    table: Schema.String,
+    command_list: Schema.Struct({
+      children: Schema.Tuple([
+        Schema.Struct({
+          command_type: Schema.Literals(["MODIFY_SETTING", "RESET_SETTING"]),
         }),
       ]),
     }),
@@ -495,6 +510,14 @@ const validate = Effect.fn("Migration.validate")(function* (
               storage: { ttl_table: command.ttl },
             }),
           ];
+        return true;
+      }
+      if (step.kind === "modifySetting" || step.kind === "resetSetting") {
+        const refused = refusedAlter(ast);
+        if (refused || !alterSettings(ast) || ast.table !== step.target)
+          return refused;
+        if (alteredSettings(ast).set.some((name) => memoryLimit.test(name)))
+          expiring.set(step.path, table?.created !== migration(step.path));
         return true;
       }
       if (step.kind !== "view") {
