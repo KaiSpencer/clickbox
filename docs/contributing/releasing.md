@@ -46,7 +46,7 @@ CI skips all jobs for the repository’s `changeset-release/main` branch. The st
 
 ## Staging and approval
 
-Merging a version-only bump into main starts **Stage npm release**. A read-only job rebuilds the packages from the merged commit, checks matching versions, smoke tests them, [upgrades a project](testing.md#saved-state) from the latest npm release to them and uploads the inventory and tarballs. Once verification passes, the staging job automatically downloads the artifacts, checks their integrity and stages them on npm. Stable versions use `latest` and release candidates use `next`. Matching already-published packages are skipped. An integrity mismatch stops the run.
+Merging a version-only bump into main starts **Stage npm release**. A read-only job rebuilds the packages from the merged commit, checks matching versions, smoke tests them, [upgrades a project](testing.md#saved-state) from the latest npm release to them and uploads the inventory and tarballs. Two more jobs then run the E2E suite on the minimum ClickHouse release, which PR CI does not cover. Once all of them pass, the staging job automatically downloads the artifacts, checks their integrity and stages them on npm. Stable versions use `latest` and release candidates use `next`. Matching already-published packages are skipped. An integrity mismatch stops the run.
 
 The repository defaults to read-only workflow permissions. GitHub’s setting allowing Actions to create and approve PRs must be enabled for the built-in token. Only the version job requests contents and PR write access. It creates or updates a PR and never approves or merges it. Only the staging job requests OIDC. Both npm packages trust `KaiSpencer/clickbox`, workflow `release.yml`, environment `npm-stage`, for staging only. Keep the environment restricted to `main` without required reviewers. No npm token is needed.
 
@@ -58,7 +58,7 @@ Only after separate approval, a maintainer runs `npm stage approve <stage-id>` w
 
 ### Interactive approval
 
-After reviewing the artifacts, run `nub run stages` with a logged-in npm CLI supporting `npm stage` and an unlocked 1Password CLI. The private `@clickbox/dev` workspace uses the npmjs.org registry. Set `CLICKBOX_NPM_ITEM` to the 1Password item ID if the default title `npmjs.com` is ambiguous. Never put a password, token or OTP in that variable.
+After reviewing the artifacts, run `nub run stages` with an npm CLI supporting `npm stage` and an unlocked 1Password CLI. If the npm login is missing or expired, the command runs `npm login` and then continues. When its input or output is not a terminal it reports the problem instead. The private `@clickbox/dev` workspace uses the npmjs.org registry. Set `CLICKBOX_NPM_ITEM` to the 1Password item ID if the default title `npmjs.com` is ambiguous. Never put a password, token or OTP in that variable.
 
 Use ↑/↓ to move, Space to toggle Yes/No and Enter to review. Check versions and tags carefully, especially older stages tagged `latest`. Select All includes every listed version. Review the publication order before confirming. Each package publishes in ascending semantic version order, so the highest selected version for each tag goes last. If a batch stops midway, earlier versions may already be live. Confirm with y to publish immediately. No leaves a stage pending. Piping the output only lists stages.
 

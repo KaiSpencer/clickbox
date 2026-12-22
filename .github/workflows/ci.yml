@@ -10,7 +10,7 @@ concurrency:
   group: ci-${{ github.event.pull_request.number }}
   cancel-in-progress: true
 
-# Both ClickHouse versions exercise the same inputs on each CI run.
+# Reruns of a CI run exercise the same inputs.
 env:
   CLICKBOX_PROPERTY_RUNS: "256"
   CLICKBOX_PROPERTY_SEED: ${{ github.run_number }}
@@ -23,7 +23,6 @@ jobs:
     timeout-minutes: 3
     outputs:
       kind: ${{ steps.diff.outputs.kind }}
-      minimum: ${{ steps.range.outputs.minimum }}
       site: ${{ steps.diff.outputs.site }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -37,9 +36,6 @@ jobs:
       - id: diff
         # A stacked PR can be tested against a different base than the event SHA.
         run: node scripts/release-diff.mjs HEAD^1
-
-      - id: range
-        run: node scripts/compatibility.mjs minimum >> "$GITHUB_OUTPUT"
 
   metadata:
     name: Check release metadata and packages
@@ -93,6 +89,8 @@ jobs:
       - run: nub run test:unit
       - run: nub run test:integration
 
+  # The reference server. The nightly compatibility run and the release workflow
+  # cover the minimum.
   e2e:
     needs: changes
     if: needs.changes.outputs.kind == 'full'
@@ -101,7 +99,7 @@ jobs:
     timeout-minutes: 15
     # Four workers saturate the runner's four cores, so more of them do not
     # help. Each shard has its own server and runs a disjoint half of the files.
-    strategy: &shards
+    strategy:
       fail-fast: false
       matrix:
         shard: [1/2, 2/2]
@@ -150,27 +148,6 @@ jobs:
       - run: nub run test:packaging
         env:
           CLICKBOX_ARTIFACTS: ${{ github.workspace }}/dist/packages
-      - *clickhouse-logs
-
-  # The oldest supported server. Uses the same Compose service as the E2E job.
-  e2e-oldest:
-    needs: changes
-    if: needs.changes.outputs.kind == 'full'
-    name: E2E (minimum ClickHouse, ${{ matrix.shard }})
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 15
-    strategy: *shards
-    env:
-      CLICKBOX_E2E_IMAGE: ${{ needs.changes.outputs.minimum }}
-    steps:
-      - *checkout
-      - *start-clickhouse
-      - *setup
-      - *install
-      - run: nub run build:tools
-      - *wait-clickhouse
-      # bench always starts the pinned reference image, which the E2E job covers.
-      - run: nub run test:server --shard=${{ matrix.shard }}
       - *clickhouse-logs
 
   # Owns its Compose service and data volume, so it needs no other job.

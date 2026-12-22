@@ -41,7 +41,7 @@ node_modules/.bin/vitest run --project e2e e2e/migrations.e2e.test.ts e2e/backfi
 
 E2E files share one ClickHouse server and run in up to four forks by default. Each live test creates its own database. Keep dependent CLI steps in the same test. To diagnose concurrency issues, run `CLICKBOX_TEST_WORKERS=1 nub run test:e2e`. The same variable controls integration workers.
 
-Setup prints the server version it found and fails if it is not the release this run names, so a reused container cannot stand in for another version. The reference job covers the whole suite. The minimum job runs the same files against `CLICKBOX_E2E_IMAGE`, except `bench.e2e.test.ts` and `compatibility.e2e.test.ts`, which always use the pinned reference image. `clickbox/testing` also provisions the reference image by default, whatever that variable says, so its pipeline tests take the suite's server from `testServer` and one separate test covers provisioning.
+Setup prints the server version it found and fails if it is not the release this run names, so a reused container cannot stand in for another version. The reference job covers the whole suite. The nightly and release jobs for other versions run the same files against `CLICKBOX_E2E_IMAGE`, except `bench.e2e.test.ts` and `compatibility.e2e.test.ts`, which always use the pinned reference image. `clickbox/testing` also provisions the reference image by default, whatever that variable says, so its pipeline tests take the suite's server from `testServer` and one separate test covers provisioning.
 
 ### In-process and subprocess commands
 
@@ -140,7 +140,7 @@ Using [Effect](../../e2e/consumer.ts)? Make the same call with `yield* db.execut
 
 ## Reproducing CI
 
-Full PR runs check types, SQL, lint and formatting alongside tests, ClickHouse E2E on the reference and minimum releases, the server upgrade and package smoke tests. Each E2E version runs as two shards, and `--shard=1/2` reproduces one of them. The upgrade has its own job because it needs its own containers and nothing from the E2E run. See [which checks run](releasing.md#which-checks-run) for release notes and generated version PRs.
+Full PR runs check types, SQL, lint and formatting alongside tests, ClickHouse E2E on the reference release, the server upgrade and package smoke tests. The minimum release runs [nightly](../../SERVER-COMPATIBILITY.md) and [before a release is staged](releasing.md#staging-and-approval). To run it on a branch, use `gh workflow run canary.yml --ref <branch> -f version=<minimum>`. E2E runs as two shards, and `--shard=1/2` reproduces one of them. The upgrade has its own job because it needs its own containers and nothing from the E2E run. See [which checks run](releasing.md#which-checks-run) for release notes and generated version PRs.
 
 To reproduce a failed step, use Node 24 with `CLICKBOX_URL` and `CLICKBOX_E2E_URL` unset. Run `nub install --frozen-lockfile`, then run the command shown in the failed step. CI uses Ubuntu ARM64 because the Linux x64 chDB binary exceeds Nub 0.11.4’s 512 MiB extraction limit.
 
@@ -345,7 +345,7 @@ node_modules/.bin/vitest run --project e2e e2e/native
 CLICKBOX_PROPERTY_SEED=42 CLICKBOX_PROPERTY_RUNS=256 node_modules/.bin/vitest run e2e/native-properties.e2e.test.ts
 ```
 
-Every full [PR CI run](../../.github/workflows/ci.yml) requires the native suite on the minimum and reference releases, as part of the E2E suite. Both use 256 trials per property and the same CI run number as the seed. Reruns preserve that seed. Local runs default to 32 trials with seed 20261219. To replay a failure use its seed and run count. Reduce the shrunk counterexample to a new permanent case and verify it fails before changing the implementation.
+Every full [PR CI run](../../.github/workflows/ci.yml) requires the native suite on the reference release, as part of the E2E suite. The nightly and release workflows run it on the minimum. All use 256 trials per property and their run number as the seed. Reruns preserve that seed. Local runs default to 32 trials with seed 20261219. To replay a failure use its seed and run count. Reduce the shrunk counterexample to a new permanent case and verify it fails before changing the implementation.
 
 1. Add a block to a [workload file](../../e2e/native/workloads) with a unique header such as `-- case session-duration ordered`. Use `unordered` for a multiset and `ties c` to enforce the sequence of the sort column c while permitting equal-key permutations. Prefer a total order. For LIMIT queries keep seeds small enough to avoid ties straddling the cutoff. SQL may span multiple lines and blank lines. For important seed semantics add a [literal example](../../e2e/native/expected.ts) to cross-check the native response.
 2. Add independent [column expectations](../../e2e/native/columns.json) and [parameter types and values](../../e2e/native/bindings.ts). A separate native value handles differences in driver input formats. Review any new type against the intended JS representation. Add explicit expected rows for lossy JSON formats such as non-UTF-8 binary. Never regenerate expectations to clear a failure.
