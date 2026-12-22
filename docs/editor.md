@@ -74,7 +74,7 @@ Open your project as a trusted workspace and open a `.sql` file. The extension f
 | --- | --- |
 | `clickbox.executable` | Path to the CLI, absolute or relative to the workspace folder, when discovery fails |
 | `clickbox.inlayHints` | Set to `false` to hide the type hints beside selected fields |
-| `clickbox.performanceHints` | Set to `false` to hide [sorting key notes](#sorting-key-notes). Needs version 0.2.0 of the extension |
+| `clickbox.performanceHints` | Set to `false` to hide [sorting key notes](#sorting-key-notes). Needs extension 0.2.0 or later |
 | **Clickbox: Restart SQL Language Server** | Run after changing the executable or a remote schema |
 
 ### Other editors
@@ -102,7 +102,7 @@ The server resolves the nearest `tsconfig.json` inside the workspace, including 
 
 ### Sorting key notes
 
-ClickHouse skips data by comparing your filter with a table's sorting key. When a filter cannot use the key, an information note appears under its first column.
+ClickHouse skips data by comparing your filter with a table's sorting key. When a filter cannot use the key, an information note appears under its first column. Notes need `clickbox-cli` 0.8.0 or later.
 
 ```sql
 SELECT name FROM events WHERE lower(name) = 'signup'
@@ -116,7 +116,9 @@ Clickbox asks embedded ClickHouse to plan the query against private copies of yo
 
 A note appears only when no primary key, partition key, skip index or projection helps, whichever values the parameters have. Clickbox plans the query with an empty or zero value and another value for each parameter. It gives no note when some other value could change the answer, so [optional filters](native-sql.md#optional-filters) such as `{name:Nullable(String)} IS NULL OR name = {name:Nullable(String)}` never get one.
 
-To silence the note, use its quick fix or add a comment to the query. Formatting skips files that contain comments.
+To turn notes off in VS Code, set `clickbox.performanceHints` to `false`. Extension 0.1.0 does not have that setting, but still shows notes from a newer CLI. Update the extension, or silence each query instead.
+
+To silence one query, use the note's quick fix or add a comment. Formatting skips files that contain comments.
 
 ```sql
 -- clickbox-ignore sorting-key: small lookup table
