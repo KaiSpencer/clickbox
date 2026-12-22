@@ -28,7 +28,6 @@ const probes = [
   {
     name: "add codec",
     sql: [base, "ALTER TABLE m ADD COLUMN label String CODEC(ZSTD(3))"],
-    replay,
   },
   {
     name: "uuid",

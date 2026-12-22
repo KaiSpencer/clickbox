@@ -248,7 +248,7 @@ const plan = Effect.fn("Preview.plan")(function* (before, after, options) {
     }
   }
   const replay = [...history, ...steps];
-  const { rewrites } = yield* validateReplay(replay);
+  const reviewed = yield* validateReplay(replay);
   verify ??= yield* Effect.promise(connect);
   yield* database("verify", verify);
   for (const step of replay.filter((s) => s.kind !== "insert"))
@@ -281,7 +281,7 @@ const plan = Effect.fn("Preview.plan")(function* (before, after, options) {
   const planned = [];
   for (const s of steps) {
     planned.push({
-      ...classify(s, rewrites.has(s.path)),
+      ...classify(s, reviewed),
       before: before.find((t) => t.name === s.target)?.sql,
       after: after.find(
         (t) => t.name === (s.kind === "renameTable" ? s.to : s.target),

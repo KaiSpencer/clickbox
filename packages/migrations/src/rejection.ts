@@ -1,13 +1,8 @@
 // Names what made validation refuse a statement. createClauses and viewClauses
 // also decide: admission accepts a CREATE only when they find nothing to name.
-// alterClauses runs after a refusal, with admission's own predicates, so that a
-// clause it accepts is not blamed.
 import { sourceClauses } from "./facts.ts";
 
 type Node = Readonly<Record<string, unknown>>;
-type Accepts = {
-  readonly nodes: (value: unknown) => boolean;
-};
 
 const isNode = (value: unknown): value is Node =>
   !!value && typeof value === "object" && !Array.isArray(value);
@@ -38,53 +33,29 @@ class Clauses {
   }
 }
 
-function enumType(value: unknown): string {
-  if (!value || typeof value !== "object") return "";
-  if (node(value).type === "EnumDataType") return text(node(value).name);
-  for (const child of Object.values(value)) {
-    const found = enumType(child);
-    if (found) return found;
-  }
-  return "";
-}
-
 const columnClauses: Readonly<Record<string, string>> = {
   codec: "CODEC",
   collation: "COLLATE",
   settings: "column SETTINGS",
   statistics_desc: "STATISTICS",
 };
-function columns(found: Clauses, list: readonly Node[], accepts: Accepts) {
-  for (const column of list) {
-    const name = text(column.name);
-    const type = node(column.data_type);
-    if (!column.data_type) found.add("column without a type", name);
-    else if (
-      !["DataType", "TupleDataType"].includes(text(type.type)) ||
-      !accepts.nodes(type)
-    )
-      found.add("type " + (enumType(type) || text(type.name)), name);
-    const specifier = text(column.default_specifier);
-    if (specifier && specifier !== "DEFAULT") found.add(specifier, name);
-    else if (specifier && node(column.default_expression).type !== "Literal")
-      found.add("non-literal DEFAULT", name);
-    if (column.ttl) found.add("column TTL", name);
-    for (const [key, clause] of Object.entries(columnClauses))
-      if (!accepts.nodes(column[key])) found.add(clause, name);
-  }
-}
-
-export function alterClauses(ast: unknown, accepts: Accepts) {
+export function alterClauses(ast: unknown) {
   const found = new Clauses();
   const query = node(ast);
   if (query.database) found.add("database qualifier", text(query.database));
   const commands = children(query.command_list);
   if (commands.length > 1) found.add("several ALTER actions in one statement");
-  columns(
-    found,
-    commands.map((command) => node(command.col_decl)).filter((c) => c.type),
-    accepts,
-  );
+  for (const command of commands) {
+    const column = node(command.col_decl);
+    if (!column.type) continue;
+    if (!column.data_type)
+      found.add("column without a type", text(column.name));
+    // Before 26.8 ClickHouse ignores these instead of refusing them.
+    if (column.primary_key_specifier)
+      found.add("PRIMARY KEY", text(column.name));
+    if (column.collation) found.add("COLLATE", text(column.name));
+    tableSyntax(found, column);
+  }
   return String(found);
 }
 
@@ -137,37 +108,8 @@ const plainArgument = (value: Node) =>
     value.name === "tuple" &&
     children(value.arguments).every((c) => c.type === "Identifier"));
 
-export function createClauses(ast: unknown, engines: readonly string[]) {
-  const found = new Clauses();
-  const query = node(ast);
-  if (query.database) found.add("database qualifier", text(query.database));
-  if (query.has_uuid) found.add("UUID");
-  if (query.as_table_function)
-    found.add("AS table function", text(node(query.as_table_function).name));
-  if (query.as_table)
-    found.add(
-      query.is_clone_as ? "CLONE AS" : "AS table",
-      text(query.as_table),
-    );
-  if (query.select) found.add("AS SELECT");
-  const copies = query.as_table_function || query.as_table || query.select;
-  const list = node(query.columns_list);
-  if (!children(list.columns).length && !copies)
-    found.add("table without a column list");
-  const storage = node(query.storage);
-  const engine = node(storage.engine);
-  if (!storage.engine) {
-    if (!copies) found.add("table without an ENGINE");
-  } else if (!engines.includes(text(engine.name)))
-    found.add("ENGINE " + text(engine.name));
-  else if (!children(engine.arguments).every(plainArgument))
-    found.add("ENGINE arguments", text(engine.name));
-  for (const key of Object.keys(storage))
-    if (!storageClauses.has(key))
-      found.add(key.replaceAll("_", " ").toUpperCase());
-  if (query.targets) found.add("TO");
-  if (query.settings_ast) found.add("second SETTINGS clause");
-
+// Refuses syntax inside a table definition that has not been reviewed.
+function tableSyntax(found: Clauses, part: unknown) {
   const walk = (value: unknown, clause = "an expression") => {
     if (!value || typeof value !== "object") return;
     const current = node(value);
@@ -204,8 +146,42 @@ export function createClauses(ast: unknown, engines: readonly string[]) {
     }
     for (const child of Object.values(value)) walk(child, clause);
   };
-  walk(query.columns_list);
-  walk(query.storage);
+  walk(part);
+}
+
+export function createClauses(ast: unknown, engines: readonly string[]) {
+  const found = new Clauses();
+  const query = node(ast);
+  if (query.database) found.add("database qualifier", text(query.database));
+  if (query.has_uuid) found.add("UUID");
+  if (query.as_table_function)
+    found.add("AS table function", text(node(query.as_table_function).name));
+  if (query.as_table)
+    found.add(
+      query.is_clone_as ? "CLONE AS" : "AS table",
+      text(query.as_table),
+    );
+  if (query.select) found.add("AS SELECT");
+  const copies = query.as_table_function || query.as_table || query.select;
+  const list = node(query.columns_list);
+  if (!children(list.columns).length && !copies)
+    found.add("table without a column list");
+  const storage = node(query.storage);
+  const engine = node(storage.engine);
+  if (!storage.engine) {
+    if (!copies) found.add("table without an ENGINE");
+  } else if (!engines.includes(text(engine.name)))
+    found.add("ENGINE " + text(engine.name));
+  else if (!children(engine.arguments).every(plainArgument))
+    found.add("ENGINE arguments", text(engine.name));
+  for (const key of Object.keys(storage))
+    if (!storageClauses.has(key))
+      found.add(key.replaceAll("_", " ").toUpperCase());
+  if (query.targets) found.add("TO");
+  if (query.settings_ast) found.add("second SETTINGS clause");
+
+  tableSyntax(found, query.columns_list);
+  tableSyntax(found, query.storage);
   return String(found);
 }
 

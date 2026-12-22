@@ -1,8 +1,14 @@
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { parseSql } from "@clickbox/core/parser";
-import { describe, editorTokens, literalText, widening } from "./model.ts";
-import { keyColumns, names } from "./facts.ts";
+import {
+  columnDeclarations,
+  describe,
+  editorTokens,
+  literalText,
+  widening,
+} from "./model.ts";
+import { columnUses, declarations, keyColumns, names } from "./facts.ts";
 import { changedClauses } from "./rejection.ts";
 import type { Snapshot } from "./catalog.ts";
 
@@ -55,6 +61,12 @@ export type Options = {
   ) => Effect.Effect<string | undefined, unknown>;
 };
 const identifier = /^[a-z_]\w*$/i;
+// Unquoted, these names would read as a clause of ADD COLUMN.
+const clauseName =
+  /^(AFTER|ALIAS|ASYNC|CODEC|COLLATE|COMMENT|CONSTRAINT|DEFAULT|EPHEMERAL|FIRST|IF|INDEX|MATERIALIZED|NOT|NULL|PRIMARY|PROJECTION|SETTINGS|STATISTICS|TTL)$/i;
+const quoted = (name: string) =>
+  identifier.test(name) && !clauseName.test(name) ? name : "`" + name + "`";
+
 export const changes = Effect.fn("Schema.changes")(function* (
   before: Snapshot,
   after: Snapshot,
@@ -289,28 +301,60 @@ export const changes = Effect.fn("Schema.changes")(function* (
         edits.push("ALTER TABLE " + name + " DROP COLUMN " + c + ";");
       }
     }
-    const lastExisting = next.columns.findLastIndex(([c]) => !added.has(c));
-    for (const [index, [c, type]] of next.columns.entries()) {
-      if (!added.has(c)) continue;
-      const anchor = next.columns[index - 1]?.[0];
-      if (anchor && !identifier.test(anchor))
+    const written = columnDeclarations(next.sql, yield* editorTokens(next.sql));
+    const definition = yield* parseSql(next.sql).pipe(
+      Effect.mapError(() => fault(name, "Cannot verify the new columns.")),
+    );
+    const uses = columnUses(definition);
+    // A new column can only use columns that are already there.
+    const waits = (c: string) =>
+      uses.some(
+        ({ owner, columns }) =>
+          owner === c &&
+          [...columns].some((used) =>
+            [...added.keys()].some(
+              (other) => other !== c && names(used, other),
+            ),
+          ),
+      );
+    while (added.size) {
+      const c =
+        [...added.keys()].find((k) => !waits(k)) ?? [...added.keys()][0]!;
+      const index = next.columns.findIndex(([k]) => k === c);
+      added.delete(c);
+      const present = ([k]: readonly [string, string]) => !added.has(k);
+      const anchor = next.columns.slice(0, index).findLast(present)?.[0];
+      const last = !next.columns.slice(index + 1).some(present);
+      const declared = written.get(c);
+      if (!declared || [c, anchor ?? ""].some((n) => /[`\\]/.test(n)))
         return yield* fault(name, "Unsupported column identifier.");
-      if (!identifier.test(c))
-        return yield* fault(name, "Unsupported column identifier.");
-      const value = desired.defaults.get(c);
-      if (value !== undefined)
+      const clauses = declarations(definition).find(
+        (column) => column.name === c,
+      );
+      const kind = String(clauses?.default_specifier ?? "");
+      if (["DEFAULT", "MATERIALIZED"].includes(kind))
         warnings.push(
           name + "." + c + ": historical rows may read the default.",
+        );
+      if (clauses?.ttl)
+        warnings.push(
+          name +
+            "." +
+            c +
+            ": ClickHouse replaces expired values with the column's default.",
         );
       edits.push(
         "ALTER TABLE " +
           name +
           " ADD COLUMN " +
-          c +
+          quoted(c) +
           " " +
-          type +
-          (value === undefined ? "" : " DEFAULT " + value) +
-          (index > lastExisting ? "" : anchor ? " AFTER " + anchor : " FIRST") +
+          declared +
+          // EPHEMERAL would read AFTER or FIRST as its expression.
+          (!last && kind === "EPHEMERAL" && /\bEPHEMERAL$/.test(declared)
+            ? " COMMENT ''"
+            : "") +
+          (last ? "" : anchor ? " AFTER " + quoted(anchor) : " FIRST") +
           ";",
       );
     }

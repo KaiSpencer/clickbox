@@ -15,7 +15,7 @@ import {
   expectedFrom,
   differences,
 } from "./schema.ts";
-import { classify } from "./model.ts";
+import { classify, type Reviewed } from "./model.ts";
 import { validateDeployment, viewDefiner } from "./validate.ts";
 import {
   clashes,
@@ -540,6 +540,7 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
   root: string,
   steps: MigrationSteps,
   pending: MigrationSteps,
+  reviewed: Reviewed,
   project?: string,
   events: readonly Event[] = [],
 ) {
@@ -562,7 +563,7 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
       return yield* missing;
   }
   const applied = steps.slice(0, steps.length - pending.length);
-  const risky = pending.filter((s) => classify(s).approval);
+  const risky = pending.filter((s) => classify(s, reviewed).approval);
   if (
     !project &&
     !risky.length &&

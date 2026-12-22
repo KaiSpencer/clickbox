@@ -26,6 +26,9 @@ test("groups only adjacent plain additions for the same embedded table", () => {
     add("IF NOT EXISTS c UInt32"),
     add("c UInt32", "archive"),
     add("c UInt32 /* comment */"),
+    add("c UInt32 MATERIALIZED a"),
+    add("c UInt32 DEFAULT a"),
+    add("c String CODEC(ZSTD)"),
     {
       ...a,
       kind: "insert" as const,

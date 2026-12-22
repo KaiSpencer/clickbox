@@ -1,3 +1,4 @@
+import type { EditorToken } from "@clickbox/core/lexer";
 import { parseSql, SqlSyntaxError } from "@clickbox/core/parser";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
@@ -39,17 +40,12 @@ import {
 const declaration = Schema.Struct({
   type: Schema.Literal("ColumnDeclaration"),
   name: Schema.String,
-  data_type: Schema.Struct({
-    type: Schema.Literals(["DataType", "TupleDataType"]),
-    name: Schema.optional(Schema.String),
-  }),
-  null_modifier: Schema.optional(Schema.Boolean),
-  default_specifier: Schema.optional(Schema.Literal("DEFAULT")),
-  default_expression: Schema.optional(
-    Schema.Struct({ type: Schema.Literal("Literal") }),
+  data_type: Schema.optional(
+    Schema.Struct({ name: Schema.optional(Schema.String) }),
   ),
-  // A column TTL deletes stored values, like the table TTL rejected below.
-  ttl: Schema.optional(Schema.Never),
+  null_modifier: Schema.optional(Schema.Boolean),
+  default_specifier: Schema.optional(Schema.String),
+  ttl: Schema.optional(Schema.Unknown),
 });
 // This is an admission policy for trusted projects, not a SQL sandbox.
 // Inspect the upstream AST but always send the original statement to chDB.
@@ -80,39 +76,13 @@ const tableShape = Schema.is(
     }),
     columns_list: Schema.Struct({
       columns: Schema.Struct({
-        children: Schema.Array(
-          Schema.Struct({
-            type: Schema.Literal("ColumnDeclaration"),
-            name: Schema.String,
-            data_type: Schema.optional(
-              Schema.Struct({ name: Schema.optional(Schema.String) }),
-            ),
-            null_modifier: Schema.optional(Schema.Boolean),
-            default_specifier: Schema.optional(Schema.String),
-          }),
-        ),
+        children: Schema.Array(declaration),
       }),
     }),
   }),
 );
 
-// ADD COLUMN still accepts only simple declarations. Disallow expressions
-// even in clauses that the schema above doesn't inspect.
-const simpleTypes = new Set([
-  "AlterQuery",
-  "AlterCommand",
-  "Identifier",
-  "ColumnDeclaration",
-  "DataType",
-  "TupleDataType",
-  "ExpressionList",
-  "Literal",
-]);
-function simpleNodes(value: unknown): boolean {
-  if (!value || typeof value !== "object") return true;
-  if ("type" in value && !simpleTypes.has(String(value.type))) return false;
-  return Object.values(value).every(simpleNodes);
-}
+const migration = (path: string) => path.split("/")[0]!;
 
 const localName = (name: string) =>
   /^[a-z_]\w*$/i.test(name) && name !== "_clickbox_migrations";
@@ -127,6 +97,8 @@ const addColumn = Schema.is(
         Schema.Struct({
           command_type: Schema.Literal("ADD_COLUMN"),
           if_not_exists: Schema.Boolean,
+          first: Schema.optional(Schema.Boolean),
+          column: Schema.optional(Schema.Struct({ name: Schema.String })),
           col_decl: declaration,
         }),
       ]),
@@ -194,8 +166,7 @@ export const viewDefiner = (ast: unknown) =>
   incrementalView(ast) ? ast.sql_security?.definer?.username.name : undefined;
 
 const refusedTable = (ast: unknown) => unsupported(createClauses(ast, engines));
-const refusedColumn = (ast: unknown) =>
-  unsupported(alterClauses(ast, { nodes: simpleNodes }));
+const refusedColumn = (ast: unknown) => unsupported(alterClauses(ast));
 const refusedView = (ast: unknown) => unsupported(viewClauses(ast, localName));
 // An empty list falls back to the general description of supported SQL.
 const unsupported = (clauses: string) =>
@@ -225,12 +196,79 @@ export type ViewEdges = {
 };
 // kind is MATERIALIZED, ALIAS or EPHEMERAL.
 type ColumnState = { type: string; value?: string; kind?: string };
+// The state of each declared column, or why ClickHouse would store another
+// default than the one written.
+function declaredState(
+  columns: readonly (typeof declaration.Type)[],
+  tokens: readonly EditorToken[],
+) {
+  const { defaults } = describe(tokens);
+  const written = defaultExpressions(tokens);
+  // Match expressions to columns by their order, because a name can be
+  // written in several ways. An unquoted clause name breaks the count.
+  const matched =
+    written.length === columns.filter((c) => c.default_specifier).length;
+  const states = new Map<string, ColumnState>();
+  for (const col of columns) {
+    const type = col.null_modifier ? "Nullable" : (col.data_type?.name ?? "");
+    const state: ColumnState = { type };
+    states.set(col.name, state);
+    if (col.default_specifier && col.default_specifier !== "DEFAULT")
+      state.kind = col.default_specifier;
+    const expression = col.default_specifier ? written.shift() : undefined;
+    const number = expression && readLiteral(expression);
+    if (col.default_specifier === "DEFAULT")
+      state.value =
+        integer.test(type) && number?.kind === "number"
+          ? String(number.value)
+          : (defaults.get(col.name) ?? "");
+    const misfit = defaultMisfit(col, matched ? expression : undefined);
+    if (misfit)
+      return misfit.certain
+        ? col.default_specifier +
+            " for " +
+            col.name +
+            " is out of range for " +
+            misfit.type +
+            "."
+        : "Cannot check that the " +
+            col.default_specifier +
+            " for " +
+            col.name +
+            " fits " +
+            misfit.type +
+            (/(128|256)$/.test(misfit.type)
+              ? ". Write the number in single quotes."
+              : ". Write it as a plain literal, and quote names spelled like a column clause with backticks.");
+  }
+  return states;
+}
+// The declaration in ALTER TABLE t ADD COLUMN, written like a column list.
+function addedColumn(
+  tokens: readonly EditorToken[],
+  command: { if_not_exists: boolean; first?: boolean; column?: unknown },
+) {
+  const start = command.if_not_exists ? 8 : 5;
+  let end = tokens.length - (tokens.at(-1)?.text === ";" ? 1 : 0);
+  if (command.first) end--;
+  if (command.column) {
+    // Step back over AFTER and a name, which can be dotted.
+    while (tokens[end - 2]?.text === ".") end -= 2;
+    end -= 2;
+  }
+  const mark = (text: string) => ({ ...tokens[0]!, text, word: false });
+  return [mark("("), ...tokens.slice(start, end), mark(")")];
+}
 const validate = Effect.fn("Migration.validate")(function* (
   steps: MigrationSteps,
   mode: "local" | "live",
 ) {
   const rewrites = new Set<string>();
-  const views = Object.assign(new Map<string, ViewEdges>(), { rewrites });
+  const expiring = new Map<string, boolean>();
+  const views = Object.assign(new Map<string, ViewEdges>(), {
+    rewrites,
+    expiring,
+  });
   const activeViews = new Map<string, ViewFacts & Wildcard>();
   const tables = new Map<
     string,
@@ -239,6 +277,8 @@ const validate = Effect.fn("Migration.validate")(function* (
       keys: Set<string>;
       columns: Map<string, ColumnState>;
       uses: readonly ColumnUse[];
+      // The migration that certainly created it, so any rows are from there.
+      created?: string;
     }
   >();
 
@@ -279,51 +319,11 @@ const validate = Effect.fn("Migration.validate")(function* (
         if (refused || !tableShape(ast) || ast.table !== step.target)
           return refused;
         const tokens = yield* editorTokens(step.sql);
-        const { defaults } = describe(tokens);
-        const written = defaultExpressions(tokens);
-        // Match expressions to columns by their order, because a name can be
-        // written in several ways. An unquoted clause name breaks the count.
-        const matched =
-          written.length ===
-          ast.columns_list.columns.children.filter((c) => c.default_specifier)
-            .length;
-        const columns = new Map<string, ColumnState>();
-        for (const col of ast.columns_list.columns.children) {
-          const type = col.null_modifier
-            ? "Nullable"
-            : (col.data_type?.name ?? "");
-          const state: ColumnState = { type };
-          columns.set(col.name, state);
-          if (col.default_specifier && col.default_specifier !== "DEFAULT")
-            state.kind = col.default_specifier;
-          const expression = col.default_specifier
-            ? written.shift()
-            : undefined;
-          const number = expression && readLiteral(expression);
-          if (col.default_specifier === "DEFAULT")
-            state.value =
-              integer.test(type) && number?.kind === "number"
-                ? String(number.value)
-                : (defaults.get(col.name) ?? "");
-          const misfit = defaultMisfit(col, matched ? expression : undefined);
-          if (misfit)
-            return misfit.certain
-              ? col.default_specifier +
-                  " for " +
-                  col.name +
-                  " is out of range for " +
-                  misfit.type +
-                  "."
-              : "Cannot check that the " +
-                  col.default_specifier +
-                  " for " +
-                  col.name +
-                  " fits " +
-                  misfit.type +
-                  (/(128|256)$/.test(misfit.type)
-                    ? ". Write the number in single quotes."
-                    : ". Write it as a plain literal, and quote names spelled like a column clause with backticks.");
-        }
+        const columns = declaredState(
+          ast.columns_list.columns.children,
+          tokens,
+        );
+        if (typeof columns === "string") return columns;
         if (tables.has(step.target))
           return (
             ast.if_not_exists ||
@@ -334,54 +334,24 @@ const validate = Effect.fn("Migration.validate")(function* (
           keys: keyColumns(ast.storage),
           columns,
           uses: columnUses(ast),
+          ...(!ast.if_not_exists && { created: migration(step.path) }),
         });
         return true;
       }
       if (step.kind === "addColumn") {
-        if (!addColumn(ast) || ast.table !== step.target || !simpleNodes(ast))
-          return refusedColumn(ast);
-        const columns = [ast.command_list.children[0].col_decl];
-        const tokens = yield* editorTokens(step.sql);
-        const defaults = tokens.flatMap((t, i) =>
-          t.word && t.text.toUpperCase() === "DEFAULT" ? [i + 1] : [],
+        const refused = refusedColumn(ast);
+        if (refused || !addColumn(ast) || ast.table !== step.target)
+          return refused;
+        const [command] = ast.command_list.children;
+        const types = declaredState(
+          [command.col_decl],
+          addedColumn(yield* editorTokens(step.sql), command),
         );
-        const types = new Map<string, ColumnState>();
-        for (const col of columns) {
-          const type = col.null_modifier
-            ? "Nullable"
-            : (col.data_type.name ?? "");
-          const state: ColumnState = { type };
-          types.set(col.name, state);
-          if (col.default_specifier) {
-            const pos = defaults.shift();
-            if (
-              !col.default_expression ||
-              pos === undefined ||
-              !literal(
-                type,
-                tokens.slice(pos, pos + (tokens[pos]?.text === "-" ? 2 : 1)),
-              )
-            )
-              return (
-                "DEFAULT for " +
-                col.name +
-                " must be a quoted String or an in-range integer literal on a matching type."
-              );
-            if (type !== "String")
-              state.value = BigInt(
-                tokens
-                  .slice(pos, pos + (tokens[pos]?.text === "-" ? 2 : 1))
-                  .map((t) => t.text)
-                  .join(""),
-              ).toString();
-          }
-        }
-        if (defaults.length)
-          return "Quote names spelled DEFAULT with backticks.";
+        if (typeof types === "string") return types;
         for (const name of types.keys())
           if (table?.columns.has(name))
             return (
-              ast.command_list.children[0].if_not_exists ||
+              command.if_not_exists ||
               "Column " +
                 step.target +
                 "." +
@@ -397,6 +367,16 @@ const validate = Effect.fn("Migration.validate")(function* (
             )
               return yield* dependentView(step.path, name);
         for (const [name, type] of types) table?.columns.set(name, type);
+        // A TTL deletes values that are older than it allows.
+        if (command.col_decl.ttl)
+          expiring.set(step.path, table?.created !== migration(step.path));
+        if (table)
+          table.uses = [
+            ...table.uses,
+            ...columnUses({
+              columns_list: { columns: { children: [command.col_decl] } },
+            }),
+          ];
         return true;
       }
       if (step.kind !== "view") {

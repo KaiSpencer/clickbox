@@ -51,8 +51,16 @@ export const classifyMigration = Effect.fn("SQL.classifyMigration")(function* (
   );
   const names = tokens.map((t) => t.text);
   // Settings can loosen what a write accepts. A CREATE is reviewed clause by
-  // clause later, so only its settings may pass here.
-  if (words.includes("SETTINGS") && words[0] !== "CREATE")
+  // clause later, so only its settings may pass here, and those of a new column,
+  // which are in parentheses.
+  const addsColumn =
+    words[0] === "ALTER" && words[3] === "ADD" && words[4] === "COLUMN";
+  if (
+    words[0] !== "CREATE" &&
+    words.some(
+      (word, i) => word === "SETTINGS" && !(addsColumn && names[i + 1] === "("),
+    )
+  )
     return yield* Effect.fail(refusedSettings(words, names));
   if (words.join(" ").includes("ON CLUSTER"))
     return yield* Effect.fail(

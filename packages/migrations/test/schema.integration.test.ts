@@ -156,16 +156,8 @@ it.live.each([
     "events.country: Clickbox can only change a DEFAULT to a quoted string or an integer.",
   ],
   [
-    "CREATE TABLE events (id UInt32,country String,at DateTime DEFAULT now()) ENGINE=MergeTree ORDER BY id",
-    "events: Unsupported embedded replay. Not supported: non-literal DEFAULT (at).",
-  ],
-  [
     "CREATE TABLE events (id UInt32,country String CODEC(ZSTD),INDEX i id TYPE minmax) ENGINE=MergeTree ORDER BY id",
     "events: Clickbox cannot change these clauses on an existing table yet: CODEC (country), INDEX (i).",
-  ],
-  [
-    "CREATE TABLE events (id UInt32,country String,note String COMMENT 'x') ENGINE=MergeTree ORDER BY id",
-    "events: Clickbox cannot change these clauses on an existing table yet: column COMMENT (note).",
   ],
   [
     "CREATE TABLE events (id UInt32,country String DEFAULT 'GB') ENGINE=MergeTree ORDER BY id TTL toDate(id) + INTERVAL 1 DAY SETTINGS ttl_only_drop_parts=1 COMMENT 'x'",
@@ -190,6 +182,90 @@ it.live.each([
     );
     expect(String(failure)).toContain(reason);
     expect(yield* load(root)).toHaveLength(1);
+  }).pipe(Effect.provide(platform)),
+);
+
+// [new column list, generated statements]
+it.live.each<readonly [string, readonly string[]]>([
+  [
+    "id UInt32, country String, at DateTime DEFAULT now() COMMENT 'when' CODEC(Delta, ZSTD(3)) TTL at + INTERVAL 1 DAY",
+    [
+      "at DateTime DEFAULT now() COMMENT 'when' CODEC(Delta(4), ZSTD(3)) TTL at + toIntervalDay(1)",
+    ],
+  ],
+  [
+    "first String ALIAS upper(country), id UInt32, middle LowCardinality(String) DEFAULT 'a, b' STATISTICS(uniq), country String",
+    [
+      "`first` String ALIAS upper(country) FIRST",
+      "middle LowCardinality(String) DEFAULT 'a, b' STATISTICS(uniq) AFTER id",
+    ],
+  ],
+  // Columns that others use come first, and still end up in their place.
+  [
+    "c UInt32 MATERIALIZED b + 1, id UInt32, a UInt32 ALIAS c, country String, b UInt32 DEFAULT id",
+    [
+      "b UInt32 DEFAULT id",
+      "c UInt32 MATERIALIZED b + 1 FIRST",
+      "a UInt32 ALIAS c AFTER id",
+    ],
+  ],
+  [
+    "id UInt32, x UInt32 EPHEMERAL, y UInt32 DEFAULT x, country String, z UInt32 EPHEMERAL",
+    [
+      "x UInt32 EPHEMERAL COMMENT '' AFTER id",
+      "y UInt32 DEFAULT x AFTER x",
+      "z UInt32 EPHEMERAL",
+    ],
+  ],
+  [
+    "id UInt32, country String, kind Enum8('a' = 1, 'b' = 2) DEFAULT 'b', big String SETTINGS (max_compress_block_size = 1048576)",
+    [
+      "kind Enum8('a' = 1, 'b' = 2) DEFAULT 'b'",
+      "big String SETTINGS (max_compress_block_size = 1048576)",
+    ],
+  ],
+  [
+    "id UInt32, country String, a Array(UInt8) DEFAULT [1, 2], m Map(String, Array(UInt8)) DEFAULT map('k', [3, 4]), e UInt8 EPHEMERAL defaultValueOfTypeName('UInt8') * id",
+    [
+      "a Array(UInt8) DEFAULT [1, 2]",
+      "m Map(String, Array(UInt8)) DEFAULT map('k', [3, 4])",
+      "e UInt8 EPHEMERAL defaultValueOfTypeName('UInt8') * id",
+    ],
+  ],
+  [
+    "id UInt32, country String, a UInt8 DEFAULT `settings` + `async` SETTINGS (max_compress_block_size = 1048576), `settings` UInt8, `async` UInt8 COMMENT 'é settings'",
+    [
+      "`settings` UInt8",
+      "`async` UInt8 COMMENT 'é settings'",
+      "a UInt8 DEFAULT `settings` + `async` SETTINGS (max_compress_block_size = 1048576) AFTER country",
+    ],
+  ],
+  // A name can be dotted, or spelled like a clause.
+  [
+    "id UInt32, `n.k` Array(String), `n.v` Array(UInt8), x UInt8, country String, settings String, `after` String, `first` String, ttl String",
+    [
+      "`n.k` Array(String) AFTER id",
+      "`n.v` Array(UInt8) AFTER `n.k`",
+      "x UInt8 AFTER `n.v`",
+      "`settings` String",
+      "`after` String",
+      "`first` String",
+      "`ttl` String",
+    ],
+  ],
+])("generates the full declarations in %s", ([columns, expected]) =>
+  Effect.gen(function* () {
+    const { fs, root, file } = yield* fixture;
+    yield* generate(root, "init", {});
+    yield* fs.writeFileString(
+      file,
+      `CREATE TABLE events (${columns}) ENGINE=MergeTree ORDER BY id`,
+    );
+    const { sql } = yield* generate(root, "columns", {});
+    expect(sql).toEqual(
+      expected.map((column) => `ALTER TABLE events ADD COLUMN ${column};`),
+    );
+    expect((yield* generate(root, "noop", {})).path).toBeNull();
   }).pipe(Effect.provide(platform)),
 );
 

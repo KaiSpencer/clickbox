@@ -1,10 +1,11 @@
 import type { MigrationSteps } from "./source.ts";
 
 // Only after validation, and only in disposable chDB sessions. A sequence
-// of ordinary additions can share one metadata rewrite. Leave comments,
+// of ordinary additions can share one metadata rewrite. Leave other column
+// clauses, which can use a column added just before, comments,
 // conditional additions and position-dependent edits on their original path.
 const addition =
-  /^\s*ALTER\s+TABLE\s+\w+\s+(ADD\s+COLUMN\s+(\w+)\s+[\w(),\s]+(?:'\w*')?)\s*;?\s*$/i;
+  /^\s*ALTER\s+TABLE\s+\w+\s+(ADD\s+COLUMN\s+(\w+)\s+(?:(?!\b(?:DEFAULT|MATERIALIZED|ALIAS|EPHEMERAL|COMMENT|CODEC|STATISTICS|TTL|COLLATE|SETTINGS)\b)[\w(),\s])+(?:DEFAULT\s+(?:'\w*'|\d+))?)\s*;?\s*$/i;
 
 export function replayBatches(steps: MigrationSteps): MigrationSteps {
   const result: MigrationSteps = [];

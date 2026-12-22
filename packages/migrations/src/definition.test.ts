@@ -320,6 +320,22 @@ it.effect("compares state versions exactly where a migration names one", () =>
       { ...steps[0]!, target: "t" },
     ] as unknown as MigrationSteps;
     expect(yield* align(make("2, "), make(""), skipped)).toEqual(make("2, "));
+    // Neither does an ADD COLUMN that finds its column in place.
+    for (const conditional of ["IF NOT EXISTS", "IF /* x */ NOT EXISTS"]) {
+      const added = [
+        {
+          kind: "create",
+          target: "t",
+          sql: `CREATE TABLE t (id UInt8, ${state("uniq, UInt64")}) ENGINE = Memory`,
+        },
+        {
+          kind: "addColumn",
+          target: "t",
+          sql: `ALTER TABLE t ADD COLUMN ${conditional} ${state("2, uniq, UInt64")}`,
+        },
+      ] as unknown as MigrationSteps;
+      expect(yield* align(make("2, "), make(""), added)).toEqual(make("2, "));
+    }
     // A live definition can also be the expected side.
     expect(yield* align(make(""), make("1, "), [], "second")).toEqual(make(""));
   }),

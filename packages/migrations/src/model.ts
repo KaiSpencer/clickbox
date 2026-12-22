@@ -103,6 +103,45 @@ export function defaultExpressions(tokens: readonly EditorToken[]) {
   return found;
 }
 
+// What follows the name of each column in a rendered CREATE TABLE. ClickHouse
+// quotes column names there, and does not quote INDEX and the like.
+export function columnDeclarations(
+  sql: string,
+  tokens: readonly EditorToken[],
+) {
+  const bytes = Buffer.from(sql);
+  const found = new Map<string, string>();
+  let depth = 0;
+  let start = 0;
+  for (const [i, t] of tokens.entries()) {
+    if (["(", "[", "{"].includes(t.text) && !depth++) start = i + 1;
+    if ([")", "]", "}"].includes(t.text)) depth--;
+    const end = !depth && t.text === ")";
+    if (!end && !(depth === 1 && t.text === ",")) continue;
+    const [name, ...rest] = tokens.slice(start, i);
+    start = i + 1;
+    if (name?.text.startsWith("`") && rest.length) {
+      let declared = "";
+      let from = rest[0]!.begin;
+      for (const [j, { text, word, begin, end: to }] of rest.entries()) {
+        // Migrations need these names quoted, and ClickHouse does not quote
+        // them inside an expression.
+        const quote =
+          word &&
+          (/^async$/i.test(text) ||
+            (/^settings$/i.test(text) && rest[j + 1]?.text !== "("));
+        declared +=
+          bytes.toString("utf8", from, begin) +
+          (quote ? "`" + text + "`" : text);
+        from = to;
+      }
+      found.set(name.text.slice(1, -1), declared);
+    }
+    if (end) break;
+  }
+  return found;
+}
+
 const computedKind = /^(MATERIALIZED|ALIAS|EPHEMERAL)$/i;
 export function describe(tokens: readonly EditorToken[]) {
   const defaults = new Map<string, string>();
@@ -137,7 +176,19 @@ export function describe(tokens: readonly EditorToken[]) {
 }
 export { editorTokens };
 
-export function classify(step: MigrationSteps[number], rewrite = false) {
+// What validation learns about the steps, by path.
+export type Reviewed = {
+  // Type changes that rewrite stored values.
+  rewrites: ReadonlySet<string>;
+  // New columns with a TTL, and whether the table can have older rows.
+  expiring: ReadonlyMap<string, boolean>;
+};
+
+export function classify(
+  step: MigrationSteps[number],
+  { rewrites, expiring }: Partial<Reviewed> = {},
+) {
+  const rewrite = !!rewrites?.has(step.path);
   const { kind, target, sql } = step;
   const destructive = kind === "dropTable" || kind === "dropColumn";
   const behavioral = kind === "modifyColumn" && !rewrite;
@@ -163,6 +214,8 @@ export function classify(step: MigrationSteps[number], rewrite = false) {
       destructive ||
       kind === "dropView" ||
       kind === "renameTable" ||
-      kind === "modifyColumn",
+      kind === "modifyColumn" ||
+      // A TTL deletes values that are older than it allows.
+      !!expiring?.get(step.path),
   };
 }

@@ -1,6 +1,6 @@
 import { createAbsent, serverException, startAttempt } from "./attempt.ts";
 import { gate } from "./backfill.ts";
-import { classify } from "./model.ts";
+import { classify, type Reviewed } from "./model.ts";
 import { olderServer } from "./older-server.ts";
 import { drift } from "./schema.ts";
 import {
@@ -244,19 +244,26 @@ export const applySteps = Effect.fn("Migrator.applySteps")(function* (
 const applyLive = Effect.fn("Migrator.applyLive")(function* (
   root: string,
   steps: MigrationSteps,
-  rewrites: ReadonlySet<string>,
+  reviewed: Reviewed,
   id?: string,
   confirm?: string,
 ) {
   const history = yield* (yield* MigrationJournal).read;
   const pending = yield* Effect.fromResult(plan(steps, history));
   yield* checkBaseline(pending);
-  const approved = yield* preflight(root, steps, pending, id, history);
+  const approved = yield* preflight(
+    root,
+    steps,
+    pending,
+    reviewed,
+    id,
+    history,
+  );
   const token = approved?.token;
   const live = {
     track: !!id,
     identities: approved?.identities ?? new Map(),
-    rewrites,
+    rewrites: reviewed.rewrites,
   };
   if (token !== confirm)
     return yield* new InvalidMigration({
@@ -321,9 +328,7 @@ function makeMigrator(lock: Semaphore.Semaphore) {
     root: string,
     operation: (
       steps: MigrationSteps,
-      views: Map<string, ViewEdges> & {
-        rewrites: Set<string>;
-      },
+      views: Map<string, ViewEdges> & Reviewed,
       id?: string,
     ) => Effect.Effect<A, E, R>,
   ) =>
@@ -371,7 +376,8 @@ function makeMigrator(lock: Semaphore.Semaphore) {
           );
           if (preview) yield* checkBaseline(pending);
           const confirmation = preview
-            ? (yield* preflight(root, steps, pending, id, history))?.token
+            ? (yield* preflight(root, steps, pending, views, id, history))
+                ?.token
             : undefined;
           const applied = steps.length - pending.length;
           const older = preview
@@ -387,9 +393,7 @@ function makeMigrator(lock: Semaphore.Semaphore) {
               ? yield* gate(root, id, steps, pending)
               : undefined,
             pending: pending.length,
-            changes: pending.map((s) =>
-              classify(s, views.rewrites.has(s.path)),
-            ),
+            changes: pending.map((s) => classify(s, views)),
             statements: steps.map(({ path, kind, target, sql }, i) => {
               const view = views.get(path);
               return {
@@ -406,7 +410,14 @@ function makeMigrator(lock: Semaphore.Semaphore) {
                           ? views.rewrites.has(path)
                             ? "This change may rewrite stored data."
                             : "Historical rows without stored values can read differently."
-                          : older.get(path),
+                          : [
+                              ...(views.expiring.has(path)
+                                ? [
+                                    "ClickHouse replaces expired values with the column's default.",
+                                  ]
+                                : []),
+                              ...(older.has(path) ? [older.get(path)!] : []),
+                            ].join(" ") || undefined,
                 target,
                 sql,
                 state:
@@ -436,7 +447,7 @@ function makeMigrator(lock: Semaphore.Semaphore) {
     inspect: (root: string) => run(root, pendingSteps),
     apply: (root: string, confirm?: string) =>
       run(root, (steps, views, id) =>
-        applyLive(root, steps, views.rewrites, id, confirm),
+        applyLive(root, steps, views, id, confirm),
       ),
   };
 }

@@ -109,11 +109,11 @@ export const verifiedChanges = Effect.fn("Schema.verifyChanges")(function* (
       "generation",
       "Replaying the candidate produced different column names, order or types.",
     );
-  const { rewrites } = yield* named(validateReplay(replay));
+  const reviewed = yield* named(validateReplay(replay));
   return {
     ...result,
     changes: parsed.map((s) => ({
-      ...classify(s, rewrites.has(s.path)),
+      ...classify(s, reviewed),
       before: before.find((t) => t.name === s.target)?.sql,
       after: after.find(
         (t) => t.name === (s.kind === "renameTable" ? s.to : s.target),
