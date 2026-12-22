@@ -1,7 +1,7 @@
 import { Database } from "@clickbox/core";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
-import { insertOutcome, startAttempt } from "../attempt.ts";
+import { insertOutcome, startAttempt, stoppedBy } from "../attempt.ts";
 import {
   consistent,
   JournalName,
@@ -309,14 +309,15 @@ export const executeBatches = Effect.fn("Backfill.executeBatches")(function* (
             performance.now() - start,
           ),
         ),
-        Effect.mapError(() =>
+        Effect.mapError((error) =>
           fault(
             name,
             "Unknown outcome for batch " +
               b.index +
               " (" +
               attempt +
-              "). Automatic retry blocked.",
+              "). Automatic retry blocked." +
+              stoppedBy(error),
           ),
         ),
       );

@@ -29,6 +29,21 @@ export const startAttempt = Effect.fn("Attempt.start")(function* (
   );
 });
 
+// Which limit stopped a write, for the end of a message. ClickHouse can have
+// written some rows before that, so the outcome stays unknown.
+export function stoppedBy(error: {
+  readonly reason?: string;
+  readonly cause?: unknown;
+}) {
+  if (!/^(TOO_MANY_|MEMORY_LIMIT_|TIMEOUT_)/.test(error.reason ?? ""))
+    return "";
+  const text = error.cause instanceof Error ? error.cause.message : "";
+  const setting = text.includes("Limit for rows to GROUP BY")
+    ? "max_rows_to_group_by"
+    : /controlled by '(\w+)' setting/.exec(text)?.[1];
+  return ` ClickHouse stopped it with ${error.reason}${setting ? `, because of the setting ${setting}` : ""}.`;
+}
+
 export const running = Effect.fn("Attempt.running")(function* (
   attempt: string,
 ) {
