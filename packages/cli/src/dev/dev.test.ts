@@ -35,6 +35,7 @@ test("the reference release and other pins use their tested digest", () => {
 test("each checkout has its own container", () => {
   expect(containerName("/a")).toMatch(/^clickbox-dev-[0-9a-f]{12}$/);
   expect(containerName("/a")).not.toBe(containerName("/b"));
+  expect(lockPath("/a")).not.toBe(lockPath("/b"));
 });
 
 test("only what the command started is stopped in a shared group", () => {
@@ -82,7 +83,7 @@ it.effect("a reset between two reads hides the address", () =>
 it.effect("a lock is exclusive until its scope closes", () =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
-    const path = lockPath(yield* fs.makeTempDirectoryScoped());
+    const path = join(yield* fs.makeTempDirectoryScoped(), "new", "dev.lock");
     yield* Effect.gen(function* () {
       expect(yield* acquire(path)).toBe(true);
       expect(yield* acquire(path)).toBe(false);

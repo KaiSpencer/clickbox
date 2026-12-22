@@ -171,6 +171,9 @@ const describe = (error: DatabaseError) =>
     : "") +
   " The database is incomplete. Run clickbox dev --reset to delete all local rows and create it again.";
 
+const run = (path: string, effect: Effect.Effect<void, DatabaseError>) =>
+  effect.pipe(Effect.mapError((error) => fault(path, describe(error))));
+
 const exists = Effect.gen(function* () {
   const found = yield* (yield* Database).rows(
     `SELECT name FROM system.databases WHERE name = '${database}'`,
@@ -206,14 +209,16 @@ const recreate = Effect.fn("Dev.recreate")(
     reset: boolean,
   ) {
     const db = yield* Database;
-    const run = (path: string, effect: Effect.Effect<void, DatabaseError>) =>
-      effect.pipe(Effect.mapError((error) => fault(path, describe(error))));
     const record = (offset: number, phase: string) =>
       run(
         "history",
-        db.command(
-          `INSERT INTO ${meta}.applied SELECT ${position + offset}, ${text(phase)}, ${text(JSON.stringify(statements))}`,
-        ),
+        // As data, because all definitions together can exceed the size limit
+        // of a query.
+        db.append(meta + ".applied", {
+          position: String(position + offset),
+          phase,
+          statements: JSON.stringify(statements),
+        }),
       );
     yield* record(1, "creating");
     if (reset)
@@ -243,7 +248,7 @@ export const apply = Effect.fn("Dev.apply")(function* (
   wanted: Desired,
   reset: boolean,
 ) {
-  if (reset) yield* (yield* Database).command(history);
+  if (reset) yield* run("history", (yield* Database).command(history));
   else if (!(yield* hasHistory)) return "damaged" as const;
   const state = yield* readState;
   const present = yield* exists;

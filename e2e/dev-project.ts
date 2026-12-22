@@ -15,6 +15,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import { afterAll, beforeAll } from "vitest";
 import { containerName } from "../packages/cli/src/dev/container.ts";
+import { lockPath } from "../packages/cli/src/dev/lock.ts";
 import { cli } from "./fixtures.ts";
 
 const exec = promisify(execFile);
@@ -57,6 +58,7 @@ afterAll(async () => {
     for (const volume of volumes.split("\n").filter(Boolean))
       await docker("volume", "rm", volume);
     await rm(root, { recursive: true, force: true });
+    await rm(lockPath(root), { force: true });
   }
 });
 
@@ -81,7 +83,9 @@ export async function interceptDocker({ root }: Project, script: string) {
     `#!/bin/sh\nPATH=\${PATH#*:}\n${script}\nexec docker "$@"\n`,
   );
   await chmod(join(bin, "docker"), 0o755);
-  return { ...process.env, PATH: bin + delimiter + process.env.PATH };
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  env.PATH = bin + delimiter + env.PATH;
+  return env;
 }
 
 export function start({ root }: Project, ...args: string[]) {

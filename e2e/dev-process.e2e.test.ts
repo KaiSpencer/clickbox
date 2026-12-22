@@ -48,6 +48,8 @@ async function startApplication(project: Project) {
 test("leaves no process or running container behind", async () => {
   const project = await createProject();
   const signalled = await startApplication(project);
+  // Clearing the project's cache must not let a second one in.
+  await rm(join(project.root, ".clickbox"), { recursive: true, force: true });
   const second = await dev(project, "--", "true");
   expect(second.code).toBe(1);
   expect(second.stderr).toContain("already running");
@@ -114,6 +116,42 @@ fi`,
   // It stays stopped.
   await delay(2000);
   expect(await isRunning(project.name)).toBe(false);
+}, 180_000);
+
+test("stays on one Docker context and stores large definitions", async () => {
+  // Together these exceed the default limit of a query, 256 KiB.
+  const large = (name: string) =>
+    `CREATE TABLE ${name} (id UInt64 COMMENT '${"x".repeat(150_000)}') ENGINE = MergeTree ORDER BY id`;
+  const project = await createProject({ a: large("a"), b: large("b") });
+  const log = join(project.root, "contexts");
+  const { DOCKER_HOST: _, ...env } = await interceptDocker(
+    project,
+    `if [ "$1 $2" = "context inspect" ]; then echo chosen; exit; fi
+echo "$1 $DOCKER_CONTEXT" >> "${log}"
+unset DOCKER_CONTEXT`,
+  );
+  const child = spawn(
+    process.execPath,
+    [
+      cli,
+      "dev",
+      "--",
+      process.execPath,
+      "-p",
+      "process.env.DOCKER_CONTEXT ?? 'unchanged'",
+    ],
+    { cwd: project.root, env, stdio: ["ignore", "pipe", "pipe"] },
+  );
+  let output = "";
+  child.stdout.on("data", (data) => (output += data));
+  child.stderr.on("data", (data) => (output += data));
+  const code = await new Promise((resolve) => child.once("close", resolve));
+  expect(code, output).toBe(0);
+  expect(output).toContain("Created 2 objects");
+  expect(output).toContain("unchanged");
+  const calls = readFileSync(log, "utf8").trim().split("\n");
+  expect(calls).toContain("stop chosen");
+  expect(calls.filter((call) => !call.endsWith(" chosen"))).toEqual([]);
 }, 180_000);
 
 test("stops a download after the process was killed", async () => {

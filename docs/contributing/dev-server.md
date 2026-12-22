@@ -35,13 +35,14 @@ Still to come: applying saved changes, seed data in `seed/`, and projects that o
 
 If the connection fails during a statement, nobody knows whether ClickHouse ran it. The command says so and stops.
 
-A table that somebody drops by hand is not noticed.
+A table that somebody drops by hand is not noticed. Tables with the `Memory` engine are empty after every start, as on any server.
 
 `schema push` is not used. It refuses to change an object that no migration created, so it works only once on an empty history.
 
 ## Clean up
 
-- An exclusive lock on `.clickbox/dev.lock` allows one process per project. The system releases it when the process dies.
+- An exclusive lock allows one process per project. The system releases it when the process dies. The file is in `~/.local/state/clickbox`, because people delete `.clickbox` to clear its cache.
+- The Docker context is chosen once, at the start. Switching it in another terminal does not send the clean-up to another Docker.
 - In a terminal the command shares our process group, because it may read keys. The terminal sends Ctrl+C to both. Otherwise the command gets its own group and signals go to the whole group.
 - When the command ends, its remaining processes in that group are stopped too. In a terminal the group can also hold a surrounding script, so only descendants of the command and processes that inherited its `CLICKBOX_DEV_PROCESS` mark count. macOS hides the mark of its own tools, such as `sleep`. If one of those lost its parent, the command names it instead of killing it.
 - A process that moved to another group did so on purpose, like a daemon, and is left alone.
