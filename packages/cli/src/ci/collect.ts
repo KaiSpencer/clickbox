@@ -460,6 +460,8 @@ function withRows(
         const edge = active.get(step.target);
         if (edge && !edge.refresh && pending.has(step)) dropped.push(edge);
         active.delete(step.target);
+        // A table can get its name.
+        filled.delete(step.target);
       }
       if (step.kind === "insert") {
         fill(step.target, arrived);
@@ -518,14 +520,15 @@ function writers(steps: MigrationSteps, views: ReadonlyMap<string, ViewEdges>) {
     before.push(new Map(written));
     const view = views.get(step.path);
     if (view) active.set(step.target, view);
-    if (step.kind === "dropView") active.delete(step.target);
     if (step.kind === "insert") {
       write(step.target, step.path);
       // Rows inserted into a view go to its destination.
       const into = active.get(step.target);
       if (into) write(into.destination, step.path);
     }
-    if (step.kind === "dropTable") written.delete(step.target);
+    if (step.kind === "dropView") active.delete(step.target);
+    if (step.kind === "dropTable" || step.kind === "dropView")
+      written.delete(step.target);
     if (step.kind === "renameTable") {
       const now = (table: string) => (table === step.target ? step.to : table);
       written = new Map([...written].map(([table, by]) => [now(table), by]));

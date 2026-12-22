@@ -137,6 +137,8 @@ clickbox ci [--base <revision>] [-p, --project <directory|tsconfig>]
             [--fail-on <kinds>] [--json]
 ```
 
+Needs `clickbox-cli` 0.9.0 or later.
+
 | Option | Effect |
 | --- | --- |
 | `--base <revision>` | The branch this work will merge into, such as `main`. Read from the event in a GitHub `pull_request` workflow. |

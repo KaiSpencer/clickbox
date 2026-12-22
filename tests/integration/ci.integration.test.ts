@@ -1784,6 +1784,28 @@ CREATE MATERIALIZED VIEW output_mv TO rollup AS SELECT day, n FROM feed;`,
     expect(kinds((yield* into.report(0)).reviews)).toEqual([
       ["backfill", "output_mv"],
     ]);
+    // A table that gets the name of a dropped view is empty.
+    const reused = (name: string) =>
+      `DROP VIEW ${name};
+CREATE TABLE ${name} (day Date, n UInt64) ENGINE = MergeTree ORDER BY day;`;
+    yield* into.commit({
+      ...job("reused", "events", "20260102000000_second"),
+      "backfills/reused/backfill.json": plain.replace("totals", "daily"),
+      "backfills/reused/backfill.sql": history[
+        "backfills/history/backfill.sql"
+      ]!.replace("totals", "daily"),
+      ...wait("reused"),
+      [second]: `${reused("daily")}
+CREATE TABLE feed (day Date, n UInt64) ENGINE = MergeTree ORDER BY day;
+CREATE TABLE rollup (day Date, n UInt64) ENGINE = MergeTree ORDER BY day;
+CREATE MATERIALIZED VIEW input_mv TO feed AS SELECT day, n FROM totals;
+INSERT INTO input_mv (day, n) VALUES ('2026-01-01', 1);
+${reused("input_mv")}
+CREATE MATERIALIZED VIEW output_mv TO rollup AS SELECT day, n FROM input_mv;`,
+    });
+    const empty = yield* into.report(0);
+    expect(empty.problems).toEqual([]);
+    expect(kinds(empty.reviews)).not.toContainEqual(["backfill", "output_mv"]);
     // Rows that the source got before the view, or the destination after the
     // job, are fine.
     yield* commit({

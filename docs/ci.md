@@ -1,6 +1,6 @@
 # Pull request report
 
-`clickbox ci` tells you what a branch does to your ClickHouse schema and queries, in one report. It needs no database, no credentials and no Docker.
+`clickbox ci` tells you what a branch does to your ClickHouse schema and queries, in one report. It needs no database, no credentials and no Docker. The command needs `clickbox-cli` 0.9.0 or later.
 
 ```sh
 npx clickbox ci --base main
