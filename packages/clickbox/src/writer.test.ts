@@ -672,6 +672,51 @@ test("an abandoned flush keeps no failures while a callback is stuck", async () 
   await writer.close().catch(() => {});
 });
 
+test("an aborted write keeps nothing from its caller", async () => {
+  const { open, sent, requests } = fixture({ hold: true });
+  const writer = open();
+  const storage = new AsyncLocalStorage<object>();
+  const contexts: WeakRef<object>[] = [];
+  for (let i = 0; i < 20; i++) {
+    const context = {};
+    contexts.push(new WeakRef(context));
+    await storage.run(context, async () => {
+      const controller = new AbortController();
+      const write = writer.write(row(i), controller.signal);
+      // Let it join the batch first.
+      await sleep(1);
+      controller.abort();
+      await write.catch(() => {});
+    });
+  }
+  await vi.waitFor(() => {
+    collect();
+    expect(contexts.filter((c) => c.deref()).length).toBeLessThanOrEqual(1);
+  });
+  const close = writer.close();
+  await sent(1);
+  expect(ids(requests[0]!)).toHaveLength(20);
+  requests[0]!.done.resolve();
+  await close;
+});
+
+test("rejects a skipped call even if it never hears about the abort", async () => {
+  const { open, requests, sent } = fixture({ hold: true });
+  const writer = open({ maxBufferedBytes: 8 });
+  await writer.add(row(1));
+  const controller = new AbortController();
+  controller.signal.addEventListener("abort", (event) =>
+    event.stopImmediatePropagation(),
+  );
+  const add = writer.add(row(2), controller.signal);
+  await sent(1);
+  controller.abort(Error("gone"));
+  requests[0]!.done.resolve();
+  await expect(add).rejects.toThrow("gone");
+  await writer.close();
+  expect(requests.map(ids)).toEqual([[1]]);
+});
+
 test("calls made while the writer runs outside code are not lost", async () => {
   const { open, exec, requests } = fixture();
   const first = open();

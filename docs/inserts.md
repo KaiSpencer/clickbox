@@ -175,7 +175,7 @@ Calls made just after `flush` can join a batch it is waiting for, so callers tha
 
 - `onBatchFailed` receives one `BatchFailed` error per batch. It is required because `add` has already returned by then.
 - Each `write` call with rows in the batch rejects with the same error.
-- `flush` and `close` reject with `FlushFailed` if a batch fails while they wait. Its `failures` lists each `BatchFailed`.
+- `flush` and `close` reject with `FlushFailed` if any batch they wait for fails. That includes a batch that failed earlier if its `onBatchFailed` call is still running, but not batches with only later rows. `failures` lists each `BatchFailed`.
 
 | `BatchFailed` property | Meaning |
 | --- | --- |

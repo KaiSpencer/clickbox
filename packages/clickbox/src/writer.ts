@@ -75,8 +75,8 @@ type Batch = {
   readonly controller: AbortController;
   rows: number;
   bytes: number;
-  // Never rejects, so an unobserved failure stays contained.
-  readonly settled: PromiseWithResolvers<BatchFailed<Row> | undefined>;
+  // The write() calls that wait for this batch.
+  readonly waiters: Set<(failure?: BatchFailed<Row>) => void>;
   done: boolean;
   failure?: BatchFailed<Row>;
   // The earliest call with rows in this batch.
@@ -117,6 +117,21 @@ async function until<A>(work: Promise<A>, signal?: AbortSignal): Promise<A> {
     return await Promise.race([work, promise]);
   } finally {
     signal.removeEventListener("abort", abort);
+  }
+}
+
+// The failure of a batch, if any, once it is done. An abort removes the waiter,
+// so a caller that gives up leaves nothing behind on the batch.
+async function settled(batch: Batch, signal?: AbortSignal) {
+  if (batch.done) return batch.failure;
+  const { promise, resolve } = Promise.withResolvers<
+    BatchFailed<Row> | undefined
+  >();
+  batch.waiters.add(resolve);
+  try {
+    return await until(promise, signal);
+  } finally {
+    batch.waiters.delete(resolve);
   }
 }
 
@@ -249,7 +264,8 @@ export function writer(
     if (failure)
       for (const flush of flushes)
         if (batch.first <= flush.last) flush.failures.push(failure);
-    batch.settled.resolve(failure);
+    for (const resolve of batch.waiters) resolve(failure);
+    batch.waiters.clear();
     const release = () => {
       buffered -= batch.bytes;
       live.delete(batch);
@@ -298,7 +314,7 @@ export function writer(
         controller: new AbortController(),
         rows: 0,
         bytes: 0,
-        settled: Promise.withResolvers(),
+        waiters: new Set(),
         done: false,
         first: order,
       };
@@ -323,7 +339,8 @@ export function writer(
       const aborted = call.signal?.aborted;
       if (!aborted && !fits(call)) break;
       waiting.shift();
-      if (!aborted) call.resolve(place(call));
+      if (aborted) call.reject(call.signal!.reason);
+      else call.resolve(place(call));
     }
     if (waiting.length) seal();
   }
@@ -512,7 +529,7 @@ export function writer(
     },
     async write(rows, signal) {
       const batch = await enter(rows, signal);
-      const failure = batch && (await until(batch.settled.promise, signal));
+      const failure = batch && (await settled(batch, signal));
       if (failure) throw failure;
     },
     flush,
