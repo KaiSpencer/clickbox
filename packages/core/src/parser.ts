@@ -43,40 +43,62 @@ export const parseStatement = Effect.fn("SQL.parse")(function* (sql: string) {
 export const parseSql = (sql: string) =>
   parseStatement(sql).pipe(Effect.map((result) => result.tree));
 
-const isInsert = Schema.is(
-  Schema.Struct({ type: Schema.Literal("InsertQuery") }),
-);
 const insertInto = Schema.is(
   Schema.Struct({
     database: Schema.optional(Schema.Struct({ name: Schema.NonEmptyString })),
-    // A parameter has no name here, and a function is not a table.
     table: Schema.Struct({ name: Schema.NonEmptyString }),
   }),
 );
 
 /**
  * What ClickHouse reads in an INSERT. Only its parser knows where the rows
- * start and how a name is spelled. Nothing if it cannot parse the statement.
+ * start and how a name is spelled. This uses the tokens that it marks, because
+ * it gives no tree if rows follow, or for a number such as 1e20.
  */
 export const readInsert = Effect.fn("SQL.readInsert")(function* (sql: string) {
   yield* Effect.tryPromise(() => Parser.init());
-  const { ast_error, highlights } = yield* Effect.try(() => Parser.parse(sql));
-  // There is no tree if rows follow, but the tokens before them are marked.
-  const last = ast_error?.startsWith("INSERT with inline data")
-    ? highlights?.at(-1)
-    : undefined;
-  const head = last && Buffer.from(sql).toString("utf8", 0, last.end);
-  const tree = yield* parseSql(head ?? sql).pipe(
-    Effect.orElseSucceed(() => undefined),
-  );
+  const { error, highlights = [] } = yield* Effect.try(() => Parser.parse(sql));
+  const bytes = Buffer.from(sql);
+  const text = (begin?: number, end?: number) =>
+    bytes.toString("utf8", begin, end);
+  const isWord = (
+    mark: (typeof highlights)[number] | undefined,
+    word: RegExp,
+  ) => mark?.type === "keyword" && word.test(text(mark.begin, mark.end));
+
+  // It can follow a WITH.
+  const start = highlights.findIndex((mark) => isWord(mark, /^INSERT\b/i));
+  const at = start + (isWord(highlights[start + 1], /^TABLE$/i) ? 2 : 1);
+  const [first, second] = highlights.slice(at, at + 2);
+  let target: string[] | undefined;
+  // A function or a parameter has another type.
+  if (start >= 0 && !error && first?.type === "identifier")
+    // What follows can be the table, or a parameter for it, or something else.
+    for (const { end } of second ? [second, first] : [first]) {
+      const tree = yield* parseSql(
+        "INSERT INTO " + text(first.begin, end) + " VALUES",
+      ).pipe(Effect.orElseSucceed(() => undefined));
+      if (!tree) continue;
+      if (insertInto(tree))
+        target = [
+          ...(tree.database ? [tree.database.name] : []),
+          tree.table.name,
+        ];
+      break;
+    }
+
+  const last = highlights.at(-1);
+  const rows =
+    !error &&
+    last?.type === "identifier" &&
+    isWord(highlights.at(-2), /^FORMAT$/i) &&
+    !/^\s*;?\s*$/.test(text(last.end));
   return {
-    /** An INSERT can also start with WITH. */
-    insert: !!last || isInsert(tree),
+    /** Whether this is an INSERT and not only a query. */
+    insert: start >= 0,
     /** The table, after its database if the statement names one. */
-    target: insertInto(tree)
-      ? [...(tree.database ? [tree.database.name] : []), tree.table.name]
-      : undefined,
-    /** The SQL before rows in a format. VALUES is a keyword and no format. */
-    beforeRows: last?.type === "keyword" ? undefined : head,
+    target,
+    /** The SQL before rows in a format. */
+    beforeRows: rows ? text(0, last.end) : undefined,
   };
 });
