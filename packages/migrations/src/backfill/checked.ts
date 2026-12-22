@@ -1,6 +1,6 @@
 import { classifyMigration, migrationStatements } from "@clickbox/core/lexer";
 import * as Effect from "effect/Effect";
-import { definedViews } from "../definition.ts";
+import { definedViews, losesBytes } from "../definition.ts";
 import {
   differences,
   fault,
@@ -17,10 +17,6 @@ type Tables = {
   readonly destination: string;
   readonly requires?: string | undefined;
 };
-
-// Reading a definition from ClickHouse replaces bytes that are not UTF-8, so
-// '\xFF' and '\xFE' look the same.
-const losesBytes = (sql: string) => sql.includes("\uFFFD");
 
 /** The definitions that `create` checked, or nothing if text can't show them. */
 export function definitionsOf(

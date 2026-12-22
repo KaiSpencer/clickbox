@@ -245,6 +245,8 @@ it.layer(platform)((it) => {
         expect(message, JSON.stringify(change)).toMatch(reason);
         expect(message).toMatch(/Clickbox cannot compare the definitions/);
         expect(message).toMatch(/remove "checked"/);
+        // Refused before the embedded engine saw it.
+        expect(message).not.toMatch(/Schema replay failed/);
       }
       // An unknown byte on the server's side is a difference.
       expect(
@@ -256,6 +258,29 @@ it.layer(platform)((it) => {
           ),
         ),
       ).toMatch(/^events changed/);
+    }),
+  );
+
+  it.effect("refuses the definition of a view that reads another table", () =>
+    Effect.gen(function* () {
+      const p = yield* project(
+        events +
+          totals +
+          view +
+          events.replace("events", "others") +
+          view.replace("totals_mv", "others_mv").replace("events", "others"),
+      );
+      const steps = yield* load(p.root);
+      const other = (yield* reconstruct(steps, undefined, p.root)).find(
+        (t) => t.name === "others_mv",
+      )!.sql;
+      const checked = { ...p.job.checked!, view: other };
+      expect(yield* p.compare(checked)).toMatch(
+        /others_mv does not read events/,
+      );
+      expect(yield* p.compare(respelled(checked))).toMatch(
+        /Expected a view that reads events/,
+      );
     }),
   );
 

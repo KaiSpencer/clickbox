@@ -208,6 +208,28 @@ serverTests("Stored definitions of a backfill", (it) => {
       expect((yield* job("reverify")).state).toBe("verified");
       yield* edit((spec) => ({ ...spec, checked: undefined }));
       expect(yield* plan()).toContain('This job has no "checked" definitions');
+      yield* migrate(
+        "bytes",
+        "CREATE TABLE raw (id UInt32) ENGINE = MergeTree ORDER BY id COMMENT '\\xFF';" +
+          counts
+            .replaceAll("counts", "raws")
+            .replace("events", "raw")
+            .replace(/;$/, ""),
+      );
+      const { stdout } = (yield* run(
+        [
+          "node",
+          cli,
+          ..."backfill create raws --view raws_mv --from 1 --to 9 --batch-size 4".split(
+            " ",
+          ),
+          migrations,
+        ],
+        url,
+        undefined,
+        cwd,
+      ))!;
+      expect(stdout).toContain("bytes that are not UTF-8");
     }),
   );
 });
