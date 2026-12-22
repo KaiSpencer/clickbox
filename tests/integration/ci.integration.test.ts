@@ -3,6 +3,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { Effect, FileSystem } from "effect";
 import { dirname, join, resolve } from "node:path";
 import type { Report } from "../../packages/cli/src/ci/report.ts";
+import { Database } from "../../packages/core/src/index.ts";
 import { capture } from "./process.ts";
 import { requestCounter } from "./request-counter.ts";
 
@@ -1115,6 +1116,10 @@ it.live("checks the SQL of a backfill on the schema it runs on", () =>
         "backfill.sql is not valid: UNKNOWN_IDENTIFIER",
       ],
       [
+        { "backfill.sql": insert.replace("count()", "quantile(2)(size)") },
+        "backfill.sql is not valid: PARAMETER_OUT_OF_BOUND",
+      ],
+      [
         { "verify.sql": "SELECT {from:UInt64} < {to:UInt64} AS passed" },
         "verify.sql does not return a column named ok",
       ],
@@ -1251,7 +1256,17 @@ it.live.each(["version 2", "unversioned"] as const)(
       });
       // The report must not depend on what a file contains.
       const type = `if(file('${join(root, "local.txt")}') = 'yes', 'UInt8', 'NoSuchType')`;
+      // The embedded engine does read it for a DESCRIBE.
+      const describe = Effect.gen(function* () {
+        const db = yield* Database;
+        return yield* db.rows(`DESCRIBE TABLE (SELECT CAST(1, ${type}))`);
+      }).pipe(Effect.provide(Database.chdb));
+      yield* write({ "local.txt": "yes" });
+      expect(yield* describe).toMatchObject([{ type: "UInt8" }]);
       yield* write({ "local.txt": "no" });
+      expect(yield* Effect.flip(describe)).toMatchObject({
+        reason: "UNKNOWN_TYPE",
+      });
       const cases = [
         [
           "verify.sql",
@@ -1389,6 +1404,46 @@ CREATE TABLE times (at DateTime('UTC'), n UInt64) ENGINE = MergeTree ORDER BY at
       }
       yield* fs.remove(join(project, directory), { recursive: true });
     }
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.live("says when a parallel backfill has to run in sequence", () =>
+  Effect.gen(function* () {
+    const { project, commit, report } = yield* repository({
+      [first]:
+        events +
+        "\nCREATE TABLE ids (id UInt32, n UInt64) ENGINE = MergeTree ORDER BY id;" +
+        "\nCREATE TABLE sums (n UInt64) ENGINE = MergeTree ORDER BY n;",
+    });
+    const view =
+      "CREATE MATERIALIZED VIEW ids_mv TO ids AS SELECT id, count() AS n FROM events GROUP BY id;";
+    const reader =
+      "CREATE MATERIALIZED VIEW sums_mv TO sums AS SELECT n FROM ids;";
+    yield* commit({ [second]: view + "\n" + reader });
+    const made = yield* capture(
+      process.execPath,
+      [cli, "backfill", "create", "copy", "--view", "ids_mv"].concat(
+        ["--from", "0", "--to", "10", "--batch-size", "5"],
+        ["--concurrency", "2"],
+      ),
+      project,
+    );
+    expect(made.status, made.stdout + made.stderr).toBe(0);
+    yield* commit({});
+    const note = {
+      kind: "deploy",
+      subject: "backfills/copy",
+      message:
+        "copies batches in parallel, but the view sums_mv reads ids. Run it with --concurrency 1.",
+    };
+    const parallel = yield* report(0);
+    expect(parallel.problems).toEqual([]);
+    expect(parallel.reviews).toContainEqual(note);
+    // Without that view, it can.
+    yield* commit({ [second]: view });
+    const alone = yield* report(0);
+    expect(alone.problems).toEqual([]);
+    expect(alone.reviews).not.toContainEqual(note);
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
@@ -1602,7 +1657,7 @@ it.live("checks a changed job at every migration that waited for it", () =>
     yield* commit(verify("length(note)"));
     expect((yield* report(1)).problems).toMatchObject([
       {
-        subject: "20260102000000_second",
+        subject: "20260103000000_third",
         details: [expect.stringContaining("verify.sql is not valid")],
       },
     ]);
@@ -1951,6 +2006,18 @@ it.live("refuses a job for which an earlier run does not help", () =>
         { [spec]: history[spec]!.replace('"column":"id"', '"column":"size"') },
         { [second]: row },
         refused("20260102000000_second/migration.sql"),
+      ],
+      // So did the migration that it requires.
+      [
+        {
+          "migrations/20260101500000_seed/migration.sql": row,
+          [spec]: files[spec]!.replace(
+            '"column":"id"',
+            '"column":"size"',
+          ).replace("{", '{"requires":"20260101500000_seed",'),
+        },
+        {},
+        refused("20260101500000_seed/migration.sql"),
       ],
       // Its table was replaced.
       [
@@ -2337,6 +2404,75 @@ ${view("archiver", "archive", "SELECT day, n FROM totals")}`,
       }),
     );
   }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.live("accepts the jobs that backfill create writes", () =>
+  Effect.gen(function* () {
+    const { commit, report, project } = yield* repository();
+    const jobs = {
+      // The format of the first release, and version 2.
+      single: ["id, count() AS n", "id UInt32, n UInt64", "MergeTree"],
+      several: [
+        "id, day, count() AS n, sum(size) AS total, max(note) AS last",
+        "id UInt32, day Date, n UInt64, total UInt64, last String",
+        "MergeTree",
+      ],
+      // Without a count, the check skips empty groups.
+      summed: [
+        "id, note, sum(size) AS total",
+        "id UInt32, note String, total UInt64",
+        "SummingMergeTree",
+      ],
+    } as const;
+    const keys = { single: "id", several: "id, day", summed: "id, note" };
+    const names = ["single", "several", "summed"] as const;
+    yield* commit({
+      [second]: names
+        .map((name) => {
+          const [query, columns, engine] = jobs[name];
+          return `CREATE TABLE ${name} (${columns}) ENGINE = ${engine} ORDER BY (${keys[name]});
+CREATE MATERIALIZED VIEW ${name}_mv TO ${name} AS SELECT ${query} FROM events GROUP BY ${keys[name]};`;
+        })
+        .join("\n"),
+    });
+    expect(kinds((yield* report(1, "--fail-on", "backfill")).reviews)).toEqual(
+      names.map((name) => ["backfill", name + "_mv"]),
+    );
+    for (const name of names) {
+      const created = yield* capture(
+        process.execPath,
+        [
+          cli,
+          ...`backfill create ${name} --view ${name}_mv --range-column id --from 0 --to 10 --batch-size 5`.split(
+            " ",
+          ),
+        ],
+        project,
+      );
+      expect(created.status, created.stdout + created.stderr).toBe(0);
+    }
+    // A migration that waits for a job makes the report check its SQL.
+    yield* commit(
+      Object.fromEntries(
+        names.flatMap((name, i) => {
+          const gated = `migrations/2026010${i + 3}000000_after_${name}/`;
+          return [
+            [
+              gated + "migration.sql",
+              `ALTER TABLE ${name} ADD COLUMN more UInt32;`,
+            ],
+            [gated + "requires.json", JSON.stringify({ backfill: name })],
+          ];
+        }),
+      ),
+    );
+    const covered = yield* report(0, "--fail-on", "backfill");
+    expect(covered.problems).toEqual([]);
+    expect(covered.unchecked).toEqual([]);
+    expect(kinds(covered.reviews)).toEqual(
+      names.map((name) => ["deploy", name + "_mv"]),
+    );
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
 it.live("explains why it cannot start", () =>

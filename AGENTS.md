@@ -52,7 +52,7 @@ Several agents often share this machine, and a full E2E run uses about five core
 
 - `docs/*.md` is published on clickbox.dev. Contributor notes belong in `docs/contributing/`.
 - Update the matching page in `docs/` when CLI or runtime behaviour changes.
-- Changes that ship to users need a note in `.changeset/` naming `clickbox` or `clickbox-cli`, even when the code is in a private package.
+- Changes that ship to users need a note in `.changeset/` naming `clickbox` or `clickbox-cli`, even when the code is in a private package. For the VS Code extension in `editors/vscode`, name `clickbox-sql`. Its notes are shown on the Marketplace page.
 - Before opening a PR, follow `.agents/skills/clickbox-pr/SKILL.md`.
 
 ## Read when relevant

@@ -1,6 +1,7 @@
 // ClickHouse error codes that describe the analyzed SQL or schema. Shared by
 // native chDB and the browser engine so both report the same diagnostics.
 const schemaErrors = new Map<number, string>([
+  [12, "PARAMETER_OUT_OF_BOUND"],
   [16, "NO_SUCH_COLUMN_IN_TABLE"],
   [20, "NUMBER_OF_COLUMNS_DOESNT_MATCH"],
   [34, "TOO_MANY_ARGUMENTS_FOR_FUNCTION"],
