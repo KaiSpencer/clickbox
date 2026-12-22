@@ -175,11 +175,11 @@ serverTests("clickbox explain", (it) => {
       );
       // A function can hide one too, also when it is called by name.
       yield* p.command(
-        "CREATE TABLE hidden (id UInt64) ENGINE=MergeTree ORDER BY id",
+        "CREATE TABLE known_ids (id UInt64) ENGINE=MergeTree ORDER BY id",
       );
       const name = "cb_fn_" + crypto.randomUUID().replaceAll("-", "");
       yield* Effect.acquireRelease(
-        p.command(`CREATE FUNCTION ${name} AS x -> x IN hidden`),
+        p.command(`CREATE FUNCTION ${name} AS x -> x IN known_ids`),
         () => Effect.orDie(p.command("DROP FUNCTION IF EXISTS " + name)),
       );
       for (const sql of [
