@@ -142,6 +142,9 @@ describe("checkDestination", () => {
     "Memory",
     "SummingMergeTree ORDER BY (day, country)",
     "SummingMergeTree ORDER BY (day, country) TTL day + INTERVAL 1 YEAR",
+    "SummingMergeTree ORDER BY (day DESC, country) SETTINGS allow_experimental_reverse_key = 1",
+    "SummingMergeTree PARTITION BY toStartOfInterval(day, INTERVAL 1 MONTH) ORDER BY (day, country, cityHash64(country) % 8)",
+    "SummingMergeTree ORDER BY (day, country) TTL day + INTERVAL 1 YEAR SETTINGS ttl_only_drop_parts = 0",
     "SummingMergeTree ORDER BY (day, country) TTL toDateTime(day) + toIntervalMonth(3) DELETE WHERE country != 'de'",
     "SummingMergeTree((n, total, extra)) PARTITION BY toYYYYMM(day) ORDER BY (country, day)",
   ])("accepts %s", (storage) =>
@@ -197,6 +200,11 @@ describe("checkDestination", () => {
       columns,
       "SummingMergeTree ORDER BY (day, country) TTL day DELETE WHERE rowNumberInBlock() = 1",
       /TTL that can treat rows/,
+    ],
+    [
+      columns,
+      "SummingMergeTree ORDER BY (day, country) TTL day + INTERVAL 1 YEAR SETTINGS ttl_only_drop_parts = 1",
+      /Turn that setting off/,
     ],
     [
       columns,
@@ -278,6 +286,29 @@ describe("checkDestination", () => {
           }),
         ),
       ).toMatch(/Use a TTL for whole rows/);
+    }),
+  );
+  it.effect.each([
+    "ORDER BY day",
+    "ORDER BY day DESC",
+    "PARTITION BY assumeNotNull(day) ORDER BY day",
+    "ORDER BY (day, assumeNotNull(day))",
+  ])("checks that rows of one group can merge with %s", (clause) =>
+    Effect.gen(function* () {
+      const result = yield* Effect.exit(
+        check(
+          "SELECT day, sum(amount) AS v FROM events GROUP BY day",
+          destination(
+            { day: "Date", v: "Int64" },
+            "SummingMergeTree " + clause,
+          ),
+        ),
+      );
+      expect(result._tag).toBe(
+        clause.includes("assumeNotNull") ? "Failure" : "Success",
+      );
+      if (result._tag === "Failure")
+        expect(String(result.cause)).toMatch(/keep rows of one group apart/);
     }),
   );
   it.effect("refuses min in SummingMergeTree and a float key", () =>
