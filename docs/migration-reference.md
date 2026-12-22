@@ -111,7 +111,7 @@ After this, `events` is the rebuilt table and `events_old` holds the original ro
 
 **Approval.** The swap always needs `--confirm`. The approval covers both tables, and the statement does not run if either was replaced after the plan.
 
-**What Clickbox checks.** Your migrations must have created or adopted both tables. If a managed view reads or writes either one, both need the same columns in the same order, and the same `MATERIALIZED`, `ALIAS` and `EPHEMERAL` columns. Types can differ if the view can still write its result. Otherwise drop the view first and create it again after the swap. A table that a view with `REFRESH` replaces cannot be swapped.
+**What Clickbox checks.** Your migrations must have created or adopted both tables. If a managed view reads or writes either one, both need the same columns in the same order, and the same `MATERIALIZED`, `ALIAS` and `EPHEMERAL` columns. Types can differ if the view can still write its result. A table that a view writes to must also keep its constraints. A `DEFAULT` can differ, and new rows then get the default of the table that takes the name. Otherwise drop the view first and create it again after the swap. A table that a view with `REFRESH` replaces cannot be swapped.
 
 **Backfills.** A migration can [wait for a backfill](backfills.md) that fills the new table and then swap it. A later migration cannot wait for the same job, because its tables are no longer the ones it copied between.
 
@@ -284,7 +284,7 @@ Before a statement renames or drops a table, or changes, renames or drops one of
 - materialized views that read from it or write into it, including through a join, subquery, `WITH` or `IN`
 - ordinary views, and `Buffer`, `Merge` and `Distributed` tables, that read it from any database your account can see, including through `merge()`, `cluster()` or `remote()`
 
-It does the same for both tables of `EXCHANGE TABLES`, unless they have the same engine, partition key, sampling key and columns. Then only a view that reads the index or projections, for example through `mergeTreeIndex()`, stops the swap. Other objects follow the names and see the same columns.
+It does the same for both tables of `EXCHANGE TABLES`, unless they have the same engine, partition key, sampling key, constraints and columns, including defaults. Then only a view that reads the index or projections, for example through `mergeTreeIndex()`, stops the swap. Other objects follow the names and see the same columns.
 
 Adding a column can also break a view, or change what it returns. Clickbox stops if an unmanaged view reads the table and any of these is true:
 

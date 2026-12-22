@@ -116,6 +116,17 @@ it.live.each<readonly [string, readonly string[], string]>([
     "After this swap: View mv returns n as Array(UInt32)",
   ],
   [
+    "another constraint on the table a view writes",
+    [
+      old,
+      totals,
+      view,
+      table("totals_new", "id UInt32, n UInt64, CONSTRAINT c CHECK n > 0"),
+      "EXCHANGE TABLES totals AND totals_new",
+    ],
+    "both need the same constraints",
+  ],
+  [
     "a table that a refresh replaces",
     [
       old,
@@ -168,15 +179,17 @@ it.live("names the swap even if a later statement drops the view", () =>
 );
 
 // A project without schema/ replays its history this way in migrate check.
-it.live.each([false, true])(
-  "migrate check refuses a swap whose view is dropped later, external %s",
+it.live.each([[], ["contract"]])(
+  "migrate check refuses a swap whose view is dropped later, external tables %s",
   (external) =>
     Effect.gen(function* () {
       const check = (statements: readonly string[]) =>
         Effect.flatMap(parseChanges(statements), (steps) =>
           Effect.void.pipe(
             Effect.andThen(AnalysisEngine),
-            Effect.provide(localAnalysis(steps, undefined, true, external)),
+            Effect.provide(
+              localAnalysis(steps, undefined, true, new Set(external)),
+            ),
           ),
         );
       const narrow = table("events_new", "id UInt32");
@@ -185,6 +198,33 @@ it.live.each([false, true])(
       );
       expect(String(error)).toContain("Drop the view first");
       yield* check([old, totals, view, narrow, "DROP VIEW mv", swap]);
+      const contract = table("contract", "id UInt32");
+      const array = table(
+        "events_new",
+        "id UInt32, at DateTime, n Array(UInt32)",
+      );
+      expect(
+        String(
+          yield* Effect.flip(
+            check([contract, old, totals, view, array, swap, "DROP VIEW mv"]),
+          ),
+        ),
+      ).toContain("After this swap: View mv returns n as Array(UInt32)");
+      // The contract can have had other columns at the time of the swap.
+      const reading = check([
+        contract,
+        old,
+        totals,
+        view.replace(
+          "n FROM events",
+          "n FROM events WHERE id IN (SELECT id FROM contract)",
+        ),
+        array,
+        swap,
+        "DROP VIEW mv",
+      ]);
+      if (external.length) yield* reading;
+      else yield* Effect.flip(reading);
     }).pipe(Effect.provide(platform)),
 );
 

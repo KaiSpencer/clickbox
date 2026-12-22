@@ -186,10 +186,10 @@ serverTests("EXCHANGE TABLES", (it) => {
       const attempt = faulty.requests.find((r) => r.fault)!.queryId!;
       yield* p.exec(
         ["migrate", "resolve", attempt],
-        /The tables are not swapped.*still has UUID [-0-9a-f]{36}.*yourself, once/s,
+        /The tables are not swapped.*may still arrive.*had UUID [-0-9a-f]{36}/s,
       );
       expect(yield* p.phases(path)).toEqual(["started", "unknown"]);
-      // The way out that the message describes.
+      // The way out that the recovery guide describes. The proxy dropped the request.
       yield* p.command(swap);
       yield* p.exec(["migrate", "resolve", attempt]);
       expect(yield* p.ids("events")).toEqual([2]);
@@ -417,6 +417,18 @@ serverTests("EXCHANGE TABLES", (it) => {
       yield* parts.exec(["migrate", "plan"], /reader reads events_new/);
       yield* parts.command("DROP VIEW reader");
       yield* parts.exec(["migrate", "plan"]);
+
+      const checked = yield* project(
+        "CREATE TABLE events_new (id UInt32, CONSTRAINT c CHECK id > 0) ENGINE=MergeTree ORDER BY id",
+      );
+      yield* checked.command(
+        "CREATE TABLE source (id UInt32) ENGINE=MergeTree ORDER BY id",
+      );
+      yield* checked.command(
+        "CREATE MATERIALIZED VIEW writer TO events AS SELECT id FROM source",
+      );
+      yield* checked.addMigration("swap", swap);
+      yield* checked.exec(["migrate", "plan"], /writer writes into events/);
 
       const index = yield* project();
       yield* index.command(

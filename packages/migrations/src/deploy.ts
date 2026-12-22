@@ -41,7 +41,7 @@ import {
   clashes,
   declaredColumns,
   queryReads,
-  readerShape,
+  viewShape,
   trigger,
   type TableFunction,
 } from "./facts.ts";
@@ -945,7 +945,7 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
       const [a, b] = yield* Effect.forEach([step.target, step.to], (name) => {
         const table = tables.find((t) => t.name === name);
         return Effect.map(parseSql(table?.sql ?? ""), (ast) =>
-          JSON.stringify([table?.columns, readerShape(ast)]),
+          JSON.stringify([table?.columns, viewShape(ast)]),
         );
       });
       if (a !== b) unlike.add(step.path);
@@ -1109,7 +1109,7 @@ export const resolveAttempt = Effect.fn("Migration.resolve")(function* (
       if (!(yield* exchangeRejected(attempt, step, [a, b])))
         return yield* fault(
           path,
-          `The tables are not swapped and the statement is not running, but ClickHouse has no record that it refused it. A client or proxy may still deliver the request, and a second swap undoes the first. Keep writes paused and make sure that nothing still holds the request. Then run migrate resolve again. If it gives this answer again, check that ${step.target} still has UUID ${a}, run the EXCHANGE TABLES statement yourself, once, and resolve this attempt again. No history was recorded.`,
+          `The tables are not swapped and the statement is not running, but ClickHouse has no record that it refused it, so the request may still arrive. Do not run EXCHANGE TABLES yourself while that is possible, because a second swap undoes the first. The recovery guide says how to rule it out. ${step.target} had UUID ${a} before the swap. No history was recorded.`,
         );
       const rejected = { ...event, phase: "failed" } as const;
       yield* Effect.fromResult(plan(steps, [...events, rejected]));

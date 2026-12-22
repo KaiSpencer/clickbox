@@ -186,21 +186,25 @@ export function alteredSettings(ast: unknown) {
   };
 }
 
-// What a query can depend on in a CREATE TABLE, apart from the names and types
-// of its columns: which columns are computed, the engine, and the
-// sampling and partition keys. A query can read _partition_value.
-export function readerShape(value: unknown) {
+// What a view that reads or writes a table can depend on in its CREATE TABLE,
+// apart from the names and types of its columns: their defaults, the
+// constraints, the engine, and the sampling and partition keys. A query can read
+// _partition_value, and an insert can fail a constraint.
+export function viewShape(value: unknown) {
   const { engine, sample_by, partition_by } = node(node(value).storage);
   return JSON.stringify([
     declarations(value).map(({ default_specifier, default_expression }) => [
-      default_specifier === "DEFAULT" ? undefined : default_specifier,
-      default_specifier === "ALIAS" ? default_expression : undefined,
+      default_specifier,
+      default_expression,
     ]),
+    constraints(value),
     engine,
     sample_by,
     partition_by,
   ]);
 }
+export const constraints = (value: unknown) =>
+  children(node(node(value).columns_list).constraints);
 
 // The columns that ALTER TABLE ... ADD COLUMN declares.
 export const declaredColumns = (value: unknown): readonly string[] =>

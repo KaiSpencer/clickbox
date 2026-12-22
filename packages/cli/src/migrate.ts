@@ -365,7 +365,12 @@ const execute = Effect.fn("CLI.execute")(function* (
     if (!checked || adaptations.length)
       yield* AnalysisEngine.pipe(
         Effect.provide(
-          localAnalysis(local, undefined, true, external.length > 0),
+          localAnalysis(
+            local,
+            undefined,
+            true,
+            new Set(external.map((s) => s.target)),
+          ),
         ),
       );
     return {

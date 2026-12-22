@@ -255,7 +255,6 @@ export const openReplay = Effect.fn("Schema.openReplay")(function* (
     // Whether nothing tells which statements are applied.
     uncertain = false,
   ) {
-    const writes = !uncertain || !external.length;
     const edges = yield* checkReplay(external, steps);
     if (created.length && edges.unmet) return yield* edges.unmet;
     const paths = new Set(created.map((s) => s.path));
@@ -295,7 +294,12 @@ export const openReplay = Effect.fn("Schema.openReplay")(function* (
               [...external, ...ddl].map((s) => s.sql),
               ...(views.length ? [views.map((s) => s.sql)] : []),
               ...(queries.size
-                ? [{ unapplied: ddl.map((s) => queries.has(s.path)), writes }]
+                ? [
+                    {
+                      unapplied: ddl.map((s) => queries.has(s.path)),
+                      uncertain,
+                    },
+                  ]
                 : []),
             ]),
           )
@@ -322,7 +326,7 @@ export const openReplay = Effect.fn("Schema.openReplay")(function* (
               : [],
             edges,
             replayStep(step),
-            writes,
+            uncertain ? names : undefined,
           );
           continue;
         }
