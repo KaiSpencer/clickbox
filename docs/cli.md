@@ -60,7 +60,7 @@ See [benchmarks](benchmarks.md) for workloads, comparisons and GitHub Actions.
 clickbox check [-p, --project <directory|tsconfig>]
                [--offline | --live | --source desired|history|live]
                [--compare history|live [--fail-on-change]]
-               [--json] [files or directories...]
+               [--performance] [--json] [files or directories...]
 ```
 
 | Option | Effect |
@@ -71,6 +71,7 @@ clickbox check [-p, --project <directory|tsconfig>]
 | `--source` | Choose `desired` (saved definitions in `schema/`), `history` (replayed migrations) or `live`. Overrides the mapper's `source` option for this run. |
 | `--compare` | Also evaluate a `history` or `live` baseline and report changed contracts. Needs the `desired` source. |
 | `--fail-on-change` | Exit 1 when a contract differs from the baseline. Needs `--compare`. |
+| `--performance` | Also print [notes about filters](checks.md#find-filters-that-miss-the-sorting-key) that cannot use a sorting key. They never change the exit code. Not available with a live schema. |
 | `--json` | Print one JSON report to stdout |
 
 See [query checks](checks.md) for how each mode works and which files are selected.
@@ -113,6 +114,7 @@ With `--json`, stdout contains exactly one versioned report, including on failur
 | `project` | The config path relative to its project root, or null when no `tsconfig.json` is used |
 | `checked` | Completed analyses, including rejected statements |
 | `diagnostics` | Ordered by file. `file` is project-relative. `range`, when present, has `start` and exclusive `end` positions with a one-based `line` and UTF-16 `column`. A diagnostic without a range applies to the whole file. |
+| `notes` | Present with `--performance`. Each note has a `code` (`sorting-key`), `message`, `file`, `table` and `range`. Null when Clickbox could not work out the notes, so an empty list means that it found none. |
 | `source`, `impact` | Present for `--source` runs and comparisons. `impact` is itself versioned and holds the baseline, candidate, schema differences, per-file contracts, affected views, limitations and a summary. |
 
 ### Diagnostic codes
