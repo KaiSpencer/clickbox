@@ -153,9 +153,11 @@ serverTests("clickbox insights", (it) => {
         // An edited file is a new version.
         yield* p.file("queries/big.sql", big + "-- edited\n");
         const edited = p.start(["--by", "rows"], url);
-        expect(edited.stdout).toContain("unknown version " + sourceHash(big));
         expect(edited.stdout).toContain(
-          "1 query matches no version of a file here",
+          sourceHash(big) + " (not in this checkout's history)",
+        );
+        expect(edited.stdout).toContain(
+          "1 query is not in this checkout's history. Pull, or check out",
         );
       }),
   );

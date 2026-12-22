@@ -90,11 +90,7 @@ const run = Effect.fn("Insights.run")(function* (args: string[]) {
   const isQuery = selects(target, benchmarks);
   const past =
     log.usage.some((u) => u.hash) || (file !== undefined && !current.has(file))
-      ? history(
-          target.root,
-          (name) => current.has(name),
-          (name) => current.has(name) || isQuery(name),
-        )
+      ? history(target.root, (name) => current.has(name) || isQuery(name))
       : undefined;
   // A name that exists means that file, not one that had the name before.
   if (file !== undefined && !current.has(file)) {
@@ -104,7 +100,7 @@ const run = Effect.fn("Insights.run")(function* (args: string[]) {
         `${file} is not a SQL file of this project` +
           (past?.missing
             ? `. Its history can be incomplete, because ${past.missing}.`
-            : ", now or in its Git history."),
+            : ", now or in this checkout's history."),
       );
     // The files that had this name have others now.
     only = [...names].sort();

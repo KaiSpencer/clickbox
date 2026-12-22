@@ -335,10 +335,10 @@ export function summarize(
   const unknown = all.filter((q) => !q.files.length).length;
   if (unknown && only === undefined)
     notes.push(
-      `${plural(unknown, "query matches", "queries match")} no version of a file here. ` +
+      `${plural(unknown, "query is", "queries are")} not in this checkout's history. Pull, or check out the branch that you deploy from.` +
         (past?.missing
-          ? `Older versions can be unknown, because ${past.missing}.`
-          : "They can belong to another project, or to a version that was never committed."),
+          ? ` Older versions can be missing here, because ${past.missing}.`
+          : ""),
     );
   else if (past?.missing)
     notes.push(`Older versions can be missing here, because ${past.missing}.`);
@@ -437,7 +437,7 @@ const name = (q: Query) => {
   return (
     q.files
       .map((file) => file + (deleted.has(file) ? " (deleted)" : ""))
-      .join(", ") || "unknown version " + q.versions[0]!.hash
+      .join(", ") || `${q.versions[0]!.hash} (not in this checkout's history)`
   );
 };
 

@@ -98,7 +98,9 @@ test("ranks by the chosen cost and names the files", () => {
     untagged: { totalMs: 100 },
     unused: ["c.sql"],
     notes: [
-      expect.stringMatching(/^1 query matches no version of a file here/),
+      expect.stringMatching(
+        /^1 query is not in this checkout's history\. Pull, or check out/,
+      ),
       expect.stringMatching(/^Read from one server, ch-1/),
     ],
   });
@@ -554,7 +556,7 @@ test("shows every version of one file", () => {
 test("says why an older version can be unknown", () => {
   const note = (known?: History) =>
     summarize(log([usage("f")]), files, options, known).notes[0];
-  expect(note(past)).toContain("another project");
+  expect(note(past)).toContain("check out the branch that you deploy from.");
   expect(note({ ...past, missing: "this is a shallow clone" })).toContain(
     "because this is a shallow clone.",
   );
