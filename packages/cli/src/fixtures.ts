@@ -72,8 +72,8 @@ function closing(tokens: readonly string[], i: number) {
 const readsInput = (tokens: readonly string[]) =>
   tokens.some((token, i) => {
     if (!/^([`"]?)input\1$/.test(token) || tokens[i + 1] !== "(") return false;
-    // An alias with columns: numbers(3) AS input (id)
-    if (upper(tokens[i - 1]) === "AS") return false;
+    // An alias with columns: numbers(3) AS input (id), or without the AS
+    if (/^(AS|\))$/i.test(tokens[i - 1] ?? "")) return false;
     // A query with columns: WITH input (id) AS (SELECT 1)
     const end = closing(tokens, i + 1);
     const after = tokens.slice(end, end + 3).join(" ");
@@ -131,16 +131,25 @@ export const inserts = Effect.fn("Fixture.inserts")(function* ({
   if (tokens[0]?.toUpperCase() === "INSERT")
     return once({ sql: source, ...insertHead(tokens) });
   const sql = "INSERT INTO " + table + " " + source;
-  if (readsInput(tokens)) return once({ sql, settings: everyRow });
-  const sized = tokens.some(
-    (_, i) => tokens.slice(i, i + 5).join("") === "{size:UInt64}",
+  const settings = readsInput(tokens) ? everyRow : undefined;
+  // The rows after FORMAT are not SQL, so a size in them is only text.
+  const rowsAt = settings
+    ? tokens.findIndex(
+        (token, i) =>
+          upper(token) === "FORMAT" && /^[a-z]\w*$/i.test(tokens[i + 1] ?? ""),
+      )
+    : -1;
+  const query = rowsAt < 0 ? tokens : tokens.slice(0, rowsAt);
+  const sized = query.some(
+    (_, i) => query.slice(i, i + 5).join("") === "{size:UInt64}",
   );
-  if (!sized) return once({ sql });
+  if (!sized) return once({ sql, settings });
   const batch = Math.ceil(rows / 5);
   const split: Insert[] = [];
   for (let offset = 0; offset < rows; offset += batch)
     split.push({
       sql,
+      settings,
       batch: { offset, size: Math.min(batch, rows - offset) },
     });
   return split;

@@ -21,9 +21,19 @@ it.effect("splits a query with a size into inserts that cover every row", () =>
       const named = `WITH input (id) ${as} (${source}) SELECT id FROM input`;
       expect(yield* from(named)).toHaveLength(5);
     }
-    expect(
-      yield* from("SELECT id FROM (" + source + ") AS input (id)"),
-    ).toHaveLength(5);
+    for (const as of ["AS ", ""])
+      expect(
+        yield* from(`SELECT id FROM (${source}) ${as}input (id)`),
+      ).toHaveLength(5);
+    // The function can be part of a query with a size of its own.
+    const crossed =
+      "SELECT v FROM input('v String') CROSS JOIN numbers({offset:UInt64}, {size:UInt64}) FORMAT CSV\nv";
+    const batches = yield* from(crossed, 10);
+    expect(batches).toHaveLength(5);
+    expect(batches[1]).toMatchObject({
+      batch: { offset: 2, size: 2 },
+      settings: { input_format_csv_detect_header: "0" },
+    });
     expect(yield* from(source, 1)).toHaveLength(1);
   }),
 );
