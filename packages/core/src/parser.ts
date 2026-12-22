@@ -43,9 +43,11 @@ export const parseStatement = Effect.fn("SQL.parse")(function* (sql: string) {
 export const parseSql = (sql: string) =>
   parseStatement(sql).pipe(Effect.map((result) => result.tree));
 
-const insertQuery = Schema.is(
+const isInsert = Schema.is(
+  Schema.Struct({ type: Schema.Literal("InsertQuery") }),
+);
+const insertInto = Schema.is(
   Schema.Struct({
-    type: Schema.Literal("InsertQuery"),
     database: Schema.optional(Schema.Struct({ name: Schema.NonEmptyString })),
     // A parameter has no name here, and a function is not a table.
     table: Schema.Struct({ name: Schema.NonEmptyString }),
@@ -68,8 +70,10 @@ export const readInsert = Effect.fn("SQL.readInsert")(function* (sql: string) {
     Effect.orElseSucceed(() => undefined),
   );
   return {
+    /** An INSERT can also start with WITH. */
+    insert: !!last || isInsert(tree),
     /** The table, after its database if the statement names one. */
-    target: insertQuery(tree)
+    target: insertInto(tree)
       ? [...(tree.database ? [tree.database.name] : []), tree.table.name]
       : undefined,
     /** The SQL before rows in a format. VALUES is a keyword and no format. */

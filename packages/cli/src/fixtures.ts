@@ -72,11 +72,12 @@ export const inserts = Effect.fn("Fixture.inserts")(function* ({
   const texts = (sql: string) =>
     editorTokens(sql).pipe(Effect.map((all) => all.map((token) => token.text)));
   const tokens = yield* texts(source);
-  const whole = tokens[0]?.toUpperCase() === "INSERT";
+  const read = yield* readInsert(source);
+  const whole = read.insert || tokens[0]?.toUpperCase() === "INSERT";
   const sql = whole ? source : "INSERT INTO " + table + " " + source;
   // Rows can follow either one, for a query that reads them with input(). Any
   // other query can read files of its own, and those may have headers.
-  const { target, beforeRows } = yield* readInsert(sql);
+  const { target, beforeRows } = whole ? read : yield* readInsert(sql);
   const settings = beforeRows === undefined ? undefined : everyRow;
   if (whole) return once({ sql, settings, target });
   const query = beforeRows === undefined ? tokens : yield* texts(beforeRows);
