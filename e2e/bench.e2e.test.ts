@@ -207,3 +207,71 @@ it.live(
       ]);
     }).pipe(Effect.provide(NodeServices.layer)),
 );
+
+it.live("bench runs the gauntlet's schema and queries", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const root = yield* fs.makeTempDirectoryScoped({ prefix: "clickbox-" });
+    const source = join(import.meta.dirname, "gauntlet");
+    const write = (path: string, text: string) =>
+      fs.writeFileString(join(root, path), text);
+    yield* fs.copy(join(source, "queries"), join(root, "queries"));
+    yield* fs.makeDirectory(join(root, "schema"));
+    yield* fs.makeDirectory(join(root, "benchmarks"));
+    // Files run in path order, and a view needs its tables first.
+    for (const [i, name] of [
+      "players",
+      "bets",
+      "hours",
+      "hours_mv",
+      "months",
+      "months_mv",
+    ].entries())
+      yield* fs.copyFile(
+        join(source, "v1", name + ".sql"),
+        join(root, "schema", `${i}_${name}.sql`),
+      );
+    yield* write(
+      "benchmarks/bets.sql",
+      (yield* fs.readFileString(join(source, "seed.sql")))
+        .replace("{from:UInt64}", "0")
+        .replace("{count:UInt64}", "20000"),
+    );
+    yield* write(
+      "benchmarks/players.sql",
+      "INSERT INTO players SELECT number, 'whale', 'p', 1, 0 FROM numbers(20)",
+    );
+    yield* write(
+      "clickbox.config.ts",
+      "export default { benchmarks: { iterations: 4, warmup: 1 } }",
+    );
+    // Bench sends parameters as they are, so `until` cannot use the ISO form
+    // that run() needs.
+    yield* write(
+      "benchmarks/gauntlet.bench.ts",
+      `import everything from "../queries/everything.sql"
+import timeline from "../queries/timeline.sql"
+import shapes from "../queries/shapes.sql"
+export default [
+  {table:"players",source:"players.sql",rows:20},
+  {table:"bets",source:"bets.sql",rows:20000},
+  {name:"Everything",query:everything,ordered:true,params:{depth:5,since:"2024-01-01",players:[1,2,3],tags:["k1","k2","k3"],floor:"0",top:3}},
+  {name:"Timeline",query:timeline,ordered:true,params:{until:"2025-01-01 00:00:00",n:1000}},
+  {name:"Shapes",query:shapes,ordered:true,params:{below:100n}},
+]`,
+    );
+    const result = yield* capture(
+      process.execPath,
+      [cli, "bench", "--json"],
+      root,
+      { GITHUB_ACTIONS: "false", GITHUB_TOKEN: "" },
+    );
+    expect(result.status, result.stderr).toBe(0);
+    const { cases } = JSON.parse(result.stdout) as Report;
+    expect(cases.map((c) => [c.name, c.candidate.length])).toEqual([
+      ["Everything", 4],
+      ["Timeline", 4],
+      ["Shapes", 4],
+    ]);
+  }).pipe(Effect.provide(NodeServices.layer)),
+);

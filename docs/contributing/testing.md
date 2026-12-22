@@ -13,6 +13,7 @@ The central contract is that a developer can type check native SQL without a ser
 | `nub run test:site:browser` | Desktop and mobile playground scenarios | Built site and Playwright Chromium |
 | `nub run test:e2e` | Cross-engine parity and public workflows through the official HTTP client | Disposable ClickHouse Server |
 | `nub run test:release` | Upgrade from the latest npm release to the packed CLI | Disposable ClickHouse Server and the npm registry |
+| `nub run test:replicas` | A `Replicated` database on two servers | Docker with Compose |
 | `nub run test:upgrade` | Upgrade minimum to reference under a live project | Docker with Compose |
 | `nub run check` | All five checks below | npm or a warm cache |
 | `nub run check:types` | Workspace TypeScript types | None |
@@ -52,6 +53,10 @@ Use a real process, through `run` and `cli` in [fixtures.ts](../../e2e/fixtures.
 Four workers are the default because the CI runners have four cores. On one runner, five and six workers finished within the noise of four and made every test slower, two took about 40% longer, and eight was no faster. That is why CI adds runners rather than workers.
 
 A file runs its tests in order, so one long file sets the shortest possible run. Split by behaviour when a file outgrows the rest. Drift is split into accepting, restoring and identity, with its cases in [drift](../../e2e/drift). Backfills are split into process faults and job state, with their project in [backfill-jobs.ts](../../e2e/backfill-jobs.ts).
+
+### The gauntlet
+
+The `e2e/gauntlet*.e2e.test.ts` files take one project with the strangest SQL that Clickbox accepts through one command after another, to find features that break each other. Their schema, queries and seed are in [gauntlet](../../e2e/gauntlet). Expected values come from [a model](../../e2e/gauntlet/model.ts) that computes them without ClickHouse. `gauntlet-gaps.e2e.test.ts` lists what Clickbox still refuses. When you fix a gap, its test fails: delete it and use that SQL in the gauntlet.
 
 ## Server compatibility
 
