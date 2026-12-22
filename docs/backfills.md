@@ -44,7 +44,7 @@ This writes three files to `backfills/daily_counts/`. Review them and commit the
 | `backfill.sql` | The `INSERT` that runs once per batch |
 | `verify.sql` | A query that checks the copied rows against the source |
 
-`create` can write these files when the view selects one key and `count()`, grouped by that key. The key must be an unsigned integer, a `Date` or a `DateTime`. For anything else, [write the job yourself](#write-a-job-yourself).
+`create` supports the most common aggregating views. See [what `create` supports](#what-create-supports). For anything else, [write the job yourself](#write-a-job-yourself).
 
 ### 2. Check the plan
 
@@ -65,6 +65,42 @@ npx clickbox backfill resume daily_counts --ingestion-paused
 ```
 
 Clickbox verifies every batch, then the full range. When `status` reports `verified`, you can start writing to the source table again.
+
+## What `create` supports
+
+The view must read one table and contain only `SELECT`, `FROM` and `GROUP BY`. Clickbox refuses other views and tells you which part it can't handle.
+
+| Part of the view | Supported |
+| --- | --- |
+| Keys | One or more columns of the source table. One of them must be an unsigned integer, a `Date` or a `DateTime`. |
+| Aggregates | `count()`, and `sum`, `min` or `max` of one column |
+| Destination | `MergeTree`, `SummingMergeTree` or `Memory`, with exactly the columns that the view returns |
+
+This view has two keys and two aggregates.
+
+```sql
+CREATE TABLE daily_sales (day Date, country String, orders UInt64, revenue Int64)
+ENGINE = SummingMergeTree ORDER BY (day, country);
+
+CREATE MATERIALIZED VIEW daily_sales_mv TO daily_sales AS
+SELECT day, country, count() AS orders, sum(amount) AS revenue
+FROM sales GROUP BY day, country;
+```
+
+```sh
+npx clickbox backfill create daily_sales --view daily_sales_mv \
+  --from 2025-01-01 --to 2025-07-01 --strategy partition
+```
+
+Batches are split by the key that is a date, a time or an unsigned integer. If several keys qualify, choose one with `--range-column day`.
+
+Some views are refused because the result could be wrong or could not be checked.
+
+- **Float columns.** The order of the rows changes a float sum, so a correct copy can look wrong. Use a `Decimal`, or write the job yourself with a tolerance that suits your data.
+- **A destination type that differs from the result.** ClickHouse can shorten a large sum to fit a smaller type without an error. The message names the type to use.
+- **`SummingMergeTree` that would merge the wrong rows.** Every key must be in `ORDER BY`. If you list columns, as in `SummingMergeTree(revenue)`, the list must include every count and sum. `min` and `max` are refused, because this engine would add them up.
+
+`SummingMergeTree` removes a row when all its sums are zero or `NULL`. If the view has no `count()`, the check ignores such groups on both sides.
 
 ## Choose a batch strategy
 

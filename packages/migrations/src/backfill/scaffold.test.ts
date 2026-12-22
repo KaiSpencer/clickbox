@@ -1,0 +1,296 @@
+import { Effect } from "effect";
+import { describe, expect, it } from "@effect/vitest";
+import type { Snapshot } from "../catalog.ts";
+import {
+  checkDestination,
+  quote,
+  readView,
+  render,
+  sumType,
+} from "./scaffold.ts";
+
+type Table = Snapshot[number];
+const source: Table = {
+  name: "events",
+  engine: "MergeTree",
+  columns: [
+    ["day", "Date"],
+    ["country", "LowCardinality(String)"],
+    ["user", "Nullable(UInt32)"],
+    ["amount", "Int32"],
+    ["bonus", "Nullable(Int32)"],
+    ["price", "Decimal(9, 2)"],
+    ["ratio", "Float64"],
+    ["label", "String"],
+  ],
+  sql: "",
+};
+const destination = (
+  columns: Record<string, string>,
+  storage = "MergeTree ORDER BY day",
+): Table => ({
+  name: "daily",
+  engine: /^\w+/.exec(storage)![0],
+  columns: Object.entries(columns),
+  sql: `CREATE TABLE daily (${Object.entries(columns)
+    .map((c) => c.join(" "))
+    .join(", ")}) ENGINE = ${storage}`,
+});
+const read = (query: string) => readView("daily_mv", query, source);
+const check = (query: string, target: Table) =>
+  Effect.gen(function* () {
+    const shape = yield* read(query);
+    yield* checkDestination("daily_mv", shape, source, target);
+    return shape;
+  });
+const reason = (effect: Effect.Effect<unknown, { reason: string }>) =>
+  Effect.map(Effect.flip(effect), (e) => e.reason);
+
+describe("readView", () => {
+  it.effect("reads keys and aggregates, with aliases in GROUP BY", () =>
+    Effect.gen(function* () {
+      expect(
+        yield* read(
+          "SELECT day AS d, country, COUNT(*) AS n, sum(amount) AS amount, max(label) AS last FROM events GROUP BY country, d",
+        ),
+      ).toEqual({
+        keys: [
+          { name: "d", column: "day" },
+          { name: "country", column: "country" },
+        ],
+        values: [
+          { name: "n", fn: "count" },
+          { name: "amount", fn: "sum", column: "amount" },
+          { name: "last", fn: "max", column: "label" },
+        ],
+      });
+    }),
+  );
+
+  it.effect.each([
+    [
+      "day, count() AS n FROM events WHERE amount > 0 GROUP BY day",
+      /only SELECT/,
+    ],
+    ["day, count() AS n FROM events GROUP BY day HAVING n > 1", /only SELECT/],
+    ["day, count() AS n FROM events GROUP BY day LIMIT 1", /only SELECT/],
+    ["day, count() AS n FROM events GROUP BY day WITH TOTALS", /only SELECT/],
+    ["day, count() AS n FROM events FINAL GROUP BY day", /only SELECT/],
+    ["day, count() AS n FROM events SAMPLE 1/2 GROUP BY day", /only SELECT/],
+    ["day, count() AS n FROM events AS e GROUP BY day", /only SELECT/],
+    ["day, count() AS n FROM other GROUP BY day", /only SELECT/],
+    ["DISTINCT day, count() AS n FROM events GROUP BY day", /only SELECT/],
+    ["day, count() AS n FROM events GROUP BY 1", /only SELECT/],
+    ["day, count() AS n FROM events GROUP BY ALL", /only SELECT/],
+    ["day, sum(amount) OVER () AS n FROM events GROUP BY day", /only SELECT/],
+    ["day, count() AS n FROM events, events AS b GROUP BY day", /only SELECT/],
+    [
+      "day, count() AS n FROM events GROUP BY day UNION ALL SELECT day, count() AS n FROM events GROUP BY day",
+      /only SELECT/,
+    ],
+    ["toDate(day) AS d, count() AS n FROM events GROUP BY d", /d uses toDate/],
+    ["day, sum(DISTINCT amount) AS n FROM events GROUP BY day", /sumDistinct/],
+    [
+      "day, sum(amount) FILTER (WHERE amount > 1) AS n FROM events GROUP BY day",
+      /sumIf/,
+    ],
+    ["day, any(label) AS n FROM events GROUP BY day", /n uses any/],
+    ["day, sum(amount + 1) AS n FROM events GROUP BY day", /of one column/],
+    ["day, count(bonus) AS n FROM events GROUP BY day", /without a column/],
+    ["day, sum(amount) FROM events GROUP BY day", /with AS/],
+    ["day, 1 AS n FROM events GROUP BY day", /only columns/],
+    ["day, count() AS n FROM events GROUP BY day, country", /every GROUP BY/],
+    ["day, country, count() AS n FROM events GROUP BY day", /every GROUP BY/],
+    ["day, day AS d, count() AS n FROM events GROUP BY day", /every GROUP BY/],
+    ["day FROM events GROUP BY day", /at least one aggregate/],
+    ["day AS label, count() AS n FROM events GROUP BY day", /ambiguous/],
+  ] as const)("refuses SELECT %s", ([query, message]) =>
+    Effect.gen(function* () {
+      expect(yield* reason(read("SELECT " + query))).toMatch(message);
+    }),
+  );
+});
+
+describe("checkDestination", () => {
+  const sums =
+    "SELECT day, country, sum(amount) AS total, sum(bonus) AS extra FROM events GROUP BY day, country";
+  const columns = {
+    day: "Date",
+    country: "String",
+    total: "Int64",
+    extra: "Nullable(Int64)",
+  };
+  it.effect.each([
+    "MergeTree ORDER BY day",
+    "Memory",
+    "SummingMergeTree ORDER BY (day, country)",
+    "SummingMergeTree((total, extra)) PARTITION BY toYYYYMM(day) ORDER BY (country, day)",
+  ])("accepts %s", (storage) => check(sums, destination(columns, storage)));
+
+  it.effect.each([
+    [{ ...columns, total: "Int32" }, "Memory", /total must have type Int64/],
+    [{ ...columns, extra: "Int64" }, "Memory", /extra must have type Nullable/],
+    [{ ...columns, day: "DateTime" }, "Memory", /key day has type DateTime/],
+    [{ ...columns, more: "String" }, "Memory", /exactly the columns/],
+    [columns, "ReplacingMergeTree ORDER BY day", /uses ReplacingMergeTree/],
+    [columns, "SummingMergeTree ORDER BY day", /Add the key country/],
+    [
+      columns,
+      "SummingMergeTree ORDER BY (toYYYYMM(day), country)",
+      /Add the key day/,
+    ],
+    [
+      columns,
+      "SummingMergeTree(total) ORDER BY (day, country)",
+      /does not add up extra. Add it/,
+    ],
+    [
+      columns,
+      "SummingMergeTree ORDER BY (day, country, total)",
+      /does not add up total. Remove it/,
+    ],
+    [
+      columns,
+      "SummingMergeTree PARTITION BY total % 2 ORDER BY (day, country)",
+      /does not add up total. Remove it/,
+    ],
+  ] as const)("refuses %o in %s", ([types, storage, message]) =>
+    Effect.gen(function* () {
+      expect(yield* reason(check(sums, destination(types, storage)))).toMatch(
+        message,
+      );
+    }),
+  );
+
+  it.effect.each([
+    ["sum(ratio)", "Float64", /has type Float64/],
+    ["max(ratio)", "Float64", /has type Float64/],
+    ["sum(label)", "String", /Only integers and decimals/],
+  ] as const)("refuses %s", ([value, type, message]) =>
+    Effect.gen(function* () {
+      expect(
+        yield* reason(
+          check(
+            `SELECT day, ${value} AS v FROM events GROUP BY day`,
+            destination({ day: "Date", v: type }),
+          ),
+        ),
+      ).toMatch(message);
+    }),
+  );
+  it.effect("refuses min in SummingMergeTree and a float key", () =>
+    Effect.gen(function* () {
+      expect(
+        yield* reason(
+          check(
+            "SELECT day, min(amount) AS v FROM events GROUP BY day",
+            destination(
+              { day: "Date", v: "Int32" },
+              "SummingMergeTree ORDER BY day",
+            ),
+          ),
+        ),
+      ).toMatch(/add up the min values in v/);
+      expect(
+        yield* reason(
+          check(
+            "SELECT day, ratio, count() AS v FROM events GROUP BY day, ratio",
+            destination({ day: "Date", ratio: "Float64", v: "UInt64" }),
+          ),
+        ),
+      ).toMatch(/key ratio has type Float64/);
+    }),
+  );
+});
+
+it.effect("writes SQL that a reviewer can read", () =>
+  Effect.gen(function* () {
+    const shape = yield* read(
+      "SELECT day AS d, country, sum(amount) AS total, sum(bonus) AS extra FROM events GROUP BY day, country",
+    );
+    const { sql, verify } = render(
+      shape,
+      "events",
+      destination({}, "SummingMergeTree ORDER BY (d, country)"),
+      (c) => `${c} >= {from:Date} AND ${c} < {to:Date}`,
+      shape.keys[0]!,
+    );
+    expect(sql).toMatchInlineSnapshot(`
+      "INSERT INTO daily (d, country, total, extra)
+      SELECT day, country, sum(amount), sum(bonus)
+      FROM events
+      WHERE day >= {from:Date} AND day < {to:Date}
+      GROUP BY day, country"
+    `);
+    expect(verify).toMatchInlineSnapshot(`
+      "SELECT NOT EXISTS (
+        -- Groups of events that are missing or different in daily
+        -- HAVING skips groups that SummingMergeTree removes as empty
+        SELECT day, country, sum(amount), sum(bonus)
+        FROM events
+        WHERE day >= {from:Date} AND day < {to:Date}
+        GROUP BY day, country
+        HAVING sum(amount) != 0 OR sum(bonus) != 0
+        EXCEPT ALL
+        SELECT d, country, sum(total), sum(extra)
+        FROM daily
+        WHERE d >= {from:Date} AND d < {to:Date}
+        GROUP BY d, country
+        HAVING sum(total) != 0 OR sum(extra) != 0
+      ) AND NOT EXISTS (
+        -- Rows of daily that events does not explain
+        -- HAVING skips groups that SummingMergeTree removes as empty
+        SELECT d, country, sum(total), sum(extra)
+        FROM daily
+        WHERE d >= {from:Date} AND d < {to:Date}
+        GROUP BY d, country
+        HAVING sum(total) != 0 OR sum(extra) != 0
+        EXCEPT ALL
+        SELECT day, country, sum(amount), sum(bonus)
+        FROM events
+        WHERE day >= {from:Date} AND day < {to:Date}
+        GROUP BY day, country
+        HAVING sum(amount) != 0 OR sum(bonus) != 0
+      ) AS ok"
+    `);
+  }),
+);
+
+it("quotes only the names that need it", () => {
+  expect(["day", "date", "from", "Null", "a.b", "a`b"].map(quote)).toEqual([
+    "day",
+    "date",
+    "`from`",
+    "`Null`",
+    "`a.b`",
+    "`a\\`b`",
+  ]);
+});
+
+it("knows the type of an exact sum", () => {
+  expect(
+    [
+      "UInt8",
+      "Bool",
+      "Int64",
+      "Int256",
+      "LowCardinality(UInt16)",
+      "Nullable(Decimal(9, 2))",
+      "Decimal(50, 4)",
+      "Float32",
+      "Nullable(Float64)",
+      "Date",
+    ].map(sumType),
+  ).toEqual([
+    "UInt64",
+    "UInt64",
+    "Int64",
+    "Int256",
+    "UInt64",
+    "Nullable(Decimal(38, 2))",
+    "Decimal(76, 4)",
+    undefined,
+    undefined,
+    undefined,
+  ]);
+});

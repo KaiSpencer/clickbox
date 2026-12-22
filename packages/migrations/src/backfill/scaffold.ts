@@ -1,0 +1,554 @@
+import { parseSql } from "@clickbox/core/parser";
+import { isDeepStrictEqual } from "node:util";
+import { resolve } from "node:path";
+import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as Schema from "effect/Schema";
+import type { Backfill } from "../backfill.ts";
+import { definedViews, viewParts } from "../definition.ts";
+import { fault, reconstruct, type Snapshot } from "../schema.ts";
+import { load } from "../source.ts";
+import { validateDeployment } from "../validate.ts";
+import { decodeSpec, loadDefinition, planDefinition } from "./planner.ts";
+import { predicate, type Spec } from "./ranges.ts";
+
+const identifier = Schema.Struct({
+  type: Schema.Literal("Identifier"),
+  name: Schema.String,
+  alias: Schema.optional(Schema.String),
+});
+const call = Schema.Struct({
+  type: Schema.Literal("Function"),
+  name: Schema.String,
+  alias: Schema.optional(Schema.String),
+  arguments: Schema.Struct({
+    children: Schema.optional(Schema.Array(Schema.Unknown)),
+  }),
+});
+const isIdentifier = Schema.is(identifier);
+const isCall = Schema.is(call);
+const isAsterisk = Schema.is(
+  Schema.Struct({ type: Schema.Literal("Asterisk") }),
+);
+const selectQuery = Schema.is(
+  Schema.Struct({
+    list_of_selects: Schema.Struct({
+      children: Schema.Tuple([
+        Schema.Struct({
+          select: Schema.Struct({ children: Schema.Array(Schema.Unknown) }),
+          group_by: Schema.Struct({ children: Schema.Array(identifier) }),
+        }),
+      ]),
+    }),
+  }),
+);
+const storage = Schema.is(
+  Schema.Struct({
+    storage: Schema.Struct({
+      engine: Schema.Struct({ arguments: Schema.optional(Schema.Unknown) }),
+      order_by: Schema.optional(Schema.Unknown),
+      primary_key: Schema.optional(Schema.Unknown),
+      partition_by: Schema.optional(Schema.Unknown),
+    }),
+  }),
+);
+
+// Reads of each column. The same rows must always give the same value, or a
+// correct job fails its check.
+const aggregates = ["count", "sum", "min", "max"] as const;
+type Aggregate = (typeof aggregates)[number];
+type Key = { name: string; column: string };
+type Value = { name: string; fn: Aggregate; column?: string };
+export type ViewShape = { keys: Key[]; values: Value[] };
+
+// An unquoted NULL or TRUE is a value, and an unquoted FROM can start a clause.
+const plain =
+  /^(?!(?:ALL|AND|ANY|AS|BETWEEN|BY|CASE|CAST|DISTINCT|EXCEPT|EXISTS|FALSE|FROM|GROUP|HAVING|IN|INF|INTERSECT|INTERVAL|IS|LIKE|LIMIT|NAN|NOT|NULL|OR|ORDER|SELECT|SETTINGS|TRUE|UNION|WHERE|WITH)$)[A-Za-z_]\w*$/i;
+export const quote = (name: string) =>
+  plain.test(name)
+    ? name
+    : "`" + name.replaceAll("\\", "\\\\").replaceAll("`", "\\`") + "`";
+const identifiers = (node: unknown): string[] => {
+  if (isIdentifier(node)) return [node.name];
+  return node && typeof node === "object"
+    ? Object.values(node).flatMap(identifiers)
+    : [];
+};
+const bare = (type: string) =>
+  /^LowCardinality\((.*)\)$/s.exec(type)?.[1] ?? type;
+
+// What sum returns, or undefined for a type whose sum is not exact.
+export function sumType(type: string): string | undefined {
+  const inner = /^Nullable\((.*)\)$/s.exec(bare(type))?.[1];
+  if (inner !== undefined) {
+    const sum = sumType(inner);
+    return sum && "Nullable(" + sum + ")";
+  }
+  const plainType = bare(type);
+  if (/^(UInt(8|16|32|64)|Bool)$/.test(plainType)) return "UInt64";
+  if (/^Int(8|16|32|64)$/.test(plainType)) return "Int64";
+  if (/^U?Int(128|256)$/.test(plainType)) return plainType;
+  const decimal = /^Decimal\((\d+), ?(\d+)\)$/.exec(plainType);
+  if (decimal)
+    return (
+      "Decimal(" + (Number(decimal[1]) > 38 ? 76 : 38) + ", " + decimal[2] + ")"
+    );
+  return undefined;
+}
+
+// Read the query of a view that selects plain keys and supported aggregates
+// from one table.
+export const readView = Effect.fn("Backfill.readView")(function* (
+  view: string,
+  sql: string,
+  source: Snapshot[number],
+) {
+  const refuse = (reason: string) =>
+    fault(view, "Cannot create a backfill for this view. " + reason);
+  const shape =
+    "Use a query with only SELECT, FROM one table and GROUP BY columns. Write the job yourself for anything else.";
+  const ast = yield* parseSql(sql).pipe(Effect.mapError(() => refuse(shape)));
+  if (!selectQuery(ast)) return yield* refuse(shape);
+  const query = ast.list_of_selects.children[0];
+  const types = new Map(source.columns.map(([name, type]) => [name, type]));
+  const keys: Key[] = [];
+  const values: Value[] = [];
+  const written: string[] = [];
+  for (const item of query.select.children) {
+    if (isIdentifier(item)) {
+      const { name: column, alias } = item;
+      if (!types.has(column))
+        return yield* refuse(`${source.name} has no column ${column}.`);
+      if (alias !== undefined && alias !== column && types.has(alias))
+        return yield* refuse(
+          `${alias} is another column of ${source.name}, so the alias is ambiguous.`,
+        );
+      keys.push({ name: alias ?? column, column });
+      written.push(
+        quote(column) + (alias === undefined ? "" : " AS " + quote(alias)),
+      );
+      continue;
+    }
+    if (!isCall(item))
+      return yield* refuse("Select only columns and aggregates.");
+    const { alias } = item;
+    const fn = aggregates.find((a) => a === item.name.toLowerCase());
+    if (!fn)
+      return yield* refuse(
+        `${alias ?? "A column"} uses ${item.name}. Supported are ${aggregates.join(", ")}.`,
+      );
+    if (alias === undefined)
+      return yield* refuse(`Name the result of ${item.name} with AS.`);
+    const args = item.arguments.children ?? [];
+    const [arg] = args;
+    if (fn === "count") {
+      if (args.length && !(args.length === 1 && isAsterisk(arg)))
+        return yield* refuse(`${alias} must use count() without a column.`);
+      values.push({ name: alias, fn });
+      written.push(
+        item.name + "(" + (args.length ? "*" : "") + ") AS " + quote(alias),
+      );
+      continue;
+    }
+    if (args.length !== 1 || !isIdentifier(arg) || !types.has(arg.name))
+      return yield* refuse(
+        `${alias} must use ${fn} of one column of ${source.name}.`,
+      );
+    values.push({ name: alias, fn, column: arg.name });
+    written.push(item.name + "(" + quote(arg.name) + ") AS " + quote(alias));
+  }
+  const groups = query.group_by.children.map((g) => g.name);
+  // Without every key, two groups write rows that look the same.
+  const grouped = groups.map(
+    (g) =>
+      keys.find((k) => k.name === g)?.column ??
+      keys.find((k) => k.column === g)?.column,
+  );
+  if (
+    !keys.length ||
+    !values.length ||
+    grouped.includes(undefined) ||
+    new Set(grouped).size !== keys.length ||
+    new Set(keys.map((k) => k.column)).size !== keys.length
+  )
+    return yield* refuse(
+      "Select every GROUP BY column once, and at least one aggregate.",
+    );
+  // Compare the whole tree, so that no other clause goes unnoticed.
+  const expected = yield* parseSql(
+    `SELECT ${written.join(", ")} FROM ${quote(source.name)} GROUP BY ${groups.map(quote).join(", ")}`,
+  ).pipe(Effect.mapError(() => refuse(shape)));
+  if (!isDeepStrictEqual(ast, expected)) return yield* refuse(shape);
+  return { keys, values } satisfies ViewShape;
+});
+
+// Whether the destination stores what the view returns, and merges it into the
+// right totals.
+export const checkDestination = Effect.fn("Backfill.checkDestination")(
+  function* (
+    view: string,
+    { keys, values }: ViewShape,
+    source: Snapshot[number],
+    destination: Snapshot[number],
+  ) {
+    const refuse = (reason: string) =>
+      fault(view, "Cannot create a backfill for this view. " + reason);
+    const from = new Map(source.columns.map(([name, type]) => [name, type]));
+    const to = new Map(destination.columns.map(([name, type]) => [name, type]));
+    const outputs = [...keys, ...values];
+    if (
+      to.size !== outputs.length ||
+      new Set(outputs.map((o) => o.name)).size !== outputs.length ||
+      !outputs.every((o) => to.has(o.name))
+    )
+      return yield* refuse(
+        `The columns of ${destination.name} must be exactly the columns that the view returns.`,
+      );
+    for (const { name, column } of keys) {
+      const type = from.get(column)!;
+      if (/Float|Dynamic|Variant|JSON|AggregateFunction/.test(type))
+        return yield* refuse(
+          `The key ${column} has type ${type}, which cannot be compared exactly.`,
+        );
+      if (bare(type) !== bare(to.get(name)!))
+        return yield* refuse(
+          `The key ${name} has type ${to.get(name)} in ${destination.name}, but ${type} in ${source.name}.`,
+        );
+    }
+    for (const { name, fn, column } of values) {
+      const type = column === undefined ? "" : from.get(column)!;
+      // The order of the rows decides a float sum, and max of 0.0 and -0.0.
+      if (/Float|Dynamic|Variant|JSON|AggregateFunction/.test(type))
+        return yield* refuse(
+          `${name} uses ${fn} of ${column}, which has type ${type}. The same rows can give different results.`,
+        );
+      const result =
+        fn === "count" ? "UInt64" : fn === "sum" ? sumType(type) : bare(type);
+      if (!result)
+        return yield* refuse(
+          `${name} uses sum of ${column}, which has type ${type}. Only integers and decimals are supported.`,
+        );
+      // SummingMergeTree adds up plain numbers only.
+      const stored = to.get(name)!;
+      if ((fn === "min" || fn === "max" ? bare(stored) : stored) !== result)
+        return yield* refuse(
+          `${name} must have type ${result} in ${destination.name}, not ${stored}. ClickHouse can change a value that does not fit without an error.`,
+        );
+    }
+    if (["MergeTree", "Memory"].includes(destination.engine)) return;
+    if (destination.engine !== "SummingMergeTree")
+      return yield* refuse(
+        `${destination.name} uses ${destination.engine}. Supported are MergeTree, SummingMergeTree and Memory.`,
+      );
+    const table = yield* parseSql(destination.sql).pipe(
+      Effect.mapError(() => refuse(`Cannot read ${destination.name}.`)),
+    );
+    if (!storage(table))
+      return yield* refuse(`Cannot read ${destination.name}.`);
+    const { engine, order_by, primary_key, partition_by } = table.storage;
+    const sorting = order_by ?? primary_key;
+    // toDate(ts) in ORDER BY does not keep the values of ts apart.
+    const tuple = isCall(sorting) && sorting.name === "tuple";
+    const sorted = new Set(
+      (tuple ? (sorting.arguments.children ?? []) : [sorting]).flatMap((c) =>
+        isIdentifier(c) ? [c.name] : [],
+      ),
+    );
+    for (const { name } of keys)
+      if (!sorted.has(name))
+        return yield* refuse(
+          `${destination.name} uses SummingMergeTree, which adds up rows with the same ORDER BY. Add the key ${name} to ORDER BY.`,
+        );
+    const fixed = new Set([
+      ...identifiers(sorting),
+      ...identifiers(partition_by),
+    ]);
+    const listed = identifiers(engine.arguments);
+    for (const { name, fn } of values) {
+      if (fn === "min" || fn === "max")
+        return yield* refuse(
+          `${destination.name} uses SummingMergeTree, which would add up the ${fn} values in ${name}.`,
+        );
+      if (fixed.has(name) || (listed.length && !listed.includes(name)))
+        return yield* refuse(
+          `${destination.name} uses SummingMergeTree, which does not add up ${name}. ` +
+            (fixed.has(name)
+              ? "Remove it from ORDER BY and PARTITION BY."
+              : "Add it to the columns in SummingMergeTree(…)."),
+        );
+    }
+  },
+);
+
+const block = (indent: string, lines: readonly string[]) =>
+  lines.map((line) => indent + line).join("\n");
+const list = (items: readonly string[]) => items.join(", ");
+export function render(
+  { keys, values }: ViewShape,
+  source: string,
+  destination: Snapshot[number],
+  // The range on a column of the source, or on its copy in the destination.
+  filter: (column: string) => string,
+  range: Key,
+) {
+  const expression = ({ fn, column }: Value) =>
+    fn + "(" + (column === undefined ? "" : quote(column)) + ")";
+  const groups = list(keys.map((k) => quote(k.column)));
+  const names = keys.map((k) => quote(k.name));
+  const results = values.map(expression);
+  const query = (having: readonly string[]) => [
+    "SELECT " + list([...keys.map((k) => quote(k.column)), ...results]),
+    "FROM " + source,
+    "WHERE " + filter(range.column),
+    "GROUP BY " + groups,
+    ...having,
+  ];
+  // SummingMergeTree may keep several rows of a group until it merges them. It
+  // also removes a row whose sums are all zero or NULL. A count is never zero.
+  const merges = destination.engine === "SummingMergeTree";
+  const drops = merges && values.every((v) => v.fn !== "count");
+  const nonzero = (sums: readonly string[]) =>
+    drops ? ["HAVING " + sums.map((s) => s + " != 0").join(" OR ")] : [];
+  const totals = values.map((v) =>
+    merges ? "sum(" + quote(v.name) + ")" : quote(v.name),
+  );
+  const expected = query(nonzero(results));
+  const actual = [
+    "SELECT " + list([...names, ...totals]),
+    "FROM " + destination.name,
+    "WHERE " + filter(range.name),
+    ...(merges ? ["GROUP BY " + list(names), ...nonzero(totals)] : []),
+  ];
+  const except = (
+    comment: string,
+    left: readonly string[],
+    right: readonly string[],
+  ) =>
+    block("  ", [
+      "-- " + comment,
+      ...(drops
+        ? ["-- HAVING skips groups that SummingMergeTree removes as empty"]
+        : []),
+      ...left,
+      "EXCEPT ALL",
+      ...right,
+    ]);
+  return {
+    sql: [
+      `INSERT INTO ${destination.name} (${list([...names, ...values.map((v) => quote(v.name))])})`,
+      ...query([]),
+    ].join("\n"),
+    verify: [
+      "SELECT NOT EXISTS (",
+      except(
+        `Groups of ${source} that are missing or different in ${destination.name}`,
+        expected,
+        actual,
+      ),
+      ") AND NOT EXISTS (",
+      except(
+        `Rows of ${destination.name} that ${source} does not explain`,
+        actual,
+        expected,
+      ),
+      ") AS ok",
+    ].join("\n"),
+  };
+}
+
+// One key and count(). These files keep the text of the first release.
+function renderCount(
+  key: string,
+  alias: string,
+  source: string,
+  destination: string,
+  filter: string,
+  columns: boolean,
+) {
+  const query = `SELECT ${key}, count() AS ${alias} FROM ${source} WHERE ${filter} GROUP BY ${key}`;
+  const check = `SELECT ${key}, ${alias} FROM ${destination} WHERE ${filter}`;
+  return {
+    sql: `INSERT INTO ${destination}${columns ? ` (${key}, ${alias})` : ""} ${query}`,
+    verify: `SELECT NOT EXISTS (${query} EXCEPT ALL ${check}) AND NOT EXISTS (${check} EXCEPT ALL ${query}) AS ok`,
+  };
+}
+
+const unsigned = /^UInt(8|16|32|64)$/;
+const temporal = ["Date", "DateTime", "DateTime('UTC')"];
+
+// Every group must lie in one batch, so the range column has to be a key.
+export const scaffoldJob = Effect.fn("Backfill.create")(function* (
+  root: string,
+  name: string,
+  view: string,
+  lower: string | number,
+  upper: string | number,
+  batchSize: number,
+  strategy?: string,
+  concurrency?: number,
+  unit?: string,
+  rangeColumn?: string,
+) {
+  const from = Number(lower),
+    to = Number(upper);
+  if (!/^[a-z0-9_]+$/.test(name) || !view)
+    return yield* fault(name, "Provide a name and managed --view.");
+  const history = yield* load(root);
+  const definition = (yield* definedViews(history)).findLast(
+    (s) => s.target === view,
+  );
+  if (definition?.kind !== "view")
+    return yield* fault(view, "Expected a managed incremental view.");
+  if (definition.refresh)
+    return yield* fault(
+      view,
+      "A view with REFRESH reads its tables on a schedule, so it has no missing rows to fill. Expected a managed incremental view.",
+    );
+  const views = yield* validateDeployment(history);
+  const { source, destination } = views.get(definition.path)!;
+  const snapshot = yield* reconstruct(history, undefined, root);
+  const table = snapshot.find((t) => t.name === source);
+  const target = snapshot.find((t) => t.name === destination);
+  if (!table || !target)
+    return yield* fault(view, "Expected a view between two managed tables.");
+  // The whole query, because WITH can give a key another meaning.
+  const whole = (yield* viewParts(definition.sql))?.select ?? "";
+  const shape = yield* readView(view, whole, table);
+  const typeOf = (column: string) =>
+    table.columns.find(([c]) => c === column)![1];
+  const candidates = shape.keys.filter((k) => {
+    const type = typeOf(k.column);
+    return unsigned.test(type) || temporal.includes(type);
+  });
+  const range =
+    rangeColumn === undefined
+      ? candidates[0]
+      : candidates.find((k) => k.column === rangeColumn);
+  if (!range)
+    return yield* fault(
+      view,
+      rangeColumn === undefined
+        ? "Automatic backfill requires an unsigned grouping key or a Date or DateTime key."
+        : `Choose a --range-column that the view groups by and that is an unsigned integer, Date or DateTime. ${rangeColumn} is not.`,
+    );
+  if (rangeColumn === undefined && candidates.length > 1)
+    return yield* fault(
+      view,
+      "Choose the column to split into batches with --range-column " +
+        candidates.map((k) => k.column).join(" or ") +
+        ".",
+    );
+  const key = range.column;
+  const columnType = typeOf(key);
+  const [first] = shape.values;
+  const single =
+    shape.keys.length === 1 &&
+    shape.values.length === 1 &&
+    first?.fn === "count" &&
+    range.name === key &&
+    /^\w+$/.test(key) &&
+    /^\w+$/.test(first.name) &&
+    target.columns.length === 2 &&
+    target.columns[0]?.[0] === key &&
+    target.columns[1]?.[0] === first.name
+      ? first.name
+      : undefined;
+  const numeric = unsigned.test(columnType);
+  const requires = definition.path.split("/")[0]!;
+  let spec: Backfill | Spec;
+  if (
+    single !== undefined &&
+    numeric &&
+    !strategy &&
+    concurrency === undefined &&
+    !unit
+  ) {
+    if (
+      ![from, to, batchSize].every(Number.isSafeInteger) ||
+      from < 0 ||
+      to <= from ||
+      batchSize <= 0 ||
+      Math.ceil((to - from) / batchSize) > 10000
+    )
+      return yield* fault(
+        name,
+        "Provide a name and a bounded --from, --to, --batch-size range.",
+      );
+    spec = { source, destination, from, to, batchSize, requires };
+  } else {
+    if (single === undefined)
+      yield* checkDestination(view, shape, table, target);
+    else if (
+      target.columns[0]![1] !== columnType ||
+      target.columns[1]![1] !== "UInt64"
+    )
+      return yield* fault(
+        view,
+        "Match the source key type and use a UInt64 count in the destination.",
+      );
+    if (strategy === "partition" && (!Number.isNaN(batchSize) || unit))
+      return yield* fault(
+        name,
+        "Omit --batch-size and --unit for partition batching.",
+      );
+    if (numeric && unit)
+      return yield* fault(name, "Use --unit only for temporal ranges.");
+    spec = yield* decodeSpec(
+      JSON.stringify({
+        version: 2,
+        source,
+        destination,
+        requires,
+        strategy: strategy ?? "range",
+        concurrency,
+        range: numeric
+          ? { column: key, type: "UInt64", from, to }
+          : {
+              column: key,
+              type: columnType === "Date" ? "Date" : "DateTime",
+              from: lower,
+              to: upper,
+            },
+        batchSize:
+          strategy === "partition"
+            ? undefined
+            : numeric
+              ? batchSize
+              : { unit: unit ?? "day", count: batchSize },
+      }),
+      name,
+    );
+  }
+  const filter = (column: string) =>
+    "version" in spec
+      ? predicate({ ...spec.range, column })
+      : column + " >= {from:UInt64} AND " + column + " < {to:UInt64}";
+  const { sql, verify } =
+    single === undefined
+      ? render(shape, source, target, filter, range)
+      : renderCount(
+          key,
+          single,
+          source,
+          destination,
+          filter(key),
+          "version" in spec,
+        );
+  if ("version" in spec)
+    yield* planDefinition(
+      yield* loadDefinition(name, spec, sql, verify),
+      snapshot,
+    );
+  const fs = yield* FileSystem.FileSystem;
+  const dir = resolve(root, "..", "backfills", name);
+  if (yield* fs.exists(dir)) return yield* fault(name, "Job already exists.");
+  yield* fs.makeDirectory(resolve(dir, ".."), { recursive: true });
+  yield* fs.makeDirectory(dir);
+  for (const [file, value] of [
+    ["backfill.json", JSON.stringify(spec, null, 2)],
+    ["backfill.sql", sql],
+    ["verify.sql", verify],
+  ] as const)
+    yield* fs.writeFileString(resolve(dir, file), value + "\n", { flag: "wx" });
+  return { dir, sql, verify, spec };
+});
