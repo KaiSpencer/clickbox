@@ -44,26 +44,48 @@ const afterDefault = new Set([
   "COLLATE",
   "PRIMARY",
 ]);
-// After these a word is an operand, even if it is spelled like a clause.
-const awaitsOperand =
-  /^(AND|OR|NOT|IN|LIKE|ILIKE|BETWEEN|IS|DIV|MOD|GLOBAL|REGEXP|CASE|WHEN|THEN|ELSE|INTERVAL)$/i;
+// These join two operands, so another operand follows.
+const infix =
+  /^(AND|OR|NOT|IN|LIKE|ILIKE|BETWEEN|IS|AS|DIV|MOD|GLOBAL|REGEXP|WHEN|THEN|ELSE)$/i;
+// These can start an operand. They can also be the names of columns.
+const startsOperand = /^(NOT|CASE|INTERVAL)$/i;
 function expressionEnd(tokens: readonly EditorToken[], start: number) {
+  const symbol = (t: EditorToken | undefined) =>
+    !t || (!t.word && !t.number && !/^['"`([{]/.test(t.text));
+  // A clause that no expression can be mistaken for.
+  const clause = (i: number) => {
+    const next = tokens[i + 1]?.text ?? "";
+    return /^COMMENT$/i.test(tokens[i]?.text ?? "")
+      ? next.startsWith("'")
+      : /^PRIMARY$/i.test(tokens[i]?.text ?? "")
+        ? /^KEY$/i.test(next)
+        : /^(CODEC|STATISTICS|SETTINGS)$/i.test(tokens[i]?.text ?? "") &&
+          next === "(";
+  };
   let depth = 0;
+  // Whether an operand comes next. A word is then not a clause.
+  let operand = true;
   let i = start;
   for (; i < tokens.length; i++) {
     const t = tokens[i]!;
-    const previous = tokens[i - 1]!;
     if (!depth && (t.text === "," || t.text === ")")) break;
-    if (!depth && i > start) {
-      // An expression cannot start with AND, so that is a column's name.
-      const operand = previous.word
-        ? !awaitsOperand.test(previous.text) ||
-          (i === start + 1 && !/^(NOT|CASE|INTERVAL)$/i.test(previous.text))
-        : previous.number || /^['"`)\]}]/.test(previous.text);
-      if (operand && t.word && afterDefault.has(t.text.toUpperCase())) break;
-    }
     if ("([{".includes(t.text)) depth++;
-    if (")]}".includes(t.text)) depth--;
+    else if (")]}".includes(t.text)) {
+      depth--;
+      operand = false;
+    } else if (depth) continue;
+    else if (!operand && t.word) {
+      if (afterDefault.has(t.text.toUpperCase())) break;
+      operand = infix.test(t.text);
+    } else if (t.word && startsOperand.test(t.text)) {
+      const next = tokens[i + 1];
+      operand =
+        next?.text === "-" ||
+        !(symbol(next) || clause(i + 1) || infix.test(next!.text)) ||
+        /^WHEN$/i.test(next?.text ?? "");
+      // In CASE WHEN a THEN b, WHEN is not a name.
+      if (/^CASE$/i.test(t.text) && /^WHEN$/i.test(next?.text ?? "")) i++;
+    } else operand = symbol(t);
   }
   return i;
 }
@@ -169,6 +191,20 @@ function ttlRange(tokens: readonly EditorToken[], after = 0) {
   return start < 0 ? undefined : ([start, tokens.length] as const);
 }
 
+// The codec of a rendered column, as it is written. The parser rounds a large
+// number, and ClickHouse writes ZSTD(-1) as one.
+function codecIn(tokens: readonly EditorToken[]) {
+  let depth = 0;
+  let start = -1;
+  for (const [i, { text }] of tokens.entries()) {
+    if (text === "(") depth++;
+    if (text === ")" && !--depth && start >= 0)
+      return tokens.slice(start, i + 1);
+    if (!depth && text === "CODEC" && tokens[i + 1]?.text === "(") start = i;
+  }
+  return undefined;
+}
+
 // The comment of a rendered table comes last.
 const tableComment = (tokens: readonly EditorToken[]) => {
   const end = tokens.length - Number(tokens.at(-1)?.text === ";");
@@ -190,6 +226,7 @@ export function clausesOf(sql: string, all: readonly EditorToken[]) {
   const columns = new Map<string, Clause>();
   const indexes = new Map<string, Clause>();
   const ttls = new Map<string, Clause>();
+  const codecs = new Map<string, string>();
   let depth = 0;
   let start = 0;
   let list = 0;
@@ -206,6 +243,8 @@ export function clausesOf(sql: string, all: readonly EditorToken[]) {
       (index ? indexes : columns).set(key, clause(rest));
       const ttl = !index && ttlRange(rest);
       if (ttl) ttls.set(key, clause(rest.slice(...ttl)));
+      const codec = index ? undefined : codecIn(rest);
+      if (codec) codecs.set(key, clause(codec).sql);
     }
     if (end) {
       list = i + 1;
@@ -217,6 +256,7 @@ export function clausesOf(sql: string, all: readonly EditorToken[]) {
     columns,
     indexes,
     ttls,
+    codecs,
     ttl: range && clause(tokens.slice(...range)),
   };
 }

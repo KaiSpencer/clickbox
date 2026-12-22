@@ -153,6 +153,12 @@ it.live.each<readonly [string, string]>([
   ["n CODEC(T64('x'), LZ4)", "invalid parameters of codec T64"],
   ["n CODEC(FPC, LZ4)", "codec FPC does not support the type"],
   ["n CODEC(ZSTD(3), LZ4)", "codecs ZSTD(3), LZ4 cannot be combined"],
+  [
+    "n CODEC(T64('bit'), ZSTD(3), LZ4)",
+    "codecs T64('bit'), ZSTD(3), LZ4 cannot be combined",
+  ],
+  ["n CODEC(ZSTD('x'))", "a parameter or value has the wrong type: String,"],
+  ["n CODEC(ZSTD(0.5))", "a parameter or value has the wrong type: "],
 ])("a failed replay of %s names the codec", ([change, detail]) =>
   Effect.gen(function* () {
     const steps = yield* parseChanges([
