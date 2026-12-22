@@ -35,8 +35,8 @@ It compares your working tree with the commit where the branch started, so later
 
 | Finding | Meaning | Exit code |
 | --- | --- | --- |
-| Invalid migrations | [`migrate check`](migrations.md#generate-a-migration) fails, or `schema/` and the migrations disagree | 1 |
-| Edited or removed migration | The migration is already on the base branch, so a database that ran it refuses to deploy. Moving the whole migrations directory is fine. | 1 |
+| Invalid migrations | [`migrate check`](migrations.md#generate-a-migration) fails, `schema/` and the migrations disagree, or Clickbox cannot deploy a new migration | 1 |
+| Edited or removed migration | The project ID changed, or the migration is already on the base branch, so a database that ran it refuses to deploy. Moving the whole migrations directory is fine. | 1 |
 | Missing backfill job | A new migration [waits for a backfill](backfills.md) that does not exist or cannot run | 1 |
 | Migration out of order | A new migration sorts before one that is already on the base branch, or has the same name or timestamp as a different one there | 1 |
 | Invalid query | The query does not work with the new schema. Queries that were already broken are listed separately. | 1 |
@@ -93,6 +93,8 @@ Run your TypeScript check as well. It finds the code that still uses an old colu
 The report treats every migration on the base branch as deployed. It does not know what a database has actually run, how large its tables are, or whether someone changed it by hand. Review [`clickbox migrate plan`](migrations.md#create-your-first-migration) against the target before you deploy.
 
 Keep `.clickbox.json` when you move a migrations directory. Without that ID, Clickbox recognizes a moved directory only by a migration with the same name or content.
+
+Data loss, rewrites and backfills come from migrations. In a project with only `schema/`, the report lists them as not checked. It does the same for deployment when the base branch already has SQL that Clickbox can only analyse, such as replicated engines.
 
 It needs a migrations directory or saved definitions in `schema/`. Projects that only have a [schema export](checks.md#check-against-a-schema-export) can use `clickbox check`.
 

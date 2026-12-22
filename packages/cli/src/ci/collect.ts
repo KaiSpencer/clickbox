@@ -1,6 +1,7 @@
 import { contract, compare, inspect } from "@clickbox/analyzer/impact";
 import type { Contract } from "@clickbox/analyzer/impact";
 import { engineFor, openProject, Projects } from "@clickbox/analyzer/project";
+import { adaptLocal } from "@clickbox/migrations/adapt";
 import { checkJob } from "@clickbox/migrations/backfill";
 import type { Snapshot } from "@clickbox/migrations/local";
 import { classify } from "@clickbox/migrations/model";
@@ -14,6 +15,7 @@ import {
 } from "@clickbox/migrations/source";
 import {
   validateDeployment,
+  validateReplay,
   type ViewEdges,
 } from "@clickbox/migrations/validate";
 import * as Cause from "effect/Cause";
@@ -173,12 +175,12 @@ const backfillJobs = Effect.fn("CI.jobs")(function* (
 
 type Job = Effect.Success<ReturnType<typeof backfillJobs>>[number];
 
-// Whether a job fills the tables that a view uses, and not older ones with the
-// same names.
+// Whether a job copies every older row into the tables that a view uses, and
+// not into earlier ones with the same names.
 function covers(
   job: Job,
   view: { source: string; destination: string },
-  // Steps from when the job can have finished until the view exists.
+  // From when the job can have finished to the statement that adds the view.
   since: MigrationSteps,
   rows: ReturnType<typeof withRows> | undefined,
 ) {
@@ -186,15 +188,19 @@ function covers(
   return (
     job.source === view.source &&
     job.destination === view.destination &&
-    !since.some(
-      (s) =>
-        // The job is too early for these rows, and the view too late.
-        rows?.get(s.path)?.arrived.has(job.source) ||
+    !since.some((s, i) => {
+      const got = rows?.get(s.path);
+      // Rows that arrive after the job, and too early for the view.
+      if (got?.copied.has(job.source) && got.job !== job.name) return true;
+      if (i === since.length - 1) return false;
+      return (
+        got?.arrived.has(job.source) ||
         ((s.kind === "create" || s.kind === "dropTable") &&
           tables.includes(s.target)) ||
         (s.kind === "renameTable" &&
-          (tables.includes(s.target) || tables.includes(s.to))),
-    )
+          (tables.includes(s.target) || tables.includes(s.to)))
+      );
+    })
   );
 }
 
@@ -202,7 +208,7 @@ const summarize = ([first, ...rest]: readonly (readonly [string, string])[]) =>
   first!.join(": ") + (rest.length ? " and " + rest.length + " more" : "");
 
 // The tables that can hold rows before each pending statement runs, and those
-// that get rows while it does or from a job it waits for. `tables` already
+// that get rows while it does or from the job it waits for. `tables` already
 // reflects the applied statements. They only tell which views exist and which
 // tables got rows after a job.
 function withRows(
@@ -210,7 +216,7 @@ function withRows(
   steps: MigrationSteps,
   pending: ReadonlySet<MigrationSteps[number]>,
   views: ReadonlyMap<string, ViewEdges>,
-  // Jobs that must finish before a step runs.
+  // The first statement that waits for each job.
   finished: ReadonlyMap<MigrationSteps[number], Job>,
 ) {
   const filled = new Set(tables);
@@ -229,7 +235,8 @@ function withRows(
       const arrived = new Set<string>();
       live = pending.has(step);
       const job = finished.get(step);
-      if (job && filled.has(job.source)) fill(job.destination, arrived);
+      const copied = new Set<string>();
+      if (job && filled.has(job.source)) fill(job.destination, copied);
       const before = new Set(filled);
       const view = views.get(step.path);
       if (view) {
@@ -256,7 +263,7 @@ function withRows(
         if (pending.has(step) && filled.delete(step.target))
           filled.add(step.to);
       }
-      return [step.path, { before, arrived }];
+      return [step.path, { before, arrived, copied, job: job?.name }];
     }),
   );
 }
@@ -530,15 +537,84 @@ export const collect = Effect.fn("CI.collect")(function* (
   const steps = managed
     ? yield* attempt("Migration review", load(target.migrations), invalid)
     : undefined;
+  if (!managed)
+    report.unchecked.push({
+      part: "Migration review",
+      reason:
+        "There are no migrations, so data loss, rewrites and backfills are unknown.",
+      failed: false,
+    });
   if (steps && applied) {
     const pending = steps.filter(
       (s) => applied.get(s.path.split("/")[0]!) === undefined,
     );
-    const views = yield* attempt(
-      "Migration review",
-      validateDeployment(steps),
-      invalid,
+    const deployable = yield* Effect.result(validateDeployment(steps));
+    const refused =
+      deployable._tag === "Failure" ? deployable.failure : undefined;
+    // Offline analysis accepts some SQL that Clickbox does not deploy, such as
+    // replicated engines. It can still be reviewed.
+    const views =
+      deployable._tag === "Success"
+        ? deployable.success
+        : yield* attempt(
+            "Migration review",
+            adaptLocal(steps).pipe(
+              Effect.flatMap(({ local }) => validateReplay(local)),
+            ),
+            invalid,
+          );
+    const failing = report.problems.some((p) => p.kind === "migration");
+    if (refused && !failing) {
+      const path = refused instanceof InvalidMigration ? refused.path : "";
+      if (pending.some((s) => s.path === path))
+        report.problems.push({
+          kind: "migration",
+          subject: path,
+          message: "cannot be deployed by Clickbox.",
+          details: [refused.message],
+        });
+      // Every branch would fail for what the base branch already has.
+      else
+        report.unchecked.push({
+          part: "Deployment",
+          reason: refused.message,
+          failed: false,
+        });
+    }
+    const ids = yield* Effect.forEach(
+      [before!.migrations, target.migrations],
+      (directory) =>
+        projectId(directory).pipe(Effect.orElseSucceed(() => undefined)),
     );
+    if (ids[0] && ids[1] !== ids[0])
+      report.problems.push({
+        kind: "history",
+        subject: ".clickbox.json",
+        message:
+          "The project ID was " +
+          (ids[1] ? "changed" : "removed") +
+          ". Clickbox finds what a database already ran by this ID. Restore the file from the base branch.",
+      });
+    else if (
+      !ids[1] &&
+      steps.some(
+        (s) => s.path.includes("/migration.sql") || s.path.includes("#"),
+      )
+    ) {
+      if (applied.size)
+        report.unchecked.push({
+          part: "Deployment",
+          reason: "The project has no ID, so Clickbox cannot deploy it.",
+          failed: false,
+        });
+      else
+        report.problems.push({
+          kind: "migration",
+          subject: ".clickbox.json",
+          message:
+            "is missing, so Clickbox cannot deploy these migrations. Commit the file that migrate generate writes.",
+        });
+    }
     // Migrations never create external tables, so a new definition of one
     // describes a table that can already hold rows.
     const external = yield* attempt(
@@ -586,12 +662,9 @@ export const collect = Effect.fn("CI.collect")(function* (
             new Set(pending),
             views,
             new Map(
-              [...gates].flatMap(([migration, name]) => {
-                const job = jobs.find((j) => j.name === name);
-                const step = pending.find((s) =>
-                  s.path.startsWith(migration + "/"),
-                );
-                return job && step ? [[step, job] as const] : [];
+              jobs.flatMap((job) => {
+                const step = steps.find((s) => s.requires === job.name);
+                return step ? [[step, job] as const] : [];
               }),
             ),
           )
@@ -642,7 +715,7 @@ export const collect = Effect.fn("CI.collect")(function* (
           covers(
             j,
             backfill,
-            steps.slice(finishes(j.name), steps.indexOf(step)),
+            steps.slice(finishes(j.name), steps.indexOf(step) + 1),
             filled,
           ),
         );

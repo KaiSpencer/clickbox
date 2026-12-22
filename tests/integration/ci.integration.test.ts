@@ -8,6 +8,7 @@ import { capture } from "./process.ts";
 const cli = resolve("packages/cli/dist/index.js");
 const first = "migrations/20260101000000_initial/migration.sql";
 const second = "migrations/20260102000000_second/migration.sql";
+const projectId = '{"id":"11111111-1111-4111-8111-111111111111"}';
 const events =
   "CREATE TABLE events (id UInt32, day Date, size UInt32, note String) ENGINE = MergeTree ORDER BY id;";
 const totals =
@@ -68,8 +69,7 @@ const repository = Effect.fn(function* (
   });
   yield* git("init", "-q", "-b", "main");
   const base = yield* commit({
-    "migrations/.clickbox.json":
-      '{"id":"11111111-1111-4111-8111-111111111111"}',
+    "migrations/.clickbox.json": projectId,
     ".gitignore": ".clickbox/\n",
     ...files,
   });
@@ -306,6 +306,7 @@ it.live("supports first migrations, saved schemas and nested projects", () =>
     yield* empty.commit({});
     yield* empty.git("branch", "-f", "main");
     yield* empty.commit({
+      "migrations/.clickbox.json": projectId,
       [first]: events,
       "queries/read.sql": "SELECT id FROM events",
       // Another project in the same repository.
@@ -566,11 +567,18 @@ it.live("does not confuse two projects of one repository", () =>
     yield* commit({ "README.md": "Project b comes later" });
     yield* git("branch", "-f", "main");
     // Without an ID, only its place tells it apart.
-    yield* commit({ [first]: totals });
+    const legacy = "migrations/20260101000000_initial/001_totals.sql";
+    yield* commit({ [legacy]: totals });
     expect(yield* report(0)).toMatchObject({
       problems: [],
       schema: [{ name: "totals", status: "added" }],
     });
+    // The current format cannot be deployed without one.
+    yield* git("mv", "b/" + legacy, "b/" + first);
+    yield* commit({});
+    expect((yield* report(1)).problems).toMatchObject([
+      { kind: "migration", subject: ".clickbox.json" },
+    ]);
   }).pipe(Effect.provide(NodeServices.layer)),
 );
 
@@ -639,6 +647,79 @@ it.live("remembers rows that main inserted after a backfill", () =>
   }).pipe(Effect.provide(NodeServices.layer)),
 );
 
+it.live("does not reuse a backfill that ran before its source was filled", () =>
+  Effect.gen(function* () {
+    const view =
+      "CREATE MATERIALIZED VIEW daily TO totals AS SELECT day, count() AS n FROM events GROUP BY day;";
+    const feed = Object.fromEntries(
+      Object.entries(job("feed", "raw", "20260102000000_second")).map(
+        ([path, text]) => [
+          path,
+          text
+            .replaceAll("totals", "events")
+            .replace("(day, n) SELECT day, count()", "(id, day) SELECT id, day")
+            .replace(" GROUP BY day", ""),
+        ],
+      ),
+    );
+    const files = {
+      [first]: [events, totals, events.replace("events", "raw")].join("\n"),
+      ...job("history", "events", "20260101000000_initial"),
+      ...feed,
+      "migrations/20260102000000_second/requires.json":
+        '{"backfill":"history"}',
+      [second]: "ALTER TABLE raw ADD COLUMN a String;",
+    };
+    const gate = "migrations/20260103000000_third/";
+    const waiting = { [gate + "requires.json"]: '{"backfill":"feed"}' };
+    // Both jobs are done on main.
+    const old = yield* repository({
+      ...files,
+      ...waiting,
+      [gate + "migration.sql"]: "ALTER TABLE raw ADD COLUMN b String;",
+    });
+    yield* old.commit({ "migrations/20260104000000_view/migration.sql": view });
+    const done = yield* old.report(1, "--fail-on", "backfill");
+    expect(done.problems).toEqual([]);
+    expect(kinds(done.reviews)).toContainEqual(["backfill", "daily"]);
+    // The view itself waits for the second job.
+    const next = yield* repository(files);
+    yield* next.commit({ ...waiting, [gate + "migration.sql"]: view });
+    const late = yield* next.report(1, "--fail-on", "backfill");
+    expect(late.problems).toEqual([]);
+    expect(kinds(late.reviews)).toEqual([["backfill", "daily"]]);
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.live("reviews SQL that Clickbox can analyse and not deploy", () =>
+  Effect.gen(function* () {
+    const replicated = events.replace(
+      "MergeTree",
+      "ReplicatedMergeTree('/tables/events', 'one')",
+    );
+    const { commit, report, git } = yield* repository({ [first]: replicated });
+    yield* commit({ [second]: "ALTER TABLE events DROP COLUMN note;" });
+    const result = yield* report(1, "--fail-on", "data-loss");
+    expect(result.problems).toEqual([]);
+    expect(kinds(result.reviews)).toEqual([["data-loss", "events.note"]]);
+    expect(result.unchecked).toMatchObject([
+      { part: "Deployment", failed: false },
+    ]);
+    // A new one is a problem of this branch.
+    const plain = yield* repository();
+    yield* plain.commit({ [second]: replicated.replace("events", "copies") });
+    expect((yield* plain.report(1)).problems).toMatchObject([
+      { kind: "migration", message: "cannot be deployed by Clickbox." },
+    ]);
+    // A database is recognized by the project ID.
+    yield* git("rm", "-q", "migrations/.clickbox.json");
+    yield* commit({});
+    expect(kinds((yield* report(1)).problems)).toEqual([
+      ["history", ".clickbox.json"],
+    ]);
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
 it.live("follows a query to a directory that only the branch selects", () =>
   Effect.gen(function* () {
     const select = (directory: string) => ({
@@ -647,6 +728,7 @@ it.live("follows a query to a directory that only the branch selects", () =>
     const { commit, report, git } = yield* repository({
       [first]: events,
       "queries/read.sql": "SELECT size FROM events",
+      "queries/tab\there.sql": "SELECT id FROM events",
       ...select("queries"),
     });
     yield* git("mv", "queries", "src");

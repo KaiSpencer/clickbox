@@ -46,8 +46,9 @@ export function checkoutSql(
       .split("\0")
       .filter(Boolean)
       .map((entry) => {
-        const [info, name] = entry.split("\t") as [string, string];
-        return [name, info.split(" ")[1]!];
+        // A name can contain tabs too.
+        const tab = entry.indexOf("\t");
+        return [entry.slice(tab + 1), entry.split(" ")[1]!];
       }),
   );
   const names = [...blobs.keys()];
