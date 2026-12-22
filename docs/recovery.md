@@ -29,7 +29,6 @@ Proving that a rejected `CREATE` left nothing behind needs `SHOW TABLES` on the 
 `EXCHANGE TABLES` that runs twice puts the original tables back, so Clickbox never sends it again after an unknown outcome. Each attempt records the UUIDs of both tables. Keep writes paused and run `npx clickbox migrate resolve <attempt-id>`. This needs `SELECT` on `system.processes`.
 
 - **The statement is still running.** Clickbox records nothing. Try again later, and do not run the statement yourself.
-
 - **The tables are swapped.** Clickbox records the statement. Run `migrate plan` and `migrate apply` for the rest of the migration.
 - **The tables are not swapped, and `system.query_log` shows that ClickHouse refused the statement.** Clickbox records the rejection. Correct the cause and apply again.
 - **The tables are not swapped, and there is no such record.** The attempt stays blocked, because the request could still arrive and would then undo a swap that you made. See below.

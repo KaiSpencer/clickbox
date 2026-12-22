@@ -4,7 +4,7 @@ import { Effect, FileSystem } from "effect";
 import { join } from "node:path";
 import { classify } from "../src/model.ts";
 import { generate, parseChanges as parse } from "../src/generate.ts";
-import { openReplay, reconstruct } from "../src/schema.ts";
+import { checkOwnership, openReplay, reconstruct } from "../src/schema.ts";
 import { validateReplay } from "../src/validate.ts";
 import { AnalysisEngine } from "@clickbox/core";
 import { localAnalysis } from "../src/local.ts";
@@ -48,6 +48,7 @@ it.live("swaps the definitions and leaves the views on the names", () =>
     });
     expect(classify(steps[4]!, yield* validateReplay(steps))).toMatchObject({
       approval: true,
+      compatibility: "breaking",
     });
     const at = (n: number) => reconstruct(steps.slice(0, n));
     const swapped = yield* at(5);
@@ -267,6 +268,18 @@ it.live.each([false, true])(
       );
       expect(String(error)).toContain("Drop the view first");
       yield* check([old, totals, view, narrow, "DROP VIEW mv", swap]);
+    }).pipe(Effect.provide(platform)),
+);
+
+it.effect.each(["events", "events_new"])(
+  "refuses a swap of the external table %s",
+  (name) =>
+    Effect.gen(function* () {
+      const external = yield* parseChanges([table(name, "id UInt32")]);
+      const steps = yield* parseChanges([swap]);
+      expect(
+        String(yield* Effect.flip(checkOwnership(external, steps))),
+      ).toContain("Cannot write to an external table");
     }).pipe(Effect.provide(platform)),
 );
 

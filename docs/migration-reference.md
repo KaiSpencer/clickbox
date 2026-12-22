@@ -117,7 +117,7 @@ After this, `events` is the rebuilt table and `events_old` holds the original ro
 
 **Two deploys after a refreshing view.** If a view with `REFRESH` but without `APPEND` still replaces one of the tables on your target, you cannot drop the view and swap the table in the same `apply`. Every refresh gives the table a new UUID, so the approval cannot cover it. Deploy the migration that drops the view first. Then add the migration with the swap, and plan again. A new database, where all migrations run at once, does not need this.
 
-**Two deploys at once.** Run one `migrate apply` at a time. If two start the same swap, at most one sends it. The other stops, records that it sent nothing and says so. If both stop, neither sent it. Run `migrate plan` and `migrate apply` again.
+**Two deploys at once.** Run one `migrate apply` at a time. If two start the same swap, at most one sends it, even if the migration has another name in one of them. The other stops, records that it sent nothing and says so. It also stops if another `apply` ran any other statement since it started. If both stop, neither sent it. Run `migrate plan` and `migrate apply` again.
 
 **Backfills.** A migration can [wait for a backfill](backfills.md) that fills the new table and then swap it. `plan` and `apply` refuse a swap while any other backfill of either table has started and is not verified. A later migration cannot wait for the same job, because its tables are no longer the ones it copied between.
 
@@ -290,7 +290,17 @@ Before a statement renames or drops a table, or changes, renames or drops one of
 - materialized views that read from it or write into it, including through a join, subquery, `WITH` or `IN`
 - ordinary views, and `Buffer`, `Merge` and `Distributed` tables, that read it from any database your account can see, including through `merge()`, `cluster()` or `remote()`
 
-For `EXCHANGE TABLES` it looks at both tables, whether or not they look alike, and at every kind of object except tables that only store rows or read from another system, such as `MergeTree`, `Memory`, `Kafka` and `S3` tables. This includes dictionaries, window views, `Alias` tables and tables made from a table function, such as `CREATE TABLE copy AS remote(…)`. It also stops if it does not know the engine of an object, or cannot read its definition or the table name in it, as with `mergeTreeIndex(currentDatabase(), concat(…))`. One such object in any database that your account can see stops every swap. It does not check SQL functions, row policies or dictionaries defined in the server's configuration files. See [swapping two tables](#swapping-two-tables).
+For `EXCHANGE TABLES` it looks at both tables, whether or not they look alike, and at every kind of object. This includes dictionaries, window views, `Alias` tables, tables made from a table function, such as `CREATE TABLE copy AS remote(…)`, and tables with a TTL, constraint, projection or default that reads one of the two, such as `CHECK id IN (SELECT id FROM events)`.
+
+It also stops if it does not know the engine of an object, or cannot read its definition or the table name in it, as with `mergeTreeIndex(currentDatabase(), concat(…))`. One such object in any database that your account can see stops every swap. The exception is a table that only stores rows or reads from another system, such as a `MergeTree` or `Kafka` table: if Clickbox can see its definition but cannot parse it, the swap stops only if the text contains the name of one of the two tables.
+
+A swap does not check these, so review them yourself:
+
+- SQL functions and row policies
+- dictionaries defined in the server's configuration files
+- `URL`, `MySQL` and `PostgreSQL` tables, and dictionaries with an `HTTP` or `MYSQL` source, that point back at the same server
+
+See [swapping two tables](#swapping-two-tables).
 
 Adding a column can also break a view, or change what it returns. Clickbox stops if an unmanaged view reads the table and any of these is true:
 

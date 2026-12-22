@@ -530,12 +530,12 @@ const liveCycles = Effect.fn("Migration.liveCycles")(function* (
 });
 
 // Engines that keep their own rows or read another system. Only an expression
-// in their definition can use a table, as in a TTL or a constraint. A table made
-// from a table function has no engine clause, whatever engine it reports.
+// in their definition can use a table, as in a TTL or a constraint.
 const separate = String.raw`^(\w*MergeTree|Memory|Log|TinyLog|StripeLog|Null|Set|Join|EmbeddedRocksDB|KeeperMap|GenerateRandom|Kafka|RabbitMQ|NATS|FileLog|File|URL|S3|S3Queue|GCS|OSS|COSN|HDFS|AzureBlobStorage|AzureQueue|Iceberg\w*|DeltaLake\w*|Hudi|PostgreSQL|MySQL|MongoDB|Redis|SQLite)$`;
 const separateEngine = new RegExp(separate);
-// What such an expression contains, to skip the definitions without one.
-const expressions = String.raw`(?i)in(ignoreset)?\b|select|hasColumnInTable`;
+// What such an expression contains, to skip the definitions without one. The
+// server itself lists a table after IN. An empty definition is hidden.
+const expressions = "(?i)^$|select|hasColumnInTable";
 const sqlPattern = (value: string) =>
   "'" + value.replaceAll("\\", "\\\\") + "'";
 const alias = Schema.is(
@@ -657,7 +657,7 @@ const checkSwaps = Effect.fn("Migration.checkSwaps")(function* (
   const objects = yield* readable(
     Effect.flatMap(
       db.rows(
-        `SELECT database AS db,currentDatabase() AS local,name,engine,create_table_query AS sql FROM system.tables WHERE NOT is_temporary AND database NOT IN ('system','INFORMATION_SCHEMA','information_schema') AND NOT (engine_full != '' AND match(engine, ${sqlPattern(separate)}) AND create_table_query != '' AND NOT match(create_table_query, ${sqlPattern(expressions)})) ORDER BY db,name`,
+        `SELECT database AS db,currentDatabase() AS local,name,engine,create_table_query AS sql FROM system.tables WHERE NOT is_temporary AND database NOT IN ('system','INFORMATION_SCHEMA','information_schema') AND NOT (match(engine, ${sqlPattern(separate)}) AND NOT match(create_table_query, ${sqlPattern(expressions)})) ORDER BY db,name`,
       ),
       viewRows,
     ),
@@ -1164,11 +1164,6 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
       return yield* fault(
         step.path,
         "Refusing to modify unmanaged object " + step.target,
-      );
-    if (step.kind === "exchangeTables" && !names.has(step.to))
-      return yield* fault(
-        step.path,
-        "Refusing to modify unmanaged object " + step.to,
       );
     if (
       step.kind === "dropView" ||

@@ -485,11 +485,31 @@ it.live.each<
 );
 
 // One table of another database that stores its own rows.
-it.live.each<readonly [string, string, string | undefined]>([
-  ["names the table", "CREATE TABLE NEW SYNTAX app.t", "Cannot tell whether"],
-  ["does not", "CREATE TABLE NEW SYNTAX app.tt IN", undefined],
-  ["cannot be seen", "", "other.o: Cannot read"],
-])("a swap and an unreadable definition that %s", ([, sql, reason]) =>
+it.live.each<readonly [string, string, string | undefined, string?]>([
+  [
+    "an unreadable definition that names the table",
+    "CREATE TABLE NEW SYNTAX app.t",
+    "Cannot tell whether",
+  ],
+  [
+    "an unreadable definition that does not",
+    "CREATE TABLE NEW SYNTAX app.tt IN",
+    undefined,
+  ],
+  ["a definition that cannot be seen", "", "other.o: Cannot read"],
+  [
+    "a dictionary that uses a named collection",
+    "CREATE DICTIONARY other.o (id UInt64) PRIMARY KEY id SOURCE(CLICKHOUSE(NAME c TABLE 'x')) LAYOUT(FLAT()) LIFETIME(0)",
+    "Cannot tell whether",
+    "Dictionary",
+  ],
+  [
+    "an engine that Clickbox does not know",
+    "CREATE TABLE other.o (id UInt32) ENGINE = Unknown(x)",
+    "Cannot tell whether",
+    "Unknown",
+  ],
+])("a swap and %s", ([, sql, reason, engine = "MergeTree"]) =>
   Effect.gen(function* () {
     const checked = liveDependencies(
       [
@@ -509,7 +529,7 @@ it.live.each<readonly [string, string, string | undefined]>([
           rows: (query: string) =>
             Effect.succeed(
               query.includes("is_temporary")
-                ? [{ ...reader("View", sql), engine: "MergeTree" }]
+                ? [{ ...reader("View", sql), engine }]
                 : [],
             ),
           command: () => Effect.die("Unexpected write"),

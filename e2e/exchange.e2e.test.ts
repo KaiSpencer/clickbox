@@ -137,6 +137,15 @@ serverTests("EXCHANGE TABLES", (it) => {
       yield* p.command("INSERT INTO events VALUES (3)");
       expect(yield* p.ids("totals")).toEqual([3]);
       yield* p.clean;
+      const uuids = (table: string) =>
+        p.rows(
+          `SELECT toString(uuid) AS uuid FROM system.tables WHERE database = currentDatabase() AND name = '${table}'`,
+        ) as Effect.Effect<{ uuid: string }[], any, any>;
+      const [recorded] = (yield* p.rows(
+        `SELECT table_ids FROM ${p.journal} WHERE database_name = currentDatabase() AND path = '${dir}/migration.sql#00000001' AND phase = 'succeeded'`,
+      )) as { table_ids: string }[];
+      for (const table of ["events", "events_old"])
+        expect(recorded!.table_ids).toContain((yield* uuids(table))[0]!.uuid);
       // Both UUIDs are recorded, so a later swap by hand is drift.
       yield* p.addMigration(
         "again",
@@ -490,6 +499,14 @@ serverTests("EXCHANGE TABLES", (it) => {
         ["migrate", "resolve", attempt],
         /EXCHANGE TABLES is still running/,
       );
+      // Without that table, nothing tells whether it still runs.
+      const blind = yield* proxy(p.url, {
+        rules: [{ match: /FROM system\.processes/, fault: memory }],
+      });
+      yield* p.at(blind.url)(
+        ["migrate", "resolve", attempt],
+        /Cannot check whether EXCHANGE TABLES is still running/,
+      );
       // Another account sees it too.
       if (createUsers) {
         const user = yield* role(p.url, [
@@ -545,6 +562,22 @@ serverTests("EXCHANGE TABLES", (it) => {
       yield* p.apply(faulty.url);
       expect(yield* p.ids("events")).toEqual([2]);
       yield* p.clean;
+    }),
+  );
+
+  it.effect("does not trust a success answer when nothing was swapped", () =>
+    Effect.gen(function* () {
+      const p = yield* project();
+      const path = (yield* p.addMigration("swap", swap)) + "/migration.sql";
+      const faulty = yield* proxy(p.url, {
+        rules: [
+          { match: EXCHANGE, fault: { status: 200, body: "" }, once: true },
+        ],
+      });
+      yield* p.apply(faulty.url, /Unknown outcome/);
+      expect(yield* p.phases(path)).not.toContain("succeeded");
+      yield* p.exec(["migrate", "apply"], /Unknown outcome/);
+      expect(yield* p.ids("events")).toEqual([1]);
     }),
   );
 
@@ -774,6 +807,14 @@ serverTests("EXCHANGE TABLES", (it) => {
         ],
         [
           `TABLE x (id UInt32, y UInt8 DEFAULT id IN ${db}.events) ENGINE=MergeTree ORDER BY id`,
+          listed,
+        ],
+        [
+          `TABLE x (id UInt32, PROJECTION p (SELECT id WHERE id IN ${db}.events ORDER BY id)) ENGINE=MergeTree ORDER BY id`,
+          listed,
+        ],
+        [
+          `TABLE x (id UInt32, CONSTRAINT k CHECK id < (SELECT max(id) FROM ${db}.events)) ENGINE=MergeTree ORDER BY id`,
           uses,
         ],
         [
@@ -862,6 +903,20 @@ serverTests("EXCHANGE TABLES", (it) => {
         yield* p.exec(["migrate", "plan"]);
         yield* drop(sql);
       }
+      // A hidden definition must reach the check too. The server hides one only
+      // for a moment, so ask the same question about a table made up here.
+      const seen = yield* proxy(p.url);
+      yield* p.at(seen.url)(["migrate", "plan"]);
+      const [query] = seen.sent(/NOT is_temporary/);
+      const about = (sql: string) =>
+        p.rows(
+          query!.sql.replace(
+            "system.tables",
+            `(SELECT 'other' AS database, 'x' AS name, 'MergeTree' AS engine, '${sql}' AS create_table_query, 0 AS is_temporary)`,
+          ),
+        );
+      expect(yield* about("")).toHaveLength(1);
+      expect(yield* about("CREATE TABLE x")).toEqual([]);
       yield* p.apply(p.url);
       expect(yield* p.ids("events")).toEqual([2]);
     }),
