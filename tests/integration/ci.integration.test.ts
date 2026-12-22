@@ -896,7 +896,11 @@ it.live("reviews a branch together with rows and jobs that main has now", () =>
     expect((yield* wide.report(1)).problems).toMatchObject([
       { details: [expect.stringContaining("changed after it finished")] },
     ]);
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
 
+it.live("reviews a branch together with tables and IDs that main has now", () =>
+  Effect.gen(function* () {
     // Main dropped a table that the branch changes.
     const dropped = yield* repository({ [first]: events + "\n" + totals });
     yield* dropped.commit({
@@ -1161,6 +1165,26 @@ it.live("reviews SQL that Clickbox can analyse and not deploy", () =>
       problems: [],
       unchecked: [{ part: "Deployment", failed: false }],
     });
+    // Deploying refuses other statements under the name of a baseline.
+    const adopted = yield* repository();
+    yield* adopted.commit({
+      "migrations/20260102000000_adopt/migration.sql":
+        "ALTER TABLE events ADD COLUMN x UInt32;",
+    });
+    expect((yield* adopted.report(1)).problems).toMatchObject([
+      { kind: "migration", message: "cannot be deployed by Clickbox." },
+    ]);
+    // A database is recognized by the project ID.
+    yield* git("rm", "-q", "migrations/.clickbox.json");
+    yield* commit({});
+    expect(kinds((yield* report(1)).problems)).toEqual([
+      ["history", ".clickbox.json"],
+    ]);
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.live("compares the project ID with the one that main has now", () =>
+  Effect.gen(function* () {
     // Two branches can both start a project. Only one ID can stay.
     const both = yield* repository({ "README.md": "No tables yet" });
     yield* both.git("checkout", "-q", "main");
@@ -1187,15 +1211,15 @@ it.live("reviews SQL that Clickbox can analyse and not deploy", () =>
     yield* both.git("checkout", "-q", "main", "--", "migrations");
     yield* both.commit({});
     expect((yield* both.report(0)).problems).toEqual([]);
-    // Deploying refuses other statements under the name of a baseline.
-    const adopted = yield* repository();
-    yield* adopted.commit({
-      "migrations/20260102000000_adopt/migration.sql":
-        "ALTER TABLE events ADD COLUMN x UInt32;",
-    });
-    expect((yield* adopted.report(1)).problems).toMatchObject([
-      { kind: "migration", message: "cannot be deployed by Clickbox." },
-    ]);
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.live("deploys nothing for a project without an ID", () =>
+  Effect.gen(function* () {
+    const replicated = events.replace(
+      "MergeTree",
+      "ReplicatedMergeTree('/tables/events', 'one')",
+    );
     // A project without an ID is not deployed by Clickbox either.
     const bare = yield* repository();
     yield* bare.git("checkout", "-q", "main");
@@ -1235,6 +1259,11 @@ it.live("reviews SQL that Clickbox can analyse and not deploy", () =>
     expect((yield* bare.report(1)).problems).toMatchObject([
       { message: expect.stringContaining("not the one on the base branch") },
     ]);
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.live("keeps legacy migrations without a project ID", () =>
+  Effect.gen(function* () {
     // Legacy files need no ID until the current format joins them.
     const legacy = yield* repository({
       "migrations/20260101000000_initial/001_events.sql": events,
@@ -1268,12 +1297,6 @@ it.live("reviews SQL that Clickbox can analyse and not deploy", () =>
       [second]: "ALTER TABLE events ADD COLUMN x UInt32;",
     });
     expect(kinds((yield* legacy.report(1)).problems)).toEqual([
-      ["history", ".clickbox.json"],
-    ]);
-    // A database is recognized by the project ID.
-    yield* git("rm", "-q", "migrations/.clickbox.json");
-    yield* commit({});
-    expect(kinds((yield* report(1)).problems)).toEqual([
       ["history", ".clickbox.json"],
     ]);
   }).pipe(Effect.provide(NodeServices.layer)),
