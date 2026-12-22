@@ -274,7 +274,14 @@ export function findChoices(
     }
     const left = read(list[0]);
     if (left === undefined) return;
-    if (fn === "tostring") return left === null ? null : String(left);
+    if (fn === "tostring") {
+      if (left === null || typeof left === "string") return left;
+      // `true` also stands for the number 1 here.
+      const [item] = list;
+      return isNode(item) && item.type === "QueryParameter"
+        ? String(left)
+        : undefined;
+    }
     if (/^is(?:not)?distinctfrom$/.test(fn)) {
       const right = read(list[1]);
       return right === undefined ||
@@ -378,7 +385,7 @@ export function findChoices(
 }
 
 // The choice with the project's samples, or with `false` and the first name.
-// `unread` when a sample is not one of the values.
+// `unread` when a sample is not one of the values, such as the number of a name.
 export function usualChoice(
   values: ReadonlyMap<string, (string | null)[]>,
   params: Fields,
@@ -389,18 +396,15 @@ export function usualChoice(
   for (const [name, list] of values) {
     choice[name] = list[0]!;
     if (!Object.hasOwn(samples, name)) continue;
-    const type = definition(params[name]!);
     const sample = samples[name]!;
     const value =
-      type.kind === "Nullable" && sample === "\\N"
-        ? null
-        : inner(type).kind !== "Bool"
-          ? sample
-          : /^(?:1|t|true|y|yes|on|enabled?)$/i.test(sample)
-            ? "1"
-            : /^(?:0|f|false|n|no|off|disabled?)$/i.test(sample)
-              ? "0"
-              : undefined;
+      inner(definition(params[name]!)).kind !== "Bool"
+        ? sample
+        : /^(?:1|t|true|y|yes|on|enabled?)$/i.test(sample)
+          ? "1"
+          : /^(?:0|f|false|n|no|off|disabled?)$/i.test(sample)
+            ? "0"
+            : undefined;
     if (value !== undefined && list.includes(value)) choice[name] = value;
     else unread = true;
   }

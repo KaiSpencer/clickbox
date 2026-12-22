@@ -250,6 +250,7 @@ layer(Database.chdb, { excludeTestServices: true })(
         // Two samples of one type must not stay equal.
         for (const [type, difference] of [
           ["DateTime", "dateDiff('second', {start:DateTime}, {end:DateTime})"],
+          ["Date", "dateDiff('month', {start:Date}, {end:Date})"],
           ["UInt64", "{end:UInt64} - {start:UInt64}"],
         ] as const)
           yield* check(
@@ -289,6 +290,14 @@ layer(Database.chdb, { excludeTestServices: true })(
             code: "CB1003",
             message: "CANNOT_PARSE_DATE when archived is true",
           });
+        // ClickHouse also reads the number of an Enum name.
+        yield* check(
+          "SELECT id FROM orders WHERE if({page:Enum8('next'=1,'first'=2)} = 'first', 1, id > toUInt64(splitByChar(':', {cursor:String})[2]))",
+          { page: "2" },
+        );
+        yield* check(
+          "SELECT id FROM orders WHERE if(toString(if({a:Bool}, 1, 0)) = '1', id > toUInt64(splitByChar(':', {cursor:String})[2]), 1)",
+        );
         // A wrong sample is still an error.
         const sorted =
           "SELECT id FROM orders ORDER BY if({sort:Enum('newest','oldest')} = 'oldest', id, 0)";

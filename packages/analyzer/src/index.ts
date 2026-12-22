@@ -183,7 +183,8 @@ const describeChoices = Effect.fn("Analyzer.choices")(function* (
     return { fields, varies: false };
   }
   const { choice: expected, unread } = usualChoice(values, params, samples);
-  // The choices below replace these samples, so report a wrong one first.
+  // The choices below replace these samples, so report a wrong one first. If
+  // it works, that was the usual choice, and the others are all extra.
   if (unread) yield* describe({});
   const attempt = (choice: Choice) =>
     // Let the editor answer other requests between two of these.
@@ -206,9 +207,13 @@ const describeChoices = Effect.fn("Analyzer.choices")(function* (
   const sampled = Object.keys(params).filter(
     (name) => !values.has(name) && !Object.hasOwn(samples, name),
   );
-  const usual = results.find(({ choice }) =>
-    Object.entries(choice).every(([name, value]) => value === expected[name]),
-  )?.choice;
+  const usual = unread
+    ? undefined
+    : results.find(({ choice }) =>
+        Object.entries(choice).every(
+          ([name, value]) => value === expected[name],
+        ),
+      )?.choice;
   // The same mistake for every value is not about the values, unless another
   // sample gets past it for some of them.
   const same =
@@ -383,13 +388,20 @@ function otherSample(
   const [, array, element] = /^(Array\()?(\w+)/.exec(parsed.sql) ?? [];
   const wrap = (value: string, quote = "'") =>
     array ? "[" + quote + value + quote + "]" : value;
-  const day = String(1 + (step % 28)).padStart(2, "0");
+  const two = (value: number) => String(value).padStart(2, "0");
+  // Years and months apart at first, and then days, for a query that lists
+  // everything between two dates.
+  const far = attempt < 4 ? step : 0;
+  const day = [
+    2000 + (far % 32),
+    two(1 + (far % 12)),
+    two(1 + (step % 28)),
+  ].join("-");
   if (element === "String") return wrap(text);
   if (/^(?:U?Int|Float|Decimal)/.test(element!))
     return wrap(String(Number(number) + (step % 32)), "");
-  if (/^Date(?:32)?$/.test(element!)) return wrap("2000-01-" + day);
-  if (/^DateTime(?:64)?$/.test(element!))
-    return wrap("2000-01-" + day + " 00:00:00");
+  if (/^Date(?:32)?$/.test(element!)) return wrap(day);
+  if (/^DateTime(?:64)?$/.test(element!)) return wrap(day + " 00:00:00");
   if (element === "UUID")
     return wrap(
       "00000000-0000-0000-0000-" + String(step + 1).padStart(12, "0"),
