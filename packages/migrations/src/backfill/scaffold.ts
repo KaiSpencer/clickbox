@@ -50,6 +50,16 @@ const storage = Schema.is(
       order_by: Schema.optional(Schema.Unknown),
       primary_key: Schema.optional(Schema.Unknown),
       partition_by: Schema.optional(Schema.Unknown),
+      settings: Schema.optional(
+        Schema.Struct({
+          changes: Schema.Array(
+            Schema.Struct({
+              name: Schema.String,
+              value: Schema.Struct({ value: Schema.Unknown }),
+            }),
+          ),
+        }),
+      ),
       ttl_table: Schema.optional(
         Schema.Struct({
           children: Schema.Array(
@@ -145,12 +155,11 @@ const stateType = (type: string) =>
       (_, head: string, inner: string) => head + bare(inner) + ")",
     );
 const inexact = (type: string) =>
-  // An enum can have a label called Float.
+  // An enum can have a label called Float, and a tuple a field called it's.
   !(
     type
-      .replace(/'(?:[^'\\]|\\.|'')*'/g, "")
-      // The field names of a tuple.
-      .replace(/([(,] ?)(`[^`]*`|\w+) (?=[A-Z])/g, "$1")
+      .replace(/`(?:[^`\\]|\\.)*`|'(?:[^'\\]|\\.|'')*'/gs, "")
+      .replace(/([(,] ?)\w+ (?=[A-Z])/g, "$1")
       .match(/[A-Za-z_]\w*/g) ?? []
   ).every((word) => exact.test(word));
 // Every unsigned key fits into a wider one.
@@ -331,15 +340,26 @@ const alteration = Schema.is(
 );
 // Columns that ClickHouse does not store.
 const virtual = /^(ALIAS|EPHEMERAL)$/;
+// A sorting key with ASC or DESC.
+const isDirected = Schema.is(
+  Schema.Struct({
+    type: Schema.Literal("StorageOrderByElement"),
+    children: Schema.Tuple([Schema.Unknown]),
+  }),
+);
+const undirected = (node: unknown) =>
+  isDirected(node) ? node.children[0] : node;
 const isLiteral = Schema.is(Schema.Struct({ type: Schema.Literal("Literal") }));
 
 // Functions that give the same result for the same arguments. Anything else,
-// such as rand, now or a dictionary lookup, may not.
+// such as rand, now or a dictionary lookup, may not. Neither does
+// assumeNotNull, which shows what a NULL hides.
 const steady =
-  /^(plus|minus|multiply|divide|intDiv|modulo|negate|equals|notEquals|less|greater|lessOrEquals|greaterOrEquals|and|or|not|if|multiIf|ifNull|coalesce|nullIf|assumeNotNull|CAST|array|tuple|concat|lower|upper|length|substring|trim|abs|floor|ceil|round|least|greatest|cityHash64|sipHash64|xxHash64|to(U?Int(8|16|32|64|128|256)|String|Date(32)?|DateTime(64)?|Decimal(32|64|128|256)|YYYYMM(DD)?|Year|Month|DayOfMonth|DayOfWeek|Hour|Minute|StartOf(Year|Quarter|Month|Week|Day|Hour|Minute)|Monday|Interval\w+))$/i;
+  /^(plus|minus|multiply|divide|intDiv|modulo|negate|equals|notEquals|less|greater|lessOrEquals|greaterOrEquals|and|or|not|if|multiIf|ifNull|coalesce|nullIf|CAST|array|tuple|concat|lower|upper|length|substring|trim|abs|floor|ceil|round|least|greatest|cityHash64|sipHash64|xxHash64|dateTrunc|date_trunc|to(U?Int(8|16|32|64|128|256)|String|Date(32)?|DateTime(64)?|Decimal(32|64|128|256)|YYYYMM(DD)?|Year|Month|DayOfMonth|DayOfWeek|DayOfYear|ISOWeek|ISOYear|Week|YearWeek|UnixTimestamp|Hour|Minute|StartOf(Year|ISOYear|Quarter|Month|Week|Day|Hour|Minute|Interval)|Monday|Interval\w+))$/i;
 // Whether an expression always gives the same value for the same columns.
 const repeats = (node: unknown, column: (name: string) => boolean): boolean =>
   isLiteral(node) ||
+  (isDirected(node) && repeats(undirected(node), column)) ||
   (isIdentifier(node)
     ? column(node.name)
     : isCall(node) &&
@@ -559,14 +579,17 @@ export const checkDestination = Effect.fn("Backfill.checkDestination")(
       );
     if (!storage(table))
       return yield* refuse(`Cannot read ${destination.name}.`);
-    const { engine, order_by, primary_key, partition_by, ttl_table } =
+    const { engine, order_by, primary_key, partition_by, ttl_table, settings } =
       table.storage;
-    const sorting = order_by ?? primary_key;
+    const sorting = undirected(order_by ?? primary_key);
     // toDate(ts) in ORDER BY does not keep the values of ts apart.
     const tuple = isCall(sorting) && sorting.name === "tuple";
     const sorted = new Set(
-      (tuple ? (sorting.arguments.children ?? []) : [sorting]).flatMap((c) =>
-        isIdentifier(c) ? [c.name] : [],
+      (tuple ? (sorting.arguments.children ?? []) : [sorting]).flatMap(
+        (item) => {
+          const c = undirected(item);
+          return isIdentifier(c) ? [c.name] : [];
+        },
       ),
     );
     for (const { name } of keys)
@@ -577,18 +600,29 @@ export const checkDestination = Effect.fn("Backfill.checkDestination")(
     // Until rows merge, a group can have several. A TTL that treats them
     // differently can turn the right total into a wrong one.
     const key = (name: string) => keys.some((k) => k.name === name);
-    const expiry = [
-      ...(ttl_table?.children ?? []).flatMap((t) => [t.ttl_expr, t.where_expr]),
-      ...table.columns_list.columns.children.map((c) => c.ttl),
-    ].filter((e) => e !== undefined);
+    const expiry = (ttl_table?.children ?? [])
+      .flatMap((t) => [t.ttl_expr, t.where_expr])
+      .filter((e) => e !== undefined);
+    // A column TTL can reset each row before or after they merge.
     if (
+      table.columns_list.columns.children.some((c) => c.ttl !== undefined) ||
       ttl_table?.children.some((t) => t.mode === "GROUP_BY") ||
       !expiry.every((e) => repeats(e, key))
     )
       return yield* refuse(
-        `${destination.name} has a TTL that can treat rows of one group differently, so merging can change the totals. Use only the keys, dates and intervals in it.`,
+        `${destination.name} has a TTL that can treat rows of one group differently, so merging can change the totals. Use a TTL for whole rows, with only the keys, dates and intervals in it.`,
       );
     const fixed = reads([sorting, partition_by]);
+    // With this setting, a row expires only together with the rest of its part.
+    if (
+      ttl_table &&
+      settings?.changes.some(
+        (s) => s.name === "ttl_only_drop_parts" && Number(s.value.value) !== 0,
+      )
+    )
+      return yield* refuse(
+        `${destination.name} has a TTL and ttl_only_drop_parts, which can delete only some rows of one group, so the totals can change. Turn that setting off.`,
+      );
     const listed = identifiers(engine.arguments);
     for (const { name, fn } of values) {
       if (!aggregating && (fn === "min" || fn === "max"))
@@ -604,6 +638,12 @@ export const checkDestination = Effect.fn("Backfill.checkDestination")(
           `${destination.name} uses SummingMergeTree, which does not add up ${name}. Add it to the columns in SummingMergeTree(…).`,
         );
     }
+    if (
+      ![sorting, partition_by].every((e) => e === undefined || repeats(e, key))
+    )
+      return yield* refuse(
+        `${destination.name} has an ORDER BY or PARTITION BY that may keep rows of one group apart. Use only the keys and common date functions in it.`,
+      );
     // ClickHouse deletes a row of zeros on its own, unless a sum is Nullable.
     // Then it may keep the row, and nothing tells the two outcomes apart.
     const empty = values.find((v) => to.get(v.name)!.startsWith("Nullable("));

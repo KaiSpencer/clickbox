@@ -72,7 +72,7 @@ The view must read one table and contain only `SELECT`, `FROM` and `GROUP BY`. C
 
 | Part of the view | Supported |
 | --- | --- |
-| Keys | One or more columns of the source table. One of them must be an unsigned integer, a `Date` or a `DateTime`. |
+| Keys | One or more columns of the source table. One of them must be an unsigned integer of up to 64 bits, a `Date`, or a `DateTime` in UTC or without a time zone. |
 | Aggregates | `count()`, and `sum`, `min` or `max` of one column. For `AggregatingMergeTree`, also the [states](#aggregate-states) of these, of `avg`, `uniq` and `uniqExact`. |
 | Destination | `MergeTree`, `SummingMergeTree`, `AggregatingMergeTree` or `Memory`, with exactly the columns that the view returns |
 
@@ -92,7 +92,7 @@ npx clickbox backfill create daily_sales --view daily_sales_mv \
   --from 2025-01-01 --to 2025-07-01 --strategy partition
 ```
 
-Batches are split by the key that is a date, a time or an unsigned integer. If several keys qualify, choose one with `--range-column day`.
+Batches are split by the key that is a date, a time or an unsigned integer. If several keys qualify, choose one with `--range-column day`. Use the name of the column in the source table.
 
 Some views are refused because the result could be wrong or could not be checked.
 
@@ -100,7 +100,7 @@ Some views are refused because the result could be wrong or could not be checked
 - **Float columns, and types that contain floats, such as `Point`.** The order of the rows changes a float sum, so a correct copy can look wrong. Use a `Decimal`, or write the job yourself with a tolerance that suits your data.
 - **A destination type that differs from the result.** ClickHouse can shorten a large sum to fit a smaller type without an error. The message names the type to use.
 - **Columns whose value can change between reads.** ClickHouse computes an `ALIAS` column on every read. It does the same for a `DEFAULT` or `MATERIALIZED` column in rows that are older than the column. Clickbox accepts them if the expression uses only constants, other columns, operators and common functions such as `toDate`. It refuses `rand()`, `now()` and dictionary lookups. A column that was in the original `CREATE TABLE`, such as `ts DateTime DEFAULT now()`, is stored with every row and always works. For a table that you pulled from a server, Clickbox can't see whether a column was added earlier.
-- **`SummingMergeTree` that would merge the wrong rows.** Every key must be in `ORDER BY`. If you list columns, as in `SummingMergeTree(revenue)`, the list must include every count and sum. `min` and `max` are refused, because this engine would add them up. A `TTL` may use only the keys, constants, intervals and common date functions.
+- **`SummingMergeTree` that would merge the wrong rows.** Every key must be in `ORDER BY`. `ORDER BY` and `PARTITION BY` may otherwise use only the keys, constants and common functions such as `toYYYYMM`. If you list columns, as in `SummingMergeTree(revenue)`, the list must include every count and sum. `min` and `max` are refused, because this engine would add them up. A `TTL` on the table may use only the keys, constants, intervals and common date functions. A `TTL` on a column is refused, and so is a `TTL` with the setting `ttl_only_drop_parts`.
 
 `SummingMergeTree` deletes a row when all its sums are zero. If the view has no `count()`, the check ignores such groups, because a missing row is then correct. It still fails if an empty group has a value in the destination, or the other way round. If one of the sums is `Nullable`, add `count()` to the view, so that every group stays visible.
 

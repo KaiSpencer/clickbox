@@ -32,6 +32,7 @@ const source: Table = {
     ["pair", "Tuple(account UInt32, `Float64 x` LowCardinality(String))"],
     ["rates", "Tuple(low UInt32, high Float64)"],
     ["tags", "Array(LowCardinality(String))"],
+    ["marks", "Tuple(`it's` Float64, `b's` UInt32)"],
     ["kind", "Enum8('Float' = 1, 'it\\'s JSON' = 2)"],
     ["roll", "UInt32"],
   ],
@@ -162,6 +163,9 @@ describe("checkDestination", () => {
     "Memory",
     "SummingMergeTree ORDER BY (day, country)",
     "SummingMergeTree ORDER BY (day, country) TTL day + INTERVAL 1 YEAR",
+    "SummingMergeTree ORDER BY (day DESC, country) SETTINGS allow_experimental_reverse_key = 1",
+    "SummingMergeTree PARTITION BY toStartOfInterval(day, INTERVAL 1 MONTH) ORDER BY (day, country, cityHash64(country) % 8)",
+    "SummingMergeTree ORDER BY (day, country) TTL day + INTERVAL 1 YEAR SETTINGS ttl_only_drop_parts = 0",
     "SummingMergeTree ORDER BY (day, country) TTL toDateTime(day) + toIntervalMonth(3) DELETE WHERE country != 'de'",
     "SummingMergeTree((n, total, extra)) PARTITION BY toYYYYMM(day) ORDER BY (country, day)",
   ])("accepts %s", (storage) =>
@@ -220,6 +224,11 @@ describe("checkDestination", () => {
     ],
     [
       columns,
+      "SummingMergeTree ORDER BY (day, country) TTL day + INTERVAL 1 YEAR SETTINGS ttl_only_drop_parts = 1",
+      /Turn that setting off/,
+    ],
+    [
+      columns,
       "SummingMergeTree ORDER BY (day, country, extra.null)",
       /does not merge extra. Remove it/,
     ],
@@ -241,6 +250,7 @@ describe("checkDestination", () => {
     ["max(ratio)", "Float64", /has type Float64/],
     ["max(place)", "Point", /has type Point/],
     ["max(rates)", "Tuple(low UInt32, high Float64)", /has type Tuple/],
+    ["max(marks)", "Tuple(`it's` Float64, `b's` UInt32)", /has type Tuple/],
     ["sum(label)", "String", /Only integers and decimals/],
     ["sum(roll)", "UInt64", /roll is an ALIAS column/],
   ] as const)("refuses %s", ([value, type, message]) =>
@@ -279,6 +289,48 @@ describe("checkDestination", () => {
           ),
         ).toMatch(/v is \w+ in daily/);
       }),
+  );
+  it.effect("refuses a TTL on a column that is added up", () =>
+    Effect.gen(function* () {
+      const target = destination(
+        { day: "Date", v: "Int64" },
+        "SummingMergeTree ORDER BY day",
+      );
+      expect(
+        yield* reason(
+          check("SELECT day, sum(amount) AS v FROM events GROUP BY day", {
+            ...target,
+            sql: target.sql.replace(
+              "v Int64",
+              "v Int64 DEFAULT 7 TTL day + INTERVAL 1 DAY",
+            ),
+          }),
+        ),
+      ).toMatch(/Use a TTL for whole rows/);
+    }),
+  );
+  it.effect.each([
+    "ORDER BY day",
+    "ORDER BY day DESC",
+    "PARTITION BY assumeNotNull(day) ORDER BY day",
+    "ORDER BY (day, assumeNotNull(day))",
+  ])("checks that rows of one group can merge with %s", (clause) =>
+    Effect.gen(function* () {
+      const result = yield* Effect.exit(
+        check(
+          "SELECT day, sum(amount) AS v FROM events GROUP BY day",
+          destination(
+            { day: "Date", v: "Int64" },
+            "SummingMergeTree " + clause,
+          ),
+        ),
+      );
+      expect(result._tag).toBe(
+        clause.includes("assumeNotNull") ? "Failure" : "Success",
+      );
+      if (result._tag === "Failure")
+        expect(String(result.cause)).toMatch(/keep rows of one group apart/);
+    }),
   );
   it.effect("refuses min in SummingMergeTree and a float key", () =>
     Effect.gen(function* () {
