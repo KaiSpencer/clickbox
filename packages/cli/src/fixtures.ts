@@ -58,9 +58,27 @@ const everyRow = {
 };
 const upper = (token?: string) => token?.toUpperCase() ?? "";
 
+/** The position after the parenthesis that closes the one at `i`. */
+function closing(tokens: readonly string[], i: number) {
+  let depth = 0;
+  do {
+    if (tokens[i] === "(") depth++;
+    if (tokens[i] === ")") depth--;
+  } while (++i < tokens.length && depth);
+  return i;
+}
+
 // Rows that follow the statement, and that its query reads.
 const readsInput = (tokens: readonly string[]) =>
-  tokens.some((t, i) => /^([`"]?)input\1$/.test(t) && tokens[i + 1] === "(");
+  tokens.some((token, i) => {
+    if (!/^([`"]?)input\1$/.test(token) || tokens[i + 1] !== "(") return false;
+    // An alias with columns: numbers(3) AS input (id)
+    if (upper(tokens[i - 1]) === "AS") return false;
+    // A query with columns: WITH input (id) AS (SELECT 1)
+    const end = closing(tokens, i + 1);
+    const after = tokens.slice(end, end + 3).join(" ");
+    return !/^AS (MATERIALIZED )?\(/i.test(after);
+  });
 
 /** What an INSERT says before its rows or its query. */
 function insertHead(tokens: readonly string[]) {
@@ -81,13 +99,7 @@ function insertHead(tokens: readonly string[]) {
   const query =
     /^(SELECT|WITH|\()$/i.test(tokens[i + 1] ?? "") &&
     !/^[,)]$/.test(tokens[i + 2] ?? "");
-  if (tokens[i] === "(" && !query) {
-    let depth = 0;
-    do {
-      if (tokens[i] === "(") depth++;
-      if (tokens[i] === ")") depth--;
-    } while (++i < tokens.length && depth);
-  }
+  if (tokens[i] === "(" && !query) i = closing(tokens, i);
   const next = upper(tokens[i]);
   // Otherwise a word such as FUNCTION was not the name.
   if (!/^(VALUES|FORMAT|SETTINGS|SELECT|WITH|FROM|\()$/.test(next)) return {};

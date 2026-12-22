@@ -16,6 +16,14 @@ it.effect("splits a query with a size into inserts that cover every row", () =>
       { sql, batch: { offset: 9, size: 3 } },
     ]);
     expect(yield* from(source)).toHaveLength(5);
+    // This is a query called input, not the function input().
+    for (const as of ["AS", "as materialized"]) {
+      const named = `WITH input (id) ${as} (${source}) SELECT id FROM input`;
+      expect(yield* from(named)).toHaveLength(5);
+    }
+    expect(
+      yield* from("SELECT id FROM (" + source + ") AS input (id)"),
+    ).toHaveLength(5);
     expect(yield* from(source, 1)).toHaveLength(1);
   }),
 );
@@ -87,6 +95,7 @@ it.effect("looks for no header in the rows of an INSERT", () =>
       "INSERT INTO events SELECT v FROM input('v String') FORMAT CSV\nv",
       "INSERT INTO events SELECT v FROM \"input\"('v String') FORMAT CSV\nv",
       "INSERT INTO events SELECT v FROM `input`('v String') FORMAT CSV\nv",
+      "INSERT INTO events SELECT v FROM input('v String') AS i FORMAT CSV\nv",
       // These rows are not SQL either.
       "SELECT v FROM input('v String') FORMAT TSV\n{size:UInt64}",
       "INSERT INTO events (v) SETTINGS async_insert = 0 FORMAT TSV\nv\n'",
@@ -99,6 +108,7 @@ it.effect("looks for no header in the rows of an INSERT", () =>
     for (const source of [
       "INSERT INTO events SELECT v FROM file('a.csv') FORMAT CSV",
       "INSERT INTO events WITH 1 AS a SELECT v FROM url('http://a', CSV)",
+      "INSERT INTO events WITH input (v) AS (SELECT 1) SELECT v FROM input",
       "INSERT INTO events VALUES (1)",
       "SELECT v FROM file('a.csv')",
     ])
