@@ -1,5 +1,13 @@
+import { DatabaseError, connectionHint } from "@clickbox/core";
 import type { AnalysisDiagnostic } from "@clickbox/analyzer/diagnostics";
 import type { PerformanceNote } from "@clickbox/analyzer/performance";
+
+// The driver rejects a bad URL before any request is sent.
+export const connectionMessage = (error: unknown) =>
+  error instanceof DatabaseError && error.operation === "connect"
+    ? "Cannot use CLICKBOX_URL. " +
+      (connectionHint(error.cause) ?? "Check its format and parameters.")
+    : undefined;
 
 export function range(
   sql: string,

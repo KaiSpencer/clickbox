@@ -1,4 +1,5 @@
 import { type BatchFailed, insert, query } from "clickbox";
+import { ClickHouse } from "clickbox/effect";
 import { Effect } from "effect";
 import { expect } from "@effect/vitest";
 import { run } from "./fixtures.ts";
@@ -75,6 +76,37 @@ serverTests("Insert writer", (it) => {
           expect(await stored.run(client, {})).toEqual(rows(2, 3));
         });
       }),
+  );
+
+  it.effect("stores and reports rows from an Effect program", () =>
+    Effect.gen(function* () {
+      const { client, seed } = yield* database;
+      yield* seed([table]);
+      const failures: BatchFailed[] = [];
+      yield* Effect.gen(function* () {
+        const db = yield* ClickHouse;
+        const writer = yield* db.writer(batch, {
+          maxWaitMs: 60_000,
+          onBatchFailed: (failure) =>
+            Effect.sync(() => void failures.push(failure)),
+        });
+        yield* writer.add(rows(1000));
+        const { failures: reported } = yield* Effect.flip(writer.flush);
+        expect(reported).toEqual(failures);
+        yield* writer.add(rows(1));
+        yield* writer.add(rows(2, 3));
+      }).pipe(Effect.scoped, Effect.provide(ClickHouse.layer(client)));
+      expect(failures).toEqual([
+        expect.objectContaining({
+          outcome: "uncertain",
+          rows: rows(1000),
+          cause: expect.objectContaining({ _tag: "DatabaseRejected" }),
+        }),
+      ]);
+      expect(yield* Effect.promise(() => stored.run(client, {}))).toEqual(
+        rows(1, 2, 3),
+      );
+    }),
   );
 
   it.effect("reports a stored batch as uncertain when its answer is lost", () =>

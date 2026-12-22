@@ -417,10 +417,11 @@ const execute = Effect.fn("CLI.execute")(function* (
   // A command that writes makes the same check itself, and can refuse.
   const advise = Effect.gen(function* () {
     const id = yield* projectId(root);
-    // A plan also reads the history of the backfills that migrations wait for.
+    // These also read the history of the backfills that migrations wait for.
     const jobs =
       job ||
-      (action === "plan" && (yield* load(root)).some((step) => step.requires));
+      ((action === "plan" || action === "rebase") &&
+        (yield* load(root)).some((step) => step.requires));
     yield* adviseReplicas({ project: !!id, jobs });
   }).pipe(
     Effect.provide(Database.connection(true, undefined, "read")),
@@ -558,10 +559,29 @@ const execute = Effect.fn("CLI.execute")(function* (
     );
     return {
       data,
-      text: data.confirmation
-        ? "Only if unpublished on every target, pass --confirm " +
-          data.confirmation
-        : "Rebased " + data.path,
+      text: [
+        ...(data.jobs ?? []).map(
+          (job) =>
+            "After the rebase, set requires in backfills/" +
+            job +
+            "/backfill.json to the new directory name.",
+        ),
+        ...(data.unfinished === null
+          ? [
+              "Could not read the backfill history. Finish every backfill that has started before you apply this migration. If the migration changes a table of a backfill, it can no longer resume.",
+            ]
+          : []),
+        ...(data.unfinished ?? []).map(
+          (job) =>
+            "Finish backfill " +
+            job +
+            " before you apply this migration. If the migration changes a table of the backfill, it can no longer resume.",
+        ),
+        data.confirmation
+          ? "Only if unpublished on every target, pass --confirm " +
+            data.confirmation
+          : "Rebased " + data.path,
+      ].join("\n"),
     };
   }
   if (["schema-accept", "schema-restore", "schema-push"].includes(action)) {
