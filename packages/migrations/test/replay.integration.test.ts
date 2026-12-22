@@ -104,6 +104,30 @@ it.live.each<readonly [string, string]>([
   }).pipe(Effect.provide(platform)),
 );
 
+it.live.each<readonly [string, boolean]>([
+  ["MODIFY COLUMN gone CODEC(LZ4)", true],
+  ["MODIFY COLUMN gone REMOVE COMMENT", true],
+  ["COMMENT COLUMN gone 'x'", false],
+  ["COMMENT COLUMN gone ''", false],
+])("replays %s on an is_deleted column", ([change, refused]) =>
+  Effect.gen(function* () {
+    const steps = yield* parseChanges([
+      "CREATE TABLE t (id UInt32, v UInt32, gone UInt8 COMMENT 'c') ENGINE=ReplacingMergeTree(v, gone) ORDER BY id",
+      "ALTER TABLE t " + change,
+    ]);
+    const result = yield* Effect.result(reconstruct(steps));
+    expect(
+      result._tag === "Failure" ? String(result.failure) : undefined,
+    ).toEqual(
+      refused
+        ? expect.stringContaining(
+            "(gone is the sign or is_deleted column of the engine.",
+          )
+        : undefined,
+    );
+  }).pipe(Effect.provide(platform)),
+);
+
 it.live("a failed replay names both limits of a Memory table", () =>
   Effect.gen(function* () {
     const steps = yield* parseChanges([

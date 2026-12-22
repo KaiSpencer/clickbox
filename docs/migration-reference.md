@@ -103,7 +103,7 @@ ALTER TABLE events MODIFY COLUMN payload REMOVE COMMENT;
 ALTER TABLE events MODIFY COMMENT 'One row for each request';
 ```
 
-`MODIFY COLUMN payload COMMENT '…'` also works, and you can set a codec and a comment in one statement. Leave out the column's type. A migration must have created the table.
+`MODIFY COLUMN payload COMMENT '…'` also works, and you can set a codec and a comment in one statement. Leave out the column's type. ClickHouse accepts only `COMMENT COLUMN` for the `sign` or `is_deleted` column of an engine. Use an empty string to remove the comment. A migration must have created the table.
 
 These changes delete nothing and need no approval. A new codec covers only rows that are inserted or merged later. Rows that are already stored keep their old codec until then. An encryption codec, such as `AES_128_GCM_SIV`, needs a key in the server's configuration. Clickbox cannot check for one, and without it inserts fail. Codecs that ClickHouse marks as experimental or beta are not supported.
 

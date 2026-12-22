@@ -313,6 +313,13 @@ const replayFailures: readonly (readonly [RegExp, (name: string) => string])[] =
       /^Setting (`\w+` cannot be higher than the `\w+`)/,
       (names) => " (" + names.replaceAll("`", "") + ")",
     ],
+    [
+      /^Trying to modify settings for column \w+ \((.+?)\)/,
+      (name) =>
+        " (" +
+        name +
+        " is the sign or is_deleted column of the engine. ClickHouse can only change its comment, with COMMENT COLUMN)",
+    ],
     [/^Unknown codec family: (\w+)/, (name) => " (unknown codec " + name + ")"],
     [
       /^Codec (\w+) is (?:experimental|in beta)/,

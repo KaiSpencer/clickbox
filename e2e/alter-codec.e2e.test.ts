@@ -62,7 +62,7 @@ serverTests("Codec and comment changes", (it) => {
         "ALTER TABLE t RENAME COLUMN s TO r;",
         "ALTER TABLE t COMMENT COLUMN id 'key';",
         "ALTER TABLE t MODIFY COLUMN r CODEC(ZSTD(5));",
-        "ALTER TABLE t MODIFY COLUMN r REMOVE COMMENT;",
+        "ALTER TABLE t COMMENT COLUMN r '';",
         "ALTER TABLE t MODIFY COLUMN v REMOVE CODEC;",
         "ALTER TABLE t MODIFY COLUMN n CODEC(Delta(4), LZ4);",
         "ALTER TABLE t MODIFY COMMENT 'events';",

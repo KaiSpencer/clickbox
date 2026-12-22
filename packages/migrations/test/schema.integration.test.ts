@@ -530,11 +530,7 @@ it.live.each<
   [
     ["id UInt32 COMMENT 'a', s String COMMENT 'b'", "COMMENT 'c'"],
     ["id UInt32, s String COMMENT ''"],
-    [
-      "MODIFY COLUMN id REMOVE COMMENT",
-      "MODIFY COLUMN s REMOVE COMMENT",
-      "MODIFY COMMENT ''",
-    ],
+    ["COMMENT COLUMN id ''", "COMMENT COLUMN s ''", "MODIFY COMMENT ''"],
   ],
   // The comment of a computed column can change too, next to other clauses.
   [

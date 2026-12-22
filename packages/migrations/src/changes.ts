@@ -528,11 +528,8 @@ export const changes = Effect.fn("Schema.changes")(function* (
       }
       if (recomments)
         edits.push(
-          alter +
-            (comment
-              ? "COMMENT COLUMN " + c + " " + comment
-              : "MODIFY COLUMN " + c + " REMOVE COMMENT") +
-            ";",
+          // ClickHouse refuses REMOVE COMMENT on a sign or is_deleted column.
+          alter + "COMMENT COLUMN " + c + " " + (comment ?? "''") + ";",
         );
     }
     if (former.comment !== written.comment)
