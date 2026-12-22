@@ -162,8 +162,8 @@ const declaredVersions = Effect.fn("Schema.declaredVersions")(function* (
     if (step.kind === "dropTable") names.delete(step.target);
     if (step.kind === "renameTable" && names.delete(step.target))
       names.add(step.to);
-    // An index has no type that a version could belong to.
-    if (step.kind === "addIndex" || step.kind === "dropIndex") continue;
+    // Only these declare types, which a version can belong to.
+    if (!["create", "addColumn", "view"].includes(step.kind)) continue;
     if (yield* namesStateVersion(step.sql)) names.add(step.target);
   }
   return names;

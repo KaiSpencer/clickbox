@@ -47,9 +47,10 @@ export function alterClauses(ast: unknown) {
   if (commands.length > 1) found.add("several ALTER actions in one statement");
   for (const command of commands) {
     tableSyntax(found, command.index_decl);
+    tableSyntax(found, command.ttl);
     const column = node(command.col_decl);
     if (!column.type) continue;
-    if (!column.data_type)
+    if (!column.data_type && command.command_type === "ADD_COLUMN")
       found.add("column without a type", text(column.name));
     // Before 26.8 ClickHouse ignores these instead of refusing them.
     if (column.primary_key_specifier)
@@ -222,7 +223,6 @@ export function changedClauses(before: unknown, after: unknown) {
     )
       for (const { default_specifier } of [column, other])
         if (default_specifier) changed.add(text(default_specifier), name);
-    if (!same(column.ttl, other.ttl)) changed.add("column TTL", name);
     if (!same(column.comment, other.comment))
       changed.add("column COMMENT", name);
     for (const [key, clause] of Object.entries(columnClauses))
@@ -239,7 +239,6 @@ export function changedClauses(before: unknown, after: unknown) {
       if (!same(named(old), named(next))) changed.add(clause, text(item.name));
     }
   }
-  if (!same(from.ttl_table, to.ttl_table)) changed.add("table TTL");
   const settings = (value: unknown) => {
     const list = node(value).changes;
     return new Map(

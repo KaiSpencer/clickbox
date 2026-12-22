@@ -7,7 +7,7 @@ The SQL that migrations accept, how Clickbox behaves on ClickHouse Cloud, and wh
 Hand-written and generated migrations follow the same admission rules. Both the offline check and deployment validate the whole migration before running anything. A refusal names the clauses that are not supported and the columns that use them, for example `Not supported: SETTINGS (storage_policy), TTL TO VOLUME (cold)`.
 
 - **New tables.** `CREATE TABLE` with a column list, on `MergeTree`, `ReplacingMergeTree`, `SummingMergeTree`, `AggregatingMergeTree`, `CollapsingMergeTree`, `VersionedCollapsingMergeTree` or `Memory`. See [table clauses](#table-clauses).
-- **Changes to existing tables.** Column additions, drops and renames, index additions and drops, literal defaults and integer widening. A literal default can also replace a default that is an expression, or the default can be removed. An added column can use everything that a column in a new table can, except `COLLATE` and `PRIMARY KEY`. See [added columns](#added-columns) and [indexes](#indexes). A changed default must be a quoted string for `String`, or an in-range decimal integer for the signed and unsigned 8, 16, 32 and 64-bit types. Clickbox cannot yet change the codec, comment or TTL of an existing column, a computed column, or the projections, constraints, settings and TTL of an existing table. `migrate generate` names the clause it cannot change.
+- **Changes to existing tables.** Column additions, drops and renames, index additions and drops, TTL changes, literal defaults and integer widening. A literal default can also replace a default that is an expression, or the default can be removed. An added column can use everything that a column in a new table can, except `COLLATE` and `PRIMARY KEY`. See [added columns](#added-columns), [indexes](#indexes) and [TTLs](#ttls). A changed default must be a quoted string for `String`, or an in-range decimal integer for the signed and unsigned 8, 16, 32 and 64-bit types. Clickbox cannot yet change the codec or comment of an existing column, a computed column, or the projections, constraints and settings of an existing table. `migrate generate` names the clause it cannot change.
 - **Integer widening.** Same signedness only, on ordinary non-key MergeTree columns. Keep the default unchanged while widening and change it separately. Use a replacement column and a verified backfill for other conversions.
 - **Views.** Incremental materialized views with an explicit `TO` destination. See [view queries](#view-queries). Adoption keeps `DEFINER` and `SQL SECURITY` exactly as rendered. Review the saved identity and its privileges on each target. Deployment checks named accounts in `system.users` before sending DDL. A hand-written `CURRENT_USER` binds to the deploying account.
 - **Data.** `INSERT … VALUES` with literal rows, for seed data.
@@ -57,6 +57,21 @@ Adding a column with a TTL needs [approval](migrations.md#confirm-destructive-ch
 `ALTER TABLE … ADD INDEX`, with `IF NOT EXISTS`, `FIRST` or `AFTER`, and `ALTER TABLE … DROP INDEX`, with `IF EXISTS`, are supported. Write one change in each statement. `migrate generate` replaces an index whose definition changed: it drops the old one and adds the new one. If you rename a column, its indexes follow by themselves.
 
 A new index covers only rows that are inserted or merged later. To index the rows that are already stored, run `ALTER TABLE … MATERIALIZE INDEX` yourself. It reads the whole table, so Clickbox does not accept it in a migration. Dropping an index loses no rows and needs no approval, but queries that relied on it may be slower.
+
+### TTLs
+
+These statements are supported on a table and on a column:
+
+```sql
+ALTER TABLE events MODIFY TTL at + INTERVAL 1 YEAR;
+ALTER TABLE events REMOVE TTL;
+ALTER TABLE events MODIFY COLUMN payload TTL at + INTERVAL 1 MONTH;
+ALTER TABLE events MODIFY COLUMN payload REMOVE TTL;
+```
+
+Setting a TTL is destructive. ClickHouse applies it to the stored rows at once: it deletes rows that have expired, or replaces expired values with the column's default. This happens even if the new TTL is longer than the old one, and it rewrites the table's parts, which can take a while on a large table. `migrate generate` needs `--allow-destructive`, and `migrate apply` needs [approval](migrations.md#confirm-destructive-changes) unless the same migration created the table. Removing a TTL needs neither, but rows and values that have expired stay deleted.
+
+Change the type and the TTL of a column in separate statements.
 
 ### View queries
 

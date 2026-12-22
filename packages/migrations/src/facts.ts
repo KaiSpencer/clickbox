@@ -81,6 +81,7 @@ const plainColumns = (value: unknown): boolean => {
       children(current.arguments).every(plainColumns))
   );
 };
+export const tableTTL = "the table TTL";
 export const indexClause = (name: string) => "INDEX " + name;
 // Clauses other than the keys that name columns. ClickHouse refuses to drop
 // such a column. It can rename one, except in a projection.
@@ -112,7 +113,7 @@ export function columnUses(ast: unknown): readonly ColumnUse[] {
       projection: true,
       star: compared(projection.query).length > 0,
     });
-  add("the table TTL", node(storage).ttl_table);
+  add(tableTTL, node(storage).ttl_table);
   return uses;
 }
 
@@ -127,26 +128,28 @@ export function computedFrom(uses: readonly ColumnUse[], column: string) {
   return [...found];
 }
 
-// The definition of each index of a table, with columns renamed. ClickHouse
-// does not rename a column in an index that uses a field of it.
-export function indexes(
-  ast: unknown,
+// The text of a definition, to compare it after renames. ClickHouse does not
+// rename a column in an index that uses a field of it.
+export const comparable = (
+  value: unknown,
   renamed: ReadonlyMap<string, string> = new Map(),
-) {
-  return new Map(
+) =>
+  JSON.stringify(value, (_, part) =>
+    node(part).type === "Identifier"
+      ? { type: "Identifier", name: renamed.get(text(part.name)) ?? part.name }
+      : part,
+  );
+
+// The definition of each index of a table, with columns renamed.
+export const indexes = (ast: unknown, renamed?: ReadonlyMap<string, string>) =>
+  new Map(
     children(node(node(ast).columns_list).indices).map((index) => [
       text(index.name),
-      JSON.stringify(index, (_, value) =>
-        node(value).type === "Identifier"
-          ? {
-              type: "Identifier",
-              name: renamed.get(text(value.name)) ?? value.name,
-            }
-          : value,
-      ),
+      comparable(index, renamed),
     ]),
   );
-}
+
+export const storageOf = (ast: unknown) => node(node(ast).storage);
 
 // The settings that a CREATE TABLE names.
 export function declaredSettings(ast: unknown): readonly string[] {

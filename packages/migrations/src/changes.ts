@@ -2,7 +2,8 @@ import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { parseSql } from "@clickbox/core/parser";
 import {
-  columnDeclarations,
+  clausesOf,
+  type Clause,
   describe,
   editorTokens,
   literalText,
@@ -10,10 +11,13 @@ import {
 } from "./model.ts";
 import {
   columnUses,
+  comparable,
   declarations,
   indexes,
   keyColumns,
   names,
+  storageOf,
+  tableTTL,
 } from "./facts.ts";
 import { changedClauses } from "./rejection.ts";
 import type { Snapshot } from "./catalog.ts";
@@ -46,7 +50,7 @@ export const unsupportedChange = Effect.fn("Schema.unsupportedChange")(
       reason: changed
         ? "Clickbox cannot change these clauses on an existing table yet: " +
           changed +
-          ". It can add, drop and rename columns, add and drop indexes, change literal defaults and widen integers."
+          ". It can add, drop and rename columns, add and drop indexes, change TTLs, change literal defaults and widen integers."
         : undefined,
     };
   },
@@ -72,6 +76,9 @@ const clauseName =
   /^(AFTER|ALIAS|ASYNC|CODEC|COLLATE|COMMENT|CONSTRAINT|DEFAULT|EPHEMERAL|FIRST|IF|INDEX|MATERIALIZED|NOT|NULL|PRIMARY|PROJECTION|SETTINGS|STATISTICS|TTL)$/i;
 const quoted = (name: string) =>
   identifier.test(name) && !clauseName.test(name) ? name : "`" + name + "`";
+
+const removal = (change: string) =>
+  change === "MODIFY " ? "REMOVE TTL" : change + "REMOVE TTL";
 
 export const changes = Effect.fn("Schema.changes")(function* (
   before: Snapshot,
@@ -201,14 +208,15 @@ export const changes = Effect.fn("Schema.changes")(function* (
     );
     if (typeof ast !== "object" || !("storage" in ast))
       return yield* fault(name, "Cannot verify table engine.");
-    const written = columnDeclarations(next.sql, yield* editorTokens(next.sql));
+    const written = clausesOf(next.sql, yield* editorTokens(next.sql));
+    const former = clausesOf(previous.sql, yield* editorTokens(previous.sql));
     const definition = yield* parseSql(next.sql).pipe(
       Effect.mapError(() => fault(name, "Cannot verify the new definition.")),
     );
-    const { numbers } = columnDeclarations(
-      previous.sql,
-      yield* editorTokens(previous.sql),
-    );
+    const formerUses = columnUses(ast);
+    // Statements that must come before or after the changes to columns.
+    const early: string[] = [];
+    const late: string[] = [];
     const firstEdit = edits.length;
     const renamed = new Map<string, string>();
     const keys = keyColumns(ast.storage);
@@ -315,7 +323,16 @@ export const changes = Effect.fn("Schema.changes")(function* (
               " or use --no-rename to drop and add.",
           );
         risks.push(name + "." + c + ": stored values will be lost.");
-        edits.push("ALTER TABLE " + name + " DROP COLUMN " + c + ";");
+        // A TTL that uses the column changes first.
+        const expires = formerUses.some(
+          (use) =>
+            (use.clause === tableTTL ||
+              (use.clause === "TTL" && use.owner !== c)) &&
+            [...use.columns].some((used) => names(used, c)),
+        );
+        (expires ? late : edits).push(
+          "ALTER TABLE " + name + " DROP COLUMN " + c + ";",
+        );
       }
     }
     const uses = columnUses(definition);
@@ -362,9 +379,9 @@ export const changes = Effect.fn("Schema.changes")(function* (
           " ADD COLUMN " +
           quoted(c) +
           " " +
-          declared +
+          declared.sql +
           // EPHEMERAL would read AFTER or FIRST as its expression.
-          (!last && kind === "EPHEMERAL" && /\bEPHEMERAL$/.test(declared)
+          (!last && kind === "EPHEMERAL" && /\bEPHEMERAL$/.test(declared.sql)
             ? " COMMENT ''"
             : "") +
           (last ? "" : anchor ? " AFTER " + quoted(anchor) : " FIRST") +
@@ -378,14 +395,12 @@ export const changes = Effect.fn("Schema.changes")(function* (
     const gone = [...had.keys()].filter(
       (k) =>
         had.get(k) !== wants.get(k) ||
-        numbers.get(k) !== written.numbers.get(k),
+        former.indexes.get(k)?.numbers !== written.indexes.get(k)?.numbers,
     );
     if (gone.some((k) => /[`\\]/.test(k)))
       return yield* fault(name, "Unsupported index identifier.");
     const kept = new Set([...had.keys()].filter((k) => !gone.includes(k)));
-    edits.splice(
-      firstEdit,
-      0,
+    early.push(
       ...gone.map(
         (k) => "ALTER TABLE " + name + " DROP INDEX " + quoted(k) + ";",
       ),
@@ -412,11 +427,58 @@ export const changes = Effect.fn("Schema.changes")(function* (
           " ADD INDEX " +
           quoted(k) +
           " " +
-          declared +
+          declared.sql +
           (last ? "" : anchor ? " AFTER " + quoted(anchor) : " FIRST") +
           ";",
       );
     }
+    const alter = "ALTER TABLE " + name + " ";
+    const expire = (
+      change: string,
+      was: { ast: unknown; clause: Clause | undefined },
+      wanted: { ast: unknown; clause: Clause | undefined },
+      object: string,
+      lost: string,
+    ) => {
+      if (
+        comparable(was.ast, renamed) === comparable(wanted.ast) &&
+        was.clause?.numbers === wanted.clause?.numbers
+      )
+        return;
+      if (wanted.clause) {
+        risks.push(object + lost);
+        edits.push(alter + change + "TTL " + wanted.clause.sql + ";");
+      } else {
+        warnings.push(object + ": nothing expires any more.");
+        early.push(alter + removal(change) + ";");
+      }
+    };
+    const formerNames = new Map([...renamed].map(([from, to]) => [to, from]));
+    for (const column of declarations(definition)) {
+      const c = String(column.name);
+      const from = formerNames.get(c) ?? c;
+      const was = declarations(ast).find((old) => old.name === from);
+      if (!was) continue;
+      if (!identifier.test(c) && !!(was.ttl ?? column.ttl))
+        if (comparable(was.ttl, renamed) !== comparable(column.ttl))
+          return yield* fault(name + "." + c, "Unsupported column identifier.");
+      expire(
+        "MODIFY COLUMN " + (column.ttl ? c : from) + " ",
+        { ast: was.ttl, clause: former.ttls.get(from) },
+        { ast: column.ttl, clause: written.ttls.get(c) },
+        name + "." + c,
+        ": values that have expired will be replaced with the column's default.",
+      );
+    }
+    expire(
+      "MODIFY ",
+      { ast: storageOf(ast).ttl_table, clause: former.ttl },
+      { ast: storageOf(definition).ttl_table, clause: written.ttl },
+      name,
+      ": rows that have expired will be deleted.",
+    );
+    edits.splice(firstEdit, 0, ...early);
+    edits.push(...late);
   }
   for (const t of after) {
     const previous = before.find((o) => o.name === t.name);
