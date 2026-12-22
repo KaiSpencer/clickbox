@@ -337,6 +337,14 @@ export const startServer = Effect.fn("Dev.startServer")(function* (
   }
   if (!data) return yield* Effect.fail(Error("Docker did not keep " + volume));
   yield* owned("volume", root, data);
+  // Without an ID no marker can prove later that this data is ours.
+  if (!data.Labels?.[labels.id])
+    return yield* fault(
+      "Docker volume " + volume,
+      "It has no " +
+        labels.id +
+        " label, so clickbox dev did not create it. Nothing was changed. Rename or remove it yourself.",
+    );
 
   // Every session has its own container. Docker gives a name to only one of
   // them, so of two that start together one fails here, before anything runs.
