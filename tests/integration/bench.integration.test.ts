@@ -4,10 +4,8 @@ import { Effect, FileSystem } from "effect";
 import { join, resolve } from "node:path";
 import { capture } from "./process.ts";
 import { history } from "./bench-fixture.ts";
-import {
-  pullRequestBase,
-  snapshot,
-} from "../../packages/cli/src/bench/workload.ts";
+import { snapshot } from "../../packages/cli/src/bench/workload.ts";
+import { pullRequestBase } from "../../packages/cli/src/git.ts";
 
 it.live(
   "resolves each Git tree independently without mutating the checkout",
