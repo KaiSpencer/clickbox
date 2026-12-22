@@ -199,6 +199,104 @@ serverTests("Generated backfills", (it) => {
     180_000,
   );
 
+  it.effect(
+    "accepts a duplicate only if it changes no result",
+    () =>
+      Effect.gen(function* () {
+        const { exec, file, command, rows } = yield* fixture;
+        // In group 1 the sum is zero and every w is NULL.
+        const cases = [
+          ["sum_state", "sum", "v", "Int32", true],
+          ["avg_state", "avg", "w", "Nullable(Int32)", true],
+          ["min_state", "min", "v", "Int32", true],
+          ["max_state", "max", "v", "Int32", true],
+          ["uniq_state", "uniq", "v", "Int32", true],
+          ["exact_state", "uniqExact", "v", "Int32", true],
+          ["sum_plain", "sum", "v", "Int64", false],
+          ["min_plain", "min", "v", "Int32", false],
+          ["max_plain", "max", "v", "Int32", false],
+        ] as const;
+        yield* file(
+          "schema/samples.sql",
+          [
+            "CREATE TABLE samples (id UInt32, v Int32, w Nullable(Int32)) ENGINE = MergeTree ORDER BY id;",
+            ...cases.map(
+              ([name, fn, column, type, state]) =>
+                `CREATE TABLE ${name} (id UInt32, r ${state ? "" : "Simple"}AggregateFunction(${fn}, ${type})) ENGINE = AggregatingMergeTree ORDER BY id;
+               CREATE MATERIALIZED VIEW ${name}_mv TO ${name} AS SELECT id, ${fn}${state ? "State" : ""}(${column}) AS r FROM samples GROUP BY id;`,
+            ),
+          ].join("\n"),
+        );
+        yield* exec(["migrate", "generate", "samples"]);
+        yield* exec(["migrate", "apply"]);
+        yield* command(
+          "INSERT INTO samples VALUES (1, -1, NULL), (1, 1, NULL), (2, 3, 3), (2, 4, 5)",
+        );
+        const checks = new Map<string, string>();
+        for (const [name] of cases) {
+          const { verify } = yield* exec(
+            `backfill create ${name} --view ${name}_mv --from 1 --to 9 --strategy range --batch-size 8`.split(
+              " ",
+            ),
+          );
+          expect(verify, name).toContain("Add count() to the view");
+          checks.set(
+            name,
+            verify
+              .replaceAll("{from:UInt64}", "1")
+              .replaceAll("{to:UInt64}", "9"),
+          );
+        }
+        const ok = (name: string) =>
+          Effect.map(rows(checks.get(name)!), ([row]) =>
+            Boolean((row as { ok: unknown }).ok),
+          );
+        const correct = ([name, fn, column, , state]: (typeof cases)[number]) =>
+          Effect.gen(function* () {
+            expect(yield* ok(name), name).toBe(true);
+            const read = (value: string, table: string) =>
+              rows(
+                `SELECT id, toString(${value}) AS r FROM ${table} GROUP BY id ORDER BY id`,
+              );
+            expect(
+              yield* read(`${fn}${state ? "Merge" : ""}(${name}.r)`, name),
+              name,
+            ).toEqual(yield* read(`${fn}(${column})`, "samples"));
+          });
+        for (const [name] of cases) {
+          yield* command(
+            `CREATE TABLE ${name}_good ENGINE = MergeTree ORDER BY id AS SELECT * FROM ${name}`,
+          );
+          yield* command(
+            `INSERT INTO ${name} SELECT * FROM ${name} WHERE id = 1`,
+          );
+        }
+        yield* Effect.forEach(cases, correct);
+        yield* command("INSERT INTO samples VALUES (1, 7, 7), (2, 9, 9)");
+        yield* Effect.forEach(cases, correct);
+
+        yield* command("TRUNCATE TABLE samples");
+        for (const [name] of cases) yield* command(`TRUNCATE TABLE ${name}`);
+        yield* command(
+          "INSERT INTO samples VALUES (1, -1, NULL), (1, 1, NULL), (2, 3, 3), (2, 4, 5)",
+        );
+        for (const [name] of cases) {
+          expect(yield* ok(name), name).toBe(true);
+          yield* command(`TRUNCATE TABLE ${name}`);
+          yield* command(
+            `INSERT INTO ${name} SELECT * FROM ${name}_good WHERE id = 2`,
+          );
+          expect(yield* ok(name), `${name} missing`).toBe(false);
+          // Group 1 with the result of group 2.
+          yield* command(
+            `INSERT INTO ${name} SELECT 1, r FROM ${name}_good WHERE id = 2`,
+          );
+          expect(yield* ok(name), `${name} changed`).toBe(false);
+        }
+      }),
+    60_000,
+  );
+
   it.effect("refuses jobs whose check could pass on wrong rows", () =>
     Effect.gen(function* () {
       const { exec, file, dir, fs } = yield* fixture;

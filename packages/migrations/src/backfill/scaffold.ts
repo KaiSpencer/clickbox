@@ -631,6 +631,12 @@ export function render(
         actual,
       ),
       ") AND NOT EXISTS (",
+      ...(merges && !summing && values.every((v) => v.fn !== "count")
+        ? [
+            "  -- Duplicated rows that leave the merged result unchanged are not detected.",
+            "  -- Add count() to the view to detect every duplicated row.",
+          ]
+        : []),
       except(
         `Rows of ${destination.name} that ${source} does not explain`,
         actual,
