@@ -55,7 +55,9 @@ A change to `dev.version` or `migrations` in `clickbox.config.ts` needs a restar
 
 `clickbox_dev.applied` records `creating` before the first statement and `applied` after the last. A change in place is recorded the same way. In every case that needs the database to be created again, the command offers a reset: a changed definition cannot keep all rows, the last creation or change did not finish, or the history or database is missing. That holds for an empty or missing database too, because the outcome of an unfinished creation is unknown. Even an empty database can get rows at any moment, because an application may still know the address from an earlier run.
 
-If the connection fails during a statement, nobody knows whether ClickHouse ran it. The command says so. At the start it then ends. During a session it applies nothing more until the user asks for a reset, and `--reset-on-change` does not count as asking.
+If the connection fails during a statement, nobody knows whether ClickHouse ran it. The command says so. At the start it then ends. During a session it applies nothing more until the user asks for a reset, and neither `--reset-on-change` nor an `r` typed before the failure counts as asking.
+
+If the session ends during a change in place, the change gets three seconds to finish. After that it stays unfinished and needs a reset.
 
 An error from the server has the same effect, because it does not prove that nothing changed. This can happen when `dev.version` is older than the embedded engine that checked the change.
 

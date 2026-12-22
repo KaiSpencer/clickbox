@@ -139,7 +139,7 @@ export const pause = Effect.fn("Dev.pause")(function* (
   keys: boolean,
 ) {
   if (outcome.is === "risky") {
-    yield* say("This change cannot keep all local rows:");
+    yield* say("This change needs the database to be created again:");
     yield* list(outcome.reasons);
   } else
     yield* say("The database is incomplete, or does not match its history.");
@@ -203,7 +203,8 @@ export const follow = Effect.fn("Dev.follow")(function* (session: {
       }
     if (!reset && before && same(before.statements, wanted.statements)) {
       applied = before;
-      return;
+      // An engine that only differs elsewhere can still break a query.
+      return yield* checkQueries(notes);
     }
     const outcome = yield* verify(server, false).pipe(
       Effect.andThen(
@@ -216,6 +217,7 @@ export const follow = Effect.fn("Dev.follow")(function* (session: {
       connected(server),
     );
     damaged = outcome.is === "damaged";
+    if (damaged) keys?.take();
     if (outcome.is === "damaged" || outcome.is === "risky")
       yield* pause(outcome, !!keys);
     else {
@@ -241,6 +243,8 @@ export const follow = Effect.fn("Dev.follow")(function* (session: {
             explain(error).replace(/[.\s]*$/, ". Nothing was changed."),
           );
         damaged = true;
+        // Nobody could know about the failure when they asked for this.
+        keys?.take();
         return say(error.message + " " + remedy(!!keys));
       }),
     );

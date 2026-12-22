@@ -170,7 +170,7 @@ const serve = Effect.fn("Dev.serve")(function* (
     return yield* Effect.fail(
       Error(
         (outcome.is === "risky"
-          ? "The saved definitions changed since this database was created, and it cannot keep all local rows:\n  " +
+          ? "The saved definitions changed since this database was created, and it needs to be created again:\n  " +
             outcome.reasons.join("\n  ") +
             "\n"
           : "The database is incomplete, or does not match its history. ") +

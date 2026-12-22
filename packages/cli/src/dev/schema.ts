@@ -7,6 +7,7 @@ import { desiredSteps, localAnalysis } from "@clickbox/migrations/local";
 import { externalSteps } from "@clickbox/migrations/source";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import { runInside, type Server } from "./container.ts";
@@ -242,6 +243,12 @@ const recorder = (
     );
 };
 
+const stopped = Effect.sync(() =>
+  console.error(
+    "clickbox: Stopped before the database was complete. Run clickbox dev --reset to create it again.",
+  ),
+);
+
 const recreate = Effect.fn("Dev.recreate")(
   function* (
     server: Server,
@@ -266,19 +273,32 @@ const recreate = Effect.fn("Dev.recreate")(
     }).pipe(connected(server, database));
     yield* record(2, "applied");
   },
-  Effect.onInterrupt(() =>
-    Effect.sync(() =>
-      console.error(
-        "clickbox: Stopped before the database was complete. Run clickbox dev --reset to create it again.",
-      ),
-    ),
-  ),
+  Effect.onInterrupt(() => stopped),
 );
 
 /**
- * Run statements that keep every row. Only the end of the process interrupts
- * this, because half of it would cost the user all local rows.
+ * Half of a change costs the user all local rows, so let it finish when the
+ * session ends. A server that no longer answers must not hold up the exit.
  */
+const finishing = <A, E, R>(change: Effect.Effect<A, E, R>) =>
+  Effect.uninterruptibleMask((restore) =>
+    Effect.gen(function* () {
+      const fiber = yield* Effect.forkDetach(change);
+      return yield* restore(Fiber.join(fiber)).pipe(
+        Effect.onInterrupt(() =>
+          Effect.gen(function* () {
+            for (let i = 0; i < 30 && !fiber.pollUnsafe(); i++)
+              yield* Effect.sleep("100 millis");
+            yield* Fiber.interrupt(fiber);
+            const exit = yield* Fiber.await(fiber);
+            if (exit._tag === "Failure") yield* stopped;
+          }),
+        ),
+      );
+    }),
+  );
+
+/** Run statements that keep every row. */
 const alter = Effect.fn("Dev.alter")(function* (
   server: Server,
   wanted: Desired,
@@ -295,7 +315,7 @@ const alter = Effect.fn("Dev.alter")(function* (
     }).pipe(connected(server, database));
   }
   yield* record(2, "applied");
-}, Effect.uninterruptible);
+}, finishing);
 
 /** `reset` deletes all rows. `resetRisky` does so only for a risky change. */
 export type Mode = "keep" | "reset" | "resetRisky";
