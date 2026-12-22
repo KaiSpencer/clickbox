@@ -600,7 +600,10 @@ const execute = Effect.fn("CLI.execute")(function* (
               "\n- " +
               (c.before ?? "") +
               "\n+ " +
-              (c.after ?? ""),
+              (c.after ?? "") +
+              (c.view
+                ? "\nView " + c.view + " replaces this table on every refresh."
+                : ""),
           )
           .join("\n") || "No managed drift",
     };
@@ -633,6 +636,11 @@ const execute = Effect.fn("CLI.execute")(function* (
         data.baseline +
         "\n" +
         data.objects.join(", ") +
+        ("skipped" in data && Array.isArray(data.skipped)
+          ? "\nSkipped temporary tables of refreshable views: " +
+            data.skipped.join(", ") +
+            ". A running refresh uses its table. A crash can leave one behind."
+          : "") +
         (data.recorded
           ? "\nNo application DDL executed."
           : "\nDatabase unchanged. Review the SQL, then run clickbox migrate adopt --apply" +

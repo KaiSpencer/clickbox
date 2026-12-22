@@ -7,6 +7,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import { JournalName, backfillTable, MigrationJournal } from "./journal.ts";
+import { replacingViews } from "./live-views.ts";
 import { localAnalysis } from "./local.ts";
 import { plan } from "./plan.ts";
 import {
@@ -33,6 +34,10 @@ const metadata = Schema.decodeUnknownEffect(
 );
 // The engines the migration runner accepts, plus incremental views.
 const adoptable: readonly string[] = [...engines, "MaterializedView"];
+// Where ClickHouse builds the result of a refresh before it swaps in the table.
+// A crash can leave one behind.
+const temporary =
+  /^\.tmp\.inner_id\.[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const reject = (path: string, reason: string) =>
   new InvalidMigration({ path, reason });
 
@@ -89,12 +94,17 @@ const inspect = Effect.fn("Adopt.inspect")(function* (
         "Materialized views without an explicit TO table are unsupported. Select supported objects with --table.",
       );
   const unsupported: string[] = [];
+  const skipped: string[] = [];
   for (const row of rows) {
     if (
       [journal, backfillTable(journal)].includes(row.database + "." + row.name)
     )
       continue;
     if (selected.length && !selected.includes(row.name)) continue;
+    if (!selected.length && temporary.test(row.name)) {
+      skipped.push(row.name);
+      continue;
+    }
     const { sql, engine } = yield* portable(
       row.create_table_query,
       row.database,
@@ -130,7 +140,21 @@ const inspect = Effect.fn("Adopt.inspect")(function* (
       "adopt",
       "No visible application tables. Check CLICKBOX_URL and metadata permissions.",
     );
-  return objects;
+  return { objects, skipped };
+});
+
+// Clickbox identifies a table by its UUID, and each refresh would change that.
+const checkReplaced = Effect.fn("Adopt.checkReplaced")(function* (
+  objects: Effect.Success<ReturnType<typeof inspect>>["objects"],
+) {
+  const views = yield* replacingViews(
+    objects.filter((o) => o.engine !== "MaterializedView").map((o) => o.name),
+  );
+  for (const [table, view] of views)
+    return yield* reject(
+      table,
+      `View ${view} replaces this table on every refresh. Clickbox cannot manage such a view or its table yet. Select other objects with --table.`,
+    );
 });
 
 const capture = Effect.fn("Adopt.capture")(function* (
@@ -150,7 +174,8 @@ const capture = Effect.fn("Adopt.capture")(function* (
       schema,
       "Refusing to overwrite an existing schema directory.",
     );
-  const objects = yield* inspect(selected);
+  const { objects, skipped } = yield* inspect(selected);
+  yield* checkReplaced(objects);
   const dir =
     new Date().toISOString().replace(/\D/g, "").slice(0, 14) + "_adopt";
   const file = path.join(dir, "migration.sql");
@@ -193,6 +218,7 @@ const capture = Effect.fn("Adopt.capture")(function* (
   return {
     baseline: file,
     objects: objects.map((o) => o.name),
+    skipped: skipped.length ? skipped : undefined,
     schema,
     recorded: false,
   };
@@ -200,7 +226,7 @@ const capture = Effect.fn("Adopt.capture")(function* (
 
 const verifyDefinitions = Effect.fn("Adopt.verifyDefinitions")(function* (
   steps: Effect.Success<ReturnType<typeof readSteps>>,
-  objects: Effect.Success<ReturnType<typeof inspect>>,
+  objects: Effect.Success<ReturnType<typeof inspect>>["objects"],
   external: Effect.Success<ReturnType<typeof externalSteps>>,
 ) {
   const views = yield* validateDeployment(steps).pipe(
@@ -270,7 +296,8 @@ const record = Effect.fn("Adopt.record")(function* (root: string) {
     );
   const steps = yield* readSteps(root, [first]);
   const names = steps.map((s) => s.target);
-  const objects = yield* inspect(names);
+  const { objects } = yield* inspect(names);
+  yield* checkReplaced(objects);
   for (const [i, step] of steps.entries()) {
     const obj = objects[i];
     if (!obj || obj.name !== step.target || obj.sql !== step.sql.trim())
@@ -306,7 +333,11 @@ const record = Effect.fn("Adopt.record")(function* (root: string) {
         attempt: crypto.randomUUID(),
       });
     }
-    return { baseline: file, objects: names, recorded: true };
+    return {
+      baseline: file,
+      objects: names,
+      recorded: true,
+    };
   }).pipe(Effect.provide(MigrationJournal.clickhouse(id)));
 });
 
@@ -327,7 +358,7 @@ export const pullExternal = Effect.fn("Schema.pullExternal")(function* (
   const path = yield* Path.Path;
   const dir = path.resolve(root, "..", "external");
   const managed = (yield* fs.exists(root)) ? yield* load(root) : [];
-  const objects = yield* inspect(names);
+  const { objects } = yield* inspect(names);
   const snapshots = [];
   for (const obj of objects) {
     if (

@@ -3,6 +3,7 @@ import { expect, it } from "@effect/vitest";
 import { Database } from "@clickbox/core";
 import { Effect, Layer } from "effect";
 import { additionBreaks, liveDependencies, reads } from "./deploy.ts";
+import { checkReplacingViews, replacingViews } from "./live-views.ts";
 
 // Definitions as system.tables renders them. Each row lists the object's
 // own database, then the app.<table> names it reads and one it does not.
@@ -367,4 +368,160 @@ it.live.each<
     if (!reason) return yield* checked;
     expect(String(yield* Effect.flip(checked))).toContain(reason);
   }),
+);
+
+const definitionsOf = (views: Readonly<Record<string, string>>) =>
+  Layer.succeed(Database)({
+    rows: () =>
+      Effect.succeed(
+        Object.entries(views).map(([name, sql]) => ({
+          db: name.split(".")[0]!,
+          local: "app",
+          name: name.split(".")[1]!,
+          engine: "MaterializedView",
+          sql,
+        })),
+      ),
+    command: () => Effect.die("Unexpected write"),
+    append: () => Effect.die("Unexpected write"),
+  });
+const replaces = (name: string, to: string, append = "") =>
+  `CREATE MATERIALIZED VIEW ${name} REFRESH EVERY 1 HOUR ${append}TO ${to} (\`id\` UInt32) DEFINER = default SQL SECURITY DEFINER AS SELECT id FROM app.s`;
+
+it.effect.each([
+  ["a view that replaces the table", replaces("app.w", "app.t"), "app.w"],
+  ["a view in another database", replaces("other.w", "app.t"), "other.w"],
+  ["a view that appends", replaces("app.w", "app.t", "APPEND "), undefined],
+  ["a table in another database", replaces("app.w", "other.t"), undefined],
+  [
+    "an incremental view",
+    "CREATE MATERIALIZED VIEW app.w TO app.t AS SELECT id AS refresh FROM app.s",
+    undefined,
+  ],
+  [
+    "a view that only reads the table",
+    replaces("app.w", "app.d").replace("app.s", "app.t"),
+    undefined,
+  ],
+] as const)("finds the table of %s", ([, sql, view]) =>
+  Effect.gen(function* () {
+    const name = /VIEW (\S+)/.exec(sql)![1]!;
+    const found = yield* replacingViews(["t"]).pipe(
+      Effect.provide(definitionsOf({ [name]: sql })),
+    );
+    expect([...found]).toEqual(view ? [["t", view]] : []);
+  }),
+);
+it.effect("refuses a view with REFRESH that it cannot read", () =>
+  Effect.gen(function* () {
+    const live = definitionsOf({
+      "app.w": "CREATE MATERIALIZED VIEW app.w REFRESH NEW SYNTAX TO app.t AS",
+    });
+    expect(
+      String(
+        yield* Effect.flip(replacingViews(["t"]).pipe(Effect.provide(live))),
+      ),
+    ).toContain("Cannot tell whether this view replaces its table");
+    // It does not name this table.
+    const other = yield* replacingViews(["u"]).pipe(Effect.provide(live));
+    expect([...other]).toEqual([]);
+  }),
+);
+
+const single = (kind: string, sql: string, rest: object = {}) =>
+  ({
+    path: "m/migration.sql",
+    digest: "x",
+    kind,
+    target: "t",
+    sql,
+    ...rest,
+  }) as never;
+const incremental = "CREATE MATERIALIZED VIEW v TO d AS SELECT id FROM s";
+const appends = replaces("v", "d", "APPEND ");
+const undone = "replaces t on every refresh, which can undo this change";
+const unseen = "incremental views such as v do not see the refreshed rows";
+it.effect.each([
+  [
+    "a comment",
+    single("modifyComment", "ALTER TABLE t MODIFY COMMENT 'x'"),
+    undone,
+  ],
+  ["an insert", single("insert", "INSERT INTO t VALUES (1)"), undone],
+  ["a drop", single("dropTable", "DROP TABLE t"), undone],
+  [
+    "a rename to the table",
+    single("renameTable", "RENAME TABLE a TO t", { target: "a", to: "t" }),
+    undone,
+  ],
+  [
+    "a change of another table",
+    single("dropTable", "DROP TABLE a", { target: "a" }),
+    undefined,
+  ],
+  [
+    "a new view that writes to the table",
+    single("view", "CREATE MATERIALIZED VIEW n TO t AS SELECT id FROM s", {
+      target: "n",
+      destination: "t",
+    }),
+    "would delete the rows that n writes",
+  ],
+  [
+    "a new incremental view of the table",
+    single("view", "CREATE MATERIALIZED VIEW v TO d AS SELECT id FROM t", {
+      target: "v",
+      destination: "d",
+    }),
+    unseen,
+  ],
+  [
+    "a new incremental view that joins the table",
+    single(
+      "view",
+      "CREATE MATERIALIZED VIEW n TO d AS SELECT s.id FROM s JOIN t ON s.id = t.id",
+      { target: "n", destination: "d" },
+    ),
+    undefined,
+  ],
+  [
+    "a new scheduled view of the table",
+    single("view", replaces("n", "d", "APPEND ").replace("app.s", "t"), {
+      target: "n",
+      destination: "d",
+      refresh: true,
+    }),
+    undefined,
+  ],
+  [
+    "an incremental view that reads the table from now on",
+    single("modifyQuery", "ALTER TABLE v MODIFY QUERY SELECT id FROM t", {
+      target: "v",
+    }),
+    unseen,
+    incremental,
+  ],
+  [
+    "a scheduled view that reads the table from now on",
+    single("modifyQuery", "ALTER TABLE v MODIFY QUERY SELECT id FROM t", {
+      target: "v",
+    }),
+    undefined,
+    appends,
+  ],
+] as const)(
+  "a replaced table and %s",
+  ([, change, reason, sql = incremental]) =>
+    Effect.gen(function* () {
+      const checked = checkReplacingViews(
+        [change],
+        [{ name: "v", engine: "MaterializedView", sql }],
+      ).pipe(
+        Effect.provide(definitionsOf({ "app.w": replaces("app.w", "app.t") })),
+      );
+      if (!reason) return yield* checked;
+      const error = String(yield* Effect.flip(checked));
+      expect(error).toContain("View app.w, which Clickbox does not manage");
+      expect(error).toContain(reason);
+    }),
 );

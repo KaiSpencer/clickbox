@@ -209,7 +209,7 @@ SELECT today() AS day, count() AS events FROM events;
 
 **User.** ClickHouse records the user who creates the view as its `DEFINER` and runs the query as that user. Unless your migration names a `DEFINER`, Clickbox does not compare it, so another deploying user is not reported as drift.
 
-A view with `REFRESH` but without `APPEND` replaces the contents of its table each time, and gives that table a new identity. Clickbox does not support this yet.
+A view with `REFRESH` but without `APPEND` replaces the contents of its table each time, and gives that table a new identity. Clickbox does not support this yet. If such a view exists outside your migrations and writes to a managed table, Clickbox protects that table. See [checks on dependent objects](#checks-on-dependent-objects).
 
 ### Older servers
 
@@ -236,6 +236,14 @@ Adding a column can also break a view, or change what it returns. Clickbox stops
 Some of these views would keep working, because that can depend on the column's type and on the other tables. One case is not checked: `SELECT * FROM merge(…)` fails if another matching table already has the new column with a type that ClickHouse cannot convert.
 
 It stops at the first one it finds and names it. Remove that object, apply the migration, then recreate it. Grant `SHOW` for dependent objects, and review dependencies your account cannot see. If the account can see an object but not its definition, Clickbox stops and names it, because it cannot tell whether the object depends on the table.
+
+An unmanaged view with `REFRESH` but without `APPEND` replaces its `TO` table on every refresh. ClickHouse accepts an `ALTER`, `INSERT`, `DROP` or `RENAME` on that table during a refresh, and the refresh then undoes it. While such a view exists, `plan` and `apply` refuse:
+
+- any change or insert to its table
+- a new view that writes to its table, because the next refresh deletes those rows
+- an incremental view with its table as the source, because refreshed rows do not run incremental views
+
+Drop the view first. Clickbox cannot see applications that insert into the table directly.
 
 ## ClickHouse Cloud
 
