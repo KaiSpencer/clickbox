@@ -854,7 +854,8 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
       steps.some((s) => s.kind === "view")
     )
       yield* (yield* openReplay(root)).checked(steps, pending);
-    if (!pin) return { ...(yield* approve([])), proposed: undefined };
+    if (!pin || !pending.length)
+      return { ...(yield* approve([])), proposed: undefined };
     // This path has no drift check, and pending statements can use a table that
     // no migration created. The token therefore includes live definitions.
     const { external } = yield* openReplay(root);
