@@ -61,6 +61,23 @@ it.live(
     }).pipe(Effect.provide(NodeServices.layer)),
 );
 
+it.live("checks every value that decides a branch and keeps exact rows", () =>
+  Effect.gen(function* () {
+    const { open, transform } = yield* server();
+    yield* open("p", "desired");
+    const sql =
+      "WITH {up:Bool} AS up SELECT id FROM events ORDER BY if(up, id, 0), id DESC";
+    const typed = yield* transform("p", sql);
+    expect(typed.diagnostics ?? []).toEqual([]);
+    expect(typed.text).toMatch(/id"?: number/);
+    expect(typed.text).not.toContain("Record<string, unknown>");
+    const failed = yield* transform("p", sql.replace("up, id", "up, ID"));
+    expect(failed.diagnostics?.map((d) => d.messageText)).toEqual([
+      "Clickbox analysis failed: UNKNOWN_IDENTIFIER when up is true",
+    ]);
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
 it.live("opens a saved schema without a writable temporary directory", () =>
   Effect.gen(function* () {
     const { child, request, open } = yield* server({

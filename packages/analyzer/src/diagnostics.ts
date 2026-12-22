@@ -18,7 +18,7 @@ export function diagnostic(error: unknown): AnalysisDiagnostic {
   if (error instanceof InvalidQuery) {
     const cause = error.cause;
     return {
-      code: "CB1002",
+      code: error.schema ? "CB1003" : "CB1002",
       message: cause instanceof Error ? cause.message : String(cause),
     };
   }

@@ -3,6 +3,9 @@
 const schemaErrors = new Map<number, string>([
   [12, "PARAMETER_OUT_OF_BOUND"],
   [16, "NO_SUCH_COLUMN_IN_TABLE"],
+  [20, "NUMBER_OF_COLUMNS_DOESNT_MATCH"],
+  [34, "TOO_MANY_ARGUMENTS_FOR_FUNCTION"],
+  [35, "TOO_FEW_ARGUMENTS_FOR_FUNCTION"],
   [42, "NUMBER_OF_ARGUMENTS_DOESNT_MATCH"],
   [44, "ILLEGAL_COLUMN"],
   [46, "UNKNOWN_FUNCTION"],
@@ -13,14 +16,67 @@ const schemaErrors = new Map<number, string>([
   [50, "UNKNOWN_TYPE"],
   [53, "TYPE_MISMATCH"],
   [57, "TABLE_ALREADY_EXISTS"],
+  [59, "ILLEGAL_TYPE_OF_COLUMN_FOR_FILTER"],
   [60, "UNKNOWN_TABLE"],
+  [63, "UNKNOWN_AGGREGATE_FUNCTION"],
   [62, "SYNTAX_ERROR"],
   [81, "UNKNOWN_DATABASE"],
+  [80, "INCORRECT_QUERY"],
   [133, "AGGREGATE_FUNCTION_DOESNT_ALLOW_PARAMETERS"],
+  [134, "PARAMETERS_TO_AGGREGATE_FUNCTIONS_MUST_BE_LITERALS"],
   [179, "MULTIPLE_EXPRESSIONS_FOR_ALIAS"],
   [184, "ILLEGAL_AGGREGATION"],
+  [206, "ALIAS_REQUIRED"],
+  [207, "AMBIGUOUS_IDENTIFIER"],
   [215, "NOT_AN_AGGREGATE"],
+  [258, "UNION_ALL_RESULT_STRUCTURES_MISMATCH"],
+  [352, "AMBIGUOUS_COLUMN_NAME"],
+  [403, "INVALID_JOIN_ON_EXPRESSION"],
 ] as const);
+// Names for common failures that depend on a value or on the analysis limits.
+const valueErrors = new Map<number, string>([
+  [6, "CANNOT_PARSE_TEXT"],
+  [26, "CANNOT_PARSE_QUOTED_STRING"],
+  [27, "CANNOT_PARSE_INPUT_ASSERTION_FAILED"],
+  [32, "ATTEMPT_TO_READ_AFTER_EOF"],
+  [33, "CANNOT_READ_ALL_DATA"],
+  [36, "BAD_ARGUMENTS"],
+  [38, "CANNOT_PARSE_DATE"],
+  [41, "CANNOT_PARSE_DATETIME"],
+  [48, "NOT_IMPLEMENTED"],
+  [69, "ARGUMENT_OUT_OF_BOUND"],
+  [70, "CANNOT_CONVERT_TYPE"],
+  [72, "CANNOT_PARSE_NUMBER"],
+  [117, "INCORRECT_DATA"],
+  [125, "INCORRECT_RESULT_OF_SCALAR_SUBQUERY"],
+  [128, "TOO_LARGE_ARRAY_SIZE"],
+  [130, "CANNOT_READ_ARRAY_FROM_TEXT"],
+  [131, "TOO_LARGE_STRING_SIZE"],
+  [135, "ZERO_ARRAY_OR_TUPLE_INDEX"],
+  [153, "ILLEGAL_DIVISION"],
+  [158, "TOO_MANY_ROWS"],
+  [159, "TIMEOUT_EXCEEDED"],
+  [190, "SIZES_OF_ARRAYS_DONT_MATCH"],
+  [223, "UNEXPECTED_AST_STRUCTURE"],
+  [241, "MEMORY_LIMIT_EXCEEDED"],
+  [307, "TOO_MANY_BYTES"],
+  [321, "VALUE_IS_OUT_OF_RANGE_OF_DATA_TYPE"],
+  [349, "CANNOT_INSERT_NULL_IN_ORDINARY_COLUMN"],
+  [376, "CANNOT_PARSE_UUID"],
+  [407, "DECIMAL_OVERFLOW"],
+  [427, "CANNOT_COMPILE_REGEXP"],
+  [441, "CANNOT_PARSE_DOMAIN_VALUE_FROM_STRING"],
+  [467, "CANNOT_PARSE_BOOL"],
+  [475, "INVALID_WITH_FILL_EXPRESSION"],
+  [675, "CANNOT_PARSE_IPV4"],
+  [676, "CANNOT_PARSE_IPV6"],
+  [691, "UNKNOWN_ELEMENT_OF_ENUM"],
+]);
 export const schemaReason = (code: number) => schemaErrors.get(code);
+// Names every failure that ClickHouse reports. `code` is NaN for others.
+export const errorReason = (code: number) =>
+  schemaErrors.get(code) ??
+  valueErrors.get(code) ??
+  (Number.isInteger(code) ? "CLICKHOUSE_ERROR_" + code : undefined);
 export const isSchemaReason = (reason: string) =>
   Array.from(schemaErrors.values()).some((name) => name === reason);

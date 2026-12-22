@@ -1,6 +1,10 @@
+import { createServer, type Server } from "node:http";
+import type { AddressInfo } from "node:net";
+import { it } from "@effect/vitest";
+import * as Effect from "effect/Effect";
 import { expect, test } from "vitest";
 import { connect, patient } from "./http.ts";
-import { connectionHint } from "./index.ts";
+import { connectionHint, Database } from "./index.ts";
 
 const hint = (url: string) => {
   try {
@@ -42,3 +46,33 @@ test("keeps driver defaults unless a statement may run for a long time", () => {
     },
   });
 });
+
+it.live("keeps ClickHouse error names that contain digits", () =>
+  Effect.gen(function* () {
+    const server = yield* Effect.acquireRelease(
+      Effect.callback<Server>((resume) => {
+        const server = createServer((_, response) => {
+          response.statusCode = 400;
+          response.end(
+            "Code: 675. DB::Exception: Cannot parse IPv4. (CANNOT_PARSE_IPV4) (version 26.8.1.1 (official build))",
+          );
+        });
+        server.listen(0, "127.0.0.1", () => resume(Effect.succeed(server)));
+      }),
+      (server) =>
+        Effect.callback<void>((resume) => {
+          server.close(() => resume(Effect.void));
+        }),
+    );
+    const { port } = server.address() as AddressInfo;
+    const client = yield* Effect.acquireRelease(
+      Effect.sync(() => connect("http://127.0.0.1:" + port, true)),
+      (client) => Effect.promise(() => client.close()),
+    );
+    const error = yield* Database.use((db) => db.rows("SELECT 1")).pipe(
+      Effect.flip,
+      Effect.provide(Database.borrow(client)),
+    );
+    expect(error.reason).toBe("CANNOT_PARSE_IPV4");
+  }),
+);

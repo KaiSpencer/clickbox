@@ -15,7 +15,7 @@ export class DatabaseError extends Schema.TaggedError<DatabaseError>()(
 export interface DatabaseShape {
   readonly rows: (
     sql: string,
-    bindings?: Record<string, string>,
+    bindings?: Record<string, string | null>,
     http?: () => Promise<Record<string, unknown>>,
     queryId?: string,
   ) => Effect.Effect<unknown[], DatabaseError>;

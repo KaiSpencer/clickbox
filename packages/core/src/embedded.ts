@@ -1,6 +1,6 @@
 import * as Effect from "effect/Effect";
 import { DatabaseError, type DatabaseShape } from "./database.ts";
-import { schemaReason } from "./reasons.ts";
+import { errorReason, schemaReason } from "./reasons.ts";
 
 // Keep the native binding out of CLI and remote-only mapper processes.
 export const openEmbedded = Effect.gen(function* () {
@@ -26,7 +26,15 @@ export const openEmbedded = Effect.gen(function* () {
     Effect.try({
       try: run,
       catch: (cause) =>
-        new DatabaseError({ operation, cause, reason: nativeReason(cause) }),
+        new DatabaseError({
+          operation,
+          cause,
+          // Replays report the statement instead of a failure about a value.
+          reason: nativeReason(
+            cause,
+            operation === "rows" ? errorReason : schemaReason,
+          ),
+        }),
     }).pipe(Effect.withSpan("chDB." + operation));
   const command = (sql: string) =>
     request("command", () => {
@@ -46,7 +54,7 @@ export const openEmbedded = Effect.gen(function* () {
           " FORMAT JSONEachRow\n" +
           JSON.stringify(event),
       ),
-    rows: (sql: string, params: Record<string, string> = {}) =>
+    rows: (sql: string, params: Record<string, string | null> = {}) =>
       request("rows", () =>
         session
           .queryBind(sql, params, "JSONEachRow")
@@ -60,16 +68,19 @@ export const openEmbedded = Effect.gen(function* () {
 
 // chDB 3.6 may only expose the server code in the message. Never forward
 // native messages, which can include SQL, seed values or filesystem paths.
-function nativeReason(cause: unknown) {
+function nativeReason(
+  cause: unknown,
+  name: (code: number) => string | undefined,
+) {
   if (
     !(cause instanceof Error) ||
     !("code" in cause) ||
-    cause.code !== "CHDB_QUERY"
+    (cause.code !== "CHDB_QUERY" && cause.code !== "CHDB_SYNTAX")
   )
     return;
   const code = Number(
     ("clickhouseCode" in cause ? cause.clickhouseCode : undefined) ??
       /^Query failed: Code: (\d+)\./.exec(cause.message)?.[1],
   );
-  return schemaReason(code);
+  return name(code);
 }
