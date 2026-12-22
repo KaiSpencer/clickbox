@@ -5,9 +5,11 @@ import {
 } from "node:child_process";
 import {
   chmod,
+  lstat,
   mkdir,
   mkdtemp,
   readdir,
+  readFile,
   realpath,
   rm,
   writeFile,
@@ -70,17 +72,26 @@ async function removeProject(root: string) {
     await rm(lockPath(root) + suffix, { force: true });
 }
 // Only these tests use this directory. The name of each project in it starts
-// with the process that made it.
+// with the process that made it, and it has a file that no other directory has.
 const projects = join(tmpdir(), "clickbox-e2e-dev-projects");
+const ours = ".clickbox-e2e-project";
+const isDirectory = async (path: string) => (await lstat(path)).isDirectory();
 // A run that was killed removes nothing, so the next one does it.
 async function removeAbandoned() {
   await mkdir(projects, { recursive: true });
+  // A link could lead to anything.
+  if (!(await isDirectory(projects)))
+    throw Error(projects + " is not a directory. Remove it first.");
   const directory = await realpath(projects);
   for (const name of await readdir(directory)) {
     const [, pid] = /^(\d+)-\w{6}$/.exec(name) ?? [];
+    if (!pid || isAlive(Number(pid))) continue;
+    const root = join(directory, name);
     // Another run can remove the same project at the same time.
-    if (pid && !isAlive(Number(pid)))
-      await removeProject(join(directory, name)).catch(() => {});
+    const owned =
+      (await isDirectory(root).catch(() => false)) &&
+      (await readFile(join(root, ours), "utf8").catch(() => "")) === root;
+    if (owned) await removeProject(root).catch(() => {});
   }
 }
 
@@ -110,6 +121,7 @@ export async function createProject(
 ) {
   const root = await realpath(await mkdtemp(join(projects, process.pid + "-")));
   roots.push(root);
+  await writeFile(join(root, ours), root);
   await mkdir(join(root, "schema"));
   for (const [name, sql] of Object.entries(schema))
     await writeFile(join(root, "schema", name + ".sql"), sql + ";\n");

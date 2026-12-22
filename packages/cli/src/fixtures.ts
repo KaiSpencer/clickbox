@@ -58,6 +58,10 @@ const everyRow = {
 };
 const upper = (token?: string) => token?.toUpperCase() ?? "";
 
+// Rows that follow the statement, and that its query reads.
+const readsInput = (tokens: readonly string[]) =>
+  tokens.some((t, i) => /^([`"]?)input\1$/.test(t) && tokens[i + 1] === "(");
+
 /** What an INSERT says before its rows or its query. */
 function insertHead(tokens: readonly string[]) {
   let i = upper(tokens[1]) === "INTO" ? 2 : 1;
@@ -95,9 +99,7 @@ function insertHead(tokens: readonly string[]) {
       i++;
   // Rows follow FORMAT, or a query reads them with input(). Any other query can
   // read files of its own, and those may have headers.
-  const inline =
-    upper(tokens[i]) === "FORMAT" ||
-    tokens.some((t, at) => at >= i && t === "input" && tokens[at + 1] === "(");
+  const inline = upper(tokens[i]) === "FORMAT" || readsInput(tokens.slice(i));
   return { target: names, settings: inline ? everyRow : undefined };
 }
 
@@ -117,6 +119,7 @@ export const inserts = Effect.fn("Fixture.inserts")(function* ({
   if (tokens[0]?.toUpperCase() === "INSERT")
     return once({ sql: source, ...insertHead(tokens) });
   const sql = "INSERT INTO " + table + " " + source;
+  if (readsInput(tokens)) return once({ sql, settings: everyRow });
   const sized = tokens.some(
     (_, i) => tokens.slice(i, i + 5).join("") === "{size:UInt64}",
   );
