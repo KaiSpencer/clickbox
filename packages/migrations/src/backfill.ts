@@ -427,12 +427,17 @@ export const checkJob = Effect.fn("Backfill.check")(function* (
   return job;
 });
 
-/** Check a job against the schema that it runs on. */
+/**
+ * Check a job against the schema that it runs on. A verified job is refused
+ * when the revision that this returns changes.
+ */
 export const checkPlan = Effect.fn("Backfill.checkPlan")(function* (
   job: Effect.Success<ReturnType<typeof readJob>>,
   tables: Snapshot,
 ) {
-  if ("ast" in job) yield* planDefinition(job, tables);
+  return "ast" in job
+    ? (yield* planDefinition(job, tables)).revision
+    : job.revision;
 });
 
 const count = (job: Job) =>

@@ -201,7 +201,11 @@ type Job = Effect.Success<ReturnType<typeof usableJob>>;
 
 const described = Schema.decodeUnknownEffect(
   Schema.Array(
-    Schema.Struct({ name: Schema.String, default_type: Schema.String }),
+    Schema.Struct({
+      name: Schema.String,
+      type: Schema.String,
+      default_type: Schema.String,
+    }),
   ),
 );
 
@@ -258,7 +262,6 @@ const describeJob = Effect.fn("CI.describeJob")(function* ({
       )
       .pipe(
         Effect.flatMap(described),
-        Effect.map((rows) => rows.map((row) => row.name)),
         Effect.catch((error) => {
           if ("reason" in error && error.reason)
             return invalid(file + " is not valid: " + error.reason);
@@ -294,6 +297,8 @@ const describeJob = Effect.fn("CI.describeJob")(function* ({
       : columns === "all"
         ? takes.filter((c) => c.default_type !== "EPHEMERAL").length
         : columns.length;
+  if (written === undefined)
+    unknown.push("the columns that backfill.sql writes");
   if (selected && written !== undefined && selected.length !== written)
     return yield* invalid(
       "backfill.sql selects " +
@@ -309,8 +314,18 @@ const describeJob = Effect.fn("CI.describeJob")(function* ({
     "verify.sql",
     Buffer.from(verify).subarray(0, end).toString(),
   );
-  if (checked && !checked.includes("ok"))
+  const ok = checked?.find((row) => row.name === "ok");
+  if (checked && !ok)
     return yield* invalid("verify.sql does not return a column named ok.");
+  if (
+    ok &&
+    !/^(?:(?:Nullable|LowCardinality)\()*(?:Bool|U?Int\d|Float\d|Decimal)/.test(
+      ok.type,
+    )
+  )
+    return yield* invalid(
+      "verify.sql returns ok as " + ok.type + ". Return true or 1.",
+    );
   return unknown;
 });
 
@@ -966,10 +981,13 @@ export const collect = Effect.fn("CI.collect")(function* (
       for (const [name, statements] of files) {
         const file = join(migrations, name);
         mkdirSync(dirname(file), { recursive: true });
-        writeFileSync(
-          file,
-          statements.map((s) => s.sql.replace(/;\s*$/, "") + "\n;\n").join(""),
-        );
+        let text = "";
+        for (const { sql } of statements) {
+          // A comment can follow the semicolon.
+          const ends = (yield* editorTokens(sql)).at(-1)?.text === ";";
+          text += sql + (ends ? "\n" : "\n;\n");
+        }
+        writeFileSync(file, text);
       }
       const external = resolve(reviewed, "../external");
       if (existsSync(external))
@@ -999,9 +1017,33 @@ export const collect = Effect.fn("CI.collect")(function* (
         finished,
       );
       const ran = finished.has(name);
-      const state = ran && !wait ? undefined : yield* stateBefore(wait);
-      if (!state) return job;
-      yield* checkPlan(job.definition, state.tables);
+      if (ran && !wait) return job;
+      const state = yield* stateBefore(wait);
+      // It ran before the first statement that waits for it.
+      const first = steps.find((s) => s.requires === name);
+      const original =
+        wait && first !== wait ? yield* stateBefore(first) : undefined;
+      if (!state || (wait && first !== wait && !original)) {
+        // An invalid schema is already a problem of its own.
+        if (wait)
+          report.unchecked.push({
+            part: "Backfill job " + name,
+            reason:
+              "The schema before " + wait.path + " could not be replayed.",
+            failed: false,
+          });
+        return job;
+      }
+      const revision = yield* checkPlan(job.definition, state.tables);
+      if (
+        original &&
+        revision !== (yield* checkPlan(job.definition, original.tables))
+      )
+        return yield* Effect.fail(
+          new Error(
+            "The type of its range column or the partition key changes after it runs. Make that change after the last statement that waits for it.",
+          ),
+        );
       if (ran || wait !== firstWait(name)) return job;
       const unknown = yield* describeJob(job).pipe(
         Effect.provideContext(yield* engineFor(state.root)),

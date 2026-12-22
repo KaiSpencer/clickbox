@@ -1097,6 +1097,12 @@ it.live("checks the SQL of a backfill on the schema it runs on", () =>
       ],
       [{ "backfill.sql": insert.replace("n)", "day)") }, "totals.day twice"],
       [
+        {
+          "verify.sql": "SELECT toString({from:UInt64} < {to:UInt64}) AS ok",
+        },
+        "returns ok as String",
+      ],
+      [
         { "backfill.sql": insert.replace("count()", "max(gone)") },
         "backfill.sql is not valid: UNKNOWN_IDENTIFIER",
       ],
@@ -1107,6 +1113,8 @@ it.live("checks the SQL of a backfill on the schema it runs on", () =>
     ] as const) {
       yield* commit({
         ...files,
+        // The schema is replayed up to here.
+        [second]: "ALTER TABLE events ADD COLUMN x UInt32; -- Roll out first",
         ...Object.fromEntries(
           Object.entries(change).map(([file, sql]) => [name + file, sql]),
         ),
@@ -1142,6 +1150,23 @@ it.live("checks the SQL of a backfill on the schema it runs on", () =>
     expect((yield* both.report(1)).problems).toMatchObject([
       { details: [expect.stringContaining("matching range column")] },
     ]);
+    // A job that has run is refused when its range column has another type.
+    yield* both.commit({
+      [third + "migration.sql"]:
+        "ALTER TABLE events MODIFY COLUMN size UInt64;\nALTER TABLE events ADD COLUMN b String;",
+    });
+    expect((yield* both.report(1)).problems).toMatchObject([
+      { details: [expect.stringContaining("changes after it runs")] },
+    ]);
+    // Other changes to its tables are fine.
+    yield* both.commit({
+      [third + "migration.sql"]:
+        "ALTER TABLE events ADD COLUMN a String;\nALTER TABLE events ADD COLUMN b String;",
+    });
+    expect(yield* both.report(0)).toMatchObject({
+      problems: [],
+      unchecked: [],
+    });
 
     // Main ran the job, and then dropped its range column.
     const gate = '{"backfill":"history"}';
