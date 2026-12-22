@@ -13,7 +13,8 @@ import {
 import { supported, supportsResult, resultType, typeOf } from "clickbox/sql";
 import type { Catalog, Column } from "@clickbox/analyzer/catalog";
 
-import { cursorScope, type CursorScope } from "./syntax.ts";
+import { cursorScope, type CursorScope } from "@clickbox/analyzer/scope";
+import { byteRange } from "./syntax.ts";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import type { Location } from "vscode-languageserver/node.js";
@@ -27,7 +28,13 @@ function describe(column: Column) {
     detail(column.type) + (column.is_in_sorting_key ? " · sorting key" : "")
   );
 }
-type SymbolInfo = { type?: string; detail: string; definition?: Location };
+type SymbolInfo = {
+  type?: string;
+  table?: string;
+  sorted?: boolean;
+  detail: string;
+  definition?: Location;
+};
 type Index = Map<string, Location>;
 export interface Snapshot {
   tables: Catalog;
@@ -85,16 +92,23 @@ export const indexSchema = Effect.fn("SQL.indexSchema")(function* (
 export const inspect = Effect.fn("SQL.inspect")(function* (
   doc: TextDocument,
   pos: Position,
-  { tables, definitions }: Snapshot,
+  snapshot: Snapshot,
 ) {
-  const scope = yield* cursorScope(doc, pos, tables).pipe(
+  const { tables } = snapshot;
+  const at = Buffer.byteLength(doc.getText().slice(0, doc.offsetAt(pos)));
+  const scope = yield* cursorScope(doc.getText(), at, tables).pipe(
     Effect.orElseSucceed(() => undefined),
   );
   if (!scope) return;
-  const { word, range, kind } = scope;
-  const visible = resolve(scope, { tables, definitions });
+  const { word, kind } = scope;
+  const range = byteRange(doc, scope.span.begin, scope.span.end);
+  const visible = resolve(doc, scope, snapshot);
   const current = visible.get(word);
-  const fields = kind === "table" ? tables.get(word) : undefined;
+  // A CTE hides a table of the same name.
+  const fields =
+    scope.kind === "table" && !scope.ctes.has(word)
+      ? tables.get(word)
+      : undefined;
   const description = fields
     ? word +
       "\n" +
@@ -107,6 +121,8 @@ export const inspect = Effect.fn("SQL.inspect")(function* (
     visible,
     current,
     definition: current?.definition ?? null,
+    // The table whose sorting key the hover can show.
+    sorted: fields ? word : current?.sorted ? current.table : undefined,
     hover: description
       ? { range, contents: { kind: MarkupKind.PlainText, value: description } }
       : null,
@@ -159,7 +175,11 @@ export const format = Effect.fn("SQL.format")(function* (doc: TextDocument) {
 
 // The same visible symbols drive the completion details, hover and location.
 // A qualified reference bypasses output aliases, even with a name collision.
-function resolve(scope: CursorScope, { tables, definitions }: Snapshot) {
+function resolve(
+  doc: TextDocument,
+  scope: CursorScope,
+  { tables, definitions }: Snapshot,
+) {
   const visible = new Map<string, SymbolInfo>();
   if (scope.kind === "table") {
     for (const table of tables.keys())
@@ -176,12 +196,21 @@ function resolve(scope: CursorScope, { tables, definitions }: Snapshot) {
         : scope.type,
     });
   } else {
-    for (const [key, { column, definition }] of scope.fields) {
+    for (const [key, { column, definition, uncertain }] of scope.fields) {
       const path = column && column.table + "." + column.name;
       visible.set(key, {
         type: column?.type,
+        table: column?.table,
+        sorted: !!column?.is_in_sorting_key && !uncertain,
         detail: column ? path + " · " + describe(column) : "Computed column",
-        definition: definition ?? (path ? definitions.get(path) : undefined),
+        definition: definition
+          ? {
+              uri: doc.uri,
+              range: byteRange(doc, definition.begin, definition.end),
+            }
+          : path
+            ? definitions.get(path)
+            : undefined,
       });
     }
   }

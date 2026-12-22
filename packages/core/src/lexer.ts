@@ -562,6 +562,13 @@ export const hasComments = (sql: string) =>
     Effect.map((tokens) => tokens.some((t) => t.type === TokenType.Comment)),
   );
 
+export const comments = (sql: string) =>
+  Effect.tryPromise(() => tokenize(sql)).pipe(
+    Effect.map((tokens) =>
+      tokens.filter((t) => t.type === TokenType.Comment).map((t) => t.text),
+    ),
+  );
+
 // Only the outer projection defines the imported row. Skip CTEs, nested
 // SELECTs and function arguments, keeping the original UTF-8 spans.
 export type EditorToken = Effect.Success<
