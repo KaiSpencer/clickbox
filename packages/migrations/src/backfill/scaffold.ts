@@ -167,8 +167,12 @@ const inexact = (type: string) =>
       .replace(/([(,] ?)\w+ (?=[A-Z])/g, "$1")
       .match(/[A-Za-z_]\w*/g) ?? []
   ).every((word) => exact.test(word));
-// Every unsigned key fits into a wider one.
-const width = (type: string) => Number(unsigned.exec(type)?.[1] ?? NaN);
+// Whether an integer key keeps its value in another type.
+const widens = (from: string, to: string) => {
+  const integer = (type: string) => /^(U?)Int(\d+)$/.exec(type);
+  const [a, b] = [integer(from), integer(to)];
+  return Boolean(a && b && (a[1] || !b[1]) && Number(a[2]) < Number(b[2]));
+};
 
 // Types that hold every count.
 const holdsCount =
@@ -384,7 +388,11 @@ const isSteady = (node: unknown, typeOf: TypeOf): boolean =>
       (node.arguments.children ?? []).every((n) => isSteady(n, typeOf)));
 const makesText = /^(toString|concat|substring|lower|upper|trim)$/i;
 // Whether an expression holds text or dates. A text that starts with a full
-// date is only a date. One without digits, such as a time zone, is neither.
+// date is only a date. A time zone or a unit, such as month, is neither.
+const names =
+  /^(UTC|GMT|[A-Z]\w+(\/[\w+-]+)+|(year|quarter|month|week|day|hour|minute|second)s?)$/i;
+const notText =
+  /^((Nullable|LowCardinality|Array)\()*(U?Int\d+|Bool|Decimal\d*|Date(32)?|DateTime(64)?)\b/i;
 const kinds = (node: unknown, typeOf: TypeOf): ("text" | "date")[] => {
   const ofType = (type: string) => [
     ...(/String|JSON|Dynamic|Variant/.test(type) ? ["text" as const] : []),
@@ -394,15 +402,21 @@ const kinds = (node: unknown, typeOf: TypeOf): ("text" | "date")[] => {
   if (isIdentifier(node)) return ofType(typeOf(node.name) ?? "");
   if (isLiteral(node)) {
     const { value } = node.value;
-    if (typeof value !== "string" || !/\d/.test(value)) return [];
+    if (typeof value !== "string" || node.value.field_type !== "String")
+      return [];
     if (/^\d{4}-\d\d-\d\d/.test(value)) return ["date"];
-    return node.value.field_type === "String" ? ["text"] : [];
+    return names.test(value) ? [] : ["text"];
   }
   if (!isCall(node)) return [];
   const args = node.arguments.children ?? [];
   const [value, target] = args;
   if (/^CAST$/i.test(node.name) && isLiteral(target))
-    return [...kinds(value, typeOf), ...ofType(String(target.value.value))];
+    // VARCHAR and others are more names for String.
+    return [
+      ...kinds(value, typeOf),
+      ...ofType(String(target.value.value)),
+      ...(notText.test(String(target.value.value)) ? [] : ["text" as const]),
+    ];
   return [
     ...(makesText.test(node.name) ? ["text" as const] : []),
     ...(/date|time|^to(YYYY|Year|Quarter|Month|Day|ISO|Week|Hour|Minute|StartOf|Monday|Interval)/i.test(
@@ -577,7 +591,7 @@ export const checkDestination = Effect.fn("Backfill.checkDestination")(
           `The key ${column} has type ${type}, which cannot be compared exactly.`,
         );
       const stored = to.get(name)!;
-      if (bare(type) !== bare(stored) && !(width(type) < width(stored)))
+      if (bare(type) !== bare(stored) && !widens(bare(type), bare(stored)))
         return yield* refuse(
           `The key ${name} has type ${stored} in ${destination.name}, but ${type} in ${source.name}.`,
         );

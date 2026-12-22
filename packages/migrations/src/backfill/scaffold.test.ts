@@ -642,12 +642,15 @@ describe("checkStored", () => {
       joined UInt32 ALIAS toYear(toDateTime(concat(toString(fixed), '-', toString(fixed)))),
       cut UInt32 ALIAS toYear(toDateTime(substring('2012-12-31', 6))) + fixed,
       recast UInt32 ALIAS toYear(toDateTime(CAST(fixed, 'String'))),
+      month_ UInt32 ALIAS toYear(toDateTime('Jan')) + fixed,
+      varchar_ UInt32 ALIAS toYear(toDateTime(CAST(fixed, 'VARCHAR'))),
+      zoned UInt32 ALIAS toYear(toDateTime(fixed, 'Europe/Berlin')),
       whole UInt32 ALIAS toYear(toDateTime('2012-12-31')) + fixed)
       ENGINE = MergeTree ORDER BY day`,
   };
   const use = (column: string, original: string[] = []) =>
     checkStored("daily_mv", [column], computed, new Set(original));
-  it.effect.each(["fixed", "sum_", "chain", "number", "whole"])(
+  it.effect.each(["fixed", "sum_", "chain", "number", "whole", "zoned"])(
     "accepts %s",
     (column) => use(column),
   );
@@ -667,6 +670,8 @@ describe("checkStored", () => {
     ["joined", /ALIAS column/],
     ["cut", /ALIAS column/],
     ["recast", /ALIAS column/],
+    ["month_", /ALIAS column/],
+    ["varchar_", /ALIAS column/],
   ] as const)("refuses %s", ([column, message]) =>
     Effect.gen(function* () {
       expect(yield* reason(use(column))).toMatch(message);

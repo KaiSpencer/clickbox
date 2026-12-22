@@ -20,11 +20,14 @@ const server = {
   exists: [{ result: 0 }] as Answer,
 };
 type Answers = Partial<typeof server> & {
+  // The databases from the second listing on, if they changed.
+  readonly later?: Answer;
   // Replicas by database, instead of the same number for each.
   readonly by?: Readonly<Record<string, number>>;
 };
 const connect = (answers: Answers) => {
   const all = { ...server, ...answers };
+  let listings = 0;
   const unused = () => Effect.die("Unexpected write");
   return Layer.merge(
     Layer.succeed(JournalName)("ops.migrations"),
@@ -35,7 +38,9 @@ const connect = (answers: Answers) => {
         const answer = sql.startsWith("EXISTS")
           ? all.exists
           : sql.includes("system.databases")
-            ? all.databases
+            ? listings++ && all.later
+              ? all.later
+              : all.databases
             : sql.includes("system.table_engines")
               ? all.engines
               : sql.includes("system.clusters")
@@ -187,6 +192,30 @@ it.effect("a command that only reads warns and is never refused", () =>
       /^warned .*2 replicas.*are refused/,
     );
   }),
+);
+
+it.effect(
+  "a journal database that another run just created is not hidden",
+  () =>
+    Effect.gen(function* () {
+      const race = { databases: [local], exists: [{ result: 1 }] };
+      const created = { ...journal, engine: "Atomic" };
+      expect(yield* outcome({ ...race, later: [local, created] })).toBe(
+        "silent",
+      );
+      // Its engine still counts.
+      expect(yield* outcome({ ...race, later: [local, journal] })).toMatch(
+        /^refused ops: .*2 replicas/,
+      );
+      // The second listing must still show the target.
+      expect(
+        yield* outcome({ ...race, databases: [target], later: [created] }),
+      ).toMatch(/^refused .*cannot see the engine of the target database/);
+      // A second look does not show one that a row policy hides.
+      expect(yield* outcome({ ...race, later: [local] })).toMatch(
+        /^refused .*cannot see the engine of ops/,
+      );
+    }),
 );
 
 it.effect("a journal with more replicas than the target is refused", () =>
