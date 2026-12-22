@@ -781,6 +781,44 @@ it.effect.each<readonly [string, string, boolean]>([
   }),
 );
 
+const fields = [
+  "CREATE TABLE f (id UInt32, payload Tuple(active UInt8, user_id UInt32), n Nested(x UInt8, y UInt8), spare String) ENGINE=MergeTree ORDER BY id",
+  "CREATE TABLE g (id UInt32, n Nested(x UInt8, y UInt8), spare String) ENGINE=MergeTree ORDER BY id",
+];
+const onto = (query: string) => "CREATE MATERIALIZED VIEW v TO g AS " + query;
+const lookupField = (condition: string) =>
+  onto(
+    "SELECT ids.id AS id FROM ids JOIN f AS p USING (id) WHERE " + condition,
+  );
+it.effect.each<readonly [string, string, boolean]>([
+  [lookupField("p.payload.active = 1"), "f DROP COLUMN payload", true],
+  [lookupField("p.`payload.active` = 1"), "f DROP COLUMN payload", true],
+  [lookupField("`p.payload.active` = 1"), "f DROP COLUMN payload", true],
+  [lookupField("p.`payload.active` = 1"), "f DROP COLUMN spare", false],
+  [lookupField("length(p.n.x) = 1"), "f DROP COLUMN n", true],
+  [
+    onto("SELECT `payload.user_id` AS id FROM f"),
+    "f RENAME COLUMN payload TO data",
+    true,
+  ],
+  [onto("SELECT id, `n.x` FROM f"), "g DROP COLUMN n", true],
+  [onto("SELECT id, n.x AS `n.x` FROM f"), "g DROP COLUMN n", true],
+  [onto("SELECT id, n.x FROM f"), "g DROP COLUMN spare", false],
+])("%s with ALTER TABLE %s", ([view, change, refused]) =>
+  Effect.gen(function* () {
+    const input = yield* steps([
+      ...sources,
+      ...fields,
+      view,
+      "ALTER TABLE " + change,
+    ]);
+    const result = yield* Effect.result(validateReplay(input));
+    expect(
+      result._tag === "Failure" ? String(result.failure) : undefined,
+    ).toEqual(refused ? expect.stringContaining(blocked) : undefined);
+  }),
+);
+
 it.effect("a rename cannot take over a column of a joined table", () =>
   Effect.gen(function* () {
     const input = yield* steps([

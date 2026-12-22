@@ -35,6 +35,16 @@ function identifiers(value: unknown, found = new Set<string>()) {
 export const names = (identifier: string, column: string) =>
   identifier === column || identifier.startsWith(column + ".");
 
+// Every name that part of an identifier can stand for. In t.a.b, t can be a
+// table and a.b a nested column, or b a field of column a. Quotes do not
+// change this: ClickHouse also reads `a.b` as field b of column a.
+export function columnsIn(identifier: string): readonly string[] {
+  const path = identifier.split(".");
+  return path.flatMap((_, from) =>
+    path.slice(from).map((_, i) => path.slice(from, from + i + 1).join(".")),
+  );
+}
+
 // Columns that cannot change without rebuilding the table: its keys, and the
 // columns its engine names, such as the version of ReplacingMergeTree.
 // A TTL also names columns, but it can be changed in place.
@@ -406,13 +416,9 @@ export function queryReads(query: unknown): Reads {
     // Any other subquery is a value or follows IN.
     if (type === "Subquery") widen(current, scope);
     if (type === "Identifier") {
-      // t.a can be a column of t, a nested column or a field of column t.
       const name = text(current.name);
-      columns.add(name);
-      const path = parts(current);
-      roots.add(path[0] ?? name);
-      for (const [i, part] of path.entries())
-        columns.add(part).add(path.slice(i).join("."));
+      for (const column of columnsIn(name)) columns.add(column);
+      roots.add(parts(current)[0] ?? name).add(name.split(".")[0]!);
     }
     if (wildcard.test(type)) star = true;
     // NATURAL JOIN compares every column the two tables share.

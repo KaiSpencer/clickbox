@@ -13,6 +13,7 @@ import {
 } from "./model.ts";
 import { defaultMisfit, readLiteral } from "./literals.ts";
 import {
+  columnsIn,
   breaksView,
   renameBreaksView,
   startsWriting,
@@ -589,14 +590,12 @@ const validate = Effect.fn("Migration.validate")(function* (
         );
       const outputs = ast.select.list_of_selects.children[0].select.children;
       const writes = outputs.map(
-        (t) =>
-          t.alias ??
-          (t.type === "Identifier" ? t.name?.split(".").at(-1) : undefined),
+        (t) => t.alias ?? (t.type === "Identifier" ? t.name : undefined),
       );
       activeViews.set(step.target, {
         destination,
         reads,
-        writes: new Set(writes.filter((n) => n !== undefined)),
+        writes: new Set(writes.flatMap((n) => columnsIn(n ?? ""))),
         wildcard: outputs.some((t) => t.type.endsWith("Asterisk"))
           ? new Set(aliases(ast.select))
           : undefined,
