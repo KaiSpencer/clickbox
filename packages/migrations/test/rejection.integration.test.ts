@@ -339,7 +339,7 @@ it.effect.each<readonly [string, string]>([
 );
 
 const used =
-  "CREATE TABLE t (id UInt32, d Date, n UInt16 DEFAULT 1, s String, m UInt64 MATERIALIZED n + 1, a String ALIAS upper(s), e UInt8 EPHEMERAL, x UInt8 DEFAULT n, p Tuple(q UInt8), l String TTL d + INTERVAL 1 DAY, INDEX i p.q TYPE minmax, CONSTRAINT c CHECK d > '2020-01-01', PROJECTION j (SELECT s, count() GROUP BY s)) ENGINE=MergeTree ORDER BY id";
+  "CREATE TABLE t (id UInt32, d Date, n UInt16 DEFAULT 1, s String, m UInt64 MATERIALIZED n + 1, a String ALIAS upper(s), e UInt8 EPHEMERAL, x UInt8 DEFAULT n, p Tuple(q UInt8), l String TTL d + INTERVAL 1 DAY, INDEX i p.q TYPE minmax, CONSTRAINT c CHECK d > '2020-01-01', PROJECTION j (SELECT s, count() GROUP BY s), g UInt16, f UInt16, CONSTRAINT h CHECK bitNot(g) < 65536, INDEX k f TYPE minmax) ENGINE=MergeTree ORDER BY id";
 it.effect.each<readonly [readonly string[], string]>([
   [
     ["DROP COLUMN n"],
@@ -359,6 +359,16 @@ it.effect.each<readonly [readonly string[], string]>([
     ["RENAME COLUMN n TO k", "RENAME COLUMN m TO w", "DROP COLUMN k"],
     "Column t.k is used by the MATERIALIZED expression of w.",
   ],
+  // Widening a column can change the result of an expression that uses it.
+  [
+    ["MODIFY COLUMN n UInt32"],
+    "Column t.n is used by the MATERIALIZED expression of m.",
+  ],
+  [
+    ["DROP COLUMN m", "MODIFY COLUMN n UInt32"],
+    "Column t.n is used by the DEFAULT expression of x.",
+  ],
+  [["MODIFY COLUMN g UInt32"], "Column t.g is used by CONSTRAINT h."],
   [
     ["MODIFY COLUMN m UInt64 DEFAULT 1"],
     "MODIFY COLUMN does not support MATERIALIZED columns, such as t.m.",
@@ -387,10 +397,12 @@ it.effect("columns are free once nothing uses them", () =>
     const input = yield* steps([
       used,
       ...[
-        "MODIFY COLUMN n UInt32",
+        "MODIFY COLUMN f UInt32",
+        "MODIFY COLUMN n UInt16 DEFAULT 2",
         "RENAME COLUMN n TO k",
         "DROP COLUMN m",
         "MODIFY COLUMN x UInt8 DEFAULT 3",
+        "MODIFY COLUMN k UInt32",
         "DROP COLUMN k",
       ].map((alter) => "ALTER TABLE t " + alter),
     ]);

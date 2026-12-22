@@ -222,7 +222,8 @@ function shape(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(shape);
   if (!value || typeof value !== "object") return undefined;
   const node = value as Readonly<Record<string, unknown>>;
-  if (node.type === "Literal") return literalShape(node.value);
+  // (a + 1 AS x) + x and (a + (1 AS x)) + x differ only in what x names.
+  if (node.type === "Literal") return literalShape(node.value, node.alias);
   const list = (node.arguments as { children?: unknown[] } | undefined)
     ?.children;
   const args = Array.isArray(list) ? list.map(shape) : [];
@@ -232,32 +233,38 @@ function shape(value: unknown): unknown {
     node.type === "Function" &&
     (node.name === "array" || node.name === "tuple")
   )
-    return [node.name, args];
+    return [node.name, args, node.alias];
   // The version of an aggregate state, which the tokens compare.
   if (
     node.type === "DataType" &&
     node.name === "AggregateFunction" &&
-    args[0] === "number"
+    Array.isArray(args[0]) &&
+    args[0][0] === "number"
   )
     args.shift();
   return [
     node.type,
     args,
     ...Object.entries(node)
-      .filter(([key, v]) => key !== "arguments" && v && typeof v === "object")
+      .filter(([key]) => key !== "arguments")
       // The settings are compared by name.
-      .filter(([, v]) => (v as { type?: unknown }).type !== "SetQuery")
-      .map(([key, v]) => [key, shape(v)]),
+      .filter(([, v]) => (v as { type?: unknown } | null)?.type !== "SetQuery")
+      .map(([key, v]) => [key, v && typeof v === "object" ? shape(v) : v]),
   ];
 }
-function literalShape(value: unknown): unknown {
+function literalShape(value: unknown, alias?: unknown): unknown {
   const { field_type, value: inner } = value as {
     field_type?: unknown;
     value?: unknown;
   };
   if (Array.isArray(inner))
-    return [String(field_type).toLowerCase(), inner.map(literalShape)];
-  return /^(U?Int|Float|Decimal)/.test(String(field_type)) ? "number" : "other";
+    return [
+      String(field_type).toLowerCase(),
+      inner.map((item) => literalShape(item)),
+      alias,
+    ];
+  const number = /^(U?Int|Float|Decimal)/.test(String(field_type));
+  return [number ? "number" : "other", [], alias];
 }
 const sameShape = Effect.fn("Definition.sameShape")(function* (
   a: string,

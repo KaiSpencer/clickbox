@@ -38,7 +38,7 @@ Clickbox also refuses a number in a column's `DEFAULT` that does not fit its int
 
 A TTL deletes rows. Creating a table with one needs no approval, because the table is empty.
 
-ClickHouse refuses to drop a column that another clause uses, or to rename one that a projection uses. `SELECT *` in a projection uses every column for this purpose. Clickbox reports this offline and names the clause, for example `Column events.total is used by INDEX totals`. `MODIFY COLUMN` is not supported on computed or `EPHEMERAL` columns.
+ClickHouse refuses to drop a column that another clause uses, or to rename one that a projection uses. `SELECT *` in a projection uses every column for this purpose. Clickbox reports this offline and names the clause, for example `Column events.total is used by INDEX totals`. Clickbox also refuses to widen a column that another column's expression, a TTL, a constraint or a projection uses, because the expression can then return something else or make inserts fail. `MODIFY COLUMN` is not supported on computed or `EPHEMERAL` columns.
 
 ### View queries
 
