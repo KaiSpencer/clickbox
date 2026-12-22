@@ -43,6 +43,9 @@ function fixture() {
 const never = () => new Promise<never>(() => {});
 // Let calls that have started reach the point where they wait.
 const settle = Effect.sleep("10 millis");
+// Wait for something that the test can observe.
+const eventually = (check: () => void) =>
+  Effect.promise(() => vi.waitFor(check));
 
 it.live("sends the remaining rows when the scope closes", () =>
   Effect.gen(function* () {
@@ -133,8 +136,7 @@ it.live("a resource that onBatchFailed acquires stays open while it runs", () =>
           yield* writer.add(row(1));
           if (early) {
             yield* Effect.forkChild(Effect.exit(writer.flush));
-            yield* settle;
-            expect(events).toEqual(["open"]);
+            yield* eventually(() => expect(events).toEqual(["open"]));
           }
         }),
       );
@@ -202,7 +204,7 @@ it.live(
 
 it.live("a defect in onBatchFailed does not lose the failure", () =>
   Effect.gen(function* () {
-    const { exec, open, run } = fixture();
+    const { sent, exec, open, run } = fixture();
     exec.mockRejectedValueOnce(Error("outage"));
     const warning = vi.spyOn(process, "emitWarning").mockReturnValue();
     try {
@@ -213,9 +215,11 @@ it.live("a defect in onBatchFailed does not lose the failure", () =>
           });
           yield* writer.add(row(1));
           expect((yield* Effect.flip(writer.flush)).failures).toHaveLength(1);
-          yield* writer.write(row(2)).pipe(Effect.forkChild);
+          const write = yield* Effect.forkChild(writer.write(row(2)));
           yield* settle;
           yield* writer.flush;
+          yield* Fiber.join(write);
+          expect(sent).toEqual([[row(2)]]);
         }),
       );
       expect(warning).toHaveBeenCalledTimes(1);
@@ -240,12 +244,11 @@ it.live("interrupting write or flush leaves the batch to be sent", () =>
         yield* settle;
         yield* Fiber.interrupt(write);
         const flush = yield* Effect.forkChild(writer.flush);
-        yield* settle;
-        expect(exec).toHaveBeenCalledTimes(1);
+        yield* eventually(() => expect(exec).toHaveBeenCalledTimes(1));
         yield* Fiber.interrupt(flush);
         expect(sent).toEqual([]);
-        answer.resolve();
-      }),
+        // Answer even if a check fails, or the scope would wait forever.
+      }).pipe(Effect.ensuring(Effect.sync(() => answer.resolve()))),
     );
     expect(sent).toEqual([[row(1)]]);
   }),

@@ -237,7 +237,7 @@ If you abort `add` or `write` while it waits for space, its rows are dropped. On
 `db.writer` has the same options and limits. These parts differ:
 
 - **The scope closes it.** When the scope ends, even after a failure or an interruption, the writer sends its remaining rows and waits for `onBatchFailed` to finish. Failures at that point go only to `onBatchFailed`. To share a writer, create it in a layer.
-- **`onBatchFailed` returns an Effect.** It can use services, and each call has its own scope for resources such as files. It cannot fail, so handle its errors there. If it dies, Node prints a warning and the writer keeps working.
+- **`onBatchFailed` returns an Effect.** It can use services, and each call has its own scope for resources such as files. It cannot fail, so handle its errors there. It can still run while the scope closes, so provide its services outside that scope, with `Effect.scoped` before `Effect.provide` as in the example above. If it dies, Node prints a warning and the writer keeps working.
 - **`flush` and `close` are Effects, not functions.** Use `yield* writer.flush`.
 - **Interruption replaces `AbortSignal`.** Interrupting `add`, `write` or `flush` does what aborting it does. Interrupting `close` gives up on unsent rows.
 - **Errors are typed.** Use `Effect.catchTag` with `BatchFailed`, `FlushFailed` or `WriterClosed`. Calls that are still waiting to join a batch when `close` gives up fail with `WriterClosed`.
