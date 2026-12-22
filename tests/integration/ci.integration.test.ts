@@ -1644,6 +1644,81 @@ it.live("does not let a migration take over existing tables", () =>
     const adopted = yield* start.report(0);
     expect(adopted.problems).toEqual([]);
     expect(adopted.reviews).toEqual([]);
+    // Their rows do not reach a new view, but an adopted view has them.
+    const daily =
+      "CREATE MATERIALIZED VIEW daily TO totals AS SELECT day, count() AS n FROM upstream GROUP BY day;";
+    const later = "migrations/20260103000000_daily/migration.sql";
+    yield* start.commit({ [later]: totals + "\n" + daily });
+    expect(kinds((yield* start.report(0)).reviews)).toEqual([
+      ["backfill", "daily"],
+    ]);
+    yield* start.fs.remove(join(start.project, dirname(later)), {
+      recursive: true,
+    });
+    yield* start.commit({ [adopt]: [upstream, totals, daily].join("\n") });
+    expect((yield* start.report(0)).reviews).toEqual([]);
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.live("reports external tables that the first migrations take over", () =>
+  Effect.gen(function* () {
+    const external = "external/upstream.sql";
+    const upstream = events.replace("events", "upstream");
+    const adopt = "migrations/20260102000000_adopt/migration.sql";
+    const attempts: Record<string, string>[] = [
+      { [first]: upstream },
+      { [first]: "DROP TABLE IF EXISTS upstream;" },
+      // Only the first migration can record existing tables.
+      { [first]: events, [adopt]: upstream },
+    ];
+    for (const files of attempts) {
+      const { fs, project, commit, report } = yield* repository({
+        [external]: upstream,
+      });
+      yield* fs.remove(join(project, external));
+      yield* commit(files);
+      const { problems, reviews } = yield* report(1, "--fail-on", "deploy");
+      expect(problems).toEqual([]);
+      expect(reviews).toContainEqual(
+        expect.objectContaining({
+          kind: "deploy",
+          subject: "upstream",
+          message: expect.stringContaining("Deploying is refused if it exists"),
+        }),
+      );
+    }
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.live("keeps a finished job whose external table is no longer defined", () =>
+  Effect.gen(function* () {
+    const external = "external/upstream.sql";
+    const verify = "backfills/history/verify.sql";
+    const { fs, project, commit, report } = yield* repository({
+      [first]: events + "\n" + totals,
+      [external]: events.replace("events", "upstream"),
+      ...job("history", "events", "20260101000000_initial"),
+      [verify]:
+        "SELECT count() >= 0 AND {from:UInt64} < {to:UInt64} AS ok FROM upstream",
+      "migrations/20260102000000_second/requires.json":
+        '{"backfill":"history"}',
+      [second]: "ALTER TABLE events ADD COLUMN a String;",
+    });
+    yield* fs.remove(join(project, external));
+    // The table itself is still there.
+    yield* commit({
+      [verify]:
+        "SELECT count() > 0 AND {from:UInt64} < {to:UInt64} AS ok FROM upstream",
+    });
+    expect((yield* report(0)).problems).toEqual([]);
+    yield* fs.remove(join(project, "backfills"), { recursive: true });
+    yield* commit({});
+    expect((yield* report(1)).problems).toMatchObject([
+      {
+        subject: "20260102000000_second",
+        message: expect.stringContaining("Restore backfills/history"),
+      },
+    ]);
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 

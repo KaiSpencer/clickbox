@@ -616,6 +616,8 @@ export const collect = Effect.fn("CI.collect")(function* (
         // The first migration of a project starts from an empty database.
         migrations: defined(migrations) ? migrations : empty(),
         existed: defined(migrations),
+        // Those can exist without migrations.
+        external: migrations,
         gone: gone(),
         // Later configuration can name files that did not exist yet.
         patterns: target.patterns && {
@@ -1046,11 +1048,12 @@ export const collect = Effect.fn("CI.collect")(function* (
         managed.delete(step.target);
       if (step.kind === "renameTable") managed.add(step.to);
     }
-    const baseline =
-      adoption._tag === "Success" ? new Set(adoption.success) : new Set();
-    // Without migrations, migrate adopt records the tables that are there.
-    const adopting = managed.size === 0;
-    const theirs = yield* Effect.result(externalSteps(bases.at(-1)!));
+    const baseline = new Set<Step>(
+      adoption._tag === "Success" ? adoption.success : [],
+    );
+    const theirs = yield* Effect.result(
+      externalSteps(bases[1] ?? before!.external),
+    );
     const foreign = new Set(
       theirs._tag === "Success" ? theirs.success.map((s) => s.target) : [],
     );
@@ -1067,7 +1070,10 @@ export const collect = Effect.fn("CI.collect")(function* (
         continue;
       }
       const name =
-        step.kind === "create" || step.kind === "view"
+        step.kind === "create" ||
+        step.kind === "view" ||
+        step.kind === "dropTable" ||
+        step.kind === "dropView"
           ? step.target
           : step.kind === "renameTable"
             ? step.to
@@ -1076,7 +1082,9 @@ export const collect = Effect.fn("CI.collect")(function* (
         name &&
         foreign.has(name) &&
         !managed.has(name) &&
-        !(adopting && baseline.has(step))
+        // As the first migration, migrate adopt records what is there.
+        !(baseline.has(step) && migration(step) === migration(steps[0]!)) &&
+        foreign.delete(name)
       )
         report.reviews.push({
           kind: "deploy",
@@ -1085,21 +1093,26 @@ export const collect = Effect.fn("CI.collect")(function* (
             "is a table in external/ on the base branch, which something else manages. Deploying is refused if it exists.",
         });
     }
-    // The schema right before a statement, or after all of them.
+    // The schema right before a statement, or after all of them, with the
+    // external tables beside these migrations.
     const states = new Map<
-      Step | undefined,
+      string,
       { root: string; tables: Snapshot } | undefined
     >([
       [
-        undefined,
+        reviewed,
         tables && {
           root: merged ? dirname(merged.directory) : target.root,
           tables,
         },
       ],
     ]);
-    const stateBefore = Effect.fn("CI.stateBefore")(function* (step?: Step) {
-      if (states.has(step)) return states.get(step);
+    const stateBefore = Effect.fn("CI.stateBefore")(function* (
+      step?: Step,
+      beside = reviewed,
+    ) {
+      const key = beside + (step ? "\0" + step.path : "");
+      if (states.has(key)) return states.get(key);
       const root = join(scratch, "before", String(states.size));
       const migrations = join(root, "migrations");
       mkdirSync(migrations, { recursive: true });
@@ -1117,7 +1130,7 @@ export const collect = Effect.fn("CI.collect")(function* (
         }
         writeFileSync(file, text);
       }
-      const external = resolve(reviewed, "../external");
+      const external = resolve(beside, "../external");
       if (existsSync(external))
         cpSync(external, join(root, "external"), {
           recursive: true,
@@ -1130,7 +1143,7 @@ export const collect = Effect.fn("CI.collect")(function* (
         side._tag === "Success"
           ? { root, tables: side.success.tables }
           : undefined;
-      states.set(step, state);
+      states.set(key, state);
       return state;
     });
     const written = views && writers(steps, views);
@@ -1210,10 +1223,12 @@ export const collect = Effect.fn("CI.collect")(function* (
       ran: boolean,
       wait?: Step,
       first = wait,
+      beside = reviewed,
     ) {
       const { name } = job;
-      const state = yield* stateBefore(wait);
-      const original = first !== wait ? yield* stateBefore(first) : undefined;
+      const state = yield* stateBefore(wait, beside);
+      const original =
+        first !== wait ? yield* stateBefore(first, beside) : undefined;
       if (!state || (first !== wait && !original)) {
         // An invalid schema is already a problem of its own.
         if (wait)
@@ -1388,9 +1403,12 @@ export const collect = Effect.fn("CI.collect")(function* (
           isDeepStrictEqual(theirs.success, mine.success))
       )
         continue;
-      const works = Effect.fn("CI.passed")(function* (directory: string) {
+      const works = Effect.fn("CI.passed")(function* (
+        directory: string,
+        beside: string,
+      ) {
         const job = jobOf(name, yield* checkJob(directory, name, steps));
-        yield* checkSchema(job, false, step);
+        yield* checkSchema(job, false, step, step, beside);
         const by = seededBy(job);
         if (by) return yield* Effect.fail(by);
         // Each later one verifies it again if its tables changed.
@@ -1398,15 +1416,22 @@ export const collect = Effect.fn("CI.collect")(function* (
         for (const next of steps) {
           if (next.requires !== name || pending.includes(next)) continue;
           if (changed(job, last, next))
-            yield* checkSchema(job, true, next, step);
+            yield* checkSchema(job, true, next, step, beside);
           last = next;
         }
       });
       const listed = report.unchecked.length;
-      const before = yield* Effect.result(works(jobBases[0]!));
+      const old = jobBases[0]!;
+      const before = yield* Effect.result(works(old, old));
       report.unchecked.length = listed;
-      const after = yield* Effect.result(works(reviewed));
-      if (after._tag === "Success" || before._tag === "Failure") continue;
+      if (before._tag === "Failure") continue;
+      const after = yield* Effect.result(works(reviewed, reviewed));
+      if (after._tag === "Success") continue;
+      // Removing the definition of an external table does not remove the table.
+      const still = report.unchecked.length;
+      if ((yield* Effect.result(works(reviewed, old)))._tag === "Success")
+        continue;
+      report.unchecked.length = still;
       report.problems.push({
         kind: "migration",
         subject: migration(step),
@@ -1435,7 +1460,8 @@ export const collect = Effect.fn("CI.collect")(function* (
     const filled =
       external && views
         ? withRows(
-            [...existing, ...external.map((s) => s.target)],
+            // An adopted table can already hold rows.
+            [...existing, ...[...external, ...baseline].map((s) => s.target)],
             steps,
             new Set(pending),
             views,
@@ -1471,6 +1497,8 @@ export const collect = Effect.fn("CI.collect")(function* (
       // A table that this branch creates has no older rows.
       if (
         backfill &&
+        // An adopted view was there before.
+        !baseline.has(step) &&
         !filled?.get(step.path)?.connected &&
         (filled?.get(step.path)?.before.has(backfill.source) ?? true)
       ) {
