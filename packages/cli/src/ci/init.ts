@@ -1,5 +1,6 @@
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
   readFileSync,
   unlinkSync,
@@ -78,7 +79,7 @@ export function init(target: ReturnType<typeof project>, benchmarks: boolean) {
   const file = join(top, ".github", "workflows", "clickbox.yml");
   let ours = true;
   if (existsSync(file)) {
-    ours = readFileSync(file, "utf8").includes("clickbox ci");
+    ours = /^[^#\n]*\bclickbox ci\b/m.test(readFileSync(file, "utf8"));
     console.log(
       "Keeping " +
         show(file) +
@@ -95,7 +96,11 @@ export function init(target: ReturnType<typeof project>, benchmarks: boolean) {
   for (const parent of new Set([top, root])) {
     const old = join(parent, ".github", "workflows", "clickbox-bench.yml");
     if (!existsSync(old)) continue;
-    if (ours && readFileSync(old, "utf8") === benchWorkflow) {
+    if (
+      ours &&
+      lstatSync(old).isFile() &&
+      readFileSync(old, "utf8") === benchWorkflow
+    ) {
       unlinkSync(old);
       console.log("Removed " + show(old) + ", because clickbox ci replaces it");
     } else

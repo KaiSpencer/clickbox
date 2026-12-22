@@ -157,7 +157,11 @@ function fieldChanges(before: Contract, after: Contract) {
       const b = right.find((f) => f.name === name);
       if (a?.sql === b?.sql) continue;
       const type = (f: typeof a) => (f ? f.sql + " (" + f.ts + ")" : "absent");
-      lines.push(label + " " + name + " " + type(a) + " → " + type(b));
+      // Without an alias, ClickHouse names a column after its SQL.
+      const known = /^[^\d'([-][^'()]*$/.test(name);
+      const at = (b ? right.indexOf(b) : left.indexOf(a!)) + 1;
+      const shown = known ? name : at + " (no alias)";
+      lines.push(label + " " + shown + " " + type(a) + " → " + type(b));
     }
   }
   return lines.length ? lines : ["The order of its columns changed."];

@@ -24,6 +24,15 @@ it.live("keeps one comment on a pull request up to date", () =>
     yield* pr.run(0);
     expect(pr.state.comments).toHaveLength(2);
 
+    // A column without an alias is named after its SQL.
+    yield* pr.write({
+      [read]: "SELECT concat('private', note) FROM events",
+    });
+    const unnamed = (yield* pr.run(0)).writes[0]!;
+    expect(unnamed).toContain("column 1 (no alias) absent → String");
+    expect(unnamed).not.toMatch(/private|concat/);
+    yield* pr.write(typed);
+
     // None of these may write.
     const silent = Effect.fn(function* (
       args: string[] = [],
@@ -84,6 +93,16 @@ it.live("reports the rest when benchmarks cannot run", () =>
     const bench = capture(process.execPath, [cli, "bench"], pr.project, pr.env);
     yield* bench;
     expect(pr.state.comments[0]!.body).toContain("could not complete");
+
+    // With benchmarks in the report, the other one has nothing to add.
+    yield* pr.run(2);
+    expect(pr.state.comments.map((c) => c.body.split("\n")[0])).toEqual([
+      "<!-- clickbox:bench -->",
+      "<!-- clickbox:ci bench -->",
+    ]);
+    expect(pr.state.comments[0]!.body).toMatch(
+      /now part of the Clickbox report/,
+    );
 
     pr.state.comments = [{ ...pr.state.comments[0]!, body: old }];
     const failed = yield* pr.run(2);
@@ -170,9 +189,19 @@ it.live("writes a workflow and retires the one for benchmarks", () =>
       "Remove the clickbox bench step from " + previous,
     );
     expect(yield* text(previous, project)).toBe(edited);
-    // So is another workflow with this name, which does not replace anything.
+    // So is a link, whatever it points to.
+    yield* fs.remove(join(project, previous));
+    yield* write({ "template.yml": generated });
+    yield* fs.symlink(join(project, "template.yml"), join(project, previous));
+    expect(yield* init()).toContain("Remove the clickbox bench step");
+    expect(yield* text(previous, project)).toBe(generated);
+    yield* fs.remove(join(project, previous));
+    // And another workflow with this name, which does not replace anything.
     yield* write({ [previous]: generated });
-    yield* fs.writeFileString(join(root, file), "name: Mine");
+    yield* fs.writeFileString(
+      join(root, file),
+      "name: Mine # TODO npx clickbox ci",
+    );
     expect(yield* init()).toContain("Add a step that runs npx clickbox ci");
     expect(yield* text(previous, project)).toBe(generated);
     expect((yield* run(["init", "--json"])).status).toBe(2);
