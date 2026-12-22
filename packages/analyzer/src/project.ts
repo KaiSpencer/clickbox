@@ -311,6 +311,11 @@ const makeProjects = Effect.gen(function* () {
     rejectProject,
     closeProject,
     engineFor,
+    // Identifies the replayed schema. A live database has none.
+    schemaIdentity: (key: string) => {
+      const project = projects.get(key);
+      return project?.error ? undefined : project?.identity;
+    },
     sources: (key: string) => projects.get(key)?.steps ?? [],
     migrationSources: (key: string) => {
       const offsets = new Map<string, string>();

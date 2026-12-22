@@ -1,0 +1,145 @@
+import { expect, it } from "@effect/vitest";
+import { AnalysisEngine, Database, restrictAnalysis } from "@clickbox/core";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import { catalog } from "../src/catalog.ts";
+import {
+  keyUse,
+  performanceNotes,
+  probeTables,
+  tableKeys,
+  type ProbeQuery,
+} from "../src/performance.ts";
+import { createProber } from "../src/prober.ts";
+import { ddl, plans } from "./key-cases.ts";
+
+const schema = (statements: readonly string[]) =>
+  Layer.effect(AnalysisEngine)(
+    Effect.gen(function* () {
+      const db = yield* Database;
+      for (const sql of statements) yield* db.command(sql);
+      return yield* restrictAnalysis(db);
+    }),
+  ).pipe(Layer.provide(Database.chdb));
+
+const prober = Effect.acquireRelease(
+  Effect.sync(() => createProber()),
+  (p) => Effect.sync(() => p.close()),
+);
+
+it.live("reports filters that no index can help", () =>
+  Effect.gen(function* () {
+    const probe = yield* prober;
+    const tables = yield* catalog,
+      keys = yield* tableKeys;
+    probe.open("test", yield* probeTables, false);
+    for (const [expected, cases] of Object.entries(plans))
+      for (const [from, params = {}] of cases) {
+        const [plan] = (yield* Effect.promise(() =>
+          probe.explain("test", [{ sql: "SELECT * FROM " + from, params }]),
+        ))!;
+        expect([...keyUse(plan).values()], from).toEqual([expected]);
+      }
+
+    const notes = (sql: string) =>
+      performanceNotes(sql, tables, keys, (queries: ProbeQuery[]) =>
+        Effect.promise(() => probe.explain("test", queries)),
+      ).pipe(
+        Effect.map((found) =>
+          found.map((n) => [
+            n.table,
+            Buffer.from(sql).toString("utf8", n.span.begin, n.span.end),
+          ]),
+        ),
+      );
+    for (const [sql, expected] of [
+      ["SELECT name FROM logs WHERE amount > 5", [["logs", "amount"]]],
+      ["SELECT name FROM logs l PREWHERE l.amount > 5", [["logs", "amount"]]],
+      [
+        "/* 🐦 */ SELECT name FROM logs WHERE lower(name) = {n:String}",
+        [["logs", "name"]],
+      ],
+      ["SELECT id FROM prefixed WHERE name = 'x'", [["prefixed", "name"]]],
+      [
+        "WITH c AS (SELECT amount FROM logs) SELECT sum(amount) FROM c WHERE amount > 1",
+        [["logs", "amount"]],
+      ],
+      [
+        "SELECT n.id FROM names n JOIN logs l ON l.name = n.name WHERE n.id = 1 AND l.workspace_id = 1",
+        [["names", "id"]],
+      ],
+      // An empty list is a sample that decides nothing.
+      [
+        "SELECT name FROM logs WHERE amount IN {xs:Array(Float64)}",
+        [["logs", "amount"]],
+      ],
+      // No filter, or one that a different value switches on.
+      ["SELECT name FROM logs", []],
+      ["SELECT amount FROM logs ORDER BY amount", []],
+      ["SELECT id FROM names WHERE ({n:String} = '' OR name = {n:String})", []],
+      ["SELECT id FROM names WHERE name LIKE {n:String}", []],
+      [
+        "SELECT id FROM names WHERE ({n:Nullable(String)} IS NULL OR name = {n:Nullable(String)})",
+        [],
+      ],
+      [
+        "SELECT id FROM names WHERE (empty({n:Array(String)}) OR name IN {n:Array(String)})",
+        [],
+      ],
+      // A filter on the optional side of an outer join runs after it.
+      [
+        "SELECT l.name FROM logs l LEFT JOIN names n ON n.name = l.name WHERE l.workspace_id = 1 AND n.id = 0",
+        [],
+      ],
+      [
+        "SELECT l.name FROM logs l FULL OUTER JOIN names n ON n.name = l.name WHERE l.amount = 1",
+        [],
+      ],
+      // Reads of one table that disagree.
+      [
+        "SELECT a.name FROM logs a JOIN logs b ON a.name = b.name WHERE a.workspace_id = 1 AND b.amount = 1",
+        [],
+      ],
+      ["SELECT id FROM unsorted WHERE id = 1", []],
+      // The placeholder row violates its constraint.
+      ["SELECT id FROM checked WHERE amount = 1", []],
+      ["SELECT {c:Identifier} FROM logs WHERE amount = 1", []],
+      ["INSERT INTO totals (id) SELECT {id:UInt64}", []],
+      [
+        "SELECT id FROM names WHERE id = 1 UNION ALL SELECT id FROM names WHERE id = 2",
+        [],
+      ],
+      // Silenced.
+      [
+        "-- clickbox-ignore sorting-key: small table\nSELECT id FROM names WHERE id = 1",
+        [],
+      ],
+      [
+        "SELECT id FROM names /* clickbox-ignore sorting-key */ WHERE id = 1",
+        [],
+      ],
+      // Another rule, or text that is not a comment.
+      [
+        "-- clickbox-ignore sorting-key-order\nSELECT id FROM names WHERE id = 1",
+        [["names", "id"]],
+      ],
+      [
+        "SELECT '-- clickbox-ignore sorting-key' AS x FROM names WHERE id = 1",
+        [["names", "id"]],
+      ],
+    ] as const)
+      expect(yield* notes(sql), sql).toEqual(expected);
+
+    // Placeholder rows live in the other process.
+    const db = yield* AnalysisEngine;
+    expect(yield* db.rows("SELECT count() AS n FROM names", {})).toEqual([
+      { n: 0 },
+    ]);
+    expect(
+      yield* db.rows(
+        "SELECT name FROM system.databases WHERE name NOT IN ('default', 'system', 'INFORMATION_SCHEMA', 'information_schema')",
+        {},
+      ),
+    ).toEqual([]);
+  }).pipe(Effect.scoped, Effect.provide(schema(ddl))),
+);

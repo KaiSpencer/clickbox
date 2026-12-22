@@ -12,6 +12,7 @@ import {
 } from "vscode-languageserver/node.js";
 import { supportsResult, resultType } from "clickbox/sql";
 import type { Catalog, Column } from "@clickbox/analyzer/catalog";
+import type { Keys } from "@clickbox/analyzer/performance";
 
 import { cursorScope, type CursorScope } from "@clickbox/analyzer/scope";
 import { byteRange } from "./syntax.ts";
@@ -28,11 +29,18 @@ function describe(column: Column) {
     detail(column.type) + (column.is_in_sorting_key ? " · sorting key" : "")
   );
 }
-type SymbolInfo = { type?: string; detail: string; definition?: Location };
+type SymbolInfo = {
+  type?: string;
+  table?: string;
+  sorted?: boolean;
+  detail: string;
+  definition?: Location;
+};
 type Index = Map<string, Location>;
 export interface Snapshot {
   tables: Catalog;
   definitions: Index;
+  keys: Keys;
 }
 
 // Build once per snapshot. Keep SQL analysis independent of source locations.
@@ -40,6 +48,7 @@ export const indexSchema = Effect.fn("SQL.indexSchema")(function* (
   config: string,
   directory: string,
   tables: Catalog,
+  keys: Keys,
 ) {
   const definitions: Index = new Map();
   const projects = yield* Projects;
@@ -80,14 +89,15 @@ export const indexSchema = Effect.fn("SQL.indexSchema")(function* (
         });
     }
   }
-  return { tables, definitions };
+  return { tables, definitions, keys };
 });
 
 export const inspect = Effect.fn("SQL.inspect")(function* (
   doc: TextDocument,
   pos: Position,
-  { tables, definitions }: Snapshot,
+  snapshot: Snapshot,
 ) {
+  const { tables, keys } = snapshot;
   const at = Buffer.byteLength(doc.getText().slice(0, doc.offsetAt(pos)));
   const scope = yield* cursorScope(doc.getText(), at, tables).pipe(
     Effect.orElseSucceed(() => undefined),
@@ -95,7 +105,7 @@ export const inspect = Effect.fn("SQL.inspect")(function* (
   if (!scope) return;
   const { word, kind } = scope;
   const range = byteRange(doc, scope.span.begin, scope.span.end);
-  const visible = resolve(doc, scope, { tables, definitions });
+  const visible = resolve(doc, scope, snapshot);
   const current = visible.get(word);
   const fields = kind === "table" ? tables.get(word) : undefined;
   const description = fields
@@ -103,6 +113,10 @@ export const inspect = Effect.fn("SQL.inspect")(function* (
       "\n" +
       Array.from(fields.values(), (c) => c.name + "  " + describe(c)).join("\n")
     : current?.detail;
+  // Its order decides which filters can use the key.
+  const key = keys.get(
+    fields ? word : current?.sorted ? current.table! : "",
+  )?.sorting;
   return {
     kind,
     word,
@@ -111,7 +125,13 @@ export const inspect = Effect.fn("SQL.inspect")(function* (
     current,
     definition: current?.definition ?? null,
     hover: description
-      ? { range, contents: { kind: MarkupKind.PlainText, value: description } }
+      ? {
+          range,
+          contents: {
+            kind: MarkupKind.PlainText,
+            value: description + (key ? "\nSorting key: " + key : ""),
+          },
+        }
       : null,
     completions: () =>
       kind === "parameter"
@@ -183,6 +203,8 @@ function resolve(
       const path = column && column.table + "." + column.name;
       visible.set(key, {
         type: column?.type,
+        table: column?.table,
+        sorted: !!column?.is_in_sorting_key,
         detail: column ? path + " · " + describe(column) : "Computed column",
         definition: definition
           ? {

@@ -1,0 +1,100 @@
+import { fork, type ChildProcess } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import type { ProbeQuery, ProbeTable } from "./performance.ts";
+
+export type ProbeRequest =
+  | { tables: readonly ProbeTable[]; joinUseNulls: boolean }
+  | { id: number; queries: ProbeQuery[] };
+export interface ProbeResponse {
+  id: number;
+  plans: unknown[];
+}
+
+// Includes starting the process and creating every table on first use.
+const patience = 30_000;
+
+// Plans queries in a child process, for one schema at a time. Every failure
+// means "no plans". A schema whose process failed is not tried again.
+export function createProber(
+  entry = fileURLToPath(
+    new URL(
+      import.meta.url.endsWith(".ts") ? "./probe.ts" : "./probe.js",
+      import.meta.url,
+    ),
+  ),
+  timeout = patience,
+) {
+  type Probe = {
+    schema: string;
+    child?: ChildProcess;
+    waiting: Map<number, (plans?: unknown[]) => void>;
+  };
+  let probe: Probe | undefined;
+  let next = 0;
+  function stop(target: Probe) {
+    const { child, waiting } = target;
+    target.child = undefined;
+    for (const resolve of waiting.values()) resolve();
+    waiting.clear();
+    if (!child) return;
+    if (child.connected) child.disconnect();
+    // chDB blocks the child while it works, so it may not notice.
+    const timer = setTimeout(() => child.kill("SIGKILL"), 2000);
+    child.once("exit", () => clearTimeout(timer));
+  }
+  function start(
+    schema: string,
+    tables: readonly ProbeTable[],
+    joinUseNulls: boolean,
+  ) {
+    const started: Probe = { schema, waiting: new Map() };
+    probe = started;
+    try {
+      const child = fork(entry, [], {
+        execArgv: [],
+        // The language server speaks its protocol on stdout.
+        stdio: ["ignore", "ignore", "ignore", "ipc"],
+      });
+      started.child = child;
+      child.on("error", () => stop(started));
+      child.on("exit", () => stop(started));
+      child.on("message", ({ id, plans }: ProbeResponse) => {
+        started.waiting.get(id)?.(plans);
+        started.waiting.delete(id);
+      });
+      child.send({ tables, joinUseNulls } satisfies ProbeRequest);
+    } catch {
+      stop(started);
+    }
+    return started;
+  }
+  return {
+    has: (schema: string) => probe?.schema === schema,
+    open(schema: string, tables: readonly ProbeTable[], joinUseNulls: boolean) {
+      if (probe?.schema === schema) return;
+      if (probe) stop(probe);
+      start(schema, tables, joinUseNulls);
+    },
+    explain(schema: string, queries: ProbeQuery[]) {
+      const target = probe;
+      const child = target?.child;
+      if (!target || target.schema !== schema || !child?.connected)
+        return Promise.resolve(undefined);
+      const id = ++next;
+      return new Promise<unknown[] | undefined>((resolve) => {
+        const timer = setTimeout(() => stop(target), timeout);
+        target.waiting.set(id, (plans) => {
+          clearTimeout(timer);
+          resolve(plans);
+        });
+        child.send({ id, queries } satisfies ProbeRequest, (error) => {
+          if (error) stop(target);
+        });
+      });
+    },
+    close() {
+      if (probe) stop(probe);
+      probe = undefined;
+    },
+  };
+}

@@ -4,7 +4,7 @@ Open a trusted Clickbox workspace to get ClickHouse SQL completion, hover, diagn
 
 Use Node 24+ and install workspace dependencies first. The project needs a tsconfig.json with a direct or inherited clickbox-cli content mapper entry. Local analysis replays supported migrations in embedded chDB. Setting CLICKBOX_URL in the editor environment sends query analysis to that server instead. Only open trusted projects.
 
-Hover the outer SELECT to see the TypeScript row. Type `{` after a column equality for a typed parameter. Use Quick Fix on mismatched parameter types or misspelled columns, or expand a standalone SELECT star. Set `clickbox.inlayHints` to false to hide projected field types.
+Hover the outer SELECT to see the TypeScript row. Type `{` after a column equality for a typed parameter. Use Quick Fix on mismatched parameter types or misspelled columns, or expand a standalone SELECT star. Set `clickbox.inlayHints` to false to hide projected field types. A note appears under a filter that cannot use its table's sorting key. Set `clickbox.performanceHints` to false to hide those notes.
 
 Set `clickbox.executable` to the CLI path if discovery fails. Use **Clickbox: Restart SQL Language Server** after changing the executable or remote schema.
 

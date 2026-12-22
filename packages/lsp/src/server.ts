@@ -2,6 +2,7 @@ import { diagnostic as analysisDiagnostic } from "@clickbox/analyzer/diagnostics
 import { editorTokens, projection } from "@clickbox/core/lexer";
 import {
   fixes,
+  performanceWarnings,
   parameterCompletion,
   resultInfo,
   warnings,
@@ -18,6 +19,13 @@ import * as ManagedRuntime from "effect/ManagedRuntime";
 import * as Semaphore from "effect/Semaphore";
 import { InvalidQuery, prepareDiagnostic } from "@clickbox/analyzer";
 import { catalog } from "@clickbox/analyzer/catalog";
+import {
+  performanceNotes,
+  probeTables,
+  tableKeys,
+} from "@clickbox/analyzer/performance";
+import { createProber } from "@clickbox/analyzer/prober";
+import { joinProfile } from "@clickbox/analyzer/query";
 import {
   Projects,
   closeProject,
@@ -128,6 +136,8 @@ export function start() {
     timers.delete(uri);
   }
   let hints = true;
+  let performance = true;
+  const prober = createProber();
   connection.onInitialize((params) => {
     const options: unknown = params.initializationOptions;
     hints = !(
@@ -135,6 +145,12 @@ export function start() {
       typeof options === "object" &&
       "inlayHints" in options &&
       options.inlayHints === false
+    );
+    performance = !(
+      options &&
+      typeof options === "object" &&
+      "performanceHints" in options &&
+      options.performanceHints === false
     );
 
     if (params.rootUri?.startsWith("file:"))
@@ -164,6 +180,7 @@ export function start() {
     const pendingReport = Promise.withResolvers<Report | undefined>();
     reports.set(uri, pendingReport);
     const report: Report = { issues: [] };
+    let described = false;
     const current = () =>
       reports.get(uri) === pendingReport &&
       document.version === version &&
@@ -201,18 +218,20 @@ export function start() {
               return yield* check.pipe(Effect.provideContext(context));
             }),
           );
-          if (result && result.kind === "query" && current())
+          if (result && result.kind === "query" && current()) {
+            described = true;
             report.info = resultInfo(document, tokens, result.row);
+          }
         }).pipe(
           Effect.match({
             onSuccess: (): Diagnostic[] => [],
             onFailure: (error) => [diagnostic(document, error)],
           }),
         );
-        void run(task, []).then((diagnostics) => {
-          if (current()) {
-            pendingReport.resolve(report);
-            void connection.sendDiagnostics({
+        void run(task, []).then(async (diagnostics) => {
+          if (!current()) return;
+          const publish = () =>
+            connection.sendDiagnostics({
               uri,
               version,
               diagnostics: [
@@ -220,7 +239,17 @@ export function start() {
                 ...diagnostics,
               ],
             });
-          }
+          pendingReport.resolve(report);
+          void publish();
+          if (!described || !performance) return;
+          // Everything else is already on screen. These arrive when they can.
+          const notes = await run(
+            notesFor(document, current).pipe(Effect.orElseSucceed(() => [])),
+            [],
+          );
+          if (!notes.length || !current()) return;
+          report.issues.push(...notes);
+          void publish();
         });
       }, 180),
     );
@@ -295,10 +324,16 @@ export function start() {
           if (cached) return cached;
           const context = yield* engine(project.config, project.directory);
           const tables = yield* catalog.pipe(Effect.provideContext(context));
+          // Only hover and performance notes need these.
+          const keys = yield* tableKeys.pipe(
+            Effect.provideContext(context),
+            Effect.orElseSucceed(() => new Map()),
+          );
           const built = yield* indexSchema(
             project.config,
             project.directory,
             tables,
+            keys,
           );
           if (current()) snapshots.set(project.config, built);
           return built;
@@ -306,6 +341,39 @@ export function start() {
       ));
     if (!snapshot || !current()) return;
     return snapshot;
+  });
+  const notesFor = Effect.fn("LSP.performance")(function* (
+    doc: TextDocument,
+    current: () => boolean,
+  ) {
+    const project = owner(doc.uri);
+    const snapshot = yield* snapshotFor(doc.uri);
+    if (!project || !snapshot || !current()) return [];
+    const projects = yield* Projects;
+    const schema = projects.schemaIdentity(project.config);
+    if (!schema) return [];
+    const notes = yield* performanceNotes(
+      doc.getText(),
+      snapshot.tables,
+      snapshot.keys,
+      (queries) =>
+        Effect.gen(function* () {
+          const tables = yield* database.withPermit(
+            Effect.gen(function* () {
+              if (!current()) return;
+              const context = yield* engine(project.config, project.directory);
+              if (projects.schemaIdentity(project.config) !== schema) return;
+              return prober.has(schema)
+                ? []
+                : yield* probeTables.pipe(Effect.provideContext(context));
+            }),
+          );
+          if (!tables || !current()) return;
+          prober.open(schema, tables, joinProfile());
+          return yield* Effect.promise(() => prober.explain(schema, queries));
+        }),
+    );
+    return performanceWarnings(doc, notes);
   });
   const lookup = Effect.fn("LSP.lookup")(function* ({
     textDocument: { uri },
@@ -414,6 +482,7 @@ export function start() {
   connection.onShutdown(async () => {
     generation++;
     for (const uri of reports.keys()) clear(uri);
+    prober.close();
     await Promise.all(pending);
 
     await runtime.dispose();
