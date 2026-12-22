@@ -142,7 +142,9 @@ function newVersion(
       const isEarlier = (other: Usage) => other.first < u.first;
       return (
         versions.some(isEarlier) &&
-        related.filter(isEarlier).every((other) => {
+        related.every((other) => {
+          // The log has whole seconds, so the same one can be earlier too.
+          if (other === u || other.first > u.first) return true;
           const before = introduced(other);
           // Each file can have had its versions in another order.
           return files.every(

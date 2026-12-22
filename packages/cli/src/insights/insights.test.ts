@@ -422,6 +422,34 @@ test("calls a version new only when the log and Git show it", () => {
       usage("older", { first: now - 2 * day }),
     ]),
   ).toBe(new Date((now - 5 * day) * 1000).toISOString());
+  // The log cannot tell which of two versions came first in one second.
+  expect(
+    since([
+      usage("older", { first: start }),
+      usage("a", { first: now - 2 * day }),
+      usage("old", { first: now - 2 * day }),
+    ]),
+  ).toBe(new Date((now - 2 * day) * 1000).toISOString());
+  const apart = new Map(past.versions);
+  apart.set("a", {
+    files: ["a.sql", "b.sql"],
+    introduced: new Map([
+      ["a.sql", 2],
+      ["b.sql", 2],
+    ]),
+  });
+  expect(
+    summarize(
+      log([
+        usage("older", { first: start }),
+        usage("a", { first: now - 2 * day }),
+        usage("old", { first: now - 2 * day }),
+      ]),
+      files,
+      options,
+      { ...past, versions: apart },
+    ).queries.map((q) => q.newVersionSince),
+  ).toEqual([null, null]);
   // The newer version that ran before it can also be another file's, which
   // had it before this file or after.
   for (const other of [-1, 9]) {

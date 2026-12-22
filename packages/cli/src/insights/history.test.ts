@@ -394,3 +394,37 @@ test("leaves out files that are not queries of the project", () => {
     ["queries/moved out.sql"],
   ]);
 });
+
+test("does not mix up a deleted file with one that took its name", () => {
+  const { dir, git, write, commit } = repository();
+  write("queries/a.sql", sql("one"));
+  commit();
+  git("rm", "-q", "queries/a.sql");
+  commit();
+  write("queries/a.sql", "SELECT 'something else entirely'\n");
+  commit();
+  git("mv", "queries/a.sql", "queries/c.sql");
+  commit();
+  const { versions } = read(dir);
+  expect(versions.get(sourceHash(sql("one")))?.files).toEqual([
+    "queries/a.sql",
+  ]);
+  expect(
+    versions.get(sourceHash("SELECT 'something else entirely'\n"))?.files,
+  ).toEqual(["queries/c.sql"]);
+});
+
+test("keeps the versions from before a file moved into the project", () => {
+  const { dir, git, write, commit } = repository();
+  write("old place/a.sql", sql("one"));
+  commit();
+  write("old place/a.sql", sql("two"));
+  commit();
+  git("mv", "old place", "queries");
+  commit();
+  const { versions } = read(dir);
+  for (const name of ["one", "two"])
+    expect(versions.get(sourceHash(sql(name)))?.files).toEqual([
+      "queries/a.sql",
+    ]);
+});

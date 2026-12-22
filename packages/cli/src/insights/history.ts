@@ -24,6 +24,8 @@ const limit = 10_000;
 const forVersions = 3000;
 const maxVersions = 50_000;
 const maxSize = 1024 * 1024;
+// Counts a text once for each file that had it.
+const maxFiles = 500_000;
 
 // The repository's own configuration can make Git run programs or download
 // objects. Transports are blocked too, because Git before 2.45 does not know
@@ -87,14 +89,24 @@ export function parseLog(output: string): Change[] {
 function follow(changes: Change[]) {
   const at = new Map<string, string>();
   const moved = new Map<string, string>();
-  const names = changes.map(({ from, path }) => {
+  // Names whose file was deleted later. Whatever has the name now is another.
+  const deleted = new Set<string>();
+  const names = changes.map(({ blob, from, path }) => {
+    if (/^0+$/.test(blob)) {
+      at.delete(path);
+      deleted.add(path);
+    }
     const name = at.get(path) ?? path;
+    const ended = deleted.has(path);
     if (from !== undefined) {
       at.set(from, name);
       at.delete(path);
+      deleted.delete(path);
+      if (ended) deleted.add(from);
+      else deleted.delete(from);
       if (!moved.has(from)) moved.set(from, path);
     }
-    return name;
+    return { name, ended };
   });
   return { names, moved };
 }
@@ -146,7 +158,7 @@ export function currentNames(
   };
   const resolved = new Map<string, string[]>();
   const others: string[][] = [];
-  for (const [i, name] of follow(elsewhere).names.entries()) {
+  for (const [i, { name }] of follow(elsewhere).names.entries()) {
     if (performance.now() > deadline) break;
     const { path } = elsewhere[i]!;
     const key = path + "\0" + name;
@@ -155,7 +167,9 @@ export function currentNames(
     others.push(files);
   }
   return {
-    here: names.map((name) => [exists(name) ? name : last(name)]),
+    here: names.map(({ name, ended }) => [
+      ended || exists(name) ? name : last(name),
+    ]),
     elsewhere: others,
   };
 }
@@ -314,6 +328,8 @@ export function history(
         const change = list[i]!;
         const files = queries.get(all) ?? all.filter(isQuery);
         queries.set(all, files);
+        // Also a text from a directory that is not included now. Only imports
+        // send tags, so if the log has it, the application used it.
         if (files.length) changes.push({ ...change, files });
         // It was a query until it moved out of the project.
         else if (isQuery(change.path))
@@ -340,8 +356,10 @@ export function history(
       ? readBlobs(root, deadline, wanted)
       : { hashes: new Map<string, string>(), late: false };
     let unread = false;
+    let total = 0;
     for (const [i, { blob, from, path, files }] of changes.entries()) {
-      if (performance.now() > deadline) {
+      total += files.length;
+      if (performance.now() > deadline || total > maxFiles) {
         unread = true;
         break;
       }

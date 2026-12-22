@@ -110,7 +110,7 @@ With several servers, all of this is about the one that answered. If its log is 
 
 ## How old versions are found
 
-The command searches the local Git repository for the versions in the log. It looks at all branches and follows renames. Only files that your project includes count, as for current files. A rename on a branch that was never merged does not affect a file that you still have. It never downloads anything, and it runs no programs from your Git configuration.
+The command searches the local Git repository for the versions in the log. It looks at all branches and follows renames. It only names files that your project includes, with their versions from before they moved there. A rename on a branch that was never merged does not affect a file that you still have. It never downloads anything, and it runs no programs from your Git configuration.
 
 Some versions can stay unknown. A note says so whenever the history is incomplete:
 
