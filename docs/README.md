@@ -41,4 +41,5 @@ Notes for contributors live in [contributing](contributing).
 | [Project spec](contributing/project-spec.md) | The original product brief |
 | [Migration design](contributing/migration-design.md) | Target design for the migration runner |
 | [Backfill design](contributing/backfill-design.md) | Roadmap and execution boundaries for backfills |
+| [Development server](contributing/dev-server.md) | How `clickbox dev` works while it is being built |
 | [POC 1](contributing/poc-1.md) | The first milestone plan |

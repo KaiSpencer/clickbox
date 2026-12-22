@@ -56,6 +56,10 @@ else if (process.argv[2] === "init") {
 } else if (process.argv[2] === "ci") {
   const { ci } = await loadCli(() => import("./ci/index.ts"));
   await run(ci(args));
+} else if (process.argv[2] === "dev") {
+  // Handles signals itself, so it can return the exit code of its command.
+  const { dev } = await loadCli(() => import("./dev/index.ts"));
+  dev(args);
 } else if (process.argv[2] === "lsp") {
   const { start } = await import("@clickbox/lsp");
   start();
