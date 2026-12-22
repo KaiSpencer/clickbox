@@ -150,11 +150,22 @@ function sameTokens(
   a: readonly string[],
   b: readonly string[],
   { replayed, versions }: Rendering,
+  withoutParentheses = false,
 ) {
   const [replay, live] = replayed === "first" ? [a, b] : [b, a];
   let i = 0;
   let j = 0;
+  const skips = (text: string | undefined) =>
+    withoutParentheses && (text === "(" || text === ")");
   while (i < replay.length || j < live.length) {
+    if (skips(replay[i])) {
+      i++;
+      continue;
+    }
+    if (skips(live[j])) {
+      j++;
+      continue;
+    }
     if (
       versions === "inferred" &&
       stateVersion(replay, i) &&
@@ -202,42 +213,52 @@ export const sameType = Effect.fn("Definition.sameType")(function* (
   );
 });
 
-// Servers before 26.8 drop parentheses that enclose a whole expression, so
-// ORDER BY (id) comes back as ORDER BY id. Remove only pairs that cannot group
-// part of a larger expression, make a tuple or belong to a function call.
-const opens = new Set(
-  "BY KEY TTL DEFAULT MATERIALIZED ALIAS EPHEMERAL CHECK ASSUME".split(" "),
-);
-const closes = new Set(
-  "TYPE GRANULARITY CODEC STATISTICS ORDER PRIMARY PARTITION SAMPLE TTL SETTINGS COMMENT TO DELETE RECOMPRESS GROUP WHERE SET DESC ASC".split(
-    " ",
-  ),
-);
-function withoutParentheses(tokens: readonly EditorToken[]) {
-  const redundant = new Set<number>();
-  const open: { at: number; comma: boolean }[] = [];
-  for (const [i, { text }] of tokens.entries()) {
-    if (text === "(" || text === "[") open.push({ at: i, comma: false });
-    if (text === "," && open.length) open.at(-1)!.comma = true;
-    if (text !== ")" && text !== "]") continue;
-    const { at, comma } = open.pop() ?? { at: -1, comma: true };
-    if (text === "]" || comma || i === at + 1) continue;
-    const previous = tokens[at - 1];
-    const next = tokens[i + 1];
-    const starts =
-      opens.has(upper(previous)) ||
-      previous?.text === "(" ||
-      previous?.text === "[" ||
-      previous?.text === "," ||
-      upper(tokens[at - 2]) === "INDEX";
-    const stops =
-      !next ||
-      [")", "]", ",", ";"].includes(next.text) ||
-      closes.has(upper(next));
-    if (starts && stops) redundant.add(at).add(i);
-  }
-  return tokens.filter((_, i) => !redundant.has(i));
+// Servers before 26.8 drop parentheses that group nothing, so ORDER BY (id)
+// comes back as ORDER BY id. The parser drops them too, and keeps the ones that
+// matter as the shape of its tree. Everything else is compared as tokens,
+// because the tree rounds large numbers.
+function shape(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(shape);
+  if (!value || typeof value !== "object") return undefined;
+  const node = value as Readonly<Record<string, unknown>>;
+  if (node.type === "Literal") return literalShape(node.value);
+  const list = (node.arguments as { children?: unknown[] } | undefined)
+    ?.children;
+  const args = Array.isArray(list) ? list.map(shape) : [];
+  // -(1) is a function call and -1 is a literal.
+  if (node.name === "negate" && args[0] === "number") return "number";
+  // The parser folds an array or tuple of literals into one literal.
+  if (node.name === "array" || node.name === "tuple") return [node.name, args];
+  // The version of an aggregate state, which the tokens compare.
+  if (node.name === "AggregateFunction" && args[0] === "number") args.shift();
+  return [
+    node.type,
+    args,
+    ...Object.entries(node)
+      .filter(([key, v]) => key !== "arguments" && v && typeof v === "object")
+      // The settings are compared by name.
+      .filter(([, v]) => (v as { type?: unknown }).type !== "SetQuery")
+      .map(([key, v]) => [key, shape(v)]),
+  ];
 }
+function literalShape(value: unknown): unknown {
+  const { field_type, value: inner } = value as {
+    field_type?: unknown;
+    value?: unknown;
+  };
+  if (Array.isArray(inner))
+    return [String(field_type).toLowerCase(), inner.map(literalShape)];
+  return /^(U?Int|Float|Decimal)/.test(String(field_type)) ? "number" : "other";
+}
+const sameShape = Effect.fn("Definition.sameShape")(function* (
+  a: string,
+  b: string,
+) {
+  const trees = yield* Effect.option(Effect.all([parseSql(a), parseSql(b)]));
+  if (trees._tag === "None") return false;
+  const [left, right] = trees.value.map((tree) => JSON.stringify(shape(tree)));
+  return left === right;
+});
 
 export const sameDefinition = Effect.fn("Definition.same")(function* (
   a: string,
@@ -252,9 +273,7 @@ export const sameDefinition = Effect.fn("Definition.same")(function* (
       ? [...tokens.slice(0, settings.start), ...tokens.slice(settings.end)]
       : tokens;
     return {
-      rest: words(
-        upper(tokens[1]) === "TABLE" ? withoutParentheses(rest) : rest,
-      ),
+      rest: words(rest),
       settings: new Map(settings?.entries.map((e) => [e.name, e.value])),
     };
   });
@@ -263,7 +282,9 @@ export const sameDefinition = Effect.fn("Definition.same")(function* (
   return (
     left.settings.size === right.settings.size &&
     [...left.settings].every(([k, v]) => right.settings.get(k) === v) &&
-    sameTokens(left.rest, right.rest, rendering)
+    (sameTokens(left.rest, right.rest, rendering) ||
+      (sameTokens(left.rest, right.rest, rendering, true) &&
+        (yield* sameShape(a, b))))
   );
 });
 
