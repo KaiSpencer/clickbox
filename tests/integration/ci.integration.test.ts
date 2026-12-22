@@ -1550,6 +1550,53 @@ ${view}`,
     expect((yield* seeded.report(1)).problems).toMatchObject(
       refused("20260101000000_initial/migration.sql#00000003"),
     );
+    // What happens after the first wait changes nothing.
+    const retire = {
+      "migrations/20260104000000_retire/migration.sql": "DROP TABLE events;",
+    };
+    yield* seeded.commit(retire);
+    expect((yield* seeded.report(1)).problems).toHaveLength(1);
+    const draft = { ...history, [spec]: JSON.stringify(free) };
+    const replaced = yield* repository({
+      [first]: events + "\n" + totals,
+      ...draft,
+    });
+    yield* replaced.commit({
+      ...wait("history"),
+      [gate + "migration.sql"]: row,
+      "migrations/20260104000000_replace/migration.sql":
+        "DROP TABLE events;\n" + events,
+    });
+    expect((yield* replaced.report(0)).problems).toEqual([]);
+    // The destination can be emptied before the job runs.
+    const emptied = yield* repository({
+      [first]: [events, totals, row].join("\n"),
+      ...draft,
+    });
+    yield* emptied.commit({
+      [second]: "DROP TABLE totals;\n" + totals,
+      ...wait("history"),
+    });
+    expect((yield* emptied.report(0)).problems).toEqual([]);
+    // A job that is incomplete on the base branch cannot have run there.
+    const sql = "backfills/history/backfill.sql";
+    const partial = yield* repository({
+      [first]: events + "\n" + totals,
+      [sql]: history[sql]!,
+    });
+    yield* partial.commit({ ...draft, [second]: row, ...wait("history") });
+    expect((yield* partial.report(1)).problems).toMatchObject(
+      refused("20260102000000_second/migration.sql"),
+    );
+    // Nor one whose destination is new, so it also copies these rows.
+    const early = yield* repository({ [first]: events, ...draft });
+    yield* early.commit({
+      [second]: ["INSERT INTO events (id) VALUES (1);", totals, view].join(
+        "\n",
+      ),
+    });
+    const covered = yield* early.report(0, "--fail-on", "backfill");
+    expect(kinds(covered.reviews)).toContainEqual(["deploy", "daily"]);
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 

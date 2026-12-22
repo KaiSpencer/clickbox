@@ -1082,32 +1082,43 @@ export const collect = Effect.fn("CI.collect")(function* (
       return state;
     });
     const written = views && writers(steps, views);
-    const onBase = (name: string) =>
-      bases.some((base) =>
-        existsSync(resolve(base, "../backfills", name, "backfill.sql")),
-      );
-    // Right after the migration that a job requires.
-    const ready = (requires: string | undefined) =>
-      steps.findLastIndex((s) => migration(s) === requires) + 1;
-    // Right after the migrations that add the tables of a job. Unless one
-    // fails, a migration finishes before anyone can start a job.
-    const created = (job: Job) => {
-      const since = new Map<string, number>();
-      for (const s of steps) {
-        if (s.kind === "dropTable" || s.kind === "renameTable")
-          since.delete(s.target);
-        // Creating a table that is already there changes nothing.
-        const made =
-          s.kind === "create"
-            ? s.target
-            : s.kind === "renameTable"
-              ? s.to
-              : undefined;
-        if (made && !since.has(made)) since.set(made, ready(migration(s)));
+    // Jobs that could already run on the base branch.
+    const older = new Set<string>();
+    for (const base of bases)
+      for (const file of globSync("*/backfill.json", {
+        cwd: resolve(base, "../backfills"),
+      })) {
+        const name = dirname(file);
+        const found = yield* Effect.result(readJob(base, name));
+        if (found._tag === "Success") older.add(name);
       }
-      return Math.max(
-        ...[job.source, job.destination].map((table) => since.get(table) ?? 0),
+    // The statements between which a job runs: from when it can first start to
+    // the first one that waits for it. A new job starts when everything before
+    // that is deployed. One from the base branch can have run as soon as its
+    // tables first existed and the migration that it requires was deployed.
+    // Unless one fails, a migration finishes before anyone can start a job.
+    const runs = ({ name, source, destination, requires }: Job) => {
+      const gate = steps.findIndex((s) => s.requires === name);
+      const latest = gate < 0 ? steps.length : gate;
+      if (!older.has(name)) return { earliest: latest, latest };
+      const before = steps.slice(0, latest);
+      const after = (found: Step | undefined) =>
+        found
+          ? steps.findLastIndex((s) => migration(s) === migration(found)) + 1
+          : 0;
+      const earliest = Math.max(
+        after(before.find((s) => migration(s) === requires)),
+        ...[source, destination].map((table) =>
+          after(
+            before.find(
+              (s) =>
+                (s.kind === "create" && s.target === table) ||
+                (s.kind === "renameTable" && s.to === table),
+            ),
+          ),
+        ),
       );
+      return { earliest: Math.min(earliest, latest), latest };
     };
     const firstWait = (name: string) =>
       pending.find((s) => s.requires === name);
@@ -1133,14 +1144,17 @@ export const collect = Effect.fn("CI.collect")(function* (
       const ran = finished.has(name);
       if (ran && !wait) return job;
       if (!ran) {
-        const gate = steps.findIndex((s) => s.requires === name);
-        // One that is already on the base branch can have run long ago.
-        const start = onBase(name)
-          ? Math.max(ready(job.requires), created(job))
-          : gate < 0
-            ? steps.length
-            : gate;
-        const by = written?.[start]?.get(job.destination);
+        const { earliest, latest } = runs(job);
+        const empty = written?.some(
+          (tables, i) =>
+            i >= earliest &&
+            i <= latest &&
+            (i === latest ||
+              i === 0 ||
+              migration(steps[i]!) !== migration(steps[i - 1]!)) &&
+            !tables.has(job.destination),
+        );
+        const by = !empty && written?.[latest]?.get(job.destination);
         if (by)
           return yield* Effect.fail(
             new Error(
@@ -1307,18 +1321,10 @@ export const collect = Effect.fn("CI.collect")(function* (
             ),
           )
         : undefined;
-    // A job has finished before the migration that waits for it, and one from
-    // the base branch can have finished before any new migration. No job runs
-    // before the migration that it requires.
-    const finishes = ({ name, requires }: Job) => {
-      const gate = steps.findIndex((s) => s.requires === name);
-      const latest = gate < 0 ? steps.length : gate;
-      return onBase(name)
-        ? Math.min(
-            Math.max(steps.indexOf(pending[0]!), ready(requires)),
-            latest,
-          )
-        : latest;
+    // Nobody knows whether a job from the base branch has run already.
+    const finishes = (job: Job) => {
+      const { earliest, latest } = runs(job);
+      return Math.min(Math.max(steps.indexOf(pending[0]!), earliest), latest);
     };
     for (const step of views ? pending : []) {
       const change = classify(step, views);
