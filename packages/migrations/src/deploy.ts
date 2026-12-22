@@ -47,7 +47,13 @@ import {
 import { approval } from "./generate.ts";
 import { load, projectId, type MigrationSteps } from "./source.ts";
 import { MigrationJournal, targetIdentity } from "./journal.ts";
-import { pinned, plan, UnresolvedAttempt, type Event } from "./plan.ts";
+import {
+  pinned,
+  plan,
+  UnresolvedAttempt,
+  withoutRejections,
+  type Event,
+} from "./plan.ts";
 import * as Result from "effect/Result";
 
 // The stored UUID, all zeros in a database without table UUIDs.
@@ -523,12 +529,176 @@ const liveCycles = Effect.fn("Migration.liveCycles")(function* (
   }
 });
 
+// Engines that keep their own rows or read another system. Clickbox inspects
+// every other object, and one that it cannot read stops the swap. A table made
+// from a table function has no engine clause, whatever engine it reports.
+const separateEngine =
+  "^(\\\\w*MergeTree|Memory|Log|TinyLog|StripeLog|Null|Set|Join|EmbeddedRocksDB|KeeperMap|GenerateRandom|Kafka|RabbitMQ|NATS|FileLog|File|URL|S3|S3Queue|GCS|OSS|COSN|HDFS|AzureBlobStorage|AzureQueue|Iceberg\\\\w*|DeltaLake\\\\w*|Hudi|PostgreSQL|MySQL|MongoDB|Redis|SQLite)$";
+const alias = Schema.is(
+  Schema.Struct({
+    storage: Schema.Struct({
+      engine: Schema.Struct({
+        name: Schema.Literal("Alias"),
+        arguments: Schema.Struct({ children: Schema.Array(Schema.Unknown) }),
+      }),
+    }),
+  }),
+);
+const functionTable = Schema.is(
+  Schema.Struct({ as_table_function: Schema.Unknown }),
+);
+const dictionary = Schema.is(
+  Schema.Struct({
+    dictionary: Schema.Struct({
+      source: Schema.Struct({
+        name: Schema.String,
+        elements: Schema.Struct({
+          children: Schema.Array(
+            Schema.Struct({ first: Schema.String, second: Schema.Unknown }),
+          ),
+        }),
+      }),
+    }),
+  }),
+);
+// Whether an object uses a table of the current database. "unclear" if its
+// definition does not tell.
+const usesTable = Effect.fnUntraced(function* (
+  row: { db: string; local: string; engine: string; sql: string },
+  table: string,
+) {
+  const parsed = yield* Effect.option(parseSql(row.sql));
+  if (parsed._tag === "None") return "unclear";
+  const ast = parsed.value;
+  if (functionTable(ast))
+    return reads(
+      { type: "TableExpression", table_function: ast.as_table_function },
+      row.db,
+      row.local,
+      table,
+    );
+  if (alias(ast)) {
+    const args = ast.storage.engine.arguments.children.map(text);
+    const [target, db = row.db] = args.reverse();
+    return (
+      target === undefined || (target === table && (db || row.db) === row.local)
+    );
+  }
+  if (row.engine === "Dictionary") {
+    if (!dictionary(ast)) return "unclear";
+    const { name, elements } = ast.dictionary.source;
+    if (name.toLowerCase() !== "clickhouse") return false;
+    const values = new Map(
+      elements.children.map((e) => [e.first.toLowerCase(), text(e.second)]),
+    );
+    // A named collection hides the rest. Without a database, the user of the
+    // dictionary has a default one.
+    if (values.has("name")) return "unclear";
+    const db = values.get("db") || row.local;
+    for (const key of ["where", "invalidate_query"])
+      if (mentions(values.get(key) ?? "", table)) return true;
+    const sql = values.get("query");
+    if (sql) {
+      const query = yield* Effect.option(parseSql(sql));
+      return query._tag === "None"
+        ? "unclear"
+        : reads(query.value, db, row.local, table);
+    }
+    const source = values.get("table");
+    return source === undefined
+      ? "unclear"
+      : qualified(source, db) === row.local + "." + table;
+  }
+  if (["View", "Buffer", "Distributed", "Merge"].includes(row.engine))
+    return reads(ast, row.db, row.local, table);
+  if (row.engine !== "MaterializedView" || !destinationView(ast))
+    return "unclear";
+  return (
+    reads(ast, row.db, row.local, table) ||
+    (ast.targets?.targets ?? []).some(
+      (to) =>
+        to.kind === "To" &&
+        to.table_name === table &&
+        (to.table_database || row.db) === row.local,
+    )
+  );
+});
+// Everything that uses a table follows its name, so a swap gives it another
+// table. Clickbox checks that only for the views that it manages.
+const checkSwaps = Effect.fn("Migration.checkSwaps")(function* (
+  pending: MigrationSteps,
+  managed: readonly { name: string }[],
+) {
+  const swapped = new Map(
+    pending.flatMap((s) =>
+      s.kind === "exchangeTables"
+        ? [s.target, s.to].map((name) => [name, s.path] as const)
+        : [],
+    ),
+  );
+  if (!swapped.size) return;
+  const own = new Set(managed.map((t) => t.name));
+  const db = yield* Database;
+  const refuse = (path: string, reason: string, view: boolean) =>
+    fault(
+      path,
+      `${reason}. Clickbox does not manage that object. Drop it before the swap and create it again afterwards` +
+        (view ? ", or adopt it if Clickbox supports its definition." : "."),
+    );
+  const objects = yield* readable(
+    Effect.flatMap(
+      db.rows(
+        `SELECT database AS db,currentDatabase() AS local,name,engine,create_table_query AS sql FROM system.tables WHERE NOT is_temporary AND database NOT IN ('system','INFORMATION_SCHEMA','information_schema') AND NOT (engine_full != '' AND match(engine, '${separateEngine}')) ORDER BY db,name`,
+      ),
+      viewRows,
+    ),
+  );
+  for (const row of objects) {
+    if (row.db === row.local && own.has(row.name)) continue;
+    const name = row.db + "." + row.name;
+    for (const [table, path] of swapped) {
+      const use = yield* usesTable(row, table);
+      if (use)
+        return yield* refuse(
+          path,
+          use === "unclear"
+            ? `Cannot tell whether ${name} (${row.engine}) uses ${table}`
+            : `${name} uses ${table}, or can use it`,
+          row.engine === "MaterializedView",
+        );
+    }
+  }
+  // Whatever else the server knows about.
+  const dependents = yield* Schema.decodeUnknownEffect(
+    Schema.Array(
+      Schema.Struct({
+        table: Schema.String,
+        db: Schema.String,
+        name: Schema.String,
+        local: Schema.String,
+      }),
+    ),
+  )(
+    yield* db.rows(
+      `SELECT name AS table, arrayJoin(arrayDistinct(arrayConcat(arrayZip(dependencies_database,dependencies_table),arrayZip(loading_dependent_database,loading_dependent_table)))) AS dep, dep.1 AS db, dep.2 AS name, currentDatabase() AS local FROM system.tables WHERE database=currentDatabase() AND ${nameFilter(swapped.keys())}`,
+    ),
+  );
+  for (const { table, db, name, local } of dependents)
+    if (db !== local || !own.has(name))
+      return yield* refuse(
+        swapped.get(table) ?? table,
+        `${db}.${name} uses ${table}`,
+        false,
+      );
+});
+
 export const liveDependencies = Effect.fn("Migration.dependencies")(function* (
   written: MigrationSteps,
   managed: readonly { name: string; engine: string; sql?: string }[],
 ) {
   const pending = singleSteps(written);
   yield* checkReplacingViews(pending, managed);
+  yield* checkSwaps(pending, managed);
   yield* liveCycles(pending, managed);
   const db = yield* Database;
   // ClickHouse tracks MV source edges but omits explicit TO destinations.
@@ -550,19 +720,6 @@ export const liveDependencies = Effect.fn("Migration.dependencies")(function* (
       ].includes(step.kind)
     )
       targets.set(step.target, step.path);
-    else if (step.kind === "exchangeTables")
-      for (const name of [step.target, step.to]) targets.set(name, step.path);
-  // Views and proxy tables follow the names, so a swap gives them another table.
-  // Clickbox can adopt only the materialized views among them.
-  const swapped = new Set(
-    pending.flatMap((s) =>
-      s.kind === "exchangeTables" ? [s.target, s.to] : [],
-    ),
-  );
-  const advice = (table: string) =>
-    swapped.has(table)
-      ? ". Drop that object before the swap and create it again afterwards. If it is a materialized view that Clickbox supports, you can adopt it instead."
-      : ". Review and remove dependent objects first.";
   // Some queries fail once a table has another column, or read that column
   // where they meant something else with the same name.
   const added: { table: string; path: string; columns: readonly string[] }[] =
@@ -630,16 +787,7 @@ export const liveDependencies = Effect.fn("Migration.dependencies")(function* (
               "Cannot inspect " + name + ", which may read " + table + ".",
             );
     }
-    for (const [target, path] of targets) {
-      if (ast._tag === "None" && swapped.has(target))
-        return yield* fault(
-          path,
-          "Cannot inspect " +
-            name +
-            ", which may use " +
-            target +
-            advice(target),
-        );
+    for (const [target, path] of targets)
       if (
         ast._tag === "Some"
           ? reads(ast.value, row.db, row.local, target)
@@ -653,9 +801,8 @@ export const liveDependencies = Effect.fn("Migration.dependencies")(function* (
             row.name +
             " reads " +
             target +
-            advice(target),
+            ". Review and remove dependent objects first.",
         );
-    }
   }
   const database = (views[0] ?? readers[0])?.local;
   for (const view of wide) {
@@ -688,21 +835,20 @@ export const liveDependencies = Effect.fn("Migration.dependencies")(function* (
           destinations.get(target) +
           " writes into " +
           target +
-          (swapped.has(target) ? advice(target) : "."),
+          ".",
       );
   }
   const deps = yield* Schema.decodeUnknownEffect(
     Schema.Array(
       Schema.Struct({
         name: Schema.String,
-        db: Schema.String,
         dependency: Schema.String,
         local_db: Schema.Number,
       }),
     ),
   )(
     yield* db.rows(
-      `SELECT name, arrayJoin(arrayDistinct(arrayConcat(arrayZip(dependencies_database,dependencies_table),arrayZip(loading_dependent_database,loading_dependent_table)))) AS dep, dep.1 AS db, dep.2 AS dependency, dep.1=currentDatabase() AS local_db FROM system.tables WHERE database=currentDatabase() AND ${nameFilter(targets.keys())}`,
+      `SELECT name, arrayJoin(arrayDistinct(arrayConcat(arrayZip(dependencies_database,dependencies_table),arrayZip(loading_dependent_database,loading_dependent_table)))) AS dep, dep.2 AS dependency, dep.1=currentDatabase() AS local_db FROM system.tables WHERE database=currentDatabase() AND ${nameFilter(targets.keys())}`,
     ),
   );
   for (const dep of deps)
@@ -711,11 +857,7 @@ export const liveDependencies = Effect.fn("Migration.dependencies")(function* (
         targets.get(dep.name) ?? dep.name,
         "Live dependency on " +
           dep.name +
-          " from " +
-          dep.db +
-          "." +
-          dep.dependency +
-          advice(dep.name),
+          ". Review and remove dependent objects first.",
       );
   // The server records only the table that triggers a view. Joined tables and
   // subqueries appear in its definition alone.
@@ -728,7 +870,7 @@ export const liveDependencies = Effect.fn("Migration.dependencies")(function* (
             view.name +
             " reads " +
             target +
-            advice(target),
+            ". Review and remove dependent objects first.",
         );
 });
 
@@ -1130,6 +1272,23 @@ export const resolveAttempt = Effect.fn("Migration.resolve")(function* (
   );
   const events = yield* journal.read;
   const result = plan(steps, events);
+  if (Result.isFailure(result) && result.failure instanceof UnresolvedAttempt) {
+    const { path } = result.failure;
+    const attempts = new Set(
+      withoutRejections(events)
+        .filter((e) => e.path === path && e.phase !== "identity")
+        .map((e) => e.attempt),
+    );
+    // Each could have swapped the tables, so their names prove nothing.
+    if (
+      attempts.size > 1 &&
+      steps.find((s) => s.path === path)?.kind === "exchangeTables"
+    )
+      return yield* fault(
+        path,
+        `This swap has more than one attempt that Clickbox cannot rule out: ${[...attempts].sort().join(" and ")}. If both ran, the second one undid the first, so the tables do not show what happened. Keep writes paused and do not run EXCHANGE TABLES yourself. See the recovery guide. No history was recorded.`,
+      );
+  }
   if (
     !Result.isFailure(result) ||
     !(result.failure instanceof UnresolvedAttempt) ||

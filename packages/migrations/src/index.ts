@@ -39,6 +39,7 @@ import {
   plan,
   rejectedGrant,
   UnresolvedAttempt,
+  withoutRejections,
 } from "./plan.ts";
 import {
   InvalidMigration,
@@ -67,6 +68,41 @@ type Live = {
   rewrites: ReadonlySet<string>;
   absent: ReadonlySet<string>;
 };
+
+// Two processes can plan the same swap, and the second one would undo the first.
+// Each writes that it started and only then reads the journal, so whoever wrote
+// later always sees the other. It stops, and it has sent nothing. An attempt
+// that has already succeeded counts too, because this process can have planned
+// before it. If both see each other, both stop.
+const soleAttempt = Effect.fn("Migrator.soleAttempt")(function* (
+  path: string,
+  attempt: string,
+  digest: string,
+) {
+  const journal = yield* MigrationJournal;
+  const history = yield* Effect.result(journal.read);
+  if (
+    history._tag === "Success" &&
+    !withoutRejections(history.success).some(
+      (e) => e.path === path && e.attempt !== attempt && e.phase !== "identity",
+    )
+  )
+    return;
+  const recorded = yield* Effect.isSuccess(
+    journal.append({ path, digest, attempt, phase: "failed" }),
+  );
+  return yield* new InvalidMigration({
+    path,
+    reason:
+      (history._tag === "Success"
+        ? "Another migrate apply has started this swap. "
+        : "Cannot read the journal to check for another migrate apply. ") +
+      "This one did not send the statement, because a second swap undoes the first. " +
+      (recorded
+        ? "Make sure that no other apply is running, check migrate status, then run migrate apply again if the swap is still pending."
+        : `It could not record that, so attempt ${attempt} stays blocked. See the recovery guide.`),
+  });
+});
 
 const execute = Effect.fn("Migrator.execute")(function* (
   step: MigrationSteps[number],
@@ -158,6 +194,8 @@ const execute = Effect.fn("Migrator.execute")(function* (
     digest: step.digest,
     attempt,
   });
+  if (step.kind === "exchangeTables")
+    yield* soleAttempt(step.path, attempt, step.digest);
   // A durable started event blocks replay after interruption on the server.
   const result = yield* Effect.result(
     nothing

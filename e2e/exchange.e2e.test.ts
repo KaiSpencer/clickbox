@@ -71,6 +71,47 @@ const project = Effect.fn("Exchange.project")(function* (
   };
 });
 
+// The CLI in a process of its own. Commands in this one never overlap.
+const start = (
+  p: { cwd: string; migrations: string },
+  url: string,
+  args: readonly string[],
+) => {
+  const child = spawn(process.execPath, [cli, ...args, p.migrations], {
+    cwd: p.cwd,
+    env: { ...process.env, CLICKBOX_URL: url },
+  });
+  let output = "";
+  for (const stream of [child.stdout, child.stderr])
+    stream.on("data", (chunk) => (output += chunk));
+  return new Promise<string>((done) => child.on("close", () => done(output)));
+};
+// A job that copies events into events_new.
+const backfill = (p: Effect.Success<ReturnType<typeof project>>) =>
+  Effect.gen(function* () {
+    yield* p.fs.makeDirectory(join(p.dir, "backfills", "copy"), {
+      recursive: true,
+    });
+    yield* p.file(
+      "backfills/copy/backfill.json",
+      JSON.stringify({
+        source: "events",
+        destination: "events_new",
+        from: 1,
+        to: 4,
+        batchSize: 2,
+      }),
+    );
+    yield* p.file(
+      "backfills/copy/backfill.sql",
+      "INSERT INTO events_new SELECT id FROM events WHERE id >= {from:UInt64} AND id < {to:UInt64}",
+    );
+    yield* p.file(
+      "backfills/copy/verify.sql",
+      "SELECT (SELECT count() FROM events_new WHERE id >= {from:UInt64} AND id < {to:UInt64}) = (SELECT count() FROM events WHERE id >= {from:UInt64} AND id < {to:UInt64}) AS ok",
+    );
+  });
+
 serverTests("EXCHANGE TABLES", (it) => {
   it.effect("swaps a rebuilt table under its views", () =>
     Effect.gen(function* () {
@@ -140,6 +181,114 @@ serverTests("EXCHANGE TABLES", (it) => {
       expect(yield* p.ids("events")).toEqual([2]);
       expect(yield* p.ids("events_old")).toEqual([1]);
       yield* p.clean;
+    }),
+  );
+
+  it.effect("runs once when two processes apply the same swap", () =>
+    Effect.gen(function* () {
+      const p = yield* project();
+      let expected = [2];
+      for (let round = 0; round < 12; round++) {
+        const path = (yield* p.addMigration("swap", swap)) + "/migration.sql";
+        const { confirmation } = yield* p.exec(["migrate", "plan"]);
+        const seen = yield* proxy(p.url);
+        const apply = ["migrate", "apply", "--confirm", confirmation];
+        yield* Effect.promise(() =>
+          Promise.all([start(p, seen.url, apply), start(p, seen.url, apply)]),
+        );
+        expect(seen.sent(EXCHANGE).length).toBeLessThanOrEqual(1);
+        // Both can stop. The next apply then continues.
+        if (!seen.sent(EXCHANGE).length) yield* p.apply(seen.url);
+        expect(seen.sent(EXCHANGE)).toHaveLength(1);
+        expect(yield* p.ids("events")).toEqual(expected);
+        const phases = yield* p.phases(path);
+        expect(phases.filter((phase) => phase === "succeeded")).toHaveLength(1);
+        expect(phases.filter((phase) => phase === "started")).toHaveLength(
+          1 + phases.filter((phase) => phase === "failed").length,
+        );
+        yield* p.clean;
+        expected = expected[0] === 2 ? [1] : [2];
+      }
+    }),
+  );
+
+  // Hold one process at a point while another one runs from start to end.
+  it.effect.each([
+    [
+      "before it records its start",
+      (sql: string) => /"phase":"started"/.test(sql),
+      false,
+    ],
+    [
+      "between its start and its look at the journal",
+      (sql: string, started: boolean) => started && sql.startsWith("EXISTS"),
+      true,
+    ],
+  ] as const)("does not swap twice if one stops %s", ([, at, continues]) =>
+    Effect.gen(function* () {
+      const p = yield* project();
+      const path = (yield* p.addMigration("swap", swap)) + "/migration.sql";
+      let release = () => {};
+      const gate = new Promise<void>((done) => (release = done));
+      let arrived = () => {};
+      const waiting = new Promise<void>((done) => (arrived = done));
+      let started = false;
+      const slow = yield* proxy(p.url, {
+        rules: [
+          {
+            match: ({ sql }) => {
+              const hit = at(sql, started);
+              started ||= /"phase":"started"/.test(sql);
+              return hit;
+            },
+            fault: {
+              holdRequest: () => {
+                arrived();
+                return gate;
+              },
+            },
+            once: true,
+          },
+        ],
+      });
+      const { confirmation } = yield* p.exec(["migrate", "plan"]);
+      const apply = ["migrate", "apply", "--confirm", confirmation];
+      const run = start(p, slow.url, apply);
+      yield* Effect.promise(() => waiting);
+      // The second process sees the first one only if that has started.
+      const fast = yield* proxy(p.url);
+      yield* p.at(fast.url)(apply, continues ? /./ : undefined);
+      release();
+      const output = yield* Effect.promise(() => run);
+      if (!continues)
+        expect(output).toContain("Another migrate apply has started this swap");
+      expect([...slow.sent(EXCHANGE), ...fast.sent(EXCHANGE)]).toHaveLength(1);
+      expect(yield* p.ids("events")).toEqual([2]);
+      expect([...(yield* p.phases(path))].sort()).toEqual(
+        continues
+          ? ["started", "succeeded"]
+          : ["failed", "started", "started", "succeeded"],
+      );
+      yield* p.clean;
+    }),
+  );
+
+  it.effect("does not resolve one of two unknown attempts", () =>
+    Effect.gen(function* () {
+      const p = yield* project();
+      yield* p.addMigration("swap", swap);
+      const faulty = yield* proxy(p.url, {
+        rules: [{ match: EXCHANGE, fault: "loseResponse", once: true }],
+      });
+      yield* p.apply(faulty.url, /Unknown outcome/);
+      yield* p.command(
+        `INSERT INTO ${p.journal} (project, database_name, path, digest, attempt, phase) SELECT project, database_name, path, digest, 'x' || attempt, 'started' FROM ${p.journal} WHERE phase = 'unknown' AND database_name = currentDatabase()`,
+      );
+      const { attempt } = yield* p.exec(["migrate", "status"]);
+      yield* p.exec(
+        ["migrate", "resolve", attempt],
+        /more than one attempt that Clickbox cannot rule out: .* and x?/,
+      );
     }),
   );
 
@@ -228,6 +377,18 @@ serverTests("EXCHANGE TABLES", (it) => {
         ["migrate", "resolve", attempt],
         /EXCHANGE TABLES is still running/,
       );
+      // Another account sees it too.
+      if (createUsers) {
+        const user = yield* role(p.url, [
+          `SELECT, SHOW ON ${p.database}.*`,
+          "SELECT ON system.*",
+          "SELECT, SHOW ON clickbox.*",
+        ]);
+        yield* p.at(user.url)(
+          ["migrate", "resolve", attempt],
+          /EXCHANGE TABLES is still running/,
+        );
+      }
       yield* p.command(`KILL QUERY WHERE query_id = '${attempt}' SYNC`);
       yield* Effect.promise(() => running);
       yield* p.exec(
@@ -451,44 +612,79 @@ serverTests("EXCHANGE TABLES", (it) => {
       );
       yield* p.addMigration("swap", swap);
       // With currentDatabase(), computed names would also stop parallel tests.
-      for (const [sql, reason] of [
-        ["VIEW x AS SELECT id FROM events", /x reads events\. Drop that/],
-        ["VIEW x AS SELECT id FROM events_new", /x reads events_new\. Drop/],
-        [
-          "MATERIALIZED VIEW x TO events AS SELECT id FROM source",
-          /x writes into events\. Drop that/,
-        ],
+      const uses = /\.x uses events/;
+      const unclear = /Cannot tell whether .*\.x \(\w+\) uses events/;
+      const source = (options: string) =>
+        `DICTIONARY x (id UInt64) PRIMARY KEY id SOURCE(CLICKHOUSE(${options})) LAYOUT(FLAT()) LIFETIME(0)`;
+      const refused: [sql: string, reason: RegExp][] = [
+        ["VIEW x AS SELECT id FROM events", uses],
+        ["VIEW x AS SELECT id FROM events_new", /\.x uses events_new/],
+        ["MATERIALIZED VIEW x TO events AS SELECT id FROM source", uses],
         [
           "MATERIALIZED VIEW x TO source AS SELECT id FROM events",
-          /on events from .*\.x\. Drop that/,
+          /uses events.* or adopt it/,
         ],
         [
           `VIEW x AS SELECT id FROM mergeTreeIndex('${db}', concat('ev', 'ents'))`,
-          /x reads events/,
+          uses,
         ],
         [
           `VIEW x AS WITH 'events' AS t SELECT id FROM mergeTreeIndex('${db}', t)`,
-          /x reads events/,
+          uses,
         ],
         [
           `VIEW x AS SELECT 1 AS id WHERE hasColumnInTable('${db}', 'events', 'n')`,
-          /x reads events/,
+          uses,
         ],
-        [`TABLE x (id UInt32) ENGINE=Merge('${db}', '^ev')`, /x reads events/],
+        [`TABLE x (id UInt32) ENGINE=Merge('${db}', '^ev')`, uses],
+        ["TABLE x ENGINE=Alias(events)", uses],
+        [`TABLE x ENGINE=Alias('${db}', 'events')`, uses],
+        [`TABLE x AS remote('127.0.0.1', '${db}', 'events')`, uses],
+        [`TABLE x AS merge('${db}', '^events$')`, uses],
+        [`TABLE x AS view(SELECT id FROM ${db}.events)`, uses],
+        [`TABLE x AS loop('${db}', 'events')`, uses],
+        [`TABLE x AS mergeTreeIndex('${db}', 'events')`, uses],
+        [source(`TABLE 'events' DB '${db}'`), uses],
+        [source(`QUERY 'SELECT id FROM ${db}.events'`), uses],
         [
-          `DICTIONARY x (id UInt64) PRIMARY KEY id SOURCE(CLICKHOUSE(TABLE 'events' DB '${db}')) LAYOUT(FLAT()) LIFETIME(0)`,
-          /on events from .*\.x\./,
+          source(`QUERY 'SELECT id FROM merge(\\'${db}\\', \\'^events$\\')'`),
+          uses,
         ],
         [
-          `DICTIONARY x (id UInt64) PRIMARY KEY id SOURCE(CLICKHOUSE(QUERY 'SELECT id FROM ${db}.events')) LAYOUT(FLAT()) LIFETIME(0)`,
-          /on events from .*\.x\./,
+          source(
+            `TABLE 'source' DB '${db}' WHERE 'id IN (SELECT id FROM ${db}.events)'`,
+          ),
+          uses,
         ],
-      ] as const) {
-        yield* p.command("CREATE " + sql);
-        yield* p.exec(["migrate", "plan"], reason);
-        yield* p.command(
+        [
+          "WINDOW VIEW x ENGINE=Memory AS SELECT count(id) AS c FROM timed GROUP BY tumble(ts, INTERVAL '1' DAY) AS w SETTINGS allow_experimental_window_view = 1, allow_experimental_analyzer = 0",
+          unclear,
+        ],
+      ];
+      yield* p.command(
+        "CREATE TABLE timed (id UInt32, ts DateTime) ENGINE=MergeTree ORDER BY id",
+      );
+      const drop = (sql: string) =>
+        p.command(
           `DROP ${/^(DICTIONARY|TABLE)/.exec(sql)?.[0] ?? "VIEW"} x SYNC`,
         );
+      for (const [sql, reason] of refused) {
+        yield* p.command("CREATE " + sql);
+        yield* p.exec(["migrate", "plan"], reason);
+        yield* drop(sql);
+      }
+      // None of these can use the tables.
+      for (const sql of [
+        "VIEW x AS SELECT id FROM source",
+        "TABLE x (events UInt32) ENGINE=Memory",
+        "TABLE x AS numbers(3)",
+        source(`TABLE 'source' DB '${db}'`),
+        "DICTIONARY x (id UInt64) PRIMARY KEY id SOURCE(HTTP(URL 'http://127.0.0.1/events' FORMAT 'TSV')) LAYOUT(FLAT()) LIFETIME(0)",
+        "TABLE x (id UInt32) ENGINE=URL('http://127.0.0.1/events', 'TSV')",
+      ]) {
+        yield* p.command("CREATE " + sql);
+        yield* p.exec(["migrate", "plan"]);
+        yield* drop(sql);
       }
       yield* p.apply(p.url);
       expect(yield* p.ids("events")).toEqual([2]);
@@ -520,33 +716,37 @@ serverTests("EXCHANGE TABLES", (it) => {
       }),
   );
 
+  it.effect("refuses a swap of a table that a backfill has half filled", () =>
+    Effect.gen(function* () {
+      const p = yield* project(
+        "CREATE TABLE events_new (id UInt32) ENGINE=MergeTree ORDER BY id",
+      );
+      yield* p.command("TRUNCATE TABLE events_new");
+      yield* backfill(p);
+      const faulty = yield* proxy(p.url, {
+        rules: [
+          { match: /^INSERT INTO events_new/, fault: memory, once: true },
+        ],
+      });
+      yield* p.at(faulty.url)(
+        ["backfill", "run", "copy", "--ingestion-paused"],
+        /./,
+      );
+      yield* p.addMigration("swap", swap);
+      yield* p.exec(
+        ["migrate", "plan"],
+        /Backfill copy has started and is not verified, and it uses events/,
+      );
+    }),
+  );
+
   it.effect("continues a migration that waited for a backfill", () =>
     Effect.gen(function* () {
       const p = yield* project(
         "CREATE TABLE events_new (id UInt32) ENGINE=MergeTree ORDER BY id",
       );
       yield* p.command("TRUNCATE TABLE events_new");
-      yield* p.fs.makeDirectory(join(p.dir, "backfills", "copy"), {
-        recursive: true,
-      });
-      yield* p.file(
-        "backfills/copy/backfill.json",
-        JSON.stringify({
-          source: "events",
-          destination: "events_new",
-          from: 1,
-          to: 4,
-          batchSize: 2,
-        }),
-      );
-      yield* p.file(
-        "backfills/copy/backfill.sql",
-        "INSERT INTO events_new SELECT id FROM events WHERE id >= {from:UInt64} AND id < {to:UInt64}",
-      );
-      yield* p.file(
-        "backfills/copy/verify.sql",
-        "SELECT (SELECT count() FROM events_new WHERE id >= {from:UInt64} AND id < {to:UInt64}) = (SELECT count() FROM events WHERE id >= {from:UInt64} AND id < {to:UInt64}) AS ok",
-      );
+      yield* backfill(p);
       const dir = yield* p.addMigration("swap", swap + ";\n" + rename);
       const requires = JSON.stringify({ backfill: "copy" });
       yield* p.file(`migrations/${dir}/requires.json`, requires);

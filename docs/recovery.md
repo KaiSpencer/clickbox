@@ -43,7 +43,11 @@ In the blocked case, do not run `EXCHANGE TABLES` yourself until you have ruled 
 4. Run `migrate resolve` again. If it records the swap or a rejection, stop here and continue as described above.
 5. If it reports again that the tables are not swapped, check that both tables still have the UUIDs that the message prints, run the statement once and resolve the attempt again.
 
-If you cannot rule it out, leave the attempt blocked. In a project whose journal records table UUIDs, `schema diff` reports both tables as replaced if they are swapped again later.
+If you cannot rule it out, leave the attempt blocked.
+
+Two `migrate apply` processes do not both send a swap: each one looks for other attempts after it records its own, and stops if it finds one. If `migrate resolve` still reports **more than one attempt that Clickbox cannot rule out**, for example because a process was stopped before it could record that it sent nothing, it records nothing for either. Each request could still arrive and undo the other. Clickbox has no command to settle this. Keep writes paused, do not run `EXCHANGE TABLES` yourself, and compare the UUIDs of both tables with the ones in the journal before you decide which table holds which rows.
+
+In a project whose journal records table UUIDs, `schema diff` reports both tables as replaced if they are swapped again later.
 
 If the migration stops between `EXCHANGE TABLES events AND events_new` and `RENAME TABLE events_new TO events_old`, then `events` is already the rebuilt table and `events_new` holds the original rows. Do not drop `events_new`. Run `migrate plan` and `migrate apply` again, which continue with the rename. If the rename itself has an unknown outcome, resolve it first. When it never ran, run it yourself and then resolve it.
 

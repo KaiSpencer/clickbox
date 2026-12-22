@@ -424,12 +424,38 @@ const eventsFor = (events: readonly Event[], name: string) =>
     .filter((e) => e.path.startsWith(name + "/"))
     .map((e) => ({ ...e, path: e.path.slice(name.length + 1) }));
 
+// A swap must not put a table in place that a job has filled only in part. The
+// gate handles a job that a pending migration waits for.
+const checkHalfFilled = Effect.fn("Backfill.halfFilled")(function* (
+  root: string,
+  id: string | undefined,
+  pending: MigrationSteps,
+) {
+  const swaps = pending.flatMap((s) =>
+    s.kind === "exchangeTables" ? [s] : [],
+  );
+  if (!id || !swaps.length) return;
+  const awaited = new Set(pending.map((s) => s.requires));
+  for (const name of yield* unfinishedJobs(root, id)) {
+    if (awaited.has(name)) continue;
+    const { spec } = yield* readJob(root, name);
+    for (const swap of swaps)
+      for (const table of [swap.target, swap.to])
+        if (table === spec.source || table === spec.destination)
+          return yield* fault(
+            swap.path,
+            `Backfill ${name} has started and is not verified, and it uses ${table}. Finish and verify it before the swap, or delete backfills/${name} if you no longer need it.`,
+          );
+  }
+});
+
 export const gate = Effect.fn("Backfill.gate")(function* (
   root: string,
   id: string | undefined,
   steps: MigrationSteps,
   pending: MigrationSteps,
 ) {
+  yield* checkHalfFilled(root, id, pending);
   const gated = pending.filter((s) => s.requires);
   if (!gated.length) return;
   if (!id)
