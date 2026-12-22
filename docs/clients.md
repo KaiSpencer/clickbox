@@ -154,6 +154,8 @@ On ClickHouse 25.11 and later, a query that fails part way through a result reje
 
 ## Find a file's queries in the query log
 
+[`clickbox insights`](insights.md) ranks your files by what they cost in production. This section is for writing your own queries on the log.
+
 Clickbox gives every request from a SQL import its own query ID, so you can find a file's queries in `system.query_log`. There is nothing to set up in Clickbox. To search the log you need `SELECT` on `system.query_log`, and query logging must be on, which is the ClickHouse default.
 
 ```text
@@ -162,7 +164,7 @@ clickbox-3f9a1c0b7d2e4a68-7c2ee3ae-8a6e-46d8-9c6d-7919054efd3f
 
 After `clickbox-` come 16 characters of a hash of the file's text, then a random UUID. The ID contains no file name, path or parameter values. ClickHouse itself still logs the SQL text, including parameter values, as it does for any client.
 
-To search for a file, work out its hash first. Clickbox has no command for this yet.
+To search for a file, work out its hash first.
 
 ```sh
 shasum -a 256 queries/events.sql | cut -c1-16

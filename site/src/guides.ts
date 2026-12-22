@@ -116,6 +116,13 @@ export const guides = [
       "Compare ClickHouse query speed and memory between Git revisions, locally or on pull requests.",
   },
   {
+    id: "insights",
+    title: "Production costs",
+    icon: "gauge",
+    description:
+      "See which of your SQL files cost the most in production, from the ClickHouse query log.",
+  },
+  {
     id: "agents",
     title: "Coding agents",
     icon: "bot",
