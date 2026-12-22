@@ -80,6 +80,22 @@ export const readSchema = Effect.fn("Schema.read")(function* (
   }
   return result;
 });
+// CREATE TABLE IF NOT EXISTS changes nothing when the table exists. Leave such
+// statements out, so that they do not describe the table.
+export function effective(steps: MigrationSteps) {
+  const existing = new Set<string>();
+  return steps.filter((step) => {
+    if (step.kind === "create") {
+      if (existing.has(step.target)) return false;
+      existing.add(step.target);
+    }
+    if (step.kind === "dropTable") existing.delete(step.target);
+    if (step.kind === "renameTable" && existing.delete(step.target))
+      existing.add(step.to);
+    return true;
+  });
+}
+
 // Local replay writes settings that no migration declared. Remove those, and
 // keep the ones a CREATE TABLE names itself.
 export const replayed = Effect.fn("Schema.replayed")(function* (
@@ -87,7 +103,7 @@ export const replayed = Effect.fn("Schema.replayed")(function* (
   steps: MigrationSteps,
 ) {
   const declared = new Map<string, ReadonlySet<string>>();
-  for (const step of steps) {
+  for (const step of effective(steps)) {
     if (step.kind === "create")
       declared.set(step.target, yield* settingNames(step.sql));
     if (step.kind === "renameTable") {
@@ -107,7 +123,8 @@ const declaredVersions = Effect.fn("Schema.declaredVersions")(function* (
   steps: MigrationSteps,
 ) {
   const names = new Set<string>();
-  for (const step of steps) {
+  for (const step of effective(steps)) {
+    if (step.kind === "dropTable") names.delete(step.target);
     if (step.kind === "renameTable" && names.delete(step.target))
       names.add(step.to);
     if (yield* namesStateVersion(step.sql)) names.add(step.target);

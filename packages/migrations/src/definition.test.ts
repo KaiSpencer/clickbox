@@ -293,6 +293,12 @@ it.effect("compares state versions exactly where a migration names one", () =>
     ] as unknown as MigrationSteps;
     expect(yield* align(make("2, "), make(""), steps)).toEqual(make(""));
     expect(yield* align(make("2, "), make("2, "), steps)).toEqual(make("2, "));
+    // A CREATE that finds its table in place names nothing.
+    const skipped = [
+      { kind: "create", target: "t", sql: "CREATE TABLE t (id UInt32)" },
+      { ...steps[0]!, target: "t" },
+    ] as unknown as MigrationSteps;
+    expect(yield* align(make("2, "), make(""), skipped)).toEqual(make("2, "));
     // A live definition can also be the expected side.
     expect(yield* align(make(""), make("1, "), [], "second")).toEqual(make(""));
   }),

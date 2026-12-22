@@ -1,6 +1,7 @@
 import { expect, it } from "@effect/vitest";
 import { Effect, FileSystem } from "effect";
 import { platform } from "@clickbox/core/platform";
+import { classifyMigration } from "@clickbox/core/lexer";
 import { parseSql } from "@clickbox/core/parser";
 import { join } from "node:path";
 import { generate } from "../src/generate.ts";
@@ -204,6 +205,40 @@ it.live("sees a quoted setting that repeats an embedded default", () =>
       "SETTINGS (default_compression_codec)",
     );
   }).pipe(Effect.provide(platform)),
+);
+
+it.live.each(["", " SETTINGS default_compression_codec = 'LZ4'"])(
+  "a CREATE that is skipped does not describe the table with%s",
+  (settings) =>
+    Effect.gen(function* () {
+      const other = settings
+        ? ""
+        : " SETTINGS default_compression_codec = 'LZ4'";
+      const create = (guard: string, tail: string) =>
+        `CREATE TABLE ${guard}t (id UInt32) ENGINE=MergeTree ORDER BY id${tail}`;
+      const steps = (sql: readonly string[]) =>
+        Effect.forEach(sql, (sql, i) =>
+          Effect.map(classifyMigration(sql), (step) => ({
+            ...step,
+            sql,
+            path: String(i),
+            digest: "test",
+          })),
+        );
+      const first = create("", settings);
+      const skipped = create("IF NOT EXISTS ", other);
+      const expected = yield* reconstruct(yield* steps([first]));
+      expect(expected[0]!.sql.includes("default_compression_codec")).toBe(
+        settings !== "",
+      );
+      expect(yield* reconstruct(yield* steps([first, skipped]))).toEqual(
+        expected,
+      );
+      // After a drop, the same statement does create the table.
+      expect(
+        yield* reconstruct(yield* steps([first, "DROP TABLE t", skipped])),
+      ).toEqual(yield* reconstruct(yield* steps([skipped])));
+    }).pipe(Effect.provide(platform)),
 );
 
 it.live("a table rename names the other clause that changed", () =>
