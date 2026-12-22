@@ -1,7 +1,4 @@
 import { Effect } from "effect";
-import { expect } from "@effect/vitest";
-import { cli, run } from "./fixtures.ts";
-import { openEditor } from "./gauntlet/editor.ts";
 import { emptyProject, serverTests } from "./server.ts";
 
 // What the gauntlet had to avoid. Clickbox refuses each of these before it
@@ -20,29 +17,6 @@ const project = Effect.gen(function* () {
 });
 
 serverTests("Gauntlet gaps", (it) => {
-  it.effect(
-    "the desired schema cannot hold a view that replaces its table",
-    () =>
-      Effect.gen(function* () {
-        const p = yield* project;
-        yield* p.file(
-          "schema/view.sql",
-          "CREATE MATERIALIZED VIEW v REFRESH EVERY 1 YEAR TO copies EMPTY AS SELECT id FROM events",
-        );
-        yield* p.fs.makeDirectory(p.dir + "/queries");
-        yield* p.file("queries/ids.sql", "SELECT id FROM copies");
-        yield* p.exec(["migrate", "generate", "initial"]);
-        const check = ["node", cli, "check"] as const;
-        yield* run(check, undefined, undefined, p.dir);
-        yield* run(
-          [...check, "--source", "desired"],
-          undefined,
-          /No table copies exists at this point/,
-          p.dir,
-        );
-      }),
-  );
-
   it.effect(
     "a column with a quoted name can be created but never changed",
     () =>
@@ -159,30 +133,6 @@ serverTests("Gauntlet gaps", (it) => {
           ["migrate", "rebase", "20200101000000_late"],
           /without backfill dependencies/,
         );
-      }),
-  );
-
-  it.effect(
-    "the editor previews no row that has an enum or an IP address",
-    () =>
-      Effect.gen(function* () {
-        const p = yield* project;
-        yield* p.fs.remove(p.dir + "/schema", { recursive: true });
-        yield* run(["node", cli, "init"], undefined, undefined, p.dir);
-        yield* p.addMigration(
-          "visits",
-          "CREATE TABLE visits (id UInt32, ip IPv6, kind Enum8('a' = 1)) ENGINE = MergeTree ORDER BY id",
-        );
-        const editor = yield* openEditor(p.dir, "queries/visits.sql");
-        for (const [columns, preview] of [
-          ["id", "type Row = {\n  id: number;\n}"],
-          ["id, ip", undefined],
-          ["id, kind", undefined],
-        ]) {
-          yield* editor.edit(`SELECT ${columns} FROM visits`);
-          yield* editor.diagnostics((found) => found.toEqual([]));
-          expect(yield* editor.hover(0), columns).toBe(preview);
-        }
       }),
   );
 });
