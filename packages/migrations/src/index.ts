@@ -409,50 +409,71 @@ function makeMigrator(lock: Semaphore.Semaphore) {
                 path,
                 kind,
                 warning:
-                  kind === "dropView"
-                    ? "Pause ingestion before dropping the view. Inserts before replacement will be missing from the destination."
-                    : kind === "renameTable"
-                      ? "Existing references to the old name will break."
-                      : kind === "dropTable" || kind === "dropColumn"
-                        ? "Stored values will be lost."
-                        : kind === "modifyColumn"
-                          ? views.rewrites.has(path)
-                            ? "This change may rewrite stored data."
-                            : "Historical rows without stored values can read differently."
-                          : [
-                              ...(views.expiring.has(path)
-                                ? [
-                                    kind === "modifyTTL"
-                                      ? "ClickHouse applies the TTL to stored rows at once and deletes those that have expired."
-                                      : kind === "modifySetting"
-                                        ? "Changing a setting of a Memory table deletes the rows beyond its limits at once."
-                                        : "ClickHouse replaces expired values with the column's default.",
-                                  ]
-                                : []),
-                              ...(kind === "removeTTL" ||
-                              kind === "removeColumnTTL"
-                                ? [
-                                    "Nothing expires any more. What has expired stays deleted.",
-                                  ]
-                                : []),
-                              ...(kind === "addIndex"
-                                ? [
-                                    "The index covers only new and merged rows. Run MATERIALIZE INDEX to index the others.",
-                                  ]
-                                : []),
-                              ...(kind === "modifyCodec"
-                                ? ["The codec covers only new and merged rows."]
-                                : []),
-                              ...(kind === "modifyQuery"
-                                ? [
-                                    "Only rows inserted later use the new query. Existing results remain unchanged.",
-                                  ]
-                                : []),
-                              ...(kind === "dropIndex"
-                                ? ["Queries may be slower without the index."]
-                                : []),
-                              ...(older.has(path) ? [older.get(path)!] : []),
-                            ].join(" ") || undefined,
+                  kind === "dropView" && views.refreshing.has(path)
+                    ? "The view stops adding rows to its table. Existing rows remain."
+                    : kind === "dropView"
+                      ? "Pause ingestion before dropping the view. Inserts before replacement will be missing from the destination."
+                      : kind === "renameTable"
+                        ? "Existing references to the old name will break."
+                        : kind === "dropTable" || kind === "dropColumn"
+                          ? "Stored values will be lost."
+                          : kind === "modifyColumn"
+                            ? views.rewrites.has(path)
+                              ? "This change may rewrite stored data."
+                              : "Historical rows without stored values can read differently."
+                            : [
+                                ...(views.expiring.has(path)
+                                  ? [
+                                      kind === "modifyTTL"
+                                        ? "ClickHouse applies the TTL to stored rows at once and deletes those that have expired."
+                                        : kind === "modifySetting"
+                                          ? "Changing a setting of a Memory table deletes the rows beyond its limits at once."
+                                          : "ClickHouse replaces expired values with the column's default.",
+                                    ]
+                                  : []),
+                                ...(kind === "removeTTL" ||
+                                kind === "removeColumnTTL"
+                                  ? [
+                                      "Nothing expires any more. What has expired stays deleted.",
+                                    ]
+                                  : []),
+                                ...(kind === "addIndex"
+                                  ? [
+                                      "The index covers only new and merged rows. Run MATERIALIZE INDEX to index the others.",
+                                    ]
+                                  : []),
+                                ...(kind === "modifyCodec"
+                                  ? [
+                                      "The codec covers only new and merged rows.",
+                                    ]
+                                  : []),
+                                ...(views.refreshing.get(path)
+                                  ? [
+                                      "ClickHouse runs this query as soon as it creates the view, and adds the rows to its table. Write EMPTY before AS to wait for the schedule.",
+                                    ]
+                                  : []),
+                                ...(kind === "modifyRefresh"
+                                  ? [
+                                      "The view follows the new schedule from now on. Existing rows remain unchanged.",
+                                    ]
+                                  : []),
+                                ...(kind === "modifyQuery" &&
+                                views.refreshing.has(path)
+                                  ? [
+                                      "The next refresh uses the new query. Existing rows remain unchanged.",
+                                    ]
+                                  : []),
+                                ...(kind === "modifyQuery" &&
+                                !views.refreshing.has(path)
+                                  ? [
+                                      "Only rows inserted later use the new query. Existing results remain unchanged.",
+                                    ]
+                                  : []),
+                                ...(kind === "dropIndex"
+                                  ? ["Queries may be slower without the index."]
+                                  : []),
+                                ...(older.has(path) ? [older.get(path)!] : []),
+                              ].join(" ") || undefined,
                 target,
                 sql,
                 state:
@@ -466,7 +487,7 @@ function makeMigrator(lock: Semaphore.Semaphore) {
                     ? true
                     : undefined,
                 backfill:
-                  view && i >= applied
+                  view && !view.refresh && i >= applied
                     ? {
                         source: view.source,
                         destination: view.destination,

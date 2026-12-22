@@ -14,6 +14,7 @@ import {
   sameViewQuery,
   settingNames,
   viewParts,
+  withoutCreator,
   withoutInjected,
   type Rendering,
 } from "./definition.ts";
@@ -107,6 +108,7 @@ export const replayed = Effect.fn("Schema.replayed")(function* (
   steps: MigrationSteps,
 ) {
   const declared = new Map<string, ReadonlySet<string>>();
+  const anonymous = yield* anonymousViews(steps);
   for (const step of effective(steps)) {
     if (step.kind === "create")
       declared.set(step.target, yield* settingNames(step.sql));
@@ -123,10 +125,23 @@ export const replayed = Effect.fn("Schema.replayed")(function* (
     }
   }
   return yield* Effect.forEach(snapshot, (t) =>
-    withoutInjected(t.sql, declared.get(t.name)).pipe(
-      Effect.map((sql) => ({ ...t, sql })),
-    ),
+    (anonymous.has(t.name)
+      ? withoutCreator(t.sql)
+      : withoutInjected(t.sql, declared.get(t.name))
+    ).pipe(Effect.map((sql) => ({ ...t, sql }))),
   );
+});
+// The views with REFRESH that leave it to ClickHouse which user runs them.
+const anonymousViews = Effect.fn("Schema.anonymousViews")(function* (
+  steps: MigrationSteps,
+) {
+  const names = new Set<string>();
+  for (const step of steps)
+    if (step.kind === "view")
+      if (step.refresh && !(yield* viewParts(step.sql))?.security)
+        names.add(step.target);
+      else names.delete(step.target);
+  return names;
 });
 
 // Follows the columns of each table. ADD COLUMN IF NOT EXISTS changes nothing
@@ -189,8 +204,12 @@ export const align = Effect.fn("Schema.align")(function* (
   replayed: Rendering["replayed"] = "first",
 ) {
   const declared = yield* declaredVersions(steps);
-  return yield* Effect.forEach(actual, (table) =>
+  const anonymous = yield* anonymousViews(steps);
+  return yield* Effect.forEach(actual, (found) =>
     Effect.gen(function* () {
+      const table = anonymous.has(found.name)
+        ? { ...found, sql: yield* withoutCreator(found.sql) }
+        : found;
       const rendering: Rendering = {
         replayed,
         versions: declared.has(table.name) ? "declared" : "inferred",

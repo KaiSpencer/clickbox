@@ -49,6 +49,9 @@ export const checkViewWrites = Effect.fn("Schema.checkViewWrites")(function* (
     if (!view) continue;
     const broken = edges.get(step.path)?.broken;
     if (broken) return yield* fault(step.path, broken);
+    const fails = step.refresh
+      ? "Every refresh would fail."
+      : "Every insert into the source table would fail.";
     const describe = (source: string) =>
       db
         .rows("DESCRIBE TABLE " + source)
@@ -67,7 +70,7 @@ export const checkViewWrites = Effect.fn("Schema.checkViewWrites")(function* (
         error instanceof DatabaseError
           ? fault(
               step.path,
-              `ClickHouse cannot run the query of view ${name}: ${replayReason(error)}. Every insert into the source table would fail.`,
+              `ClickHouse cannot run the query of view ${name}: ${replayReason(error)}. ${fails}`,
             )
           : error,
       ),
@@ -92,7 +95,7 @@ export const checkViewWrites = Effect.fn("Schema.checkViewWrites")(function* (
     if (!(yield* writes(outputs, `null(${quoteString(same.join(", "))})`))) {
       unwritable ??= fault(
         step.path,
-        `View ${name} writes to ${step.destination}, which cannot take new rows. Another view that reads from it fails, or the views lead back to their own source table. Every insert into the source table would fail.`,
+        `View ${name} writes to ${step.destination}, which cannot take new rows. Another view that reads from it fails, or the views lead back to their own source table. ${fails}`,
       );
       continue;
     }
@@ -100,11 +103,11 @@ export const checkViewWrites = Effect.fn("Schema.checkViewWrites")(function* (
       if (!(yield* writes([output])))
         return yield* fault(
           step.path,
-          `View ${name} returns ${output.name} as ${output.type}, which ClickHouse cannot convert to ${stored.get(output.name)} in ${step.destination}. Every insert into the source table would fail.`,
+          `View ${name} returns ${output.name} as ${output.type}, which ClickHouse cannot convert to ${stored.get(output.name)} in ${step.destination}. ${fails}`,
         );
     return yield* fault(
       step.path,
-      `ClickHouse cannot write what view ${name} returns to ${step.destination}. Every insert into the source table would fail.`,
+      `ClickHouse cannot write what view ${name} returns to ${step.destination}. ${fails}`,
     );
   }
   if (unwritable) return yield* unwritable;

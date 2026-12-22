@@ -55,10 +55,19 @@ export const classifyMigration = Effect.fn("SQL.classifyMigration")(function* (
   // which are in parentheses.
   const addsColumn =
     words[0] === "ALTER" && words[3] === "ADD" && words[4] === "COLUMN";
+  // Validation reviews the settings of a schedule by name.
+  const changesRefresh =
+    words[0] === "ALTER" &&
+    words[1] === "TABLE" &&
+    words[3] === "MODIFY" &&
+    words[4] === "REFRESH";
   if (
     words[0] !== "CREATE" &&
     words.some(
-      (word, i) => word === "SETTINGS" && !(addsColumn && names[i + 1] === "("),
+      (word, i) =>
+        word === "SETTINGS" &&
+        !(addsColumn && names[i + 1] === "(") &&
+        !changesRefresh,
     )
   )
     return yield* Effect.fail(refusedSettings(words, names));
@@ -97,6 +106,8 @@ export const classifyMigration = Effect.fn("SQL.classifyMigration")(function* (
     tokens.length > 5
   )
     return { kind: "modifyQuery", target: names[2]! } as const;
+  if (changesRefresh && validName(2) && tokens.length > 5)
+    return { kind: "modifyRefresh", target: names[2]! } as const;
   if (words[0] === "ALTER" && words[1] === "TABLE" && words[4] === "TTL") {
     const target = names[2]!;
     if (words[3] === "MODIFY") return { kind: "modifyTTL", target } as const;
@@ -218,11 +229,17 @@ export const classifyMigration = Effect.fn("SQL.classifyMigration")(function* (
     words[2] === "VIEW"
   ) {
     const name = words.slice(3, 6).join(" ") === "IF NOT EXISTS" ? 6 : 3;
-    if (words[name + 1] === "TO")
+    const refresh = words[name + 1] === "REFRESH";
+    // A query can also contain TO, in WITH FILL.
+    const to = refresh
+      ? words.slice(0, words.indexOf("AS")).indexOf("TO")
+      : name + 1;
+    if (words[to] === "TO")
       return {
         kind: "view",
         target: names[name] ?? "",
-        destination: names[name + 2] ?? "",
+        destination: names[to + 1] ?? "",
+        ...(refresh ? { refresh } : {}),
       } as const;
   }
   return yield* Effect.fail(refusedStatement(words, names));
@@ -272,7 +289,8 @@ function refusedStatement(words: readonly string[], names: readonly string[]) {
     const next = words[3] === "IF" ? 7 : 4;
     if (names[next] === ".")
       return "Database qualifiers are not supported on CREATE MATERIALIZED VIEW";
-    if (words[next] === "REFRESH") return "REFRESH is not supported on a view";
+    if (words[next] === "REFRESH")
+      return "A view with REFRESH needs an explicit TO table after its schedule";
     return "CREATE MATERIALIZED VIEW needs an explicit TO table straight after its name";
   }
   if (verb === "CREATE" && object === "OR")

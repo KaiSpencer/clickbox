@@ -21,7 +21,7 @@ import {
   storageOf,
   tableTTL,
 } from "./facts.ts";
-import { readSettings, viewParts } from "./definition.ts";
+import { emptyView, readSettings, viewParts } from "./definition.ts";
 import { changedClauses } from "./rejection.ts";
 import type { Snapshot } from "./catalog.ts";
 
@@ -132,7 +132,24 @@ export const changes = Effect.fn("Schema.changes")(function* (
     if (!identifier.test(name))
       return yield* fault(name, "Unsupported identifier.");
     if (previous.engine === "MaterializedView") {
-      if (next && !options.preserve)
+      const [from, to] = next
+        ? [yield* viewParts(previous.sql), yield* viewParts(next.sql)]
+        : [];
+      const sameHead =
+        !!from && !!to && from.head.join(" ") === to.head.join(" ");
+      const reschedules =
+        !!from?.refresh && !!to?.refresh && from.schedule !== to.schedule;
+      const requeries = from?.select !== to?.select;
+      const inPlace =
+        sameHead &&
+        options.views !== "replace" &&
+        !from.refresh === !to.refresh &&
+        // MODIFY QUERY infers the columns. If only they differ, one side
+        // declares them, and that is a change to the view itself.
+        (requeries ||
+          (reschedules &&
+            JSON.stringify(from.columns) === JSON.stringify(to.columns)));
+      if (next && !options.preserve && !(inPlace && !requeries))
         return yield* fault(
           name,
           "View transformation changed. Review historical results and use --preserve-history or create a side-by-side view.",
@@ -143,36 +160,34 @@ export const changes = Effect.fn("Schema.changes")(function* (
           name,
           "Refusing automatic view deletion. Specify --drop-view name explicitly.",
         );
-      const [from, to] =
-        next && options.views !== "replace"
-          ? [yield* viewParts(previous.sql), yield* viewParts(next.sql)]
-          : [];
-      // MODIFY QUERY infers the columns. If only they differ, one side declares
-      // them, and that is a change to the view itself.
-      if (
-        from &&
-        to &&
-        from.head.join(" ") === to.head.join(" ") &&
-        from.select !== to.select
-      ) {
+      if (inPlace) {
+        if (reschedules) {
+          edits.push("ALTER TABLE " + name + " MODIFY " + to.refresh + ";");
+          warnings.push(name + ": the view follows the new schedule.");
+        }
+        requeried.add(name);
+        if (!requeries) continue;
         const query = quoteNames(
           Buffer.from(to.select),
           yield* editorTokens(to.select),
         );
         queries.push("ALTER TABLE " + name + " MODIFY QUERY " + query + ";");
-        requeried.add(name);
         warnings.push(
           name +
-            ": only rows inserted later use the new query. Existing results remain unchanged.",
+            (to.refresh
+              ? ": the next refresh uses the new query. Existing results remain unchanged."
+              : ": only rows inserted later use the new query. Existing results remain unchanged."),
         );
         continue;
       }
       drops.push("DROP VIEW " + name + ";");
       risks.push(
         name +
-          (next
-            ? ": view replacement requires paused ingestion. Existing results remain unchanged."
-            : ": new source rows will no longer reach the destination. Existing results remain unchanged."),
+          (from?.refresh && next
+            ? ": the view is dropped and created again. Existing results remain unchanged."
+            : next
+              ? ": view replacement requires paused ingestion. Existing results remain unchanged."
+              : ": new source rows will no longer reach the destination. Existing results remain unchanged."),
       );
       continue;
     }
@@ -673,7 +688,14 @@ export const changes = Effect.fn("Schema.changes")(function* (
   for (const t of after) {
     const previous = before.find((o) => o.name === t.name);
     if (t.engine === "MaterializedView" && previous?.sql !== t.sql) {
-      if (!requeried.has(t.name)) views.push(t.sql);
+      if (requeried.has(t.name)) continue;
+      const sql = yield* emptyView(t.sql);
+      if (sql !== t.sql)
+        warnings.push(
+          t.name +
+            ": the view first adds rows at its next scheduled time. Remove EMPTY to also run it at once.",
+        );
+      views.push(sql);
     } else if (!previous && !destinations.has(t.name)) edits.push(t.sql);
   }
   if (renames.size || deletions.size || retired.size)

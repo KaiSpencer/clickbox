@@ -1,6 +1,7 @@
 import { expect, it } from "@effect/vitest";
 import { classifyMigration } from "@clickbox/core/lexer";
 import { Effect } from "effect";
+import { classify } from "../src/model.ts";
 import type { MigrationSteps } from "../src/source.ts";
 import { validateDeployment, validateReplay } from "../src/validate.ts";
 
@@ -786,6 +787,122 @@ it.effect.each<readonly [readonly string[], string | undefined]>([
   }),
 );
 
+const hourly = (rest: string) =>
+  "CREATE MATERIALIZED VIEW r REFRESH EVERY 1 HOUR " + rest;
+const append = hourly("APPEND TO t EMPTY AS SELECT id, n FROM e");
+it.effect.each<readonly [readonly string[], string | undefined]>([
+  [[append], undefined],
+  [[hourly("APPEND TO t AS SELECT id, n FROM e FINAL")], undefined],
+  // It reads the stored table, so these are there.
+  [[hourly("APPEND TO t AS SELECT id, n FROM e PREWHERE n > 1")], undefined],
+  [[hourly("APPEND TO t AS SELECT id, e._part_offset AS n FROM e")], undefined],
+  [[hourly("APPEND TO t AS SELECT max(id) AS id, 1 AS n FROM t")], undefined],
+  [
+    [hourly("SETTINGS refresh_retries = 3 APPEND TO t AS SELECT id FROM e")],
+    undefined,
+  ],
+  [[hourly("TO t AS SELECT id FROM e")], "REFRESH without APPEND"],
+  [
+    [hourly("SETTINGS all_replicas = 1 APPEND TO t AS SELECT id FROM e")],
+    "REFRESH SETTINGS (all_replicas)",
+  ],
+  [
+    [hourly("DEPENDS ON db.a APPEND TO t AS SELECT id FROM e")],
+    "database qualifier (db)",
+  ],
+  [
+    [
+      "CREATE MATERIALIZED VIEW r REFRESH AFTER 1 HOUR DEPENDS ON a APPEND TO t AS SELECT id FROM e",
+    ],
+    "DEPENDS ON with REFRESH AFTER",
+  ],
+  [[hourly("APPEND TO t AS SELECT 1 AS id")], "SELECT without a source table"],
+  [[hourly("APPEND TO t AS SELECT id FROM url('x')")], "table function (url)"],
+  [[append, "ALTER TABLE e DROP COLUMN n"], "Dependent materialized view r"],
+  [[append, "DROP TABLE t"], "Dependent materialized view r"],
+  [[append, "RENAME TABLE e TO f"], "Dependent materialized view r"],
+  [
+    [
+      append,
+      "ALTER TABLE r MODIFY QUERY SELECT id FROM e FINAL",
+      "ALTER TABLE e DROP COLUMN n",
+    ],
+    undefined,
+  ],
+  [
+    [
+      append,
+      "ALTER TABLE r MODIFY REFRESH EVERY 1 DAY SETTINGS refresh_retries = 1 APPEND",
+      // The query is still the same.
+      "ALTER TABLE e DROP COLUMN n",
+    ],
+    "Dependent materialized view r",
+  ],
+  [
+    [append, "ALTER TABLE r MODIFY REFRESH EVERY 1 DAY"],
+    "REFRESH without APPEND",
+  ],
+  [
+    [
+      append,
+      "ALTER TABLE r MODIFY REFRESH EVERY 1 DAY APPEND, MODIFY COMMENT 'x'",
+    ],
+    "several ALTER actions in one statement",
+  ],
+  [
+    [append, "DROP VIEW r", "ALTER TABLE r MODIFY REFRESH EVERY 1 DAY APPEND"],
+    "No view r with REFRESH exists at this point.",
+  ],
+  [
+    [
+      "CREATE MATERIALIZED VIEW r TO t AS SELECT id, n FROM e",
+      "ALTER TABLE r MODIFY REFRESH EVERY 1 DAY APPEND",
+    ],
+    "No view r with REFRESH exists at this point.",
+  ],
+])("reviews a view that refreshes in %j", ([changes, reason]) =>
+  Effect.gen(function* () {
+    const checked = Effect.flatMap(
+      steps([
+        "CREATE TABLE e (id UInt32, n UInt32) ENGINE=MergeTree ORDER BY id",
+        "CREATE TABLE t (id UInt32, n UInt32) ENGINE=MergeTree ORDER BY id",
+        ...changes,
+      ]),
+      validateReplay,
+    );
+    if (!reason) return void (yield* checked);
+    expect(String(yield* Effect.flip(checked))).toContain(reason);
+  }),
+);
+
+it.effect("a view that refreshes at once needs approval", () =>
+  Effect.gen(function* () {
+    const all = yield* steps([
+      "CREATE TABLE e (id UInt32, n UInt32) ENGINE=MergeTree ORDER BY id",
+      "CREATE TABLE t (id UInt32, n UInt32) ENGINE=MergeTree ORDER BY id",
+      append,
+      append.replace("VIEW r", "VIEW now").replace(" EMPTY", ""),
+      "ALTER TABLE now MODIFY QUERY SELECT id FROM e",
+      "DROP VIEW now",
+    ]);
+    const reviewed = yield* validateReplay(all);
+    expect([...reviewed.refreshing.values()]).toEqual([
+      false,
+      true,
+      false,
+      false,
+    ]);
+    expect(all.map((s) => classify(s, reviewed).approval)).toEqual([
+      false,
+      false,
+      false,
+      true,
+      true,
+      true,
+    ]);
+  }),
+);
+
 // Whether each statement sets a TTL that needs approval. Undefined: no TTL.
 it.effect.each<readonly [readonly string[], boolean | undefined]>([
   [["ALTER TABLE t ADD COLUMN x UInt8 DEFAULT after TTL d"], true],
@@ -1395,16 +1512,12 @@ it.effect.each<readonly [string, string]>([
   ],
   ["CREATE VIEW v AS SELECT 1", "CREATE VIEW is not supported. " + expected],
   [
-    "CREATE MATERIALIZED VIEW IF NOT EXISTS v REFRESH EVERY 1 HOUR TO t AS SELECT x FROM s",
-    "REFRESH is not supported on a view",
+    "CREATE MATERIALIZED VIEW IF NOT EXISTS v REFRESH EVERY 1 HOUR ENGINE=Memory AS SELECT x FROM s ORDER BY x WITH FILL FROM 1 TO 5",
+    "A view with REFRESH needs an explicit TO table after its schedule",
   ],
   [
     "CREATE MATERIALIZED VIEW IF NOT EXISTS db.v TO t AS SELECT x FROM s",
     "Database qualifiers are not supported on CREATE MATERIALIZED VIEW",
-  ],
-  [
-    "CREATE MATERIALIZED VIEW v REFRESH EVERY 1 HOUR TO t AS SELECT x FROM s",
-    "REFRESH is not supported on a view",
   ],
   [
     "CREATE MATERIALIZED VIEW v ENGINE=Memory AS SELECT x FROM s",

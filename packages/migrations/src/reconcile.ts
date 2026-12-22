@@ -213,7 +213,7 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
       source,
       source.filter(
         (s) =>
-          (s.kind === "view" || s.kind === "modifyQuery") &&
+          /^(view|modifyQuery|modifyRefresh)$/.test(s.kind) &&
           desired.find((t) => t.name === s.target)?.sql !==
             actual.find((t) => t.name === s.target)?.sql,
       ),

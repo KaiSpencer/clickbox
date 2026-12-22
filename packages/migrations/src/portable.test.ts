@@ -51,6 +51,13 @@ it.effect.each([
     "SummingMergeTree",
   ],
   [
+    "scheduled view and no",
+    "CREATE MATERIALIZED VIEW default.v REFRESH EVERY 1 DAY DEPENDS ON default.a, other.b, default.c SETTINGS refresh_retries = 3 APPEND TO default.t (`id` UInt32) AS SELECT s.id FROM default.s INNER JOIN default.r AS depends ON default.id = s.id",
+    "MaterializedView",
+    "CREATE MATERIALIZED VIEW v REFRESH EVERY 1 DAY DEPENDS ON a, other.b, c SETTINGS refresh_retries = 3 APPEND TO t (`id` UInt32) AS SELECT s.id FROM s INNER JOIN r AS depends ON default.id = s.id;",
+    "MaterializedView",
+  ],
+  [
     "a backtick-quoted database",
     `CREATE TABLE \`my-db\`.events (\`id\` UInt32) ENGINE = SharedMergeTree(${keeper})${tail}`,
     "SharedMergeTree",

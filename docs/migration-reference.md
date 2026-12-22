@@ -7,9 +7,9 @@ The SQL that migrations accept, how Clickbox behaves on ClickHouse Cloud, and wh
 Hand-written and generated migrations follow the same admission rules. Both the offline check and deployment validate the whole migration before running anything. A refusal names the clauses that are not supported and the columns that use them, for example `Not supported: SETTINGS (storage_policy), TTL TO VOLUME (cold)`.
 
 - **New tables.** `CREATE TABLE` with a column list, on `MergeTree`, `ReplacingMergeTree`, `SummingMergeTree`, `AggregatingMergeTree`, `CollapsingMergeTree`, `VersionedCollapsingMergeTree` or `Memory`. See [table clauses](#table-clauses).
-- **Changes to existing tables.** Column additions, drops and renames, index additions and drops, TTL, setting, codec and comment changes, new queries for materialized views, literal defaults and integer widening. A literal default can also replace a default that is an expression, or the default can be removed. An added column can use everything that a column in a new table can, except `COLLATE` and `PRIMARY KEY`. See [added columns](#added-columns), [indexes](#indexes), [TTLs](#ttls), [settings](#settings), [codecs and comments](#codecs-and-comments) and [view queries](#changing-a-view). A changed default must be a quoted string for `String`, or an in-range decimal integer for the signed and unsigned 8, 16, 32 and 64-bit types. Clickbox cannot yet change the expression of a computed column, or the projections and constraints of an existing table. `migrate generate` names the clause it cannot change.
+- **Changes to existing tables.** Column additions, drops and renames, index additions and drops, TTL, setting, codec and comment changes, new queries and schedules for materialized views, literal defaults and integer widening. A literal default can also replace a default that is an expression, or the default can be removed. An added column can use everything that a column in a new table can, except `COLLATE` and `PRIMARY KEY`. See [added columns](#added-columns), [indexes](#indexes), [TTLs](#ttls), [settings](#settings), [codecs and comments](#codecs-and-comments) [view queries](#changing-a-view) and [schedules](#views-with-a-schedule). A changed default must be a quoted string for `String`, or an in-range decimal integer for the signed and unsigned 8, 16, 32 and 64-bit types. Clickbox cannot yet change the expression of a computed column, or the projections and constraints of an existing table. `migrate generate` names the clause it cannot change.
 - **Integer widening.** Same signedness only, on ordinary non-key MergeTree columns. Keep the default unchanged while widening and change it separately. Use a replacement column and a verified backfill for other conversions.
-- **Views.** Incremental materialized views with an explicit `TO` destination. See [view queries](#view-queries). Adoption keeps `DEFINER` and `SQL SECURITY` exactly as rendered. Review the saved identity and its privileges on each target. Deployment checks named accounts in `system.users` before sending DDL. A hand-written `CURRENT_USER` binds to the deploying account.
+- **Views.** Incremental materialized views, and views with `REFRESH … APPEND`, both with an explicit `TO` destination. See [view queries](#view-queries) and [views with a schedule](#views-with-a-schedule). Adoption keeps `DEFINER` and `SQL SECURITY` exactly as rendered. Review the saved identity and its privileges on each target. Deployment checks named accounts in `system.users` before sending DDL. A hand-written `CURRENT_USER` binds to the deploying account.
 - **Data.** `INSERT … VALUES` with literal rows, for seed data.
 - **Replication.** Offline replay adapts supported `ReplicatedMergeTree` and `ReplicatedReplacingMergeTree` definitions for chDB, which tests the logical SQL only. Deployment rejects replicated engines and distributed DDL. [ClickHouse Cloud](#clickhouse-cloud) is supported because it manages replication for you.
 
@@ -113,7 +113,7 @@ The query of a materialized view can use expressions, aggregate and window funct
 
 Clickbox refuses:
 
-- `REFRESH`, `POPULATE`, and views without a `TO` table
+- `REFRESH` without `APPEND`, `POPULATE`, and views without a `TO` table
 - `UNION` as the outermost query
 - `INTERSECT`, `EXCEPT`, `FINAL`, `SAMPLE` and `PREWHERE` in the outermost query, or in a subquery or `WITH` that the view reads first. ClickHouse refuses these, and accepts them elsewhere, such as after `IN`
 - `FINAL`, `SAMPLE`, `PREWHERE` and virtual columns such as `_part` anywhere the view reads its source table again. There the view sees the inserted rows, not the stored table, so ClickHouse can create the view and then refuse every insert. To read a virtual column of another table, write the table name before it, as in `lookup._part`
@@ -145,6 +145,29 @@ Only rows inserted later use the new query. Rows already in the `TO` table keep 
 `migrate generate` writes this statement when the query of a view changed, and needs `--preserve-history`. ClickHouse takes the columns of the view from the new query. If the `TO` table, comment or `SQL SECURITY` also changed, or if you declare columns that ClickHouse would not take from the query, Clickbox drops the view and creates it again, which also needs `--allow-destructive`. It does the same if a view could not keep working between two of the statements, for example because two views swap their source tables. Rows inserted between the two statements do not reach the view, so pause writes first.
 
 Every column that the query returns must exist in the `TO` table. ClickHouse checks this for a new view, but not for `MODIFY QUERY`: it then drops the values of a misspelled column on every insert, without an error. Clickbox refuses such a query. It also refuses one that leaves the view unable to write, even if a later statement in the migration would fix that. `migrate plan` and `migrate apply` also stop if an unmanaged view on the server would lead the view back to its own source table.
+
+### Views with a schedule
+
+A view with `REFRESH … APPEND TO` runs its whole query on a schedule and adds the rows to its `TO` table:
+
+```sql
+CREATE MATERIALIZED VIEW daily_totals
+REFRESH EVERY 1 DAY OFFSET 2 HOUR
+APPEND TO totals EMPTY AS
+SELECT today() AS day, count() AS events FROM events;
+```
+
+**`EMPTY`.** Without it, ClickHouse runs the query as soon as it creates the view. `migrate plan` warns about this and `migrate apply` needs `--confirm`. With it, the view first runs at its next scheduled time. ClickHouse does not record `EMPTY`, so `migrate generate` always writes it. Remove it from the migration if the view should also run at once.
+
+**Schedule.** `EVERY`, `AFTER`, `OFFSET`, `RANDOMIZE FOR` and `DEPENDS ON` are supported, and the settings `refresh_retries`, `refresh_retry_initial_backoff_ms` and `refresh_retry_max_backoff_ms`. `DEPENDS ON` needs `REFRESH EVERY`. ClickHouse accepts the name of a view that does not exist and then never refreshes, so every view after `DEPENDS ON` must have `REFRESH` and be managed by your migrations.
+
+**Query.** The rules for [view queries](#view-queries) apply, except those about inserted rows: the query reads the stored tables, so it can use `FINAL`, `SAMPLE`, `PREWHERE` and virtual columns, and it can read its own `TO` table. Clickbox checks that ClickHouse can convert the result to the types of the `TO` table. It does not check whether later refreshes succeed. Look at `system.view_refreshes` for that.
+
+**Changes.** `ALTER TABLE v MODIFY REFRESH … APPEND` and `ALTER TABLE v MODIFY QUERY …` change the view in place, and `migrate generate` writes them. Neither runs the query at once, and rows that are already stored stay as they are. Write the whole schedule, because `MODIFY REFRESH` also removes the settings and dependencies that you leave out. `migrate apply` needs `--confirm` for both.
+
+**User.** ClickHouse records the user who creates the view as its `DEFINER` and runs the query as that user. Unless your migration names a `DEFINER`, Clickbox does not compare it, so another deploying user is not reported as drift.
+
+A view with `REFRESH` but without `APPEND` replaces the contents of its table each time, and gives that table a new identity. Clickbox does not support this yet.
 
 ### Older servers
 

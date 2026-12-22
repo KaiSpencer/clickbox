@@ -1004,6 +1004,51 @@ it.live("removes a view only when it is named and approved", () =>
   }).pipe(Effect.provide(platform)),
 );
 
+it.live("generates changes to a view that refreshes", () =>
+  Effect.gen(function* () {
+    const { fs, root, file } = yield* fixture;
+    const write = (view: string) =>
+      fs.writeFileString(
+        file,
+        "CREATE TABLE s (id UInt32, x UInt32) ENGINE=ReplacingMergeTree ORDER BY id; CREATE TABLE t (id UInt32) ENGINE=MergeTree ORDER BY id; CREATE MATERIALIZED VIEW v " +
+          view,
+      );
+    const change = (options = {}) => generate(root, "change", options);
+    yield* write("REFRESH EVERY 24 HOUR APPEND TO t AS SELECT id FROM s");
+    const created = yield* change();
+    // The definition cannot say EMPTY, so the migration does.
+    expect(created.sql.at(-1)).toBe(
+      "CREATE MATERIALIZED VIEW v REFRESH EVERY 1 DAY APPEND TO t (`id` UInt32) EMPTY AS SELECT id FROM s;",
+    );
+    expect(created.risks.join()).toContain("Remove EMPTY to also run it");
+    yield* write("REFRESH EVERY 1 DAY APPEND TO t EMPTY AS SELECT id FROM s");
+    expect((yield* change()).path).toBeNull();
+    yield* write(
+      "REFRESH EVERY 2 HOUR SETTINGS refresh_retries = 5 APPEND TO t AS SELECT id FROM s",
+    );
+    expect((yield* change()).sql).toEqual([
+      "ALTER TABLE v MODIFY REFRESH EVERY 2 HOUR SETTINGS refresh_retries = 5 APPEND;",
+    ]);
+    yield* write(
+      "REFRESH AFTER 1 HOUR APPEND TO t AS SELECT id FROM s FINAL WHERE x > 1",
+    );
+    expect(String(yield* Effect.flip(change()))).toContain(
+      "v: View transformation changed.",
+    );
+    expect((yield* change({ preserve: true })).sql).toEqual([
+      "ALTER TABLE v MODIFY REFRESH AFTER 1 HOUR APPEND;",
+      "ALTER TABLE v MODIFY QUERY SELECT id FROM s FINAL WHERE x > 1;",
+    ]);
+    // It becomes another kind of view.
+    yield* write("TO t AS SELECT id FROM s WHERE x > 1");
+    expect((yield* change({ preserve: true, destructive: true })).sql).toEqual([
+      "DROP VIEW v;",
+      "CREATE MATERIALIZED VIEW v TO t (`id` UInt32) AS SELECT id FROM s WHERE x > 1;",
+    ]);
+    expect((yield* change()).path).toBeNull();
+  }).pipe(Effect.provide(platform)),
+);
+
 // [old query, new query, new tables, generated statements]
 const viewTables = (s: string, t: string) =>
   `CREATE TABLE s (id UInt32${s}) ENGINE=MergeTree ORDER BY id; CREATE TABLE t (id UInt32, n UInt64${t}) ENGINE=SummingMergeTree ORDER BY id;`;

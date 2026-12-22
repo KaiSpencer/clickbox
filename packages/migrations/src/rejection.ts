@@ -72,6 +72,7 @@ export function alterClauses(ast: unknown) {
     for (const name of Array.isArray(default_settings) ? default_settings : [])
       found.add("SETTING = DEFAULT instead of RESET SETTING", text(name));
     if (query_parameters) found.add("SETTING param_*");
+    if (command.refresh) refreshClauses(found, command.refresh);
     const column = node(command.col_decl);
     if (!column.type) continue;
     if (command.command_type === "MODIFY_COLUMN") {
@@ -342,9 +343,29 @@ const viewNodes = new Set([
   "Function",
 ]);
 
+const refreshSettings =
+  /^refresh_(retries|retry_initial_backoff_ms|retry_max_backoff_ms)$/;
+function refreshClauses(found: Clauses, strategy: unknown) {
+  const refresh = node(strategy);
+  // Each refresh would give the TO table new contents and another identity.
+  if (!refresh.append) found.add("REFRESH without APPEND");
+  const { changes } = node(refresh.settings);
+  for (const change of Array.isArray(changes) ? changes.map(node) : [])
+    if (!refreshSettings.test(text(change.name)))
+      found.add("REFRESH SETTINGS", text(change.name));
+  const views = children(refresh.dependencies);
+  // Older servers refuse it.
+  if (views.length && refresh.schedule_kind === "AFTER")
+    found.add("DEPENDS ON with REFRESH AFTER");
+  for (const { name_parts } of views)
+    if (Array.isArray(name_parts) && name_parts.length > 1)
+      found.add("database qualifier", text(name_parts[0]));
+}
+
 export function viewClauses(ast: unknown, local: (name: string) => boolean) {
   const found = new Clauses();
-  const query = node(ast);
+  const { refresh_strategy: refresh, ...query } = node(ast);
+  if (refresh) refreshClauses(found, refresh);
   if (query.database) found.add("database qualifier", text(query.database));
   if (query.is_populate) found.add("POPULATE");
   const security = node(query.sql_security);
@@ -364,6 +385,10 @@ export function viewClauses(ast: unknown, local: (name: string) => boolean) {
   }
   const selects = children(node(query.select).list_of_selects);
   const clauses = new Set(sourceClauses(query.select));
+  // A refresh reads the stored table.
+  if (refresh)
+    for (const clause of ["FINAL", "SAMPLE", "PREWHERE"])
+      clauses.delete(clause);
   if (selects.length > 1 && !clauses.has("INTERSECT") && !clauses.has("EXCEPT"))
     found.add("UNION");
   for (const clause of clauses) found.add(clause);
@@ -399,7 +424,7 @@ export function viewClauses(ast: unknown, local: (name: string) => boolean) {
     if (current.recursive_with) found.add("WITH RECURSIVE");
     for (const child of Object.values(value)) walk(child);
   };
-  walk(ast);
+  walk(query);
   // default.s.id can name a column of s in a database, or a field of column s
   // in a table called default. ClickHouse decides by its current database, so
   // refuse both.

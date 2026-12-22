@@ -3,6 +3,7 @@ import { parseSql } from "@clickbox/core/parser";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { InvalidMigration } from "./changes.ts";
+import { emptyView } from "./definition.ts";
 import type { MigrationSteps } from "./source.ts";
 
 const replicated = Schema.is(
@@ -27,6 +28,10 @@ export const adaptLocal = Effect.fn("Replay.adapt")(function* (
   const adaptations: string[] = [];
   const local: MigrationSteps = [];
   for (const step of steps) {
+    if (step.kind === "view" && step.refresh) {
+      local.push({ ...step, sql: yield* emptyView(step.sql) });
+      continue;
+    }
     if (
       step.kind !== "create" ||
       !/Replicated(?:Replacing)?MergeTree/.test(step.sql)

@@ -315,25 +315,35 @@ export const sameDefinition = Effect.fn("Definition.same")(function* (
   );
 });
 
-// CREATE MATERIALIZED VIEW [IF NOT EXISTS] name TO target (columns) … AS SELECT …
+// CREATE MATERIALIZED VIEW [IF NOT EXISTS] name [REFRESH …] TO target (columns) …
+// AS SELECT …
 export const viewParts = Effect.fn("Definition.viewParts")(function* (
   sql: string,
 ) {
   const tokens = [...(yield* editorTokens(sql))];
   if (["IF", "NOT", "EXISTS"].every((w, i) => upper(tokens[i + 3]) === w))
     tokens.splice(3, 3);
-  if (
-    ["CREATE", "MATERIALIZED", "VIEW"].some((w, i) => upper(tokens[i]) !== w) ||
-    upper(tokens[4]) !== "TO"
-  )
+  if (["CREATE", "MATERIALIZED", "VIEW"].some((w, i) => upper(tokens[i]) !== w))
     return undefined;
+  const refreshes = upper(tokens[4]) === "REFRESH";
+  // A query can also contain TO, in WITH FILL.
+  const to = refreshes
+    ? tokens
+        .slice(
+          0,
+          tokens.findIndex((t) => upper(t) === "AS"),
+        )
+        .findIndex((t) => upper(t) === "TO")
+    : 4;
+  if (upper(tokens[to]) !== "TO") return undefined;
   const bytes = Buffer.from(sql);
-  let end = 6;
+  const open = to + 2;
+  let end = open;
   const columns: { name: string; type: string }[] = [];
-  if (tokens[6]?.text === "(") {
+  if (tokens[open]?.text === "(") {
     let depth = 0;
-    let name = 7;
-    for (end = 6; end < tokens.length; end++) {
+    let name = open + 1;
+    for (; end < tokens.length; end++) {
       const text = tokens[end]!.text;
       if (text === "(") depth++;
       if (text === ")") depth--;
@@ -357,24 +367,77 @@ export const viewParts = Effect.fn("Definition.viewParts")(function* (
   // The comment of a view can also follow its query.
   const comment =
     upper(tokens.at(-2)) === "COMMENT" && tokens.at(-1)!.text.startsWith("'");
+  const clauses = tokens.slice(end, as);
+  const definer = clauses.findIndex(
+    (t, i) => upper(t) === "DEFINER" && clauses[i + 1]?.text === "=",
+  );
+  const user = clauses.slice(definer, definer + 6);
   return {
-    destination: tokens[5]!.text,
+    destination: tokens[to + 1]!.text,
     columns,
+    // REFRESH … before TO, as it is written.
+    refresh: refreshes
+      ? bytes.toString("utf8", tokens[4]!.begin, tokens[to - 1]!.end)
+      : undefined,
+    schedule: words(tokens.slice(4, to)).join(" "),
+    // Where these are in the text, in bytes.
+    refreshAt: [tokens[4]!.begin, tokens[to - 1]!.end] as const,
+    asAt: tokens[as]!.begin,
+    empty: clauses.some((t) => upper(t) === "EMPTY"),
+    // Whether the statement decides which user runs the query.
+    security: definer >= 0 || clauses.some((t) => upper(t) === "NONE"),
+    // DEFINER = user SQL SECURITY DEFINER, as ClickHouse writes it.
+    definerAt:
+      definer >= 0 &&
+      ["DEFINER", "", "", "SQL", "SECURITY", "DEFINER"].every(
+        (w, i) => !w || upper(user[i]) === w,
+      )
+        ? ([user[0]!.begin, tokens[end + definer + 6]!.begin] as const)
+        : undefined,
     commentAfterQuery: comment,
-    // Everything except the column list and the query.
+    // Everything except the schedule, the column list and the query.
     head: words([
-      ...tokens.slice(0, 6),
-      ...tokens.slice(end, as),
+      ...tokens.slice(0, 4),
+      ...tokens.slice(to, open),
+      ...clauses,
       ...(comment ? tokens.slice(-2) : []),
     ]),
     // Everything except the column list.
-    rest: words([...tokens.slice(0, 6), ...tokens.slice(end)]),
+    rest: words([...tokens.slice(0, open), ...tokens.slice(end)]),
     select: bytes.toString(
       "utf8",
       select.begin,
       tokens.at(comment ? -3 : -1)!.end,
     ),
   };
+});
+const splice = (
+  sql: string,
+  [begin, end]: readonly [number, number],
+  text: string,
+) => {
+  const bytes = Buffer.from(sql);
+  return bytes.toString("utf8", 0, begin) + text + bytes.toString("utf8", end);
+};
+// ClickHouse runs a new view with REFRESH at once, unless it is created EMPTY.
+// It does not keep that word, so a definition that it returns never has it.
+export const emptyView = Effect.fn("Definition.emptyView")(function* (
+  sql: string,
+) {
+  const parts = yield* viewParts(sql);
+  return !parts?.refresh || parts.empty
+    ? sql
+    : splice(sql, [parts.asAt, parts.asAt], "EMPTY ");
+});
+// ClickHouse records who creates a view with REFRESH. That is another user in a
+// local replay, so it is no part of a definition that does not name one.
+export const withoutCreator = Effect.fn("Definition.withoutCreator")(function* (
+  sql: string,
+) {
+  const parts = yield* viewParts(sql);
+  return parts?.refresh && parts.definerAt
+    ? splice(sql, parts.definerAt, "")
+    : sql;
 });
 type ViewQuery = { readonly rest: readonly string[]; readonly select: string };
 export const sameViewQuery = Effect.fn("Definition.sameViewQuery")(function* (
@@ -389,34 +452,67 @@ export const sameViewQuery = Effect.fn("Definition.sameViewQuery")(function* (
   );
 });
 
-// Each view as its last CREATE or MODIFY QUERY defines it. ClickHouse keeps the
-// name and the TO table, and infers the columns from the new query. A view that
-// no earlier step creates stays as it is.
+// Each view as its last CREATE, MODIFY QUERY or MODIFY REFRESH defines it.
+// ClickHouse keeps the name and the TO table, and infers the columns from a new
+// query. A view that no earlier step creates stays as it is.
 export const definedViews = Effect.fn("Definition.definedViews")(function* (
   steps: MigrationSteps,
   // The TO table of each view that exists before the first step.
   existing: ReadonlyMap<string, string> = new Map(),
 ) {
-  if (!steps.some((s) => s.kind === "modifyQuery")) return steps;
+  if (
+    !steps.some((s) => s.kind === "modifyQuery" || s.kind === "modifyRefresh")
+  )
+    return steps;
   const destinations = new Map(existing);
+  const refreshed = new Map<string, string>();
   return yield* Effect.forEach(steps, (step) =>
     Effect.gen(function* () {
-      if (step.kind === "view") destinations.set(step.target, step.destination);
-      if (step.kind === "dropView") destinations.delete(step.target);
+      if (step.kind === "view") {
+        destinations.set(step.target, step.destination);
+        if (step.refresh) refreshed.set(step.target, step.sql);
+        else refreshed.delete(step.target);
+      }
+      if (step.kind === "dropView") {
+        destinations.delete(step.target);
+        refreshed.delete(step.target);
+      }
       if (step.kind === "renameTable")
         for (const [view, table] of destinations)
           if (table === step.target) destinations.set(view, step.to);
       const destination = destinations.get(step.target);
-      if (step.kind !== "modifyQuery" || !destination) return step;
-      const tokens = yield* editorTokens(step.sql);
-      const query = Buffer.from(step.sql).toString("utf8", tokens[5]!.begin);
+      if (
+        (step.kind !== "modifyQuery" && step.kind !== "modifyRefresh") ||
+        !destination
+      )
+        return step;
+      const current = refreshed.get(step.target);
+      const parts = current ? yield* viewParts(current) : undefined;
+      const tokens = [...(yield* editorTokens(step.sql))];
+      let sql: string;
+      if (step.kind === "modifyRefresh") {
+        if (!current || !parts) return step;
+        if (tokens.at(-1)!.text === ";") tokens.pop();
+        const clause = Buffer.from(step.sql).toString(
+          "utf8",
+          tokens[4]!.begin,
+          tokens.at(-1)!.end,
+        );
+        sql = splice(current, parts.refreshAt, clause);
+      } else {
+        const query = Buffer.from(step.sql).toString("utf8", tokens[5]!.begin);
+        const schedule = parts?.refresh ? parts.refresh + " " : "";
+        sql = `CREATE MATERIALIZED VIEW ${step.target} ${schedule}TO ${destination} ${schedule && "EMPTY "}AS ${query}`;
+      }
+      if (parts) refreshed.set(step.target, sql);
       return {
         path: step.path,
         digest: step.digest,
         kind: "view" as const,
         target: step.target,
         destination,
-        sql: `CREATE MATERIALIZED VIEW ${step.target} TO ${destination} AS ${query}`,
+        ...(parts ? { refresh: true as const } : {}),
+        sql,
       };
     }),
   );

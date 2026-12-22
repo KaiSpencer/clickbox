@@ -103,6 +103,12 @@ const admit = Effect.fn("Preview.admit")(function* (files) {
     .map((s) => ({ ...s, path: "../schema/" + s.path }));
   for (const step of desired)
     if (step.kind === "view") {
+      // One aborts this engine, because it has no threads for a schedule.
+      if (step.refresh)
+        return yield* fault(
+          step.path,
+          "The playground cannot run a view with REFRESH. Use the Clickbox CLI for this schema.",
+        );
       const view = (yield* validateReplay([step])).get(step.path);
       for (const dep of [view.source, view.destination])
         if (!desired.some((s) => s.kind === "create" && s.target === dep))

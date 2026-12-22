@@ -44,6 +44,7 @@ export const localAnalysis = (
       // Validate before acquiring native resources or executing any statements.
       const { local } = yield* adaptLocal(steps);
       const edges = yield* validateReplay(local);
+      if (checkViews && edges.unmet) return yield* edges.unmet;
       const defined = yield* definedViews(local);
       return Layer.effect(AnalysisEngine)(
         Effect.gen(function* () {
@@ -71,6 +72,9 @@ export const localAnalysis = (
               );
             }
           yield* applyUntil(batches.length);
+          // The session can stay open for long. Views must not run in it.
+          if (local.some((s) => s.kind === "view" && s.refresh))
+            yield* db.command("SYSTEM STOP VIEWS");
           if (checkViews) yield* checkViewWrites(local, edges);
           return yield* restrictAnalysis(db, joinUseNulls);
         }),
