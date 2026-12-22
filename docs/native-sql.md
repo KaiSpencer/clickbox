@@ -23,6 +23,57 @@ Joins, windows, CTEs, unions and parametric aggregates are all described by the 
 
 Clickbox rejects direct calls to user-defined functions, selected sensitive built-ins, dynamic table names and external table functions. Local generators such as `numbers` are allowed.
 
+## Optional filters
+
+A list page or dashboard often has filters that a user can leave empty. Give each one a `Nullable` parameter and let the condition pass when the value is `null`. For a list of values, let an empty array pass. Save this one as `queries/list-activity.sql`.
+
+```sql
+SELECT user_id, occurred_at, action
+FROM activity
+WHERE workspace_id = {workspaceId:UInt64}
+  AND ({userId:Nullable(UInt64)} IS NULL OR user_id = {userId:Nullable(UInt64)})
+  AND ({from:Nullable(DateTime)} IS NULL OR occurred_at >= {from:Nullable(DateTime)})
+  AND (empty({actions:Array(String)}) OR action IN {actions:Array(String)})
+ORDER BY occurred_at DESC
+```
+
+```ts
+import listActivity from "./queries/list-activity.sql";
+
+const rows = await listActivity.run(client, {
+  workspaceId: 42n,
+  userId: 7n,
+  from: null, // no filter
+  actions: [], // no filter
+});
+```
+
+ClickHouse puts the values in before it plans the query, so a filter with a value can use the sorting key, partitions and skipping indexes, as a fixed condition can. A filter without one is always true and excludes no rows.
+
+> [!WARNING]
+> Other ways to write the filter can stop ClickHouse using the sorting key for that column, so it may read many more rows. Avoid these:
+>
+> - `user_id = coalesce({userId:Nullable(UInt64)}, user_id)`
+> - `ifNull(user_id = {userId:Nullable(UInt64)}, 1)`
+> - `if({tag:Nullable(String)} IS NULL, 1, tag = {tag:Nullable(String)})`, when `tag` is a `LowCardinality` column
+
+Pass every parameter, even when it is `null`. A missing one is a type error, and fails with `InvalidParameter` at runtime, so a forgotten filter can't silently return more rows.
+
+### Filter for missing values
+
+`null` means "no filter", so it can't also mean "rows where the column is `NULL`". Add a separate `Bool` parameter for that. Here `country` is a `Nullable(String)` column.
+
+```sql
+SELECT id, country
+FROM events
+WHERE workspace_id = {workspaceId:UInt64}
+  AND ({country:Nullable(String)} IS NULL OR country = {country:Nullable(String)})
+  AND (NOT {countryMissing:Bool} OR country IS NULL)
+ORDER BY id
+```
+
+Set `countryMissing` to `true` and `country` to `null` to get only the rows without a country.
+
 ## What analysis does not prove
 
 The engine describes each query with sample parameter values. It does not validate every possible input, run the query against your data or guarantee the same answer on a different server. Check against the server version, database and settings you deploy to in CI.
