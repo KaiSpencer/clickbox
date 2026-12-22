@@ -1,0 +1,170 @@
+import { spawn } from "node:child_process";
+import { existsSync, readFileSync } from "node:fs";
+import { rm, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { expect, test } from "vitest";
+import {
+  createProject,
+  dev,
+  docker,
+  events,
+  isAlive,
+  isRunning,
+  type Project,
+  sql,
+  start,
+  until,
+} from "./dev-project.ts";
+import { cli } from "./fixtures.ts";
+
+// Starts a grandchild and exits with 3 once it is asked to stop.
+const application = (file: string) => [
+  "--",
+  process.execPath,
+  "-e",
+  `const { spawn } = require("node:child_process");
+const { writeFileSync } = require("node:fs");
+const inner = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+process.on("SIGTERM", () => setTimeout(() => process.exit(3), 200));
+setInterval(() => {}, 1000);
+writeFileSync(${JSON.stringify(file)}, JSON.stringify([process.pid, inner.pid]));`,
+];
+async function startApplication(project: Project) {
+  const file = join(project.root, "pids.json");
+  await rm(file, { force: true });
+  const running = start(project, ...application(file));
+  await until(
+    "the application: " + running.output.stderr,
+    () => existsSync(file) && readFileSync(file, "utf8").endsWith("]"),
+  );
+  const pids: number[] = JSON.parse(readFileSync(file, "utf8"));
+  expect(pids.every(isAlive)).toBe(true);
+  expect(await isRunning(project.name)).toBe(true);
+  return { ...running, pids };
+}
+
+test("leaves no process or running container behind", async () => {
+  const project = await createProject();
+  const signalled = await startApplication(project);
+  const second = await dev(project, "--", "true");
+  expect(second.code).toBe(1);
+  expect(second.stderr).toContain("already running");
+  const inUse = await dev(project, "remove", "--yes");
+  expect(inUse.stderr).toContain("already running");
+  const address = await dev(project, "url");
+  expect(address.stdout).toMatch(
+    /^http:\/\/default:[^@]+@127\.0\.0\.1:\d+\/dev\n$/,
+  );
+  signalled.child.kill("SIGTERM");
+  expect(await signalled.code).toBe(3);
+  expect(await isRunning(project.name)).toBe(false);
+  await until("its children", () => !signalled.pids.some(isAlive));
+
+  // Nothing in the process itself can react to SIGKILL.
+  const killed = await startApplication(project);
+  killed.child.kill("SIGKILL");
+  await until("its children", () => !killed.pids.some(isAlive));
+  await until("the container", async () => !(await isRunning(project.name)));
+
+  const orphaned = await startApplication(project);
+  await docker("stop", project.name);
+  expect(await orphaned.code).toBe(1);
+  expect(orphaned.output.stderr).toContain("container stopped");
+  await until("its children", () => !orphaned.pids.some(isAlive));
+
+  const interrupted = start(project);
+  await until("startup", () =>
+    interrupted.output.stderr.includes("Starting ClickHouse"),
+  );
+  interrupted.child.kill("SIGINT");
+  expect(await interrupted.code).toBe(130);
+  expect(await isRunning(project.name)).toBe(false);
+
+  expect(await dev(project, "--", "clickbox-no-such-command")).toMatchObject({
+    code: 127,
+  });
+}, 180_000);
+
+// Only a terminal sends Ctrl+C to every process in the group at once.
+const terminal = `import os, pty, sys
+pid, fd = pty.fork()
+if pid == 0:
+    os.execv(sys.argv[1], sys.argv[1:])
+output = b""
+pressed = False
+while True:
+    try:
+        data = os.read(fd, 4096)
+    except OSError:
+        break
+    if not data:
+        break
+    output += data
+    if not pressed and b"application is up" in output:
+        pressed = True
+        os.write(fd, b"\\x03")
+print(output.decode())
+sys.exit(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))
+`;
+test("returns the command's exit code after Ctrl+C in a terminal", async () => {
+  const project = await createProject();
+  const child = spawn(
+    "python3",
+    [
+      "-c",
+      terminal,
+      process.execPath,
+      cli,
+      "dev",
+      "--",
+      process.execPath,
+      "-e",
+      `let count = 0;
+process.on("SIGINT", () => { console.log("interrupts", ++count); setTimeout(() => process.exit(4), 1000); });
+setInterval(() => {}, 1000);
+console.log("application is up");`,
+    ],
+    { cwd: project.root, stdio: ["ignore", "pipe", "inherit"] },
+  );
+  let output = "";
+  child.stdout.on("data", (data) => (output += data));
+  const code = await new Promise((resolve) => child.once("close", resolve));
+  expect(code, output).toBe(4);
+  expect(output).toContain("interrupts 1");
+  expect(output).not.toContain("interrupts 2");
+  expect(output).not.toContain("container stopped");
+  expect(await isRunning(project.name)).toBe(false);
+}, 180_000);
+
+test("checks definitions first and adapts what one server cannot run", async () => {
+  const project = await createProject({
+    events: "CREATE TABLE events (id Nope)",
+  });
+  const invalid = await dev(project, "--", "true");
+  expect(invalid.code).toBe(1);
+  expect(invalid.stderr).toContain("schema/events.sql");
+  await expect(docker("inspect", project.name)).rejects.toThrow();
+
+  await writeFile(
+    join(project.root, "schema/events.sql"),
+    events.replace(
+      "MergeTree",
+      "ReplicatedMergeTree('/t/{shard}', '{replica}')",
+    ) + ";\n",
+  );
+  const adapted = await dev(
+    project,
+    ...sql(
+      "SELECT engine FROM system.tables WHERE database = currentDatabase()",
+    ),
+  );
+  expect(adapted, adapted.stderr).toMatchObject({
+    code: 0,
+    stdout: "MergeTree\n",
+  });
+  expect(
+    adapted.stderr.split(
+      "ReplicatedMergeTree → MergeTree on this single server",
+    ),
+  ).toHaveLength(2);
+}, 180_000);

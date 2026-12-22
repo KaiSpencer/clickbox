@@ -1,0 +1,361 @@
+import { docker, image as reference } from "@clickbox/core/docker";
+import { fault } from "@clickbox/migrations/changes";
+import { createHash, randomUUID } from "node:crypto";
+import { spawn } from "node:child_process";
+import { createServer, type AddressInfo } from "node:net";
+import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
+import range from "../../../../compatibility.json" with { type: "json" };
+
+export const labels = {
+  project: "clickbox.dev.project",
+  release: "clickbox.dev.release",
+  id: "clickbox.dev.id",
+  image: "clickbox.dev.image",
+};
+
+/** One container per directory that holds the schema. */
+export const containerName = (root: string) =>
+  "clickbox-dev-" +
+  createHash("sha256").update(root).digest("hex").slice(0, 12);
+const volumeName = (root: string, release: string) =>
+  containerName(root) + "-" + release;
+
+export function serverImage(version: string = range.reference) {
+  const release = version.split(".").slice(0, 2).join(".");
+  const pin = Object.entries(range.pins).find(
+    ([series, pin]) => version === series || version === pin.version,
+  )?.[1];
+  const [repository] = reference.split(":");
+  return {
+    release,
+    image: repository + ":" + version + (pin ? "@" + pin.digest : ""),
+  };
+}
+
+const missing = (error: Error) =>
+  /no such (container|volume)/i.test(error.message);
+
+const Labels = Schema.NullOr(Schema.Record(Schema.String, Schema.String));
+const Container = Schema.Struct({
+  Id: Schema.String,
+  Name: Schema.String,
+  State: Schema.Struct({ Running: Schema.Boolean }),
+  Config: Schema.Struct({
+    Labels,
+    Env: Schema.NullOr(Schema.Array(Schema.String)),
+  }),
+  Mounts: Schema.Array(
+    Schema.Struct({
+      Name: Schema.optional(Schema.String),
+      Destination: Schema.String,
+    }),
+  ),
+  HostConfig: Schema.Struct({
+    PortBindings: Schema.NullOr(
+      Schema.Record(
+        Schema.String,
+        Schema.NullOr(
+          Schema.Array(
+            Schema.Struct({ HostIp: Schema.String, HostPort: Schema.String }),
+          ),
+        ),
+      ),
+    ),
+  }),
+});
+const Volume = Schema.Struct({ Name: Schema.String, Labels });
+type Container = typeof Container.Type;
+type Volume = typeof Volume.Type;
+
+const decode = <S extends Schema.Top>(schema: S) =>
+  Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Array(schema)));
+const inspect = <A>(
+  kind: "container" | "volume",
+  schema: Schema.Codec<A, any>,
+  names: readonly string[],
+) =>
+  names.length
+    ? docker(kind, "inspect", ...names).pipe(
+        Effect.flatMap(decode(schema)),
+        Effect.catchIf(
+          (error): error is Error => error instanceof Error && missing(error),
+          () => Effect.succeed([] as readonly A[]),
+        ),
+      )
+    : Effect.succeed([] as readonly A[]);
+
+const dataDirectory = "/var/lib/clickhouse";
+const mounted = (container: Container) =>
+  container.Mounts.find((m) => m.Destination === dataDirectory)?.Name;
+
+// A name proves nothing. Only the label says that `clickbox dev` made this for
+// this project.
+const owned = Effect.fn("Dev.owned")(function* <A extends Container | Volume>(
+  kind: "container" | "volume",
+  root: string,
+  found: A,
+) {
+  const label = "Labels" in found ? found.Labels : found.Config.Labels;
+  if (label?.[labels.project] !== root)
+    return yield* fault(
+      "Docker " + kind + " " + found.Name.replace(/^\//, ""),
+      "clickbox dev did not create this for " +
+        root +
+        ". Nothing was changed. Rename or remove it yourself.",
+    );
+  return found;
+});
+
+const findContainer = Effect.fn("Dev.findContainer")(function* (root: string) {
+  const [found] = yield* inspect("container", Container, [containerName(root)]);
+  return found ? yield* owned("container", root, found) : undefined;
+});
+
+const freePort = Effect.callback<string, Error>((resume) => {
+  const server = createServer()
+    .on("error", (error) => resume(Effect.fail(error)))
+    .listen(0, "127.0.0.1", () => {
+      const { port } = server.address() as AddressInfo;
+      server.close(() => resume(Effect.succeed(String(port))));
+    });
+});
+
+/** Connection details, read from Docker so that no file has to hold them. */
+function connection(container: Container) {
+  const port =
+    container.HostConfig.PortBindings?.["8123/tcp"]?.[0]?.HostPort ?? "";
+  const password =
+    container.Config.Env?.find((entry) =>
+      entry.startsWith("CLICKHOUSE_PASSWORD="),
+    )?.slice("CLICKHOUSE_PASSWORD=".length) ?? "";
+  const url = new URL("http://127.0.0.1:" + port);
+  url.username = "default";
+  url.password = password;
+  return { port, password, url };
+}
+
+const create = Effect.fn("Dev.create")(function* (
+  root: string,
+  image: string,
+  volume: string,
+  port: string,
+  password: string,
+) {
+  return yield* docker(
+    "create",
+    "--name",
+    containerName(root),
+    "--label",
+    labels.project + "=" + root,
+    "--label",
+    labels.image + "=" + image,
+    "-v",
+    volume + ":" + dataDirectory,
+    // Reachable from this machine only.
+    "-p",
+    "127.0.0.1:" + port + ":8123",
+    "-e",
+    "CLICKHOUSE_PASSWORD=" + password,
+    image,
+  );
+});
+
+/** Download the image first, with visible progress and a working Ctrl+C. */
+export const pull = Effect.fn("Dev.pull")(function* (image: string) {
+  const present = yield* docker("image", "inspect", image).pipe(
+    Effect.as(true),
+    Effect.catchIf(
+      (error) => /no such image/i.test(error.message),
+      () => Effect.succeed(false),
+    ),
+  );
+  if (present) return;
+  yield* Effect.callback<void, Error>((resume) => {
+    const child = spawn("docker", ["pull", image], {
+      stdio: ["ignore", process.stderr, "inherit"],
+    });
+    child.on("error", (error) => resume(Effect.fail(error)));
+    child.on("exit", (code) =>
+      resume(
+        code === 0
+          ? Effect.void
+          : Effect.fail(Error("Could not download " + image)),
+      ),
+    );
+    return Effect.sync(() => child.kill());
+  });
+});
+
+const portTaken = (error: Error) =>
+  /port is already allocated|address already in use|ports are not available/i.test(
+    error.message,
+  );
+
+/** Start this project's server, or create it. `claim` runs before it starts. */
+export const startServer = Effect.fn("Dev.startServer")(function* (
+  root: string,
+  { release, image }: { release: string; image: string },
+  claim: (container: string) => void,
+) {
+  // Look at both names before creating anything.
+  const existing = yield* findContainer(root);
+  const volume = volumeName(root, release);
+  let [data] = yield* inspect("volume", Volume, [volume]);
+  if (!data) {
+    yield* docker(
+      "volume",
+      "create",
+      "--label",
+      labels.project + "=" + root,
+      "--label",
+      labels.release + "=" + release,
+      "--label",
+      labels.id + "=" + randomUUID(),
+      volume,
+    );
+    [data] = yield* inspect("volume", Volume, [volume]);
+  }
+  if (!data) return yield* Effect.fail(Error("Docker did not keep " + volume));
+  yield* owned("volume", root, data);
+
+  // Keep the address and password when only the image or release changes.
+  const previous = existing && connection(existing);
+  let id = existing?.Id;
+  if (
+    existing &&
+    (existing.Config.Labels?.[labels.image] !== image ||
+      mounted(existing) !== volume)
+  ) {
+    yield* docker("stop", existing.Id);
+    yield* docker("rm", existing.Id);
+    id = undefined;
+  }
+  const password = previous?.password || randomUUID();
+  id ??= yield* create(
+    root,
+    image,
+    volume,
+    previous?.port || (yield* freePort),
+    password,
+  );
+  claim(id);
+  const moved = yield* docker("start", id).pipe(
+    Effect.as(false),
+    Effect.catchIf(portTaken, () => Effect.succeed(true)),
+  );
+  if (moved) {
+    yield* docker("rm", id);
+    id = yield* create(root, image, volume, yield* freePort, password);
+    claim(id);
+    yield* docker("start", id);
+  }
+  const [container] = yield* inspect("container", Container, [id]);
+  if (!container) return yield* Effect.fail(Error("Docker did not keep " + id));
+  return {
+    id,
+    ...connection(container),
+    moved,
+    marker: { id: data.Labels?.[labels.id] ?? "", project: root },
+  };
+});
+export type Server = Effect.Success<ReturnType<typeof startServer>>;
+
+export const stopServer = (id: string) =>
+  docker("stop", id).pipe(
+    Effect.catchIf(missing, () => Effect.void),
+    Effect.asVoid,
+  );
+
+const waited = (id: string) =>
+  Effect.callback<void>((resume) => {
+    // Outside our process group, so that Ctrl+C in a terminal does not end it.
+    const child = spawn("docker", ["wait", id], {
+      detached: true,
+      stdio: "ignore",
+    });
+    child.on("error", () => resume(Effect.void));
+    child.on("exit", () => resume(Effect.void));
+    return Effect.sync(() => child.kill());
+  });
+/** Succeeds when the container stops for any reason. */
+export const stopped = Effect.fn("Dev.stopped")(function* (id: string) {
+  for (;;) {
+    yield* waited(id);
+    // The end of our client says nothing about the container.
+    const [container] = yield* inspect("container", Container, [id]);
+    if (!container?.State.Running) return;
+    yield* Effect.sleep("1 second");
+  }
+});
+
+// Runs inside our own container, so unlike a request to an address it cannot
+// reach any other server.
+export const runInside = (id: string, sql: string) =>
+  docker(
+    "exec",
+    id,
+    "sh",
+    "-c",
+    'clickhouse-client --password "$CLICKHOUSE_PASSWORD" --multiquery --query "$1"',
+    "sh",
+    sql,
+  );
+
+export const running = Effect.fn("Dev.running")(function* (root: string) {
+  const found = yield* findContainer(root);
+  return found?.State.Running ? connection(found) : undefined;
+});
+
+const split = (output: string) => output.split("\n").filter(Boolean);
+const everything = Effect.gen(function* () {
+  const filter = ["--filter", "label=" + labels.project];
+  const containers = yield* docker("ps", "-aq", ...filter).pipe(
+    Effect.flatMap((ids) => inspect("container", Container, split(ids))),
+  );
+  const volumes = yield* docker("volume", "ls", "-q", ...filter).pipe(
+    Effect.flatMap((names) => inspect("volume", Volume, split(names))),
+  );
+  return { containers, volumes };
+});
+
+/** Every development database on this machine, by project. */
+export const list = Effect.gen(function* () {
+  const { containers, volumes } = yield* everything;
+  return volumes
+    .map((volume) => {
+      const container = containers.find((c) => mounted(c) === volume.Name);
+      return {
+        project: volume.Labels?.[labels.project] ?? "",
+        release: volume.Labels?.[labels.release] ?? "",
+        volume: volume.Name,
+        container: container?.Name.slice(1),
+        port: container?.State.Running ? connection(container).port : undefined,
+      };
+    })
+    .sort(
+      (a, b) =>
+        a.project.localeCompare(b.project) ||
+        a.release.localeCompare(b.release),
+    );
+});
+
+/** What `dev remove` deletes. The labels must name exactly this project. */
+export const belongings = Effect.fn("Dev.belongings")(function* (root: string) {
+  const { containers, volumes } = yield* everything;
+  return {
+    containers: containers
+      .filter((c) => c.Config.Labels?.[labels.project] === root)
+      .map((c) => ({ id: c.Id, name: c.Name.slice(1) })),
+    volumes: volumes
+      .filter((v) => v.Labels?.[labels.project] === root)
+      .map((v) => v.Name),
+  };
+});
+export const remove = Effect.fn("Dev.remove")(function* ({
+  containers,
+  volumes,
+}: Effect.Success<ReturnType<typeof belongings>>) {
+  for (const { id } of containers) yield* docker("rm", "-f", id);
+  for (const volume of volumes) yield* docker("volume", "rm", volume);
+});

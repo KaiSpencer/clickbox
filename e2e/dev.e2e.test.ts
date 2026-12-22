@@ -1,0 +1,163 @@
+import { writeFile } from "node:fs/promises";
+import { createServer } from "node:net";
+import { join } from "node:path";
+import { expect, test } from "vitest";
+import { labels, serverImage } from "../packages/cli/src/dev/container.ts";
+import {
+  createProject,
+  dev,
+  docker,
+  events,
+  inside,
+  isRunning,
+  requests,
+  sql,
+} from "./dev-project.ts";
+
+test("keeps data between runs and never uses CLICKBOX_URL", async () => {
+  const project = await createProject({
+    events,
+    totals:
+      "CREATE TABLE totals (n UInt64) ENGINE = SummingMergeTree ORDER BY tuple()",
+    counts:
+      "CREATE MATERIALIZED VIEW counts TO totals AS SELECT count() AS n FROM events",
+  });
+  const first = await dev(
+    project,
+    ...sql("INSERT INTO events VALUES (1), (2)", "SELECT sum(n) FROM totals"),
+  );
+  expect(first, first.stderr).toMatchObject({ code: 0, stdout: "2\n" });
+  expect(first.stderr).toContain("Created 3 objects");
+  expect(await isRunning(project.name)).toBe(false);
+  const port = await docker("port", project.name).catch(() => "");
+  expect(port).toBe("");
+
+  const second = await dev(project, ...sql("SELECT count() FROM events"));
+  expect(second, second.stderr).toMatchObject({ code: 0, stdout: "2\n" });
+  const address = /127\.0\.0\.1:\d+/;
+  expect(address.exec(second.stderr)![0]).toBe(address.exec(first.stderr)![0]);
+
+  // The old port is taken, so the server moves and keeps its data.
+  const taken = Number(address.exec(first.stderr)![0].split(":")[1]);
+  const other = createServer().listen(taken, "127.0.0.1");
+  await new Promise((resolve) => other.once("listening", resolve));
+  const moved = await dev(project, ...sql("SELECT count() FROM events"));
+  other.close();
+  expect(moved, moved.stderr).toMatchObject({ code: 0, stdout: "2\n" });
+  expect(moved.stderr).toContain("address changed");
+
+  // A changed definition alone deletes nothing.
+  await writeFile(
+    join(project.root, "schema/events.sql"),
+    events.replace("id UInt64", "id UInt64, name String") + ";\n",
+  );
+  const outdated = await dev(project, ...sql("SELECT 1"));
+  expect(outdated).toMatchObject({ code: 1, stdout: "" });
+  expect(outdated.stderr).toContain("--reset to delete all local rows");
+  expect(await inside(project.name, "SELECT count() FROM dev.events")).toBe(
+    "2",
+  );
+
+  const reset = await dev(
+    project,
+    "--reset",
+    ...sql("SELECT count(), countIf(name != '') FROM events"),
+  );
+  expect(reset, reset.stderr).toMatchObject({ code: 0, stdout: "0\t0\n" });
+  expect(reset.stderr).toContain("Deleted all local rows");
+  expect(requests).toBe(0);
+}, 180_000);
+
+test("remove deletes only what belongs to this project", async () => {
+  const project = await createProject();
+  const neighbour = await createProject();
+  expect(await dev(project, "--", "true")).toMatchObject({ code: 0 });
+  // Similar names and labels, but another project.
+  const kept = [project.name + "-other", neighbour.name + "-26.8"];
+  await docker("volume", "create", kept[0]!);
+  await docker(
+    "volume",
+    "create",
+    "--label",
+    labels.project + "=" + neighbour.root,
+    kept[1]!,
+  );
+  const volume = project.name + "-" + serverImage().release;
+  const listed = await dev(project, "list");
+  expect(listed.stdout).toContain(project.root + "  ClickHouse");
+  expect(listed.stdout).toContain(neighbour.root + "  ClickHouse");
+
+  const preview = await dev(project, "remove");
+  expect(preview.code).toBe(1);
+  expect(preview.stdout).toBe(
+    `This deletes the development data of ${project.root}:
+  container ${project.name}
+  volume    ${volume}
+Nothing was removed. Pass --yes to remove it.
+`,
+  );
+  await docker("volume", "inspect", volume);
+
+  const removed = await dev(project, "remove", "--yes");
+  expect(removed).toMatchObject({ code: 0 });
+  await expect(docker("volume", "inspect", volume)).rejects.toThrow();
+  await expect(docker("inspect", project.name)).rejects.toThrow();
+  for (const name of kept) await docker("volume", "inspect", name);
+  expect((await dev(project, "remove", "--yes")).stdout).toContain(
+    "Nothing to remove",
+  );
+}, 180_000);
+
+test("refuses a container or volume that it did not create", async () => {
+  const { image, release } = serverImage();
+  const project = await createProject();
+  const volume = project.name + "-" + release;
+  await docker("create", "--name", project.name, image);
+  const container = await dev(project, "--", "true");
+  expect(container.code).toBe(1);
+  expect(container.stderr).toContain("did not create this");
+  expect(await isRunning(project.name)).toBe(false);
+  await expect(docker("volume", "inspect", volume)).rejects.toThrow();
+  expect((await dev(project, "remove", "--yes")).stdout).toContain(
+    "Nothing to remove",
+  );
+  await docker("rm", project.name);
+
+  await docker(
+    "volume",
+    "create",
+    "--label",
+    labels.project + "=/somewhere/else",
+    volume,
+  );
+  const data = await dev(project, "--", "true");
+  expect(data.code).toBe(1);
+  expect(data.stderr).toContain("did not create this");
+  await expect(docker("inspect", project.name)).rejects.toThrow();
+}, 180_000);
+
+test("writes nothing to a server without its own marker", async () => {
+  const project = await createProject();
+  expect(
+    await dev(project, ...sql("INSERT INTO events VALUES (1)")),
+  ).toMatchObject({ code: 0 });
+  const contents = `SELECT count() FROM dev.events;
+SELECT count(), max(position) FROM clickbox_dev.applied;
+SELECT count() FROM system.tables WHERE database = 'clickbox_dev'`;
+
+  await inside(
+    project.name,
+    "ALTER TABLE clickbox_dev.project UPDATE project = '/another/project' WHERE 1 SETTINGS mutations_sync = 1",
+  );
+  const before = await inside(project.name, contents);
+  const foreign = await dev(project, "--reset", "--", "true");
+  expect(foreign.code).toBe(1);
+  expect(foreign.stderr).toContain("marker belongs to /another/project");
+  expect(await inside(project.name, contents)).toBe(before);
+
+  await inside(project.name, "DROP TABLE clickbox_dev.project SYNC");
+  const missing = await dev(project, "--reset", "--", "true");
+  expect(missing.code).toBe(1);
+  expect(missing.stderr).toContain("no Clickbox marker");
+  expect(await inside(project.name, contents)).toBe("1\n2\t2\n1");
+}, 180_000);
