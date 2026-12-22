@@ -1,5 +1,6 @@
 import { expect, it } from "@effect/vitest";
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import { Database } from "@clickbox/core";
 import { Effect, FileSystem } from "effect";
 import { fork } from "node:child_process";
 import { join } from "node:path";
@@ -8,6 +9,7 @@ import range from "../../../../compatibility.json" with { type: "json" };
 import { family } from "./child.ts";
 import { containerName, serverImage } from "./container.ts";
 import { acquire, lockPath } from "./lock.ts";
+import { complete } from "./schema.ts";
 
 test("the reference release and other pins use their tested digest", () => {
   const { reference, minimum, pins } = range;
@@ -51,6 +53,31 @@ test("only what the command started is stopped in a shared group", () => {
     19, 20, 21, 22,
   ]);
 });
+
+it.effect("a reset between two reads hides the address", () =>
+  Effect.gen(function* () {
+    const row = (position: number, phase: string) => ({
+      position,
+      phase,
+      statements: "[]",
+    });
+    // What the history says before and after the look at the database.
+    const answer = (...history: unknown[]) =>
+      complete.pipe(
+        Effect.provideService(Database, {
+          rows: (sql: string) =>
+            Effect.sync(() =>
+              sql.includes("system.") ? [{ name: "it" }] : [history.shift()],
+            ),
+          command: () => Effect.void,
+          append: () => Effect.void,
+        }),
+      );
+    expect(yield* answer(row(2, "applied"), row(2, "applied"))).toBe(true);
+    expect(yield* answer(row(2, "applied"), row(3, "creating"))).toBe(false);
+    expect(yield* answer(row(2, "applied"), row(4, "applied"))).toBe(false);
+  }),
+);
 
 it.effect("a lock is exclusive until its scope closes", () =>
   Effect.gen(function* () {

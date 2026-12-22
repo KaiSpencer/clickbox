@@ -109,6 +109,29 @@ Nothing was removed. Pass --yes to remove it.
   );
   await docker("volume", "inspect", volume);
 
+  // Another project can delete its volume while we look.
+  const passing = neighbour.name + "-passing";
+  await docker(
+    "volume",
+    "create",
+    "--label",
+    labels.project + "=" + neighbour.root,
+    passing,
+  );
+  const env = await interceptDocker(
+    project,
+    `if [ "$1 $2" = "volume inspect" ]; then docker volume rm ${passing} > /dev/null 2>&1; fi`,
+  );
+  const child = spawn(process.execPath, [cli, "dev", "remove"], {
+    cwd: project.root,
+    env,
+    stdio: ["ignore", "pipe", "ignore"],
+  });
+  let seen = "";
+  child.stdout.on("data", (data) => (seen += data));
+  await new Promise((resolve) => child.once("close", resolve));
+  expect(seen).toBe(preview.stdout);
+
   const removed = await dev(project, "remove", "--yes");
   expect(removed).toMatchObject({ code: 0 });
   await expect(docker("volume", "inspect", volume)).rejects.toThrow();
@@ -330,6 +353,13 @@ test("deletes rows only with --reset", async () => {
   await inside(project.name, "DROP DATABASE dev SYNC");
   await refused();
   await withheld();
+  await inside(
+    project.name,
+    "INSERT INTO clickbox_dev.applied VALUES (9, 'creating', '[]')",
+  );
+  await refused();
+  await inside(project.name, "DROP TABLE clickbox_dev.applied SYNC");
+  await refused();
   expect(await dev(project, "--reset", "--", "true")).toMatchObject({
     code: 0,
   });

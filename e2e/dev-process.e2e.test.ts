@@ -116,6 +116,31 @@ fi`,
   expect(await isRunning(project.name)).toBe(false);
 }, 180_000);
 
+test("stops a download after the process was killed", async () => {
+  const project = await createProject();
+  const file = join(project.root, "pull");
+  const env = await interceptDocker(
+    project,
+    `if [ "$1 $2" = "image inspect" ]; then echo "No such image" >&2; exit 1; fi
+if [ "$1" = pull ]; then echo $$ > "${file}"; exec sleep 100; fi`,
+  );
+  // The guard runs elsewhere, so a relative preload must not reach it.
+  await writeFile(join(project.root, "preload.cjs"), "");
+  const child = spawn(process.execPath, [cli, "dev"], {
+    cwd: project.root,
+    env: { ...env, NODE_OPTIONS: "--require=./preload.cjs" },
+    stdio: "ignore",
+  });
+  await until(
+    "the download",
+    () => existsSync(file) && readFileSync(file, "utf8").endsWith("\n"),
+  );
+  const pid = Number(readFileSync(file, "utf8"));
+  expect(isAlive(pid)).toBe(true);
+  child.kill("SIGKILL");
+  await until("its end", () => !isAlive(pid));
+}, 60_000);
+
 // Only a terminal sends Ctrl+C to every process in the group at once.
 const terminal = `import os, pty, sys
 pid, fd = pty.fork()

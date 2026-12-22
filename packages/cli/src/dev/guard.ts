@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
+import type { Writable } from "node:stream";
 import { docker } from "@clickbox/core/docker";
 import * as Effect from "effect/Effect";
 import { terminate, type Target } from "./child.ts";
@@ -9,7 +10,8 @@ type Owned = {
   lock?: string;
   /** Container ID. */
   container?: string;
-  child?: Target;
+  /** Null once it has ended. */
+  child?: Target | null;
 };
 
 /**
@@ -18,20 +20,43 @@ type Owned = {
  */
 export const startGuard = (lock: string) =>
   Effect.acquireRelease(
-    Effect.sync(() => {
+    Effect.callback<
+      {
+        owns: (owned: Owned | { done: true }) => void;
+        pipe: Writable;
+      },
+      Error
+    >((resume) => {
+      // Preloads belong to the application and may not work from here.
+      const { NODE_OPTIONS: _, ...env } = process.env;
       const child = spawn(
         process.execPath,
         [process.argv[1]!, "dev", "__guard"],
         // In its own session, so that closing the terminal does not end it.
-        { cwd: "/", detached: true, stdio: ["pipe", "ignore", "ignore"] },
+        {
+          cwd: "/",
+          detached: true,
+          env,
+          stdio: ["pipe", "pipe", "ignore"],
+        },
       );
-      child.on("error", () => {});
+      const failed = () =>
+        resume(
+          Effect.fail(
+            Error("Cannot start the process that cleans up after a crash."),
+          ),
+        );
+      child.on("error", failed);
+      child.on("exit", failed);
       child.stdin.on("error", () => {});
-      child.unref();
       const owns = (owned: Owned | { done: true }) =>
         void child.stdin.write(JSON.stringify(owned) + "\n");
-      owns({ lock });
-      return { owns, pipe: child.stdin };
+      child.stdout.once("data", () => {
+        child.stdout.destroy();
+        child.unref();
+        owns({ lock });
+        resume(Effect.succeed({ owns, pipe: child.stdin }));
+      });
     }),
     ({ owns, pipe }) =>
       Effect.callback<void>((resume) => {
@@ -57,6 +82,7 @@ const abandoned = Effect.callback<Owned | undefined>((resume) => {
 export const guard = Effect.gen(function* () {
   for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const)
     process.on(signal, () => {});
+  yield* Effect.sync(() => process.stdout.write("ready"));
   const owned = yield* abandoned;
   if (owned?.child) yield* terminate(owned.child);
   if (!owned?.container || !owned.lock) return;

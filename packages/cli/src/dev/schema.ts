@@ -12,6 +12,7 @@ import { runInside, type Server } from "./container.ts";
 
 export const database = "dev";
 const meta = "clickbox_dev";
+const history = `CREATE TABLE IF NOT EXISTS ${meta}.applied (position UInt64, phase String, statements String) ENGINE = MergeTree ORDER BY position`;
 
 const text = (value: string) =>
   "'" + value.replaceAll("\\", "\\\\").replaceAll("'", "\\'") + "'";
@@ -85,7 +86,7 @@ export const verify = Effect.fn("Dev.verify")(function* (
     yield* runInside(
       server.id,
       `CREATE DATABASE IF NOT EXISTS ${meta};
-CREATE TABLE IF NOT EXISTS ${meta}.applied (position UInt64, phase String, statements String) ENGINE = MergeTree ORDER BY position;
+${history};
 CREATE TABLE ${meta}.project ENGINE = MergeTree ORDER BY id AS SELECT ${text(server.marker.id)} AS id, ${text(server.marker.project)} AS project;`,
     );
   }
@@ -177,10 +178,24 @@ const exists = Effect.gen(function* () {
   return found.length > 0;
 });
 
-/** Whether the last creation finished. Until then nobody gets the address. */
+const hasHistory = Effect.gen(function* () {
+  const found = yield* (yield* Database).rows(
+    `SELECT name FROM system.tables WHERE database = '${meta}' AND name = 'applied'`,
+  );
+  return found.length > 0;
+});
+
+/**
+ * Whether the last creation finished. Until then nobody gets the address. A
+ * reset can run at the same time. It writes to the history before it deletes
+ * anything, so an unchanged history means that the database was whole.
+ */
 export const complete = Effect.gen(function* () {
-  const state = yield* readState;
-  return state?.phase === "applied" && (yield* exists);
+  if (!(yield* hasHistory)) return false;
+  const before = yield* readState;
+  if (before?.phase !== "applied" || !(yield* exists)) return false;
+  const after = yield* readState;
+  return after?.phase === "applied" && after.position === before.position;
 });
 
 const recreate = Effect.fn("Dev.recreate")(
@@ -228,6 +243,8 @@ export const apply = Effect.fn("Dev.apply")(function* (
   wanted: Desired,
   reset: boolean,
 ) {
+  if (reset) yield* (yield* Database).command(history);
+  else if (!(yield* hasHistory)) return "damaged" as const;
   const state = yield* readState;
   const present = yield* exists;
   if (!reset) {
@@ -235,9 +252,10 @@ export const apply = Effect.fn("Dev.apply")(function* (
       return same(state.statements, wanted.statements)
         ? ("unchanged" as const)
         : ("outdated" as const);
-    // An application may still know the address from an earlier run, so even an
-    // empty database can get rows at any moment. Only a reset deletes it.
-    if (state?.phase === "applied" || present) return "damaged" as const;
+    // The outcome of an unfinished creation is unknown, so do not repeat it.
+    // Even an empty database can get rows at any moment, because an application
+    // may know the address from an earlier run. Only a reset deletes it.
+    if (state || present) return "damaged" as const;
   }
   yield* recreate(server, wanted, Number(state?.position ?? 0), reset);
   return reset && present ? ("reset" as const) : ("created" as const);

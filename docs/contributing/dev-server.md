@@ -31,7 +31,7 @@ Still to come: applying saved changes, seed data in `seed/`, and projects that o
 
 ## Know what was applied
 
-`clickbox_dev.applied` records `creating` before the first statement and `applied` after the last. In every case that needs the database to be created again, the command stops and offers `--reset`: the definitions changed, the last creation did not finish, or the history or database is missing. That holds for an empty database too, because an application may still know the address from an earlier run and add rows at any moment.
+`clickbox_dev.applied` records `creating` before the first statement and `applied` after the last. In every case that needs the database to be created again, the command stops and offers `--reset`: the definitions changed, the last creation did not finish, or the history or database is missing. That holds for an empty or missing database too, because the outcome of an unfinished creation is unknown. Even an empty database can get rows at any moment, because an application may still know the address from an earlier run.
 
 If the connection fails during a statement, nobody knows whether ClickHouse ran it. The command says so and stops.
 

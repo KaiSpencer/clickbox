@@ -10,6 +10,7 @@ import { createServer, type AddressInfo } from "node:net";
 import type { Writable } from "node:stream";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
+import type { Target } from "./child.ts";
 import range from "../../../../compatibility.json" with { type: "json" };
 
 export const labels = {
@@ -90,15 +91,20 @@ const inspect = <A>(
   schema: Schema.Codec<A, any>,
   names: readonly string[],
 ) =>
-  names.length
-    ? docker(kind, "inspect", ...names).pipe(
+  // One by one, because Docker fails the whole command if one of them has just
+  // disappeared.
+  Effect.forEach(
+    names,
+    (name) =>
+      docker(kind, "inspect", name).pipe(
         Effect.flatMap(decode(schema)),
         Effect.catchIf(
           (error): error is Error => error instanceof Error && missing(error),
           () => Effect.succeed([] as readonly A[]),
         ),
-      )
-    : Effect.succeed([] as readonly A[]);
+      ),
+    { concurrency: 4 },
+  ).pipe(Effect.map((found) => found.flat()));
 
 const dataDirectory = "/var/lib/clickhouse";
 const mounted = (container: Container) =>
@@ -241,8 +247,14 @@ const create = Effect.fn("Dev.create")(function* (
   );
 });
 
-/** Download the image first, with visible progress and a working Ctrl+C. */
-export const pull = Effect.fn("Dev.pull")(function* (image: string) {
+/**
+ * Download the image first, with visible progress and a working Ctrl+C. It can
+ * take minutes, so `owns` tells the guard which process to stop.
+ */
+export const pull = Effect.fn("Dev.pull")(function* (
+  image: string,
+  owns: (owned: { child: Target | null }) => void,
+) {
   const present = yield* docker("image", "inspect", image).pipe(
     Effect.as(true),
     Effect.catchIf(
@@ -253,16 +265,19 @@ export const pull = Effect.fn("Dev.pull")(function* (image: string) {
   if (present) return;
   yield* Effect.callback<void, Error>((resume) => {
     const child = spawn("docker", ["pull", image], {
+      detached: true,
       stdio: ["ignore", process.stderr, "inherit"],
     });
+    if (child.pid !== undefined) owns({ child: { pid: child.pid } });
     child.on("error", (error) => resume(Effect.fail(error)));
-    child.on("exit", (code) =>
+    child.on("exit", (code) => {
+      owns({ child: null });
       resume(
         code === 0
           ? Effect.void
           : Effect.fail(Error("Could not download " + image)),
-      ),
-    );
+      );
+    });
     return Effect.sync(() => child.kill());
   });
 });

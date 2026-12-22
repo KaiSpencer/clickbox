@@ -50,4 +50,6 @@ export const docker = (...args: string[]) => run(args);
  * sees it close only after both this process and the client have ended.
  */
 export const dockerHolding = (held: Writable, ...args: string[]) =>
-  run(args, held);
+  held.destroyed
+    ? Effect.fail(Error("The process that cleans up after a crash has ended."))
+    : run(args, held);
