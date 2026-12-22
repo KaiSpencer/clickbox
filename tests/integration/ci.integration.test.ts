@@ -1145,6 +1145,13 @@ it.live("checks the SQL of a backfill on the schema it runs on", () =>
       problems: [],
       unchecked: [],
     });
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.live("checks a backfill at every statement that waits for it", () =>
+  Effect.gen(function* () {
+    const initial = "20260101000000_initial";
+    const third = "migrations/20260103000000_third/";
     // Deploying checks the job before each statement that waits for it.
     const both = yield* repository({
       [first]: events + "\n" + totals,
@@ -1213,9 +1220,9 @@ it.live("checks the SQL of a backfill on the schema it runs on", () =>
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
-it.live(
-  "neither sends requests nor reads files for the SQL of a backfill",
-  () =>
+it.live.each(["version 2", "unversioned"] as const)(
+  "neither sends requests nor reads files for the SQL of a backfill: %s",
+  (version) =>
     Effect.gen(function* () {
       const server = yield* requestCounter;
       // The counter works.
@@ -1255,6 +1262,23 @@ it.live(
           `SELECT (SELECT count() FROM ${remote}) > 0 AND ${bounds} AS ok`,
         ],
         ["verify.sql", `SELECT ${bounds} AS ok, CAST(1, ${type}) AS other`],
+        // Functions can also be passed by name.
+        [
+          "verify.sql",
+          `SELECT ${bounds} AS ok, CAST(1, if(arrayMap(file, ['${join(root, "local.txt")}'])[1] = 'yes', 'UInt8', 'NoSuchType')) AS other`,
+        ],
+        [
+          "verify.sql",
+          `SELECT ${bounds} AS ok, * APPLY(file) FROM (SELECT '${join(root, "local.txt")}' AS path)`,
+        ],
+        [
+          "verify.sql",
+          `SELECT ${bounds} AND dictGet('missing', 'n', toUInt64(1)) > 0 AS ok`,
+        ],
+        [
+          "verify.sql",
+          `SELECT ${bounds} AND arrayMap(dictGet, ['missing'], ['n'], [1])[1] > 0 AS ok`,
+        ],
         [
           "backfill.sql",
           files[name + "backfill.sql"]!.replace(
@@ -1271,42 +1295,32 @@ it.live(
         ],
       ] as const;
       const seen: unknown[] = [];
-      for (const [version, json] of Object.entries(versions))
-        for (const [file, sql] of cases) {
-          yield* commit({
-            ...files,
-            [name + "backfill.json"]: json,
-            [name + file]: sql,
-            "migrations/20260103000000_view/requires.json":
-              '{"backfill":"history"}',
-            "migrations/20260103000000_view/migration.sql":
-              "CREATE MATERIALIZED VIEW daily TO totals AS SELECT day, count() AS n FROM events GROUP BY day;",
-          });
-          const result = yield* report(0);
-          seen.push([
-            version,
-            file,
-            server.requests(),
-            result.problems,
-            result.unchecked,
-          ]);
-        }
+      for (const [file, sql] of cases) {
+        yield* commit({
+          ...files,
+          [name + "backfill.json"]: versions[version],
+          [name + file]: sql,
+          "migrations/20260103000000_view/requires.json":
+            '{"backfill":"history"}',
+          "migrations/20260103000000_view/migration.sql":
+            "CREATE MATERIALIZED VIEW daily TO totals AS SELECT day, count() AS n FROM events GROUP BY day;",
+        });
+        const result = yield* report(0);
+        seen.push([file, server.requests(), result.problems, result.unchecked]);
+      }
       expect(seen).toEqual(
-        Object.keys(versions).flatMap((version) =>
-          cases.map(([file]) => [
-            version,
-            file,
-            1,
-            [],
-            [
-              {
-                part: "Backfill job history",
-                reason: "The embedded engine cannot check " + file,
-                failed: false,
-              },
-            ],
-          ]),
-        ),
+        cases.map(([file]) => [
+          file,
+          1,
+          [],
+          [
+            {
+              part: "Backfill job history",
+              reason: "The embedded engine cannot check " + file,
+              failed: false,
+            },
+          ],
+        ]),
       );
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
