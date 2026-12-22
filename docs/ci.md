@@ -44,7 +44,7 @@ It compares your working tree with the commit where the branch started, so later
 | Data loss, rewrite | A statement deletes or rewrites stored data | 0 |
 | Backfill | A new materialized view reads a table that already has rows, and they do not reach its destination. Commit a [backfill job](backfills.md) that can run for the same source and destination, and it becomes a deployment note to run that job. A job that a migration on the base branch waits for has finished and does not count. Changing or replacing a view that keeps its source and destination is a deployment note. If you [swap](migration-reference.md#swapping-two-tables) one of its tables while the view is dropped, that is only true if a backfill job copied the rows to the new table. | 0 |
 | Changed types | A query returns or accepts different types | 0 |
-| View | A materialized view writes types that differ from its destination, or could not be checked | 0 |
+| View | A materialized view writes types that differ from its destination, or could not be checked. Aggregate states [are compared too](checks.md#preview-a-schema-change). | 0 |
 | Deployment | A backfill job to run, a parallel one that needs `--concurrency 1` because a view reads its destination, a migration that creates, drops or takes the name of a table that was in `external/`, or anything else that `migrate plan` warns about | 0 |
 
 A statement that does several things is listed once, under the most serious kind. Findings with exit code 0 only inform. Choose the ones that should fail the run:

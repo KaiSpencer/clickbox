@@ -212,9 +212,7 @@ export const checkExchange = Effect.fn("Schema.checkExchange")(function* <
     const edge = edges.get(view.path);
     return (
       edge &&
-      swapped.some((name) =>
-        [edge.destination, ...edge.sources, ...edge.members].includes(name),
-      )
+      swapped.some((name) => [edge.destination, ...edge.sources].includes(name))
     );
   });
   if (using.length) {

@@ -95,7 +95,8 @@ When the report looks right, [generate the migration](migrations.md#generate-a-m
 
 - `--fail-on-change` exits 1 when any successfully inferred contract differs, including changes that come only from edited SQL. Schema-only changes, view review notes and dynamic projections do not trigger it.
 - Dependent materialized views are listed for review. The report is conservative and says nothing about whether historical data is safe.
-- Some views cannot be assessed, for example one that selects a `SimpleAggregateFunction` column. When your change reaches such a view, the comparison reports a `CB3002` error that names it and exits 2. Review that view by hand. Views your change does not reach never fail the comparison.
+- Aggregate states are compared too, for example `quantileState(0.5)` with a `quantile(0.9)` column. A type does not show every mistake: writing `min(x)` to a `SimpleAggregateFunction(max, …)` column is not reported.
+- Some views cannot be assessed, for example one that calls `throwIf` or `hostName`, which Clickbox never runs during analysis. When your change reaches such a view, the comparison reports a `CB3002` error that names it and exits 2. Review that view by hand. Views your change does not reach never fail the comparison.
 - For replicated engines adapted during local replay, `columnsOnly` lists tables whose replication settings could not be compared. Against `history`, the rest of the definition, such as the sorting key, is still compared. Against `live`, only their columns are.
 
 To see the same preview in your editor as you type, set the mapper's [`source` option](editor.md#preview-saved-schema-changes).

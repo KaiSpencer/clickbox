@@ -306,7 +306,16 @@ const execute = Effect.fn("CLI.execute")(function* (
     );
     return {
       data,
-      text: "Created " + data.dir + "\n" + data.sql + "\n" + data.verify,
+      text:
+        "Created " +
+        data.dir +
+        (data.comparesDefinitions
+          ? ""
+          : "\nThe view or a table contains bytes that are not UTF-8. Clickbox cannot store its exact definition in the job, so run will not notice if it changes. Create the job again after such a change.") +
+        "\n" +
+        data.sql +
+        "\n" +
+        data.verify,
     };
   }
   if ((action === "generate" || action === "revert") && name) {
@@ -537,6 +546,12 @@ const execute = Effect.fn("CLI.execute")(function* (
         );
       }
     }
+    if ("comparesDefinitions" in data)
+      lines.push(
+        data.comparesDefinitions
+          ? "This plan does not compare the view and its tables with the definitions that the job was created for. run and resume do, before they copy rows."
+          : 'This job has no "checked" definitions, so run cannot tell whether the view or its tables changed after the job was created.',
+      );
     if ("sql" in data && "verify" in data)
       lines.push(String(data.sql), String(data.verify));
     return { data, text: lines.join("\n") };

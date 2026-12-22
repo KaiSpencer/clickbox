@@ -468,6 +468,31 @@ serverTests("EXCHANGE TABLES", (it) => {
     }),
   );
 
+  it.effect("stops a backfill created before a swap of its source", () =>
+    Effect.gen(function* () {
+      const p = yield* project();
+      yield* p.addMigration(
+        "view",
+        "CREATE TABLE totals (id UInt32, n UInt64) ENGINE=MergeTree ORDER BY id;\nCREATE MATERIALIZED VIEW mv TO totals AS SELECT id, count() AS n FROM events GROUP BY id",
+      );
+      yield* p.exec(["migrate", "apply"]);
+      yield* p.exec(
+        "backfill create fill --view mv --from 0 --to 10 --batch-size 5".split(
+          " ",
+        ),
+      );
+      const dir = yield* p.addMigration("swap", swap);
+      yield* p.apply(p.url);
+      yield* p.exec(
+        ["backfill", "run", "fill", "--ingestion-paused"],
+        new RegExp(
+          `events changed after this job was created, in ${dir}\\. .*create the job again`,
+        ),
+      );
+      expect(yield* p.ids("totals")).toEqual([]);
+    }),
+  );
+
   it.effect("does not call a swap absent while its query runs", () =>
     Effect.gen(function* () {
       const p = yield* project();
@@ -613,9 +638,10 @@ serverTests("EXCHANGE TABLES", (it) => {
           ),
         );
         yield* p.command("SYSTEM FLUSH LOGS");
-        expect(
-          yield* p.exec(["migrate", "resolve", sent.queryId!]),
-        ).toMatchObject({ rejected: true });
+        const output = yield* Effect.promise(() =>
+          start(p, p.url, ["migrate", "resolve", sent.queryId!]),
+        );
+        expect(output).toContain("rejected " + path + " and changed nothing.");
         yield* p.apply(p.url);
         expect(yield* p.ids("events")).toEqual([2]);
         yield* p.clean;

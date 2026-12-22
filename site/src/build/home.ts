@@ -37,7 +37,11 @@ const features = [
     "Compare query speed and memory with your main branch on every pull request.",
   ],
 ] as const;
-export const home = (logo: string, tabs: string) => `<div id="home">
+export const home = (
+  logo: string,
+  tabs: string,
+  client: string,
+) => `<div id="home">
   <nav>
     <a href="#top" class="brand">${icon("box")} Clickbox</a>
     <a href="/docs/">Docs</a><a href="/playground/">Playground</a
@@ -239,7 +243,7 @@ export const home = (logo: string, tabs: string) => `<div id="home">
           ${tabs}
           <span class="hint">Hover for types</span>
         </div>
-        <pre id="client" role="tabpanel" aria-labelledby="promise-tab"></pre>
+        <pre id="client" role="tabpanel" aria-labelledby="promise-tab">${client}</pre>
       </div>
     </section>
     <section id="more">

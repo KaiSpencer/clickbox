@@ -698,6 +698,23 @@ it.effect.each([
     }),
 );
 
+it.effect("a changed view and an unreadable view that names it", () =>
+  checkReplacingViews(
+    [
+      single("modifyQuery", "ALTER TABLE v MODIFY QUERY SELECT 1", {
+        target: "v",
+      }),
+    ],
+    [{ name: "v", engine: "MaterializedView", sql: incremental }],
+  ).pipe(
+    Effect.provide(
+      definitionsOf({
+        "app.w": "CREATE MATERIALIZED VIEW app.w REFRESH NEW SYNTAX app.v",
+      }),
+    ),
+  ),
+);
+
 // A managed view had the first name of the swap before.
 it.effect.each(["EXCHANGE TABLES v AND t", "EXCHANGE TABLES t AND v"])(
   "a replaced table in %s",

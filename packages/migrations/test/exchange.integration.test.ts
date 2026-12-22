@@ -8,6 +8,7 @@ import { checkOwnership, openReplay, reconstruct } from "../src/schema.ts";
 import { validateReplay } from "../src/validate.ts";
 import { AnalysisEngine } from "@clickbox/core";
 import { localAnalysis } from "../src/local.ts";
+import { uncertainQueries } from "../src/view-writes.ts";
 
 const parseChanges = (sql: readonly string[]) =>
   parse(sql.map((statement) => statement + ";"));
@@ -81,6 +82,18 @@ it.live.each<readonly [string, readonly string[], string]>([
   [
     "a missing column that a view reads",
     [old, totals, view, table("events_new", "id UInt32, at DateTime"), swap],
+    "View mv uses one of these tables",
+  ],
+  [
+    "another type in a table that a view only looks in",
+    [
+      table("raw", "id UInt32, n UInt64"),
+      table("ids", "id UInt32"),
+      table("ids_new", "id UInt64"),
+      totals,
+      "CREATE MATERIALIZED VIEW mv TO totals AS SELECT id, n FROM raw WHERE id IN (SELECT id FROM ids)",
+      "EXCHANGE TABLES ids AND ids_new",
+    ],
     "View mv uses one of these tables",
   ],
   [
@@ -247,6 +260,14 @@ it.live("names the swap even if a later statement drops the view", () =>
       "DROP VIEW mv",
       swap,
     ]);
+  }).pipe(Effect.provide(platform)),
+);
+
+it.effect("checks a swap whose name later belongs to a view", () =>
+  Effect.gen(function* () {
+    const steps = yield* parseChanges([swap, "DROP VIEW events"]);
+    for (const external of [false, true])
+      expect(uncertainQueries(steps, external)).toEqual([steps[0]]);
   }).pipe(Effect.provide(platform)),
 );
 
