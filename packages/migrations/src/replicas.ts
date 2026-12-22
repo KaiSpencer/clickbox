@@ -81,6 +81,19 @@ const countReplicas = Effect.fn("Replicas.count")(function* (name: string) {
   return most > 1 || total === 1 ? most : undefined;
 });
 
+// Treat what the account may not read like what a row policy hides, so that the
+// server is still identified first. Other failures end the command.
+const visible = <R>(
+  rows: Effect.Effect<unknown[], DatabaseError, R>,
+): Effect.Effect<unknown[], DatabaseError, R> =>
+  rows.pipe(
+    Effect.catch((error) =>
+      error.reason === "ACCESS_DENIED"
+        ? Effect.succeed([])
+        : Effect.fail(error),
+    ),
+  );
+
 const tables = Schema.decodeUnknownEffect(
   Schema.Array(Schema.Struct({ name: Schema.String })),
 );
@@ -94,9 +107,11 @@ const inspect = Effect.fn("Replicas.inspect")(function* ({
   // Without a project ID, the journal is in the target database.
   const home = project ? journal.split(".")[0]! : "";
   const listed = yield* databases(
-    yield* db.rows(
-      "SELECT name, engine, toUInt8(name=currentDatabase()) AS target FROM system.databases WHERE name IN (currentDatabase(),{home:String})",
-      { home },
+    yield* visible(
+      db.rows(
+        "SELECT name, engine, toUInt8(name=currentDatabase()) AS target FROM system.databases WHERE name IN (currentDatabase(),{home:String})",
+        { home },
+      ),
     ),
   );
   const found = listed.filter((row) => row.engine === "Replicated");
@@ -122,7 +137,7 @@ const inspect = Effect.fn("Replicas.inspect")(function* ({
       name: "system.databases",
       rank: 1,
       refuse: cloud === false,
-      message: `Clickbox cannot see the engine of ${hidden}, so it cannot tell whether rows and history would differ between replicas. Check the row policies on system.databases.${uncertain}`,
+      message: `Clickbox cannot see the engine of ${hidden}, so it cannot tell whether rows and history would differ between replicas. Check the grants and row policies on system.databases.${uncertain}`,
     });
   for (const { name, target } of found) {
     let reason =
@@ -132,14 +147,26 @@ const inspect = Effect.fn("Replicas.inspect")(function* ({
       const names = [journal, ...(jobs ? [backfillTable(journal)] : [])];
       const replicated = new Set(
         (yield* tables(
-          yield* db.rows(
-            "SELECT concat(database,'.',name) AS name FROM system.tables WHERE database={db:String} AND engine LIKE 'Replicated%'",
-            { db: name },
+          yield* visible(
+            db.rows(
+              "SELECT concat(database,'.',name) AS name FROM system.tables WHERE database={db:String} AND engine LIKE 'Replicated%'",
+              { db: name },
+            ),
           ),
         )).map((row) => row.name),
       );
       const plain = names.filter((table) => !replicated.has(table));
-      if (!plain.length) continue;
+      // The engine alone does not prove that all replicas share these rows. They
+      // can be in several shards, or lag behind.
+      if (!plain.length) {
+        results.push({
+          name,
+          rank: 1,
+          refuse: false,
+          message: `This database holds the Clickbox history in ${names.join(" and ")}. Clickbox does not check yet that its replicas agree, so always connect to the same server.${uncertain}`,
+        });
+        continue;
+      }
       reason = `This database holds the Clickbox history in ${plain.join(" and ")}. Its Replicated engine does not copy those rows to other replicas.`;
     }
     const replicas = yield* countReplicas(name);
@@ -159,9 +186,11 @@ const inspect = Effect.fn("Replicas.inspect")(function* ({
               uncertain),
     });
   }
-  // The most serious one: several replicas, then an unknown number. They all
-  // lead to the same guide.
-  return results.sort((a, b) => b.rank - a.rank)[0];
+  // A warning never hides a refusal. Then report several replicas before an
+  // unknown number. They all lead to the same guide.
+  return results.sort(
+    (a, b) => Number(b.refuse) - Number(a.refuse) || b.rank - a.rank,
+  )[0];
 });
 
 const warn = (name: string, message: string) =>
@@ -172,16 +201,7 @@ const warn = (name: string, message: string) =>
 export const checkReplicas = Effect.fn("Replicas.check")(function* (
   scope: Scope,
 ) {
-  const found = yield* inspect(scope).pipe(
-    Effect.mapError((error) =>
-      error instanceof DatabaseError && error.reason === "ACCESS_DENIED"
-        ? fault(
-            "system.databases",
-            "Cannot check whether the target database is replicated. Nothing was changed. Grant SELECT on system.databases and system.tables.",
-          )
-        : error,
-    ),
-  );
+  const found = yield* inspect(scope);
   if (!found) return;
   if (found.refuse)
     return yield* fault(

@@ -302,9 +302,9 @@ A database with the `Replicated` engine copies table definitions to all of its r
 | Two or more, including replicas in other shards | Refuses the commands below before they change anything |
 | Unknown, because the account cannot read `system.database_replicas`, or the server cannot reach Keeper | Refuses in the same way. Grant `SELECT` on that table. |
 
-It refuses `migrate apply` with pending migrations, the first `migrate adopt --apply`, `schema push`, `restore` and `accept` with `--confirm`, and `backfill run`, `resume` and `reverify`. Other commands still work and print a warning. That includes `migrate resolve`, `backfill resolve` and `backfill pause` for a job that has started, which settle work on the replica that ran it. If the account cannot see a database in `system.databases`, Clickbox refuses too. If Clickbox cannot tell whether the server is ClickHouse Cloud, it only warns.
+It refuses `migrate apply` with pending migrations, the first `migrate adopt --apply`, `schema push`, `restore` and `accept` with `--confirm`, and `backfill run`, `resume` and `reverify`. Other commands still work and print a warning. That includes `migrate resolve`, `backfill resolve` and `backfill pause` for a job that has started, which settle work on the replica that ran it. If the account cannot read `system.databases`, or a row policy hides the database there, Clickbox refuses too. If Clickbox cannot tell whether the server is ClickHouse Cloud, it only warns.
 
-The same rules apply if only the [journal](configuration.md#project-configuration) is in a `Replicated` database, because its rows are the migration history. Keep the journal in an `Atomic` database.
+The same rules apply if only the [journal](configuration.md#project-configuration) is in a `Replicated` database, because its rows are the migration history. Keep the journal in an `Atomic` database. If you created the journal with a `ReplicatedMergeTree` engine yourself, Clickbox warns and continues, because it does not check yet that all replicas have the same history.
 
 Each replica has its own history, so connect to the server that ran the work before you use `migrate resolve`, `backfill resolve` or `backfill pause`. A pause on another replica does not reach the running job.
 
@@ -324,7 +324,9 @@ Earlier versions accepted these databases, so your rows and history may be split
    ```
 
    Name every stored column, including each `MATERIALIZED` one. `SELECT *` leaves those out, and ClickHouse then computes them again, so a value such as `now()` changes. Leave out `ALIAS` and `EPHEMERAL` columns, which are not stored.
-5. Compare the rows of every table with the replicas, including the tables that views write to. Name the `MATERIALIZED` columns here too, because row counts and `SELECT *` do not show a difference in them. Then run `SYSTEM START VIEW` for each view that you stopped in the new database, and move your application. If you stay with the old database, start its views again instead.
+5. Compare the rows of every table with the replicas, including the tables that views write to. Name the `MATERIALIZED` columns here too, because row counts and `SELECT *` do not show a difference in them.
+6. Check your [backfills](backfills.md) again. The new database records them as verified because they ran on empty tables, which says nothing about the rows that you copied. For each job, run the query in its `verify.sql` over the whole range in the new database. If it does not return `ok = 1`, for example because the old job never finished, find and fill the missing rows before you continue.
+7. Run `SYSTEM START VIEW` for each view that you stopped in the new database, and move your application. If you stay with the old database, start its views again instead.
 
 Keep the old database and the backups until you have checked the new one. Clickbox never removes them.
 

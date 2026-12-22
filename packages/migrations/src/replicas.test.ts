@@ -142,8 +142,23 @@ it.effect.each<readonly [string, RegExp, Answers]>([
   ],
   [
     "a hidden system.databases",
-    /^refused .*Grant SELECT on system\.databases/,
+    /^refused .*Check the grants and row policies on system\.databases/,
     { databases: denied },
+  ],
+  [
+    "a hidden system.databases on Cloud",
+    /^silent/,
+    { databases: denied, engines: [{ ...selfHosted, shared: 8 }] },
+  ],
+  [
+    "a hidden system.databases on an unidentified server",
+    /^warned .*Cloud/,
+    { databases: denied, engines: denied },
+  ],
+  [
+    "a journal whose engine is hidden",
+    /^refused ops/,
+    { databases: [local, journal], journal: denied },
   ],
   [
     "only the journal replicated",
@@ -152,7 +167,7 @@ it.effect.each<readonly [string, RegExp, Answers]>([
   ],
   [
     "only the journal, with a Replicated table",
-    /^silent/,
+    /^warned .*always connect to the same server/,
     { databases: [local, journal], journal: [{ name: "ops.migrations" }] },
   ],
   [
@@ -183,6 +198,19 @@ it.effect("a journal with more replicas than the target is refused", () =>
     expect(yield* outcome({ databases, by: { app: 2, ops: 1 } })).toMatch(
       /^refused app: .*2 replicas/,
     );
+  }),
+);
+
+it.effect("a warning about the journal does not hide a refusal", () =>
+  Effect.gen(function* () {
+    expect(
+      yield* outcome({
+        databases: [journal, target],
+        journal: [{ name: "ops.migrations" }],
+        clusters: denied,
+        replicas: denied,
+      }),
+    ).toMatch(/^refused app: .*could not count/);
   }),
 );
 
@@ -219,13 +247,13 @@ it.effect("a Replicated migration journal does not cover the backfills", () =>
         checkReplicas,
         true,
       ),
-    ).toBe("silent");
+    ).toMatch(/^warned .*always connect to the same server/);
   }),
 );
 
 it.effect("a command that only reads says when the check failed", () =>
   Effect.gen(function* () {
-    expect(yield* outcome({ databases: denied }, adviseReplicas)).toMatch(
+    expect(yield* outcome({ databases: [{}] }, adviseReplicas)).toMatch(
       /^warned .*Could not check whether the database is replicated/,
     );
   }),
