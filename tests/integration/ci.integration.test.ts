@@ -616,6 +616,11 @@ it.live("does not confuse two projects of one repository", () =>
     expect(kinds((yield* twins.report(1)).problems)).toEqual([
       ["history", ".clickbox.json"],
     ]);
+    yield* twins.git("rm", "-q", "c/migrations/.clickbox.json");
+    yield* twins.commit({});
+    expect(kinds((yield* twins.report(1)).problems)).toEqual([
+      ["history", ".clickbox.json"],
+    ]);
   }).pipe(Effect.provide(NodeServices.layer)),
 );
 
@@ -678,6 +683,30 @@ it.live("does not run a finished backfill again for a new view", () =>
       "migrations/20260103000000_view/migration.sql":
         "CREATE MATERIALIZED VIEW daily TO totals AS SELECT day, count() AS n FROM events GROUP BY day;",
     });
+    const result = yield* report(1, "--fail-on", "backfill");
+    expect(result.problems).toEqual([]);
+    expect(kinds(result.reviews)).toEqual([["backfill", "daily"]]);
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.live("knows that main waited for a job after the branch started", () =>
+  Effect.gen(function* () {
+    const { commit, report, git } = yield* repository({
+      [first]: events + "\n" + totals,
+      ...job("history", "events", "20260101000000_initial"),
+    });
+    yield* commit({
+      "migrations/20260103000000_view/migration.sql":
+        "CREATE MATERIALIZED VIEW daily TO totals AS SELECT day, count() AS n FROM events GROUP BY day;",
+    });
+    yield* report(0, "--fail-on", "backfill");
+    yield* git("checkout", "-q", "main");
+    yield* commit({
+      "migrations/20260102000000_second/requires.json":
+        '{"backfill":"history"}',
+      [second]: "ALTER TABLE events ADD COLUMN more UInt32;",
+    });
+    yield* git("checkout", "-q", "feature");
     const result = yield* report(1, "--fail-on", "backfill");
     expect(result.problems).toEqual([]);
     expect(kinds(result.reviews)).toEqual([["backfill", "daily"]]);
@@ -786,6 +815,13 @@ it.live("reviews SQL that Clickbox can analyse and not deploy", () =>
       [second]: "ALTER TABLE events ADD COLUMN x UInt32;",
     });
     expect(yield* bare.report(0)).toMatchObject({ problems: [] });
+    // Also when that is its only one.
+    yield* bare.git("checkout", "-q", "main");
+    yield* bare.git("rm", "-q", second);
+    yield* bare.commit({ [first]: "ALTER TABLE (" });
+    yield* bare.git("checkout", "-q", "-b", "only");
+    yield* bare.commit({ [first]: events + "\n" + totals });
+    expect(yield* bare.report(0)).toMatchObject({ problems: [] });
     // Legacy files need no ID until the current format joins them.
     const legacy = yield* repository({
       "migrations/20260101000000_initial/001_events.sql": events,
@@ -804,7 +840,12 @@ it.live("reviews SQL that Clickbox can analyse and not deploy", () =>
         "ALTER TABLE events ADD COLUMN y UInt32;",
     });
     expect((yield* legacy.report(1)).problems).toMatchObject([
-      { kind: "migration", subject: ".clickbox.json" },
+      { kind: "migration", message: expect.stringContaining("001_name.sql") },
+    ]);
+    // An ID would start another journal.
+    yield* legacy.commit({ "migrations/.clickbox.json": projectId });
+    expect(kinds((yield* legacy.report(1)).problems)).toEqual([
+      ["history", ".clickbox.json"],
     ]);
     // A database is recognized by the project ID.
     yield* git("rm", "-q", "migrations/.clickbox.json");

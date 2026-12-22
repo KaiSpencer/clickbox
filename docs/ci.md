@@ -36,7 +36,7 @@ It compares your working tree with the commit where the branch started, so later
 | Finding | Meaning | Exit code |
 | --- | --- | --- |
 | Invalid migrations | [`migrate check`](migrations.md#generate-a-migration) fails, `schema/` and the migrations disagree, or Clickbox cannot deploy a new migration | 1 |
-| Edited or removed migration | The project ID changed, or the migration is already on the base branch, so a database that ran it refuses to deploy. Moving the whole migrations directory is fine. | 1 |
+| Edited or removed migration | The project ID was changed, removed or added to deployed migrations, or the migration is already on the base branch, so a database that ran it refuses to deploy. Moving the whole migrations directory is fine. | 1 |
 | Missing backfill job | A new migration [waits for a backfill](backfills.md) that does not exist or cannot run | 1 |
 | Migration out of order | A new migration sorts before one that is already on the base branch, or has the same name or timestamp as a different one there | 1 |
 | Invalid query | The query does not work with the new schema. Queries that were already broken are listed separately. | 1 |

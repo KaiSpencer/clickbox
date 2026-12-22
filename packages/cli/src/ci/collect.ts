@@ -155,13 +155,12 @@ const usableJob = Effect.fn("CI.job")(function* (
   // The migrations directories of the base commit and of the branch.
   [old, own]: readonly [string, string],
   steps: MigrationSteps,
-  applied: ReadonlySet<MigrationSteps[number]>,
+  finished: ReadonlySet<string>,
   tables: Snapshot | undefined,
 ) {
   if (!(yield* projectId(own)))
     return yield* Effect.fail(new Error("The project has no ID."));
-  // A deployed migration that waited for the job proves that it finished.
-  if (steps.some((s) => s.requires === name && applied.has(s))) {
+  if (finished.has(name)) {
     const read = (directory: string) =>
       readJob(directory, name).pipe(
         Effect.map(({ spec, sql, verify }) => ({ spec, sql, verify })),
@@ -516,14 +515,21 @@ export const collect = Effect.fn("CI.collect")(function* (
     before &&
     (yield* attempt("Migration history", readHistory(before.migrations)));
   const applied = history && digests(history);
+  // Jobs that ran, because a migration on the base branch waited for them. It
+  // can have reached that branch after this one started.
+  const finished = new Set(
+    [...(history?.values() ?? [])].flatMap((found) =>
+      (found ?? []).flatMap((s) => (s.requires ? [s.requires] : [])),
+    ),
+  );
   if (before && applied) {
     const own = yield* attempt(
       "Migration history",
       readHistory(target.migrations).pipe(Effect.map(digests)),
     );
-    const latest =
+    const now =
       tip === base
-        ? applied
+        ? history
         : yield* attempt(
             "Migration order",
             Effect.suspend(() => {
@@ -532,9 +538,13 @@ export const collect = Effect.fn("CI.collect")(function* (
               return readHistory(
                 checkoutSql(target.root, target.migrations, tip, directory)
                   .migrations,
-              ).pipe(Effect.map(digests));
+              );
             }),
           );
+    for (const found of now?.values() ?? [])
+      for (const step of found ?? [])
+        if (step.requires) finished.add(step.requires);
+    const latest = now && digests(now);
     for (const fault of own
       ? historyFaults(applied, own, latest ?? applied)
       : [])
@@ -595,12 +605,19 @@ export const collect = Effect.fn("CI.collect")(function* (
     // The first format had no ID, and still deploys without one.
     const needsId = (s: MigrationSteps[number]) =>
       s.path.includes("/migration.sql") || s.path.includes("#");
-    const deployed = new Set(steps.filter((s) => !pending.includes(s)));
     const old = [...history!.values()].flatMap((found) => found ?? []);
+    // Files show the format of a migration that cannot be read.
+    const legacy =
+      !ids[0] &&
+      old.length > 0 &&
+      !old.some(needsId) &&
+      ![...applied.keys()].some((name) =>
+        existsSync(join(before!.migrations, name, "migration.sql")),
+      );
     // Something else deploys a project that Clickbox could not deploy before,
     // so more of the same is no mistake there.
     const analysed =
-      (!ids[0] && old.some(needsId)) ||
+      (!ids[0] && !legacy && applied.size > 0) ||
       (yield* Effect.result(validateDeployment(old)))._tag === "Failure";
     if (refused && !failing) {
       if (analysed)
@@ -629,6 +646,13 @@ export const collect = Effect.fn("CI.collect")(function* (
           (ids[1] ? "changed" : "removed") +
           ". Clickbox finds what a database already ran by this ID. Restore the file from the base branch.",
       });
+    else if (legacy && ids[1])
+      report.problems.push({
+        kind: "history",
+        subject: ".clickbox.json",
+        message:
+          "This adds a project ID to migrations that were deployed without one. Clickbox would no longer find what a database already ran. Remove the file and keep the older format.",
+      });
     else if (!ids[1] && steps.some(needsId)) {
       if (analysed)
         report.unchecked.push({
@@ -641,7 +665,10 @@ export const collect = Effect.fn("CI.collect")(function* (
           kind: "migration",
           subject: ".clickbox.json",
           message:
-            "is missing, so Clickbox cannot deploy these migrations. Commit the file that migrate generate writes.",
+            "is missing, so Clickbox cannot deploy these migrations. " +
+            (legacy
+              ? "Projects without a project ID need one statement in each file, named like 001_name.sql."
+              : "Commit the file that migrate generate writes."),
         });
     }
     // Migrations never create external tables, so a new definition of one
@@ -653,7 +680,7 @@ export const collect = Effect.fn("CI.collect")(function* (
     );
     const usable = (name: string) =>
       Effect.result(
-        usableJob(name, directories, steps, deployed, after?.tables),
+        usableJob(name, directories, steps, finished, after?.tables),
       );
     const jobs: Job[] = [];
     for (const file of globSync("*/backfill.json", {
@@ -745,8 +772,8 @@ export const collect = Effect.fn("CI.collect")(function* (
         const { source, destination } = backfill;
         const job = jobs.find(
           (j) =>
-            // A job runs once. This one has finished for deployed migrations.
-            ![...deployed].some((s) => s.requires === j.name) &&
+            // A job runs once.
+            !finished.has(j.name) &&
             covers(
               j,
               backfill,

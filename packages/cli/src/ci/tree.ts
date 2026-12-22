@@ -59,6 +59,13 @@ export function checkoutSql(
       : undefined;
   };
 
+  // Whether the commit had migrations there.
+  const held = (history: string) =>
+    names.some(
+      (name) =>
+        name.startsWith(history + "/") &&
+        isMigration(name.slice(history.length + 1).split("/")[0]!),
+    );
   // A directory that still has migrations belongs to another project.
   const remains = (history: string) =>
     globSync("*/*.sql", { cwd: join(repo, history) }).some((file) =>
@@ -81,20 +88,14 @@ export function checkoutSql(
       if (same.includes(current)) return current;
       const from = same.find(
         (history) =>
+          held(history) &&
           !remains(history) &&
           !existsSync(join(repo, history, ".clickbox.json")),
       );
       if (from !== undefined) return from;
     }
     // The new place can already hold other files.
-    if (
-      names.some(
-        (name) =>
-          name.startsWith(current + "/") &&
-          isMigration(name.slice(current.length + 1).split("/")[0]!),
-      )
-    )
-      return current;
+    if (held(current)) return current;
     const own = globSync("*/*.sql", { cwd: migrations }).filter((file) =>
       isMigration(dirname(file)),
     );
