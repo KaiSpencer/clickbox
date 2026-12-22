@@ -55,6 +55,8 @@ it.effect("runs a whole INSERT as it is, even after comments", () =>
       "-- Two people\n/* and\nmore */ insert into events VALUES (1)",
       "# One\nINSERT/**/ INTO events VALUES (1)",
       "INSERT INTO events FORMAT TSV\nfrom {offset:UInt64}, {size:UInt64}",
+      "WITH 1 AS n INSERT INTO events SELECT n",
+      "WITH 1 AS n INSERT INTO events SELECT v FROM input('v Int8') FORMAT CSV\n1",
     ])
       expect(yield* from(source)).toMatchObject([{ sql: source }]);
     // A regular expression could take for ever here.
@@ -71,6 +73,7 @@ it.effect("reads the table that an INSERT names", () =>
       ['INSERT INTO "dev".events SELECT 1', ["dev", "events"]],
       ["INSERT INTO events (FROM numbers(1) SELECT number)", ["events"]],
       ["INSERT INTO events$old SELECT 1", ["events$old"]],
+      ["WITH 1 AS n INSERT INTO events SELECT n", ["events"]],
       ["INSERT INTO `ev\\x65nts` SELECT 1", ["events"]],
       ["INSERT INTO events SELECT '{}'::JSON(a Int8)", ["events"]],
       ["INSERT INTO dev.events FORMAT CSV\n1", ["dev", "events"]],

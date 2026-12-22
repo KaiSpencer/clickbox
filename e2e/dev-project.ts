@@ -57,7 +57,10 @@ async function stop(child: ChildProcess) {
 }
 async function removeData(root: string) {
   const name = containerName(root);
-  await docker("rm", "-f", "-v", name).catch(() => {});
+  await docker("rm", "-f", "-v", name).catch((error) => {
+    if (!/No such container|already in progress/.test(String(error)))
+      throw error;
+  });
   const volumes = await docker("volume", "ls", "-q");
   // The names that these tests create. Any other one, such as a copy, stays.
   const created = /^-(\d+\.\d+|other|passing)$/;
