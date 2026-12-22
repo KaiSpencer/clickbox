@@ -2,7 +2,7 @@
 
 ## 0.2.0
 
-- Notes under filters that can't use a table's sorting key, and the key on hover. Both need a `clickbox-cli` version that supports them.
+- Notes under filters that can't use a table's sorting key, and the key on hover. Both need `clickbox-cli` 0.8.0 or later.
 - `clickbox.performanceHints` turns the notes off.
 
 ## 0.1.0
