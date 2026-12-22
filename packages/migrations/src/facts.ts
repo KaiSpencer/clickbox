@@ -500,6 +500,22 @@ export function breaksView(
 const outsideFunctions =
   /^(file\w*|filesystem\w*|url\w*Cluster|url|s3\w*|gcs|oss|cosn|azureBlobStorage\w*|hdfs\w*|iceberg\w*|deltaLake\w*|hudi\w*|paimon\w*|remote|remoteSecure|cluster|clusterAllReplicas|mysql|postgresql|sqlite|mongodb|redis|jdbc|odbc|mssql|oracle|hive\w*|bigquery|elasticsearch|ytsaurus|arrow\w*|prometheusQuery\w*|executable\w*|input|eval|loop|merge|mergeTree\w+|dictionary|dictGet\w*|dictHas|dictIsIn|joinGet\w*|hasColumnInTable|catboostEvaluate|generateSerialID|naiveBayes\w*|sleep\w*|predict\w*|assignCentroid|region[A-Z]\w*|lemmatize|synonyms|\w+SubdomainCustom\w*|addressTo\w+|logTrace|showCertificate|zookeeper\w*|getMacro|getServerPort|tcpPort|displayName|getOSKernelVersion|hasThreadFuzzer|getServerSetting|getMergeTreeSetting|getMaxTableNameLengthForDatabase|ai[A-Z]\w*)$/i;
 
+// ClickHouse reads a bare name as a function in two places: APPLY(name), and
+// the first of several arguments of these functions, as in arrayMap(name, a).
+const higherOrder =
+  /^(array(All|Avg|BottomK|Compact|Count|CumSum|CumSumNonNegative|Difference|Exists|Fill|Filter|First|FirstIndex|FirstOrNull|Fold|Last|LastIndex|LastOrNull|Map|Max|MaxIndex|Min|MinIndex|PackBit\w+|PartialReverseSort|PartialSort|Product|ReverseFill|ReverseSort|ReverseSplit|Sort|Split|Sum|TopK)|map(All|Apply|Exists|Filter|PartialReverseSort|PartialSort|ReverseSort|Sort))$/i;
+function namedFunction(current: Node) {
+  if (current.type === "ColumnsApplyTransformer")
+    return text(current.func_name);
+  const [first, ...rest] = children(current.arguments);
+  return current.type === "Function" &&
+    higherOrder.test(text(current.name)) &&
+    first?.type === "Identifier" &&
+    rest.length
+    ? text(first.name)
+    : "";
+}
+
 // IN also accepts a table function, and servers keep adding them. Allow only
 // functions that build a value there.
 const valueFunctions =
@@ -528,6 +544,8 @@ export function outside(value: unknown): string | undefined {
   const engine = text(node(current.engine).name);
   if (type === "Storage" && engine && !localEngines.test(engine))
     return "ENGINE " + engine;
+  const reference = namedFunction(current);
+  if (outsideFunctions.test(reference)) return "function " + reference;
   if (type === "Function") {
     if (outsideFunctions.test(name)) return "function " + name;
     const right = children(current.arguments)[1];

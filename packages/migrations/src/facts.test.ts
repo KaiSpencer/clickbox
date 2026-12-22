@@ -366,6 +366,24 @@ it.effect.each([
         "function " + call.split("(")[0],
       ] as const,
   ),
+  ...[
+    "arrayMap(file, ['a'])",
+    "arrayMap(`file`, ['a'])",
+    "arraySort((file), ['a'])",
+    "arrayPartialSort(file, 1, ['a'])",
+    "arrayMap(x -> arrayMap(file, x), [['a']])",
+    "mapApply(file, map('a', 'b'))",
+  ].map(
+    (call) =>
+      [
+        table("id UInt8, a String DEFAULT toString(" + call + ")"),
+        "function file",
+      ] as const,
+  ),
+  [
+    table("id UInt8, PROJECTION p (SELECT * APPLY(file) ORDER BY id)"),
+    "function file",
+  ],
   [
     view + "e WHERE getServerSetting('max_connections') = 1",
     "function getServerSetting",
@@ -409,6 +427,9 @@ it.effect.each([
   table("id UInt8, url String DEFAULT 'url(1)'"),
   table("id UInt8, region String, r String DEFAULT upper(region)"),
   table("id UInt8, u String, s String DEFAULT firstSignificantSubdomain(u)"),
+  // Columns, and a function that stays inside.
+  view + "e WHERE arraySum(input) > 1 AND mapContains(file, 'a')",
+  view + "e WHERE has(arrayMap(toString, url), 'a')",
 ])("allows %s", (sql) =>
   Effect.gen(function* () {
     expect(outside(yield* parseSql(sql))).toBeUndefined();
