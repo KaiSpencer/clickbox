@@ -1,0 +1,315 @@
+import { expect, it } from "@effect/vitest";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import { Effect, FileSystem } from "effect";
+import { join } from "node:path";
+import { migrationChanges } from "../../packages/migrations/src/desired.ts";
+import {
+  settled,
+  sourceOf,
+  take,
+  using,
+} from "../../packages/cli/src/dev/files.ts";
+import {
+  apply,
+  connected,
+  desired,
+} from "../../packages/cli/src/dev/schema.ts";
+import { devServer } from "./dev-server.ts";
+
+const events =
+  "CREATE TABLE events (id UInt64, a String) ENGINE = MergeTree ORDER BY id";
+const totals = "CREATE TABLE totals (id UInt64) ENGINE = MergeTree ORDER BY id";
+const view = "CREATE MATERIALIZED VIEW v TO totals AS SELECT id FROM events";
+const add = "ALTER TABLE events ADD COLUMN b String";
+const insert = "INSERT INTO events VALUES (1, 'x')";
+const steps = (...statements: string[]) =>
+  statements.map((sql, i) => ({ path: `2026_m${i}/migration.sql`, sql }));
+const changes = (before: string[], after: string[]) =>
+  migrationChanges(steps(...before), steps(...after));
+
+it.live(
+  "statements after those that ran before run as they are",
+  () =>
+    Effect.gen(function* () {
+      for (const [before, fresh] of [
+        [[events], [add]],
+        [[events], [insert]],
+        [[events], [totals, view, insert]],
+        [[events, insert], [insert]],
+        [[events], ["DROP TABLE IF EXISTS nothing"]],
+        [[events], ["ALTER TABLE events MODIFY COLUMN a String DEFAULT 'x'"]],
+      ] as const)
+        expect(
+          yield* changes([...before], [...before, ...fresh]),
+          fresh.join(),
+        ).toMatchObject({ safe: true, statements: fresh });
+      // Another statement in the file gives the first one other white space.
+      expect(
+        yield* changes(
+          [events + ";\n"],
+          ["-- Events\n" + events + ";", insert],
+        ),
+      ).toMatchObject({ safe: true, statements: [insert] });
+      expect(yield* changes([events], [events])).toMatchObject({
+        safe: true,
+        statements: [],
+      });
+      expect(
+        yield* changes([events, totals], [events, totals, view]),
+      ).toMatchObject({
+        notes: ["v: only rows inserted from now on reach it."],
+      });
+    }).pipe(Effect.provide(NodeServices.layer)),
+  20_000,
+);
+
+it.live(
+  "a new statement that moves rows needs a reset, even with an equal result",
+  () =>
+    Effect.gen(function* () {
+      const other = events.replace("events", "other");
+      for (const [name, before, fresh] of [
+        ["drop and create", [events], ["DROP TABLE events", events]],
+        [
+          "swap by renames",
+          [events, other],
+          [
+            "RENAME TABLE events TO tmp",
+            "RENAME TABLE other TO events",
+            "RENAME TABLE tmp TO other",
+          ],
+        ],
+        ["exchange", [events, other], ["EXCHANGE TABLES events AND other"]],
+        [
+          "column dropped and added",
+          [events],
+          [
+            "ALTER TABLE events DROP COLUMN a",
+            "ALTER TABLE events ADD COLUMN a String",
+          ],
+        ],
+        [
+          "both in one statement",
+          [events],
+          ["ALTER TABLE events ADD COLUMN c String, DROP COLUMN a"],
+        ],
+        ["TTL", [events], ["ALTER TABLE events MODIFY TTL toDate(id) + 1"]],
+        ["view", [events, totals, view], ["DROP VIEW v"]],
+        ["type", [events], ["ALTER TABLE events MODIFY COLUMN id UInt128"]],
+      ] as const) {
+        const result = yield* changes([...before], [...before, ...fresh]);
+        expect(result.safe, name).toBe(false);
+        expect("statements" in result, name).toBe(false);
+      }
+      // A table of the same migration can have rows by now.
+      const memory = "CREATE TABLE m (id UInt64) ENGINE = Memory";
+      const limit = "ALTER TABLE m MODIFY SETTING max_rows_to_keep = 1";
+      const migration = [
+        { path: "2026_m/migration.sql#1", sql: memory },
+        { path: "2026_m/migration.sql#2", sql: limit },
+      ];
+      expect(
+        (yield* migrationChanges(migration.slice(0, 1), migration)).safe,
+      ).toBe(false);
+    }).pipe(Effect.provide(NodeServices.layer)),
+  20_000,
+);
+
+it.live(
+  "edited migrations count by their result and by what they do to rows",
+  () =>
+    Effect.gen(function* () {
+      const both = events.replace("a String", "a String, b String");
+      const other = events.replace("events", "other");
+      const swap = [
+        "RENAME TABLE events TO tmp",
+        "RENAME TABLE other TO events",
+        "RENAME TABLE tmp TO other",
+      ];
+      for (const [name, before, after, statements] of [
+        ["squashed", [events, add], [both], 0],
+        ["squashed beside an insert", [events, add, insert], [both, insert], 0],
+        ["column added", [events, totals], [both, totals], 1],
+      ] as const) {
+        const result = yield* changes([...before], [...after]);
+        expect(result, name).toMatchObject({ safe: true });
+        if (result.safe)
+          expect(result.statements, name).toHaveLength(statements);
+      }
+      for (const [name, before, after] of [
+        ["insert edited", [events, insert], [events, insert + ", (2, 'y')"]],
+        ["insert removed", [events, insert], [events]],
+        ["insert added", [events, totals], [events, insert, totals]],
+        [
+          "inserts reordered",
+          [events, insert, insert.replace("1", "2")],
+          [events, insert.replace("1", "2"), insert],
+        ],
+        [
+          "view before an insert",
+          [events, totals, insert, view],
+          [events, totals, view, insert],
+        ],
+        [
+          "drop and create",
+          [events, totals],
+          [
+            "CREATE TABLE events (id UInt64) ENGINE = MergeTree ORDER BY id",
+            "DROP TABLE events",
+            events,
+            totals,
+          ],
+        ],
+        [
+          "column dropped and added",
+          [events, totals],
+          [
+            events,
+            "ALTER TABLE events DROP COLUMN a",
+            "ALTER TABLE events ADD COLUMN a String",
+            totals,
+          ],
+        ],
+        ["swapped", [events, other, totals], [events, other, ...swap, totals]],
+        ["swap removed", [events, other, ...swap], [events, other]],
+        [
+          "exchange",
+          [events, other, totals],
+          [events, other, "EXCHANGE TABLES events AND other", totals],
+        ],
+        ["type", [events], [events.replace("a String", "a UInt8")]],
+        ["table removed", [events, totals], [events]],
+      ] as const) {
+        const result = yield* changes([...before], [...after]);
+        expect(result.safe, name).toBe(false);
+        expect("reasons" in result && result.reasons, name).not.toEqual([]);
+      }
+    }).pipe(Effect.provide(NodeServices.layer)),
+  30_000,
+);
+
+const project = Effect.fn(function* (files: Record<string, string>) {
+  const fs = yield* FileSystem.FileSystem;
+  const root = yield* fs.makeTempDirectoryScoped();
+  for (const [name, text] of Object.entries(files)) {
+    yield* fs.makeDirectory(join(root, name, ".."), { recursive: true });
+    yield* fs.writeFileString(join(root, name), text);
+  }
+  return { fs, root, migrations: join(root, "migrations") };
+});
+const first = "migrations/20260101000000_events/migration.sql";
+const second = "migrations/20260102000000_more";
+
+it.live(
+  "a round reads migrations from its copy, and only these",
+  () =>
+    Effect.gen(function* () {
+      const { fs, root, migrations } = yield* project({
+        [first]: "-- events\n" + events + ";\n" + insert + ";\n",
+        [second + "/001_view.sql"]: totals + ";" + view,
+        [second + "/002_gone.sql"]:
+          "CREATE TABLE gone (id UInt64) ENGINE = Memory; DROP TABLE gone",
+        [second + "/requires.json"]: '{"backfill":"job"}',
+        "migrations/README.md": "",
+        "migrations/.clickbox.json": "{}",
+      });
+      const copy = yield* settled(migrations, "migrations");
+      yield* fs.remove(join(root, second), { recursive: true });
+      const wanted = yield* desired(migrations, "migrations").pipe(using(copy));
+      expect(wanted.statements.map((s) => s.sql.split(" (")[0])).toEqual([
+        "CREATE TABLE events",
+        expect.stringContaining("INSERT INTO events VALUES"),
+        "CREATE TABLE totals",
+        expect.stringContaining("CREATE MATERIALIZED VIEW v"),
+        "CREATE TABLE gone",
+        "DROP TABLE gone",
+      ]);
+      expect(wanted).toMatchObject({
+        objects: 3,
+        tables: ["events", "totals"],
+        notes: [
+          "20260102000000_more: its backfill job does not run here, so tables can lack rows",
+        ],
+      });
+      expect(take(migrations, "migrations").key).not.toBe(copy.key);
+    }).pipe(Effect.provide(NodeServices.layer)),
+  20_000,
+);
+
+it.live(
+  "schema/ wins if it exists, and a session keeps its source",
+  () =>
+    Effect.gen(function* () {
+      const { fs, root, migrations } = yield* project({ [first]: events });
+      expect(sourceOf(migrations)).toBe("migrations");
+      expect(sourceOf(join(root, "missing"))).toBe("schema");
+      const copy = take(migrations, "migrations");
+      yield* fs.makeDirectory(join(root, "schema"));
+      // An empty directory counts for every other command too.
+      expect(sourceOf(migrations)).toBe("schema");
+      const later = take(migrations, "migrations");
+      expect(later.key).not.toBe(copy.key);
+      const failure = yield* desired(migrations, "migrations").pipe(
+        using(later),
+        Effect.flip,
+      );
+      expect(String(failure)).toContain("Restart clickbox dev to use schema/");
+      expect(
+        String(
+          yield* desired(migrations).pipe(using(take(migrations)), Effect.flip),
+        ),
+      ).toContain("Refusing to infer deletions");
+      yield* fs.remove(join(root, "schema"), { recursive: true });
+      expect(
+        String(
+          yield* desired(migrations).pipe(using(take(migrations)), Effect.flip),
+        ),
+      ).toContain("restart clickbox dev to use migrations/");
+      // Migrations in a directory of that name have nothing beside them.
+      yield* fs.rename(migrations, join(root, "schema"));
+      expect(sourceOf(join(root, "schema"))).toBe("migrations");
+    }).pipe(Effect.provide(NodeServices.layer)),
+  20_000,
+);
+
+it.live(
+  "a start compares the other source with what the database holds",
+  () =>
+    Effect.gen(function* () {
+      const start = Effect.fn(function* (
+        before: string[],
+        after: string[],
+        source: "schema" | "migrations",
+      ) {
+        const { server, writes } = yield* devServer(
+          "/project",
+          steps(...before),
+          (_, answer) => answer(),
+        );
+        const outcome = yield* apply(
+          server,
+          { statements: steps(...after), notes: [], tables: [], source },
+          "keep",
+          () => true,
+        ).pipe(connected(server));
+        return { is: outcome.is, writes };
+      });
+      const both = events.replace("a String", "a String, b String");
+      const same = { is: "altered", writes: ["INSERT INTO"] };
+      // The rows of an INSERT stay when schema/ takes over.
+      expect(yield* start([events, add, insert], [both], "schema")).toEqual(
+        same,
+      );
+      expect(yield* start([both], [events, add], "migrations")).toEqual(same);
+      const risky = { is: "risky", writes: [] };
+      expect(yield* start([both], [events, add, insert], "migrations")).toEqual(
+        { is: "risky", writes: [] },
+      );
+      expect(yield* start([events, add], [events], "schema")).toEqual(risky);
+      expect(yield* start([events], [events, insert], "migrations")).toEqual({
+        is: "altered",
+        writes: ["INSERT INTO", "INSERT INTO", "INSERT INTO"],
+      });
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  20_000,
+);

@@ -2,7 +2,8 @@ import { DatabaseError } from "@clickbox/core";
 import * as Effect from "effect/Effect";
 import { checkSaved } from "../check.ts";
 import type { Server } from "./container.ts";
-import { interval, take, using, type Files } from "./files.ts";
+import { basename } from "node:path";
+import { interval, take, using, type Files, type Source } from "./files.ts";
 import { readSeeds, seedKey } from "./seeds.ts";
 import {
   apply,
@@ -89,6 +90,7 @@ export const forget = (keys: Keys | undefined) =>
  */
 const next = Effect.fn("Dev.next")(function* (
   migrations: string,
+  source: Source,
   /** Nothing if the files must be read again in any case. */
   seen: Files | undefined,
   reset: () => boolean,
@@ -101,7 +103,7 @@ const next = Effect.fn("Dev.next")(function* (
   let seeding = seeds;
   for (;;) {
     yield* Effect.sleep(interval);
-    const files = take(migrations);
+    const files = take(migrations, source);
     const same = files.key === seen?.key;
     const key = seedKey(migrations);
     if (!same || key !== seeds) changed();
@@ -117,8 +119,8 @@ const next = Effect.fn("Dev.next")(function* (
   }
 });
 
-export const objects = ({ statements: { length } }: Desired) =>
-  length + (length === 1 ? " object" : " objects");
+export const objects = ({ statements, objects = statements.length }: Desired) =>
+  objects + (objects === 1 ? " object" : " objects");
 const list = (lines: readonly string[]) =>
   Effect.forEach(lines, (line) => print("  " + line), { discard: true });
 const firstLine = (sql: string) => {
@@ -157,15 +159,21 @@ const remedy = (keys: Keys | undefined) =>
     ? "Type r and press Enter to delete all local rows and create the database again."
     : "To delete all local rows and create the database again, stop this and run clickbox dev --reset.";
 
+/** A reset here says nothing about whether a migration is right. */
+export const onlyLocal =
+  "This is only about your local rows. To see what a migration does to a real database, run clickbox migrate plan.";
+
 /** Say why a database stays as it is, and what the user can do. */
 export const pause = Effect.fn("Dev.pause")(function* (
   outcome: Extract<Outcome, { is: "damaged" | "risky" }>,
   keys: Keys | undefined,
+  source?: Source,
 ) {
   yield* forget(keys);
   if (outcome.is === "risky") {
     yield* say("This change needs the database to be created again:");
     yield* list(outcome.reasons);
+    if (source === "migrations") yield* say(onlyLocal);
   } else
     yield* say("The database is incomplete, or does not match its history.");
   yield* say("Nothing was changed. " + remedy(keys));
@@ -177,7 +185,11 @@ const checkQueries = Effect.fn("Dev.checkQueries")(function* (
   notes: Set<string>,
 ) {
   const result = yield* Effect.result(
-    checkSaved(files.migrations, using(files)),
+    checkSaved(
+      files.migrations,
+      files.source === "schema" ? "desired" : "history",
+      using(files),
+    ),
   );
   if (result._tag === "Failure") {
     // The configuration does not change with a save, so say this once.
@@ -195,7 +207,9 @@ const checkQueries = Effect.fn("Dev.checkQueries")(function* (
     "Checked " +
       found.checked +
       (found.checked === 1 ? " query" : " queries") +
-      " against schema/ · no errors",
+      " against " +
+      (files.source === "schema" ? "schema" : basename(files.migrations)) +
+      "/ · no errors",
   );
 });
 
@@ -218,6 +232,7 @@ export const follow = Effect.fn("Dev.follow")(function* (session: {
   readonly usable: Effect.Effect<void>;
 }) {
   const { server, migrations, notes, keys } = session;
+  const { source } = session.files;
   let { applied, damaged, seeds } = session;
   let seen: Files | undefined = session.files;
   let hinted = false;
@@ -236,7 +251,7 @@ export const follow = Effect.fn("Dev.follow")(function* (session: {
     applied = undefined;
     offered = false;
     valid = false;
-    const wanted = yield* desired(migrations).pipe(using(files));
+    const wanted = yield* desired(migrations, source).pipe(using(files));
     valid = true;
     for (const note of wanted.notes)
       if (!notes.has(note)) {
@@ -259,7 +274,7 @@ export const follow = Effect.fn("Dev.follow")(function* (session: {
           wanted,
           reset ? "reset" : session.resetRisky ? "resetRisky" : "keep",
           () =>
-            take(migrations).key === files.key &&
+            take(migrations, source).key === files.key &&
             (!reset || seedKey(migrations) === seeds),
           readSeeds(migrations, wanted.tables),
         ),
@@ -276,7 +291,7 @@ export const follow = Effect.fn("Dev.follow")(function* (session: {
     }
     damaged = outcome.is === "damaged";
     if (outcome.is === "damaged" || outcome.is === "risky") {
-      yield* pause(outcome, keys);
+      yield* pause(outcome, keys, source);
       offered = true;
       return;
     }
@@ -284,7 +299,7 @@ export const follow = Effect.fn("Dev.follow")(function* (session: {
     if (outcome.is === "created" || outcome.is === "reset") seeds = loading;
     yield* report(outcome, wanted);
     yield* session.usable;
-    if (!hinted && outcome.is !== "unchanged") {
+    if (source === "schema" && !hinted && outcome.is !== "unchanged") {
       hinted = true;
       yield* say(
         "This writes no migration. When the definitions are ready, run clickbox migrate generate <name>.",
@@ -294,6 +309,7 @@ export const follow = Effect.fn("Dev.follow")(function* (session: {
   for (;;) {
     const event: { reset: boolean; seeds?: string; files: Files } = yield* next(
       migrations,
+      source,
       seen,
       () => keys?.take() ?? false,
       () => void (offered = false),

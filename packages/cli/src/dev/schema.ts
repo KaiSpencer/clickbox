@@ -1,17 +1,24 @@
 import { AnalysisEngine, Database, type DatabaseError } from "@clickbox/core";
 import { withFile } from "@clickbox/core/data-file";
+import { editorTokens } from "@clickbox/core/lexer";
 import { adaptLocal } from "@clickbox/migrations/adapt";
 import { fault } from "@clickbox/migrations/changes";
-import { inPlaceChanges } from "@clickbox/migrations/desired";
+import { inPlaceChanges, migrationChanges } from "@clickbox/migrations/desired";
 import { viewParts, withSecurity } from "@clickbox/migrations/definition";
-import { desiredSteps, localAnalysis } from "@clickbox/migrations/local";
-import { externalSteps } from "@clickbox/migrations/source";
+import {
+  checkOwnership,
+  desiredSteps,
+  localAnalysis,
+} from "@clickbox/migrations/local";
+import { activeTables } from "@clickbox/migrations/model";
+import { externalSteps, load } from "@clickbox/migrations/source";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import { runInside, type Server } from "./container.ts";
+import type { Source } from "./files.ts";
 import type { Seed } from "./seeds.ts";
 
 export const database = "dev";
@@ -124,10 +131,28 @@ CREATE TABLE ${meta}.project ENGINE = MergeTree ORDER BY id AS SELECT ${text(ser
 
 const Statement = Schema.Struct({ path: Schema.String, sql: Schema.String });
 
+export type Desired = {
+  readonly statements: readonly (typeof Statement.Type)[];
+  readonly notes: readonly string[];
+  /** The tables that exist in the end. */
+  readonly tables: readonly string[];
+  /** Tables and views, if that is not the number of statements. */
+  readonly objects?: number;
+  readonly source?: Source;
+};
+
 /** The saved definitions as a single server can run them, checked offline. */
-export const desired = Effect.fn("Dev.desired")(function* (migrations: string) {
+export const desired = Effect.fn("Dev.desired")(function* (
+  migrations: string,
+  source: Source = "schema",
+) {
   const external = yield* externalSteps(migrations);
-  const steps = yield* desiredSteps(migrations, external);
+  const history = source === "migrations" ? yield* load(migrations) : [];
+  yield* checkOwnership(external, history);
+  const steps =
+    source === "migrations"
+      ? [...external, ...history]
+      : yield* desiredSteps(migrations, external);
   const { local, adaptations } = yield* adaptLocal(steps);
   yield* AnalysisEngine.pipe(
     Effect.provide(localAnalysis(local, undefined, true, external.length > 0)),
@@ -137,7 +162,7 @@ export const desired = Effect.fn("Dev.desired")(function* (migrations: string) {
   );
   const statements: (typeof Statement.Type)[] = [];
   for (const [i, step] of steps.entries()) {
-    let sql = local[i]!.sql;
+    let { sql } = local[i]!;
     // Replay also removes the schedule of a view, which a real server can run.
     if (step.kind === "view") {
       sql = step.sql;
@@ -148,12 +173,35 @@ export const desired = Effect.fn("Dev.desired")(function* (migrations: string) {
         );
       }
     }
+    // A migration starts with a comment that names it. Messages show the first
+    // line of a statement, so leave that out.
+    if (history.length) {
+      const [first] = yield* editorTokens(sql);
+      sql = Buffer.from(sql).subarray(first!.begin).toString();
+    }
     statements.push({ path: step.path, sql });
   }
-  const tables = steps.filter((s) => s.kind === "create").map((s) => s.target);
-  return { statements, notes, tables };
+  for (const { path, requires } of steps)
+    if (requires)
+      notes.push(
+        path.split("/")[0] +
+          ": its backfill " +
+          requires +
+          " does not run here, so tables can lack rows",
+      );
+  const tables = [...activeTables(steps)];
+  const views = new Set<string>();
+  for (const { kind, target } of steps)
+    if (kind === "view") views.add(target);
+    else if (kind === "dropView") views.delete(target);
+  return {
+    statements,
+    notes: [...new Set(notes)],
+    tables,
+    objects: tables.length + views.size,
+    source,
+  } satisfies Desired;
 });
-export type Desired = Effect.Success<ReturnType<typeof desired>>;
 
 const Row = Schema.Struct({
   position: Schema.Union([Schema.String, Schema.Number]),
@@ -486,7 +534,9 @@ export const apply = Effect.fn("Dev.apply")(function* (
     if (whole) {
       if (same(whole, wanted.statements))
         return outcome({ is: current() ? "unchanged" : "superseded" });
-      const plan = yield* inPlaceChanges(whole, wanted.statements);
+      const plan = yield* (
+        wanted.source === "migrations" ? migrationChanges : inPlaceChanges
+      )(whole, wanted.statements);
       if (!current()) return outcome({ is: "superseded" });
       if (!plan.safe && mode === "keep")
         return outcome({ is: "risky", reasons: plan.reasons });

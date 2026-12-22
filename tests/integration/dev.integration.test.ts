@@ -627,7 +627,7 @@ it.live(
       const old = [{ path: "events.sql", sql: table("id UInt64") }];
       const wanted = { statements: old, notes: [], tables: ["events"] };
       for (const [name, reason, source = "SELECT 1"] of [
-        ["event.sql", "There is no table event in schema/."],
+        ["event.sql", "There is no table event in the saved definitions."],
         ["events.json", "Expected <table>.sql"],
         ["events", "Expected <table>.sql"],
         [
