@@ -11,8 +11,9 @@ import {
 import type { createProber } from "./prober.ts";
 import { joinProfile } from "./query.ts";
 
-// Notes for queries that passed analysis, by file. This fails if any query
-// could not be planned, so a caller never mistakes that for "no notes".
+// Notes for queries that passed analysis, by file. This fails if the planning
+// process does, so a caller never mistakes that for "no notes". A query that
+// ClickHouse cannot plan only loses its own notes.
 export const fileNotes = Effect.fn("Performance.files")(function* (
   files: ReadonlyMap<string, string>,
   schema: string,

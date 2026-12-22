@@ -208,7 +208,9 @@ export const check = (args: string[]) =>
     const report = new Report();
     // Usage errors are reported in the requested form too.
     let json = args.includes("--json");
-    if (args.includes("--performance")) report.notes = null;
+    const end = args.indexOf("--");
+    if (args.slice(0, end < 0 ? undefined : end).includes("--performance"))
+      report.notes = null;
     let failure = "Cannot read project configuration";
     try {
       const { values, positionals } = options(args);

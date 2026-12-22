@@ -630,6 +630,9 @@ it.live("refuses to work out notes for a live schema", () =>
     // Other usage errors have the same shape.
     yield* refused(["--project", "missing"], "");
     yield* refused(["--unknown"], "Usage");
+    // After `--` it is a path.
+    const path = yield* run(root, ["--json", "--bad", "--", "--performance"]);
+    expect(JSON.parse(path.stdout)).not.toHaveProperty("notes");
     yield* fs.writeFileString(
       join(root, "tsconfig.json"),
       JSON.stringify({
