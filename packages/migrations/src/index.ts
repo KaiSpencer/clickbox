@@ -12,6 +12,7 @@ import {
   createdIdentity,
   awaitRewrite,
   preflight,
+  provenAbsent,
   tableIdentity,
   tableUuid,
 } from "./deploy.ts";
@@ -52,6 +53,7 @@ type Live = {
   // Table UUIDs bound into the approval, followed through renames.
   identities: Map<string, string>;
   rewrites: ReadonlySet<string>;
+  absent: ReadonlySet<string>;
 };
 
 const execute = Effect.fn("Migrator.execute")(function* (
@@ -70,6 +72,8 @@ const execute = Effect.fn("Migrator.execute")(function* (
         step.target +
         " was replaced after approval. This statement did not run. Review migrate plan again.",
     });
+  const nothing = live?.absent.has(step.path);
+  if (nothing) yield* provenAbsent(step);
   // Keep the pre-DDL UUID with the durable attempt, even on older journals.
   const identity =
     live && altersInPlace(step.kind)
@@ -97,7 +101,9 @@ const execute = Effect.fn("Migrator.execute")(function* (
   });
   // A durable started event blocks replay after interruption on the server.
   const result = yield* Effect.result(
-    db.command(step.sql, attempt, undefined, step.kind === "modifyColumn"),
+    nothing
+      ? Effect.void
+      : db.command(step.sql, attempt, undefined, step.kind === "modifyColumn"),
   );
   if (result._tag === "Failure") {
     const error = result.failure;
@@ -273,6 +279,7 @@ const applyLive = Effect.fn("Migrator.applyLive")(function* (
     track: !!id,
     identities: approved?.identities ?? new Map(),
     rewrites: reviewed.rewrites,
+    absent: reviewed.absent,
   };
   if (token !== confirm)
     return yield* new InvalidMigration({
@@ -408,8 +415,9 @@ function makeMigrator(lock: Semaphore.Semaphore) {
               return {
                 path,
                 kind,
-                warning:
-                  kind === "dropView"
+                warning: views.absent.has(path)
+                  ? "Nothing to drop. No earlier migration has this, so Clickbox records the statement without running it."
+                  : kind === "dropView"
                     ? "Pause ingestion before dropping the view. Inserts before replacement will be missing from the destination."
                     : kind === "renameTable"
                       ? "Existing references to the old name will break."

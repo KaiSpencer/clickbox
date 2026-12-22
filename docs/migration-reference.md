@@ -7,7 +7,7 @@ The SQL that migrations accept, how Clickbox behaves on ClickHouse Cloud, and wh
 Hand-written and generated migrations follow the same admission rules. Both the offline check and deployment validate the whole migration before running anything. A refusal names the clauses that are not supported and the columns that use them, for example `Not supported: SETTINGS (storage_policy), TTL TO VOLUME (cold)`.
 
 - **New tables.** `CREATE TABLE` with a column list, on `MergeTree`, `ReplacingMergeTree`, `SummingMergeTree`, `AggregatingMergeTree`, `CollapsingMergeTree`, `VersionedCollapsingMergeTree` or `Memory`. See [table clauses](#table-clauses).
-- **Changes to existing tables.** Column additions, drops and renames, index additions and drops, TTL, setting, codec and comment changes, new queries for materialized views, literal defaults and integer widening. A literal default can also replace a default that is an expression, or the default can be removed. An added column can use everything that a column in a new table can, except `COLLATE` and `PRIMARY KEY`. See [added columns](#added-columns), [indexes](#indexes), [TTLs](#ttls), [settings](#settings), [codecs and comments](#codecs-and-comments) and [view queries](#changing-a-view). A changed default must be a quoted string for `String`, or an in-range decimal integer for the signed and unsigned 8, 16, 32 and 64-bit types. Clickbox cannot yet change the expression of a computed column, or the projections and constraints of an existing table. `migrate generate` names the clause it cannot change.
+- **Changes to existing tables.** Column additions, drops and renames, index additions and drops, TTL, setting, codec and comment changes, new queries for materialized views, literal defaults and integer widening. A literal default can also replace a default that is an expression, or the default can be removed. An added column can use everything that a column in a new table can, except `COLLATE` and `PRIMARY KEY`. See [added columns](#added-columns), [drops with `IF EXISTS`](#drops-with-if-exists), [waiting for a change](#waiting-for-a-change), [indexes](#indexes), [TTLs](#ttls), [settings](#settings), [codecs and comments](#codecs-and-comments) and [view queries](#changing-a-view). A changed default must be a quoted string for `String`, or an in-range decimal integer for the signed and unsigned 8, 16, 32 and 64-bit types. Clickbox cannot yet change the expression of a computed column, or the projections and constraints of an existing table. `migrate generate` names the clause it cannot change.
 - **Integer widening.** Same signedness only, on ordinary non-key MergeTree columns. Keep the default unchanged while widening and change it separately. Use a replacement column and a verified backfill for other conversions.
 - **Views.** Incremental materialized views with an explicit `TO` destination. See [view queries](#view-queries). Adoption keeps `DEFINER` and `SQL SECURITY` exactly as rendered. Review the saved identity and its privileges on each target. Deployment checks named accounts in `system.users` before sending DDL. A hand-written `CURRENT_USER` binds to the deploying account.
 - **Data.** `INSERT … VALUES` with literal rows, for seed data.
@@ -52,6 +52,24 @@ Adding a column does not rewrite the rows that are already stored. When you read
 A column can only use columns that already exist. If you add several that use each other, `migrate generate` puts them in the right order.
 
 Adding a column with a TTL needs [approval](migrations.md#confirm-destructive-changes) with `--confirm`, because ClickHouse replaces expired values with the column's default, or its type's default if it has none. A table that the same migration created without `IF NOT EXISTS` needs none.
+
+### Drops with `IF EXISTS`
+
+`DROP TABLE`, `DROP VIEW` and `ALTER TABLE … DROP COLUMN` accept `IF EXISTS`. If your migrations created the object, the statement is checked and approved like any other drop.
+
+If they did not, there is nothing to drop. `migrate plan` says so, no approval is needed, and Clickbox records the statement without sending it to the server. This lets a migration start with `DROP TABLE IF EXISTS events` before it creates `events`. If the server has a table, view or column of that name that no migration created, Clickbox stops and leaves it alone.
+
+ClickHouse also drops a materialized view with `DROP TABLE`. Clickbox refuses that. Use `DROP VIEW`.
+
+### Waiting for a change
+
+Any supported `ALTER TABLE`, except `MODIFY QUERY`, can end in `alter_sync`, `mutations_sync` or both:
+
+```sql
+ALTER TABLE events DROP COLUMN payload SETTINGS alter_sync = 2, mutations_sync = 2;
+```
+
+With `1` ClickHouse waits for the server that runs the statement, and with `2` for all replicas. Clickbox refuses `0`, because ClickHouse would then answer before the change is finished, and it refuses every other setting here.
 
 ### Indexes
 

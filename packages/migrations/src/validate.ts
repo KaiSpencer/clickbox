@@ -1,4 +1,4 @@
-import type { EditorToken } from "@clickbox/core/lexer";
+import { waitSettings, type EditorToken } from "@clickbox/core/lexer";
 import { parseSql, SqlSyntaxError } from "@clickbox/core/parser";
 import * as Effect from "effect/Effect";
 import { definedViews } from "./definition.ts";
@@ -329,7 +329,9 @@ function addedColumn(
   command: { if_not_exists: boolean; first?: boolean; column?: unknown },
 ) {
   const start = command.if_not_exists ? 8 : 5;
-  let end = tokens.length - (tokens.at(-1)?.text === ";" ? 1 : 0);
+  let end =
+    waitSettings(tokens) ??
+    tokens.length - (tokens.at(-1)?.text === ";" ? 1 : 0);
   if (command.first) end--;
   if (command.column) {
     // Step back over AFTER and a name, which can be dotted.
@@ -345,9 +347,11 @@ const validate = Effect.fn("Migration.validate")(function* (
 ) {
   const rewrites = new Set<string>();
   const expiring = new Map<string, boolean>();
+  const absent = new Set<string>();
   const views = Object.assign(new Map<string, ViewEdges>(), {
     rewrites,
     expiring,
+    absent,
   });
   const activeViews = new Map<string, ViewFacts & Wildcard>();
   const tables = new Map<
@@ -402,8 +406,25 @@ const validate = Effect.fn("Migration.validate")(function* (
       external = outside(ast);
       const table = tables.get(step.target);
       if (step.kind === "dropView") {
-        activeViews.delete(step.target);
+        if (step.ifExists && tables.has(step.target))
+          return step.target + " is a table. Use DROP TABLE.";
+        if (!activeViews.delete(step.target) && step.ifExists)
+          absent.add(step.path);
         return true;
+      }
+      // ClickHouse would drop the view.
+      if (step.kind === "dropTable" && activeViews.has(step.target))
+        return step.target + " is a materialized view. Use DROP VIEW.";
+      if (step.kind === "dropTable" && step.ifExists && !table) {
+        absent.add(step.path);
+        return true;
+      }
+      if (step.kind === "dropColumn" && step.ifExists) {
+        if (!table) return "No table " + step.target + " exists at this point.";
+        if (![...table.columns.keys()].some((c) => names(c, step.column))) {
+          absent.add(step.path);
+          return true;
+        }
       }
       if (step.kind === "create") {
         const refused = refusedTable(ast);
@@ -664,7 +685,9 @@ const validate = Effect.fn("Migration.validate")(function* (
             return true;
           }
           const tokens = yield* editorTokens(step.sql);
-          const valueTokens = tokens.slice(8).filter((t) => t.text !== ";");
+          const valueTokens = tokens
+            .slice(8, waitSettings(tokens))
+            .filter((t) => t.text !== ";");
           let value = previous.value;
           if (tokens[7]?.text.toUpperCase() === "DEFAULT") {
             if (!literal(step.dataType, valueTokens))

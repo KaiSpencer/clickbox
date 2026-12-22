@@ -348,17 +348,19 @@ export type Reviewed = {
   // Statements that can delete what is stored, because they set a TTL or a
   // setting of a Memory table, and whether the table can have older rows.
   expiring: ReadonlyMap<string, boolean>;
+  // DROP … IF EXISTS of something that the migrations before it do not have.
+  absent: ReadonlySet<string>;
 };
 
 export function classify(
   step: MigrationSteps[number],
-  { rewrites, expiring }: Partial<Reviewed> = {},
+  { rewrites, expiring, absent }: Partial<Reviewed> = {},
 ) {
   const rewrite = !!rewrites?.has(step.path);
   const { kind, target, sql } = step;
+  const drops = !absent?.has(step.path);
   const destructive =
-    kind === "dropTable" ||
-    kind === "dropColumn" ||
+    (drops && (kind === "dropTable" || kind === "dropColumn")) ||
     // ClickHouse deletes what has expired as soon as the TTL changes.
     ((kind === "modifyTTL" || kind === "modifyColumnTTL") &&
       expiring?.get(step.path) !== false) ||
@@ -376,7 +378,7 @@ export function classify(
     rewrite ||
     kind === "renameTable" ||
     kind === "renameColumn" ||
-    kind === "dropView";
+    (drops && kind === "dropView");
   return {
     kind,
     target,
@@ -391,7 +393,7 @@ export function classify(
     dataImpact: destructive ? "destructive" : rewrite ? "rewrite" : "none",
     approval:
       destructive ||
-      kind === "dropView" ||
+      (drops && kind === "dropView") ||
       kind === "modifyQuery" ||
       kind === "renameTable" ||
       kind === "modifyColumn" ||
