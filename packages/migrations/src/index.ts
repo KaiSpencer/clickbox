@@ -416,6 +416,14 @@ function makeMigrator(lock: Semaphore.Semaphore) {
                                     "ClickHouse replaces expired values with the column's default.",
                                   ]
                                 : []),
+                              ...(kind === "addIndex"
+                                ? [
+                                    "The index covers only new and merged rows. Run MATERIALIZE INDEX to index the others.",
+                                  ]
+                                : []),
+                              ...(kind === "dropIndex"
+                                ? ["Queries may be slower without the index."]
+                                : []),
                               ...(older.has(path) ? [older.get(path)!] : []),
                             ].join(" ") || undefined,
                 target,

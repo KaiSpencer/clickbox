@@ -3,7 +3,7 @@ import * as Schema from "effect/Schema";
 import type { DatabaseShape } from "@clickbox/core";
 import { parseSql } from "@clickbox/core/parser";
 import { fault } from "./changes.ts";
-import { declaredColumns } from "./facts.ts";
+import { names, storedColumns } from "./facts.ts";
 import { portable } from "./portable.ts";
 import {
   keepSettings,
@@ -133,11 +133,13 @@ const addsNothing = Effect.fn("Schema.addsNothing")(function* (
     tables.delete(step.target);
     tables.set(step.to, table);
   }
-  if (step.kind === "dropColumn") table?.delete(step.column);
+  if (step.kind === "dropColumn")
+    for (const name of table ?? [])
+      if (names(name, step.column)) table?.delete(name);
   if (step.kind === "renameColumn" && table?.delete(step.column))
     table.add(step.to);
   if (step.kind !== "create" && step.kind !== "addColumn") return false;
-  const declared = declaredColumns(yield* parseSql(step.sql));
+  const declared = storedColumns(yield* parseSql(step.sql));
   if (step.kind === "create") tables.set(step.target, new Set(declared));
   else {
     if (declared.every((name) => table?.has(name))) return true;
@@ -153,8 +155,7 @@ const declaredVersions = Effect.fn("Schema.declaredVersions")(function* (
   const columns = new Map<string, Set<string>>();
   // Parsing every statement is only worth it if one can be skipped.
   const conditional = steps.some(
-    (s) =>
-      s.kind === "addColumn" && /\bEXISTS\b[^]*AggregateFunction/i.test(s.sql),
+    (s) => s.kind === "addColumn" && /\bEXISTS\b/i.test(s.sql),
   );
   for (const step of effective(steps)) {
     if (conditional && (yield* addsNothing(step, columns))) continue;

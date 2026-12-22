@@ -157,7 +157,7 @@ it.live.each([
   ],
   [
     "CREATE TABLE events (id UInt32,country String CODEC(ZSTD),INDEX i id TYPE minmax) ENGINE=MergeTree ORDER BY id",
-    "events: Clickbox cannot change these clauses on an existing table yet: CODEC (country), INDEX (i).",
+    "events: Clickbox cannot change these clauses on an existing table yet: CODEC (country).",
   ],
   [
     "CREATE TABLE events (id UInt32,country String DEFAULT 'GB') ENGINE=MergeTree ORDER BY id TTL toDate(id) + INTERVAL 1 DAY SETTINGS ttl_only_drop_parts=1 COMMENT 'x'",
@@ -264,6 +264,70 @@ it.live.each<readonly [string, readonly string[]]>([
     const { sql } = yield* generate(root, "columns", {});
     expect(sql).toEqual(
       expected.map((column) => `ALTER TABLE events ADD COLUMN ${column};`),
+    );
+    expect((yield* generate(root, "noop", {})).path).toBeNull();
+  }).pipe(Effect.provide(platform)),
+);
+
+// [old clauses, new clauses, generated statements]
+it.live.each<readonly [string, string, readonly string[], string?]>([
+  [
+    "country String",
+    "country String, INDEX a id TYPE minmax, INDEX b lower(country) TYPE ngrambf_v1(3, 256, 2, 0) GRANULARITY 4",
+    [
+      "ADD INDEX a id TYPE minmax GRANULARITY 1",
+      "ADD INDEX b lower(country) TYPE ngrambf_v1(3, 256, 2, 0) GRANULARITY 4",
+    ],
+  ],
+  [
+    "country String, INDEX b id TYPE minmax, INDEX d id TYPE set(5)",
+    "country String, INDEX a id TYPE minmax, INDEX b id TYPE minmax, INDEX `c c` (id + 1, `settings`) TYPE minmax, INDEX d id TYPE set(5), `settings` UInt8",
+    [
+      "ADD COLUMN `settings` UInt8",
+      "ADD INDEX a id TYPE minmax GRANULARITY 1 FIRST",
+      "ADD INDEX `c c` (id + 1, `settings`) TYPE minmax GRANULARITY 1 AFTER b",
+    ],
+  ],
+  // An index that changed is replaced.
+  [
+    "country String, INDEX a id TYPE minmax, INDEX b id TYPE minmax",
+    "country String, INDEX a id TYPE minmax GRANULARITY 2, INDEX b id TYPE minmax",
+    ["DROP INDEX a", "ADD INDEX a id TYPE minmax GRANULARITY 2 FIRST"],
+  ],
+  // The index goes before the column that it uses.
+  [
+    "country String, n UInt8, INDEX a n TYPE minmax",
+    "country String",
+    ["DROP INDEX a", "DROP COLUMN n"],
+  ],
+  // An index follows a rename by itself.
+  [
+    "country String, n UInt8, INDEX a (n + 1) TYPE minmax, INDEX b n TYPE minmax",
+    "country String, m UInt8, INDEX a (m + 1) TYPE minmax, INDEX b m TYPE set(1)",
+    [
+      "DROP INDEX b",
+      "RENAME COLUMN n TO m",
+      "ADD INDEX b m TYPE set(1) GRANULARITY 1",
+    ],
+    "events.n=m",
+  ],
+])("generates index changes from %s to %s", ([old, next, expected, rename]) =>
+  Effect.gen(function* () {
+    const { fs, root, file } = yield* fixture;
+    const write = (clauses: string) =>
+      fs.writeFileString(
+        file,
+        `CREATE TABLE events (id UInt32, ${clauses}) ENGINE=MergeTree ORDER BY id`,
+      );
+    yield* write(old);
+    yield* generate(root, "init", {});
+    yield* write(next);
+    const { sql } = yield* generate(root, "indexes", {
+      destructive: true,
+      ...(rename && { rename: [rename] }),
+    });
+    expect(sql).toEqual(
+      expected.map((change) => `ALTER TABLE events ${change};`),
     );
     expect((yield* generate(root, "noop", {})).path).toBeNull();
   }).pipe(Effect.provide(platform)),

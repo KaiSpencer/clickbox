@@ -103,14 +103,15 @@ export function defaultExpressions(tokens: readonly EditorToken[]) {
   return found;
 }
 
-// What follows the name of each column in a rendered CREATE TABLE. ClickHouse
-// quotes column names there, and does not quote INDEX and the like.
+// What follows the name of each column and index in a rendered CREATE TABLE.
+// ClickHouse quotes column names there, and does not quote INDEX.
 export function columnDeclarations(
   sql: string,
   tokens: readonly EditorToken[],
 ) {
   const bytes = Buffer.from(sql);
-  const found = new Map<string, string>();
+  const columns = new Map<string, string>();
+  const indexes = new Map<string, string>();
   let depth = 0;
   let start = 0;
   for (const [i, t] of tokens.entries()) {
@@ -118,9 +119,10 @@ export function columnDeclarations(
     if ([")", "]", "}"].includes(t.text)) depth--;
     const end = !depth && t.text === ")";
     if (!end && !(depth === 1 && t.text === ",")) continue;
-    const [name, ...rest] = tokens.slice(start, i);
+    const index = tokens[start]?.text === "INDEX";
+    const [name, ...rest] = tokens.slice(start + Number(index), i);
     start = i + 1;
-    if (name?.text.startsWith("`") && rest.length) {
+    if (name && (index || name.text.startsWith("`")) && rest.length) {
       let declared = "";
       let from = rest[0]!.begin;
       for (const [j, { text, word, begin, end: to }] of rest.entries()) {
@@ -135,11 +137,14 @@ export function columnDeclarations(
           (quote ? "`" + text + "`" : text);
         from = to;
       }
-      found.set(name.text.slice(1, -1), declared);
+      (index ? indexes : columns).set(
+        name.text.replace(/^`([^]*)`$/, "$1"),
+        declared,
+      );
     }
     if (end) break;
   }
-  return found;
+  return { columns, indexes };
 }
 
 const computedKind = /^(MATERIALIZED|ALIAS|EPHEMERAL)$/i;
@@ -191,7 +196,8 @@ export function classify(
   const rewrite = !!rewrites?.has(step.path);
   const { kind, target, sql } = step;
   const destructive = kind === "dropTable" || kind === "dropColumn";
-  const behavioral = kind === "modifyColumn" && !rewrite;
+  const behavioral =
+    kind === "dropIndex" || (kind === "modifyColumn" && !rewrite);
   const breaking =
     destructive ||
     rewrite ||
