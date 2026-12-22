@@ -26,9 +26,10 @@ import {
   changes,
   InvalidMigration,
   unsupportedChange,
+  verifiedPlan,
   type Options,
 } from "./changes.ts";
-export { changes, type Options };
+export { changes, verifiedPlan, type Options };
 
 export const parseChanges = Effect.fn("Schema.parseChanges")(function* (
   sql: string[],
@@ -62,64 +63,68 @@ export const verifiedChanges = Effect.fn("Schema.verifyChanges")(function* (
   rebuild: (steps: MigrationSteps) => ReturnType<typeof reconstruct>,
   droppedViews: ReadonlySet<string> = new Set(),
 ) {
-  const result = yield* changes(before, after, options);
-  const parsed = result.sql.length
-    ? yield* Effect.scoped(parseChanges(result.sql))
-    : [];
-  const named = nameFaults(
-    "migration.sql",
-    parsed.map((s) => s.target),
+  return yield* verifiedPlan(before, after, options, (result) =>
+    Effect.gen(function* () {
+      const parsed = result.sql.length
+        ? yield* Effect.scoped(parseChanges(result.sql))
+        : [];
+      const named = nameFaults(
+        "migration.sql",
+        parsed.map((s) => s.target),
+      );
+      const replay = [
+        ...history,
+        ...parsed.filter(
+          (s) => s.kind !== "dropView" || !droppedViews.has(s.target),
+        ),
+      ];
+      // An accepted live schema can use another server's rendering.
+      const rebuilt = yield* align(
+        after,
+        yield* named(rebuild(replay)),
+        replay,
+        "second",
+      );
+      const mismatch = differences(after, rebuilt);
+      for (const { name } of mismatch) {
+        const sql = (tables: Snapshot) =>
+          tables.find((t) => t.name === name)?.sql;
+        const { reason } = yield* unsupportedChange(
+          sql(rebuilt) ?? "",
+          sql(after) ?? "",
+        );
+        if (reason) return yield* fault(name, reason);
+      }
+      if (mismatch.length)
+        return yield* fault(
+          mismatch.map((m) => m.name).join(", "),
+          "Cannot reproduce the desired schema exactly. Check column order, sorting keys and unsupported changes.",
+        );
+      // Check the independently inspected column metadata as well as rendered SQL.
+      if (
+        after.some(
+          (t) =>
+            hash(t.columns) !==
+            hash(rebuilt.find((r) => r.name === t.name)?.columns),
+        )
+      )
+        return yield* fault(
+          "generation",
+          "Replaying the candidate produced different column names, order or types.",
+        );
+      const reviewed = yield* named(validateReplay(replay));
+      return {
+        ...result,
+        changes: parsed.map((s) => ({
+          ...classify(s, reviewed),
+          before: before.find((t) => t.name === s.target)?.sql,
+          after: after.find(
+            (t) => t.name === (s.kind === "renameTable" ? s.to : s.target),
+          )?.sql,
+        })),
+      };
+    }),
   );
-  const replay = [
-    ...history,
-    ...parsed.filter(
-      (s) => s.kind !== "dropView" || !droppedViews.has(s.target),
-    ),
-  ];
-  // An accepted live schema can use another server's rendering.
-  const rebuilt = yield* align(
-    after,
-    yield* named(rebuild(replay)),
-    replay,
-    "second",
-  );
-  const mismatch = differences(after, rebuilt);
-  for (const { name } of mismatch) {
-    const sql = (tables: Snapshot) => tables.find((t) => t.name === name)?.sql;
-    const { reason } = yield* unsupportedChange(
-      sql(rebuilt) ?? "",
-      sql(after) ?? "",
-    );
-    if (reason) return yield* fault(name, reason);
-  }
-  if (mismatch.length)
-    return yield* fault(
-      mismatch.map((m) => m.name).join(", "),
-      "Cannot reproduce the desired schema exactly. Check column order, sorting keys and unsupported changes.",
-    );
-  // Check the independently inspected column metadata as well as rendered SQL.
-  if (
-    after.some(
-      (t) =>
-        hash(t.columns) !==
-        hash(rebuilt.find((r) => r.name === t.name)?.columns),
-    )
-  )
-    return yield* fault(
-      "generation",
-      "Replaying the candidate produced different column names, order or types.",
-    );
-  const reviewed = yield* named(validateReplay(replay));
-  return {
-    ...result,
-    changes: parsed.map((s) => ({
-      ...classify(s, reviewed),
-      before: before.find((t) => t.name === s.target)?.sql,
-      after: after.find(
-        (t) => t.name === (s.kind === "renameTable" ? s.to : s.target),
-      )?.sql,
-    })),
-  };
 });
 
 export const generate = Effect.fn("Schema.generate")(function* (

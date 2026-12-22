@@ -6,6 +6,7 @@ import { createHash } from "node:crypto";
 import { join, resolve } from "node:path";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import { definedViews } from "./definition.ts";
 import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -230,7 +231,9 @@ export const openReplay = Effect.fn("Schema.openReplay")(function* (
   ) {
     const edges = yield* checkReplay(external, steps);
     const paths = new Set(created.map((s) => s.path));
-    const views = created.filter((s) => s.kind === "view");
+    const views = (yield* definedViews(steps)).filter(
+      (s) => s.kind === "view" && paths.has(s.path),
+    );
     const ddl = steps.filter((s) => s.kind !== "insert");
     const replay = steps.filter(
       (s) => s.kind !== "insert" || paths.has(s.path),

@@ -2,6 +2,7 @@ import { editorTokens, type EditorToken } from "@clickbox/core/lexer";
 import { parseSql } from "@clickbox/core/parser";
 import * as Effect from "effect/Effect";
 import { declaredSettings } from "./facts.ts";
+import type { MigrationSteps } from "./source.ts";
 
 // Compare definitions as an engine renders them, token by token. Only
 // spellings that mean the same in every supported version are equal.
@@ -360,6 +361,12 @@ export const viewParts = Effect.fn("Definition.viewParts")(function* (
     destination: tokens[5]!.text,
     columns,
     commentAfterQuery: comment,
+    // Everything except the column list and the query.
+    head: words([
+      ...tokens.slice(0, 6),
+      ...tokens.slice(end, as),
+      ...(comment ? tokens.slice(-2) : []),
+    ]),
     // Everything except the column list.
     rest: words([...tokens.slice(0, 6), ...tokens.slice(end)]),
     select: bytes.toString(
@@ -379,5 +386,33 @@ export const sameViewQuery = Effect.fn("Definition.sameViewQuery")(function* (
     sameTokens(a.rest, b.rest, rendering) ||
     (sameTokens(a.rest, b.rest, rendering, true) &&
       (yield* sameShape(a.select, b.select)))
+  );
+});
+
+// Each view as its last CREATE or MODIFY QUERY defines it. ClickHouse keeps the
+// name and the TO table, and infers the columns from the new query. A view that
+// no earlier step creates stays as it is.
+export const definedViews = Effect.fn("Definition.definedViews")(function* (
+  steps: MigrationSteps,
+) {
+  if (!steps.some((s) => s.kind === "modifyQuery")) return steps;
+  const destinations = new Map<string, string>();
+  return yield* Effect.forEach(steps, (step) =>
+    Effect.gen(function* () {
+      if (step.kind === "view") destinations.set(step.target, step.destination);
+      if (step.kind === "dropView") destinations.delete(step.target);
+      const destination = destinations.get(step.target);
+      if (step.kind !== "modifyQuery" || !destination) return step;
+      const tokens = yield* editorTokens(step.sql);
+      const query = Buffer.from(step.sql).toString("utf8", tokens[5]!.begin);
+      return {
+        path: step.path,
+        digest: step.digest,
+        kind: "view" as const,
+        target: step.target,
+        destination,
+        sql: `CREATE MATERIALIZED VIEW ${step.target} TO ${destination} AS ${query}`,
+      };
+    }),
   );
 });

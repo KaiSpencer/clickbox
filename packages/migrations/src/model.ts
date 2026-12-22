@@ -328,6 +328,7 @@ export function classify(
     kind === "removeColumnTTL" ||
     kind === "modifySetting" ||
     kind === "resetSetting" ||
+    kind === "modifyQuery" ||
     (kind === "modifyColumn" && !rewrite);
   const breaking =
     destructive ||
@@ -350,6 +351,7 @@ export function classify(
     approval:
       destructive ||
       kind === "dropView" ||
+      kind === "modifyQuery" ||
       kind === "renameTable" ||
       kind === "modifyColumn" ||
       // This deletes values that are older than it allows.

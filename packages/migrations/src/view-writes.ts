@@ -3,6 +3,7 @@ import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { replayReason } from "./catalog.ts";
 import { fault } from "./changes.ts";
+import { definedViews } from "./definition.ts";
 import type { MigrationSteps } from "./source.ts";
 import type { ViewEdges } from "./validate.ts";
 
@@ -32,7 +33,9 @@ export const checkViewWrites = Effect.fn("Schema.checkViewWrites")(function* (
 ) {
   const db = yield* Database;
   const views = new Map(
-    steps.flatMap((s) => (s.kind === "view" ? [[s.target, s] as const] : [])),
+    (yield* definedViews(steps)).flatMap((s) =>
+      s.kind === "view" ? [[s.target, s] as const] : [],
+    ),
   );
   let unwritable: ReturnType<typeof fault> | undefined;
   for (const [name, step] of views) {

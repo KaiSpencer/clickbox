@@ -10,7 +10,11 @@ import {
   readSchema,
   replayReason,
 } from "@clickbox/migrations/catalog";
-import { changes, fault, InvalidMigration } from "@clickbox/migrations/changes";
+import {
+  fault,
+  InvalidMigration,
+  verifiedPlan,
+} from "@clickbox/migrations/changes";
 import { activeTables, classify } from "@clickbox/migrations/model";
 import { validateReplay } from "@clickbox/migrations/validate";
 import { range, Report } from "../packages/cli/src/report.ts";
@@ -236,7 +240,7 @@ const contracts = Effect.fn("Preview.contracts")(function* (files, session) {
 // Mirrors `verifiedChanges()`: plan, parse, validate, replay and compare.
 const plan = Effect.fn("Preview.plan")(function* (before, after, options) {
   const renames = [];
-  const result = yield* changes(before, after, {
+  const settings = {
     rename: options.rename,
     noRename: options.noRename,
     rewrite: options.rewrite,
@@ -248,7 +252,13 @@ const plan = Effect.fn("Preview.plan")(function* (before, after, options) {
         renames.push({ column, candidates });
         return undefined;
       }),
-  }).pipe(Effect.mapError((error) => Object.assign(error, { renames })));
+  };
+  const verified = yield* verifiedPlan(before, after, settings, (result) =>
+    rebuild(result, before, after),
+  ).pipe(Effect.mapError((error) => Object.assign(error, { renames })));
+  return { ...verified, renames };
+});
+const rebuild = Effect.fn("Preview.rebuild")(function* (result, before, after) {
   const text = result.sql.join("\n\n") + "\n";
   const steps = [];
   if (result.sql.length) {
@@ -307,7 +317,7 @@ const plan = Effect.fn("Preview.plan")(function* (before, after, options) {
       )?.sql,
     });
   }
-  return { ...result, changes: planned, path: null, renames };
+  return { ...result, changes: planned, path: null };
 });
 // The JSON `clickbox migrate generate --preview --json` prints on refusal.
 function refusal(error) {
