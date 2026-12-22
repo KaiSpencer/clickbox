@@ -374,6 +374,23 @@ const refuseReplaced = (
   return Effect.void;
 };
 
+type JobTables = { readonly source: string; readonly destination: string };
+const swaps = (s: MigrationSteps[number], job: JobTables) =>
+  s.kind === "exchangeTables" &&
+  [s.target, s.to].some((n) => n === job.source || n === job.destination);
+
+// Whether the migration of a statement has already swapped a table of the job it
+// waits for. The job was verified before that. It cannot be verified again, and
+// the rest of the migration must still be able to run.
+export const swappedBefore = (
+  steps: MigrationSteps,
+  step: MigrationSteps[number],
+  job: JobTables,
+) =>
+  steps
+    .slice(0, steps.indexOf(step))
+    .some((s) => s.digest === step.digest && swaps(s, job));
+
 /** Read a job and check everything about it that needs no schema or server. */
 export const checkJob = Effect.fn("Backfill.check")(function* (
   root: string,
@@ -398,8 +415,10 @@ export const checkJob = Effect.fn("Backfill.check")(function* (
   for (const [i, step] of steps.entries()) {
     if (step.requires !== name) continue;
     yield* refuseReplaced(step.path, job.spec, replacedBy(steps.slice(0, i)));
+    if (swappedBefore(steps, step, job.spec)) continue;
     const lost = steps.slice(gated, i).find(
       (s) =>
+        swaps(s, job.spec) ||
         // Creating a table that is already there changes nothing.
         (s.kind === "dropTable" &&
           (s.target === source || s.target === destination)) ||
@@ -545,19 +564,7 @@ export const gate = Effect.fn("Backfill.gate")(function* (
       replacedBy(steps.slice(0, steps.indexOf(step))),
     );
     if (blocker) continue;
-    const swaps = (s: MigrationSteps[number]) =>
-      s.kind === "exchangeTables" &&
-      [s.target, s.to].some(
-        (n) => n === job.spec.source || n === job.spec.destination,
-      );
-    // The job was verified before this migration swapped its table. It cannot be
-    // verified again, and the rest of the migration must still be able to run.
-    if (
-      steps
-        .slice(0, steps.indexOf(step))
-        .some((s) => s.digest === step.digest && swaps(s))
-    )
-      continue;
+    if (swappedBefore(steps, step, job.spec)) continue;
     const records = eventsFor(events, job.name);
     if (!records.length) {
       blocker = { path: step.path, job: job.name };
@@ -565,7 +572,7 @@ export const gate = Effect.fn("Backfill.gate")(function* (
     }
     const before = pending.slice(0, pending.indexOf(step));
     // Fail before the swap, because the job can never continue after it.
-    const swap = before.find(swaps);
+    const swap = before.find((s) => swaps(s, job.spec));
     if (swap)
       return yield* fault(
         swap.path,

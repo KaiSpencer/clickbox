@@ -346,6 +346,57 @@ serverTests("EXCHANGE TABLES", (it) => {
     }),
   );
 
+  it.effect("waits for a job, then swaps and creates the view again", () =>
+    Effect.gen(function* () {
+      const p = yield* project(
+        "CREATE TABLE events_new (id UInt32) ENGINE=MergeTree ORDER BY id;\nCREATE TABLE totals (id UInt32, n UInt64) ENGINE=MergeTree ORDER BY id",
+      );
+      const view =
+        "CREATE MATERIALIZED VIEW mv TO totals AS SELECT id, count() AS n FROM events GROUP BY id";
+      yield* p.addMigration("view", view);
+      yield* p.exec(["migrate", "apply"]);
+      yield* p.command("TRUNCATE TABLE events_new");
+      yield* backfill(p);
+      const dir = yield* p.addMigration(
+        "swap",
+        ["DROP VIEW mv", swap, rename, view].join(";\n"),
+      );
+      yield* p.file(
+        join("migrations", dir, "requires.json"),
+        '{"backfill":"copy"}',
+      );
+      const run = yield* p.exec([
+        "backfill",
+        "run",
+        "copy",
+        "--ingestion-paused",
+      ]);
+      expect(run.state).toBe("verified");
+      yield* p.apply(p.url);
+      expect(yield* p.ids("events")).toEqual([1]);
+      expect(yield* p.ids("events_old")).toEqual([1]);
+      yield* p.clean;
+    }),
+  );
+
+  it.effect("creates a backfill that runs after a swap of its source", () =>
+    Effect.gen(function* () {
+      const p = yield* project(
+        "CREATE TABLE events_new (id UInt32) ENGINE=MergeTree ORDER BY id;\nCREATE TABLE totals (id UInt32, n UInt64) ENGINE=MergeTree ORDER BY id;\nCREATE MATERIALIZED VIEW mv TO totals AS SELECT id, count() AS n FROM events GROUP BY id",
+      );
+      const dir = yield* p.addMigration(
+        "swap",
+        "EXCHANGE TABLES events_new AND events",
+      );
+      const made = yield* p.exec(
+        "backfill create fill --view mv --from 0 --to 10 --batch-size 5".split(
+          " ",
+        ),
+      );
+      expect(made.spec.requires).toBe(dir);
+    }),
+  );
+
   it.effect("does not call a swap absent while its query runs", () =>
     Effect.gen(function* () {
       const p = yield* project();
@@ -673,6 +724,7 @@ serverTests("EXCHANGE TABLES", (it) => {
         "SELECT name FROM system.settings WHERE name = 'allow_experimental_alias_table_engine'",
       )) as { name: string }[];
       const client = yield* connect(p.url);
+      const impossible: string[] = [];
       const create = (sql: string) =>
         Effect.promise(() =>
           client
@@ -685,10 +737,8 @@ serverTests("EXCHANGE TABLES", (it) => {
             .then(
               () => true,
               (error: Error) => {
-                // Newer versions refuse some of these themselves.
-                if (/cannot be used to create a table/.test(error.message))
-                  return false;
-                throw error;
+                impossible.push(sql + "\n" + error.message);
+                return false;
               },
             ),
         );
@@ -697,6 +747,11 @@ serverTests("EXCHANGE TABLES", (it) => {
         yield* p.exec(["migrate", "plan"], reason);
         yield* drop(sql);
       }
+      // The oldest version cannot parse the first, and the newest refuses the
+      // second. No other object may be left out.
+      expect(
+        impossible.filter((o) => !/^TABLE x AS (view|loop)\(/.test(o)),
+      ).toEqual([]);
       // None of these can use the tables.
       for (const sql of [
         "VIEW x AS SELECT id FROM source",
