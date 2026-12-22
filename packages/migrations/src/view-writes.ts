@@ -3,7 +3,7 @@ import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { replayReason } from "./catalog.ts";
 import { fault } from "./changes.ts";
-import { definedViews } from "./definition.ts";
+import { appendingView, definedViews } from "./definition.ts";
 import type { MigrationSteps } from "./source.ts";
 import type { ViewEdges } from "./validate.ts";
 
@@ -160,7 +160,10 @@ export const checkNewQuery = Effect.fn("Schema.checkNewQuery")(function* <
   let name = "_clickbox_view";
   while (used.has(name)) name += "_";
   for (const sql of [
-    view.sql.replace(`VIEW ${view.target} `, `VIEW ${name} `),
+    (yield* appendingView(view.sql)).replace(
+      `VIEW ${view.target} `,
+      `VIEW ${name} `,
+    ),
     `DROP VIEW ${name} SYNC`,
   ])
     yield* db

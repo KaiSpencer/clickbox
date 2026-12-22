@@ -15,7 +15,8 @@ import {
   drift,
   type Snapshot,
 } from "./schema.ts";
-import { definedViews, viewParts } from "./definition.ts";
+import { definedViews, replacedBy, viewParts } from "./definition.ts";
+import { replacingViews } from "./live-views.ts";
 import { activeTables, describe, literalText } from "./model.ts";
 import { projectId, load, type MigrationSteps } from "./source.ts";
 import {
@@ -354,6 +355,24 @@ function pendingBatch(
     return { success, next };
 }
 
+// Rows that the job writes would disappear, and rows that it reads can change
+// between two batches.
+const refuseReplaced = (
+  name: string,
+  { source, destination }: { source: string; destination: string },
+  views: Iterable<readonly [view: string, table: string]>,
+) => {
+  for (const [view, table] of views)
+    if (table === source || table === destination)
+      return Effect.fail(
+        fault(
+          name,
+          `View ${view} replaces ${table} on every refresh, so a backfill cannot use it.`,
+        ),
+      );
+  return Effect.void;
+};
+
 const count = (job: Job) =>
   Math.ceil((job.spec.to - job.spec.from) / job.spec.batchSize);
 const eventsFor = (events: readonly Event[], name: string) =>
@@ -384,6 +403,11 @@ export const gate = Effect.fn("Backfill.gate")(function* (
         step.path,
         "Missing or cyclic prerequisite " + job.spec.requires,
       );
+    yield* refuseReplaced(
+      step.path,
+      job.spec,
+      replacedBy(steps.slice(0, steps.indexOf(step))),
+    );
     if (blocker) continue;
     const records = eventsFor(events, job.name);
     if (!records.length) {
@@ -465,6 +489,15 @@ export const runJob = Effect.fn("Backfill.run")(function* (
   for (const table of [source, destination])
     if (!activeTables(applied).has(table))
       return yield* fault(table, "Backfills require managed tables.");
+  if (["plan", "run", "resume", "reverify"].includes(action)) {
+    yield* refuseReplaced(name, job.spec, replacedBy(applied));
+    const views = yield* replacingViews([source, destination]);
+    yield* refuseReplaced(
+      name,
+      job.spec,
+      [...views].map(([table, view]) => [view, table] as const),
+    );
+  }
 
   const history = yield* journal.read;
   const records = eventsFor(history, name);

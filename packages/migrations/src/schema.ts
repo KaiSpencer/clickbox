@@ -407,9 +407,12 @@ export const recordedIdentities = Effect.fn("Schema.recordedIdentities")(
       events.filter((e) => e.table_ids),
       (e) => e.path,
     );
+    // Every refresh gives the TO table of such a view another UUID. DROP VIEW
+    // records the last one, and only then does it identify the table again.
+    const replaced = new Map<string, string>();
     const apply = Effect.fn("Schema.readIds")(function* (event: Event) {
       for (const [name, uuid] of yield* decodeIds(event.table_ids!))
-        ids.set(name, uuid);
+        if (![...replaced.values()].includes(name)) ids.set(name, uuid);
     });
     for (const event of events)
       if (event.phase === "adopted" && event.table_ids) yield* apply(event);
@@ -418,6 +421,11 @@ export const recordedIdentities = Effect.fn("Schema.recordedIdentities")(
         const uuid = ids.get(step.target);
         ids.delete(step.target);
         if (uuid && step.kind === "renameTable") ids.set(step.to, uuid);
+      }
+      if (step.kind === "dropView") replaced.delete(step.target);
+      if (step.kind === "view" && step.replaces) {
+        replaced.set(step.target, step.destination);
+        ids.delete(step.destination);
       }
       const group = byPath.get(step.path) ?? [];
       for (const event of group)

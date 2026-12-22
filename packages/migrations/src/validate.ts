@@ -4,7 +4,7 @@ import * as Effect from "effect/Effect";
 import { definedViews, misreadView } from "./definition.ts";
 import * as Schema from "effect/Schema";
 import { InvalidMigration } from "./changes.ts";
-import type { Reviewed } from "./model.ts";
+import type { Replacing, Reviewed } from "./model.ts";
 import type { MigrationSteps } from "./source.ts";
 import {
   defaultExpressions,
@@ -220,7 +220,7 @@ const writingView = Schema.is(
     refresh_strategy: Schema.optional(
       Schema.Struct({
         type: Schema.Literal("RefreshStrategy"),
-        append: Schema.Literal(true),
+        append: Schema.optional(Schema.Boolean),
         dependencies: Schema.optional(
           Schema.Struct({
             children: Schema.Array(Schema.Struct({ name: Schema.String })),
@@ -279,6 +279,33 @@ const dependentView = (path: string, view: string) =>
       view +
       " must be removed or replaced first. If its new query does not need this, change it before the edit with MODIFY QUERY. Otherwise pause ingestion, remove the view in a separate migration or update its definition with --preserve-history --allow-destructive, then recreate it after the edit.",
   });
+
+const undone = (path: string, view: string, table: string) =>
+  new InvalidMigration({
+    path,
+    reason: `View ${view} replaces ${table} on every refresh, which can undo this change. Drop the view first, then create it again.`,
+  });
+
+// What a view writes to, and the table whose inserts run it.
+type WrittenEdge = {
+  readonly destination: string;
+  readonly source?: string;
+  readonly replaces: boolean;
+};
+// Why the first view cannot replace its table beside the other one.
+function conflict(
+  name: string,
+  { destination, replaces }: WrittenEdge,
+  other: string,
+  edge: WrittenEdge,
+) {
+  if (!replaces) return undefined;
+  if (edge.destination === destination)
+    return `View ${name} replaces ${destination} on every refresh and would delete the rows that ${other} writes.`;
+  if (edge.source === destination)
+    return `Refreshed rows of ${destination} do not reach incremental views, such as ${other}, because ${name} replaces the whole table. Use a view with REFRESH.`;
+  return undefined;
+}
 
 export type ViewEdges = {
   // The table whose inserts run the view. With REFRESH, only a schedule does.
@@ -471,13 +498,21 @@ const validate = Effect.fn("Migration.validate")(function* (
   const rewrites = new Set<string>();
   const expiring = new Map<string, boolean>();
   const refreshing = new Map<string, boolean>();
+  const replacing = new Map<string, Replacing>();
   const absent = new Set<string>();
   const views: ValidatedViews = Object.assign(new Map<string, ViewEdges>(), {
     rewrites,
     expiring,
     refreshing,
+    replacing,
     absent,
   });
+  // What each active view writes to, and the table whose inserts run it.
+  const edges = new Map<string, WrittenEdge>();
+  const replacer = (table: string) =>
+    [...edges].find(([, e]) => e.replaces && e.destination === table)?.[0];
+  // Views that replaced their table until an earlier statement dropped them.
+  const replaced = new Map<string, string>();
   // The active views with REFRESH, and the views that each one waits for.
   const schedules = new Map<
     string,
@@ -494,6 +529,8 @@ const validate = Effect.fn("Migration.validate")(function* (
       uses: readonly ColumnUse[];
       // The migration that certainly created it, so any rows are from there.
       created?: string;
+      // Whether anything in the migrations has written to it.
+      written?: boolean;
     }
   >();
 
@@ -533,11 +570,24 @@ const validate = Effect.fn("Migration.validate")(function* (
         if (!tables.has(step.target))
           return "No table " + step.target + " exists at this point.";
       }
-      if (step.kind === "insert")
+      // A refresh copies the definition when it starts, and swaps in a table with
+      // only its own rows when it ends.
+      if (
+        step.kind !== "create" &&
+        step.kind !== "view" &&
+        step.kind !== "dropView"
+      ) {
+        const view = replacer(step.target);
+        if (view) return yield* undone(step.path, view, step.target);
+      }
+      if (step.kind === "insert") {
+        const table = tables.get(step.target);
+        if (table) table.written = true;
         return (
           step.literalSeed ||
           "INSERT needs an unqualified table and literal VALUES rows."
         );
+      }
       if (alters) {
         // This also finds a syntax error at its place in the file.
         const refused = refusedAlter(yield* parseSql(original.sql));
@@ -558,6 +608,12 @@ const validate = Effect.fn("Migration.validate")(function* (
           return true;
         }
         if (schedules.delete(step.target)) refreshing.set(step.path, false);
+        const edge = edges.get(step.target);
+        edges.delete(step.target);
+        if (edge?.replaces) {
+          replacing.set(step.path, { does: "drop" });
+          replaced.set(step.target, edge.destination);
+        }
         removed.set(step.target, step.path);
         return true;
       }
@@ -956,6 +1012,44 @@ const validate = Effect.fn("Migration.validate")(function* (
           ")."
         );
       const refresh = ast.refresh_strategy;
+      const replaces = !!refresh && !refresh.append;
+      const target = tables.get(destination);
+      if (
+        original.kind === "modifyRefresh" &&
+        replaces !== edges.get(step.target)?.replaces
+      )
+        return "ClickHouse cannot change APPEND in place. Drop the view and create it again.";
+      const edge: WrittenEdge = {
+        destination,
+        ...(!refresh && { source }),
+        replaces,
+      };
+      // Whichever of the two views comes first.
+      for (const [name, other] of edges) {
+        if (name === step.target) continue;
+        const reason =
+          conflict(step.target, edge, name, other) ??
+          conflict(name, other, step.target, edge);
+        if (reason)
+          return yield* new InvalidMigration({ path: step.path, reason });
+      }
+      if (replaces) {
+        if (!target)
+          return "No table " + destination + " exists at this point.";
+        if (!target.engine.endsWith("MergeTree"))
+          return "A view that replaces its table needs a MergeTree table.";
+      }
+      if (alters && replaces) replacing.set(step.path, { does: "change" });
+      else if (replaces)
+        replacing.set(step.path, {
+          does: "create",
+          deletes: target?.created !== migration(step.path) || !!target.written,
+        });
+      else if (!alters && refresh && replaced.get(step.target) === destination)
+        replacing.set(step.path, { does: "append" });
+      if (!alters) replaced.delete(step.target);
+      if (target) target.written = true;
+      edges.set(step.target, edge);
       if (refresh) {
         refreshing.set(step.path, !alters && !ast.is_create_empty);
         schedules.set(step.target, {

@@ -388,6 +388,8 @@ const classifyStatement = Effect.fn("SQL.classifyStatement")(function* (
         target: names[name] ?? "",
         destination: names[to + 1] ?? "",
         ...(refresh ? { refresh } : {}),
+        // Without APPEND, every refresh replaces the TO table.
+        ...(refresh && words[to - 1] !== "APPEND" ? { replaces: refresh } : {}),
       } as const;
   }
   return yield* Effect.fail(refusedStatement(words, names));

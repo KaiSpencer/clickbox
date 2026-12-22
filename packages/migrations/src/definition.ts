@@ -408,6 +408,8 @@ export const viewParts = Effect.fn("Definition.viewParts")(function* (
       ? bytes.toString("utf8", tokens[4]!.begin, tokens[to - 1]!.end)
       : undefined,
     schedule: words(tokens.slice(4, to)).join(" "),
+    // Without APPEND, every refresh replaces the TO table.
+    replaces: refreshes && upper(tokens[to - 1]) !== "APPEND",
     // Where these are in the text, in bytes.
     refreshAt: [tokens[4]!.begin, tokens[to - 1]!.end] as const,
     asAt: tokens[as]!.begin,
@@ -450,7 +452,7 @@ export const misreadView = Effect.fn("Definition.misreadView")(function* (
 ) {
   const parts = yield* viewParts(sql);
   const parsed = ast as {
-    readonly refresh_strategy?: unknown;
+    readonly refresh_strategy?: { readonly append?: unknown };
     readonly is_create_empty?: unknown;
     readonly sql_security?: {
       readonly security_type?: unknown;
@@ -465,7 +467,9 @@ export const misreadView = Effect.fn("Definition.misreadView")(function* (
       (none || parts.definer === user) &&
       (parts.security === "SQL SECURITY NONE") === none &&
       parts.empty === !!parsed.is_create_empty &&
-      !!parts.refresh === !!parsed.refresh_strategy
+      !!parts.refresh === !!parsed.refresh_strategy &&
+      parts.replaces ===
+        (!!parsed.refresh_strategy && !parsed.refresh_strategy.append)
     : false;
   // Without a schedule, only the security clause is ever rewritten. Clickbox
   // leaves one that it cannot read as it is, so earlier migrations still work.
@@ -491,6 +495,27 @@ export const emptyView = Effect.fn("Definition.emptyView")(function* (
     ? sql
     : splice(sql, [parts.asAt, parts.asAt], "EMPTY ");
 });
+// The same view, adding its rows. ClickHouse refuses a second view that replaces
+// a table, but not this one beside it.
+export const appendingView = Effect.fn("Definition.appendingView")(function* (
+  sql: string,
+) {
+  const parts = yield* viewParts(sql);
+  if (!parts?.replaces) return sql;
+  const [, end] = parts.refreshAt;
+  return splice(sql, [end, end], " APPEND");
+});
+// The views that replace their TO table after these steps, each with that table.
+// ClickHouse cannot change APPEND in place, and nothing renames such a table.
+export function replacedBy(steps: MigrationSteps) {
+  const tables = new Map<string, string>();
+  for (const step of steps) {
+    if (step.kind === "dropView") tables.delete(step.target);
+    if (step.kind === "view" && step.replaces)
+      tables.set(step.target, step.destination);
+  }
+  return tables;
+}
 // Puts another security clause, or none, in the place of the one there.
 export const withSecurity = Effect.fn("Definition.withSecurity")(function* (
   sql: string,
@@ -588,6 +613,9 @@ export const definedViews = Effect.fn("Definition.definedViews")(function* <
         target: step.target,
         destination,
         ...(parts ? { refresh: true as const } : {}),
+        ...((yield* viewParts(sql))?.replaces
+          ? { replaces: true as const }
+          : {}),
         sql,
       };
     }),

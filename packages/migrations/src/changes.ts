@@ -76,6 +76,11 @@ export type Options = {
     candidates: string[],
   ) => Effect.Effect<string | undefined, unknown>;
 };
+const replacingView = (name: string) =>
+  fault(
+    name,
+    "Clickbox cannot generate changes to a view with REFRESH and without APPEND yet. Write the migration by hand. If the view was changed on the server, undo that there.",
+  );
 const identifier = /^[a-z_]\w*$/i;
 // Unquoted, these names would read as a clause of ADD COLUMN.
 const clauseName =
@@ -134,6 +139,7 @@ export const changes = Effect.fn("Schema.changes")(function* (
     if (previous.engine === "MaterializedView") {
       const from = yield* viewParts(previous.sql);
       const to = next && (yield* viewParts(next.sql));
+      if (from?.replaces || to?.replaces) return yield* replacingView(name);
       const sameHead =
         !!from && !!to && from.head.join(" ") === to.head.join(" ");
       const reschedules =
@@ -690,6 +696,8 @@ export const changes = Effect.fn("Schema.changes")(function* (
     const previous = before.find((o) => o.name === t.name);
     if (t.engine === "MaterializedView" && previous?.sql !== t.sql) {
       if (requeried.has(t.name)) continue;
+      if ((yield* viewParts(t.sql))?.replaces)
+        return yield* replacingView(t.name);
       const sql = yield* emptyView(t.sql);
       if (sql !== t.sql)
         warnings.push(

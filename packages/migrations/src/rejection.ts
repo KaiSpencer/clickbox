@@ -347,8 +347,6 @@ const refreshSettings =
   /^refresh_(retries|retry_initial_backoff_ms|retry_max_backoff_ms)$/;
 function refreshClauses(found: Clauses, strategy: unknown) {
   const refresh = node(strategy);
-  // Each refresh would give the TO table new contents and another identity.
-  if (!refresh.append) found.add("REFRESH without APPEND");
   const { changes, default_settings, query_parameters } = node(
     refresh.settings,
   );
