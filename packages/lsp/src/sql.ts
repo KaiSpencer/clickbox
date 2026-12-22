@@ -12,7 +12,6 @@ import {
 } from "vscode-languageserver/node.js";
 import { supportsResult, resultType } from "clickbox/sql";
 import type { Catalog, Column } from "@clickbox/analyzer/catalog";
-import type { Keys } from "@clickbox/analyzer/performance";
 
 import { cursorScope, type CursorScope } from "@clickbox/analyzer/scope";
 import { byteRange } from "./syntax.ts";
@@ -40,7 +39,6 @@ type Index = Map<string, Location>;
 export interface Snapshot {
   tables: Catalog;
   definitions: Index;
-  keys: Keys;
 }
 
 // Build once per snapshot. Keep SQL analysis independent of source locations.
@@ -48,7 +46,6 @@ export const indexSchema = Effect.fn("SQL.indexSchema")(function* (
   config: string,
   directory: string,
   tables: Catalog,
-  keys: Keys,
 ) {
   const definitions: Index = new Map();
   const projects = yield* Projects;
@@ -89,7 +86,7 @@ export const indexSchema = Effect.fn("SQL.indexSchema")(function* (
         });
     }
   }
-  return { tables, definitions, keys };
+  return { tables, definitions };
 });
 
 export const inspect = Effect.fn("SQL.inspect")(function* (
@@ -97,7 +94,7 @@ export const inspect = Effect.fn("SQL.inspect")(function* (
   pos: Position,
   snapshot: Snapshot,
 ) {
-  const { tables, keys } = snapshot;
+  const { tables } = snapshot;
   const at = Buffer.byteLength(doc.getText().slice(0, doc.offsetAt(pos)));
   const scope = yield* cursorScope(doc.getText(), at, tables).pipe(
     Effect.orElseSucceed(() => undefined),
@@ -113,10 +110,6 @@ export const inspect = Effect.fn("SQL.inspect")(function* (
       "\n" +
       Array.from(fields.values(), (c) => c.name + "  " + describe(c)).join("\n")
     : current?.detail;
-  // Its order decides which filters can use the key.
-  const key = keys.get(
-    fields ? word : current?.sorted ? current.table! : "",
-  )?.sorting;
   return {
     kind,
     word,
@@ -124,14 +117,10 @@ export const inspect = Effect.fn("SQL.inspect")(function* (
     visible,
     current,
     definition: current?.definition ?? null,
+    // The table whose sorting key the hover can show.
+    sorted: fields ? word : current?.sorted ? current.table : undefined,
     hover: description
-      ? {
-          range,
-          contents: {
-            kind: MarkupKind.PlainText,
-            value: description + (key ? "\nSorting key: " + key : ""),
-          },
-        }
+      ? { range, contents: { kind: MarkupKind.PlainText, value: description } }
       : null,
     completions: () =>
       kind === "parameter"

@@ -30,6 +30,7 @@ export function createProber(
     waiting: Map<number, (plans?: unknown[]) => void>;
   };
   let probe: Probe | undefined;
+  const running = new Set<Promise<void>>();
   let next = 0;
   function stop(target: Probe) {
     const { child, waiting } = target;
@@ -39,7 +40,7 @@ export function createProber(
     if (!child) return;
     if (child.connected) child.disconnect();
     // chDB blocks the child while it works, so it may not notice.
-    const timer = setTimeout(() => child.kill("SIGKILL"), 2000);
+    const timer = setTimeout(() => child.kill("SIGKILL"), 1000);
     child.once("exit", () => clearTimeout(timer));
   }
   function start(
@@ -56,6 +57,15 @@ export function createProber(
         stdio: ["ignore", "ignore", "ignore", "ipc"],
       });
       started.child = child;
+      // A process that never started reports an error and no exit.
+      const ended = new Promise<void>((resolve) => {
+        child.once("exit", () => resolve());
+        child.once("error", () => {
+          if (child.pid === undefined) resolve();
+        });
+      });
+      running.add(ended);
+      void ended.then(() => running.delete(ended));
       child.on("error", () => stop(started));
       child.on("exit", () => stop(started));
       child.on("message", ({ id, plans }: ProbeResponse) => {
@@ -92,9 +102,11 @@ export function createProber(
         });
       });
     },
+    // Resolves when no process is left, including ones replaced earlier.
     close() {
       if (probe) stop(probe);
       probe = undefined;
+      return Promise.all(running).then(() => undefined);
     },
   };
 }

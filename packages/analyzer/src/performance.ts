@@ -73,24 +73,21 @@ const boundaries = new Set([
   "WINDOW",
 ]);
 
-interface Clause {
-  // Numbers each WHERE and PREWHERE. Zero is any other clause.
-  filter: number;
-  source?: string;
-  outer?: "left" | "other";
-}
-function outerJoin(tokens: readonly EditorToken[], join: number) {
-  for (let i = join - 1; tokens[i]?.word; i--) {
-    const word = tokens[i]!.text.toUpperCase();
-    if (word === "LEFT") return "left";
-    if (word === "RIGHT" || word === "FULL") return "other";
-    if (!/^(ALL|ANTI|ANY|ASOF|GLOBAL|OUTER|SEMI)$/.test(word)) return;
-  }
-}
+// A filter on the optional side of an outer join runs after it, so no key can
+// help. CTEs and self-joins hide which side a column came from.
+const outerJoin = (tokens: readonly EditorToken[]) =>
+  tokens.some((token, join) => {
+    if (token.text.toUpperCase() !== "JOIN") return false;
+    for (let i = join - 1; tokens[i]?.word; i--) {
+      const word = tokens[i]!.text.toUpperCase();
+      if (/^(FULL|LEFT|RIGHT)$/.test(word)) return true;
+      if (!/^(ALL|ANTI|ANY|ASOF|GLOBAL|OUTER|SEMI)$/.test(word)) return false;
+    }
+    return false;
+  });
 
 // Tables with at least one column in a WHERE or PREWHERE, and where the first
-// such column is. Only names that the editor can resolve count. A filter on
-// the optional side of an outer join runs after the join, so no key can help.
+// such column is. Only names that the editor can resolve count.
 export const filteredTables = Effect.fn("Performance.filters")(function* (
   sql: string,
   tables: Catalog,
@@ -98,9 +95,11 @@ export const filteredTables = Effect.fn("Performance.filters")(function* (
   const tokens = yield* editorTokens(sql);
   const found = new Map<string, Span>();
   const seen = new Set<string>();
-  let filters = 0;
-  let clause: Clause = { filter: 0 };
-  const enclosing: Clause[] = [];
+  if (outerJoin(tokens)) return found;
+  // Numbers each WHERE and PREWHERE. Zero is any other clause.
+  let filters = 0,
+    filter = 0;
+  const enclosing: number[] = [];
   for (let i = 0; i < tokens.length; i++) {
     const token = tokens[i]!;
     if (token.text === "{") {
@@ -108,42 +107,27 @@ export const filteredTables = Effect.fn("Performance.filters")(function* (
       if (end > 0) i = end;
       continue;
     }
-    if (token.text === "(") {
-      enclosing.push(clause);
-      clause = { ...clause };
-    }
-    if (token.text === ")") clause = enclosing.pop() ?? { filter: 0 };
+    if (token.text === "(") enclosing.push(filter);
+    if (token.text === ")") filter = enclosing.pop() ?? 0;
     if (!token.word) continue;
     const word = token.text.toUpperCase();
     const qualified = tokens[i - 1]?.text === ".";
     if (!qualified) {
       if (word === "WHERE" || word === "PREWHERE") {
-        clause.filter = ++filters;
+        filter = ++filters;
         continue;
       }
-      if (word === "SELECT") {
-        clause = { filter: 0 };
-        continue;
-      }
-      if (boundaries.has(word)) {
-        clause.filter = 0;
-        if (word === "FROM") clause.source = tokens[i + 1]?.text;
-        continue;
-      }
-      if (word === "JOIN") {
-        const outer = outerJoin(tokens, i);
-        if (outer) clause.outer = clause.outer === "other" ? "other" : outer;
+      if (word === "SELECT" || boundaries.has(word)) {
+        filter = 0;
         continue;
       }
     }
     const next = tokens[i + 1]?.text;
-    if (!clause.filter || next === "(" || next === ".") continue;
+    if (!filter || next === "(" || next === ".") continue;
     // The same name always resolves the same way within one clause.
-    const key = [
-      clause.filter,
-      qualified ? tokens[i - 2]?.text : "",
-      token.text,
-    ].join(" ");
+    const key = [filter, qualified ? tokens[i - 2]?.text : "", token.text].join(
+      " ",
+    );
     if (seen.has(key)) continue;
     seen.add(key);
     const scope = yield* cursorScope(sql, token.begin, tables).pipe(
@@ -152,10 +136,7 @@ export const filteredTables = Effect.fn("Performance.filters")(function* (
     );
     if (scope?.kind !== "column") continue;
     const table = scope.fields.get(scope.word)?.column?.table;
-    if (table === undefined || found.has(table)) continue;
-    if (clause.outer === "other") continue;
-    if (clause.outer === "left" && clause.source !== table) continue;
-    found.set(table, scope.span);
+    if (table !== undefined && !found.has(table)) found.set(table, scope.span);
   }
   return found;
 });
@@ -196,19 +177,18 @@ export interface ProbeQuery {
   sql: string;
   params: Fields;
 }
-// An alternative comes last. It decides whether a filter is unused.
-function variants(text: string, params: Fields) {
-  const names = Object.keys(params);
-  const bind = (value: (key: string) => string) => ({
-    sql: text,
-    params: Object.fromEntries(names.map((key) => [key, value(key)])),
-  });
-  return names.length
-    ? [
-        bind((key) => definition(params[key]!).sample),
-        bind((key) => alternative(definition(params[key]!))),
-      ]
-    : [{ sql: text, params: {} }];
+// Every combination of a default and an alternative for each parameter. One
+// parameter can switch off a filter that another one completes.
+const maximumParameters = 5;
+function variants(text: string, params: Fields): ProbeQuery[] {
+  let bound: Fields[] = [{}];
+  for (const [key, name] of Object.entries(params)) {
+    const type = definition(name);
+    bound = [type.sample, alternative(type)].flatMap((value) =>
+      bound.map((others) => ({ ...others, [key]: value })),
+    );
+  }
+  return bound.map((params) => ({ sql: text, params }));
 }
 
 const read = Schema.Struct({
@@ -226,7 +206,9 @@ const read = Schema.Struct({
 });
 const isRead = Schema.is(read);
 
-export type KeyUse = "used" | "unused" | "unknown";
+// ClickHouse lists no indexes for a filter that it knows is false, such as
+// `IN []`. That is "empty".
+export type KeyUse = "used" | "unused" | "empty" | "unknown";
 // Granule counts describe a placeholder row, so only the conditions matter.
 export function keyUse(plan: unknown): Map<string, KeyUse> {
   const tables = new Map<string, KeyUse>();
@@ -251,7 +233,9 @@ export function keyUse(plan: unknown): Map<string, KeyUse> {
         ? "used"
         : indexes.some((i) => i.Type === "PrimaryKey" && i.Condition === "true")
           ? "unused"
-          : "unknown";
+          : value.Indexes
+            ? "unknown"
+            : "empty";
       const previous = tables.get(table);
       // Reads of one table cannot be told apart, so they must all agree.
       tables.set(
@@ -297,12 +281,16 @@ export const performanceNotes = Effect.fn("Performance.notes")(function* <E, R>(
   if (statement.kind !== "query") return notes;
   // The caller picks the column, which can decide whether the key helps.
   if (Object.values(statement.params).includes("Identifier")) return notes;
+  if (Object.keys(statement.params).length > maximumParameters) return notes;
   const plans = yield* explain(variants(statement.text, statement.params));
-  if (!plans?.length) return notes;
+  if (!plans) return notes;
   const uses = plans.map(keyUse);
   for (const [table, span] of filtered) {
-    if (uses.at(-1)!.get(table) !== "unused") continue;
-    if (uses.some((use) => use.get(table) === "used")) continue;
+    const found = new Set(uses.map((use) => use.get(table)));
+    // A plan that failed or read a projection has no entry for the table.
+    if (!found.delete("unused")) continue;
+    found.delete("empty");
+    if (found.size) continue;
     const { primary, sorting } = keys.get(table)!;
     notes.push({
       code: "sorting-key",

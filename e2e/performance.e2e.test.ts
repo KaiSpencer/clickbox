@@ -41,7 +41,14 @@ layer(testServer)((it) => {
             (row as { explain: string }).explain,
           );
           const [actual] = keyUse(plan).values();
-          if (actual !== expected) differences.push(from + ": " + actual);
+          if (actual !== expected)
+            differences.push(
+              from +
+                ": " +
+                actual +
+                " " +
+                (JSON.stringify(plan).match(/"Indexes":\[.*?\]/g) ?? []).join(),
+            );
         }
       expect(differences).toEqual([]);
     }).pipe(

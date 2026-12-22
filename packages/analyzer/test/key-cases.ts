@@ -1,5 +1,3 @@
-import type { KeyUse } from "../src/performance.ts";
-
 // Shared by the embedded tests and the server compatibility runs.
 export const ddl = [
   "CREATE TABLE logs (workspace_id UInt64, name String, created_at DateTime, message String, amount Float64, day Date, INDEX words message TYPE tokenbf_v1(1024, 2, 0) GRANULARITY 1) ENGINE = MergeTree PARTITION BY toYYYYMM(day) ORDER BY (workspace_id, name, created_at)",
@@ -8,15 +6,15 @@ export const ddl = [
   "CREATE TABLE signed (id UInt64, sign Int8, note String) ENGINE = CollapsingMergeTree(sign) ORDER BY id",
   "CREATE TABLE expiring (id UInt64, at DateTime, note String) ENGINE = MergeTree ORDER BY id TTL at + INTERVAL 1 DAY",
   "CREATE TABLE prefixed (id UInt64, name String) ENGINE = MergeTree PRIMARY KEY id ORDER BY (id, name)",
+  "CREATE TABLE projected (id UInt64, x UInt64, PROJECTION by_x (SELECT * ORDER BY x)) ENGINE = MergeTree ORDER BY id",
   "CREATE TABLE unsorted (id UInt64) ENGINE = MergeTree ORDER BY tuple()",
   "CREATE TABLE checked (id UInt64, amount UInt64, CONSTRAINT positive CHECK amount > 0) ENGINE = MergeTree ORDER BY id",
 ];
 
 type Case = [where: string, params?: Record<string, string>];
-// Judged with the alternative sample values, as the last variant is.
 const name = { name: "x" };
 const from = { from: "2020-01-02 03:04:05" };
-export const plans: Record<Exclude<KeyUse, "unknown">, Case[]> = {
+export const plans: Record<"used" | "unused", Case[]> = {
   used: [
     ["logs WHERE workspace_id = 1"],
     ["logs WHERE name = 'x'"],

@@ -23,6 +23,7 @@ import {
   performanceNotes,
   probeTables,
   tableKeys,
+  type Keys,
 } from "@clickbox/analyzer/performance";
 import { createProber } from "@clickbox/analyzer/prober";
 import { joinProfile } from "@clickbox/analyzer/query";
@@ -98,6 +99,7 @@ export function start() {
   // can answer requests while a different project is being described.
   const database = Semaphore.makeUnsafe(1);
   const snapshots = new Map<string, Snapshot>();
+  const keys = new WeakMap<Snapshot, Keys>();
   const pending = new Set<Promise<unknown>>();
   function run<A, E>(
     task: Effect.Effect<A, E, Platform | Projects>,
@@ -324,16 +326,10 @@ export function start() {
           if (cached) return cached;
           const context = yield* engine(project.config, project.directory);
           const tables = yield* catalog.pipe(Effect.provideContext(context));
-          // Only hover and performance notes need these.
-          const keys = yield* tableKeys.pipe(
-            Effect.provideContext(context),
-            Effect.orElseSucceed(() => new Map()),
-          );
           const built = yield* indexSchema(
             project.config,
             project.directory,
             tables,
-            keys,
           );
           if (current()) snapshots.set(project.config, built);
           return built;
@@ -342,20 +338,40 @@ export function start() {
     if (!snapshot || !current()) return;
     return snapshot;
   });
+  // Only for replayed schemas. A live database gets no extra requests.
+  const keysFor = Effect.fn("LSP.keys")(function* (
+    project: { config: string; directory: string },
+    snapshot: Snapshot,
+  ) {
+    const cached = keys.get(snapshot);
+    if (cached) return cached;
+    const found = yield* database.withPermit(
+      Effect.gen(function* () {
+        if (snapshots.get(project.config) !== snapshot) return;
+        const context = yield* engine(project.config, project.directory);
+        return yield* tableKeys.pipe(Effect.provideContext(context));
+      }),
+    );
+    if (found) keys.set(snapshot, found);
+    return found;
+  });
   const notesFor = Effect.fn("LSP.performance")(function* (
     doc: TextDocument,
     current: () => boolean,
   ) {
     const project = owner(doc.uri);
-    const snapshot = yield* snapshotFor(doc.uri);
-    if (!project || !snapshot || !current()) return [];
+    if (!project) return [];
     const projects = yield* Projects;
     const schema = projects.schemaIdentity(project.config);
     if (!schema) return [];
+    const snapshot = yield* snapshotFor(doc.uri);
+    if (!snapshot || !current()) return [];
+    const tableKeys = yield* keysFor(project, snapshot);
+    if (!tableKeys) return [];
     const notes = yield* performanceNotes(
       doc.getText(),
       snapshot.tables,
-      snapshot.keys,
+      tableKeys,
       (queries) =>
         Effect.gen(function* () {
           const tables = yield* database.withPermit(
@@ -429,7 +445,34 @@ export function start() {
         : null;
     }
     return run(
-      lookup(params).pipe(Effect.map((result) => result?.hover ?? null)),
+      Effect.gen(function* () {
+        const result = yield* lookup(params);
+        if (!result?.hover) return null;
+        const project = owner(uri);
+        const projects = yield* Projects;
+        if (
+          !result.sorted ||
+          !project ||
+          !projects.schemaIdentity(project.config)
+        )
+          return result.hover;
+        const snapshot = yield* snapshotFor(uri);
+        const found =
+          snapshot &&
+          (yield* keysFor(project, snapshot).pipe(
+            Effect.orElseSucceed(() => undefined),
+          ));
+        const key = found?.get(result.sorted)?.sorting;
+        if (!key) return result.hover;
+        const { range, contents } = result.hover;
+        return {
+          range,
+          contents: {
+            ...contents,
+            value: contents.value + "\nSorting key: " + key,
+          },
+        };
+      }),
       null,
     );
   });
@@ -482,8 +525,9 @@ export function start() {
   connection.onShutdown(async () => {
     generation++;
     for (const uri of reports.keys()) clear(uri);
-    prober.close();
+    const closed = prober.close();
     await Promise.all(pending);
+    await closed;
 
     await runtime.dispose();
   });

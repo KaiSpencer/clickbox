@@ -13,9 +13,10 @@ const prober = Effect.fn(function* (source: string, timeout?: number) {
   yield* fs.writeFileString(file, source);
   const probe = yield* Effect.acquireRelease(
     Effect.sync(() => createProber(file, timeout)),
-    (p) => Effect.sync(() => p.close()),
+    (p) => Effect.promise(() => p.close()),
   );
   return {
+    close: Effect.promise(() => probe.close()),
     open: (schema: string) => probe.open(schema, [], false),
     explain: (schema: string) =>
       Effect.promise(() =>
@@ -66,5 +67,18 @@ it.live("gives up on a process that does not answer", () =>
     const p = yield* prober(`process.on("message", () => {})`, 50);
     p.open("a");
     expect(yield* p.explain("a")).toBeUndefined();
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.live("closing waits for a stopped process to end", () =>
+  Effect.gen(function* () {
+    const p = yield* prober(echo);
+    p.open("a");
+    const pid = Number((yield* p.explain("a"))![1]);
+    process.kill(pid, "SIGSTOP");
+    // Replacing it must not lose track of it.
+    p.open("b");
+    yield* p.close;
+    expect(() => process.kill(pid, 0)).toThrow("ESRCH");
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );

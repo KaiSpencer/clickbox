@@ -179,26 +179,34 @@ it.live("the editor notes a filter that misses the sorting key", () =>
 it.live("no notes when turned off or with a live schema", () =>
   Effect.gen(function* () {
     const { root } = yield* project;
-    const { url } = yield* remoteSchema;
+    const remote = yield* remoteSchema;
     const off = yield* editor(root, { performanceHints: false });
     const live = yield* editor(
       join(process.cwd(), "e2e"),
       {},
-      {
-        CLICKBOX_URL: url,
-      },
+      { CLICKBOX_URL: remote.url },
     );
     yield* off.edit(slow);
-    yield* live.edit("SELECT id FROM events WHERE id = 1 ");
+    // The same filter gets a note when the schema is replayed.
+    yield* live.edit("SELECT id FROM events WHERE id % 2 = {n:UInt64}");
+    yield* remote.started;
+    remote.release.resolve();
     yield* until(off.reports, (r) => r.length > 0);
+    yield* until(live.reports, (r) => r.length > 0);
+    const hover = yield* live.request<{ contents: { value: string } }>(
+      "textDocument/hover",
+      {
+        textDocument: live.textDocument,
+        position: { line: 0, character: "SELECT id FROM ev".length },
+      },
+    );
+    expect(hover.contents.value).toContain("sorting key");
     yield* Effect.sleep("1 second");
     expect(off.reports()).toEqual([[]]);
-    expect(
-      live
-        .reports()
-        .flat()
-        .filter((d) => d.code === "sorting-key"),
-    ).toEqual([]);
+    expect(live.reports()).toEqual([[]]);
+    // Neither notes nor hover asked for more than analysis needs.
+    expect(remote.unexpected()).toBe(0);
     yield* off.stop;
+    yield* live.stop;
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );

@@ -24,7 +24,7 @@ const schema = (statements: readonly string[]) =>
 
 const prober = Effect.acquireRelease(
   Effect.sync(() => createProber()),
-  (p) => Effect.sync(() => p.close()),
+  (p) => Effect.promise(() => p.close()),
 );
 
 it.live("reports filters that no index can help", () =>
@@ -93,6 +93,34 @@ it.live("reports filters that no index can help", () =>
       ],
       [
         "SELECT l.name FROM logs l FULL OUTER JOIN names n ON n.name = l.name WHERE l.amount = 1",
+        [],
+      ],
+      [
+        "SELECT l.amount FROM logs l LEFT JOIN logs r ON r.name = l.name WHERE r.amount = 0",
+        [],
+      ],
+      [
+        "WITH c AS (SELECT n.id AS id FROM logs l LEFT JOIN names n ON n.name = l.name) SELECT id FROM c WHERE id = 1",
+        [],
+      ],
+      // Only one combination of values reaches the key.
+      [
+        "SELECT name FROM logs WHERE {all:Bool} OR empty({ids:Array(UInt64)}) OR workspace_id IN {ids:Array(UInt64)}",
+        [],
+      ],
+      // Some values cannot be planned.
+      [
+        "SELECT name FROM logs WHERE length(name) > intDiv(100, {n:UInt32})",
+        [],
+      ],
+      // A projection serves one of the reads.
+      ["SELECT x FROM projected WHERE x = {x:UInt64}", []],
+      [
+        "SELECT name FROM logs WHERE amount = {a:Float64} LIMIT {n:UInt32} OFFSET {o:UInt32}",
+        [["logs", "amount"]],
+      ],
+      [
+        "SELECT name FROM logs WHERE amount IN ({a:Float64}, {b:Float64}, {c:Float64}, {d:Float64}, {e:Float64}, {f:Float64})",
         [],
       ],
       // Reads of one table that disagree.
