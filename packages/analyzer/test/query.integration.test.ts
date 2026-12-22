@@ -201,6 +201,8 @@ test.each([
   "events (id) SELECT {id:UInt64} SETTINGS max_threads=1",
   "events (id) VALUES ({id:UInt64})",
   "events (id) SELECT {id:UInt128}",
+  "events (id) SELECT {id:Enum('a')}",
+  "events (id) SELECT {id:Array(Nullable(Enum8('a' = 1)))}",
   "events (id) SELECT ({id:UInt64},{id:UInt64})",
   "events (id) SELECT {id:UInt64}; DELETE FROM events",
   "events (id) SELECT id FROM events",
@@ -231,6 +233,156 @@ test("compares parameter declarations structurally and compiles only real parame
     inspect("SELECT {v:DateTime('Europe/London')} AS stamp FROM events").text,
   ).toContain("CAST({v:DateTime('UTC')} AS DateTime('Europe/London'))");
 });
+
+test("sends an Enum parameter as its name, because Enums compare by number", () => {
+  const result = inspect(
+    "SELECT id FROM events WHERE name = {a:Enum('x', 'it\\'s')} OR name IN {b:Array(Enum8('x'=1))} OR name = {c:Nullable(Enum('}'))}",
+  );
+  expect(result.params).toEqual({
+    a: "Enum('x', 'it\\'s')",
+    b: "Array(Enum8('x'=1))",
+    c: "Nullable(Enum('}'))",
+  });
+  expect(result.text).toBe(
+    "SELECT id FROM events WHERE name = CAST({a:Enum('x', 'it\\'s')} AS String) OR name IN CAST({b:Array(Enum8('x' = 1))} AS Array(String)) OR name = CAST({c:Nullable(Enum('}'))} AS Nullable(String))",
+  );
+  expect(() =>
+    inspect(
+      "SELECT id FROM events WHERE name = {a:Enum('x')} OR name = {a:Enum('y')}",
+    ),
+  ).toThrow("Conflicting parameter");
+});
+
+// `P` is the parameter and `L` an array of them.
+const enums = (sql: string) =>
+  inspect(
+    sql
+      .replace(/\bP\b/g, "{p:Enum('b', 'a')}")
+      .replace(/\bL\b/g, "{l:Array(Enum('b', 'a'))}"),
+  );
+
+test.each([
+  "SELECT P AS p, L AS l FROM events",
+  "SELECT id, P AS p FROM events UNION ALL SELECT id, P AS p FROM events",
+  "SELECT id FROM events WHERE name = P AND P != name AND name <=> P AND names = L",
+  "SELECT id FROM events WHERE name IN P AND name IN (P, 'c', NULL) AND name NOT IN L AND name IN [P]",
+  "SELECT id FROM events WHERE P IN ('a', 'c') AND P NOT IN 'a' AND P IN ['a'] AND P IN L",
+  "SELECT id FROM events WHERE name IN (P, {other:String}) AND P IN {names:Array(String)}",
+  "SELECT id AS length, id AS cast FROM events WHERE length(L) > 0 AND name = P",
+  "WITH a -> a + 1 AS next SELECT next(id) AS n FROM events WHERE name = P",
+  "SELECT id, has(L, 'a') AS a, has(L, P) AS b FROM events",
+  "SELECT id FROM events WHERE has(names, P) AND hasAny(names, L) AND hasAll(names, [P, 'c'])",
+  "SELECT id FROM events WHERE empty(L) OR notEmpty(L) OR length(L) > 1 OR P IS NULL OR P IS NOT NULL",
+  "SELECT CASE P WHEN 'a' THEN id WHEN 'b' THEN 2 ELSE 0 END AS x FROM events",
+  "SELECT id FROM events WHERE toString(P) < 'b' OR CAST(L AS Array(String)) < ['b'] OR P::LowCardinality(String) < 'b'",
+  "WITH P AS sort SELECT id, sort FROM events ORDER BY if(sort = 'a', id, 0), sort",
+  "WITH P AS sort SELECT id, row_number() OVER (ORDER BY if(sort = 'a', id, 0)) AS n FROM events",
+  "WITH recent AS (SELECT id FROM events WHERE name = P) SELECT id FROM recent",
+  "SELECT a.id FROM events AS a JOIN events AS b ON a.id = b.id AND b.name = P",
+  // The same name in another scope is something else.
+  "SELECT P AS x, arrayMap(x -> x + 1, [1, 2]) AS a FROM events",
+  "SELECT P AS x FROM (SELECT id + 1 AS x FROM events WHERE x < 5)",
+  "SELECT P AS x FROM events UNION ALL SELECT max(x) AS y FROM other",
+  "SELECT 0 AS n UNION ALL (WITH P AS x SELECT 1 AS n) UNION ALL SELECT x < 2 AS n FROM other",
+])("accepts an Enum parameter where only its name matters: %s", (sql) => {
+  expect(() => enums(sql)).not.toThrow();
+});
+
+test.each([
+  "SELECT id FROM events WHERE name < P",
+  "SELECT id FROM events WHERE name BETWEEN P AND 'c'",
+  "SELECT CAST(P AS Int8) AS n FROM events",
+  "SELECT P::Int8 AS n FROM events",
+  "SELECT toInt8(P) AS n FROM events",
+  "SELECT CAST(L AS Array(Int8)) AS n FROM events",
+  "SELECT arraySort(L) AS l FROM events",
+  "SELECT id FROM events ORDER BY if(id = 1, P, 'a')",
+  "SELECT id FROM events ORDER BY coalesce(P, name)",
+  "SELECT max(P) AS m FROM events",
+  // ClickHouse 26.8 can miss rows for these.
+  "SELECT id FROM events WHERE has(L, name)",
+  "SELECT id FROM events WHERE has([P, 'c'], name)",
+  "SELECT CASE name WHEN P THEN 1 ELSE 0 END AS x FROM events",
+  "SELECT CASE id WHEN 1 THEN P ELSE 'c' END AS x FROM events",
+  "SELECT CASE id WHEN 1 THEN 'c' ELSE P END AS x FROM events",
+  // An Enum matches a number, and its name does not.
+  "SELECT id FROM events WHERE P IN (1, 2)",
+  "SELECT id FROM events WHERE P IN ('a', 2)",
+  "SELECT id FROM events WHERE P IN 1",
+  "SELECT id FROM events WHERE P IN (SELECT 1)",
+  "SELECT id FROM events WHERE P IN allowed",
+  "SELECT CASE P WHEN 1 THEN 1 ELSE 0 END AS x FROM events",
+  "SELECT id FROM events WHERE (P, 1) IN ((1, 1))",
+  // Text changes the type, and so the order, of the whole array.
+  "SELECT name FROM events ORDER BY [name, P]",
+  "SELECT row_number() OVER (ORDER BY [name, P]) AS n FROM events",
+  "SELECT [name, P] AS pair FROM events ORDER BY pair",
+  "SELECT hasAny(names, [name, P]) AS x FROM events",
+  "SELECT hasAny(names, ['c', P] AS pair) AS x FROM events ORDER BY arraySort(pair)",
+  "SELECT id FROM events WHERE (P, 1) < (name, id)",
+  "SELECT id FROM events WHERE has(arrayMap(x -> P, ids), name)",
+  "WITH P AS sort SELECT CAST(sort AS Int8) AS n FROM events",
+  "WITH P AS a, a AS b SELECT CAST(b AS Int8) AS n FROM events",
+  "WITH b AS a, P AS b SELECT CAST(a AS Int8) AS n FROM events",
+  "WITH P AS x SELECT arrayMap(y -> x < 'b', [1]) AS a FROM events",
+  "WITH P AS x SELECT (SELECT x < 'b') AS a FROM events",
+  "SELECT length(P) AS n FROM events",
+  "SELECT id FROM events WHERE P IN (1, {n:UInt8})",
+  "WITH P AS x SELECT (WITH y -> y + 1 AS x SELECT x < 'b' AND x(1) = 2) AS n",
+  "WITH P AS x SELECT empty(x) AS n FROM events",
+  "WITH P AS x SELECT 1 AS n WHERE (SELECT x < 'b' WHERE arrayExists(y -> (y = 1 AS x), [1]))",
+  "WITH P AS x SELECT 1 AS n WHERE (SELECT x < 'b' FROM numbers(1) AS x)",
+  "WITH P AS x SELECT (SELECT 1 FROM events AS x WHERE x < 'b') AS n",
+  "WITH P AS x SELECT (SELECT 1 FROM (SELECT 1) AS x WHERE x < 'b') AS n",
+  "WITH P AS x SELECT 0 AS n UNION ALL SELECT 1 AS n WHERE x < 'b'",
+  "WITH P AS x SELECT 0 AS n INTERSECT SELECT 0 AS n WHERE x < 'b'",
+  "(WITH P AS x SELECT 0 AS n) UNION ALL (SELECT 1 AS n UNION ALL SELECT 2 AS n WHERE x < 'b')",
+  "WITH P AS x SELECT id FROM events WHERE {name:Identifier} < 'a'",
+  "SELECT P AS p, p < 'a' AS x FROM events",
+  "SELECT max(p) AS m FROM (SELECT P AS p FROM events)",
+  "WITH q AS (SELECT P AS p FROM events) SELECT max(p) AS m FROM q",
+  "SELECT (SELECT P) AS x FROM events",
+  "SELECT id FROM events WHERE id IN (SELECT P)",
+  "SELECT id FROM events ARRAY JOIN L AS l",
+  "SELECT P AS p, count() AS n FROM events GROUP BY p WITH ROLLUP",
+])("refuses an Enum parameter that could change meaning as text: %s", (sql) => {
+  expect(() => enums(sql)).toThrow(/^Enum parameter [pl] is used where /);
+});
+
+test.each([
+  "WITH (a, b) -> a < b AS equals SELECT P = 'b' AS r",
+  "WITH (a, b) -> a < b AS f, f AS equals SELECT P = 'b' AS r",
+  "WITH a -> 1 AS toString SELECT toString(P) AS r",
+  "WITH (a, b) -> 'b' AS CAST SELECT id FROM events WHERE name = P",
+  "WITH a -> a < 'b' AS array SELECT id FROM events WHERE id IN [P]",
+  "WITH (a, b) -> a < b AS tuple SELECT id FROM events WHERE id IN (P, 'b')",
+])(
+  "refuses a lambda that replaces a function Enum parameters need: %s",
+  (sql) => {
+    expect(() => enums(sql)).toThrow(/^Rename the lambda /);
+  },
+);
+
+it.effect("refuses writes to an Enum column", () =>
+  Effect.gen(function* () {
+    for (const type of ["Enum8('a' = 1)", "Array(Enum16('a' = 1))"])
+      for (const tail of [
+        "SELECT {c:String}",
+        "FORMAT RowBinaryWithNamesAndTypes",
+      ]) {
+        const error = yield* analyze("INSERT INTO t (c) " + tail).pipe(
+          Effect.provideService(AnalysisEngine, {
+            rows: () => Effect.succeed([{ name: "c", type, default_type: "" }]),
+          }),
+          Effect.flip,
+        );
+        expect(error).toMatchObject({
+          _tag: "InvalidQuery",
+          cause: "Unsupported INSERT type for t.c: " + type,
+        });
+      }
+  }),
+);
 
 test("collects parameters in bounded reports", () => {
   expect(
