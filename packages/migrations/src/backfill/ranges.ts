@@ -2,6 +2,13 @@ import * as Schema from "effect/Schema";
 import { fault } from "../changes.ts";
 
 const identifier = Schema.String.check(Schema.isPattern(/^[A-Za-z_]\w*$/));
+// The definitions that `create` checked. Not part of a job's revision.
+export const checkedDefinitions = Schema.Struct({
+  source: Schema.String,
+  destination: Schema.String,
+  view: Schema.String,
+});
+export type Checked = typeof checkedDefinitions.Type;
 export const configV2 = Schema.Struct({
   version: Schema.Literal(2),
   source: identifier,
@@ -32,8 +39,9 @@ export const configV2 = Schema.Struct({
     ]),
   ),
   concurrency: Schema.optional(Schema.Int),
+  checked: Schema.optional(checkedDefinitions),
 });
-export type Spec = typeof configV2.Type;
+export type Spec = Omit<typeof configV2.Type, "checked">;
 type Range = Spec["range"];
 export type Partition = "toYYYYMM" | "toYYYYMMDD" | "toDate" | "Date";
 export type Batch = { from: string; to: string; partition?: string };
