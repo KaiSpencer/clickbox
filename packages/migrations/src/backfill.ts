@@ -570,7 +570,12 @@ export const gate = Effect.fn("Backfill.gate")(function* (
     const digest = yield* fingerprint(prepared, projected);
     const status =
       "batches" in prepared
-        ? reduceBatches(records, digest, prepared.batches)
+        ? reduceBatches(
+            records,
+            digest,
+            prepared.batches,
+            prepared.followsServer,
+          )
         : jobStatus(records, digest, count(prepared));
     if (status.state !== "verified")
       blocker = {

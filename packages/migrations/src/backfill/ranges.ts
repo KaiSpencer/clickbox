@@ -2,6 +2,9 @@ import * as Schema from "effect/Schema";
 import { fault } from "../changes.ts";
 
 const identifier = Schema.String.check(Schema.isPattern(/^[A-Za-z_]\w*$/));
+export const timeZone = Schema.String.check(
+  Schema.isPattern(/^[A-Za-z][\w+/-]*$/),
+);
 // The definitions that `create` checked. Not part of a job's revision.
 export const checkedDefinitions = Schema.Struct({
   source: Schema.String,
@@ -20,6 +23,14 @@ export const configV2 = Schema.Struct({
       type: Schema.Literal("UInt64"),
       from: Schema.Int,
       to: Schema.Int,
+    }),
+    // Days of a DateTime, as toDate(column) or toDate(column, 'zone').
+    Schema.Struct({
+      column: identifier,
+      type: Schema.Literal("Date"),
+      toDate: Schema.Union([Schema.Literal(true), timeZone]),
+      from: Schema.String,
+      to: Schema.String,
     }),
     Schema.Struct({
       column: identifier,
@@ -74,12 +85,25 @@ export function params(type: Range["type"], { from, to }: Batch) {
       }
     : { from, to };
 }
-export function predicate({ type, column }: Range) {
+export const dayOf = (column: string, zone: true | string) =>
+  "toDate(" + column + (zone === true ? "" : ", '" + zone + "'") + ")";
+export const daysOf = (range: Range) =>
+  "toDate" in range ? range.toDate : undefined;
+// A range of days filters by the expression that the job groups by. Every group
+// then lies in one batch, in any time zone.
+export const predicate = (range: Range) => {
+  const zone = daysOf(range);
+  return bounds(
+    range.type,
+    zone === undefined ? range.column : dayOf(range.column, zone),
+  );
+};
+export function bounds(type: Range["type"], key: string) {
   const bind = (name: string) =>
     type === "DateTime"
       ? "toDateTime({" + name + ":UInt32}, 'UTC')"
       : "{" + name + ":" + type + "}";
-  return column + " >= " + bind("from") + " AND " + column + " < " + bind("to");
+  return key + " >= " + bind("from") + " AND " + key + " < " + bind("to");
 }
 export function intervals(spec: Spec, partition?: Partition) {
   const {

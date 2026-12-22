@@ -34,7 +34,10 @@ export type Fault =
   // Call `holdRequest` when the request arrives and forward it once the
   // returned promise resolves. The request then runs to completion even if the
   // client has gone. A promise that never resolves keeps it from ClickHouse.
-  | { readonly holdRequest: (request: ProxyRequest) => PromiseLike<unknown> };
+  | { readonly holdRequest: (request: ProxyRequest) => PromiseLike<unknown> }
+  // Forward with another body, for a server that reads the statement in its own
+  // way. Only for requests without compression.
+  | { readonly rewrite: (body: string) => string };
 
 export type Rule = {
   readonly match: Match;
@@ -239,7 +242,14 @@ export const proxy = Effect.fn("Fixture.proxy")(function* (
           void Promise.resolve(holdRequest(request)).then(() =>
             forward(incoming, client, body, seen, true),
           );
-        } else if (typeof rule?.fault === "object") {
+        } else if (typeof rule?.fault === "object" && "rewrite" in rule.fault)
+          forward(
+            incoming,
+            client,
+            Buffer.from(rule.fault.rewrite(body.toString())),
+            seen,
+          );
+        else if (typeof rule?.fault === "object") {
           seen.outcome = "answered";
           answer(rule.fault.status, rule.fault.body ?? "");
         } else forward(incoming, client, body, seen);

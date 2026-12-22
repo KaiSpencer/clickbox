@@ -44,6 +44,31 @@ test("rejects conflicting evidence, extra paths and premature gates", () => {
   ])
     expect(reduce(start, done, check, row).state).toBe("blocked");
 });
+test("needs one time zone for a job that follows the server", () => {
+  const zone: Event = {
+    ...start,
+    attempt: "z",
+    path: "v2/zone/Asia/Tokyo",
+    phase: "accepted",
+  };
+  const other: Event = { ...zone, attempt: "y", path: "v2/zone/UTC" };
+  const follow = (...rows: Event[]) =>
+    reduceBatches(rows, start.digest, batches, true);
+  expect(follow()).toMatchObject({ state: "pending", zone: undefined });
+  expect(follow(zone)).toMatchObject({ state: "paused", zone: "Asia/Tokyo" });
+  expect(follow({ ...zone, attempt: "y" }, start, done, zone)).toMatchObject({
+    state: "paused",
+    zone: "Asia/Tokyo",
+  });
+  for (const rows of [
+    [zone, other],
+    [start, done],
+    [{ ...zone, phase: "started" } as const],
+  ])
+    expect(follow(...rows).state).toBe("blocked");
+  // A job with a time zone of its own never writes the row.
+  expect(reduce(zone).state).toBe("blocked");
+});
 test("requires a matching full-range check for each new schema and blocks changed identities", () => {
   const rows: Event[] = [
     { ...start, path: "v2/insert/0" },

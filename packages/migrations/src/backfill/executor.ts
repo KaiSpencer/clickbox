@@ -19,6 +19,7 @@ import {
   checkPath,
   reduceBatches,
   writePath,
+  zonePath,
   timing,
   type Detail,
 } from "./progress.ts";
@@ -62,7 +63,12 @@ export const executeBatches = Effect.fn("Backfill.executeBatches")(function* (
   const { name, spec, batches, full } = job;
   const journal = jobJournal(id);
   const db = yield* Database;
-  const status = reduceBatches(records, digest, batches);
+  const { zone: recorded, ...status } = reduceBatches(
+    records,
+    digest,
+    batches,
+    job.followsServer,
+  );
   const total = batches.length;
   const ceiling = spec.concurrency ?? 1,
     concurrency = options.concurrency ?? ceiling;
@@ -137,7 +143,12 @@ export const executeBatches = Effect.fn("Backfill.executeBatches")(function* (
       attempt: batch.attempt,
       digest,
     } as const;
-    const next = reduceBatches([...records, success], digest, batches);
+    const { zone: _, ...next } = reduceBatches(
+      [...records, success],
+      digest,
+      batches,
+      job.followsServer,
+    );
     if (next.batches[batch.index]?.phase !== "acknowledged")
       return yield* fault(name, "Conflicting batch evidence.");
     yield* insertOutcome(batch.attempt, spec.destination);
@@ -278,6 +289,31 @@ export const executeBatches = Effect.fn("Backfill.executeBatches")(function* (
       "Use an empty isolated destination to avoid double counting.",
     );
   yield* journal.prepare;
+  // Days begin at another time if the server's time zone changes. The check
+  // would then compare other rows than the ones that were copied, and can pass
+  // although a day at the edge of the job lost some.
+  const serverZone = Effect.gen(function* () {
+    const [row] = yield* db.rows("SELECT serverTimeZone() AS zone");
+    if (!Schema.is(Schema.Struct({ zone: Schema.NonEmptyString }))(row))
+      return yield* fault(name, "Cannot read the time zone of the server.");
+    return row.zone;
+  });
+  let zone = recorded;
+  const sameZone = Effect.gen(function* () {
+    if (!job.followsServer) return;
+    const now = yield* serverZone;
+    if (now !== zone)
+      return yield* fault(
+        name,
+        `The server's time zone was ${zone} when this job started and is now ${now}, so days would begin at another time. Set it back and ${action === "reverify" ? "reverify" : "resume"}. If you cannot, empty ${spec.destination} and create a new job under another name.`,
+      );
+  });
+  if (job.followsServer && zone === undefined) {
+    zone = yield* serverZone;
+    // If this fails, no batch has started. The next run reads the journal.
+    yield* save(zonePath(zone), "accepted");
+  }
+  yield* sameZone;
   if (action === "resume")
     for (let n = resumes; n < pauses; n++)
       yield* journal.append({
@@ -312,6 +348,7 @@ export const executeBatches = Effect.fn("Backfill.executeBatches")(function* (
     const bindings = params(spec.range.type, b);
     const path = writePath(b.index);
     if (b.phase === "pending" || b.phase === "rejected") {
+      yield* sameZone;
       const attempt = crypto.randomUUID();
       b.attempt = attempt;
       b.phase = "inserting";
@@ -355,6 +392,8 @@ export const executeBatches = Effect.fn("Backfill.executeBatches")(function* (
           "Rejected batch " + b.index + ". Grant " + grant + " and resume.",
         );
     }
+    // The insert is recorded, so its outcome stays known.
+    yield* sameZone;
     b.phase = "verifying";
     const check = performance.now();
     const valid = verified(
@@ -430,6 +469,7 @@ export const executeBatches = Effect.fn("Backfill.executeBatches")(function* (
     );
   if (view !== undefined)
     yield* checkViewAfterRun(name, view, spec.destination, expected, applied);
+  yield* sameZone;
   yield* save(
     action === "reverify" ? "reverified/" + digest : "verified",
     "verified",

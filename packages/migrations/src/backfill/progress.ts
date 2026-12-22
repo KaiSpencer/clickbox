@@ -18,6 +18,9 @@ export type Detail = Batch & {
 };
 export const writePath = (index: number) => "v2/insert/" + index;
 export const checkPath = (index: number) => "v2/check/" + index;
+// The time zone in which a job without one of its own counts its days.
+const zonePrefix = "v2/zone/";
+export const zonePath = (zone: string) => zonePrefix + zone;
 
 // Journal rows are unordered. Require one unambiguous attempt per interval,
 // even for intervals beyond the first gap. Never repair malformed history.
@@ -25,14 +28,17 @@ export function reduceBatches(
   events: Event[],
   digest: string,
   batches: Batch[],
+  followsServer = false,
 ) {
   const details: Detail[] = batches.map((b, index) => ({
     ...b,
     index,
     phase: "pending",
   }));
+  let zone: string | undefined;
   const result = (state: string, reason?: string, resolvable = false) => ({
     state,
+    zone,
     reason,
     resolvable,
     batches: details,
@@ -60,6 +66,20 @@ export function reduceBatches(
     seen.set(e.attempt, e.path);
   }
   const groups = Map.groupBy(base, (e) => e.path);
+  if (followsServer) {
+    // An append with an unknown outcome can be repeated.
+    const zones = [...groups.keys()].filter((p) => p.startsWith(zonePrefix));
+    if (
+      zones.length > 1 ||
+      zones.some((p) => groups.get(p)!.some((e) => e.phase !== "accepted")) ||
+      (!zones.length && groups.size)
+    )
+      return blocked(
+        "The journal does not show one time zone for this job. Inspect the copied days before retrying.",
+      );
+    zone = zones[0]?.slice(zonePrefix.length);
+    for (const path of zones) groups.delete(path);
+  }
   for (const b of details) {
     const path = writePath(b.index);
     const writes = groups.get(path) ?? [];

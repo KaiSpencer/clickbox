@@ -7,6 +7,7 @@ import { isDeepStrictEqual } from "node:util";
 import { fault, hash, type Snapshot } from "../schema.ts";
 import {
   configV2,
+  daysOf,
   intervals,
   predicate,
   type Partition,
@@ -58,6 +59,7 @@ export function partitionOf(ast: unknown, spec: Spec): Partition | undefined {
   if (
     Schema.is(ident)(key) &&
     spec.range.type === "Date" &&
+    daysOf(spec.range) === undefined &&
     key.name === spec.range.column
   )
     return "Date";
@@ -191,6 +193,7 @@ const independent = Effect.fn("Backfill.independent")(function* (
     ast.columns?.children.map((c) => c.name) ??
     destination.columns.map(([c]) => c);
   if (
+    daysOf(spec.range) !== undefined ||
     !names.includes(spec.range.column) ||
     !names.every((c) => /^[A-Za-z_]\w*$/.test(c)) ||
     !["Memory", "MergeTree"].includes(destination.engine)
@@ -230,6 +233,10 @@ const independent = Effect.fn("Backfill.independent")(function* (
     )
   );
 });
+// Without a time zone in its SQL or its column, a day begins when the server
+// says so. The batches of a job must agree on that.
+export const followsServer = (range: Spec["range"], type: string) =>
+  daysOf(range) === true && type === "DateTime";
 export const planDefinition = Effect.fn("Backfill.planDefinition")(function* (
   job: Definition,
   objects: Snapshot,
@@ -238,6 +245,17 @@ export const planDefinition = Effect.fn("Backfill.planDefinition")(function* (
   const source = objects.find((t) => t.name === spec.source),
     destination = objects.find((t) => t.name === spec.destination);
   const type = source?.columns.find(([c]) => c === spec.range.column)?.[1];
+  const zone = daysOf(spec.range);
+  if (zone !== undefined && (!type || !/^DateTime(\('[^']*'\))?$/.test(type)))
+    return yield* fault(
+      name,
+      `Expected managed tables, and a DateTime column for toDate. ${spec.range.column} ${type ? "has type " + type : "is missing"}.`,
+    );
+  if (typeof zone === "string" && spec.strategy === "partition")
+    return yield* fault(
+      name,
+      `The partitions of ${spec.source} may follow another time zone than '${zone}'. Use --strategy range.`,
+    );
   if (
     !source ||
     !destination ||
@@ -245,7 +263,7 @@ export const planDefinition = Effect.fn("Backfill.planDefinition")(function* (
     !(spec.range.type === "UInt64"
       ? /^UInt(8|16|32|64)$/.test(type)
       : spec.range.type === "Date"
-        ? type === "Date"
+        ? zone !== undefined || type === "Date"
         : type === "DateTime('UTC')" ||
           (type === "DateTime" && spec.strategy === "range"))
   )
@@ -272,13 +290,30 @@ export const planDefinition = Effect.fn("Backfill.planDefinition")(function* (
     );
   const revision = hash([
     2,
-    { ...spec, range: { column: spec.range.column, type, ...layout.full } },
+    {
+      ...spec,
+      range: {
+        column: spec.range.column,
+        type,
+        ...(zone === undefined ? {} : { toDate: zone }),
+        ...layout.full,
+      },
+    },
     sql,
     verify,
     partition,
     layout.batches,
   ]);
-  return { name, spec, sql, verify, revision, partition, ...layout };
+  return {
+    name,
+    spec,
+    sql,
+    verify,
+    revision,
+    partition,
+    followsServer: followsServer(spec.range, type),
+    ...layout,
+  };
 });
 export type Planned = Effect.Success<ReturnType<typeof planDefinition>>;
 
