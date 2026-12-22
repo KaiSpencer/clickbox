@@ -1,0 +1,168 @@
+import { execFile, spawn } from "node:child_process";
+import {
+  chmod,
+  mkdir,
+  mkdtemp,
+  realpath,
+  rm,
+  writeFile,
+} from "node:fs/promises";
+import { createServer, type Server } from "node:http";
+import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { delimiter, join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { promisify } from "node:util";
+import { afterAll, beforeAll } from "vitest";
+import { containerName } from "../packages/cli/src/dev/container.ts";
+import { lockPath } from "../packages/cli/src/dev/lock.ts";
+import { cli } from "./fixtures.ts";
+
+const exec = promisify(execFile);
+export const docker = async (...args: string[]) =>
+  (await exec("docker", args)).stdout.trim();
+
+export const events =
+  "CREATE TABLE events (id UInt64) ENGINE = MergeTree ORDER BY id";
+
+// The address in CLICKBOX_URL belongs to somebody else. Count every request.
+let production: Server;
+let productionUrl = "";
+/** Requests that reached the server in CLICKBOX_URL. */
+export let requests = 0;
+const roots: string[] = [];
+
+beforeAll(async () => {
+  production = createServer((_, response) => {
+    requests++;
+    response.end("1\n");
+  }).listen(0, "127.0.0.1");
+  await new Promise((resolve) => production.once("listening", resolve));
+  productionUrl =
+    "http://default:secret@127.0.0.1:" +
+    (production.address() as AddressInfo).port +
+    "/production";
+});
+afterAll(async () => {
+  production.close();
+  for (const root of roots) {
+    const name = containerName(root);
+    await docker("rm", "-f", name).catch(() => {});
+    const volumes = await docker(
+      "volume",
+      "ls",
+      "-q",
+      "--filter",
+      "name=" + name,
+    );
+    for (const volume of volumes.split("\n").filter(Boolean))
+      await docker("volume", "rm", volume);
+    await rm(root, { recursive: true, force: true });
+    for (const suffix of ["", "-journal"])
+      await rm(lockPath(root) + suffix, { force: true });
+  }
+});
+
+export async function createProject(
+  schema: Record<string, string> = { events },
+) {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "clickbox-dev-")));
+  roots.push(root);
+  await mkdir(join(root, "schema"));
+  for (const [name, sql] of Object.entries(schema))
+    await writeFile(join(root, "schema", name + ".sql"), sql + ";\n");
+  return { root, name: containerName(root) };
+}
+export type Project = Awaited<ReturnType<typeof createProject>>;
+
+/** The environment for a `docker` that first runs a shell script. */
+export async function interceptDocker({ root }: Project, script: string) {
+  const bin = join(root, "bin");
+  await mkdir(bin, { recursive: true });
+  await writeFile(
+    join(bin, "docker"),
+    `#!/bin/sh\nPATH=\${PATH#*:}\n${script}\nexec docker "$@"\n`,
+  );
+  await chmod(join(bin, "docker"), 0o755);
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  env.PATH = bin + delimiter + env.PATH;
+  return env;
+}
+
+export function start({ root }: Project, ...args: string[]) {
+  const child = spawn(process.execPath, [cli, "dev", ...args], {
+    cwd: root,
+    env: { ...process.env, CLICKBOX_URL: productionUrl },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  const output = { stdout: "", stderr: "" };
+  child.stdout.on("data", (data) => (output.stdout += data));
+  child.stderr.on("data", (data) => (output.stderr += data));
+  const code = new Promise<number | null>((resolve) =>
+    child.once("close", resolve),
+  );
+  return { child, output, code };
+}
+export async function dev(project: Project, ...args: string[]) {
+  const { output, code } = start(project, ...args);
+  return { code: await code, ...output };
+}
+export async function until(
+  what: string,
+  check: () => boolean | Promise<boolean>,
+) {
+  const end = Date.now() + 30_000;
+  while (!(await check())) {
+    if (Date.now() > end) throw Error("Timed out waiting for " + what);
+    await delay(100);
+  }
+}
+export const isRunning = async (name: string) =>
+  (await docker("inspect", "-f", "{{.State.Running}}", name)) === "true";
+export const isAlive = (pid: number) => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+// Runs as the application. It knows the server only through CLICKBOX_URL.
+export const sql = (...statements: string[]) => [
+  "--",
+  process.execPath,
+  "-e",
+  `(async () => {
+  const url = new URL(process.env.CLICKBOX_URL);
+  const authorization = "Basic " + btoa(url.username + ":" + url.password);
+  for (const body of ${JSON.stringify(statements)}) {
+    const response = await fetch(url.origin + "/?database=" + url.pathname.slice(1), { method: "POST", body, headers: { authorization } });
+    process.stdout.write(await response.text());
+    if (!response.ok) process.exit(9);
+  }
+})()`,
+];
+// Change the server behind Clickbox's back, as the container's own client.
+export async function inside(name: string, query: string) {
+  await docker("start", name);
+  const client = () =>
+    docker(
+      "exec",
+      name,
+      "sh",
+      "-c",
+      'clickhouse-client --password "$CLICKHOUSE_PASSWORD" --multiquery --query "$1"',
+      "sh",
+      query,
+    );
+  await until("the server", () =>
+    docker("exec", name, "wget", "-qO-", "http://127.0.0.1:8123/ping").then(
+      () => true,
+      () => false,
+    ),
+  );
+  const result = await client();
+  await docker("stop", name);
+  return result;
+}

@@ -1,0 +1,86 @@
+import { spawn } from "node:child_process";
+import { createInterface } from "node:readline";
+import type { Writable } from "node:stream";
+import * as Effect from "effect/Effect";
+import { terminate, type Target } from "./child.ts";
+import { stopServer } from "./container.ts";
+
+type Owned = {
+  /** Container ID. */
+  container?: string;
+  /** Null once it has ended. */
+  child?: Target | null;
+};
+
+/**
+ * Nothing in a process runs after SIGKILL or a crash. A second process waits
+ * for the end of our pipe and then stops what we leave behind.
+ */
+export const startGuard = Effect.acquireRelease(
+  Effect.callback<
+    {
+      owns: (owned: Owned | { done: true }) => void;
+      pipe: Writable;
+    },
+    Error
+  >((resume) => {
+    // Preloads belong to the application and may not work from here.
+    const { NODE_OPTIONS: _, ...env } = process.env;
+    const child = spawn(
+      process.execPath,
+      [process.argv[1]!, "dev", "__guard"],
+      // In its own session, so that closing the terminal does not end it.
+      {
+        cwd: "/",
+        detached: true,
+        env,
+        stdio: ["pipe", "pipe", "ignore"],
+      },
+    );
+    const failed = () =>
+      resume(
+        Effect.fail(
+          Error("Cannot start the process that cleans up after a crash."),
+        ),
+      );
+    child.on("error", failed);
+    child.on("exit", failed);
+    child.stdin.on("error", () => {});
+    const owns = (owned: Owned | { done: true }) =>
+      void child.stdin.write(JSON.stringify(owned) + "\n");
+    child.stdout.once("data", () => {
+      child.stdout.destroy();
+      child.unref();
+      resume(Effect.succeed({ owns, pipe: child.stdin }));
+    });
+  }),
+  ({ owns, pipe }) =>
+    Effect.callback<void>((resume) => {
+      if (pipe.destroyed) return resume(Effect.void);
+      pipe.once("close", () => resume(Effect.void));
+      owns({ done: true });
+      pipe.end();
+    }),
+);
+
+const abandoned = Effect.callback<Owned | undefined>((resume) => {
+  const owned: Owned = {};
+  let done = false;
+  createInterface({ input: process.stdin })
+    .on("line", (line) => {
+      const message: Owned & { done?: boolean } = JSON.parse(line);
+      if (message.done) done = true;
+      else Object.assign(owned, message);
+    })
+    .on("close", () => resume(Effect.succeed(done ? undefined : owned)));
+});
+
+export const guard = Effect.gen(function* () {
+  for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const)
+    process.on(signal, () => {});
+  yield* Effect.sync(() => process.stdout.write("ready"));
+  const owned = yield* abandoned;
+  if (owned?.child) yield* terminate(owned.child);
+  // Every session has its own container, so this cannot stop a newer one.
+  if (owned?.container) yield* stopServer(owned.container);
+});
