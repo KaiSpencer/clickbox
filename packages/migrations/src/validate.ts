@@ -237,6 +237,8 @@ const validate = Effect.fn("Migration.validate")(function* (
   >();
 
   // SELECT * leaves out computed columns. Assume that an unknown table has any.
+  const has = (name: string, column: string) =>
+    tables.get(name)?.columns.has(column) ?? true;
   const returned = (name: string, column: string) => {
     const table = tables.get(name);
     const found = table?.columns.get(column);
@@ -375,7 +377,7 @@ const validate = Effect.fn("Migration.validate")(function* (
           for (const column of types.keys())
             if (
               breaksView(view, step.target, column, true) ||
-              startsWriting(view, step.target, column, returned)
+              startsWriting(view, step.target, column, has, returned)
             )
               return yield* dependentView(step.path, name);
         for (const [name, type] of types) {

@@ -451,6 +451,33 @@ export function trigger(
   return element ? trigger(element.query, element.scope) : name || undefined;
 }
 
+// INTERSECT and EXCEPT on the way to the table whose inserts run the view.
+// ClickHouse refuses them there, in any branch of a UNION. It accepts them in
+// other subqueries.
+export function setOperations(
+  query: unknown,
+  scope: Scope = none,
+): readonly string[] {
+  const current = node(query);
+  if (current.type === "Subquery" || current.type === "SelectWithUnionQuery") {
+    const modes = current.list_of_modes;
+    const own = (Array.isArray(modes) ? modes : [])
+      .map((mode) => text(mode).split("_")[0]!)
+      .filter((mode) => mode !== "UNION");
+    const branches =
+      current.type === "Subquery"
+        ? children(current)
+        : children(current.list_of_selects);
+    return [...own, ...branches.flatMap((b) => setOperations(b, scope))];
+  }
+  if (current.type !== "SelectQuery") return [];
+  const inner = within(current, scope);
+  const from = node(children(current.tables)[0]?.table_expression);
+  if (from.subquery) return setOperations(from.subquery, inner);
+  const element = inner.get(text(node(from.database_and_table_name).name));
+  return element ? setOperations(element.query, element.scope) : [];
+}
+
 // A nested column a.b can also be read through a.
 export const clashes = ({ roots }: Reads, column: string) =>
   roots.has(column) || roots.has(column.split(".")[0]!);
@@ -470,8 +497,10 @@ export const renameBreaksView = (view: ViewFacts, table: string, to: string) =>
   (view.destination === table && view.writes.has(to));
 // ClickHouse matches what a view returns to its destination by name and ignores
 // the rest. A new column on one side can complete a pair, so that the view
-// starts to write a column that had its default until now. The callback says
-// whether a table has the column where SELECT * would return it.
+// starts to write a column that had its default until now. This includes a
+// MATERIALIZED column, although a new view cannot name one.
+// Has says whether a table has the column, and returns whether SELECT * would
+// return it too.
 export type Wildcard = {
   // Every alias in the query, if the view returns SELECT *.
   readonly wildcard: ReadonlySet<string> | undefined;
@@ -481,6 +510,7 @@ export const startsWriting = (
   table: string,
   column: string,
   has: (table: string, column: string) => boolean,
+  returns: (table: string, column: string) => boolean,
 ) =>
   (!!view.wildcard &&
     view.reads.tables.has(table) &&
@@ -489,7 +519,7 @@ export const startsWriting = (
     (view.writes.has(column) ||
       (!!view.wildcard &&
         (view.wildcard.has(column) ||
-          [...view.reads.tables].some((source) => has(source, column))))));
+          [...view.reads.tables].some((source) => returns(source, column))))));
 export function aliases(value: unknown): readonly string[] {
   if (!value || typeof value !== "object") return [];
   const own = text(node(value).alias);

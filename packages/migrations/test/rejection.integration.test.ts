@@ -296,6 +296,23 @@ it.effect.each<readonly [string, string]>([
     view("SELECT x FROM (SELECT x FROM s) UNION ALL SELECT x FROM db.r"),
     "Not supported: UNION, database qualifier (db).",
   ],
+  ...(
+    [
+      ["INTERSECT", "SELECT x FROM s INTERSECT SELECT x FROM s"],
+      ["EXCEPT", "SELECT x FROM (SELECT x FROM s EXCEPT SELECT x FROM r)"],
+      [
+        "INTERSECT",
+        "WITH a AS (SELECT x FROM s INTERSECT DISTINCT SELECT x FROM r) SELECT x FROM (SELECT x FROM a)",
+      ],
+      [
+        "EXCEPT",
+        "SELECT x FROM (SELECT x FROM s UNION ALL SELECT x FROM (SELECT x FROM s EXCEPT SELECT x FROM r))",
+      ],
+    ] as const
+  ).map(
+    ([operation, query]) =>
+      [view(query), "Not supported: " + operation + "."] as const,
+  ),
   // Function arguments can hold credentials too.
   [
     view("SELECT x FROM url('https://user:secret@example.invalid', CSV)"),
@@ -602,6 +619,29 @@ it.effect.each<readonly [string, string, string, boolean]>([
       result._tag === "Failure" ? String(result.failure) : undefined,
     ).toEqual(refused ? expect.stringContaining(blocked) : undefined);
   }),
+);
+
+it.effect.each(["MATERIALIZED id + 1", "DEFAULT id + 1", "ALIAS id + 1"])(
+  "a view must not start to write a column with %s",
+  (computed) =>
+    Effect.gen(function* () {
+      const history = [
+        "CREATE TABLE c (id UInt32, extra UInt32 " +
+          computed +
+          ") ENGINE=MergeTree ORDER BY id",
+        "CREATE MATERIALIZED VIEW v TO c AS SELECT * FROM ids WHERE id NOT IN (SELECT id FROM u INTERSECT SELECT id FROM e)",
+      ];
+      const add = (name: string) =>
+        steps([
+          ...sources,
+          ...history,
+          "ALTER TABLE ids ADD COLUMN " + name + " UInt32",
+        ]);
+      expect(
+        String(yield* Effect.flip(validateReplay(yield* add("extra")))),
+      ).toContain(blocked);
+      yield* validateReplay(yield* add("other"));
+    }),
 );
 
 it.effect.each<readonly [string, string, boolean]>([

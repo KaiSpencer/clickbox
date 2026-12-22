@@ -2,6 +2,8 @@
 // also decide: admission accepts a CREATE only when they find nothing to name.
 // alterClauses runs after a refusal, with admission's own predicates, so that a
 // clause it accepts is not blamed.
+import { setOperations } from "./facts.ts";
+
 type Node = Readonly<Record<string, unknown>>;
 type Accepts = {
   readonly nodes: (value: unknown) => boolean;
@@ -336,7 +338,9 @@ export function viewClauses(ast: unknown, local: (name: string) => boolean) {
       found.add("table name", text(target.table_name));
   }
   const selects = children(node(query.select).list_of_selects);
-  if (selects.length > 1) found.add("UNION");
+  const operations = new Set(setOperations(query.select));
+  if (selects.length > 1 && !operations.size) found.add("UNION");
+  for (const operation of operations) found.add(operation);
   for (const select of selects)
     if (!children(select.tables).length)
       found.add("SELECT without a source table");

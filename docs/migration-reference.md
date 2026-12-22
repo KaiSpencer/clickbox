@@ -47,7 +47,9 @@ The query of a materialized view can use expressions, aggregate and window funct
 Clickbox refuses:
 
 - `REFRESH`, `POPULATE`, and views without a `TO` table
-- `UNION` as the outermost query, and `WITH RECURSIVE`, `SETTINGS` or `COLUMNS(…)` anywhere in the query
+- `UNION` as the outermost query
+- `INTERSECT` and `EXCEPT` in the outermost query, or in a subquery or `WITH` that the view reads first. ClickHouse refuses these, and accepts them elsewhere, such as after `IN`
+- `WITH RECURSIVE`, `SETTINGS` or `COLUMNS(…)` anywhere in the query
 - table functions, and the functions that a table definition may not use
 - database qualifiers: name tables in the target database without one
 - a view that reads from another materialized view, or writes into one: name the table that view writes into
