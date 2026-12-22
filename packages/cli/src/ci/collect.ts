@@ -1339,6 +1339,14 @@ export const collect = Effect.fn("CI.collect")(function* (
         yield* checkSchema(job, false, step);
         const by = seededBy(job);
         if (by) return yield* Effect.fail(by);
+        // Each later one verifies it again if its tables changed.
+        let last = step;
+        for (const next of steps) {
+          if (next.requires !== name || pending.includes(next)) continue;
+          if (changed(job, last, next))
+            yield* checkSchema(job, true, next, step);
+          last = next;
+        }
       });
       const listed = report.unchecked.length;
       const before = yield* Effect.result(works(jobBases[0]!));
