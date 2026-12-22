@@ -46,6 +46,24 @@ const run = (args: readonly string[], held?: Writable) =>
 export const docker = (...args: string[]) => run(args);
 
 /**
+ * Keep using the current Docker context in this process and those it starts,
+ * even if somebody switches to another one meanwhile. `DOCKER_HOST` wins over a
+ * context, and nobody can change it from outside.
+ */
+export const pinContext = Effect.suspend(() =>
+  process.env.DOCKER_HOST
+    ? Effect.void
+    : docker("context", "inspect", "--format", "{{.Name}}").pipe(
+        Effect.map((name) => {
+          process.env.DOCKER_CONTEXT = name;
+        }),
+        // Without contexts there is nothing to switch. If Docker does not work
+        // at all, the first real command says so.
+        Effect.ignore,
+      ),
+);
+
+/**
  * The same, but the client also keeps `held` open. Whoever reads the other end
  * sees it close only after both this process and the client have ended.
  */

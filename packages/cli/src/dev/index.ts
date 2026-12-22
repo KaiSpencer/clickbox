@@ -1,4 +1,5 @@
 import { DatabaseError } from "@clickbox/core";
+import { pinContext } from "@clickbox/core/docker";
 import { platform, question } from "@clickbox/core/platform";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -77,6 +78,7 @@ const locked = Effect.fn("Dev.locked")(function* (root: string) {
 });
 
 const serve = Effect.fn("Dev.serve")(function* (
+  environment: NodeJS.ProcessEnv,
   reset: boolean,
   command: readonly string[],
   forward: { to?: (signal: NodeJS.Signals) => void },
@@ -155,7 +157,7 @@ const serve = Effect.fn("Dev.serve")(function* (
   const child = yield* Effect.acquireRelease(
     Effect.sync(() => {
       const child = start([file, ...rest], {
-        ...process.env,
+        ...environment,
         CLICKBOX_URL: url.href,
       });
       if (child.target) guarding.owns({ child: child.target });
@@ -174,6 +176,7 @@ const serve = Effect.fn("Dev.serve")(function* (
 const handled = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
 /** Signals end the startup, or go to the command once it runs. */
 const withSignals = Effect.fn("Dev.withSignals")(function* (
+  environment: NodeJS.ProcessEnv,
   reset: boolean,
   command: readonly string[],
 ) {
@@ -192,7 +195,7 @@ const withSignals = Effect.fn("Dev.withSignals")(function* (
         for (const signal of handled) process.off(signal, listener);
       }),
   );
-  return yield* Effect.scoped(serve(reset, command, forward)).pipe(
+  return yield* Effect.scoped(serve(environment, reset, command, forward)).pipe(
     Effect.raceFirst(
       Deferred.await(interrupted).pipe(
         Effect.map((signal) => 128 + constants.signals[signal]),
@@ -302,7 +305,11 @@ const main = Effect.fn("Dev.main")(function* (args: readonly string[]) {
     (values.yes && action !== "remove")
   )
     return yield* Effect.fail(Error(usage));
-  if (action === undefined) return yield* withSignals(!!values.reset, app);
+  // The command must not notice our choice of a Docker context.
+  const environment = { ...process.env };
+  yield* pinContext;
+  if (action === undefined)
+    return yield* withSignals(environment, !!values.reset, app);
   if (action === "url") return yield* url;
   if (action === "list") return yield* show;
   if (action === "remove") return yield* discard(!!values.yes);

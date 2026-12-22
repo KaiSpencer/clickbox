@@ -1,9 +1,16 @@
 import { mkdirSync } from "node:fs";
+import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import * as Effect from "effect/Effect";
+import { containerName } from "./container.ts";
 
-export const lockPath = (root: string) => join(root, ".clickbox", "dev.lock");
+/**
+ * Outside the project, because people delete `.clickbox` to clear its cache.
+ * A new file in its place would not be locked.
+ */
+export const lockPath = (root: string) =>
+  join(homedir(), ".local", "state", "clickbox", containerName(root) + ".lock");
 
 const busy = (error: unknown) =>
   error instanceof Error && "errcode" in error && error.errcode === 5;
