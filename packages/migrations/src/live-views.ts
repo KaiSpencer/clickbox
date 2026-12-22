@@ -63,6 +63,34 @@ export const readable = Effect.fn("Migration.readable")(function* <
 export const mentions = (sql: string, table: string) =>
   new RegExp("(^|\\W)" + table + "(\\W|$)").test(sql);
 
+const materializedViews = readable(
+  Effect.gen(function* () {
+    const db = yield* Database;
+    return yield* viewRows(
+      yield* db.rows(
+        "SELECT database AS db,currentDatabase() AS local,name,engine,create_table_query AS sql FROM system.tables WHERE engine='MaterializedView' ORDER BY db,name",
+      ),
+    );
+  }),
+);
+// The tables of the current database that a view writes to.
+type LiveView = typeof destinationView extends ((
+  value: unknown,
+) => value is infer V)
+  ? V
+  : never;
+const writesTo = (
+  { targets }: LiveView,
+  row: { readonly db: string; readonly local: string },
+) =>
+  (targets?.targets ?? []).flatMap((target) =>
+    target.kind === "To" &&
+    target.table_name &&
+    (target.table_database || row.db) === row.local
+      ? [target.table_name]
+      : [],
+  );
+
 // Tables of the current database that a view with REFRESH and without APPEND
 // writes to, each with the name of that view. Every refresh swaps in a new table
 // made from the definition at its start. An ALTER, INSERT, DROP or RENAME in
@@ -74,15 +102,7 @@ export const replacingViews = Effect.fn("Migration.replacingViews")(function* (
   const wanted = new Set(tables);
   const found = new Map<string, string>();
   if (!wanted.size) return found;
-  const db = yield* Database;
-  const views = yield* readable(
-    Effect.flatMap(
-      db.rows(
-        "SELECT database AS db,currentDatabase() AS local,name,engine,create_table_query AS sql FROM system.tables WHERE engine='MaterializedView' ORDER BY db,name",
-      ),
-      viewRows,
-    ),
-  );
+  const views = yield* materializedViews;
   for (const row of views) {
     if (row.db === row.local && managed.has(row.name)) continue;
     if (!/\bREFRESH\b/i.test(row.sql)) continue;
@@ -95,16 +115,10 @@ export const replacingViews = Effect.fn("Migration.replacingViews")(function* (
         "Cannot tell whether this view replaces its table on every refresh.",
       );
     }
-    const { refresh_strategy: refresh, targets } = ast.value;
+    const refresh = ast.value.refresh_strategy;
     if (!refresh || refresh.append) continue;
-    for (const target of targets?.targets ?? [])
-      if (
-        target.kind === "To" &&
-        target.table_name &&
-        wanted.has(target.table_name) &&
-        (target.table_database || row.db) === row.local
-      )
-        found.set(target.table_name, row.db + "." + row.name);
+    for (const table of writesTo(ast.value, row))
+      if (wanted.has(table)) found.set(table, row.db + "." + row.name);
   }
   return found;
 });
@@ -179,6 +193,68 @@ export const checkReplacingViews = Effect.fn("Migration.checkReplacingViews")(
           path,
           `View ${view}, which Clickbox does not manage, replaces ${table} on every refresh, ${reason}. Review and drop that view first.`,
         );
+    }
+  },
+);
+
+const dependents = Schema.decodeUnknownEffect(
+  Schema.Array(
+    Schema.Struct({
+      table: Schema.String,
+      db: Schema.String,
+      view: Schema.String,
+      local: Schema.String,
+    }),
+  ),
+);
+// The other way round: a pending view that replaces its table, and unmanaged
+// views that write to that table or that inserts into it run.
+export const checkReplacedTables = Effect.fn("Migration.checkReplacedTables")(
+  function* (
+    pending: MigrationSteps,
+    managed: readonly { name: string; engine: string }[],
+  ) {
+    const created = pending.flatMap((s) =>
+      s.kind === "view" && s.replaces ? [s] : [],
+    );
+    if (!created.length) return;
+    const own = new Set(
+      managed.filter((t) => t.engine === "MaterializedView").map((t) => t.name),
+    );
+    const db = yield* Database;
+    const views = yield* materializedViews;
+    for (const row of views) {
+      if (row.db === row.local && own.has(row.name)) continue;
+      const name = row.db + "." + row.name;
+      const ast = yield* Effect.option(parseSql(row.sql));
+      for (const step of created) {
+        const table = step.destination;
+        if (ast._tag === "None" || !destinationView(ast.value)) {
+          if (!mentions(row.sql, table)) continue;
+          return yield* fault(name, "Cannot inspect live view dependencies.");
+        }
+        if (writesTo(ast.value, row).includes(table))
+          return yield* fault(
+            step.path,
+            `View ${step.target} replaces ${table} on every refresh and would delete the rows that ${name} writes, which Clickbox does not manage. Review and drop ${name} first.`,
+          );
+      }
+    }
+    // The server lists only the views that an insert runs.
+    const rows = yield* Effect.flatMap(
+      db.rows(
+        "SELECT name AS table, currentDatabase() AS local, arrayJoin(arrayZip(dependencies_database, dependencies_table)) AS dep, dep.1 AS db, dep.2 AS view FROM system.tables WHERE database = currentDatabase() AND has(JSONExtract({tables:String}, 'Array(String)'), name)",
+        { tables: JSON.stringify(created.map((s) => s.destination)) },
+      ),
+      dependents,
+    );
+    for (const { table, db: home, view, local } of rows) {
+      if (home === local && own.has(view)) continue;
+      const step = created.find((s) => s.destination === table)!;
+      return yield* fault(
+        step.path,
+        `Refreshed rows of ${table} do not reach incremental views, and ${home}.${view}, which Clickbox does not manage, reads it. Review and drop ${home}.${view} first.`,
+      );
     }
   },
 );

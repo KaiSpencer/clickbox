@@ -39,3 +39,53 @@ it.effect("tracks UUIDs through a rename, drop and reuse of a name", () =>
     ).toBe("[]");
   }),
 );
+
+it.effect("knows no UUID of a table while a view replaces it", () =>
+  Effect.gen(function* () {
+    const step = { digest: "digest", sql: "" };
+    const view = {
+      ...step,
+      kind: "view",
+      target: "v",
+      destination: "t",
+      refresh: true,
+      replaces: true,
+    } as const;
+    const drop = { ...step, kind: "dropView", target: "v" } as const;
+    const steps: MigrationSteps = [
+      { ...step, kind: "create", target: "t", path: "a" },
+      { ...view, path: "b" },
+      { ...drop, path: "c" },
+      { ...view, path: "d" },
+    ];
+    const [created, released] = [crypto.randomUUID(), crypto.randomUUID()];
+    const event = (path: string, uuid: string) => ({
+      phase: "succeeded" as const,
+      path,
+      digest: step.digest,
+      attempt: crypto.randomUUID(),
+      table_ids: tableIds([{ name: "t", uuid }]),
+    });
+    const events = [event("c", released), event("a", created)];
+    const known = (count: number) =>
+      Effect.map(recordedIdentities(steps.slice(0, count), events), (ids) =>
+        ids.get("t"),
+      );
+    expect(yield* known(1)).toBe(created);
+    expect(yield* known(2)).toBeUndefined();
+    expect(yield* known(3)).toBe(released);
+    expect(yield* known(4)).toBeUndefined();
+    // Without the event, the old UUID must not come back.
+    expect(
+      yield* recordedIdentities(steps.slice(0, 3), [event("a", created)]),
+    ).toEqual(new Map());
+    // An append view leaves the table as it is.
+    const { replaces: _, ...appends } = view;
+    expect(
+      (yield* recordedIdentities(
+        [steps[0]!, { ...appends, path: "b" }],
+        events,
+      )).get("t"),
+    ).toBe(created);
+  }),
+);

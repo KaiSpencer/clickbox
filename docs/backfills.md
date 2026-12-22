@@ -9,6 +9,8 @@ A backfill never starts by itself. Applying a [migration](migrations.md) doesn't
 >
 > Clickbox cannot pause your writers or detect late rows. The `--ingestion-paused` flag is you confirming that you did.
 
+A backfill cannot read from or write to a table that a view [replaces on a schedule](migration-reference.md#views-that-replace-their-table).
+
 ## Fill a materialized view
 
 This example counts events per day. The tables and view come from your migrations.

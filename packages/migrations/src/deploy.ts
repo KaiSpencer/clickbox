@@ -15,9 +15,10 @@ import {
   expectedFrom,
   differences,
 } from "./schema.ts";
-import { definedViews } from "./definition.ts";
+import { definedViews, replacedBy } from "./definition.ts";
 import {
   checkReplacingViews,
+  checkReplacedTables,
   destinationView,
   mentions,
   readable,
@@ -673,11 +674,15 @@ export const deploymentIdentity = Effect.fn("Migration.deploymentIdentity")(
   function* (
     project: string | undefined,
     expected: readonly { name: string }[],
+    // The migrations that describe the target. A table that a view replaces has
+    // another UUID after every refresh, so no approval can depend on it.
+    applied: MigrationSteps,
   ) {
+    const replaced = new Set(replacedBy(applied).values());
     const db = yield* Database;
     const identity = yield* targetIdentity(project);
     const objects = yield* db.rows(
-      `SELECT name,toString(uuid) AS uuid FROM system.tables WHERE database=currentDatabase() AND ${nameFilter(expected.map((t) => t.name))} ORDER BY name`,
+      `SELECT name,toString(uuid) AS uuid FROM system.tables WHERE database=currentDatabase() AND ${nameFilter(expected.map((t) => t.name).filter((name) => !replaced.has(name)))} ORDER BY name`,
     );
     return { identity, objects };
   },
@@ -735,6 +740,27 @@ const unmanagedViews = Effect.fn("Migration.unmanagedViews")(function* (
   }
 });
 
+// Elsewhere another replica can still finish a refresh after DROP VIEW.
+const atomicOnly = Effect.fn("Migration.atomicOnly")(function* (
+  pending: MigrationSteps,
+) {
+  const step = pending.find((s) => s.kind === "view" && s.replaces);
+  if (!step) return;
+  const db = yield* Database;
+  const rows = yield* db.rows(
+    "SELECT engine FROM system.databases WHERE name=currentDatabase()",
+  );
+  if (
+    !Schema.is(
+      Schema.Tuple([Schema.Struct({ engine: Schema.Literal("Atomic") })]),
+    )(rows)
+  )
+    return yield* fault(
+      step.path,
+      "Views that replace their table are only supported in Atomic databases, so not on ClickHouse Cloud. Use APPEND, or a database with the Atomic engine.",
+    );
+});
+
 // Adds the view that keeps replacing a table. The drift is certain without it,
 // so report that even if the views cannot be read.
 const explained = Effect.fn("Migration.explained")(function* <
@@ -776,10 +802,12 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
       return yield* missing;
   }
   const applied = steps.slice(0, steps.length - pending.length);
+  yield* atomicOnly(pending);
   const risky = pending.filter((s) => classify(s, reviewed).approval);
   if (
     !project &&
     !risky.length &&
+    !pending.some((s) => s.kind === "view" && s.replaces) &&
     // Everything else needs a replay to find what ClickHouse refuses, and a
     // live table can have another engine, where a setting deletes rows.
     pending.every((s) =>
@@ -868,10 +896,11 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
     pending.filter((s) => !reviewed.absent.has(s.path)),
     expected,
   );
+  yield* checkReplacedTables(pending, expected);
   // Each statement checks its table against the identity approved here.
   const identities = new Map<string, string>();
   if (!risky.length) return { token: undefined, identities, proposed };
-  const target = yield* deploymentIdentity(project, expected);
+  const target = yield* deploymentIdentity(project, expected, applied);
   for (const row of target.objects)
     if (
       Schema.is(Schema.Struct({ name: Schema.String, uuid: Schema.String }))(
@@ -903,6 +932,41 @@ export const compareLive = Effect.fn("Schema.compareLive")(function* (
     events,
   );
   return { ...found, changes: yield* explained(found.changes) };
+});
+
+// Without this proof the attempt stays blocked.
+const dropEnded = Effect.fn("Migration.dropEnded")(function* (
+  attempt: string,
+  path: string,
+) {
+  const db = yield* Database;
+  const count = (sql: string) =>
+    db.rows(sql, { attempt }).pipe(
+      Effect.map((rows) =>
+        Schema.is(Schema.Tuple([Schema.Struct({ n: Schema.Number })]))(rows)
+          ? rows[0].n
+          : undefined,
+      ),
+      Effect.orElseSucceed(() => undefined),
+    );
+  const running = yield* count(
+    "SELECT toUInt32(count()) AS n FROM system.processes WHERE query_id={attempt:String}",
+  );
+  if (running)
+    return yield* fault(
+      path,
+      "DROP VIEW is still waiting for a refresh to stop. Try again later. No history was recorded.",
+    );
+  // Whoever can read this table sees the queries of every user.
+  if (running === 0) return;
+  const finished = yield* count(
+    "SELECT toUInt32(count()) AS n FROM system.query_log WHERE query_id={attempt:String} AND is_initial_query AND type != 'QueryStart'",
+  );
+  if (!finished)
+    return yield* fault(
+      path,
+      "Cannot prove that DROP VIEW has ended. Grant SELECT on system.processes, or on system.query_log and wait until the log flushes. No history was recorded.",
+    );
 });
 
 export const resolveAttempt = Effect.fn("Migration.resolve")(function* (
@@ -1013,10 +1077,16 @@ export const resolveAttempt = Effect.fn("Migration.resolve")(function* (
           : "") +
         " No history was recorded.",
     );
+  // The view disappears before the server has stopped its refresh, which can
+  // still swap in another table. The statement ends after that.
+  const replaced =
+    step.kind === "dropView" &&
+    replacedBy(steps.slice(0, index)).get(step.target);
+  if (replaced) yield* dropEnded(attempt, path);
   yield* journal.append({
     ...resolved,
-    ...(id && step.kind === "create"
-      ? { table_ids: yield* createdIdentity(step.target) }
+    ...(id && (step.kind === "create" || replaced)
+      ? { table_ids: yield* createdIdentity(replaced || step.target) }
       : {}),
   });
   return { path, attempt };

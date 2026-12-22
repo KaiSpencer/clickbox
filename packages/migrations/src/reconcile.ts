@@ -393,7 +393,7 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
     result.risks.push(
       reset.target + ": resetting a table setting restores the server default.",
     );
-  const identity = yield* deploymentIdentity(id, actual);
+  const identity = yield* deploymentIdentity(id, actual, steps);
   const token = hash([
     action,
     identity,

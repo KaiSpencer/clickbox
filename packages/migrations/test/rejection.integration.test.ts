@@ -798,7 +798,6 @@ it.effect.each<readonly [readonly string[], string | undefined]>([
     [hourly("SETTINGS refresh_retries = 3 APPEND TO t AS SELECT id FROM e")],
     undefined,
   ],
-  [[hourly("TO t AS SELECT id FROM e")], "REFRESH without APPEND"],
   [
     [hourly("SETTINGS all_replicas = 1 APPEND TO t AS SELECT id FROM e")],
     "REFRESH SETTINGS (all_replicas)",
@@ -837,7 +836,7 @@ it.effect.each<readonly [readonly string[], string | undefined]>([
   ],
   [
     [append, "ALTER TABLE r MODIFY REFRESH EVERY 1 DAY"],
-    "REFRESH without APPEND",
+    "ClickHouse cannot change APPEND in place. Drop the view and create it again.",
   ],
   [
     [
@@ -922,6 +921,173 @@ it.effect.each<readonly [readonly string[], string | undefined]>([
     );
     if (!reason) return void (yield* checked);
     expect(String(yield* Effect.flip(checked))).toContain(reason);
+  }),
+);
+
+const replace = hourly("TO t EMPTY AS SELECT id, n FROM e");
+const incremental = "CREATE MATERIALIZED VIEW w TO t AS SELECT id, n FROM e";
+const undone =
+  "View r replaces t on every refresh, which can undo this change. Drop the view first, then create it again.";
+const deletes =
+  "View r replaces t on every refresh and would delete the rows that w writes.";
+const unseen = "Refreshed rows of t do not reach incremental views, such as w";
+const second =
+  "CREATE TABLE u (id UInt32, n UInt32) ENGINE=MergeTree ORDER BY id";
+it.effect.each<readonly [readonly string[], string | undefined]>([
+  [[replace], undefined],
+  // It can read its own table.
+  [[hourly("TO t EMPTY AS SELECT max(id) AS id, 1 AS n FROM t")], undefined],
+  ...[
+    "ALTER TABLE t ADD COLUMN x UInt8",
+    "ALTER TABLE t DROP COLUMN n",
+    "ALTER TABLE t RENAME COLUMN n TO m",
+    "ALTER TABLE t MODIFY COLUMN n UInt64",
+    "ALTER TABLE t MODIFY COLUMN n CODEC(ZSTD)",
+    "ALTER TABLE t COMMENT COLUMN n 'x'",
+    "ALTER TABLE t MODIFY COMMENT 'x'",
+    "ALTER TABLE t ADD INDEX i n TYPE minmax",
+    "ALTER TABLE t MODIFY TTL toDate(n)",
+    "ALTER TABLE t MODIFY SETTING ttl_only_drop_parts = 1",
+    "ALTER TABLE t RESET SETTING ttl_only_drop_parts",
+    "ALTER TABLE t ADD COLUMN x UInt8, ADD COLUMN y UInt8",
+    "INSERT INTO t VALUES (1, 1)",
+    "DROP TABLE t",
+    "DROP TABLE IF EXISTS t",
+    "RENAME TABLE t TO u",
+  ].flatMap((sql): [readonly string[], string | undefined][] => [
+    [[replace, sql], undone],
+    ...(/n UInt64|RESET|IF EXISTS/.test(sql)
+      ? []
+      : ([[[replace, "DROP VIEW r", sql], undefined]] as [
+          readonly string[],
+          undefined,
+        ][])),
+  ]),
+  [
+    [
+      replace,
+      "DROP VIEW r",
+      "ALTER TABLE t ADD COLUMN x UInt8",
+      replace,
+      "ALTER TABLE t ADD COLUMN y UInt8",
+    ],
+    undone,
+  ],
+  // Another table stays free.
+  [[replace, "ALTER TABLE e ADD COLUMN x UInt8"], undefined],
+  [[replace, incremental], deletes],
+  [[incremental, replace], deletes],
+  [[replace, append.replace("VIEW r", "VIEW w")], deletes],
+  [[append.replace("VIEW r", "VIEW w"), replace], deletes],
+  [[replace, replace.replace("VIEW r", "VIEW w")], "would delete the rows"],
+  [[incremental, "DROP VIEW w", replace], undefined],
+  ...(
+    [
+      ["SELECT id, n FROM t", unseen],
+      ["SELECT e.id, t.n FROM e JOIN t ON e.id = t.id", undefined],
+    ] as const
+  ).flatMap(([query, reason]): [readonly string[], string | undefined][] => {
+    const reader = "CREATE MATERIALIZED VIEW w TO u AS " + query;
+    return [
+      [[second, replace, reader], reason],
+      [[second, reader, replace], reason],
+    ];
+  }),
+  [
+    [
+      second,
+      replace,
+      "CREATE MATERIALIZED VIEW w TO u AS SELECT id, n FROM e",
+      "ALTER TABLE w MODIFY QUERY SELECT id, n FROM t",
+    ],
+    unseen,
+  ],
+  [
+    [
+      second,
+      replace,
+      "CREATE MATERIALIZED VIEW w REFRESH EVERY 1 HOUR DEPENDS ON r APPEND TO u AS SELECT id, n FROM t",
+    ],
+    undefined,
+  ],
+  [[replace, "ALTER TABLE r MODIFY REFRESH EVERY 1 DAY"], undefined],
+  [[replace, "ALTER TABLE r MODIFY QUERY SELECT id FROM e FINAL"], undefined],
+  [
+    [replace, "ALTER TABLE r MODIFY REFRESH EVERY 1 DAY APPEND"],
+    "ClickHouse cannot change APPEND in place",
+  ],
+  [
+    [
+      "CREATE TABLE m (id UInt32, n UInt32) ENGINE=Memory",
+      replace.replace("TO t", "TO m"),
+    ],
+    "A view that replaces its table needs a MergeTree table.",
+  ],
+  [[replace.replace("TO t", "TO gone")], "No table gone exists at this point."],
+  // The parser reads a view called append here. Clickbox reads the clause.
+  [
+    [hourly("DEPENDS ON append TO t EMPTY AS SELECT id, n FROM e")],
+    "Cannot read the clauses of this view.",
+  ],
+])("reviews a view that replaces its table in %j", ([changes, reason]) =>
+  Effect.gen(function* () {
+    const all = yield* steps([
+      "CREATE TABLE e (id UInt32, n UInt32) ENGINE=MergeTree ORDER BY id",
+      "CREATE TABLE t (id UInt32, n UInt32) ENGINE=MergeTree ORDER BY id",
+      ...changes,
+    ]);
+    for (const validate of [validateReplay, validateDeployment]) {
+      const checked = validate(all);
+      if (!reason) yield* checked;
+      else expect(String(yield* Effect.flip(checked))).toContain(reason);
+    }
+  }),
+);
+
+it.effect("replacing the rows of a table is destructive", () =>
+  Effect.gen(function* () {
+    const table =
+      "CREATE TABLE t (id UInt32, n UInt32) ENGINE=MergeTree ORDER BY id";
+    const impact = (statements: readonly string[], same = true) =>
+      Effect.gen(function* () {
+        const all = (yield* steps([
+          table.replace("TABLE t", "TABLE e"),
+          ...statements,
+        ])).map((step, i, list) => ({
+          ...step,
+          path: (same || i < list.length - 1 ? "a" : "b") + "/" + i,
+        }));
+        const { approval, dataImpact } = classify(
+          all.at(-1)!,
+          yield* validateDeployment(all),
+        );
+        return [approval, dataImpact];
+      });
+    const safe = [false, "none"];
+    const destructive = [true, "destructive"];
+    // The same migration created the table, so it is empty.
+    expect(yield* impact([table, replace])).toEqual(safe);
+    expect(yield* impact([table, replace.replace(" EMPTY", "")])).toEqual([
+      true,
+      "none",
+    ]);
+    expect(yield* impact([table, replace], false)).toEqual(destructive);
+    expect(
+      yield* impact([table.replace("TABLE", "TABLE IF NOT EXISTS"), replace]),
+    ).toEqual(destructive);
+    expect(
+      yield* impact([table, "INSERT INTO t VALUES (1, 1)", replace]),
+    ).toEqual(destructive);
+    expect(yield* impact([table, incremental, "DROP VIEW w", replace])).toEqual(
+      destructive,
+    );
+    expect(yield* impact([table, replace, "DROP VIEW r", replace])).toEqual(
+      destructive,
+    );
+    expect(yield* impact([table, replace, "DROP VIEW r"])).toEqual([
+      true,
+      "none",
+    ]);
   }),
 );
 

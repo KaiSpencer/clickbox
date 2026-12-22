@@ -32,6 +32,11 @@ export const openEmbedded = Effect.gen(function* () {
     request("command", () => {
       session.query(sql);
     });
+  // A new session's database has the Overlay engine, which refuses views that
+  // replace their table. Servers use Atomic. The session has its own temporary
+  // directory, so nothing is lost. Keep the name, which queries may include.
+  yield* command("DROP DATABASE default");
+  yield* command("CREATE DATABASE default ENGINE = Atomic");
   return {
     command,
     append: (table: string, event: Record<string, string>) =>

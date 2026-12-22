@@ -153,7 +153,7 @@ const checkReplaced = Effect.fn("Adopt.checkReplaced")(function* (
   for (const [table, view] of views)
     return yield* reject(
       table,
-      `View ${view} replaces this table on every refresh. Clickbox cannot manage such a view or its table yet. Select other objects with --table.`,
+      `View ${view} replaces this table on every refresh. Clickbox cannot adopt such a view or its table yet. Select other objects with --table.`,
     );
 });
 

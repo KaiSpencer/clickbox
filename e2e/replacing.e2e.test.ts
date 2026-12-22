@@ -1,7 +1,14 @@
 import { join } from "node:path";
 import { Effect } from "effect";
 import { expect } from "@effect/vitest";
-import { emptyProject, serverTests } from "./server.ts";
+import { clickboxJson } from "./fixtures.ts";
+import {
+  connect,
+  createUsers,
+  emptyProject,
+  role,
+  serverTests,
+} from "./server.ts";
 
 const tables = [
   "CREATE TABLE s (id UInt32) ENGINE = MergeTree ORDER BY id",
@@ -123,6 +130,416 @@ serverTests("Unmanaged views that replace a managed table", (it) => {
         yield* project.command("DROP VIEW w");
         yield* project.exec(["migrate", "adopt", "--apply"]);
         expect((yield* project.exec(["schema", "diff"])).changes).toEqual([]);
+      }),
+  );
+});
+
+const uuid =
+  "SELECT toString(uuid) AS uuid FROM system.tables WHERE database = currentDatabase() AND name = 't'";
+const created = (query = "id FROM s") =>
+  `CREATE MATERIALIZED VIEW v REFRESH EVERY 1 YEAR TO t EMPTY AS SELECT ${query}`;
+
+const managed = Effect.gen(function* () {
+  const project = yield* emptyProject;
+  const confirm = Effect.gen(function* () {
+    const plan = yield* project.exec(["migrate", "plan"]);
+    yield* project.exec(["migrate", "apply", "--confirm", plan.confirmation]);
+    expect((yield* project.exec(["schema", "diff"])).changes).toEqual([]);
+    return plan;
+  });
+  const refresh = Effect.gen(function* () {
+    yield* project.command("SYSTEM REFRESH VIEW v");
+    yield* project.command("SYSTEM WAIT VIEW v");
+  });
+  const attempt = (name: string) =>
+    Effect.gen(function* () {
+      const [row] = yield* project.rows(
+        `SELECT attempt FROM ${project.journal} WHERE database_name = currentDatabase() AND phase = 'succeeded' AND path LIKE '%_${name}/%' ORDER BY path LIMIT 1`,
+      );
+      return (row as { attempt: string }).attempt;
+    });
+  // Forgets that a statement succeeded, as when its reply is lost.
+  const forget = (id: string) =>
+    project.command(
+      `ALTER TABLE ${project.journal} DELETE WHERE attempt = '${id}' AND phase = 'succeeded' SETTINGS mutations_sync = 1`,
+    );
+  yield* project.addMigration("tables", tables.join(";\n"));
+  yield* project.exec(["migrate", "apply"]);
+  yield* project.command("INSERT INTO s VALUES (1), (2)");
+  return { ...project, confirm, refresh, attempt, forget };
+});
+
+serverTests("Managed views that replace their table", (it) => {
+  it.effect("follows a view and its table through refreshes and changes", () =>
+    Effect.gen(function* () {
+      const project = yield* managed;
+      yield* project.command("INSERT INTO t VALUES (9)");
+      yield* project.addMigration("view", created());
+      const plan = yield* project.exec(["migrate", "plan"]);
+      expect(plan.changes[0].dataImpact).toBe("destructive");
+      expect(plan.statements.at(-1).warning).toBe(
+        "Each refresh deletes all rows in t and replaces them with the result of this query.",
+      );
+      expect(plan.statements.at(-1).backfill).toBeUndefined();
+      yield* project.exec(["migrate", "apply"], /require current approval/);
+      yield* project.confirm;
+      expect(yield* project.rows("SELECT id FROM t")).toEqual([{ id: 9 }]);
+
+      const before = yield* project.rows(uuid);
+      yield* project.refresh;
+      expect(yield* project.rows(uuid)).not.toEqual(before);
+      expect(yield* project.rows("SELECT id FROM t ORDER BY id")).toEqual([
+        { id: 1 },
+        { id: 2 },
+      ]);
+      expect((yield* project.exec(["schema", "diff"])).changes).toEqual([]);
+
+      const refused = yield* project.addMigration(
+        "refused",
+        "ALTER TABLE t ADD COLUMN n UInt8",
+      );
+      yield* project.exec(["migrate", "plan"], /View v replaces t on every/);
+      yield* project.fs.remove(join(project.migrations, refused), {
+        recursive: true,
+      });
+
+      // An approval stays valid while the view keeps replacing the table.
+      yield* project.addMigration(
+        "change",
+        [
+          "DROP VIEW v",
+          "ALTER TABLE t ADD COLUMN n UInt8 DEFAULT 7",
+          "ALTER TABLE t MODIFY COMMENT 'daily'",
+          created("id, 5 AS n FROM s"),
+        ].join(";\n"),
+      );
+      const change = yield* project.exec(["migrate", "plan"]);
+      expect(
+        change.statements.slice(-4).map((s: { warning?: string }) => s.warning),
+      ).toEqual([
+        "The table keeps the rows of the last refresh.",
+        undefined,
+        undefined,
+        "Each refresh deletes all rows in t and replaces them with the result of this query.",
+      ]);
+      yield* project.refresh;
+      yield* project.exec([
+        "migrate",
+        "apply",
+        "--confirm",
+        change.confirmation,
+      ]);
+      expect((yield* project.exec(["schema", "diff"])).changes).toEqual([]);
+      yield* project.refresh;
+      expect(yield* project.rows("SELECT id, n FROM t ORDER BY id")).toEqual([
+        { id: 1, n: 5 },
+        { id: 2, n: 5 },
+      ]);
+      expect((yield* project.exec(["schema", "diff"])).changes).toEqual([]);
+
+      yield* project.addMigration(
+        "query",
+        "ALTER TABLE v MODIFY QUERY SELECT id, 6 AS n FROM s;\nALTER TABLE v MODIFY REFRESH EVERY 2 YEAR",
+      );
+      const query = yield* project.confirm;
+      expect(
+        query.statements.slice(-2).map((s: { warning?: string }) => s.warning),
+      ).toEqual([
+        "The next refresh replaces the rows using the new query.",
+        "The view follows the new schedule from now on, and each refresh still replaces all rows.",
+      ]);
+      yield* project.refresh;
+      expect(yield* project.rows("SELECT DISTINCT n FROM t")).toEqual([
+        { n: 6 },
+      ]);
+
+      // Once the view is gone, the UUID identifies the table again.
+      yield* project.addMigration("remove", "DROP VIEW v");
+      yield* project.confirm;
+      yield* project.command("CREATE TABLE copy AS t");
+      yield* project.command("EXCHANGE TABLES t AND copy");
+      yield* project.exec(["schema", "diff"], /"change":"replaced"/);
+    }),
+  );
+
+  it.effect("needs no approval beside a table that it creates", () =>
+    Effect.gen(function* () {
+      const project = yield* emptyProject;
+      yield* project.addMigration("all", [...tables, created()].join(";\n"));
+      yield* project.exec(["migrate", "apply"]);
+      yield* project.command("SYSTEM REFRESH VIEW v");
+      yield* project.command("SYSTEM WAIT VIEW v");
+      expect((yield* project.exec(["schema", "diff"])).changes).toEqual([]);
+      // Changing APPEND needs another view.
+      yield* project.addMigration(
+        "append",
+        "DROP VIEW v;\n" + created().replace("TO t", "APPEND TO t"),
+      );
+      const plan = yield* project.exec(["migrate", "plan"]);
+      expect(plan.statements.at(-1).warning).toBe(
+        "Existing rows remain, and each refresh adds to them.",
+      );
+      yield* project.exec(["migrate", "apply", "--confirm", plan.confirmation]);
+      expect((yield* project.exec(["schema", "diff"])).changes).toEqual([]);
+    }),
+  );
+
+  it.effect("a change made during a slow refresh is kept", () =>
+    Effect.gen(function* () {
+      const project = yield* managed;
+      // Takes seconds, because it hashes millions of values for each row.
+      yield* project.addMigration(
+        "view",
+        created(
+          "toUInt32(id + arraySum(x -> cityHash64(SHA512(toString(x))) % 2, range(4000000 + id)) * 0) AS id FROM s",
+        ),
+      );
+      yield* project.confirm;
+      yield* project.addMigration(
+        "change",
+        [
+          "DROP VIEW v",
+          "ALTER TABLE t ADD COLUMN n UInt8 DEFAULT 7",
+          created("id, 5 AS n FROM s"),
+        ].join(";\n"),
+      );
+      const plan = yield* project.exec(["migrate", "plan"]);
+      yield* project.command("SYSTEM REFRESH VIEW v");
+      const building =
+        "SELECT 1 FROM system.tables WHERE database = currentDatabase() AND startsWith(name, '.tmp.inner_id.')";
+      let running = yield* project.rows(building);
+      for (let i = 0; i < 100 && !running.length; i++) {
+        yield* Effect.sleep(20);
+        running = yield* project.rows(building);
+      }
+      expect(running).toHaveLength(1);
+      yield* project.exec(["migrate", "apply", "--confirm", plan.confirmation]);
+      // Longer than the refresh would have taken.
+      yield* Effect.sleep(3000);
+      expect((yield* project.exec(["schema", "diff"])).changes).toEqual([]);
+      yield* project.refresh;
+      expect(yield* project.rows("SELECT DISTINCT n FROM t")).toEqual([
+        { n: 5 },
+      ]);
+    }),
+  );
+
+  it.effect("resolves lost replies although the table was replaced", () =>
+    Effect.gen(function* () {
+      const project = yield* managed;
+      yield* project.addMigration("view", created());
+      yield* project.confirm;
+      const create = yield* project.attempt("view");
+      yield* project.forget(create);
+      yield* project.exec(["migrate", "apply"], /Unknown outcome/);
+      yield* project.refresh;
+      yield* project.exec(["migrate", "resolve", create]);
+      expect((yield* project.exec(["schema", "diff"])).changes).toEqual([]);
+
+      yield* project.addMigration("remove", "DROP VIEW v");
+      yield* project.confirm;
+      const drop = yield* project.attempt("remove");
+      yield* project.forget(drop);
+      yield* project.exec(["migrate", "resolve", drop]);
+      const [event] = yield* project.rows(
+        `SELECT table_ids FROM ${project.journal} WHERE attempt = '${drop}' AND phase = 'verified'`,
+      );
+      const [table] = yield* project.rows(uuid);
+      expect(JSON.parse((event as { table_ids: string }).table_ids)).toEqual([
+        ["t", (table as { uuid: string }).uuid],
+      ]);
+      yield* project.addMigration("change", "ALTER TABLE t MODIFY COMMENT 'x'");
+      yield* project.exec(["migrate", "apply"]);
+      expect((yield* project.exec(["schema", "diff"])).changes).toEqual([]);
+    }),
+  );
+
+  it.effect("a view that is still there does not resolve a DROP VIEW", () =>
+    Effect.gen(function* () {
+      const project = yield* managed;
+      yield* project.addMigration("view", created());
+      yield* project.confirm;
+      yield* project.addMigration("remove", "DROP VIEW v");
+      yield* project.confirm;
+      const drop = yield* project.attempt("remove");
+      yield* project.forget(drop);
+      yield* project.command(created());
+      yield* project.exec(
+        ["migrate", "resolve", drop],
+        /Cannot prove the intended change is present/,
+      );
+    }),
+  );
+
+  it.effect("refuses other views on the server that it would break", () =>
+    Effect.gen(function* () {
+      const project = yield* managed;
+      yield* project.addMigration("view", created());
+      yield* project.command(
+        "CREATE MATERIALIZED VIEW w TO t AS SELECT id FROM other",
+      );
+      yield* project.exec(
+        ["migrate", "plan"],
+        /would delete the rows that \w+\.w writes/,
+      );
+      yield* project.command("DROP VIEW w");
+      yield* project.command(
+        "CREATE MATERIALIZED VIEW w TO other AS SELECT id FROM t",
+      );
+      yield* project.exec(
+        ["migrate", "plan"],
+        /Refreshed rows of t do not reach incremental views, and \w+\.w/,
+      );
+      yield* project.command("DROP VIEW w");
+      yield* project.confirm;
+    }),
+  );
+
+  it.effect("generation leaves the view alone, and refuses to change it", () =>
+    Effect.gen(function* () {
+      const project = yield* managed;
+      yield* project.addMigration("view", created());
+      yield* project.confirm;
+      const schema = (next: readonly string[]) =>
+        project.file("schema/all.sql", next.join(";\n"));
+      yield* project.fs.remove(join(project.dir, "schema", "events.sql"));
+      const next = [
+        ...tables.slice(0, 2),
+        tables[2]!.replace("(id UInt32", "(id UInt32, n UInt8"),
+      ];
+      yield* schema([...next, created()]);
+      const { sql } = yield* project.exec(["migrate", "generate", "other"]);
+      expect(sql).toEqual(["ALTER TABLE other ADD COLUMN n UInt8;"]);
+      yield* project.exec(["migrate", "apply"]);
+      yield* schema([...next, created("id + 1 AS id FROM s")]);
+      yield* project.exec(
+        ["migrate", "generate", "view", "--preserve-history"],
+        /Clickbox cannot generate changes to a view with REFRESH and without APPEND yet/,
+      );
+      yield* project.command("DROP VIEW v");
+      for (const action of ["accept", "restore"])
+        yield* project.exec(
+          ["schema", action, "--preserve-history", "--allow-destructive"],
+          /Clickbox cannot generate changes to a view with REFRESH/,
+        );
+    }),
+  );
+
+  it.effect("a backfill cannot use the table", () =>
+    Effect.gen(function* () {
+      const project = yield* emptyProject;
+      yield* project.addMigration(
+        "counts",
+        [
+          tables[0],
+          "CREATE TABLE totals (id UInt32, n UInt64) ENGINE = MergeTree ORDER BY id",
+          "CREATE MATERIALIZED VIEW counts TO totals AS SELECT id, count() AS n FROM s GROUP BY id",
+        ].join(";\n"),
+      );
+      yield* project.exec(["migrate", "apply"]);
+      yield* project.exec([
+        "backfill",
+        "create",
+        "job",
+        "--view",
+        "counts",
+        "--from",
+        "0",
+        "--to",
+        "10",
+        "--batch-size",
+        "10",
+      ]);
+      const query =
+        "REFRESH EVERY 1 YEAR TO totals EMPTY AS SELECT id, count() AS n FROM s GROUP BY id";
+      yield* project.command("CREATE MATERIALIZED VIEW w " + query);
+      yield* project.exec(
+        ["backfill", "run", "job", "--ingestion-paused"],
+        /View \w+\.w replaces totals on every refresh, so a backfill cannot use it/,
+      );
+      yield* project.command("DROP VIEW w");
+      yield* project.addMigration(
+        "replace",
+        "DROP VIEW counts;\nCREATE MATERIALIZED VIEW v " + query,
+      );
+      const plan = yield* project.exec(["migrate", "plan"]);
+      yield* project.exec(["migrate", "apply", "--confirm", plan.confirmation]);
+      yield* project.exec(
+        ["backfill", "plan", "job"],
+        /View v replaces totals on every refresh, so a backfill cannot use it/,
+      );
+    }),
+  );
+
+  // An external target may not allow databases without table UUIDs.
+  if (!process.env.CLICKBOX_E2E_URL)
+    it.effect("needs an Atomic database before any statement runs", () =>
+      Effect.gen(function* () {
+        const project = yield* emptyProject;
+        const name = "cb_ordinary_" + crypto.randomUUID().replaceAll("-", "");
+        const admin = yield* connect(project.url);
+        yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            admin.command({
+              query: "CREATE DATABASE " + name + " ENGINE = Ordinary",
+              clickhouse_settings: { allow_deprecated_database_ordinary: 1 },
+            }),
+          ),
+          () =>
+            Effect.promise(() =>
+              admin.command({ query: "DROP DATABASE " + name }),
+            ),
+        );
+        const target = new URL(project.url);
+        target.pathname = "/" + name;
+        yield* project.addMigration("all", [...tables, created()].join(";\n"));
+        for (const command of ["plan", "apply"])
+          yield* clickboxJson(
+            ["migrate", command, project.migrations],
+            target.href,
+            /Atomic/,
+            project.cwd,
+          );
+        expect(
+          yield* project.rows(
+            `SELECT name FROM system.tables WHERE database = '${name}'`,
+          ),
+        ).toEqual([]);
+      }),
+    );
+
+  it.effect.skipIf(!createUsers)(
+    "a missing grant is a rejection that can be repeated",
+    () =>
+      Effect.gen(function* () {
+        const project = yield* managed;
+        const user = yield* role(project.url, [
+          `SELECT, INSERT, SHOW, CREATE VIEW, DROP VIEW ON ${project.database}.*`,
+          "SELECT ON system.*",
+          "SELECT, INSERT, CREATE TABLE, ALTER, SHOW ON clickbox.*",
+          "CREATE DATABASE ON clickbox.*",
+        ]);
+        yield* project.addMigration("view", created());
+        const exec = (args: string[], failure?: RegExp) =>
+          clickboxJson(
+            [...args, project.migrations],
+            user.url,
+            failure,
+            project.cwd,
+          );
+        const { confirmation } = yield* exec(["migrate", "plan"]);
+        const apply = ["migrate", "apply", "--confirm", confirmation];
+        yield* exec(
+          apply,
+          /ClickHouse rejected this statement \(ACCESS_DENIED\)/,
+        );
+        yield* project.command(
+          `GRANT CREATE TABLE, DROP TABLE ON ${project.database}.* TO ${user.name}`,
+        );
+        yield* exec(apply);
+        expect((yield* project.exec(["schema", "diff"])).changes).toEqual([]);
+        // The user cannot be dropped while the view runs as them.
+        yield* project.command("DROP VIEW v");
       }),
   );
 });

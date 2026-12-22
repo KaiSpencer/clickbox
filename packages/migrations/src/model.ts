@@ -352,6 +352,11 @@ export function describe(tokens: readonly EditorToken[]) {
 }
 export { editorTokens };
 
+export type Replacing =
+  // Whether the table can hold rows that the first refresh deletes.
+  | { readonly does: "create"; readonly deletes: boolean }
+  // An append view can take the place of one that replaced its table.
+  | { readonly does: "change" | "drop" | "append" };
 // What validation learns about the steps, by path.
 export type Reviewed = {
   // Type changes that rewrite stored values.
@@ -362,6 +367,8 @@ export type Reviewed = {
   // Statements on views with REFRESH, and whether the statement also runs the
   // query at once.
   refreshing: ReadonlyMap<string, boolean>;
+  // Statements on views whose refresh replaces the TO table, and what they do.
+  replacing: ReadonlyMap<string, Replacing>;
   // DROP … IF EXISTS of something that the migrations before it do not have.
   absent: ReadonlySet<string>;
 };
@@ -398,17 +405,20 @@ export function classify(
 }
 function classifySingle(
   step: SingleStep,
-  { rewrites, expiring, refreshing, absent }: Partial<Reviewed>,
+  { rewrites, expiring, refreshing, replacing, absent }: Partial<Reviewed>,
 ) {
   const rewrite = !!rewrites?.has(step.path);
   const { kind, target, sql } = step;
   const drops = !absent?.has(step.path);
+  const created = replacing?.get(step.path);
   const destructive =
     (drops && (kind === "dropTable" || kind === "dropColumn")) ||
     // ClickHouse deletes what has expired as soon as the TTL changes.
     ((kind === "modifyTTL" || kind === "modifyColumnTTL") &&
       expiring?.get(step.path) !== false) ||
-    (kind === "modifySetting" && !!expiring?.get(step.path));
+    (kind === "modifySetting" && !!expiring?.get(step.path)) ||
+    // EMPTY only delays this until the first refresh.
+    (created?.does === "create" && created.deletes);
   const behavioral =
     kind === "dropIndex" ||
     kind === "removeTTL" ||

@@ -13,7 +13,8 @@ import {
   singleSteps,
 } from "./model.ts";
 import { olderServer } from "./older-server.ts";
-import { drift } from "./schema.ts";
+import { replacedBy } from "./definition.ts";
+import { drift, tableIds } from "./schema.ts";
 import {
   createdIdentity,
   awaitRewrite,
@@ -58,6 +59,8 @@ type Live = {
   track: boolean;
   // Table UUIDs bound into the approval, followed through renames.
   identities: Map<string, string>;
+  // The tables that views replace at this point, by view.
+  replaced: Map<string, string>;
   rewrites: ReadonlySet<string>;
   absent: ReadonlySet<string>;
 };
@@ -71,11 +74,15 @@ const execute = Effect.fn("Migrator.execute")(function* (
   // An approval covers the tables that existed at plan time. Refuse one
   // that was swapped in while earlier statements ran.
   const approved = live?.identities.get(step.target);
-  if (approved !== undefined && (yield* tableUuid(step.target)) !== approved)
+  // Such a view deletes the rows of its table.
+  const table =
+    step.kind === "view" && step.replaces ? step.destination : step.target;
+  const wanted = live?.identities.get(table);
+  if (wanted !== undefined && (yield* tableUuid(table)) !== wanted)
     return yield* new InvalidMigration({
       path: step.path,
       reason:
-        step.target +
+        table +
         " was replaced after approval. This statement did not run. Review migrate plan again.",
     });
   const nothing = live?.absent.has(step.path);
@@ -87,11 +94,18 @@ const execute = Effect.fn("Migrator.execute")(function* (
       : undefined;
   const attempt = crypto.randomUUID() + (identity ? ":" + identity : "");
   const start = performance.now();
+  // Its UUID is final once the view is gone.
+  const released =
+    step.kind === "dropView" ? live?.replaced.get(step.target) : undefined;
+  let settled: string | undefined;
   const record = (phase: Event["phase"]) =>
     Effect.gen(function* () {
       yield* journal.append({
         ...(phase === "succeeded" && live?.track && step.kind === "create"
           ? { table_ids: yield* createdIdentity(step.target) }
+          : {}),
+        ...(phase === "succeeded" && live?.track && released && settled
+          ? { table_ids: tableIds([{ name: released, uuid: settled }]) }
           : {}),
         path: step.path,
         digest: step.digest,
@@ -201,11 +215,25 @@ const execute = Effect.fn("Migrator.execute")(function* (
       attempt,
       cause: "DDL changed table identity.",
     });
+  if (released)
+    settled = yield* tableIdentity(released).pipe(
+      Effect.mapError(
+        (cause) => new ExecutionUncertain({ path: step.path, attempt, cause }),
+      ),
+    );
   yield* record("succeeded").pipe(
     Effect.mapError(
       (cause) => new ExecutionUncertain({ path: step.path, attempt, cause }),
     ),
   );
+  if (step.kind === "view" && step.replaces) {
+    live?.replaced.set(step.target, step.destination);
+    live?.identities.delete(step.destination);
+  }
+  if (released && settled) {
+    live?.replaced.delete(step.target);
+    live?.identities.set(released, settled);
+  }
   if (
     step.kind === "renameTable" ||
     step.kind === "dropTable" ||
@@ -287,6 +315,7 @@ const applyLive = Effect.fn("Migrator.applyLive")(function* (
   const live = {
     track: !!id,
     identities: approved?.identities ?? new Map(),
+    replaced: replacedBy(steps.slice(0, steps.length - pending.length)),
     rewrites: reviewed.rewrites,
     absent: reviewed.absent,
   };
@@ -348,68 +377,94 @@ const executePending = Effect.fn("Migrator.executePending")(function* (
   });
 });
 
-function warning({ kind, path }: SingleStep, reviewed: Reviewed) {
+function warning(step: SingleStep, reviewed: Reviewed) {
+  const { kind, path } = step;
+  const replacing = reviewed.replacing.get(path)?.does;
   return reviewed.absent.has(path)
     ? "Nothing to drop. No earlier migration has this, so Clickbox records the statement without running it."
-    : kind === "dropView" && reviewed.refreshing.has(path)
-      ? "The view stops adding rows to its table. Existing rows remain."
-      : kind === "dropView"
-        ? "Pause ingestion before dropping the view. Inserts before replacement will be missing from the destination."
-        : kind === "renameTable"
-          ? "Existing references to the old name will break."
-          : kind === "dropTable" || kind === "dropColumn"
-            ? "Stored values will be lost."
-            : kind === "modifyColumn"
-              ? reviewed.rewrites.has(path)
-                ? "This change may rewrite stored data."
-                : "Historical rows without stored values can read differently."
-              : [
-                  ...(reviewed.expiring.has(path)
-                    ? [
-                        kind === "modifyTTL"
-                          ? "ClickHouse applies the TTL to stored rows at once and deletes those that have expired."
-                          : kind === "modifySetting"
-                            ? "Changing a setting of a Memory table deletes the rows beyond its limits at once."
-                            : "ClickHouse replaces expired values with the column's default.",
-                      ]
-                    : []),
-                  ...(kind === "removeTTL" || kind === "removeColumnTTL"
-                    ? [
-                        "Nothing expires any more. What has expired stays deleted.",
-                      ]
-                    : []),
-                  ...(kind === "addIndex"
-                    ? [
-                        "The index covers only new and merged rows. Run MATERIALIZE INDEX to index the others.",
-                      ]
-                    : []),
-                  ...(kind === "modifyCodec"
-                    ? ["The codec covers only new and merged rows."]
-                    : []),
-                  ...(reviewed.refreshing.get(path)
-                    ? [
-                        "ClickHouse runs this query as soon as it creates the view, and adds the rows to its table. Write EMPTY before AS to wait for the schedule.",
-                      ]
-                    : []),
-                  ...(kind === "modifyRefresh"
-                    ? [
-                        "The view follows the new schedule from now on. Existing rows remain unchanged.",
-                      ]
-                    : []),
-                  ...(kind === "modifyQuery" && reviewed.refreshing.has(path)
-                    ? [
-                        "The next refresh uses the new query. Existing rows remain unchanged.",
-                      ]
-                    : []),
-                  ...(kind === "modifyQuery" && !reviewed.refreshing.has(path)
-                    ? [
-                        "Only rows inserted later use the new query. Existing results remain unchanged.",
-                      ]
-                    : []),
-                  ...(kind === "dropIndex"
-                    ? ["Queries may be slower without the index."]
-                    : []),
-                ].join(" ") || undefined;
+    : replacing === "drop"
+      ? "The table keeps the rows of the last refresh."
+      : kind === "dropView" && reviewed.refreshing.has(path)
+        ? "The view stops adding rows to its table. Existing rows remain."
+        : kind === "dropView"
+          ? "Pause ingestion before dropping the view. Inserts before replacement will be missing from the destination."
+          : kind === "renameTable"
+            ? "Existing references to the old name will break."
+            : kind === "dropTable" || kind === "dropColumn"
+              ? "Stored values will be lost."
+              : kind === "modifyColumn"
+                ? reviewed.rewrites.has(path)
+                  ? "This change may rewrite stored data."
+                  : "Historical rows without stored values can read differently."
+                : [
+                    ...(reviewed.expiring.has(path)
+                      ? [
+                          kind === "modifyTTL"
+                            ? "ClickHouse applies the TTL to stored rows at once and deletes those that have expired."
+                            : kind === "modifySetting"
+                              ? "Changing a setting of a Memory table deletes the rows beyond its limits at once."
+                              : "ClickHouse replaces expired values with the column's default.",
+                        ]
+                      : []),
+                    ...(kind === "removeTTL" || kind === "removeColumnTTL"
+                      ? [
+                          "Nothing expires any more. What has expired stays deleted.",
+                        ]
+                      : []),
+                    ...(kind === "addIndex"
+                      ? [
+                          "The index covers only new and merged rows. Run MATERIALIZE INDEX to index the others.",
+                        ]
+                      : []),
+                    ...(kind === "modifyCodec"
+                      ? ["The codec covers only new and merged rows."]
+                      : []),
+                    ...(replacing === "create" && step.kind === "view"
+                      ? [
+                          `Each refresh deletes all rows in ${step.destination} and replaces them with the result of this query.`,
+                          ...(reviewed.refreshing.get(path)
+                            ? [
+                                "ClickHouse runs it as soon as it creates the view. Write EMPTY before AS to wait for the schedule.",
+                              ]
+                            : []),
+                        ]
+                      : []),
+                    ...(replacing === "append"
+                      ? ["Existing rows remain, and each refresh adds to them."]
+                      : []),
+                    ...(replacing === "change"
+                      ? [
+                          kind === "modifyQuery"
+                            ? "The next refresh replaces the rows using the new query."
+                            : "The view follows the new schedule from now on, and each refresh still replaces all rows.",
+                        ]
+                      : []),
+                    ...(reviewed.refreshing.get(path) && replacing !== "create"
+                      ? [
+                          "ClickHouse runs this query as soon as it creates the view, and adds the rows to its table. Write EMPTY before AS to wait for the schedule.",
+                        ]
+                      : []),
+                    ...(kind === "modifyRefresh" && !replacing
+                      ? [
+                          "The view follows the new schedule from now on. Existing rows remain unchanged.",
+                        ]
+                      : []),
+                    ...(kind === "modifyQuery" &&
+                    reviewed.refreshing.has(path) &&
+                    !replacing
+                      ? [
+                          "The next refresh uses the new query. Existing rows remain unchanged.",
+                        ]
+                      : []),
+                    ...(kind === "modifyQuery" && !reviewed.refreshing.has(path)
+                      ? [
+                          "Only rows inserted later use the new query. Existing results remain unchanged.",
+                        ]
+                      : []),
+                    ...(kind === "dropIndex"
+                      ? ["Queries may be slower without the index."]
+                      : []),
+                  ].join(" ") || undefined;
 }
 
 function makeMigrator(lock: Semaphore.Semaphore) {
