@@ -3,7 +3,7 @@ import { expect, test } from "vitest";
 import type { ClickHouseClient } from "@clickhouse/client";
 import { command, describe, expectResult, insert, query } from "./index.ts";
 
-const source = "0123456789abcdef";
+const sourceHash = "0123456789abcdef";
 const tagged =
   /^clickbox-0123456789abcdef-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 
@@ -33,7 +33,7 @@ const ids = (requests: { query_id?: string }[]) =>
 
 test("sends a new tagged query ID with every call of one imported query", async () => {
   const { client, requests } = fixture();
-  const q = query({ compiled: "SELECT 1 AS n", source }, {});
+  const q = query({ compiled: "SELECT 1 AS n", sourceHash }, {});
   await Promise.all(Array.from({ length: 20 }, () => q.run(client, {})));
   await q.run(client, {});
   await Array.fromAsync(q.stream(client, {}));
@@ -45,12 +45,12 @@ test("sends a new tagged query ID with every call of one imported query", async 
 test("tags commands, and only the write of a bulk insert", async () => {
   const { client, requests } = fixture();
   const write = command(
-    { compiled: "INSERT INTO t (n) SELECT {n:UInt8}", source },
+    { compiled: "INSERT INTO t (n) SELECT {n:UInt8}", sourceHash },
     { n: "UInt8" },
   );
   await write.execute(client, { n: 1 });
   await write.execute(client, { n: 1 });
-  const batch = insert("t", ["n"], { source });
+  const batch = insert("t", ["n"], { sourceHash });
   await batch.insert(client, [{ n: 1 }]);
   await batch.insert(client, [{ n: 1 }]);
   const [first, second, prepare, ...writes] = ids(requests);
@@ -62,15 +62,18 @@ test("tags commands, and only the write of a bulk insert", async () => {
 });
 test("keeps the tag when a result contract is attached", async () => {
   const { client, requests } = fixture();
-  const q = query({ compiled: "SELECT 1 AS n", source }, {});
+  const q = query({ compiled: "SELECT 1 AS n", sourceHash }, {});
   await expectResult(q, { n: "UInt8" }).run(client, {});
   expect(requests[0]?.query_id).toMatch(tagged);
 });
 test("never sends a source that is not a file hash", async () => {
   const { client, requests } = fixture();
-  for (const source of ["/private/customers.sql", "", "0123456789ABCDEF"])
-    await query({ compiled: "SELECT 1 AS n", source }, {}).run(client, {});
-  expect(requests).toHaveLength(3);
+  for (const sourceHash of ["/private/customers.sql", "", "0123456789ABCDEF"])
+    await query({ compiled: "SELECT 1 AS n", sourceHash }, {}).run(client, {});
+  // A caller's own statement object may carry unrelated fields.
+  const statement = { compiled: "SELECT 1 AS n", source: "1234567890123456" };
+  await query(statement, {}).run(client, {});
+  expect(requests).toHaveLength(4);
   for (const request of requests)
     expect(request).not.toHaveProperty("query_id");
 });
@@ -81,7 +84,7 @@ test("leaves the query ID to the client without a source", async () => {
   await query({ compiled: "SELECT 1 AS n" }, {}).run(client, {});
   await command("INSERT INTO t (n) SELECT 1", {}).execute(client, {});
   await insert("t", ["n"]).insert(client, [{ n: 1 }]);
-  await describe(client, query({ compiled: "SELECT 1 AS n", source }, {}));
+  await describe(client, query({ compiled: "SELECT 1 AS n", sourceHash }, {}));
   expect(requests).toHaveLength(6);
   for (const request of requests)
     expect(request).not.toHaveProperty("query_id");

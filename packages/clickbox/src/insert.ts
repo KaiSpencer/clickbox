@@ -71,7 +71,7 @@ type Preparation = {
 export function insert(
   table: string,
   names: readonly string[],
-  { source }: { source?: string } = {},
+  { sourceHash }: { sourceHash?: string } = {},
 ): Insert<Record<string, Value>> {
   const columns = Object.freeze([...names]);
   if (
@@ -147,7 +147,7 @@ export function insert(
       const values = Readable.from(chunks, { objectMode: false });
       try {
         const result = await client.exec({
-          ...queryId(source),
+          ...queryId(sourceHash),
           query: sql,
           values,
           abort_signal: signal,

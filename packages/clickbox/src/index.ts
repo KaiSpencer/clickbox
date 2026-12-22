@@ -35,7 +35,7 @@ async function* responseBytes(
 export interface Query<P, R> {
   readonly joinUseNulls?: boolean;
   /** Identifies the imported .sql file in query IDs. */
-  readonly source?: string;
+  readonly sourceHash?: string;
   readonly sql: string;
   readonly params: Readonly<Fields>;
   stream(
@@ -60,7 +60,7 @@ export interface Command<P> {
 // verified parameter spans and cannot safely opt into transport conversions.
 type Statement =
   | string
-  | { readonly compiled: string; readonly source?: string };
+  | { readonly compiled: string; readonly sourceHash?: string };
 function statementText(statement: Statement, fields: Fields) {
   if (typeof statement !== "string") return statement.compiled;
   for (const [key, name] of Object.entries(fields)) {
@@ -81,7 +81,8 @@ export function command(
   fields: Fields,
 ): Command<Record<string, Value>> {
   const sql = statementText(statement, fields);
-  const source = typeof statement === "string" ? undefined : statement.source;
+  const sourceHash =
+    typeof statement === "string" ? undefined : statement.sourceHash;
   const { params, bind } = parameters(fields);
   return {
     sql,
@@ -91,7 +92,7 @@ export function command(
       const query_params = bind(values);
       await client
         .command({
-          ...queryId(source),
+          ...queryId(sourceHash),
           query: sql,
           query_params,
           abort_signal,
@@ -108,7 +109,8 @@ export function query(
   options: { expected?: Readonly<Fields>; joinUseNulls?: boolean } = {},
 ): Query<Record<string, Value>, Record<string, unknown>> {
   const sql = statementText(statement, fields);
-  const source = typeof statement === "string" ? undefined : statement.source;
+  const sourceHash =
+    typeof statement === "string" ? undefined : statement.sourceHash;
   const { params, bind } = parameters(fields);
   async function* stream(
     client: ClickHouseClient,
@@ -128,7 +130,7 @@ export function query(
                   : (0 as const),
               },
             }),
-        ...queryId(source),
+        ...queryId(sourceHash),
         query: sql + "\nFORMAT RowBinaryWithNamesAndTypes",
         query_params,
         abort_signal,
@@ -153,7 +155,7 @@ export function query(
     sql,
     params,
     joinUseNulls: options.joinUseNulls,
-    source,
+    sourceHash,
     stream,
     run: (client, values, signal) =>
       Array.fromAsync(stream(client, values, signal)),
@@ -166,7 +168,7 @@ export function expectResult<P, R>(
   expected: Readonly<Record<Extract<keyof R, string>, string>>,
 ): Query<P, R> {
   return query(
-    { compiled: statement.sql, source: statement.source },
+    { compiled: statement.sql, sourceHash: statement.sourceHash },
     { ...statement.params },
     { expected: { ...expected }, joinUseNulls: statement.joinUseNulls },
   ) as Query<P, R>;

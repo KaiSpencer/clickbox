@@ -23,7 +23,7 @@ serverTests("Query IDs", (it) => {
         // Unique, because every run on this server shares its query log.
         const file = (compiled: string) => ({
           compiled,
-          source: crypto.randomUUID().replaceAll("-", "").slice(0, 16),
+          sourceHash: crypto.randomUUID().replaceAll("-", "").slice(0, 16),
         });
         const read = file(
           "SELECT id, sleep(0.2) AS s FROM t WHERE id={id:UInt64}",
@@ -41,14 +41,15 @@ serverTests("Query IDs", (it) => {
           });
           await command(write, { id: "UInt64" }).execute(client, { id: 1n });
           await insert("t", ["id"], bulk).insert(client, [{ id: 2n }]);
-          // ClickHouse rejects a running query's ID, so these must differ.
-          const q = query(read, { id: "UInt64" });
+          // SQL imports always send joinUseNulls. ClickHouse rejects the ID of
+          // a running query, so concurrent calls need different ones.
+          const q = query(read, { id: "UInt64" }, { joinUseNulls: false });
           const results = await Promise.all(
             Array.from({ length: 5 }, () => q.run(limited, { id: 1n })),
           );
           expect(results).toEqual(Array(5).fill([{ id: 1n, s: 0 }]));
           await admin.command({ query: "SYSTEM FLUSH LOGS" });
-          for (const [{ source }, user, count] of [
+          for (const [{ sourceHash }, user, count] of [
             [read, reader.name, 5],
             [write, undefined, 1],
             [bulk, undefined, 1],
@@ -58,7 +59,7 @@ serverTests("Query IDs", (it) => {
                 FROM system.query_log
                 WHERE event_date >= today() - 1 AND type = 'QueryFinish'
                   AND startsWith(query_id, {tag:String})`,
-              query_params: { tag: "clickbox-" + source + "-" },
+              query_params: { tag: "clickbox-" + sourceHash + "-" },
               format: "JSONEachRow",
             });
             const [row] = await log.json<{ n: number; user: string }>();
