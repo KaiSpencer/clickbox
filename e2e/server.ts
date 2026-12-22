@@ -35,6 +35,14 @@ export const database = Effect.gen(function* () {
   return { ...target, db: Database.borrow(target.client) };
 });
 
+// Before 26.8 the server rejects or ignores some clauses that offline replay
+// accepts. `migrate plan` warns about them.
+export const before268 = (version: string) => {
+  const release = series(version);
+  if (!release) throw Error("Unknown ClickHouse version " + version);
+  return release < series("26.8")!;
+};
+
 // Since 26.12 the server reports the missing INSERT privilege at table
 // scope for these writes. Earlier releases include the exact column list.
 export const missingInsert = Effect.fn("Fixture.missingInsert")(function* (
