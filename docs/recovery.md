@@ -30,14 +30,12 @@ Two more commands produce forward corrections.
 - `npx clickbox migrate revert <migration-directory-name>` generates a new migration that undoes a supported change. Update `schema/` to match. Reverting a schema cannot recover deleted rows.
 - `npx clickbox migrate rebase <migration-directory-name>` reorders an unpublished migration from your branch against a trusted target. Preview it, confirm the migration is unpublished everywhere, then repeat with the confirmation token.
 
-`rebase` needs every other migration to be applied. If one is still pending, `rebase` stops and says what to do. [Backfills](backfills.md#make-a-migration-wait-for-a-backfill) cannot run while a migration is out of order, so:
+`rebase` moves a migration to the end, so it needs every other migration to be applied. If some are still pending, `rebase` stops and names them. If another target already has them, rebase against that target. If neither they nor your migration are published anywhere, keep the order by hand:
 
-1. Move the unpublished migration out of `migrations/`.
-2. Finish every backfill that has started. If you apply a schema change to its tables first, the job can no longer resume.
-3. Run `npx clickbox migrate apply`. It stops at a migration that waits. Run or reverify that job, and apply again until nothing is pending.
-4. Move the unpublished migration back and rebase it.
-
-`rebase` moves a migration to the end. If a pending migration waits for a job that itself requires the one you want to move, that order would be wrong, and `rebase` tells you between which two migrations it belongs. If it is unpublished on every target, rename its directory by hand and set `requires` in `backfill.json` to the new name. If no timestamp is free between the two, first give the pending migrations later ones in the same order, if they are unpublished too.
+1. Rename the directory of your migration to a timestamp after the last applied migration and before the first pending one. If none is free, first give the pending migrations later timestamps in the same order.
+2. Update `requires` in every `backfill.json` that names a directory you renamed.
+3. Finish every [backfill](backfills.md#make-a-migration-wait-for-a-backfill) that has started. If a schema change to its tables comes first, the job can no longer resume.
+4. Run `npx clickbox migrate apply`. It stops at a migration that waits for a backfill.
 
 A migration with its own `requires.json` keeps it. The preview shows what it waits for under `waiting`, and `migrate apply` checks the job again at the new position. The preview also lists `jobs` whose `backfill.json` names the migration. Set `requires` in those files to the new directory name after the rebase. Until then, the jobs refuse to run.
 

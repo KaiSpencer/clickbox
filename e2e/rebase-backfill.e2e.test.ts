@@ -13,10 +13,10 @@ const events = (columns = "", comment = "") =>
 const project = Effect.gen(function* () {
   const p = yield* emptyProject;
   yield* p.file("schema/events.sql", events());
-  const copies = (comment = "") =>
+  const copies = (comment = "", columns = "") =>
     p.file(
       "schema/copies.sql",
-      `CREATE TABLE copies (id UInt32) ENGINE = MergeTree ORDER BY id${comment}`,
+      `CREATE TABLE copies (id UInt32${columns}) ENGINE = MergeTree ORDER BY id${comment}`,
     );
   yield* copies();
   yield* p.exec(["migrate", "generate", "initial"]);
@@ -58,6 +58,14 @@ const project = Effect.gen(function* () {
     yield* p.fs.rename(join(p.migrations, added), join(p.migrations, moved));
     return moved;
   });
+  // The first migration, plus some seconds.
+  const stamp = (seconds: number) =>
+    String(BigInt(initial!.slice(0, 14)) + BigInt(seconds));
+  const later = Effect.fn(function* (name: string, seconds: number) {
+    const moved = stamp(seconds) + name.slice(14);
+    yield* p.fs.rename(join(p.migrations, name), join(p.migrations, moved));
+    return moved;
+  });
   const wait = (name: string) =>
     p.file(`migrations/${name}/requires.json`, '{"backfill":"copy"}');
   return {
@@ -66,7 +74,25 @@ const project = Effect.gen(function* () {
     job,
     early,
     wait,
+    later,
+    // Follow the advice of a rebase that is refused.
+    place: Effect.fn(function* (name: string, first: string, also = /./) {
+      for (const reason of [
+        new RegExp(`after ${initial} and before ${first}\\.`),
+        also,
+      ])
+        yield* p.exec(["migrate", "rebase", name], reason);
+      return yield* later(name, 1);
+    }),
     run: p.exec(["backfill", "run", "copy", "--ingestion-paused"]),
+    resume: p.exec(["backfill", "resume", "copy", "--ingestion-paused"]),
+    copied: Effect.gen(function* () {
+      expect(yield* p.rows("SELECT id FROM copies ORDER BY id")).toEqual([
+        { id: 1 },
+        { id: 2 },
+        { id: 3 },
+      ]);
+    }),
     waiting: Effect.gen(function* () {
       const name = yield* p.addMigration(
         "waited",
@@ -134,27 +160,20 @@ serverTests("Rebase and backfills", (it) => {
       }),
   );
 
-  it.effect("refuses while an earlier migration waits for its backfill", () =>
+  it.effect("keeps the order while other migrations are pending", () =>
     Effect.gen(function* () {
       const p = yield* project;
-      // The branch arrives after another migration was applied, so its
-      // position is wrong whatever the job does.
-      yield* p.waiting;
+      const waited = yield* p.later(yield* p.waiting, 5);
+      yield* p.exec(["migrate", "rebase", waited], /trusted target/);
       const late = yield* p.early(
         "late",
         "ALTER TABLE events MODIFY COMMENT 'late'",
       );
       yield* p.file("schema/events.sql", events("", " COMMENT 'late'"));
-      const refused = (reason: RegExp) =>
-        p.exec(["migrate", "rebase", late], reason);
-      yield* refused(
-        /waited is not applied yet.*Move 20200101000000_late out of.*backfill status copy/s,
-      );
+      const placed = yield* p.place(late, waited);
+      yield* p.exec(["migrate", "rebase", placed], /already in order/);
 
-      // The way out that the message describes.
-      const aside = join(p.dir, late);
-      const inside = join(p.migrations, late);
-      yield* p.fs.rename(inside, aside);
+      // The job works again, even after a lost reply.
       const deaf = yield* proxy(p.url, {
         rules: [
           { match: /INSERT INTO copies\b/, fault: "loseResponse", once: true },
@@ -166,158 +185,107 @@ serverTests("Rebase and backfills", (it) => {
         /uncertain|unknown/i,
         p.cwd,
       );
-      yield* p.fs.rename(aside, inside);
-      yield* refused(/finish every backfill that has started/);
-
-      yield* p.fs.rename(inside, aside);
+      yield* p.exec(["migrate", "apply"], /Uncertain writes/);
       yield* p.command("SYSTEM FLUSH LOGS");
       yield* p.exec(["backfill", "resolve", "copy"]);
-      yield* p.exec(["backfill", "resume", "copy", "--ingestion-paused"]);
-      yield* p.fs.rename(aside, inside);
-      // Verified, but the migration that waited for it has not run.
-      yield* refused(/waited is not applied yet/);
-
-      yield* p.fs.rename(inside, aside);
-      yield* p.exec(["migrate", "apply"]);
-      yield* p.fs.rename(aside, inside);
-      yield* p.rebase(late);
+      yield* p.resume;
       yield* p.exec(["migrate", "apply"]);
       yield* p.clean;
-      expect(yield* p.rows("SELECT id FROM copies ORDER BY id")).toEqual([
-        { id: 1 },
-        { id: 2 },
-        { id: 3 },
-      ]);
+      yield* p.copied;
     }),
   );
 
-  it.effect("the way out also works if the job needs a pending migration", () =>
+  it.effect("keeps a started job usable before a pending schema change", () =>
     Effect.gen(function* () {
       const p = yield* project;
-      const needed = yield* p.addMigration(
-        "needed",
-        "ALTER TABLE copies ADD COLUMN extra UInt8",
+      yield* p.exec([
+        "backfill",
+        "run",
+        "copy",
+        "--ingestion-paused",
+        "--batches",
+        "1",
+      ]);
+      const wider = yield* p.later(
+        yield* p.addMigration(
+          "wider",
+          "ALTER TABLE copies ADD COLUMN extra UInt8",
+        ),
+        5,
       );
-      yield* p.job(needed);
-      yield* p.waiting;
-      yield* p.file(
-        "schema/copies.sql",
-        "CREATE TABLE copies (id UInt32, extra UInt8) ENGINE = MergeTree ORDER BY id COMMENT 'filled'",
-      );
+      yield* p.later(yield* p.waiting, 6);
+      yield* p.copies(" COMMENT 'filled'", ", extra UInt8");
       const late = yield* p.early(
         "late",
         "ALTER TABLE events MODIFY COMMENT 'late'",
       );
       yield* p.file("schema/events.sql", events("", " COMMENT 'late'"));
-      yield* p.exec(
-        ["migrate", "rebase", late],
-        /needed is not applied yet.*apply until nothing is pending, and run or reverify a backfill/s,
-      );
-      yield* p.fs.rename(join(p.migrations, late), join(p.dir, late));
-      yield* p.exec(["migrate", "apply"], /Waiting for verified backfill/);
-      yield* p.run;
-      yield* p.exec(["migrate", "apply"]);
-      yield* p.fs.rename(join(p.dir, late), join(p.migrations, late));
-      yield* p.rebase(late);
+      yield* p.place(late, wider);
+      yield* p.resume;
+      yield* p.exec(["migrate", "apply"], /backfill reverify copy/);
+      yield* p.exec(["backfill", "reverify", "copy", "--ingestion-paused"]);
       yield* p.exec(["migrate", "apply"]);
       yield* p.clean;
+      yield* p.copied;
     }),
   );
 
-  it.effect.each(["pending", "moved"] as const)(
-    "a started job survives when the %s migration waits for it",
-    (waits) =>
-      Effect.gen(function* () {
-        const p = yield* project;
-        yield* p.exec([
-          "backfill",
-          "run",
-          "copy",
-          "--ingestion-paused",
-          "--batches",
-          "1",
-        ]);
-        yield* p.addMigration(
-          "wider",
-          "ALTER TABLE copies ADD COLUMN extra UInt8",
-        );
-        if (waits === "pending") yield* p.waiting;
-        yield* p.file(
-          "schema/copies.sql",
-          "CREATE TABLE copies (id UInt32, extra UInt8) ENGINE = MergeTree ORDER BY id" +
-            (waits === "pending" ? " COMMENT 'filled'" : ""),
-        );
-        const late = yield* p.early(
-          "late",
-          "ALTER TABLE events MODIFY COMMENT 'late'",
-        );
-        if (waits === "moved") yield* p.wait(late);
-        yield* p.file("schema/events.sql", events("", " COMMENT 'late'"));
-        yield* p.exec(
-          ["migrate", "rebase", late],
-          /finish every backfill that has started before you apply anything/,
-        );
-        yield* p.fs.rename(join(p.migrations, late), join(p.dir, late));
-        yield* p.exec(["backfill", "resume", "copy", "--ingestion-paused"]);
-        const back = Effect.gen(function* () {
-          yield* p.fs.rename(join(p.dir, late), join(p.migrations, late));
-          yield* p.rebase(late);
-        });
-        if (waits === "moved") {
-          yield* p.exec(["migrate", "apply"]);
-          yield* back;
-        }
-        yield* p.exec(["migrate", "apply"], /backfill reverify copy/);
-        yield* p.exec(["backfill", "reverify", "copy", "--ingestion-paused"]);
-        yield* p.exec(["migrate", "apply"]);
-        if (waits === "pending") {
-          yield* back;
-          yield* p.exec(["migrate", "apply"]);
-        }
-        yield* p.clean;
-        expect(yield* p.rows("SELECT id FROM copies ORDER BY id")).toEqual([
-          { id: 1 },
-          { id: 2 },
-          { id: 3 },
-        ]);
-      }),
-  );
-
-  it.effect("keeps a migration before the job that requires it", () =>
+  it.effect("keeps a waiting migration before one that breaks its job", () =>
     Effect.gen(function* () {
       const p = yield* project;
-      const published = yield* p.addMigration(
-        "published",
-        "ALTER TABLE events MODIFY COMMENT 'published'",
+      yield* p.run;
+      const renamed = yield* p.later(
+        yield* p.addMigration("renamed", "RENAME TABLE events TO archive"),
+        5,
       );
-      yield* p.exec(["migrate", "apply"]);
-      yield* p.file("schema/events.sql", events("", " COMMENT 'published'"));
+      yield* p.file("schema/events.sql", events().replace("events", "archive"));
+      const late = yield* p.early(
+        "late",
+        "ALTER TABLE copies MODIFY COMMENT 'filled'",
+      );
+      yield* p.wait(late);
+      yield* p.copies(" COMMENT 'filled'");
+      yield* p.place(late, renamed);
+      const plan = yield* p.exec(["migrate", "plan"]);
+      yield* p.exec([
+        "migrate",
+        "apply",
+        ...(plan.confirmation ? ["--confirm", plan.confirmation] : []),
+      ]);
+      yield* p.clean;
+      yield* p.copied;
+    }),
+  );
+
+  it.effect("keeps a migration before every job that requires it", () =>
+    Effect.gen(function* () {
+      const p = yield* project;
       const late = yield* p.early(
         "late",
         "ALTER TABLE copies ADD COLUMN extra UInt8",
       );
+      yield* p.fs.copy(
+        join(p.dir, "backfills/copy"),
+        join(p.dir, "backfills/again"),
+      );
+      const spec = join(p.dir, "backfills/copy/backfill.json");
+      const other = join(p.dir, "backfills/again/backfill.json");
       yield* p.job(late);
-      const added = yield* p.waiting;
-      const after = (seconds: bigint, name: string) =>
-        String(BigInt(published.slice(0, 14)) + seconds) + name;
-      const waited = after(9n, "_waited");
-      yield* p.fs.rename(join(p.migrations, added), join(p.migrations, waited));
-      yield* p.file(
-        "schema/copies.sql",
-        "CREATE TABLE copies (id UInt32, extra UInt8) ENGINE = MergeTree ORDER BY id COMMENT 'filled'",
+      yield* p.fs.copyFile(spec, other);
+      const waited = yield* p.later(yield* p.waiting, 5);
+      yield* p.copies(" COMMENT 'filled'", ", extra UInt8");
+      const placed = yield* p.place(
+        late,
+        waited,
+        /backfills\/again\/backfill\.json and backfills\/copy\/backfill\.json/,
       );
-      yield* p.exec(
-        ["migrate", "rebase", late],
-        new RegExp(`after ${published} and before ${waited}\\.`),
-      );
-      const between = after(1n, "_late");
-      yield* p.fs.rename(join(p.migrations, late), join(p.migrations, between));
-      yield* p.job(between);
-      yield* p.exec(["migrate", "plan"]);
+      yield* p.job(placed);
+      yield* p.fs.copyFile(spec, other);
       yield* p.exec(["migrate", "apply"], /Waiting for verified backfill/);
       yield* p.run;
       yield* p.exec(["migrate", "apply"]);
       yield* p.clean;
+      yield* p.copied;
     }),
   );
 

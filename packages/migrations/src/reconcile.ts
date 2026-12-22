@@ -534,54 +534,34 @@ export const rebase = Effect.fn("Migration.rebase")(function* (
       "Use a trusted target with the entire remaining history applied after the unpublished migration.",
     );
   const jobs = yield* jobsRequiring(root, name);
-  // Backfills cannot run either while this migration is out of order.
+  // Moving to the end would put this migration after pending ones that it was
+  // written before. Applying those first can break it or strand a backfill, so
+  // the way out keeps the order.
   if (pending.length) {
-    const directory = (step: { path: string }) => step.path.split("/")[0]!;
-    // Give one order that is safe whatever state the jobs are in. A schema
-    // change strands a job that has started but not finished.
-    const finish =
-      "finish every backfill that has started before you apply anything";
-    const dependent = pending.find(
-      (s) => s.requires && jobs.includes(s.requires),
-    );
-    const applied = rest.at(-pending.length - 1);
-    if (dependent && applied)
+    const first = pending[0]!.path.split("/")[0]!;
+    const applied = rest.at(-pending.length - 1)?.path.split("/")[0];
+    if (!applied || name > applied)
       return yield* fault(
         name,
-        directory(dependent) +
-          " waits for backfill " +
-          dependent.requires +
-          ", which requires this migration, so it cannot move to the end. If it is unpublished on every target, rename its directory yourself to a timestamp after " +
-          directory(applied) +
-          " and before " +
-          directory(dependent) +
-          ". If none is free, first give the pending migrations later timestamps in the same order, if they are unpublished too. Set requires in backfills/" +
-          dependent.requires +
-          "/backfill.json to the new name, " +
-          finish +
-          ", then run clickbox migrate apply.",
+        "This migration is already in order. Run clickbox migrate apply.",
       );
-    const waits = new Set(
-      [...pending, ...unpublished].flatMap((s) => s.requires ?? []),
-    );
     return yield* fault(
       name,
-      directory(pending[0]!) +
-        " is not applied yet. Move " +
+      first +
+        " is not applied yet. If another target has it, rebase against that target. If " +
         name +
-        " out of the migrations directory and " +
-        finish +
-        (waits.size
-          ? ". Check " +
-            [...waits]
-              .map((job) => "clickbox backfill status " + job)
-              .join(" and ")
+        " and the pending migrations are unpublished on every target, rename the directory to a timestamp after " +
+        applied +
+        " and before " +
+        first +
+        ". If none is free, first give the pending migrations later timestamps in the same order." +
+        " Update requires in every backfill.json that names a renamed directory" +
+        (jobs.length
+          ? ", such as " +
+            jobs.map((job) => `backfills/${job}/backfill.json`).join(" and ")
           : "") +
-        ". Then run clickbox migrate apply until nothing is pending" +
-        (waits.size
-          ? ", and run or reverify a backfill when it stops for one"
-          : "") +
-        ". Then move the migration back and rebase it.",
+        "." +
+        " Then finish every backfill that has started before you run clickbox migrate apply.",
     );
   }
   // The gates of applied migrations opened before they ran. A migration that
