@@ -55,6 +55,9 @@ const decodeDescription = Schema.decodeUnknownEffect(
     ),
   ),
 );
+const decodeColumns = Schema.decodeUnknownEffect(
+  Schema.Array(Schema.Struct({ name: Schema.String, type: Schema.String })),
+);
 
 const analyzeInsert = Effect.fn("Analyzer.insert")(function* (
   insert: Extract<ReturnType<typeof inspectQuery>, { table: string }>,
@@ -119,7 +122,7 @@ export const prepareDiagnostic = (sql: string) =>
     ),
   );
 
-const analyzeParsed = Effect.fn("Analyzer.analyze")(function* (
+const inspectParsed = Effect.fn("Analyzer.inspect")(function* (
   sql: string,
   tree: unknown,
 ) {
@@ -130,10 +133,33 @@ const analyzeParsed = Effect.fn("Analyzer.analyze")(function* (
       start: 0,
       length: 0,
     });
-  const statement = yield* Effect.try({
+  return yield* Effect.try({
     try: () => inspectQuery(sql, tree, db.disabledFunctions),
     catch: (cause) => new InvalidQuery({ cause }),
   });
+});
+
+// The columns that a view writes. No application reads them, so they can have
+// types without a TypeScript type, such as aggregate states.
+export const describeView = Effect.fn("Analyzer.describeView")(function* (
+  select: string,
+) {
+  const db = yield* AnalysisEngine;
+  const statement = yield* inspectParsed(select, yield* parseSql(select));
+  if (statement.kind !== "query" || Object.keys(statement.params).length)
+    return yield* new InvalidQuery({
+      cause: "Expected a SELECT without parameters",
+    });
+  const { query, query_params } = descriptionRequest(statement.text, {});
+  return yield* decodeColumns(yield* db.rows(query, query_params));
+});
+
+const analyzeParsed = Effect.fn("Analyzer.analyze")(function* (
+  sql: string,
+  tree: unknown,
+) {
+  const db = yield* AnalysisEngine;
+  const statement = yield* inspectParsed(sql, tree);
   if (statement.kind !== "query") return yield* analyzeInsert(statement);
   const { text, params } = statement;
   const samples = db.samples ?? {};
