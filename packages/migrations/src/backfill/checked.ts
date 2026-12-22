@@ -118,11 +118,17 @@ export const compareDefinitions = Effect.fn("Backfill.compareDefinitions")(
     applied: MigrationSteps,
     // The journal's fingerprint covers the tables after the first batch.
     started: boolean,
+    // The journal knows this job, even if ClickHouse rejected its only batch.
+    attempted: boolean,
   ) {
     const { source, destination, requires } = tables;
     const advice = started
       ? `The job has already copied rows. Restore the definition that the job was created for and resume, or inspect ${destination} and start over with an empty table and a new job.`
-      : `Delete backfills/${name} and create the job again. If you wrote or edited the job, compare it with the current definitions yourself and then remove "checked" from backfill.json.`;
+      : `${
+          attempted
+            ? `Create a new job with another name, because the history of ${name} belongs to this one, and delete backfills/${name}.`
+            : `Delete backfills/${name} and create the job again.`
+        } If you wrote or edited the job, compare it with the current definitions yourself and then remove "checked" from backfill.json.`;
     const unclear = (reason: string) =>
       fault(
         name,
@@ -130,6 +136,29 @@ export const compareDefinitions = Effect.fn("Backfill.compareDefinitions")(
       );
     if (Object.values(checked).some(losesBytes))
       return yield* unclear("They contain bytes that are not UTF-8.");
+    const now = (n: string) => expected.find((t) => t.name === n)?.sql;
+    // Equal text needs no replay. The engine can print a name without the
+    // quotes that admission needs, so don't admit it either.
+    const same = expected.find(
+      (t) => t.engine === "MaterializedView" && t.sql === checked.view,
+    );
+    if (
+      same &&
+      (started ||
+        (now(source) === checked.source &&
+          now(destination) === checked.destination))
+    ) {
+      const defined = (yield* definedViews(applied)).findLast(
+        (s) => s.target === same.name,
+      );
+      const edges =
+        defined && (yield* validateDeployment(applied)).get(defined.path);
+      if (edges?.source !== source || edges.destination !== destination)
+        return yield* unclear(
+          `${same.name} is not a view from ${source} to ${destination}.`,
+        );
+      return same.name;
+    }
     const { view } = yield* admit(name, tables, checked).pipe(
       Effect.mapError((e) => unclear(`${e.path}: ${e.reason}`)),
     );
@@ -141,7 +170,6 @@ export const compareDefinitions = Effect.fn("Backfill.compareDefinitions")(
       { name: destination, sql: checked.destination },
       { name: view, sql: checked.view },
     ].map((t) => ({ ...t, engine: "", columns: [] }));
-    const now = (n: string) => expected.find((t) => t.name === n)?.sql;
     let changed = differences(pick(stored), pick(expected));
     const current = {
       source: now(source),
@@ -198,12 +226,6 @@ export const compareDefinitions = Effect.fn("Backfill.compareDefinitions")(
         }${advice}`,
       );
     }
-    const defined = (yield* definedViews(applied)).findLast(
-      (s) => s.target === view,
-    );
-    const edges = yield* validateDeployment(applied);
-    if (defined && edges.get(defined.path)?.source !== source)
-      return yield* unclear(`${view} does not read ${source}.`);
     return view;
   },
 );

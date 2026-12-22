@@ -818,6 +818,7 @@ const runAction = Effect.fn("Backfill.action")(function* (
           expected,
           applied,
           status.completed > 0,
+          records.length > 0,
         )
       : undefined;
   if (

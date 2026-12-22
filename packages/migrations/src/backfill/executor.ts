@@ -264,6 +264,7 @@ export const executeBatches = Effect.fn("Backfill.executeBatches")(function* (
           expected,
           applied,
           !unwritten,
+          records.length > 0,
         )
       : undefined;
   if (

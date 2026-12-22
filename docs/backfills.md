@@ -259,13 +259,13 @@ npx clickbox migrate apply
 | When | What is compared |
 | --- | --- |
 | Before the first batch | The source, the destination and the view |
-| After the first batch, until the job is verified | The view. A change to a table already blocks the job. |
+| After the first batch, until the job is verified | The view. A change to a table already blocks the job if it can affect the copied rows. |
 | Just before the job is recorded as verified | The view, in case it changed during a long run |
 
 Any change counts, even a comment or a new column that the job doesn't use.
 
-- **Before the first batch,** delete the job's directory and create the job again. If you edited the job, you can compare it with the new definitions yourself and remove `checked` from `backfill.json`. You then accept the risk that the job copies wrong rows.
-- **After a batch,** restore the view that the job was created for and `resume`. Otherwise inspect the destination and start over with an empty table and a new job. Don't remove `checked` to get past the error: some rows would then follow the old query and some the new one.
+- **Before the first batch,** delete the job's directory and create the job again. Use another name if you already tried to run it. If you edited the job, you can compare it with the new definitions yourself and remove `checked` from `backfill.json`. You then accept the risk that the job copies wrong rows.
+- **After a batch,** restore the view that the job was created for and `resume`. Otherwise inspect the destination and start over with an empty table and a new job. Don't remove `checked` to get past the error: some rows would then follow the old query and some the new one. Don't edit the definitions in it either, because Clickbox can only compare what they say.
 
 On a new database, all migrations run before a job that none of them waits for. If a later one changes the view, the old job stops there too. A migration that [waits for the job](#make-a-migration-wait-for-a-backfill) prevents this, because the job then runs before the later changes.
 

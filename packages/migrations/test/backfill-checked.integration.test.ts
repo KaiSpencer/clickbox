@@ -41,6 +41,7 @@ const project = Effect.fn(function* (sql: string) {
     checked: Checked = job.checked!,
     started = false,
     edit: (expected: Snapshot) => Snapshot = (expected) => expected,
+    attempted = started,
   ) {
     const steps = yield* load(root);
     const expected = edit(yield* reconstruct(steps, undefined, root));
@@ -51,6 +52,7 @@ const project = Effect.fn(function* (sql: string) {
       expected,
       steps,
       started,
+      attempted,
     ).pipe(
       Effect.catch((e) => Effect.succeed("reason" in e ? e.reason : String(e))),
     );
@@ -276,10 +278,40 @@ it.layer(platform)((it) => {
       )!.sql;
       const checked = { ...p.job.checked!, view: other };
       expect(yield* p.compare(checked)).toMatch(
-        /others_mv does not read events/,
+        /others_mv is not a view from events to totals/,
       );
       expect(yield* p.compare(respelled(checked))).toMatch(
         /Expected a view that reads events/,
+      );
+    }),
+  );
+
+  // The engine prints ORDER BY (id, async) without quotes, which admission
+  // cannot read.
+  it.effect("accepts an unchanged job with a name that is a keyword", () =>
+    Effect.gen(function* () {
+      const p = yield* project(
+        "CREATE TABLE events (id UInt32, `async` UInt8) ENGINE = MergeTree ORDER BY (id, `async`);" +
+          totals +
+          view,
+      );
+      expect(yield* p.compare()).toBe("totals_mv");
+      expect(yield* p.compare(undefined, true)).toBe("totals_mv");
+    }),
+  );
+
+  it.effect("asks for another name once the journal knows the job", () =>
+    Effect.gen(function* () {
+      const p = yield* project(events + totals + view);
+      yield* p.migrate(
+        "20270102000000_ttl",
+        "ALTER TABLE totals MODIFY TTL toDate(id) + INTERVAL 100 YEAR;",
+      );
+      expect(yield* p.compare()).toMatch(
+        /Delete backfills\/job and create the job again/,
+      );
+      expect(yield* p.compare(undefined, false, undefined, true)).toMatch(
+        /Create a new job with another name/,
       );
     }),
   );
