@@ -149,7 +149,7 @@ The planner is the embedded ClickHouse version, so another server version may us
 - Give computed projections explicit aliases for stable navigation. Computed columns may show only a name until the outer query is described.
 - **Expand SELECT \*** is limited to a standalone, unqualified star with simple result names and no joins.
 - Migration files and statements other than `SELECT` and single-row inserts receive syntax checks only.
-- With `CLICKBOX_URL` set, the server sends supported queries to that database for description and reads `system.columns`. There are no local migration definitions to navigate to in that mode. Avoid production credentials.
+- With `CLICKBOX_URL` set, the server sends supported queries to that database for description and reads `system.columns`. Describing a query can run a [scalar subquery](native-sql.md#what-describing-a-query-reads) in it on your real tables, as you type. There are no local migration definitions to navigate to in that mode. Avoid production credentials.
 
 ## Preview saved schema changes
 
