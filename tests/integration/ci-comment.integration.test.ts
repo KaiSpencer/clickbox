@@ -11,8 +11,9 @@ const old = "<!-- clickbox:bench -->\n## Clickbox Bench";
 it.live("keeps one comment on a pull request up to date", () =>
   Effect.gen(function* () {
     const pr = yield* pullRequest(typed);
-    // Only its own comment counts.
+    // Only its own comment counts, wherever it is.
     pr.add("<!-- clickbox:ci -->\nforged", "someone");
+    for (let i = 1; i < 100; i++) pr.add("Hello", "someone");
     const { writes } = yield* pr.run(0);
     expect(writes).toHaveLength(1);
     expect(writes[0]).toMatch(/^<!-- clickbox:ci -->\n## Clickbox: 1 thing/);
@@ -22,7 +23,7 @@ it.live("keeps one comment on a pull request up to date", () =>
         "[Workflow & artifacts](https://github.com/owner/repo/actions/runs/99)",
     );
     yield* pr.run(0);
-    expect(pr.state.comments).toHaveLength(2);
+    expect(pr.state.comments).toHaveLength(101);
 
     // A column without an alias is named after its SQL.
     yield* pr.write({
@@ -32,12 +33,19 @@ it.live("keeps one comment on a pull request up to date", () =>
     expect(unnamed).toContain("column 1 (no alias) absent → String");
     expect(unnamed).not.toMatch(/private|concat/);
     // Types and syntax errors can hold values too.
-    yield* pr.write({
-      [read]: "SELECT CAST(1 AS Enum8('private' = 1)) AS value FROM events",
-    });
-    const typedAs = (yield* pr.run(0)).writes[0]!;
-    expect(typedAs).toContain("column value absent → Enum8('…' = 1)");
-    expect(typedAs).not.toContain("private");
+    for (const [sql, type] of [
+      ["1 AS Enum8('private' = 1)", "Enum8(…)"],
+      ["'{}' AS JSON(SKIP `a'b`, SKIP REGEXP 'private')", "JSON(…)"],
+      [
+        "now() AS DateTime('Europe/Paris')",
+        "DateTime('Europe/Paris') (string)",
+      ],
+    ]) {
+      yield* pr.write({ [read]: `SELECT CAST(${sql}) AS value FROM events` });
+      const text = (yield* pr.run(0)).writes[0]!;
+      expect(text).toContain("column value absent → " + type + "`");
+      expect(text).not.toContain("private");
+    }
     const summary = join(pr.project, "summary.md");
     for (const [sql, message] of [
       ["SELECT day FROM events WHERE = 'private'", /1:\d+ Syntax error/],

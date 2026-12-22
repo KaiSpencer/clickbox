@@ -312,13 +312,13 @@ it.live("ci adds the benchmarks of a pull request to its comment", () =>
     expect(writes).toHaveLength(2);
     expect(running).toContain("⏳ Running");
     expect(done).toContain("## Clickbox: 1 benchmark with other results");
-    expect(done).toContain("| 🟡 Read |");
+    expect(done).toContain("| 🟡 `Read` |");
     expect(done).not.toContain("SELECT");
     expect(pr.state.comments).toHaveLength(1);
     const html = yield* pr.fs.readFileString(join(pr.project, "bench.html"));
     expect(html).toContain("+ 1 AS n");
     // The project can refuse that.
     const refused = yield* pr.run(1, ["--fail-on", "results"], env);
-    expect(refused.stdout).toContain("| 🟡 Read |");
+    expect(refused.stdout).toContain("| 🟡 `Read` |");
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );

@@ -158,14 +158,14 @@ test("puts the most serious findings first and keeps a quiet report short", () =
 
 test("renders names and messages from the branch as inert text", () => {
   const hostile =
-    "a`\n\n# <img src=x> [x](http://evil.example) www.evil.example, @team";
+    "a`\n\n# <img src=x> [x](http://evil.example) www.evil.example, @team ABC-12 deadbeef 1234567";
   const text = markdown(
     report({
       problems: [
         finding({ subject: hostile, message: hostile, details: [hostile] }),
       ],
       schema: [{ name: hostile, status: "added" }],
-      unchecked: [{ part: "Queries", reason: hostile, failed: true }],
+      unchecked: [{ part: "Job " + hostile, reason: hostile, failed: true }],
     }),
   );
   // What is left outside code spans has no markup, links or mentions.
@@ -176,7 +176,7 @@ test("renders names and messages from the branch as inert text", () => {
       return line.replace(/`[^`]*`/g, "");
     })
     .join("\n");
-  expect(outside).not.toMatch(/[<>@[\]]|www|http|evil/);
+  expect(outside).not.toMatch(/[<>@[\]]|www|http|evil|ABC|beef|1234567/);
   expect(outside.match(/^#/gm)).toHaveLength(1);
 });
 

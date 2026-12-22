@@ -140,12 +140,11 @@ const only = (
 ) => new Map([...contracts].filter(([file]) => other.has(file)));
 
 // The report can be public, so it holds no values from queries. Types can have
-// them, as in Enum8('a' = 1). Time zones say what changed and are no secret.
-const withoutValues = (text: string) =>
-  text.replace(
-    /(DateTime(?:64)?\((?:\d+, *)?'[\w/+-]+'\))|'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*"/g,
-    (_, time?: string) => time ?? "'…'",
-  );
+// them, as in Enum8('a' = 1), and always quoted. Only a time zone is shown.
+const describeType = ({ sql, ts }: { sql: string; ts: string }) =>
+  /['"`]/.test(sql.replace(/DateTime(64)?\((\d, )?'[\w/+-]+'\)/g, ""))
+    ? /^\w*/.exec(sql)![0] + "(…)"
+    : sql + " (" + ts + ")";
 
 const describeError = (sql: string, error: NonNullable<Contract["error"]>) => {
   const at = error.span && range(sql, error.span).start;
@@ -173,8 +172,7 @@ function fieldChanges(before: Contract, after: Contract) {
       const a = left.find((f) => f.name === name);
       const b = right.find((f) => f.name === name);
       if (a?.sql === b?.sql) continue;
-      const type = (f: typeof a) =>
-        f ? withoutValues(f.sql + " (" + f.ts + ")") : "absent";
+      const type = (f: typeof a) => (f ? describeType(f) : "absent");
       // Without an alias, ClickHouse names a column after its SQL.
       const known = /^[^\d'([-][^'()]*$/.test(name);
       const at = (b ? right.indexOf(b) : left.indexOf(a!)) + 1;

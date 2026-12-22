@@ -82,7 +82,8 @@ const limit = (text: string) =>
 const code = (text: string) =>
   "`" + limit(text.replace(/[`\s]+/g, " ").trim()) + "`";
 // Our own sentences, which can contain names from the branch. GitHub turns
-// addresses into links even without markup, so names and paths become code.
+// addresses, commits and references such as ABC-12 into links even without
+// markup, so names and paths become code.
 const prose = (text: string) =>
   text
     .replace(/[^\p{L}\p{N} .,:;'()/→_-]/gu, " ")
@@ -90,7 +91,9 @@ const prose = (text: string) =>
     .split(/ +/)
     .map((word) => {
       const name = word.replace(/[.,:;)]+$/, "");
-      return /[.:/_]/.test(name) ? code(name) + word.slice(name.length) : word;
+      return /[.:/_]|\d.*\D|\D.*\d|^[\da-f]{7,}$/i.test(name)
+        ? code(name) + word.slice(name.length)
+        : word;
     })
     .join(" ");
 const count = (n: number, one: string, many = one + "s") =>
@@ -197,7 +200,7 @@ export function markdown(
           "",
           "**Not checked**",
           "",
-          ...unchecked.map((u) => "- " + u.part + ": " + code(u.reason)),
+          ...unchecked.map((u) => "- " + prose(u.part) + ": " + code(u.reason)),
         ]
       : []),
     ...(measured ? ["", "### Benchmarks", ""] : []),

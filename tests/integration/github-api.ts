@@ -31,8 +31,11 @@ export const githubApi = Effect.fn(function* (head: string) {
         state.writes.push(body);
         if (method === "POST") add(body);
         else state.comments.find((c) => path.endsWith("/" + c.id))!.body = body;
-      } else if (path === "/issues/7/comments") result = state.comments;
-      else if (path === "/pulls/7") result = { head: { sha: state.head } };
+      } else if (path === "/issues/7/comments") {
+        const page = Number(new URL(url, "http://x").searchParams.get("page"));
+        result = state.comments.slice((page - 1) * 100, page * 100);
+      }
+      if (path === "/pulls/7") result = { head: { sha: state.head } };
       response.statusCode = state.status;
       response.end(JSON.stringify(result));
     });
