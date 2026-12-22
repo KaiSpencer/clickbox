@@ -1,6 +1,6 @@
 import { driverError, queryId } from "./driver.ts";
 import { randomUUID } from "node:crypto";
-import { Readable } from "node:stream";
+import { addAbortSignal, Readable } from "node:stream";
 import {
   ClickHouseError,
   type ClickHouseClient,
@@ -173,6 +173,8 @@ export function insert(
           input_format_allow_errors_ratio: 0,
         },
       });
+      // The driver stops watching the signal once the headers arrive.
+      if (signal) addAbortSignal(signal, result.stream);
       for await (const chunk of result.stream)
         if (chunk.length)
           throw new MalformedResponse("Unexpected INSERT response");

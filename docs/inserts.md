@@ -162,7 +162,7 @@ The writer has no Effect version yet. Create one writer per table and share it. 
 | `maxBufferedBytes` | 64 MiB | Encoded rows to hold in all unfinished batches |
 
 - The rows of one call always stay in one batch, even if that makes it larger than `maxRows` or `maxBytes`.
-- With more than one batch in flight, a later batch can be stored first. Set `maxConcurrentFlushes` to 1 to send them in order.
+- With more than one batch in flight, a later batch can be stored first. If order matters, set `maxConcurrentFlushes` to 1 and await each `add`.
 - When the buffer is full, `add` and `write` wait for space. Await them, or rows pile up in memory while they wait. A single call larger than the whole buffer fails with `InvalidParameter`.
 
 ### When something fails
@@ -186,7 +186,9 @@ Check the table before you send `uncertain` rows again.
 
 `rows` is read back from the data that was encoded, so changes you make to your objects after `add` resolves do not appear in it. The values are the same, but text can be normalised, such as a `Decimal(9, 2)` value of `1.5` becoming `1.50`.
 
-If `onBatchFailed` throws or rejects, Node prints a warning and the writer keeps working. The `write`, `flush` and `close` calls still get their errors. `flush` and `close` wait for the callback to finish, so do not await either inside it. Failed rows no longer count towards `maxBufferedBytes`, so a slow callback can use more memory.
+If `onBatchFailed` throws or rejects, Node prints a warning and the writer keeps working. The `write`, `flush` and `close` calls still get their errors.
+
+`flush` and `close` wait for the callback to finish, and a failed batch counts towards `maxBufferedBytes` until then. A callback that never finishes can therefore block the writer. Do not await the writer's own methods inside it, because they may be waiting for the callback.
 
 ### Shutting down
 
@@ -205,7 +207,7 @@ process.once("SIGTERM", async () => {
 
 If the signal passed to `close` aborts, rows that were never sent fail as `not-sent` and running requests are cancelled as `uncertain`. `close` then stops waiting for `onBatchFailed`, so take the failed rows from its `FlushFailed` error if you want to save them.
 
-Aborting `add` while it waits drops its rows. Aborting `write` or `flush` only stops the wait, and the batch is still sent.
+If you abort `add` or `write` while it waits for space, its rows are dropped. Once `write` has rows in a batch, aborting it only stops the wait, and the batch is still sent. Aborting `flush` also only stops the wait.
 
 ### Serverless functions
 

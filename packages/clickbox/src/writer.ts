@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { inspect } from "node:util";
 import type { RowEncoder } from "./encode.ts";
 import {
   BatchFailed,
@@ -17,13 +18,17 @@ export interface WriterOptions<R> {
   /** Send a batch this long after its first row. Default 1,000 ms. */
   readonly maxWaitMs?: number;
   /**
-   * Encoded bytes to hold across waiting and unfinished batches. Calls wait
-   * for space once it is full. Default 64 MiB.
+   * Encoded bytes to hold across all unfinished batches, including failed ones
+   * until onBatchFailed is done. Calls wait for space once it is full.
+   * Default 64 MiB.
    */
   readonly maxBufferedBytes?: number;
   /** Batches to send at the same time. Default 2. */
   readonly maxConcurrentFlushes?: number;
-  /** Called once for every batch that fails. The writer never sends it again. */
+  /**
+   * Called once for every batch that fails. The writer never sends it again.
+   * Do not await the writer's own methods here. They can be waiting for it.
+   */
   onBatchFailed(failure: BatchFailed<R>): void | PromiseLike<void>;
 }
 
@@ -71,7 +76,7 @@ type Batch = {
 };
 
 type Call = { encoder: RowEncoder; body: Buffer; rows: number };
-type Waiting = Call & PromiseWithResolvers<Batch>;
+type Waiting = Call & PromiseWithResolvers<Batch> & { signal?: AbortSignal };
 
 // Stop waiting when the signal aborts. The awaited work carries on.
 async function until<A>(work: Promise<A>, signal?: AbortSignal): Promise<A> {
@@ -99,6 +104,15 @@ function limit(
       "Expected a whole number from 1 to " + max + " for " + name,
     );
   return Number(value);
+}
+
+// The callback can throw anything, including a value that cannot be printed.
+function describe(error: unknown) {
+  try {
+    return inspect(error);
+  } catch {
+    return "The thrown value could not be printed";
+  }
 }
 
 async function decode(bytes: Buffer) {
@@ -137,7 +151,6 @@ export function writer(
   const live = new Set<Batch>();
   // Aborted when close() gives up.
   const lifetime = new AbortController();
-  const givenUp = Promise.withResolvers<void>();
 
   function seal() {
     clearTimeout(timer);
@@ -187,19 +200,21 @@ export function writer(
   }
 
   function finish(batch: Batch, failure?: BatchFailed<Row>) {
-    buffered -= batch.bytes;
     batch.settled.resolve(failure);
-    // Make room before the callback runs, so that it can add rows itself.
-    admit();
-    pump();
-    void report(failure).then(() => {
+    const release = () => {
+      buffered -= batch.bytes;
       live.delete(batch);
       batch.reported.resolve();
-    });
+      admit();
+    };
+    // A failed batch keeps its space until the callback is done with its rows.
+    // Otherwise failures could pile up without limit during an outage.
+    if (failure) void report(failure).finally(release);
+    else release();
+    pump();
   }
 
-  async function report(failure?: BatchFailed<Row>) {
-    if (!failure) return;
+  async function report(failure: BatchFailed<Row>) {
     try {
       await options.onBatchFailed(failure);
     } catch (error) {
@@ -210,7 +225,7 @@ export function writer(
           " rows",
         {
           type: "ClickboxWarning",
-          detail: error instanceof Error ? error.stack : String(error),
+          detail: describe(error),
         },
       );
     }
@@ -248,9 +263,13 @@ export function writer(
 
   const fits = (call: Call) => buffered + call.body.length <= maxBuffered;
   function admit() {
-    while (waiting.length && fits(waiting[0]!)) {
-      const call = waiting.shift()!;
-      call.resolve(place(call));
+    while (waiting.length) {
+      const call = waiting[0]!;
+      // Its caller is about to see the abort, so its rows must not be sent.
+      const aborted = call.signal?.aborted;
+      if (!aborted && !fits(call)) break;
+      waiting.shift();
+      if (!aborted) call.resolve(place(call));
     }
     if (waiting.length) seal();
   }
@@ -274,7 +293,7 @@ export function writer(
           " bytes, more than maxBufferedBytes. Send them with insert()",
       );
     if (!waiting.length && fits(call)) return place(call);
-    const entry = { ...call, ...Promise.withResolvers<Batch>() };
+    const entry = { ...call, signal, ...Promise.withResolvers<Batch>() };
     waiting.push(entry);
     seal();
     try {
@@ -307,32 +326,31 @@ export function writer(
     }
   }
 
-  // Failures of every batch that holds rows from calls made before this one.
-  async function drain(signal?: AbortSignal) {
-    const batches = new Set(live);
-    const started = [...entering];
+  // The batches and unfinished calls that a flush has to wait for.
+  const outstanding = () => ({
+    batches: new Set(live),
+    calls: [...entering],
+  });
+
+  // Never rejects and takes no signal, so that a caller who stops waiting
+  // leaves the flush itself running.
+  async function settle({ batches, calls }: ReturnType<typeof outstanding>) {
     seal();
-    for (const batch of await until(Promise.all(started), signal))
-      if (batch) batches.add(batch);
+    for (const batch of await Promise.all(calls)) if (batch) batches.add(batch);
     if (open && batches.has(open)) seal();
-    const failures = await until(
-      Promise.all(Array.from(batches, (batch) => batch.settled.promise)),
-      signal,
+    const failures = await Promise.all(
+      Array.from(batches, (batch) => batch.settled.promise),
     );
     // Once close() gives up, a slow callback must not hold it any longer.
-    await Promise.race([
-      until(
-        Promise.all(Array.from(batches, (batch) => batch.reported.promise)),
-        signal,
-      ),
-      givenUp.promise,
-    ]);
+    await until(
+      Promise.all(Array.from(batches, (batch) => batch.reported.promise)),
+      lifetime.signal,
+    ).catch(() => {});
     return failures.filter((failure) => failure !== undefined);
   }
 
   function giveUp(reason: unknown) {
     lifetime.abort(reason);
-    givenUp.resolve();
     for (const call of waiting.splice(0)) call.reject(reason);
     clearTimeout(timer);
     const unsent = open ? [...ready, open] : [...ready];
@@ -348,19 +366,29 @@ export function writer(
       ).then((failure) => finish(batch, failure));
   }
 
-  const flush = async (signal?: AbortSignal) => {
+  async function finished(failures: Promise<BatchFailed<Row>[]>) {
+    const failed = await failures;
+    if (failed.length) throw new FlushFailed(failed);
+  }
+
+  async function flush(signal?: AbortSignal) {
     signal?.throwIfAborted();
-    const failures = await drain(signal);
-    if (failures.length) throw new FlushFailed(failures);
-  };
+    await finished(until(settle(outstanding()), signal));
+  }
 
   async function close(signal?: AbortSignal) {
-    closing ??= flush();
-    // The caller may stop listening. Keep the rejection handled.
-    closing.catch(() => {});
     const abort = () => giveUp(signal!.reason);
-    if (signal?.aborted) abort();
-    else signal?.addEventListener("abort", abort, { once: true });
+    if (closing) {
+      if (signal?.aborted) abort();
+    } else {
+      const work = outstanding();
+      // Give up before anything else is sent.
+      if (signal?.aborted) abort();
+      closing = finished(settle(work));
+      // Every caller may have stopped listening. Keep the rejection handled.
+      closing.catch(() => {});
+    }
+    signal?.addEventListener("abort", abort, { once: true });
     try {
       await closing;
     } finally {
