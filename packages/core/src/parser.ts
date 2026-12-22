@@ -1,6 +1,7 @@
 import { Parser } from "@clickhouse/wasm-parser";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
+import { lacksJsonArguments, parseJsonTypes } from "./json-types.ts";
 
 export class SqlSyntaxError extends Schema.TaggedError<SqlSyntaxError>()(
   "SqlSyntaxError",
@@ -25,13 +26,18 @@ export const parseStatement = Effect.fn("SQL.parse")(function* (sql: string) {
       length: Math.max(0, end - begin),
     });
   }
-  if (!result.ast)
+  const tree =
+    result.ast ??
+    (lacksJsonArguments(result.ast_error)
+      ? yield* parseJsonTypes(sql)
+      : undefined);
+  if (!tree)
     return yield* new SqlSyntaxError({
       message: result.ast_error ?? "Missing SQL syntax tree",
       start: 0,
       length: 0,
     });
-  return { tree: result.ast, highlights: result.highlights };
+  return { tree, highlights: result.highlights };
 });
 
 export const parseSql = (sql: string) =>

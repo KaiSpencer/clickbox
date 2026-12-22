@@ -108,6 +108,8 @@ const tableNodes = new Set([
   "Columns definition",
   "ColumnDeclaration",
   "DataType",
+  "ObjectTypeArgument",
+  "ObjectTypedPathArgument",
   "TupleDataType",
   "EnumDataType",
   "NameTypePair",
@@ -317,6 +319,8 @@ const viewNodes = new Set([
   "Columns definition",
   "ColumnDeclaration",
   "DataType",
+  "ObjectTypeArgument",
+  "ObjectTypedPathArgument",
   "TupleDataType",
   "EnumDataType",
   "NameTypePair",
@@ -471,7 +475,7 @@ export function syntaxError(
   if (message.includes("'ASTObjectTypeArgument'"))
     return (
       unsupported +
-      "JSON type parameters, such as max_dynamic_paths, are not supported."
+      "Clickbox cannot read the parameters of a JSON type in this statement."
     );
   if (message.includes("CustomType_('AST'"))
     return (

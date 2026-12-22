@@ -110,3 +110,117 @@ PARTITION BY toDate(bucket_start)
 ORDER BY (organization_id, project_id, environment_id, bucket_start)
 TTL bucket_start + INTERVAL 30 DAY
 SETTINGS ttl_only_drop_parts = 1, non_replicated_deduplication_window = 1000;
+
+-- internal-packages/clickhouse/schema/004_create_task_runs_v2.sql
+CREATE TABLE task_runs_v2
+(
+  /*  ─── ids & hierarchy ─────────────────────────────────────── */
+  environment_id            String,
+  organization_id           String,
+  project_id                String,
+  run_id                    String,
+  
+  environment_type          LowCardinality(String),
+  friendly_id               String,
+  attempt                   UInt8     DEFAULT 1,
+
+  /*  ─── enums / status ──────────────────────────────────────── */
+  engine                    LowCardinality(String),
+  status                    LowCardinality(String),
+
+  /*  ─── queue / concurrency / schedule ─────────────────────── */
+  task_identifier           String,
+  queue                     String,
+
+  schedule_id               String,
+  batch_id                  String,
+
+  /*  ─── related runs ─────────────────────────────────────────────── */
+  root_run_id               String,
+  parent_run_id             String,
+  depth                     UInt8 DEFAULT 0,
+
+  /*  ─── telemetry ─────────────────────────────────────────────── */
+  span_id                   String,
+  trace_id                  String,
+  idempotency_key           String,
+
+  /*  ─── timing ─────────────────────────────────────────────── */
+  created_at         DateTime64(3),
+  updated_at         DateTime64(3),
+  started_at         Nullable(DateTime64(3)),
+  executed_at        Nullable(DateTime64(3)),
+  completed_at       Nullable(DateTime64(3)),
+  delay_until        Nullable(DateTime64(3)),
+  queued_at          Nullable(DateTime64(3)),
+  expired_at         Nullable(DateTime64(3)),
+  expiration_ttl     String,
+
+  /*  ─── cost / usage ───────────────────────────────────────── */
+  usage_duration_ms  UInt32  DEFAULT 0,
+  cost_in_cents      Float64 DEFAULT 0,
+  base_cost_in_cents Float64 DEFAULT 0,
+
+  /*  ─── payload & context ──────────────────────────────────── */
+  output             JSON(max_dynamic_paths = 1024),
+  error              JSON(max_dynamic_paths = 64),
+
+  /*  ─── tagging / versions ─────────────────────────────────── */
+  tags               Array(String) CODEC(ZSTD(1)),
+  task_version       String CODEC(LZ4),
+  sdk_version        String CODEC(LZ4),
+  cli_version        String CODEC(LZ4),
+  machine_preset     LowCardinality(String) CODEC(LZ4),
+
+  is_test            UInt8 DEFAULT 0,
+
+  /*  ─── commit lsn ─────────────────────────────────────────────── */
+  _version            UInt64,
+  _is_deleted         UInt8 DEFAULT 0
+)
+ENGINE = ReplacingMergeTree(_version, _is_deleted)
+PARTITION BY toYYYYMM(created_at)
+ORDER BY (organization_id, project_id, environment_id, created_at, run_id)
+SETTINGS enable_json_type = 1;
+
+-- internal-packages/clickhouse/schema/019_create_metrics_v1.sql
+CREATE TABLE IF NOT EXISTS metrics_v1
+(
+  organization_id     LowCardinality(String),
+  project_id          LowCardinality(String),
+  environment_id      String CODEC(ZSTD(1)),
+  metric_name         LowCardinality(String),
+  metric_type         LowCardinality(String),
+  metric_subject      String CODEC(ZSTD(1)),
+  bucket_start        DateTime CODEC(Delta(4), ZSTD(1)),
+  value               Float64 DEFAULT 0 CODEC(ZSTD(1)),
+  attributes          JSON(
+    `trigger.run_id` String,
+    `trigger.task_slug` String,
+    `trigger.attempt_number` Int64,
+    `trigger.environment_type` LowCardinality(String),
+    `trigger.machine_id` String,
+    `trigger.machine_name` LowCardinality(String),
+    `trigger.worker_id` String,
+    `trigger.worker_version` String,
+    `system.cpu.logical_number` String,
+    `system.cpu.state` LowCardinality(String),
+    `system.memory.state` LowCardinality(String),
+    `system.device` String,
+    `system.filesystem.type` LowCardinality(String),
+    `system.filesystem.mountpoint` String,
+    `system.filesystem.mode` LowCardinality(String),
+    `system.filesystem.state` LowCardinality(String),
+    `disk.io.direction` LowCardinality(String),
+    `process.cpu.state` LowCardinality(String),
+    `network.io.direction` LowCardinality(String),
+    max_dynamic_paths=8
+  ),
+  INDEX idx_run_id attributes.trigger.run_id TYPE bloom_filter(0.001) GRANULARITY 1,
+  INDEX idx_task_slug attributes.trigger.task_slug TYPE bloom_filter(0.001) GRANULARITY 1
+)
+ENGINE = MergeTree()
+PARTITION BY toDate(bucket_start)
+ORDER BY (organization_id, project_id, environment_id, metric_name, metric_subject, bucket_start)
+TTL bucket_start + INTERVAL 60 DAY
+SETTINGS ttl_only_drop_parts = 1;

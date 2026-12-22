@@ -102,9 +102,17 @@ it.effect.each<readonly [string, string]>([
     "CREATE TABLE db.t (id UInt32) ENGINE=Memory",
     "Not supported: database qualifier (db).",
   ],
+  // Types in a JSON column are part of the definition, so the rules apply to
+  // everything around them.
   [
-    "CREATE TABLE t (j JSON(max_dynamic_paths=8)) ENGINE=Memory",
-    "JSON type parameters, such as max_dynamic_paths, are not supported.",
+    table(
+      ", j JSON(max_dynamic_paths=8, a UInt8, SKIP b), a String DEFAULT dictGet('d', 'a', id)",
+    ),
+    "Migrations cannot reach outside their database: function dictGet.",
+  ],
+  [
+    table(", j JSON(a UInt8), n UInt8 DEFAULT 256"),
+    "DEFAULT for n is out of range for UInt8.",
   ],
   [
     table(", n UInt64 DEFAULT " + Array(40).fill("id").join("+")),
