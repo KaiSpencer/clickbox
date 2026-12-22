@@ -561,6 +561,26 @@ it.effect.each<readonly [string, string, string, boolean]>([
   }),
 );
 
+it.effect.each<readonly [string, string, boolean]>([
+  ["SELECT id, y AS total FROM c", "b UInt8 DEFAULT 8", true],
+  ["SELECT id, x AS total FROM c", "b REMOVE DEFAULT", true],
+  ["SELECT id FROM c", "b UInt8 DEFAULT 8", false],
+  ["SELECT id, y AS total FROM c", "other UInt8 DEFAULT 8", false],
+])("a view with %s and a change to %s", ([query, change, refused]) =>
+  Effect.gen(function* () {
+    const input = yield* steps([
+      ...sources,
+      "CREATE TABLE c (id UInt32, b UInt8 DEFAULT 3, other UInt8, x UInt8 ALIAS b + 1, y UInt8 MATERIALIZED x + 1) ENGINE=MergeTree ORDER BY id",
+      to(query),
+      "ALTER TABLE c MODIFY COLUMN " + change,
+    ]);
+    const result = yield* Effect.result(validateReplay(input));
+    expect(
+      result._tag === "Failure" ? String(result.failure) : undefined,
+    ).toEqual(refused ? expect.stringContaining(blocked) : undefined);
+  }),
+);
+
 it.effect("a rename cannot take over a column of a joined table", () =>
   Effect.gen(function* () {
     const input = yield* steps([

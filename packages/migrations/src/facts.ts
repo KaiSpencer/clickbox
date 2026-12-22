@@ -90,6 +90,17 @@ export function columnUses(ast: unknown): readonly ColumnUse[] {
   return uses;
 }
 
+// The columns whose value depends on a column, directly or through another one.
+export function computedFrom(uses: readonly ColumnUse[], column: string) {
+  const found = new Set([column]);
+  for (const name of found)
+    for (const { owner, clause, columns } of uses)
+      if (owner && clause !== "TTL")
+        if ([...columns].some((c) => names(c, name))) found.add(owner);
+  found.delete(column);
+  return [...found];
+}
+
 // The settings that a CREATE TABLE names.
 export function declaredSettings(ast: unknown): readonly string[] {
   const { changes } = node(node(node(ast).storage).settings);

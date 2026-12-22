@@ -54,7 +54,9 @@ Clickbox refuses:
 
 `IF NOT EXISTS` is accepted on tables and views. ClickHouse would keep an existing view with a different query, so Clickbox refuses the statement if your migrations already created that name, or if an unmanaged object on the server has it.
 
-Clickbox follows every table and column that the query uses, through joins, subqueries and `WITH`. ClickHouse lets you rename a column that a view reads, and then refuses every insert into the source table. It also lets you drop a joined table or the `TO` table. A renamed column can also take a name that the query already uses for a column of another table. ClickHouse matches what a view returns to the `TO` table by name, so a new column on either side can make the view start to write a column that had its default until then. Clickbox refuses these changes offline and names the view.
+Clickbox follows every table and column that the query uses, through joins, subqueries and `WITH`. ClickHouse lets you rename a column that a view reads, and then refuses every insert into the source table. It also lets you drop a joined table or the `TO` table. A renamed column can also take a name that the query already uses for a column of another table. ClickHouse matches what a view returns to the `TO` table by name, so a new column on either side can make the view start to write a column that had its default until then. Clickbox refuses these changes offline and names the view. It also refuses to change the type or default of a column that the view reads, even through a computed column.
+
+You can still change the default of a `TO` column that the view does not write. Rows that the view writes later then get the new default.
 
 ### Older servers
 

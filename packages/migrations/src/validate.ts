@@ -17,6 +17,7 @@ import {
   renameBreaksView,
   startsWriting,
   aliases,
+  computedFrom,
   type Wildcard,
   columnUses,
   keyColumns,
@@ -395,6 +396,12 @@ const validate = Effect.fn("Migration.validate")(function* (
         for (const [name, v] of activeViews)
           if (
             breaksView(v, step.target, step.column) ||
+            // A new default also changes the columns computed from it.
+            (step.kind === "modifyColumn" &&
+              v.reads.tables.has(step.target) &&
+              computedFrom(table?.uses ?? [], step.column).some((c) =>
+                v.reads.columns.has(c),
+              )) ||
             (step.kind === "renameColumn" &&
               renameBreaksView(v, step.target, step.to))
           )
