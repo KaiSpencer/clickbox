@@ -315,30 +315,32 @@ export function findChoices(
       : undefined;
   }
 
-  // Whether a value comes from an if(), directly or through a name.
-  const fromIf = new Set<string>();
-  const hasIf = (value: unknown): boolean =>
+  // Whether a value can differ between choices: it has an if() or one of the
+  // deciding parameters, directly or through a name.
+  const differing = new Set<string>();
+  const differs = (value: unknown): boolean =>
     !!value &&
     typeof value === "object" &&
     ((isNode(value) &&
       ((value.type === "Function" &&
         /^(?:if|multiif)$/i.test(String(value.name))) ||
+        (value.type === "QueryParameter" && values.has(String(value.name))) ||
         // A function can be a lambda that WITH names.
         (/^(?:Function|(?:Table)?Identifier)$/.test(String(value.type)) &&
-          fromIf.has(String(value.name))))) ||
-      Object.values(value).some(hasIf));
+          differing.has(String(value.name))))) ||
+      Object.values(value).some(differs));
   let size;
   do {
-    size = fromIf.size;
+    size = differing.size;
     for (const [name, targets] of named)
-      if (!fromIf.has(name) && targets.some(hasIf)) fromIf.add(name);
-  } while (fromIf.size > size);
+      if (!differing.has(name) && targets.some(differs)) differing.add(name);
+  } while (differing.size > size);
 
   // The parameters that a choice brings into play: those in the branches that
-  // it selects, and those of a function that takes the result of an if().
+  // it selects, and those of a function that takes a value that differs.
   // WITH FILL and window frames compare their bounds, like a function.
-  // ClickHouse runs a subquery that stands for a value, so a condition in it
-  // also decides whether the rest of it runs.
+  // ClickHouse runs a subquery that stands for a value, and the choice can
+  // decide in many ways whether all of it runs, so take all of its parameters.
   function reached(choice: Choice) {
     const found = new Set<string>();
     const seen = [new Set<Node>(), new Set<Node>()] as const;
@@ -363,10 +365,10 @@ export function findChoices(
       }
       if (node.type !== "Function") {
         inBranch ||=
-          (node.type === "OrderByElement" ||
-            node.type === "WindowDefinition" ||
-            (node.type === "Subquery" && !isTable)) &&
-          hasIf(node);
+          (node.type === "Subquery" && !isTable) ||
+          ((node.type === "OrderByElement" ||
+            node.type === "WindowDefinition") &&
+            differs(node));
         for (const [key, child] of Object.entries(node))
           // Follow the names of WITH from where they are used.
           if (node.type !== "SelectQuery" || key !== "with")
@@ -380,7 +382,7 @@ export function findChoices(
       const fn = String(node.name).toLowerCase();
       const list = args(node);
       if (fn !== "if" && fn !== "multiif") {
-        const takes = !/^(?:and|or|not|tuple|array)$/.test(fn) && hasIf(list);
+        const takes = !/^(?:and|or|not|tuple|array)$/.test(fn) && differs(list);
         for (const child of Object.values(node))
           visit(child, inBranch || takes);
         return;

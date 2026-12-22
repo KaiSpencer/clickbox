@@ -300,6 +300,13 @@ layer(Database.chdb, { excludeTestServices: true })(
           yield* check(
             `WITH n -> if({b:Bool}, 1, n > 0) AS visible SELECT (SELECT intDiv(count(), ${divisor}) FROM orders HAVING visible(count())) AS rate`,
           );
+        // A choice decides in a subquery without an if().
+        yield* check(
+          "WITH {b:Bool} AS show SELECT if(show, 'all', 'active') AS label, (SELECT intDiv(count(), toHour({closes:DateTime}) - toHour({opens:DateTime})) FROM orders HAVING show OR count() > 0) AS rate",
+        );
+        yield* check(
+          "SELECT if({b:Bool}, 1, 0) AS x, (SELECT intDiv(count(), {ratio:Float64} - {ratio:Float64}) FROM numbers(toUInt8({b:Bool})) GROUP BY number) AS rate",
+        );
         // A column of the subquery has the name of an alias outside it.
         yield* check(
           "WITH {b:Bool} AS active SELECT id FROM orders WHERE if(active, id IN (SELECT id FROM (SELECT id, id = 1 AS active FROM orders) WHERE if(active, 1, id > toUInt64(splitByChar(':', {cursor:String})[2]))), 1)",
