@@ -5,11 +5,10 @@ export type Version = {
   /** Every file that had this text, under its current name if it moved. */
   files: string[];
   /**
-   * Orders the versions of each file by when it first had them. A branch and
-   * the main line can have them in another order, so there is an earliest and a
-   * latest place. Not times, because a rebase gives many commits the same one.
+   * The first and last place in the history where each file got this text.
+   * Not times, because a rebase gives many commits the same one.
    */
-  introduced: ReadonlyMap<string, { earliest: number; latest: number }>;
+  places: ReadonlyMap<string, { first: number; last: number }>;
 };
 export type History = {
   versions: ReadonlyMap<string, Version>;
@@ -90,39 +89,39 @@ export function parseLog(output: string): Change[] {
 }
 
 /**
- * Follows renames. The changes come newest first, so a name means the file that
- * had it at that point.
+ * Follows the renames of one line of commits, the newest first, so a name means
+ * the file that had it at that point.
  */
 function follow(changes: Change[]) {
   const at = new Map<string, string>();
-  const moved = new Map<string, string>();
-  // Names whose file was deleted later. Whatever has the name now is another.
-  const deleted = new Set<string>();
-  const names = changes.map(({ blob, from, path }) => {
-    if (/^0+$/.test(blob)) {
-      at.delete(path);
-      deleted.add(path);
-    }
+  return changes.map(({ blob, from, path }) => {
+    // Whatever has the name of a deleted file later is another file.
+    if (/^0+$/.test(blob)) at.delete(path);
     const name = at.get(path) ?? path;
-    const ended = deleted.has(path);
     if (from !== undefined) {
       at.set(from, name);
       at.delete(path);
-      deleted.delete(path);
-      if (ended) deleted.add(from);
-      else deleted.delete(from);
-      if (!moved.has(from)) moved.set(from, path);
     }
-    return { name, ended };
+    return name;
   });
-  return { names, moved };
+}
+
+type Names = Map<string, Set<string>>;
+const link = (names: Names, from: string, to: string) =>
+  names.set(from, (names.get(from) ?? new Set()).add(to));
+function reach(names: Names, start: string) {
+  const all = new Set([start]);
+  // A set also visits what is added on the way.
+  for (const one of all) for (const next of names.get(one) ?? []) all.add(next);
+  return all;
 }
 
 /**
- * Names the files that each change can belong to. Renames are certain on the
- * main line, which is what `git log --first-parent` shows. Other branches,
- * merged or not, can use a name for something else at the same time. Stops at
- * the deadline, and then names only the newest changes.
+ * Names the files that each change can belong to. That is certain on the main
+ * line, which is what `git log --first-parent` shows. Other branches, merged or
+ * not, can use a name for something else at the same time, so their changes get
+ * every file that a rename can connect them to. Stops at the deadline, and then
+ * names only the newest changes.
  */
 export function currentNames(
   changes: Change[],
@@ -131,58 +130,42 @@ export function currentNames(
   deadline = Infinity,
 ) {
   const main = changes.filter(({ commit }) => isMain(commit));
-  const branches = changes.filter(({ commit }) => !isMain(commit));
-  const { names, moved } = follow(main);
-  // A branch can still use the old name after another branch moved the file.
-  const latest = new Map<string, string>();
-  const last = (path: string) => {
-    const seen = new Set<string>();
-    let name = path;
-    while (moved.has(name) && !seen.has(name)) {
-      const known = latest.get(name);
-      if (known !== undefined) {
-        name = known;
-        break;
-      }
-      seen.add(name);
-      name = moved.get(name)!;
-      if (exists(name)) break;
+  const names = follow(main);
+  // What each name on the main line is called now, and the moves on branches.
+  const now: Names = new Map();
+  const forward: Names = new Map();
+  const back: Names = new Map();
+  for (const [i, { from }] of main.entries())
+    if (from !== undefined) link(now, from, names[i]!);
+  for (const { commit, from, path } of changes)
+    if (from !== undefined && !isMain(commit)) {
+      link(forward, from, path);
+      link(back, path, from);
     }
-    for (const one of seen) latest.set(one, name);
-    return name;
-  };
-  // Several branches can give the same name to different files.
-  const origins = new Map<string, Set<string>>();
-  for (const { from, path } of branches)
-    if (from !== undefined)
-      origins.set(path, (origins.get(path) ?? new Set()).add(from));
-  // A move that was never merged is still the file that this branch has. When
-  // the names are used for other files too, it can be any of them.
-  const candidates = (path: string, name: string) => {
-    const all = new Set([path, name]);
+  const candidates = (path: string) => {
+    const later = reach(forward, path);
     const known = new Set<string>();
-    for (const one of all) {
-      for (const from of origins.get(one) ?? []) all.add(from);
-      for (const now of [one, last(one)]) if (exists(now)) known.add(now);
-    }
-    return known.size ? [...known] : [last(name)];
+    for (const one of [...later, ...reach(back, path)])
+      for (const name of [one, ...(now.get(one) ?? [])])
+        if (exists(name)) known.add(name);
+    if (known.size) return [...known];
+    // All of them are gone, so use the last names.
+    const last = [...later].flatMap((one) =>
+      now.has(one) ? [...now.get(one)!] : forward.has(one) ? [] : [one],
+    );
+    return last.length ? [...new Set(last)] : [path];
   };
   const resolved = new Map<string, string[]>();
-  const onBranches = follow(branches).names;
   const all: string[][] = [];
-  let nextMain = 0;
-  let nextBranch = 0;
+  let next = 0;
   for (const { commit, path } of changes) {
     if (performance.now() > deadline) break;
     if (isMain(commit)) {
-      const { name, ended } = names[nextMain++]!;
-      all.push([ended || exists(name) ? name : last(name)]);
+      all.push([names[next++]!]);
       continue;
     }
-    const { name } = onBranches[nextBranch++]!;
-    const key = path + "\0" + name;
-    const files = resolved.get(key) ?? candidates(path, name);
-    resolved.set(key, files);
+    const files = resolved.get(path) ?? candidates(path);
+    resolved.set(path, files);
     all.push(files);
   }
   return all;
@@ -289,8 +272,7 @@ export function history(
   /** Whether a name is one of the project's queries, now or in the past. */
   selects: (path: string) => boolean,
 ): History {
-  type Orders = Map<string, number>;
-  const found = new Map<string, { main: Orders; branches: Orders }>();
+  const found = new Map<string, Map<string, { first: number; last: number }>>();
   const names = new Map<string, Set<string>>();
   const missing: string[] = [];
   const deadline = performance.now() + limit;
@@ -366,25 +348,25 @@ export function history(
       : { hashes: new Map<string, string>(), late: false };
     let unread = false;
     let total = 0;
-    for (const [i, { commit, blob, from, path, files }] of changes.entries()) {
+    for (const [i, { blob, from, path, files }] of changes.entries()) {
       total += files.length;
       if (performance.now() > deadline || total > maxFiles) {
         unread = true;
         break;
       }
-      const order = changes.length - i;
+      const place = changes.length - i;
       const hash = hashes.get(blob);
-      const version =
-        hash === undefined
-          ? undefined
-          : (found.get(hash) ?? { main: new Map(), branches: new Map() });
-      if (hash !== undefined && version) found.set(hash, version);
+      const places =
+        hash === undefined ? undefined : (found.get(hash) ?? new Map());
+      if (hash !== undefined && places) found.set(hash, places);
       for (const name of files) {
         for (const old of [from, path])
-          if (old !== undefined)
-            names.set(old, (names.get(old) ?? new Set()).add(name));
+          if (old !== undefined) link(names, old, name);
         // The oldest change comes last.
-        version?.[isMain(commit) ? "main" : "branches"].set(name, order);
+        places?.set(name, {
+          first: place,
+          last: places.get(name)?.last ?? place,
+        });
       }
     }
     if (log.late || unnamed || late || unread) missing.push(tooLong);
@@ -396,20 +378,8 @@ export function history(
     );
   }
   const versions = new Map<string, Version>();
-  for (const [hash, { main, branches }] of found) {
-    const introduced = new Map(
-      [...new Set([...main.keys(), ...branches.keys()])].map((name) => {
-        const orders = [main.get(name), branches.get(name)].filter(
-          (order) => order !== undefined,
-        );
-        return [
-          name,
-          { earliest: Math.min(...orders), latest: Math.max(...orders) },
-        ];
-      }),
-    );
-    versions.set(hash, { files: [...introduced.keys()].sort(), introduced });
-  }
+  for (const [hash, places] of found)
+    versions.set(hash, { files: [...places.keys()].sort(), places });
   return {
     versions,
     names,

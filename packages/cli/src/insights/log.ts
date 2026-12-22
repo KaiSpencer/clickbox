@@ -306,9 +306,14 @@ export const readLog = Effect.fn("Insights.readLog")(function* (
     const [row] = (yield* attempt.pipe(
       Effect.catchIf(refused, () =>
         read(describeSettings, {}).pipe(
-          Effect.flatMap((rows) => {
+          Effect.map((rows) => {
             const [{ lines }] = rows as [{ lines: string }];
-            settings = fit(lines.split("\n").map(parseConstraint));
+            return fit(lines.split("\n").map(parseConstraint));
+          }),
+          // The log can still be readable with the account's own settings.
+          Effect.catch(() => Effect.succeed<Settings>({})),
+          Effect.flatMap((accepted) => {
+            settings = accepted;
             return attempt;
           }),
         ),

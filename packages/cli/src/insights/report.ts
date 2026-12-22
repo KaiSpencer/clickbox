@@ -104,11 +104,13 @@ function change(by: Order, now: Previous, before: Previous) {
   return Number((each(now) / each(before) - 1).toFixed(6));
 }
 
-/** The versions of a file that are newer in Git than all that ran before. */
+/**
+ * The versions of a file that are newer in Git than all that ran before. One
+ * that Git has both before and after another is not known to be newer.
+ */
 function newer(file: string, versions: Iterable<Usage>, past?: History) {
-  const introduced = (u: Usage) =>
-    past?.versions.get(u.hash)?.introduced.get(file);
-  const latest = (u: Usage) => introduced(u)?.latest ?? Infinity;
+  const place = (u: Usage) => past?.versions.get(u.hash)?.places.get(file);
+  const latest = (u: Usage) => place(u)?.last ?? Infinity;
   const sorted = [...versions].sort((a, b) => a.first - b.first);
   const found = new Set<Usage>();
   // The two newest so far, to compare each version with the others.
@@ -124,7 +126,7 @@ function newer(file: string, versions: Iterable<Usage>, past?: History) {
     }
     for (const u of sorted.slice(from, i)) {
       const others = latest(u) === newest ? second : newest;
-      if (others < (introduced(u)?.earliest ?? -Infinity)) found.add(u);
+      if (others < (place(u)?.first ?? -Infinity)) found.add(u);
     }
   }
   return found;

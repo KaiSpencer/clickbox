@@ -252,13 +252,13 @@ const before = (runs: number, totalMs: number) => ({
   readBytes: 0,
   peakMemory: 500,
 });
-const at = (order: number) => ({ earliest: order, latest: order });
+const at = (order: number) => ({ first: order, last: order });
 // The current file has text "a". It had "old" and "older" before.
 const past: History = {
   versions: new Map(
     (["older", "old", "a"] as const).map((hash, i) => [
       hash,
-      { files: ["a.sql"], introduced: new Map([["a.sql", at(i)]]) },
+      { files: ["a.sql"], places: new Map([["a.sql", at(i)]]) },
     ]),
   ),
   names: new Map(),
@@ -297,8 +297,8 @@ test("adds up the versions of a file and keeps each of them", () => {
 test("names every file that a version can belong to", () => {
   const shared: History = {
     versions: new Map([
-      ["x", { files: ["a.sql", "gone.sql"], introduced: new Map() }],
-      ["y", { files: ["gone.sql"], introduced: new Map() }],
+      ["x", { files: ["a.sql", "gone.sql"], places: new Map() }],
+      ["y", { files: ["gone.sql"], places: new Map() }],
     ]),
     names: new Map(),
   };
@@ -434,7 +434,7 @@ test("calls a version new only when the log and Git show it", () => {
   const apart = new Map(past.versions);
   apart.set("a", {
     files: ["a.sql", "b.sql"],
-    introduced: new Map([
+    places: new Map([
       ["a.sql", at(2)],
       ["b.sql", at(2)],
     ]),
@@ -455,13 +455,13 @@ test("calls a version new only when the log and Git show it", () => {
   const twice = new Map(past.versions);
   twice.set("a", {
     files: ["a.sql"],
-    introduced: new Map([["a.sql", { earliest: 0.5, latest: 3 }]]),
+    places: new Map([["a.sql", { first: 0.5, last: 3 }]]),
   });
   expect(since(fresh, {}, { ...past, versions: twice })).toBeNull();
   // The newer version that ran before it can also be another file's, which
   // had it before this file or after.
   for (const other of [-1, 9]) {
-    const introduced = new Map([
+    const places = new Map([
       ["a.sql", at(2)],
       ["b.sql", at(other)],
     ]);
@@ -469,7 +469,7 @@ test("calls a version new only when the log and Git show it", () => {
       ...past,
       versions: new Map([
         ...past.versions,
-        ["a", { files: ["a.sql", "b.sql"], introduced }],
+        ["a", { files: ["a.sql", "b.sql"], places }],
       ]),
     };
     expect(
@@ -579,6 +579,7 @@ test("says that the history is incomplete when every version is known", () => {
 it.live.each([
   ["accepts no settings", "max_execution_time 1  \nmax_threads 1  "],
   ["allows only no time limit", "max_execution_time 0  0\nmax_threads 1  "],
+  ["has settings that take too long to read", undefined],
 ])("reads one period after a client timeout if an account %s", ([, lines]) =>
   Effect.gen(function* () {
     const requests: string[] = [];
@@ -598,6 +599,7 @@ it.live.each([
               return response.end("Code: 164. DB::Exception: No. (READONLY)");
             }
             const settings = body.includes("FROM system.settings");
+            if (settings && lines === undefined) return;
             if (!settings) requests.push(body);
             if (!settings && requests.length === 1) return;
             response.end(

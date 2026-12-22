@@ -104,13 +104,13 @@ There is no comparison:
 
 When the whole comparison is missing, a note gives the reason, and the other numbers are still shown.
 
-**New version** shows when a changed file first ran in production. It appears only when the log shows that another version ran before, and your Git history shows that this version is the newer one. A rollback to an earlier version is not new. There is no date when the Git history is incomplete, such as in a shallow clone, or when the log can miss earlier runs.
+**New version** shows when a changed file first ran in production. It appears only when the log shows that another version ran before, and your Git history shows that this version is the newer one. A rollback to an earlier version is not new. There is no date when the Git history is incomplete, such as in a shallow clone, or when the log can miss earlier runs. There is also none when Git does not have the two versions in a clear order, for example after a revert.
 
 With several servers, all of this is about the one that answered. If its log is shorter than the others', you get no comparison from it, even if another server could give one. If your load balancer picks a different server next time, the numbers change too.
 
 ## How old versions are found
 
-The command searches the local Git repository for the versions in the log. It looks at all branches and follows renames. A path means one file, even if you deleted it and later wrote a different query there. It only names files that your project includes, with their versions from before they moved there. A rename on a branch that was never merged does not affect a file that you still have. It never downloads anything, and it runs no programs from your Git configuration.
+The command searches the local Git repository for the versions in the log. It looks at all branches and follows renames. A path means one file, even if you deleted it and later wrote a different query there. It only names files that your project includes, with their versions from before they moved there. On branches other than the one you have checked out, a name can mean several files. A version from there names every file that it can belong to. It never downloads anything, and it runs no programs from your Git configuration.
 
 Some versions can stay unknown. A note says so whenever the history is incomplete:
 
