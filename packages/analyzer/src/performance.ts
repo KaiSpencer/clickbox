@@ -7,6 +7,7 @@ import * as Schema from "effect/Schema";
 import type { Catalog } from "./catalog.ts";
 import { inspectQuery } from "./query.ts";
 import { cursorScope, parameterEnd, type Span } from "./scope.ts";
+import { settled } from "./settled.ts";
 
 export interface TableKey {
   sorting: string;
@@ -86,6 +87,18 @@ const outerJoin = (tokens: readonly EditorToken[]) =>
     return false;
   });
 
+// `x` in `arrayExists(x -> x = 1, tags)`. It may share a column's name.
+function lambdaNames(tokens: readonly EditorToken[]) {
+  const names = new Set<string>();
+  tokens.forEach((token, arrow) => {
+    if (token.text !== "->") return;
+    let i = arrow - 1;
+    if (tokens[i]?.text !== ")") names.add(tokens[i]?.text ?? "");
+    else while (i > 0 && tokens[--i]!.text !== "(") names.add(tokens[i]!.text);
+  });
+  return names;
+}
+
 // Tables with at least one column in a WHERE or PREWHERE, and where the first
 // such column is. Only names that the editor can resolve count.
 export const filteredTables = Effect.fn("Performance.filters")(function* (
@@ -96,6 +109,7 @@ export const filteredTables = Effect.fn("Performance.filters")(function* (
   const found = new Map<string, Span>();
   const seen = new Set<string>();
   if (outerJoin(tokens)) return found;
+  const bound = lambdaNames(tokens);
   // Numbers each WHERE and PREWHERE. Zero is any other clause.
   let filters = 0,
     filter = 0;
@@ -124,6 +138,7 @@ export const filteredTables = Effect.fn("Performance.filters")(function* (
     }
     const next = tokens[i + 1]?.text;
     if (!filter || next === "(" || next === ".") continue;
+    if (!qualified && bound.has(token.text)) continue;
     // The same name always resolves the same way within one clause.
     const key = [filter, qualified ? tokens[i - 2]?.text : "", token.text].join(
       " ",
@@ -159,7 +174,8 @@ function alternative(type: Definition): string {
     case "Map":
       return type.sample;
     case "String":
-      return "x";
+      // Long enough, and with a whole word, for a skip index to use it.
+      return "xxxx xxxx xxxx";
     case "UUID":
       return "00000000-0000-4000-8000-000000000001";
     case "Date":
@@ -177,8 +193,7 @@ export interface ProbeQuery {
   sql: string;
   params: Fields;
 }
-// Every combination of a default and an alternative for each parameter. One
-// parameter can switch off a filter that another one completes.
+// Every combination of a default and an alternative for each parameter.
 const maximumParameters = 5;
 function variants(text: string, params: Fields): ProbeQuery[] {
   let bound: Fields[] = [{}];
@@ -205,6 +220,14 @@ const read = Schema.Struct({
   ),
 });
 const isRead = Schema.is(read);
+const otherReads = new Set([
+  // Fetches the remaining columns for a read that is also in the plan.
+  "LazilyReadFromMergeTree",
+  "ReadFromMemoryStorage",
+  "ReadFromPreparedSource",
+  "ReadFromSystemNumbers",
+  "ReadNothing",
+]);
 
 // ClickHouse lists no indexes for a filter that it knows is false, such as
 // `IN []`. That is "empty".
@@ -212,8 +235,14 @@ export type KeyUse = "used" | "unused" | "empty" | "unknown";
 // Granule counts describe a placeholder row, so only the conditions matter.
 export function keyUse(plan: unknown): Map<string, KeyUse> {
   const tables = new Map<string, KeyUse>();
+  // Another kind of read, such as one from a projection, does not name its
+  // table, so it leaves every table in doubt.
+  let certain = true;
   function visit(value: unknown) {
     if (!value || typeof value !== "object") return;
+    const type = "Node Type" in value ? String(value["Node Type"]) : "";
+    if (/Read/.test(type) && !otherReads.has(type))
+      certain &&= isRead(value) && value.Description.includes(".");
     if (isRead(value)) {
       const table = value.Description.slice(value.Description.indexOf(".") + 1);
       const indexes = value.Indexes ?? [];
@@ -251,7 +280,7 @@ export function keyUse(plan: unknown): Map<string, KeyUse> {
     for (const child of Object.values(value)) visit(child);
   }
   visit(plan);
-  return tables;
+  return certain ? tables : new Map();
 }
 
 export interface PerformanceNote {
@@ -261,10 +290,26 @@ export interface PerformanceNote {
   span: Span;
 }
 
+// The statement, if its text alone allows a note. This needs no schema.
+export const performanceQuery = Effect.fn("Performance.query")(function* (
+  sql: string,
+) {
+  const tokens = yield* editorTokens(sql);
+  if (!tokens.some((t) => t.word && /^(?:PRE)?WHERE$/i.test(t.text))) return;
+  if ((yield* comments(sql)).some(ignored)) return;
+  const tree = yield* parseSql(sql);
+  const statement = yield* Effect.try(() => inspectQuery(sql, tree));
+  if (statement.kind !== "query") return;
+  // The caller picks the column, which can decide whether the key helps.
+  if (Object.values(statement.params).includes("Identifier")) return;
+  if (Object.keys(statement.params).length > maximumParameters) return;
+  return settled(tree) ? { sql, ...statement } : undefined;
+});
+
 // Report a filter only when ClickHouse says that no index helps it. Anything
 // the plan leaves open produces no note.
 export const performanceNotes = Effect.fn("Performance.notes")(function* <E, R>(
-  sql: string,
+  query: { sql: string; text: string; params: Fields },
   tables: Catalog,
   keys: Keys,
   explain: (
@@ -272,18 +317,11 @@ export const performanceNotes = Effect.fn("Performance.notes")(function* <E, R>(
   ) => Effect.Effect<readonly unknown[] | undefined, E, R>,
 ) {
   const notes: PerformanceNote[] = [];
-  if ((yield* comments(sql)).some(ignored)) return notes;
-  const filtered = [...(yield* filteredTables(sql, tables))].filter(
+  const filtered = [...(yield* filteredTables(query.sql, tables))].filter(
     ([table]) => keys.get(table)?.primary,
   );
   if (!filtered.length) return notes;
-  const tree = yield* parseSql(sql);
-  const statement = yield* Effect.try(() => inspectQuery(sql, tree));
-  if (statement.kind !== "query") return notes;
-  // The caller picks the column, which can decide whether the key helps.
-  if (Object.values(statement.params).includes("Identifier")) return notes;
-  if (Object.keys(statement.params).length > maximumParameters) return notes;
-  const plans = yield* explain(variants(statement.text, statement.params));
+  const plans = yield* explain(variants(query.text, query.params));
   if (!plans) return notes;
   const uses = plans.map(keyUse);
   for (const [table, span] of filtered) {

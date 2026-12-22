@@ -82,3 +82,24 @@ it.live("closing waits for a stopped process to end", () =>
     expect(() => process.kill(pid, 0)).toThrow("ESRCH");
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
+
+it.live("removes the files of a killed process", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const p =
+      yield* prober(`import { mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+const made = mkdtempSync(join(tmpdir(), "chdb-"));
+writeFileSync(join(made, "data"), "x");
+process.on("message", (m) => {
+  if ("id" in m) process.send({ id: m.id, plans: [tmpdir(), process.pid] });
+});`);
+    p.open("a");
+    const [directory, pid] = (yield* p.explain("a"))! as [string, number];
+    expect(yield* fs.exists(directory)).toBe(true);
+    process.kill(pid, "SIGSTOP");
+    yield* p.close;
+    expect(yield* fs.exists(directory)).toBe(false);
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);

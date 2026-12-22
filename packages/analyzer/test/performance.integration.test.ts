@@ -6,6 +6,7 @@ import { catalog } from "../src/catalog.ts";
 import {
   keyUse,
   performanceNotes,
+  performanceQuery,
   probeTables,
   tableKeys,
   type ProbeQuery,
@@ -42,9 +43,14 @@ it.live("reports filters that no index can help", () =>
       }
 
     const notes = (sql: string) =>
-      performanceNotes(sql, tables, keys, (queries: ProbeQuery[]) =>
-        Effect.promise(() => probe.explain("test", queries)),
-      ).pipe(
+      performanceQuery(sql).pipe(
+        Effect.flatMap((query) =>
+          query
+            ? performanceNotes(query, tables, keys, (queries: ProbeQuery[]) =>
+                Effect.promise(() => probe.explain("test", queries)),
+              )
+            : Effect.succeed([]),
+        ),
         Effect.map((found) =>
           found.map((n) => [
             n.table,
@@ -72,6 +78,84 @@ it.live("reports filters that no index can help", () =>
       [
         "SELECT name FROM logs WHERE amount IN {xs:Array(Float64)}",
         [["logs", "amount"]],
+      ],
+      [
+        "SELECT id FROM names WHERE name = coalesce({n:Nullable(String)}, name)",
+        [["names", "name"]],
+      ],
+      [
+        "SELECT id FROM names WHERE positionCaseInsensitive(name, {q:String}) > 0",
+        [["names", "name"]],
+      ],
+      [
+        "SELECT id FROM names WHERE name LIKE '%' || {q:String}",
+        [["names", "name"]],
+      ],
+      [
+        "SELECT amount, count() AS n FROM logs WHERE amount = {a:Float64} GROUP BY amount HAVING n > {min:UInt64}",
+        [["logs", "amount"]],
+      ],
+      // A lambda argument that shares its name with a column.
+      [
+        "SELECT amount FROM logs WHERE arrayExists(amount -> amount = 1, [1, 2])",
+        [],
+      ],
+      [
+        "SELECT amount FROM logs WHERE arrayExists((amount, y) -> amount = y, [1], [1])",
+        [],
+      ],
+      // Rows decide what a subquery returns, and here they are placeholders.
+      [
+        "SELECT id FROM names WHERE (SELECT count() FROM logs) = 1 OR name = 'x'",
+        [],
+      ],
+      [
+        "WITH (SELECT count() FROM logs) AS n SELECT id FROM names WHERE n = 1 OR name = 'x'",
+        [],
+      ],
+      ["SELECT id FROM names WHERE id IN (SELECT workspace_id FROM logs)", []],
+      [
+        "WITH c AS (SELECT 1 AS one) SELECT id FROM names WHERE 1 IN c OR name = 'x'",
+        [],
+      ],
+      // A value that no sample uses switches part of the filter off.
+      [
+        "SELECT name FROM logs WHERE {kind:String} != 'workspace' OR workspace_id = 1",
+        [],
+      ],
+      [
+        "SELECT name FROM logs WHERE {f:Map(String, String)}['id'] = '' OR workspace_id = 1",
+        [],
+      ],
+      ["SELECT id FROM names WHERE match(name, {re:String})", []],
+      [
+        "SELECT id FROM names WHERE name LIKE concat(substring({q:String}, 20), '%')",
+        [],
+      ],
+      [
+        "WITH {kind:String} AS kind SELECT id FROM names WHERE kind != 'name' OR name = 'x'",
+        [],
+      ],
+      [
+        "WITH 5 AS five, five + 1 AS six SELECT id FROM names WHERE six != {n:UInt8} OR name = 'x'",
+        [],
+      ],
+      [
+        "SELECT id FROM names WHERE arrayExists(x -> x = {n:UInt8}, [5]) OR name = 'x'",
+        [],
+      ],
+      [
+        "SELECT id FROM names WHERE coalesce({n:Nullable(String)}, name) != 'y' OR name = 'x'",
+        [],
+      ],
+      // Longer text can use these indexes, and an empty value cannot.
+      [
+        "SELECT id FROM searched WHERE body LIKE concat('%', {q:String}, '%')",
+        [],
+      ],
+      [
+        "SELECT id FROM searched WHERE title LIKE concat('%', {q:String}, '%')",
+        [],
       ],
       // No filter, or one that a different value switches on.
       ["SELECT name FROM logs", []],
@@ -121,6 +205,10 @@ it.live("reports filters that no index can help", () =>
       ],
       [
         "SELECT name FROM logs WHERE amount IN ({a:Float64}, {b:Float64}, {c:Float64}, {d:Float64}, {e:Float64}, {f:Float64})",
+        [],
+      ],
+      [
+        "SELECT a.id FROM projected a JOIN projected b ON a.id = b.id WHERE a.x = 1 AND b.x + 1 = 2",
         [],
       ],
       // Reads of one table that disagree.

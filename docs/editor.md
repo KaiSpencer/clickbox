@@ -114,7 +114,7 @@ This filter doesn't use the sorting key of events (workspace_id, name).
 
 Clickbox asks embedded ClickHouse to plan the query against private copies of your tables, each with one placeholder row. It never contacts your server or runs the query on your data. The note says nothing about how much data a query reads, and a full scan of a small table is often fine.
 
-A note appears only when no primary key, partition key, skip index or projection helps, for every combination of an empty or zero value and another value for each parameter. An optional filter such as `{name:Nullable(String)} IS NULL OR name = {name:Nullable(String)}` therefore gets no note when `name` is in the key.
+A note appears only when no primary key, partition key, skip index or projection helps, whichever values the parameters have. Clickbox plans the query with an empty or zero value and another value for each parameter. It gives no note when some other value could change the answer, so [optional filters](native-sql.md#optional-filters) such as `{name:Nullable(String)} IS NULL OR name = {name:Nullable(String)}` never get one.
 
 To silence the note, use its quick fix or add a comment to the query. Formatting skips files that contain comments.
 
@@ -128,6 +128,8 @@ There are no notes for
 - a schema read from `CLICKBOX_URL`
 - filters on views, and queries with a union or an outer join
 - queries with an `Identifier` parameter, or more than five parameters
+- queries with a subquery outside `FROM` and `WITH`, or `IN` with a table or CTE, because the result depends on your data
+- queries that use a parameter anywhere except in a comparison or search with a column, or in `LIMIT` and `OFFSET`. The one exception is `name = coalesce({name:Nullable(String)}, name)`, or the same with `ifNull`.
 - tables whose `CHECK` constraint rejects the placeholder row
 - filters that use only a later column of the key. Whether those are slow depends on your data.
 

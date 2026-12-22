@@ -7,6 +7,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as ManagedRuntime from "effect/ManagedRuntime";
 import * as Schema from "effect/Schema";
+import { rmSync } from "node:fs";
 import type { ProbeQuery, ProbeTable } from "./performance.ts";
 import type { ProbeRequest, ProbeResponse } from "./prober.ts";
 
@@ -73,13 +74,20 @@ const explain = Effect.fn("Probe.explain")(function* (
 });
 
 let runtime: ManagedRuntime.ManagedRuntime<AnalysisEngine, unknown> | undefined;
-// Disposal closes the session, which removes its temporary directory. The
-// parent disconnects to stop this process, and so does a parent that crashed.
+// The parent disconnects to stop this process, and so does a parent that
+// crashed. That one cannot remove the temporary directory it made.
+const directory = process.argv[2];
 let stopping = false;
 function stop(code = 0) {
   if (stopping) return;
   stopping = true;
-  void Promise.resolve(runtime?.dispose()).finally(() => process.exit(code));
+  void Promise.resolve(runtime?.dispose()).finally(() => {
+    try {
+      if (directory) rmSync(directory, { recursive: true, force: true });
+    } finally {
+      process.exit(code);
+    }
+  });
 }
 process.on("disconnect", () => stop());
 

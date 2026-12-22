@@ -1,4 +1,7 @@
 import { fork, type ChildProcess } from "node:child_process";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ProbeQuery, ProbeTable } from "./performance.ts";
 
@@ -50,9 +53,26 @@ export function createProber(
   ) {
     const started: Probe = { schema, waiting: new Map() };
     probe = started;
+    // A killed child cannot remove chDB's files, so they go in a directory
+    // that this process removes. The child does so if this process crashed.
+    let directory: string | undefined;
+    const clean = () => {
+      try {
+        if (directory) rmSync(directory, { recursive: true, force: true });
+      } catch {
+        // Files left in the temporary directory do no harm.
+      }
+    };
     try {
-      const child = fork(entry, [], {
+      directory = mkdtempSync(join(tmpdir(), "clickbox-notes-"));
+      const child = fork(entry, [directory], {
         execArgv: [],
+        env: {
+          ...process.env,
+          TMPDIR: directory,
+          TEMP: directory,
+          TMP: directory,
+        },
         // The language server speaks its protocol on stdout.
         stdio: ["ignore", "ignore", "ignore", "ipc"],
       });
@@ -63,7 +83,7 @@ export function createProber(
         child.once("error", () => {
           if (child.pid === undefined) resolve();
         });
-      });
+      }).then(clean);
       running.add(ended);
       void ended.then(() => running.delete(ended));
       child.on("error", () => stop(started));
@@ -74,6 +94,7 @@ export function createProber(
       });
       child.send({ tables, joinUseNulls } satisfies ProbeRequest);
     } catch {
+      if (!started.child) clean();
       stop(started);
     }
     return started;

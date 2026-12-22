@@ -21,6 +21,7 @@ import { InvalidQuery, prepareDiagnostic } from "@clickbox/analyzer";
 import { catalog } from "@clickbox/analyzer/catalog";
 import {
   performanceNotes,
+  performanceQuery,
   probeTables,
   tableKeys,
   type Keys,
@@ -345,15 +346,18 @@ export function start() {
   ) {
     const cached = keys.get(snapshot);
     if (cached) return cached;
-    const found = yield* database.withPermit(
+    return yield* database.withPermit(
       Effect.gen(function* () {
+        // Another request may have read them while this one waited.
+        const ready = keys.get(snapshot);
+        if (ready) return ready;
         if (snapshots.get(project.config) !== snapshot) return;
         const context = yield* engine(project.config, project.directory);
-        return yield* tableKeys.pipe(Effect.provideContext(context));
+        const read = yield* tableKeys.pipe(Effect.provideContext(context));
+        keys.set(snapshot, read);
+        return read;
       }),
     );
-    if (found) keys.set(snapshot, found);
-    return found;
   });
   const notesFor = Effect.fn("LSP.performance")(function* (
     doc: TextDocument,
@@ -364,12 +368,14 @@ export function start() {
     const projects = yield* Projects;
     const schema = projects.schemaIdentity(project.config);
     if (!schema) return [];
+    const query = yield* performanceQuery(doc.getText());
+    if (!query) return [];
     const snapshot = yield* snapshotFor(doc.uri);
     if (!snapshot || !current()) return [];
     const tableKeys = yield* keysFor(project, snapshot);
     if (!tableKeys) return [];
     const notes = yield* performanceNotes(
-      doc.getText(),
+      query,
       snapshot.tables,
       tableKeys,
       (queries) =>
