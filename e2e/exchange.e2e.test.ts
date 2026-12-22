@@ -359,8 +359,7 @@ serverTests("EXCHANGE TABLES", (it) => {
       const p = yield* project();
       yield* p.addMigration(
         "swap",
-        "ALTER TABLE events ADD COLUMN x UInt8;\nALTER TABLE events_new ADD COLUMN x UInt8;\n" +
-          swap,
+        "ALTER TABLE events ADD COLUMN x UInt8;\n" + swap,
       );
       let release = () => {};
       const gate = new Promise<void>((done) => (release = done));
@@ -451,6 +450,14 @@ serverTests("EXCHANGE TABLES", (it) => {
         "CREATE VIEW reader AS SELECT id FROM events WHERE id = 1 SETTINGS force_primary_key = 1",
       );
       yield* index.exec(["migrate", "plan"], /reader depends on the keys/);
+      // The setting also reaches the table through another view.
+      yield* index.command("DROP VIEW reader");
+      yield* index.command("CREATE VIEW inner_v AS SELECT id FROM events");
+      yield* index.exec(["migrate", "plan"]);
+      yield* index.command(
+        "CREATE VIEW outer_v AS SELECT id FROM inner_v WHERE id = 1 SETTINGS force_primary_key = 1",
+      );
+      yield* index.exec(["migrate", "plan"], /outer_v depends on the keys/);
     }),
   );
 

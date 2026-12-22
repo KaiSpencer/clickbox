@@ -127,6 +127,11 @@ it.live.each<readonly [string, readonly string[], string]>([
     "the same constraints",
   ],
   [
+    "a Memory table",
+    [old, "CREATE TABLE events_new (id UInt32) ENGINE=Memory", swap],
+    "events_new uses Memory",
+  ],
+  [
     "a table that a refresh replaces",
     [
       old,
@@ -146,6 +151,11 @@ it.live.each<readonly [string, readonly string[], string]>([
 it.live.each<readonly [string, string, string]>([
   ["type", "n UInt32", "n UInt8"],
   ["default", "n UInt32 DEFAULT 1", "n UInt32 DEFAULT 2"],
+  [
+    "large default",
+    "n UInt64 DEFAULT 9007199254740992",
+    "n UInt64 DEFAULT 9007199254740993",
+  ],
   ["expression", "n UInt32 MATERIALIZED 1", "n UInt32 MATERIALIZED 2"],
 ])("a view does not get another %s without notice", ([, a, b]) =>
   Effect.gen(function* () {

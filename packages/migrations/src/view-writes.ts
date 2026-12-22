@@ -217,7 +217,10 @@ export const checkExchange = Effect.fn("Schema.checkExchange")(function* <
     const [a, b] = yield* Effect.forEach(swapped, (name) => {
       const table = live.find((t) => t.name === name);
       return Effect.map(parseSql(table?.sql ?? ""), (ast) => ({
-        columns: JSON.stringify([table?.columns, columnShape(ast)]),
+        columns: JSON.stringify([
+          table?.columns,
+          columnShape(ast, table?.sql ?? ""),
+        ]),
         storage: storageShape(ast, true),
       }));
     });

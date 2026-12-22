@@ -831,9 +831,17 @@ const validate = Effect.fn("Migration.validate")(function* (
       if (step.kind === "exchangeTables") {
         if (!localName(step.to)) return "Expected a local table name.";
         if (step.target === step.to) return "Name two different tables.";
-        for (const name of [step.target, step.to])
-          if (!tables.has(name))
-            return "No table " + name + " exists at this point.";
+        for (const name of [step.target, step.to]) {
+          const table = tables.get(name);
+          if (!table) return "No table " + name + " exists at this point.";
+          // Recovery can need a restart, which empties a Memory table.
+          if (table.engine === "Memory")
+            return (
+              "EXCHANGE TABLES needs two MergeTree tables. " +
+              name +
+              " uses Memory."
+            );
+        }
         exchange(tables, step.target, step.to);
         return true;
       }

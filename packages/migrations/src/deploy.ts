@@ -593,6 +593,7 @@ export const liveDependencies = Effect.fn("Migration.dependencies")(function* (
     ),
   );
   const wide = [...unmanaged];
+  const proxies: typeof unmanaged = [];
   for (const row of readers) {
     const ast = yield* Effect.option(parseSql(row.sql));
     const name = row.db + "." + row.name;
@@ -609,7 +610,8 @@ export const liveDependencies = Effect.fn("Migration.dependencies")(function* (
               path,
               "Cannot inspect " + name + ", which may read " + table + ".",
             );
-    }
+    } else if (ast._tag === "Some")
+      proxies.push({ name, home: row.db, ast: ast.value });
     for (const [target, path] of targets)
       if (
         ast._tag === "Some"
@@ -628,6 +630,25 @@ export const liveDependencies = Effect.fn("Migration.dependencies")(function* (
         );
   }
   const database = (views[0] ?? readers[0])?.local;
+  // The table, and every object that reads it directly or through another one.
+  const readersOf = (table: string) => {
+    const found = new Set<(typeof wide)[number]>();
+    const names: [string, string][] = [[database!, table]];
+    for (const [db, name] of names)
+      for (const object of [...wide, ...proxies])
+        if (!found.has(object) && reads(object.ast, object.home, db, name)) {
+          found.add(object);
+          names.push([object.home, object.name.slice(object.home.length + 1)]);
+        }
+    return found;
+  };
+  const forcing = wide.some((view) => forcesIndex(view.ast));
+  const reached = new Map(
+    [...swapped.keys()].map((table) => [
+      table,
+      forcing && database ? readersOf(table) : undefined,
+    ]),
+  );
   for (const view of wide) {
     if (!database) break;
     for (const [table, path] of swapped)
@@ -637,7 +658,7 @@ export const liveDependencies = Effect.fn("Migration.dependencies")(function* (
             /^mergeTree/i.test(f.name) &&
             functionReads(f, view.home, database, table),
         ) ||
-        (forcesIndex(view.ast) && reads(view.ast, view.home, database, table))
+        (forcesIndex(view.ast) && reached.get(table)?.has(view))
       )
         return yield* fault(
           path,
@@ -950,7 +971,7 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
         return Effect.map(parseSql(table?.sql ?? ""), (ast) =>
           JSON.stringify([
             table?.columns,
-            columnShape(ast),
+            columnShape(ast, table?.sql ?? ""),
             storageShape(ast, false),
           ]),
         );

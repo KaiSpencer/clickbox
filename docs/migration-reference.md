@@ -111,7 +111,7 @@ After this, `events` is the rebuilt table and `events_old` holds the original ro
 
 **Approval.** The swap always needs `--confirm`. The approval covers both tables, and the statement does not run if either was replaced after the plan.
 
-**What Clickbox checks.** Your migrations must have created or adopted both tables. If a managed view reads or writes either one, both need the same columns with the same types and defaults, in the same order, and the same constraints. The sorting key, partition key and engine can differ, unless the view's query uses `FINAL`, `SAMPLE`, a virtual column such as `_partition_id`, or a function such as `mergeTreeIndex()`. Otherwise drop the view first and create it again after the swap, while writes are paused. A table that a view with `REFRESH` replaces cannot be swapped.
+**What Clickbox checks.** Your migrations must have created or adopted both tables, and neither can use the `Memory` engine. If a managed view reads or writes either one, both need the same columns with the same types and defaults, in the same order, and the same constraints. The sorting key, partition key and engine can differ, unless the view's query uses `FINAL`, `SAMPLE`, a virtual column such as `_partition_id`, or a function such as `mergeTreeIndex()`. Otherwise drop the view first and create it again after the swap, while writes are paused. A table that a view with `REFRESH` replaces cannot be swapped.
 
 **Backfills.** A migration can [wait for a backfill](backfills.md) that fills the new table and then swap it. A later migration cannot wait for the same job, because its tables are no longer the ones it copied between.
 
