@@ -8,6 +8,7 @@ interface Node {
   alias?: unknown;
   arguments?: { children?: unknown[] };
   with?: { children?: unknown[] };
+  list_of_selects?: { children?: unknown[] };
 }
 const isNode = (value: unknown): value is Node =>
   typeof value === "object" && value !== null;
@@ -132,6 +133,12 @@ export function settled(tree: unknown): boolean {
       )
         valid = false;
       const name = String(value.name);
+      // The editor cannot resolve columns in these.
+      if (
+        value.type === "SelectIntersectExceptQuery" ||
+        (value.list_of_selects?.children?.length ?? 1) > 1
+      )
+        valid = false;
       if (value.type === "TableIdentifier") sources.set(name, reads(name) + 1);
       const before = new Map(sources);
       if (value.type === "WithElement") {

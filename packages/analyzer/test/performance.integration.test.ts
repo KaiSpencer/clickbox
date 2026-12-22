@@ -14,6 +14,19 @@ import {
 import { createProber } from "../src/prober.ts";
 import { ddl, plans } from "./key-cases.ts";
 
+it.effect("rejects statements that need no schema to judge", () =>
+  Effect.gen(function* () {
+    for (const sql of [
+      "SELECT id FROM names",
+      "SELECT id FROM names WHERE id = 1 UNION ALL SELECT id FROM names WHERE id = 2",
+      "SELECT id FROM names WHERE id = 1 INTERSECT SELECT id FROM names",
+      "SELECT a.id FROM names a LEFT JOIN names b ON a.id = b.id WHERE b.id = 0",
+      "SELECT id FROM names WHERE id IN (SELECT 1)",
+    ])
+      expect(yield* performanceQuery(sql), sql).toBeUndefined();
+  }),
+);
+
 const schema = (statements: readonly string[]) =>
   Layer.effect(AnalysisEngine)(
     Effect.gen(function* () {

@@ -300,6 +300,15 @@ for (const name of Object.getOwnPropertyNames(Session.prototype).filter((n) => n
     yield* lsp.edit(warned + " ");
     yield* until(lsp.reports, (r) => r.length === 1);
     yield* Effect.sleep("300 millis");
+    // Nor does a hover, which would show the key.
+    const hover = yield* lsp.request<{ contents: { value: string } }>(
+      "textDocument/hover",
+      {
+        textDocument: lsp.textDocument,
+        position: { line: 0, character: warned.indexOf("logs") + 1 },
+      },
+    );
+    expect(hover.contents.value).toContain("logs");
     expect(yield* reads).toHaveLength(1);
     yield* lsp.stop;
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),

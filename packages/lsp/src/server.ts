@@ -360,12 +360,15 @@ export function start() {
     if (snapshots.get(project.config) !== snapshot) return;
     const context = yield* engine(project.config, project.directory);
     const schema = (yield* Projects).schemaIdentity(project.config);
-    if (!schema) return;
+    if (!schema || unreadable.has(schema)) return;
     const read = yield* Effect.all({
       schema: Effect.succeed(schema),
       keys: tableKeys,
       probe: probeTables,
-    }).pipe(Effect.provideContext(context));
+    }).pipe(
+      Effect.provideContext(context),
+      Effect.tapError(() => Effect.sync(() => unreadable.add(schema))),
+    );
     details.set(snapshot, read);
     return read;
   });

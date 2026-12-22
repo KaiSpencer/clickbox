@@ -33,6 +33,7 @@ export function createProber(
     waiting: Map<number, (plans?: unknown[]) => void>;
   };
   let probe: Probe | undefined;
+  const failed = new Set<string>();
   const running = new Set<Promise<void>>();
   let next = 0;
   function stop(target: Probe) {
@@ -45,6 +46,11 @@ export function createProber(
     // chDB blocks the child while it works, so it may not notice.
     const timer = setTimeout(() => child.kill("SIGKILL"), 1000);
     child.once("exit", () => clearTimeout(timer));
+  }
+  function fail(target: Probe) {
+    // Without a child, it was stopped on purpose or has failed already.
+    if (target.child) failed.add(target.schema);
+    stop(target);
   }
   function start(
     schema: string,
@@ -86,8 +92,8 @@ export function createProber(
       }).then(clean);
       running.add(ended);
       void ended.then(() => running.delete(ended));
-      child.on("error", () => stop(started));
-      child.on("exit", () => stop(started));
+      child.on("error", () => fail(started));
+      child.on("exit", () => fail(started));
       child.on("message", ({ id, plans }: ProbeResponse) => {
         started.waiting.get(id)?.(plans);
         started.waiting.delete(id);
@@ -95,14 +101,14 @@ export function createProber(
       child.send({ tables, joinUseNulls } satisfies ProbeRequest);
     } catch {
       if (!started.child) clean();
+      failed.add(schema);
       stop(started);
     }
     return started;
   }
   return {
-    has: (schema: string) => probe?.schema === schema,
     open(schema: string, tables: readonly ProbeTable[], joinUseNulls: boolean) {
-      if (probe?.schema === schema) return;
+      if (probe?.schema === schema || failed.has(schema)) return;
       if (probe) stop(probe);
       start(schema, tables, joinUseNulls);
     },
@@ -113,13 +119,13 @@ export function createProber(
         return Promise.resolve(undefined);
       const id = ++next;
       return new Promise<unknown[] | undefined>((resolve) => {
-        const timer = setTimeout(() => stop(target), timeout);
+        const timer = setTimeout(() => fail(target), timeout);
         target.waiting.set(id, (plans) => {
           clearTimeout(timer);
           resolve(plans);
         });
         child.send({ id, queries } satisfies ProbeRequest, (error) => {
-          if (error) stop(target);
+          if (error) fail(target);
         });
       });
     },

@@ -62,6 +62,29 @@ it.live("does not retry a schema whose process failed", () =>
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
+it.live("remembers a failed schema after another one", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const directory = yield* fs.makeTempDirectoryScoped();
+    const log = join(directory, "starts");
+    // Only the second process works.
+    const p =
+      yield* prober(`import { appendFileSync, readFileSync } from "node:fs";
+appendFileSync(${JSON.stringify(log)}, "x");
+const starts = readFileSync(${JSON.stringify(log)}, "utf8").length;
+if (starts !== 2) process.exit(1);
+${echo}`);
+    p.open("a");
+    expect(yield* p.explain("a")).toBeUndefined();
+    p.open("b");
+    expect(yield* p.explain("b")).toBeDefined();
+    p.open("a");
+    expect(yield* p.explain("a")).toBeUndefined();
+    expect(yield* p.explain("b")).toBeDefined();
+    expect(yield* fs.readFileString(log)).toBe("xx");
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
 it.live("gives up on a process that does not answer", () =>
   Effect.gen(function* () {
     const p = yield* prober(`process.on("message", () => {})`, 50);
