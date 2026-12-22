@@ -1,0 +1,85 @@
+import { Effect } from "effect";
+import { expect } from "@effect/vitest";
+import { views } from "../packages/migrations/test/statements/index.ts";
+import { emptyProject, serverTests } from "./server.ts";
+
+serverTests("View expressions", (it) => {
+  it.effect("real materialized views apply without drift", () =>
+    Effect.gen(function* () {
+      yield* Effect.forEach(
+        yield* views,
+        ({ file, sql }) =>
+          Effect.gen(function* () {
+            const project = yield* emptyProject;
+            yield* project.addMigration(
+              "views",
+              // The fixture ends the last statement itself.
+              sql.join("\n").replace(/;\s*$/, ""),
+            );
+            yield* project.exec(["migrate", "apply"]);
+            const { changes } = yield* project.exec(["schema", "diff"]);
+            expect({ file, changes }).toEqual({ file, changes: [] });
+          }),
+        { concurrency: 3 },
+      );
+    }),
+  );
+
+  it.effect("tables that a view joins cannot lose a column it reads", () =>
+    Effect.gen(function* () {
+      const project = yield* emptyProject;
+      yield* project.addMigration(
+        "initial",
+        [
+          "CREATE TABLE events (id UInt32, user UInt32) ENGINE = MergeTree ORDER BY id",
+          "CREATE TABLE users (id UInt32, country String, note String) ENGINE = MergeTree ORDER BY id",
+          "CREATE TABLE totals (country String, n UInt64) ENGINE = SummingMergeTree ORDER BY country",
+          "CREATE MATERIALIZED VIEW IF NOT EXISTS totals_mv TO totals AS WITH known AS (SELECT id, country FROM users WHERE country != '') SELECT k.country AS country, count() AS n FROM events AS e INNER JOIN known AS k ON k.id = e.user GROUP BY country",
+        ].join(";\n"),
+      );
+      yield* project.exec(["migrate", "apply"]);
+      yield* project.command("INSERT INTO users VALUES (1, 'NZ', '')");
+      yield* project.command("INSERT INTO events VALUES (1, 1), (2, 1)");
+      yield* project.addMigration("note", "ALTER TABLE users DROP COLUMN note");
+      const planned = yield* project.exec(["migrate", "plan"]);
+      yield* project.exec([
+        "migrate",
+        "apply",
+        "--confirm",
+        planned.confirmation,
+      ]);
+      yield* project.command("INSERT INTO events VALUES (3, 1)");
+      expect(
+        yield* project.rows(
+          "SELECT country, toUInt32(sum(n)) AS n FROM totals GROUP BY country",
+        ),
+      ).toEqual([{ country: "NZ", n: 3 }]);
+      // ClickHouse would accept this and then refuse every insert into events.
+      yield* project.addMigration(
+        "rename",
+        "ALTER TABLE users RENAME COLUMN country TO region",
+      );
+      yield* project.exec(["migrate", "plan"], /totals_mv/);
+    }),
+  );
+
+  it.effect("IF NOT EXISTS does not adopt a view that is already there", () =>
+    Effect.gen(function* () {
+      const project = yield* emptyProject;
+      yield* project.addMigration(
+        "initial",
+        "CREATE TABLE a (id UInt32) ENGINE = MergeTree ORDER BY id;\nCREATE TABLE b (id UInt32) ENGINE = MergeTree ORDER BY id",
+      );
+      yield* project.exec(["migrate", "apply"]);
+      yield* project.command(
+        "CREATE MATERIALIZED VIEW v TO b AS SELECT id FROM a WHERE id > 100",
+      );
+      yield* project.addMigration(
+        "view",
+        "CREATE MATERIALIZED VIEW IF NOT EXISTS v TO b AS SELECT id FROM a",
+      );
+      yield* project.exec(["migrate", "apply"], /\bv\b/);
+      yield* project.command("DROP VIEW v SYNC");
+    }),
+  );
+});

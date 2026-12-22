@@ -9,7 +9,7 @@ Hand-written and generated migrations follow the same admission rules. Both the 
 - **New tables.** `CREATE TABLE` with a column list, on `MergeTree`, `ReplacingMergeTree`, `SummingMergeTree`, `AggregatingMergeTree`, `CollapsingMergeTree`, `VersionedCollapsingMergeTree` or `Memory`. See [table clauses](#table-clauses).
 - **Changes to existing tables.** Column additions, drops and renames, literal defaults and integer widening. A literal default can also replace a default that is an expression, or the default can be removed. An added column can have a type and a literal default: a quoted string for `String`, or an in-range decimal integer for the signed and unsigned 8, 16, 32 and 64-bit types. Clickbox cannot yet change codecs, comments, TTLs, indexes, projections, constraints, settings or computed columns after the table exists. `migrate generate` names the clause it cannot change.
 - **Integer widening.** Same signedness only, on ordinary non-key MergeTree columns. Keep the default unchanged while widening and change it separately. Use a replacement column and a verified backfill for other conversions.
-- **Views.** Incremental materialized views with a single source and an explicit `TO` destination. Adoption keeps `DEFINER` and `SQL SECURITY` exactly as rendered. Review the saved identity and its privileges on each target. Deployment checks named accounts in `system.users` before sending DDL. A hand-written `CURRENT_USER` binds to the deploying account.
+- **Views.** Incremental materialized views with an explicit `TO` destination. See [view queries](#view-queries). Adoption keeps `DEFINER` and `SQL SECURITY` exactly as rendered. Review the saved identity and its privileges on each target. Deployment checks named accounts in `system.users` before sending DDL. A hand-written `CURRENT_USER` binds to the deploying account.
 - **Data.** `INSERT … VALUES` with literal rows, for seed data.
 - **Replication.** Offline replay adapts supported `ReplicatedMergeTree` and `ReplicatedReplacingMergeTree` definitions for chDB, which tests the logical SQL only. Deployment rejects replicated engines and distributed DDL. [ClickHouse Cloud](#clickhouse-cloud) is supported because it manages replication for you.
 
@@ -40,9 +40,25 @@ A TTL deletes rows. Creating a table with one needs no approval, because the tab
 
 ClickHouse refuses to drop a column that another clause uses, or to rename one that a projection uses. `SELECT *` in a projection uses every column for this purpose. Clickbox reports this offline and names the clause, for example `Column events.total is used by INDEX totals`. `MODIFY COLUMN` is not supported on computed or `EPHEMERAL` columns.
 
+### View queries
+
+The query of a materialized view can use expressions, aggregate and window functions, `WITH`, subqueries, joins and `ARRAY JOIN`. The first table in its outermost `FROM`, or in the subquery or `WITH` query it reads there, is the source: ClickHouse runs the view when rows are inserted into that table. The other tables are only read.
+
+Clickbox refuses:
+
+- `REFRESH`, `POPULATE`, and views without a `TO` table
+- `UNION` as the outermost query, and `SETTINGS` or `COLUMNS(…)` anywhere in the query
+- table functions, and the functions that a table definition may not use
+- database qualifiers: name tables in the target database without one
+- a view that reads from another materialized view, or writes into one: name the table that view writes into
+
+`IF NOT EXISTS` is accepted on tables and views. ClickHouse would keep an existing view with a different query, so Clickbox refuses the statement if your migrations already created that name, or if an unmanaged object on the server has it.
+
+Clickbox follows every table and column that the query uses, through joins, subqueries and `WITH`. ClickHouse lets you rename a column that a view reads, and then refuses every insert into the source table. It also lets you drop a joined table or the `TO` table. Clickbox refuses these changes offline and names the view.
+
 ### Older servers
 
-The offline check runs a newer ClickHouse than your server may have. `migrate plan` warns if the server does not know a setting in a new table. On servers before 26.8 it also warns if a column has its `COMMENT` after its `CODEC`. Other new syntax can still be rejected when you apply. A rejected `CREATE` changes nothing: correct the migration and apply it again.
+The offline check runs a newer ClickHouse than your server may have. `migrate plan` warns if the server does not know a setting in a new table. On servers before 26.8 it also warns if a column has its `COMMENT` after its `CODEC`, or a view has its `COMMENT` after its query. Other new syntax can still be rejected when you apply. A rejected `CREATE` changes nothing: correct the migration and apply it again.
 
 The offline check can also be stricter than an older server. Since 26.8, ClickHouse refuses an `AggregatingMergeTree` table that has an aggregate column and also a column that is neither an aggregate nor in the sorting key. The setting that allows it, `allow_dimensions_outside_sorting_key`, does not exist in 26.3, so Clickbox cannot create or adopt such a table there.
 

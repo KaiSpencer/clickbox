@@ -315,6 +315,7 @@ export const viewParts = Effect.fn("Definition.viewParts")(function* (
   return {
     destination: tokens[5]!.text,
     columns,
+    commentAfterQuery: comment,
     // Everything except the column list.
     rest: words(
       withoutParentheses([...tokens.slice(0, 6), ...tokens.slice(end)]),
