@@ -29,6 +29,9 @@ it.effect("refuses a disabled function that is called by name", () =>
         `SELECT arrayMap(x -> arrayMap(${fn}, x), xs) FROM t`,
         `SELECT arraySum(${fn}, xs) FROM t`,
         `SELECT arrayPartialSort(${fn}, 1, xs) FROM t`,
+        `SELECT arrayPartialSort(${fn}, untuple((1, xs))) FROM t`,
+        `WITH untuple((1, xs)) AS u SELECT arrayPartialSort(${fn}, u) FROM t`,
+        `SELECT arrayTopK(${fn}, *) FROM t`,
         `SELECT mapApply(${fn}, m) FROM t`,
         `SELECT id FROM t WHERE arrayExists(${fn}, xs)`,
         `WITH c AS (SELECT * APPLY(${fn}) FROM t) SELECT * FROM c`,
@@ -41,13 +44,17 @@ it.effect("refuses a disabled function that is called by name", () =>
 
 it.effect("refuses a parameter that would name a function", () =>
   Effect.gen(function* () {
-    expect(
-      yield* inspect("SELECT arrayMap({f:Identifier}, xs) FROM t"),
-    ).toThrow("Only column identifiers can be bound dynamically");
+    for (const sql of [
+      "SELECT arrayMap({f:Identifier}, xs) FROM t",
+      "SELECT arrayPartialSort({f:Identifier}, untuple((1, xs))) FROM t",
+    ])
+      expect(yield* inspect(sql), sql).toThrow(
+        "Only column identifiers can be bound dynamically",
+      );
     for (const sql of [
       "SELECT arrayMap(x -> x, {c:Identifier}) FROM t",
       "SELECT arraySum({c:Identifier}) FROM t",
-      "SELECT arrayPartialSort({c:Identifier}, xs) FROM t",
+      "SELECT arrayPartialSort(1, {c:Identifier}) FROM t",
     ])
       expect(yield* inspect(sql), sql).not.toThrow();
   }),
@@ -66,7 +73,7 @@ it.effect("allows other functions, and columns that share a name", () =>
       "SELECT COLUMNS(sleep, url) APPLY(max) FROM t",
       "SELECT arrayMap(x -> x, url), arrayMap(toString, file) FROM t",
       "SELECT arraySum(url), arraySort(my_udf), arrayExists(file) FROM t",
-      "SELECT arrayPartialSort(sleep, xs), arrayTopK(my_udf, xs) FROM t",
+      "SELECT arrayPartialSort(1, file), arrayTopK(2, my_udf) FROM t",
       "SELECT has(url, 'a'), arrayConcat(url, file) FROM t",
     ])
       expect(yield* inspect(sql), sql).not.toThrow();

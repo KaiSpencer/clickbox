@@ -21,7 +21,7 @@ QUALIFY row_number() OVER (ORDER BY max(created_at) DESC) <= 10
 
 Joins, windows, CTEs, unions and parametric aggregates are all described by the engine. Writes are deliberately narrower. See [inserts](inserts.md) for the two supported forms.
 
-Clickbox rejects user-defined functions and selected sensitive built-ins, whether called directly or by name, as in `* APPLY(sleep)` and `arrayMap(sleep, xs)`. It also rejects dynamic table names and external table functions. Local generators such as `numbers` are allowed.
+Clickbox rejects user-defined functions and selected sensitive built-ins, whether called directly or by name, as in `* APPLY(sleep)` and `arrayMap(sleep, xs)`. A column can share a name with one of these functions, but not as the first of several arguments to a function like `arrayMap`. It also rejects dynamic table names and external table functions. Local generators such as `numbers` are allowed.
 
 ## Optional filters
 
