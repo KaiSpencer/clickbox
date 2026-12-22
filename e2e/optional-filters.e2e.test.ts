@@ -24,21 +24,38 @@ const missing = documented("### Filter for missing values");
 const imported = (sql: string, params: Fields) =>
   query({ compiled: compileBindings(sql, params) }, params);
 
+type Index = {
+  Type: string;
+  Name?: string;
+  Keys?: string[];
+  "Initial Granules": number;
+  "Selected Granules": number;
+};
 const setup = Effect.gen(function* () {
   const target = yield* database;
   yield* target.seed([
-    // The skipping index on id is the only way to skip rows by id.
-    `CREATE TABLE events (
-      workspace_id UInt64, name LowCardinality(String), created_at DateTime('UTC'),
-      id UInt64, country Nullable(String),
-      INDEX by_id id TYPE minmax GRANULARITY 1
-    ) ENGINE = MergeTree PARTITION BY toYYYYMM(created_at)
-    ORDER BY (workspace_id, name, created_at) SETTINGS index_granularity = 64`,
-    `INSERT INTO events SELECT number % 4, 'n' || toString(intDiv(number, 4) % 10),
-      toDateTime('2026-01-01 00:00:00', 'UTC') + number * 600, number,
-      if(number % 3 = 0, NULL, 'GB')
+    // Only the skipping index can skip rows by action.
+    `CREATE TABLE activity (
+      workspace_id UInt64, user_id UInt64, occurred_at DateTime('UTC'),
+      action LowCardinality(String),
+      INDEX by_action action TYPE set(100) GRANULARITY 1
+    ) ENGINE = MergeTree PARTITION BY toYYYYMM(occurred_at)
+    ORDER BY (workspace_id, user_id, occurred_at)
+    SETTINGS index_granularity = 64`,
+    `INSERT INTO activity SELECT number % 4, intDiv(number, 4) % 10,
+      toDateTime('2026-01-01 00:00:00', 'UTC') + number * 600,
+      'a' || toString(intDiv(number, 2000))
     FROM numbers(20000)`,
-    "OPTIMIZE TABLE events FINAL",
+    "OPTIMIZE TABLE activity FINAL",
+    `CREATE TABLE tags (
+      workspace_id UInt64, tag LowCardinality(String), id UInt64
+    ) ENGINE = MergeTree ORDER BY (workspace_id, tag, id)
+    SETTINGS index_granularity = 64`,
+    `INSERT INTO tags SELECT number % 4, 't' || toString(intDiv(number, 2000)),
+      number FROM numbers(20000)`,
+    `CREATE TABLE events (workspace_id UInt64, id UInt64, country Nullable(String))
+    ENGINE = MergeTree ORDER BY (workspace_id, id)`,
+    "INSERT INTO events VALUES (3, 1, NULL), (3, 2, 'GB'), (3, 3, 'FR'), (3, 4, NULL), (4, 5, NULL)",
   ]);
   const describe = (sql: string) =>
     Effect.flatMap(Database, (db) =>
@@ -55,7 +72,7 @@ const setup = Effect.gen(function* () {
     Effect.promise(async () => {
       const explain = imported("EXPLAIN json = 1, indexes = 1 " + sql, params);
       const rows = await explain.run(target.client, values);
-      const found: Record<string, unknown>[] = [];
+      const found: Index[] = [];
       JSON.parse(rows.map((r) => r.explain).join("\n"), (key, value) => {
         if (key === "Indexes") found.push(...value);
         return key === "Search Algorithm" ? undefined : value;
@@ -66,21 +83,44 @@ const setup = Effect.gen(function* () {
   return { client: target.client, describe, indexes };
 });
 
-const none = { workspaceId: 3n, name: null, from: null, ids: [] };
-const fixed = "SELECT id, name, created_at FROM events WHERE workspace_id = 3";
-const cases: [string, Record<string, Value>, string][] = [
-  ["no filter", none, ""],
-  ["name", { ...none, name: "n7" }, " AND name = 'n7'"],
+// What ClickHouse skipped granules with: sorting key columns, skipping indexes
+// by name, and "month" for whole partitions.
+const skipping = (plan: readonly Index[]) =>
+  plan
+    .filter((i) => i["Selected Granules"] < i["Initial Granules"])
+    .flatMap((i) =>
+      i.Type === "Skip"
+        ? [i.Name]
+        : i.Type === "PrimaryKey"
+          ? i.Keys
+          : ["month"],
+    );
+
+const none = { workspaceId: 3n, userId: null, from: null, actions: [] };
+const fixed =
+  "SELECT user_id, occurred_at, action FROM activity WHERE workspace_id = 3";
+// The last item names what must skip granules, so the comparison cannot pass
+// because neither query uses an index.
+const cases: [string, Record<string, Value>, string, string[]][] = [
+  ["no filter", none, "", ["workspace_id"]],
+  ["userId", { ...none, userId: 7n }, " AND user_id = 7", ["user_id"]],
   [
     "from",
     { ...none, from: "2026-04-20T00:00:00Z" },
-    " AND created_at >= '2026-04-20 00:00:00'",
+    " AND occurred_at >= '2026-04-20 00:00:00'",
+    ["month", "occurred_at"],
   ],
-  ["ids", { ...none, ids: [63n, 3n] }, " AND id IN (63, 3)"],
+  [
+    "actions",
+    { ...none, actions: ["a2", "a3"] },
+    " AND action IN ('a2', 'a3')",
+    ["by_action"],
+  ],
   [
     "every filter",
-    { ...none, name: "n5", from: "2026-01-01T00:00:00Z", ids: [63n, 3n] },
-    " AND name = 'n5' AND created_at >= '2026-01-01 00:00:00' AND id IN (63, 3)",
+    { ...none, userId: 5n, from: "2026-02-01T00:00:00Z", actions: ["a3"] },
+    " AND user_id = 5 AND occurred_at >= '2026-02-01 00:00:00' AND action IN ('a3')",
+    ["month", "user_id", "occurred_at", "by_action"],
   ],
 ];
 
@@ -94,21 +134,20 @@ serverTests("Optional filters", (it) => {
         dynamic: undefined,
         params: {
           workspaceId: "UInt64",
-          name: "Nullable(String)",
+          userId: "Nullable(UInt64)",
           from: "Nullable(DateTime)",
-          ids: "Array(UInt64)",
+          actions: "Array(String)",
         },
         row: {
-          id: "UInt64",
-          name: "LowCardinality(String)",
-          created_at: "DateTime('UTC')",
+          user_id: "UInt64",
+          occurred_at: "DateTime('UTC')",
+          action: "LowCardinality(String)",
         },
       });
       const { params } = analysis;
       const optional = imported(filters, params);
-      const plans = new Set<string>();
-      for (const [label, values, where] of cases) {
-        const sql = fixed + where + " ORDER BY id";
+      for (const [label, values, where, used] of cases) {
+        const sql = fixed + where + " ORDER BY occurred_at DESC";
         const expected = yield* Effect.promise(() =>
           query(sql, {}).run(client, {}),
         );
@@ -119,30 +158,39 @@ serverTests("Optional filters", (it) => {
         ).toEqual(expected);
         const plan = yield* indexes(sql);
         expect(yield* indexes(filters, params, values), label).toEqual(plan);
-        plans.add(JSON.stringify(plan));
+        expect(skipping(plan), label).toEqual(expect.arrayContaining(used));
       }
-      // Each filter narrows the read in its own way.
-      expect(plans.size).toBe(cases.length);
     }),
   );
 
-  it.effect("lose the sorting key when wrapped in a function", () =>
+  // If ClickHouse learns to use the key here, relax the warning in the docs.
+  it.effect("lose the sorting key in the forms the docs warn about", () =>
     Effect.gen(function* () {
       const { indexes } = yield* setup;
-      const params = { name: "Nullable(String)" };
-      const unfiltered = yield* indexes(fixed);
-      expect(yield* indexes(fixed + " AND name = 'n7'")).not.toEqual(
-        unfiltered,
+      const base = "SELECT * FROM tags WHERE workspace_id = 3 AND ";
+      const id = "{id:Nullable(UInt64)}";
+      const tag = "{tag:Nullable(String)}";
+      const params = { id: "Nullable(UInt64)", tag: "Nullable(String)" };
+      const used = (filter: string, key: "id" | "tag") =>
+        indexes(
+          base + filter,
+          { [key]: params[key] },
+          {
+            [key]: key === "id" ? 7n : "t7",
+          },
+        ).pipe(Effect.map(skipping));
+      expect(yield* used(`(${id} IS NULL OR id = ${id})`, "id")).toContain(
+        "id",
       );
-      for (const filter of [
-        "name = coalesce({name:Nullable(String)}, name)",
-        "ifNull(name = {name:Nullable(String)}, 1)",
-        "if({name:Nullable(String)} IS NULL, 1, name = {name:Nullable(String)})",
-      ])
-        expect(
-          yield* indexes(fixed + " AND " + filter, params, { name: "n7" }),
-          filter,
-        ).toEqual(unfiltered);
+      expect(yield* used(`(${tag} IS NULL OR tag = ${tag})`, "tag")).toContain(
+        "tag",
+      );
+      for (const [filter, key] of [
+        [`id = coalesce(${id}, id)`, "id"],
+        [`ifNull(id = ${id}, 1)`, "id"],
+        [`if(${tag} IS NULL, 1, tag = ${tag})`, "tag"],
+      ] as const)
+        expect(yield* used(filter, key), filter).toEqual(["workspace_id"]);
     }),
   );
 
@@ -150,24 +198,25 @@ serverTests("Optional filters", (it) => {
     Effect.gen(function* () {
       const { client, describe } = yield* setup;
       const { params } = yield* describe(filters);
-      const { name: _, ...incomplete } = none;
+      const { userId: _, ...incomplete } = none;
       yield* Effect.promise(() =>
         expect(
           imported(filters, params).run(client, incomplete),
         ).rejects.toBeInstanceOf(InvalidParameter),
       );
       const flagged = yield* describe(missing);
-      const countries = (country: string | null, countryMissing: boolean) =>
+      const ids = (country: string | null, countryMissing: boolean) =>
         Effect.promise(async () => {
-          const rows = await imported(missing, flagged.params).run(client, {
-            country,
-            countryMissing,
-          });
-          return Map.groupBy(rows, (r) => r.country);
+          const values = { workspaceId: 3n, country, countryMissing };
+          const rows = await imported(missing, flagged.params).run(
+            client,
+            values,
+          );
+          return rows.map((r) => r.id);
         });
-      expect([...(yield* countries(null, false)).keys()]).toEqual([null, "GB"]);
-      expect([...(yield* countries("GB", false)).keys()]).toEqual(["GB"]);
-      expect([...(yield* countries(null, true)).keys()]).toEqual([null]);
+      expect(yield* ids(null, false)).toEqual([1n, 2n, 3n, 4n]);
+      expect(yield* ids("GB", false)).toEqual([2n]);
+      expect(yield* ids(null, true)).toEqual([1n, 4n]);
     }),
   );
 });

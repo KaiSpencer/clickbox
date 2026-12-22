@@ -25,31 +25,33 @@ Clickbox rejects direct calls to user-defined functions, selected sensitive buil
 
 ## Optional filters
 
-A list page or dashboard often has filters that a user can leave empty. Give each one a `Nullable` parameter and let the condition pass when the value is `null`. For a list of values, let an empty array pass.
+A list page or dashboard often has filters that a user can leave empty. Give each one a `Nullable` parameter and let the condition pass when the value is `null`. For a list of values, let an empty array pass. Save this one as `queries/list-activity.sql`.
 
 ```sql
-SELECT id, name, created_at
-FROM events
+SELECT user_id, occurred_at, action
+FROM activity
 WHERE workspace_id = {workspaceId:UInt64}
-  AND ({name:Nullable(String)} IS NULL OR name = {name:Nullable(String)})
-  AND ({from:Nullable(DateTime)} IS NULL OR created_at >= {from:Nullable(DateTime)})
-  AND (empty({ids:Array(UInt64)}) OR id IN {ids:Array(UInt64)})
-ORDER BY id
+  AND ({userId:Nullable(UInt64)} IS NULL OR user_id = {userId:Nullable(UInt64)})
+  AND ({from:Nullable(DateTime)} IS NULL OR occurred_at >= {from:Nullable(DateTime)})
+  AND (empty({actions:Array(String)}) OR action IN {actions:Array(String)})
+ORDER BY occurred_at DESC
 ```
 
 ```ts
-const rows = await listEvents.run(client, {
+import listActivity from "./queries/list-activity.sql";
+
+const rows = await listActivity.run(client, {
   workspaceId: 42n,
-  name: "failed",
+  userId: 7n,
   from: null, // no filter
-  ids: [], // no filter
+  actions: [], // no filter
 });
 ```
 
-ClickHouse puts the values in before it plans the query. A filter with a value selects the same data through the sorting key, partitions and skipping indexes as a fixed condition would. A filter without one is left out of the plan.
+ClickHouse puts the values in before it plans the query, so a filter with a value can use the sorting key, partitions and skipping indexes, as a fixed condition can. A filter without one is always true and excludes no rows.
 
 > [!WARNING]
-> Don't wrap the filter in `coalesce`, `ifNull` or `if`. ClickHouse can then no longer use the sorting key for that column and reads more rows. For example, avoid `name = coalesce({name:Nullable(String)}, name)`.
+> Don't write the filter with `coalesce`, `ifNull` or `if`. With `coalesce` or `ifNull`, ClickHouse can't use the sorting key for that column, and may read many more rows. `if` has the same problem on `LowCardinality` columns. For example, avoid `user_id = coalesce({userId:Nullable(UInt64)}, user_id)`.
 
 Pass every parameter, even when it is `null`. A missing one is a type error, and fails with `InvalidParameter` at runtime, so a forgotten filter can't silently return more rows.
 
@@ -60,7 +62,8 @@ Pass every parameter, even when it is `null`. A missing one is a type error, and
 ```sql
 SELECT id, country
 FROM events
-WHERE ({country:Nullable(String)} IS NULL OR country = {country:Nullable(String)})
+WHERE workspace_id = {workspaceId:UInt64}
+  AND ({country:Nullable(String)} IS NULL OR country = {country:Nullable(String)})
   AND (NOT {countryMissing:Bool} OR country IS NULL)
 ORDER BY id
 ```
