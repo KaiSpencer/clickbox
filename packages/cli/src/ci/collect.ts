@@ -1,9 +1,11 @@
 import { contract, compare, inspect } from "@clickbox/analyzer/impact";
 import type { Contract } from "@clickbox/analyzer/impact";
 import { engineFor, openProject, Projects } from "@clickbox/analyzer/project";
+import { readJob } from "@clickbox/migrations/backfill";
 import { classify } from "@clickbox/migrations/model";
 import { review } from "@clickbox/migrations/review";
 import {
+  externalSteps,
   InvalidMigration,
   load,
   type MigrationSteps,
@@ -16,7 +18,7 @@ import { dirname, join, resolve } from "node:path";
 import { executeCommand } from "../command.ts";
 import { discover, display, InputError, project } from "../discovery.ts";
 import { range } from "../report.ts";
-import { historyFaults } from "./history.ts";
+import { digests, historyFaults } from "./history.ts";
 import type { Finding, Report } from "./report.ts";
 import { checkoutSql } from "./tree.ts";
 
@@ -40,6 +42,23 @@ function queries(target: Target, benchmarks?: string) {
   );
 }
 
+// A query that only moved is still the same query. Files are named as the
+// branch names them.
+function followMoves(
+  before: ReadonlyMap<string, string>,
+  after: ReadonlyMap<string, string>,
+) {
+  const added = [...after].filter(([file]) => !before.has(file));
+  return new Map(
+    [...before].map(([file, sql]) => {
+      const at = after.has(file)
+        ? -1
+        : added.findIndex(([, text]) => text === sql);
+      return [at < 0 ? file : added.splice(at, 1)[0]![0], sql];
+    }),
+  );
+}
+
 // Everything the schema of one commit says about its queries.
 const inspectSide = Effect.fn("CI.side")(function* (
   target: Target,
@@ -57,11 +76,11 @@ const inspectSide = Effect.fn("CI.side")(function* (
   const state = yield* inspect(steps).pipe(Effect.provideContext(engine));
   const contracts = new Map<string, Contract>();
   // Queries that the engine could not describe, which may still be valid.
-  const failures: string[] = [];
+  const failures = new Map<string, string>();
   for (const [file, sql] of files) {
     const result = yield* contract(sql).pipe(Effect.provideContext(engine));
     if (result.error?.code === "CB3002")
-      failures.push(file + ": " + result.error.message);
+      failures.set(file, result.error.message);
     else contracts.set(file, result);
   }
   return { ...state, contracts, failures };
@@ -96,26 +115,24 @@ function fieldChanges(before: Contract, after: Contract) {
   return lines.length ? lines : ["The order of its columns changed."];
 }
 
-// Backfill jobs by the table they fill. A job file that cannot be read is
-// reported by the backfill commands.
-function backfillJobs(migrations: string) {
-  const directory = resolve(migrations, "../backfills");
-  const jobs = new Map<string, string>();
-  for (const file of globSync("*/backfill.json", { cwd: directory }).sort())
-    try {
-      const { destination } = JSON.parse(
-        readFileSync(join(directory, file), "utf8"),
-      );
-      if (typeof destination === "string") jobs.set(destination, dirname(file));
-    } catch {
-      continue;
+// The backfill jobs that could run. The backfill commands explain what is wrong
+// with any other.
+const backfillJobs = Effect.fn("CI.jobs")(function* (migrations: string) {
+  const jobs = [];
+  for (const file of globSync("*/backfill.json", {
+    cwd: resolve(migrations, "../backfills"),
+  }).sort()) {
+    const job = yield* Effect.result(readJob(migrations, dirname(file)));
+    if (job._tag === "Success") {
+      const { source, destination } = job.success.spec;
+      jobs.push({ name: dirname(file), source, destination });
     }
+  }
   return jobs;
-}
+});
 
-const summarize = (failures: readonly string[]) =>
-  failures[0]! +
-  (failures.length > 1 ? " and " + (failures.length - 1) + " more" : "");
+const summarize = ([first, ...rest]: readonly (readonly [string, string])[]) =>
+  first!.join(": ") + (rest.length ? " and " + rest.length + " more" : "");
 
 // The tables that can hold rows before each pending statement runs.
 function withRows(tables: Iterable<string>, pending: MigrationSteps) {
@@ -172,6 +189,13 @@ export const collect = Effect.fn("CI.collect")(function* (
       ),
     );
   const managed = existsSync(target.migrations);
+  const defined = (migrations: string) =>
+    existsSync(migrations) || existsSync(resolve(migrations, "../schema"));
+  const empty = () => {
+    const directory = join(scratch, "empty", "migrations");
+    mkdirSync(directory, { recursive: true });
+    return directory;
+  };
 
   const before = yield* attempt(
     "Comparison with the base commit",
@@ -184,16 +208,12 @@ export const collect = Effect.fn("CI.collect")(function* (
       );
       const root = at(target.root);
       mkdirSync(root, { recursive: true });
-      // The first migration of a project starts from an empty database.
-      if (
-        !existsSync(migrations) &&
-        !existsSync(resolve(migrations, "../schema"))
-      )
-        mkdirSync(migrations, { recursive: true });
       return {
         ...target,
         root,
-        migrations,
+        // The first migration of a project starts from an empty database.
+        migrations: defined(migrations) ? migrations : empty(),
+        existed: defined(migrations),
         // Later configuration can name files that did not exist yet.
         patterns: target.patterns && {
           ...target.patterns,
@@ -201,9 +221,18 @@ export const collect = Effect.fn("CI.collect")(function* (
             existsSync(resolve(root, f)),
           ),
         },
-      } satisfies Target;
+      };
     }),
   );
+  // A branch can remove everything, but a wrong path must not look like that.
+  if (!defined(target.migrations) && before && !before.existed)
+    return yield* Effect.fail(
+      new InputError(
+        "Expected migrations in " +
+          target.migrations +
+          ", or saved definitions in a schema directory beside it.",
+      ),
+    );
 
   if (managed) {
     const { CLICKBOX_URL: _, ...env } = process.env;
@@ -232,7 +261,10 @@ export const collect = Effect.fn("CI.collect")(function* (
   );
   const after = yield* attempt(
     "Schema",
-    inspectSide(target, files ?? new Map()),
+    inspectSide(
+      defined(target.migrations) ? target : { ...target, migrations: empty() },
+      files ?? new Map(),
+    ),
     (error) => {
       // The migration check has already reported this.
       if (!report.problems.some((p) => p.kind === "migration"))
@@ -249,24 +281,18 @@ export const collect = Effect.fn("CI.collect")(function* (
       });
     },
   );
-  if (after?.failures.length)
+  if (after?.failures.size)
     report.unchecked.push({
       part: "Queries",
-      reason: summarize(after.failures),
+      reason: summarize([...after.failures]),
       failed: true,
-    });
-  const incomparable = () =>
-    void report.unchecked.push({
-      part: "Comparison with the base commit",
-      reason: "The schema of the base commit is not valid.",
-      failed: false,
     });
   const oldFiles =
     before &&
     files &&
     (yield* attempt(
       "Queries of the base commit",
-      Effect.sync(() => queries(before, benchmarks)),
+      Effect.sync(() => followMoves(queries(before, benchmarks), files)),
     ));
   const previous =
     before &&
@@ -274,13 +300,21 @@ export const collect = Effect.fn("CI.collect")(function* (
     (yield* attempt(
       "Comparison with the base commit",
       inspectSide(before, oldFiles ?? new Map()),
-      incomparable,
+      () =>
+        report.unchecked.push({
+          part: "Comparison with the base commit",
+          reason: "The schema of the base commit is not valid.",
+          failed: false,
+        }),
     ));
-  if (previous?.failures.length)
+  if (previous?.failures.size)
     report.unchecked.push({
       part: "Queries of the base commit",
-      reason: summarize(previous.failures),
-      failed: false,
+      reason: summarize([...previous.failures]),
+      // A branch can still remove or replace a query that breaks the engine.
+      failed: [...previous.failures.keys()].some(
+        (file) => files?.get(file) === oldFiles?.get(file),
+      ),
     });
 
   if (after && files) {
@@ -343,22 +377,11 @@ export const collect = Effect.fn("CI.collect")(function* (
       });
   }
 
-  // Invalid SQL is already a problem of the migration check. A branch without
-  // the directory has removed every migration.
-  const loadFrom = (directory: string) =>
-    existsSync(directory) ? load(directory) : Effect.succeed([]);
-  const steps = yield* attempt(
-    "Migration review",
-    loadFrom(target.migrations),
-    () => {},
-  );
+  // This compares files, so it also works when a schema is not valid.
   const applied =
-    steps &&
-    before &&
-    (yield* attempt("Migration review", loadFrom(before.migrations), () => {
-      if (!report.unchecked.length) incomparable();
-    }));
-  if (steps && applied && before) {
+    before && (yield* attempt("Migration history", digests(before.migrations)));
+  if (before && applied) {
+    const own = yield* attempt("Migration history", digests(target.migrations));
     const latest =
       tip === base
         ? applied
@@ -367,38 +390,54 @@ export const collect = Effect.fn("CI.collect")(function* (
             Effect.suspend(() => {
               const directory = join(scratch, "tip");
               mkdirSync(directory);
-              return loadFrom(
+              return digests(
                 checkoutSql(target.root, target.migrations, tip, directory)
                   .migrations,
               );
             }),
-            () =>
-              report.unchecked.push({
-                part: "Migration order",
-                reason: "The migrations on the base branch are not valid.",
-                failed: false,
-              }),
           );
-    for (const fault of historyFaults(applied, steps, latest ?? applied))
+    for (const fault of own
+      ? historyFaults(applied, own, latest ?? applied)
+      : [])
       report.problems.push({
         kind: "history",
         subject: fault.migration,
         message: fault.message,
       });
-    const known = new Set(applied.map((s) => s.path.split("/")[0]));
-    const pending = steps.filter((s) => !known.has(s.path.split("/")[0]));
+  }
+
+  // Invalid SQL is already a problem of the migration check.
+  const invalid = () => {};
+  const steps = managed
+    ? yield* attempt("Migration review", load(target.migrations), invalid)
+    : undefined;
+  if (steps && applied) {
+    const pending = steps.filter(
+      (s) => applied.get(s.path.split("/")[0]!) === undefined,
+    );
     const views = yield* attempt(
       "Migration review",
       validateDeployment(steps),
-      () => {},
+      invalid,
     );
-    const jobs = backfillJobs(target.migrations);
-    const filled = previous
-      ? withRows(
-          previous.tables.map((t) => t.name),
-          pending,
-        )
-      : undefined;
+    const jobs = yield* backfillJobs(target.migrations);
+    // Migrations never create external tables, so a new definition of one
+    // describes a table that can already hold rows.
+    const external = yield* attempt(
+      "Migration review",
+      externalSteps(target.migrations),
+      invalid,
+    );
+    const filled =
+      previous && external
+        ? withRows(
+            [
+              ...previous.tables.map((t) => t.name),
+              ...external.map((s) => s.target),
+            ],
+            pending,
+          )
+        : undefined;
     for (const step of views ? pending : []) {
       const change = classify(step, views);
       const { warnings, backfill } = review(step, views!);
@@ -422,20 +461,29 @@ export const collect = Effect.fn("CI.collect")(function* (
         });
       // A table that this branch creates has no older rows.
       if (backfill && (filled?.get(step.path)?.has(backfill.source) ?? true)) {
-        const job = jobs.get(backfill.destination);
-        report.reviews.push({
-          kind: "backfill",
-          subject: step.target,
-          message:
-            "only processes new rows. Rows already in " +
-            backfill.source +
-            " do not reach " +
-            backfill.destination +
-            ". " +
-            (job
-              ? "The backfill job " + job + " fills that table."
-              : "No backfill job fills that table."),
-        });
+        const { source, destination } = backfill;
+        const job = jobs.find(
+          (j) => j.source === source && j.destination === destination,
+        );
+        const effect =
+          "only processes new rows. Rows already in " +
+          source +
+          " do not reach " +
+          destination;
+        report.reviews.push(
+          job
+            ? {
+                kind: "deploy",
+                subject: step.target,
+                message:
+                  effect + " until you run the backfill job " + job.name + ".",
+              }
+            : {
+                kind: "backfill",
+                subject: step.target,
+                message: effect + ". No usable backfill job copies them.",
+              },
+        );
       }
     }
   }

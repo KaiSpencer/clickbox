@@ -1,8 +1,38 @@
-type Steps = readonly { readonly path: string; readonly digest: string }[];
+import {
+  InvalidMigration,
+  migrationFiles,
+  readSteps,
+} from "@clickbox/migrations/source";
+import * as Effect from "effect/Effect";
+import { existsSync, readdirSync } from "node:fs";
 
-// One digest covers every file of a migration directory.
-const directories = (steps: Steps) =>
-  new Map(steps.map((s) => [s.path.split("/")[0]!, s.digest]));
+export const isMigration = (name: string) => /^\d{14}_[a-z0-9_]+$/.test(name);
+
+// Undefined for a migration that no database can have run, because Clickbox
+// cannot read it.
+type Digests = ReadonlyMap<string, string | undefined>;
+
+/**
+ * The digest of each migration, as `migrate apply` records it. One invalid
+ * migration does not hide the others.
+ */
+export const digests = Effect.fn("CI.digests")(function* (directory: string) {
+  const found = new Map<string, string | undefined>();
+  if (!existsSync(directory)) return found;
+  for (const name of readdirSync(directory).filter(isMigration).sort()) {
+    const result = yield* Effect.result(
+      Effect.gen(function* () {
+        const files = yield* migrationFiles(directory, name);
+        return yield* readSteps(directory, [files]);
+      }),
+    );
+    if (result._tag === "Success") found.set(name, result.success[0]?.digest);
+    else if (result.failure instanceof InvalidMigration)
+      found.set(name, undefined);
+    else return yield* Effect.fail(result.failure);
+  }
+  return found;
+});
 
 /**
  * Changes to migrations that `migrate apply` refuses on a database which has
@@ -10,17 +40,15 @@ const directories = (steps: Steps) =>
  */
 export function historyFaults(
   // Where the branch started, the branch itself, and the base branch now.
-  start: Steps,
-  branch: Steps,
-  tip: Steps,
+  before: Digests,
+  after: Digests,
+  now: Digests,
 ) {
-  const before = directories(start);
-  const after = directories(branch);
-  const now = directories(tip);
   const faults: { migration: string; message: string }[] = [];
   const restore =
     " Databases that already ran it will refuse to deploy. Restore it and add a new migration instead.";
   for (const [migration, digest] of before) {
+    if (digest === undefined) continue;
     // The base branch made the same change.
     if (after.get(migration) === now.get(migration)) continue;
     if (after.get(migration) !== digest)
@@ -33,9 +61,20 @@ export function historyFaults(
           restore,
       });
   }
-  const newest = [...now.keys()].sort().at(-1);
+  const timestamp = (migration: string) => migration.split("_")[0];
+  const newest = [...now.keys()]
+    .filter((migration) => now.get(migration) !== undefined)
+    .sort()
+    .at(-1);
   for (const [migration, digest] of after) {
     if (before.has(migration)) continue;
+    const twin = [...now.keys()].find(
+      (other) =>
+        other !== migration &&
+        !before.has(other) &&
+        !after.has(other) &&
+        timestamp(other) === timestamp(migration),
+    );
     if (now.has(migration)) {
       if (now.get(migration) !== digest)
         faults.push({
@@ -43,7 +82,15 @@ export function historyFaults(
           message:
             "The base branch has a different migration with this name. Rename this directory with a later timestamp.",
         });
-    } else if (newest && migration < newest)
+    } else if (twin)
+      faults.push({
+        migration,
+        message:
+          "The base branch has " +
+          twin +
+          " with the same timestamp. Rename this directory with a later timestamp.",
+      });
+    else if (newest && migration < newest)
       faults.push({
         migration,
         message:

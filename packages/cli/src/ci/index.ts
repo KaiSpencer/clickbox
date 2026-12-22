@@ -4,8 +4,7 @@ import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
-import { appendFileSync, existsSync } from "node:fs";
-import { resolve } from "node:path";
+import { appendFileSync } from "node:fs";
 import { parseArgs } from "node:util";
 import { pullRequest } from "../bench/github.ts";
 import { config } from "../config.ts";
@@ -73,15 +72,6 @@ const run = Effect.fn("CI.run")(function* (args: string[]) {
   const target = project(values.project);
   const settings = yield* config(target.root);
   if (settings.migrations) target.migrations = settings.migrations;
-  if (
-    !existsSync(target.migrations) &&
-    !existsSync(resolve(target.migrations, "../schema"))
-  )
-    throw new InputError(
-      "Expected migrations in " +
-        target.migrations +
-        ", or saved definitions in a schema directory beside it.",
-    );
   const range = commits(target.root, values.base);
   const fs = yield* FileSystem.FileSystem;
   const scratch = yield* fs.makeTempDirectoryScoped({ prefix: "clickbox-ci-" });

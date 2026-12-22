@@ -3,17 +3,19 @@ import { historyFaults } from "./history.ts";
 import { markdown, status, type Finding, type Report } from "./report.ts";
 
 const steps = (...entries: string[]) =>
-  entries.map((entry) => {
-    const [name, digest = "same"] = entry.split("=");
-    return { path: name + "/migration.sql#00000001", digest };
-  });
+  new Map(
+    entries.map((entry): [string, string | undefined] => {
+      const [name, digest = "same"] = entry.split("=");
+      return [name!, digest === "invalid" ? undefined : digest];
+    }),
+  );
 
 test("finds migrations that a deployed database refuses", () => {
   const start = steps("1_a", "2_b");
   const faults = (branch: string[], tip = start) =>
     historyFaults(start, steps(...branch), tip).map((f) => [
       f.migration,
-      f.message.match(/removed|edited|sorts before \w+/)?.[0],
+      f.message.match(/removed|edited|sorts before \w+|\w+ with the same/)?.[0],
     ]);
   expect(faults(["1_a", "2_b"])).toEqual([]);
   expect(faults(["1_a", "2_b", "3_c"])).toEqual([]);
@@ -42,7 +44,17 @@ test("finds migrations that a deployed database refuses", () => {
   expect(faults([])).toHaveLength(2);
   // That is not a removal.
   expect(faults(["1_a", "2_b"], moved)).toEqual([]);
-  expect(historyFaults([], steps("1_a"), [])).toEqual([]);
+  expect(historyFaults(steps(), steps("1_a"), steps())).toEqual([]);
+  // Both would be valid alone. The merged directory is not.
+  expect(faults(["1_a", "2_b", "4_z"], moved)).toEqual([
+    ["4_z", "4_d with the same"],
+  ]);
+  // Nothing can have run a migration that Clickbox cannot read.
+  const broken = steps("1_a", "2_b=invalid");
+  expect(historyFaults(broken, steps("1_a", "1_c"), broken)).toEqual([]);
+  expect(historyFaults(broken, steps("1_a=other"), broken)).toMatchObject([
+    { migration: "1_a" },
+  ]);
 });
 
 const report = (over: Partial<Report> = {}): Report => ({

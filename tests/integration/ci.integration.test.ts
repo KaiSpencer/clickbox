@@ -75,6 +75,25 @@ const repository = Effect.fn(function* (
   yield* git("checkout", "-q", "-b", "feature");
   return { fs, root, project, git, write, commit, run, report, base };
 });
+const mapper = (options: object, rest: object = {}) =>
+  JSON.stringify({
+    contentMappers: [{ package: "clickbox-cli", options }],
+    ...rest,
+  });
+const job = (name: string, source: string) => ({
+  [`backfills/${name}/backfill.json`]: JSON.stringify({
+    version: 2,
+    source,
+    destination: "totals",
+    requires: "20260102000000_change",
+    range: { column: "id", type: "UInt64", from: 0, to: 10 },
+    strategy: "range",
+    batchSize: 5,
+  }),
+  [`backfills/${name}/backfill.sql`]: `INSERT INTO totals (day, n) SELECT day, count() FROM ${source}
+WHERE id >= {from:UInt64} AND id < {to:UInt64} GROUP BY day`,
+  [`backfills/${name}/verify.sql`]: "SELECT {from:UInt64} < {to:UInt64} AS ok",
+});
 const kinds = (findings: Report["reviews"]) =>
   findings.map((f) => [f.kind, f.subject]);
 
@@ -110,7 +129,7 @@ CREATE MATERIALIZED VIEW fresh TO later AS SELECT id FROM copies;`,
     expect(result.reviews[0]?.details).toEqual([
       "column size UInt32 (number) → UInt64 (bigint)",
     ]);
-    expect(result.reviews.at(-1)?.message).toContain("No backfill job");
+    expect(result.reviews.at(-1)?.message).toContain("No usable backfill");
     expect(result.queries).toEqual({
       checked: 3,
       added: 1,
@@ -122,11 +141,21 @@ CREATE MATERIALIZED VIEW fresh TO later AS SELECT id FROM copies;`,
 
     yield* commit({
       "queries/note.sql": "SELECT day FROM events",
-      "backfills/history/backfill.json":
+      // Neither of these fills the view.
+      "backfills/broken/backfill.json":
         '{"source":"events","destination":"totals"}',
+      ...job("elsewhere", "later"),
     });
-    const fixed = yield* report(0);
-    expect(fixed.reviews.at(-1)?.message).toContain("backfill job history");
+    const fixed = yield* report(1, "--fail-on", "backfill");
+    expect(fixed.problems).toEqual([]);
+    expect(kinds(fixed.reviews)).toContainEqual(["backfill", "daily"]);
+    yield* commit(job("history", "events"));
+    const covered = yield* report(0, "--fail-on", "backfill");
+    expect(covered.reviews.at(-1)).toMatchObject({
+      kind: "deploy",
+      subject: "daily",
+      message: expect.stringContaining("backfill job history"),
+    });
     yield* report(0, "--fail-on", "view");
     yield* report(1, "--fail-on", "view,data-loss");
   }).pipe(Effect.provide(NodeServices.layer)),
@@ -333,15 +362,11 @@ it.live("notices removed, moved and conflicting migrations", () =>
     yield* git("checkout", "-q", "--", ".");
 
     // Moving the directory is fine. Editing a migration on the way is not.
-    const mapper = JSON.stringify({
-      contentMappers: [
-        { package: "clickbox-cli", options: { migrations: "db/changes" } },
-      ],
-    });
+    const moved = { "tsconfig.json": mapper({ migrations: "db/changes" }) };
     yield* fs.makeDirectory(join(project, "db"));
     yield* git("mv", "migrations", "db/changes");
     yield* git("mv", "schema", "db/schema");
-    yield* commit({ "tsconfig.json": mapper });
+    yield* commit(moved);
     expect(yield* report(0)).toMatchObject({
       problems: [],
       schema: [],
@@ -366,8 +391,18 @@ it.live("notices removed, moved and conflicting migrations", () =>
     yield* fs.makeDirectory(join(project, "db"), { recursive: true });
     yield* git("mv", "migrations", "db/changes");
     yield* git("mv", "schema", "db/schema");
-    yield* commit({ "tsconfig.json": mapper });
+    yield* commit(moved);
     expect(yield* report(0)).toMatchObject({ problems: [], schema: [] });
+    // Renaming a migration on the way removes the one that databases ran.
+    yield* git(
+      "mv",
+      "db/changes/20260101000000_initial",
+      "db/changes/20260101000000_other",
+    );
+    yield* commit({});
+    expect(kinds((yield* report(1)).problems)).toEqual([
+      ["history", "20260101000000_initial"],
+    ]);
 
     // Both branches added the same directory.
     yield* git("checkout", "-q", "main");
@@ -394,10 +429,7 @@ it.live("compares the schema when the queries cannot be found", () =>
     yield* commit({
       "migrations/20260102000000_add/migration.sql":
         "ALTER TABLE events ADD COLUMN region String;",
-      "tsconfig.json": JSON.stringify({
-        contentMappers: [{ package: "clickbox-cli", options: {} }],
-        files: ["queries/absent.sql"],
-      }),
+      "tsconfig.json": mapper({}, { files: ["queries/absent.sql"] }),
     });
     expect(yield* report(2)).toMatchObject({
       schema: [{ name: "events", status: "changed" }],
@@ -429,6 +461,100 @@ ${copy("seeds", "seeded")}`,
       ["backfill", "renamed"],
       ["backfill", "seeds"],
     ]);
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.live("checks the history when the base commit has unreadable SQL", () =>
+  Effect.gen(function* () {
+    const { commit, report, fs, project } = yield* repository({
+      [first]: events,
+      "migrations/20260102000000_bad/migration.sql": "ALTER TABLE (",
+    });
+    yield* fs.remove(join(project, "migrations/20260102000000_bad"), {
+      recursive: true,
+    });
+    yield* commit({
+      [first]: events.replace("size UInt32", "size UInt64"),
+      "migrations/20260103000000_drop/migration.sql": "DROP TABLE events;",
+    });
+    const result = yield* report(1, "--fail-on", "data-loss");
+    // Nothing can have run the unreadable migration, so removing it is fine.
+    expect(kinds(result.problems)).toEqual([
+      ["history", "20260101000000_initial"],
+    ]);
+    expect(kinds(result.reviews)).toEqual([["data-loss", "events"]]);
+    expect(result.unchecked).toMatchObject([{ failed: false }]);
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.live("does not confuse two projects of one repository", () =>
+  Effect.gen(function* () {
+    const { commit, git, report, fs, project } = yield* repository(
+      { ["../a/" + first]: events },
+      "b",
+    );
+    yield* fs.remove(join(project, "migrations"), { recursive: true });
+    yield* commit({ "README.md": "Project b comes later" });
+    yield* git("branch", "-f", "main");
+    // Without an ID, only its place tells it apart.
+    yield* commit({ [first]: totals });
+    expect(yield* report(0)).toMatchObject({
+      problems: [],
+      schema: [{ name: "totals", status: "added" }],
+    });
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.live("compares queries outside the project and queries that moved", () =>
+  Effect.gen(function* () {
+    const { commit, report, git, fs, root } = yield* repository(
+      {
+        [first]: events,
+        "tsconfig.json": mapper(
+          {},
+          { include: ["queries/**/*.sql", "../shared/**/*.sql"] },
+        ),
+        "../shared/read.sql": "SELECT id AS value FROM events",
+        "queries/a.sql": "SELECT missing FROM events",
+      },
+      "app",
+    );
+    yield* commit({ "../shared/read.sql": "SELECT note AS value FROM events" });
+    yield* git("mv", "app/queries/a.sql", "app/queries/b.sql");
+    const result = yield* report(1);
+    expect(result.problems).toMatchObject([
+      { subject: "queries/b.sql", existing: true },
+    ]);
+    expect(kinds(result.reviews)).toEqual([["contract", "../shared/read.sql"]]);
+    expect(result.queries).toEqual({
+      checked: 2,
+      added: 0,
+      removed: 0,
+      changed: 1,
+    });
+    // Without any migrations left, the history is still worth reporting.
+    yield* fs.remove(join(root, "app/migrations"), { recursive: true });
+    const removed = yield* report(1);
+    expect(kinds(removed.problems)).toContainEqual([
+      "history",
+      "20260101000000_initial",
+    ]);
+    expect(removed.schema).toEqual([{ name: "events", status: "removed" }]);
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.live("expects rows in a newly described external table", () =>
+  Effect.gen(function* () {
+    const { commit, report } = yield* repository();
+    yield* commit({
+      "external/old.sql":
+        "CREATE TABLE old (day Date) ENGINE = MergeTree ORDER BY day;",
+      "migrations/20260102000000_view/migration.sql":
+        "CREATE MATERIALIZED VIEW daily TO totals AS SELECT day, count() AS n FROM old GROUP BY day;",
+    });
+    const result = yield* report(1, "--fail-on", "backfill");
+    expect(result.problems).toEqual([]);
+    expect(kinds(result.reviews)).toEqual([["backfill", "daily"]]);
   }).pipe(Effect.provide(NodeServices.layer)),
 );
 

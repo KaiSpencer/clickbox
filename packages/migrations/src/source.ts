@@ -39,25 +39,31 @@ const list = Effect.fn("MigrationSource.list")(function* (
   return entries.toSorted();
 });
 
+// The SQL files of one migration directory, in order.
+export const migrationFiles = Effect.fn("MigrationSource.files")(function* (
+  root: string,
+  dir: string,
+) {
+  const path = yield* Path.Path;
+  const files = yield* list(
+    path.join(root, dir),
+    /^(\d{3})_[a-z0-9_]+\.sql$/,
+    dir + "/",
+  );
+  if (!files.length)
+    return yield* new InvalidMigration({
+      path: dir,
+      reason: "Empty migration",
+    });
+  return files.map((file) => dir + "/" + file);
+});
+
 export const discover = Effect.fn("MigrationSource.discover")(function* (
   root: string,
 ) {
-  const path = yield* Path.Path;
   const dirs = yield* list(root, /^(\d{14})_[a-z0-9_]+$/);
   const groups: string[][] = [];
-  for (const dir of dirs) {
-    const files = yield* list(
-      path.join(root, dir),
-      /^(\d{3})_[a-z0-9_]+\.sql$/,
-      dir + "/",
-    );
-    if (!files.length)
-      return yield* new InvalidMigration({
-        path: dir,
-        reason: "Empty migration",
-      });
-    groups.push(files.map((file) => dir + "/" + file));
-  }
+  for (const dir of dirs) groups.push(yield* migrationFiles(root, dir));
   return groups;
 });
 

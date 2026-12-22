@@ -20,7 +20,7 @@ Adds `daily_mv`. Changes `events`. 3 queries checked, 1 with changed types.
 
 - **Data loss:** `events.legacy`: Stored values will be lost.
 - **Rewrite:** `events.workspace_id`: This change may rewrite stored data.
-- **Backfill:** `daily_mv` only processes new rows. Rows already in events do not reach daily. No backfill job fills that table.
+- **Backfill:** `daily_mv` only processes new rows. Rows already in events do not reach daily. No usable backfill job copies them.
 - **Changed types:** `queries/read.sql` has different types. Check the code that calls it.
   - `column workspace_id UInt32 (number) → UInt64 (bigint)`
 
@@ -37,13 +37,13 @@ It compares your working tree with the commit where the branch started, so later
 | --- | --- | --- |
 | Invalid migrations | [`migrate check`](migrations.md#generate-a-migration) fails, or `schema/` and the migrations disagree | 1 |
 | Edited or removed migration | The migration is already on the base branch, so a database that ran it refuses to deploy. Moving the whole migrations directory is fine. | 1 |
-| Migration out of order | A new migration sorts before one that is already on the base branch, or has the same name as a different one there | 1 |
+| Migration out of order | A new migration sorts before one that is already on the base branch, or has the same name or timestamp as a different one there | 1 |
 | Invalid query | The query does not work with the new schema. Queries that were already broken are listed separately. | 1 |
 | Data loss, rewrite | A statement deletes or rewrites stored data | 0 |
-| Backfill | A new materialized view reads a table that already has rows, and they do not reach its destination. The report names the [backfill job](backfills.md) for its destination if there is one. | 0 |
+| Backfill | A new materialized view reads a table that already has rows, and they do not reach its destination. Commit a valid [backfill job](backfills.md) with the same source and destination, and it becomes a deployment note to run that job. | 0 |
 | Changed types | A query returns or accepts different types | 0 |
 | View | A materialized view writes types that differ from its destination, or could not be checked | 0 |
-| Deployment | Anything else that `migrate plan` warns about | 0 |
+| Deployment | A backfill job to run, or anything else that `migrate plan` warns about | 0 |
 
 Findings with exit code 0 only inform. Choose the ones that should fail the run:
 
@@ -53,7 +53,7 @@ npx clickbox ci --fail-on data-loss,rewrite
 
 The values are `data-loss`, `rewrite`, `backfill`, `contract` (changed types), `view` and `deploy`.
 
-If a part cannot finish, the report still shows the others, lists what was not checked and exits 2. When the schema of the base commit is invalid, there is nothing to compare with. The report says so and still checks your branch.
+If a part cannot finish, the report still shows the others, lists what was not checked and exits 2. When the schema of the base commit is invalid, there is nothing to compare with. The report says so and still checks your branch and its migration history.
 
 ## Run on pull requests
 
@@ -90,6 +90,8 @@ Run your TypeScript check as well. It finds the code that still uses an old colu
 ## What it cannot see
 
 The report treats every migration on the base branch as deployed. It does not know what a database has actually run, how large its tables are, or whether someone changed it by hand. Review [`clickbox migrate plan`](migrations.md#create-your-first-migration) against the target before you deploy.
+
+Keep `.clickbox.json` when you move a migrations directory. Without that ID, Clickbox recognizes a moved directory only by a migration with the same name or content.
 
 It needs a migrations directory or saved definitions in `schema/`. Projects that only have a [schema export](checks.md#check-against-a-schema-export) can use `clickbox check`.
 
