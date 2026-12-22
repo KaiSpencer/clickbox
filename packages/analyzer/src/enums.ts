@@ -38,7 +38,9 @@ function selectScope(select: Node, parent: Scope): Scope {
   function collect(value: unknown) {
     if (!value || typeof value !== "object") return;
     if (isNode(value)) {
-      if (value.type === "SelectQuery") return;
+      // The alias of a table does not hide the alias of a value.
+      if (value.type === "SelectQuery" || value.type === "TableExpression")
+        return;
       if (typeof value.alias === "string") aliased.push([value.alias, value]);
     }
     Object.values(value).forEach(collect);
@@ -57,6 +59,14 @@ function selectScope(select: Node, parent: Scope): Scope {
     }
   } while (scope.size > size);
   return scope;
+}
+
+// ClickHouse applies the WITH of the first SELECT to the whole UNION.
+function unionScope(union: Node, parent: Scope): Scope {
+  let first: unknown = union;
+  while (isNode(first) && first.type !== "SelectQuery")
+    first = list(first.list_of_selects)[0];
+  return isNode(first) ? selectScope({ with: first.with }, parent) : parent;
 }
 
 // Clickbox sends an Enum parameter as text, so that it matches by name. Other
@@ -89,6 +99,7 @@ export function checkEnums(tree: unknown) {
       visitFunction(value, scope);
       return;
     }
+    if (value.type === "SelectWithUnionQuery") scope = unionScope(value, scope);
     for (const [key, child] of Object.entries(value))
       if (
         // Every row has the same value, so it does not affect the order.

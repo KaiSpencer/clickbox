@@ -279,6 +279,7 @@ test.each([
   "SELECT P AS x, arrayMap(x -> x + 1, [1, 2]) AS a FROM events",
   "SELECT P AS x FROM (SELECT id + 1 AS x FROM events WHERE x < 5)",
   "SELECT P AS x FROM events UNION ALL SELECT max(x) AS y FROM other",
+  "SELECT 0 AS n UNION ALL (WITH P AS x SELECT 1 AS n) UNION ALL SELECT x < 2 AS n FROM other",
 ])("accepts an Enum parameter where only its name matters: %s", (sql) => {
   expect(() => enums(sql)).not.toThrow();
 });
@@ -321,6 +322,12 @@ test.each([
   "WITH b AS a, P AS b SELECT CAST(a AS Int8) AS n FROM events",
   "WITH P AS x SELECT arrayMap(y -> x < 'b', [1]) AS a FROM events",
   "WITH P AS x SELECT (SELECT x < 'b') AS a FROM events",
+  "WITH P AS x SELECT 1 AS n WHERE (SELECT x < 'b' FROM numbers(1) AS x)",
+  "WITH P AS x SELECT (SELECT 1 FROM events AS x WHERE x < 'b') AS n",
+  "WITH P AS x SELECT (SELECT 1 FROM (SELECT 1) AS x WHERE x < 'b') AS n",
+  "WITH P AS x SELECT 0 AS n UNION ALL SELECT 1 AS n WHERE x < 'b'",
+  "WITH P AS x SELECT 0 AS n INTERSECT SELECT 0 AS n WHERE x < 'b'",
+  "(WITH P AS x SELECT 0 AS n) UNION ALL (SELECT 1 AS n UNION ALL SELECT 2 AS n WHERE x < 'b')",
   "WITH P AS x SELECT id FROM events WHERE {name:Identifier} < 'a'",
   "SELECT P AS p, p < 'a' AS x FROM events",
   "SELECT max(p) AS m FROM (SELECT P AS p FROM events)",
