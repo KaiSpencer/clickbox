@@ -374,8 +374,25 @@ const refuseReplaced = (
   return Effect.void;
 };
 
-// Jobs that name this migration in backfill.json. A draft that cannot be read
-// must not block work that has nothing to do with it.
+// The migration that a job requires. A draft that cannot be read must not block
+// work that has nothing to do with it.
+export const jobRequires = Effect.fn("Backfill.requires")(function* (
+  root: string,
+  job: string,
+) {
+  const fs = yield* FileSystem.FileSystem;
+  return yield* fs
+    .readFileString(resolve(root, "..", "backfills", job, "backfill.json"))
+    .pipe(
+      Effect.flatMap(
+        Schema.decodeUnknownEffect(
+          Schema.fromJsonString(Schema.Struct({ requires: Schema.String })),
+        ),
+      ),
+      Effect.map((spec) => spec.requires),
+      Effect.orElseSucceed(() => undefined),
+    );
+});
 export const jobsRequiring = Effect.fn("Backfill.requiring")(function* (
   root: string,
   migration: string,
@@ -383,22 +400,10 @@ export const jobsRequiring = Effect.fn("Backfill.requiring")(function* (
   const fs = yield* FileSystem.FileSystem;
   const dir = resolve(root, "..", "backfills");
   if (!(yield* fs.exists(dir))) return [];
-  const jobs: string[] = [];
-  for (const name of (yield* fs.readDirectory(dir)).sort()) {
-    const spec = yield* fs
-      .readFileString(resolve(dir, name, "backfill.json"))
-      .pipe(
-        Effect.flatMap(
-          Schema.decodeUnknownEffect(
-            Schema.fromJsonString(Schema.Struct({ requires: Schema.String })),
-          ),
-        ),
-        Effect.option,
-      );
-    if (spec._tag === "Some" && spec.value.requires === migration)
-      jobs.push(name);
-  }
-  return jobs;
+  const names = (yield* fs.readDirectory(dir)).sort();
+  return yield* Effect.filter(names, (name) =>
+    Effect.map(jobRequires(root, name), (requires) => requires === migration),
+  );
 });
 
 const count = (job: Job) =>

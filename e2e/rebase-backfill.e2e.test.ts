@@ -313,7 +313,7 @@ serverTests("Rebase and backfills", (it) => {
     Effect.gen(function* () {
       const p = yield* project;
       yield* p.run;
-      const renamed = yield* p.later(
+      yield* p.later(
         yield* p.addMigration("renamed", "RENAME TABLE events TO archive"),
         5,
       );
@@ -324,7 +324,11 @@ serverTests("Rebase and backfills", (it) => {
       );
       yield* p.wait(late);
       yield* p.copies(" COMMENT 'filled'");
-      yield* p.place(late, renamed);
+      yield* p.exec(
+        ["migrate", "rebase", late],
+        /It waits for backfill copy\..* Nothing was changed\. Finish every backfill/,
+      );
+      yield* p.later(late, 1);
       const plan = yield* p.exec(["migrate", "plan"]);
       yield* p.exec([
         "migrate",
@@ -387,7 +391,7 @@ serverTests("Rebase and backfills", (it) => {
     yield* p.exec(
       ["migrate", "rebase", name],
       new RegExp(
-        `It waits for backfill copy\\. .* after ${last}, .* Nothing was changed\\. See https://clickbox.dev/docs/recovery#move-a-migration-that-waits-for-a-backfill`,
+        `It waits for backfill copy\\. .* after ${last}, .* Nothing was changed\\. Finish every backfill that has started before you apply anything\\. See https://clickbox.dev/docs/recovery#move-a-migration-that-waits-for-a-backfill`,
       ),
     );
     expect(yield* p.fs.exists(join(p.migrations, name))).toBe(true);
@@ -437,6 +441,9 @@ serverTests("Rebase and backfills", (it) => {
       );
       yield* p.file("schema/events.sql", events().replace("events", "archive"));
       const late = yield* p.later(yield* p.waiting, 1);
+      // The job comes first, even if another migration is pending too.
+      yield* p.later(yield* p.addMigration("next", other), 6);
+      yield* p.file("schema/other.sql", other);
       yield* refuse(p, late, renamed);
       // The job has not started, so it can use the new name.
       for (const file of ["backfill.json", "backfill.sql", "verify.sql"]) {
@@ -487,12 +494,20 @@ serverTests("Rebase and backfills", (it) => {
       );
       yield* p.file("schema/events.sql", events("", " COMMENT 'late'"));
       yield* p.job(late);
-      yield* p.exec(
+      const refused = p.exec(
         ["migrate", "rebase", late],
         new RegExp(
           `${waited} waited for backfill copy, which now requires this migration.* Nothing was changed`,
         ),
       );
+      yield* refused;
+      // A file system that ignores case finds the job under this name too.
+      const copy = join(p.dir, "backfills/copy");
+      if (yield* p.fs.exists(join(p.dir, "backfills/COPY"))) {
+        yield* p.fs.rename(copy, join(p.dir, "backfills/Copy"));
+        yield* refused;
+        yield* p.fs.rename(join(p.dir, "backfills/Copy"), copy);
+      }
       yield* p.job();
       // A token from migrate plan never approves a rebase.
       expect(plan.token).toMatch(/^[0-9a-f]{20}$/);

@@ -32,7 +32,7 @@ import { placement } from "./rejection.ts";
 import { checkReplacedTables, replacingViews } from "./live-views.ts";
 import { load, projectId, createMigration } from "./source.ts";
 import { MigrationJournal, targetIdentity } from "./journal.ts";
-import { jobsRequiring } from "./backfill.ts";
+import { jobRequires, jobsRequiring } from "./backfill.ts";
 import { plan } from "./plan.ts";
 import { checkReplicas } from "./replicas.ts";
 import {
@@ -540,6 +540,21 @@ export const rebase = Effect.fn("Migration.rebase")(function* (
     " Nothing was changed. Finish every backfill that has started before you apply anything.";
   if (name > directory(applied))
     return yield* fault(name, "This migration is already in order." + finish);
+  // Its job would then run after every applied migration. Nothing here can prove
+  // that it still works there: names can be hidden in functions and views, and
+  // analyzing the SQL can read the target.
+  const [{ requires } = {}] = unpublished;
+  if (requires)
+    return yield* fault(
+      name,
+      "It waits for backfill " +
+        requires +
+        ". After a rebase, a new database would run that backfill after " +
+        directory(applied) +
+        ", and rebase cannot check that it still works there." +
+        finish +
+        " See https://clickbox.dev/docs/recovery#move-a-migration-that-waits-for-a-backfill for the steps.",
+    );
   // Moving to the end would put this migration after pending ones that it was
   // written before. Applying those first can break it or strand a backfill.
   if (pending.length) {
@@ -561,22 +576,16 @@ export const rebase = Effect.fn("Migration.rebase")(function* (
         " will show what is left.",
     );
   }
-  // Its job would then run after every applied migration. Nothing here can prove
-  // that it still works there: names can be hidden in functions and views, and
-  // analyzing the SQL can read the target.
-  const [{ requires } = {}] = unpublished;
-  if (requires)
-    return yield* fault(
-      name,
-      "It waits for backfill " +
-        requires +
-        ". After a rebase, a new database would run that backfill after " +
-        directory(applied) +
-        ", and rebase cannot check that it still works there. Nothing was changed. See https://clickbox.dev/docs/recovery#move-a-migration-that-waits-for-a-backfill for the steps.",
-    );
   const jobs = yield* jobsRequiring(root, name);
   // This target passed that gate already. A new one could never reach it.
-  const earlier = rest.find((s) => s.requires && jobs.includes(s.requires));
+  // Look the job up by the name in requires.json, as apply does. A directory
+  // listing can spell it differently on a file system that ignores case.
+  let earlier;
+  for (const step of rest)
+    if (step.requires && (yield* jobRequires(root, step.requires)) === name) {
+      earlier = step;
+      break;
+    }
   if (earlier)
     return yield* fault(
       name,

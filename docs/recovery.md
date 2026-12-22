@@ -43,15 +43,15 @@ If another target already has all the others, rebase against that target. If nei
 1. Rename the directory of your migration to a timestamp after the last migration that has started and before the next one. Never rename a migration that has started, even if only some of its statements ran. If no timestamp is free, first give the later migrations new ones in the same order.
 2. Update `requires` in every `backfill.json` that names a directory you renamed.
 3. Finish every [backfill](backfills.md#make-a-migration-wait-for-a-backfill) that has started. If a schema change to its tables comes first, the job can no longer resume.
-4. Run `npx clickbox migrate plan`, then `npx clickbox migrate apply`. It stops at a migration that waits for a backfill.
+4. Run `npx clickbox migrate plan`, then `npx clickbox migrate apply`. It stops at a migration that waits for a backfill that is not verified. Check `npx clickbox backfill status <job>`, then run, resume or [reverify](backfills.md#after-a-schema-change) the job and apply again.
 
 ### Move a migration that waits for a backfill
 
-`rebase` does not move a migration with its own `requires.json`. On a new database, its job would then run after every migration that is already applied, and `rebase` cannot check that the job still works there. If your migration is not published anywhere and all the others are applied, move it by hand:
+`rebase` does not move a migration with its own `requires.json`. On a new database, its job would then run after every migration that is already applied, and `rebase` cannot check that the job still works there. If your migration is not published anywhere, move it by hand:
 
-1. Look at each migration between the old and the new position. Check that `backfill.sql` and `verify.sql` still work after it. Include tables that they read through a function or a view, and tables that a view fills from the destination. If the job has not started, you can change its files to fit. If it has started, leave them as they are, because a changed job cannot resume. If they do not fit then, a new database cannot run the job in this order.
-2. Rename the directory of your migration to a timestamp after the last migration. Update `requires` in every `backfill.json` that names it.
-3. Run `npx clickbox migrate apply`. If the job is not verified, it stops before your migration. Check `npx clickbox backfill status <job>`, then run, resume or [reverify](backfills.md#after-a-schema-change) the job and apply again.
+1. Look at each migration between the old position and the new one, which is after the last migration that has started. Check that `backfill.sql` and `verify.sql` still work after it. Include tables that they read through a function or a view, and tables that a view fills from the destination.
+2. If they do not fit and the job has not started, change its files. If it has started, leave them as they are, because a changed job cannot resume. A new database then cannot run the job in this order.
+3. Follow the steps in [Rebase while other migrations are pending](#rebase-while-other-migrations-are-pending), even if no other migration is pending. They finish started backfills before a schema change can strand them.
 
 ## Long-running statements
 
