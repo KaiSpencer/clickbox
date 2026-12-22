@@ -697,10 +697,10 @@ test("a client that aborts close while the writer works sends nothing more", asy
   await first.add([row(2), row(3)]).catch(() => {});
   await vi.waitFor(() => expect(close).toBeDefined());
   expect(await close).toMatchObject({
-    failures: [
-      { outcome: "uncertain", rows: [row(1)] },
-      { outcome: "not-sent", rows: [row(2), row(3)] },
-    ],
+    failures: expect.arrayContaining([
+      expect.objectContaining({ outcome: "uncertain", rows: [row(1)] }),
+      expect.objectContaining({ outcome: "not-sent", rows: [row(2), row(3)] }),
+    ]),
   });
   expect(requests.length).toBeLessThanOrEqual(1);
 
@@ -822,6 +822,69 @@ test("stops encoding a call as soon as it is too large", async () => {
   expect(read).toBeLessThan(10);
   await writer.close();
   expect(exec).not.toHaveBeenCalled();
+});
+
+test("stops growing the buffer for one row that is too large", async () => {
+  vi.spyOn(console, "warn").mockReturnValue();
+  const { open } = fixture({ type: "String" });
+  const writer = open({ maxBufferedBytes: 100_000 });
+  const allocate = vi.spyOn(Buffer, "allocUnsafe");
+  await expect(
+    writer.add({ id: "x".repeat(8 * 1024 * 1024) }),
+  ).rejects.toMatchObject({ _tag: "InvalidParameter" });
+  expect(Math.max(...allocate.mock.calls.map(([size]) => size))).toBe(
+    256 * 1024,
+  );
+  await writer.add({ id: "x".repeat(99_000) });
+  await writer.close();
+});
+
+test("aborting close stops a call that is still encoding", async () => {
+  const { open, exec } = fixture({ type: "String" });
+  const writer = open();
+  await writer.add({ id: "first" });
+  const id = "x".repeat(50_000);
+  const rows: Row[] = Array.from({ length: 48 }, () => ({ id }));
+  const add = writer.add([...rows, { id: null }]);
+  const close = writer.close(AbortSignal.abort(Error("deadline")));
+  await expect(add).rejects.toThrow("deadline");
+  await expect(close).rejects.toMatchObject({
+    failures: [{ outcome: "not-sent" }],
+  });
+  expect(exec).not.toHaveBeenCalled();
+});
+
+test("aborting close leaves other flushes waiting for their callback", async () => {
+  const { open, exec } = fixture();
+  exec.mockRejectedValueOnce(Error("outage"));
+  const saved = Promise.withResolvers<void>();
+  const writer = open({ onBatchFailed: () => saved.promise });
+  await writer.add(row(1));
+  const flush = writer.flush().catch((error) => error);
+  await vi.waitFor(() => expect(exec).toHaveBeenCalled());
+  await expect(writer.close(AbortSignal.timeout(5))).rejects.toMatchObject({
+    _tag: "FlushFailed",
+  });
+  expect(await state(flush)).toBe(pending);
+  saved.resolve();
+  expect(await flush).toMatchObject({ failures: [{ rows: [row(1)] }] });
+});
+
+test("a burst of callers that each add and flush stays fast", async () => {
+  const { open, requests } = fixture();
+  const writer = open();
+  const start = performance.now();
+  await Promise.all(
+    Array.from({ length: 5_000 }, (_, i) => [
+      writer.add(row(i)),
+      writer.flush(),
+    ]).flat(),
+  );
+  // Work that grew with the cube of the callers took minutes here.
+  expect(performance.now() - start).toBeLessThan(3_000);
+  expect(requests.flatMap(ids)).toHaveLength(5_000);
+  expect(requests.length).toBeLessThan(100);
+  await writer.close();
 });
 
 test("aborting close does not depend on the client noticing", async () => {

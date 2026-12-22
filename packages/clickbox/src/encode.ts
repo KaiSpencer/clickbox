@@ -104,12 +104,21 @@ export function encoder(fields: Fields) {
   // Returns the rows without the header, so several calls can share one body.
   const encode = async (
     rows: readonly Record<string, Value>[],
-    signal?: AbortSignal,
+    signal?: Pick<AbortSignal, "throwIfAborted">,
     maxBytes = Infinity,
   ) => {
     const chunks: Buffer[] = [];
     let bytes = 0;
+    let latest = -1;
+    const tooLarge = () =>
+      new InvalidParameter(
+        "These rows take more than maxBufferedBytes (" + maxBytes + ")",
+      );
     const write = binary.writeRows<number>((s, i) => {
+      // The driver writes a row again, in a buffer twice the size, when it did
+      // not fit. Stop once the smaller buffer was already past the limit.
+      if (i === latest && s.buf.length / 2 >= maxBytes) throw tooLarge();
+      latest = i;
       const row = rows[i];
       if (
         !Object.hasOwn(rows, i) ||
@@ -143,10 +152,7 @@ export function encoder(fields: Fields) {
       chunks.push(chunk);
       bytes += chunk.length;
       // Stop here rather than hold rows that can never be sent.
-      if (bytes > maxBytes)
-        throw new InvalidParameter(
-          "These rows take more than maxBufferedBytes (" + maxBytes + ")",
-        );
+      if (bytes > maxBytes) throw tooLarge();
       if (signal && chunks.length % 16 === 0) {
         await setImmediate();
         signal.throwIfAborted();
