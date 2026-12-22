@@ -252,12 +252,13 @@ const before = (runs: number, totalMs: number) => ({
   readBytes: 0,
   peakMemory: 500,
 });
+const at = (order: number) => ({ earliest: order, latest: order });
 // The current file has text "a". It had "old" and "older" before.
 const past: History = {
   versions: new Map(
     (["older", "old", "a"] as const).map((hash, i) => [
       hash,
-      { files: ["a.sql"], introduced: new Map([["a.sql", i]]) },
+      { files: ["a.sql"], introduced: new Map([["a.sql", at(i)]]) },
     ]),
   ),
   names: new Map(),
@@ -434,8 +435,8 @@ test("calls a version new only when the log and Git show it", () => {
   apart.set("a", {
     files: ["a.sql", "b.sql"],
     introduced: new Map([
-      ["a.sql", 2],
-      ["b.sql", 2],
+      ["a.sql", at(2)],
+      ["b.sql", at(2)],
     ]),
   });
   expect(
@@ -450,12 +451,19 @@ test("calls a version new only when the log and Git show it", () => {
       { ...past, versions: apart },
     ).queries.map((q) => q.newVersionSince),
   ).toEqual([null, null]);
+  // A branch had the two in another order than the main line.
+  const twice = new Map(past.versions);
+  twice.set("a", {
+    files: ["a.sql"],
+    introduced: new Map([["a.sql", { earliest: 0.5, latest: 3 }]]),
+  });
+  expect(since(fresh, {}, { ...past, versions: twice })).toBeNull();
   // The newer version that ran before it can also be another file's, which
   // had it before this file or after.
   for (const other of [-1, 9]) {
     const introduced = new Map([
-      ["a.sql", 2],
-      ["b.sql", other],
+      ["a.sql", at(2)],
+      ["b.sql", at(other)],
     ]);
     const shared: History = {
       ...past,
@@ -568,7 +576,10 @@ test("says that the history is incomplete when every version is known", () => {
   );
 });
 
-it.live("reads one period when both take longer than the client waits", () =>
+it.live.each([
+  ["accepts no settings", "max_execution_time 1  \nmax_threads 1  "],
+  ["allows only no time limit", "max_execution_time 0  0\nmax_threads 1  "],
+])("reads one period after a client timeout if an account %s", ([, lines]) =>
   Effect.gen(function* () {
     const requests: string[] = [];
     // Refuses all settings, like an account with readonly=1, and never answers
@@ -593,7 +604,7 @@ it.live("reads one period when both take longer than the client waits", () =>
               JSON.stringify({
                 data: [
                   settings
-                    ? { lines: "max_execution_time 1  \nmax_threads 1  " }
+                    ? { lines }
                     : {
                         name: "ch-1",
                         now: "1000",

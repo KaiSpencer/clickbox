@@ -124,6 +124,10 @@ export function fit(constraints: Constraint[]) {
   return settings;
 }
 
+// Zero means no limit, and can be all that an account allows.
+const hasTimeLimit = (settings: Settings) =>
+  Number(settings["max_execution_time"] ?? 0) > 0;
+
 const code = (cause: unknown) =>
   cause instanceof Error && "code" in cause ? String(cause.code) : "";
 const refusesSettings = (cause: unknown) =>
@@ -315,8 +319,7 @@ export const readLog = Effect.fn("Insights.readLog")(function* (
       }),
       // This period alone is worth more than no answer.
       Effect.catchIf(tooMuch, (error) => {
-        abandoned =
-          timedOut(error.cause) && !("max_execution_time" in settings);
+        abandoned = timedOut(error.cause) && !hasTimeLimit(settings);
         compared = false;
         return attempt;
       }),
@@ -347,9 +350,7 @@ export const readLog = Effect.fn("Insights.readLog")(function* (
   return yield* query.pipe(
     Effect.mapError(
       (error) =>
-        new LogError(
-          explainFailure(error.cause, "max_execution_time" in settings),
-        ),
+        new LogError(explainFailure(error.cause, hasTimeLimit(settings))),
     ),
   );
 });

@@ -31,9 +31,9 @@ const read = (dir: string) =>
 const sql = (name: string, extra = "") =>
   `SELECT ${name} AS a_rather_long_column\nFROM events\nWHERE id = 1\nORDER BY id\n${extra}`;
 
-function repository() {
+function repository(secondsBetween = 0) {
   const dir = directory();
-  const time = 1_700_000_000;
+  let time = 1_700_000_000;
   const git = (...args: string[]) =>
     execFileSync("git", args, {
       cwd: dir,
@@ -58,10 +58,11 @@ function repository() {
     dir,
     git,
     write,
-    // All in the same second, as after a rebase.
+    // By default all in the same second, as after a rebase.
     commit: () => {
       git("add", "-A");
       git("commit", "-q", "-m", "change");
+      time += secondsBetween;
     },
   };
 }
@@ -131,8 +132,8 @@ test("a revert does not make an old version new", () => {
   git("config", "log.showRoot", "false");
   const { versions } = read(dir);
   const order = (name: string) =>
-    versions.get(sourceHash(sql(name)))!.introduced.get("queries/a.sql");
-  expect(order("one")).toBeLessThan(order("two")!);
+    versions.get(sourceHash(sql(name)))!.introduced.get("queries/a.sql")!;
+  expect(order("one").latest).toBeLessThan(order("two").earliest);
 });
 
 test("downloads nothing in a partial clone and reports what is missing", () => {
@@ -387,32 +388,59 @@ test("does not give a merged branch to a file that took the old name", () => {
   const { versions } = read(dir);
   const files = (text: string) => versions.get(sourceHash(text))?.files;
   expect(files(sql("one"))).toEqual(["queries/b.sql"]);
-  expect(files(sql("three"))).toEqual(["queries/b.sql"]);
-  // Only the branch had this one.
+  // The branch had these under the old name, so they can be either.
+  expect(files(sql("three"))).toEqual(["queries/a.sql", "queries/b.sql"]);
   expect(files(sql("two"))).toEqual(["queries/a.sql", "queries/b.sql"]);
   expect(files("SELECT 'something else entirely'\n")).toEqual([
     "queries/a.sql",
   ]);
 });
 
-test("orders versions by when the main line got them", () => {
-  const { dir, git, write, commit } = repository();
-  write("queries/a.sql", sql("one"));
+test("does not order versions that a branch and the main line had in another order", () => {
+  const { dir, git, write, commit } = repository(1);
+  write("queries/a.sql", sql("zero"));
   commit();
   git("checkout", "-q", "-b", "feature");
-  write("queries/a.sql", sql("three"));
+  write("queries/a.sql", sql("one"));
   commit();
-  git("checkout", "-q", "main");
   write("queries/a.sql", sql("two"));
   commit();
-  git("merge", "-q", "--no-commit", "-s", "ours", "feature");
+  git("checkout", "-q", "main");
+  git("merge", "-q", "--no-ff", "feature");
+  // Restores a version that the main line did not have before.
+  write("queries/a.sql", sql("one"));
+  commit();
   write("queries/a.sql", sql("three"));
   commit();
   const { versions } = read(dir);
   const order = (name: string) =>
     versions.get(sourceHash(sql(name)))!.introduced.get("queries/a.sql")!;
-  expect(order("one")).toBeLessThan(order("two"));
-  expect(order("two")).toBeLessThan(order("three"));
+  expect(order("one").earliest).toBeLessThan(order("two").latest);
+  expect(order("two").earliest).toBeLessThan(order("one").latest);
+  for (const name of ["one", "two"]) {
+    expect(order("zero").latest).toBeLessThan(order(name).earliest);
+    expect(order(name).latest).toBeLessThan(order("three").earliest);
+  }
+});
+
+test("names both files when a branch gives one the old text of the other", () => {
+  const { dir, git, write, commit } = repository();
+  write("queries/a.sql", sql("one"));
+  commit();
+  git("mv", "queries/a.sql", "queries/b.sql");
+  commit();
+  write("queries/b.sql", sql("two"));
+  write("queries/a.sql", "SELECT 'something else entirely'\n");
+  commit();
+  git("checkout", "-q", "-b", "never-merged");
+  write("queries/a.sql", sql("one"));
+  commit();
+  git("checkout", "-q", "main");
+  const { versions } = read(dir);
+  expect(versions.get(sourceHash(sql("one")))?.files).toEqual([
+    "queries/a.sql",
+    "queries/b.sql",
+  ]);
 });
 
 test("stops after ten seconds in total and keeps what it found", () => {

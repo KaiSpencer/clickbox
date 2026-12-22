@@ -107,17 +107,25 @@ function change(by: Order, now: Previous, before: Previous) {
 /** The versions of a file that are newer in Git than all that ran before. */
 function newer(file: string, versions: Iterable<Usage>, past?: History) {
   const introduced = (u: Usage) =>
-    past?.versions.get(u.hash)?.introduced.get(file) ?? Infinity;
+    past?.versions.get(u.hash)?.introduced.get(file);
+  const latest = (u: Usage) => introduced(u)?.latest ?? Infinity;
   const sorted = [...versions].sort((a, b) => a.first - b.first);
   const found = new Set<Usage>();
+  // The two newest so far, to compare each version with the others.
   let newest = -Infinity;
+  let second = -Infinity;
   for (let i = 0; i < sorted.length;) {
     // The log has whole seconds, so one from the same second can be earlier.
     const from = i;
-    for (; sorted[i]?.first === sorted[from]!.first; i++)
-      newest = Math.max(newest, introduced(sorted[i]!));
-    for (const u of sorted.slice(from, i))
-      if (newest < Infinity && introduced(u) === newest) found.add(u);
+    for (; sorted[i]?.first === sorted[from]!.first; i++) {
+      const order = latest(sorted[i]!);
+      second = Math.max(second, Math.min(newest, order));
+      newest = Math.max(newest, order);
+    }
+    for (const u of sorted.slice(from, i)) {
+      const others = latest(u) === newest ? second : newest;
+      if (others < (introduced(u)?.earliest ?? -Infinity)) found.add(u);
+    }
   }
   return found;
 }

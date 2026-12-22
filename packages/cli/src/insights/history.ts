@@ -5,10 +5,11 @@ export type Version = {
   /** Every file that had this text, under its current name if it moved. */
   files: string[];
   /**
-   * Orders the versions of each file by when it first had them. Not times,
-   * because a rebase gives many commits the same one.
+   * Orders the versions of each file by when it first had them. A branch and
+   * the main line can have them in another order, so there is an earliest and a
+   * latest place. Not times, because a rebase gives many commits the same one.
    */
-  introduced: ReadonlyMap<string, number>;
+  introduced: ReadonlyMap<string, { earliest: number; latest: number }>;
 };
 export type History = {
   versions: ReadonlyMap<string, Version>;
@@ -199,9 +200,9 @@ function readLog(root: string, deadline: number) {
   const read = (renames: string) =>
     git(root, deadline, [
       "log",
-      "--all",
-      // It can be on no branch.
+      // HEAD can be on no branch.
       "HEAD",
+      "--all",
       // Sorting by topology would print nothing until all commits are read.
       "--full-history",
       "--diff-merges=first-parent",
@@ -333,8 +334,6 @@ export function history(
     // Many changes share one list of names.
     const queries = new Map<string[], string[]>();
     const changes: (Change & { files: string[] })[] = [];
-    // The files that had a text on the main line.
-    const onMain = new Map<string, Set<string>>();
     let unnamed = current.length < log.changes.length;
     for (const [i, all] of current.entries()) {
       if (performance.now() > deadline) {
@@ -350,14 +349,6 @@ export function history(
       if (!files.length && isQuery(change.path)) files = [change.path];
       if (!files.length) continue;
       changes.push({ ...change, files });
-      if (isMain(change.commit))
-        onMain.set(
-          change.blob,
-          files.reduce(
-            (known, name) => known.add(name),
-            onMain.get(change.blob) ?? new Set<string>(),
-          ),
-        );
     }
     // A deletion has no new blob.
     const blobs = [
@@ -388,13 +379,7 @@ export function history(
           ? undefined
           : (found.get(hash) ?? { main: new Map(), branches: new Map() });
       if (hash !== undefined && version) found.set(hash, version);
-      // The main line can show which of several files a branch changed.
-      const certain = onMain.get(blob);
-      const known =
-        files.length > 1 && certain
-          ? files.filter((name) => certain.has(name))
-          : [];
-      for (const name of known.length ? known : files) {
+      for (const name of files) {
         for (const old of [from, path])
           if (old !== undefined)
             names.set(old, (names.get(old) ?? new Set()).add(name));
@@ -412,8 +397,17 @@ export function history(
   }
   const versions = new Map<string, Version>();
   for (const [hash, { main, branches }] of found) {
-    // A branch can be merged long after its commits were made.
-    const introduced = new Map([...branches, ...main]);
+    const introduced = new Map(
+      [...new Set([...main.keys(), ...branches.keys()])].map((name) => {
+        const orders = [main.get(name), branches.get(name)].filter(
+          (order) => order !== undefined,
+        );
+        return [
+          name,
+          { earliest: Math.min(...orders), latest: Math.max(...orders) },
+        ];
+      }),
+    );
     versions.set(hash, { files: [...introduced.keys()].sort(), introduced });
   }
   return {
