@@ -1,0 +1,140 @@
+import { expect, test } from "vitest";
+import type { Log, Usage } from "./log.ts";
+import { duration, period, summarize, text } from "./report.ts";
+
+const now = 1_800_000_000;
+const week = 7 * 86400;
+const usage = (hash: string, values: Partial<Usage> = {}): Usage => ({
+  hash,
+  runs: 10,
+  failed: 0,
+  totalMs: 1000,
+  p95Ms: 100,
+  readRows: 5000,
+  readBytes: 2048,
+  peakMemory: 1024,
+  first: now - week,
+  ...values,
+});
+const log = (rows: Usage[], server: Partial<Log["server"]> = {}): Log => ({
+  server: {
+    name: "ch-1",
+    database: "app",
+    version: "26.8.1.1",
+    now,
+    logQueries: 1,
+    logProbability: 1,
+    logMinMs: 0,
+    logMinType: "QUERY_START",
+    ...server,
+  },
+  limited: true,
+  usage: rows,
+});
+const options = {
+  host: "db:8123",
+  since: "7d",
+  seconds: week,
+  by: "time",
+  limit: 20,
+} as const;
+const files = new Map([
+  ["a", ["a.sql"]],
+  ["b", ["b.sql", "copy.sql"]],
+  ["c", ["c.sql"]],
+]);
+
+test("periods are hours or days, up to a year", () => {
+  expect(period("1h")).toBe(3600);
+  expect(period("7d")).toBe(week);
+  expect(period("366d")).toBe(366 * 86400);
+  for (const bad of ["", "0h", "0d", "367d", "9999h", "7", "1w", "-1d", "1.5d"])
+    expect(period(bad), bad).toBeUndefined();
+});
+
+test("ranks by the chosen cost and names the files", () => {
+  const read = log([
+    usage("a", { totalMs: 5, readRows: 1, readBytes: 9, peakMemory: 2 }),
+    usage("b", { totalMs: 9, readRows: 3, readBytes: 1, peakMemory: 1 }),
+    usage("f", { totalMs: 7, readRows: 2, readBytes: 5, peakMemory: 3 }),
+    usage("", { totalMs: 100 }),
+  ]);
+  const order = (by: "time" | "rows" | "bytes" | "memory") =>
+    summarize(read, files, { ...options, by }).queries.map((q) => q.hash);
+  expect(order("time")).toEqual(["b", "f", "a"]);
+  expect(order("rows")).toEqual(["b", "f", "a"]);
+  expect(order("bytes")).toEqual(["a", "f", "b"]);
+  expect(order("memory")).toEqual(["f", "a", "b"]);
+  const result = summarize(read, files, { ...options, limit: 1 });
+  expect(result).toMatchObject({
+    queries: [{ files: ["b.sql", "copy.sql"] }],
+    omitted: 2,
+    untagged: { totalMs: 100 },
+    unused: ["c.sql"],
+    notes: [expect.stringMatching(/^1 query matches no file here/)],
+  });
+});
+
+test("shows shares of the whole period, not only of the listed queries", () => {
+  const read = log([
+    usage("a", { totalMs: 60 }),
+    usage("b", { totalMs: 15 }),
+    usage("", { totalMs: 25 }),
+  ]);
+  const output = text(summarize(read, files, { ...options, limit: 1 }), {
+    tagged: 75,
+  });
+  expect(output).toContain("10 queries, 25% of the query time");
+  expect(output).toContain("1 more query. Use --limit");
+  expect(output).toContain("No runs logged for 1 file of this project.");
+  expect(output).toContain("Read from one server, ch-1");
+});
+
+test("tells a first-time user why nothing matches and what to do", () => {
+  const untagged = text(
+    summarize(log([usage("", { runs: 1234 })]), files, options),
+    { tagged: 0 },
+  );
+  expect(untagged).toContain("None of the 1,234 queries logged");
+  expect(untagged).toContain("0.8.0 or later");
+  expect(untagged).not.toContain("File ");
+  const empty = text(summarize(log([]), files, options), { tagged: 0 });
+  expect(empty).toContain("no queries for this database in this period");
+  expect(empty).toContain("CLICKBOX_URL names the database");
+});
+
+test("says when the totals can be too low", () => {
+  const notes = (server: Partial<Log["server"]>, first = now - week) =>
+    summarize(log([usage("a", { first })], server), files, options).notes;
+  expect(notes({})).toEqual([]);
+  expect(notes({ logQueries: 0 })).toEqual([
+    expect.stringContaining("Query logging is off"),
+  ]);
+  expect(notes({ logProbability: 0.1 })).toEqual([
+    expect.stringContaining("about 10%"),
+  ]);
+  expect(notes({ logMinMs: 500 })).toEqual([
+    expect.stringContaining("at least 500 ms"),
+  ]);
+  expect(notes({ logMinType: "EXCEPTION_WHILE_PROCESSING" })).toEqual([
+    expect.stringContaining("only this account's failed queries"),
+  ]);
+  // A log that covers most of the period needs no warning.
+  expect(notes({}, now - week * 0.95)).toEqual([]);
+  expect(notes({}, now - week / 2)).toEqual([
+    expect.stringContaining("part of the log is missing"),
+  ]);
+  expect(
+    summarize({ ...log([usage("a")]), limited: false }, files, options).notes,
+  ).toEqual([expect.stringContaining("read without them")]);
+});
+
+test("formats durations", () => {
+  expect([0, 999, 1500, 60_000, 3_725_000].map(duration)).toEqual([
+    "0 ms",
+    "999 ms",
+    "1.5 s",
+    "1m 0s",
+    "1h 2m",
+  ]);
+});

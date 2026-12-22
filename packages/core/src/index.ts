@@ -1,6 +1,6 @@
 export { isSchemaReason, schemaReason } from "./reasons.ts";
 import { openEmbedded } from "./embedded.ts";
-import type { ClickHouseClient } from "@clickhouse/client";
+import type { ClickHouseClient, ClickHouseSettings } from "@clickhouse/client";
 import * as Config from "effect/Config";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -146,6 +146,40 @@ export function connectionHint(cause: unknown) {
   return undefined;
 }
 
+// Each client closes with its scope.
+const opener = Effect.fn("Database.opener")(function* (quiet: boolean) {
+  const url = yield* Config.Redacted("CLICKBOX_URL");
+  const { connect } = yield* Effect.tryPromise(() => import("./http.ts"));
+  return (timeout?: number) =>
+    Effect.acquireRelease(
+      Effect.try({
+        try: () => connect(Redacted.value(url), quiet, timeout),
+        catch: (cause) => new DatabaseError({ operation: "connect", cause }),
+      }),
+      (client) => Effect.promise(() => client.close()),
+    );
+});
+
+// Runs SELECTs with exactly the given settings, for accounts that refuse the
+// ones that Database always sends. The caller has to keep them read-only.
+export const reader = Effect.gen(function* () {
+  const client = yield* (yield* opener(true))();
+  return Effect.fn("Database.read")(function* (
+    query: string,
+    clickhouse_settings: ClickHouseSettings,
+  ) {
+    const response = yield* request("query", (abort_signal) =>
+      client.query({
+        query,
+        abort_signal,
+        clickhouse_settings,
+        format: "JSONEachRow",
+      }),
+    );
+    return yield* request("read", () => response.json<unknown>());
+  });
+});
+
 export class Database extends Context.Service<Database, DatabaseShape>()(
   "@clickbox/Database",
 ) {
@@ -163,17 +197,7 @@ export class Database extends Context.Service<Database, DatabaseShape>()(
   ) {
     return Layer.effect(Database)(
       Effect.gen(function* () {
-        const url = yield* Config.Redacted("CLICKBOX_URL");
-        const { connect } = yield* Effect.tryPromise(() => import("./http.ts"));
-        const open = (timeout?: number) =>
-          Effect.acquireRelease(
-            Effect.try({
-              try: () => connect(Redacted.value(url), quiet, timeout),
-              catch: (cause) =>
-                new DatabaseError({ operation: "connect", cause }),
-            }),
-            (client) => Effect.promise(() => client.close()),
-          );
+        const open = yield* opener(quiet);
         // Keep the driver defaults for analysis.
         const client = yield* open(
           joinUseNulls === undefined && work !== "read" ? 3_600_000 : undefined,

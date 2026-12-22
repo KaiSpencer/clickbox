@@ -1,0 +1,264 @@
+import { query } from "clickbox";
+import { expect } from "vitest";
+import { Effect } from "effect";
+import { spawnSync } from "node:child_process";
+import { join } from "node:path";
+import { sourceHash } from "../packages/mapper/src/source-hash.ts";
+import { columns } from "../packages/cli/src/insights/log.ts";
+import { cli } from "./fixtures.ts";
+import {
+  baseUrl,
+  connect,
+  createUsers,
+  emptyProject,
+  role,
+  serverTests,
+} from "./server.ts";
+
+const secret = "customer-4711";
+
+const project = Effect.gen(function* () {
+  const base = yield* emptyProject;
+  const admin = yield* connect(baseUrl());
+  const app = yield* connect(base.url);
+  yield* base.command(
+    "CREATE TABLE people (id UInt64, name String) ENGINE=MergeTree ORDER BY id",
+  );
+  yield* base.command(
+    "INSERT INTO people SELECT number, toString(number) FROM numbers(100000)",
+  );
+  yield* base.fs.makeDirectory(join(base.dir, "queries"));
+  const start = (args: string[] = [], url = base.url) => {
+    const { status, stdout, stderr } = spawnSync(
+      process.execPath,
+      [cli, "insights", ...args],
+      {
+        cwd: base.cwd,
+        encoding: "utf8",
+        env: { ...process.env, CLICKBOX_URL: url },
+      },
+    );
+    return { status, stdout, stderr };
+  };
+  return {
+    ...base,
+    admin,
+    start,
+    flush: Effect.promise(() =>
+      admin.command({ query: "SYSTEM FLUSH LOGS query_log" }),
+    ),
+    // Runs a file the way an import does.
+    use: Effect.fn(function* (path: string, sql: string, runs: number) {
+      yield* base.file(path, sql);
+      const file = query(
+        { compiled: sql, sourceHash: sourceHash(sql) },
+        { name: "String" },
+        { joinUseNulls: false },
+      );
+      for (let i = 0; i < runs; i++)
+        yield* Effect.promise(() => file.run(app, { name: secret }));
+    }),
+    // An account that may read what the command needs and nothing else.
+    account: role(base.url, [
+      `SELECT(${columns.join(", ")}) ON system.query_log`,
+    ]),
+  };
+});
+
+// Matches every row, because ClickHouse remembers granules without a match.
+const big = "SELECT count() AS n FROM people WHERE name != {name:String}\n";
+const small = "SELECT id FROM people WHERE name = {name:String} AND id < 10\n";
+
+serverTests("clickbox insights", (it) => {
+  it.effect.skipIf(!createUsers)(
+    "ranks files for an account that cannot see SQL text",
+    () =>
+      Effect.gen(function* () {
+        const p = yield* project;
+        yield* p.use("queries/small.sql", small, 5);
+        yield* p.use("queries/big.sql", big, 2);
+        yield* p.file("queries/unused.sql", "SELECT 1 AS one\n");
+        yield* p.flush;
+        const { url, name, password } = yield* p.account;
+
+        const json = p.start(["--json", "--by", "rows"], url);
+        expect(json.status, json.stdout + json.stderr).toBe(0);
+        const found = JSON.parse(json.stdout);
+        expect(found).toMatchObject({
+          version: 1,
+          server: { host: new URL(p.url).host, database: p.database },
+          since: "7d",
+          by: "rows",
+          limited: true,
+          queries: [
+            {
+              files: ["queries/big.sql"],
+              runs: 2,
+              failed: 0,
+              readRows: 200000,
+            },
+            { files: ["queries/small.sql"], runs: 5, failed: 0 },
+          ],
+          omitted: 0,
+          unused: ["queries/unused.sql"],
+        });
+        expect(found.queries[0].hash).toBe(sourceHash(big));
+        expect(found.untagged.runs).toBeGreaterThan(0);
+
+        const text = p.start(["--by", "rows", "--limit", "1"], url);
+        expect(text.status).toBe(0);
+        expect(text.stdout).toMatch(/^queries\/big\.sql +2 +0 .* 200K /m);
+        expect(text.stdout).toContain("1 more query.");
+        expect(text.stdout).toContain("Read from one server, ");
+        for (const output of [json, text])
+          for (const hidden of [secret, name, password])
+            expect(output.stdout + output.stderr).not.toContain(hidden);
+
+        // An edited file is a new version.
+        yield* p.file("queries/big.sql", big + "-- edited\n");
+        const edited = p.start(["--by", "rows"], url);
+        expect(edited.stdout).toContain("unknown version " + sourceHash(big));
+        expect(edited.stdout).toContain("1 query matches no file here");
+      }),
+  );
+
+  it.effect.skipIf(!createUsers)(
+    "sends only SELECTs, limited wherever the account allows it",
+    () =>
+      Effect.gen(function* () {
+        const p = yield* project;
+        yield* p.use("queries/small.sql", small, 1);
+        yield* p.flush;
+        const { url, name } = yield* p.account;
+        for (const [readonly, limited] of [
+          [0, true],
+          [2, true],
+          [1, false],
+        ] as const) {
+          yield* Effect.promise(() =>
+            p.admin.command({
+              query: `ALTER USER ${name} SETTINGS readonly=${readonly}`,
+            }),
+          );
+          const { status, stdout, stderr } = p.start(["--json"], url);
+          expect(status, stdout + stderr).toBe(0);
+          const found = JSON.parse(stdout);
+          expect(found.queries).toMatchObject([
+            { files: ["queries/small.sql"] },
+          ]);
+          expect(found.limited).toBe(limited);
+          expect(found.notes.join("\n").includes("read without them")).toBe(
+            !limited,
+          );
+        }
+        yield* p.flush;
+        const log = yield* Effect.promise(async () => {
+          const result = await p.admin.query({
+            query: `SELECT query_kind AS kind,
+                has(columns, 'system.query_log.query_id') AS reads,
+                Settings['max_execution_time'] AS seconds,
+                Settings['readonly'] AS readonly
+              FROM system.query_log
+              WHERE event_date >= today() - 1 AND type = 'QueryFinish'
+                AND user = {name:String}
+              ORDER BY event_time_microseconds`,
+            query_params: { name },
+            format: "JSONEachRow",
+          });
+          return result.json<{
+            kind: string;
+            reads: number;
+            seconds: string;
+            readonly: string;
+          }>();
+        });
+        expect(new Set(log.map((row) => row.kind))).toEqual(
+          new Set(["Select"]),
+        );
+        expect(
+          log
+            .filter((row) => row.reads)
+            .map((row) => [row.readonly, row.seconds]),
+        ).toEqual([
+          ["1", "20"],
+          ["2", "20"],
+          ["1", ""],
+        ]);
+      }),
+  );
+
+  it.effect("explains an empty result to a first-time user", () =>
+    Effect.gen(function* () {
+      const p = yield* project;
+      yield* p.flush;
+      expect(p.start().stderr).toContain("Found no SQL files");
+      yield* p.file("queries/new.sql", "SELECT 1 AS one\n");
+      const { status, stdout } = p.start();
+      expect(status).toBe(0);
+      expect(stdout).toMatch(/None of the \d+ queries logged/);
+      expect(stdout).toContain("0.8.0 or later");
+    }),
+  );
+
+  it.effect.skipIf(!createUsers)(
+    "reports failures without credentials or server messages",
+    () =>
+      Effect.gen(function* () {
+        const p = yield* project;
+        yield* p.file("queries/new.sql", "SELECT 1 AS one\n");
+        const { url, name, password } = yield* role(p.url, []);
+        const change = (edit: (url: URL) => void) => {
+          const changed = new URL(url);
+          edit(changed);
+          return changed.href;
+        };
+        const wrong = "wrong-" + crypto.randomUUID();
+        for (const [target, message] of [
+          [
+            url,
+            `GRANT SELECT(${columns.join(", ")}) ON system.query_log TO <account>`,
+          ],
+          [
+            change((u) => (u.password = wrong)),
+            "refused the credentials in CLICKBOX_URL",
+          ],
+          [change((u) => (u.port = "1")), "Could not connect to ClickHouse"],
+          [
+            change((u) => u.searchParams.set("unknown_option", wrong)),
+            "Cannot use CLICKBOX_URL",
+          ],
+          [`not a url ${password}`, "Cannot use CLICKBOX_URL"],
+        ] as const)
+          for (const args of [[], ["--json"]]) {
+            const { status, stdout, stderr } = p.start(args, target);
+            const output = stdout + stderr;
+            expect(status).toBe(2);
+            if (args.length)
+              expect(JSON.parse(stdout)).toMatchObject({
+                version: 1,
+                error: {
+                  code: "CB3002",
+                  message: expect.stringContaining(message),
+                },
+              });
+            else expect(output).toContain(message);
+            for (const hidden of [name, password, wrong])
+              expect(output).not.toContain(hidden);
+          }
+        for (const [args, message] of [
+          [["--since", "1w"], "Expected --since"],
+          [["--by", "cost"], "Expected --by"],
+          [["--limit", "0"], "Expected --limit"],
+          [["extra"], "Usage: clickbox insights"],
+        ] as const) {
+          const result = p.start([...args], url);
+          expect(result.status).toBe(2);
+          expect(result.stderr).toContain(
+            "error CB3001 " + message.slice(0, 5),
+          );
+          expect(result.stderr).toContain(message);
+        }
+        expect(p.start([], "").stderr).toContain("Set CLICKBOX_URL");
+      }),
+  );
+});
