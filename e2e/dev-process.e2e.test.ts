@@ -208,6 +208,14 @@ test("checks definitions first and adapts what one server cannot run", async () 
   const invalid = await dev(project, "--", "true");
   expect(invalid.code).toBe(1);
   expect(invalid.stderr).toContain("schema/events.sql");
+  await writeFile(join(project.root, "tsconfig.json"), "{}");
+  const unmapped = await dev(project, "url");
+  expect(unmapped).toEqual({
+    code: 1,
+    stdout: "",
+    stderr: `Expected clickbox-cli in ${join(project.root, "tsconfig.json")}\n`,
+  });
+  await rm(join(project.root, "tsconfig.json"));
   await expect(docker("inspect", project.name)).rejects.toThrow();
 
   await writeFile(

@@ -56,7 +56,12 @@ const say = (line: string) =>
 const settings = Effect.fn("Dev.settings")(function* () {
   const cwd = process.cwd();
   const { migrations, dev } = yield* config(cwd);
-  const directory = migrations ?? project().migrations;
+  const directory =
+    migrations ??
+    (yield* Effect.try({
+      try: () => project().migrations,
+      catch: (error) => error as Error,
+    }));
   const parent = dirname(directory);
   if (!existsSync(parent))
     return yield* Effect.fail(Error("Missing directory " + parent));
