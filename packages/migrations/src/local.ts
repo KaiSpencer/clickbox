@@ -55,9 +55,13 @@ export const localAnalysis = (
               ? uncertainQueries(local, external).map((s) => s.path)
               : [],
           );
-          // The journal knows what ran, so this continues after that.
+          let applied = 0;
           const applyUntil = (end: number) =>
-            applySteps(batches.slice(0, end)).pipe(
+            Effect.suspend(() => {
+              const next = batches.slice(applied, end);
+              applied = end;
+              return applySteps(next);
+            }).pipe(
               Effect.catchTag("ExecutionUncertain", (error) =>
                 Effect.fail(replayFailure(error)),
               ),
@@ -88,6 +92,8 @@ export const localAnalysis = (
   );
 
 export { validateReplay };
+const missing = (path: string, name: string) =>
+  new InvalidMigration({ path, reason: "Missing view dependency " + name });
 // Share discovery with generation without invoking its DDL planner.
 export const desiredSteps = Effect.fn("Replay.desired")(function* (
   root: string,
@@ -119,17 +125,19 @@ export const desiredSteps = Effect.fn("Replay.desired")(function* (
         path: step.path,
         reason: "Cannot write to an external table.",
       });
-    if (step.kind === "view") {
-      const view = (yield* validateReplay([step])).get(step.path)!;
-      for (const dep of [...view.sources, view.destination])
-        if (!known.has(dep))
-          return yield* new InvalidMigration({
-            path: step.path,
-            reason: "Missing view dependency " + dep,
-          });
-    }
+    if (step.kind === "view" && !known.has(step.destination))
+      return yield* missing(step.path, step.destination);
   }
-  return [...external, ...steps];
+  // A view that replaces its table, or that waits for another view, is only
+  // valid beside them.
+  const all = [...external, ...steps];
+  const views = yield* validateReplay((yield* adaptLocal(all)).local);
+  for (const step of steps) {
+    if (step.kind !== "view") continue;
+    for (const source of views.get(step.path)!.sources)
+      if (!known.has(source)) return yield* missing(step.path, source);
+  }
+  return all;
 });
 
 export {
