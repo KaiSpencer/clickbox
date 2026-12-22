@@ -149,6 +149,32 @@ it.live("reports filters that no index can help", () =>
         "SELECT id FROM names WHERE arrayExists(`name` -> name = 'x', ['x', 'y'])",
         [],
       ],
+      [
+        "SELECT id FROM (WITH c AS (SELECT id FROM names WHERE name = 'x') SELECT id FROM names) a JOIN totals AS c ON a.id = c.id",
+        [],
+      ],
+      [
+        "SELECT a.id FROM (WITH totals AS (SELECT id FROM names WHERE id = 1) SELECT id FROM names) a JOIN totals ON a.id = totals.id",
+        [],
+      ],
+      [
+        "SELECT id, 'external' AS other FROM prefixed WHERE id = 7 OR (name = coalesce({n:Nullable(String)}, other) AND name != 'internal')",
+        [],
+      ],
+      [
+        "SELECT id FROM prefixed WHERE id = 7 OR (name = coalesce({n:Nullable(String)}, name) AND name != 'internal')",
+        [],
+      ],
+      // A projection that helps real rows is not worth it for one row.
+      ["SELECT id FROM projected WHERE x = 0", []],
+      ["SELECT id FROM projected WHERE x <= {x:UInt64}", []],
+      // These keys help for one value.
+      ["SELECT id FROM matched WHERE position(name, {t:String}) > 0", []],
+      ["SELECT id FROM tagged WHERE has(tags, {t:String})", []],
+      [
+        "SELECT id FROM names n WHERE arrayExists(n -> n.name = 'x', [CAST(tuple('x') AS Tuple(name String))])",
+        [],
+      ],
       // A lambda argument that shares its name with a column.
       [
         "SELECT amount FROM logs WHERE arrayExists(amount -> amount = 1, [1, 2])",

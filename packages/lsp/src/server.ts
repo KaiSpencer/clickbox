@@ -22,6 +22,8 @@ import { catalog } from "@clickbox/analyzer/catalog";
 import {
   performanceNotes,
   performanceQuery,
+  type PerformanceQuery,
+  type ProbeTable,
   probeTables,
   tableKeys,
   type Keys,
@@ -100,7 +102,11 @@ export function start() {
   // can answer requests while a different project is being described.
   const database = Semaphore.makeUnsafe(1);
   const snapshots = new Map<string, Snapshot>();
-  const keys = new WeakMap<Snapshot, Keys>();
+  // Read together, because switching projects replays the whole schema.
+  type Details = { schema: string; keys: Keys; probe: readonly ProbeTable[] };
+  const details = new WeakMap<Snapshot, Details>();
+  // The probe holds one schema. Another project's must wait for its answers.
+  const probing = Semaphore.makeUnsafe(1);
   const pending = new Set<Promise<unknown>>();
   function run<A, E>(
     task: Effect.Effect<A, E, Platform | Projects>,
@@ -183,11 +189,25 @@ export function start() {
     const pendingReport = Promise.withResolvers<Report | undefined>();
     reports.set(uri, pendingReport);
     const report: Report = { issues: [] };
-    let described = false;
+    let query: PerformanceQuery | undefined;
+    let published = false;
     const current = () =>
       reports.get(uri) === pendingReport &&
       document.version === version &&
       epoch === generation;
+    function publish(diagnostics: Diagnostic[] = []) {
+      if (!current()) return;
+      published = true;
+      pendingReport.resolve(report);
+      void connection.sendDiagnostics({
+        uri,
+        version,
+        diagnostics: [
+          ...report.issues.map((i) => i.diagnostic),
+          ...diagnostics,
+        ],
+      });
+    }
     timers.set(
       uri,
       setTimeout(() => {
@@ -214,17 +234,29 @@ export function start() {
             if (snapshot && current())
               report.issues = yield* warnings(document, tokens, snapshot);
           }
-          const result = yield* database.withPermit(
+          yield* database.withPermit(
             Effect.gen(function* () {
               if (!current()) return;
               const context = yield* engine(project.config, project.directory);
-              return yield* check.pipe(Effect.provideContext(context));
+              const result = yield* check.pipe(Effect.provideContext(context));
+              if (result.kind !== "query" || !current()) return;
+              report.info = resultInfo(document, tokens, result.row);
+              publish();
+              const projects = yield* Projects;
+              if (!performance || !projects.schemaIdentity(project.config))
+                return;
+              // Nothing waits for this but notes, and the engine is ready now.
+              query = yield* Effect.gen(function* () {
+                const found = yield* performanceQuery(sql);
+                if (found)
+                  yield* detailsOf(
+                    project,
+                    yield* readSnapshot(project, current),
+                  );
+                return found;
+              }).pipe(Effect.orElseSucceed(() => undefined));
             }),
           );
-          if (result && result.kind === "query" && current()) {
-            described = true;
-            report.info = resultInfo(document, tokens, result.row);
-          }
         }).pipe(
           Effect.match({
             onSuccess: (): Diagnostic[] => [],
@@ -232,27 +264,17 @@ export function start() {
           }),
         );
         void run(task, []).then(async (diagnostics) => {
-          if (!current()) return;
-          const publish = () =>
-            connection.sendDiagnostics({
-              uri,
-              version,
-              diagnostics: [
-                ...report.issues.map((i) => i.diagnostic),
-                ...diagnostics,
-              ],
-            });
-          pendingReport.resolve(report);
-          void publish();
-          if (!described || !performance) return;
-          // Everything else is already on screen. These arrive when they can.
+          if (!published) publish(diagnostics);
+          if (!query || !current()) return;
           const notes = await run(
-            notesFor(document, current).pipe(Effect.orElseSucceed(() => [])),
+            notesFor(document, query, current).pipe(
+              Effect.orElseSucceed(() => []),
+            ),
             [],
           );
           if (!notes.length || !current()) return;
           report.issues.push(...notes);
-          void publish();
+          publish();
         });
       }, 180),
     );
@@ -305,6 +327,39 @@ export function start() {
   );
   documents.onDidSave(({ document }) => refresh([document.uri]));
 
+  type Project = { config: string; directory: string };
+  // The caller holds the database permit for this and detailsOf.
+  const readSnapshot = Effect.fn("LSP.readSnapshot")(function* (
+    project: Project,
+    current: () => boolean,
+  ) {
+    const cached = snapshots.get(project.config);
+    if (cached) return cached;
+    const context = yield* engine(project.config, project.directory);
+    const tables = yield* catalog.pipe(Effect.provideContext(context));
+    const built = yield* indexSchema(project.config, project.directory, tables);
+    if (current()) snapshots.set(project.config, built);
+    return built;
+  });
+  // Only for replayed schemas. A live database gets no extra requests.
+  const detailsOf = Effect.fn("LSP.details")(function* (
+    project: Project,
+    snapshot: Snapshot,
+  ) {
+    const cached = details.get(snapshot);
+    if (cached) return cached;
+    if (snapshots.get(project.config) !== snapshot) return;
+    const context = yield* engine(project.config, project.directory);
+    const schema = (yield* Projects).schemaIdentity(project.config);
+    if (!schema) return;
+    const read = yield* Effect.all({
+      schema: Effect.succeed(schema),
+      keys: tableKeys,
+      probe: probeTables,
+    }).pipe(Effect.provideContext(context));
+    details.set(snapshot, read);
+    return read;
+  });
   const snapshotFor = Effect.fn("LSP.snapshot")(function* (uri: string) {
     const doc = documents.get(uri);
     if (!doc) return;
@@ -322,78 +377,34 @@ export function start() {
       snapshots.get(project.config) ??
       (yield* database.withPermit(
         Effect.gen(function* () {
-          if (!current()) return;
-          const cached = snapshots.get(project.config);
-          if (cached) return cached;
-          const context = yield* engine(project.config, project.directory);
-          const tables = yield* catalog.pipe(Effect.provideContext(context));
-          const built = yield* indexSchema(
-            project.config,
-            project.directory,
-            tables,
-          );
-          if (current()) snapshots.set(project.config, built);
-          return built;
+          if (current()) return yield* readSnapshot(project, current);
         }),
       ));
     if (!snapshot || !current()) return;
     return snapshot;
   });
-  // Only for replayed schemas. A live database gets no extra requests.
-  const keysFor = Effect.fn("LSP.keys")(function* (
-    project: { config: string; directory: string },
-    snapshot: Snapshot,
-  ) {
-    const cached = keys.get(snapshot);
-    if (cached) return cached;
-    return yield* database.withPermit(
-      Effect.gen(function* () {
-        // Another request may have read them while this one waited.
-        const ready = keys.get(snapshot);
-        if (ready) return ready;
-        if (snapshots.get(project.config) !== snapshot) return;
-        const context = yield* engine(project.config, project.directory);
-        const read = yield* tableKeys.pipe(Effect.provideContext(context));
-        keys.set(snapshot, read);
-        return read;
-      }),
-    );
-  });
   const notesFor = Effect.fn("LSP.performance")(function* (
     doc: TextDocument,
+    query: PerformanceQuery,
     current: () => boolean,
   ) {
     const project = owner(doc.uri);
-    if (!project) return [];
-    const projects = yield* Projects;
-    const schema = projects.schemaIdentity(project.config);
-    if (!schema) return [];
-    const query = yield* performanceQuery(doc.getText());
-    if (!query) return [];
-    const snapshot = yield* snapshotFor(doc.uri);
-    if (!snapshot || !current()) return [];
-    const tableKeys = yield* keysFor(project, snapshot);
-    if (!tableKeys) return [];
+    const snapshot = project && snapshots.get(project.config);
+    const found = snapshot && details.get(snapshot);
+    if (!found) return [];
+    const { schema, keys, probe } = found;
     const notes = yield* performanceNotes(
       query,
       snapshot.tables,
-      tableKeys,
+      keys,
       (queries) =>
-        Effect.gen(function* () {
-          const tables = yield* database.withPermit(
-            Effect.gen(function* () {
-              if (!current()) return;
-              const context = yield* engine(project.config, project.directory);
-              if (projects.schemaIdentity(project.config) !== schema) return;
-              return prober.has(schema)
-                ? []
-                : yield* probeTables.pipe(Effect.provideContext(context));
-            }),
-          );
-          if (!tables || !current()) return;
-          prober.open(schema, tables, joinProfile());
-          return yield* Effect.promise(() => prober.explain(schema, queries));
-        }),
+        probing.withPermit(
+          Effect.gen(function* () {
+            if (!current()) return;
+            prober.open(schema, probe, joinProfile());
+            return yield* Effect.promise(() => prober.explain(schema, queries));
+          }),
+        ),
     );
     return performanceWarnings(doc, notes);
   });
@@ -465,10 +476,11 @@ export function start() {
         const snapshot = yield* snapshotFor(uri);
         const found =
           snapshot &&
-          (yield* keysFor(project, snapshot).pipe(
-            Effect.orElseSucceed(() => undefined),
-          ));
-        const key = found?.get(result.sorted)?.sorting;
+          (details.get(snapshot) ??
+            (yield* database
+              .withPermit(detailsOf(project, snapshot))
+              .pipe(Effect.orElseSucceed(() => undefined))));
+        const key = found?.keys.get(result.sorted)?.sorting;
         if (!key) return result.hover;
         const { range, contents } = result.hover;
         return {

@@ -7,6 +7,7 @@ interface Node {
   name?: unknown;
   alias?: unknown;
   arguments?: { children?: unknown[] };
+  with?: { children?: unknown[] };
 }
 const isNode = (value: unknown): value is Node =>
   typeof value === "object" && value !== null;
@@ -80,7 +81,7 @@ export function settled(tree: unknown): boolean {
   // a branch.
   const parameterized = new Set<string>();
   let valid = true;
-  const queries = new Map<string, number>();
+  const queries = new Set<string>();
   const sources = new Map<string, number>();
 
   function visit(value: unknown, parent?: unknown): Uses {
@@ -109,7 +110,7 @@ export function settled(tree: unknown): boolean {
       const found = args.map((arg) => {
         const column = comparisons.has(name) ? fallback(arg) : undefined;
         const use = visit(column ?? arg, value);
-        if (column) replaced = true;
+        if (column) replaced = use.parameter = true;
         else compared ||= use.column;
         return [arg, use] as const;
       });
@@ -130,10 +131,14 @@ export function settled(tree: unknown): boolean {
         )
       )
         valid = false;
-      if (value.type === "WithElement") count(queries, value.name);
-      if (value.type === "TableIdentifier") count(sources, value.name);
-      const before =
-        value.type === "WithElement" ? sources.get(String(value.name)) : 0;
+      const name = String(value.name);
+      if (value.type === "TableIdentifier") sources.set(name, reads(name) + 1);
+      const before = new Map(sources);
+      if (value.type === "WithElement") {
+        // Two CTEs with one name cannot be told apart.
+        if (queries.has(name)) valid = false;
+        queries.add(name);
+      }
       const children = Object.entries(value).filter(
         ([key]) => !limits.has(key),
       );
@@ -144,7 +149,13 @@ export function settled(tree: unknown): boolean {
       );
       // A CTE that reads a table of the same name does not read itself.
       if (value.type === "WithElement")
-        sources.set(String(value.name), before ?? 0);
+        sources.set(name, before.get(name) ?? 0);
+      // ClickHouse drops a CTE that nothing reads, so its filter has no plan.
+      for (const child of value.with?.children ?? [])
+        if (isNode(child) && child.type === "WithElement") {
+          const name = String(child.name);
+          if (reads(name) === (before.get(name) ?? 0)) valid = false;
+        }
     }
     if (
       typeof value.alias === "string" &&
@@ -158,9 +169,7 @@ export function settled(tree: unknown): boolean {
   }
   const within = (parent: unknown) =>
     isNode(parent) && parent.type === "Function" && parent.name !== "and";
-  function count(names: Map<string, number>, name: unknown) {
-    names.set(String(name), (names.get(String(name)) ?? 0) + 1);
-  }
+  const reads = (name: string) => sources.get(name) ?? 0;
   function bind(names: unknown) {
     if (!isNode(names)) return;
     if (names.type === "Identifier") constants.add(String(names.name));
@@ -200,9 +209,5 @@ export function settled(tree: unknown): boolean {
     sources.clear();
     root = visit(tree);
   } while (constants.size + parameterized.size > known);
-  // ClickHouse drops a CTE that nothing reads, so its filter has no plan. Two
-  // with one name cannot be told apart.
-  for (const [name, defined] of queries)
-    if (defined > 1 || !sources.get(name)) return false;
   return valid && root.column;
 }

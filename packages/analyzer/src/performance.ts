@@ -12,6 +12,10 @@ import { settled } from "./settled.ts";
 export interface TableKey {
   sorting: string;
   primary: string;
+  // False when a plan for a placeholder row and sample values can miss the use
+  // of an index: ClickHouse picks a projection by how many rows it saves, and
+  // a key such as `position(name, 'x')` helps for one value only.
+  settled: boolean;
 }
 export type Keys = ReadonlyMap<string, TableKey>;
 const keyRows = Schema.Array(
@@ -19,20 +23,33 @@ const keyRows = Schema.Array(
     name: Schema.String,
     sorting_key: Schema.String,
     primary_key: Schema.String,
+    projected: Schema.Number,
+    expressions: Schema.String,
   }),
 );
+const comparison =
+  /[=<>]|\b(?:has\w*|position\w*|startsWith)\s*\(|\b(?:I?LIKE|IN)\b/i;
 export const tableKeys = Effect.gen(function* () {
   const db = yield* AnalysisEngine;
   const rows = yield* db
     .rows(
-      "SELECT name, sorting_key, primary_key FROM system.tables WHERE database = currentDatabase() AND sorting_key != ''",
+      `SELECT name, sorting_key, primary_key,
+  toUInt8(name IN (SELECT table FROM system.projections WHERE database = currentDatabase())) AS projected,
+  concat(sorting_key, ' ', partition_key, ' ', ifNull(i.expressions, '')) AS expressions
+FROM system.tables AS t
+LEFT JOIN (SELECT table, arrayStringConcat(groupArray(expr), ' ') AS expressions FROM system.data_skipping_indices WHERE database = currentDatabase() GROUP BY table) AS i ON i.table = t.name
+WHERE database = currentDatabase() AND sorting_key != ''`,
       {},
     )
     .pipe(Effect.flatMap(Schema.decodeUnknownEffect(keyRows)));
   const keys: Keys = new Map(
     rows.map((t) => [
       t.name,
-      { sorting: t.sorting_key, primary: t.primary_key },
+      {
+        sorting: t.sorting_key,
+        primary: t.primary_key,
+        settled: !t.projected && !comparison.test(t.expressions),
+      },
     ]),
   );
   return keys;
@@ -138,7 +155,7 @@ export const filteredTables = Effect.fn("Performance.filters")(function* (
     }
     const next = tokens[i + 1]?.text;
     if (!filter || next === "(" || next === ".") continue;
-    if (!qualified && bound.has(token.text)) continue;
+    if (bound.has(tokens[qualified ? i - 2 : i]!.text)) continue;
     // The same name always resolves the same way within one clause.
     const key = [filter, qualified ? tokens[i - 2]?.text : "", token.text].join(
       " ",
@@ -195,7 +212,7 @@ export interface ProbeQuery {
 }
 // Every combination of a default and an alternative for each parameter.
 const maximumParameters = 5;
-function variants(text: string, params: Fields): ProbeQuery[] {
+function variants({ sql, params }: ProbeQuery): ProbeQuery[] {
   let bound: Fields[] = [{}];
   for (const [key, name] of Object.entries(params)) {
     const type = definition(name);
@@ -203,7 +220,7 @@ function variants(text: string, params: Fields): ProbeQuery[] {
       bound.map((others) => ({ ...others, [key]: value })),
     );
   }
-  return bound.map((params) => ({ sql: text, params }));
+  return bound.map((params) => ({ sql, params }));
 }
 
 const read = Schema.Struct({
@@ -290,6 +307,10 @@ export interface PerformanceNote {
   span: Span;
 }
 
+export interface PerformanceQuery extends ProbeQuery {
+  // The original, which positions refer to. The other is what runs.
+  source: string;
+}
 // The statement, if its text alone allows a note. This needs no schema.
 export const performanceQuery = Effect.fn("Performance.query")(function* (
   sql: string,
@@ -304,13 +325,19 @@ export const performanceQuery = Effect.fn("Performance.query")(function* (
   // The caller picks the column, which can decide whether the key helps.
   if (Object.values(statement.params).includes("Identifier")) return;
   if (Object.keys(statement.params).length > maximumParameters) return;
-  return settled(tree) ? { sql, ...statement } : undefined;
+  if (!settled(tree)) return;
+  const query: PerformanceQuery = {
+    source: sql,
+    sql: statement.text,
+    params: statement.params,
+  };
+  return query;
 });
 
 // Report a filter only when ClickHouse says that no index helps it. Anything
 // the plan leaves open produces no note.
 export const performanceNotes = Effect.fn("Performance.notes")(function* <E, R>(
-  query: { sql: string; text: string; params: Fields },
+  query: PerformanceQuery,
   tables: Catalog,
   keys: Keys,
   explain: (
@@ -318,11 +345,11 @@ export const performanceNotes = Effect.fn("Performance.notes")(function* <E, R>(
   ) => Effect.Effect<readonly unknown[] | undefined, E, R>,
 ) {
   const notes: PerformanceNote[] = [];
-  const filtered = [...(yield* filteredTables(query.sql, tables))].filter(
-    ([table]) => keys.get(table)?.primary,
+  const filtered = [...(yield* filteredTables(query.source, tables))].filter(
+    ([table]) => keys.get(table)?.primary && keys.get(table)?.settled,
   );
   if (!filtered.length) return notes;
-  const plans = yield* explain(variants(query.text, query.params));
+  const plans = yield* explain(variants(query));
   if (!plans) return notes;
   const uses = plans.map(keyUse);
   for (const [table, span] of filtered) {

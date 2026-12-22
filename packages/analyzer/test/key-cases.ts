@@ -8,6 +8,8 @@ export const ddl = [
   "CREATE TABLE prefixed (id UInt64, name String) ENGINE = MergeTree PRIMARY KEY id ORDER BY (id, name)",
   "CREATE TABLE projected (id UInt64, x UInt64, PROJECTION by_x (SELECT * ORDER BY x)) ENGINE = MergeTree ORDER BY id",
   "CREATE TABLE searched (id UInt64, body String, title String, INDEX grams body TYPE ngrambf_v1(4, 1024, 2, 0) GRANULARITY 1, INDEX words title TYPE tokenbf_v1(1024, 2, 0) GRANULARITY 1) ENGINE = MergeTree ORDER BY id",
+  "CREATE TABLE matched (id UInt64, name String, tags Array(String)) ENGINE = MergeTree ORDER BY position(name, 'hello')",
+  "CREATE TABLE tagged (id UInt64, tags Array(String), INDEX vip has(tags, 'vip') TYPE set(2) GRANULARITY 1) ENGINE = MergeTree ORDER BY id",
   "CREATE TABLE unsorted (id UInt64) ENGINE = MergeTree ORDER BY tuple()",
   "CREATE TABLE checked (id UInt64, amount UInt64, CONSTRAINT positive CHECK amount > 0) ENGINE = MergeTree ORDER BY id",
 ];

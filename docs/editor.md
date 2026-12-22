@@ -131,6 +131,7 @@ There are no notes for
 - queries with a subquery outside `FROM` and `WITH`, or `IN` with a table or CTE, because the result depends on your data
 - queries with a CTE that nothing reads
 - queries that use a parameter inside `OR`, `NOT` or a condition such as `if`, or anywhere except in a comparison or search with a column, or in `LIMIT` and `OFFSET`. The one exception is `name = coalesce({name:Nullable(String)}, name)`, or the same with `ifNull`.
+- tables with a projection, or with a comparison or search such as `position(name, 'x')` in a key or skip index
 - tables whose `CHECK` constraint rejects the placeholder row
 - filters that use only a later column of the key. Whether those are slow depends on your data.
 

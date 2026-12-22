@@ -23,7 +23,7 @@ const editor = Effect.fn(function* (
     env,
   );
   // Every publication, so a test can see what arrived first.
-  const published: { version: number; diagnostics: Note[] }[] = [];
+  const published: { uri: string; version: number; diagnostics: Note[] }[] = [];
   rpc.onNotification("textDocument/publishDiagnostics", (p) =>
     published.push(p),
   );
@@ -43,6 +43,7 @@ const editor = Effect.fn(function* (
     request,
     notify,
     textDocument,
+    published,
     edit: (text: string) =>
       ++version === 1
         ? notify("textDocument/didOpen", {
@@ -208,5 +209,51 @@ it.live("no notes when turned off or with a live schema", () =>
     expect(remote.unexpected()).toBe(0);
     yield* off.stop;
     yield* live.stop;
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.live("notes queries opened together in two projects", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const root = yield* fs.makeTempDirectoryScoped({
+      prefix: "clickbox-perf-",
+    });
+    const uris: string[] = [];
+    for (const name of ["a", "b"]) {
+      yield* fs.makeDirectory(join(root, name, "schema"), { recursive: true });
+      yield* fs.writeFileString(
+        join(root, name, "tsconfig.json"),
+        JSON.stringify({
+          contentMappers: [
+            { package: "clickbox-cli", options: { source: "desired" } },
+          ],
+        }),
+      );
+      yield* fs.writeFileString(
+        join(root, name, "schema/logs.sql"),
+        `CREATE TABLE logs (key_${name} UInt64, amount UInt64) ENGINE = MergeTree ORDER BY key_${name}`,
+      );
+      uris.push(pathToFileURL(join(root, name, "query.sql")).href);
+    }
+    const lsp = yield* editor(root);
+    for (const uri of uris)
+      yield* lsp.notify("textDocument/didOpen", {
+        textDocument: {
+          uri,
+          languageId: "sql",
+          version: 1,
+          text: "SELECT amount FROM logs WHERE amount = 1",
+        },
+      });
+    const messages = () =>
+      uris.map((uri) =>
+        lsp.published
+          .filter((p) => p.uri === uri)
+          .flatMap((p) => p.diagnostics.map((d) => d.message)),
+      );
+    yield* until(messages, (m) => m.every((found) => found.length === 1));
+    expect(messages()[0]![0]).toContain("(key_a)");
+    expect(messages()[1]![0]).toContain("(key_b)");
+    yield* lsp.stop;
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
