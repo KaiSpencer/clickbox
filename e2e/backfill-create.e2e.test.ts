@@ -215,11 +215,12 @@ serverTests("Generated backfills", (it) => {
           ["sum_plain", "sum", "v", "Int64", false],
           ["min_plain", "min", "v", "Int32", false],
           ["max_plain", "max", "v", "Int32", false],
+          ["min_tags", "min", "tags", "Array(String)", false],
         ] as const;
         yield* file(
           "schema/samples.sql",
           [
-            "CREATE TABLE samples (id UInt32, v Int32, w Nullable(Int32)) ENGINE = MergeTree ORDER BY id;",
+            "CREATE TABLE samples (id UInt32, v Int32, w Nullable(Int32), tags Array(LowCardinality(String)) MATERIALIZED [toString(v)]) ENGINE = MergeTree ORDER BY id;",
             ...cases.map(
               ([name, fn, column, type, state]) =>
                 `CREATE TABLE ${name} (id UInt32, r ${state ? "" : "Simple"}AggregateFunction(${fn}, ${type})) ENGINE = AggregatingMergeTree ORDER BY id;
@@ -338,7 +339,10 @@ serverTests("Generated backfills", (it) => {
       yield* file(
         "migrations/29990101000001_view/migration.sql",
         `CREATE TABLE added (id UInt32, total UInt64) ENGINE = MergeTree ORDER BY id;
-         CREATE MATERIALIZED VIEW added_mv TO added AS SELECT id, sum(late) AS total FROM rolls GROUP BY id;`,
+         CREATE MATERIALIZED VIEW added_mv TO added AS SELECT id, sum(late) AS total FROM rolls GROUP BY id;
+         CREATE TABLE unsure (id UInt32) ENGINE = MergeTree ORDER BY id;
+         ALTER TABLE unsure ADD COLUMN n UInt64 DEFAULT rand();
+         CREATE MATERIALIZED VIEW unsure_mv TO unsure AS SELECT id, count() AS n FROM events GROUP BY id;`,
       );
       for (const [view, reason] of [
         ["reserved", /Cannot split batches by NULL/],
@@ -347,6 +351,7 @@ serverTests("Generated backfills", (it) => {
         ["expiring", /TTL that can treat rows/],
         ["rolled", /k is an ALIAS column/],
         ["added", /late was added to rolls/],
+        ["unsure", /n was added to unsure/],
       ] as const)
         yield* exec(
           `backfill create job --view ${view}_mv --from 1 --to 9 --batch-size 4`.split(
