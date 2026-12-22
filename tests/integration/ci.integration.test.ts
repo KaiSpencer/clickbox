@@ -132,6 +132,31 @@ CREATE MATERIALIZED VIEW daily TO totals AS SELECT day, count() AS n FROM events
     });
     const same = yield* altered.report(0, "--fail-on", "backfill");
     expect(kinds(same.reviews)).toEqual([["deploy", "daily"]]);
+    // Replacing it with a new view is no different while writers wait.
+    const daily = (rest: string) =>
+      `CREATE MATERIALIZED VIEW daily TO totals AS SELECT day, count() AS n FROM events ${rest}GROUP BY day;`;
+    yield* altered.commit({
+      [second]: "DROP VIEW daily;\n" + daily("WHERE size > 1 "),
+    });
+    const replaced = yield* altered.report(0, "--fail-on", "backfill");
+    expect(kinds(replaced.reviews)).toEqual([["deploy", "daily"]]);
+    // Unless its table loses the older results, or rows arrive in between.
+    for (const between of [
+      "DROP TABLE totals;\n" + totals,
+      "INSERT INTO events (id) VALUES (1);",
+    ]) {
+      yield* altered.commit({
+        [second]: ["DROP VIEW daily;", between, daily("")].join("\n"),
+      });
+      const lost = yield* altered.report(1, "--fail-on", "backfill");
+      expect(kinds(lost.reviews)).toContainEqual(["backfill", "daily"]);
+    }
+    // Another view for the same tables adds something else.
+    yield* altered.commit({
+      [second]: daily("").replace("VIEW daily", "VIEW extra"),
+    });
+    const extra = yield* altered.report(1, "--fail-on", "backfill");
+    expect(kinds(extra.reviews)).toEqual([["backfill", "extra"]]);
     // Another source has rows that the view never saw.
     yield* altered.commit({
       [second]:
@@ -851,6 +876,27 @@ it.live("reviews a branch together with rows and jobs that main has now", () =>
       { subject: "20260103000000_view" },
     ]);
 
+    // Main widened the job and ran it. The branch only formatted the old one.
+    const range = "backfills/history/backfill.json";
+    const old = job("history", "events", "20260101000000_initial");
+    const wide = yield* repository({ [first]: events + "\n" + totals, ...old });
+    yield* wide.commit({
+      [range]: old[range]! + "\n",
+      "migrations/20260103000000_wait/requires.json": gate,
+      "migrations/20260103000000_wait/migration.sql":
+        "ALTER TABLE events ADD COLUMN b String;",
+    });
+    yield* wide.git("checkout", "-q", "main");
+    yield* wide.commit({
+      [range]: old[range]!.replace('"to":10', '"to":20'),
+      "migrations/20260102000000_second/requires.json": gate,
+      [second]: "ALTER TABLE events ADD COLUMN a String;",
+    });
+    yield* wide.git("checkout", "-q", "feature");
+    expect((yield* wide.report(1)).problems).toMatchObject([
+      { details: [expect.stringContaining("changed after it finished")] },
+    ]);
+
     // Main dropped a table that the branch changes.
     const dropped = yield* repository({ [first]: events + "\n" + totals });
     yield* dropped.commit({
@@ -899,6 +945,27 @@ it.live("reviews a branch together with rows and jobs that main has now", () =>
       problems: [],
       unchecked: [{ part: "Deployment", failed: false }],
     });
+    // Main can deploy its view and the change to it, but not this new table.
+    const view =
+      "CREATE MATERIALIZED VIEW daily TO totals AS SELECT day, count() AS n FROM events GROUP BY day;";
+    const shared = yield* repository({ [first]: events + "\n" + totals });
+    yield* shared.commit({
+      [second]: view,
+      "migrations/20260104000000_copies/migration.sql": replicated(
+        events.replace("events", "copies"),
+      ),
+    });
+    yield* shared.git("checkout", "-q", "main");
+    yield* shared.commit({ "README.md": "Other work" });
+    yield* shared.commit({
+      [second]: view,
+      "migrations/20260103000000_query/migration.sql":
+        "ALTER TABLE daily MODIFY QUERY SELECT day, count() AS n FROM events WHERE size > 1 GROUP BY day;",
+    });
+    yield* shared.git("checkout", "-q", "feature");
+    expect((yield* shared.report(1)).problems).toMatchObject([
+      { message: "cannot be deployed by Clickbox." },
+    ]);
     const clash = yield* start(
       { ...id, [first]: events },
       { ...id, [second]: events },

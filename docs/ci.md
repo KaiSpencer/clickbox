@@ -41,7 +41,7 @@ It compares your working tree with the commit where the branch started, so later
 | Migration out of order | A new migration sorts before one that is already on the base branch, or has the same name or timestamp as a different one there | 1 |
 | Invalid query | The query does not work with the new schema. Queries that were already broken are listed separately. | 1 |
 | Data loss, rewrite | A statement deletes or rewrites stored data | 0 |
-| Backfill | A new materialized view reads a table that already has rows, and they do not reach its destination. Commit a [backfill job](backfills.md) that can run for the same source and destination, and it becomes a deployment note to run that job. A job that a migration on the base branch waits for has finished and does not count. Changing the query of a view that keeps its source and destination is a deployment note. | 0 |
+| Backfill | A new materialized view reads a table that already has rows, and they do not reach its destination. Commit a [backfill job](backfills.md) that can run for the same source and destination, and it becomes a deployment note to run that job. A job that a migration on the base branch waits for has finished and does not count. Changing or replacing a view that keeps its source and destination is a deployment note. | 0 |
 | Changed types | A query returns or accepts different types | 0 |
 | View | A materialized view writes types that differ from its destination, or could not be checked | 0 |
 | Deployment | A backfill job to run, or anything else that `migrate plan` warns about | 0 |

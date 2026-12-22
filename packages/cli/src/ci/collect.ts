@@ -154,8 +154,7 @@ function fieldChanges(before: Contract, after: Contract) {
 const usableJob = Effect.fn("CI.job")(function* (
   name: string,
   own: string,
-  // The migrations directories of the base branch, when this branch started
-  // and now.
+  // The migrations directories of the base branch, the newest first.
   bases: readonly string[],
   steps: MigrationSteps,
   finished: ReadonlySet<string>,
@@ -168,13 +167,15 @@ const usableJob = Effect.fn("CI.job")(function* (
       readJob(directory, name).pipe(
         Effect.map(({ spec, sql, verify }) => ({ spec, sql, verify })),
       );
-    const ran = [];
+    let ran;
     for (const directory of bases) {
       const job = yield* Effect.result(read(directory));
-      if (job._tag === "Success") ran.push(job.success);
+      if (job._tag === "Failure") continue;
+      ran = job.success;
+      break;
     }
     const mine = yield* read(own);
-    if (ran.length && !ran.some((job) => isDeepStrictEqual(job, mine)))
+    if (ran && !isDeepStrictEqual(ran, mine))
       return yield* Effect.fail(
         new Error(
           "The job changed after it finished. Create another job for other rows.",
@@ -232,6 +233,9 @@ function withRows(
 ) {
   const filled = new Set(tables);
   const active = new Map<string, ViewEdges>();
+  // Views that a pending statement dropped. Writers wait while migrations
+  // deploy, so a replacement misses nothing unless a migration adds rows.
+  let dropped: ViewEdges[] = [];
   // Views pass inserted rows on, also to other views.
   let live = false;
   const fill = (table: string, seen: Set<string>) => {
@@ -250,7 +254,13 @@ function withRows(
       if (job && filled.has(job.source)) fill(job.destination, copied);
       const before = new Set(filled);
       const view = views.get(step.path);
-      const old = active.get(step.target);
+      const old =
+        active.get(step.target) ??
+        dropped.find(
+          (edge) =>
+            edge.source === view?.source &&
+            edge.destination === view?.destination,
+        );
       // A new query for a view that already passes these rows on.
       const connected =
         !!view &&
@@ -260,10 +270,16 @@ function withRows(
         old.destination === view.destination;
       if (view) {
         active.set(step.target, view);
+        // One replacement takes over from one view.
+        dropped = dropped.filter((edge) => edge !== old);
         // Its schedule can run at any time.
         if (view.refresh && pending.has(step)) fill(view.destination, arrived);
       }
-      if (step.kind === "dropView") active.delete(step.target);
+      if (step.kind === "dropView") {
+        const edge = active.get(step.target);
+        if (edge && !edge.refresh && pending.has(step)) dropped.push(edge);
+        active.delete(step.target);
+      }
       if (step.kind === "insert") fill(step.target, arrived);
       // Creating a table that is already there changes nothing.
       if (step.kind === "dropTable" && pending.has(step))
@@ -271,15 +287,25 @@ function withRows(
       if (step.kind === "renameTable") {
         const now = (table: string) =>
           table === step.target ? step.to : table;
-        for (const [name, edge] of active)
-          active.set(name, {
-            ...edge,
-            source: now(edge.source),
-            destination: now(edge.destination),
-          });
+        const follow = (edge: ViewEdges) => ({
+          ...edge,
+          source: now(edge.source),
+          destination: now(edge.destination),
+        });
+        for (const [name, edge] of active) active.set(name, follow(edge));
+        dropped = dropped.map(follow);
         if (pending.has(step) && filled.delete(step.target))
           filled.add(step.to);
       }
+      dropped = dropped.filter(
+        ({ source, destination }) =>
+          !arrived.has(source) &&
+          !copied.has(source) &&
+          !(
+            step.kind === "dropTable" &&
+            [source, destination].includes(step.target)
+          ),
+      );
       return [
         step.path,
         { before, arrived, copied, connected, job: job?.name },
@@ -576,7 +602,8 @@ export const collect = Effect.fn("CI.collect")(function* (
   // those of an earlier pull request that this one builds on.
   const landed = new Set<string>();
   // And those that this branch does not have yet.
-  const newer: MigrationSteps[number][] = [];
+  const newer = new Set<string>();
+  let current = history;
   if (before && applied) {
     const own = yield* attempt(
       "Migration history",
@@ -600,6 +627,7 @@ export const collect = Effect.fn("CI.collect")(function* (
               return readHistory(migrations);
             }),
           );
+    current = now ?? history;
     for (const found of now?.values() ?? [])
       for (const step of found ?? [])
         if (step.requires) finished.add(step.requires);
@@ -613,7 +641,7 @@ export const collect = Effect.fn("CI.collect")(function* (
         landed.add(name);
     for (const [name, found] of now ?? [])
       if (own && !applied.has(name) && !own.has(name))
-        newer.push(...(found ?? []));
+        if (found) newer.add(name);
     for (const fault of own
       ? historyFaults(applied, own, latest ?? applied)
       : [])
@@ -695,7 +723,7 @@ export const collect = Effect.fn("CI.collect")(function* (
       // No database can have run one that cannot be read.
       ...[...applied].flatMap(([n, digest]) => (digest ? [n] : [])),
       ...landed,
-      ...newer.map(migration),
+      ...newer,
     ]);
     const pending = steps.filter((s) => !deployed.has(migration(s)));
     const adoption = yield* Effect.result(adoptionSteps(pending));
@@ -721,11 +749,7 @@ export const collect = Effect.fn("CI.collect")(function* (
     // The first format had no ID, and still deploys without one.
     const needsId = (s: MigrationSteps[number]) =>
       s.path.includes("/migration.sql") || s.path.includes("#");
-    const old = [
-      ...[...history!.values()].flatMap((found) => found ?? []),
-      ...newer,
-      ...steps.filter((s) => landed.has(migration(s))),
-    ];
+    const old = [...current!.values()].flatMap((found) => found ?? []);
     // Whatever else is there, the readable ones were deployed.
     const legacy = !id && old.length > 0 && !old.some(needsId);
     // Something else deploys a project that Clickbox could not deploy before,
@@ -794,7 +818,17 @@ export const collect = Effect.fn("CI.collect")(function* (
       invalid,
     );
     const usable = (name: string) =>
-      Effect.result(usableJob(name, reviewed, bases, steps, finished, tables));
+      Effect.result(
+        usableJob(
+          name,
+          reviewed,
+          // A branch that cannot be merged yet has the jobs it started with.
+          directory && !merged ? bases.slice(0, 1) : bases.toReversed(),
+          steps,
+          finished,
+          tables,
+        ),
+      );
     const jobs: Job[] = [];
     for (const file of globSync("*/backfill.json", {
       cwd: resolve(reviewed, "../backfills"),
