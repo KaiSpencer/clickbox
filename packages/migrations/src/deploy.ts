@@ -781,6 +781,8 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
   reviewed: Reviewed,
   project?: string,
   events: readonly Event[] = [],
+  // Issue a token even if the plan does not need one, so that it can be pinned.
+  pin = false,
 ) {
   for (const step of pending) {
     if (step.kind !== "view") continue;
@@ -802,10 +804,41 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
   }
   const applied = steps.slice(0, steps.length - pending.length);
   yield* atomicOnly(pending);
-  const risky = pending.filter((s) => classify(s, reviewed).approval);
+  const sensitive = pending.some((s) => classify(s, reviewed).approval);
+  // Each statement checks its table against the identities approved here.
+  const approve = Effect.fnUntraced(function* (
+    managed: readonly { name: string }[],
+  ) {
+    const identities = new Map<string, string>();
+    if (!sensitive && !(pin && pending.length))
+      return { token: undefined, identities, sensitive };
+    const target = yield* deploymentIdentity(
+      project,
+      managed,
+      new Set(replacedBy(applied).values()),
+    );
+    for (const row of target.objects)
+      if (
+        Schema.is(Schema.Struct({ name: Schema.String, uuid: Schema.String }))(
+          row,
+        )
+      )
+        identities.set(row.name, row.uuid);
+    // A token shown without the warning must never approve a sensitive plan.
+    const reviewedAs = sensitive ? [] : ["not sensitive"];
+    return {
+      token: approval(
+        project ?? "legacy",
+        pending,
+        hash([target, managed, ...reviewedAs]),
+      ),
+      identities,
+      sensitive,
+    };
+  });
   if (
     !project &&
-    !risky.length &&
+    !sensitive &&
     !pending.some((s) => s.kind === "view" && s.replaces) &&
     // Everything else needs a replay to find what ClickHouse refuses, and a
     // live table can have another engine, where a setting deletes rows.
@@ -821,7 +854,24 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
       steps.some((s) => s.kind === "view")
     )
       yield* (yield* openReplay(root)).checked(steps, pending);
-    return undefined;
+    if (!pin || !pending.length)
+      return { ...(yield* approve([])), proposed: undefined };
+    // This path has no drift check, and pending statements can use a table that
+    // no migration created. The token therefore includes live definitions.
+    const { external } = yield* openReplay(root);
+    const names = new Set(
+      [...external, ...steps].flatMap((s) =>
+        s.kind === "renameTable" ? [s.target, s.to] : [s.target],
+      ),
+    );
+    const live = yield* Schema.decodeUnknownEffect(
+      Schema.Array(Schema.Struct({ name: Schema.String, sql: Schema.String })),
+    )(
+      yield* (yield* Database).rows(
+        `SELECT name, create_table_query AS sql FROM system.tables WHERE database = currentDatabase() AND ${nameFilter(names)} ORDER BY name`,
+      ),
+    );
+    return { ...(yield* approve(live)), proposed: undefined };
   }
   // One engine replays the applied history, then continues with the pending
   // statements. It closes before any of them reaches the target.
@@ -896,26 +946,7 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
     expected,
   );
   yield* checkReplacedTables(pending, expected);
-  // Each statement checks its table against the identity approved here.
-  const identities = new Map<string, string>();
-  if (!risky.length) return { token: undefined, identities, proposed };
-  const target = yield* deploymentIdentity(
-    project,
-    expected,
-    new Set(replacedBy(applied).values()),
-  );
-  for (const row of target.objects)
-    if (
-      Schema.is(Schema.Struct({ name: Schema.String, uuid: Schema.String }))(
-        row,
-      )
-    )
-      identities.set(row.name, row.uuid);
-  return {
-    token: approval(project ?? "legacy", pending, hash([target, expected])),
-    identities,
-    proposed,
-  };
+  return { ...(yield* approve(expected)), proposed };
 }, Effect.scoped);
 
 export const compareLive = Effect.fn("Schema.compareLive")(function* (
