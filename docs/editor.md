@@ -130,7 +130,8 @@ There are no notes for
 - queries with an `Identifier` parameter, or more than five parameters
 - queries with a subquery outside `FROM` and `WITH`, or `IN` with a table or CTE, because the result depends on your data
 - queries with a CTE that nothing reads
-- columns that could come from more than one table, for example through a CTE that selects `a.*` in a join
+- columns selected by a CTE or subquery that contains a join, or renamed as in `WITH t(id) AS`
+- columns without a table name, in a join with a CTE or subquery
 - queries that use a parameter inside `OR`, `NOT` or a condition such as `if`, or anywhere except in a comparison or search with a column, or in `LIMIT` and `OFFSET`. The one exception is `name = coalesce({name:Nullable(String)}, name)`, or the same with `ifNull`.
 - tables with a projection, or with a comparison or search such as `position(name, 'x')` in a key or skip index
 - tables whose `CHECK` constraint rejects the placeholder row

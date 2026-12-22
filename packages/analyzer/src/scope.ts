@@ -68,6 +68,10 @@ const isSingle = Schema.is(single);
 // `uncertain` means that ClickHouse may resolve the name to something else.
 type Field = { column?: Column; definition?: Span; uncertain?: boolean };
 type Fields = Map<string, Field>;
+const doubted = (fields: Fields): Fields =>
+  new Map(
+    Array.from(fields, ([key, field]) => [key, { ...field, uncertain: true }]),
+  );
 // Keep the qualifier namespace separate. Ambiguous bare names are omitted.
 function unqualified(sources: Map<string, Fields>) {
   const fields: Fields = new Map(),
@@ -119,8 +123,18 @@ function scopeAt(
     if (!isSingle(tree)) return output;
     const query = tree.list_of_selects.children[0];
     const ctes = new Map(inherited);
-    for (const item of query.with?.children ?? [])
-      ctes.set(item.name, visit(item.subquery.children[0], ctes));
+    for (const item of query.with?.children ?? []) {
+      const fields = visit(item.subquery.children[0], ctes);
+      // `t(id, name)` renames the columns.
+      ctes.set(item.name, "aliases" in item ? doubted(fields) : fields);
+    }
+    // The columns listed here for a CTE or subquery can be incomplete, so a
+    // bare name in a join may belong to it.
+    const joined = query.tables.children.length > 1;
+    const derived = query.tables.children.some(
+      ({ table_expression: { database_and_table_name: table } }) =>
+        !table || ctes.has(table.name),
+    );
     const sources = new Map<string, Fields>();
     for (const { table_expression: source } of query.tables.children) {
       const table = source.database_and_table_name;
@@ -147,18 +161,13 @@ function scopeAt(
     // An alias inside an expression hides a column too.
     const named = aliases(query);
     for (const [key, field] of bare)
-      if (named.has(key)) visible.set(key, { ...field, uncertain: true });
-    const emit = (key: string, field: Field) =>
-      output.set(key, output.has(key) ? { ...field, uncertain: true } : field);
-    let unlisted = false;
+      if (named.has(key) || (joined && derived))
+        visible.set(key, { ...field, uncertain: true });
     for (const item of query.select.children) {
       if (item.type === "Asterisk") {
-        for (const [key, field] of bare) emit(key, field);
-        if ("transformers" in item) unlisted = true;
+        for (const [key, field] of bare) output.set(key, field);
         continue;
       }
-      // Other wildcards, such as `a.*`, can add any name.
-      if (/Asterisk|Matcher/.test(item.type)) unlisted = true;
       const key = item.name_parts?.at(-1) ?? item.name;
       if (key === marker) continue;
       const source = item.name_parts ? sources.get(item.name_parts[0]!) : bare;
@@ -171,18 +180,17 @@ function scopeAt(
           definition: declarations.get(item.alias),
         };
         visible.set(item.alias, alias);
-        emit(item.alias, alias);
-      } else if (field && key) emit(key, field);
+        output.set(item.alias, alias);
+      } else if (field && key) output.set(key, field);
     }
-    if (unlisted)
-      for (const [key, field] of output)
-        output.set(key, { ...field, uncertain: true });
     // A nested visit may already have claimed the marker.
     if (!scope && references(query, marker)) {
       const fields = qualifier ? sources.get(qualifier) : visible;
       if (fields) scope = { kind: "column", fields };
     }
-    return output;
+    // Two columns of a join can end up with one name, in more ways than are
+    // worth telling apart: `a.*`, REPLACE, aliases inside expressions.
+    return joined ? doubted(output) : output;
   }
   visit(tree, new Map());
   return scope;

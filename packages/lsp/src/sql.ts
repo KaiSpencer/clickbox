@@ -192,12 +192,12 @@ function resolve(
   } else if (scope.kind === "parameter") {
     visible.set(scope.word, { detail: detail(scope.type) });
   } else {
-    for (const [key, { column, definition }] of scope.fields) {
+    for (const [key, { column, definition, uncertain }] of scope.fields) {
       const path = column && column.table + "." + column.name;
       visible.set(key, {
         type: column?.type,
         table: column?.table,
-        sorted: !!column?.is_in_sorting_key,
+        sorted: !!column?.is_in_sorting_key && !uncertain,
         detail: column ? path + " · " + describe(column) : "Computed column",
         definition: definition
           ? {

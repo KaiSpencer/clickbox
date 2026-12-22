@@ -201,7 +201,31 @@ it.live("reports filters that no index can help", () =>
       ],
       [
         "WITH t AS (SELECT a.id, b.id AS other FROM prefixed a JOIN names b ON a.name = b.name) SELECT id FROM t WHERE other = 7",
-        [["names", "other"]],
+        [],
+      ],
+      [
+        "WITH t(id, other) AS (SELECT a.workspace_id, b.id FROM logs a JOIN names b ON a.name = b.name) SELECT id FROM t WHERE id = 7",
+        [],
+      ],
+      [
+        "WITH t AS (SELECT *, b.id FROM prefixed a JOIN names b USING (name)) SELECT id FROM t WHERE id = 7",
+        [],
+      ],
+      [
+        "WITH t AS (SELECT toString(a.id AS amount) AS text, amount FROM prefixed a JOIN logs b ON a.name = b.name) SELECT amount FROM t WHERE amount = 7",
+        [],
+      ],
+      [
+        "WITH t(other, id) AS (SELECT id, name FROM names) SELECT id FROM t WHERE id = 'x'",
+        [],
+      ],
+      [
+        "SELECT amount FROM (SELECT a.* FROM prefixed a) p JOIN totals t ON t.id = p.id WHERE amount = 7",
+        [],
+      ],
+      [
+        "SELECT t.amount FROM (SELECT id FROM names) p JOIN totals t ON t.id = p.id WHERE t.amount = 7",
+        [["totals", "amount"]],
       ],
       // A projection that helps real rows is not worth it for one row.
       ["SELECT id FROM projected WHERE x = 0", []],
