@@ -151,8 +151,13 @@ const describeError = (sql: string, error: NonNullable<Contract["error"]>) => {
   const at = error.span && range(sql, error.span).start;
   return (
     (at ? at.line + ":" + at.column + " " : "") +
-    // The parser quotes the SQL that it could not read.
-    (error.code === "CB1001" ? "Syntax error" : withoutValues(error.message))
+    // These messages quote the SQL. The others only hold ClickHouse's name for
+    // the error.
+    (error.code === "CB1001"
+      ? "Syntax error"
+      : error.code === "CB1002"
+        ? "Clickbox does not support this query. Run clickbox check for details."
+        : error.message)
   );
 };
 

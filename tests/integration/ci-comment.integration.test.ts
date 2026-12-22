@@ -38,10 +38,22 @@ it.live("keeps one comment on a pull request up to date", () =>
     const typedAs = (yield* pr.run(0)).writes[0]!;
     expect(typedAs).toContain("column value absent → Enum8('…' = 1)");
     expect(typedAs).not.toContain("private");
-    yield* pr.write({ [read]: "SELECT day FROM events WHERE = 'private'" });
-    const unread = (yield* pr.run(1)).writes[0]!;
-    expect(unread).toMatch(/1:\d+ Syntax error/);
-    expect(unread).not.toContain("private");
+    const summary = join(pr.project, "summary.md");
+    for (const [sql, message] of [
+      ["SELECT day FROM events WHERE = 'private'", /1:\d+ Syntax error/],
+      ["SELECT {v:UInt32 /* private */} AS v", /does not support this query/],
+      ["SELECT {v:Enum8($$private$$=1)} AS v", /does not support this query/],
+    ] as const) {
+      yield* pr.write({ [read]: sql });
+      const failed = yield* pr.run(1, [], { GITHUB_STEP_SUMMARY: summary });
+      expect(failed.writes).toHaveLength(1);
+      const text = yield* pr.fs.readFileString(summary);
+      yield* pr.fs.remove(summary);
+      for (const shown of [failed.writes[0]!, text]) {
+        expect(shown).toMatch(message);
+        expect(shown).not.toContain("private");
+      }
+    }
     yield* pr.write(typed);
 
     // None of these may write.
@@ -196,7 +208,7 @@ it.live("writes a workflow and retires the one for benchmarks", () =>
     // An edited one is the user's.
     const edited = generated.replace("npm ci", "pnpm install");
     yield* write({ [previous]: edited });
-    expect(yield* init()).toContain(
+    expect(yield* init("-p", "tsconfig.sql.json")).toContain(
       "Remove the clickbox bench step from " + previous,
     );
     expect(yield* text(previous, project)).toBe(edited);
@@ -204,7 +216,9 @@ it.live("writes a workflow and retires the one for benchmarks", () =>
     yield* fs.remove(join(project, previous));
     yield* write({ "template.yml": generated });
     yield* fs.symlink(join(project, "template.yml"), join(project, previous));
-    expect(yield* init()).toContain("Remove the clickbox bench step");
+    expect(yield* init("-p", "tsconfig.sql.json")).toContain(
+      "Remove the clickbox bench step",
+    );
     expect(yield* text(previous, project)).toBe(generated);
     yield* fs.remove(join(project, previous));
     // And another workflow with this name, which does not replace anything.

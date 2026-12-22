@@ -82,7 +82,7 @@ export function init(target: ReturnType<typeof project>, benchmarks: boolean) {
   // Only this text is known to run the benchmarks of this project.
   let ours = true;
   if (existsSync(file)) {
-    ours = readFileSync(file, "utf8") === text;
+    ours = lstatSync(file).isFile() && readFileSync(file, "utf8") === text;
     console.log(
       "Keeping " +
         show(file) +
