@@ -560,15 +560,6 @@ const execute = Effect.fn("CLI.execute")(function* (
     return {
       data,
       text: [
-        ...(data.waiting
-          ? [
-              "It still waits for backfill " +
-                data.waiting.job +
-                ". " +
-                (data.waiting.reason ??
-                  "See clickbox backfill status " + data.waiting.job + "."),
-            ]
-          : []),
         ...(data.jobs ?? []).map(
           (job) =>
             "After the rebase, set requires in backfills/" +

@@ -30,9 +30,9 @@ Two more commands produce forward corrections.
 - `npx clickbox migrate revert <migration-directory-name>` generates a new migration that undoes a supported change. Update `schema/` to match. Reverting a schema cannot recover deleted rows.
 - `npx clickbox migrate rebase <migration-directory-name>` reorders an unpublished migration from your branch against a trusted target. Preview it, confirm the migration is unpublished everywhere, then repeat with the confirmation token.
 
-A migration with its own `requires.json` keeps it. If the job is not verified, the preview shows it under `waiting`. `migrate apply` always checks the job again at the new position. The preview also lists `jobs` whose `backfill.json` names the migration. Set `requires` in those files to the new directory name after the rebase. Until then, the jobs refuse to run. `rebase` also checks `backfill.sql` and `verify.sql` against an empty local copy of the applied schema. It stops if they do not run there, for example because an applied migration renamed a column that they use. The migration could then never run on a new database.
+The preview also lists `jobs` whose `backfill.json` names the migration. Set `requires` in those files to the new directory name after the rebase. Until then, the jobs refuse to run.
 
-`rebase` stops too if a job names your migration in `requires` and an applied migration already waited for that job. Your migration would come after the one that waited, so a new database could never run either. Set `requires` back to an earlier migration.
+`rebase` stops if a job names your migration in `requires` and an applied migration already waited for that job. Your migration would come after the one that waited, so a new database could never run either. Set `requires` back to an earlier migration.
 
 ### Rebase while other migrations are pending
 
@@ -44,6 +44,19 @@ If another target already has all the others, rebase against that target. If nei
 2. Update `requires` in every `backfill.json` that names a directory you renamed.
 3. Finish every [backfill](backfills.md#make-a-migration-wait-for-a-backfill) that has started. If a schema change to its tables comes first, the job can no longer resume.
 4. Run `npx clickbox migrate plan`, then `npx clickbox migrate apply`. It stops at a migration that waits for a backfill.
+
+### Rebase a migration that waits for a backfill
+
+A migration with its own `requires.json` keeps it. `rebase` moves the migration only if both of these are true. Otherwise it stops and changes nothing.
+
+- The job is verified on this target.
+- No migration after the old position mentions a table that the job uses. On a new database, the job would then run after that migration, where its SQL can fail.
+
+If your migration is not published anywhere and all the others are applied, you can move it by hand:
+
+1. If the second condition failed, compare that migration with `backfill.sql` and `verify.sql`. If the job has not started, change its files to fit the current tables. If it has started, leave them as they are, because a changed job cannot resume. A new database can then run the job only if its SQL still fits.
+2. Rename the directory of your migration to a timestamp after the last migration. Update `requires` in every `backfill.json` that names it.
+3. Run `npx clickbox migrate apply`. If the job is not verified, it stops before your migration. Check `npx clickbox backfill status <job>`, then run, resume or [reverify](backfills.md#after-a-schema-change) the job and apply again.
 
 ## Long-running statements
 

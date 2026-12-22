@@ -14,8 +14,6 @@ import {
   hash,
   inspectSchema,
   drift,
-  replayReason,
-  withSchema,
   type Snapshot,
 } from "./schema.ts";
 import { definedViews, replacedBy, viewParts } from "./definition.ts";
@@ -39,13 +37,13 @@ import {
 } from "./backfill/planner.ts";
 import { reduceBatches } from "./backfill/progress.ts";
 import { executeBatches, type Options } from "./backfill/executor.ts";
-import { params, predicate, type Spec } from "./backfill/ranges.ts";
+import { predicate, type Spec } from "./backfill/ranges.ts";
 export {
   loadDefinition,
   planDefinition,
   verified,
 } from "./backfill/planner.ts";
-export { params };
+export { params } from "./backfill/ranges.ts";
 const identifier = Schema.String.check(Schema.isPattern(/^[A-Za-z_]\w*$/));
 const config = Schema.Struct({
   source: identifier,
@@ -376,54 +374,37 @@ const refuseReplaced = (
   return Effect.void;
 };
 
-// gate does not look at the tables of a job that has not started. If the job
-// cannot run with them, a migration that waits for it never could either.
-export const checkJobTables = Effect.fn("Backfill.checkTables")(function* (
+// The first of these migrations that mentions a table of the job. If there is
+// none, the job does the same before and after them. This only compares names,
+// because running or analyzing the SQL can read tables anywhere.
+export const affectsJob = Effect.fn("Backfill.affects")(function* (
   root: string,
   name: string,
-  applied: MigrationSteps,
+  history: MigrationSteps,
+  between: MigrationSteps,
 ) {
-  const job = yield* readJob(root, name);
-  const names = [job.spec.source, job.spec.destination];
-  const active = activeTables(applied);
-  const gone = names.filter((table) => !active.has(table));
-  if (gone.length)
-    return yield* fault(
-      name,
-      "The applied migrations leave no table " +
-        gone.join(" or ") +
-        " for this backfill. Nothing was changed. Update the backfill, or the migration that waits for it, before you rebase.",
-    );
-  // The embedded copy has the same tables without rows. Analysis can run a
-  // subquery, which must not read the tables of the target.
-  yield* withSchema(root, applied, (objects) =>
-    Effect.gen(function* () {
-      const range =
-        "ast" in job
-          ? yield* Effect.map(planDefinition(job, objects), ({ full }) =>
-              params(job.spec.range.type, full),
-            )
-          : { from: String(job.spec.from), to: String(job.spec.to) };
-      const db = yield* Database;
-      for (const [file, sql] of [
-        ["backfill.sql", job.sql],
-        ["verify.sql", job.verify],
-      ] as const)
-        yield* db
-          .rows("EXPLAIN PIPELINE " + sql, range)
-          .pipe(
-            Effect.mapError((error) =>
-              fault(
-                name,
-                file +
-                  " does not run on an empty copy of the applied schema: " +
-                  replayReason(error) +
-                  ". Nothing was changed. Update the backfill, or the migration that waits for it, before you rebase.",
-              ),
-            ),
-          );
-    }),
+  const { spec, sql, verify } = yield* readJob(root, name);
+  const mentions = (text: string) => {
+    const words = new Set(text.match(/\w+/g));
+    return (table: string) =>
+      /^\w+$/.test(table) ? words.has(table) : text.includes(table);
+  };
+  const tables = new Set(
+    history.flatMap((s) => [
+      s.target,
+      ...(s.kind === "renameTable" ? [s.to] : []),
+      ...(s.kind === "view" ? [s.destination] : []),
+    ]),
   );
+  const query = [spec.source, spec.destination, sql, verify].join("\n");
+  const used = new Set([...tables].filter(mentions(query)));
+  // A view or a table can read others. A Set also visits what is added here.
+  for (const table of used)
+    for (const step of history)
+      if (step.target === table)
+        for (const other of [...tables].filter(mentions(step.sql)))
+          used.add(other);
+  return between.find((s) => [...used].some(mentions(s.sql)));
 });
 
 // Jobs that name this migration in backfill.json. A draft that cannot be read

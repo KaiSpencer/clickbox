@@ -104,7 +104,6 @@ const project = Effect.gen(function* () {
     early,
     wait,
     later,
-    // Follow the advice of a rebase that is refused.
     // A rebase that is refused changes nothing. Then follow the steps in
     // docs/recovery.md, which place it after the first migration.
     place: Effect.fn(function* (name: string, first: string) {
@@ -365,207 +364,182 @@ serverTests("Rebase and backfills", (it) => {
     }),
   );
 
-  it.effect("a rebased migration still waits for its own backfill", () =>
+  // A migration that is applied while the late one is still on its branch.
+  const publish = Effect.fn(function* (
+    p: Effect.Success<typeof project>,
+    name: string,
+    sql: string,
+  ) {
+    const added = yield* p.later(yield* p.addMigration(name, sql), 3);
+    const plan = yield* p.exec(["migrate", "plan"]);
+    yield* p.exec([
+      "migrate",
+      "apply",
+      ...(plan.confirmation ? ["--confirm", plan.confirmation] : []),
+    ]);
+    return added;
+  });
+  const refuse = Effect.fn(function* (
+    p: Effect.Success<typeof project>,
+    name: string,
+    reason: string,
+  ) {
+    yield* p.exec(
+      ["migrate", "rebase", name],
+      new RegExp(
+        `It waits for backfill copy, ${reason}.* Nothing was changed\\. See https://clickbox.dev/docs/recovery#rebase-a-migration-that-waits-for-a-backfill`,
+      ),
+    );
+    expect(yield* p.fs.exists(join(p.migrations, name))).toBe(true);
+  });
+  const other = "CREATE TABLE other (id UInt32) ENGINE = MergeTree ORDER BY id";
+
+  it.effect("moves a migration whose own backfill is verified", () =>
     Effect.gen(function* () {
       const p = yield* project;
-      const late = yield* p.early(
-        "late",
-        "ALTER TABLE copies MODIFY COMMENT 'filled'",
-      );
-      yield* p.wait(late);
-      yield* p.copies(" COMMENT 'filled'");
-      const { preview, name } = yield* p.rebase(late);
-      expect(preview.waiting).toMatchObject({ job: "copy" });
+      yield* p.run;
+      yield* publish(p, "published", other);
+      yield* p.file("schema/other.sql", other);
+      const late = yield* p.later(yield* p.waiting, 1);
+      const { name } = yield* p.rebase(late);
       expect(
         yield* p.fs.readFileString(join(p.migrations, name, "requires.json")),
       ).toBe('{"backfill":"copy"}');
-      yield* p.exec(["migrate", "apply"], /Waiting for verified backfill/);
-      yield* p.run;
-      yield* p.exec(["migrate", "apply"]);
-      yield* p.clean;
-    }),
-  );
-
-  it.effect(
-    "a rebased migration waits for verification after its job's table changed",
-    () =>
-      Effect.gen(function* () {
-        const p = yield* project;
-        yield* p.run;
-        yield* p.addMigration(
-          "published",
-          "ALTER TABLE copies ADD COLUMN extra UInt8",
-        );
-        yield* p.exec(["migrate", "apply"]);
-        yield* p.file(
-          "schema/copies.sql",
-          "CREATE TABLE copies (id UInt32, extra UInt8) ENGINE = MergeTree ORDER BY id COMMENT 'filled'",
-        );
-        const late = yield* p.early(
-          "late",
-          "ALTER TABLE copies MODIFY COMMENT 'filled'",
-        );
-        yield* p.wait(late);
-        const { preview } = yield* p.rebase(late);
-        expect(preview.waiting.reason).toMatch(/backfill reverify copy/);
-        yield* p.exec(["migrate", "apply"], /backfill reverify copy/);
-        yield* p.exec(["backfill", "reverify", "copy", "--ingestion-paused"]);
-        yield* p.exec(["migrate", "apply"]);
-        yield* p.clean;
-      }),
-  );
-
-  it.effect("refuses to move a migration whose job lost its table", () =>
-    Effect.gen(function* () {
-      const p = yield* project;
-      yield* p.addMigration("renamed", "RENAME TABLE events TO archive");
-      const plan = yield* p.exec(["migrate", "plan"]);
-      yield* p.exec([
-        "migrate",
-        "apply",
-        ...(plan.confirmation ? ["--confirm", plan.confirmation] : []),
-      ]);
-      yield* p.file("schema/events.sql", events().replace("events", "archive"));
-      const late = yield* p.early(
-        "late",
-        "ALTER TABLE copies MODIFY COMMENT 'filled'",
-      );
-      yield* p.wait(late);
-      yield* p.copies(" COMMENT 'filled'");
-      yield* p.exec(
-        ["migrate", "rebase", late],
-        /leave no table events for this backfill\. Nothing was changed/,
-      );
-      // The job has not started, so it can use the new name.
-      for (const file of ["backfill.json", "backfill.sql", "verify.sql"]) {
-        const path = join(p.dir, "backfills/copy", file);
-        const text = yield* p.fs.readFileString(path);
-        yield* p.fs.writeFileString(path, text.replaceAll("events", "archive"));
-      }
-      yield* p.rebase(late);
-      yield* p.run;
       yield* p.exec(["migrate", "apply"]);
       yield* p.clean;
       yield* p.copied;
     }),
   );
 
-  for (const version of [1, 2])
-    it.effect(
-      `refuses to move a migration whose version ${version} job lost a column`,
-      () =>
-        Effect.gen(function* () {
-          const p = yield* emptyProject;
-          const table = (name: string, columns: string, comment = "") =>
-            p.file(
-              `schema/${name}.sql`,
-              `CREATE TABLE ${name} (id UInt32, ${columns}) ENGINE = MergeTree ORDER BY id${comment}`,
-            );
-          yield* table("events", "payload String");
-          yield* table("copies", "payload String, size UInt64");
-          yield* p.exec(["migrate", "generate", "initial"]);
-          yield* p.exec(["migrate", "apply"]);
-          yield* p.command("INSERT INTO events VALUES (1, 'a'), (2, 'bb')");
-          yield* p.fs.makeDirectory(join(p.dir, "backfills/copy"), {
-            recursive: true,
-          });
-          const tables = { source: "events", destination: "copies" };
-          yield* p.file(
-            "backfills/copy/backfill.json",
-            JSON.stringify(
-              version === 1
-                ? { ...tables, from: 0, to: 4, batchSize: 2 }
-                : {
-                    ...tables,
-                    version,
-                    range: { column: "id", type: "UInt64", from: 0, to: 4 },
-                    strategy: "range",
-                    batchSize: 2,
-                  },
-            ),
-          );
-          const copy = (column: string) =>
-            p.file(
-              "backfills/copy/backfill.sql",
-              `INSERT INTO copies SELECT id, ${column}, length(${column}) + 0 * (SELECT count() FROM events) FROM events WHERE ${bounds}`,
-            );
-          const check = (column: string) =>
-            p.file(
-              "backfills/copy/verify.sql",
-              `SELECT (SELECT sum(size) FROM copies WHERE ${bounds}) = (SELECT sum(length(${column})) FROM events WHERE ${bounds}) AS ok`,
-            );
-          yield* copy("payload");
-          yield* check("payload");
-          yield* p.addMigration(
-            "renamed",
-            "ALTER TABLE events RENAME COLUMN payload TO body",
-          );
-          const plan = yield* p.exec(["migrate", "plan"]);
+  for (const [state, started] of [
+    ["has not started", false],
+    ["has not finished", true],
+  ] as const)
+    it.effect(`refuses to move a migration whose backfill ${state}`, () =>
+      Effect.gen(function* () {
+        const p = yield* project;
+        if (started)
           yield* p.exec([
-            "migrate",
-            "apply",
-            ...(plan.confirmation ? ["--confirm", plan.confirmation] : []),
+            "backfill",
+            "run",
+            "copy",
+            "--ingestion-paused",
+            "--batches",
+            "1",
           ]);
-          yield* table("events", "body String");
-          const added = yield* p.addMigration(
-            "late",
-            "ALTER TABLE copies MODIFY COMMENT 'filled'",
-          );
-          const late = "20200101000000_late";
-          yield* p.fs.rename(
-            join(p.migrations, added),
-            join(p.migrations, late),
-          );
-          yield* p.file(
-            `migrations/${late}/requires.json`,
-            '{"backfill":"copy"}',
-          );
-          yield* table(
-            "copies",
-            "payload String, size UInt64",
-            " COMMENT 'filled'",
-          );
-          const refused = (file: string) =>
-            p.exec(
-              ["migrate", "rebase", late],
-              new RegExp(
-                `${file} does not run on an empty copy of the applied schema: UNKNOWN_IDENTIFIER.*Nothing was changed`,
-              ),
-            );
-          yield* refused("backfill.sql");
-          // A pending migration could give the job its column. Then the applied
-          // schema says nothing about the job, so rebase stops before that.
-          const restored = yield* p.addMigration(
-            "restored",
-            "ALTER TABLE events ADD COLUMN payload String",
-          );
-          yield* p.exec(
-            ["migrate", "rebase", late],
-            new RegExp(`${restored} is not fully applied yet`),
-          );
-          yield* p.fs.remove(join(p.migrations, restored), { recursive: true });
-          yield* copy("body");
-          yield* refused("verify.sql");
-          yield* check("body");
-          const { preview } = yield* rebase(p, late);
-          expect(preview.waiting).toMatchObject({ job: "copy" });
-          // The target never sees the job, whose subquery reads a whole table.
-          yield* p.command("SYSTEM FLUSH LOGS");
-          expect(
-            yield* p.rows(
-              "SELECT query FROM system.query_log WHERE current_database = currentDatabase() AND query LIKE '%INSERT INTO copies SELECT%' AND query NOT LIKE '%query_log%'",
-            ),
-          ).toEqual([]);
-          yield* p.exec(["backfill", "run", "copy", "--ingestion-paused"]);
-          yield* p.exec(["migrate", "apply"]);
-          expect((yield* p.exec(["migrate", "status"])).pending).toBe(0);
-          expect((yield* p.exec(["schema", "diff"])).changes).toEqual([]);
-          expect(yield* p.rows("SELECT * FROM copies ORDER BY id")).toEqual([
-            { id: 1, payload: "a", size: 1 },
-            { id: 2, payload: "bb", size: 2 },
-          ]);
-        }),
+        yield* publish(p, "published", other);
+        yield* p.file("schema/other.sql", other);
+        const late = yield* p.later(yield* p.waiting, 1);
+        yield* refuse(p, late, "which is not verified on this target");
+        // The steps in docs/recovery.md.
+        yield* p.later(late, 4);
+        yield* p.exec(["migrate", "apply"], /Waiting for verified backfill/);
+        yield* started ? p.resume : p.run;
+        yield* p.exec(["migrate", "apply"]);
+        yield* p.clean;
+        yield* p.copied;
+      }),
     );
+
+  it.effect(
+    "refuses to move a migration whose finished job lost a column",
+    () =>
+      Effect.gen(function* () {
+        const p = yield* project;
+        const from = "(SELECT count() FROM lookup WHERE old = 0)";
+        const lookup = (column: string) =>
+          `CREATE TABLE lookup (id UInt32, ${column} UInt8) ENGINE = MergeTree ORDER BY id`;
+        yield* p.later(yield* p.addMigration("lookup", lookup("old")), 1);
+        yield* p.file("schema/lookup.sql", lookup("old"));
+        yield* p.exec(["migrate", "apply"]);
+        // Only a subquery reads this table.
+        yield* p.file(
+          "backfills/copy/backfill.sql",
+          `INSERT INTO copies (id) SELECT id + ${from} FROM events WHERE ${bounds}`,
+        );
+        yield* p.run;
+        const renamed = yield* publish(
+          p,
+          "renamed",
+          "ALTER TABLE lookup RENAME COLUMN old TO new",
+        );
+        yield* p.file("schema/lookup.sql", lookup("new"));
+        const late = yield* p.later(yield* p.waiting, 2);
+        yield* refuse(
+          p,
+          late,
+          `and ${renamed} mentions a table that the backfill uses`,
+        );
+        // This target needs no second run. The job stays as it ran.
+        yield* p.later(late, 4);
+        yield* p.exec(["migrate", "apply"]);
+        yield* p.clean;
+        yield* p.copied;
+      }),
+  );
+
+  it.effect(
+    "refuses to move a migration whose waiting job lost its table",
+    () =>
+      Effect.gen(function* () {
+        const p = yield* project;
+        const renamed = yield* publish(
+          p,
+          "renamed",
+          "RENAME TABLE events TO archive",
+        );
+        yield* p.file(
+          "schema/events.sql",
+          events().replace("events", "archive"),
+        );
+        const late = yield* p.later(yield* p.waiting, 1);
+        yield* refuse(
+          p,
+          late,
+          `and ${renamed} mentions a table that the backfill uses`,
+        );
+        // The job has not started, so it can use the new name.
+        for (const file of ["backfill.json", "backfill.sql", "verify.sql"]) {
+          const path = join(p.dir, "backfills/copy", file);
+          const text = yield* p.fs.readFileString(path);
+          yield* p.fs.writeFileString(
+            path,
+            text.replaceAll("events", "archive"),
+          );
+        }
+        yield* p.later(late, 4);
+        yield* p.exec(["migrate", "apply"], /Waiting for verified backfill/);
+        yield* p.run;
+        yield* p.exec(["migrate", "apply"]);
+        yield* p.clean;
+        yield* p.copied;
+      }),
+  );
+
+  it.effect("refuses to move a migration whose job needs verification", () =>
+    Effect.gen(function* () {
+      const p = yield* project;
+      yield* p.run;
+      const wider = yield* publish(
+        p,
+        "wider",
+        "ALTER TABLE copies ADD COLUMN extra UInt8",
+      );
+      const late = yield* p.later(yield* p.waiting, 1);
+      yield* p.copies(" COMMENT 'filled'", ", extra UInt8");
+      yield* refuse(
+        p,
+        late,
+        `and ${wider} mentions a table that the backfill uses`,
+      );
+      yield* p.later(late, 4);
+      yield* p.exec(["migrate", "apply"], /backfill reverify copy/);
+      yield* p.exec(["backfill", "reverify", "copy", "--ingestion-paused"]);
+      yield* p.exec(["migrate", "apply"]);
+      yield* p.clean;
+      yield* p.copied;
+    }),
+  );
 
   it.effect("refuses an order that a new database could never run", () =>
     Effect.gen(function* () {
@@ -602,9 +576,14 @@ serverTests("Rebase and backfills", (it) => {
   it.effect("reports jobs that name the migration, and refuses a cycle", () =>
     Effect.gen(function* () {
       const p = yield* project;
-      const late = yield* p.early(
-        "late",
-        "ALTER TABLE copies MODIFY COMMENT 'filled'",
+      yield* publish(p, "published", other);
+      yield* p.file("schema/other.sql", other);
+      const late = yield* p.later(
+        yield* p.addMigration(
+          "late",
+          "ALTER TABLE copies MODIFY COMMENT 'filled'",
+        ),
+        1,
       );
       yield* p.copies(" COMMENT 'filled'");
       yield* p.job(late);
@@ -634,7 +613,7 @@ serverTests("Rebase and backfills", (it) => {
       // The old name fails safely until the job names the new one.
       yield* p.exec(
         ["backfill", "run", "copy", "--ingestion-paused"],
-        /Apply prerequisite 20200101000000_late first/,
+        new RegExp(`Apply prerequisite ${late} first`),
       );
       yield* p.job(name);
       expect((yield* p.run).state).toBe("verified");
