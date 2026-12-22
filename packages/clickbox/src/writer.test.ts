@@ -804,6 +804,37 @@ test("a flush does not wait for calls made after it", async () => {
   await writer.close();
 });
 
+test("stops encoding a call as soon as it is too large", async () => {
+  const { open, exec } = fixture({ type: "String" });
+  const writer = open({ maxBufferedBytes: 100_000 });
+  const id = "x".repeat(50_000);
+  let read = 0;
+  const large = Array.from({ length: 1_000 }, () => ({
+    get id() {
+      read++;
+      return id;
+    },
+  }));
+  await expect(writer.add(large)).rejects.toMatchObject({
+    _tag: "InvalidParameter",
+    message: "These rows take more than maxBufferedBytes (100000)",
+  });
+  expect(read).toBeLessThan(10);
+  await writer.close();
+  expect(exec).not.toHaveBeenCalled();
+});
+
+test("aborting close does not depend on the client noticing", async () => {
+  const { open, exec } = fixture();
+  exec.mockReturnValueOnce(new Promise(() => {}));
+  const writer = open({ maxRows: 1 });
+  await writer.add(row(1));
+  await vi.waitFor(() => expect(exec).toHaveBeenCalled());
+  await expect(writer.close(AbortSignal.timeout(5))).rejects.toMatchObject({
+    failures: [{ outcome: "uncertain", rows: [row(1)] }],
+  });
+});
+
 test("an aborted signal stops only the wait for flush", async () => {
   const { open, requests, sent } = fixture();
   const writer = open();
@@ -864,7 +895,7 @@ test("rejects unusable options and calls that can never fit", async () => {
   const writer = open({ maxBufferedBytes: 8 });
   await expect(writer.add([row(1), row(2)])).rejects.toMatchObject({
     _tag: "InvalidParameter",
-    message: expect.stringContaining("insert()"),
+    message: "These rows take more than maxBufferedBytes (8)",
   });
   await writer.close();
   expect(exec).not.toHaveBeenCalled();

@@ -105,8 +105,10 @@ export function encoder(fields: Fields) {
   const encode = async (
     rows: readonly Record<string, Value>[],
     signal?: AbortSignal,
+    maxBytes = Infinity,
   ) => {
     const chunks: Buffer[] = [];
+    let bytes = 0;
     const write = binary.writeRows<number>((s, i) => {
       const row = rows[i];
       if (
@@ -139,6 +141,12 @@ export function encoder(fields: Fields) {
     });
     for (const chunk of write(rows.keys(), 64 * 1024)) {
       chunks.push(chunk);
+      bytes += chunk.length;
+      // Stop here rather than hold rows that can never be sent.
+      if (bytes > maxBytes)
+        throw new InvalidParameter(
+          "These rows take more than maxBufferedBytes (" + maxBytes + ")",
+        );
       if (signal && chunks.length % 16 === 0) {
         await setImmediate();
         signal.throwIfAborted();

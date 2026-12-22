@@ -144,10 +144,12 @@ The writer has no Effect version yet. Create one writer per table and share it. 
 | --- | --- |
 | `add(rows)` | The rows are checked and buffered. **They are not in ClickHouse yet.** |
 | `write(rows)` | ClickHouse has confirmed the batch that holds the rows |
-| `flush()` | Every call made so far has been sent and has finished |
+| `flush()` | Every batch with rows from earlier calls has been sent and has finished |
 | `close()` | The same as `flush()`. The writer refuses new rows from then on |
 
 `add` and `write` take one row or an array. Do not call `write` in a loop that waits for each row, because every call then waits for its own batch. Use `add`, or start the `write` calls together.
+
+Calls made just after `flush` can join a batch it is waiting for, so callers that flush at the same time share a request. An `add` or `write` that fails before its rows join a batch reports that itself. `flush` and `close` do not repeat it.
 
 `await using writer = …` closes the writer at the end of the block.
 

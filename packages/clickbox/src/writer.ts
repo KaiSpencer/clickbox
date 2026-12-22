@@ -88,10 +88,10 @@ type Waiting = Call & PromiseWithResolvers<Batch> & { signal?: AbortSignal };
 // Stop waiting when the signal aborts. The awaited work carries on.
 async function until<A>(work: Promise<A>, signal?: AbortSignal): Promise<A> {
   if (!signal) return work;
-  signal.throwIfAborted();
   const { promise, reject } = Promise.withResolvers<never>();
   const abort = () => reject(signal.reason);
   signal.addEventListener("abort", abort, { once: true });
+  if (signal.aborted) abort();
   try {
     return await Promise.race([work, promise]);
   } finally {
@@ -185,7 +185,9 @@ export function writer(
     try {
       batch.controller.signal.throwIfAborted();
       outcome = "uncertain";
-      await target.send(batch.encoder, body, token, batch.controller.signal);
+      const { signal } = batch.controller;
+      // The race keeps close() on time even if the client ignores its signal.
+      await until(target.send(batch.encoder, body, token, signal), signal);
     } catch (cause) {
       failure = await failed(
         outcome,
@@ -306,18 +308,13 @@ export function writer(
       (await target.prepare(
         signal ? AbortSignal.any([signal, lifetime.signal]) : lifetime.signal,
       ));
-    const chunks = await encoder.encode(rows, signal);
+    const count = rows.length;
+    const chunks = await encoder.encode(rows, signal, maxBuffered);
     signal?.throwIfAborted();
     lifetime.signal.throwIfAborted();
     // The encoder's chunks sit in 64 KiB buffers. Copy them, or every
     // single-row call would hold on to one.
-    const call = { encoder, body: Buffer.concat(chunks), rows: rows.length };
-    if (call.body.length > maxBuffered)
-      throw new InvalidParameter(
-        "These rows take " +
-          call.body.length +
-          " bytes, more than maxBufferedBytes. Send them with insert()",
-      );
+    const call = { encoder, body: Buffer.concat(chunks), rows: count };
     if (!waiting.length && fits(call)) return place(call);
     const entry = { ...call, signal, ...Promise.withResolvers<Batch>() };
     waiting.push(entry);
@@ -338,14 +335,14 @@ export function writer(
   async function enter(input: Row | readonly Row[], signal?: AbortSignal) {
     signal?.throwIfAborted();
     if (closing) throw new WriterClosed("The writer is closed");
-    const rows = Array.isArray(input)
-      ? (input as readonly Row[])
-      : [input as Row];
-    if (!rows.length) return;
-    // Registered before encoding, which can run getters that call the writer.
+    // Registered before reading the rows, whose getters can call the writer.
     const entry: Entry = { done: false, boundary: false };
     entering.add(entry);
     try {
+      const rows = Array.isArray(input)
+        ? (input as readonly Row[])
+        : [input as Row];
+      if (!rows.length) return;
       return (entry.batch = await accept(rows, signal));
     } finally {
       entry.done = true;
