@@ -53,5 +53,8 @@ const batch = db.insert(insertEvents, [
 export type BulkWriteContract = Assert<
   Equal<typeof batch, Effect.Effect<void, QueryError>>
 >;
+db.insert(insertEvents, [], { asyncInsert: true });
+// @ts-expect-error Effect interrupts the request itself
+db.insert(insertEvents, [], { signal: AbortSignal.timeout(1_000) });
 // @ts-expect-error Effect preserves the inferred row
 db.insert(insertEvents, [{ id: 1, workspace_id: 2n, name: "sent" }]);

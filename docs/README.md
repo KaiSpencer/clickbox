@@ -19,6 +19,7 @@ Read these guides on the [documentation site](https://clickbox.dev/docs/), which
 | [Recovery](recovery.md) | Failed migrations and long-running statements |
 | [Testing](testing.md) | Test materialized views with Promise or Effect |
 | [Benchmarks](benchmarks.md) | Compare query performance between revisions |
+| [Coding agents](agents.md) | An agent skill, and a database account that can plan but not apply |
 | [CLI reference](cli.md) | Every command, option and exit code |
 | [Configuration](configuration.md) | Environment variables and config files |
 | [ClickHouse types](types.md) | How each SQL type maps to TypeScript |
