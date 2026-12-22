@@ -239,6 +239,28 @@ it.effect.each<readonly [string, string]>([
     "Cannot check that the DEFAULT for n fits UInt8. Write it as a plain literal, and quote names spelled like a column clause with backticks.",
   ],
   [
+    table(
+      ", p Tuple(Bool, Float64), n Map(UInt8, Float64) DEFAULT [p, (7, 2)]",
+    ),
+    "Cannot check that the DEFAULT for n fits UInt8. Write it as a plain literal, and quote names spelled like a column clause with backticks.",
+  ],
+  [
+    table(", CONSTRAINT c CHECK cityHash64(*) != 0"),
+    "Not supported: * in CONSTRAINT c.",
+  ],
+  [
+    table(", CONSTRAINT c CHECK isNotNull(tuple(*))"),
+    "Not supported: * in CONSTRAINT c.",
+  ],
+  [
+    table(", n UInt64 DEFAULT row_number() OVER ()"),
+    "Not supported: window function in an expression.",
+  ],
+  [
+    table(", CONSTRAINT c CHECK row_number() OVER (ORDER BY id) > 0"),
+    "Not supported: window function in CONSTRAINT c.",
+  ],
+  [
     table(", n Array(Int8) DEFAULT [id, -(-128)]"),
     "Cannot check that the DEFAULT for n fits Int8. Write it as a plain literal, and quote names spelled like a column clause with backticks.",
   ],

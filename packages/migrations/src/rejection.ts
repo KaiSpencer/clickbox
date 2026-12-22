@@ -168,10 +168,19 @@ export function createClauses(ast: unknown, engines: readonly string[]) {
   if (query.targets) found.add("TO");
   if (query.settings_ast) found.add("second SETTINGS clause");
 
-  const walk = (value: unknown) => {
+  const walk = (value: unknown, clause = "an expression") => {
     if (!value || typeof value !== "object") return;
     const current = node(value);
     const type = text(current.type);
+    // ClickHouse can create a constraint with either, and then refuse inserts.
+    if (type === "ProjectionDeclaration") clause = "";
+    if (type === "ConstraintDeclaration")
+      clause = "CONSTRAINT " + text(current.name);
+    if (type === "Asterisk" && clause) found.add("* in " + clause);
+    if (current.is_window_function) {
+      found.add("window function in " + (clause || "PROJECTION"));
+      return;
+    }
     if (type === "TTLElement" && current.mode === "MOVE")
       found.add(
         "TTL TO " + text(current.destination_type),
@@ -193,7 +202,7 @@ export function createClauses(ast: unknown, engines: readonly string[]) {
       );
       return;
     }
-    for (const child of Object.values(value)) walk(child);
+    for (const child of Object.values(value)) walk(child, clause);
   };
   walk(query.columns_list);
   walk(query.storage);

@@ -272,7 +272,7 @@ function pairs(
   if (name !== "map" || literal.kind !== "array") return undefined;
   const all = items.map((item) =>
     item.kind === "expression"
-      ? []
+      ? inner.map((type) => [type, item] as const)
       : item.kind === "tuple"
         ? zip(item.items)
         : undefined,
