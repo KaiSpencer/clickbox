@@ -300,6 +300,16 @@ layer(Database.chdb, { excludeTestServices: true })(
           yield* check(
             `WITH n -> if({b:Bool}, 1, n > 0) AS visible SELECT (SELECT intDiv(count(), ${divisor}) FROM orders HAVING visible(count())) AS rate`,
           );
+        // The type that a sample names has no such field.
+        const extracted = (field: string) =>
+          `WITH JSONExtract(name, {schema:String}) AS event SELECT id FROM orders WHERE if({b:Bool}, ${field} = 'failed', 1) ORDER BY id`;
+        yield* check(extracted("event.status"));
+        const schema = "Tuple(status String)";
+        yield* check(extracted("event.status"), { schema });
+        expect(yield* fails(extracted("event.state"), { schema })).toEqual({
+          code: "CB1003",
+          message: "UNKNOWN_IDENTIFIER when b is true",
+        });
         // A choice decides in a subquery without an if().
         yield* check(
           "WITH {b:Bool} AS show SELECT if(show, 'all', 'active') AS label, (SELECT intDiv(count(), toHour({closes:DateTime}) - toHour({opens:DateTime})) FROM orders HAVING show OR count() > 0) AS rate",

@@ -244,7 +244,12 @@ const describeChoices = Effect.fn("Analyzer.choices")(function* (
       const { rows, error } = yield* attempt({ ...sample, ...choice });
       if (rows) return { reason: undefined, rows };
       const other = error.reason!;
-      if (definite.has(other)) return { reason: other };
+      // As the name of a type, a sample decides which fields a value has.
+      const namesType = Object.values(sample).some(
+        (value) => value === "String" || value === "UInt8",
+      );
+      if (definite.has(other) && !(namesType && other === "UNKNOWN_IDENTIFIER"))
+        return { reason: other };
     }
     // Clickbox has always described the usual choice, and needs samples that
     // work for it. The others must not add an error that a sample can cause.
