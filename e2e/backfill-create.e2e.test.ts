@@ -2,6 +2,7 @@ import { Effect } from "effect";
 import { expect } from "@effect/vitest";
 import { Database } from "@clickbox/core";
 import { join } from "node:path";
+import { clickboxJson } from "./fixtures.ts";
 import { fixture, serverTests } from "./server.ts";
 
 const source = `CREATE TABLE sales (
@@ -242,6 +243,69 @@ serverTests("Generated backfills", (it) => {
             " ",
           ),
         );
+    }),
+  );
+
+  it.effect("waits for later changes to the tables, and for full results", () =>
+    Effect.gen(function* () {
+      const { exec, file, command, dir, fs, url, migrations, cwd } =
+        yield* fixture;
+      yield* command("INSERT INTO events VALUES (1),(1),(2)");
+      const migration = (name: string, sql: string) =>
+        Effect.gen(function* () {
+          yield* fs.makeDirectory(join(dir, "migrations", name));
+          yield* file(`migrations/${name}/migration.sql`, sql);
+        });
+      yield* migration(
+        "29990101000000_counts",
+        `CREATE TABLE counts (id UInt32, n UInt64 TTL toDateTime(id) + INTERVAL 1 DAY) ENGINE = MergeTree ORDER BY id;
+         CREATE MATERIALIZED VIEW counts_mv TO counts AS SELECT id, count() AS n FROM events GROUP BY id;
+         CREATE TABLE wide (id UInt32, n UInt128) ENGINE = MergeTree ORDER BY id;
+         CREATE MATERIALIZED VIEW wide_mv TO wide AS SELECT id, count() AS n FROM events GROUP BY id;`,
+      );
+      yield* exec(["migrate", "apply"]);
+      yield* migration(
+        "29990101000001_keep",
+        "ALTER TABLE counts MODIFY COLUMN n REMOVE TTL;",
+      );
+      yield* migration(
+        "29990101000002_finish",
+        "ALTER TABLE counts ADD COLUMN extra UInt8;",
+      );
+      yield* file(
+        "migrations/29990101000002_finish/requires.json",
+        JSON.stringify({ backfill: "counts" }),
+      );
+      const create = (name: string) =>
+        exec(
+          `backfill create ${name} --view ${name}_mv --from 1 --to 9 --batch-size 8`.split(
+            " ",
+          ),
+        );
+      expect((yield* create("counts")).spec.requires).toBe(
+        "29990101000001_keep",
+      );
+      const { spec } = yield* create("wide");
+      expect(spec.requires).toBe("29990101000000_counts");
+      expect(spec).not.toHaveProperty("version");
+      const run = (name: string) => [
+        "backfill",
+        "run",
+        name,
+        "--ingestion-paused",
+      ];
+      yield* exec(run("counts"), /Apply prerequisite 29990101000001_keep/);
+
+      const limited = new URL(url);
+      limited.searchParams.set("ch_max_rows_to_group_by", "1");
+      limited.searchParams.set("ch_group_by_overflow_mode", "any");
+      yield* clickboxJson(
+        [...run("wide"), migrations],
+        limited.href,
+        /group_by_overflow_mode = any/,
+        cwd,
+      );
+      expect((yield* exec(run("wide"))).state).toBe("verified");
     }),
   );
 

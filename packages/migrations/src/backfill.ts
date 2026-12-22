@@ -459,6 +459,26 @@ export const gate = Effect.fn("Backfill.gate")(function* (
   return blocker;
 });
 
+// With these settings, ClickHouse cuts a result short without an error. The
+// insert and its check would then miss the same rows.
+const checkLimits = Effect.fn("Backfill.checkLimits")(function* (name: string) {
+  const db = yield* Database;
+  const found = yield* Schema.decodeUnknownEffect(
+    Schema.Array(Schema.Struct({ setting: Schema.String })),
+  )(
+    yield* db.rows(
+      "SELECT name || ' = ' || value AS setting FROM system.settings WHERE (name LIKE '%overflow_mode%' AND value IN ('break', 'any')) OR (name IN ('limit', 'offset') AND value != '0') OR (name = 'additional_table_filters' AND value != '{}') OR (name = 'additional_result_filter' AND value != '') ORDER BY name",
+    ),
+  );
+  if (found.length)
+    return yield* fault(
+      name,
+      "Your ClickHouse user has settings that can leave rows out without an error: " +
+        found.map((s) => s.setting).join(", ") +
+        ". Reset them for this user, or run the backfill as another one.",
+    );
+});
+
 export const runJob = Effect.fn("Backfill.run")(function* (
   root: string,
   name: string,
@@ -473,6 +493,7 @@ export const runJob = Effect.fn("Backfill.run")(function* (
   // resolve only settles an earlier run. So does pause, unless there is none.
   if (["run", "resume", "reverify"].includes(action))
     yield* checkReplicas({ project: true, jobs: true });
+  if (["run", "resume", "reverify"].includes(action)) yield* checkLimits(name);
   const db = yield* Database;
   const journal = jobJournal(id);
   const steps = yield* load(root);

@@ -394,13 +394,18 @@ describe("checkStored", () => {
       cast_ UInt32 ALIAS toYear(CAST(lower(label), 'DateTime')),
       number UInt32 ALIAS CAST(label, 'UInt32') + 1,
       implicit DateTime ALIAS label, stamped DateTime ALIAS CAST(label, 'Timestamp'),
-      many Array(DateTime) ALIAS CAST([label], 'Array(DateTime)'))
+      many Array(DateTime) ALIAS CAST([label], 'Array(DateTime)'),
+      joined UInt32 ALIAS toYear(toDateTime(concat(toString(fixed), '-', toString(fixed)))),
+      cut UInt32 ALIAS toYear(toDateTime(substring('2012-12-31', 6))) + fixed,
+      recast UInt32 ALIAS toYear(toDateTime(CAST(fixed, 'String'))),
+      whole UInt32 ALIAS toYear(toDateTime('2012-12-31')) + fixed)
       ENGINE = MergeTree ORDER BY day`,
   };
   const use = (column: string, original: string[] = []) =>
     checkStored("daily_mv", [column], computed, new Set(original));
-  it.effect.each(["fixed", "sum_", "chain", "number"])("accepts %s", (column) =>
-    use(column),
+  it.effect.each(["fixed", "sum_", "chain", "number", "whole"])(
+    "accepts %s",
+    (column) => use(column),
   );
   it.effect("accepts any default that every row stores", () =>
     Effect.all([use("noisy", ["noisy"]), use("deep", ["noisy"])]),
@@ -415,6 +420,9 @@ describe("checkStored", () => {
     ["implicit", /ALIAS column/],
     ["stamped", /ALIAS column/],
     ["many", /ALIAS column/],
+    ["joined", /ALIAS column/],
+    ["cut", /ALIAS column/],
+    ["recast", /ALIAS column/],
   ] as const)("refuses %s", ([column, message]) =>
     Effect.gen(function* () {
       expect(yield* reason(use(column))).toMatch(message);

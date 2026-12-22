@@ -148,6 +148,10 @@ const inexact = (type: string) =>
 // Every unsigned key fits into a wider one.
 const width = (type: string) => Number(unsigned.exec(type)?.[1] ?? NaN);
 
+// Types that hold every count.
+const holdsCount =
+  /^(UInt64|U?Int(128|256)|Nullable\((UInt64|U?Int(128|256))\))$/;
+
 // What sum returns, or undefined for a type whose sum is not exact.
 export function sumType(type: string): string | undefined {
   const inner = /^Nullable\((.*)\)$/s.exec(bare(type))?.[1];
@@ -331,6 +335,7 @@ const isSteady = (node: unknown, typeOf: TypeOf): boolean =>
     : isCall(node) &&
       steady.test(node.name) &&
       (node.arguments.children ?? []).every((n) => isSteady(n, typeOf)));
+const makesText = /^(toString|concat|substring|lower|upper|trim)$/i;
 // Whether an expression holds text or dates. A text that starts with a full
 // date is only a date. One without digits, such as a time zone, is neither.
 const kinds = (node: unknown, typeOf: TypeOf): ("text" | "date")[] => {
@@ -350,11 +355,9 @@ const kinds = (node: unknown, typeOf: TypeOf): ("text" | "date")[] => {
   const args = node.arguments.children ?? [];
   const [value, target] = args;
   if (/^CAST$/i.test(node.name) && isLiteral(target))
-    return [
-      ...kinds(value, typeOf),
-      ...ofType(String(target.value.value)).filter((k) => k === "date"),
-    ];
+    return [...kinds(value, typeOf), ...ofType(String(target.value.value))];
   return [
+    ...(makesText.test(node.name) ? ["text" as const] : []),
     ...(/date|time|^to(YYYY|Year|Quarter|Month|Day|ISO|Week|Hour|Minute|StartOf|Monday|Interval)/i.test(
       node.name,
     )
@@ -539,6 +542,8 @@ export const checkDestination = Effect.fn("Backfill.checkDestination")(
         return yield* refuse(
           `${name} uses ${fn} of ${column}, which has type ${type}. The same rows can give different results.`,
         );
+      const stored = to.get(name)!;
+      if (fn === "count" && holdsCount.test(stored)) continue;
       const result =
         fn === "count" ? "UInt64" : fn === "sum" ? sumType(type) : bare(type);
       if (!result)
@@ -546,7 +551,6 @@ export const checkDestination = Effect.fn("Backfill.checkDestination")(
           `${name} uses sum of ${column}, which has type ${type}. Only integers and decimals are supported.`,
         );
       // SummingMergeTree adds up plain numbers only.
-      const stored = to.get(name)!;
       if ((fn === "min" || fn === "max" ? bare(stored) : stored) !== result)
         return yield* refuse(
           `${name} must have type ${result} in ${destination.name}, not ${stored}. ClickHouse can change a value that does not fit without an error.`,
@@ -761,7 +765,10 @@ export const scaffoldJob = Effect.fn("Backfill.create")(function* (
     to = Number(upper);
   if (!/^[a-z0-9_]+$/.test(name) || !view)
     return yield* fault(name, "Provide a name and managed --view.");
-  const history = yield* load(root);
+  // Migrations that wait for this job run after it.
+  const all = yield* load(root);
+  const waiting = all.findIndex((s) => s.requires === name);
+  const history = waiting < 0 ? all : all.slice(0, waiting);
   const definition = (yield* definedViews(history)).findLast(
     (s) => s.target === view,
   );
@@ -861,8 +868,19 @@ export const scaffoldJob = Effect.fn("Backfill.create")(function* (
     yield* originalColumns(history, destination),
   );
   const numeric = unsigned.test(columnType);
-  const requires = definition.path.split("/")[0]!;
+  // The checks above hold only once every change to these tables is applied.
+  const last = history.findLast(
+    (s) =>
+      s.path === definition.path ||
+      (s.kind !== "insert" &&
+        [source, destination].includes(
+          s.kind === "renameTable" ? s.to : s.target,
+        )),
+  );
+  const requires = (last ?? definition).path.split("/")[0]!;
   let spec: Backfill | Spec;
+  if (strategy !== "partition" && Number.isNaN(batchSize))
+    return yield* fault(name, "Provide --batch-size for range batching.");
   if (
     single !== undefined &&
     numeric &&
@@ -890,8 +908,6 @@ export const scaffoldJob = Effect.fn("Backfill.create")(function* (
       );
     if (numeric && unit)
       return yield* fault(name, "Use --unit only for temporal ranges.");
-    if (strategy !== "partition" && Number.isNaN(batchSize))
-      return yield* fault(name, "Provide --batch-size for range batching.");
     spec = yield* decodeSpec(
       JSON.stringify({
         version: 2,
