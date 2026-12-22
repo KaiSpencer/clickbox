@@ -106,6 +106,8 @@ export function findChoices(
   const bound = new Set<string>();
   // The sources of FROM and JOIN, whose aliases are not values, and CTEs.
   const tables = new Set<unknown>();
+  // The SELECTs whose columns another SELECT reads.
+  const sources: Node[] = [];
   // What is read from in each name, such as `event` in `event.status`.
   const roots = new Set<string>();
   // The SELECT that each node belongs to.
@@ -115,7 +117,11 @@ export function findChoices(
     if (isNode(value)) {
       scopes.set(value, scope);
       if (value.type === "SelectQuery") scope = value;
-      const name = value.type === "WithElement" ? value.name : value.alias;
+      const name =
+        value.type === "WithElement" ||
+        value.type === "ColumnsReplaceTransformerReplacement"
+          ? value.name
+          : value.alias;
       if (typeof name === "string")
         named.set(name, [...(named.get(name) ?? []), value]);
       if (value.type === "SelectQuery" && isNode(value.with))
@@ -136,6 +142,8 @@ export function findChoices(
       if (value.type === "TableExpression")
         for (const child of Object.values(value)) tables.add(child);
       if (value.type === "WithElement") tables.add(value);
+      if (value.type === "WithElement" || value.type === "TableExpression")
+        sources.push(...selects(value.subquery));
       if (Array.isArray(value.name_parts))
         for (const part of value.name_parts.slice(0, -1))
           roots.add(String(part));
@@ -444,6 +452,11 @@ export function findChoices(
       if (!differing.has(name) && targets.some(differs)) differing.add(name);
   } while (differing.size > size);
 
+  // SQL has many ways to name a column, so any column can come from these.
+  const projected = new Set<string>();
+  for (const { select } of sources)
+    walk(select, none, (name) => projected.add(name));
+
   // The parameters that a choice brings into play: those in the branches that
   // it selects, and those of a function that takes a value that differs.
   // WITH FILL and window frames compare their bounds, like a function.
@@ -465,6 +478,8 @@ export function findChoices(
         if (inBranch) found.add(String(node.name));
         return;
       }
+      if (inBranch && node.type === "Identifier")
+        for (const name of projected) found.add(name);
       if (typeof node.name === "string") {
         const parts = Array.isArray(node.name_parts) ? node.name_parts : [];
         for (const name of new Set([node.name, ...parts]))

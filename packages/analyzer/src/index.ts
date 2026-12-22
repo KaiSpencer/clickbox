@@ -370,10 +370,13 @@ function unknownName(cause: unknown) {
   if (!(cause instanceof Error)) return;
   const message = cause.message.replace(/^Code: \d+\. DB::Exception: /, "");
   const names =
-    /^(?:Unknown expression (?:or function )?identifier|Identifier) (?:`(.+?)`(?=[.\s])|'(.+?)' cannot be |(.+?) nested path )/s.exec(
+    /^(?:Unknown expression (?:or function )?identifier|Identifier) (?:`((?:\\.|``|[^`\\])+)`|'(.+?)' cannot be |(.+?) nested path )/s.exec(
       message,
     );
-  return names?.slice(1).find((name) => name !== undefined);
+  return names
+    ?.slice(1)
+    .find((name) => name !== undefined)
+    ?.replace(/\\(.)|`(?=`)/gs, "$1");
 }
 // The check itself could not run.
 const unavailable = new Set([
