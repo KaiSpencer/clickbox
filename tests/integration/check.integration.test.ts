@@ -675,3 +675,17 @@ it.live("refuses to work out notes for a live schema", () =>
     expect(JSON.parse(offline.stdout).notes).toEqual([]);
   }).pipe(Effect.provide(NodeServices.layer)),
 );
+
+it.live("seed files are not queries", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const root = yield* fixture;
+    yield* fs.makeDirectory(join(root, "seed"));
+    yield* fs.writeFileString(join(root, "seed/events.sql"), "SELECT )");
+    const all = yield* run(root, ["--json", "."]);
+    expect(JSON.parse(all.stdout)).toMatchObject({ checked: 1, errors: 0 });
+    const named = yield* run(root, ["seed/events.sql"]);
+    expect(named.status).toBe(2);
+    expect(named.stderr).toContain("Expected an application SQL file");
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
