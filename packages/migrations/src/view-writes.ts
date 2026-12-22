@@ -5,7 +5,12 @@ import { readSchema, replayReason } from "./catalog.ts";
 import { parseSql } from "@clickbox/core/parser";
 import { fault } from "./changes.ts";
 import { columnShape, readsStorage, storageShape } from "./facts.ts";
-import { appendingView, definedViews, exactly } from "./definition.ts";
+import {
+  appendingView,
+  definedViews,
+  exactly,
+  losesBytes,
+} from "./definition.ts";
 import type { MigrationSteps } from "./source.ts";
 import type { ViewEdges } from "./validate.ts";
 
@@ -214,6 +219,12 @@ export const checkExchange = Effect.fn("Schema.checkExchange")(function* <
   });
   if (using.length) {
     const live = yield* readSchema(yield* Database, new Set(swapped));
+    const unclear = live.find((t) => losesBytes(t.sql));
+    if (unclear)
+      return yield* fault(
+        step.path,
+        `View ${using[0]!.target} uses one of these tables, and the definition of ${unclear.name} has text that is not valid UTF-8, so Clickbox cannot compare them. Drop the view first and create it again after the swap.`,
+      );
     const [a, b] = yield* Effect.forEach(swapped, (name) => {
       const table = live.find((t) => t.name === name);
       const sql = table?.sql ?? "";

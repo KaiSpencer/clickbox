@@ -480,6 +480,22 @@ serverTests("EXCHANGE TABLES", (it) => {
       yield* checked.addMigration("swap", swap);
       yield* checked.exec(["migrate", "plan"], /writer writes into events/);
 
+      // The two defaults look the same once decoded.
+      const binary = yield* fixture;
+      yield* binary.addMigration(
+        "tables",
+        ["FF", "FE"]
+          .map(
+            (byte, i) =>
+              `CREATE TABLE ${"ab"[i]} (id UInt32, v String DEFAULT '\\x${byte}') ENGINE=MergeTree ORDER BY id`,
+          )
+          .join(";\n"),
+      );
+      yield* binary.exec(["migrate", "apply"]);
+      yield* binary.command("CREATE VIEW reader AS SELECT v FROM a");
+      yield* binary.addMigration("swap", "EXCHANGE TABLES a AND b");
+      yield* binary.exec(["migrate", "plan"], /reader reads a/);
+
       const merging = yield* fixture;
       yield* merging.addMigration(
         "tables",

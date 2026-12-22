@@ -176,6 +176,11 @@ it.live.each<readonly [string, string, string]>([
     "n UInt64 DEFAULT 0x20000000000000",
     "n UInt64 DEFAULT 0x20000000000001",
   ],
+  [
+    "default with a NUL",
+    String.raw`n String DEFAULT 'a\0b'`,
+    String.raw`n String DEFAULT 'a\0c'`,
+  ],
   ["expression", "n UInt32 MATERIALIZED 1", "n UInt32 MATERIALIZED 2"],
 ])("a view does not get another %s without notice", ([, a, b]) =>
   Effect.gen(function* () {
@@ -320,4 +325,26 @@ it.live("a large number outside the columns does not count as a default", () =>
     "CREATE MATERIALIZED VIEW mv TO totals AS SELECT toUInt32(id) AS id, n FROM events",
     swap,
   ]).pipe(Effect.provide(platform)),
+);
+
+it.live.each<readonly [string, string, string]>([
+  [
+    "defaults",
+    String.raw`v String DEFAULT '\xFF'`,
+    String.raw`v String DEFAULT '\xFE'`,
+  ],
+  ["enums", String.raw`v Enum8('\xFF' = 1)`, String.raw`v Enum8('\xFE' = 1)`],
+])("a view stops the swap of %s that are not UTF-8", ([, a, b]) =>
+  Effect.gen(function* () {
+    const tables = [
+      table("events", "id UInt32, " + a),
+      table("events_new", "id UInt32, " + b),
+    ];
+    const raw = table("raw", "id UInt32");
+    const mv = "CREATE MATERIALIZED VIEW mv TO events AS SELECT id FROM raw";
+    expect(
+      String(yield* Effect.flip(checked([...tables, raw, mv, swap]))),
+    ).toContain("not valid UTF-8");
+    yield* checked([...tables, swap]);
+  }).pipe(Effect.provide(platform)),
 );
