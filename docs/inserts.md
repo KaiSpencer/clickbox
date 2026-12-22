@@ -121,15 +121,21 @@ It protects you when you send a batch again by hand, but it also drops batches t
 
 ## Async inserts
 
-Each plain `insert()` writes at least one part, and many small parts slow ClickHouse down. When rows arrive a few at a time from many processes or serverless functions, let the server group them.
+Each plain `insert()` usually writes at least one part, and many small parts slow ClickHouse down. When rows arrive a few at a time from many processes or serverless functions, let the server group them.
 
 ```ts Promise
+import insertEvents from "./commands/insert-events.sql";
+
+const rows = [{ id: 8n, workspace_id: 42n, name: "opened" }];
 await insertEvents.insert(client, rows, { asyncInsert: true });
 ```
 
 ```ts Effect
 import { ClickHouse } from "clickbox/effect";
 import { Effect } from "effect";
+import insertEvents from "./commands/insert-events.sql";
+
+const rows = [{ id: 8n, workspace_id: 42n, name: "opened" }];
 
 const program = Effect.gen(function* () {
   const db = yield* ClickHouse;

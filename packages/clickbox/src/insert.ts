@@ -147,7 +147,7 @@ export function insert(
     },
     async insert(client, rows, options = {}) {
       const { signal, asyncInsert = false }: InsertOptions =
-        "aborted" in options ? { signal: options } : options;
+        "throwIfAborted" in options ? { signal: options } : options;
       signal?.throwIfAborted();
       if (!Array.isArray(rows))
         throw new InvalidParameter("Expected an array of INSERT rows");
