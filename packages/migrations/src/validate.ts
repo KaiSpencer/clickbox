@@ -23,6 +23,7 @@ import {
   storedUses,
   type Wildcard,
   columnUses,
+  indexClause,
   keyColumns,
   names,
   outside,
@@ -84,6 +85,29 @@ const tableShape = Schema.is(
 
 const migration = (path: string) => path.split("/")[0]!;
 
+const alterIndex = Schema.is(
+  Schema.Struct({
+    type: Schema.Literal("AlterQuery"),
+    table: Schema.String,
+    command_list: Schema.Struct({
+      children: Schema.Tuple([
+        Schema.Union([
+          Schema.Struct({
+            command_type: Schema.Literal("ADD_INDEX"),
+            if_not_exists: Schema.Boolean,
+            index_decl: Schema.Struct({ name: Schema.String }),
+          }),
+          Schema.Struct({
+            command_type: Schema.Literal("DROP_INDEX"),
+            clear_index: Schema.Literal(false),
+            if_exists: Schema.Boolean,
+            index: Schema.Struct({ name: Schema.String }),
+          }),
+        ]),
+      ]),
+    }),
+  }),
+);
 const localName = (name: string) =>
   /^[a-z_]\w*$/i.test(name) && name !== "_clickbox_migrations";
 
@@ -166,7 +190,7 @@ export const viewDefiner = (ast: unknown) =>
   incrementalView(ast) ? ast.sql_security?.definer?.username.name : undefined;
 
 const refusedTable = (ast: unknown) => unsupported(createClauses(ast, engines));
-const refusedColumn = (ast: unknown) => unsupported(alterClauses(ast));
+const refusedAlter = (ast: unknown) => unsupported(alterClauses(ast));
 const refusedView = (ast: unknown) => unsupported(viewClauses(ast, localName));
 // An empty list falls back to the general description of supported SQL.
 const unsupported = (clauses: string) =>
@@ -339,7 +363,7 @@ const validate = Effect.fn("Migration.validate")(function* (
         return true;
       }
       if (step.kind === "addColumn") {
-        const refused = refusedColumn(ast);
+        const refused = refusedAlter(ast);
         if (refused || !addColumn(ast) || ast.table !== step.target)
           return refused;
         const [command] = ast.command_list.children;
@@ -377,6 +401,40 @@ const validate = Effect.fn("Migration.validate")(function* (
               columns_list: { columns: { children: [command.col_decl] } },
             }),
           ];
+        return true;
+      }
+      if (step.kind === "addIndex" || step.kind === "dropIndex") {
+        const refused = refusedAlter(ast);
+        if (refused || !alterIndex(ast) || ast.table !== step.target)
+          return refused;
+        const [command] = ast.command_list.children;
+        const adds = command.command_type === "ADD_INDEX";
+        const { name } = adds ? command.index_decl : command.index;
+        const clause = indexClause(name);
+        if (!table) return true;
+        if (table.uses.some((use) => use.clause === clause) === adds)
+          return (
+            (adds ? command.if_not_exists : command.if_exists) ||
+            (adds
+              ? "Index " +
+                step.target +
+                "." +
+                name +
+                " already exists at this point."
+              : "No index " +
+                step.target +
+                "." +
+                name +
+                " exists at this point.")
+          );
+        table.uses = adds
+          ? [
+              ...table.uses,
+              ...columnUses({
+                columns_list: { indices: { children: [command.index_decl] } },
+              }),
+            ]
+          : table.uses.filter((use) => use.clause !== clause);
         return true;
       }
       if (step.kind !== "view") {

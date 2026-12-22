@@ -46,6 +46,7 @@ export function alterClauses(ast: unknown) {
   const commands = children(query.command_list);
   if (commands.length > 1) found.add("several ALTER actions in one statement");
   for (const command of commands) {
+    tableSyntax(found, command.index_decl);
     const column = node(command.col_decl);
     if (!column.type) continue;
     if (!column.data_type)
@@ -228,7 +229,6 @@ export function changedClauses(before: unknown, after: unknown) {
       if (!same(column[key], other[key])) changed.add(clause, name);
   }
   for (const [key, clause] of [
-    ["indices", "INDEX"],
     ["constraints", "CONSTRAINT"],
     ["projections", "PROJECTION"],
   ] as const) {

@@ -8,7 +8,13 @@ import {
   literalText,
   widening,
 } from "./model.ts";
-import { columnUses, declarations, keyColumns, names } from "./facts.ts";
+import {
+  columnUses,
+  declarations,
+  indexes,
+  keyColumns,
+  names,
+} from "./facts.ts";
 import { changedClauses } from "./rejection.ts";
 import type { Snapshot } from "./catalog.ts";
 
@@ -40,7 +46,7 @@ export const unsupportedChange = Effect.fn("Schema.unsupportedChange")(
       reason: changed
         ? "Clickbox cannot change these clauses on an existing table yet: " +
           changed +
-          ". It can add, drop and rename columns, change literal defaults and widen integers."
+          ". It can add, drop and rename columns, add and drop indexes, change literal defaults and widen integers."
         : undefined,
     };
   },
@@ -195,6 +201,16 @@ export const changes = Effect.fn("Schema.changes")(function* (
     );
     if (typeof ast !== "object" || !("storage" in ast))
       return yield* fault(name, "Cannot verify table engine.");
+    const written = columnDeclarations(next.sql, yield* editorTokens(next.sql));
+    const definition = yield* parseSql(next.sql).pipe(
+      Effect.mapError(() => fault(name, "Cannot verify the new definition.")),
+    );
+    const { numbers } = columnDeclarations(
+      previous.sql,
+      yield* editorTokens(previous.sql),
+    );
+    const firstEdit = edits.length;
+    const renamed = new Map<string, string>();
     const keys = keyColumns(ast.storage);
     const oldCols = new Map(previous.columns),
       newCols = new Map(next.columns);
@@ -284,6 +300,7 @@ export const changes = Effect.fn("Schema.changes")(function* (
           );
         hints.delete(hint);
         added.delete(dest);
+        renamed.set(c, dest);
         edits.push(
           "ALTER TABLE " + name + " RENAME COLUMN " + c + " TO " + dest + ";",
         );
@@ -301,10 +318,6 @@ export const changes = Effect.fn("Schema.changes")(function* (
         edits.push("ALTER TABLE " + name + " DROP COLUMN " + c + ";");
       }
     }
-    const written = columnDeclarations(next.sql, yield* editorTokens(next.sql));
-    const definition = yield* parseSql(next.sql).pipe(
-      Effect.mapError(() => fault(name, "Cannot verify the new columns.")),
-    );
     const uses = columnUses(definition);
     // A new column can only use columns that are already there.
     const waits = (c: string) =>
@@ -325,7 +338,7 @@ export const changes = Effect.fn("Schema.changes")(function* (
       const present = ([k]: readonly [string, string]) => !added.has(k);
       const anchor = next.columns.slice(0, index).findLast(present)?.[0];
       const last = !next.columns.slice(index + 1).some(present);
-      const declared = written.get(c);
+      const declared = written.columns.get(c);
       if (!declared || [c, anchor ?? ""].some((n) => /[`\\]/.test(n)))
         return yield* fault(name, "Unsupported column identifier.");
       const clauses = declarations(definition).find(
@@ -354,6 +367,52 @@ export const changes = Effect.fn("Schema.changes")(function* (
           (!last && kind === "EPHEMERAL" && /\bEPHEMERAL$/.test(declared)
             ? " COMMENT ''"
             : "") +
+          (last ? "" : anchor ? " AFTER " + quoted(anchor) : " FIRST") +
+          ";",
+      );
+    }
+    // Renaming a column renames it in every index.
+    const had = indexes(ast, renamed);
+    const wants = indexes(definition);
+    // An index that goes away can use a column that a later statement changes.
+    const gone = [...had.keys()].filter(
+      (k) =>
+        had.get(k) !== wants.get(k) ||
+        numbers.get(k) !== written.numbers.get(k),
+    );
+    if (gone.some((k) => /[`\\]/.test(k)))
+      return yield* fault(name, "Unsupported index identifier.");
+    const kept = new Set([...had.keys()].filter((k) => !gone.includes(k)));
+    edits.splice(
+      firstEdit,
+      0,
+      ...gone.map(
+        (k) => "ALTER TABLE " + name + " DROP INDEX " + quoted(k) + ";",
+      ),
+    );
+    for (const k of gone)
+      warnings.push(
+        name + "." + k + ": queries may be slower without the index.",
+      );
+    const order = [...wants.keys()];
+    for (const [i, k] of order.entries()) {
+      if (kept.has(k)) continue;
+      const declared = written.indexes.get(k);
+      const anchor = order[i - 1];
+      if (!declared || [k, anchor ?? ""].some((n) => /[`\\]/.test(n)))
+        return yield* fault(name, "Unsupported index identifier.");
+      const last = !order.slice(i + 1).some((other) => kept.has(other));
+      kept.add(k);
+      warnings.push(
+        name + "." + k + ": the index covers only new and merged rows.",
+      );
+      edits.push(
+        "ALTER TABLE " +
+          name +
+          " ADD INDEX " +
+          quoted(k) +
+          " " +
+          declared +
           (last ? "" : anchor ? " AFTER " + quoted(anchor) : " FIRST") +
           ";",
       );

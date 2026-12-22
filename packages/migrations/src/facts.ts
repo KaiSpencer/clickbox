@@ -81,6 +81,7 @@ const plainColumns = (value: unknown): boolean => {
       children(current.arguments).every(plainColumns))
   );
 };
+export const indexClause = (name: string) => "INDEX " + name;
 // Clauses other than the keys that name columns. ClickHouse refuses to drop
 // such a column. It can rename one, except in a projection.
 export function columnUses(ast: unknown): readonly ColumnUse[] {
@@ -98,7 +99,7 @@ export function columnUses(ast: unknown): readonly ColumnUse[] {
   }
   for (const index of children(list.indices))
     uses.push({
-      clause: "INDEX " + text(index.name),
+      clause: indexClause(text(index.name)),
       columns: identifiers(index),
       plain: plainColumns(index.expression),
     });
@@ -126,6 +127,27 @@ export function computedFrom(uses: readonly ColumnUse[], column: string) {
   return [...found];
 }
 
+// The definition of each index of a table, with columns renamed. ClickHouse
+// does not rename a column in an index that uses a field of it.
+export function indexes(
+  ast: unknown,
+  renamed: ReadonlyMap<string, string> = new Map(),
+) {
+  return new Map(
+    children(node(node(ast).columns_list).indices).map((index) => [
+      text(index.name),
+      JSON.stringify(index, (_, value) =>
+        node(value).type === "Identifier"
+          ? {
+              type: "Identifier",
+              name: renamed.get(text(value.name)) ?? value.name,
+            }
+          : value,
+      ),
+    ]),
+  );
+}
+
 // The settings that a CREATE TABLE names.
 export function declaredSettings(ast: unknown): readonly string[] {
   const { changes } = node(node(node(ast).storage).settings);
@@ -137,6 +159,16 @@ export function declaredSettings(ast: unknown): readonly string[] {
 // The columns that ALTER TABLE ... ADD COLUMN declares.
 export const declaredColumns = (value: unknown): readonly string[] =>
   declarations(value).map((column) => text(column.name));
+// The same, with the fields of a Nested column, which ClickHouse stores as
+// separate columns.
+export const storedColumns = (value: unknown): readonly string[] =>
+  declarations(value).flatMap((column) => {
+    const type = node(column.data_type);
+    const fields = type.name === "Nested" ? children(node(type.arguments)) : [];
+    return fields.length
+      ? fields.map((field) => text(column.name) + "." + text(field.name))
+      : [text(column.name)];
+  });
 export function declarations(value: unknown): readonly Node[] {
   if (!value || typeof value !== "object") return [];
   const current = node(value);

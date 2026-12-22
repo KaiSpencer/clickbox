@@ -565,6 +565,38 @@ it.effect.each<readonly [readonly string[], string | undefined]>([
   }),
 );
 
+it.effect.each<readonly [readonly string[], string | undefined]>([
+  [["ADD INDEX i n TYPE minmax", "DROP COLUMN n"], "used by INDEX i."],
+  [["ADD INDEX i n TYPE minmax", "DROP INDEX i", "DROP COLUMN n"], undefined],
+  [["ADD INDEX i n + 1 TYPE minmax", "MODIFY COLUMN n UInt64"], "INDEX i."],
+  [["ADD INDEX i n TYPE minmax", "MODIFY COLUMN n UInt64"], undefined],
+  [["ADD INDEX `i j` d TYPE minmax", "DROP INDEX `i j`"], undefined],
+  [["ADD INDEX a n TYPE minmax"], "Index u.a already exists at this point."],
+  [["ADD INDEX IF NOT EXISTS a n TYPE minmax", "DROP COLUMN n"], undefined],
+  [["DROP INDEX b"], "No index u.b exists at this point."],
+  [["DROP INDEX IF EXISTS b"], undefined],
+  [
+    ["ADD INDEX b n TYPE minmax, DROP INDEX a"],
+    "Not supported: several ALTER actions in one statement.",
+  ],
+  [
+    ["ADD INDEX b file('x') TYPE minmax"],
+    "Migrations cannot reach outside their database",
+  ],
+  [["ADD INDEX b n IN d TYPE minmax"], "table or column after IN"],
+])("follows the indexes of a table in %j", ([alters, reason]) =>
+  Effect.gen(function* () {
+    const checked = validateReplay(
+      yield* steps([
+        "CREATE TABLE u (id UInt32, n UInt32, d Date, INDEX a d TYPE minmax) ENGINE=MergeTree ORDER BY id",
+        ...alters.map((alter) => "ALTER TABLE u " + alter),
+      ]),
+    );
+    if (!reason) return yield* checked;
+    expect((yield* Effect.flip(checked)).message).toContain(reason);
+  }),
+);
+
 // Whether each new column has a TTL that needs approval. Undefined: no TTL.
 it.effect.each<readonly [readonly string[], boolean | undefined]>([
   [["ALTER TABLE t ADD COLUMN x UInt8 DEFAULT after TTL d"], true],
@@ -1085,8 +1117,8 @@ it.effect.each<readonly [string, string]>([
     "ON CLUSTER is not supported. Migrations run against one server",
   ],
   [
-    "ALTER TABLE t ADD INDEX i id TYPE minmax",
-    "ALTER TABLE ADD INDEX is not supported. " + expected,
+    "ALTER TABLE t MATERIALIZE INDEX i",
+    "ALTER TABLE MATERIALIZE INDEX is not supported. " + expected,
   ],
   [
     "ALTER TABLE t MODIFY TTL d + INTERVAL 1 DAY",
