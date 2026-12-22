@@ -76,7 +76,7 @@ The view must read one table and contain only `SELECT`, `FROM` and `GROUP BY`. C
 | --- | --- |
 | Keys | One or more columns of the source table. One of them must be an unsigned integer of up to 64 bits, a `Date`, or a `DateTime` in UTC or without a time zone. |
 | Aggregates | `count()`, and `sum`, `min` or `max` of one column. For `AggregatingMergeTree`, also the [states](#aggregate-states) of these, of `avg` and `uniqExact`. |
-| Destination | `MergeTree`, `SummingMergeTree`, `AggregatingMergeTree` or `Memory`, with exactly the columns that the view returns |
+| Destination | `MergeTree`, `SummingMergeTree`, `AggregatingMergeTree` or `Memory`, with exactly the columns that the view returns. A `Memory` table must have `max_rows_to_keep` and `max_bytes_to_keep` at 0, the default |
 
 This view has two keys and two aggregates.
 
@@ -128,6 +128,8 @@ SELECT day, count() AS orders, avgState(amount) AS average, uniqExactState(user_
 FROM sales GROUP BY day;
 ```
 
+The ClickHouse user that runs the job must have `aggregate_functions_null_for_empty = 0`, the default. With 1, ClickHouse refuses to insert a `sum` state, and the batch stays uncertain.
+
 How `verify.sql` compares a state depends on the function.
 
 - **`count`, `sum`, `min`, `max` and `avg`** are compared by their stored bytes. This finds rows that were added twice, which an average alone would hide.
@@ -135,7 +137,7 @@ How `verify.sql` compares a state depends on the function.
 
 `create` refuses `uniqState`. A large `uniq` state keeps only a sample of its values, so Clickbox can't prove that a copy is right. [Write the job yourself](#write-a-job-yourself) if your table stores `uniq` states. A new table can use `uniqExact`, which needs more memory and storage. Don't change the type of an existing column, because ClickHouse can't read one state as the other.
 
-The check compares what the table returns after merging. It accepts a duplicated row that changes nothing, because your results are still correct. This is always so for `min`, `max` and `uniqExact`. It also applies to a sum of zero and to an average of only `NULL` values. Add `count()` to the view if you want every duplicate to be found. Without a count, `verify.sql` has a comment that says so.
+The check compares what the table returns after merging. It accepts a missing or duplicated row that changes nothing, because your results are still correct. For example, a `min`, `max` or `uniqExact` state that was built from only some of the source rows passes if its result is the same. The same is true for a sum when the extra rows add up to zero, and for an average of only `NULL` values. Add `count()` to the view if you want the number of source rows checked too. Without a count, `verify.sql` has a comment that says so.
 
 ### Expressions that `create` accepts
 
@@ -210,7 +212,9 @@ A pause lets running batches finish and starts no new ones. Wait for the `run` c
 | Verification failed | Find and correct the data, then `resume`. Finished batches are checked again without inserting twice. |
 | The account lacks permission on the destination | Grant what the error names, then run the job again. |
 | The server doesn't let Clickbox change a setting | Set the value that the error names for your ClickHouse user, then run the same command again. With `group_by_overflow_mode = 'any'`, for example, ClickHouse skips groups without an error, in the copy and in the check. Clickbox sends safe values itself where the server allows it. |
+| The error is `AMBIGUOUS_COLUMN_NAME` and your ClickHouse user has `enable_analyzer = 0` | Set it to 1, the default, then run the same command again. |
 | The connection dropped and the batch is uncertain | Use `resolve`, as shown below. |
+| ClickHouse stopped a batch at a limit, such as `max_rows_to_group_by` | The batch is uncertain, because some rows can already be written. Check the destination for rows of that batch. Then raise the limit, or create another job with smaller batches for an empty destination. |
 | The job files or tables changed | Restore them. Clickbox won't continue a job whose inputs changed. |
 
 Clickbox never repeats an insert that may have worked, because that could duplicate rows. Instead, `resolve` looks for proof in the server's query log.
