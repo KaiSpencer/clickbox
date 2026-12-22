@@ -311,7 +311,9 @@ const validate = Effect.fn("Migration.validate")(function* (
                   col.name +
                   " fits " +
                   misfit.type +
-                  ". Write it as a plain literal, and quote names spelled like a column clause with backticks.";
+                  (/(128|256)$/.test(misfit.type)
+                    ? ". Write the number in single quotes."
+                    : ". Write it as a plain literal, and quote names spelled like a column clause with backticks.");
         }
         if (tables.has(step.target))
           return (
