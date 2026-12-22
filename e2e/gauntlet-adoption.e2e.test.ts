@@ -81,17 +81,17 @@ serverTests("Gauntlet adoption", (it) => {
           );
         yield* p.cli(["check", "-p", other.dir, "--offline"]);
 
-        // The editor sees the widened column. It cannot preview a row with a
-        // UInt256, see gauntlet-gaps.e2e.test.ts.
-        const text = (yield* fs.readFileString(
+        // The editor sees the widened column.
+        const text = yield* fs.readFileString(
           join(p.dir, "queries/everything.sql"),
-        )).replace(/^.*AS richest,\n/m, "");
+        );
         const editor = yield* openEditor(p.dir, "queries/everything.sql");
         yield* editor.edit(text);
         yield* editor.diagnostics((found) => found.toEqual([]));
         const preview = yield* editor.hover(text.split("\n").indexOf("SELECT"));
         expect(preview).toContain("seat: bigint");
         expect(preview).toContain("luck: number | null");
+        expect(preview).toContain("richest: bigint");
         yield* editor.edit(text.replace("b.pips", "b.pip"));
         yield* editor.diagnostics((found) =>
           found.toMatchObject([

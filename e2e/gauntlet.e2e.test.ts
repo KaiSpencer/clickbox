@@ -32,6 +32,7 @@ serverTests("Gauntlet", (it) => {
         );
 
         const evolved = yield* p.evolve;
+        yield* p.cli(["check", "--source", "desired", "--compare", "history"]);
         const ddl =
           /^\s*(ALTER TABLE|DROP VIEW|CREATE (TABLE|MATERIALIZED VIEW)) (?!IF NOT EXISTS|clickbox)/;
         const deaf = yield* proxy(p.url, {
