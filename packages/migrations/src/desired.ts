@@ -113,14 +113,16 @@ export const inPlaceChanges = Effect.fn("Schema.inPlaceChanges")(
       notes: [
         // Its table holds only the result of the view, and any refresh replaces
         // that. A reset would delete more, so say it instead of stopping.
-        ...result.changes.flatMap(({ kind, target }) => {
-          const table = replaced.get(target);
-          return table && /^modify(Query|Refresh)$/.test(kind)
-            ? [
-                `${target}: each refresh deletes all rows in ${table}, and the next one may now come sooner.`,
-              ]
-            : [];
-        }),
+        ...new Set(
+          result.changes.flatMap(({ kind, target }) => {
+            const table = replaced.get(target);
+            return table && /^modify(Query|Refresh)$/.test(kind)
+              ? [
+                  `${target}: each refresh deletes all rows in ${table}, and the next one may now come sooner.`,
+                ]
+              : [];
+          }),
+        ),
         ...result.risks.filter(
           (note) => !created.some((v) => note.startsWith(v.target + ": ")),
         ),

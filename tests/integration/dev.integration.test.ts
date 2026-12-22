@@ -3,14 +3,21 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { Effect, Fiber, FileSystem, Schedule } from "effect";
 import { join } from "node:path";
 import { fingerprint, follow } from "../../packages/cli/src/dev/loop.ts";
+import { apply, connected } from "../../packages/cli/src/dev/schema.ts";
 import { devServer } from "./dev-server.ts";
 
 const table = (columns: string) =>
   `CREATE TABLE events (${columns}) ENGINE = MergeTree ORDER BY id;\n`;
 
+const totals =
+  "CREATE TABLE totals (n UInt64) ENGINE = MergeTree ORDER BY n;\n";
+
 /** A session in a temporary project whose database has `events (id)`. */
 const session = Effect.fn(function* (
   onAlter: (drop: () => void, answer: () => void) => void,
+  onRead: (path: string) => Effect.Effect<void> = () => Effect.void,
+  /** Another table in its own file. */
+  other = "",
 ) {
   const fs = yield* FileSystem.FileSystem;
   const root = yield* fs.makeTempDirectoryScoped();
@@ -19,7 +26,11 @@ const session = Effect.fn(function* (
   const save = (text: string) =>
     fs.writeFileString(join(root, "schema/events.sql"), text);
   yield* save(table("id UInt64"));
-  const applied = [{ path: "events.sql", sql: table("id UInt64") }];
+  if (other) yield* fs.writeFileString(join(root, "schema/totals.sql"), other);
+  const applied = [
+    { path: "events.sql", sql: table("id UInt64") },
+    ...(other ? [{ path: "totals.sql", sql: other }] : []),
+  ];
   const { server, writes, replace } = yield* devServer(root, applied, onAlter);
 
   const said: string[] = [];
@@ -57,7 +68,14 @@ const session = Effect.fn(function* (
       open: () => true,
     },
     usable: Effect.void,
-  }).pipe(Effect.forkScoped);
+  }).pipe(
+    Effect.provideService(FileSystem.FileSystem, {
+      ...fs,
+      readFileString: (path, encoding) =>
+        fs.readFileString(path, encoding).pipe(Effect.tap(() => onRead(path))),
+    }),
+    Effect.forkScoped,
+  );
   return {
     root,
     save,
@@ -254,6 +272,71 @@ it.live(
       );
       yield* save(table("id UInt64, a String"));
       yield* heard("queries/names.sql");
+    }).pipe(Effect.provide(NodeServices.layer)),
+  20_000,
+);
+
+it.live(
+  "a round that read or planned with older files writes nothing",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const root = yield* fs.makeTempDirectoryScoped();
+      const definitions = [
+        table("id UInt64"),
+        table("id UInt64, a String"),
+      ].map((sql) => ({
+        statements: [{ path: "events.sql", sql }],
+        notes: [],
+      }));
+      for (const mode of ["reset", "resetRisky", "keep"] as const) {
+        const { server, writes } = yield* devServer(
+          root,
+          definitions[1]!.statements,
+          () => {},
+        );
+        const outcome = yield* apply(
+          server,
+          definitions[0]!,
+          mode,
+          () => false,
+        ).pipe(connected(server));
+        expect(outcome.is).toBe("superseded");
+        // It only makes sure that the history table exists.
+        expect(writes).toEqual(mode === "reset" ? ["CREATE TABLE"] : []);
+      }
+    }).pipe(Effect.provide(NodeServices.layer)),
+  20_000,
+);
+
+it.live(
+  "a table that moves between files during a read is not deleted",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      let move = Effect.void;
+      const { root, save, writes, said, heard } = yield* session(
+        (_, answer) => answer(),
+        (path) => (path.endsWith("/events.sql") ? move : Effect.void),
+        totals,
+      );
+      let moved = false;
+      // Runs once, right after the loop has read the first file.
+      move = Effect.suspend(() => {
+        if (moved) return Effect.void;
+        moved = true;
+        return save(table("id UInt64, a String") + totals).pipe(
+          Effect.andThen(
+            fs.writeFileString(join(root, "schema/totals.sql"), "-- moved\n"),
+          ),
+          Effect.orDie,
+        );
+      });
+      yield* save(table("id UInt64, a String"));
+      yield* heard("Applied 1 change:");
+      expect(moved).toBe(true);
+      expect(writes).toEqual([...changing, "INSERT INTO"]);
+      expect(said.join("\n")).not.toContain("Deleted");
     }).pipe(Effect.provide(NodeServices.layer)),
   20_000,
 );

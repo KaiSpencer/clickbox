@@ -224,10 +224,13 @@ const analyze = (...options: Parameters<typeof run>) =>
 export const checkSaved = Effect.fn("Check.saved")(function* (
   migrations: string,
 ) {
-  const settings = yield* loadConfig(process.cwd());
+  const target = yield* Effect.try({
+    try: () => ({ ...project(), migrations }),
+    catch: (error) => error as Error,
+  });
+  const settings = yield* loadConfig(target.root);
   const found = yield* Effect.try({
     try: () => {
-      const target = { ...project(), migrations };
       try {
         const directory = settings.benchmarks?.directory;
         return { target, files: discover(target, [], directory) };

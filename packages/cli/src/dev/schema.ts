@@ -347,6 +347,8 @@ const alter = Effect.fn("Dev.alter")(function* (
 export type Mode = "keep" | "reset" | "resetRisky";
 export type Outcome =
   | { readonly is: "unchanged" }
+  /** The files changed in the meantime, so nothing was written. */
+  | { readonly is: "superseded" }
   | { readonly is: "damaged" }
   | { readonly is: "created" | "reset"; readonly reasons: readonly string[] }
   | { readonly is: "risky"; readonly reasons: readonly string[] }
@@ -361,6 +363,8 @@ export const apply = Effect.fn("Dev.apply")(function* (
   server: Server,
   wanted: Desired,
   mode: Mode,
+  /** Whether the files still say this. Reading and planning take time. */
+  current: () => boolean,
 ) {
   const reset = mode === "reset";
   const outcome = (value: Outcome) => value;
@@ -374,6 +378,7 @@ export const apply = Effect.fn("Dev.apply")(function* (
       if (same(state.statements, wanted.statements))
         return outcome({ is: "unchanged" });
       const plan = yield* inPlaceChanges(state.statements, wanted.statements);
+      if (!current()) return outcome({ is: "superseded" });
       if (plan.safe) {
         yield* alter(server, wanted, position, plan.statements);
         return outcome({ is: "altered", ...plan });
@@ -388,6 +393,7 @@ export const apply = Effect.fn("Dev.apply")(function* (
     // may know the address from an earlier run. Only a reset deletes it.
     if (state || present) return outcome({ is: "damaged" });
   }
+  if (!current()) return outcome({ is: "superseded" });
   yield* recreate(server, wanted, position, reset);
   return outcome({ is: reset && present ? "reset" : "created", reasons: [] });
 });

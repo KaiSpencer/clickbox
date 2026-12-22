@@ -127,6 +127,7 @@ it.live("a write without an answer is reported and not repeated", () =>
       target,
       { statements: [], notes: [] },
       "keep",
+      () => true,
     ).pipe(connected(target), Effect.flip);
     expect(String(failure)).toContain("may have run this statement");
     expect(String(failure)).toContain("database is incomplete");

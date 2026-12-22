@@ -23,6 +23,8 @@ Still to come: seed data in `seed/`, and projects that only have migrations.
 
 [loop.ts](../../packages/cli/src/dev/loop.ts) looks at `schema/` and `external/` four times a second and acts once the files stop changing. File events are not used, because they stop when a directory is replaced, as a Git checkout does. An edit that arrives while another one is applied changes the files again, so the next round picks it up.
 
+Several files cannot be read at one moment, and reading and planning take time. So the files are compared again after reading, before the first write and after the query check. If they differ, that round is dropped and the next one starts from the newer files. The start of a session does the same, because downloading the image can take minutes. Queries are therefore checked for the last of several quick saves, not for each.
+
 `inPlaceChanges` in [desired.ts](../../packages/migrations/src/desired.ts) compares the last applied statements with the saved ones. It uses the planner behind `migrate generate`, including the replay that proves the result. The outcome decides what happens:
 
 - **Every row stays as it is:** the statements run at once. This also holds between two sessions. A changed query in a materialized view counts as safe, because the stored results do not change. So does a changed schedule or query of a view that replaces its table at each refresh. That table holds only the result of the view, which any refresh replaces, and a reset would delete all other rows as well. The command says that the next refresh may come sooner.
@@ -33,7 +35,7 @@ After each valid save the project's queries are checked against `schema/`, as `c
 
 A reset always deletes all local rows, so it needs a decision:
 
-- In a terminal without a command after `--`, it is `r` and Enter. A single key is too easy to press by accident. It only counts as the answer to an offer, and only if no file has changed since. At any other moment it leads to a question first. A terminal sends whole lines, so an `r` typed before the offer counts if the user presses Enter after it.
+- In a terminal without a command after `--`, it is `r` and Enter. A single key is too easy to press by accident. It only counts as the answer to an offer, and only if the files are the same as in that offer. At any other moment it leads to a question first. A terminal sends whole lines, so an `r` typed before the offer counts if the user presses Enter after it.
 - With a command, the command may read the terminal, so there is no key. The user stops it and runs `clickbox dev --reset`.
 - `--reset-on-change` decides in advance.
 - A background job such as `clickbox dev &` has no key either, because the system suspends a background job that reads the terminal.

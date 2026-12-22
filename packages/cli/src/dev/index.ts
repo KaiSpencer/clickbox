@@ -34,6 +34,7 @@ import {
   report,
   resetRequests,
   say,
+  settled,
 } from "./loop.ts";
 import {
   apply,
@@ -101,10 +102,11 @@ const serve = Effect.fn("Dev.serve")(function* (
   const { migrations, root, dev } = yield* settings();
   yield* locked(root);
   // Take this first, so that no later save goes unnoticed.
-  const seen = fingerprint(migrations);
+  let seen = fingerprint(migrations);
   // Check the definitions before anything starts.
-  const wanted = yield* desired(migrations);
-  for (const note of wanted.notes) yield* say(note);
+  let wanted = yield* desired(migrations);
+  const notes = new Set(wanted.notes);
+  for (const note of notes) yield* say(note);
   const image = serverImage(dev?.version);
   const guarding = yield* startGuard;
   yield* pull(image.image, guarding.owns);
@@ -154,11 +156,25 @@ const serve = Effect.fn("Dev.serve")(function* (
   const outcome = yield* Effect.gen(function* () {
     yield* ready;
     yield* verify(server, true);
-    return yield* apply(
-      server,
-      wanted,
-      resets.now ? "reset" : resets.onChange ? "resetRisky" : "keep",
-    );
+    for (;;) {
+      // Starting can take minutes, and an old version must not delete rows.
+      const outcome =
+        fingerprint(migrations) === seen
+          ? yield* apply(
+              server,
+              wanted,
+              resets.now ? "reset" : resets.onChange ? "resetRisky" : "keep",
+              () => fingerprint(migrations) === seen,
+            )
+          : undefined;
+      if (outcome && outcome.is !== "superseded") return outcome;
+      ({ seen, wanted } = yield* settled(migrations));
+      for (const note of wanted.notes)
+        if (!notes.has(note)) {
+          notes.add(note);
+          yield* say(note);
+        }
+    }
   }).pipe(
     connected(server),
     Effect.mapError((error) =>
@@ -197,7 +213,7 @@ const serve = Effect.fn("Dev.serve")(function* (
     seen,
     applied: waiting ? undefined : wanted,
     damaged: outcome.is === "damaged",
-    notes: new Set(wanted.notes),
+    notes,
     resetRisky: resets.onChange,
     keys,
     usable,

@@ -288,6 +288,23 @@ test("r deletes local rows in a terminal, and only then", async () => {
   await job.said("code 1");
 }, 180_000);
 
+test("an edit undone during the start deletes nothing", async () => {
+  const project = await createProject({});
+  const whole = table("id UInt64, name String");
+  await save(project, whole);
+  const count = sql("SELECT count() FROM events");
+  expect(
+    await dev(project, ...sql("INSERT INTO events VALUES (1, 'a')")),
+  ).toMatchObject({ code: 0 });
+  await save(project, table("id UInt64"));
+  const session = start(project, "--reset-on-change", ...count);
+  await reader(() => session.output.stderr)("Starting ClickHouse");
+  await save(project, whole);
+  expect(await session.code, session.output.stderr).toBe(0);
+  expect(session.output.stdout).toBe("1\n");
+  expect(session.output.stderr).not.toContain("Deleted");
+}, 180_000);
+
 test("a container that stops ends the session", async () => {
   const project = await createProject();
   const session = start(project);

@@ -67,13 +67,21 @@ it.live("a new view runs as written and says what it misses", () =>
     expect(
       yield* plan(
         [events(), totals, replacing],
-        [events(), totals, counts(undefined, "REFRESH EVERY 1 SECOND")],
+        [
+          events(),
+          totals,
+          counts(
+            "SELECT count() * 2 AS n FROM events",
+            "REFRESH EVERY 1 SECOND",
+          ),
+        ],
       ),
     ).toMatchObject({
       safe: true,
       notes: [
         "counts: each refresh deletes all rows in totals, and the next one may now come sooner.",
         expect.stringContaining("new schedule"),
+        expect.stringContaining("new query"),
       ],
     });
     const changed = yield* plan(

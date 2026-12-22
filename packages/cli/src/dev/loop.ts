@@ -119,6 +119,22 @@ export const forget = (keys: Keys | undefined) =>
 const interval = "250 millis";
 
 /**
+ * Read the definitions once they have stopped changing. Several files are not
+ * read at one moment, so a read during a save can mix two versions. A table
+ * that moved between two files would then look deleted.
+ */
+export const settled = Effect.fn("Dev.settled")(function* (migrations: string) {
+  for (;;) {
+    const seen = fingerprint(migrations);
+    yield* Effect.sleep(interval);
+    if (fingerprint(migrations) !== seen) continue;
+    const wanted = yield* Effect.result(desired(migrations));
+    if (fingerprint(migrations) === seen)
+      return { seen, wanted: yield* Effect.fromResult(wanted) };
+  }
+});
+
+/**
  * Wait for `r`, or for saved files that have stopped changing. A save comes
  * first, because what it needs can change the user's mind.
  */
@@ -155,7 +171,7 @@ const firstLine = (sql: string) => {
 
 /** Say what happened to a database that is complete. */
 export const report = Effect.fn("Dev.report")(function* (
-  outcome: Exclude<Outcome, { is: "damaged" | "risky" }>,
+  outcome: Exclude<Outcome, { is: "damaged" | "risky" | "superseded" }>,
   wanted: Desired,
 ) {
   if ("reasons" in outcome) {
@@ -201,7 +217,10 @@ const checkQueries = Effect.fn("Dev.checkQueries")(function* (
   migrations: string,
   notes: Set<string>,
 ) {
+  const seen = fingerprint(migrations);
   const result = yield* Effect.result(checkSaved(migrations));
+  // The next round reads the newer files and checks the queries again.
+  if (fingerprint(migrations) !== seen) return;
   if (result._tag === "Failure") {
     // The configuration does not change with a save, so say this once.
     const note = "Queries are not checked. " + explain(result.failure);
@@ -248,13 +267,24 @@ export const follow = Effect.fn("Dev.follow")(function* (session: {
     yield* say(reason);
     offered = true;
   });
+  const current = () => fingerprint(migrations) === seen;
+  // The next round handles the newer files.
+  const skip = (reset: boolean) =>
+    reset
+      ? say("The files have changed since, so r was not used.")
+      : Effect.void;
   const save = Effect.fn("Dev.save")(function* (reset: boolean) {
     const before = applied;
     // Until this save succeeds, even an undone edit deserves an answer.
     applied = undefined;
     offered = false;
     valid = false;
-    const wanted = yield* desired(migrations);
+    const read = yield* Effect.result(desired(migrations));
+    if (!current()) {
+      applied = before;
+      return yield* skip(reset);
+    }
+    const wanted = yield* Effect.fromResult(read);
     valid = true;
     for (const note of wanted.notes)
       if (!notes.has(note)) {
@@ -275,10 +305,15 @@ export const follow = Effect.fn("Dev.follow")(function* (session: {
           server,
           wanted,
           reset ? "reset" : session.resetRisky ? "resetRisky" : "keep",
+          current,
         ),
       ),
       connected(server),
     );
+    if (outcome.is === "superseded") {
+      applied = before;
+      return yield* skip(reset);
+    }
     damaged = outcome.is === "damaged";
     if (outcome.is === "damaged" || outcome.is === "risky") {
       yield* pause(outcome, keys);
@@ -320,6 +355,6 @@ export const follow = Effect.fn("Dev.follow")(function* (session: {
       }),
     );
     // Whatever happened to the database, the queries depend only on the files.
-    if (valid) yield* checkQueries(migrations, notes);
+    if (valid && current()) yield* checkQueries(migrations, notes);
   }
 });
