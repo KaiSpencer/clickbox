@@ -18,7 +18,8 @@
     "./validate": "./src/validate.ts",
     "./adapt": "./src/adapt.ts",
     "./catalog": "./src/catalog.ts",
-    "./model": "./src/model.ts"
+    "./model": "./src/model.ts",
+    "./review": "./src/review.ts"
   },
   "dependencies": {
     "@clickbox/core": "workspace:*",
