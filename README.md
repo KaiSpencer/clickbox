@@ -47,6 +47,7 @@ Run `npx clickbox bench init --github` to scaffold a workload and PR workflow. E
 - [Offline query checks with embedded chDB](https://clickbox.dev/docs/checks)
 - [VS Code extension and SQL language server](https://clickbox.dev/docs/editor)
 - [Promise and Effect clients](https://clickbox.dev/docs/clients)
+- [A skill for coding agents](https://clickbox.dev/docs/agents), and an account that can plan but not apply
 
 ## Getting started
 
