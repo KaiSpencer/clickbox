@@ -24,15 +24,18 @@ Still to come: applying saved changes, seed data in `seed/`, and projects that o
 - A container or volume counts as ours only if its label names this project's real path. A matching name is not enough.
 - The server listens on 127.0.0.1 with a random password. Docker holds the port and password, so no file in the project does.
 - Before the first write through the address, the server must hold a marker with the volume's ID and the project path. Only a server without any databases or history gets a marker, and it is written with `docker exec`, which cannot reach another server.
-- The container must publish one port, on 127.0.0.1. Otherwise `clickbox dev` refuses to use it.
+- The container must publish only the HTTP port, and only on 127.0.0.1. Otherwise `clickbox dev` refuses to use it.
 - `dev url` makes the same checks and prints nothing until the objects exist.
+- Docker mounts a volume by name, so its identity is checked again after the container exists and before it starts.
 - `dev remove` lists the exact names first and deletes only what carries this project's label. It checks each volume again just before deleting it, because another one can take the name while the question is open.
 
 ## Know what was applied
 
-`clickbox_dev.applied` records `creating` before the first statement and `applied` after the last. An interrupted creation starts again by itself only if the database holds no rows. In every other case that would need the database to be recreated, the command stops and offers `--reset`: the definitions changed, the history is missing, or the database is.
+`clickbox_dev.applied` records `creating` before the first statement and `applied` after the last. In every case that needs the database to be created again, the command stops and offers `--reset`: the definitions changed, the last creation did not finish, or the history or database is missing. That holds for an empty database too, because an application may still know the address from an earlier run and add rows at any moment.
 
 If the connection fails during a statement, nobody knows whether ClickHouse ran it. The command says so and stops.
+
+A table that somebody drops by hand is not noticed.
 
 `schema push` is not used. It refuses to change an object that no migration created, so it works only once on an empty history.
 
@@ -40,7 +43,9 @@ If the connection fails during a statement, nobody knows whether ClickHouse ran 
 
 - An exclusive lock on `.clickbox/dev.lock` allows one process per project. The system releases it when the process dies.
 - In a terminal the command shares our process group, because it may read keys. The terminal sends Ctrl+C to both. Otherwise the command gets its own group and signals go to the whole group.
-- When the command ends, whatever it started is stopped too. In a shared group, `ps` tells those processes apart from a surrounding script or pipeline. A process that moved to its own group in a terminal, such as a background job of an interactive shell, is not found.
+- When the command ends, its remaining processes in that group are stopped too. In a terminal the group can also hold a surrounding script, so only descendants of the command and processes that inherited its `CLICKBOX_DEV_PROCESS` mark count. macOS hides the mark of its own tools, such as `sleep`. If one of those lost its parent, the command names it instead of killing it.
+- A process that moved to another group did so on purpose, like a daemon, and is left alone.
+- In a terminal, SIGINT is not passed on, because the command has already received it. To stop the command from another process, send SIGTERM.
 - A guard process waits for the end of a pipe from the main process. If that ends without a goodbye, for example after SIGKILL, the guard stops the command and the container. It takes the lock first, so it never stops a container that a new `clickbox dev` uses. A `docker start` that is still under way keeps the pipe open, so the guard acts only after it.
 
 ## One server is not a cluster

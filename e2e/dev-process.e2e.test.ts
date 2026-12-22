@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
-import { chmod, mkdir, rm, writeFile } from "node:fs/promises";
-import { delimiter, join } from "node:path";
+import { rm, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { expect, test } from "vitest";
 import {
@@ -9,6 +9,7 @@ import {
   dev,
   docker,
   events,
+  interceptDocker,
   isAlive,
   isRunning,
   type Project,
@@ -89,29 +90,21 @@ test("leaves no process or running container behind", async () => {
 test("stops a server that starts after the process was killed", async () => {
   const project = await createProject();
   // The Docker client outlives us, and its request arrives late.
-  const bin = join(project.root, "bin");
   const started = join(project.root, "started");
-  await mkdir(bin);
-  await writeFile(
-    join(bin, "docker"),
-    `#!/bin/sh
-PATH=\${PATH#*:}
-if [ "$1" = start ]; then
+  const env = await interceptDocker(
+    project,
+    `if [ "$1" = start ]; then
   touch "${started}"
   sleep 3
   docker "$@"
   code=$?
   touch "${started}.done"
   exit $code
-fi
-exec docker "$@"
-`,
+fi`,
   );
-  await chmod(join(bin, "docker"), 0o755);
-  const PATH = bin + delimiter + process.env.PATH;
   const child = spawn(process.execPath, [cli, "dev"], {
     cwd: project.root,
-    env: { ...process.env, PATH },
+    env,
     stdio: "ignore",
   });
   await until("the start", () => existsSync(started));
@@ -138,10 +131,10 @@ while True:
     if not data:
         break
     output += data
+    os.write(1, data)
     if not pressed and b"application is up" in output:
         pressed = True
         os.write(fd, b"\\x03")
-print(output.decode())
 sys.exit(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))
 `;
 test("returns the command's exit code after Ctrl+C in a terminal", async () => {
@@ -176,6 +169,36 @@ console.log("application is up");`,
   expect(output).not.toContain("interrupts 2");
   expect(output).not.toContain("container stopped");
   expect(await isRunning(project.name)).toBe(false);
+}, 180_000);
+
+test("spares other processes in the terminal", async () => {
+  const project = await createProject();
+  const file = join(project.root, "pids");
+  const idle = `${process.execPath} -e "setInterval(() => {}, 1000)"`;
+  // The script starts its own process while the command runs, and that process
+  // has lost its parent, like the one that the command leaves behind.
+  const script = `(sleep 1; until [ -s "${file}" ]; do sleep 0.1; done; ${idle} & echo $! >> "${file}") > /dev/null 2>&1 &
+"$1" "$2" dev -- /bin/sh -c '${idle} > /dev/null 2>&1 & echo $! > "${file}"; sleep 3; exit 7'
+echo "code $?"
+sleep 60`;
+  const child = spawn(
+    "python3",
+    ["-c", terminal, "/bin/sh", "-c", script, "sh", process.execPath, cli],
+    { cwd: project.root, stdio: ["ignore", "pipe", "inherit"] },
+  );
+  let output = "";
+  child.stdout.on("data", (data) => (output += data));
+  // The script stays, because the end of a terminal ends all its processes.
+  await until("the exit code", () => output.includes("code "));
+  const [ours, other] = readFileSync(file, "utf8").trim().split("\n");
+  try {
+    expect(output).toContain("code 7");
+    expect(isAlive(Number(ours)), output).toBe(false);
+    expect(isAlive(Number(other)), output).toBe(true);
+  } finally {
+    child.kill();
+    if (isAlive(Number(other))) process.kill(Number(other), "SIGKILL");
+  }
 }, 180_000);
 
 test("checks definitions first and adapts what one server cannot run", async () => {

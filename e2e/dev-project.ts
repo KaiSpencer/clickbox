@@ -1,9 +1,16 @@
 import { execFile, spawn } from "node:child_process";
-import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import {
+  chmod,
+  mkdir,
+  mkdtemp,
+  realpath,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import { afterAll, beforeAll } from "vitest";
@@ -64,6 +71,18 @@ export async function createProject(
   return { root, name: containerName(root) };
 }
 export type Project = Awaited<ReturnType<typeof createProject>>;
+
+/** The environment for a `docker` that first runs a shell script. */
+export async function interceptDocker({ root }: Project, script: string) {
+  const bin = join(root, "bin");
+  await mkdir(bin, { recursive: true });
+  await writeFile(
+    join(bin, "docker"),
+    `#!/bin/sh\nPATH=\${PATH#*:}\n${script}\nexec docker "$@"\n`,
+  );
+  await chmod(join(bin, "docker"), 0o755);
+  return { ...process.env, PATH: bin + delimiter + process.env.PATH };
+}
 
 export function start({ root }: Project, ...args: string[]) {
   const child = spawn(process.execPath, [cli, "dev", ...args], {

@@ -5,7 +5,7 @@ import { fork } from "node:child_process";
 import { join } from "node:path";
 import { test } from "vitest";
 import range from "../../../../compatibility.json" with { type: "json" };
-import { leftovers } from "./child.ts";
+import { family } from "./child.ts";
 import { containerName, serverImage } from "./container.ts";
 import { acquire, lockPath } from "./lock.ts";
 
@@ -40,19 +40,15 @@ test("only what the command started is stopped in a shared group", () => {
     { pid: 10, parent: 5, group: 10 }, // the script that runs clickbox dev
     { pid: 11, parent: 10, group: 10 }, // clickbox dev
     { pid: 12, parent: 10, group: 10 }, // tee
-    { pid: 20, parent: 1, group: 10 }, // a child of the command, now orphaned
-    { pid: 21, parent: 20, group: 10 },
-    { pid: 22, parent: 10, group: 10 }, // started later by the script
-    { pid: 23, parent: 22, group: 10 },
-    { pid: 24, parent: 11, group: 10 }, // ps
-    { pid: 30, parent: 1, group: 30 },
+    { pid: 13, parent: 1, group: 10 }, // an orphan of the script
+    { pid: 19, parent: 11, group: 10 }, // the command
+    { pid: 20, parent: 19, group: 10 },
+    { pid: 21, parent: 1, group: 10 }, // its orphan, which is marked
+    { pid: 22, parent: 21, group: 10 },
+    { pid: 23, parent: 19, group: 23 }, // detached itself
   ];
-  const group = { id: 10, before: [10, 11, 12] };
-  expect(leftovers(all, 19, group)).toEqual([20, 21]);
-  const command = { pid: 19, parent: 11, group: 10 };
-  const inner = { pid: 25, parent: 19, group: 10 };
-  expect(leftovers([...all, command, inner], 19, group)).toEqual([
-    20, 21, 19, 25,
+  expect(family(all, 10, (pid) => pid === 19 || pid === 21)).toEqual([
+    19, 20, 21, 22,
   ]);
 });
 

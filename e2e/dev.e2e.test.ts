@@ -1,3 +1,4 @@
+import { spawn } from "node:child_process";
 import { writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { join } from "node:path";
@@ -16,11 +17,13 @@ import {
   docker,
   events,
   inside,
+  interceptDocker,
   isRunning,
   requests,
   sql,
   until,
 } from "./dev-project.ts";
+import { cli } from "./fixtures.ts";
 
 test("keeps data between runs and never uses CLICKBOX_URL", async () => {
   const project = await createProject({
@@ -176,7 +179,29 @@ test("refuses a container or volume that it did not create", async () => {
   await expect(docker("inspect", project.name)).rejects.toThrow();
   await docker("volume", "rm", volume);
 
-  // Our labels, but reachable from the network.
+  // Our labels and port, but Docker also opens every other port.
+  await docker(
+    "create",
+    "--name",
+    project.name,
+    "--label",
+    labels.project + "=" + project.root,
+    "--label",
+    labels.image + "=" + image,
+    "-P",
+    "-p",
+    "127.0.0.1::8123",
+    "-v",
+    volume + ":/var/lib/clickhouse",
+    image,
+  );
+  const all = await dev(project, "--", "true");
+  expect(all.code).toBe(1);
+  expect(all.stderr).toContain("only on 127.0.0.1");
+  expect(await isRunning(project.name)).toBe(false);
+  await docker("rm", project.name);
+
+  // Reachable from the network.
   await docker(
     "create",
     "--name",
@@ -198,6 +223,31 @@ test("refuses a container or volume that it did not create", async () => {
   await docker("start", project.name);
   const address = await dev(project, "url");
   expect(address).toMatchObject({ code: 1, stdout: "" });
+}, 180_000);
+
+test("does not start on a volume that was replaced during startup", async () => {
+  const project = await createProject();
+  const volume = project.name + "-" + serverImage().release;
+  const env = await interceptDocker(
+    project,
+    `if [ "$1" = create ]; then
+  docker volume rm ${volume} > /dev/null
+  docker volume create --label ${labels.project}=/somewhere/else ${volume} > /dev/null
+fi`,
+  );
+  const child = spawn(process.execPath, [cli, "dev", "--", "true"], {
+    cwd: project.root,
+    env,
+    stdio: ["ignore", "ignore", "pipe"],
+  });
+  let output = "";
+  child.stderr.on("data", (data) => (output += data));
+  const code = await new Promise((resolve) => child.once("close", resolve));
+  expect(code, output).toBe(1);
+  expect(output).toContain("replaced it during startup");
+  // The container is gone, so nothing ever ran on that volume.
+  await expect(docker("inspect", project.name)).rejects.toThrow();
+  await docker("volume", "inspect", volume);
 }, 180_000);
 
 test("writes nothing to a server without its own marker", async () => {
@@ -267,13 +317,15 @@ test("deletes rows only with --reset", async () => {
   await refused();
   expect(await inside(project.name, rows)).toBe("1");
 
-  // An interrupted creation without rows starts again by itself.
+  // Without rows too: an application that knows the address may add some.
   await inside(
     project.name,
     "INSERT INTO clickbox_dev.applied VALUES (1, 'creating', '[]'); TRUNCATE TABLE dev.events SYNC",
   );
-  const resumed = await dev(project, ...sql("SELECT count() FROM events"));
-  expect(resumed, resumed.stderr).toMatchObject({ code: 0, stdout: "0\n" });
+  await refused();
+  expect(await dev(project, "--reset", "--", "true")).toMatchObject({
+    code: 0,
+  });
 
   await inside(project.name, "DROP DATABASE dev SYNC");
   await refused();

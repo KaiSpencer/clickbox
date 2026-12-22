@@ -166,66 +166,62 @@ const describe = (error: DatabaseError) =>
     ? error.cause.message.split("\n")[0]!
     : (error.reason ?? "unknown error")) +
   (error.reason === undefined
-    ? ". ClickHouse may have run this statement, so the database is incomplete. Run clickbox dev --reset to delete all local rows and create it again."
-    : "");
+    ? ". ClickHouse may have run this statement."
+    : "") +
+  " The database is incomplete. Run clickbox dev --reset to delete all local rows and create it again.";
 
-// Counts what holds rows, or might. A view keeps its rows in another table.
-const contents = Effect.gen(function* () {
-  const db = yield* Database;
-  const [found] = yield* db
-    .rows(
-      `SELECT (SELECT count() FROM system.databases WHERE name = '${database}') AS databases, (SELECT count() FROM system.tables WHERE database = '${database}' AND engine NOT IN ('View', 'MaterializedView') AND (total_rows IS NULL OR total_rows > 0)) AS filled`,
-    )
-    .pipe(
-      Effect.flatMap(
-        decode(
-          Schema.Struct({
-            databases: Schema.Union([Schema.Number, Schema.String]),
-            filled: Schema.Union([Schema.Number, Schema.String]),
-          }),
-        ),
-      ),
-    );
-  return {
-    exists: Number(found!.databases) > 0,
-    filled: Number(found!.filled) > 0,
-  };
+const exists = Effect.gen(function* () {
+  const found = yield* (yield* Database).rows(
+    `SELECT name FROM system.databases WHERE name = '${database}'`,
+  );
+  return found.length > 0;
 });
 
 /** Whether the last creation finished. Until then nobody gets the address. */
 export const complete = Effect.gen(function* () {
   const state = yield* readState;
-  return state?.phase === "applied" && (yield* contents).exists;
+  return state?.phase === "applied" && (yield* exists);
 });
 
-const recreate = Effect.fn("Dev.recreate")(function* (
-  server: Server,
-  { statements }: Desired,
-  position: number,
-) {
-  const db = yield* Database;
-  const run = (path: string, effect: Effect.Effect<void, DatabaseError>) =>
-    effect.pipe(Effect.mapError((error) => fault(path, describe(error))));
-  const record = (offset: number, phase: string) =>
-    run(
-      "history",
-      db.command(
-        `INSERT INTO ${meta}.applied SELECT ${position + offset}, ${text(phase)}, ${text(JSON.stringify(statements))}`,
+const recreate = Effect.fn("Dev.recreate")(
+  function* (
+    server: Server,
+    { statements }: Desired,
+    position: number,
+    reset: boolean,
+  ) {
+    const db = yield* Database;
+    const run = (path: string, effect: Effect.Effect<void, DatabaseError>) =>
+      effect.pipe(Effect.mapError((error) => fault(path, describe(error))));
+    const record = (offset: number, phase: string) =>
+      run(
+        "history",
+        db.command(
+          `INSERT INTO ${meta}.applied SELECT ${position + offset}, ${text(phase)}, ${text(JSON.stringify(statements))}`,
+        ),
+      );
+    yield* record(1, "creating");
+    if (reset)
+      yield* run(
+        "database",
+        db.command(`DROP DATABASE IF EXISTS ${database} SYNC`),
+      );
+    yield* run("database", db.command(`CREATE DATABASE ${database}`));
+    yield* Effect.gen(function* () {
+      const target = yield* Database;
+      for (const { path, sql } of statements)
+        yield* run(path, target.command(sql));
+    }).pipe(connected(server, database));
+    yield* record(2, "applied");
+  },
+  Effect.onInterrupt(() =>
+    Effect.sync(() =>
+      console.error(
+        "clickbox: Stopped before the database was complete. Run clickbox dev --reset to create it again.",
       ),
-    );
-  yield* record(1, "creating");
-  yield* run(
-    "database",
-    db.command(`DROP DATABASE IF EXISTS ${database} SYNC`),
-  );
-  yield* run("database", db.command(`CREATE DATABASE ${database}`));
-  yield* Effect.gen(function* () {
-    const target = yield* Database;
-    for (const { path, sql } of statements)
-      yield* run(path, target.command(sql));
-  }).pipe(connected(server, database));
-  yield* record(2, "applied");
-});
+    ),
+  ),
+);
 
 export const apply = Effect.fn("Dev.apply")(function* (
   server: Server,
@@ -233,18 +229,16 @@ export const apply = Effect.fn("Dev.apply")(function* (
   reset: boolean,
 ) {
   const state = yield* readState;
-  const { exists, filled } = yield* contents;
+  const present = yield* exists;
   if (!reset) {
-    if (state?.phase === "applied") {
-      if (!exists) return "damaged" as const;
+    if (state?.phase === "applied" && present)
       return same(state.statements, wanted.statements)
         ? ("unchanged" as const)
         : ("outdated" as const);
-    }
-    // Without a history nobody knows what the database is. After an
-    // interrupted creation it can go, but only if that loses no row.
-    if (state ? filled : exists) return "damaged" as const;
+    // An application may still know the address from an earlier run, so even an
+    // empty database can get rows at any moment. Only a reset deletes it.
+    if (state?.phase === "applied" || present) return "damaged" as const;
   }
-  yield* recreate(server, wanted, Number(state?.position ?? 0));
-  return reset && exists ? ("reset" as const) : ("created" as const);
+  yield* recreate(server, wanted, Number(state?.position ?? 0), reset);
+  return reset && present ? ("reset" as const) : ("created" as const);
 });

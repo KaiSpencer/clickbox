@@ -42,6 +42,16 @@ const missing = (error: Error) =>
   /no such (container|volume)/i.test(error.message);
 
 const Labels = Schema.NullOr(Schema.Record(Schema.String, Schema.String));
+const Ports = Schema.NullOr(
+  Schema.Record(
+    Schema.String,
+    Schema.NullOr(
+      Schema.Array(
+        Schema.Struct({ HostIp: Schema.String, HostPort: Schema.String }),
+      ),
+    ),
+  ),
+);
 const Container = Schema.Struct({
   Id: Schema.String,
   Name: Schema.String,
@@ -57,17 +67,13 @@ const Container = Schema.Struct({
     }),
   ),
   HostConfig: Schema.Struct({
-    PortBindings: Schema.NullOr(
-      Schema.Record(
-        Schema.String,
-        Schema.NullOr(
-          Schema.Array(
-            Schema.Struct({ HostIp: Schema.String, HostPort: Schema.String }),
-          ),
-        ),
-      ),
-    ),
+    NetworkMode: Schema.String,
+    PublishAllPorts: Schema.Boolean,
+    PortBindings: Ports,
   }),
+  // What is really open. It lists closed ports as null, and nothing while the
+  // container is stopped.
+  NetworkSettings: Schema.Struct({ Ports }),
 });
 const Volume = Schema.Struct({
   Name: Schema.String,
@@ -125,13 +131,21 @@ const findContainer = Effect.fn("Dev.findContainer")(function* (root: string) {
 const loopbackOnly = Effect.fn("Dev.loopbackOnly")(function* (
   container: Container,
 ) {
-  const ports = Object.entries(container.HostConfig.PortBindings ?? {});
-  const [name, bindings] = ports[0] ?? [];
+  const { NetworkMode, PublishAllPorts, PortBindings } = container.HostConfig;
+  const local = (ports: typeof PortBindings) =>
+    Object.entries(ports ?? {}).every(
+      ([name, bindings]) =>
+        !bindings?.length ||
+        (name === "8123/tcp" &&
+          bindings.every(({ HostIp }) => HostIp === "127.0.0.1")),
+    );
   if (
-    ports.length !== 1 ||
-    name !== "8123/tcp" ||
-    bindings?.length !== 1 ||
-    bindings[0]!.HostIp !== "127.0.0.1"
+    NetworkMode === "host" ||
+    NetworkMode.startsWith("container:") ||
+    PublishAllPorts ||
+    PortBindings?.["8123/tcp"]?.length !== 1 ||
+    !local(PortBindings) ||
+    !local(container.NetworkSettings.Ports)
   )
     return yield* fault(
       "Docker container " + container.Name.slice(1),
@@ -163,6 +177,35 @@ function connection(container: Container) {
   url.password = password;
   return { port, password, url };
 }
+
+const identity = ({ Name, CreatedAt, Labels }: Volume) => ({
+  name: Name,
+  id: Labels?.[labels.id],
+  created: CreatedAt,
+});
+
+/**
+ * Docker mounts a volume by name, and another one can have taken the name since
+ * we looked. Once a container uses a volume, nobody can replace it.
+ */
+const mountedVolume = Effect.fn("Dev.mountedVolume")(function* (
+  root: string,
+  id: string,
+  expected: Volume,
+) {
+  const [container] = yield* inspect("container", Container, [id]);
+  const name = container && mounted(container);
+  const [found] = yield* inspect("volume", Volume, name ? [name] : []);
+  if (
+    !found ||
+    JSON.stringify(identity(found)) !== JSON.stringify(identity(expected)) ||
+    found.Labels?.[labels.project] !== root
+  )
+    return yield* fault(
+      "Docker volume " + expected.Name,
+      "Somebody replaced it during startup. ClickHouse was not started. Run clickbox dev again.",
+    );
+});
 
 const described = (root: string, container: Container, data: Volume) => ({
   id: container.Id,
@@ -277,6 +320,11 @@ export const startServer = Effect.fn("Dev.startServer")(function* (
     id = undefined;
   }
   const password = previous?.password || randomUUID();
+  // A container with the wrong volume must not stay to be used next time.
+  const checked = (container: string) =>
+    mountedVolume(root, container, data).pipe(
+      Effect.tapError(() => docker("rm", container).pipe(Effect.ignore)),
+    );
   id ??= yield* create(
     root,
     image,
@@ -284,6 +332,7 @@ export const startServer = Effect.fn("Dev.startServer")(function* (
     previous?.port || (yield* freePort),
     password,
   );
+  yield* checked(id);
   claim(id);
   const moved = yield* dockerHolding(pipe, "start", id).pipe(
     Effect.as(false),
@@ -292,6 +341,7 @@ export const startServer = Effect.fn("Dev.startServer")(function* (
   if (moved) {
     yield* docker("rm", id);
     id = yield* create(root, image, volume, yield* freePort, password);
+    yield* checked(id);
     claim(id);
     yield* dockerHolding(pipe, "start", id);
   }
@@ -385,12 +435,6 @@ export const list = Effect.gen(function* () {
         a.project.localeCompare(b.project) ||
         a.release.localeCompare(b.release),
     );
-});
-
-const identity = ({ Name, CreatedAt, Labels }: Volume) => ({
-  name: Name,
-  id: Labels?.[labels.id],
-  created: CreatedAt,
 });
 
 /** What `dev remove` deletes. The labels must name exactly this project. */
