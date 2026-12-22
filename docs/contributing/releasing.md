@@ -95,7 +95,7 @@ Cursor and other editors install from Open VSX. The first release needs an [Ecli
 ```sh
 read -s "OVSX_PAT?Open VSX token: " && export OVSX_PAT
 npx ovsx@1.5.0 create-namespace clickbox
-npx ovsx@1.5.0 publish clickbox-sql-<version>.vsix
+npx ovsx@1.5.0 publish "clickbox-sql-$(node -p 'require("./package.json").version').vsix"
 unset OVSX_PAT
 ```
 

@@ -14,7 +14,7 @@ ClickHouse SQL editing for projects that use [Clickbox](https://clickbox.dev/).
 You need Node 24 or later. The extension uses the Clickbox CLI installed in your project and does not include it.
 
 1. Install the CLI with `npm install -D clickbox-cli`.
-2. Run `npx clickbox init`. It adds the `clickbox-cli` entry to your `tsconfig.json`.
+2. Run `npx clickbox init`. It adds the `clickbox-cli` entry to your `tsconfig.json`. If your config uses `extends`, `references`, `files` or `exclude`, [add the entry yourself](https://clickbox.dev/docs/imports#configure-typescript).
 3. Open the project in VS Code, trust the workspace and open a `.sql` file.
 
 If you installed the CLI while VS Code was open, run **Clickbox: Restart SQL Language Server** from the Command Palette.
@@ -26,7 +26,7 @@ Follow the [getting started guide](https://clickbox.dev/docs/getting-started) to
 Run **Clickbox: Restart SQL Language Server**. It warns you if no open folder has the CLI. Then check these:
 
 - **The CLI is installed in the folder you opened.** In a monorepo, the CLI may be in a package or in a parent folder instead. Set `clickbox.executable` to its path, relative to the folder you opened. For example, use `packages/app/node_modules/.bin/clickbox` or `../../node_modules/.bin/clickbox`.
-- **The nearest `tsconfig.json` has a `clickbox-cli` content mapper**, directly or through `extends`. `npx clickbox init` adds it.
+- **The nearest `tsconfig.json` has a `clickbox-cli` content mapper**, directly or through `extends`. See [Configure TypeScript](https://clickbox.dev/docs/imports#configure-typescript).
 - **The workspace is trusted.** The extension stays off in Restricted Mode.
 - **The folder path has no square brackets.** Folders with names such as `[app]` are not supported yet.
 
