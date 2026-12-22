@@ -21,6 +21,7 @@ import { reconcile, rebase } from "@clickbox/migrations/reconcile";
 import { runJob, scaffoldJob } from "@clickbox/migrations/backfill";
 import { checkDesired, generate } from "@clickbox/migrations/generate";
 import { compareLive, resolveAttempt } from "@clickbox/migrations/deploy";
+import { adviseReplicas } from "@clickbox/migrations/replicas";
 import { adopt, pullExternal } from "@clickbox/migrations/adopt";
 import {
   adaptLocal,
@@ -409,7 +410,27 @@ const execute = Effect.fn("CLI.execute")(function* (
     );
   // The advisory check has its own connection, so the command does not wait for
   // it. Its warning still precedes the result, which the caller prints.
-  const check = yield* Effect.forkScoped(checkServer);
+  const writes =
+    action === "apply" ||
+    (action === "adopt" && !!values.apply) ||
+    /^backfill-(run|resume|reverify)$/.test(action) ||
+    (/^schema-(accept|restore|push)$/.test(action) && !!values.confirm);
+  // A command that writes makes the same check itself, and can refuse.
+  const advise = Effect.gen(function* () {
+    const id = yield* projectId(root);
+    // A plan also reads the history of the backfills that migrations wait for.
+    const jobs =
+      job ||
+      (action === "plan" && (yield* load(root)).some((step) => step.requires));
+    yield* adviseReplicas({ project: !!id, jobs });
+  }).pipe(
+    Effect.provide(Database.connection(true, undefined, "read")),
+    // The command itself reports a bad connection or project file.
+    Effect.ignore,
+  );
+  const check = yield* Effect.forkScoped(
+    writes ? checkServer : Effect.andThen(checkServer, advise),
+  );
   yield* Effect.addFinalizer((exit) =>
     Exit.hasInterrupts(exit) ? Fiber.interrupt(check) : Fiber.join(check),
   );

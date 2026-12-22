@@ -24,6 +24,8 @@
     "e2e/setup.ts",
     "e2e/server-upgrade.test.ts",
     "e2e/upgrade.config.ts",
+    "e2e/replicas.test.ts",
+    "e2e/replicas.config.ts",
     "editors/vscode/src/**/*.ts"
   ]
 }
