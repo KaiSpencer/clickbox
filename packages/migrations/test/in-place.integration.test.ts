@@ -1,0 +1,194 @@
+import { expect, it } from "@effect/vitest";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as Effect from "effect/Effect";
+import { inPlaceChanges } from "../src/desired.ts";
+
+const events = (
+  columns = "id UInt64, name String",
+  rest = "ENGINE = MergeTree ORDER BY id",
+) => `CREATE TABLE events (${columns}) ${rest};`;
+const totals =
+  "CREATE TABLE totals (n UInt64) ENGINE = SummingMergeTree ORDER BY tuple();";
+const counts = (query = "SELECT count() AS n FROM events", clauses = "") =>
+  `CREATE MATERIALIZED VIEW counts ${clauses} TO totals AS ${query};`;
+const plan = (before: string[], after: string[]) => {
+  const named = (list: string[]) =>
+    list.map((sql, i) => ({ path: "../schema/" + i + ".sql", sql }));
+  return inPlaceChanges(named(before), named(after)).pipe(
+    Effect.provide(NodeServices.layer),
+  );
+};
+
+it.live("applies what keeps every row", () =>
+  Effect.gen(function* () {
+    expect(
+      yield* plan(
+        [events()],
+        [events("id UInt64, name String, city String"), totals],
+      ),
+    ).toMatchObject({
+      safe: true,
+      statements: [
+        "ALTER TABLE events ADD COLUMN city String;",
+        expect.stringContaining("CREATE TABLE totals"),
+      ],
+      notes: [],
+    });
+    // Only the text differs.
+    expect(yield* plan([events()], ["-- a comment\n" + events()])).toEqual({
+      safe: true,
+      statements: [],
+      notes: [],
+    });
+  }),
+);
+
+it.live("a new view runs as written and says what it misses", () =>
+  Effect.gen(function* () {
+    expect(
+      yield* plan([events(), totals], [events(), totals, counts()]),
+    ).toEqual({
+      safe: true,
+      statements: [counts()],
+      notes: ["counts: only rows inserted from now on reach it."],
+    });
+    // Generation adds EMPTY here, so that a deployment does not start a query.
+    const scheduled = counts(undefined, "REFRESH EVERY 1 DAY APPEND");
+    expect(
+      yield* plan([events(), totals], [events(), totals, scheduled]),
+    ).toEqual({ safe: true, statements: [scheduled], notes: [] });
+    // The table is new too, so the refresh has no rows to delete.
+    const replacing = counts(undefined, "REFRESH EVERY 1 DAY");
+    expect(yield* plan([events()], [events(), totals, replacing])).toEqual({
+      safe: true,
+      statements: [expect.stringContaining("CREATE TABLE totals"), replacing],
+      notes: [],
+    });
+    expect(
+      yield* plan(
+        [events(), totals, replacing],
+        [
+          events(),
+          totals,
+          counts(
+            "SELECT count() * 2 AS n FROM events",
+            "REFRESH EVERY 1 SECOND",
+          ),
+        ],
+      ),
+    ).toMatchObject({
+      safe: true,
+      notes: [
+        "counts: each refresh deletes all rows in totals, and the next one may now come sooner.",
+        expect.stringContaining("new schedule"),
+        expect.stringContaining("new query"),
+      ],
+    });
+    const changed = yield* plan(
+      [events(), totals, counts()],
+      [events(), totals, counts("SELECT count() * 2 AS n FROM events")],
+    );
+    expect(changed).toMatchObject({
+      safe: true,
+      statements: [expect.stringContaining("MODIFY QUERY")],
+      notes: [expect.stringContaining("Existing results remain unchanged")],
+    });
+  }),
+);
+
+it.live("refuses what loses or rewrites rows, and says why", () =>
+  Effect.gen(function* () {
+    const reasons = Effect.fnUntraced(function* (
+      after: string[],
+      before = [events()],
+    ) {
+      const result = yield* plan(before, after);
+      if (result.safe) throw Error(result.statements.join("\n"));
+      return result.reasons.join("\n");
+    });
+    expect(yield* reasons([events("id UInt64")])).toBe(
+      "events.name: stored values will be lost.",
+    );
+    // A possible rename too. Only the user knows whether it is one.
+    expect(yield* reasons([events("id UInt64, title String")])).toContain(
+      "events.name: stored values will be lost.",
+    );
+    expect(yield* reasons([totals])).toContain(
+      "events: all stored rows will be lost.",
+    );
+    const order = yield* reasons([
+      events(undefined, "ENGINE = MergeTree ORDER BY (id, name)"),
+    ]);
+    expect(order).toContain("events");
+    expect(order).not.toMatch(/rebuild_required|backfill/);
+    expect(
+      yield* reasons([
+        events(undefined, "ENGINE = ReplacingMergeTree ORDER BY id"),
+      ]),
+    ).toBe("events: engine MergeTree to ReplacingMergeTree.");
+    expect(
+      yield* reasons(
+        [events("id UInt64, n UInt64")],
+        [events("id UInt64, n UInt32")],
+      ),
+    ).toContain("events.n");
+    expect(
+      yield* reasons(
+        [events(), "CREATE TABLE copy (id UInt64) ENGINE = Memory;"],
+        [
+          events(),
+          "CREATE TABLE copy (id UInt64) ENGINE = MergeTree ORDER BY id;",
+        ],
+      ),
+    ).toContain("copy");
+    const daily = (t: string) =>
+      events("id UInt64, day Date", "ENGINE = MergeTree ORDER BY id" + t);
+    expect(
+      yield* reasons([daily(" TTL day + INTERVAL 1 DAY")], [daily("")]),
+    ).toContain("rows that have expired will be deleted");
+    expect(
+      yield* reasons([events(), totals], [events(), totals, counts()]),
+    ).toBe("counts: the view is no longer defined.");
+    // Nothing here may promise that results stay, because a reset deletes them.
+    expect(
+      yield* reasons(
+        [
+          events("id UInt64"),
+          totals,
+          counts("SELECT count() * 2 AS n FROM events"),
+        ],
+        [events(), totals, counts()],
+      ),
+    ).toBe("events.name: stored values will be lost.");
+    expect(
+      yield* reasons(
+        [events(), totals, counts(undefined, "REFRESH EVERY 1 DAY APPEND")],
+        [events(), totals, counts()],
+      ),
+    ).toBe("counts: the view cannot change in place.");
+    // A migration would let this view wait. A reset runs it at once.
+    expect(
+      yield* reasons(
+        [
+          events("id UInt64"),
+          totals,
+          counts(undefined, "REFRESH EVERY 1 DAY APPEND"),
+        ],
+        [events(), totals],
+      ),
+    ).toBe("events.name: stored values will be lost.");
+    expect(
+      yield* reasons(
+        [events("id UInt64, n UInt64")],
+        [events("id UInt64, n UInt32")],
+      ),
+    ).toContain("UInt32 → UInt64");
+    // A view that replaces an existing table deletes the rows in it.
+    expect(
+      yield* reasons(
+        [events(), totals, counts(undefined, "REFRESH EVERY 1 DAY")],
+        [events(), totals],
+      ),
+    ).toContain("deletes all rows in totals");
+  }),
+);
