@@ -24,15 +24,15 @@ type Literal =
     }
   | { readonly kind: "null" | "boolean" };
 
+// ClickHouse reads a larger number as a float, and can add to it when it turns
+// that into a wide integer: Int128 DEFAULT 1e21 stores 1000000000000000000010.
+const limit = 1n << 64n;
 function numeric(written: string): bigint | undefined {
   const digits = written.replaceAll("_", "").toLowerCase();
   const whole = /^(\d+|0x[\da-f]+|0b[01]+)$/.test(digits);
   if (whole) {
     const value = BigInt(digits.replace(/^0+(?=\d)/, ""));
-    // ClickHouse reads a larger number as a float.
-    return value < 1n << 64n || BigInt(Number(value)) === value
-      ? value
-      : undefined;
+    return value < limit ? value : undefined;
   }
   // Any other number is a float. Compare what was written with what it holds.
   const [, units, fraction = "", exponent = "0"] =
@@ -44,7 +44,7 @@ function numeric(written: string): bigint | undefined {
   if (shift < 0 && amount % scale) return undefined;
   const value = shift < 0 ? amount / scale : amount * scale;
   const held = Number(digits);
-  return Number.isFinite(held) && BigInt(held) === value ? value : undefined;
+  return value < limit && BigInt(held) === value ? value : undefined;
 }
 
 // Reads a whole expression, or nothing if it is not a literal.
@@ -184,7 +184,9 @@ function misfit(
       (integer.startsWith("U")
         ? BigInt.asUintN(width, value)
         : BigInt.asIntN(width, value));
-    return kept === value ? undefined : { type: integer, certain: true };
+    if (kept === value) return undefined;
+    // A wide integer may have room for a number that cannot be read here.
+    return { type: integer, certain: value !== undefined || width <= 64 };
   }
   const found = firstInteger(type);
   // ClickHouse picks a type of Variant that holds the value, or refuses it.
