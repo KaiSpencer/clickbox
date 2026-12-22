@@ -20,7 +20,7 @@ const session = Effect.fn(function* (
     fs.writeFileString(join(root, "schema/events.sql"), text);
   yield* save(table("id UInt64"));
   const applied = [{ path: "events.sql", sql: table("id UInt64") }];
-  const { server, writes } = yield* devServer(root, applied, onAlter);
+  const { server, writes, replace } = yield* devServer(root, applied, onAlter);
 
   const said: string[] = [];
   const { error } = console;
@@ -62,6 +62,7 @@ const session = Effect.fn(function* (
     root,
     save,
     writes,
+    replace,
     said,
     keys,
     fiber,
@@ -186,6 +187,73 @@ it.live(
       yield* heard("Nothing was changed.");
       yield* fs.remove(broken);
       yield* heard("ALTER TABLE events ADD COLUMN a String;");
+    }).pipe(Effect.provide(NodeServices.layer)),
+  20_000,
+);
+
+it.live(
+  "writes nothing more once another server has the port",
+  () =>
+    Effect.gen(function* () {
+      const taken = yield* session((_, answer) => {
+        taken.replace();
+        answer();
+      });
+      yield* taken.save(table("id UInt64, a String, b String"));
+      yield* taken.heard("the server did not identify itself");
+      expect(taken.writes).toEqual(changing);
+    }).pipe(Effect.provide(NodeServices.layer)),
+  20_000,
+);
+
+it.live(
+  "a file that comes and goes withdraws the offer of a reset",
+  () =>
+    Effect.gen(function* () {
+      const { root, writes, keys, heard } = yield* session(() => {});
+      const fs = yield* FileSystem.FileSystem;
+      keys.reset = true;
+      yield* heard("To confirm, type r");
+      const other = join(root, "schema/other.sql");
+      yield* fs.writeFileString(other, "SELECT 1;\n");
+      yield* Effect.sleep("300 millis");
+      yield* fs.remove(other);
+      yield* Effect.sleep("300 millis");
+      keys.reset = true;
+      yield* heard("To confirm, type r");
+      expect(writes).toEqual([]);
+    }).pipe(Effect.provide(NodeServices.layer)),
+  20_000,
+);
+
+it.live(
+  "checks queries against the schema of this session",
+  () =>
+    Effect.gen(function* () {
+      const { root, save, heard } = yield* session((_, answer) => answer());
+      const fs = yield* FileSystem.FileSystem;
+      yield* fs.makeDirectory(join(root, "queries"));
+      yield* fs.writeFileString(
+        join(root, "queries/names.sql"),
+        "SELECT name FROM events\n",
+      );
+      // The configuration now names another schema, which has the column.
+      yield* fs.makeDirectory(join(root, "other/schema"), { recursive: true });
+      yield* fs.writeFileString(
+        join(root, "other/schema/events.sql"),
+        table("id UInt64, name String"),
+      );
+      yield* fs.writeFileString(
+        join(root, "clickbox.config.ts"),
+        'export default { migrations: "other/migrations" };\n',
+      );
+      const cwd = process.cwd();
+      yield* Effect.acquireRelease(
+        Effect.sync(() => process.chdir(root)),
+        () => Effect.sync(() => process.chdir(cwd)),
+      );
+      yield* save(table("id UInt64, a String"));
+      yield* heard("queries/names.sql");
     }).pipe(Effect.provide(NodeServices.layer)),
   20_000,
 );

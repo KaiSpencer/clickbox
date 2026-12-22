@@ -25,7 +25,7 @@ Still to come: seed data in `seed/`, and projects that only have migrations.
 
 `inPlaceChanges` in [desired.ts](../../packages/migrations/src/desired.ts) compares the last applied statements with the saved ones. It uses the planner behind `migrate generate`, including the replay that proves the result. The outcome decides what happens:
 
-- **Every row stays as it is:** the statements run at once. This also holds between two sessions. A changed query in a materialized view counts as safe, because the stored results do not change.
+- **Every row stays as it is:** the statements run at once. This also holds between two sessions. A changed query in a materialized view counts as safe, because the stored results do not change. So does a changed schedule or query of a view that replaces its table at each refresh. That table holds only the result of the view, which any refresh replaces, and a reset would delete all other rows as well. The command says that the next refresh may come sooner.
 - **Rows or values would be lost or rewritten, or the planner refuses:** nothing changes, and the command says why. A deleted view also waits. The database is changed only by a reset, never by copying rows. A possible rename counts as a loss, because only the user knows whether it is one.
 - **The files are not valid:** nothing changes and the session goes on.
 
@@ -45,7 +45,7 @@ A change to `dev.version` or `migrations` in `clickbox.config.ts` needs a restar
 - The command takes no address and never reads `CLICKBOX_URL`. It sets the variable only for the command after `--`.
 - A container or volume counts as ours only if its label names this project's real path. A matching name is not enough.
 - The server listens on 127.0.0.1 with a random password. Docker holds the port and password, so no file in the project does.
-- Before the first write through the address, the server must hold a marker with the volume's ID and the project path. This is checked again before every change. A volume without an ID label is refused before anything starts on it. Only a server without any databases or history gets a marker, and it is written with `docker exec`, which cannot reach another server.
+- Before the first write through the address, the server must hold a marker with the volume's ID and the project path. This is checked again before every statement, because the container can stop at any moment and another server can take its port. A volume without an ID label is refused before anything starts on it. Only a server without any databases or history gets a marker, and it is written with `docker exec`, which cannot reach another server.
 - The container must publish only the HTTP port, and only on 127.0.0.1. Otherwise `clickbox dev` refuses to use it.
 - `dev url` makes the same checks and prints nothing until the objects exist.
 - Docker mounts a volume by name, so its identity is checked again after the container exists and before it starts.

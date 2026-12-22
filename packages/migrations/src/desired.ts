@@ -1,6 +1,7 @@
 import { classifyMigration } from "@clickbox/core/lexer";
 import * as Effect from "effect/Effect";
 import { InvalidMigration } from "./changes.ts";
+import { replacedIn } from "./definition.ts";
 import { verifiedChanges } from "./generate.ts";
 import type { classify } from "./model.ts";
 import { openReplay, type Snapshot } from "./schema.ts";
@@ -98,6 +99,7 @@ export const inPlaceChanges = Effect.fn("Schema.inPlaceChanges")(
         safe: false as const,
         reasons: causes.length ? causes : ["Rows would be lost or rewritten."],
       };
+    const replaced = yield* replacedIn(to);
     const created = result.changes.filter((change) => change.kind === "view");
     return {
       safe: true as const,
@@ -109,6 +111,16 @@ export const inPlaceChanges = Effect.fn("Schema.inPlaceChanges")(
           : change.sql,
       ),
       notes: [
+        // Its table holds only the result of the view, and any refresh replaces
+        // that. A reset would delete more, so say it instead of stopping.
+        ...result.changes.flatMap(({ kind, target }) => {
+          const table = replaced.get(target);
+          return table && /^modify(Query|Refresh)$/.test(kind)
+            ? [
+                `${target}: each refresh deletes all rows in ${table}, and the next one may now come sooner.`,
+              ]
+            : [];
+        }),
         ...result.risks.filter(
           (note) => !created.some((v) => note.startsWith(v.target + ": ")),
         ),

@@ -217,13 +217,17 @@ const analyze = (...options: Parameters<typeof run>) =>
     ),
   );
 
-/** Check this project's queries against schema/. Nothing if it has none. */
-export const checkSaved = Effect.fn("Check.saved")(function* () {
+/**
+ * Check this project's queries against the schema/ beside this migrations
+ * directory. Nothing if it has none.
+ */
+export const checkSaved = Effect.fn("Check.saved")(function* (
+  migrations: string,
+) {
   const settings = yield* loadConfig(process.cwd());
   const found = yield* Effect.try({
     try: () => {
-      const target = project();
-      if (settings.migrations) target.migrations = settings.migrations;
+      const target = { ...project(), migrations };
       try {
         const directory = settings.benchmarks?.directory;
         return { target, files: discover(target, [], directory) };

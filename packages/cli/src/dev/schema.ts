@@ -225,13 +225,36 @@ export const complete = Effect.gen(function* () {
   return after?.phase === "applied" && after.position === before.position;
 });
 
+/**
+ * One write among several. The server can stop at any moment and another one
+ * can take its port, so look again before each.
+ */
+const write = (
+  server: Server,
+  path: string,
+  effect: Effect.Effect<void, DatabaseError>,
+) =>
+  verify(server, false).pipe(
+    Effect.mapError(
+      () =>
+        new Unfinished({
+          path,
+          reason:
+            "This was not run, because the server did not identify itself.",
+        }),
+    ),
+    Effect.andThen(run(path, effect)),
+  );
+
 const recorder = (
+  server: Server,
   db: Database["Service"],
   { statements }: Desired,
   position: number,
 ) => {
   return (offset: number, phase: "creating" | "applied") =>
-    run(
+    write(
+      server,
       "history",
       // As data, because all definitions together can exceed the size limit
       // of a query.
@@ -258,18 +281,20 @@ const recreate = Effect.fn("Dev.recreate")(
   ) {
     const { statements } = wanted;
     const db = yield* Database;
-    const record = recorder(db, wanted, position);
+    yield* verify(server, false);
+    const record = recorder(server, db, wanted, position);
     yield* record(1, "creating");
     if (reset)
-      yield* run(
+      yield* write(
+        server,
         "database",
         db.command(`DROP DATABASE IF EXISTS ${database} SYNC`),
       );
-    yield* run("database", db.command(`CREATE DATABASE ${database}`));
+    yield* write(server, "database", db.command(`CREATE DATABASE ${database}`));
     yield* Effect.gen(function* () {
       const target = yield* Database;
       for (const { path, sql } of statements)
-        yield* run(path, target.command(sql));
+        yield* write(server, path, target.command(sql));
     }).pipe(connected(server, database));
     yield* record(2, "applied");
   },
@@ -305,13 +330,14 @@ const alter = Effect.fn("Dev.alter")(function* (
   position: number,
   statements: readonly string[],
 ) {
-  const record = recorder(yield* Database, wanted, position);
+  yield* verify(server, false);
+  const record = recorder(server, yield* Database, wanted, position);
   if (statements.length) {
     yield* record(1, "creating");
     yield* Effect.gen(function* () {
       const target = yield* Database;
       for (const sql of statements)
-        yield* run(sql.trim().split("\n")[0]!, target.command(sql));
+        yield* write(server, sql.trim().split("\n")[0]!, target.command(sql));
     }).pipe(connected(server, database));
   }
   yield* record(2, "applied");

@@ -17,14 +17,14 @@ export const devServer = Effect.fn(function* (
     { position: 2, phase: "applied", statements: JSON.stringify(statements) },
   ];
   const writes: string[] = [];
+  const marker = { id: "ours", project };
   const server = createServer(async (request, response) => {
     const body = await text(request);
     const url = new URL(request.url!, "http://a");
     const sql = (url.searchParams.get("query") ?? "") + body;
     const row = (value: unknown) => response.end(JSON.stringify(value) + "\n");
     if (sql.includes("countIf")) return row({ marked: 1, tables: 1 });
-    if (sql.includes("clickbox_dev.project"))
-      return row({ id: "ours", project });
+    if (sql.includes("clickbox_dev.project")) return row(marker);
     if (sql.includes("FROM clickbox_dev.applied")) return row(history.at(-1));
     if (sql.startsWith("SELECT")) return row({ name: "it" });
     writes.push(sql.trim().split(" ").slice(0, 2).join(" "));
@@ -47,6 +47,8 @@ export const devServer = Effect.fn(function* (
   const { port } = server.address() as AddressInfo;
   return {
     writes,
+    /** From now on this is another project's server on the same port. */
+    replace: () => void (marker.id = "theirs"),
     server: {
       id: "",
       port: String(port),

@@ -126,11 +126,14 @@ const next = Effect.fn("Dev.next")(function* (
   migrations: string,
   seen: string,
   reset: () => boolean,
+  /** Runs as soon as any file is different, even if it changes back. */
+  changed: () => void,
 ) {
   let previous = seen;
   for (;;) {
     yield* Effect.sleep(interval);
     const current = fingerprint(migrations);
+    if (current !== seen) changed();
     if (reset()) {
       if (current === seen) return { reset: true, seen };
       yield* say("The files have changed since, so r was not used.");
@@ -195,9 +198,10 @@ export const pause = Effect.fn("Dev.pause")(function* (
 });
 
 const checkQueries = Effect.fn("Dev.checkQueries")(function* (
+  migrations: string,
   notes: Set<string>,
 ) {
-  const result = yield* Effect.result(checkSaved());
+  const result = yield* Effect.result(checkSaved(migrations));
   if (result._tag === "Failure") {
     // The configuration does not change with a save, so say this once.
     const note = "Queries are not checked. " + explain(result.failure);
@@ -292,7 +296,12 @@ export const follow = Effect.fn("Dev.follow")(function* (session: {
     }
   });
   for (;;) {
-    const event = yield* next(migrations, seen, () => keys?.take() ?? false);
+    const event = yield* next(
+      migrations,
+      seen,
+      () => keys?.take() ?? false,
+      () => void (offered = false),
+    );
     seen = event.seen;
     if (event.reset && !offered) {
       yield* offer(
@@ -311,6 +320,6 @@ export const follow = Effect.fn("Dev.follow")(function* (session: {
       }),
     );
     // Whatever happened to the database, the queries depend only on the files.
-    if (valid) yield* checkQueries(notes);
+    if (valid) yield* checkQueries(migrations, notes);
   }
 });
