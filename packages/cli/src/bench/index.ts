@@ -6,7 +6,7 @@ import { resolve, dirname } from "node:path";
 import { writeFileSync, existsSync } from "node:fs";
 import { config } from "../config.ts";
 import { project, discover } from "../discovery.ts";
-import { snapshot, workload } from "./workload.ts";
+import { pullRequestBase, revision, snapshot, workload } from "./workload.ts";
 import { run } from "./engine.ts";
 import { summary, markdown } from "./report.ts";
 import { notify, pullRequest, jobSummary } from "./github.ts";
@@ -43,13 +43,15 @@ export const benchmark = (args: string[]) =>
     if (positionals.length > 1 || (!creating && v.github))
       throw Error("Expected bench init [--github] or bench [query.sql]");
     const pr = creating ? undefined : pullRequest();
-    const ref = v.compare ?? pr?.base.sha;
-    if (v.compare === "" || v.head === "" || (v.head && !ref))
+    if (
+      v.compare === "" ||
+      v.head === "" ||
+      (v.head && v.compare === undefined && !pr)
+    )
       throw Error("Expected --compare <base> [--head <candidate>]");
-    const skip =
-      !!v.head ||
-      !!v["no-comment"] ||
-      (!!v.compare && v.compare !== pr?.base.sha);
+    // Not the comparison that this pull request is about.
+    const other = !!v.head || (!!v.compare && v.compare !== pr?.base.sha);
+    const skip = other || !!v["no-comment"];
     yield* notify(
       pr,
       "⏳ **Running benchmarks** · Results for this commit are pending.",
@@ -75,6 +77,7 @@ export const benchmark = (args: string[]) =>
           discover(target, [], options.directory),
           !!v.github,
         );
+      const ref = v.compare ?? (pr && pullRequestBase(target.root, pr, v.head));
       const file = positionals[0] ? resolve(positionals[0]) : undefined;
       const work = yield* workload(dir, file, v.fixture, v.params);
       const head = snapshot(target.root, directory, work.tests, v.head);
@@ -99,7 +102,15 @@ export const benchmark = (args: string[]) =>
         writeFileSync(v.html, yield* render(r, items));
       }
       const message = markdown(r, items);
-      jobSummary(v.head || v.compare ? undefined : pr, message);
+      // Only GitHub reports name the commits. A new local branch may have none.
+      const measured =
+        base?.commit && process.env.GITHUB_ACTIONS === "true"
+          ? {
+              base: base.commit,
+              head: head.commit ?? revision(target.root, "HEAD"),
+            }
+          : undefined;
+      jobSummary(other ? undefined : pr, message, measured);
       if (v.json)
         console.log(
           JSON.stringify({
@@ -113,7 +124,7 @@ export const benchmark = (args: string[]) =>
           }),
         );
       else console.log(message);
-      yield* notify(pr, message, skip);
+      yield* notify(pr, message, skip, measured);
       if (
         ((v["fail-on-regression"] || options.failOnRegression) &&
           items.some((x) => x.regression)) ||
