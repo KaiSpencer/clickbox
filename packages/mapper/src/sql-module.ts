@@ -1,6 +1,10 @@
 import { readFileSync } from "node:fs";
 import { Parser } from "@clickbox/core/wasm";
-import { inspectQuery, joinProfile } from "@clickbox/analyzer/query";
+import {
+  inspectQuery,
+  joinProfile,
+  sourceHash,
+} from "@clickbox/analyzer/query";
 
 await Parser.init();
 
@@ -12,12 +16,13 @@ export function sqlModule(path: string | URL) {
       result.error?.message ?? result.ast_error ?? "Missing SQL tree",
     );
   const statement = inspectQuery(sql, result.ast);
+  const source = sourceHash(sql);
   if (statement.kind === "insert")
-    return `import { insert } from "clickbox"; export default insert(${JSON.stringify(statement.table)}, ${JSON.stringify(statement.columns)});`;
+    return `import { insert } from "clickbox"; export default insert(${JSON.stringify(statement.table)}, ${JSON.stringify(statement.columns)}, ${JSON.stringify({ source })});`;
   const { text, params, kind: factory } = statement;
   const options =
     factory === "query"
       ? ", " + JSON.stringify({ joinUseNulls: joinProfile() })
       : "";
-  return `import { ${factory} } from "clickbox"; export default ${factory}(${JSON.stringify({ compiled: text })}, Object.fromEntries(${JSON.stringify(Object.entries(params))})${options});`;
+  return `import { ${factory} } from "clickbox"; export default ${factory}(${JSON.stringify({ compiled: text, source })}, Object.fromEntries(${JSON.stringify(Object.entries(params))})${options});`;
 }

@@ -1,4 +1,9 @@
-import { driverError, exceptionTag, withoutException } from "./driver.ts";
+import {
+  driverError,
+  exceptionTag,
+  queryId,
+  withoutException,
+} from "./driver.ts";
 import { parameters } from "./bindings.ts";
 import { type ClickHouseClient } from "@clickhouse/client";
 import { decodeRows } from "./rows.ts";
@@ -29,6 +34,8 @@ async function* responseBytes(
 
 export interface Query<P, R> {
   readonly joinUseNulls?: boolean;
+  /** Identifies the imported .sql file in query IDs. */
+  readonly source?: string;
   readonly sql: string;
   readonly params: Readonly<Fields>;
   stream(
@@ -51,7 +58,9 @@ export interface Command<P> {
 
 // SQL imports carry the analyzer's executable statement. Raw SQL has no
 // verified parameter spans and cannot safely opt into transport conversions.
-type Statement = string | { readonly compiled: string };
+type Statement =
+  | string
+  | { readonly compiled: string; readonly source?: string };
 function statementText(statement: Statement, fields: Fields) {
   if (typeof statement !== "string") return statement.compiled;
   for (const [key, name] of Object.entries(fields)) {
@@ -72,6 +81,7 @@ export function command(
   fields: Fields,
 ): Command<Record<string, Value>> {
   const sql = statementText(statement, fields);
+  const source = typeof statement === "string" ? undefined : statement.source;
   const { params, bind } = parameters(fields);
   return {
     sql,
@@ -81,6 +91,7 @@ export function command(
       const query_params = bind(values);
       await client
         .command({
+          ...queryId(source),
           query: sql,
           query_params,
           abort_signal,
@@ -97,6 +108,7 @@ export function query(
   options: { expected?: Readonly<Fields>; joinUseNulls?: boolean } = {},
 ): Query<Record<string, Value>, Record<string, unknown>> {
   const sql = statementText(statement, fields);
+  const source = typeof statement === "string" ? undefined : statement.source;
   const { params, bind } = parameters(fields);
   async function* stream(
     client: ClickHouseClient,
@@ -116,6 +128,7 @@ export function query(
                   : (0 as const),
               },
             }),
+        ...queryId(source),
         query: sql + "\nFORMAT RowBinaryWithNamesAndTypes",
         query_params,
         abort_signal,
@@ -140,6 +153,7 @@ export function query(
     sql,
     params,
     joinUseNulls: options.joinUseNulls,
+    source,
     stream,
     run: (client, values, signal) =>
       Array.fromAsync(stream(client, values, signal)),
@@ -152,7 +166,7 @@ export function expectResult<P, R>(
   expected: Readonly<Record<Extract<keyof R, string>, string>>,
 ): Query<P, R> {
   return query(
-    { compiled: statement.sql },
+    { compiled: statement.sql, source: statement.source },
     { ...statement.params },
     { expected: { ...expected }, joinUseNulls: statement.joinUseNulls },
   ) as Query<P, R>;

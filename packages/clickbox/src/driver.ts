@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import {
   ClickHouseError,
   EXCEPTION_TAG_HEADER_NAME,
@@ -11,6 +12,13 @@ export function driverError(cause: unknown, signal?: AbortSignal): never {
     throw new DatabaseRejected("ClickHouse rejected the query", { cause });
   throw new TransportError("ClickHouse request failed", { cause });
 }
+
+// SQL imports carry a hash of their file. ClickHouse refuses a second running
+// query with the same ID, so every request needs a new one.
+export const queryId = (source?: string) =>
+  source === undefined
+    ? {}
+    : { query_id: "clickbox-" + source + "-" + randomUUID() };
 
 const marker = "\r\n__exception__\r\n";
 export const exceptionTag = (headers: Record<string, unknown> | undefined) => {

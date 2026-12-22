@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { replaceParameters, withoutTerminator } from "@clickbox/core/wasm";
 import { definition, validNames, wireType, type Fields } from "clickbox/sql";
 
@@ -73,6 +74,14 @@ function parameter(params: Fields, value: unknown, projection = false) {
   params[key] = type;
   return type;
 }
+
+// Names a .sql file in query IDs without exposing its path. Git may check the
+// same file out with either line ending.
+export const sourceHash = (sql: string) =>
+  createHash("sha256")
+    .update(sql.replaceAll("\r\n", "\n"))
+    .digest("hex")
+    .slice(0, 16);
 
 export function compileBindings(text: string, params: Fields) {
   const replacements = new Map<string, string>();

@@ -1,4 +1,4 @@
-import { driverError } from "./driver.ts";
+import { driverError, queryId } from "./driver.ts";
 import { Readable } from "node:stream";
 import { ClickHouseError, type ClickHouseClient } from "@clickhouse/client";
 import { encoder } from "./encode.ts";
@@ -71,6 +71,7 @@ type Preparation = {
 export function insert(
   table: string,
   names: readonly string[],
+  { source }: { source?: string } = {},
 ): Insert<Record<string, Value>> {
   const columns = Object.freeze([...names]);
   if (
@@ -146,6 +147,7 @@ export function insert(
       const values = Readable.from(chunks, { objectMode: false });
       try {
         const result = await client.exec({
+          ...queryId(source),
           query: sql,
           values,
           abort_signal: signal,
