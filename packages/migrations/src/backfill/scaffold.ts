@@ -91,8 +91,11 @@ export type ViewShape = { keys: Key[]; values: Value[] };
 
 // Names that are values in SQL. A check would compare the value with itself.
 const value = /^(null|true|false|nan|inf(inity)?)$/i;
+// A line break must be escaped, because indenting the query would change it.
 const ticks = (name: string) =>
-  "`" + name.replaceAll("\\", "\\\\").replaceAll("`", "\\`") + "`";
+  "`" +
+  name.replaceAll("\\", "\\\\").replaceAll("`", "\\`").replaceAll("\n", "\\n") +
+  "`";
 // Without quotes, a name such as true or infinity is a value, and one such as
 // from can start a clause. Ask the parser, because a check that compares a
 // value with itself always passes. Servers can read more names as values.
