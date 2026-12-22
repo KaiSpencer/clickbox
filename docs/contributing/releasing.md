@@ -58,7 +58,7 @@ Only after separate approval, a maintainer runs `npm stage approve <stage-id>` w
 
 ### Interactive approval
 
-After reviewing the artifacts, run `nub run stages` with a logged-in npm CLI supporting `npm stage` and an unlocked 1Password CLI. The private `@clickbox/dev` workspace uses the npmjs.org registry. Set `CLICKBOX_NPM_ITEM` to the 1Password item ID if the default title `npmjs.com` is ambiguous. Never put a password, token or OTP in that variable.
+After reviewing the artifacts, run `nub run stages` with an npm CLI supporting `npm stage` and an unlocked 1Password CLI. If the npm login is missing or expired, the command runs `npm login` and then continues. When its input or output is not a terminal it reports the problem instead. The private `@clickbox/dev` workspace uses the npmjs.org registry. Set `CLICKBOX_NPM_ITEM` to the 1Password item ID if the default title `npmjs.com` is ambiguous. Never put a password, token or OTP in that variable.
 
 Use ↑/↓ to move, Space to toggle Yes/No and Enter to review. Check versions and tags carefully, especially older stages tagged `latest`. Select All includes every listed version. Review the publication order before confirming. Each package publishes in ascending semantic version order, so the highest selected version for each tag goes last. If a batch stops midway, earlier versions may already be live. Confirm with y to publish immediately. No leaves a stage pending. Piping the output only lists stages.
 
