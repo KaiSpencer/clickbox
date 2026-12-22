@@ -679,6 +679,20 @@ export const deploymentIdentity = Effect.fn("Migration.deploymentIdentity")(
   },
 );
 
+// Every name in use. Another session can be creating or dropping an object, and
+// its definition is then empty, so do not read definitions here.
+const liveNames = Effect.gen(function* () {
+  const db = yield* Database;
+  const rows = yield* Schema.decodeUnknownEffect(
+    Schema.Array(Schema.Struct({ name: Schema.String })),
+  )(
+    yield* db.rows(
+      "SELECT name FROM system.tables WHERE database = currentDatabase() AND is_temporary = 0 AND name != '_clickbox_migrations' AND NOT (database = 'clickbox' AND name IN ('migrations','backfills'))",
+    ),
+  );
+  return rows.map((row) => row.name);
+});
+
 const occupied = (path: string, name: string) =>
   fault(
     path,
@@ -702,7 +716,7 @@ const unmanagedViews = Effect.fn("Migration.unmanagedViews")(function* (
       managed.add(step.to);
     }
   }
-  const live = new Set((yield* inspectSchema()).map((t) => t.name));
+  const live = new Set(yield* liveNames);
   for (const step of pending) {
     if (step.kind === "view" && live.has(step.target))
       if (!managed.has(step.target))
@@ -789,9 +803,7 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
   // Compare ownership against the initial live snapshot. A pending DROP VIEW
   // removes the name from the simulated state before its replacement CREATE.
   const unmanaged = new Set(
-    (yield* inspectSchema())
-      .map((t) => t.name)
-      .filter((name) => !names.has(name)),
+    (yield* liveNames).filter((name) => !names.has(name)),
   );
   for (const step of pending) {
     if (step.kind === "create" || step.kind === "view") {

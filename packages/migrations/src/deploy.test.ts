@@ -333,6 +333,14 @@ it.live.each<
     "CREATE VIEW other.o AS SELECT n FROM app.t",
     "Live dependency from other.o reads t",
   ],
+  [
+    "a view that is being created when a query changes",
+    step("modifyQuery", "ALTER TABLE t MODIFY QUERY SELECT 1"),
+    "MaterializedView",
+    2,
+    materialized + " FROM other.s",
+    undefined,
+  ],
   ["a hidden view", drop, "MaterializedView", 99, "", "grant SHOW on it"],
   ["a hidden ordinary view", drop, "View", 99, "", "other.o: Cannot read"],
   [
