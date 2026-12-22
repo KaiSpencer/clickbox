@@ -23,6 +23,6 @@ If `generate` asks for a flag, check that the choice is yours to make. `--rename
 
 - Do not run a command that writes to the database or to Clickbox's journal, or pass `--confirm`, unless the user asks for that command on that database. That includes `migrate apply`, `migrate resolve`, `migrate adopt --apply`, `schema push`, and every `backfill` command except `create`, `plan` and `status`. The token from `migrate plan` does not mean a person has reviewed the plan.
 - Use only the `CLICKBOX_URL` that is already set. Do not load one from `.env` or another file, because it may belong to an account that can write.
-- If it is set, run `npx clickbox migrate plan`, which only reads. Give the user the SQL, every warning and the token if there is one. If it is not set, say that whoever applies the migration should run `plan` first.
+- If it is set, run `npx clickbox migrate plan`, which only reads. Give the user the SQL, every warning and the token. With `--confirm <token>`, `migrate apply` runs only that plan. If it is not set, say that whoever applies the migration should run `plan` first.
 - Plans can contain rows that a migration inserts. Do not post them publicly.
 - If a command reports an unknown outcome, do not run it again. [Recovery](https://clickbox.dev/docs/recovery)

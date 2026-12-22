@@ -142,6 +142,8 @@ const live = Effect.fn("CLI.migrate")(function* (
     lines.push(
       "Sensitive changes. After review, pass --confirm " + report.confirmation,
     );
+  else if (report.token)
+    lines.push("To apply only this plan, pass --confirm " + report.token);
   return {
     data: { ...report, statements },
     text: lines.length ? [summary, ...lines].join("\n\n") : "Up to date",

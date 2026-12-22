@@ -65,15 +65,15 @@ Tell the agent to use `check --offline`, as the skill does. A plain `check` conn
 
 ```sh
 npx clickbox migrate plan
-npx clickbox migrate apply
+npx clickbox migrate apply --confirm <token>
 ```
 
-[Destructive changes](migrations.md#confirm-destructive-changes) also need `--confirm <token>`. A token from the agent's plan works for your account while the SQL and the target stay the same.
+`migrate plan` prints the token. With it, `apply` runs [only the plan you reviewed](migrations.md#apply-only-the-plan-you-reviewed) and refuses if the SQL or the target has changed. [Destructive changes](migrations.md#confirm-destructive-changes) always need it. A token from the agent's plan works for your account while the SQL and the target stay the same.
 
 > [!IMPORTANT]
-> `--confirm` does not prove that a person reviewed the plan. Anyone who can run `migrate plan` can read the token and pass it on, including an agent. Changes that are not destructive or sensitive need no token at all. The account's permissions are what stop an agent from changing the database.
+> `--confirm` does not prove that a person reviewed the plan. Anyone who can run `migrate plan` can read the token and pass it on, including an agent. Changes that are not destructive or sensitive also apply without a token. The account's permissions are what stop an agent from changing the database.
 
-If the job runs in CI, protect it so the agent cannot start it or change it without your approval.
+If the job runs in CI, protect it so the agent cannot start it or change it without your approval. Give it the token from the plan you reviewed. Otherwise it applies whatever is pending when it runs, unless that needs approval.
 
 Approval prompts in your agent's own settings are a useful extra. Many match the text of a command, so a script that runs the same command can get past them.
 
