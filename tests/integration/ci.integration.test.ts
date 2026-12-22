@@ -317,6 +317,121 @@ it.live("finds the base of a pull request and writes the job summary", () =>
   }).pipe(Effect.provide(NodeServices.layer)),
 );
 
+it.live("notices removed, moved and conflicting migrations", () =>
+  Effect.gen(function* () {
+    const { commit, report, git, fs, project } = yield* repository({
+      [first]: events,
+      "schema/events.sql": events,
+      "queries/read.sql": "SELECT size FROM events",
+    });
+    // Identical saved definitions do not make up for the history.
+    yield* fs.remove(join(project, "migrations"), { recursive: true });
+    const removed = yield* report(1);
+    expect(kinds(removed.problems)).toEqual([
+      ["history", "20260101000000_initial"],
+    ]);
+    yield* git("checkout", "-q", "--", ".");
+
+    // Moving the directory is fine. Editing a migration on the way is not.
+    const mapper = JSON.stringify({
+      contentMappers: [
+        { package: "clickbox-cli", options: { migrations: "db/changes" } },
+      ],
+    });
+    yield* fs.makeDirectory(join(project, "db"));
+    yield* git("mv", "migrations", "db/changes");
+    yield* git("mv", "schema", "db/schema");
+    yield* commit({ "tsconfig.json": mapper });
+    expect(yield* report(0)).toMatchObject({
+      problems: [],
+      schema: [],
+      queries: { checked: 1, added: 0 },
+      unchecked: [],
+    });
+    const wider = events.replace("size UInt32", "size UInt64");
+    yield* commit({
+      "db/changes/20260101000000_initial/migration.sql": wider,
+      "db/schema/events.sql": wider,
+    });
+    const edited = yield* report(1);
+    expect(kinds(edited.problems)).toEqual([
+      ["history", "20260101000000_initial"],
+    ]);
+    expect(kinds(edited.reviews)).toEqual([["contract", "queries/read.sql"]]);
+    // Older projects have no ID to recognize.
+    yield* git("checkout", "-q", "main");
+    yield* git("rm", "-q", "migrations/.clickbox.json");
+    yield* commit({});
+    yield* git("checkout", "-q", "-b", "legacy");
+    yield* fs.makeDirectory(join(project, "db"), { recursive: true });
+    yield* git("mv", "migrations", "db/changes");
+    yield* git("mv", "schema", "db/schema");
+    yield* commit({ "tsconfig.json": mapper });
+    expect(yield* report(0)).toMatchObject({ problems: [], schema: [] });
+
+    // Both branches added the same directory.
+    yield* git("checkout", "-q", "main");
+    yield* git("checkout", "-q", "-b", "other");
+    const second = "migrations/20260102000000_second/migration.sql";
+    const add = (column: string) => ({
+      [second]: `ALTER TABLE events ADD COLUMN ${column} String;`,
+      "schema/events.sql": events.replace(")", `, ${column} String)`),
+    });
+    yield* commit(add("a"));
+    yield* git("checkout", "-q", "main");
+    yield* commit(add("b"));
+    yield* git("checkout", "-q", "other");
+    const conflict = yield* report(1);
+    expect(conflict.problems).toMatchObject([
+      { kind: "history", message: expect.stringContaining("different") },
+    ]);
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.live("compares the schema when the queries cannot be found", () =>
+  Effect.gen(function* () {
+    const { commit, report } = yield* repository();
+    yield* commit({
+      "migrations/20260102000000_add/migration.sql":
+        "ALTER TABLE events ADD COLUMN region String;",
+      "tsconfig.json": JSON.stringify({
+        contentMappers: [{ package: "clickbox-cli", options: {} }],
+        files: ["queries/absent.sql"],
+      }),
+    });
+    expect(yield* report(2)).toMatchObject({
+      schema: [{ name: "events", status: "changed" }],
+      unchecked: [{ part: "Queries", failed: true }],
+    });
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.live("follows rows through renames, seeds and new tables", () =>
+  Effect.gen(function* () {
+    const { commit, report } = yield* repository();
+    const copy = (name: string, source: string) =>
+      `CREATE TABLE ${name}_rows (id UInt32) ENGINE = MergeTree ORDER BY id;
+CREATE MATERIALIZED VIEW ${name} TO ${name}_rows AS SELECT id FROM ${source};`;
+    yield* commit({
+      "migrations/20260102000000_views/migration.sql": `RENAME TABLE events TO archived;
+CREATE TABLE events (id UInt32) ENGINE = MergeTree ORDER BY id;
+${copy("renamed", "archived")}
+${copy("empty", "events")}
+CREATE TABLE seeded (id UInt32) ENGINE = MergeTree ORDER BY id;
+INSERT INTO seeded VALUES (1);
+${copy("seeds", "seeded")}`,
+      "queries/read.sql": "SELECT id FROM events",
+      "queries/note.sql": "SELECT note FROM archived",
+    });
+    const result = yield* report(1, "--fail-on", "backfill");
+    expect(result.problems).toEqual([]);
+    expect(kinds(result.reviews.filter((r) => r.kind === "backfill"))).toEqual([
+      ["backfill", "renamed"],
+      ["backfill", "seeds"],
+    ]);
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
 it.live("explains why it cannot start", () =>
   Effect.gen(function* () {
     const { run, root, git } = yield* repository();

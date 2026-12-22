@@ -26,6 +26,20 @@ test("finds migrations that a deployed database refuses", () => {
     ["3_c", "sorts before 4_d"],
   ]);
   expect(faults(["1_a", "2_b", "5_e"], moved)).toEqual([]);
+  // One of its later migrations is on this branch too.
+  expect(faults(["1_a", "2_b", "3_c", "4_d"], moved)).toEqual([
+    ["3_c", "sorts before 4_d"],
+  ]);
+  expect(faults(["1_a", "2_b", "4_d"], moved)).toEqual([]);
+  expect(
+    historyFaults(start, steps("1_a", "2_b", "4_d=other"), moved),
+  ).toMatchObject([
+    { migration: "4_d", message: expect.stringContaining("different") },
+  ]);
+  // Both branches made the same correction.
+  const fixed = steps("1_a", "2_b=other");
+  expect(historyFaults(start, fixed, fixed)).toEqual([]);
+  expect(faults([])).toHaveLength(2);
   // That is not a removal.
   expect(faults(["1_a", "2_b"], moved)).toEqual([]);
   expect(historyFaults([], steps("1_a"), [])).toEqual([]);
@@ -110,7 +124,8 @@ test("puts the most serious findings first and keeps a quiet report short", () =
 });
 
 test("renders names and messages from the branch as inert text", () => {
-  const hostile = "a`\n\n# <img src=x> [x](http://evil) @team";
+  const hostile =
+    "a`\n\n# <img src=x> [x](http://evil.example) www.evil.example, @team";
   const text = markdown(
     report({
       problems: [
@@ -128,7 +143,7 @@ test("renders names and messages from the branch as inert text", () => {
       return line.replace(/`[^`]*`/g, "");
     })
     .join("\n");
-  expect(outside).not.toMatch(/[<>@[\]]/);
+  expect(outside).not.toMatch(/[<>@[\]]|www|http|evil/);
   expect(outside.match(/^#/gm)).toHaveLength(1);
 });
 

@@ -24,8 +24,8 @@ export type Report = {
   base: string;
   problems: Finding[];
   reviews: Finding[];
-  /** Objects whose definition changed. */
-  schema: { name: string; status: string }[];
+  /** Objects whose definition changed, or null without a comparison. */
+  schema: { name: string; status: string }[] | null;
   queries: { checked: number; added: number; removed: number; changed: number };
   /** Parts without a result. `failed` ones make the run incomplete. */
   unchecked: { part: string; reason: string; failed: boolean }[];
@@ -45,9 +45,18 @@ const limit = (text: string) =>
 // links, HTML or mentions, once it has no backticks or line breaks.
 const code = (text: string) =>
   "`" + limit(text.replace(/[`\s]+/g, " ").trim()) + "`";
-// Our own sentences, which can contain names from the branch.
-const plain = (text: string) =>
-  text.replace(/[^\p{L}\p{N} .,:;'()/→_-]/gu, " ").trim();
+// Our own sentences, which can contain names from the branch. GitHub turns
+// addresses into links even without markup, so names and paths become code.
+const prose = (text: string) =>
+  text
+    .replace(/[^\p{L}\p{N} .,:;'()/→_-]/gu, " ")
+    .trim()
+    .split(/ +/)
+    .map((word) => {
+      const name = word.replace(/[.,:;)]+$/, "");
+      return /[.:/_]/.test(name) ? code(name) + word.slice(name.length) : word;
+    })
+    .join(" ");
 const count = (n: number, one: string, many = one + "s") =>
   n + " " + (n === 1 ? one : many);
 
@@ -68,7 +77,7 @@ function list(findings: readonly Finding[]) {
       code(f.subject) +
       // A message continues the subject or is a sentence of its own.
       (/^\p{Lu}/u.test(f.message) ? ": " : " ") +
-      plain(f.message),
+      prose(f.message),
     ...(f.details ?? []).slice(0, 10).map((d) => "  - " + code(d)),
     ...((f.details?.length ?? 0) > 10
       ? ["  - and " + (f.details!.length - 10) + " more"]
@@ -89,7 +98,7 @@ export function markdown(report: Report) {
     ...(reviews.length ? [count(reviews.length, "thing") + " to review"] : []),
   ].join(", ");
   const names = (status: string, verb: string) => {
-    const all = schema.filter((o) => o.status === status);
+    const all = (schema ?? []).filter((o) => o.status === status);
     return all.length
       ? [
           verb +
@@ -119,7 +128,7 @@ export function markdown(report: Report) {
       ...names("added", "Adds"),
       ...names("changed", "Changes"),
       ...names("removed", "Removes"),
-      ...(schema.length ? [] : ["No schema changes."]),
+      ...(schema?.length === 0 ? ["No schema changes."] : []),
       count(queries.checked, "query", "queries") +
         " checked" +
         (counts.length ? ", " + counts.join(", ") : "") +

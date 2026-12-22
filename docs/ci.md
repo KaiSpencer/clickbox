@@ -36,11 +36,11 @@ It compares your working tree with the commit where the branch started, so later
 | Finding | Meaning | Exit code |
 | --- | --- | --- |
 | Invalid migrations | [`migrate check`](migrations.md#generate-a-migration) fails, or `schema/` and the migrations disagree | 1 |
-| Edited or removed migration | The migration is already on the base branch, so a database that ran it refuses to deploy | 1 |
-| Migration out of order | A new migration sorts before one that is already on the base branch | 1 |
+| Edited or removed migration | The migration is already on the base branch, so a database that ran it refuses to deploy. Moving the whole migrations directory is fine. | 1 |
+| Migration out of order | A new migration sorts before one that is already on the base branch, or has the same name as a different one there | 1 |
 | Invalid query | The query does not work with the new schema. Queries that were already broken are listed separately. | 1 |
 | Data loss, rewrite | A statement deletes or rewrites stored data | 0 |
-| Backfill | A new materialized view reads a table that already existed, so its older rows are missing. The report names the [backfill job](backfills.md) for its destination if there is one. | 0 |
+| Backfill | A new materialized view reads a table that already has rows, and they do not reach its destination. The report names the [backfill job](backfills.md) for its destination if there is one. | 0 |
 | Changed types | A query returns or accepts different types | 0 |
 | View | A materialized view writes types that differ from its destination, or could not be checked | 0 |
 | Deployment | Anything else that `migrate plan` warns about | 0 |
@@ -103,6 +103,6 @@ It needs a migrations directory or saved definitions in `schema/`. Projects that
 | `base` | The commit the branch was compared with |
 | `problems` | Findings that must be fixed, with `kind`, `subject`, `message` and optional `details`. `existing` is true when the base commit has the same broken query. |
 | `reviews` | Findings that only inform, in the same form |
-| `schema` | Objects whose definition changed, with `status` `added`, `changed` or `removed` |
+| `schema` | Objects whose definition changed, with `status` `added`, `changed` or `removed`. Null when there was nothing to compare with. |
 | `queries` | How many queries were checked, added and removed, and how many changed types |
 | `unchecked` | Parts without a result, with a `reason`. `failed` is true for the ones that cause exit code 2. |
