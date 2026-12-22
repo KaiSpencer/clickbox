@@ -120,13 +120,15 @@ test("names every file that had a text, also deleted ones and other branches", (
 });
 
 test("a revert does not make an old version new", () => {
-  const { dir, write, commit } = repository();
+  const { dir, git, write, commit } = repository();
   write("queries/a.sql", sql("one"));
   commit();
   write("queries/a.sql", sql("two"));
   commit();
   write("queries/a.sql", sql("one"));
   commit();
+  // Git can be told to leave out the first commit.
+  git("config", "log.showRoot", "false");
   const { versions } = read(dir);
   const order = (name: string) =>
     versions.get(sourceHash(sql(name)))!.introduced.get("queries/a.sql");
@@ -427,4 +429,19 @@ test("keeps the versions from before a file moved into the project", () => {
     expect(versions.get(sourceHash(sql(name)))?.files).toEqual([
       "queries/a.sql",
     ]);
+});
+
+test("treats a path as one file, also when it was deleted for a while", () => {
+  const { dir, git, write, commit } = repository();
+  write("queries/a.sql", sql("one"));
+  commit();
+  git("rm", "-q", "queries/a.sql");
+  commit();
+  write("queries/a.sql", "SELECT 'something else entirely'\n");
+  commit();
+  const { versions } = read(dir);
+  expect([...versions.values()].map((v) => v.files)).toEqual([
+    ["queries/a.sql"],
+    ["queries/a.sql"],
+  ]);
 });

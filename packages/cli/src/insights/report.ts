@@ -134,14 +134,18 @@ function newVersion(
     compared ? start - seconds : start,
   );
   const introduced = (u: Usage) => past?.versions.get(u.hash)?.introduced;
-  const newest = versions
-    .filter((u) => {
+  const oldest = versions.reduce(
+    (least, u) => Math.min(least, u.first),
+    Infinity,
+  );
+  const newest = [...versions]
+    .sort((a, b) => b.first - a.first)
+    .find((u) => {
       // A version that ran all along shows up soon after the log starts.
       if (u.first < start || u.first - readFrom < seconds / 10) return false;
       const own = introduced(u);
-      const isEarlier = (other: Usage) => other.first < u.first;
       return (
-        versions.some(isEarlier) &&
+        oldest < u.first &&
         related.every((other) => {
           // The log has whole seconds, so the same one can be earlier too.
           if (other === u || other.first > u.first) return true;
@@ -155,8 +159,7 @@ function newVersion(
           );
         })
       );
-    })
-    .sort((a, b) => b.first - a.first)[0];
+    });
   return newest?.first;
 }
 
@@ -408,10 +411,14 @@ const cells = (u: Cost, p95: string) => [
   bytes(u.readBytes),
   bytes(u.peakMemory),
 ];
-const name = (q: Query) =>
-  q.files
-    .map((file) => file + (q.deleted.includes(file) ? " (deleted)" : ""))
-    .join(", ") || "unknown version " + q.versions[0]!.hash;
+const name = (q: Query) => {
+  const deleted = new Set(q.deleted);
+  return (
+    q.files
+      .map((file) => file + (deleted.has(file) ? " (deleted)" : ""))
+      .join(", ") || "unknown version " + q.versions[0]!.hash
+  );
+};
 
 function trend(q: Query, now: number) {
   const parts: string[] = [];

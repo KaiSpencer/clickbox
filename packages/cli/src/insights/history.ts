@@ -38,6 +38,11 @@ const git = (root: string, deadline: number, args: string[], input?: string) =>
       "--no-optional-locks",
       "-c",
       "core.fsmonitor=false",
+      // Settings that would hide changes or renames.
+      "-c",
+      "log.showRoot=true",
+      "-c",
+      "diff.renameLimit=1000",
       ...args,
     ],
     {
