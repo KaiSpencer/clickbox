@@ -317,6 +317,11 @@ const replayFailures: readonly (readonly [RegExp, (name: string) => string])[] =
         name +
         ": AggregatingMergeTree keeps an arbitrary value of a column that is neither in ORDER BY nor an aggregate state. ClickHouse refuses this since 26.8 unless the table sets allow_dimensions_outside_sorting_key = 1, which 26.3 does not know)",
     ],
+    // The message repeats the value, so a value with the same words is not a name.
+    [
+      /^(?:(?!while setting ')[^])*: while setting '(\w+)' to value (?:(?!while setting ')[^])*$/,
+      (name) => " (invalid value of setting " + name + ")",
+    ],
     // ClickHouse ends each message with the name of its error.
     [
       /\((BAD_ARGUMENTS|BAD_TTL_EXPRESSION|BAD_TYPE_OF_FIELD|DATA_TYPE_CANNOT_BE_USED_IN_KEY|ILLEGAL_PREWHERE|INCORRECT_QUERY|SETTING_CONSTRAINT_VIOLATION|SUPPORT_IS_DISABLED|SUSPICIOUS_TYPE_FOR_LOW_CARDINALITY|UNKNOWN_AGGREGATE_FUNCTION)\)\s*$/,

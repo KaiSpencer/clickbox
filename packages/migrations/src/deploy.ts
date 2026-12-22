@@ -569,7 +569,10 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
     !risky.length &&
     !pending.some(
       // The live table can have another engine, where a setting deletes rows.
-      (s) => s.kind === "renameColumn" || s.kind === "modifySetting",
+      (s) =>
+        s.kind === "renameColumn" ||
+        s.kind === "modifySetting" ||
+        s.kind === "resetSetting",
     )
   ) {
     yield* unmanagedViews(applied, pending);

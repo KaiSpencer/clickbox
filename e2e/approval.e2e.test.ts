@@ -381,6 +381,40 @@ serverTests("Approval tokens through the CLI", (it) => {
       }),
   );
 
+  it.effect("legacy projects replay a setting change before it runs", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const dir = yield* fs.makeTempDirectoryScoped();
+      const migrations = join(dir, "migrations");
+      const { url } = yield* database;
+      const legacy = cliAt(dir, migrations, url);
+      const step = (name: string, sql: string) =>
+        Effect.gen(function* () {
+          yield* fs.makeDirectory(join(migrations, name), { recursive: true });
+          yield* fs.writeFileString(
+            join(migrations, name, "001_step.sql"),
+            sql + ";\n",
+          );
+        });
+      yield* step(
+        "20261201000000_initial",
+        "CREATE TABLE t (id UInt32) ENGINE = MergeTree ORDER BY id",
+      );
+      yield* legacy(["migrate", "apply"]);
+      yield* step(
+        "20261201000100_reset",
+        "ALTER TABLE t RESET SETTING missing_foo",
+      );
+      yield* legacy(["migrate", "apply"], /unknown setting missing_foo/);
+      // No attempt was recorded, so the migration can be corrected.
+      yield* step(
+        "20261201000100_reset",
+        "ALTER TABLE t RESET SETTING ttl_only_drop_parts",
+      );
+      expect((yield* legacy(["migrate", "apply"])).applied).toHaveLength(1);
+    }),
+  );
+
   it.effect("legacy projects keep the rows of a table they do not manage", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
@@ -429,6 +463,11 @@ serverTests("Approval tokens through the CLI", (it) => {
       yield* step(
         "20261201000100_change",
         "ALTER TABLE t MODIFY SETTING ttl_only_drop_parts = 1",
+      );
+      yield* legacy(["migrate", "apply"], /Managed schema drift/);
+      yield* fs.writeFileString(
+        join(migrations, "20261201000100_change", "001_step.sql"),
+        "ALTER TABLE t RESET SETTING ttl_only_drop_parts;\n",
       );
       yield* legacy(["migrate", "apply"], /Managed schema drift/);
       expect(yield* count).toEqual([{ n: 3 }]);
