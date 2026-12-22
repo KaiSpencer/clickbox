@@ -110,12 +110,31 @@ export const checkViewWrites = Effect.fn("Schema.checkViewWrites")(function* (
   if (unwritable) return yield* unwritable;
 });
 
+// The MODIFY QUERY statements to check when nothing tells which are applied. An
+// external table can have changed since a query was replaced, so then check only
+// the query that each view has now.
+export function uncertainQueries(steps: MigrationSteps, external: boolean) {
+  const queries = steps.filter((s) => s.kind === "modifyQuery");
+  return external
+    ? queries.filter(
+        (step) =>
+          !steps
+            .slice(steps.indexOf(step) + 1)
+            .some(
+              (later) =>
+                later.target === step.target &&
+                (later.kind === "modifyQuery" || later.kind === "dropView"),
+            ),
+      )
+    : queries;
+}
+
 // Run a MODIFY QUERY, given as the view that it defines. ClickHouse accepts a
 // query here that returns a column its TO table does not have, and inserts then
 // leave that column out without an error. CREATE refuses it, so create the same
 // view under another name first. Then check that the view can write. Another
 // statement may follow much later, or never, so the last one is too late. Give
-// no edges to skip this for an applied statement: an external table can have
+// no edges to skip both for an applied statement: an external table can have
 // changed since then.
 export const checkNewQuery = Effect.fn("Schema.checkNewQuery")(function* <
   A,
@@ -126,7 +145,7 @@ export const checkNewQuery = Effect.fn("Schema.checkNewQuery")(function* <
   edges: ReadonlyMap<string, ViewEdges> | undefined,
   change: Effect.Effect<A, E, R>,
 ) {
-  if (view?.kind !== "view") return void (yield* change);
+  if (view?.kind !== "view" || !edges) return void (yield* change);
   const db = yield* Database;
   const used = new Set(
     (yield* db
@@ -149,5 +168,5 @@ export const checkNewQuery = Effect.fn("Schema.checkNewQuery")(function* <
         ),
       );
   yield* change;
-  if (edges) yield* checkViewWrites([view], edges);
+  yield* checkViewWrites([view], edges);
 });

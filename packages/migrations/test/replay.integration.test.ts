@@ -141,7 +141,11 @@ it.live.each([
       "CREATE MATERIALIZED VIEW E TO t AS SELECT id FROM s",
       start + "SELECT id, n AS nope FROM s",
     ]);
-    expect(String(yield* Effect.flip(reconstruct(steps)))).toContain(
+    expect(
+      String(
+        yield* Effect.flip(reconstruct(steps, undefined, undefined, steps)),
+      ),
+    ).toContain(
       "#00000004: Schema replay failed: check SQL and dependencies (the TO table has no column nope, which the view returns)",
     );
   }).pipe(Effect.provide(platform)),
@@ -185,7 +189,7 @@ it.live.each<readonly [string, readonly string[], string]>([
       String(
         yield* Effect.flip(
           AnalysisEngine.pipe(
-            Effect.provide(localAnalysis(steps, undefined, true, true)),
+            Effect.provide(localAnalysis(steps, undefined, true)),
           ),
         ),
       ),
@@ -193,24 +197,38 @@ it.live.each<readonly [string, readonly string[], string]>([
   }).pipe(Effect.provide(platform)),
 );
 
-it.live("an applied query may fail after an external table changed", () =>
-  Effect.gen(function* () {
-    // As if x had another type when the first change was applied.
-    const steps = yield* parseChanges([
-      "CREATE TABLE s (id UInt32, x Array(UInt32)) ENGINE=MergeTree ORDER BY id",
-      "CREATE TABLE t (id UInt32) ENGINE=MergeTree ORDER BY id",
-      "CREATE MATERIALIZED VIEW v TO t AS SELECT id FROM s",
-      "ALTER TABLE v MODIFY QUERY SELECT x AS id FROM s",
-      "ALTER TABLE v MODIFY QUERY SELECT id FROM s",
-    ]);
-    const replay = yield* openReplay();
-    yield* replay.checked(steps.slice(0, 4), []);
-    const [, , view] = yield* replay.checked(steps, steps.slice(4));
-    expect(view!.sql).toContain("SELECT id FROM s");
-    expect(
-      String(yield* Effect.flip(replay.checked(steps, steps.slice(3)))),
-    ).toContain("View v returns id as Array(UInt32)");
-  }).pipe(Effect.scoped, Effect.provide(platform)),
+it.live.each<readonly [string, string, string]>([
+  ["x Array(UInt32)", "x AS id", "View v returns id as Array(UInt32)"],
+  ["x UInt32", "*", "the TO table has no column x"],
+])(
+  "an applied query may fail after an external table got %s",
+  ([column, query, reason]) =>
+    Effect.gen(function* () {
+      // As if the column was different when the first change was applied.
+      const steps = yield* parseChanges([
+        `CREATE TABLE s (id UInt32, ${column}) ENGINE=MergeTree ORDER BY id`,
+        "CREATE TABLE t (id UInt32) ENGINE=MergeTree ORDER BY id",
+        "CREATE MATERIALIZED VIEW v TO t AS SELECT id FROM s",
+        `ALTER TABLE v MODIFY QUERY SELECT ${query} FROM s`,
+        "ALTER TABLE v MODIFY QUERY SELECT id FROM s",
+      ]);
+      const replay = yield* openReplay();
+      yield* replay.checked(steps.slice(0, 4), []);
+      const [, , view] = yield* replay.checked(steps, steps.slice(4));
+      expect(view!.sql).toContain("SELECT id FROM s");
+      expect(
+        String(yield* Effect.flip(replay.checked(steps, steps.slice(3)))),
+      ).toContain(reason);
+      // Offline, only the query that the view has now matters.
+      const local = (list: typeof steps) =>
+        AnalysisEngine.pipe(
+          Effect.provide(localAnalysis(list, undefined, true, true)),
+        );
+      yield* local(steps);
+      expect(String(yield* Effect.flip(local(steps.slice(0, 4))))).toContain(
+        reason,
+      );
+    }).pipe(Effect.scoped, Effect.provide(platform)),
 );
 
 it.live("a new query is checked for a view with any name", () =>

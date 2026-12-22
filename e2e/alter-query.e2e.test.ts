@@ -115,7 +115,40 @@ serverTests("View query changes", (it) => {
     }),
   );
 
-  it.effect("a loop through an unmanaged view is refused", () =>
+  it.effect.each<readonly [string, readonly string[], string | undefined]>([
+    [
+      "an unmanaged view",
+      [
+        "CREATE MATERIALIZED VIEW other TO u AS WITH a AS (SELECT id FROM t) SELECT id FROM a",
+      ],
+      "other",
+    ],
+    [
+      "names with dots and parentheses",
+      [
+        "CREATE TABLE `a.b` (id UInt32) ENGINE = MergeTree ORDER BY id",
+        "CREATE MATERIALIZED VIEW `x(` TO `a.b` AS SELECT id FROM t",
+        "CREATE MATERIALIZED VIEW `y TO z` TO u AS SELECT id FROM `a.b` WHERE hex(id) != x'41'",
+      ],
+      "x(",
+    ],
+    [
+      "a refreshable view, which is no loop",
+      [
+        "CREATE MATERIALIZED VIEW other REFRESH EVERY 1 YEAR APPEND TO u AS SELECT id FROM t",
+      ],
+      undefined,
+    ],
+    [
+      "a joined table, which is no loop",
+      [
+        "CREATE TABLE r (id UInt32) ENGINE = MergeTree ORDER BY id",
+        "CREATE MATERIALIZED VIEW other TO u AS SELECT r.id AS id FROM r JOIN t USING id",
+      ],
+      undefined,
+    ],
+    ["an inner table", ["inner"], "inner"],
+  ])("follows inserts through %s", ([, objects, through]) =>
     Effect.gen(function* () {
       const project = yield* emptyProject;
       yield* project.addMigration(
@@ -129,18 +162,34 @@ serverTests("View query changes", (it) => {
         ].join(";\n"),
       );
       yield* project.exec(["migrate", "apply"]);
-      yield* project.command(
-        "CREATE MATERIALIZED VIEW other TO u AS WITH a AS (SELECT id FROM t) SELECT id FROM a",
-      );
+      for (const sql of objects)
+        if (sql !== "inner") yield* project.command(sql);
+        else {
+          yield* project.command(
+            "CREATE MATERIALIZED VIEW inner ENGINE = MergeTree ORDER BY id AS SELECT id FROM t",
+          );
+          const [table] = yield* project.rows(
+            "SELECT name FROM system.tables WHERE database = currentDatabase() AND startsWith(name, '.inner')",
+          );
+          yield* project.command(
+            `CREATE MATERIALIZED VIEW last TO u AS SELECT id FROM \`${(table as { name: string }).name}\``,
+          );
+        }
       const loop = yield* project.addMigration(
         "loop",
         "ALTER TABLE v MODIFY QUERY SELECT id FROM u",
       );
+      if (through === undefined) {
+        const { confirmation } = yield* project.exec(["migrate", "plan"]);
+        yield* project.exec(["migrate", "apply", "--confirm", confirmation]);
+        yield* project.command("INSERT INTO u VALUES (1)");
+        return;
+      }
+      const refusal = new RegExp(
+        `through ${project.database}\\.${RegExp.escape(through)}, which Clickbox does not manage\\. Every insert into u would fail`,
+      );
       for (const command of ["plan", "apply"])
-        yield* project.exec(
-          ["migrate", command],
-          /View v would lead back to its own source table through \w+\.other, .* Every insert into u would fail/,
-        );
+        yield* project.exec(["migrate", command], refusal);
       yield* project.fs.remove(join(project.migrations, loop), {
         recursive: true,
       });

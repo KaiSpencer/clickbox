@@ -14,7 +14,11 @@ import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import { externalSteps, readSteps, type MigrationSteps } from "./source.ts";
 import { validateReplay } from "./validate.ts";
-import { checkNewQuery, checkViewWrites } from "./view-writes.ts";
+import {
+  checkNewQuery,
+  checkViewWrites,
+  uncertainQueries,
+} from "./view-writes.ts";
 import {
   align,
   alignLive,
@@ -314,12 +318,13 @@ export const openReplay = Effect.fn("Schema.openReplay")(function* (
     // Also runs the seeds and checks the views among the created steps. What a
     // new seed does can depend on the rows of earlier ones, so run those too.
     // One of them can fail, in a view that a created step drops. Its outcome is
-    // already known, so leave the earlier seeds out then. Without a target, any
-    // step may be applied. Only a changed contract can make that matter.
+    // already known, so leave the earlier seeds out then.
     checked: (
       steps: MigrationSteps,
       created: MigrationSteps = steps,
-      unapplied = created === steps && external.length ? [] : created,
+      unapplied = created === steps
+        ? uncertainQueries(steps, external.length > 0)
+        : created,
     ) => {
       const paths = new Set(created.map((s) => s.path));
       const seeds = created.some((s) => s.kind === "insert")

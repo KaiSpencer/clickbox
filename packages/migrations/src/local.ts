@@ -12,7 +12,11 @@ export { adaptLocal };
 import { MigrationJournal } from "./journal.ts";
 import { validateReplay } from "./validate.ts";
 import { definedViews } from "./definition.ts";
-import { checkNewQuery, checkViewWrites } from "./view-writes.ts";
+import {
+  checkNewQuery,
+  checkViewWrites,
+  uncertainQueries,
+} from "./view-writes.ts";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import { applySteps, type ExecutionUncertain } from "./index.ts";
@@ -32,8 +36,8 @@ export const localAnalysis = (
   steps: MigrationSteps,
   joinUseNulls?: boolean,
   checkViews = false,
-  // Whether a view must also be able to write right after each MODIFY QUERY.
-  checkQueries = false,
+  // Whether some of these steps describe external tables.
+  external = false,
 ) =>
   Layer.unwrap(
     Effect.gen(function* () {
@@ -45,6 +49,11 @@ export const localAnalysis = (
         Effect.gen(function* () {
           const db = yield* Database;
           const batches = replayBatches(local);
+          const checked = new Set(
+            checkViews
+              ? uncertainQueries(local, external).map((s) => s.path)
+              : [],
+          );
           // The journal knows what ran, so this continues after that.
           const applyUntil = (end: number) =>
             applySteps(batches.slice(0, end)).pipe(
@@ -53,11 +62,11 @@ export const localAnalysis = (
               ),
             );
           for (const [i, { kind, path }] of batches.entries())
-            if (kind === "modifyQuery") {
+            if (kind === "modifyQuery" && checked.has(path)) {
               yield* applyUntil(i);
               yield* checkNewQuery(
                 defined.find((s) => s.path === path),
-                checkQueries ? edges : undefined,
+                edges,
                 applyUntil(i + 1),
               );
             }
