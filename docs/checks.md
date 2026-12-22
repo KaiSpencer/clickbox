@@ -11,7 +11,7 @@ npx clickbox check
 0 errors, 23 files checked (offline)
 ```
 
-Clickbox asks ClickHouse or embedded chDB to describe each statement. Your application queries are never executed to infer their types.
+Clickbox asks ClickHouse or embedded chDB to describe each statement, not to run it. One part can still run: ClickHouse can run a scalar subquery, such as `(SELECT max(id) FROM events)`, while it describes the query. In a check against a live database, that [reads your real tables](native-sql.md#what-describing-a-query-reads).
 
 When an `Enum` or `Bool` parameter decides a branch of an `if`, `multiIf` or `CASE WHEN`, Clickbox describes the query with each value, and an error names the values that cause it. See [how each choice is checked](native-sql.md#how-each-choice-is-checked).
 
@@ -62,7 +62,7 @@ export CLICKBOX_URL='http://user:password@localhost:8123/my_database'
 npx clickbox check --live queries
 ```
 
-Live checks read metadata from the current database and skip migration replay. Use a restricted development account. See the [analysis environment](native-sql.md#analysis-environment) for the access it needs and the limits Clickbox requests.
+Live checks read metadata from the current database and skip migration replay. They can also read rows for queries that contain a [scalar subquery](native-sql.md#what-describing-a-query-reads). Use a restricted development account. See the [analysis environment](native-sql.md#analysis-environment) for the access it needs and the limits Clickbox requests.
 
 ## Preview a schema change
 
@@ -103,6 +103,26 @@ To see the same preview in your editor as you type, set the mapper's [`source` o
 ### Try it in the playground
 
 Edit a table in the [playground](https://clickbox.dev/playground/?demo=impact) and generate its migration. The terminal then runs `clickbox check` to show which saved queries and inserts the change breaks. Everything runs in your browser on sample data.
+
+## Find filters that miss the sorting key
+
+Add `--performance` to list filters that cannot use their table's sorting key, or any other index.
+
+```sh
+npx clickbox check --performance
+```
+
+```text
+queries/signups.sql:1:37 note sorting-key This filter doesn't use the sorting key of events (workspace_id, name).
+0 errors, 1 note, 23 files checked (offline)
+```
+
+These are the same notes as [in the editor](editor.md#sorting-key-notes), which lists what they cover and how to silence one. They come from your schema alone, so they say nothing about how much data a query reads.
+
+- Notes are not errors and never change the exit code.
+- Notes need a schema from local files: your migrations, a schema export or `--source desired`. With `--live`, the command stops with a usage error.
+- If Clickbox cannot plan the queries, it prints `Could not work out performance notes` and the rest of the check still counts.
+- With `--compare`, notes describe the desired schema and not the baseline.
 
 ## Which files are checked
 
