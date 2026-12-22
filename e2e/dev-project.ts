@@ -55,7 +55,7 @@ async function stop(child: ChildProcess) {
   await exit;
   clearTimeout(late);
 }
-async function removeProject(root: string) {
+async function removeData(root: string) {
   const name = containerName(root);
   await docker("rm", "-f", "-v", name).catch(() => {});
   const volumes = await docker("volume", "ls", "-q");
@@ -64,6 +64,9 @@ async function removeProject(root: string) {
   for (const volume of volumes.split("\n"))
     if (volume.startsWith(name) && created.test(volume.slice(name.length)))
       await docker("volume", "rm", "-f", volume);
+}
+async function removeProject(root: string) {
+  await removeData(root);
   await rm(root, { recursive: true, force: true });
   for (const suffix of ["", "-journal"])
     await rm(lockPath(root) + suffix, { force: true });
@@ -94,8 +97,15 @@ async function removeAbandoned() {
     if (!pid || isAlive(Number(pid))) continue;
     const root = join(directory, name);
     // Another run can remove the same project at the same time.
-    if (await isOurs(root).catch(() => false))
-      await removeProject(root).catch(() => {});
+    if (!(await isOurs(root).catch(() => false))) continue;
+    // Docker can still be creating something for a run that was just killed.
+    // Keep the directory for a while, so that a later run finds that too.
+    const remove = async () => {
+      const { mtimeMs } = await lstat(join(root, ours));
+      const old = Date.now() - mtimeMs > 3_600_000;
+      await (old ? removeProject : removeData)(root);
+    };
+    await remove().catch(() => {});
   }
 }
 
