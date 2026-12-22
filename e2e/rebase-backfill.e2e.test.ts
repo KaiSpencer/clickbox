@@ -382,141 +382,78 @@ serverTests("Rebase and backfills", (it) => {
   const refuse = Effect.fn(function* (
     p: Effect.Success<typeof project>,
     name: string,
-    reason: string,
+    last: string,
   ) {
     yield* p.exec(
       ["migrate", "rebase", name],
       new RegExp(
-        `It waits for backfill copy, ${reason}.* Nothing was changed\\. See https://clickbox.dev/docs/recovery#rebase-a-migration-that-waits-for-a-backfill`,
+        `It waits for backfill copy\\. .* after ${last}, .* Nothing was changed\\. See https://clickbox.dev/docs/recovery#move-a-migration-that-waits-for-a-backfill`,
       ),
     );
     expect(yield* p.fs.exists(join(p.migrations, name))).toBe(true);
   });
   const other = "CREATE TABLE other (id UInt32) ENGINE = MergeTree ORDER BY id";
 
-  it.effect("moves a migration whose own backfill is verified", () =>
-    Effect.gen(function* () {
-      const p = yield* project;
-      yield* p.run;
-      yield* publish(p, "published", other);
-      yield* p.file("schema/other.sql", other);
-      const late = yield* p.later(yield* p.waiting, 1);
-      const { name } = yield* p.rebase(late);
-      expect(
-        yield* p.fs.readFileString(join(p.migrations, name, "requires.json")),
-      ).toBe('{"backfill":"copy"}');
-      yield* p.exec(["migrate", "apply"]);
-      yield* p.clean;
-      yield* p.copied;
-    }),
-  );
-
-  for (const [state, started] of [
-    ["has not started", false],
-    ["has not finished", true],
+  for (const [state, batches] of [
+    ["has not started", 0],
+    ["has not finished", 1],
+    ["is verified", 2],
   ] as const)
     it.effect(`refuses to move a migration whose backfill ${state}`, () =>
       Effect.gen(function* () {
         const p = yield* project;
-        if (started)
+        if (batches)
           yield* p.exec([
             "backfill",
             "run",
             "copy",
             "--ingestion-paused",
             "--batches",
-            "1",
+            String(batches),
           ]);
-        yield* publish(p, "published", other);
+        const last = yield* publish(p, "published", other);
         yield* p.file("schema/other.sql", other);
         const late = yield* p.later(yield* p.waiting, 1);
-        yield* refuse(p, late, "which is not verified on this target");
+        yield* refuse(p, late, last);
         // The steps in docs/recovery.md.
         yield* p.later(late, 4);
-        yield* p.exec(["migrate", "apply"], /Waiting for verified backfill/);
-        yield* started ? p.resume : p.run;
+        if (batches < 2) {
+          yield* p.exec(["migrate", "apply"], /Waiting for verified backfill/);
+          yield* batches ? p.resume : p.run;
+        }
         yield* p.exec(["migrate", "apply"]);
         yield* p.clean;
         yield* p.copied;
       }),
     );
 
-  it.effect(
-    "refuses to move a migration whose finished job lost a column",
-    () =>
-      Effect.gen(function* () {
-        const p = yield* project;
-        const from = "(SELECT count() FROM lookup WHERE old = 0)";
-        const lookup = (column: string) =>
-          `CREATE TABLE lookup (id UInt32, ${column} UInt8) ENGINE = MergeTree ORDER BY id`;
-        yield* p.later(yield* p.addMigration("lookup", lookup("old")), 1);
-        yield* p.file("schema/lookup.sql", lookup("old"));
-        yield* p.exec(["migrate", "apply"]);
-        // Only a subquery reads this table.
-        yield* p.file(
-          "backfills/copy/backfill.sql",
-          `INSERT INTO copies (id) SELECT id + ${from} FROM events WHERE ${bounds}`,
-        );
-        yield* p.run;
-        const renamed = yield* publish(
-          p,
-          "renamed",
-          "ALTER TABLE lookup RENAME COLUMN old TO new",
-        );
-        yield* p.file("schema/lookup.sql", lookup("new"));
-        const late = yield* p.later(yield* p.waiting, 2);
-        yield* refuse(
-          p,
-          late,
-          `and ${renamed} mentions a table that the backfill uses`,
-        );
-        // This target needs no second run. The job stays as it ran.
-        yield* p.later(late, 4);
-        yield* p.exec(["migrate", "apply"]);
-        yield* p.clean;
-        yield* p.copied;
-      }),
+  it.effect("moves a migration by hand after its job lost its table", () =>
+    Effect.gen(function* () {
+      const p = yield* project;
+      const renamed = yield* publish(
+        p,
+        "renamed",
+        "RENAME TABLE events TO archive",
+      );
+      yield* p.file("schema/events.sql", events().replace("events", "archive"));
+      const late = yield* p.later(yield* p.waiting, 1);
+      yield* refuse(p, late, renamed);
+      // The job has not started, so it can use the new name.
+      for (const file of ["backfill.json", "backfill.sql", "verify.sql"]) {
+        const path = join(p.dir, "backfills/copy", file);
+        const text = yield* p.fs.readFileString(path);
+        yield* p.fs.writeFileString(path, text.replaceAll("events", "archive"));
+      }
+      yield* p.later(late, 4);
+      yield* p.exec(["migrate", "apply"], /Waiting for verified backfill/);
+      yield* p.run;
+      yield* p.exec(["migrate", "apply"]);
+      yield* p.clean;
+      yield* p.copied;
+    }),
   );
 
-  it.effect(
-    "refuses to move a migration whose waiting job lost its table",
-    () =>
-      Effect.gen(function* () {
-        const p = yield* project;
-        const renamed = yield* publish(
-          p,
-          "renamed",
-          "RENAME TABLE events TO archive",
-        );
-        yield* p.file(
-          "schema/events.sql",
-          events().replace("events", "archive"),
-        );
-        const late = yield* p.later(yield* p.waiting, 1);
-        yield* refuse(
-          p,
-          late,
-          `and ${renamed} mentions a table that the backfill uses`,
-        );
-        // The job has not started, so it can use the new name.
-        for (const file of ["backfill.json", "backfill.sql", "verify.sql"]) {
-          const path = join(p.dir, "backfills/copy", file);
-          const text = yield* p.fs.readFileString(path);
-          yield* p.fs.writeFileString(
-            path,
-            text.replaceAll("events", "archive"),
-          );
-        }
-        yield* p.later(late, 4);
-        yield* p.exec(["migrate", "apply"], /Waiting for verified backfill/);
-        yield* p.run;
-        yield* p.exec(["migrate", "apply"]);
-        yield* p.clean;
-        yield* p.copied;
-      }),
-  );
-
-  it.effect("refuses to move a migration whose job needs verification", () =>
+  it.effect("moves a migration by hand when its job needs verification", () =>
     Effect.gen(function* () {
       const p = yield* project;
       yield* p.run;
@@ -527,11 +464,7 @@ serverTests("Rebase and backfills", (it) => {
       );
       const late = yield* p.later(yield* p.waiting, 1);
       yield* p.copies(" COMMENT 'filled'", ", extra UInt8");
-      yield* refuse(
-        p,
-        late,
-        `and ${wider} mentions a table that the backfill uses`,
-      );
+      yield* refuse(p, late, wider);
       yield* p.later(late, 4);
       yield* p.exec(["migrate", "apply"], /backfill reverify copy/);
       yield* p.exec(["backfill", "reverify", "copy", "--ingestion-paused"]);
@@ -573,7 +506,7 @@ serverTests("Rebase and backfills", (it) => {
     }),
   );
 
-  it.effect("reports jobs that name the migration, and refuses a cycle", () =>
+  it.effect("reports jobs that name the migration", () =>
     Effect.gen(function* () {
       const p = yield* project;
       yield* publish(p, "published", other);
@@ -586,17 +519,8 @@ serverTests("Rebase and backfills", (it) => {
         1,
       );
       yield* p.copies(" COMMENT 'filled'");
-      yield* p.job(late);
-      yield* p.wait(late);
-      yield* p.exec(
-        ["migrate", "rebase", late],
-        /Missing or cyclic prerequisite/,
-      );
-
-      yield* p.fs.remove(join(p.migrations, late, "requires.json"));
       // A job that appears after the preview needs a new approval, and a draft
       // that cannot be read does not matter.
-      yield* p.job();
       yield* p.fs.makeDirectory(join(p.dir, "backfills/draft"));
       yield* p.file("backfills/draft/backfill.json", "{");
       const stale = yield* p.exec(["migrate", "rebase", late]);

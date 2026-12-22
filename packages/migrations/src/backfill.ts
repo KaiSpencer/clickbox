@@ -374,39 +374,6 @@ const refuseReplaced = (
   return Effect.void;
 };
 
-// The first of these migrations that mentions a table of the job. If there is
-// none, the job does the same before and after them. This only compares names,
-// because running or analyzing the SQL can read tables anywhere.
-export const affectsJob = Effect.fn("Backfill.affects")(function* (
-  root: string,
-  name: string,
-  history: MigrationSteps,
-  between: MigrationSteps,
-) {
-  const { spec, sql, verify } = yield* readJob(root, name);
-  const mentions = (text: string) => {
-    const words = new Set(text.match(/\w+/g));
-    return (table: string) =>
-      /^\w+$/.test(table) ? words.has(table) : text.includes(table);
-  };
-  const tables = new Set(
-    history.flatMap((s) => [
-      s.target,
-      ...(s.kind === "renameTable" ? [s.to] : []),
-      ...(s.kind === "view" ? [s.destination] : []),
-    ]),
-  );
-  const query = [spec.source, spec.destination, sql, verify].join("\n");
-  const used = new Set([...tables].filter(mentions(query)));
-  // A view or a table can read others. A Set also visits what is added here.
-  for (const table of used)
-    for (const step of history)
-      if (step.target === table)
-        for (const other of [...tables].filter(mentions(step.sql)))
-          used.add(other);
-  return between.find((s) => [...used].some(mentions(s.sql)));
-});
-
 // Jobs that name this migration in backfill.json. A draft that cannot be read
 // must not block work that has nothing to do with it.
 export const jobsRequiring = Effect.fn("Backfill.requiring")(function* (

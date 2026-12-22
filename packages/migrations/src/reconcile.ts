@@ -32,7 +32,7 @@ import { placement } from "./rejection.ts";
 import { checkReplacedTables, replacingViews } from "./live-views.ts";
 import { load, projectId, createMigration } from "./source.ts";
 import { MigrationJournal, targetIdentity } from "./journal.ts";
-import { affectsJob, gate, jobsRequiring } from "./backfill.ts";
+import { jobsRequiring } from "./backfill.ts";
 import { plan } from "./plan.ts";
 import { checkReplicas } from "./replicas.ts";
 import {
@@ -561,6 +561,19 @@ export const rebase = Effect.fn("Migration.rebase")(function* (
         " will show what is left.",
     );
   }
+  // Its job would then run after every applied migration. Nothing here can prove
+  // that it still works there: names can be hidden in functions and views, and
+  // analyzing the SQL can read the target.
+  const [{ requires } = {}] = unpublished;
+  if (requires)
+    return yield* fault(
+      name,
+      "It waits for backfill " +
+        requires +
+        ". After a rebase, a new database would run that backfill after " +
+        directory(applied) +
+        ", and rebase cannot check that it still works there. Nothing was changed. See https://clickbox.dev/docs/recovery#move-a-migration-that-waits-for-a-backfill for the steps.",
+    );
   const jobs = yield* jobsRequiring(root, name);
   // This target passed that gate already. A new one could never reach it.
   const earlier = rest.find((s) => s.requires && jobs.includes(s.requires));
@@ -578,42 +591,6 @@ export const rebase = Effect.fn("Migration.rebase")(function* (
         directory(earlier) +
         ".",
     );
-  // The job of this migration would then run after these migrations too.
-  const [{ requires } = {}] = unpublished;
-  if (requires) {
-    const see =
-      " Nothing was changed. See https://clickbox.dev/docs/recovery#rebase-a-migration-that-waits-for-a-backfill for the steps.";
-    const affected = yield* affectsJob(
-      root,
-      requires,
-      rest,
-      rest.filter((s) => directory(s) > name),
-    );
-    if (affected)
-      return yield* fault(
-        name,
-        "It waits for backfill " +
-          requires +
-          ", and " +
-          directory(affected) +
-          " mentions a table that the backfill uses. After a rebase, a new database would run the backfill after " +
-          directory(affected) +
-          ", where it can fail." +
-          see,
-      );
-    const moved = unpublished.map((s) => ({
-      ...s,
-      path: "99999999999999" + s.path.slice(14),
-    }));
-    if (yield* gate(root, id, [...rest, ...moved], moved.slice(0, 1)))
-      return yield* fault(
-        name,
-        "It waits for backfill " +
-          requires +
-          ", which is not verified on this target." +
-          see,
-      );
-  }
   const notes = jobs.length ? { jobs } : {};
   const replay = yield* openReplay(root);
   if (
