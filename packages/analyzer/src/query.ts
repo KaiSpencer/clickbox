@@ -161,6 +161,70 @@ export function inspectQuery(
   };
 }
 
+// Whether a node uses a name that WITH gives to a parameter, or to anything
+// calculated from one. Scopes can hide some of these names, and those only make
+// the row type less exact.
+function namedParameters(tree: unknown) {
+  const names = new Set<string>();
+  // CTEs that a name changes. Their columns are ordinary values, but a scalar
+  // subquery can read them.
+  const tables = new Set<string>();
+  const aliased: [string, unknown][] = [];
+  const ctes: [string, unknown][] = [];
+  function uses(value: unknown, direct = false): boolean {
+    if (!value || typeof value !== "object" || kind(value) === "Literal")
+      return false;
+    if (kind(value) === "QueryParameter") return direct;
+    // inspectRead checks the select list of a subquery itself. A name can also
+    // decide its value from WHERE.
+    if (kind(value) === "SelectQuery" && direct) return false;
+    if (kind(value) === "TableIdentifier")
+      return tables.has(String((value as { name?: unknown }).name));
+    // A name can be an identifier, a function or the argument of APPLY.
+    return Object.entries(value).some(([key, child]) =>
+      // A quoted name can contain a dot, so the first part is more exact.
+      key === "name_parts"
+        ? Array.isArray(child) && names.has(String(child[0]))
+        : typeof child === "string"
+          ? key !== "alias" &&
+            key !== "type" &&
+            (names.has(child) || names.has(child.split(".")[0]!))
+          : uses(child, direct),
+    );
+  }
+  function collect(value: unknown, inWith: boolean) {
+    if (!value || typeof value !== "object") return;
+    const { alias } = value as { alias?: unknown };
+    if (typeof alias === "string") {
+      if (inWith && uses(value, true)) names.add(alias);
+      aliased.push([alias, value]);
+    }
+    if (kind(value) === "WithElement")
+      ctes.push([String((value as { name?: unknown }).name), value]);
+    // A function refers to a named window by a string.
+    if (kind(value) === "WindowListElement")
+      aliased.push([String((value as { name?: unknown }).name), value]);
+    // The alias of a table is not a value.
+    if (kind(value) === "TableExpression") {
+      const { subquery, table_function } = value as Record<string, unknown>;
+      for (const source of [subquery, table_function])
+        if (source && typeof source === "object")
+          Object.values(source).forEach((child) => collect(child, false));
+      return;
+    }
+    for (const [key, child] of Object.entries(value))
+      collect(child, kind(value) === "SelectQuery" ? key === "with" : inWith);
+  }
+  collect(tree, false);
+  let size;
+  do {
+    size = names.size + tables.size;
+    for (const [alias, value] of aliased) if (uses(value)) names.add(alias);
+    for (const [cte, value] of ctes) if (uses(value)) tables.add(cte);
+  } while (names.size + tables.size > size);
+  return (value: unknown) => names.size > 0 && uses(value);
+}
+
 // Walk every subtree, including window definitions, CTEs and UNION branches.
 // ClickHouse owns expression semantics. This pass only enforces transport,
 // source and binding constraints and is not a sandbox for untrusted SQL.
@@ -170,6 +234,7 @@ export function inspectRead(
   disabled?: ReadonlySet<string>,
 ) {
   let dynamic = false;
+  const usesNamed = namedParameters(tree);
   // Values in a computed projection can change its name or type (e.g.
   // tupleElement). A sample is no proof of a static contract. Filters,
   // LIMIT and aliased parameter leaves can retain precise row inference.
@@ -244,14 +309,23 @@ export function inspectRead(
     if (named) checkFunction(named);
     if (item.type === "SelectQuery") {
       const list = item.select as { children?: unknown[] };
-      if (depends(item.with)) dynamic = true;
+      // SELECT * includes the columns of an ARRAY JOIN.
+      if (
+        list?.children?.some((column) =>
+          /Asterisk|Columns/.test(String(kind(column))),
+        ) &&
+        (
+          item.tables as { children?: { array_join?: unknown }[] }
+        )?.children?.some((source) => usesNamed(source.array_join))
+      )
+        dynamic = true;
       for (const column of list?.children ?? []) {
         if (
           kind(column) === "QueryParameter" &&
           (column as { alias?: string }).alias
         )
           continue;
-        if (depends(column)) dynamic = true;
+        if (depends(column) || usesNamed(column)) dynamic = true;
       }
     }
     for (const child of Object.values(item)) visit(child, item);

@@ -72,6 +72,8 @@ Some SQL would mean something else for text than for an `Enum`. For example, `<`
 | Skip an empty filter | `{p} IS NULL`, and `empty({p})` or `length({p})` for an array parameter |
 | Return the value | `SELECT {p} AS name` in the outer query |
 
+Comparing the parameter with a name that it doesn't list is an error, because the comparison could never match. To let a caller choose the sort order, see [sorting](native-sql.md#let-the-caller-choose-the-sort-order).
+
 You can name the parameter first, as in `WITH {p:Enum('signup', 'purchase')} AS sort`, and use `sort` in the same places.
 
 To match a column against an array parameter, use `column IN {p}`. Clickbox refuses `has({p}, column)` and `CASE column WHEN {p}`, because ClickHouse can miss matching rows in an `Enum` column. For the same reason, use `hasAny(array, [{p}])` instead of `has()` if the array is a constant `Enum` array in the query and not a stored column.

@@ -428,7 +428,11 @@ const replayFailures: readonly (readonly [RegExp, (name: string) => string])[] =
     ],
   ];
 export function replayReason(e: { reason?: string; cause: unknown }) {
-  const reason = e.reason ?? "check SQL and dependencies";
+  // A bare error number says less than the advice.
+  const reason =
+    e.reason && !/^CLICKHOUSE_ERROR_\d+$/.test(e.reason)
+      ? e.reason
+      : "check SQL and dependencies";
   if (!(e.cause instanceof Error)) return reason;
   const message = e.cause.message.replace(
     /^(?:Query failed: )?Code: \d+\. DB::Exception: /,
