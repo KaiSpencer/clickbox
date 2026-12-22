@@ -487,7 +487,7 @@ serverTests("Rebase and backfills", (it) => {
           const copy = (column: string) =>
             p.file(
               "backfills/copy/backfill.sql",
-              `INSERT INTO copies SELECT id, ${column}, length(${column}) FROM events WHERE ${bounds}`,
+              `INSERT INTO copies SELECT id, ${column}, length(${column}) + 0 * (SELECT count() FROM events) FROM events WHERE ${bounds}`,
             );
           const check = (column: string) =>
             p.file(
@@ -529,24 +529,40 @@ serverTests("Rebase and backfills", (it) => {
             p.exec(
               ["migrate", "rebase", late],
               new RegExp(
-                `cannot run ${file} with the tables.*UNKNOWN_IDENTIFIER.*Nothing was changed`,
+                `${file} does not run on an empty copy of the applied schema: UNKNOWN_IDENTIFIER.*Nothing was changed`,
               ),
             );
           yield* refused("backfill.sql");
+          // A pending migration could give the job its column. Then the applied
+          // schema says nothing about the job, so rebase stops before that.
+          const restored = yield* p.addMigration(
+            "restored",
+            "ALTER TABLE events ADD COLUMN payload String",
+          );
+          yield* p.exec(
+            ["migrate", "rebase", late],
+            new RegExp(`${restored} is not fully applied yet`),
+          );
+          yield* p.fs.remove(join(p.migrations, restored), { recursive: true });
           yield* copy("body");
           yield* refused("verify.sql");
           yield* check("body");
           const { preview } = yield* rebase(p, late);
           expect(preview.waiting).toMatchObject({ job: "copy" });
-          // The check wrote nothing.
-          expect(yield* p.rows("SELECT id FROM copies")).toEqual([]);
+          // The target never sees the job, whose subquery reads a whole table.
+          yield* p.command("SYSTEM FLUSH LOGS");
+          expect(
+            yield* p.rows(
+              "SELECT query FROM system.query_log WHERE current_database = currentDatabase() AND query LIKE '%INSERT INTO copies SELECT%' AND query NOT LIKE '%query_log%'",
+            ),
+          ).toEqual([]);
           yield* p.exec(["backfill", "run", "copy", "--ingestion-paused"]);
           yield* p.exec(["migrate", "apply"]);
           expect((yield* p.exec(["migrate", "status"])).pending).toBe(0);
           expect((yield* p.exec(["schema", "diff"])).changes).toEqual([]);
           expect(yield* p.rows("SELECT * FROM copies ORDER BY id")).toEqual([
-            { id: 1, payload: "a", size: "1" },
-            { id: 2, payload: "bb", size: "2" },
+            { id: 1, payload: "a", size: 1 },
+            { id: 2, payload: "bb", size: 2 },
           ]);
         }),
     );

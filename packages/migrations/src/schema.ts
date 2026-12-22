@@ -357,8 +357,26 @@ export const openReplay = Effect.fn("Schema.openReplay")(function* (
     },
     contracts,
     external,
+    // The engine itself. A cached snapshot does not start one.
+    services: Effect.suspend(() =>
+      engine
+        ? Effect.succeed(engine.services)
+        : Effect.map(start(), (e) => e.services),
+    ),
   };
 });
+
+// Run something against an embedded copy of this schema, without rows.
+export const withSchema = <A, E, R>(
+  root: string,
+  steps: MigrationSteps,
+  use: (state: Snapshot) => Effect.Effect<A, E, R>,
+) =>
+  Effect.gen(function* () {
+    const replay = yield* openReplay(root, false);
+    const state = yield* replay.at(steps);
+    return yield* Effect.provideContext(use(state), yield* replay.services);
+  }).pipe(Effect.scoped);
 
 export const reconstruct = Effect.fn("Schema.reconstructOnce")(function* (
   steps: MigrationSteps,

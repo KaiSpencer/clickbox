@@ -15,6 +15,7 @@ import {
   inspectSchema,
   drift,
   replayReason,
+  withSchema,
   type Snapshot,
 } from "./schema.ts";
 import { definedViews, replacedBy, viewParts } from "./definition.ts";
@@ -393,36 +394,36 @@ export const checkJobTables = Effect.fn("Backfill.checkTables")(function* (
         gone.join(" or ") +
         " for this backfill. Nothing was changed. Update the backfill, or the migration that waits for it, before you rebase.",
     );
-  const range =
-    "ast" in job
-      ? yield* Effect.map(
-          planDefinition(job, yield* inspectSchema(new Set(names))),
-          ({ full }) =>
-            params(job.spec.range.type, { from: full.from, to: full.from }),
-        )
-      : { from: String(job.spec.from), to: String(job.spec.from) };
-  // EXPLAIN resolves every column and writes nothing. ClickHouse can evaluate
-  // subqueries for it, so the range is empty.
-  const db = yield* Database;
-  for (const [file, sql] of [
-    ["backfill.sql", job.sql],
-    ["verify.sql", job.verify],
-  ] as const)
-    yield* db.command("EXPLAIN PIPELINE " + sql, undefined, range).pipe(
-      Effect.mapError((error) =>
-        // Without a reason, the server did not answer.
-        error.reason === undefined
-          ? error
-          : fault(
-              name,
-              "ClickHouse cannot run " +
+  // The embedded copy has the same tables without rows. Analysis can run a
+  // subquery, which must not read the tables of the target.
+  yield* withSchema(root, applied, (objects) =>
+    Effect.gen(function* () {
+      const range =
+        "ast" in job
+          ? yield* Effect.map(planDefinition(job, objects), ({ full }) =>
+              params(job.spec.range.type, full),
+            )
+          : { from: String(job.spec.from), to: String(job.spec.to) };
+      const db = yield* Database;
+      for (const [file, sql] of [
+        ["backfill.sql", job.sql],
+        ["verify.sql", job.verify],
+      ] as const)
+        yield* db
+          .rows("EXPLAIN PIPELINE " + sql, range)
+          .pipe(
+            Effect.mapError((error) =>
+              fault(
+                name,
                 file +
-                " with the tables that the applied migrations leave: " +
-                replayReason(error) +
-                ". Nothing was changed. Update the backfill, or the migration that waits for it, before you rebase.",
+                  " does not run on an empty copy of the applied schema: " +
+                  replayReason(error) +
+                  ". Nothing was changed. Update the backfill, or the migration that waits for it, before you rebase.",
+              ),
             ),
-      ),
-    );
+          );
+    }),
+  );
 });
 
 // Jobs that name this migration in backfill.json. A draft that cannot be read
