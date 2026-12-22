@@ -13,7 +13,8 @@ import {
 import { supportsResult, resultType } from "clickbox/sql";
 import type { Catalog, Column } from "@clickbox/analyzer/catalog";
 
-import { cursorScope, type CursorScope } from "./syntax.ts";
+import { cursorScope, type CursorScope } from "@clickbox/analyzer/scope";
+import { byteRange } from "./syntax.ts";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import type { Location } from "vscode-languageserver/node.js";
@@ -87,12 +88,14 @@ export const inspect = Effect.fn("SQL.inspect")(function* (
   pos: Position,
   { tables, definitions }: Snapshot,
 ) {
-  const scope = yield* cursorScope(doc, pos, tables).pipe(
+  const at = Buffer.byteLength(doc.getText().slice(0, doc.offsetAt(pos)));
+  const scope = yield* cursorScope(doc.getText(), at, tables).pipe(
     Effect.orElseSucceed(() => undefined),
   );
   if (!scope) return;
-  const { word, range, kind } = scope;
-  const visible = resolve(scope, { tables, definitions });
+  const { word, kind } = scope;
+  const range = byteRange(doc, scope.span.begin, scope.span.end);
+  const visible = resolve(doc, scope, { tables, definitions });
   const current = visible.get(word);
   const fields = kind === "table" ? tables.get(word) : undefined;
   const description = fields
@@ -159,7 +162,11 @@ export const format = Effect.fn("SQL.format")(function* (doc: TextDocument) {
 
 // The same visible symbols drive the completion details, hover and location.
 // A qualified reference bypasses output aliases, even with a name collision.
-function resolve(scope: CursorScope, { tables, definitions }: Snapshot) {
+function resolve(
+  doc: TextDocument,
+  scope: CursorScope,
+  { tables, definitions }: Snapshot,
+) {
   const visible = new Map<string, SymbolInfo>();
   if (scope.kind === "table") {
     for (const table of tables.keys())
@@ -177,7 +184,14 @@ function resolve(scope: CursorScope, { tables, definitions }: Snapshot) {
       visible.set(key, {
         type: column?.type,
         detail: column ? path + " · " + describe(column) : "Computed column",
-        definition: definition ?? (path ? definitions.get(path) : undefined),
+        definition: definition
+          ? {
+              uri: doc.uri,
+              range: byteRange(doc, definition.begin, definition.end),
+            }
+          : path
+            ? definitions.get(path)
+            : undefined,
       });
     }
   }
