@@ -211,6 +211,36 @@ it.live(
     }).pipe(Effect.provide(NodeServices.layer)),
 );
 
+it.live("reports the parameter values that break a query", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const root = yield* fixture;
+    const write = (name: string, sql: string) =>
+      fs.writeFileString(join(root, "queries", name), sql);
+    yield* write("b.sql", "SELECT id FROM events WHERE if({all:Bool}, 1, x)");
+    yield* write(
+      "c.sql",
+      "SELECT id FROM events WHERE if({all:Bool}, 1, id = {x:String})",
+    );
+    yield* write("d.sql", "SELECT id FROM events WHERE {s:Enum('a')} = 'b'");
+    const result = yield* run(root, ["--json"]);
+    expect(result.status).toBe(1);
+    expect(JSON.parse(result.stdout)).toMatchObject({
+      checked: 4,
+      diagnostics: [
+        {
+          file: "queries/b.sql",
+          code: "CB1003",
+          message: "UNKNOWN_IDENTIFIER when all is false",
+        },
+        // The first value that analysis uses fails on the sample text.
+        { file: "queries/c.sql", code: "CB1003" },
+        { file: "queries/d.sql", code: "CB1002" },
+      ],
+    });
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
 it.live(
   "compares desired query, command, bulk and materialized view contracts offline",
   () =>

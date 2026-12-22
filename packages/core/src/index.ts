@@ -1,4 +1,4 @@
-export { isSchemaReason, schemaReason } from "./reasons.ts";
+export { errorReason, isSchemaReason, isValueReason } from "./reasons.ts";
 import { openEmbedded } from "./embedded.ts";
 import type { ClickHouseClient } from "@clickhouse/client";
 import * as Config from "effect/Config";
@@ -63,7 +63,7 @@ function adapter(
   return {
     rows: Effect.fn("Database.rows")(function* (
       query: string,
-      bindings: Record<string, string> = {},
+      bindings: Record<string, string | null> = {},
       http?: () => Promise<Record<string, unknown>>,
       query_id?: string,
     ) {
@@ -187,7 +187,7 @@ export class AnalysisEngine extends Context.Service<
     readonly samples?: Readonly<Record<string, string>>;
     rows: (
       query: string,
-      bindings: Record<string, string>,
+      bindings: Record<string, string | null>,
       http?: () => Promise<Record<string, unknown>>,
     ) => Effect.Effect<unknown[], DatabaseError>;
   }

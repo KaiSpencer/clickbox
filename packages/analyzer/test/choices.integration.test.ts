@@ -1,0 +1,255 @@
+import { expect, layer } from "@effect/vitest";
+import { AnalysisEngine, Database, DatabaseError } from "@clickbox/core";
+import { Effect } from "effect";
+import { diagnostic } from "../src/diagnostics.ts";
+import { analyze } from "../src/index.ts";
+
+const sort = "{sort:Enum('newest', 'oldest', 'largest')}";
+const bools = (n: number) =>
+  Array.from({ length: n }, (_, i) => `if({b${i}:Bool}, id, 0)`).join(", ");
+
+layer(Database.chdb, { excludeTestServices: true })(
+  "values that decide a branch",
+  (it) => {
+    const setup = Effect.gen(function* () {
+      const db = yield* Database;
+      yield* db.command(
+        `CREATE TABLE IF NOT EXISTS orders (
+          id UInt64, name String, amount Decimal(9, 2), day Date, at DateTime,
+          note Nullable(String), ref UUID, ip IPv4, sizes Array(UInt8)
+        ) ENGINE = MergeTree ORDER BY id`,
+      );
+      const calls: Record<string, string | null>[] = [];
+      const check = (sql: string, samples: Record<string, string> = {}) => {
+        calls.length = 0;
+        return analyze(sql).pipe(
+          Effect.provideService(AnalysisEngine, {
+            samples,
+            rows: (query, bindings, http) => {
+              calls.push(bindings);
+              return db.rows(query, bindings, http);
+            },
+          }),
+        );
+      };
+      const fails = (sql: string, samples?: Record<string, string>) =>
+        check(sql, samples).pipe(Effect.flip, Effect.map(diagnostic));
+      return { calls, check, fails };
+    });
+
+    it.effect("names the values that cause a mistake", () =>
+      Effect.gen(function* () {
+        const { fails } = yield* setup;
+        for (const [sql, message] of [
+          [
+            `SELECT id FROM orders ORDER BY if(${sort} = 'oldest', att, 0)`,
+            'UNKNOWN_IDENTIFIER when sort is "oldest"',
+          ],
+          // The value that analysis uses first is no different.
+          [
+            `SELECT id FROM orders ORDER BY if(${sort} = 'newest', att, 0)`,
+            'UNKNOWN_IDENTIFIER when sort is "newest"',
+          ],
+          [
+            `WITH ${sort} AS by, {up:Bool} AS up SELECT id FROM orders ORDER BY if(by = 'largest' AND up, total, id)`,
+            'UNKNOWN_IDENTIFIER when sort is "largest" and up is true',
+          ],
+          [
+            "WITH {up:Bool} AS a, NOT a AS b SELECT id FROM orders ORDER BY b ? id : nope",
+            "UNKNOWN_IDENTIFIER when up is true",
+          ],
+          [
+            "SELECT id FROM orders WHERE CASE WHEN {all:Bool} THEN 1 ELSE nope = 1 END",
+            "UNKNOWN_IDENTIFIER when all is false",
+          ],
+          [
+            "SELECT id FROM orders ORDER BY multiIf({a:Bool}, id, {b:Bool}, nope, 0)",
+            "UNKNOWN_IDENTIFIER when a is false and b is true",
+          ],
+          [
+            "SELECT id FROM orders ORDER BY if({a:Bool}, if({b:Bool}, nope, id), id)",
+            "UNKNOWN_IDENTIFIER when a is true and b is true",
+          ],
+          [
+            "SELECT id FROM orders ORDER BY if({a:Nullable(Bool)} IS NULL, nope, id)",
+            "UNKNOWN_IDENTIFIER when a is null",
+          ],
+          [
+            "WITH flags AS (SELECT {a:Bool} AS f) SELECT id FROM orders ORDER BY if((SELECT f FROM flags), nope, id)",
+            "UNKNOWN_IDENTIFIER when a is true",
+          ],
+          [
+            "SELECT if({a:Bool}, name, 'all') AS k, count() AS n FROM orders",
+            "NOT_AN_AGGREGATE when a is true",
+          ],
+          [
+            "SELECT id FROM orders WHERE if({a:Bool}, nofunction(id), 1)",
+            "UNKNOWN_FUNCTION when a is true",
+          ],
+          [
+            "SELECT id FROM orders WHERE if({a:Bool}, id + sizes, 1)",
+            "ILLEGAL_TYPE_OF_ARGUMENT when a is true",
+          ],
+          [
+            "SELECT id FROM orders WHERE if({a:Bool}, name = {n:String} AND nope, 1)",
+            "UNKNOWN_IDENTIFIER when a is true",
+          ],
+        ] as const)
+          expect(yield* fails(sql), sql).toEqual({ code: "CB1003", message });
+      }),
+    );
+
+    it.effect("does not blame the values for other mistakes", () =>
+      Effect.gen(function* () {
+        const { fails } = yield* setup;
+        expect(
+          yield* fails(
+            "SELECT nope FROM orders WHERE if({a:Bool}, id = 1, id = 2)",
+          ),
+        ).toEqual({ code: "CB1003", message: "UNKNOWN_IDENTIFIER" });
+      }),
+    );
+
+    it.effect("never reports a query that is correct for real values", () =>
+      Effect.gen(function* () {
+        const { calls, check, fails } = yield* setup;
+        for (const branch of [
+          "id = {x:String}",
+          "amount = {x:String}",
+          "day = {x:String}",
+          "at >= {x:String}",
+          "ref = {x:String}",
+          "ip = {x:String}",
+          "toDate({x:String}) = day",
+          "id = {x:String}::UInt64",
+          "dateTrunc({x:String}, day) = day",
+          "toStartOfInterval(at, INTERVAL 1 DAY, {x:String}) = at",
+          "JSONExtract(name, 'a', {x:String}) = 1",
+          "match(name, {x:String})",
+          "intDiv(id, {n:UInt8}) = 1",
+          "sizes[{n:UInt8}] = 1",
+          "substring(name, {n:UInt8}) = 'a'",
+          "id IN {ids:Array(UInt64)}",
+          "(SELECT id FROM orders WHERE id = {n:UInt8}) = 1",
+          "note IS NULL",
+        ])
+          for (const sql of [
+            `SELECT id FROM orders WHERE if({on:Bool}, ${branch}, 1)`,
+            `SELECT id FROM orders WHERE CASE WHEN {on:Bool} THEN ${branch} ELSE 1 END`,
+            `WITH {on:Bool} AS yes, ${branch} AS found SELECT id FROM orders WHERE yes ? found : 1`,
+          ]) {
+            const result = yield* check(sql);
+            expect(result, sql).toMatchObject({ row: { id: "UInt64" } });
+            expect(result, sql).toMatchObject({ dynamic: undefined });
+            expect(calls.length, sql).toBe(2);
+          }
+        // With a sample that should work, the failure is a real one.
+        const text =
+          "SELECT id FROM orders WHERE if({on:Bool}, id = {x:String}, 1)";
+        yield* check(text, { x: "42" });
+        expect(yield* fails(text, { x: "abc" })).toEqual({
+          code: "CB1003",
+          message: "TYPE_MISMATCH when on is true",
+        });
+        expect(
+          yield* fails(
+            "SELECT id FROM orders WHERE if({on:Bool}, toDate('x') = day, 1)",
+          ),
+        ).toEqual({
+          code: "CB1003",
+          message: "CANNOT_PARSE_DATE when on is true",
+        });
+      }),
+    );
+
+    it.effect("only tries values that can make a difference", () =>
+      Effect.gen(function* () {
+        const { calls, check } = yield* setup;
+        const seen = Effect.fn(function* (
+          sql: string,
+          samples?: Record<string, string>,
+        ) {
+          yield* check(sql, samples);
+          return calls.map(({ p }) => p).toSorted();
+        });
+        const from = "SELECT id FROM orders ORDER BY ";
+        const p = "{p:Enum('a', 'b', 'c', 'd')}";
+        for (const sql of [
+          `SELECT id FROM orders WHERE {p:Bool} OR id = 1`,
+          `${from}id * if({p:Bool}, -1, 1)`,
+          `SELECT id FROM orders WHERE name = ${p}`,
+          // ClickHouse checks every branch of this form.
+          `${from}CASE ${p} WHEN 'a' THEN id ELSE 0 END`,
+        ])
+          expect((yield* seen(sql)).length, sql).toBe(1);
+        expect(yield* seen(`${from}if(${p} = 'c', id, 0)`)).toEqual(["a", "c"]);
+        expect(yield* seen(`${from}if(${p} IN ('a', 'b'), id, 0)`)).toEqual([
+          "a",
+          "b",
+          "c",
+        ]);
+        expect(
+          yield* seen(
+            `WITH ${p} AS s ${from}if(s = 'a', id, 0), if(s != 'd', id, 0)`,
+          ),
+        ).toEqual(["a", "b", "d"]);
+        expect(yield* seen(`${from}if(name = ${p}, id, 0)`)).toEqual([
+          "a",
+          "b",
+          "c",
+          "d",
+        ]);
+        expect(
+          yield* seen(`${from}if({p:Nullable(Enum('a', 'b'))} = 'a', id, 0)`),
+        ).toEqual(["a", "b", null]);
+        // A sample does not hide the other values.
+        expect(yield* seen(`${from}if(${p} = 'c', id, 0)`, { p: "c" })).toEqual(
+          ["a", "c"],
+        );
+      }),
+    );
+
+    it.effect("checks up to 64 combinations and refuses more", () =>
+      Effect.gen(function* () {
+        const { calls, check, fails } = yield* setup;
+        yield* check(`SELECT id FROM orders ORDER BY ${bools(6)}`);
+        expect(calls.length).toBe(64);
+        expect(
+          yield* fails(
+            `SELECT id FROM orders ORDER BY ${bools(6)}, ${bools(7)}`,
+          ),
+        ).toEqual({
+          code: "CB1002",
+          message:
+            "Too many combinations to check: the values of b0, b1, b2, b3, b4, b5, b6 choose branches of if, multiIf or CASE in 128 ways, and the limit is 64. Use fewer of these parameters or names in one query",
+        });
+        expect(calls).toEqual([]);
+      }),
+    );
+
+    it.effect("fails when a check could not run", () =>
+      Effect.gen(function* () {
+        for (const reason of [undefined, "ACCESS_DENIED"]) {
+          const error = yield* analyze(
+            "SELECT id FROM orders ORDER BY if({a:Bool}, id, 0)",
+          ).pipe(
+            Effect.provideService(AnalysisEngine, {
+              rows: (_, { a }) =>
+                a === "0"
+                  ? Effect.succeed([{ name: "id", type: "UInt64" }])
+                  : Effect.fail(
+                      new DatabaseError({
+                        operation: "query",
+                        cause: "",
+                        reason,
+                      }),
+                    ),
+            }),
+            Effect.flip,
+          );
+          expect(diagnostic(error).code).toBe("CB3002");
+        }
+      }),
+    );
+  },
+);

@@ -74,9 +74,76 @@ ORDER BY id
 
 Set `countryMissing` to `true` and `country` to `null` to get only the rows without a country.
 
+## Let the caller choose the sort order
+
+A column name can't be an ordinary parameter. Name the orders that you offer in an [`Enum` parameter](types.md#enum-parameters) and give each one a line in `ORDER BY`. The last line is the default order. Save this one as `queries/sort-activity.sql`.
+
+```sql
+WITH {sort:Enum('newest', 'oldest', 'user')} AS sort_by
+SELECT user_id, occurred_at, action
+FROM activity
+WHERE workspace_id = {workspaceId:UInt64}
+ORDER BY
+  if(sort_by = 'oldest', occurred_at, defaultValueOfArgumentType(occurred_at)) ASC,
+  if(sort_by = 'user', user_id, defaultValueOfArgumentType(user_id)) ASC,
+  occurred_at DESC
+LIMIT {size:UInt32}
+```
+
+```ts
+import sortActivity from "./queries/sort-activity.sql";
+
+const rows = await sortActivity.run(client, {
+  workspaceId: 42n,
+  sort: "newest", // "newest" | "oldest" | "user"
+  size: 50,
+});
+```
+
+Only the `if` that matches the choice sorts the rows. The others have the same value in every row. The last line sorts the rows for `newest`, and decides the order of rows that are equal for the other choices.
+
+ClickHouse puts the choice in before it plans the query, so it can use the sorting key. Put the order that you use most in the last line. If the table is sorted by `(workspace_id, occurred_at)`, `newest` then reads as few rows as a plain `ORDER BY occurred_at DESC`. `oldest` follows the key too, but reads further ahead because other lines come after it.
+
+> [!WARNING]
+> Keep `defaultValueOfArgumentType(…)`. With `NULL` in its place, or a `CASE` without an `ELSE`, the query returns the same rows, but that line can't use the sorting key. ClickHouse then reads and sorts every row that matches the filter.
+
+Give the alias a name that no column has. Here `sort_by` would hide a column called `sort_by`.
+
+### Choose a column and a direction
+
+To offer several columns in both directions, use two parameters and a line for each pair. The last line covers `occurred_at` with `desc`.
+
+```sql
+WITH
+  {sort:Enum('occurred_at', 'user_id')} AS sort_by,
+  {dir:Enum('asc', 'desc')} AS sort_dir
+SELECT user_id, occurred_at, action
+FROM activity
+WHERE workspace_id = {workspaceId:UInt64}
+ORDER BY
+  if(sort_by = 'occurred_at' AND sort_dir = 'asc', occurred_at, defaultValueOfArgumentType(occurred_at)) ASC,
+  if(sort_by = 'user_id' AND sort_dir = 'asc', user_id, defaultValueOfArgumentType(user_id)) ASC,
+  if(sort_by = 'user_id' AND sort_dir = 'desc', user_id, defaultValueOfArgumentType(user_id)) DESC,
+  occurred_at DESC
+LIMIT {size:UInt32}
+```
+
+### How each choice is checked
+
+ClickHouse ignores the branch of an `if`, `multiIf` or `CASE WHEN` that a parameter rules out, even when it names a column that doesn't exist. When an `Enum` or `Bool` parameter, or a `Nullable` one, decides the branch, Clickbox checks the query with each value. An error names the values that cause it.
+
+```text
+queries/sort-activity.sql error CB1003 UNKNOWN_IDENTIFIER when sort is "oldest"
+```
+
+- **Up to 64 combinations.** The number of values for each parameter is multiplied, so six `Bool` parameters that decide branches reach the limit. Names that the query treats alike count once. Above the limit, Clickbox reports an error and checks nothing. Use fewer of these parameters in the query, or split it.
+- **Misspelled names.** Comparing an `Enum` parameter with a name that it doesn't list, such as `sort_by = 'newst'`, is an error.
+- **Other types aren't checked this way.** A branch that depends on a `String`, a number or an array is described with one sample value, so a mistake in the other branch can go unnoticed.
+- **Values aren't mistakes.** A branch can fail only because a sample value doesn't fit, such as `toDate({day:String})` with empty text. Clickbox doesn't report these. If a text parameter in a branch could be the cause of a type error, it doesn't report that either. Add a realistic value to [`CLICKBOX_SAMPLES`](#parameters-and-settings) to have such a branch checked fully.
+
 ## What analysis does not prove
 
-The engine describes each query with sample parameter values. It does not validate every possible input, run the query against your data or guarantee the same answer on a different server. Check against the server version, database and settings you deploy to in CI.
+The engine describes each query with sample parameter values, and with [each value that decides a branch](#how-each-choice-is-checked). It does not validate every possible input, run the query against your data or guarantee the same answer on a different server. Check against the server version, database and settings you deploy to in CI.
 
 Offline analysis embeds chDB 3.6.0, which is ClickHouse 26.11. See the [supported server versions](getting-started.md#clickhouse-compatibility). Engines can disagree on a detail. For example, an interval expression can return `DateTime64(9)` on one version and `DateTime` on another. Both map to a TypeScript `string`, so cast to the precision you want when the exact wire type matters.
 
@@ -100,7 +167,7 @@ Restart your editor tooling after changing either variable.
 
 Authorize the column before you pass it in. Any column in scope that the account can read may be selected.
 
-A computed projection that depends on a parameter can also have a variable name or type. For a precise name, alias it, as in `{id:UInt64} AS id`. To describe a query at runtime with specific samples, call `describe(client, query, undefined, samples)`, or `db.describe(query, samples)` with Effect.
+A computed projection that depends on a parameter can also have a variable name or type, so its rows are `Record<string, unknown>` too. This includes a projection that uses a name `WITH` gives to a parameter. Using that name only in `WHERE` or `ORDER BY` keeps the exact row type. For a precise name, alias it, as in `{id:UInt64} AS id`. To describe a query at runtime with specific samples, call `describe(client, query, undefined, samples)`, or `db.describe(query, samples)` with Effect.
 
 ## Catch schema drift
 

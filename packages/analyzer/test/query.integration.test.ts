@@ -266,7 +266,7 @@ test.each([
   "SELECT id, P AS p FROM events UNION ALL SELECT id, P AS p FROM events",
   "SELECT id FROM events WHERE name = P AND P != name AND name <=> P AND names = L",
   "SELECT id FROM events WHERE name IN P AND name IN (P, 'c', NULL) AND name NOT IN L AND name IN [P]",
-  "SELECT id FROM events WHERE P IN ('a', 'c') AND P NOT IN 'a' AND P IN ['a'] AND P IN L",
+  "SELECT id FROM events WHERE P IN ('a', 'b', NULL) AND P NOT IN 'a' AND P IN ['a'] AND P IN L",
   "SELECT id FROM events WHERE name IN (P, {other:String}) AND P IN {names:Array(String)}",
   "SELECT id AS length, id AS cast FROM events WHERE length(L) > 0 AND name = P",
   "WITH a -> a + 1 AS next SELECT next(id) AS n FROM events WHERE name = P",
@@ -286,6 +286,69 @@ test.each([
   "SELECT 0 AS n UNION ALL (WITH P AS x SELECT 1 AS n) UNION ALL SELECT x < 2 AS n FROM other",
 ])("accepts an Enum parameter where only its name matters: %s", (sql) => {
   expect(() => enums(sql)).not.toThrow();
+});
+
+test.each([
+  "SELECT id FROM events WHERE P = 'c'",
+  "SELECT id FROM events WHERE 'c' != P",
+  "SELECT id FROM events WHERE P <=> 'c'",
+  "SELECT id FROM events WHERE P = 'B'",
+  "SELECT id FROM events WHERE P IN 'c'",
+  "SELECT id FROM events WHERE P NOT IN ('a', 'c')",
+  "SELECT id FROM events WHERE P IN ['a', 'c']",
+  "SELECT id FROM events WHERE has(L, 'c')",
+  "SELECT id FROM events WHERE hasAny(L, ['a', 'c'])",
+  "SELECT id FROM events WHERE L = ['c']",
+  "SELECT CASE P WHEN 'a' THEN 'x' WHEN 'c' THEN 'y' END AS x FROM events",
+  "WITH P AS sort SELECT id FROM events ORDER BY if(sort = 'c', id, 0)",
+  "SELECT id FROM events WHERE {p:Nullable(Enum('b', 'a'))} = 'c'",
+])("refuses a name that the Enum parameter does not have: %s", (sql) => {
+  expect(() => enums(sql)).toThrow(
+    /^Enum parameter [pl] has no name "[cB]"\. It has "b", "a"$/,
+  );
+});
+
+test("allows other names where the parameter is not compared with them", () => {
+  for (const sql of [
+    "SELECT id FROM events WHERE name = 'c' AND name IN (P, 'c')",
+    "SELECT CASE P WHEN 'a' THEN 'c' ELSE 'd' END AS x FROM events",
+    "SELECT id FROM events WHERE hasAny(names, [P, 'c'])",
+    "SELECT id FROM events WHERE toString(P) = 'c'",
+  ])
+    expect(() => enums(sql), sql).not.toThrow();
+});
+
+test("keeps the row type when WITH names a parameter that the row does not use", () => {
+  const from = "WITH {p:String} AS a, lower(a) AS b ";
+  for (const sql of [
+    "SELECT a FROM events",
+    "SELECT id, b AS x FROM events",
+    "SELECT id, tupleElement(t, a) AS x FROM events",
+    "SELECT x FROM events WHERE (concat(b, 'x') AS x) = ''",
+    "SELECT x FROM (SELECT tupleElement(t, a) AS x FROM events)",
+    "SELECT id AS x FROM events UNION ALL SELECT b AS x FROM events",
+    "SELECT x FROM events ARRAY JOIN splitByChar(',', a) AS x",
+    "SELECT * FROM events ARRAY JOIN splitByChar(',', a) AS x",
+  ])
+    expect(inspect(from + sql), sql).toHaveProperty("dynamic", true);
+  for (const sql of [
+    "SELECT id FROM events WHERE name = a ORDER BY b",
+    "SELECT * FROM events WHERE name = b",
+    "SELECT id, 'a' AS x FROM events WHERE name = b",
+    "SELECT id FROM (SELECT id FROM events WHERE name = b)",
+    "SELECT id FROM events UNION ALL SELECT id FROM events WHERE name = a",
+  ])
+    expect(inspect(from + sql), sql).not.toHaveProperty("dynamic");
+  expect(
+    inspect(
+      "WITH x -> tupleElement(x, {p:String}) AS f SELECT f(t) AS x FROM events",
+    ),
+  ).toHaveProperty("dynamic", true);
+  expect(
+    inspect(
+      "WITH (SELECT max(id) FROM events WHERE name = {p:String}) AS top SELECT id, top FROM events",
+    ),
+  ).not.toHaveProperty("dynamic");
 });
 
 test.each([

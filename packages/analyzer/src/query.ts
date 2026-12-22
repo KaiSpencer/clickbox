@@ -160,6 +160,46 @@ export function inspectQuery(
   };
 }
 
+// Whether a node uses a name that WITH gives to a parameter, or to anything
+// calculated from one. Scopes can hide some of these names, and those only make
+// the row type less exact.
+function namedParameters(tree: unknown) {
+  const names = new Set<string>();
+  const aliased: [string, unknown][] = [];
+  function uses(value: unknown, direct = false): boolean {
+    if (!value || typeof value !== "object" || kind(value) === "Literal")
+      return false;
+    if (kind(value) === "QueryParameter") return direct;
+    // inspectRead checks the select list of a subquery itself.
+    if (kind(value) === "SelectQuery") return false;
+    // A name can be an identifier, a function or the argument of APPLY.
+    return Object.entries(value).some(([key, child]) =>
+      typeof child === "string"
+        ? key !== "alias" &&
+          key !== "type" &&
+          child.split(".").some((part) => names.has(part))
+        : uses(child, direct),
+    );
+  }
+  function collect(value: unknown, inWith: boolean) {
+    if (!value || typeof value !== "object") return;
+    const { alias } = value as { alias?: unknown };
+    if (typeof alias === "string") {
+      if (inWith && uses(value, true)) names.add(alias);
+      aliased.push([alias, value]);
+    }
+    for (const [key, child] of Object.entries(value))
+      collect(child, kind(value) === "SelectQuery" ? key === "with" : inWith);
+  }
+  collect(tree, false);
+  let size;
+  do {
+    size = names.size;
+    for (const [alias, value] of aliased) if (uses(value)) names.add(alias);
+  } while (names.size > size);
+  return (value: unknown) => names.size > 0 && uses(value);
+}
+
 // Walk every subtree, including window definitions, CTEs and UNION branches.
 // ClickHouse owns expression semantics. This pass only enforces transport,
 // source and binding constraints and is not a sandbox for untrusted SQL.
@@ -169,6 +209,7 @@ export function inspectRead(
   disabled?: ReadonlySet<string>,
 ) {
   let dynamic = false;
+  const usesNamed = namedParameters(tree);
   // Values in a computed projection can change its name or type (e.g.
   // tupleElement). A sample is no proof of a static contract. Filters,
   // LIMIT and aliased parameter leaves can retain precise row inference.
@@ -237,14 +278,21 @@ export function inspectRead(
     }
     if (item.type === "SelectQuery") {
       const list = item.select as { children?: unknown[] };
-      if (depends(item.with)) dynamic = true;
+      // SELECT * includes the columns of an ARRAY JOIN.
+      if (
+        list?.children?.some((column) =>
+          /Asterisk|Columns/.test(String(kind(column))),
+        ) &&
+        usesNamed(item.tables)
+      )
+        dynamic = true;
       for (const column of list?.children ?? []) {
         if (
           kind(column) === "QueryParameter" &&
           (column as { alias?: string }).alias
         )
           continue;
-        if (depends(column)) dynamic = true;
+        if (depends(column) || usesNamed(column)) dynamic = true;
       }
     }
     for (const child of Object.values(item)) visit(child, item);

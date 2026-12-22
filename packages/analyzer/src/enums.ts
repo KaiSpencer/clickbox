@@ -1,9 +1,11 @@
-import { definition, hasEnum } from "clickbox/sql";
+import { definition, hasEnum, type Definition } from "clickbox/sql";
+import { literalNames } from "./choices.ts";
 
 type Node = Record<string, unknown>;
 interface Parameter {
   name: string;
   array: boolean;
+  names: string[];
 }
 // The Enum parameter that each alias stands for.
 type Scope = ReadonlyMap<string, Parameter>;
@@ -12,6 +14,8 @@ const isNode = (value: unknown): value is Node =>
   !!value && typeof value === "object" && !Array.isArray(value);
 const list = (value: unknown): unknown[] =>
   isNode(value) && Array.isArray(value.children) ? value.children : [];
+const enumNames = (type: Definition): string[] =>
+  type.kind === "Enum" ? type.names : enumNames(type.children[0]!);
 const isText = (type: unknown) =>
   typeof type === "string" &&
   type.replace(/\b(?:Array|LowCardinality|Nullable)\(|[)\s]/g, "") === "String";
@@ -21,7 +25,11 @@ function enumParameter(node: unknown, scope: Scope): Parameter | undefined {
   if (node.type === "QueryParameter") {
     const type = definition(String(node.param_type));
     return hasEnum(type)
-      ? { name: String(node.name), array: type.kind === "Array" }
+      ? {
+          name: String(node.name),
+          array: type.kind === "Array",
+          names: enumNames(type),
+        }
       : undefined;
   }
   if (node.type !== "Identifier") return;
@@ -116,6 +124,19 @@ function unionScope(union: Node, parent: Scope): Scope {
   while (isNode(first) && first.type !== "SelectQuery")
     first = list(first.list_of_selects)[0];
   return isNode(first) ? selectScope({ with: first.with }, parent) : parent;
+}
+
+// A misspelled name is never equal to the parameter, and ClickHouse can't tell.
+function checkNames(parameter: Parameter | undefined, compared: unknown[]) {
+  if (!parameter) return;
+  const { name, names } = parameter;
+  const unknown = compared
+    .flatMap((value) => literalNames(value) ?? [])
+    .find((literal) => !names.includes(literal));
+  if (unknown !== undefined)
+    throw Error(
+      `Enum parameter ${name} has no name ${JSON.stringify(unknown)}. It has ${names.map((item) => JSON.stringify(item)).join(", ")}`,
+    );
 }
 
 // Clickbox sends an Enum parameter as text, so that it matches by name. Other
@@ -213,6 +234,20 @@ export function checkEnums(tree: unknown) {
       accepts = (arg, i) =>
         i === 0 && !!type && isText(type.value) && isEnum(arg);
     }
+    if (
+      /^(?:has|hasany|hasall|(?:not)?equals|is(?:not)?distinctfrom|(?:global)?(?:not)?in|casewithexpression)$/.test(
+        fn,
+      )
+    )
+      for (const [i, arg] of args.entries()) {
+        // CASE {p} WHEN 'name' THEN result, with other pairs and an ELSE.
+        const compared =
+          fn === "casewithexpression"
+            ? args.filter((_, j) => j % 2 === 1 && j < args.length - 1)
+            : [args[1 - i]];
+        if (fn !== "casewithexpression" || i === 0)
+          checkNames(enumParameter(arg, scope), compared);
+      }
     for (const [i, arg] of args.entries())
       if (!accepts(arg, i)) visit(arg, scope, false);
   }

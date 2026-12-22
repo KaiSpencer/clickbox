@@ -13,6 +13,8 @@ npx clickbox check
 
 Clickbox asks ClickHouse or embedded chDB to describe each statement. Your application queries are never executed to infer their types.
 
+When an `Enum` or `Bool` parameter decides a branch of an `if`, `multiIf` or `CASE WHEN`, Clickbox describes the query with each value, and an error names the values that cause it. See [how each choice is checked](native-sql.md#how-each-choice-is-checked).
+
 ## Choose a schema
 
 | Mode | Command | Checks against |
