@@ -52,13 +52,15 @@ serverTests("Table clauses", (it) => {
       const project = yield* emptyProject;
       yield* project.addMigration(
         "initial",
-        "CREATE TABLE t (id UInt32, d Date, n UInt16, m UInt64 MATERIALIZED (n + 1), y String TTL d + toIntervalDay(n), INDEX i (n) TYPE minmax, CONSTRAINT c CHECK (n < 100)) ENGINE = MergeTree ORDER BY (id) TTL d + toIntervalYear(n + 50) SETTINGS ttl_only_drop_parts = 1 COMMENT 'events'",
+        "CREATE TABLE t (id UInt32, d Date, n UInt16, k UInt16, m UInt64 MATERIALIZED (n + 1), y String TTL d + toIntervalDay(n), INDEX i (n) TYPE minmax, INDEX j (k) TYPE minmax, CONSTRAINT c CHECK (n < 100)) ENGINE = MergeTree ORDER BY (id) TTL d + toIntervalYear(n + 50) SETTINGS ttl_only_drop_parts = 1 COMMENT 'events'",
       );
       yield* project.exec(["migrate", "apply"]);
-      yield* project.command("INSERT INTO t (id, d, n) VALUES (1, today(), 7)");
+      yield* project.command(
+        "INSERT INTO t (id, d, n, k) VALUES (1, today(), 7, 8)",
+      );
       yield* project.addMigration(
         "change",
-        "ALTER TABLE t MODIFY COLUMN n UInt32;\nALTER TABLE t RENAME COLUMN n TO total;\nALTER TABLE t DROP COLUMN m",
+        "ALTER TABLE t MODIFY COLUMN k UInt32;\nALTER TABLE t RENAME COLUMN n TO total;\nALTER TABLE t DROP COLUMN m",
       );
       const planned = yield* project.exec(["migrate", "plan"]);
       yield* project.exec([
@@ -68,8 +70,8 @@ serverTests("Table clauses", (it) => {
         planned.confirmation,
       ]);
       expect((yield* project.exec(["schema", "diff"])).changes).toEqual([]);
-      expect(yield* project.rows("SELECT total FROM t")).toEqual([
-        { total: 7 },
+      expect(yield* project.rows("SELECT total, k FROM t")).toEqual([
+        { total: 7, k: 8 },
       ]);
     }),
   );
