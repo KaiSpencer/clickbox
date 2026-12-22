@@ -161,9 +161,21 @@ it.effect.each([
   ],
   [
     "parentheses around one operand",
-    table("", "`d` DateTime DEFAULT (now()) + toIntervalDay(-(1))"),
-    table("", "`d` DateTime DEFAULT now() + toIntervalDay(-1)"),
+    table("", "`d` DateTime DEFAULT (now()) + toIntervalDay((1))"),
+    table("", "`d` DateTime DEFAULT now() + toIntervalDay(1)"),
     true,
+  ],
+  [
+    "a negated number and a negative number",
+    table("", "`n` UInt64 DEFAULT cityHash64(-(1))"),
+    table("", "`n` UInt64 DEFAULT cityHash64(-1)"),
+    false,
+  ],
+  [
+    "a negated number inside a tuple",
+    table("", "`n` UInt64 DEFAULT cityHash64((1, -(2)))"),
+    table("", "`n` UInt64 DEFAULT cityHash64((1, -2))"),
+    false,
   ],
   [
     "parentheses beside a large number",

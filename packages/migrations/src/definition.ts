@@ -216,7 +216,8 @@ export const sameType = Effect.fn("Definition.sameType")(function* (
 // Servers before 26.8 drop parentheses that group nothing, so ORDER BY (id)
 // comes back as ORDER BY id. The parser drops them too, and keeps the ones that
 // matter as the shape of its tree. Everything else is compared as tokens,
-// because the tree rounds large numbers.
+// because the tree rounds large numbers. -(1) and -1 differ: they have different
+// types, and every server keeps those parentheses.
 function shape(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(shape);
   if (!value || typeof value !== "object") return undefined;
@@ -225,8 +226,6 @@ function shape(value: unknown): unknown {
   const list = (node.arguments as { children?: unknown[] } | undefined)
     ?.children;
   const args = Array.isArray(list) ? list.map(shape) : [];
-  // -(1) is a function call and -1 is a literal.
-  if (node.name === "negate" && args[0] === "number") return "number";
   // The parser folds an array or tuple of literals into one literal.
   if (node.name === "array" || node.name === "tuple") return [node.name, args];
   // The version of an aggregate state, which the tokens compare.
