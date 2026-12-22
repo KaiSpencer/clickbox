@@ -11,7 +11,7 @@ npx clickbox check
 0 errors, 23 files checked (offline)
 ```
 
-Clickbox asks ClickHouse or embedded chDB to describe each statement, not to run it. One part can still run: ClickHouse evaluates a scalar subquery, such as `(SELECT max(id) FROM events)`, while it describes the query. In a check against a live database, that [reads your real tables](native-sql.md#what-describing-a-query-reads).
+Clickbox asks ClickHouse or embedded chDB to describe each statement, not to run it. One part can still run: ClickHouse can run a scalar subquery, such as `(SELECT max(id) FROM events)`, while it describes the query. In a check against a live database, that [reads your real tables](native-sql.md#what-describing-a-query-reads).
 
 ## Choose a schema
 
@@ -60,7 +60,7 @@ export CLICKBOX_URL='http://user:password@localhost:8123/my_database'
 npx clickbox check --live queries
 ```
 
-Live checks read metadata from the current database and skip migration replay. They also read rows for queries that contain a [scalar subquery](native-sql.md#what-describing-a-query-reads). Use a restricted development account. See the [analysis environment](native-sql.md#analysis-environment) for the access it needs and the limits Clickbox requests.
+Live checks read metadata from the current database and skip migration replay. They can also read rows for queries that contain a [scalar subquery](native-sql.md#what-describing-a-query-reads). Use a restricted development account. See the [analysis environment](native-sql.md#analysis-environment) for the access it needs and the limits Clickbox requests.
 
 ## Preview a schema change
 
