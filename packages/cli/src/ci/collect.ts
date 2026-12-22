@@ -2,6 +2,7 @@ import { contract, compare, inspect } from "@clickbox/analyzer/impact";
 import type { Contract } from "@clickbox/analyzer/impact";
 import { engineFor, openProject, Projects } from "@clickbox/analyzer/project";
 import { AnalysisEngine } from "@clickbox/core";
+import { editorTokens } from "@clickbox/core/lexer";
 import { adaptLocal } from "@clickbox/migrations/adapt";
 import { checkJob, checkPlan, readJob } from "@clickbox/migrations/backfill";
 import type { Snapshot } from "@clickbox/migrations/local";
@@ -23,20 +24,21 @@ import {
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import type * as Result from "effect/Result";
+import * as Schema from "effect/Schema";
 import {
   cpSync,
   existsSync,
   globSync,
   mkdirSync,
-  readdirSync,
   readFileSync,
+  writeFileSync,
 } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { executeCommand } from "../command.ts";
 import { discover, display, InputError, project } from "../discovery.ts";
 import { range } from "../report.ts";
-import { digests, historyFaults, isMigration, readHistory } from "./history.ts";
+import { digests, historyFaults, readHistory } from "./history.ts";
 import type { Finding, Report } from "./report.ts";
 import { checkoutSql, mergeProject } from "./tree.ts";
 
@@ -197,79 +199,119 @@ const usableJob = Effect.fn("CI.job")(function* (
 
 type Job = Effect.Success<ReturnType<typeof usableJob>>;
 
+const described = Schema.decodeUnknownEffect(
+  Schema.Array(
+    Schema.Struct({ name: Schema.String, default_type: Schema.String }),
+  ),
+);
+
+// Where the parts of INSERT INTO table (columns) SELECT are. Comments can be
+// anywhere, and end the statement after its semicolon.
+const insertParts = Effect.fn("CI.insertParts")(function* (sql: string) {
+  const tokens = [...(yield* editorTokens(sql))];
+  const text = (i: number) => tokens[i]?.text.toUpperCase();
+  if (tokens.at(-1)?.text === ";") tokens.pop();
+  let at = text(2) === "TABLE" ? 4 : 3;
+  let columns: string[] | "all" | "unknown" = "all";
+  if (text(at) === "(" && !["(", "SELECT", "WITH"].includes(text(at + 1)!)) {
+    let depth = 0;
+    const from = at + 1;
+    do {
+      if (text(at) === "(") depth++;
+      if (text(at) === ")") depth--;
+      at++;
+    } while (depth && at < tokens.length);
+    const list = tokens.slice(from, at - 1);
+    columns = list.every((t, i) =>
+      i % 2 ? t.text === "," : /^(\w+|`[^`\\]+`|"[^"\\]+")$/.test(t.text),
+    )
+      ? list.flatMap((t, i) =>
+          i % 2 ? [] : [t.text.replace(/^[`"]|[`"]$/g, "")],
+        )
+      : "unknown";
+  }
+  return {
+    columns,
+    // Tokens count bytes.
+    select: Buffer.from(sql)
+      .subarray(tokens[at]?.begin ?? 0, tokens.at(-1)?.end)
+      .toString(),
+  };
+});
+
 // Checks the SQL of a job on empty tables, without running its INSERT.
-const describeJob = Effect.fn("CI.describeJob")(function* (
-  { destination, definition: { sql, verify } }: Job,
-  tables: Snapshot,
-) {
+// Returns what the embedded engine could not tell.
+const describeJob = Effect.fn("CI.describeJob")(function* ({
+  destination,
+  definition: { sql, verify },
+}: Job) {
   const db = yield* AnalysisEngine;
-  const describe = (file: string, query: string) => {
-    const date = /\{\s*from\s*:\s*Date\s*\}/.test(query);
-    return db
+  const unknown: string[] = [];
+  const invalid = (message: string) => Effect.fail(new Error(message));
+  const describe = (file: string, query: string) =>
+    db
       .rows(
-        "DESCRIBE TABLE (\n" + query.replace(/;\s*$/, "") + "\n)",
-        date
+        "DESCRIBE TABLE (\n" + query + "\n)",
+        /\{\s*from\s*:\s*Date\s*\}/.test(query)
           ? { from: "2024-01-01", to: "2024-01-02" }
           : { from: "0", to: "1" },
       )
       .pipe(
-        Effect.map((rows) =>
-          rows.map((row) =>
-            row && typeof row === "object" && "name" in row
-              ? String(row.name)
-              : "",
-          ),
-        ),
-        Effect.catch((error) =>
-          error.reason
-            ? Effect.fail(new Error(file + " is not valid: " + error.reason))
-            : // The embedded engine cannot tell.
-              Effect.succeed(undefined),
-        ),
+        Effect.flatMap(described),
+        Effect.map((rows) => rows.map((row) => row.name)),
+        Effect.catch((error) => {
+          if ("reason" in error && error.reason)
+            return invalid(file + " is not valid: " + error.reason);
+          unknown.push(file);
+          return Effect.succeed(undefined);
+        }),
       );
-  };
-  const insert =
-    /^INSERT\s+INTO\s+[\w`"]+\s*(?:\(([\w\s,`"]+)\)\s*)?(?=(?:SELECT|WITH)\b)/i.exec(
-      sql,
+  const { columns, select } = yield* insertParts(sql);
+  const selected = yield* describe("backfill.sql", select);
+  const known = yield* db
+    .rows("DESCRIBE TABLE `" + destination + "`", {})
+    .pipe(Effect.flatMap(described));
+  const takes = known.filter(
+    (c) => !["MATERIALIZED", "ALIAS"].includes(c.default_type),
+  );
+  if (Array.isArray(columns))
+    for (const [i, column] of columns.entries()) {
+      const target = destination + "." + column;
+      if (!known.some((c) => c.name === column))
+        return yield* invalid(
+          "backfill.sql writes to " + target + ", which does not exist.",
+        );
+      if (!takes.some((c) => c.name === column))
+        return yield* invalid(
+          "backfill.sql writes to " + target + ", which ClickHouse computes.",
+        );
+      if (columns.indexOf(column) !== i)
+        return yield* invalid("backfill.sql writes to " + target + " twice.");
+    }
+  const written =
+    columns === "unknown"
+      ? undefined
+      : columns === "all"
+        ? takes.filter((c) => c.default_type !== "EPHEMERAL").length
+        : columns.length;
+  if (selected && written !== undefined && selected.length !== written)
+    return yield* invalid(
+      "backfill.sql selects " +
+        selected.length +
+        " columns and writes " +
+        written +
+        ".",
     );
-  if (insert) {
-    const selected = yield* describe(
-      "backfill.sql",
-      sql.slice(insert[0].length),
-    );
-    const columns = insert[1]
-      ?.split(",")
-      .map((column) => column.replace(/[\s`"]/g, ""));
-    const known = tables.find((t) => t.name === destination)?.columns;
-    const missing = columns?.find(
-      (column) => known && !known.some(([name]) => name === column),
-    );
-    if (missing !== undefined)
-      return yield* Effect.fail(
-        new Error(
-          "backfill.sql writes to " +
-            destination +
-            "." +
-            missing +
-            ", which does not exist.",
-        ),
-      );
-    if (columns && selected && columns.length !== selected.length)
-      return yield* Effect.fail(
-        new Error(
-          "backfill.sql selects " +
-            selected.length +
-            " columns for the " +
-            columns.length +
-            " that it writes.",
-        ),
-      );
-  }
-  const checked = yield* describe("verify.sql", verify);
+  // Reading a job already proved that this is one SELECT.
+  const tokens = yield* editorTokens(verify);
+  const end = tokens.findLast((t) => t.text !== ";")?.end;
+  const checked = yield* describe(
+    "verify.sql",
+    Buffer.from(verify).subarray(0, end).toString(),
+  );
   if (checked && !checked.includes("ok"))
-    return yield* Effect.fail(
-      new Error("verify.sql does not return a column named ok."),
-    );
+    return yield* invalid("verify.sql does not return a column named ok.");
+  return unknown;
 });
 
 // Whether a job copies every older row into the tables that a view uses, and
@@ -899,9 +941,10 @@ export const collect = Effect.fn("CI.collect")(function* (
       externalSteps(reviewed),
       invalid,
     );
-    // The schema right before a migration, or after all of them.
+    type Step = MigrationSteps[number];
+    // The schema right before a statement, or after all of them.
     const states = new Map<
-      string | undefined,
+      Step | undefined,
       { root: string; tables: Snapshot } | undefined
     >([
       [
@@ -912,17 +955,22 @@ export const collect = Effect.fn("CI.collect")(function* (
         },
       ],
     ]);
-    const stateBefore = Effect.fn("CI.stateBefore")(function* (gate?: string) {
-      if (gate === undefined || states.has(gate)) return states.get(gate);
-      const root = join(scratch, "before", gate);
+    const stateBefore = Effect.fn("CI.stateBefore")(function* (step?: Step) {
+      if (states.has(step)) return states.get(step);
+      const root = join(scratch, "before", String(states.size));
       const migrations = join(root, "migrations");
       mkdirSync(migrations, { recursive: true });
-      for (const name of readdirSync(reviewed))
-        if (isMigration(name) && name < gate)
-          cpSync(join(reviewed, name), join(migrations, name), {
-            recursive: true,
-            dereference: true,
-          });
+      const files = Map.groupBy(steps.slice(0, steps.indexOf(step!)), (s) =>
+        s.path.replace(/#\d+$/, ""),
+      );
+      for (const [name, statements] of files) {
+        const file = join(migrations, name);
+        mkdirSync(dirname(file), { recursive: true });
+        writeFileSync(
+          file,
+          statements.map((s) => s.sql.replace(/;\s*$/, "") + "\n;\n").join(""),
+        );
+      }
       const external = resolve(reviewed, "../external");
       if (existsSync(external))
         cpSync(external, join(root, "external"), {
@@ -936,18 +984,12 @@ export const collect = Effect.fn("CI.collect")(function* (
         side._tag === "Success"
           ? { root, tables: side.success.tables }
           : undefined;
-      states.set(gate, state);
+      states.set(step, state);
       return state;
     });
-    // The first new migration that waits for each job.
-    const firstGate = new Map<string, string>();
-    for (const s of pending)
-      if (s.requires && !firstGate.has(s.requires))
-        firstGate.set(s.requires, migration(s));
-    const check = Effect.fn("CI.check")(function* (
-      name: string,
-      gate: string | undefined,
-    ) {
+    const firstWait = (name: string) =>
+      pending.find((s) => s.requires === name);
+    const check = Effect.fn("CI.check")(function* (name: string, wait?: Step) {
       const job = yield* usableJob(
         name,
         reviewed,
@@ -957,26 +999,31 @@ export const collect = Effect.fn("CI.collect")(function* (
         finished,
       );
       const ran = finished.has(name);
-      const state =
-        ran && gate === undefined ? undefined : yield* stateBefore(gate);
+      const state = ran && !wait ? undefined : yield* stateBefore(wait);
       if (!state) return job;
       yield* checkPlan(job.definition, state.tables);
-      if (!ran && gate === firstGate.get(name))
-        yield* describeJob(job, state.tables).pipe(
-          Effect.provideContext(yield* engineFor(state.root)),
-        );
+      if (ran || wait !== firstWait(name)) return job;
+      const unknown = yield* describeJob(job).pipe(
+        Effect.provideContext(yield* engineFor(state.root)),
+      );
+      if (unknown.length)
+        report.unchecked.push({
+          part: "Backfill job " + name,
+          reason: "The embedded engine cannot check " + unknown.join(" or "),
+          failed: false,
+        });
       return job;
     });
-    type Usable = Effect.Success<ReturnType<typeof check>>;
-    const results = new Map<string, Result.Result<Usable, unknown>>();
-    const usable = Effect.fn("CI.usable")(function* (
-      name: string,
-      gate = firstGate.get(name),
-    ) {
-      const key = name + " " + gate;
+    const results = new Map<
+      string,
+      Result.Result<Effect.Success<ReturnType<typeof check>>, unknown>
+    >();
+    // Where the job runs.
+    const usable = Effect.fn("CI.usable")(function* (name: string) {
       const result =
-        results.get(key) ?? (yield* Effect.result(check(name, gate)));
-      results.set(key, result);
+        results.get(name) ??
+        (yield* Effect.result(check(name, firstWait(name))));
+      results.set(name, result);
       return result;
     });
     const jobs: Job[] = [];
@@ -987,25 +1034,47 @@ export const collect = Effect.fn("CI.collect")(function* (
       // The backfill commands explain what is wrong with any other.
       if (job._tag === "Success") jobs.push(job.success);
     }
-    // Deploying stops at a migration whose backfill cannot run.
-    const gates = new Map(
-      pending.flatMap((s): [string, string][] =>
-        s.requires ? [[s.path.split("/")[0]!, s.requires]] : [],
-      ),
-    );
-    for (const [migration, name] of gates) {
-      const gate = yield* usable(name, migration);
-      if (gate._tag === "Failure")
-        report.problems.push({
-          kind: "migration",
-          subject: migration,
-          message: "waits for the backfill job " + name + ", which cannot run.",
-          details: [
-            gate.failure instanceof Error
-              ? gate.failure.message
-              : String(gate.failure),
-          ],
-        });
+    // Deploying stops at a migration whose backfill cannot run. It checks the
+    // job again at each statement that waits.
+    const refusedWaits = new Set<string>();
+    const waits = new Map<
+      string,
+      { step: Step; result: Effect.Success<ReturnType<typeof usable>> }
+    >();
+    for (const step of pending) {
+      const name = step.requires;
+      if (!name) continue;
+      const last = waits.get(name);
+      let result = last?.result ?? (yield* usable(name));
+      if (last && result._tag === "Success") {
+        const { source, destination } = result.success;
+        const changed = steps
+          .slice(steps.indexOf(last.step), steps.indexOf(step))
+          .some(
+            (s) =>
+              s.kind !== "insert" &&
+              [source, destination].some(
+                (table) =>
+                  table === s.target ||
+                  (s.kind === "renameTable" && table === s.to),
+              ),
+          );
+        if (changed) result = yield* Effect.result(check(name, step));
+      }
+      waits.set(name, { step, result });
+      if (result._tag === "Success" || refusedWaits.has(migration(step)))
+        continue;
+      refusedWaits.add(migration(step));
+      report.problems.push({
+        kind: "migration",
+        subject: migration(step),
+        message: "waits for the backfill job " + name + ", which cannot run.",
+        details: [
+          result.failure instanceof Error
+            ? result.failure.message
+            : String(result.failure),
+        ],
+      });
     }
     // Also known when the base commit has a migration that cannot be read.
     const existing = new Set<string>();

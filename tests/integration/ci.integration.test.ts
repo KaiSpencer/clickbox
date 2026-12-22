@@ -1077,8 +1077,25 @@ it.live("checks the SQL of a backfill on the schema it runs on", () =>
       [{ "backfill.sql": insert.replace("n)", "gone)") }, "totals.gone"],
       [
         { "backfill.sql": insert.replace("day, count()", "day") },
-        "selects 1 columns for the 2",
+        "selects 1 columns and writes 2",
       ],
+      [
+        {
+          "backfill.sql": insert
+            .replace("INSERT", "-- Copy\nINSERT")
+            .replace("n)", "gone)"),
+        },
+        "totals.gone",
+      ],
+      [
+        {
+          "backfill.sql": insert
+            .replace(" (day, n)", "")
+            .replace("day, count()", "day"),
+        },
+        "selects 1 columns and writes 2",
+      ],
+      [{ "backfill.sql": insert.replace("n)", "day)") }, "totals.day twice"],
       [
         { "backfill.sql": insert.replace("count()", "max(gone)") },
         "backfill.sql is not valid: UNKNOWN_IDENTIFIER",
@@ -1102,8 +1119,29 @@ it.live("checks the SQL of a backfill on the schema it runs on", () =>
       ]);
       expect(kinds(result.reviews)).toContainEqual(["backfill", "daily"]);
     }
-    yield* commit(files);
-    expect((yield* report(0)).problems).toEqual([]);
+    yield* commit({
+      ...files,
+      [name + "backfill.sql"]:
+        "/* Älter */ " + insert.replace(" (day, n)", "") + "; -- Done",
+      [name + "verify.sql"]: files[name + "verify.sql"] + "; -- Done",
+    });
+    expect(yield* report(0, "--fail-on", "backfill")).toMatchObject({
+      problems: [],
+      unchecked: [],
+    });
+    // Deploying checks the job before each statement that waits for it.
+    const both = yield* repository({
+      [first]: events + "\n" + totals,
+      ...job("history", "events", initial, "size"),
+    });
+    yield* both.commit({
+      [third + "requires.json"]: '{"backfill":"history"}',
+      [third + "migration.sql"]:
+        "ALTER TABLE events DROP COLUMN size;\nALTER TABLE events ADD COLUMN b String;",
+    });
+    expect((yield* both.report(1)).problems).toMatchObject([
+      { details: [expect.stringContaining("matching range column")] },
+    ]);
 
     // Main ran the job, and then dropped its range column.
     const gate = '{"backfill":"history"}';
