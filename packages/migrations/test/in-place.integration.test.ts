@@ -121,7 +121,24 @@ it.live("refuses what loses or rewrites rows, and says why", () =>
     ).toContain("rows that have expired will be deleted");
     expect(
       yield* reasons([events(), totals], [events(), totals, counts()]),
-    ).toContain("counts");
+    ).toBe("counts: the view is no longer defined.");
+    // Nothing here may promise that results stay, because a reset deletes them.
+    expect(
+      yield* reasons(
+        [
+          events("id UInt64"),
+          totals,
+          counts("SELECT count() * 2 AS n FROM events"),
+        ],
+        [events(), totals, counts()],
+      ),
+    ).toBe("events.name: stored values will be lost.");
+    expect(
+      yield* reasons(
+        [events(), totals, counts(undefined, "REFRESH EVERY 1 DAY APPEND")],
+        [events(), totals, counts()],
+      ),
+    ).toBe("counts: the view cannot change in place.");
     // A view that replaces an existing table deletes the rows in it.
     expect(
       yield* reasons(

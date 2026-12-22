@@ -28,6 +28,7 @@ import {
   explain,
   fingerprint,
   follow,
+  forget,
   objects,
   pause,
   report,
@@ -165,8 +166,9 @@ const serve = Effect.fn("Dev.serve")(function* (
     ),
     Effect.raceFirst(died),
   );
+  yield* forget(keys);
   const waiting = outcome.is === "risky" || outcome.is === "damaged";
-  if (waiting && !keys)
+  if (waiting && !keys?.open())
     return yield* Effect.fail(
       Error(
         (outcome.is === "risky"
@@ -178,7 +180,7 @@ const serve = Effect.fn("Dev.serve")(function* (
           again,
       ),
     );
-  if (waiting) yield* pause(outcome, true);
+  if (waiting) yield* pause(outcome, keys);
   else if (outcome.is === "unchanged")
     yield* say("Ready with the data of the last run · " + objects(wanted));
   else yield* report(outcome, wanted);

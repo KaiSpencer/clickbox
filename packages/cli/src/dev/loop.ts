@@ -1,6 +1,5 @@
 import { readdirSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { createInterface } from "node:readline";
 import { DatabaseError } from "@clickbox/core";
 import * as Effect from "effect/Effect";
 import { checkSaved } from "../check.ts";
@@ -53,27 +52,62 @@ export function fingerprint(migrations: string) {
   return files.sort().join("\n");
 }
 
-/** Lines of the terminal. Only for a session without a command after --. */
+/** Requests from the terminal to delete all local rows. */
+export type Keys = {
+  /** Whether somebody asked since the last call. */
+  readonly take: () => boolean;
+  /** False once the input ended, for example after Ctrl+D. */
+  readonly open: () => boolean;
+};
+
+/** Reads the terminal. Only for a session without a command after --. */
 export const resetRequests = Effect.acquireRelease(
   Effect.sync(() => {
     let asked = false;
-    const lines = createInterface({ input: process.stdin }).on(
-      "line",
-      (line) => {
-        if (line.trim().toLowerCase() === "r") asked = true;
-      },
-    );
+    let open = true;
+    let text = "";
+    // Not readline, which also reports a last line without Enter.
+    const read = (data: string | Buffer) => {
+      const lines = (text + String(data)).split("\n");
+      text = lines.pop()!;
+      if (lines.some((line) => line.trim().toLowerCase() === "r")) asked = true;
+    };
+    const end = () => {
+      if (!open) return;
+      open = false;
+      console.error(
+        "clickbox: The terminal input ended, so r no longer works here.",
+      );
+    };
+    const input = process.stdin.on("data", read);
+    for (const event of ["end", "error"]) input.on(event, end);
     return {
       take: () => {
         const was = asked;
         asked = false;
         return was;
       },
-      close: () => lines.close(),
+      open: () => open,
+      close: () => {
+        input.off("data", read);
+        for (const event of ["end", "error"]) input.off(event, end);
+        input.pause();
+      },
     };
   }),
   ({ close }) => Effect.sync(close),
 );
+
+/**
+ * Drop requests from before a warning, because nobody could know about it. The
+ * analysis blocks this process, so first let the keys of that time arrive.
+ */
+export const forget = (keys: Keys | undefined) =>
+  keys
+    ? Effect.sleep("20 millis").pipe(
+        Effect.andThen(Effect.sync(() => void keys.take())),
+      )
+    : Effect.void;
 
 const interval = "250 millis";
 
@@ -128,16 +162,17 @@ export const report = Effect.fn("Dev.report")(function* (
   yield* list(outcome.notes);
 });
 
-const remedy = (keys: boolean) =>
-  keys
+const remedy = (keys: Keys | undefined) =>
+  keys?.open()
     ? "Type r and press Enter to delete all local rows and create the database again."
     : "To delete all local rows and create the database again, stop this and run clickbox dev --reset.";
 
 /** Say why a database stays as it is, and what the user can do. */
 export const pause = Effect.fn("Dev.pause")(function* (
   outcome: Extract<Outcome, { is: "damaged" | "risky" }>,
-  keys: boolean,
+  keys: Keys | undefined,
 ) {
+  yield* forget(keys);
   if (outcome.is === "risky") {
     yield* say("This change needs the database to be created again:");
     yield* list(outcome.reasons);
@@ -180,7 +215,7 @@ export const follow = Effect.fn("Dev.follow")(function* (session: {
   /** Notes that the user has already seen. */
   readonly notes: Set<string>;
   readonly resetRisky: boolean;
-  readonly keys: { readonly take: () => boolean } | undefined;
+  readonly keys: Keys | undefined;
   /** Runs whenever the database is complete. */
   readonly usable: Effect.Effect<void>;
 }) {
@@ -188,10 +223,6 @@ export const follow = Effect.fn("Dev.follow")(function* (session: {
   let { seen, applied, damaged } = session;
   let hinted = false;
   const save = Effect.fn("Dev.save")(function* (reset: boolean) {
-    if (damaged && !reset)
-      return yield* say(
-        "Not applied, because the database is incomplete. " + remedy(!!keys),
-      );
     const before = applied;
     // Until this save succeeds, even an undone edit deserves an answer.
     applied = undefined;
@@ -201,6 +232,12 @@ export const follow = Effect.fn("Dev.follow")(function* (session: {
         notes.add(note);
         yield* say(note);
       }
+    if (damaged && !reset) {
+      yield* say(
+        "Not applied, because the database is incomplete. " + remedy(keys),
+      );
+      return yield* checkQueries(notes);
+    }
     if (!reset && before && same(before.statements, wanted.statements)) {
       applied = before;
       // An engine that only differs elsewhere can still break a query.
@@ -217,9 +254,8 @@ export const follow = Effect.fn("Dev.follow")(function* (session: {
       connected(server),
     );
     damaged = outcome.is === "damaged";
-    if (damaged) keys?.take();
     if (outcome.is === "damaged" || outcome.is === "risky")
-      yield* pause(outcome, !!keys);
+      yield* pause(outcome, keys);
     else {
       applied = wanted;
       yield* report(outcome, wanted);
@@ -243,9 +279,10 @@ export const follow = Effect.fn("Dev.follow")(function* (session: {
             explain(error).replace(/[.\s]*$/, ". Nothing was changed."),
           );
         damaged = true;
-        // Nobody could know about the failure when they asked for this.
-        keys?.take();
-        return say(error.message + " " + remedy(!!keys));
+        return Effect.andThen(
+          forget(keys),
+          Effect.suspend(() => say(error.message + " " + remedy(keys))),
+        );
       }),
     );
   }

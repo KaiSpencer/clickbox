@@ -241,10 +241,25 @@ test("r deletes local rows in a terminal, and only then", async () => {
   const paused = inTerminal(project);
   await paused.said("Type r and press Enter");
   await paused.said("Listening on");
-  paused.type("r\n");
-  await paused.said("Deleted all local rows");
+  // Neither of these is r and Enter.
+  paused.type("r\x04\x04");
+  await paused.said("r no longer works here");
+  await new Promise((resolve) => setTimeout(resolve, 1000));
+  expect(await (await connect(project))("EXISTS TABLE events")).toBe("1");
+  expect(await (await connect(project))(columns)).toBe("id");
   paused.type("\x03");
   expect(await paused.code).toBe(130);
+  const early = inTerminal(project);
+  await early.said("Starting ClickHouse");
+  // Too early to know that this needs a decision.
+  early.type("r\n");
+  await early.said("Listening on");
+  await new Promise((resolve) => setTimeout(resolve, 1000));
+  expect(await (await connect(project))(columns)).toBe("id");
+  early.type("r\n");
+  await early.said("Deleted all local rows");
+  early.type("\x03");
+  expect(await early.code).toBe(130);
 
   // The system would suspend a background job that reads the terminal.
   const job = inTerminal(

@@ -54,6 +54,7 @@ const session = Effect.fn(function* (
         keys.reset = false;
         return was;
       },
+      open: () => true,
     },
     usable: Effect.void,
   }).pipe(Effect.forkScoped);
@@ -77,7 +78,8 @@ it.live(
   "after a change without an answer nothing is written until a reset",
   () =>
     Effect.gen(function* () {
-      const { save, writes, keys, heard } = yield* session((drop) => {
+      const fs = yield* FileSystem.FileSystem;
+      const { root, save, writes, keys, heard } = yield* session((drop) => {
         // Typed while the change still runs, so before anyone knows.
         keys.reset = true;
         drop();
@@ -88,6 +90,21 @@ it.live(
       expect(writes).toEqual(changing);
       yield* save(table("id UInt64, a String, b String"));
       yield* heard("Not applied, because the database is incomplete.");
+      expect(writes).toEqual(changing);
+
+      // Queries can still be checked, because that needs no database.
+      yield* fs.makeDirectory(join(root, "queries"));
+      yield* fs.writeFileString(
+        join(root, "queries/names.sql"),
+        "SELECT b FROM events\n",
+      );
+      const cwd = process.cwd();
+      yield* Effect.acquireRelease(
+        Effect.sync(() => process.chdir(root)),
+        () => Effect.sync(() => process.chdir(cwd)),
+      );
+      yield* save(table("id UInt64, a String"));
+      yield* heard("queries/names.sql");
       expect(writes).toEqual(changing);
 
       keys.reset = true;

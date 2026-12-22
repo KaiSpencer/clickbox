@@ -24,6 +24,38 @@ const plain = (reason: string) =>
     .replace(/ Create a replacement and verify a backfill\.$/, "");
 
 /**
+ * Why a reset is needed. The planner also says what a migration would keep in
+ * the table of a view, which is wrong for a reset.
+ */
+function reasons(
+  {
+    risks,
+    changes,
+  }: {
+    risks: readonly string[];
+    changes: readonly { kind: string; target: string }[];
+  },
+  after: Snapshot,
+) {
+  const views = new Set(
+    changes
+      .filter(({ kind }) => /^(dropView|modifyQuery|modifyRefresh)$/.test(kind))
+      .map(({ target }) => target),
+  );
+  const dropped = changes.filter(({ kind }) => kind === "dropView");
+  return [
+    ...risks.filter((risk) => !views.has(risk.split(":")[0]!)),
+    ...dropped.map(
+      ({ target }) =>
+        target +
+        (after.some((t) => t.name === target)
+          ? ": the view cannot change in place."
+          : ": the view is no longer defined."),
+    ),
+  ];
+}
+
+/**
  * How a disposable database gets from one set of definitions to another without
  * losing or rewriting a row, or why it cannot. The definitions must be what one
  * server runs. Nothing here may reach a deployment.
@@ -56,7 +88,7 @@ export const inPlaceChanges = Effect.fn("Schema.inPlaceChanges")(
       result.rewrite ||
       result.changes.some((change) => change.dataImpact !== "none")
     )
-      return { safe: false as const, reasons: result.risks };
+      return { safe: false as const, reasons: reasons(result, to) };
     const created = result.changes.filter((change) => change.kind === "view");
     return {
       safe: true as const,
