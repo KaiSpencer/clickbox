@@ -55,8 +55,8 @@ const usage = `Usage: clickbox dev [--reset] [--reset-on-change] [-- command]
   Starts a local ClickHouse in Docker for this project, creates the objects in
   schema/, or in migrations/ if there is no schema/, and loads the rows in seed/.
   The command after -- runs with CLICKBOX_URL set to that database. Saved changes
-  that keep all rows are applied at once. For any other change it explains why and
-  waits. Ctrl+C stops the server and keeps its data.
+  that delete or rewrite no rows are applied at once. For any other change it
+  explains why and waits. Ctrl+C stops the server and keeps its data.
 
   --reset            Delete all local rows and create the database again
   --reset-on-change  Do that for every schema change that needs a new database

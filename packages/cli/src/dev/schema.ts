@@ -1,6 +1,6 @@
 import { AnalysisEngine, Database, type DatabaseError } from "@clickbox/core";
 import { withFile } from "@clickbox/core/data-file";
-import { editorTokens } from "@clickbox/core/lexer";
+import { classifyMigration, editorTokens } from "@clickbox/core/lexer";
 import { adaptLocal } from "@clickbox/migrations/adapt";
 import { fault } from "@clickbox/migrations/changes";
 import { inPlaceChanges, migrationChanges } from "@clickbox/migrations/desired";
@@ -227,6 +227,12 @@ export const same = (
 // The path of an INSERT from a migration whose rows are still here, although
 // schema/ has taken over. The definitions no longer show them.
 const earlier = "earlier/";
+const isInsert = (sql: string) =>
+  classifyMigration(sql).pipe(
+    Effect.map((step) => step.kind === "insert"),
+    // Everything in the history was classified before it ran.
+    Effect.orDie,
+  );
 const isEarlier = ({ path }: Statements[number]) => path.startsWith(earlier);
 
 /** A write failed, so the database matches no definitions. Never repeat it. */
@@ -454,7 +460,7 @@ const finishing = <A, E, R>(
     }),
   );
 
-/** Run statements that keep every row. */
+/** Run statements that neither delete nor rewrite rows. */
 const alter = Effect.fn("Dev.alter")(function* (
   progress: Progress,
   server: Server,
@@ -466,13 +472,10 @@ const alter = Effect.fn("Dev.alter")(function* (
   whole: Statements,
 ) {
   const db = yield* Database;
-  const kept = whole
-    .filter(
-      (s) =>
-        isEarlier(s) ||
-        (wanted.source !== "migrations" && /^INSERT\b/i.test(s.sql)),
-    )
-    .map((s) => (isEarlier(s) ? s : { ...s, path: earlier + s.path }));
+  const kept = whole.filter(isEarlier);
+  for (const { path, sql } of wanted.source === "migrations" ? [] : whole)
+    if (!isEarlier({ path, sql }) && (yield* isInsert(sql)))
+      kept.push({ path: earlier + path, sql });
   const next = [...wanted.statements, ...kept];
   const applied = entry(db, next, position + 2, "applied");
   yield* verify(server, false);
