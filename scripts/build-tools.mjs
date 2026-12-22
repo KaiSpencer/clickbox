@@ -44,6 +44,7 @@ const { metafile } = await build({
     server: "packages/mapper/src/server.ts",
     register: "packages/mapper/src/index.ts",
     plugin: "packages/mapper/src/plugin.ts",
+    probe: "packages/analyzer/src/probe.ts",
   },
   define: { __CLICKBOX_VERSION__: JSON.stringify(version) },
   plugins: [
@@ -133,6 +134,7 @@ visit(outdir + "/register.js", true);
 visit(outdir + "/plugin.js", true);
 visit(file);
 visit(outdir + "/server.js");
+visit(outdir + "/probe.js");
 for (const [path, output] of Object.entries(metafile.outputs)) {
   if (output.entryPoint === "packages/lsp/src/server.ts") visit(path);
 }

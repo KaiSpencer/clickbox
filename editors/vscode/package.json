@@ -1,7 +1,7 @@
 {
   "name": "clickbox-sql",
   "displayName": "Clickbox SQL",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "description": "ClickHouse SQL editing for Clickbox projects",
   "categories": [
@@ -49,6 +49,12 @@
           "default": true,
           "scope": "resource",
           "description": "Show TypeScript types beside projected SQL fields."
+        },
+        "clickbox.performanceHints": {
+          "type": "boolean",
+          "default": true,
+          "scope": "resource",
+          "description": "Note filters that don't use a table's sorting key."
         },
         "clickbox.executable": {
           "type": "string",
