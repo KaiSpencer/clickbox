@@ -205,6 +205,9 @@ it.effect.each<readonly [string, string]>([
     [
       ["Tuple(UInt8, UInt32) DEFAULT (256, id)", "UInt8"],
       ["Array(UInt8) DEFAULT [id, (256)]", "UInt8"],
+      ["Tuple(UInt8, UInt32) DEFAULT `tuple`(256, id)", "UInt8"],
+      ["Tuple(UInt8, UInt32) DEFAULT (256 AS a, id)", "UInt8"],
+      ["Tuple(Array(UInt8), UInt32) DEFAULT ([1, 256] AS a, id)", "UInt8"],
       ["Array(UInt8) DEFAULT [length('a, b]'), 256]", "UInt8"],
       ["Map(String, UInt8) DEFAULT map('a', 256, 'b', id)", "UInt8"],
       ["Map(String, UInt8) DEFAULT [('a', id), ('b', 256)]", "UInt8"],
@@ -223,6 +226,16 @@ it.effect.each<readonly [string, string]>([
   ],
   [
     table(", n Array(Tuple(UInt8, Float64)) DEFAULT [(id > 0, 1.5), (7, 2)]"),
+    "Cannot check that the DEFAULT for n fits UInt8. Write it as a plain literal, and quote names spelled like a column clause with backticks.",
+  ],
+  [
+    table(", n Tuple(UInt32, UInt8) DEFAULT (256 AS a, a)"),
+    "Cannot check that the DEFAULT for n fits UInt8. Write it as a plain literal, and quote names spelled like a column clause with backticks.",
+  ],
+  [
+    table(
+      ", p Tuple(Bool, Float64), n Array(Tuple(UInt8, Float64)) DEFAULT [p, (7, 2)]",
+    ),
     "Cannot check that the DEFAULT for n fits UInt8. Write it as a plain literal, and quote names spelled like a column clause with backticks.",
   ],
   [
@@ -351,7 +364,7 @@ it.effect.each<readonly [string, string]>([
 );
 
 const used =
-  "CREATE TABLE t (id UInt32, d Date, n UInt16 DEFAULT 1, s String, m UInt64 MATERIALIZED n + 1, a String ALIAS upper(s), e UInt8 EPHEMERAL, x UInt8 DEFAULT n, p Tuple(q UInt8), l String TTL d + INTERVAL 1 DAY, INDEX i p.q TYPE minmax, CONSTRAINT c CHECK d > '2020-01-01', PROJECTION j (SELECT s, count() GROUP BY s), g UInt16, f UInt16, CONSTRAINT h CHECK bitNot(g) < 65536, INDEX k f TYPE minmax) ENGINE=MergeTree ORDER BY id";
+  "CREATE TABLE t (id UInt32, d Date, n UInt16 DEFAULT 1, s String, m UInt64 MATERIALIZED n + 1, a String ALIAS upper(s), e UInt8 EPHEMERAL, x UInt8 DEFAULT n, p Tuple(q UInt8), l String TTL d + INTERVAL 1 DAY, INDEX i p.q TYPE minmax, CONSTRAINT c CHECK d > '2020-01-01', PROJECTION j (SELECT s, count() GROUP BY s), g UInt16, f UInt16, CONSTRAINT h CHECK bitNot(g) < 65536, INDEX k (f, id) TYPE minmax, w UInt16, INDEX v hex(w) TYPE minmax) ENGINE=MergeTree ORDER BY id";
 it.effect.each<readonly [readonly string[], string]>([
   [
     ["DROP COLUMN n"],
@@ -381,6 +394,7 @@ it.effect.each<readonly [readonly string[], string]>([
     "Column t.n is used by the DEFAULT expression of x.",
   ],
   [["MODIFY COLUMN g UInt32"], "Column t.g is used by CONSTRAINT h."],
+  [["MODIFY COLUMN w UInt32"], "Column t.w is used by INDEX v."],
   [
     ["MODIFY COLUMN m UInt64 DEFAULT 1"],
     "MODIFY COLUMN does not support MATERIALIZED columns, such as t.m.",

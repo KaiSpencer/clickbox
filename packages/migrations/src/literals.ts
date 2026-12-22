@@ -59,38 +59,14 @@ export function readLiteral(
     const list: Literal[] = [];
     let commas = 0;
     while (!take(end)) {
-      const start = at;
-      let item = read();
-      if (!item || (tokens[at]?.text !== "," && tokens[at]?.text !== end)) {
-        at = start;
-        item = other();
-      }
+      const item = read();
+      if (!item) return undefined;
       list.push(item);
       if (take(",")) commas++;
       else if (tokens[at]?.text !== end) return undefined;
     }
     return { list, commas };
   };
-  // Skips an item that is not a literal.
-  function other(): Literal {
-    const start = at;
-    let depth = 0;
-    for (; at < tokens.length; at++) {
-      const { text } = tokens[at]!;
-      if (!depth && /^[,)\]]$/.test(text)) break;
-      if (/^[([{]$/.test(text)) depth++;
-      if (/^[)\]}]$/.test(text)) depth--;
-    }
-    const plain = tokens.slice(start, at).every((token, i, all) => {
-      if (token.number || /^['$]/.test(token.text)) return true;
-      if (/^[+-]$/.test(token.text))
-        return i === 0 || /^[-+,([]$/.test(all[i - 1]!.text);
-      return /^([,()[\]]|array|tuple|map|negate|null|true|false|nan|inf|infinity)$/i.test(
-        token.text.replace(/^([`"])(.*)\1$/, "$2"),
-      );
-    });
-    return { kind: plain ? "unreadable" : "expression" };
-  }
   function read(): Literal | undefined {
     if (take("+")) return signed(1n);
     if (take("-")) return signed(-1n);
@@ -134,6 +110,52 @@ export function readLiteral(
   }
   const literal = read();
   return at === tokens.length ? literal : undefined;
+}
+
+// Reads an array, tuple or map in which some items are expressions, such as
+// (256, id). The parser's tree does not depend on how names and values are
+// written, but it rounds, so only whole numbers that it holds exactly count.
+function readTree(value: unknown, named: ReadonlySet<string>): Literal {
+  const { type, name, arguments: list, value: held } = node(value);
+  if (type === "Literal") return readHeld(held);
+  if (type === "Function") {
+    const word = text(name).toLowerCase();
+    if (word === "array" || word === "tuple" || word === "map")
+      return {
+        kind: word,
+        items: children(list).map((item) => readTree(item, named)),
+      };
+    if (word === "negate" && constant(value)) return { kind: "unreadable" };
+  }
+  // The second item of (256 AS a, a) is 256 too.
+  return {
+    kind:
+      type === "Identifier" && named.has(text(name))
+        ? "unreadable"
+        : "expression",
+  };
+}
+function readHeld(held: unknown): Literal {
+  const { field_type, value } = node(held);
+  const type = text(field_type);
+  if (Array.isArray(value) && /^(Array|Tuple|Map)$/.test(type))
+    return {
+      kind: type.toLowerCase() as "array" | "tuple" | "map",
+      items: value.map(readHeld),
+    };
+  if (type === "Null") return { kind: "null" };
+  if (type === "Bool") return { kind: "boolean" };
+  if (type === "String" && typeof value === "string")
+    return { kind: "text", value };
+  const number = Number(value);
+  return /^U?Int64$/.test(type) && Number.isSafeInteger(number)
+    ? { kind: "number", value: BigInt(number) }
+    : { kind: "unreadable" };
+}
+function aliasNames(value: unknown): readonly string[] {
+  if (!value || typeof value !== "object") return [];
+  const own = text(node(value).alias);
+  return [...(own ? [own] : []), ...Object.values(value).flatMap(aliasNames)];
 }
 
 // The other names of the integer types, from system.data_type_families.
@@ -284,7 +306,9 @@ function besideExpression(
       : undefined;
   const positions = new Map<Node, Literal[]>();
   for (const literal of literals)
-    for (const [target, item] of pairs(name, inner, literal) ?? [])
+    for (const [target, item] of literal.kind === "expression"
+      ? inner.map((target) => [target, literal] as const)
+      : (pairs(name, inner, literal) ?? []))
       positions.set(target, [...(positions.get(target) ?? []), item]);
   // A map can be written as an array of pairs.
   const pairwise = name === "map" && literals.some((l) => l.kind === "array");
@@ -320,11 +344,15 @@ export function defaultMisfit(
   const { data_type, default_expression } = node(column);
   if (!default_expression || !data_type) return undefined;
   const type = node(data_type);
-  const literal = tokens && readLiteral(tokens);
-  if (literal)
-    return misfit(type, literal) ?? besideExpression(type, [literal]);
   const found = firstInteger(type);
-  return found && (!tokens || constant(default_expression))
-    ? { type: found, certain: false }
-    : undefined;
+  if (!found) return undefined;
+  const exact = tokens && readLiteral(tokens);
+  if (exact) return misfit(type, exact);
+  if (!tokens || constant(default_expression))
+    return { type: found, certain: false };
+  const literal = readTree(
+    default_expression,
+    new Set(aliasNames(default_expression)),
+  );
+  return misfit(type, literal) ?? besideExpression(type, [literal]);
 }
