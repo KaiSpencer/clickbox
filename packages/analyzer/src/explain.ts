@@ -457,8 +457,6 @@ export const explain = Effect.fn("Analyzer.explain")(function* (
   );
   const tables: { name: string; engine: string; rows: number | null }[] = [];
   const names = new Map<string, string>();
-  // Existing tables that share a name with a WITH query, which hides them.
-  const hidden = new Set<string>();
   const seen = new Set<string>();
   const declarations = new Map<string, readonly string[]>();
   for (const { database, name, query } of found.tables) {
@@ -484,6 +482,11 @@ export const explain = Effect.fn("Analyzer.explain")(function* (
       );
       return yield* refuse("Unknown table " + label);
     }
+    // Which one is read can depend on enable_global_with_statement.
+    if (query)
+      return yield* refuse(
+        `The WITH query ${label} has the same name as a table. Rename it to explain this query.`,
+      );
     // A view or a remote table can hide a subquery that planning would run.
     if (!local.test(table.engine))
       return yield* refuse(
@@ -492,10 +495,7 @@ export const explain = Effect.fn("Analyzer.explain")(function* (
     yield* checkAliases(table.database, table.name, label);
     // `events` and `app.events` can be one table.
     const identity = JSON.stringify([table.database, table.name]);
-    if (seen.has(identity)) {
-      if (!query) hidden.delete(label);
-      continue;
-    }
+    if (seen.has(identity)) continue;
     seen.add(identity);
     const key = table.database + "." + table.name;
     if (names.has(key))
@@ -509,7 +509,6 @@ export const explain = Effect.fn("Analyzer.explain")(function* (
         `Cannot read the projections of ${label} from its definition`,
       );
     declarations.set(label, declared);
-    if (query) hidden.add(label);
     tables.push({
       name: label,
       engine: table.engine,
@@ -519,7 +518,6 @@ export const explain = Effect.fn("Analyzer.explain")(function* (
   // A plan names only the projection that it reads, in place of the table.
   const owners = new Map<string, string[]>();
   for (const [label, declared] of declarations) {
-    if (hidden.has(label)) continue;
     for (const name of declared) {
       if (names.has(name))
         return yield* refuse(
@@ -559,10 +557,7 @@ export const explain = Effect.fn("Analyzer.explain")(function* (
     );
   return {
     server,
-    tables: tables.filter(
-      (t) =>
-        !hidden.has(t.name) || measured.reads.some((r) => r.table === t.name),
-    ),
+    tables,
     reads: measured.reads,
   };
 });

@@ -76,7 +76,7 @@ export function text(
             : table.rows === 0
               ? "the table is empty"
               : reads.some((read) => read.table === null)
-                ? "the plan does not name it, but it can own a projection above"
+                ? "the plan does not name this table"
                 : "no granules in the plan, for example because ClickHouse already knows the count") +
           rows(table.rows || null),
       );

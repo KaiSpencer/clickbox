@@ -245,15 +245,7 @@ serverTests("clickbox explain", (it) => {
         yield* p.text(
           "SELECT id FROM a WHERE k = 3 UNION ALL SELECT count() FROM `other.t`",
         ),
-      ).toContain(
-        "a: the plan does not name it, but it can own a projection above",
-      );
-      // A table that a WITH query hides owns nothing.
-      expect(
-        yield* owners(
-          "WITH `other.t` AS (SELECT id FROM a WHERE k = 3) SELECT * FROM `other.t`",
-        ),
-      ).toEqual([["a"], [["a", "by_k"]]]);
+      ).toContain("a: the plan does not name this table");
       yield* p.command(
         `ALTER TABLE a ADD PROJECTION \`${p.database}.other.t\` (SELECT * ORDER BY k)`,
       );
@@ -282,10 +274,15 @@ serverTests("clickbox explain", (it) => {
         "SELECT id FROM a WHERE 0",
       ])
         expect(yield* p.text(sql)).toMatch(/^a: /);
-      // The WITH query hides the table of the same name.
+      // Which of the two is read depends on a server setting.
+      yield* p.refused(
+        "WITH t_Memory AS (SELECT id FROM a WHERE id = 1) SELECT * FROM t_Memory",
+        /The WITH query t_Memory has the same name as a table/,
+      );
+      // Here the name can only mean the table, so this common form works.
       expect(
         yield* owners(
-          "WITH t_Memory AS (SELECT id FROM a WHERE id = 1) SELECT * FROM t_Memory",
+          "WITH a AS (SELECT id FROM a WHERE id = 1) SELECT * FROM a",
         ),
       ).toEqual([["a"], [["a", null]]]);
     }).pipe(Effect.scoped),

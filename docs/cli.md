@@ -162,7 +162,8 @@ The indented lines are the indexes that apply, in the order that ClickHouse uses
 - `IN` followed by a table or another name
 - views and tables that read from elsewhere, such as `Distributed`, because they can hide such a subquery. Explain a query on the underlying table instead.
 - tables with an `ALIAS` column that contains such an `IN` or a user-defined function
-- recursive `WITH` queries, because their plan does not show what they read.
+- recursive `WITH` queries, because their plan does not show what they read
+- a `WITH` query with the same name as another table. Rename it.
 
 If a row policy on the server contains a subquery, ClickHouse still runs that.
 
@@ -187,7 +188,7 @@ With `--json`, a failure prints `error` with a [diagnostic code](#diagnostic-cod
 | `reads[].parts`, `reads[].granules` | Null when ClickHouse gives no index information, for example for a filter that is always false |
 | `reads[].indexes` | Every index step in order, with `type`, `name`, `condition`, `parts` and `granules`. The condition `true` means that the index does not apply. |
 
-A table without an entry in `reads` has no granules to count. It is empty, it is not a `MergeTree` table, or ClickHouse answers from metadata, as for `count()`.
+If `reads` has an entry without a `table`, it can belong to any table in the query with that projection. Otherwise, a table without an entry has no granules to count: it is empty, it is not a `MergeTree` table, or ClickHouse answers from metadata, as for `count()`.
 
 ## migrate
 
