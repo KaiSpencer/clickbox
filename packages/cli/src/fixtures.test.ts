@@ -73,7 +73,18 @@ it.effect("reads the table that an INSERT names", () =>
       ['INSERT INTO "dev".events SELECT 1', ["dev", "events"]],
       ["INSERT INTO events (FROM numbers(1) SELECT number)", ["events"]],
       ["INSERT INTO events$old SELECT 1", ["events$old"]],
+      ["INSERT INTO dev /* a */ . /* b */ events SELECT 1", ["dev", "events"]],
+      ["INSERT INTO events(a, b)VALUES(1, 2)", ["events"]],
+      ["INSERT INTO dev.{t:Identifier} VALUES (1)", undefined],
+      ["INSERT INTO {d:Identifier}.events VALUES (1)", undefined],
       ["WITH 1 AS n INSERT INTO events SELECT n", ["events"]],
+      // The parser gives no tree for this number.
+      ["INSERT INTO events SELECT 1e20", ["events"]],
+      ["WITH 1e20 AS n INSERT INTO events SELECT n", ["events"]],
+      [
+        "INSERT INTO TABLE `dev` . events (a, b) SELECT 1, 2",
+        ["dev", "events"],
+      ],
       ["INSERT INTO `ev\\x65nts` SELECT 1", ["events"]],
       ["INSERT INTO events SELECT '{}'::JSON(a Int8)", ["events"]],
       ["INSERT INTO dev.events FORMAT CSV\n1", ["dev", "events"]],
@@ -111,6 +122,7 @@ it.effect("looks for no header in the rows of an INSERT", () =>
       "INSERT INTO events SELECT v FROM `input`('v String') FORMAT CSV\nv",
       "INSERT INTO events SELECT v FROM input('v String') AS i FORMAT CSV\nv",
       "INSERT INTO events SELECT v FROM `i\\x6eput`('v String') FORMAT CSV\nv",
+      "INSERT INTO events SELECT 1e20, v FROM input('v String') FORMAT CSV\nv",
       // These rows are not SQL either.
       "SELECT v FROM input('v String') FORMAT `TSV`\n{size:UInt64}",
       "SELECT v FROM input('v String') FORMAT TSV\n{size:UInt64}",
@@ -123,6 +135,7 @@ it.effect("looks for no header in the rows of an INSERT", () =>
     // These can read files with headers.
     for (const source of [
       "INSERT INTO events SELECT v FROM file('a.csv') FORMAT CSV",
+      "INSERT INTO events SELECT v FROM file('a.csv') FORMAT CSV;\n",
       "INSERT INTO events WITH 1 AS a SELECT v FROM url('http://a', CSV)",
       "INSERT INTO events WITH input (v) AS (SELECT 1) SELECT v FROM input",
       "WITH a AS (SELECT * FROM file('a.csv')) SELECT * FROM a input (v)",
