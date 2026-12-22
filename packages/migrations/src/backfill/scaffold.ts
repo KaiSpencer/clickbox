@@ -325,83 +325,99 @@ const isLiteral = Schema.is(
   }),
 );
 
-// Functions that give the same result for the same arguments. Anything else,
-// such as rand, now or a dictionary lookup, may not. Neither does
-// assumeNotNull, which shows what a NULL hides.
-const steady =
-  /^(plus|minus|multiply|divide|intDiv|modulo|negate|equals|notEquals|less|greater|lessOrEquals|greaterOrEquals|and|or|not|if|multiIf|ifNull|coalesce|nullIf|CAST|array|tuple|concat|lower|upper|length|substring|trim|abs|floor|ceil|round|least|greatest|cityHash64|sipHash64|xxHash64|dateTrunc|date_trunc|to(U?Int(8|16|32|64|128|256)|String|Date(32)?|DateTime(64)?|Decimal(32|64|128|256)|YYYYMM(DD)?|Year|Quarter|Month|DayOfMonth|DayOfWeek|DayOfYear|ISOWeek|ISOYear|Week|YearWeek|UnixTimestamp|Hour|Minute|StartOf(Year|ISOYear|Quarter|Month|Week|Day|Hour|Minute|Interval)|Monday|Interval\w+))$/i;
+// The few expressions that Clickbox accepts in keys and computed columns. Their
+// result does not depend on settings, the time zone of the session or the
+// version of the server. Everything else is refused, because many functions do,
+// for example toString of a Bool, or toDateTime of a text without a year.
 type TypeOf = (column: string) => string | undefined;
-const isSteady = (node: unknown, typeOf: TypeOf): boolean =>
-  isLiteral(node) ||
-  (isDirected(node) && isSteady(undirected(node), typeOf)) ||
-  (isIdentifier(node)
-    ? typeOf(node.name) !== undefined
-    : isCall(node) &&
-      steady.test(node.name) &&
-      // The target type of a CAST can be an expression too.
-      (!/^CAST$/i.test(node.name) || isLiteral(node.arguments.children?.[1])) &&
-      (node.arguments.children ?? []).every((n) => isSteady(n, typeOf)));
-const makesText = /^(toString|concat|substring|lower|upper|trim)$/i;
-// Whether an expression holds text or dates. A text that starts with a full
-// date is only a date. A time zone or a unit, such as month, is neither.
-const names =
-  /^(UTC|GMT|[A-Z]\w+(\/[\w+-]+)+|(year|quarter|month|week|day|hour|minute|second)s?)$/i;
-const notText =
-  /^((Nullable|LowCardinality|Array)\()*(U?Int\d+|Bool|Decimal\d*|Date(32)?|DateTime(64)?)\b/i;
-const kinds = (node: unknown, typeOf: TypeOf): ("text" | "date")[] => {
-  const ofType = (type: string) => [
-    ...(/String|JSON|Dynamic|Variant/.test(type) ? ["text" as const] : []),
-    ...(/Date|Time/i.test(type) ? ["date" as const] : []),
-  ];
-  if (isDirected(node)) return kinds(undirected(node), typeOf);
-  if (isIdentifier(node)) return ofType(typeOf(node.name) ?? "");
-  if (isLiteral(node)) {
-    const { value } = node.value;
-    // An array or a tuple can hold text.
-    if (typeof value !== "string" || node.value.field_type !== "String")
-      return /^(U?Int|Float|Decimal|Bool|Null)/.test(
-        node.value.field_type ?? "",
-      )
-        ? []
-        : ["text"];
-    if (/^\d{4}-\d\d-\d\d/.test(value)) return ["date"];
-    return names.test(value) ? [] : ["text"];
+const integer = /^U?Int\d+$/;
+const partOfDate = /^to(YYYYMM|YYYYMMDD|Year|Quarter|Month)$/;
+const startOfDate =
+  /^to(Date|Monday|StartOfWeek|StartOfMonth|StartOfQuarter|StartOfYear)$/;
+const startOfTime = /^toStartOf(Day|Hour)$/;
+const arithmetic = /^(plus|minus|multiply|intDiv|modulo)$/;
+const hash = /^(cityHash64|sipHash64)$/;
+const hashable =
+  /^(U?Int\d+|String|FixedString\(\d+\)|UUID|Date|DateTime(\('[^']*'\))?)$/;
+const withoutNull = (type: string) =>
+  /^Nullable\((.*)\)$/s.exec(bare(type))?.[1] ?? bare(type);
+// The type of such an expression, or undefined for any other one. ClickHouse
+// computes the keys of a table in the time zone of the server. A column that it
+// computes in a query needs a time zone in its type.
+const steadyType = (
+  node: unknown,
+  typeOf: TypeOf,
+  inKey: boolean,
+): string | undefined => {
+  if (isIdentifier(node)) {
+    const type = typeOf(node.name);
+    return type && withoutNull(type);
   }
-  if (!isCall(node)) return [];
-  const args = node.arguments.children ?? [];
-  const [value, target] = args;
-  if (/^CAST$/i.test(node.name) && isLiteral(target))
-    // VARCHAR and others are more names for String.
-    return [
-      ...kinds(value, typeOf),
-      ...ofType(String(target.value.value)),
-      ...(notText.test(String(target.value.value)) ? [] : ["text" as const]),
-    ];
-  return [
-    ...(makesText.test(node.name) ? ["text" as const] : []),
-    ...(/date|time|^to(YYYY|Year|Quarter|Month|Day|ISO|Week|Hour|Minute|StartOf|Monday|Interval)/i.test(
-      node.name,
-    )
-      ? ["date" as const]
-      : []),
-    ...args.flatMap((n) => kinds(n, typeOf)),
-  ];
+  if (isLiteral(node))
+    return integer.test(node.value.field_type ?? "") ? "Int64" : undefined;
+  if (!isCall(node)) return undefined;
+  const types = (node.arguments.children ?? []).map((n) =>
+    steadyType(n, typeOf, inKey),
+  );
+  const [type] = types;
+  if (type === undefined || types.includes(undefined)) return undefined;
+  if (hash.test(node.name))
+    return types.every((t) => hashable.test(t!)) ? "UInt64" : undefined;
+  if (arithmetic.test(node.name))
+    return types.every((t) => integer.test(t!)) ? "Int64" : undefined;
+  const time = type.startsWith("DateTime('") || (inKey && type === "DateTime");
+  if (types.length !== 1 || !(time || type === "Date")) return undefined;
+  if (partOfDate.test(node.name)) return "UInt32";
+  if (startOfDate.test(node.name)) return "Date";
+  return time && startOfTime.test(node.name) ? type : undefined;
 };
-// Whether an expression always gives the same value for the same columns. Each
-// column that it may use has a type. ClickHouse can read a text without a year
-// as a date in the current year, so an expression may not hold both.
-const repeats = (node: unknown, typeOf: TypeOf, result = ""): boolean => {
-  const key = undirected(node);
-  // Each part of a sorting or partition key stands alone.
-  if (isCall(key) && key.name === "tuple" && !result)
-    return (key.arguments.children ?? []).every((n) => repeats(n, typeOf));
-  const found = kinds(key, typeOf);
+// Each part of a sorting or partition key.
+const partsOf = (key: unknown): unknown[] => {
+  const node = undirected(key);
+  return isCall(node) && node.name === "tuple"
+    ? (node.arguments.children ?? []).map(undirected)
+    : [node];
+};
+const steadyKey = (key: unknown, typeOf: TypeOf) =>
+  partsOf(key).every((n) => steadyType(n, typeOf, true) !== undefined);
+// A date or time of a key, with or without an interval.
+const steadyExpiry = (node: unknown, typeOf: TypeOf): boolean => {
+  if (isCall(node) && node.name === "plus") {
+    const [date, interval, ...more] = node.arguments.children ?? [];
+    const amount = isCall(interval) ? interval.arguments.children : undefined;
+    return (
+      !more.length &&
+      isCall(interval) &&
+      /^toInterval(Second|Minute|Hour|Day|Week|Month|Quarter|Year)$/.test(
+        interval.name,
+      ) &&
+      amount?.length === 1 &&
+      isLiteral(amount[0]) &&
+      steadyExpiry(date, typeOf)
+    );
+  }
+  return /^Date(Time(\('[^']*'\))?)?$/.test(
+    steadyType(node, typeOf, true) ?? "",
+  );
+};
+// The expression of a column that ClickHouse computes. Converting it to another
+// type can depend on settings, except between integers.
+const steadyColumn = (node: unknown, typeOf: TypeOf, result: string) => {
+  const target = withoutNull(result);
+  if (isLiteral(node)) {
+    const { field_type: kind = "", value } = node.value;
+    if (kind === "Null") return true;
+    if (kind === "Bool") return target === "Bool";
+    if (integer.test(kind)) return /^(U?Int\d+$|Decimal\()/.test(target);
+    // Only a full date has a year of its own.
+    return target === "Date"
+      ? /^\d{4}-\d\d-\d\d$/.test(String(value))
+      : kind === "String" && /^(String$|FixedString\(|Enum)/.test(target);
+  }
+  const type = steadyType(node, typeOf, false);
   return (
-    isSteady(key, typeOf) &&
-    !(
-      found.includes("text") &&
-      (found.includes("date") || /Date|Time/i.test(result))
-    )
+    type !== undefined &&
+    (type === target || (integer.test(type) && integer.test(target)))
   );
 };
 
@@ -506,7 +522,7 @@ export const checkStored = Effect.fn("Backfill.checkStored")(function* (
     if (column.default_specifier !== "ALIAS" && original.has(name)) return true;
     return (
       column.default_specifier !== "EPHEMERAL" &&
-      repeats(
+      steadyColumn(
         column.default_expression,
         (n) => (columns.has(n) && fixed(n) ? types.get(n) : undefined),
         types.get(name) ?? "unknown",
@@ -517,8 +533,8 @@ export const checkStored = Effect.fn("Backfill.checkStored")(function* (
     if (!fixed(column))
       return yield* refuse(
         columns.get(column)!.default_specifier === "ALIAS"
-          ? `${column} is an ALIAS column of ${source.name}. ClickHouse computes it on every read, and its expression may give another value each time.`
-          : `${column} was added to ${source.name} or redefined after the table was created. ClickHouse computes it on every read of older rows, and its ${columns.get(column)!.default_specifier} expression may give another value each time.`,
+          ? `${column} is an ALIAS column of ${source.name}. ClickHouse computes it on every read, and Clickbox cannot tell that its expression always gives the same value. Write the job yourself.`
+          : `${column} was added to ${source.name} or redefined after the table was created. ClickHouse computes it on every read of older rows, and its ${columns.get(column)!.default_specifier} expression is not one that Clickbox knows to give the same value each time. Write the job yourself.`,
       );
 });
 
@@ -626,11 +642,14 @@ export const checkDestination = Effect.fn("Backfill.checkDestination")(
     const key = (name: string) =>
       keys.some((k) => k.name === name) ? to.get(name) : undefined;
     const expiry = (ttl_table?.children ?? [])
-      .flatMap((t) => [t.ttl_expr, t.where_expr])
+      .map((t) => t.ttl_expr)
       .filter((e) => e !== undefined);
-    if (!expiry.every((e) => repeats(e, key)))
+    if (
+      ttl_table?.children.some((t) => t.where_expr !== undefined) ||
+      !expiry.every((e) => steadyExpiry(e, key))
+    )
       return yield* refuse(
-        `${destination.name} has a TTL that can treat rows of one group differently, so merging can change the totals. Use only the keys, dates and intervals in it.`,
+        `${destination.name} has a TTL that can treat rows of one group differently, so merging can change the totals. Use a key that is a date, with or without an interval, such as day + INTERVAL 1 YEAR. Otherwise write the job yourself.`,
       );
     const fixed = reads([sorting, partition_by]);
     // With this setting, a row expires only together with the rest of its part.
@@ -658,10 +677,12 @@ export const checkDestination = Effect.fn("Backfill.checkDestination")(
         );
     }
     if (
-      ![sorting, partition_by].every((e) => e === undefined || repeats(e, key))
+      ![sorting, partition_by].every(
+        (e) => e === undefined || steadyKey(e, key),
+      )
     )
       return yield* refuse(
-        `${destination.name} has an ORDER BY or PARTITION BY that may keep rows of one group apart. Use only the keys and common date functions in it.`,
+        `${destination.name} has an ORDER BY or PARTITION BY that may keep rows of one group apart. Use only the keys, toYYYYMM and similar functions of a date, and whole-number arithmetic such as id % 16. Otherwise write the job yourself.`,
       );
     // ClickHouse deletes a row of zeros on its own, unless a sum is Nullable.
     // Then it may keep the row, and nothing tells the two outcomes apart.
