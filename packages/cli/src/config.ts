@@ -22,8 +22,16 @@ const benchmarks = Schema.Struct({
   ),
 });
 export type Options = typeof benchmarks.Type;
+const dev = Schema.Struct({
+  version: Schema.optional(
+    Schema.String.check(
+      Schema.isPattern(/^\d{2}\.(?:[1-9]|1[0-2])(?:\.\d+\.\d+)?$/),
+    ),
+  ),
+});
 const valid = Schema.is(
   Schema.Struct({
+    dev: Schema.optional(dev),
     benchmarks: Schema.optional(benchmarks),
     migrations: Schema.optional(Schema.String.check(Schema.isMinLength(1))),
     journal: Schema.optional(
@@ -44,12 +52,12 @@ export const config = Effect.fn("CLI.config")(function* (
   if (
     !valid(data) ||
     Object.keys(data).some(
-      (key) => !["migrations", "journal", "benchmarks"].includes(key),
+      (key) => !["migrations", "journal", "benchmarks", "dev"].includes(key),
     )
   )
     return yield* Effect.fail(
       new Error(
-        "Expected valid benchmarks, migrations path and journal database.table in " +
+        "Expected valid benchmarks, dev version, migrations path and journal database.table in " +
           file,
       ),
     );

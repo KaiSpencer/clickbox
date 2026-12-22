@@ -243,6 +243,11 @@ export interface ClickBoxConfig {
       rowsRead?: `${number}%`;
     };
   };
+  /** The local server that `clickbox dev` runs. */
+  readonly dev?: {
+    /** A ClickHouse release such as "26.3", or an exact version. */
+    version?: string;
+  };
   readonly migrations?: string;
   readonly journal?: `${string}.${string}`;
 }
