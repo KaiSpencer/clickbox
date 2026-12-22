@@ -51,6 +51,40 @@ serverTests("TTL changes", (it) => {
     }),
   );
 
+  it.effect("generated changes never apply a TTL that they replace", () =>
+    Effect.gen(function* () {
+      const project = yield* emptyProject;
+      const schema = (column: string, ttl: string) =>
+        project.file(
+          "schema/events.sql",
+          `CREATE TABLE t (id UInt32, d Date, x UInt32 DEFAULT 7${column}) ENGINE = MergeTree ORDER BY id TTL ${ttl};`,
+        );
+      yield* schema("", "d + INTERVAL 1 YEAR");
+      yield* project.exec(["migrate", "generate", "initial"]);
+      yield* project.exec(["migrate", "apply"]);
+      // Keep a row that has expired, without racing the background merges.
+      yield* project.command("ALTER TABLE t REMOVE TTL");
+      yield* project.command(insert);
+      yield* project.command(
+        "ALTER TABLE t MODIFY TTL d + INTERVAL 1 YEAR SETTINGS materialize_ttl_after_modify = 0",
+      );
+      yield* schema(" TTL d + INTERVAL 50 YEAR", "d + INTERVAL 50 YEAR");
+      yield* project.exec([
+        "migrate",
+        "generate",
+        "ttl",
+        "--allow-destructive",
+      ]);
+      const plan = yield* project.exec(["migrate", "plan"]);
+      yield* project.exec(["migrate", "apply", "--confirm", plan.confirmation]);
+      expect(yield* project.rows(rows)).toEqual([
+        { id: 1, x: 1 },
+        { id: 2, x: 2 },
+      ]);
+      expect((yield* project.exec(["schema", "diff"])).changes).toEqual([]);
+    }),
+  );
+
   it.effect("a new table and a removal need no approval", () =>
     Effect.gen(function* () {
       const project = yield* emptyProject;

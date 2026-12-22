@@ -71,6 +71,8 @@ ALTER TABLE events MODIFY COLUMN payload REMOVE TTL;
 
 Setting a TTL is destructive. ClickHouse applies it to the stored rows at once: it deletes rows that have expired, or replaces expired values with the column's default. This happens even if the new TTL is longer than the old one, and it rewrites the table's parts, which can take a while on a large table. `migrate generate` needs `--allow-destructive`, and `migrate apply` needs [approval](migrations.md#confirm-destructive-changes) unless the same migration created the table. Removing a TTL needs neither, but rows and values that have expired stay deleted.
 
+Setting one TTL makes ClickHouse apply every TTL of the table. If you change several, remove the old ones first, or an old TTL can delete rows that its replacement would keep. `migrate generate` does this for you.
+
 Change the type and the TTL of a column in separate statements.
 
 ### View queries

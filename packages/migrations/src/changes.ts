@@ -77,9 +77,6 @@ const clauseName =
 const quoted = (name: string) =>
   identifier.test(name) && !clauseName.test(name) ? name : "`" + name + "`";
 
-const removal = (change: string) =>
-  change === "MODIFY " ? "REMOVE TTL" : change + "REMOVE TTL";
-
 export const changes = Effect.fn("Schema.changes")(function* (
   before: Snapshot,
   after: Snapshot,
@@ -214,9 +211,9 @@ export const changes = Effect.fn("Schema.changes")(function* (
       Effect.mapError(() => fault(name, "Cannot verify the new definition.")),
     );
     const formerUses = columnUses(ast);
-    // Statements that must come before or after the changes to columns.
+    // Statements that must come before the changes to columns.
     const early: string[] = [];
-    const late: string[] = [];
+    const dropped = new Set<string>();
     const firstEdit = edits.length;
     const renamed = new Map<string, string>();
     const keys = keyColumns(ast.storage);
@@ -323,17 +320,24 @@ export const changes = Effect.fn("Schema.changes")(function* (
               " or use --no-rename to drop and add.",
           );
         risks.push(name + "." + c + ": stored values will be lost.");
-        // A TTL that uses the column changes first.
-        const expires = formerUses.some(
-          (use) =>
-            (use.clause === tableTTL ||
-              (use.clause === "TTL" && use.owner !== c)) &&
-            [...use.columns].some((used) => names(used, c)),
-        );
-        (expires ? late : edits).push(
-          "ALTER TABLE " + name + " DROP COLUMN " + c + ";",
-        );
+        dropped.add(c);
       }
+    }
+    // A column goes after the columns that use it.
+    while (dropped.size) {
+      const c =
+        [...dropped].find(
+          (k) =>
+            !formerUses.some(
+              ({ owner, columns }) =>
+                owner &&
+                owner !== k &&
+                dropped.has(owner) &&
+                [...columns].some((used) => names(used, k)),
+            ),
+        ) ?? [...dropped][0]!;
+      dropped.delete(c);
+      edits.push("ALTER TABLE " + name + " DROP COLUMN " + c + ";");
     }
     const uses = columnUses(definition);
     // A new column can only use columns that are already there.
@@ -432,26 +436,39 @@ export const changes = Effect.fn("Schema.changes")(function* (
           ";",
       );
     }
+    // Changing one TTL makes ClickHouse apply every TTL of the table at once.
     const alter = "ALTER TABLE " + name + " ";
-    const expire = (
-      change: string,
-      was: { ast: unknown; clause: Clause | undefined },
-      wanted: { ast: unknown; clause: Clause | undefined },
-      object: string,
-      lost: string,
+    const ttls: {
+      // Before and after the changes to columns.
+      from: string;
+      to: string;
+      had: boolean;
+      wants: Clause | undefined;
+      uses: ReadonlySet<string>;
+    }[] = [];
+    const compare = (
+      change: Omit<(typeof ttls)[number], "had" | "uses">,
+      had: { ast: unknown; clause: Clause | undefined },
+      ast: unknown,
+      owner?: string,
     ) => {
       if (
-        comparable(was.ast, renamed) === comparable(wanted.ast) &&
-        was.clause?.numbers === wanted.clause?.numbers
+        comparable(had.ast, renamed) !== comparable(ast) ||
+        had.clause?.numbers !== change.wants?.numbers
       )
-        return;
-      if (wanted.clause) {
-        risks.push(object + lost);
-        edits.push(alter + change + "TTL " + wanted.clause.sql + ";");
-      } else {
-        warnings.push(object + ": nothing expires any more.");
-        early.push(alter + removal(change) + ";");
-      }
+        ttls.push({
+          ...change,
+          had: !!had.clause,
+          uses: new Set(
+            formerUses
+              .filter((use) =>
+                owner
+                  ? use.clause === "TTL" && use.owner === owner
+                  : use.clause === tableTTL,
+              )
+              .flatMap((use) => [...use.columns]),
+          ),
+        });
     };
     const formerNames = new Map([...renamed].map(([from, to]) => [to, from]));
     for (const column of declarations(definition)) {
@@ -459,26 +476,57 @@ export const changes = Effect.fn("Schema.changes")(function* (
       const from = formerNames.get(c) ?? c;
       const was = declarations(ast).find((old) => old.name === from);
       if (!was) continue;
-      if (!identifier.test(c) && !!(was.ttl ?? column.ttl))
-        if (comparable(was.ttl, renamed) !== comparable(column.ttl))
-          return yield* fault(name + "." + c, "Unsupported column identifier.");
-      expire(
-        "MODIFY COLUMN " + (column.ttl ? c : from) + " ",
+      const count = ttls.length;
+      compare(
+        {
+          from: "MODIFY COLUMN " + from + " ",
+          to: "MODIFY COLUMN " + c + " ",
+          wants: written.ttls.get(c),
+        },
         { ast: was.ttl, clause: former.ttls.get(from) },
-        { ast: column.ttl, clause: written.ttls.get(c) },
-        name + "." + c,
-        ": values that have expired will be replaced with the column's default.",
+        column.ttl,
+        from,
       );
+      if (ttls.length === count) continue;
+      if (!identifier.test(c) || !identifier.test(from))
+        return yield* fault(name + "." + c, "Unsupported column identifier.");
+      if (column.ttl)
+        risks.push(
+          name +
+            "." +
+            c +
+            ": values that have expired will be replaced with the column's default.",
+        );
+      else warnings.push(name + "." + c + ": nothing expires any more.");
     }
-    expire(
-      "MODIFY ",
+    const count = ttls.length;
+    compare(
+      { from: "", to: "MODIFY ", wants: written.ttl },
       { ast: storageOf(ast).ttl_table, clause: former.ttl },
-      { ast: storageOf(definition).ttl_table, clause: written.ttl },
-      name,
-      ": rows that have expired will be deleted.",
+      storageOf(definition).ttl_table,
     );
+    if (ttls.length > count)
+      if (written.ttl)
+        risks.push(name + ": rows that have expired will be deleted.");
+      else warnings.push(name + ": nothing expires any more.");
+    // So an old TTL must go before another one changes, or it could still
+    // delete what the new one keeps. It must also go before a change to a
+    // column that it uses.
+    const sets = ttls.filter((ttl) => ttl.wants);
+    const altered = previous.columns
+      .filter(([c, type]) => !renamed.has(c) && newCols.get(c) !== type)
+      .map(([c]) => c);
+    for (const ttl of ttls)
+      if (
+        ttl.had &&
+        (!ttl.wants ||
+          sets.length > 1 ||
+          altered.some((c) => [...ttl.uses].some((used) => names(used, c))))
+      )
+        early.unshift(alter + ttl.from + "REMOVE TTL;");
+    for (const ttl of sets)
+      edits.push(alter + ttl.to + "TTL " + ttl.wants!.sql + ";");
     edits.splice(firstEdit, 0, ...early);
-    edits.push(...late);
   }
   for (const t of after) {
     const previous = before.find((o) => o.name === t.name);

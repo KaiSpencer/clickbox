@@ -611,6 +611,10 @@ it.effect.each<readonly [readonly string[], string | undefined]>([
   [["MODIFY TTL d TO DISK 'cold'"], "Not supported: TTL TO DISK (cold)."],
   [["MODIFY TTL d + dictGet('a', 'b', n)"], "outside their database"],
   [["MODIFY COLUMN n TTL d + dictGet('a', 'b', n)"], "outside their database"],
+  [["MODIFY COLUMN n TTL e FIRST"], "Not supported: a new position (n)."],
+  [["MODIFY COLUMN n TTL e AFTER id"], "Not supported: a new position (n)."],
+  [["MODIFY COLUMN n TTL e COMMENT 'x'"], "Not supported: COMMENT (n)."],
+  [["MODIFY COLUMN n TTL e CODEC(ZSTD)"], "Not supported: CODEC (n)."],
 ])("follows the TTLs of a table in %j", ([alters, reason]) =>
   Effect.gen(function* () {
     const checked = validateReplay(

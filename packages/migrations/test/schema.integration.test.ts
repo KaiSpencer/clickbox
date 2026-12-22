@@ -390,10 +390,49 @@ it.live.each<
     ["d Date, x UInt8 TTL d", "TTL d + INTERVAL 1 YEAR"],
     ["e DateTime, x UInt8 TTL toDate(e)", "TTL e + INTERVAL 1 YEAR"],
     [
+      "REMOVE TTL",
+      "MODIFY COLUMN x REMOVE TTL",
+      "DROP COLUMN d",
       "ADD COLUMN e DateTime AFTER id",
       "MODIFY COLUMN x TTL toDate(e)",
       "MODIFY TTL e + toIntervalYear(1)",
-      "DROP COLUMN d",
+    ],
+  ],
+  // An old TTL must not run when the other one changes.
+  [
+    ["d Date, x UInt8", "TTL d"],
+    ["d Date, x UInt8 TTL d + INTERVAL 50 YEAR", "TTL d + INTERVAL 50 YEAR"],
+    [
+      "REMOVE TTL",
+      "MODIFY COLUMN x TTL d + toIntervalYear(50)",
+      "MODIFY TTL d + toIntervalYear(50)",
+    ],
+  ],
+  // Columns go after the columns that use them.
+  [
+    ["d Date, e Date TTL d", "TTL e"],
+    ["", ""],
+    ["REMOVE TTL", "DROP COLUMN e", "DROP COLUMN d"],
+  ],
+  [
+    ["d Date, x UInt32", "TTL d + toIntervalDay(x)"],
+    ["d Date, x UInt64", "TTL d"],
+    ["REMOVE TTL", "MODIFY COLUMN x UInt64", "MODIFY TTL d"],
+  ],
+  // A name can be spelled like a clause.
+  [
+    ["TTL UInt32, d Date, x UInt32 DEFAULT TTL + 1", ""],
+    ["TTL UInt32, d Date, x UInt32 DEFAULT TTL + 1 TTL d", ""],
+    ["MODIFY COLUMN x TTL d"],
+  ],
+  [
+    ["COMMENT Date, x UInt32", ""],
+    [
+      "COMMENT Date, x UInt32",
+      "TTL toDate(COMMENT) + INTERVAL 2 DAY DELETE WHERE COMMENT > '2020-01-01'",
+    ],
+    [
+      "MODIFY TTL toDate(COMMENT) + toIntervalDay(2) WHERE COMMENT > '2020-01-01'",
     ],
   ],
   [
@@ -429,6 +468,7 @@ it.live.each<
     yield* write(next);
     const result = generate(root, "ttl", {
       destructive: true,
+      rewrite: true,
       noRename: true,
       ...(rename && { rename: [rename] }),
     });
@@ -442,6 +482,20 @@ it.live.each<
       expected.map((change) => `ALTER TABLE events ${change};`),
     );
     expect((yield* generate(root, "noop", {})).path).toBeNull();
+  }).pipe(Effect.provide(platform)),
+);
+
+it.live("adds a TTL to a table whose key is spelled like a clause", () =>
+  Effect.gen(function* () {
+    const { fs, root, file } = yield* fixture;
+    const table =
+      "CREATE TABLE events (TTL UInt32, d Date) ENGINE=MergeTree ORDER BY TTL";
+    yield* fs.writeFileString(file, table);
+    yield* generate(root, "init", {});
+    yield* fs.writeFileString(file, table + " TTL d");
+    expect((yield* generate(root, "ttl", { destructive: true })).sql).toEqual([
+      "ALTER TABLE events MODIFY TTL d;",
+    ]);
   }).pipe(Effect.provide(platform)),
 );
 

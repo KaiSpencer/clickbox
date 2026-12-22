@@ -50,6 +50,17 @@ export function alterClauses(ast: unknown) {
     tableSyntax(found, command.ttl);
     const column = node(command.col_decl);
     if (!column.type) continue;
+    if (command.command_type === "MODIFY_COLUMN") {
+      // Only the TTL can change here. The rest would change without a word.
+      const name = text(column.name);
+      if (command.first || command.column) found.add("a new position", name);
+      for (const [key, value] of Object.entries(column))
+        if (value && !["type", "name", "ttl"].includes(key))
+          found.add(
+            columnClauses[key] ?? key.replaceAll("_", " ").toUpperCase(),
+            name,
+          );
+    }
     if (!column.data_type && command.command_type === "ADD_COLUMN")
       found.add("column without a type", text(column.name));
     // Before 26.8 ClickHouse ignores these instead of refusing them.
