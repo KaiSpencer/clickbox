@@ -256,3 +256,19 @@ export const externalSteps = Effect.fn("MigrationSource.external")(function* (
   }
   return result;
 });
+
+/** The steps of an adoption baseline, which can only define objects. */
+export const adoptionSteps = Effect.fn("Migrations.adoption")(function* (
+  steps: MigrationSteps,
+) {
+  const baseline = steps.filter((step) =>
+    /^\d{14}_adopt\/migration\.sql(?:#\d+)?$/.test(step.path),
+  );
+  for (const step of baseline)
+    if (step.kind !== "create" && step.kind !== "view")
+      return yield* new InvalidMigration({
+        path: step.path,
+        reason: "An adoption baseline must contain only object definitions.",
+      });
+  return baseline;
+});

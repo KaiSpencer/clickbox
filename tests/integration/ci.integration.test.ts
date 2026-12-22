@@ -139,6 +139,22 @@ CREATE MATERIALIZED VIEW daily TO totals AS SELECT day, count() AS n FROM events
     });
     const other = yield* altered.report(1, "--fail-on", "backfill");
     expect(kinds(other.reviews)).toContainEqual(["backfill", "daily"]);
+    // The same holds when the base branch has a migration to repair.
+    yield* altered.git("checkout", "-q", "main");
+    yield* altered.commit({ [second]: "ALTER TABLE (" });
+    yield* altered.git("checkout", "-q", "-b", "repair");
+    yield* altered.commit({
+      [second]: `ALTER TABLE daily MODIFY QUERY SELECT day, count() AS n FROM events WHERE size > 1 GROUP BY day;
+CREATE TABLE fresh (day Date, n UInt64) ENGINE = MergeTree ORDER BY day;
+CREATE MATERIALIZED VIEW empty TO totals AS SELECT day, n FROM fresh;`,
+    });
+    yield* altered.report(0, "--fail-on", "backfill");
+    yield* altered.commit({
+      [second]:
+        "CREATE MATERIALIZED VIEW more TO totals AS SELECT day, count() AS n FROM copies GROUP BY day;",
+    });
+    const repair = yield* altered.report(1, "--fail-on", "backfill");
+    expect(kinds(repair.reviews)).toEqual([["backfill", "more"]]);
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
@@ -853,6 +869,50 @@ it.live("reviews SQL that Clickbox can analyse and not deploy", () =>
     const plain = yield* repository();
     yield* plain.commit({ [second]: replicated.replace("events", "copies") });
     expect((yield* plain.report(1)).problems).toMatchObject([
+      { kind: "migration", message: "cannot be deployed by Clickbox." },
+    ]);
+    // Unless the base branch has it by now.
+    yield* plain.git("checkout", "-q", "main");
+    yield* plain.commit({ "README.md": "Other work" });
+    yield* plain.commit({ [second]: replicated.replace("events", "copies") });
+    yield* plain.git("checkout", "-q", "feature");
+    expect(yield* plain.report(0)).toMatchObject({
+      problems: [],
+      unchecked: [{ part: "Deployment", failed: false }],
+    });
+    // Two branches can both start a project. Only one ID can stay.
+    const both = yield* repository({ "README.md": "No tables yet" });
+    yield* both.git("checkout", "-q", "main");
+    yield* both.git("rm", "-q", "migrations/.clickbox.json");
+    yield* both.commit({});
+    yield* both.git("checkout", "-q", "-b", "start");
+    yield* both.commit({
+      [first]: events,
+      "migrations/.clickbox.json": projectId,
+    });
+    yield* both.git("checkout", "-q", "main");
+    yield* both.commit({
+      [first]: events,
+      "migrations/.clickbox.json": projectId.replaceAll("1111-", "2222-"),
+    });
+    yield* both.git("checkout", "-q", "start");
+    expect((yield* both.report(1)).problems).toMatchObject([
+      {
+        kind: "history",
+        subject: ".clickbox.json",
+        message: expect.stringContaining("not the one on the base branch"),
+      },
+    ]);
+    yield* both.git("checkout", "-q", "main", "--", "migrations");
+    yield* both.commit({});
+    expect((yield* both.report(0)).problems).toEqual([]);
+    // Deploying refuses other statements under the name of a baseline.
+    const adopted = yield* repository();
+    yield* adopted.commit({
+      "migrations/20260102000000_adopt/migration.sql":
+        "ALTER TABLE events ADD COLUMN x UInt32;",
+    });
+    expect((yield* adopted.report(1)).problems).toMatchObject([
       { kind: "migration", message: "cannot be deployed by Clickbox." },
     ]);
     // A project without an ID is not deployed by Clickbox either.
