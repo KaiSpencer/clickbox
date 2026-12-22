@@ -354,6 +354,37 @@ serverTests("EXCHANGE TABLES", (it) => {
       }),
   );
 
+  it.effect.each([
+    ["events", true],
+    ["events_new", true],
+    ["events", false],
+    ["events_new", false],
+  ] as const)(
+    "a plan does not approve a later %s, UUIDs in the journal %s",
+    ([name, recorded]) =>
+      Effect.gen(function* () {
+        const p = yield* project();
+        // Without them, as in an older journal, only the token can tell.
+        if (!recorded)
+          yield* p.command(
+            `ALTER TABLE ${p.journal} UPDATE table_ids = '' WHERE 1 SETTINGS mutations_sync = 1`,
+          );
+        yield* p.addMigration("swap", swap);
+        const { confirmation, token } = yield* p.exec(["migrate", "plan"]);
+        expect(token).toBe(confirmation);
+        yield* p.command(`CREATE TABLE other AS ${name}`);
+        yield* p.command(`EXCHANGE TABLES ${name} AND other`);
+        const seen = yield* proxy(p.url);
+        yield* p.at(seen.url)(
+          ["migrate", "apply", "--confirm", confirmation],
+          recorded
+            ? new RegExp(name + ": Managed schema drift")
+            : /require current approval/,
+        );
+        expect(seen.sent(EXCHANGE)).toEqual([]);
+      }),
+  );
+
   it.effect("refuses a table replaced after approval", () =>
     Effect.gen(function* () {
       const p = yield* project();
