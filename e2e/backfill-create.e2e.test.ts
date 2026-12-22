@@ -318,6 +318,10 @@ serverTests("Generated backfills", (it) => {
          CREATE MATERIALIZED VIEW replaced_mv TO replaced AS SELECT id, count() AS n FROM events GROUP BY id;
          CREATE TABLE short (id UInt32, n UInt8) ENGINE = MergeTree ORDER BY id;
          CREATE MATERIALIZED VIEW short_mv TO short AS SELECT id, count() AS n FROM events GROUP BY id;
+         CREATE TABLE expiring (id UInt32, n UInt64) ENGINE = SummingMergeTree ORDER BY id TTL toDateTime(id) + INTERVAL 1 DAY DELETE WHERE rowNumberInBlock() = 1;
+         CREATE MATERIALIZED VIEW expiring_mv TO expiring AS SELECT id, count() AS n FROM events GROUP BY id;
+         CREATE TABLE lasting (id UInt32, n UInt64) ENGINE = SummingMergeTree ORDER BY id TTL toDateTime(id) + INTERVAL 90 YEAR DELETE WHERE id > 5;
+         CREATE MATERIALIZED VIEW lasting_mv TO lasting AS SELECT id, count() AS n FROM events GROUP BY id;
          CREATE TABLE rolls (id UInt32, k UInt32 ALIAS rand() % 2, twice UInt32 ALIAS id * 2) ENGINE = MergeTree ORDER BY id;
          CREATE TABLE rolled (k UInt32, n UInt64) ENGINE = MergeTree ORDER BY k;
          CREATE MATERIALIZED VIEW rolled_mv TO rolled AS SELECT k, count() AS n FROM rolls GROUP BY k;
@@ -340,6 +344,7 @@ serverTests("Generated backfills", (it) => {
         ["reserved", /Cannot split batches by NULL/],
         ["replaced", /uses ReplacingMergeTree/],
         ["short", /n must have type UInt64/],
+        ["expiring", /TTL that can treat rows/],
         ["rolled", /k is an ALIAS column/],
         ["added", /late was added to rolls/],
       ] as const)
@@ -349,11 +354,12 @@ serverTests("Generated backfills", (it) => {
           ),
           reason,
         );
-      yield* exec(
-        "backfill create job --view doubled_mv --from 1 --to 9 --batch-size 4".split(
-          " ",
-        ),
-      );
+      for (const view of ["doubled", "lasting"])
+        yield* exec(
+          `backfill create ${view} --view ${view}_mv --from 1 --to 9 --batch-size 4`.split(
+            " ",
+          ),
+        );
     }),
   );
 

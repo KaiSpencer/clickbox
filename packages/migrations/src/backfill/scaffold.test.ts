@@ -162,6 +162,7 @@ describe("checkDestination", () => {
     "Memory",
     "SummingMergeTree ORDER BY (day, country)",
     "SummingMergeTree ORDER BY (day, country) TTL day + INTERVAL 1 YEAR",
+    "SummingMergeTree ORDER BY (day, country) TTL toDateTime(day) + toIntervalMonth(3) DELETE WHERE country != 'de'",
     "SummingMergeTree((n, total, extra)) PARTITION BY toYYYYMM(day) ORDER BY (country, day)",
   ])("accepts %s", (storage) =>
     check(
@@ -205,12 +206,27 @@ describe("checkDestination", () => {
     [
       columns,
       "SummingMergeTree ORDER BY (day, country) TTL day + INTERVAL 1 DAY DELETE WHERE total < 0",
-      /TTL that depends on total/,
+      /TTL that can treat rows/,
+    ],
+    [
+      columns,
+      "SummingMergeTree ORDER BY (day, country) TTL day + INTERVAL 1 DAY DELETE WHERE extra.null",
+      /TTL that can treat rows/,
+    ],
+    [
+      columns,
+      "SummingMergeTree ORDER BY (day, country) TTL day DELETE WHERE rowNumberInBlock() = 1",
+      /TTL that can treat rows/,
+    ],
+    [
+      columns,
+      "SummingMergeTree ORDER BY (day, country, extra.null)",
+      /does not merge extra. Remove it/,
     ],
     [
       columns,
       "SummingMergeTree ORDER BY (day, country) TTL day + INTERVAL 1 DAY GROUP BY day",
-      /TTL that uses GROUP BY/,
+      /TTL that can treat rows/,
     ],
   ] as const)("refuses %o in %s", ([types, storage, message]) =>
     Effect.gen(function* () {
@@ -346,7 +362,17 @@ describe("AggregatingMergeTree", () => {
     [
       columns,
       "AggregatingMergeTree ORDER BY day TTL day + INTERVAL 1 DAY DELETE WHERE n > 5",
-      /TTL that depends on n/,
+      /TTL that can treat rows/,
+    ],
+    [
+      columns,
+      "AggregatingMergeTree ORDER BY day TTL day + INTERVAL 1 DAY DELETE WHERE last.size > 1",
+      /TTL that can treat rows/,
+    ],
+    [
+      columns,
+      "AggregatingMergeTree ORDER BY (day, last.size)",
+      /does not merge last. Remove it/,
     ],
   ] as const)("refuses %o in %s", ([types, storage, message]) =>
     Effect.gen(function* () {
@@ -538,6 +564,16 @@ describe("checkSource", () => {
           CREATE TABLE other (a UInt8) ENGINE = Memory;
           ALTER TABLE other ADD COLUMN e UInt8;`),
       ).toEqual(["a", "b", "g"]);
+    }),
+  );
+  it.effect("drops the columns under a dropped name", () =>
+    Effect.gen(function* () {
+      expect(
+        yield* original(`
+          CREATE TABLE events (k UInt8, \`a.b\` UInt32) ENGINE = MergeTree ORDER BY k;
+          ALTER TABLE events DROP COLUMN a;
+          ALTER TABLE events ADD COLUMN IF NOT EXISTS \`a.b\` UInt32 DEFAULT rand();`),
+      ).toEqual(["k"]);
     }),
   );
   it.effect("ignores a CREATE that changes nothing", () =>
