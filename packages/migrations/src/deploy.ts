@@ -674,11 +674,10 @@ export const deploymentIdentity = Effect.fn("Migration.deploymentIdentity")(
   function* (
     project: string | undefined,
     expected: readonly { name: string }[],
-    // The migrations that describe the target. A table that a view replaces has
-    // another UUID after every refresh, so no approval can depend on it.
-    applied: MigrationSteps,
+    // The tables that views on the target replace. Each has another UUID after
+    // every refresh, so no approval can depend on it.
+    replaced: ReadonlySet<string>,
   ) {
-    const replaced = new Set(replacedBy(applied).values());
     const db = yield* Database;
     const identity = yield* targetIdentity(project);
     const objects = yield* db.rows(
@@ -741,7 +740,7 @@ const unmanagedViews = Effect.fn("Migration.unmanagedViews")(function* (
 });
 
 // Elsewhere another replica can still finish a refresh after DROP VIEW.
-const atomicOnly = Effect.fn("Migration.atomicOnly")(function* (
+export const atomicOnly = Effect.fn("Migration.atomicOnly")(function* (
   pending: MigrationSteps,
 ) {
   const step = pending.find((s) => s.kind === "view" && s.replaces);
@@ -900,7 +899,11 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
   // Each statement checks its table against the identity approved here.
   const identities = new Map<string, string>();
   if (!risky.length) return { token: undefined, identities, proposed };
-  const target = yield* deploymentIdentity(project, expected, applied);
+  const target = yield* deploymentIdentity(
+    project,
+    expected,
+    new Set(replacedBy(applied).values()),
+  );
   for (const row of target.objects)
     if (
       Schema.is(Schema.Struct({ name: Schema.String, uuid: Schema.String }))(

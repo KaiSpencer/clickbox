@@ -118,7 +118,6 @@ serverTests("Unmanaged views that replace a managed table", (it) => {
         ])
           yield* project.command(sql);
         const refused = /t: View \w+\.w replaces this table on every refresh/;
-        yield* project.exec(["migrate", "adopt"], refused);
         yield* project.exec(["migrate", "adopt", "--table", "t"], refused);
         yield* project.command("DROP VIEW w");
         const adopted = yield* project.exec(["migrate", "adopt"]);
@@ -472,23 +471,183 @@ serverTests("Managed views that replace their table", (it) => {
     }),
   );
 
-  it.effect("accept and restore refuse to change the view or its table", () =>
+  it.effect("accept records a changed table and a dropped view", () =>
     Effect.gen(function* () {
       const project = yield* managed;
       yield* project.addMigration("view", created());
       yield* project.confirm;
-      const refused = Effect.gen(function* () {
-        for (const action of ["accept", "restore"])
-          yield* project.exec(
-            ["schema", action, "--preserve-history", "--allow-destructive"],
-            /This command cannot change a view with REFRESH and without APPEND, or its table, yet/,
-          );
-      });
+      yield* project.refresh;
+      const accept = (...flags: string[]) =>
+        Effect.gen(function* () {
+          const command = ["schema", "accept", "--allow-destructive", ...flags];
+          const { confirmation, sql } = yield* project.exec(command);
+          yield* project.exec([...command, "--confirm", confirmation]);
+          expect((yield* project.exec(["schema", "diff"])).changes).toEqual([]);
+          return sql;
+        });
+
       yield* project.command("ALTER TABLE t ADD COLUMN n UInt8");
-      yield* refused;
-      yield* project.command("ALTER TABLE t DROP COLUMN n");
+      const changed = yield* accept();
+      expect(changed.slice(0, 2)).toEqual([
+        "DROP VIEW v;",
+        "ALTER TABLE t ADD COLUMN n UInt8;",
+      ]);
+      // Accepting changes nothing on the server.
+      yield* project.refresh;
+      expect((yield* project.exec(["schema", "diff"])).changes).toEqual([]);
+
+      yield* project.command(
+        "ALTER TABLE v MODIFY QUERY SELECT id, 3 AS n FROM s",
+      );
+      expect(yield* accept()).toEqual([
+        expect.stringMatching(/^ALTER TABLE v MODIFY QUERY/),
+      ]);
+
       yield* project.command("DROP VIEW v");
-      yield* refused;
+      const dropped = [
+        "schema",
+        "accept",
+        "--allow-destructive",
+        "--drop-view",
+        "v",
+      ];
+      const { confirmation } = yield* project.exec(dropped);
+      // Another table with the same definition needs another approval.
+      yield* project.command("CREATE TABLE copy AS t");
+      yield* project.command("EXCHANGE TABLES t AND copy");
+      yield* project.exec(
+        [...dropped, "--confirm", confirmation],
+        /Stale approval/,
+      );
+      expect(yield* accept("--drop-view", "v")).toEqual(["DROP VIEW v;"]);
+      // From here on the UUID identifies the table again.
+      yield* project.command("EXCHANGE TABLES t AND copy");
+      yield* project.exec(["schema", "diff"], /"change":"replaced"/);
+    }),
+  );
+
+  it.effect("accept records that a view now replaces its table", () =>
+    Effect.gen(function* () {
+      const project = yield* managed;
+      const append = created().replace("TO t", "APPEND TO t");
+      yield* project.addMigration("view", append);
+      yield* project.exec(["migrate", "apply"]);
+      yield* project.command("DROP VIEW v");
+      yield* project.command(created());
+      yield* project.refresh;
+      yield* project.exec(["schema", "diff"], /"change":"replaced"/);
+      yield* project.exec(
+        ["schema", "restore", "--preserve-history", "--allow-destructive"],
+        /View \w+\.v replaces this table on every refresh/,
+      );
+      const command = ["schema", "accept", "--allow-destructive"];
+      const { confirmation } = yield* project.exec(command);
+      // The approval stays valid after a refresh.
+      yield* project.refresh;
+      yield* project.exec([...command, "--confirm", confirmation]);
+      expect((yield* project.exec(["schema", "diff"])).changes).toEqual([]);
+      yield* project.refresh;
+      expect((yield* project.exec(["schema", "diff"])).changes).toEqual([]);
+    }),
+  );
+
+  it.effect("restore and push change the table around its view", () =>
+    Effect.gen(function* () {
+      const project = yield* managed;
+      yield* project.addMigration("view", created());
+      yield* project.confirm;
+      yield* project.refresh;
+      const run = (action: string) =>
+        Effect.gen(function* () {
+          const command = ["schema", action, "--allow-destructive"];
+          const { confirmation, sql } = yield* project.exec(command);
+          yield* project.exec([...command, "--confirm", confirmation]);
+          return sql;
+        });
+      const clean = Effect.gen(function* () {
+        expect((yield* project.exec(["schema", "diff"])).changes).toEqual([]);
+        yield* project.refresh;
+        expect((yield* project.exec(["schema", "diff"])).changes).toEqual([]);
+      });
+
+      yield* project.command("ALTER TABLE t ADD COLUMN n UInt8");
+      expect((yield* run("restore")).slice(0, 2)).toEqual([
+        "DROP VIEW v;",
+        "ALTER TABLE t DROP COLUMN n;",
+      ]);
+      yield* clean;
+
+      yield* project.command(
+        "ALTER TABLE v MODIFY QUERY SELECT id + 1 AS id FROM s",
+      );
+      expect((yield* run("restore"))[0]).toBe("DROP VIEW v;");
+      yield* clean;
+
+      yield* project.command("DROP VIEW v");
+      expect(yield* run("restore")).toEqual([
+        expect.stringMatching(/^CREATE MATERIALIZED VIEW v .* EMPTY AS/),
+      ]);
+      yield* clean;
+
+      yield* project.fs.remove(join(project.dir, "schema", "events.sql"));
+      yield* project.file(
+        "schema/all.sql",
+        [
+          tables[0]!,
+          tables[1]!.replace("(id UInt32", "(id UInt32, n UInt8"),
+          tables[2]!,
+          created("id, 5 AS n FROM s"),
+        ].join(";\n"),
+      );
+      expect((yield* run("push")).slice(0, 2)).toEqual([
+        "DROP VIEW v;",
+        "ALTER TABLE t ADD COLUMN n UInt8;",
+      ]);
+      yield* project.refresh;
+      expect(yield* project.rows("SELECT DISTINCT n FROM t")).toEqual([
+        { n: 5 },
+      ]);
+    }),
+  );
+
+  it.effect("adopts a view together with its table", () =>
+    Effect.gen(function* () {
+      const project = yield* managed;
+      yield* project.command(created());
+      yield* project.refresh;
+      for (const directory of ["migrations", "schema"])
+        yield* project.fs.remove(join(project.dir, directory), {
+          recursive: true,
+          force: true,
+        });
+      yield* project.exec(
+        ["migrate", "adopt", "--table", "s", "--table", "t"],
+        /t: View \w+\.v replaces this table on every refresh. Adopt that view too/,
+      );
+      yield* project.exec(
+        ["migrate", "adopt", "--table", "s", "--table", "v"],
+        /Include dependency --table t/,
+      );
+      const other = "CREATE MATERIALIZED VIEW w TO t AS SELECT id FROM other";
+      yield* project.command(other);
+      yield* project.exec(["migrate", "adopt"], /would delete the rows/);
+      yield* project.exec(
+        ["migrate", "adopt", "--table", "s", "--table", "t", "--table", "v"],
+        /would delete the rows that \w+\.w writes/,
+      );
+      yield* project.command("DROP VIEW w");
+      yield* project.exec(["migrate", "adopt"]);
+      // A refresh in between changes nothing that the baseline records.
+      yield* project.refresh;
+      yield* project.exec(["migrate", "adopt", "--apply"]);
+      yield* project.refresh;
+      expect((yield* project.exec(["schema", "diff"])).changes).toEqual([]);
+
+      yield* project.addMigration("remove", "DROP VIEW v");
+      yield* project.confirm;
+      yield* project.command("CREATE TABLE copy AS t");
+      yield* project.command("EXCHANGE TABLES t AND copy");
+      yield* project.exec(["schema", "diff"], /"change":"replaced"/);
     }),
   );
 

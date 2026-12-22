@@ -7,6 +7,7 @@ import { resolve } from "node:path";
 import {
   align,
   alignLive,
+  tableIds,
   definitions,
   desiredDirectory,
   differences,
@@ -19,14 +20,21 @@ import {
   expectedFrom,
   type Snapshot,
 } from "./schema.ts";
-import { keepSettings, readSettings, viewParts } from "./definition.ts";
+import {
+  keepSettings,
+  readSettings,
+  replacedBy,
+  replacedIn,
+  viewParts,
+} from "./definition.ts";
 import { declarations } from "./facts.ts";
 import { placement } from "./rejection.ts";
-import { replacingViews } from "./live-views.ts";
+import { checkReplacedTables, replacingViews } from "./live-views.ts";
 import { load, projectId, createMigration } from "./source.ts";
 import { MigrationJournal, targetIdentity } from "./journal.ts";
 import { plan } from "./plan.ts";
 import {
+  atomicOnly,
   liveDependencies,
   deploymentIdentity,
   rewriteState,
@@ -133,9 +141,14 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
     events,
     yield* expectedFrom(replay, steps),
   );
-  const { expected, replacements } = observed;
+  const { expected } = observed;
   let actual: Snapshot = observed.actual;
   const accept = action === "schema-accept";
+  const refreshed = new Set((yield* replacedIn(actual)).values());
+  // Accepting a view that replaces its table also accepts its refreshes.
+  const replacements = observed.replacements.filter(
+    (r) => !(accept && refreshed.has(r.name)),
+  );
   const push = action === "schema-push";
   if (!push && options.renameTable?.length)
     return yield* fault(
@@ -384,16 +397,24 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
       table,
       `View ${view} replaces this table on every refresh, which can undo this change. Review and drop that view first.`,
     );
-  if (!accept && verified.sql.length)
-    yield* liveDependencies(
-      yield* Effect.scoped(parseChanges(verified.sql)),
-      actual,
+  if (verified.sql.length) {
+    const parsed = yield* Effect.scoped(parseChanges(verified.sql));
+    yield* Effect.gen(function* () {
+      yield* atomicOnly(parsed);
+      yield* checkReplacedTables(parsed, actual);
+      if (!accept) yield* liveDependencies(parsed, actual);
+    }).pipe(
+      nameFaults(
+        "migration.sql",
+        parsed.map((s) => s.target),
+      ),
     );
+  }
   for (const reset of resets)
     result.risks.push(
       reset.target + ": resetting a table setting restores the server default.",
     );
-  const identity = yield* deploymentIdentity(id, actual, steps);
+  const identity = yield* deploymentIdentity(id, actual, refreshed);
   const token = hash([
     action,
     identity,
@@ -435,8 +456,23 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
         path,
         "History changed during reconciliation. Review the generated migration.",
       );
+    // Without its view, a table keeps the UUID that was approved here.
+    const still = new Set(replacedBy(latest).values());
+    const released = [...replacedBy(steps).values()].filter(
+      (table) => !still.has(table),
+    );
+    const ids = tableIds(
+      identity.objects
+        .filter(
+          Schema.is(
+            Schema.Struct({ name: Schema.String, uuid: Schema.String }),
+          ),
+        )
+        .filter((row) => released.includes(row.name)),
+    );
     yield* journal.prepare;
     yield* journal.append({
+      ...(ids !== "[]" && { table_ids: ids }),
       path: appended.length === 1 ? step.path : step.path.split("/")[0]!,
       phase: "accepted",
       digest: step.digest,

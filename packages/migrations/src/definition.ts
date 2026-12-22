@@ -516,6 +516,18 @@ export function replacedBy(steps: MigrationSteps) {
   }
   return tables;
 }
+// The same for the definitions in a snapshot.
+export const replacedIn = Effect.fn("Definition.replacedIn")(function* (
+  tables: readonly { name: string; engine: string; sql: string }[],
+) {
+  const found = new Map<string, string>();
+  for (const { name, engine, sql } of tables) {
+    const parts = engine === "MaterializedView" && (yield* viewParts(sql));
+    if (parts && parts.replaces)
+      found.set(name, parts.destination.replace(/^`(.*)`$/, "$1"));
+  }
+  return found;
+});
 // Puts another security clause, or none, in the place of the one there.
 export const withSecurity = Effect.fn("Definition.withSecurity")(function* (
   sql: string,
