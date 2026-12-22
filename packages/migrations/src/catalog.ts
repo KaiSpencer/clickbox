@@ -154,8 +154,7 @@ const declaredVersions = Effect.fn("Schema.declaredVersions")(function* (
   // Parsing every statement is only worth it if one can be skipped.
   const conditional = steps.some(
     (s) =>
-      s.kind === "addColumn" &&
-      /\bIF\s+NOT\s+EXISTS\b[^]*AggregateFunction/i.test(s.sql),
+      s.kind === "addColumn" && /\bEXISTS\b[^]*AggregateFunction/i.test(s.sql),
   );
   for (const step of effective(steps)) {
     if (conditional && (yield* addsNothing(step, columns))) continue;

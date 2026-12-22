@@ -120,11 +120,23 @@ export function columnDeclarations(
     if (!end && !(depth === 1 && t.text === ",")) continue;
     const [name, ...rest] = tokens.slice(start, i);
     start = i + 1;
-    if (name?.text.startsWith("`") && rest.length)
-      found.set(
-        name.text.slice(1, -1),
-        bytes.toString("utf8", rest[0]!.begin, rest.at(-1)!.end),
-      );
+    if (name?.text.startsWith("`") && rest.length) {
+      let declared = "";
+      let from = rest[0]!.begin;
+      for (const [j, { text, word, begin, end: to }] of rest.entries()) {
+        // Migrations need these names quoted, and ClickHouse does not quote
+        // them inside an expression.
+        const quote =
+          word &&
+          (/^async$/i.test(text) ||
+            (/^settings$/i.test(text) && rest[j + 1]?.text !== "("));
+        declared +=
+          bytes.toString("utf8", from, begin) +
+          (quote ? "`" + text + "`" : text);
+        from = to;
+      }
+      found.set(name.text.slice(1, -1), declared);
+    }
     if (end) break;
   }
   return found;

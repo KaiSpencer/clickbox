@@ -63,7 +63,7 @@ export type Options = {
 const identifier = /^[a-z_]\w*$/i;
 // Unquoted, these names would read as a clause of ADD COLUMN.
 const clauseName =
-  /^(AFTER|ALIAS|CODEC|COLLATE|COMMENT|CONSTRAINT|DEFAULT|EPHEMERAL|FIRST|IF|INDEX|MATERIALIZED|NOT|NULL|PRIMARY|PROJECTION|SETTINGS|STATISTICS|TTL)$/i;
+  /^(AFTER|ALIAS|ASYNC|CODEC|COLLATE|COMMENT|CONSTRAINT|DEFAULT|EPHEMERAL|FIRST|IF|INDEX|MATERIALIZED|NOT|NULL|PRIMARY|PROJECTION|SETTINGS|STATISTICS|TTL)$/i;
 const quoted = (name: string) =>
   identifier.test(name) && !clauseName.test(name) ? name : "`" + name + "`";
 

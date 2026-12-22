@@ -232,6 +232,14 @@ it.live.each<readonly [string, readonly string[]]>([
       "e UInt8 EPHEMERAL defaultValueOfTypeName('UInt8') * id",
     ],
   ],
+  [
+    "id UInt32, country String, a UInt8 DEFAULT `settings` + `async` SETTINGS (max_compress_block_size = 1048576), `settings` UInt8, `async` UInt8 COMMENT 'é settings'",
+    [
+      "`settings` UInt8",
+      "`async` UInt8 COMMENT 'é settings'",
+      "a UInt8 DEFAULT `settings` + `async` SETTINGS (max_compress_block_size = 1048576) AFTER country",
+    ],
+  ],
   // A name can be dotted, or spelled like a clause.
   [
     "id UInt32, `n.k` Array(String), `n.v` Array(UInt8), x UInt8, country String, settings String, `after` String, `first` String, ttl String",
