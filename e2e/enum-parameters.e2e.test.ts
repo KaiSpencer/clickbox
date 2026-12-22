@@ -1,5 +1,5 @@
 import { expect } from "@effect/vitest";
-import { Effect, Schema } from "effect";
+import { Cause, Effect, Schema } from "effect";
 import { AnalysisEngine, Database } from "@clickbox/core";
 import { analyze } from "@clickbox/analyzer";
 import { compileBindings } from "@clickbox/analyzer/query";
@@ -13,11 +13,15 @@ const setup = Effect.gen(function* () {
   yield* target.seed([
     `CREATE TABLE tickets (
       id UInt64, status Enum8('open' = 1, 'closed' = 2, 'it\\'s \\\\ 🪿' = 3),
-      label LowCardinality(String)
+      label LowCardinality(String),
+      wide Enum16('closed' = 1, 'open' = 1000, 'it\\'s \\\\ 🪿' = -5),
+      optional Nullable(Enum8('it\\'s \\\\ 🪿' = 1, 'closed' = 2, 'open' = 3)),
+      codes Array(Enum16('open' = 7, 'closed' = 8, 'it\\'s \\\\ 🪿' = 9)),
+      tags Array(LowCardinality(String))
     ) ENGINE = MergeTree ORDER BY (status, id) SETTINGS index_granularity = 8`,
     `INSERT INTO tickets SELECT number,
       multiIf(number < 100, 'open', number < 200, 'closed', 'it\\'s \\\\ 🪿') AS name,
-      name FROM numbers(300)`,
+      name, name, name, [name], [name] FROM numbers(300)`,
   ]);
   // The same steps as a .sql import: analyze, compile, then run.
   const load = Effect.fn(function* (sql: string) {
@@ -59,7 +63,7 @@ serverTests("Enum parameters", (it) => {
       expect(native).toEqual([{ s: "open" }]);
 
       const reversed = "{s:Enum('closed', 'open')}";
-      for (const column of ["status", "label"]) {
+      for (const column of ["status", "label", "wide", "optional"]) {
         expect(
           yield* total(`${column} = ${reversed}`, { s: "closed" }),
         ).toEqual([100n, "closed"]);
@@ -88,6 +92,68 @@ serverTests("Enum parameters", (it) => {
           { s: [quoted, 250n] },
         ),
       ).toEqual([1n, quoted]);
+    }),
+  );
+
+  it.effect("match nothing when the column lacks the name", () =>
+    Effect.gen(function* () {
+      const { total } = yield* setup;
+      const names = "Enum('gone', 'open')";
+      const count = Effect.fn(function* (
+        where: string,
+        values: Record<string, Value>,
+      ) {
+        return (yield* total(where, values))[0];
+      });
+      for (const column of ["status", "wide", "label", "optional"]) {
+        const gone = { s: "gone" };
+        expect(yield* count(`${column} = {s:${names}}`, gone)).toBe(0n);
+        expect(yield* count(`${column} != {s:${names}}`, gone)).toBe(300n);
+        const list = `{s:Array(${names})}`;
+        expect(yield* count(`${column} IN ${list}`, { s: [] })).toBe(0n);
+        expect(yield* count(`${column} NOT IN ${list}`, { s: [] })).toBe(300n);
+        const both = total(`${column} IN ${list}`, { s: ["gone", "open"] });
+        // ClickHouse converts an IN list strictly for a Nullable(Enum).
+        if (column === "optional") {
+          const exit = yield* Effect.exit(both);
+          expect(exit._tag === "Failure" && Cause.pretty(exit.cause)).toContain(
+            "Unknown element 'gone' for enum",
+          );
+        } else expect((yield* both)[0]).toBe(100n);
+      }
+      const list = `{s:Array(${names})}`;
+      for (const column of ["codes", "tags"]) {
+        const has = `has(${column}, {s:${names}})`;
+        expect(yield* count(has, { s: "open" })).toBe(100n);
+        expect(yield* count(has, { s: "gone" })).toBe(0n);
+        const any = `hasAny(${column}, ${list})`;
+        expect(yield* count(any, { s: ["gone", "open"] })).toBe(100n);
+        expect(yield* count(any, { s: [] })).toBe(0n);
+        const all = `hasAll(${column}, ${list})`;
+        expect(yield* count(all, { s: ["open"] })).toBe(100n);
+        expect(yield* count(all, { s: [] })).toBe(300n);
+      }
+    }),
+  );
+
+  it.effect("select a name as String", () =>
+    Effect.gen(function* () {
+      const { client, load } = yield* setup;
+      const loaded = yield* load(
+        "SELECT {s:Enum('closed', 'open')} AS s, {n:Nullable(Enum('open'))} AS n, {l:Array(Enum('open'))} AS l FROM tickets LIMIT 1",
+      );
+      expect(yield* Effect.promise(() => describe(client, loaded))).toEqual({
+        s: "String",
+        n: "Nullable(String)",
+        l: "Array(String)",
+      });
+      for (const row of [
+        { s: "open", n: null, l: [] },
+        { s: "closed", n: "open", l: ["open"] },
+      ])
+        expect(yield* Effect.promise(() => loaded.run(client, row))).toEqual([
+          row,
+        ]);
     }),
   );
 

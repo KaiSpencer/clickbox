@@ -42,6 +42,22 @@ test("an Enum parameter accepts only its names", () => {
     expect(() => definition(type), type).toThrow("Unsupported ClickHouse type");
 });
 
+test("an Enum name cannot look like a number, which ClickHouse would match by number", () => {
+  for (const name of ["1", "01", "+1", "-1", "300"])
+    expect(() => definition(`Array(Enum('a', '${name}'))`), name).toThrow(
+      `Enum name '${name}' could match a number`,
+    );
+  for (const name of ["", "-", "1.0", "1 ", "1a", "0x1", "--1"])
+    expect(definition(`Enum('${name}')`).accepts(name), name).toBe(true);
+});
+
+test("a command cannot bind an Enum, even when compiled", () => {
+  for (const type of ["Enum('a')", "Tuple(Nullable(Enum8('a' = 1)), UInt8)"])
+    expect(() => command({ compiled: "SELECT 1" }, { p: type })).toThrow(
+      "Parameter p cannot be an Enum in an INSERT",
+    );
+});
+
 test("a raw query cannot bind an Enum, which needs compiled SQL", async () => {
   const params = { status: "Enum('open', 'closed')" };
   expect(() => query("SELECT {status:Enum('open', 'closed')}", params)).toThrow(

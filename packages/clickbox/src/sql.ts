@@ -171,6 +171,14 @@ function enumeration(source: string) {
     if (!end) break;
   }
   if (new Set(names).size !== names.length) return;
+  // When an Enum column has no such name, ClickHouse reads '1' as the number.
+  const digits = names.find((name) => /^[+-]?\d+$/.test(name));
+  if (digits !== undefined)
+    throw new UnsupportedType(
+      "Enum name '" +
+        digits +
+        "' could match a number instead of a name. Use a String or integer parameter",
+    );
   return { names, sql: source.slice(0, open + 1) + entries.join(", ") + ")" };
 }
 
@@ -435,11 +443,10 @@ function parse(source: string, output = false): Definition {
             "(" +
             children
               .map((c) =>
-                c.kind === "Enum"
-                  ? "'" + c.sample.replace(/['\\]/g, "\\$&") + "'"
-                  : c.ts.startsWith("string")
-                    ? "'" + c.sample + "'"
-                    : c.sample,
+                // The type of an Enum, nullable or not, starts with a name.
+                /^(?:string|")/.test(c.ts)
+                  ? "'" + c.sample.replaceAll("'", "''") + "'"
+                  : c.sample,
               )
               .join(",") +
             ")",

@@ -7,6 +7,7 @@ import {
   wireType,
   type Fields,
 } from "clickbox/sql";
+import { checkEnums } from "./enums.ts";
 
 // Writes deliberately retain the strict single-row / bulk contracts.
 function node(value: unknown, type: string, ...keys: string[]) {
@@ -149,6 +150,8 @@ export function inspectQuery(
   if (kind(tree) !== "SelectWithUnionQuery")
     throw Error("Expected a SELECT query or typed INSERT");
   const dynamic = inspectRead(tree, params, disabled);
+  if (Object.values(params).some((type) => hasEnum(definition(type))))
+    checkEnums(tree);
   return {
     kind: "query" as const,
     ...(dynamic ? { dynamic: true } : {}),

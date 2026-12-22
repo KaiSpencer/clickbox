@@ -254,6 +254,61 @@ test("sends an Enum parameter as its name, because Enums compare by number", () 
   ).toThrow("Conflicting parameter");
 });
 
+// `P` is the parameter and `L` an array of them.
+const enums = (sql: string) =>
+  inspect(
+    sql
+      .replace(/\bP\b/g, "{p:Enum('b', 'a')}")
+      .replace(/\bL\b/g, "{l:Array(Enum('b', 'a'))}"),
+  );
+
+test.each([
+  "SELECT P AS p, L AS l, [P] AS list FROM events",
+  "SELECT id, P AS p FROM events UNION ALL SELECT id, P AS p FROM events",
+  "SELECT id FROM events WHERE name = P AND P != name AND name <=> P",
+  "SELECT id FROM events WHERE name IN (P, 'c') AND name NOT IN L AND (name, id) IN ((P, 1))",
+  "SELECT id FROM events WHERE has(names, P) AND hasAny(names, L) AND hasAll(names, [P])",
+  "SELECT id FROM events WHERE empty(L) OR length(L) > 1 OR P IS NULL OR P IS NOT NULL",
+  "SELECT CASE P WHEN 'a' THEN id ELSE 0 END AS x FROM events",
+  "SELECT id FROM events WHERE toString(P) < 'b' OR CAST(L AS Array(String)) < ['b'] OR P::LowCardinality(String) < 'b'",
+  "WITH P AS sort SELECT id, sort FROM events ORDER BY if(sort = 'a', id, 0), sort",
+  "WITH recent AS (SELECT id FROM events WHERE name = P) SELECT id FROM recent",
+  "SELECT P AS p, count() AS n FROM events GROUP BY p, P",
+])("accepts an Enum parameter where only its name matters: %s", (sql) => {
+  expect(() => enums(sql)).not.toThrow();
+});
+
+test.each([
+  "SELECT id FROM events WHERE name < P",
+  "SELECT id FROM events WHERE name BETWEEN P AND 'c'",
+  "SELECT CAST(P AS Int8) AS n FROM events",
+  "SELECT P::Int8 AS n FROM events",
+  "SELECT toInt8(P) AS n FROM events",
+  "SELECT CAST(L AS Array(Int8)) AS n FROM events",
+  "SELECT arraySort(L) AS l FROM events",
+  "SELECT id FROM events ORDER BY if(id = 1, P, 'a')",
+  "SELECT id FROM events ORDER BY coalesce(P, name)",
+  "SELECT max(P) AS m FROM events",
+  "SELECT CASE id WHEN 1 THEN P ELSE 'c' END AS x FROM events",
+  "SELECT CASE id WHEN 1 THEN 'c' ELSE P END AS x FROM events",
+  "SELECT id FROM events WHERE has(L, name)",
+  "SELECT id FROM events WHERE has([P, 'c'], name)",
+  "SELECT CASE name WHEN P THEN 1 ELSE 0 END AS x FROM events",
+  "SELECT id FROM events WHERE has(arrayMap(x -> P, ids), name)",
+  "SELECT id FROM events WHERE (P, 1) < (name, id)",
+  "WITH P AS sort SELECT CAST(sort AS Int8) AS n FROM events",
+  "WITH [P, 'c'] AS names SELECT id FROM events WHERE has(names, name)",
+  "SELECT (P, 1) AS pair, tupleElement(pair, 1) < 'b' AS x FROM events",
+  "WITH P AS a, a AS b SELECT CAST(b AS Int8) AS n FROM events",
+  "SELECT P AS p, p < 'a' AS x FROM events",
+  "SELECT max(p) AS m FROM (SELECT P AS p FROM events)",
+  "WITH q AS (SELECT P AS p FROM events) SELECT max(p) AS m FROM q",
+  "SELECT (SELECT P) AS x FROM events",
+  "SELECT id FROM events WHERE id IN (SELECT P)",
+])("refuses an Enum parameter that would change meaning as text: %s", (sql) => {
+  expect(() => enums(sql)).toThrow(/^Enum parameter [pl] can only be /);
+});
+
 it.effect("refuses writes to an Enum column", () =>
   Effect.gen(function* () {
     for (const type of ["Enum8('a' = 1)", "Array(Enum16('a' = 1))"])

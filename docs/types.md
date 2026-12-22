@@ -1,6 +1,6 @@
 # ClickHouse types
 
-Every ClickHouse type maps to one TypeScript type, whether you use the Promise or the Effect client. The SQL type controls how [typed SQL imports](imports.md) validate inputs, bind native parameters and decode binary results. The same parameter types work in [single-row inserts](inserts.md#insert-one-row) with matching column types.
+Every ClickHouse type maps to one TypeScript type, whether you use the Promise or the Effect client. The SQL type controls how [typed SQL imports](imports.md) validate inputs, bind native parameters and decode binary results. The same parameter types, except `Enum`, work in [single-row inserts](inserts.md#insert-one-row) with matching column types.
 
 ```sql
 SELECT id, balance, tags, received_at
@@ -53,12 +53,28 @@ WHERE workspace_id = {workspaceId:UInt64}
   AND action = {action:Enum('signup', 'purchase')}
 ```
 
-`action` has the type `"signup" | "purchase"`, and any other value fails with `InvalidParameter` before a request is sent. The column can be an `Enum`, a `String` or a `LowCardinality(String)`. `Nullable(Enum(…))` and `Array(Enum(…))` work too.
-
-SQL imports pass the value on as text, so it always matches by name. For example, `{action:Enum('signup', 'purchase')}` becomes `CAST({action:Enum('signup', 'purchase')} AS String)`.
-
 > [!WARNING]
 > Other clients compare an `Enum` parameter with an `Enum` column by number, not by name. If you also run the file elsewhere, give each name the number it has in the column, as in `Enum8('open' = 1, 'closed' = 2)`. Otherwise the query can return the wrong rows without an error.
+
+`action` has the type `"signup" | "purchase"`, and any other value fails with `InvalidParameter` before a request is sent. The column can be an `Enum`, a `String` or a `LowCardinality(String)`. `Nullable(Enum(…))` and `Array(Enum(…))` work too.
+
+SQL imports pass the value on as text, so it always matches by name. For example, `{action:Enum('signup', 'purchase')}` becomes `CAST({action:Enum('signup', 'purchase')} AS String)`. The numbers in the declaration have no effect, and a selected parameter is a `String` in the row.
+
+If you list a name that the column doesn't have, `=` and `IN` find no rows for it, and `!=` and `NOT IN` don't exclude any. Sometimes ClickHouse fails with `Unknown element` instead, for example for `IN` on a `Nullable(Enum)` column.
+
+Some SQL would mean something else for text than for an `Enum`. For example, `<` compares an `Enum` by number, and `CAST(… AS Int8)` returns the number. Clickbox reports an error for these, so you can use an `Enum` parameter only in:
+
+- `=`, `!=`, `IN` and `NOT IN`
+- `has(column, {parameter})`, `hasAny()` and `hasAll()` for an array column
+- `IS NULL`, `IS NOT NULL`, `empty()`, `notEmpty()` and `length()`
+- `CASE {parameter} WHEN 'name' THEN …`
+- the columns of the outer `SELECT`
+
+To match a column against an array parameter, use `column IN {parameter}`. Clickbox refuses `has({parameter}, column)` and `CASE column WHEN {parameter}`, because ClickHouse can miss matching rows in an `Enum` column.
+
+For anything else, convert it to text first with `toString({action:Enum('signup', 'purchase')})`. For an array, use `CAST({actions:Array(Enum('signup', 'purchase'))} AS Array(String))`.
+
+A name can't be a whole number, such as `'1'`, because ClickHouse can match it with a number in the column's `Enum`. Use a `String` or integer parameter for those.
 
 `INSERT` statements don't support `Enum` parameters or columns yet.
 
