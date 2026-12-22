@@ -11,6 +11,7 @@ import {
 import { inside, mapperProject, sourceError } from "@clickbox/analyzer/project";
 
 export class InputError extends Error {}
+export class NoQueries extends InputError {}
 export const display = (root: string, file: string) =>
   relative(root, file).split(sep).join("/") || ".";
 
@@ -112,7 +113,7 @@ export function discover(
     }
   }
   if (!files.size)
-    throw new InputError(
+    throw new NoQueries(
       "No SQL files selected. Check the project or specify SQL paths.",
     );
   return [...files].sort();

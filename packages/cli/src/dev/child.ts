@@ -45,6 +45,17 @@ const processes = (): Process[] | undefined =>
       group: Number(group),
     }));
 
+/**
+ * Whether we may read the terminal. The system suspends a background job that
+ * tries, such as `clickbox dev &`.
+ */
+export function readsTerminal() {
+  if (!process.stdin.isTTY) return false;
+  const line = ps("-o", "pgid=,tpgid=", "-p", String(process.pid))?.[0];
+  const [group, foreground] = line?.trim().split(/\s+/) ?? [];
+  return group !== undefined && group === foreground;
+}
+
 /** The environment a process started with. macOS hides it for its own tools. */
 function environment(pid: number) {
   if (process.platform !== "linux")

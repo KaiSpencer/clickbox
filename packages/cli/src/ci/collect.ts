@@ -253,6 +253,22 @@ const insertParts = Effect.fn("CI.insertParts")(function* (sql: string) {
   };
 });
 
+// Whether an aggregate function has a parameter that is not a plain value, as
+// in quantile(1 / {to:UInt64})(size).
+function calculated(node: unknown): boolean {
+  if (!node || typeof node !== "object") return false;
+  if ("parameters" in node) {
+    const { parameters } = node as { parameters?: { children?: unknown[] } };
+    if (
+      parameters?.children?.some(
+        (p) => (p as { type?: unknown }).type !== "Literal",
+      )
+    )
+      return true;
+  }
+  return Object.values(node).some(calculated);
+}
+
 // Checks the SQL of a job on empty tables, without running its INSERT.
 const describeJob = Effect.fn("CI.describeJob")(function* (
   { destination, definition }: Job,
@@ -282,11 +298,13 @@ const describeJob = Effect.fn("CI.describeJob")(function* (
     const allowed = yield* Effect.result(
       Effect.try(() => inspectRead(parsed.success, {}, db.disabledFunctions)),
     );
-    if (allowed._tag === "Success") return { file, query };
+    if (allowed._tag === "Success")
+      return { file, query, tree: parsed.success };
     unknown.push(file);
     return undefined;
   });
-  const describe = ({ file, query }: { file: string; query: string }) =>
+  type Guarded = { file: string; query: string; tree: unknown };
+  const describe = ({ file, query, tree }: Guarded) =>
     db
       .rows(
         "DESCRIBE TABLE (\n" + query + "\n)",
@@ -297,7 +315,12 @@ const describeJob = Effect.fn("CI.describeJob")(function* (
       .pipe(
         Effect.flatMap(described),
         Effect.catch((error) => {
-          if ("reason" in error && error.reason)
+          if (
+            "reason" in error &&
+            error.reason &&
+            // These bounds are not those of the job.
+            !(error.reason === "PARAMETER_OUT_OF_BOUND" && calculated(tree))
+          )
             return invalid(file + " is not valid: " + error.reason);
           unknown.push(file);
           return Effect.succeed(undefined);
@@ -498,6 +521,26 @@ function withRows(
         { before, arrived, copied, connected, job: job?.name },
       ];
     }),
+  );
+}
+
+// The incremental views that read a table at the end of these statements.
+function readers(
+  table: string,
+  steps: MigrationSteps,
+  views: ReadonlyMap<string, ViewEdges>,
+) {
+  const active = new Map<string, string>();
+  for (const step of steps) {
+    const view = views.get(step.path);
+    if (view && !view.refresh) active.set(step.target, view.source);
+    if (step.kind === "dropView") active.delete(step.target);
+    if (step.kind === "renameTable")
+      for (const [name, source] of active)
+        if (source === step.target) active.set(name, step.to);
+  }
+  return [...active].flatMap(([name, source]) =>
+    source === table ? [name] : [],
   );
 }
 
@@ -1300,8 +1343,14 @@ export const collect = Effect.fn("CI.collect")(function* (
       const start = pending[0];
       const tables = [job.source, job.destination];
       const deployed = steps.filter((s) => !pending.includes(s));
+      // It cannot start before the migration that it requires.
+      const possible = written?.slice(
+        deployed.findLastIndex((s) => migration(s) === job.requires) + 1,
+        deployed.length + 1,
+      );
       if (
         !older.has(job.name) ||
+        possible?.every((rows) => rows.has(job.destination)) ||
         (job.requires &&
           !deployed.some((s) => migration(s) === job.requires)) ||
         steps
@@ -1417,10 +1466,12 @@ export const collect = Effect.fn("CI.collect")(function* (
           isDeepStrictEqual(theirs.success, mine.success))
       )
         continue;
+      let failing = step;
       const works = Effect.fn("CI.passed")(function* (
         directory: string,
         beside: string,
       ) {
+        failing = step;
         const job = jobOf(name, yield* checkJob(directory, name, steps));
         yield* checkSchema(job, false, step, step, beside);
         const by = seededBy(job);
@@ -1429,6 +1480,7 @@ export const collect = Effect.fn("CI.collect")(function* (
         let last = step;
         for (const next of steps) {
           if (next.requires !== name || pending.includes(next)) continue;
+          failing = next;
           if (changed(job, last, next))
             yield* checkSchema(job, true, next, step, beside);
           last = next;
@@ -1441,6 +1493,7 @@ export const collect = Effect.fn("CI.collect")(function* (
       if (before._tag === "Failure") continue;
       const after = yield* Effect.result(works(reviewed, reviewed));
       if (after._tag === "Success") continue;
+      const subject = migration(failing);
       // Removing the definition of an external table does not remove the table.
       const still = report.unchecked.length;
       if ((yield* Effect.result(works(reviewed, old)))._tag === "Success")
@@ -1448,7 +1501,7 @@ export const collect = Effect.fn("CI.collect")(function* (
       report.unchecked.length = still;
       report.problems.push({
         kind: "migration",
-        subject: migration(step),
+        subject,
         message:
           "waited for the backfill job " +
           name +
@@ -1487,6 +1540,10 @@ export const collect = Effect.fn("CI.collect")(function* (
             ),
           )
         : undefined;
+    // Jobs that this branch needs to run.
+    const needed = new Set(
+      jobs.filter((j) => !older.has(j.name) || firstWait(j.name)),
+    );
     for (const step of views ? pending : []) {
       const change = classify(step, views);
       const { warnings, backfill } = review(step, views!);
@@ -1537,6 +1594,7 @@ export const collect = Effect.fn("CI.collect")(function* (
           for (const { name } of candidates) explain(name);
           continue;
         }
+        if (job) needed.add(job);
         const effect =
           "only processes new rows. Rows already in " +
           source +
@@ -1557,6 +1615,28 @@ export const collect = Effect.fn("CI.collect")(function* (
               },
         );
       }
+    }
+    for (const { name, destination, definition } of views ? needed : []) {
+      const { spec } = definition;
+      if (
+        finished.has(name) ||
+        unsure.has(name) ||
+        !("concurrency" in spec) ||
+        (spec.concurrency ?? 1) === 1
+      )
+        continue;
+      const by = readers(destination, steps.slice(0, gateOf(name)), views!);
+      if (by.length)
+        report.reviews.push({
+          kind: "deploy",
+          subject: "backfills/" + name,
+          message:
+            "copies batches in parallel, but the view " +
+            by[0] +
+            " reads " +
+            destination +
+            ". Run it with --concurrency 1.",
+        });
     }
   }
   return report;

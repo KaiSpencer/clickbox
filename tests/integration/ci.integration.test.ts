@@ -15,6 +15,7 @@ import {
   unknownRun,
   kinds,
 } from "./ci-fixture.ts";
+import { Database } from "../../packages/core/src/index.ts";
 import { capture } from "./process.ts";
 import { requestCounter } from "./request-counter.ts";
 
@@ -1023,6 +1024,10 @@ it.live("checks the SQL of a backfill on the schema it runs on", () =>
         "backfill.sql is not valid: UNKNOWN_IDENTIFIER",
       ],
       [
+        { "backfill.sql": insert.replace("count()", "quantile(2)(size)") },
+        "backfill.sql is not valid: PARAMETER_OUT_OF_BOUND",
+      ],
+      [
         { "verify.sql": "SELECT {from:UInt64} < {to:UInt64} AS passed" },
         "verify.sql does not return a column named ok",
       ],
@@ -1159,7 +1164,17 @@ it.live.each(["version 2", "unversioned"] as const)(
       });
       // The report must not depend on what a file contains.
       const type = `if(file('${join(root, "local.txt")}') = 'yes', 'UInt8', 'NoSuchType')`;
+      // The embedded engine does read it for a DESCRIBE.
+      const describe = Effect.gen(function* () {
+        const db = yield* Database;
+        return yield* db.rows(`DESCRIBE TABLE (SELECT CAST(1, ${type}))`);
+      }).pipe(Effect.provide(Database.chdb));
+      yield* write({ "local.txt": "yes" });
+      expect(yield* describe).toMatchObject([{ type: "UInt8" }]);
       yield* write({ "local.txt": "no" });
+      expect(yield* Effect.flip(describe)).toMatchObject({
+        reason: "UNKNOWN_TYPE",
+      });
       const cases = [
         [
           "verify.sql",
@@ -1170,6 +1185,11 @@ it.live.each(["version 2", "unversioned"] as const)(
           `SELECT (SELECT count() FROM ${remote}) > 0 AND ${bounds} AS ok`,
         ],
         ["verify.sql", `SELECT ${bounds} AS ok, CAST(1, ${type}) AS other`],
+        // This depends on the bounds, which are made up here.
+        [
+          "verify.sql",
+          "SELECT quantile(2 / ({to:UInt64} - {from:UInt64}))(size) >= 0 AS ok FROM events",
+        ],
         // Functions can also be passed by name.
         [
           "verify.sql",
@@ -1233,38 +1253,39 @@ it.live.each(["version 2", "unversioned"] as const)(
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
-it.live("fully checks the jobs that backfill create writes", () =>
-  Effect.gen(function* () {
-    const { fs, commit, report, project } = yield* repository({
-      [first]: `CREATE TABLE events (id UInt32, day Date, at DateTime('UTC')) ENGINE = MergeTree ORDER BY id;
+const numbers = ["--from", "0", "--to", "10", "--batch-size", "5"];
+const dates = ["--from", "2026-01-01", "--to", "2026-02-01"];
+const times = [
+  "--from",
+  "2026-01-01T00:00:00Z",
+  "--to",
+  "2026-01-02T00:00:00Z",
+];
+// The first is written without a version.
+it.live.each([
+  ["plain", "ids", ...numbers],
+  ["ranged", "ids", ...numbers, "--strategy", "range"],
+  ["dates", "days", ...dates, "--batch-size", "7"],
+  ["times", "times", ...times, "--batch-size", "1", "--unit", "hour"],
+] as const)(
+  "fully checks the jobs that backfill create writes: %s",
+  ([name, table, ...options]) =>
+    Effect.gen(function* () {
+      const { fs, commit, report, project } = yield* repository({
+        [first]: `CREATE TABLE events (id UInt32, day Date, at DateTime('UTC')) ENGINE = MergeTree ORDER BY id;
 CREATE TABLE ids (id UInt32, n UInt64) ENGINE = MergeTree ORDER BY id;
 CREATE TABLE days (day Date, n UInt64) ENGINE = MergeTree ORDER BY day;
 CREATE TABLE times (at DateTime('UTC'), n UInt64) ENGINE = MergeTree ORDER BY at;`,
-    });
-    const views = { ids: "id", days: "day", times: "at" };
-    yield* commit({
-      [second]: Object.entries(views)
-        .map(
-          ([table, key]) =>
-            `CREATE MATERIALIZED VIEW ${table}_mv TO ${table} AS SELECT ${key}, count() AS n FROM events GROUP BY ${key};`,
-        )
-        .join("\n"),
-    });
-    const dates = ["--from", "2026-01-01", "--to", "2026-02-01"];
-    const times = [
-      "--from",
-      "2026-01-01T00:00:00Z",
-      "--to",
-      "2026-01-02T00:00:00Z",
-    ];
-    const numbers = ["--from", "0", "--to", "10", "--batch-size", "5"];
-    // The first is written without a version.
-    for (const [name, table, ...options] of [
-      ["plain", "ids", ...numbers],
-      ["ranged", "ids", ...numbers, "--strategy", "range"],
-      ["dates", "days", ...dates, "--batch-size", "7"],
-      ["times", "times", ...times, "--batch-size", "1", "--unit", "hour"],
-    ] as const) {
+      });
+      const views = { ids: "id", days: "day", times: "at" };
+      yield* commit({
+        [second]: Object.entries(views)
+          .map(
+            ([table, key]) =>
+              `CREATE MATERIALIZED VIEW ${table}_mv TO ${table} AS SELECT ${key}, count() AS n FROM events GROUP BY ${key};`,
+          )
+          .join("\n"),
+      });
       const view = table + "_mv";
       const made = yield* capture(
         process.execPath,
@@ -1295,8 +1316,46 @@ CREATE TABLE times (at DateTime('UTC'), n UInt64) ENGINE = MergeTree ORDER BY at
         expect(kinds(bad.reviews)).toContainEqual(["backfill", view]);
         yield* commit({ [path]: sql });
       }
-      yield* fs.remove(join(project, directory), { recursive: true });
-    }
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.live("says when a parallel backfill has to run in sequence", () =>
+  Effect.gen(function* () {
+    const { project, commit, report } = yield* repository({
+      [first]:
+        events +
+        "\nCREATE TABLE ids (id UInt32, n UInt64) ENGINE = MergeTree ORDER BY id;" +
+        "\nCREATE TABLE sums (n UInt64) ENGINE = MergeTree ORDER BY n;",
+    });
+    const view =
+      "CREATE MATERIALIZED VIEW ids_mv TO ids AS SELECT id, count() AS n FROM events GROUP BY id;";
+    const reader =
+      "CREATE MATERIALIZED VIEW sums_mv TO sums AS SELECT n FROM ids;";
+    yield* commit({ [second]: view + "\n" + reader });
+    const made = yield* capture(
+      process.execPath,
+      [cli, "backfill", "create", "copy", "--view", "ids_mv"].concat(
+        ["--from", "0", "--to", "10", "--batch-size", "5"],
+        ["--concurrency", "2"],
+      ),
+      project,
+    );
+    expect(made.status, made.stdout + made.stderr).toBe(0);
+    yield* commit({});
+    const note = {
+      kind: "deploy",
+      subject: "backfills/copy",
+      message:
+        "copies batches in parallel, but the view sums_mv reads ids. Run it with --concurrency 1.",
+    };
+    const parallel = yield* report(0);
+    expect(parallel.problems).toEqual([]);
+    expect(parallel.reviews).toContainEqual(note);
+    // Without that view, it can.
+    yield* commit({ [second]: view });
+    const alone = yield* report(0);
+    expect(alone.problems).toEqual([]);
+    expect(alone.reviews).not.toContainEqual(note);
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
@@ -1510,7 +1569,7 @@ it.live("checks a changed job at every migration that waited for it", () =>
     yield* commit(verify("length(note)"));
     expect((yield* report(1)).problems).toMatchObject([
       {
-        subject: "20260102000000_second",
+        subject: "20260103000000_third",
         details: [expect.stringContaining("verify.sql is not valid")],
       },
     ]);
@@ -1859,6 +1918,18 @@ it.live("refuses a job for which an earlier run does not help", () =>
         { [spec]: history[spec]!.replace('"column":"id"', '"column":"size"') },
         { [second]: row },
         refused("20260102000000_second/migration.sql"),
+      ],
+      // So did the migration that it requires.
+      [
+        {
+          "migrations/20260101500000_seed/migration.sql": row,
+          [spec]: files[spec]!.replace(
+            '"column":"id"',
+            '"column":"size"',
+          ).replace("{", '{"requires":"20260101500000_seed",'),
+        },
+        {},
+        refused("20260101500000_seed/migration.sql"),
       ],
       // Its table was replaced.
       [
