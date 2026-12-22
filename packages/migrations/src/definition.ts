@@ -73,6 +73,9 @@ export function storageSettings(tokens: readonly EditorToken[]) {
   return entries.length ? { start, end: i, entries } : undefined;
 }
 
+// Reading a definition from ClickHouse replaces bytes that are not UTF-8, so
+// '\xFF' and '\xFE' look the same.
+export const losesBytes = (sql: string) => sql.includes("\uFFFD");
 export const settingNames = Effect.fn("Definition.settingNames")(function* (
   sql: string,
 ) {

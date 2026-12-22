@@ -37,7 +37,8 @@ import {
 } from "./backfill/planner.ts";
 import { reduceBatches, unfinished } from "./backfill/progress.ts";
 import { executeBatches, type Options } from "./backfill/executor.ts";
-import { intervals } from "./backfill/ranges.ts";
+import { checkViewAfterRun, compareDefinitions } from "./backfill/checked.ts";
+import { checkedDefinitions, intervals } from "./backfill/ranges.ts";
 export {
   loadDefinition,
   planDefinition,
@@ -53,8 +54,9 @@ const config = Schema.Struct({
   to: Schema.Int,
   batchSize: Schema.Int,
   requires: Schema.optional(Schema.String),
+  checked: Schema.optional(checkedDefinitions),
 });
-export type Backfill = typeof config.Type;
+export type Backfill = Omit<typeof config.Type, "checked">;
 const bound = (op: string, name: string) =>
   Schema.Struct({
     type: Schema.Literal("Function"),
@@ -139,16 +141,20 @@ export const readJob = Effect.fn("Backfill.read")(function* (
       Schema.Struct({ version: Schema.optional(Schema.Unknown) }),
     ),
   )(raw).pipe(Effect.mapError(() => fault(name, "Invalid backfill.json")));
-  if (envelope.version !== undefined)
-    return yield* loadDefinition(
+  // Without its definitions, a job keeps the revision it has without the field.
+  if (envelope.version !== undefined) {
+    const { checked, ...spec } = yield* decodeSpec(raw, name);
+    const definition = yield* loadDefinition(
       name,
-      yield* decodeSpec(raw, name),
+      spec,
       (yield* read("backfill.sql")).trim(),
       (yield* read("verify.sql")).trim(),
     );
-  const spec = yield* Schema.decodeUnknownEffect(Schema.fromJsonString(config))(
-    raw,
-  ).pipe(Effect.mapError(() => fault(name, "Invalid backfill.json")));
+    return { ...definition, checked };
+  }
+  const { checked, ...spec } = yield* Schema.decodeUnknownEffect(
+    Schema.fromJsonString(config),
+  )(raw).pipe(Effect.mapError(() => fault(name, "Invalid backfill.json")));
   const { from, to, batchSize, source, destination } = spec;
   if (
     source === destination ||
@@ -198,7 +204,14 @@ export const readJob = Effect.fn("Backfill.read")(function* (
       name,
       "Expected INSERT INTO destination SELECT ... FROM source WHERE key >= {from:UInt64} AND key < {to:UInt64} and a verification SELECT.",
     );
-  return { name, spec, sql, verify, revision: hash([spec, sql, verify]) };
+  return {
+    name,
+    spec,
+    sql,
+    verify,
+    checked,
+    revision: hash([spec, sql, verify]),
+  };
 });
 type Job = Extract<
   Effect.Success<ReturnType<typeof readJob>>,
@@ -708,6 +721,7 @@ const runAction = Effect.fn("Backfill.action")(function* (
       applied,
       migrationEvents,
       root,
+      checked: job.checked,
     });
   }
   if (options.concurrency !== undefined || options.batch !== undefined)
@@ -774,7 +788,10 @@ const runAction = Effect.fn("Backfill.action")(function* (
     });
     return { ...summary, state: "pause requested" };
   }
-  if (action === "plan") return { ...summary, ...job };
+  if (action === "plan") {
+    const { checked, ...plan } = job;
+    return { ...summary, ...plan, comparesDefinitions: !!checked };
+  }
   if (status.state === "blocked") return yield* fault(name, status.reason);
   if (status.state === "verified") return summary;
   if (!paused)
@@ -784,8 +801,26 @@ const runAction = Effect.fn("Backfill.action")(function* (
     );
   if (limit !== undefined && (!Number.isSafeInteger(limit) || limit < 1))
     return yield* fault(name, "Expected positive --batches.");
-  if ((yield* drift(applied, root, [], migrationEvents)).changes.length)
+  const { changes, expected } = yield* drift(
+    applied,
+    root,
+    [],
+    migrationEvents,
+  );
+  if (changes.length)
     return yield* fault(name, "Schema drift. Run schema diff.");
+  const view =
+    job.checked && action !== "reverify"
+      ? yield* compareDefinitions(
+          name,
+          job.spec,
+          job.checked,
+          expected,
+          applied,
+          status.completed > 0,
+          records.length > 0,
+        )
+      : undefined;
   if (
     !records.length &&
     // Another replica may hold rows this one has not fetched yet.
@@ -882,6 +917,8 @@ const runAction = Effect.fn("Backfill.action")(function* (
       name,
       "Verification failed. Fix the data and resume to verify without reinserting.",
     );
+  if (view !== undefined)
+    yield* checkViewAfterRun(name, view, destination, expected, applied);
   yield* save(
     action === "reverify" ? "reverified/" + digest : "verified",
     crypto.randomUUID(),
