@@ -10,7 +10,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { afterEach, expect, test } from "vitest";
+import { afterEach, expect, test, vi } from "vitest";
 import { currentNames, history, parseLog } from "./history.ts";
 
 const made: string[] = [];
@@ -156,8 +156,21 @@ test("downloads nothing in a partial clone and reports what is missing", () => {
       encoding: "utf8",
     }).match(/^\?/gm)?.length ?? 0;
   expect(absent()).toBe(1);
+  // Every connection to this remote goes through a program that leaves a mark.
+  const connected = join(directory(), "connected");
+  const program = join(directory(), "ssh.sh");
+  writeFileSync(program, `#!/bin/sh\necho "$@" >> '${connected}'\nexit 1\n`);
+  chmodSync(program, 0o755);
+  const inClone = (...args: string[]) =>
+    execFileSync("git", args, { cwd: clone, stdio: "ignore" });
+  inClone("remote", "set-url", "origin", "ssh://git@example.invalid/repo");
+  inClone("config", "core.sshCommand", program);
   const { versions, missing } = read(clone);
+  expect(existsSync(connected)).toBe(false);
   expect(absent()).toBe(1);
+  // Git on its own does try to download the text.
+  expect(() => inClone("cat-file", "-p", "HEAD~2:queries/old.sql")).toThrow();
+  expect(existsSync(connected)).toBe(true);
   expect(missing).toContain("does not have the text of every version");
   expect(versions.get(sourceHash(sql("two")))?.files).toEqual([
     "queries/a.sql",
@@ -232,20 +245,66 @@ test("drops a record that Git did not finish", () => {
   const full = "100\0\n" + record + "90\0\n" + record;
   expect(parseLog(full)).toHaveLength(2);
   expect(parseLog(full.slice(0, -3))).toEqual([
-    { blob: "b".repeat(40), path: "q/a.sql" },
+    { time: 100, blob: "b".repeat(40), path: "q/a.sql" },
   ]);
 });
 
-test("follows a file that another branch moved", () => {
+test("keeps a file when a branch that was never merged moved it", () => {
+  const { dir, git, write, commit } = repository();
+  write("queries/a.sql", sql("one"));
+  commit();
+  git("checkout", "-q", "-b", "never-merged");
+  git("mv", "queries/a.sql", "queries/b.sql");
+  commit();
+  write("queries/b.sql", sql("one", "-- on the branch\n"));
+  commit();
+  git("checkout", "-q", "main");
+  write("queries/a.sql", sql("two"));
+  commit();
+  const { versions, names } = read(dir);
+  for (const text of [sql("one"), sql("two"), sql("one", "-- on the branch\n")])
+    expect(versions.get(sourceHash(text))?.files).toEqual(["queries/a.sql"]);
+  expect(names.get("queries/b.sql")).toEqual(new Set(["queries/a.sql"]));
+});
+
+test("follows a file on a branch that still has its old name", () => {
+  const time = 1;
   const blob = "b".repeat(40);
+  const here = [
+    { time, blob, from: "old.sql", path: "new.sql" },
+    { time, blob, path: "old.sql" },
+  ];
+  const branch = [{ time, blob, path: "old.sql" }];
+  expect(currentNames(here, branch, (path) => path === "new.sql")).toEqual({
+    here: [["new.sql"], ["new.sql"]],
+    elsewhere: [["new.sql"]],
+  });
+  // With another file under the old name, it can be either.
   expect(
     currentNames(
-      [
-        { blob, path: "old.sql" },
-        { blob, from: "old.sql", path: "new.sql" },
-        { blob, path: "old.sql" },
-      ],
-      (path) => path === "new.sql",
+      [{ time, blob, path: "old.sql" }, ...here],
+      branch,
+      () => true,
     ),
-  ).toEqual(["new.sql", "new.sql", "new.sql"]);
+  ).toEqual({
+    here: [["old.sql"], ["new.sql"], ["new.sql"]],
+    elsewhere: [["old.sql", "new.sql"]],
+  });
+});
+
+test("stops after ten seconds in total and keeps what it found", () => {
+  const { dir, write, commit } = repository();
+  write("queries/a.sql", sql("one"));
+  commit();
+  // Every call to Git appears to take four seconds.
+  let now = 0;
+  const clock = vi.spyOn(performance, "now").mockImplementation(() => {
+    now += 4000;
+    return now;
+  });
+  try {
+    expect(read(dir).missing).toContain("takes too long");
+  } finally {
+    clock.mockRestore();
+  }
 });

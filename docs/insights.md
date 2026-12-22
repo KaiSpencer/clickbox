@@ -76,7 +76,7 @@ Read from one server, ch-1 (ClickHouse 26.8.68.13). Each server keeps its own lo
 ## Read the result
 
 - Each line adds up all versions of a file that ran in the period.
-- **Total** is the time ClickHouse spent on all runs together, and **p95** is the time that 95% of runs stayed under. Neither includes the network or your application. ClickHouse estimates p95, so it is approximate. With `≤`, several versions ran and this is the highest p95 among them. The p95 of all runs together is not higher.
+- **Total** is the time ClickHouse spent on all runs together, and **p95** is the time that 95% of runs stayed under. Neither includes the network or your application. ClickHouse estimates p95, so it is approximate. With `≤`, several versions ran and this is the highest p95 among them, rounded up. The p95 of all runs together is not higher, apart from that estimate.
 - **Failed** counts runs that ended in an error, including those that ClickHouse refused to start. They are part of **Runs** and the totals.
 - **`(deleted)`** marks a file that is only in your Git history.
 - **`unknown version`** is a query from a text that is neither in your working tree nor in your Git history. It can belong to another project that uses the same database, or to a version that was never committed.
@@ -98,30 +98,31 @@ The last column compares the cost of one run with the period of the same length 
 There is no comparison:
 
 - For a file with fewer than 20 runs in either period. The column says `too few runs`.
+- For a file that cost nothing per run before, such as one that read no rows. The column says `was 0`.
 - When the log does not go back to the start of the previous period. The command looks at the oldest entry in the log, not at how long the server is set to keep entries.
 - When reading both periods needs more time, memory or rows than allowed. The command then reads only the current period.
 
-In the last two cases a note gives the reason, and the other numbers are still shown.
+When the whole comparison is missing, a note gives the reason, and the other numbers are still shown.
 
-**New version** shows when a changed file first ran in production. It appears only when the log shows that another version ran before, and your Git history shows that this version is the newer one. A rollback to an earlier version is not new. An incomplete Git history, such as a shallow clone, gives no date.
+**New version** shows when a changed file first ran in production. It appears only when the log shows that another version ran before, and your Git history shows that this version is the newer one. A rollback to an earlier version is not new. There is no date when the Git history is incomplete, such as in a shallow clone, or when the log can miss earlier runs.
 
 With several servers, all of this is about the one that answered. If its log is shorter than the others', you get no comparison from it, even if another server could give one. If your load balancer picks a different server next time, the numbers change too.
 
 ## How old versions are found
 
-When the log has a version that is not in your working tree, the command searches the local Git repository. It looks at all branches and follows renames. It never downloads anything, and it runs no programs from your Git configuration.
+The command searches the local Git repository for the versions in the log. It looks at all branches and follows renames. A rename on a branch that was never merged does not affect a file that you still have. It never downloads anything, and it runs no programs from your Git configuration.
 
-Some versions can stay unknown, and a note says why:
+Some versions can stay unknown. A note says so whenever the history is incomplete:
 
 - A shallow or partial clone does not have every version. In GitHub Actions, use `fetch-depth: 0` with `actions/checkout`.
-- The search stops after ten seconds or 50,000 versions, newest first. This only affects very large repositories.
+- The search takes at most ten seconds and reads at most 50,000 versions, newest first. This only affects very large repositories.
 - SQL files over 1 MB are skipped.
 
 Without Git, or outside a repository, only the current versions have a name. Everything else works.
 
 ## Load on the server
 
-One `SELECT` reads the log, limited to 20 seconds, two threads and 1 GB of memory. It reads only the days in the period and the one before. If that is too much, a second `SELECT` reads the period alone. ClickHouse settings, `log_level` and `compression_response` in the `CLICKBOX_URL` parameters are ignored.
+One `SELECT` reads the log, limited to 20 seconds, two threads and 1 GB of memory. It reads only the days in the period and the one before. If that is too much, a second `SELECT` reads the period alone. When the account does not accept a time limit, the first one may still be running then, and a note says so. ClickHouse settings, `log_level` and `compression_response` in the `CLICKBOX_URL` parameters are ignored.
 
 If the account does not accept these limits, ClickHouse refuses the statement before it runs. The command then reads which values the account allows from `system.settings` and tries again with limits that fit. An account with `readonly=1` accepts none, so only its own limits apply. The command tells you which of these limits were missing, and when the account's own limits could have cut the result short. Use `readonly=2` or a [settings profile](https://clickhouse.com/docs/operations/settings/settings-profiles) to keep the limits.
 

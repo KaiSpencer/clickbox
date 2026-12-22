@@ -77,10 +77,10 @@ const run = Effect.fn("Insights.run")(function* (args: string[]) {
   const { host } = new URL(url);
   const current = new Set([...files.values()].flat());
   let file = path && display(target.root, resolve(path));
-  // Git is only needed for versions that differ from the working tree.
+  // Other files can have had the text of a current one, so Git is needed even
+  // when every tag matches the working tree.
   const past =
-    log.usage.some((u) => u.hash && !files.has(u.hash)) ||
-    (file !== undefined && !current.has(file))
+    log.usage.some((u) => u.hash) || (file !== undefined && !current.has(file))
       ? history(
           target.root,
           (name) => current.has(name),

@@ -19,15 +19,17 @@ export type History = {
   missing?: string;
 };
 
-// Ten seconds of `git log`, the newest commits first.
-const time = 10_000;
+// Ten seconds in total. The last three are kept for reading the versions that
+// `git log` found, the newest first.
+const limit = 10_000;
+const forVersions = 3000;
 const maxVersions = 50_000;
 const maxSize = 1024 * 1024;
 
 // The repository's own configuration can make Git run programs or download
 // objects. Transports are blocked too, because Git before 2.45 does not know
 // GIT_NO_LAZY_FETCH.
-const git = (root: string, args: string[], input?: string) =>
+const git = (root: string, deadline: number, args: string[], input?: string) =>
   execFileSync(
     "git",
     [
@@ -40,7 +42,8 @@ const git = (root: string, args: string[], input?: string) =>
     {
       cwd: root,
       input,
-      timeout: time,
+      // Zero would mean no limit.
+      timeout: Math.max(1, Math.ceil(deadline - performance.now())),
       maxBuffer: 256 * 1024 * 1024,
       stdio: [input === undefined ? "ignore" : "pipe", "pipe", "ignore"],
       env: {
@@ -52,22 +55,26 @@ const git = (root: string, args: string[], input?: string) =>
     },
   );
 
-type Change = { blob: string; from?: string; path: string };
+type Change = { time: number; blob: string; from?: string; path: string };
 /** Reads `git log --raw -z`, which can end in the middle of a record. */
 export function parseLog(output: string): Change[] {
   const tokens = output.split("\0").slice(0, -1);
   const changes: Change[] = [];
+  let time = 0;
   for (let i = 0; i < tokens.length; i++) {
     const token = tokens[i]!.trimStart();
-    if (!token.startsWith(":")) continue;
+    if (!token.startsWith(":")) {
+      if (/^\d+$/.test(token)) time = Number(token);
+      continue;
+    }
     const [, , , blob, status] = token.split(" ");
     const first = tokens[++i];
     const second = status!.startsWith("R") ? tokens[++i] : first;
     if (first === undefined || second === undefined) break;
     changes.push(
       first === second
-        ? { blob: blob!, path: first }
-        : { blob: blob!, from: first, path: second },
+        ? { time, blob: blob!, path: first }
+        : { time, blob: blob!, from: first, path: second },
     );
   }
   return changes;
@@ -77,13 +84,10 @@ export function parseLog(output: string): Change[] {
  * Follows renames. The changes come newest first, so a name means the file that
  * had it at that point.
  */
-export function currentNames(
-  changes: Change[],
-  exists: (path: string) => boolean,
-) {
+function follow(changes: Change[]) {
   const at = new Map<string, string>();
   const moved = new Map<string, string>();
-  const steps = changes.map(({ from, path }) => {
+  const names = changes.map(({ from, path }) => {
     const name = at.get(path) ?? path;
     if (from !== undefined) {
       at.set(from, name);
@@ -92,22 +96,79 @@ export function currentNames(
     }
     return name;
   });
-  // A branch can still use the old name after another branch moved the file.
-  return steps.map((name) => {
-    const seen = new Set<string>();
-    while (!exists(name) && moved.has(name) && !seen.has(name)) {
-      seen.add(name);
-      name = moved.get(name)!;
-    }
-    return name;
-  });
+  return { names, moved };
 }
 
-function readLog(root: string) {
+/** Names the file of each change, first on this branch and then on others. */
+export function currentNames(
+  here: Change[],
+  elsewhere: Change[],
+  exists: (path: string) => boolean,
+) {
+  const { names, moved } = follow(here);
+  // A branch can still use the old name after another branch moved the file.
+  const last = (name: string) => {
+    const seen = new Set<string>();
+    while (moved.has(name) && !seen.has(name)) {
+      seen.add(name);
+      name = moved.get(name)!;
+      if (exists(name)) break;
+    }
+    return name;
+  };
+  const existing = (paths: string[]) => [
+    ...new Set(paths.flatMap((path) => [path, last(path)]).filter(exists)),
+  ];
+  const origins = new Map<string, string>();
+  for (const { from, path } of elsewhere)
+    if (from !== undefined) origins.set(path, from);
+  return {
+    here: names.map((name) => [exists(name) ? name : last(name)]),
+    // If this branch gave the old name to a new file, it can be either.
+    elsewhere: follow(elsewhere).names.map((name, i) => {
+      let known = existing([elsewhere[i]!.path, name]);
+      // A move that was never merged is still the file that this branch has.
+      const seen = new Set<string>();
+      for (
+        let from = origins.get(name);
+        !known.length && from !== undefined && !seen.has(from);
+        from = origins.get(from)
+      ) {
+        seen.add(from);
+        known = existing([from]);
+      }
+      return known.length ? known : [last(name)];
+    }),
+  };
+}
+
+/** Merges two lists that are both newest first, and keeps the order of each. */
+function merge<T extends { time: number }>(here: T[], elsewhere: T[]) {
+  const all: T[] = [];
+  let i = 0;
+  for (const change of here) {
+    // A branch is newer than the commit it started from, also in one second.
+    while (i < elsewhere.length && elsewhere[i]!.time >= change.time)
+      all.push(elsewhere[i++]!);
+    all.push(change);
+  }
+  for (; i < elsewhere.length; i++) all.push(elsewhere[i]!);
+  return all;
+}
+
+// What Git printed before it ran out of time is still right.
+const partial = (cause: unknown) => {
+  const { code, stdout } = cause as { code?: string; stdout?: Buffer };
+  return code === "ETIMEDOUT" || code === "ENOBUFS"
+    ? { changes: parseLog(stdout?.toString("utf8") ?? ""), late: true }
+    : undefined;
+};
+
+function readLog(root: string, deadline: number, commits: string[]) {
   const read = (renames: string) =>
-    git(root, [
+    git(root, deadline, [
       "log",
-      "--all",
+      ...commits,
       // Sorting by topology would print nothing until all commits are read.
       "--full-history",
       "--diff-merges=first-parent",
@@ -119,27 +180,20 @@ function readLog(root: string) {
       "--relative",
       "--raw",
       "-z",
-      "--format=",
+      "--format=%ct",
       renames,
       "--",
       ":(glob)**/*.sql",
     ]).toString("utf8");
-  // What Git printed before it ran out of time is still right.
-  const partial = (cause: unknown) => {
-    const { code, stdout } = cause as { code?: string; stdout?: Buffer };
-    return code === "ETIMEDOUT" || code === "ENOBUFS"
-      ? { output: stdout?.toString("utf8") ?? "", late: true }
-      : undefined;
-  };
   try {
-    return { output: read("--find-renames"), late: false };
+    return { changes: parseLog(read("--find-renames")), late: false };
   } catch (cause) {
     const found = partial(cause);
     if (found) return found;
   }
   // Comparing the contents of moved files fails in a clone without them.
   try {
-    return { output: read("--find-renames=100%"), late: false };
+    return { changes: parseLog(read("--find-renames=100%")), late: false };
   } catch (cause) {
     const found = partial(cause);
     if (found) return found;
@@ -147,35 +201,51 @@ function readLog(root: string) {
   }
 }
 
-function readBlobs(root: string, blobs: string[]) {
+function readBlobs(root: string, deadline: number, blobs: string[]) {
   const hashes = new Map<string, string>();
-  const sizes = git(root, ["cat-file", "--batch-check"], blobs.join("\n"))
-    .toString("utf8")
-    .trimEnd()
-    .split("\n")
-    .map((line) => line.split(" "));
-  const batches: string[][] = [[]];
-  let size = 0;
-  for (const [blob, type, bytes] of sizes) {
-    if (type !== "blob" || Number(bytes) > maxSize) continue;
-    if ((size += Number(bytes)) > 64 * maxSize) {
-      batches.push([]);
-      size = Number(bytes);
+  try {
+    const sizes = git(
+      root,
+      deadline,
+      ["cat-file", "--batch-check"],
+      blobs.join("\n"),
+    )
+      .toString("utf8")
+      .trimEnd()
+      .split("\n")
+      .map((line) => line.split(" "));
+    const batches: string[][] = [[]];
+    let size = 0;
+    for (const [blob, type, bytes] of sizes) {
+      if (type !== "blob" || Number(bytes) > maxSize) continue;
+      if ((size += Number(bytes)) > 16 * maxSize) {
+        batches.push([]);
+        size = Number(bytes);
+      }
+      batches.at(-1)!.push(blob!);
     }
-    batches.at(-1)!.push(blob!);
-  }
-  for (const batch of batches) {
-    if (!batch.length) continue;
-    const output = git(root, ["cat-file", "--batch"], batch.join("\n"));
-    for (let at = 0; at < output.length;) {
-      const end = output.indexOf("\n", at);
-      const [blob, , bytes] = output.toString("utf8", at, end).split(" ");
-      const stop = end + 1 + Number(bytes);
-      hashes.set(blob!, sourceHash(output.toString("utf8", end + 1, stop)));
-      at = stop + 1;
+    for (const batch of batches) {
+      if (!batch.length) continue;
+      const output = git(
+        root,
+        deadline,
+        ["cat-file", "--batch"],
+        batch.join("\n"),
+      );
+      for (let at = 0; at < output.length;) {
+        const end = output.indexOf("\n", at);
+        const [blob, , bytes] = output.toString("utf8", at, end).split(" ");
+        const stop = end + 1 + Number(bytes);
+        hashes.set(blob!, sourceHash(output.toString("utf8", end + 1, stop)));
+        at = stop + 1;
+      }
     }
+  } catch (cause) {
+    // The versions of the batches before are still right.
+    if (!partial(cause)) throw cause;
+    return { hashes, late: true };
   }
-  return hashes;
+  return { hashes, late: false };
 }
 
 /** Every version of the project's SQL files in the local Git repository. */
@@ -187,23 +257,31 @@ export function history(
   const versions = new Map<string, Version>();
   const names = new Map<string, Set<string>>();
   const missing: string[] = [];
+  const deadline = performance.now() + limit;
   try {
     if (
-      git(root, ["rev-parse", "--is-shallow-repository"])
+      git(root, deadline, ["rev-parse", "--is-shallow-repository"])
         .toString("utf8")
         .trim() !== "false"
     )
       missing.push("this is a shallow clone");
-    const { output, late } = readLog(root);
-    if (late)
-      missing.push("reading the Git history took longer than ten seconds");
-    const all = parseLog(output);
-    const current = currentNames(all, exists);
-    const changes = all.flatMap((change, i) =>
-      ignored(join(root, change.path)) || ignored(join(root, current[i]!))
+    const logs = deadline - forVersions;
+    const here = readLog(root, logs, ["HEAD"]);
+    const elsewhere = here.late
+      ? { changes: [], late: true }
+      : readLog(root, logs, ["--all", "--not", "HEAD"]);
+    const current = currentNames(here.changes, elsewhere.changes, exists);
+    const named = (list: Change[], files: string[][]) =>
+      list.map((change, i) => ({ ...change, files: files[i]! }));
+    const changes = merge(
+      named(here.changes, current.here),
+      named(elsewhere.changes, current.elsewhere),
+    ).flatMap((change) => {
+      const files = change.files.filter((name) => !ignored(join(root, name)));
+      return ignored(join(root, change.path)) || !files.length
         ? []
-        : [{ ...change, name: current[i]! }],
-    );
+        : [{ ...change, files }];
+    });
     // A deletion has no new blob.
     const blobs = [
       ...new Set(
@@ -215,24 +293,26 @@ export function history(
         `only the newest ${maxVersions.toLocaleString("en-US")} versions were read`,
       );
     const wanted = blobs.slice(0, maxVersions);
-    const hashes = wanted.length
-      ? readBlobs(root, wanted)
-      : new Map<string, string>();
-    if (hashes.size < wanted.length)
+    const { hashes, late } = wanted.length
+      ? readBlobs(root, deadline, wanted)
+      : { hashes: new Map<string, string>(), late: false };
+    if (elsewhere.late || late)
+      missing.push("reading all of the Git history takes too long");
+    else if (hashes.size < wanted.length)
       missing.push("this clone does not have the text of every version");
-    for (const [i, { blob, from, path, name }] of changes.entries()) {
+    for (const [i, { blob, from, path, files }] of changes.entries()) {
       const order = changes.length - i;
-      for (const old of [from, path])
-        if (old !== undefined)
-          names.set(old, (names.get(old) ?? new Set()).add(name));
       const hash = hashes.get(blob);
-      if (!hash) continue;
-      const version = versions.get(hash);
-      if (!version) versions.set(hash, { files: [name], introduced: order });
-      else {
-        if (!version.files.includes(name)) version.files.push(name);
-        version.introduced = Math.min(version.introduced, order);
+      const version = hash === undefined ? undefined : versions.get(hash);
+      for (const name of files) {
+        for (const old of [from, path])
+          if (old !== undefined)
+            names.set(old, (names.get(old) ?? new Set()).add(name));
+        if (version && !version.files.includes(name)) version.files.push(name);
       }
+      if (version) version.introduced = Math.min(version.introduced, order);
+      else if (hash !== undefined)
+        versions.set(hash, { files: [...files], introduced: order });
     }
   } catch {
     missing.push("the Git history could not be read");

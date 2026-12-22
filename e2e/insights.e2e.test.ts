@@ -410,6 +410,21 @@ serverTests("clickbox insights", (it) => {
           queries: [{ previous: null, change: null, newVersionSince: null }],
         });
 
+        // Two files had the same text, and only one of them still has it.
+        const shared = "SELECT name FROM people\n";
+        yield* p.file("queries/kept.sql", shared);
+        yield* p.file("queries/edited.sql", shared);
+        git("add", "-A");
+        git("commit", "-q", "-m", "x");
+        yield* p.file("queries/edited.sql", "SELECT 'edited' AS name\n");
+        yield* log(shared, 24 * 5, 20, 1);
+        const both = read();
+        expect(both.queries[1].files).toEqual([
+          "queries/edited.sql",
+          "queries/kept.sql",
+        ]);
+        expect(both.unused).toEqual([]);
+
         // Both periods are too much for this account, but one is not.
         const other = yield* p.account;
         yield* log("", 94, 300_000, 1, false);

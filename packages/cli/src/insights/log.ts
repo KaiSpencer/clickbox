@@ -42,6 +42,8 @@ export type Log = {
   server: Server;
   /** False when reading the previous period too went over a limit. */
   compared: boolean;
+  /** Reading both periods was given up, and the server may not have stopped. */
+  abandoned: boolean;
   /** Whether these limits or tighter ones applied, ours or the account's. */
   limits: { time: boolean; memory: boolean; threads: boolean };
   usage: Usage[];
@@ -130,6 +132,9 @@ const refusesSettings = (cause: unknown) =>
 // Limits on time, memory, rows and bytes.
 const overLimit = ["158", "159", "160", "241", "307"];
 
+const timedOut = (cause: unknown) =>
+  cause instanceof Error && cause.message === "Timeout error.";
+
 // Server messages can quote SQL, values and account names. Never print them.
 export function explainFailure(cause: unknown, limited: boolean) {
   switch (code(cause)) {
@@ -151,7 +156,7 @@ export function explainFailure(cause: unknown, limited: boolean) {
   }
   if (overLimit.includes(code(cause)))
     return "Reading the query log needed more time, memory or rows than allowed. Try a shorter period, such as --since 1d.";
-  if (cause instanceof Error && cause.message === "Timeout error.")
+  if (timedOut(cause))
     return (
       "ClickHouse did not answer in time. Try a shorter period, such as --since 1d." +
       (limited
@@ -286,12 +291,13 @@ export const readLog = Effect.fn("Insights.readLog")(function* (
   let settings: Settings = wanted;
   const query = Effect.gen(function* () {
     let compared = true;
+    let abandoned = false;
     const attempt = Effect.suspend(() =>
       read(statement(period, compared), settings),
     );
     const refused = (error: { cause: unknown }) => refusesSettings(error.cause);
     const tooMuch = (error: { cause: unknown }) =>
-      overLimit.includes(code(error.cause));
+      overLimit.includes(code(error.cause)) || timedOut(error.cause);
     const [row] = (yield* attempt.pipe(
       Effect.catchIf(refused, () =>
         read(describeSettings, {}).pipe(
@@ -307,7 +313,9 @@ export const readLog = Effect.fn("Insights.readLog")(function* (
         return attempt;
       }),
       // This period alone is worth more than no answer.
-      Effect.catchIf(tooMuch, () => {
+      Effect.catchIf(tooMuch, (error) => {
+        abandoned =
+          timedOut(error.cause) && !("max_execution_time" in settings);
         compared = false;
         return attempt;
       }),
@@ -326,6 +334,7 @@ export const readLog = Effect.fn("Insights.readLog")(function* (
         mayStopEarly: row.mayStopEarly === "1",
       },
       compared,
+      abandoned,
       limits: {
         time: row.timeLimit === "1",
         memory: row.memoryLimit === "1",

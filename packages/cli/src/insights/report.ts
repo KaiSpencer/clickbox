@@ -99,7 +99,9 @@ const add = (all: Cost[]): Cost => ({
 function change(by: Order, now: Previous, before: Previous) {
   if (now.runs < minRuns || before.runs < minRuns) return null;
   const each = (u: Previous) => orders[by](u) / (by === "memory" ? 1 : u.runs);
-  return each(before) > 0 ? each(now) / each(before) - 1 : null;
+  if (each(before) === 0) return each(now) === 0 ? 0 : null;
+  // Rounded, because 0.9 - 1 is not quite -0.1.
+  return Number((each(now) / each(before) - 1).toFixed(6));
 }
 
 /**
@@ -114,7 +116,16 @@ function newVersion(
   past: History | undefined,
 ) {
   const start = server.now - seconds;
-  if (server.logStart > start || past?.missing) return undefined;
+  if (
+    server.logStart > start ||
+    past?.missing ||
+    // Earlier runs can be missing from what was read.
+    server.mayStopEarly ||
+    server.logProbability < 1 ||
+    server.logMinMs > 0 ||
+    server.logMinType.startsWith("EXCEPTION")
+  )
+    return undefined;
   const readFrom = Math.max(
     server.logStart,
     compared ? start - seconds : start,
@@ -253,7 +264,10 @@ export function summarize(
     notes.push(
       `There is no comparison with the previous ${since}, because ` +
         (!log.compared
-          ? "reading both periods needed more time, memory or rows than allowed."
+          ? "reading both periods needed more time, memory or rows than allowed." +
+            (log.abandoned
+              ? " That query may still be running, because this account does not accept a time limit."
+              : "")
           : server.mayStopEarly
             ? "part of the log can be missing."
             : `the log starts at ${minute(iso(server.logStart))}.`),
@@ -273,7 +287,7 @@ export function summarize(
           ? `Older versions can be unknown, because ${past.missing}.`
           : "They can belong to another project, or to a version that was never committed."),
     );
-  else if (file !== undefined && past?.missing)
+  else if (past?.missing)
     notes.push(`Older versions can be missing here, because ${past.missing}.`);
   notes.push(
     `Read from one server, ${server.name} (ClickHouse ${server.version}). Each server keeps its own log, so queries that ran on others are not included.`,
@@ -314,7 +328,13 @@ function scaled(value: number, base: number, units: readonly string[]) {
 const rows = (value: number) => scaled(value, 1000, ["", "K", "M", "B", "T"]);
 const bytes = (value: number) =>
   scaled(value, 1024, [" B", " KiB", " MiB", " GiB", " TiB", " PiB"]);
-export function duration(ms: number) {
+export function duration(ms: number, up = false) {
+  // An upper bound must not be rounded down.
+  if (up) {
+    const step =
+      ms < 1000 ? 1 : ms < 60_000 ? 100 : ms < 3_600_000 ? 1000 : 60_000;
+    ms = Math.ceil(ms / step) * step;
+  }
   if (ms < 1000) return Math.round(ms) + " ms";
   if (ms < 60_000) return (ms / 1000).toFixed(1).replace(/\.0$/, "") + " s";
   const minutes = Math.floor(ms / 60_000);
@@ -373,7 +393,10 @@ function trend(q: Query, now: number) {
         ? "same"
         : (value > 0 ? "+" : "") + number(value) + "%",
     );
-  } else if (q.previous) parts.push("too few runs");
+  } else if (q.previous)
+    parts.push(
+      Math.min(q.runs, q.previous.runs) < minRuns ? "too few runs" : "was 0",
+    );
   if (q.newVersionSince)
     parts.push(
       `(new version ${ago(now - Date.parse(q.newVersionSince) / 1000)})`,
@@ -428,8 +451,9 @@ export function text(
           name(q),
           ...cells(
             q,
-            (q.versions.filter((v) => v.runs).length > 1 ? "≤ " : "") +
-              duration(q.p95MsUpperBound),
+            q.versions.filter((v) => v.runs).length > 1
+              ? "≤ " + duration(q.p95MsUpperBound, true)
+              : duration(q.p95MsUpperBound),
           ),
           ...(compare ? [trends[i]!] : []),
         ]),

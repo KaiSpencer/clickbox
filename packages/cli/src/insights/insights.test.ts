@@ -1,5 +1,16 @@
+import { it } from "@effect/vitest";
+import { ConfigProvider, Effect } from "effect";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { expect, test } from "vitest";
-import { explainFailure, fit, type Log, type Usage } from "./log.ts";
+import {
+  explainFailure,
+  fit,
+  readLog,
+  type Log,
+  type Previous,
+  type Usage,
+} from "./log.ts";
 import type { History } from "./history.ts";
 import { ago, duration, period, summarize, text } from "./report.ts";
 
@@ -40,6 +51,7 @@ const log = (rows: Usage[], server: Partial<Log["server"]> = {}): Log => ({
     ...server,
   },
   compared: true,
+  abandoned: false,
   limits: { time: true, memory: true, threads: true },
   usage: rows,
 });
@@ -164,13 +176,17 @@ test("says when the totals can be too low", () => {
 });
 
 test("formats durations", () => {
-  expect([0, 999, 1500, 60_000, 3_725_000].map(duration)).toEqual([
+  expect([0, 999, 1500, 60_000, 3_725_000].map((ms) => duration(ms))).toEqual([
     "0 ms",
     "999 ms",
     "1.5 s",
     "1m 0s",
     "1h 2m",
   ]);
+  // Bounds are rounded up.
+  expect(
+    [240, 9810, 59_999, 60_999, 3_725_000].map((ms) => duration(ms, true)),
+  ).toEqual(["240 ms", "9.9 s", "1m 0s", "1m 1s", "1h 3m"]);
 });
 
 test("gives the same guidance in JSON as in text", () => {
@@ -321,8 +337,22 @@ test("compares the cost of a run, not the traffic", () => {
   // Too few runs on either side.
   expect(change({ ...slower, runs: 19 })).toBeNull();
   expect(change({ ...slower, previous: before(19, 1000) })).toBeNull();
-  // Nothing to compare with.
+  // Nothing before, and nothing at all.
   expect(change({ ...slower, previous: before(100, 0) })).toBeNull();
+  expect(change({ ...slower, totalMs: 0, previous: before(100, 0) })).toBe(0);
+  const label = (totalMs: number, previous: Previous) =>
+    text(
+      summarize(
+        log([usage("a", { runs: 100, totalMs, previous })]),
+        files,
+        options,
+      ),
+      { tagged: 0, now },
+    ).split("\n")[3]!;
+  expect(label(900, before(100, 1000))).toMatch(/ -10%$/);
+  expect(label(901, before(100, 1000))).toMatch(/ same$/);
+  expect(label(900, before(100, 0))).toMatch(/ was 0$/);
+  expect(label(900, before(19, 1000))).toMatch(/ too few runs$/);
   const { server } = log([]);
   expect(change(slower, "time", { compared: false })).toBeNull();
   expect(
@@ -393,6 +423,14 @@ test("calls a version new only when the log and Git show it", () => {
   ).toBe(new Date((now - 5 * day) * 1000).toISOString());
   // The log starts later than this period, so it may have run before.
   expect(since(fresh, { logStart: now - 6 * day })).toBeNull();
+  // Earlier runs can be missing from what was read.
+  for (const partial of [
+    { mayStopEarly: true },
+    { logProbability: 0.5 },
+    { logMinMs: 100 },
+    { logMinType: "EXCEPTION_WHILE_PROCESSING" },
+  ])
+    expect(since(fresh, partial)).toBeNull();
   // It ran in the first hours that the log holds.
   expect(
     since(
@@ -463,3 +501,85 @@ test("says why an older version can be unknown", () => {
     "3 days ago",
   ]);
 });
+
+test("says that the history is incomplete when every version is known", () => {
+  const { notes } = summarize(log([usage("a")]), files, options, {
+    ...past,
+    missing: "only the newest 50,000 versions were read",
+  });
+  expect(notes).toContain(
+    "Older versions can be missing here, because only the newest 50,000 versions were read.",
+  );
+});
+
+it.live("reads one period when both take longer than the client waits", () =>
+  Effect.gen(function* () {
+    const requests: string[] = [];
+    // Refuses all settings, like an account with readonly=1, and never answers
+    // the first query that it accepts.
+    const server = yield* Effect.acquireRelease(
+      Effect.callback<ReturnType<typeof createServer>>((resume) => {
+        const http = createServer((request, response) => {
+          let body = "";
+          request.on("data", (chunk) => (body += chunk));
+          request.on("end", () => {
+            const params = new URL(request.url!, "http://localhost")
+              .searchParams;
+            if (params.has("max_threads")) {
+              response.statusCode = 500;
+              response.setHeader("X-ClickHouse-Exception-Code", "164");
+              return response.end("Code: 164. DB::Exception: No. (READONLY)");
+            }
+            const settings = body.includes("FROM system.settings");
+            if (!settings) requests.push(body);
+            if (!settings && requests.length === 1) return;
+            response.end(
+              JSON.stringify({
+                data: [
+                  settings
+                    ? { lines: "max_execution_time 1  \nmax_threads 1  " }
+                    : {
+                        name: "ch-1",
+                        now: "1000",
+                        older: "1",
+                        logProbability: "1",
+                        logMinMs: "0",
+                        logMinType: "QUERY_START",
+                        logQueries: "1",
+                        lines: "",
+                      },
+                ],
+              }),
+            );
+          });
+        });
+        http.listen(0, "127.0.0.1", () => resume(Effect.succeed(http)));
+      }),
+      (http) =>
+        Effect.sync(() => {
+          http.closeAllConnections();
+          http.close();
+        }),
+    );
+    const { port } = server.address() as AddressInfo;
+    const found = yield* readLog(3600).pipe(
+      Effect.provide(
+        ConfigProvider.layer(
+          ConfigProvider.fromUnknown({
+            CLICKBOX_URL: `http://127.0.0.1:${port}/app?request_timeout=300`,
+          }),
+        ),
+      ),
+    );
+    expect(requests).toHaveLength(2);
+    expect(requests[0]).toContain("INTERVAL 7200 SECOND");
+    expect(requests[1]).not.toContain("INTERVAL 7200 SECOND");
+    expect(found).toMatchObject({ compared: false, abandoned: true });
+    const { notes } = summarize(
+      { ...found, usage: [usage("a")] },
+      files,
+      options,
+    );
+    expect(notes.join("\n")).toContain("That query may still be running");
+  }),
+);
