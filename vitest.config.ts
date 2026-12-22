@@ -15,6 +15,7 @@ export default defineConfig({
           name: "unit",
           include: [
             "packages/*/src/**/*.test.ts",
+            "packages/clickbox/effect/*.test.ts",
             "scripts/*.test.mjs",
             "tests/perf/*.test.ts",
           ],
