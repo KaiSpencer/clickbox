@@ -328,28 +328,21 @@ export const migrationChanges = Effect.fn("Schema.migrationChanges")(
             `${file(path)}: this can delete, move or rewrite local rows, or removes a view: ${firstLine(sql)}`,
         ),
       };
-    const again = fresh.filter((step) => step.kind === "insert");
-    if (ran.length && again.length)
+    // The same rows may be in this table. After a rename, it can have any name.
+    const known = new Set((yield* parsed(ran)).map((step) => step.target));
+    const renamed = steps.some((s) => /^(renameTable|exchange)/.test(s.kind));
+    const again = fresh.filter(
+      (step) =>
+        step.kind === "insert" &&
+        known.size > 0 &&
+        (renamed || known.has(step.target)),
+    );
+    if (again.length)
       return {
         safe: false as const,
         reasons: again.map(
           ({ path, sql }) =>
             `${file(path)}: an INSERT ran here before schema/ was used, so this can add the same rows again: ${firstLine(sql)}`,
-        ),
-      };
-    // Such a Memory table deletes its oldest rows when it gets new ones, also
-    // through a view.
-    const bounded = steps.some((s) => /max_(rows|bytes)_to_keep/i.test(s.sql));
-    const adding = fresh.filter(
-      (step) =>
-        step.kind === "insert" || (step.kind === "view" && step.refresh),
-    );
-    if (bounded && adding.length)
-      return {
-        safe: false as const,
-        reasons: adding.map(
-          ({ path, sql }) =>
-            `${file(path)}: a Memory table with a limit can delete rows to make room for these: ${firstLine(sql)}`,
         ),
       };
     // The migrations never made what this drops, but the user may have.

@@ -726,9 +726,7 @@ const validate = Effect.fn("Migration.validate")(function* (
         const { name } = adds ? command.index_decl : command.index;
         const clause = indexClause(name);
         if (!table) return true;
-        if (table.uses.some((use) => use.clause === clause) === adds) {
-          // Beside other actions, the statement does more than this.
-          if (!adds && command.if_exists && !whole) absent.add(step.path);
+        if (table.uses.some((use) => use.clause === clause) === adds)
           return (
             (adds ? command.if_not_exists : command.if_exists) ||
             (adds
@@ -743,7 +741,6 @@ const validate = Effect.fn("Migration.validate")(function* (
                 name +
                 " exists at this point.")
           );
-        }
         table.uses = adds
           ? [
               ...table.uses,

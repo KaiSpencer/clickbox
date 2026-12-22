@@ -67,7 +67,6 @@ it.live(
             "DROP TABLE IF EXISTS mine",
             "ALTER TABLE events DROP COLUMN IF EXISTS mine",
             "DROP VIEW IF EXISTS mine",
-            "ALTER TABLE events DROP INDEX IF EXISTS mine",
             add,
           ],
         ),
@@ -84,7 +83,6 @@ it.live(
           expect.stringMatching(
             /^2026_m3\/migration.sql: not run, .*DROP VIEW/,
           ),
-          expect.stringMatching(/^2026_m4.*: not run, .*DROP INDEX/),
         ],
       });
     }).pipe(Effect.provide(NodeServices.layer)),
@@ -168,25 +166,11 @@ it.live(
         safe: false,
         reasons: [expect.stringMatching(/^2026_m2/)],
       });
-      // New rows push the old ones out of such a table, also through a view.
+      // What an engine does with new rows is the rule of that table.
       const bounded = memory + " SETTINGS max_rows_to_keep = 1";
-      for (const [history, fresh] of [
-        [[bounded], row],
-        [[bounded, view.replace("totals", "m")], insert],
-      ] as const)
-        expect(
-          yield* changes([events, ...history], [events, ...history, fresh]),
-        ).toMatchObject({
-          safe: false,
-          reasons: [expect.stringContaining("to make room for these")],
-        });
-      for (const [rows, safe] of [
-        [[], true],
-        [[row, row], false],
-      ] as const)
-        expect(
-          (yield* changes([events], [events, memory, ...rows, limit])).safe,
-        ).toBe(safe);
+      expect(
+        yield* changes([events, bounded], [events, bounded, row]),
+      ).toMatchObject({ safe: true, statements: [row] });
     }).pipe(Effect.provide(NodeServices.layer)),
   20_000,
 );
@@ -504,6 +488,13 @@ it.live(
         yield* start("migrations", events, totals, add, insert),
       ).toMatchObject({ is: "risky" });
       expect(loads).toEqual([]);
+      // Another table never got those rows.
+      const more = insert.replace("events", "other");
+      const other = events.replace("events", "other");
+      expect(
+        yield* start("migrations", events, totals, add, other, more),
+      ).toMatchObject({ is: "altered" });
+      expect(loads.splice(0)).toHaveLength(1);
       // A reset deletes those rows, so it also forgets them.
       yield* apply(
         server,
