@@ -1,6 +1,6 @@
 # Development server design
 
-`clickbox dev` runs a local ClickHouse for one project. It is not in the public docs, the usage text or a changeset yet. The first release that includes the save loop and seed data announces it.
+`clickbox dev` runs a local ClickHouse for one project. It is not in the public docs, the usage text or a changeset yet. The first release that includes seed data announces it.
 
 The code is in [packages/cli/src/dev](../../packages/cli/src/dev).
 
@@ -10,20 +10,42 @@ The code is in [packages/cli/src/dev](../../packages/cli/src/dev).
 | --- | --- |
 | `clickbox dev [-- command]` | Start the server, create the objects in `external/` and `schema/`, then run the command with `CLICKBOX_URL` set |
 | `clickbox dev --reset` | Delete all local rows and create the database again |
+| `clickbox dev --reset-on-change` | Do that whenever a saved change cannot keep all rows |
 | `clickbox dev url` | Print the address of the running database |
 | `clickbox dev list` | Show every development database on this machine |
 | `clickbox dev remove [--yes]` | Delete this project's container and data |
 
 `dev: { version: "26.3" }` in `clickbox.config.ts` selects a release or an exact version. The default is the reference release. Each release has its own data volume.
 
-Still to come: applying saved changes, seed data in `seed/`, and projects that only have migrations.
+Still to come: seed data in `seed/`, and projects that only have migrations.
+
+## Apply every save
+
+[loop.ts](../../packages/cli/src/dev/loop.ts) looks at `schema/` and `external/` four times a second and acts once the files stop changing. File events are not used, because they stop when a directory is replaced, as a Git checkout does. An edit that arrives while another one is applied changes the files again, so the next round picks it up.
+
+`inPlaceChanges` in [desired.ts](../../packages/migrations/src/desired.ts) compares the last applied statements with the saved ones. It uses the planner behind `migrate generate`, including the replay that proves the result. The outcome decides what happens:
+
+- **Every row stays as it is:** the statements run at once. This also holds between two sessions. A changed query in a materialized view counts as safe, because the stored results do not change.
+- **Rows or values would be lost or rewritten, or the planner refuses:** nothing changes, and the command says why. A deleted view also waits. The database is changed only by a reset, never by copying rows. A possible rename counts as a loss, because only the user knows whether it is one.
+- **The files are not valid:** nothing changes and the session goes on.
+
+After each valid save the project's queries are checked against `schema/`, as `clickbox check --source desired` does. Saving a query does not start a check, because the editor does that.
+
+A reset always deletes all local rows, so it needs a decision:
+
+- In a terminal without a command after `--`, it is `r` and Enter. A single key is too easy to press by accident.
+- With a command, the command may read the terminal, so there is no key. The user stops it and runs `clickbox dev --reset`.
+- `--reset-on-change` decides in advance.
+- A background job such as `clickbox dev &` has no key either, because the system suspends a background job that reads the terminal.
+
+A change to `dev.version` or `migrations` in `clickbox.config.ts` needs a restart.
 
 ## Never touch another server
 
 - The command takes no address and never reads `CLICKBOX_URL`. It sets the variable only for the command after `--`.
 - A container or volume counts as ours only if its label names this project's real path. A matching name is not enough.
 - The server listens on 127.0.0.1 with a random password. Docker holds the port and password, so no file in the project does.
-- Before the first write through the address, the server must hold a marker with the volume's ID and the project path. Only a server without any databases or history gets a marker, and it is written with `docker exec`, which cannot reach another server.
+- Before the first write through the address, the server must hold a marker with the volume's ID and the project path. This is checked again before every change. A volume without an ID label is refused before anything starts on it. Only a server without any databases or history gets a marker, and it is written with `docker exec`, which cannot reach another server.
 - The container must publish only the HTTP port, and only on 127.0.0.1. Otherwise `clickbox dev` refuses to use it.
 - `dev url` makes the same checks and prints nothing until the objects exist.
 - Docker mounts a volume by name, so its identity is checked again after the container exists and before it starts.
@@ -31,9 +53,11 @@ Still to come: applying saved changes, seed data in `seed/`, and projects that o
 
 ## Know what was applied
 
-`clickbox_dev.applied` records `creating` before the first statement and `applied` after the last. In every case that needs the database to be created again, the command stops and offers `--reset`: the definitions changed, the last creation did not finish, or the history or database is missing. That holds for an empty or missing database too, because the outcome of an unfinished creation is unknown. Even an empty database can get rows at any moment, because an application may still know the address from an earlier run.
+`clickbox_dev.applied` records `creating` before the first statement and `applied` after the last. A change in place is recorded the same way. In every case that needs the database to be created again, the command offers a reset: a changed definition cannot keep all rows, the last creation or change did not finish, or the history or database is missing. That holds for an empty or missing database too, because the outcome of an unfinished creation is unknown. Even an empty database can get rows at any moment, because an application may still know the address from an earlier run.
 
-If the connection fails during a statement, nobody knows whether ClickHouse ran it. The command says so and stops.
+If the connection fails during a statement, nobody knows whether ClickHouse ran it. The command says so. At the start it then ends. During a session it applies nothing more until the user asks for a reset, and `--reset-on-change` does not count as asking.
+
+An error from the server has the same effect, because it does not prove that nothing changed. This can happen when `dev.version` is older than the embedded engine that checked the change.
 
 A table that somebody drops by hand is not noticed. Tables with the `Memory` engine are empty after every start, as on any server.
 

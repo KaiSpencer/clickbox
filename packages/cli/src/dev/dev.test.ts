@@ -122,12 +122,12 @@ it.live("a write without an answer is reported and not repeated", () =>
     const failure = yield* apply(
       target,
       { statements: [], notes: [] },
-      false,
+      "keep",
     ).pipe(connected(target), Effect.flip);
     expect(String(failure)).toContain("may have run this statement");
-    expect(String(failure)).toContain("clickbox dev --reset");
+    expect(String(failure)).toContain("database is incomplete");
     expect(writes).toEqual(["INSERT INTO cli", "CREATE DATABASE"]);
-  }),
+  }).pipe(Effect.provide(NodeServices.layer)),
 );
 
 it.effect("a lock is exclusive until its scope closes", () =>

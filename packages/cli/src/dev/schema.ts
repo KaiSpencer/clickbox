@@ -1,6 +1,7 @@
 import { AnalysisEngine, Database, type DatabaseError } from "@clickbox/core";
 import { adaptLocal } from "@clickbox/migrations/adapt";
 import { fault } from "@clickbox/migrations/changes";
+import { inPlaceChanges } from "@clickbox/migrations/desired";
 import { viewParts, withSecurity } from "@clickbox/migrations/definition";
 import { desiredSteps, localAnalysis } from "@clickbox/migrations/local";
 import { externalSteps } from "@clickbox/migrations/source";
@@ -163,11 +164,22 @@ const readState = Effect.gen(function* () {
     .pipe(Effect.flatMap(decode(Row)));
   return last;
 });
-const same = (
+/** Whether one server would run the same statements. */
+export const same = (
   a: readonly (typeof Statement.Type)[],
   b: readonly (typeof Statement.Type)[],
 ) =>
   JSON.stringify(a.map((s) => s.sql)) === JSON.stringify(b.map((s) => s.sql));
+
+/** A write failed, so the database matches no definitions. Never repeat it. */
+export class Unfinished extends Schema.TaggedError<Unfinished>()("Unfinished", {
+  path: Schema.String,
+  reason: Schema.String,
+}) {
+  get message() {
+    return this.path + ": " + this.reason + " The database is incomplete.";
+  }
+}
 
 /** Only the server gives a reason. Without one, nobody knows what it did. */
 const describe = (error: DatabaseError) =>
@@ -176,11 +188,14 @@ const describe = (error: DatabaseError) =>
     : (error.reason ?? "unknown error")) +
   (error.reason === undefined
     ? ". ClickHouse may have run this statement."
-    : "") +
-  " The database is incomplete. Run clickbox dev --reset to delete all local rows and create it again.";
+    : "");
 
 const run = (path: string, effect: Effect.Effect<void, DatabaseError>) =>
-  effect.pipe(Effect.mapError((error) => fault(path, describe(error))));
+  effect.pipe(
+    Effect.mapError(
+      (error) => new Unfinished({ path, reason: describe(error) }),
+    ),
+  );
 
 const exists = Effect.gen(function* () {
   const found = yield* (yield* Database).rows(
@@ -209,25 +224,34 @@ export const complete = Effect.gen(function* () {
   return after?.phase === "applied" && after.position === before.position;
 });
 
+const recorder = (
+  db: Database["Service"],
+  { statements }: Desired,
+  position: number,
+) => {
+  return (offset: number, phase: "creating" | "applied") =>
+    run(
+      "history",
+      // As data, because all definitions together can exceed the size limit
+      // of a query.
+      db.append(meta + ".applied", {
+        position: String(position + offset),
+        phase,
+        statements: JSON.stringify(statements),
+      }),
+    );
+};
+
 const recreate = Effect.fn("Dev.recreate")(
   function* (
     server: Server,
-    { statements }: Desired,
+    wanted: Desired,
     position: number,
     reset: boolean,
   ) {
+    const { statements } = wanted;
     const db = yield* Database;
-    const record = (offset: number, phase: string) =>
-      run(
-        "history",
-        // As data, because all definitions together can exceed the size limit
-        // of a query.
-        db.append(meta + ".applied", {
-          position: String(position + offset),
-          phase,
-          statements: JSON.stringify(statements),
-        }),
-      );
+    const record = recorder(db, wanted, position);
     yield* record(1, "creating");
     if (reset)
       yield* run(
@@ -251,25 +275,73 @@ const recreate = Effect.fn("Dev.recreate")(
   ),
 );
 
+/**
+ * Run statements that keep every row. Only the end of the process interrupts
+ * this, because half of it would cost the user all local rows.
+ */
+const alter = Effect.fn("Dev.alter")(function* (
+  server: Server,
+  wanted: Desired,
+  position: number,
+  statements: readonly string[],
+) {
+  const record = recorder(yield* Database, wanted, position);
+  if (statements.length) {
+    yield* record(1, "creating");
+    yield* Effect.gen(function* () {
+      const target = yield* Database;
+      for (const sql of statements)
+        yield* run(sql.trim().split("\n")[0]!, target.command(sql));
+    }).pipe(connected(server, database));
+  }
+  yield* record(2, "applied");
+}, Effect.uninterruptible);
+
+/** `reset` deletes all rows. `resetRisky` does so only for a risky change. */
+export type Mode = "keep" | "reset" | "resetRisky";
+export type Outcome =
+  | { readonly is: "unchanged" }
+  | { readonly is: "damaged" }
+  | { readonly is: "created" | "reset"; readonly reasons: readonly string[] }
+  | { readonly is: "risky"; readonly reasons: readonly string[] }
+  | {
+      readonly is: "altered";
+      readonly statements: readonly string[];
+      readonly notes: readonly string[];
+    };
+
+/** Make the database match these definitions, if it can keep its rows. */
 export const apply = Effect.fn("Dev.apply")(function* (
   server: Server,
   wanted: Desired,
-  reset: boolean,
+  mode: Mode,
 ) {
+  const reset = mode === "reset";
+  const outcome = (value: Outcome) => value;
   if (reset) yield* run("history", (yield* Database).command(history));
-  else if (!(yield* hasHistory)) return "damaged" as const;
+  else if (!(yield* hasHistory)) return outcome({ is: "damaged" });
   const state = yield* readState;
   const present = yield* exists;
+  const position = Number(state?.position ?? 0);
   if (!reset) {
-    if (state?.phase === "applied" && present)
-      return same(state.statements, wanted.statements)
-        ? ("unchanged" as const)
-        : ("outdated" as const);
+    if (state?.phase === "applied" && present) {
+      if (same(state.statements, wanted.statements))
+        return outcome({ is: "unchanged" });
+      const plan = yield* inPlaceChanges(state.statements, wanted.statements);
+      if (plan.safe) {
+        yield* alter(server, wanted, position, plan.statements);
+        return outcome({ is: "altered", ...plan });
+      }
+      if (mode === "keep")
+        return outcome({ is: "risky", reasons: plan.reasons });
+      yield* recreate(server, wanted, position, true);
+      return outcome({ is: "reset", reasons: plan.reasons });
+    }
     // The outcome of an unfinished creation is unknown, so do not repeat it.
     // Even an empty database can get rows at any moment, because an application
     // may know the address from an earlier run. Only a reset deletes it.
-    if (state || present) return "damaged" as const;
+    if (state || present) return outcome({ is: "damaged" });
   }
-  yield* recreate(server, wanted, Number(state?.position ?? 0), reset);
-  return reset && present ? ("reset" as const) : ("created" as const);
+  yield* recreate(server, wanted, position, reset);
+  return outcome({ is: reset && present ? "reset" : "created", reasons: [] });
 });

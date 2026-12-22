@@ -1,0 +1,53 @@
+import { once } from "node:events";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import { text } from "node:stream/consumers";
+import { Effect } from "effect";
+
+/**
+ * Answers like a server that `clickbox dev` prepared for this project, but
+ * drops the connection on every ALTER.
+ */
+export const devServer = Effect.fn(function* (
+  project: string,
+  statements: readonly { path: string; sql: string }[],
+) {
+  const history: unknown[] = [
+    { position: 2, phase: "applied", statements: JSON.stringify(statements) },
+  ];
+  const writes: string[] = [];
+  const server = createServer(async (request, response) => {
+    const body = await text(request);
+    const url = new URL(request.url!, "http://a");
+    const sql = (url.searchParams.get("query") ?? "") + body;
+    const row = (value: unknown) => response.end(JSON.stringify(value) + "\n");
+    if (sql.includes("countIf")) return row({ marked: 1, tables: 1 });
+    if (sql.includes("clickbox_dev.project"))
+      return row({ id: "ours", project });
+    if (sql.includes("FROM clickbox_dev.applied")) return row(history.at(-1));
+    if (sql.startsWith("SELECT")) return row({ name: "it" });
+    writes.push(sql.split(" ").slice(0, 2).join(" "));
+    if (sql.startsWith("INSERT")) history.push(JSON.parse(body));
+    if (sql.startsWith("ALTER")) request.socket.destroy();
+    else response.end();
+  });
+  yield* Effect.addFinalizer(() =>
+    Effect.sync(() => {
+      server.close();
+      server.closeAllConnections();
+    }),
+  );
+  server.listen(0, "127.0.0.1");
+  yield* Effect.tryPromise(() => once(server, "listening"));
+  const { port } = server.address() as AddressInfo;
+  return {
+    writes,
+    server: {
+      id: "",
+      port: String(port),
+      password: "",
+      url: new URL("http://default@127.0.0.1:" + port),
+      marker: { id: "ours", project },
+    },
+  };
+});
