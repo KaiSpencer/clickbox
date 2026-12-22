@@ -24,6 +24,7 @@ import {
   type Wildcard,
   columnUses,
   indexClause,
+  tableTTL,
   keyColumns,
   names,
   outside,
@@ -104,6 +105,30 @@ const alterIndex = Schema.is(
             index: Schema.Struct({ name: Schema.String }),
           }),
         ]),
+      ]),
+    }),
+  }),
+);
+const alterTTL = Schema.is(
+  Schema.Struct({
+    type: Schema.Literal("AlterQuery"),
+    table: Schema.String,
+    command_list: Schema.Struct({
+      children: Schema.Tuple([
+        Schema.Struct({
+          command_type: Schema.Literals([
+            "MODIFY_TTL",
+            "REMOVE_TTL",
+            "MODIFY_COLUMN",
+          ]),
+          ttl: Schema.optional(Schema.Unknown),
+          col_decl: Schema.optional(
+            Schema.Struct({
+              name: Schema.String,
+              ttl: Schema.optional(Schema.Unknown),
+            }),
+          ),
+        }),
       ]),
     }),
   }),
@@ -435,6 +460,41 @@ const validate = Effect.fn("Migration.validate")(function* (
               }),
             ]
           : table.uses.filter((use) => use.clause !== clause);
+        return true;
+      }
+      if (
+        step.kind === "modifyTTL" ||
+        step.kind === "removeTTL" ||
+        step.kind === "modifyColumnTTL" ||
+        step.kind === "removeColumnTTL"
+      ) {
+        const refused = refusedAlter(ast);
+        if (refused || !alterTTL(ast) || ast.table !== step.target)
+          return refused;
+        const [command] = ast.command_list.children;
+        const owner = command.col_decl?.name;
+        if (table && owner !== undefined && !table.columns.has(owner))
+          return (
+            "No column " + step.target + "." + owner + " exists at this point."
+          );
+        if (step.kind === "modifyTTL" || step.kind === "modifyColumnTTL")
+          expiring.set(step.path, table?.created !== migration(step.path));
+        if (table)
+          table.uses = [
+            ...table.uses.filter((use) =>
+              owner === undefined
+                ? use.clause !== tableTTL
+                : use.owner !== owner || use.clause !== "TTL",
+            ),
+            ...columnUses({
+              columns_list: {
+                columns: {
+                  children: command.col_decl ? [command.col_decl] : [],
+                },
+              },
+              storage: { ttl_table: command.ttl },
+            }),
+          ];
         return true;
       }
       if (step.kind !== "view") {

@@ -161,7 +161,7 @@ it.live.each([
   ],
   [
     "CREATE TABLE events (id UInt32,country String DEFAULT 'GB') ENGINE=MergeTree ORDER BY id TTL toDate(id) + INTERVAL 1 DAY SETTINGS ttl_only_drop_parts=1 COMMENT 'x'",
-    "events: Clickbox cannot change these clauses on an existing table yet: table TTL, SETTINGS (ttl_only_drop_parts), table COMMENT.",
+    "events: Clickbox cannot change these clauses on an existing table yet: SETTINGS (ttl_only_drop_parts), table COMMENT.",
   ],
   [
     "CREATE TABLE events (id UInt32,country String,INDEX `a\\`b` id TYPE minmax) ENGINE=MergeTree ORDER BY id",
@@ -353,6 +353,211 @@ it.live.each<readonly [string, string, readonly string[], string?]>([
       expected.map((change) => `ALTER TABLE events ${change};`),
     );
     expect((yield* generate(root, "noop", {})).path).toBeNull();
+  }).pipe(Effect.provide(platform)),
+);
+
+// [old clauses, new clauses, generated statements, rename]
+it.live.each<
+  readonly [
+    readonly [string, string],
+    readonly [string, string],
+    readonly string[],
+    string?,
+  ]
+>([
+  [
+    ["d Date", ""],
+    ["d Date", "TTL d + INTERVAL 1 YEAR"],
+    ["MODIFY TTL d + toIntervalYear(1)"],
+  ],
+  [
+    ["d Date, `settings` UInt8", "TTL d + INTERVAL 1 YEAR"],
+    [
+      "d Date, `settings` UInt8",
+      "TTL d + INTERVAL 1 MONTH DELETE WHERE `settings` = 1, d + INTERVAL 2 MONTH RECOMPRESS CODEC(ZSTD(3)) SETTINGS index_granularity = 8192",
+    ],
+    [
+      "MODIFY TTL d + toIntervalMonth(1) WHERE `settings` = 1, d + toIntervalMonth(2) RECOMPRESS CODEC(ZSTD(3))",
+    ],
+  ],
+  // The TTL goes before the column that it uses.
+  [
+    ["d Date", "TTL d + INTERVAL 1 YEAR"],
+    ["", ""],
+    ["REMOVE TTL", "DROP COLUMN d"],
+  ],
+  [
+    ["d Date, x UInt8 TTL d", "TTL d + INTERVAL 1 YEAR"],
+    ["e DateTime, x UInt8 TTL toDate(e)", "TTL e + INTERVAL 1 YEAR"],
+    [
+      "REMOVE TTL",
+      "MODIFY COLUMN x REMOVE TTL",
+      "DROP COLUMN d",
+      "ADD COLUMN e DateTime AFTER id",
+      "MODIFY COLUMN x TTL toDate(e)",
+      "MODIFY TTL e + toIntervalYear(1)",
+    ],
+  ],
+  // An old TTL must not run when the other one changes.
+  [
+    ["d Date, x UInt8", "TTL d"],
+    ["d Date, x UInt8 TTL d + INTERVAL 50 YEAR", "TTL d + INTERVAL 50 YEAR"],
+    [
+      "REMOVE TTL",
+      "MODIFY COLUMN x TTL d + toIntervalYear(50)",
+      "MODIFY TTL d + toIntervalYear(50)",
+    ],
+  ],
+  // Columns go after the columns that use them.
+  [
+    ["d Date, e Date TTL d", "TTL e"],
+    ["", ""],
+    ["REMOVE TTL", "DROP COLUMN e", "DROP COLUMN d"],
+  ],
+  [
+    ["d Date, x UInt32", "TTL d + toIntervalDay(x)"],
+    ["d Date, x UInt64", "TTL d"],
+    ["REMOVE TTL", "MODIFY COLUMN x UInt64", "MODIFY TTL d"],
+  ],
+  // A name can be spelled like a clause.
+  [
+    ["TTL UInt32, d Date, x UInt32 DEFAULT TTL + 1", ""],
+    ["TTL UInt32, d Date, x UInt32 DEFAULT TTL + 1 TTL d", ""],
+    ["MODIFY COLUMN x TTL d"],
+  ],
+  [
+    ["COMMENT Date, x UInt32", ""],
+    [
+      "COMMENT Date, x UInt32",
+      "TTL toDate(COMMENT) + INTERVAL 2 DAY DELETE WHERE COMMENT > '2020-01-01'",
+    ],
+    [
+      "MODIFY TTL toDate(COMMENT) + toIntervalDay(2) WHERE COMMENT > '2020-01-01'",
+    ],
+  ],
+  [
+    ["d Date, x UInt8 DEFAULT 7 CODEC(ZSTD) TTL d, y String", ""],
+    [
+      "d Date, x UInt8 DEFAULT 7 CODEC(ZSTD), y String TTL d SETTINGS (max_compress_block_size = 1048576)",
+      "",
+    ],
+    [],
+  ],
+  [
+    ["d Date, x UInt8 DEFAULT 7 CODEC(ZSTD) TTL d, y String", ""],
+    ["d Date, x UInt8 DEFAULT 7 CODEC(ZSTD), y String TTL d + 1", ""],
+    ["MODIFY COLUMN x REMOVE TTL", "MODIFY COLUMN y TTL d + 1"],
+  ],
+  // A TTL follows a rename by itself.
+  [
+    ["d Date, x UInt8 TTL d", "TTL d + INTERVAL 1 YEAR"],
+    ["day Date, x UInt8 TTL day", "TTL day + INTERVAL 2 YEAR"],
+    ["RENAME COLUMN d TO day", "MODIFY TTL day + toIntervalYear(2)"],
+    "events.d=day",
+  ],
+])("generates TTL changes from %j to %j", ([old, next, expected, rename]) =>
+  Effect.gen(function* () {
+    const { fs, root, file } = yield* fixture;
+    const write = ([columns, storage]: readonly [string, string]) =>
+      fs.writeFileString(
+        file,
+        `CREATE TABLE events (id UInt32${columns && ", " + columns}) ENGINE=MergeTree ORDER BY id ${storage}`,
+      );
+    yield* write(old);
+    yield* generate(root, "init", {});
+    yield* write(next);
+    const result = generate(root, "ttl", {
+      destructive: true,
+      rewrite: true,
+      noRename: true,
+      ...(rename && { rename: [rename] }),
+    });
+    if (!expected.length) {
+      expect(String(yield* Effect.flip(result))).toContain(
+        "column SETTINGS (y)",
+      );
+      return;
+    }
+    expect((yield* result).sql).toEqual(
+      expected.map((change) => `ALTER TABLE events ${change};`),
+    );
+    expect((yield* generate(root, "noop", {})).path).toBeNull();
+  }).pipe(Effect.provide(platform)),
+);
+
+it.live.each<readonly [string, string, string]>([
+  [
+    "x UInt8 TTL d, z UInt8 TTL d",
+    "TTL d DELETE WHERE x = 0 AND z = 1",
+    "events.x: Cannot change several TTLs at once, because the table TTL uses this column.",
+  ],
+  [
+    "x UInt8 TTL d, z UInt8 TTL d + x",
+    "",
+    "events.x: Cannot change several TTLs at once, because the TTL of z uses this column.",
+  ],
+  [
+    "x UInt8 TTL d, z UInt8 DEFAULT x TTL d",
+    "",
+    "events.x: Cannot change several TTLs at once, because the DEFAULT of z uses this column.",
+  ],
+])("refuses TTLs that affect each other in %s %s", ([columns, ttl, reason]) =>
+  Effect.gen(function* () {
+    const { fs, root, file } = yield* fixture;
+    const table = (list: string) =>
+      `CREATE TABLE events (id UInt32, d Date, ${list}) ENGINE=MergeTree ORDER BY id ${ttl}`;
+    yield* fs.writeFileString(
+      file,
+      table(columns.replace(/ TTL d( \+ x)?/g, "")),
+    );
+    yield* generate(root, "init", {});
+    yield* fs.writeFileString(file, table(columns));
+    const failure = yield* Effect.flip(
+      generate(root, "ttl", { destructive: true }),
+    );
+    expect(String(failure)).toContain(reason);
+    // One at a time, the user can review each step.
+    yield* fs.writeFileString(file, table(columns.replace(" TTL d", "")));
+    expect(
+      (yield* generate(root, "one", { destructive: true })).sql,
+    ).toHaveLength(1);
+  }).pipe(Effect.provide(platform)),
+);
+
+it.live.each(["TTL", "KEY", "SET", "`WHERE`"])(
+  "adds a TTL to a table whose key is named %s",
+  (key) =>
+    Effect.gen(function* () {
+      const { fs, root, file } = yield* fixture;
+      const table = `CREATE TABLE events (${key} UInt32, d Date) ENGINE=MergeTree ORDER BY ${key}`;
+      yield* fs.writeFileString(file, table);
+      yield* generate(root, "init", {});
+      yield* fs.writeFileString(file, table + " TTL d");
+      expect((yield* generate(root, "ttl", { destructive: true })).sql).toEqual(
+        ["ALTER TABLE events MODIFY TTL d;"],
+      );
+    }).pipe(Effect.provide(platform)),
+);
+
+it.live("a new TTL needs --allow-destructive, and removing it does not", () =>
+  Effect.gen(function* () {
+    const { fs, root, file } = yield* fixture;
+    const table =
+      "CREATE TABLE events (id UInt32, d Date) ENGINE=MergeTree ORDER BY id";
+    yield* fs.writeFileString(file, table);
+    yield* generate(root, "init", {});
+    yield* fs.writeFileString(file, table + " TTL d + INTERVAL 1 YEAR");
+    expect(String(yield* Effect.flip(generate(root, "add", {})))).toContain(
+      "events: rows that have expired will be deleted.",
+    );
+    const { changes } = yield* generate(root, "add", { destructive: true });
+    expect(changes).toMatchObject([
+      { kind: "modifyTTL", dataImpact: "destructive", approval: true },
+    ]);
+    yield* fs.writeFileString(file, table);
+    expect((yield* generate(root, "remove", {})).changes).toMatchObject([
+      { kind: "removeTTL", dataImpact: "none", approval: false },
+    ]);
   }).pipe(Effect.provide(platform)),
 );
 

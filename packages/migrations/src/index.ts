@@ -413,7 +413,15 @@ function makeMigrator(lock: Semaphore.Semaphore) {
                           : [
                               ...(views.expiring.has(path)
                                 ? [
-                                    "ClickHouse replaces expired values with the column's default.",
+                                    kind === "modifyTTL"
+                                      ? "ClickHouse applies the TTL to stored rows at once and deletes those that have expired."
+                                      : "ClickHouse replaces expired values with the column's default.",
+                                  ]
+                                : []),
+                              ...(kind === "removeTTL" ||
+                              kind === "removeColumnTTL"
+                                ? [
+                                    "Nothing expires any more. What has expired stays deleted.",
                                   ]
                                 : []),
                               ...(kind === "addIndex"

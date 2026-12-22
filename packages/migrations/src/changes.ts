@@ -2,7 +2,8 @@ import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { parseSql } from "@clickbox/core/parser";
 import {
-  columnDeclarations,
+  clausesOf,
+  type Clause,
   describe,
   editorTokens,
   literalText,
@@ -10,10 +11,13 @@ import {
 } from "./model.ts";
 import {
   columnUses,
+  comparable,
   declarations,
   indexes,
   keyColumns,
   names,
+  storageOf,
+  tableTTL,
 } from "./facts.ts";
 import { changedClauses } from "./rejection.ts";
 import type { Snapshot } from "./catalog.ts";
@@ -46,7 +50,7 @@ export const unsupportedChange = Effect.fn("Schema.unsupportedChange")(
       reason: changed
         ? "Clickbox cannot change these clauses on an existing table yet: " +
           changed +
-          ". It can add, drop and rename columns, add and drop indexes, change literal defaults and widen integers."
+          ". It can add, drop and rename columns, add and drop indexes, change TTLs, change literal defaults and widen integers."
         : undefined,
     };
   },
@@ -201,14 +205,15 @@ export const changes = Effect.fn("Schema.changes")(function* (
     );
     if (typeof ast !== "object" || !("storage" in ast))
       return yield* fault(name, "Cannot verify table engine.");
-    const written = columnDeclarations(next.sql, yield* editorTokens(next.sql));
+    const written = clausesOf(next.sql, yield* editorTokens(next.sql));
+    const former = clausesOf(previous.sql, yield* editorTokens(previous.sql));
     const definition = yield* parseSql(next.sql).pipe(
       Effect.mapError(() => fault(name, "Cannot verify the new definition.")),
     );
-    const { numbers } = columnDeclarations(
-      previous.sql,
-      yield* editorTokens(previous.sql),
-    );
+    const formerUses = columnUses(ast);
+    // Statements that must come before the changes to columns.
+    const early: string[] = [];
+    const dropped = new Set<string>();
     const firstEdit = edits.length;
     const renamed = new Map<string, string>();
     const keys = keyColumns(ast.storage);
@@ -315,8 +320,24 @@ export const changes = Effect.fn("Schema.changes")(function* (
               " or use --no-rename to drop and add.",
           );
         risks.push(name + "." + c + ": stored values will be lost.");
-        edits.push("ALTER TABLE " + name + " DROP COLUMN " + c + ";");
+        dropped.add(c);
       }
+    }
+    // A column goes after the columns that use it.
+    while (dropped.size) {
+      const c =
+        [...dropped].find(
+          (k) =>
+            !formerUses.some(
+              ({ owner, columns }) =>
+                owner &&
+                owner !== k &&
+                dropped.has(owner) &&
+                [...columns].some((used) => names(used, k)),
+            ),
+        ) ?? [...dropped][0]!;
+      dropped.delete(c);
+      edits.push("ALTER TABLE " + name + " DROP COLUMN " + c + ";");
     }
     const uses = columnUses(definition);
     // A new column can only use columns that are already there.
@@ -362,9 +383,9 @@ export const changes = Effect.fn("Schema.changes")(function* (
           " ADD COLUMN " +
           quoted(c) +
           " " +
-          declared +
+          declared.sql +
           // EPHEMERAL would read AFTER or FIRST as its expression.
-          (!last && kind === "EPHEMERAL" && /\bEPHEMERAL$/.test(declared)
+          (!last && kind === "EPHEMERAL" && /\bEPHEMERAL$/.test(declared.sql)
             ? " COMMENT ''"
             : "") +
           (last ? "" : anchor ? " AFTER " + quoted(anchor) : " FIRST") +
@@ -378,14 +399,12 @@ export const changes = Effect.fn("Schema.changes")(function* (
     const gone = [...had.keys()].filter(
       (k) =>
         had.get(k) !== wants.get(k) ||
-        numbers.get(k) !== written.numbers.get(k),
+        former.indexes.get(k)?.numbers !== written.indexes.get(k)?.numbers,
     );
     if (gone.some((k) => /[`\\]/.test(k)))
       return yield* fault(name, "Unsupported index identifier.");
     const kept = new Set([...had.keys()].filter((k) => !gone.includes(k)));
-    edits.splice(
-      firstEdit,
-      0,
+    early.push(
       ...gone.map(
         (k) => "ALTER TABLE " + name + " DROP INDEX " + quoted(k) + ";",
       ),
@@ -412,11 +431,127 @@ export const changes = Effect.fn("Schema.changes")(function* (
           " ADD INDEX " +
           quoted(k) +
           " " +
-          declared +
+          declared.sql +
           (last ? "" : anchor ? " AFTER " + quoted(anchor) : " FIRST") +
           ";",
       );
     }
+    // Changing one TTL makes ClickHouse apply every TTL of the table at once.
+    const alter = "ALTER TABLE " + name + " ";
+    const ttls: {
+      // Before and after the changes to columns.
+      from: string;
+      to: string;
+      had: boolean;
+      wants: Clause | undefined;
+      column?: string;
+      uses: ReadonlySet<string>;
+    }[] = [];
+    const compare = (
+      change: Omit<(typeof ttls)[number], "had" | "uses">,
+      had: { ast: unknown; clause: Clause | undefined },
+      ast: unknown,
+      owner?: string,
+    ) => {
+      if (
+        comparable(had.ast, renamed) !== comparable(ast) ||
+        had.clause?.numbers !== change.wants?.numbers
+      )
+        ttls.push({
+          ...change,
+          had: !!had.clause,
+          uses: new Set(
+            formerUses
+              .filter((use) =>
+                owner
+                  ? use.clause === "TTL" && use.owner === owner
+                  : use.clause === tableTTL,
+              )
+              .flatMap((use) => [...use.columns]),
+          ),
+        });
+    };
+    const formerNames = new Map([...renamed].map(([from, to]) => [to, from]));
+    for (const column of declarations(definition)) {
+      const c = String(column.name);
+      const from = formerNames.get(c) ?? c;
+      const was = declarations(ast).find((old) => old.name === from);
+      if (!was) continue;
+      const count = ttls.length;
+      compare(
+        {
+          from: "MODIFY COLUMN " + from + " ",
+          to: "MODIFY COLUMN " + c + " ",
+          wants: written.ttls.get(c),
+          column: c,
+        },
+        { ast: was.ttl, clause: former.ttls.get(from) },
+        column.ttl,
+        from,
+      );
+      if (ttls.length === count) continue;
+      if (!identifier.test(c) || !identifier.test(from))
+        return yield* fault(name + "." + c, "Unsupported column identifier.");
+      if (column.ttl)
+        risks.push(
+          name +
+            "." +
+            c +
+            ": values that have expired will be replaced with the column's default.",
+        );
+      else warnings.push(name + "." + c + ": nothing expires any more.");
+    }
+    const count = ttls.length;
+    compare(
+      { from: "", to: "MODIFY ", wants: written.ttl },
+      { ast: storageOf(ast).ttl_table, clause: former.ttl },
+      storageOf(definition).ttl_table,
+    );
+    if (ttls.length > count)
+      if (written.ttl)
+        risks.push(name + ": rows that have expired will be deleted.");
+      else warnings.push(name + ": nothing expires any more.");
+    // So an old TTL must go before another one changes, or it could still
+    // delete what the new one keeps. It must also go before a change to a
+    // column that it uses.
+    const sets = ttls.filter((ttl) => ttl.wants);
+    // Each statement expires values, and the next one would already see them.
+    // Together they could then expire more than the new definition does.
+    const resets = sets.flatMap(({ column }) => column ?? []);
+    if (sets.length > 1)
+      for (const c of resets) {
+        const reader = uses.find(
+          ({ clause, owner, columns }) =>
+            owner !== c &&
+            (clause === tableTTL ||
+              clause === "TTL" ||
+              resets.includes(owner ?? "")) &&
+            [...columns].some((used) => names(used, c)),
+        );
+        if (reader)
+          return yield* fault(
+            name + "." + c,
+            "Cannot change several TTLs at once, because " +
+              (reader.owner
+                ? "the " + reader.clause + " of " + reader.owner
+                : reader.clause) +
+              " uses this column. One TTL could expire values that make another one delete too much. Change one TTL in each migration and review what expires.",
+          );
+      }
+    const altered = previous.columns
+      .filter(([c, type]) => !renamed.has(c) && newCols.get(c) !== type)
+      .map(([c]) => c);
+    for (const ttl of ttls)
+      if (
+        ttl.had &&
+        (!ttl.wants ||
+          sets.length > 1 ||
+          altered.some((c) => [...ttl.uses].some((used) => names(used, c))))
+      )
+        early.unshift(alter + ttl.from + "REMOVE TTL;");
+    for (const ttl of sets)
+      edits.push(alter + ttl.to + "TTL " + ttl.wants!.sql + ";");
+    edits.splice(firstEdit, 0, ...early);
   }
   for (const t of after) {
     const previous = before.find((o) => o.name === t.name);

@@ -264,13 +264,10 @@ export const cases: readonly Case[] = [
       },
     ],
     accept: {
-      refused:
-        /^events: Clickbox cannot change these clauses on an existing table yet: table TTL\. /,
+      args: ["--allow-destructive"],
+      risks: /events: rows that have expired will be deleted/,
     },
-    restore: {
-      refused:
-        /^events: Clickbox cannot change these clauses on an existing table yet: table TTL\. /,
-    },
+    restore: { args: [] },
   },
   {
     name: "a materialized view dropped",

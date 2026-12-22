@@ -88,6 +88,12 @@ export const classifyMigration = Effect.fn("SQL.classifyMigration")(function* (
     tokens.length === 3
   )
     return { kind: "dropTable", target: names[2]! } as const;
+  if (words[0] === "ALTER" && words[1] === "TABLE" && words[4] === "TTL") {
+    const target = names[2]!;
+    if (words[3] === "MODIFY") return { kind: "modifyTTL", target } as const;
+    if (words[3] === "REMOVE" && tokens.length === 5)
+      return { kind: "removeTTL", target } as const;
+  }
   if (
     words[0] === "ALTER" &&
     words[1] === "TABLE" &&
@@ -95,6 +101,16 @@ export const classifyMigration = Effect.fn("SQL.classifyMigration")(function* (
     validName(2) &&
     validName(5)
   ) {
+    const column = { target: names[2]!, column: names[5]! };
+    if (words[3] === "MODIFY" && words[6] === "TTL" && tokens.length > 7)
+      return { kind: "modifyColumnTTL", ...column } as const;
+    if (
+      words[3] === "MODIFY" &&
+      words[6] === "REMOVE" &&
+      words[7] === "TTL" &&
+      tokens.length === 8
+    )
+      return { kind: "removeColumnTTL", ...column } as const;
     if (words[3] === "MODIFY") {
       const remove =
         words[6] === "REMOVE" && words[7] === "DEFAULT" && tokens.length === 8;
@@ -232,7 +248,7 @@ function refusedStatement(words: readonly string[], names: readonly string[]) {
       return "Database qualifiers are not supported on ALTER TABLE";
     const [action = "", target = ""] = words.slice(3);
     if (target === "COLUMN" && action === "MODIFY")
-      return "MODIFY COLUMN supports one plain type with an optional literal DEFAULT";
+      return "MODIFY COLUMN supports one plain type with an optional literal DEFAULT, or only a TTL";
     if (target === "COLUMN" && (action === "DROP" || action === "RENAME"))
       return action + " COLUMN supports one unquoted column without options";
     return refuse(

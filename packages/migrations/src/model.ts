@@ -103,19 +103,84 @@ export function defaultExpressions(tokens: readonly EditorToken[]) {
   return found;
 }
 
-// What follows the name of each column and index in a rendered CREATE TABLE.
-// ClickHouse quotes column names there, and does not quote INDEX.
-export function columnDeclarations(
-  sql: string,
-  tokens: readonly EditorToken[],
-) {
+// The original text of tokens. Migrations need two names quoted that
+// ClickHouse does not quote inside an expression.
+function written(bytes: Buffer, tokens: readonly EditorToken[]) {
+  let result = "";
+  let from = tokens[0]?.begin ?? 0;
+  for (const [i, { text, word, begin, end }] of tokens.entries()) {
+    const quote =
+      word &&
+      (/^async$/i.test(text) ||
+        (/^settings$/i.test(text) && tokens[i + 1]?.text !== "("));
+    result +=
+      bytes.toString("utf8", from, begin) + (quote ? "`" + text + "`" : text);
+    from = end;
+  }
+  return result;
+}
+// The parser rounds large numbers, so compare these as they are written.
+const numbersIn = (tokens: readonly EditorToken[]) =>
+  tokens
+    .filter((t) => t.number)
+    .map((t) => t.text)
+    .join();
+export type Clause = { readonly sql: string; readonly numbers: string };
+
+// After these, a word is a name even if it is spelled like a clause.
+const beforeName =
+  /^(BY|KEY|WHERE|SET|DEFAULT|MATERIALIZED|ALIAS|AND|OR|NOT|IN|LIKE|ILIKE|BETWEEN|IS|AS|DIV|MOD|GLOBAL|REGEXP|CASE|WHEN|THEN|ELSE|INTERVAL)$/;
+// These can follow another such word. The others then are names themselves.
+const prefix = /^(NOT|CASE|INTERVAL)$/;
+const negated = /^(IN|LIKE|ILIKE|BETWEEN)$/;
+function startsClause(tokens: readonly EditorToken[], i: number): boolean {
+  const previous = tokens[i - 1];
+  if (!previous) return false;
+  if (!previous.word)
+    return previous.number || /^['"`)\]}]/.test(previous.text);
+  if (!beforeName.test(previous.text)) return true;
+  if (prefix.test(previous.text)) return false;
+  const before = tokens[i - 2];
+  if (before?.text === "NOT" && negated.test(previous.text)) return false;
+  // In ORDER BY KEY TTL d, KEY is a column.
+  return (
+    !!before?.word &&
+    beforeName.test(before.text) &&
+    !startsClause(tokens, i - 1)
+  );
+}
+// Where the TTL of a rendered table or column starts and ends. ClickHouse
+// writes its clauses in capitals.
+function ttlRange(tokens: readonly EditorToken[], after = 0) {
+  let depth = 0;
+  let start = -1;
+  for (const [i, { text, word }] of tokens.entries()) {
+    if (")]}".includes(text)) depth--;
+    if (i >= after && !depth && word && startsClause(tokens, i)) {
+      if (text === "TTL" && start < 0) start = i + 1;
+      else if (start >= 0 && i > start && /^(SETTINGS|COMMENT)$/.test(text))
+        return [start, i] as const;
+    }
+    if ("([{".includes(text)) depth++;
+  }
+  return start < 0 ? undefined : ([start, tokens.length] as const);
+}
+
+// What follows the name of each column and index in a rendered CREATE TABLE,
+// and every TTL. ClickHouse quotes column names there, and does not quote INDEX.
+export function clausesOf(sql: string, all: readonly EditorToken[]) {
+  const tokens = all.at(-1)?.text === ";" ? all.slice(0, -1) : all;
   const bytes = Buffer.from(sql);
-  const columns = new Map<string, string>();
-  const indexes = new Map<string, string>();
-  // The parser rounds large numbers, so compare these as they are written.
-  const numbers = new Map<string, string>();
+  const clause = (part: readonly EditorToken[]): Clause => ({
+    sql: written(bytes, part),
+    numbers: numbersIn(part),
+  });
+  const columns = new Map<string, Clause>();
+  const indexes = new Map<string, Clause>();
+  const ttls = new Map<string, Clause>();
   let depth = 0;
   let start = 0;
+  let list = 0;
   for (const [i, t] of tokens.entries()) {
     if (["(", "[", "{"].includes(t.text) && !depth++) start = i + 1;
     if ([")", "]", "}"].includes(t.text)) depth--;
@@ -125,34 +190,23 @@ export function columnDeclarations(
     const [name, ...rest] = tokens.slice(start + Number(index), i);
     start = i + 1;
     if (name && (index || name.text.startsWith("`")) && rest.length) {
-      let declared = "";
-      let from = rest[0]!.begin;
-      for (const [j, { text, word, begin, end: to }] of rest.entries()) {
-        // Migrations need these names quoted, and ClickHouse does not quote
-        // them inside an expression.
-        const quote =
-          word &&
-          (/^async$/i.test(text) ||
-            (/^settings$/i.test(text) && rest[j + 1]?.text !== "("));
-        declared +=
-          bytes.toString("utf8", from, begin) +
-          (quote ? "`" + text + "`" : text);
-        from = to;
-      }
       const key = name.text.replace(/^`([^]*)`$/, "$1");
-      (index ? indexes : columns).set(key, declared);
-      if (index)
-        numbers.set(
-          key,
-          rest
-            .filter((r) => r.number)
-            .map((r) => r.text)
-            .join(),
-        );
+      (index ? indexes : columns).set(key, clause(rest));
+      const ttl = !index && ttlRange(rest);
+      if (ttl) ttls.set(key, clause(rest.slice(...ttl)));
     }
-    if (end) break;
+    if (end) {
+      list = i + 1;
+      break;
+    }
   }
-  return { columns, indexes, numbers };
+  const range = ttlRange(tokens, list);
+  return {
+    columns,
+    indexes,
+    ttls,
+    ttl: range && clause(tokens.slice(...range)),
+  };
 }
 
 const computedKind = /^(MATERIALIZED|ALIAS|EPHEMERAL)$/i;
@@ -184,7 +238,14 @@ export function describe(tokens: readonly EditorToken[]) {
       break;
     }
   }
-  const tail = storage < 0 ? [] : tokens.slice(storage);
+  // The TTL can change in place, unlike the rest.
+  const ttl = storage < 0 ? undefined : ttlRange(tokens, storage);
+  const tail =
+    storage < 0
+      ? []
+      : ttl
+        ? [...tokens.slice(storage, ttl[0] - 1), ...tokens.slice(ttl[1])]
+        : tokens.slice(storage);
   return { defaults, computed, storage: tail.map((t) => t.text).join(" ") };
 }
 export { editorTokens };
@@ -193,7 +254,7 @@ export { editorTokens };
 export type Reviewed = {
   // Type changes that rewrite stored values.
   rewrites: ReadonlySet<string>;
-  // New columns with a TTL, and whether the table can have older rows.
+  // Statements that set a TTL, and whether the table can have older rows.
   expiring: ReadonlyMap<string, boolean>;
 };
 
@@ -203,9 +264,17 @@ export function classify(
 ) {
   const rewrite = !!rewrites?.has(step.path);
   const { kind, target, sql } = step;
-  const destructive = kind === "dropTable" || kind === "dropColumn";
+  const destructive =
+    kind === "dropTable" ||
+    kind === "dropColumn" ||
+    // ClickHouse deletes what has expired as soon as the TTL changes.
+    ((kind === "modifyTTL" || kind === "modifyColumnTTL") &&
+      expiring?.get(step.path) !== false);
   const behavioral =
-    kind === "dropIndex" || (kind === "modifyColumn" && !rewrite);
+    kind === "dropIndex" ||
+    kind === "removeTTL" ||
+    kind === "removeColumnTTL" ||
+    (kind === "modifyColumn" && !rewrite);
   const breaking =
     destructive ||
     rewrite ||

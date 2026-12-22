@@ -597,7 +597,38 @@ it.effect.each<readonly [readonly string[], string | undefined]>([
   }),
 );
 
-// Whether each new column has a TTL that needs approval. Undefined: no TTL.
+it.effect.each<readonly [readonly string[], string | undefined]>([
+  [["DROP COLUMN d"], "Column u.d is used by the table TTL."],
+  [["REMOVE TTL", "DROP COLUMN d"], undefined],
+  [["MODIFY TTL e", "DROP COLUMN d"], undefined],
+  [["MODIFY TTL e", "DROP COLUMN e"], "Column u.e is used by the table TTL."],
+  [["MODIFY COLUMN n TTL e", "DROP COLUMN e"], "used by the TTL of n."],
+  [
+    ["MODIFY COLUMN n TTL e", "MODIFY COLUMN n REMOVE TTL", "DROP COLUMN e"],
+    undefined,
+  ],
+  [["MODIFY COLUMN x TTL e"], "No column u.x exists at this point."],
+  [["MODIFY TTL d TO DISK 'cold'"], "Not supported: TTL TO DISK (cold)."],
+  [["MODIFY TTL d + dictGet('a', 'b', n)"], "outside their database"],
+  [["MODIFY COLUMN n TTL d + dictGet('a', 'b', n)"], "outside their database"],
+  [["MODIFY COLUMN n TTL e FIRST"], "Not supported: a new position (n)."],
+  [["MODIFY COLUMN n TTL e AFTER id"], "Not supported: a new position (n)."],
+  [["MODIFY COLUMN n TTL e COMMENT 'x'"], "Not supported: COMMENT (n)."],
+  [["MODIFY COLUMN n TTL e CODEC(ZSTD)"], "Not supported: CODEC (n)."],
+])("follows the TTLs of a table in %j", ([alters, reason]) =>
+  Effect.gen(function* () {
+    const checked = validateReplay(
+      yield* steps([
+        "CREATE TABLE u (id UInt32, n UInt32, d Date, e Date) ENGINE=MergeTree ORDER BY id TTL d",
+        ...alters.map((alter) => "ALTER TABLE u " + alter),
+      ]),
+    );
+    if (!reason) return yield* checked;
+    expect((yield* Effect.flip(checked)).message).toContain(reason);
+  }),
+);
+
+// Whether each statement sets a TTL that needs approval. Undefined: no TTL.
 it.effect.each<readonly [readonly string[], boolean | undefined]>([
   [["ALTER TABLE t ADD COLUMN x UInt8 DEFAULT after TTL d"], true],
   [["ALTER TABLE t ADD COLUMN x UInt8 DEFAULT ttl"], undefined],
@@ -605,6 +636,17 @@ it.effect.each<readonly [readonly string[], boolean | undefined]>([
   [["ALTER TABLE t ADD COLUMN x UInt8 DEFAULT 1 AFTER `after`;"], undefined],
   [["ALTER TABLE t ADD COLUMN x UInt8 DEFAULT 1 AFTER after.k"], undefined],
   [["ALTER TABLE t ADD COLUMN ttl2 UInt8 TTL d FIRST"], true],
+  [["ALTER TABLE t MODIFY TTL d"], true],
+  [["ALTER TABLE t REMOVE TTL"], undefined],
+  [["ALTER TABLE t MODIFY COLUMN after TTL d"], true],
+  [["ALTER TABLE t MODIFY COLUMN after REMOVE TTL"], undefined],
+  [
+    [
+      "CREATE TABLE u (id UInt32, d Date) ENGINE=MergeTree ORDER BY id",
+      "ALTER TABLE u MODIFY TTL d",
+    ],
+    false,
+  ],
   [
     [
       "/* existing */ CREATE TABLE IF NOT EXISTS t (id UInt32, d Date) ENGINE=MergeTree ORDER BY id",
@@ -627,7 +669,7 @@ it.effect.each<readonly [readonly string[], boolean | undefined]>([
     ],
     false,
   ],
-])("finds the TTL of a new column in %j", ([later, approval]) =>
+])("finds the TTL that a statement sets in %j", ([later, approval]) =>
   Effect.gen(function* () {
     const all = [
       ...(yield* steps([
@@ -1121,8 +1163,8 @@ it.effect.each<readonly [string, string]>([
     "ALTER TABLE MATERIALIZE INDEX is not supported. " + expected,
   ],
   [
-    "ALTER TABLE t MODIFY TTL d + INTERVAL 1 DAY",
-    "ALTER TABLE MODIFY TTL is not supported. " + expected,
+    "ALTER TABLE t MATERIALIZE TTL",
+    "ALTER TABLE MATERIALIZE TTL is not supported. " + expected,
   ],
   [
     "ALTER TABLE t DELETE WHERE id = 1",
