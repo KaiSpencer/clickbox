@@ -1,6 +1,8 @@
 import { join } from "node:path";
 import { Effect } from "effect";
 import { expect } from "@effect/vitest";
+import { classifyMigration } from "@clickbox/core/lexer";
+import { viewParts } from "@clickbox/migrations/definition";
 import { views } from "../packages/migrations/test/statements/index.ts";
 import { emptyProject, fixture, serverTests } from "./server.ts";
 
@@ -18,6 +20,47 @@ serverTests("View expressions", (it) => {
               sql.join("\n").replace(/;\s*$/, ""),
             );
             yield* project.exec(["migrate", "apply"]);
+            const { changes } = yield* project.exec(["schema", "diff"]);
+            expect({ file, changes }).toEqual({ file, changes: [] });
+          }),
+        { concurrency: 3 },
+      );
+    }),
+  );
+
+  it.effect("real queries are the same after MODIFY QUERY", () =>
+    Effect.gen(function* () {
+      yield* Effect.forEach(
+        yield* views,
+        ({ file, sql }) =>
+          Effect.gen(function* () {
+            const project = yield* emptyProject;
+            const created: string[] = [];
+            const queries: string[] = [];
+            for (const [i, statement] of sql.entries()) {
+              const step = {
+                ...(yield* classifyMigration(statement)),
+                sql: statement,
+                path: String(i),
+                digest: "",
+              };
+              const parts =
+                step.kind === "view" ? yield* viewParts(statement) : undefined;
+              created.push(statement.replace(/;\s*$/, ""));
+              if (parts)
+                queries.push(
+                  `ALTER TABLE ${step.target} MODIFY QUERY ${parts.select}`,
+                );
+            }
+            yield* project.addMigration("views", created.join(";\n"));
+            yield* project.addMigration("queries", queries.join(";\n"));
+            const { confirmation } = yield* project.exec(["migrate", "plan"]);
+            yield* project.exec([
+              "migrate",
+              "apply",
+              "--confirm",
+              confirmation,
+            ]);
             const { changes } = yield* project.exec(["schema", "diff"]);
             expect({ file, changes }).toEqual({ file, changes: [] });
           }),

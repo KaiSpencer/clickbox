@@ -326,9 +326,9 @@ export function classify(
   };
 }
 
-// These change a table in place. The attempt records which table, so recovery
+// These change a table or view in place. The attempt records which one, so recovery
 // cannot accept a replacement that only has the same definition.
 export const altersInPlace = (kind: string) =>
-  /^(renameTable|modifyColumn|modifyCodec|commentColumn|modifyComment|(add|drop)Index|(modify|remove)(Column)?TTL|(modify|reset)Setting)$/.test(
+  /^(renameTable|modifyColumn|modifyCodec|commentColumn|modifyComment|modifyQuery|(add|drop)Index|(modify|remove)(Column)?TTL|(modify|reset)Setting)$/.test(
     kind,
   );

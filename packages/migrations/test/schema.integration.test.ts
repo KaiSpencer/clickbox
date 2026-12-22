@@ -955,6 +955,139 @@ it.live("removes a view only when it is named and approved", () =>
   }).pipe(Effect.provide(platform)),
 );
 
+// [old query, new query, new tables, generated statements]
+const viewTables = (s: string, t: string) =>
+  `CREATE TABLE s (id UInt32${s}) ENGINE=MergeTree ORDER BY id; CREATE TABLE t (id UInt32, n UInt64${t}) ENGINE=SummingMergeTree ORDER BY id;`;
+it.live.each<
+  readonly [
+    string,
+    readonly [string, string, string],
+    readonly [string, string, string],
+    readonly string[],
+  ]
+>([
+  [
+    "a new filter",
+    [", x UInt32", "", "TO t AS SELECT id, count() AS n FROM s GROUP BY id"],
+    [
+      ", x UInt32",
+      "",
+      "TO t AS SELECT id, count() AS n FROM s WHERE x > 1 AND `x` != 7 GROUP BY id",
+    ],
+    [
+      "ALTER TABLE v MODIFY QUERY SELECT id, count() AS n FROM s WHERE (x > 1) AND (x != 7) GROUP BY id;",
+    ],
+  ],
+  [
+    "a column that the view starts to use",
+    ["", "", "TO t AS SELECT id, count() AS n FROM s GROUP BY id"],
+    [
+      ", x UInt32",
+      ", x UInt64",
+      "TO t AS SELECT id, count() AS n, sum(x) AS x FROM s GROUP BY id",
+    ],
+    [
+      "ALTER TABLE s ADD COLUMN x UInt32;",
+      "ALTER TABLE t ADD COLUMN x UInt64;",
+      "ALTER TABLE v MODIFY QUERY SELECT id, count() AS n, sum(x) AS x FROM s GROUP BY id;",
+    ],
+  ],
+  [
+    "a column that the view stops using",
+    [
+      ", x UInt32",
+      ", x UInt64",
+      "TO t AS SELECT id, count() AS n, sum(x) AS x FROM s GROUP BY id",
+    ],
+    ["", "", "TO t AS SELECT id, count() AS n FROM s GROUP BY id"],
+    [
+      "ALTER TABLE v MODIFY QUERY SELECT id, count() AS n FROM s GROUP BY id;",
+      "ALTER TABLE s DROP COLUMN x;",
+      "ALTER TABLE t DROP COLUMN x;",
+    ],
+  ],
+  // Neither order works here, so the view is replaced.
+  [
+    "one column for another",
+    [", x UInt32", "", "TO t AS SELECT id, sum(x) AS n FROM s GROUP BY id"],
+    [", y UInt64", "", "TO t AS SELECT id, sum(y) AS n FROM s GROUP BY id"],
+    [
+      "DROP VIEW v;",
+      "ALTER TABLE s DROP COLUMN x;",
+      "ALTER TABLE s ADD COLUMN y UInt64;",
+      "CREATE MATERIALIZED VIEW v TO t (`id` UInt32, `n` UInt64) AS SELECT id, sum(y) AS n FROM s GROUP BY id;",
+    ],
+  ],
+  // MODIFY QUERY infers the columns, so a declared list cannot stay.
+  [
+    "a declared column list",
+    ["", "", "TO t AS SELECT id, count() AS n FROM s GROUP BY id"],
+    [
+      "",
+      "",
+      "TO t (id UInt32, n UInt32) AS SELECT id, count() AS n FROM s GROUP BY id",
+    ],
+    [
+      "DROP VIEW v;",
+      "CREATE MATERIALIZED VIEW v TO t (`id` UInt32, `n` UInt32) AS SELECT id, count() AS n FROM s GROUP BY id;",
+    ],
+  ],
+])("changes a view for %s", ([, old, next, expected]) =>
+  Effect.gen(function* () {
+    const { fs, root, file } = yield* fixture;
+    const write = ([s, t, view]: readonly [string, string, string]) =>
+      fs.writeFileString(
+        file,
+        viewTables(s, t) + "CREATE MATERIALIZED VIEW v " + view,
+      );
+    yield* write(old);
+    yield* generate(root, "init", {});
+    yield* write(next);
+    const options = { noRename: true, destructive: true };
+    expect(
+      String(yield* Effect.flip(generate(root, "view", options))),
+    ).toContain("v: View transformation changed.");
+    // Only a replacement can miss inserts.
+    const alone = expected.length === 1;
+    const { sql, destructive } = yield* generate(root, "view", {
+      ...options,
+      destructive: !alone,
+      preserve: true,
+    });
+    expect(sql).toEqual(expected);
+    if (alone) expect(destructive).toBe(false);
+    expect((yield* generate(root, "noop", {})).path).toBeNull();
+  }).pipe(Effect.provide(platform)),
+);
+
+it.live("asks about a rename once when it tries several plans", () =>
+  Effect.gen(function* () {
+    const { fs, root, file } = yield* fixture;
+    const write = (x: string) =>
+      fs.writeFileString(
+        file,
+        viewTables(`, ${x} UInt32`, "") +
+          `CREATE MATERIALIZED VIEW v TO t AS SELECT id, sum(${x}) AS n FROM s GROUP BY id`,
+      );
+    yield* write("x");
+    yield* generate(root, "init", {});
+    yield* write("y");
+    const asked: string[] = [];
+    const { sql } = yield* generate(root, "view", {
+      preserve: true,
+      destructive: true,
+      chooseRename: (column) =>
+        Effect.sync(() => {
+          asked.push(column);
+          return "y";
+        }),
+    });
+    expect(asked).toEqual(["s.x"]);
+    expect(sql).toContain("ALTER TABLE s RENAME COLUMN x TO y;");
+    expect(sql[0]).toBe("DROP VIEW v;");
+  }).pipe(Effect.provide(platform)),
+);
+
 it.live("a warm DDL snapshot cannot hide an invalid seed", () =>
   Effect.gen(function* () {
     const { root } = yield* fixture;

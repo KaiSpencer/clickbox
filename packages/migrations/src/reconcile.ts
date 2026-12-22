@@ -287,7 +287,12 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
       base,
       accept ? current : normalized,
       desired,
-      { ...options, preview: true },
+      {
+        ...options,
+        preview: true,
+        // The base has no such view, so nothing can change it.
+        ...(replaced.size && { views: "replace" as const }),
+      },
       replay.at,
       replaced,
     ),

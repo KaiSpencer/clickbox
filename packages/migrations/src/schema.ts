@@ -135,6 +135,21 @@ const replayStep = (step: MigrationSteps[number]) =>
     ),
   );
 
+// CREATE refuses a view that returns a column its TO table does not have. MODIFY
+// QUERY accepts it, and inserts then leave that column out without an error.
+// So let the engine create the same view under another name first.
+const checkQuery = (view: MigrationSteps[number] | undefined) =>
+  view?.kind === "view"
+    ? Effect.forEach(
+        [
+          view.sql.replace(view.target, "_clickbox_view"),
+          "DROP VIEW _clickbox_view SYNC",
+        ],
+        (sql) => replayStep({ ...view, sql }),
+        { discard: true },
+      )
+    : Effect.void;
+
 // A snapshot is reused only for the same DDL, contracts and engine version.
 const snapshotCache = Effect.fn("Schema.snapshotCache")(function* (
   root: string,
@@ -231,9 +246,8 @@ export const openReplay = Effect.fn("Schema.openReplay")(function* (
   ) {
     const edges = yield* checkReplay(external, steps);
     const paths = new Set(created.map((s) => s.path));
-    const views = (yield* definedViews(steps)).filter(
-      (s) => s.kind === "view" && paths.has(s.path),
-    );
+    const defined = yield* definedViews(steps);
+    const views = defined.filter((s) => s.kind === "view" && paths.has(s.path));
     const ddl = steps.filter((s) => s.kind !== "insert");
     const replay = steps.filter(
       (s) => s.kind !== "insert" || paths.has(s.path),
@@ -274,7 +288,11 @@ export const openReplay = Effect.fn("Schema.openReplay")(function* (
     // A failed statement leaves an engine that matches no history.
     engine = undefined;
     const state = yield* Effect.gen(function* () {
-      yield* Effect.forEach(rest, replayStep, { discard: true });
+      for (const step of rest) {
+        if (step.kind === "modifyQuery")
+          yield* checkQuery(defined.find((s) => s.path === step.path));
+        yield* replayStep(step);
+      }
       yield* checkViewWrites(views, edges);
       return (yield* replayed(yield* inspectSchema(), [
         ...external,

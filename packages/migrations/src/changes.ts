@@ -727,7 +727,8 @@ export const verifiedPlan = Effect.fn("Schema.verifiedPlan")(function* <
             ),
     }),
   };
-  for (const views of ["last", "first"] as const) {
+  const orders = options.views ? [] : (["last", "first"] as const);
+  for (const views of orders) {
     const result = yield* changes(before, after, { ...asked, views });
     const verified = yield* Effect.result(verify(result));
     if (verified._tag === "Success") return verified.success;

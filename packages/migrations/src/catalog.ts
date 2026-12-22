@@ -317,6 +317,11 @@ const replayFailures: readonly (readonly [RegExp, (name: string) => string])[] =
       (names) => " (" + names.replaceAll("`", "") + ")",
     ],
     [
+      /^SELECT query outputs column with name '([^']+)', which is not found in the target table/,
+      (name) =>
+        " (the TO table has no column " + name + ", which the view returns)",
+    ],
+    [
       /^Trying to modify settings for column \w+ \((.+?)\)/,
       (name) =>
         " (" +

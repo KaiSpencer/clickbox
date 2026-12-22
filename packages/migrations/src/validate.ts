@@ -258,7 +258,7 @@ const dependentView = (path: string, view: string) =>
     reason:
       "Dependent materialized view " +
       view +
-      " must be removed or replaced first. Pause ingestion, remove the view in a separate migration or update its definition with --preserve-history --allow-destructive, then recreate it after the edit.",
+      " must be removed or replaced first. If its new query does not need this, change it before the edit with MODIFY QUERY. Otherwise pause ingestion, remove the view in a separate migration or update its definition with --preserve-history --allow-destructive, then recreate it after the edit.",
   });
 
 export type ViewEdges = {
