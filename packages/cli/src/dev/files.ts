@@ -1,5 +1,5 @@
-import { readdirSync, readFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { lstatSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { basename, dirname, join, resolve, sep } from "node:path";
 import { fault } from "@clickbox/migrations/changes";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -12,8 +12,9 @@ export type Files = {
   readonly migrations: string;
   /** Two copies are equal if this is. */
   readonly key: string;
-  /** The names of the SQL files in each directory that exists. */
+  /** The names of the files in each directory that exists. */
   readonly directories: ReadonlyMap<string, readonly string[]>;
+  /** By path. Something that exists but cannot be read has no text. */
   readonly contents: ReadonlyMap<string, string | undefined>;
 };
 
@@ -30,16 +31,25 @@ export function take(migrations: string): Files {
     try {
       names = readdirSync(directory, { recursive: true })
         .map(String)
-        .filter((file) => file.endsWith(".sql"))
+        .filter(
+          (file) => file.endsWith(".sql") || basename(file) === "requires.json",
+        )
         .sort();
     } catch {
+      // Only a directory that is really missing means that it defines nothing.
+      if (lstatSync(directory, { throwIfNoEntry: false }))
+        contents.set(directory, undefined);
       continue;
     }
     directories.set(directory, names);
     for (const file of names) {
       const path = join(directory, file);
       try {
-        contents.set(path, readFileSync(path, "utf8"));
+        // Reading a named pipe would block the whole process.
+        contents.set(
+          path,
+          statSync(path).isFile() ? readFileSync(path, "utf8") : undefined,
+        );
       } catch {
         // Its removal can fix a save, so it is part of the copy.
         contents.set(path, undefined);
@@ -76,7 +86,7 @@ export const using =
     Effect.gen(function* () {
       for (const [path, text] of files.contents)
         if (text === undefined)
-          return yield* fault(path, "Clickbox cannot read this file.");
+          return yield* fault(path, "Clickbox cannot read this.");
       const disk = yield* FileSystem.FileSystem;
       const known = ["schema", "external"].map((name) =>
         join(dirname(files.migrations), name),
@@ -87,7 +97,11 @@ export const using =
           exists: (path) =>
             known.includes(resolve(path))
               ? Effect.succeed(files.directories.has(resolve(path)))
-              : disk.exists(path),
+              : known.some((directory) =>
+                    resolve(path).startsWith(directory + sep),
+                  )
+                ? Effect.succeed(files.contents.has(resolve(path)))
+                : disk.exists(path),
           readDirectory: (path, options) => {
             const names = files.directories.get(resolve(path));
             return names

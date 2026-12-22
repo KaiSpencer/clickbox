@@ -1,5 +1,6 @@
 import { once } from "node:events";
-import { rmSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { chmodSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { text } from "node:stream/consumers";
@@ -72,4 +73,7 @@ export const devServer = Effect.fn(function* (
 export const files = {
   write: (path: string, text: string) => writeFileSync(path, text),
   remove: (path: string) => rmSync(path),
+  /** Whether anyone may read this directory. */
+  readable: (path: string, yes: boolean) => chmodSync(path, yes ? 0o755 : 0),
+  pipe: (path: string) => void execFileSync("mkfifo", [path]),
 };

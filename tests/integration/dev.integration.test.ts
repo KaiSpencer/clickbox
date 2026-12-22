@@ -270,48 +270,114 @@ it.live(
 );
 
 it.live(
-  "an edit undone at any moment before the drop keeps every row",
+  "an edit undone at any moment before the change leaves the database as it was",
   () =>
     Effect.gen(function* () {
-      const [old, risky] = [
-        table("id UInt64, a String"),
-        table("id UInt64"),
-      ].map((sql) => [{ path: "events.sql", sql }]);
-      for (const mode of ["reset", "resetRisky"] as const) {
+      const [one, two] = [table("id UInt64"), table("id UInt64, a String")].map(
+        (sql) => [{ path: "events.sql", sql }],
+      );
+      for (const { mode, from, to, change, phase } of [
+        { mode: "reset", from: two, to: one, change: "DROP DATABASE" },
+        { mode: "resetRisky", from: two, to: one, change: "DROP DATABASE" },
+        { mode: "keep", from: one, to: two, change: "ALTER TABLE" },
+        // Here the database was incomplete before, and stays so.
+        {
+          mode: "reset",
+          from: two,
+          to: one,
+          change: "DROP DATABASE",
+          phase: "creating",
+        },
+      ] as const) {
         let kept = 0;
-        // Undo it during each request in turn, until one is after the drop.
+        // Undo it during each request in turn, until one is after the change.
         for (let at = 1; ; at++) {
           const { server, writes, history, reads } = yield* devServer(
             "/project",
-            old!,
+            from!,
             (_, answer) => answer(),
           );
+          if (phase) history[0]!.phase = phase;
           let current = true;
-          let dropped = false;
+          let changed = false;
           reads.on = (count) => {
             if (count !== at) return;
             current = false;
-            dropped = writes.includes("DROP DATABASE");
+            changed = writes.includes(change);
           };
           const outcome = yield* apply(
             server,
-            { statements: risky!, notes: [] },
+            { statements: to!, notes: [] },
             mode,
             () => current,
           ).pipe(connected(server));
-          if (dropped) break;
+          if (changed) break;
           kept++;
           expect(outcome.is).toBe("superseded");
-          expect(writes).not.toContain("DROP DATABASE");
-          expect(history.at(-1)).toMatchObject({
-            phase: "applied",
-            statements: JSON.stringify(old),
-          });
+          expect(writes).not.toContain(change);
+          expect(history.at(-1)).toMatchObject(
+            phase
+              ? { phase }
+              : { phase: "applied", statements: JSON.stringify(from) },
+          );
         }
         expect(kept).toBeGreaterThan(8);
       }
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   30_000,
+);
+
+it.live(
+  "a database that matches old files is not ready",
+  () =>
+    Effect.gen(function* () {
+      const statements = [{ path: "events.sql", sql: table("id UInt64") }];
+      const { server, writes } = yield* devServer(
+        "/project",
+        statements,
+        () => {},
+      );
+      const outcome = yield* apply(
+        server,
+        { statements, notes: [] },
+        "keep",
+        () => false,
+      ).pipe(connected(server));
+      expect(outcome.is).toBe("superseded");
+      expect(writes).toEqual([]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  20_000,
+);
+
+it.live(
+  "a directory or file that cannot be read is not a deleted one",
+  () =>
+    Effect.gen(function* () {
+      const { root, save, writes, heard } = yield* session((_, answer) =>
+        answer(),
+      );
+      const fs = yield* FileSystem.FileSystem;
+      const external = join(root, "external");
+      yield* fs.makeDirectory(external);
+      yield* Effect.acquireRelease(
+        Effect.sync(() => files.readable(external, false)),
+        () => Effect.sync(() => files.readable(external, true)),
+      );
+      yield* save(table("id UInt64, a String"));
+      yield* heard("external: Clickbox cannot read this.");
+      files.readable(external, true);
+      yield* heard("ADD COLUMN a String");
+
+      // Reading this would wait for ever.
+      const pipe = join(root, "schema/pipe.sql");
+      files.pipe(pipe);
+      yield* heard("pipe.sql: Clickbox cannot read this.");
+      yield* fs.remove(pipe);
+      yield* save(table("id UInt64, a String, b String"));
+      yield* heard("ADD COLUMN b String");
+      expect(writes).not.toContain("DROP DATABASE");
+    }).pipe(Effect.provide(NodeServices.layer)),
+  20_000,
 );
 
 it.live(
@@ -384,12 +450,16 @@ it.live(
         "CREATE TABLE totals (n UInt64) ENGINE = MergeTree ORDER BY n;\n";
       const nested = join(root, "schema/generated");
       yield* fs.makeDirectory(nested, { recursive: true });
+      yield* fs.writeFileString(join(nested, "totals.sql"), totals);
+      // The reader takes a directory with such a name for a migration.
+      const dated = join(root, "schema/20260101000000_first");
+      yield* fs.makeDirectory(dated);
       yield* fs.writeFileString(
-        join(root, "schema/events.sql"),
+        join(dated, "001_events.sql"),
         table("id UInt64"),
       );
-      yield* fs.writeFileString(join(nested, "totals.sql"), totals);
       const copy = yield* settled(migrations);
+      yield* fs.writeFileString(join(dated, "requires.json"), "not JSON");
 
       // A generator moves its directory away and writes other files.
       yield* fs.rename(nested, join(root, "aside"));
@@ -406,6 +476,8 @@ it.live(
       expect(take(migrations).key).not.toBe(copy.key);
       yield* fs.remove(join(root, "external"), { recursive: true });
       yield* fs.rename(join(root, "aside"), nested);
+      expect(take(migrations).key).not.toBe(copy.key);
+      yield* fs.remove(join(dated, "requires.json"));
       expect(take(migrations).key).toBe(copy.key);
     }).pipe(Effect.provide(NodeServices.layer)),
   20_000,

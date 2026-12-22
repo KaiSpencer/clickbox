@@ -247,25 +247,19 @@ const write = (
   effect: Effect.Effect<void, DatabaseError>,
 ) => Effect.andThen(identified(server, path), run(path, effect));
 
-const recorder = (
-  server: Server,
+const entry = (
   db: Database["Service"],
   statements: Statements,
   position: number,
-) => {
-  return (offset: number, phase: "creating" | "applied") =>
-    write(
-      server,
-      "history",
-      // As data, because all definitions together can exceed the size limit
-      // of a query.
-      db.append(meta + ".applied", {
-        position: String(position + offset),
-        phase,
-        statements: JSON.stringify(statements),
-      }),
-    );
-};
+  phase: "creating" | "applied",
+) =>
+  // As data, because all definitions together can exceed the size limit of a
+  // query.
+  db.append(meta + ".applied", {
+    position: String(position),
+    phase,
+    statements: JSON.stringify(statements),
+  });
 
 const stopped = Effect.sync(() =>
   console.error(
@@ -287,27 +281,38 @@ const recreate = Effect.fn("Dev.recreate")(
     const db = yield* Database;
     yield* verify(server, false);
     if (!current()) return false;
-    if (reset) yield* run("history", db.command(history));
-    yield* recorder(server, db, statements, position)(1, "creating");
+    const creating = entry(db, statements, position + 1, "creating");
     if (reset) {
+      yield* run("history", db.command(history));
+      yield* write(server, "history", creating);
       // The last moment to notice that the user has changed their mind.
       yield* identified(server, "database");
-      if (whole && !current()) {
-        yield* recorder(server, db, whole, position)(2, "applied");
+      if (!current()) {
+        // An incomplete database stays one.
+        if (whole)
+          yield* write(
+            server,
+            "history",
+            entry(db, whole, position + 2, "applied"),
+          );
         return false;
       }
       yield* run(
         "database",
         db.command(`DROP DATABASE IF EXISTS ${database} SYNC`),
       );
-    }
+    } else yield* run("history", creating);
     yield* write(server, "database", db.command(`CREATE DATABASE ${database}`));
     yield* Effect.gen(function* () {
       const target = yield* Database;
       for (const { path, sql } of statements)
         yield* write(server, path, target.command(sql));
     }).pipe(connected(server, database));
-    yield* recorder(server, db, statements, position)(2, "applied");
+    yield* write(
+      server,
+      "history",
+      entry(db, statements, position + 2, "applied"),
+    );
     return true;
   },
   Effect.onInterrupt(() => stopped),
@@ -342,27 +347,42 @@ const alter = Effect.fn("Dev.alter")(function* (
   position: number,
   statements: readonly string[],
   current: () => boolean,
+  /** What the database holds. */
+  whole: Statements,
 ) {
+  const db = yield* Database;
+  const applied = entry(db, wanted.statements, position + 2, "applied");
   yield* verify(server, false);
   if (!current()) return false;
-  const record = recorder(server, yield* Database, wanted.statements, position);
-  if (statements.length) {
-    yield* record(1, "creating");
-    yield* Effect.gen(function* () {
-      const target = yield* Database;
-      for (const sql of statements)
-        yield* write(server, sql.trim().split("\n")[0]!, target.command(sql));
-    }).pipe(connected(server, database));
+  if (!statements.length) {
+    yield* run("history", applied);
+    return true;
   }
-  yield* record(2, "applied");
-  return true;
+  yield* run("history", entry(db, wanted.statements, position + 1, "creating"));
+  const done = yield* Effect.gen(function* () {
+    const target = yield* Database;
+    for (const [i, sql] of statements.entries()) {
+      const path = sql.trim().split("\n")[0]!;
+      yield* identified(server, path);
+      // To undo an edit that was applied can cost all rows, so look once more.
+      if (i === 0 && !current()) return false;
+      yield* run(path, target.command(sql));
+    }
+    return true;
+  }).pipe(connected(server, database));
+  yield* write(
+    server,
+    "history",
+    done ? applied : entry(db, whole, position + 2, "applied"),
+  );
+  return done;
 }, finishing);
 
 /** `reset` deletes all rows. `resetRisky` does so only for a risky change. */
 export type Mode = "keep" | "reset" | "resetRisky";
 export type Outcome =
   | { readonly is: "unchanged" }
-  /** The files changed in the meantime, so nothing was written. */
+  /** The files changed in the meantime, so the database is as it was. */
   | { readonly is: "superseded" }
   | { readonly is: "damaged" }
   | { readonly is: "created" | "reset"; readonly reasons: readonly string[] }
@@ -392,13 +412,21 @@ export const apply = Effect.fn("Dev.apply")(function* (
     state?.phase === "applied" && present ? state.statements : undefined;
   if (!reset) {
     if (whole) {
-      if (same(whole, wanted.statements)) return outcome({ is: "unchanged" });
+      if (same(whole, wanted.statements))
+        return outcome({ is: current() ? "unchanged" : "superseded" });
       const plan = yield* inPlaceChanges(whole, wanted.statements);
       if (!current()) return outcome({ is: "superseded" });
       if (!plan.safe && mode === "keep")
         return outcome({ is: "risky", reasons: plan.reasons });
       const done = plan.safe
-        ? yield* alter(server, wanted, position, plan.statements, current)
+        ? yield* alter(
+            server,
+            wanted,
+            position,
+            plan.statements,
+            current,
+            whole,
+          )
         : yield* recreate(server, wanted, position, true, current, whole);
       if (!done) return outcome({ is: "superseded" });
       return outcome(
