@@ -441,9 +441,7 @@ function makeMigrator(lock: Semaphore.Semaphore) {
                                   ]
                                 : []),
                               ...(kind === "modifyCodec"
-                                ? [
-                                    "The codec covers only new and merged rows.",
-                                  ]
+                                ? ["The codec covers only new and merged rows."]
                                 : []),
                               ...(kind === "dropIndex"
                                 ? ["Queries may be slower without the index."]

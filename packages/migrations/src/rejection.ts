@@ -263,7 +263,8 @@ export function changedClauses(before: unknown, after: unknown) {
       for (const { default_specifier } of [column, other])
         if (default_specifier) changed.add(text(default_specifier), name);
     for (const [key, clause] of Object.entries(columnClauses))
-      if (key !== "codec" && !same(column[key], other[key])) changed.add(clause, name);
+      if (key !== "codec" && !same(column[key], other[key]))
+        changed.add(clause, name);
   }
   for (const [key, clause] of [
     ["constraints", "CONSTRAINT"],

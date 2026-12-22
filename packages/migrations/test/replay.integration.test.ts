@@ -92,6 +92,7 @@ it.live.each<readonly [string, string]>([
     "merge_with_ttl_timeout = ': while setting ''SENTINEL'' to value '",
     rejected + " (invalid value of setting merge_with_ttl_timeout)",
   ],
+  ["`foo-bar` = 1", rejected + " (unknown setting foo-bar)"],
 ])("a failed replay of %s names the setting", ([setting, detail]) =>
   Effect.gen(function* () {
     const steps = yield* parseChanges([
@@ -100,6 +101,37 @@ it.live.each<readonly [string, string]>([
     ]);
     const { message } = yield* Effect.flip(reconstruct(steps));
     expect(message.split("Schema replay failed: ")[1]).toBe(detail);
+  }).pipe(Effect.provide(platform)),
+);
+
+it.live("a failed replay names both limits of a Memory table", () =>
+  Effect.gen(function* () {
+    const steps = yield* parseChanges([
+      "CREATE TABLE t (id UInt32) ENGINE=Memory",
+      "ALTER TABLE t MODIFY SETTING min_rows_to_keep = 10, max_rows_to_keep = 2",
+    ]);
+    expect(String(yield* Effect.flip(reconstruct(steps)))).toContain(
+      "(min_rows_to_keep cannot be higher than the max_rows_to_keep)",
+    );
+  }).pipe(Effect.provide(platform)),
+);
+
+it.live.each<readonly [string, string]>([
+  ["n CODEC(NOPE)", "unknown codec NOPE"],
+  ["f CODEC(ALP)", "codec ALP is not enabled by default"],
+  ["s CODEC(Delta, LZ4)", "codec Delta does not support the type"],
+  ["f CODEC(T64, LZ4)", "codec T64 does not support the type"],
+  ["n CODEC(Delta)", "codec Delta needs another one after it, such as LZ4"],
+  ["n CODEC(ZSTD(3), LZ4)", "codecs ZSTD(3), LZ4 cannot be combined"],
+])("a failed replay of %s names the codec", ([change, detail]) =>
+  Effect.gen(function* () {
+    const steps = yield* parseChanges([
+      "CREATE TABLE t (n UInt32, s String, f Float64) ENGINE=MergeTree ORDER BY n",
+      "ALTER TABLE t MODIFY COLUMN " + change,
+    ]);
+    expect(String(yield* Effect.flip(reconstruct(steps)))).toContain(
+      "(" + detail,
+    );
   }).pipe(Effect.provide(platform)),
 );
 

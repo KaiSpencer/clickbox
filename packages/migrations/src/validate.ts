@@ -550,7 +550,7 @@ const validate = Effect.fn("Migration.validate")(function* (
         if (refused || !alterColumn(ast) || ast.table !== step.target)
           return refused;
         if (!table) return "No table " + step.target + " exists at this point.";
-        if ("column" in step && !table.columns.has(step.column))
+        if (step.kind !== "modifyComment" && !table.columns.has(step.column))
           return (
             "No column " +
             step.target +

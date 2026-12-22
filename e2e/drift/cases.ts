@@ -253,6 +253,24 @@ export const cases: readonly Case[] = [
     restore: { args: [] },
   },
   {
+    name: "a codec and comments changed",
+    drift: [
+      "ALTER TABLE events MODIFY COLUMN id CODEC(ZSTD(3))",
+      "ALTER TABLE events COMMENT COLUMN id 'x'",
+      "ALTER TABLE events MODIFY COMMENT 'it''s'",
+    ],
+    diff: [
+      {
+        name: "events",
+        change: "changed",
+        before: /^(?!.*(CODEC|COMMENT))/,
+        after: "COMMENT 'it\\'s'",
+      },
+    ],
+    accept: { args: [] },
+    restore: { args: [] },
+  },
+  {
     name: "a TTL added",
     drift: ["ALTER TABLE events MODIFY TTL ts + INTERVAL 1 YEAR"],
     diff: [

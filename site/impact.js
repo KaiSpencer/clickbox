@@ -148,17 +148,17 @@ const syntaxSpan = Effect.fn("Preview.span")(function* (sql, statement) {
 const located = (entry, files, span) =>
   span ? { ...entry, span, range: range(files.get(entry.file), span) } : entry;
 
-// Storage clause of a declared CREATE TABLE: its text, engine and tree.
+// Storage clause and comment of a declared CREATE TABLE: text, engine and tree.
 const storage = Effect.fn("Preview.storage")(function* (sql) {
   const ast = yield* parseSql(sql);
   return {
     engine: ast.storage.engine.name,
     text: (yield* storageClause(sql)).storage,
-    tree: JSON.stringify(ast.storage),
+    tree: JSON.stringify([ast.storage, ast.comment]),
   };
 });
-// The sandbox runs Memory tables, which have neither a TTL nor these settings. A table
-// comment is part of the declared storage too.
+// The sandbox runs Memory tables, which have neither a TTL nor these settings.
+// The comment of a table is part of its declared storage too.
 const storageOnly = new Set([
   "modifyTTL",
   "removeTTL",

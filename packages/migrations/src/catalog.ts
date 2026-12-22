@@ -302,14 +302,38 @@ const replayFailures: readonly (readonly [RegExp, (name: string) => string])[] =
       (name) => " " + name,
     ],
     [
-      /^(?:Unknown setting|Cannot reset setting) '(\w+)'/,
+      /^(?:Unknown setting|Cannot reset setting) '([^'\s]+)'/,
       (name) => " (unknown setting " + name + ")",
     ],
     [
       /^Setting '(\w+)' is readonly/,
       (name) => " (" + name + " can only be set when a table is created)",
     ],
+    [
+      /^Setting (`\w+` cannot be higher than the `\w+`)/,
+      (names) => " (" + names.replaceAll("`", "") + ")",
+    ],
     [/^Unknown codec family: (\w+)/, (name) => " (unknown codec " + name + ")"],
+    [
+      /^Codec (\w+) is (?:experimental|in beta)/,
+      (name) => " (codec " + name + " is not enabled by default)",
+    ],
+    [
+      /^Codec (\w+) is not applicable/,
+      (name) => " (codec " + name + " does not support the type of the column)",
+    ],
+    [
+      /^(\w+) codec is not supported for/,
+      (name) => " (codec " + name + " does not support the type of the column)",
+    ],
+    [
+      /^Compression codec (\w+)[^.]* does not compress anything/,
+      (name) => " (codec " + name + " needs another one after it, such as LZ4)",
+    ],
+    [
+      /^The combination of compression codecs ([\w(), ]+) is meaningless/,
+      (names) => " (codecs " + names + " cannot be combined in this order)",
+    ],
     [
       /^Column\(s\) ([\w.]+(?:, [\w.]+)*) of the AggregatingMergeTree table are neither/,
       (name) =>
