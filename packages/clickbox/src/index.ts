@@ -13,6 +13,8 @@ import {
   definition,
   validNames,
   wireType,
+  hasEnum,
+  queryType,
   type Fields,
   type Value,
 } from "./sql.ts";
@@ -65,7 +67,7 @@ function statementText(statement: Statement, fields: Fields) {
   if (typeof statement !== "string") return statement.compiled;
   for (const [key, name] of Object.entries(fields)) {
     const type = definition(name);
-    if (wireType(type) !== type.sql)
+    if (wireType(type) !== queryType(type))
       throw new UnsupportedType(
         "Parameter " +
           key +
@@ -81,6 +83,11 @@ export function command(
   fields: Fields,
 ): Command<Record<string, Value>> {
   const sql = statementText(statement, fields);
+  for (const [key, type] of Object.entries(fields))
+    if (hasEnum(definition(type)))
+      throw new UnsupportedType(
+        "Parameter " + key + " cannot be an Enum in an INSERT",
+      );
   const sourceHash =
     typeof statement === "string" ? undefined : statement.sourceHash;
   const { params, bind } = parameters(fields);

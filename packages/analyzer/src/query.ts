@@ -1,5 +1,13 @@
 import { replaceParameters, withoutTerminator } from "@clickbox/core/wasm";
-import { definition, validNames, wireType, type Fields } from "clickbox/sql";
+import {
+  definition,
+  hasEnum,
+  queryType,
+  validNames,
+  wireType,
+  type Fields,
+} from "clickbox/sql";
+import { checkEnums } from "./enums.ts";
 
 // Writes deliberately retain the strict single-row / bulk contracts.
 function node(value: unknown, type: string, ...keys: string[]) {
@@ -67,7 +75,8 @@ function parameter(params: Fields, value: unknown, projection = false) {
   if (key === "__proto__") throw Error("Invalid parameter name");
   if (type === "Identifier" && !projection)
     throw Error("Identifier is not an INSERT value");
-  definition(type);
+  if (hasEnum(definition(type)) && !projection)
+    throw Error("Enum is not supported in an INSERT");
   if (params[key] && definition(params[key]).sql !== definition(type).sql)
     throw Error("Conflicting parameter " + key);
   params[key] = type;
@@ -79,11 +88,9 @@ export function compileBindings(text: string, params: Fields) {
   for (const [key, name] of Object.entries(params)) {
     const target = definition(name);
     const wire = wireType(target);
-    if (wire !== target.sql)
-      replacements.set(
-        key,
-        "CAST({" + key + ":" + wire + "} AS " + target.sql + ")",
-      );
+    const type = queryType(target);
+    if (wire !== type)
+      replacements.set(key, "CAST({" + key + ":" + wire + "} AS " + type + ")");
   }
   return replaceParameters(text, replacements);
 }
@@ -143,6 +150,8 @@ export function inspectQuery(
   if (kind(tree) !== "SelectWithUnionQuery")
     throw Error("Expected a SELECT query or typed INSERT");
   const dynamic = inspectRead(tree, params, disabled);
+  if (Object.values(params).some((type) => hasEnum(definition(type))))
+    checkEnums(tree);
   return {
     kind: "query" as const,
     ...(dynamic ? { dynamic: true } : {}),
