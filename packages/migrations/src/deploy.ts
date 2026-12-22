@@ -11,7 +11,6 @@ import {
   fault,
   hash,
   inspectAgainst,
-  inspectSchema,
   openReplay,
   expectedFrom,
   differences,
