@@ -72,7 +72,13 @@ it.live("keeps values of queries out of changed types", () =>
         "SELECT untuple(CAST((1, 2), 'Tuple(`id.day` Int8, b Int8)')) AS t FROM events",
         "1 absent → Int8",
       ],
+      // The alias of a value is not a table.
+      [
+        "SELECT untuple(CAST((1, 2), 'Tuple(`id.day` Int8, b Int8)')) AS t FROM events WHERE id IN (SELECT (SELECT 1) AS `t.id`)",
+        "1 absent → Int8",
+      ],
       ["SELECT day AS `total`, * FROM events", "total absent → Date"],
+      ["SELECT toString({size:Decimal(9,2)}) AS text", "text absent → String"],
       [
         "SELECT * FROM events JOIN (SELECT id, day FROM events) AS other USING id",
         "other.day absent → Date",
@@ -82,6 +88,8 @@ it.live("keeps values of queries out of changed types", () =>
       yield* pr.write({ [read]: sql });
       const text = (yield* pr.run(0)).writes[0]!;
       expect(text).toContain("column " + column);
+      if (sql.includes("Decimal"))
+        expect(text).toMatch(/parameter size absent → Decimal\(9, ?2\)/);
       expect(text).not.toMatch(/private|concat|1234567|true|FROM|id\.day/);
     }
     // So can types, and ClickHouse can compute their text.

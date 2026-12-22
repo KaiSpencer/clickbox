@@ -146,9 +146,9 @@ const knownType =
   /^(U?Int(8|16|32|64|128|256)|BFloat16|Float(32|64)|Decimal|Bool|String|UUID|IPv[46]|Date(32)?|DateTime(64)?|Interval(Nanosecond|Microsecond|Millisecond|Second|Minute|Hour|Day|Week|Month|Quarter|Year)|Nothing|Nullable|LowCardinality|Array|Map|Tuple)$/;
 const describeType = ({ sql, ts }: { sql: string; ts: string }) => {
   const text = sql
-    .replace(/\bDecimal\(\d+, \d+\)/g, "Decimal")
+    .replace(/\bDecimal\(\d+, ?\d+\)/g, "Decimal")
     .replace(
-      /\b(DateTime(?:64)?)\((\d|'[\w/+-]+'|\d, '[\w/+-]+')\)/g,
+      /\b(DateTime(?:64)?)\((\d|'[\w/+-]+'|\d, ?'[\w/+-]+')\)/g,
       (_, name: string) => name,
     );
   const words = text.split(/[(),\s]+/).filter(Boolean);
@@ -180,18 +180,16 @@ const describeError = (sql: string, error: NonNullable<Contract["error"]>) => {
 type Names = { columns: Set<string>; tables: Set<string> };
 function addNames(tree: unknown, names: Names) {
   if (!tree || typeof tree !== "object") return;
-  if (!Array.isArray(tree)) {
-    const { type, name, alias } = tree as Record<string, unknown>;
-    const table = /^(TableIdentifier|Subquery|WithElement)$/.test(String(type));
-    if (typeof alias === "string") {
-      if (table) names.tables.add(alias);
-      // A subquery can also be a column.
-      names.columns.add(alias);
-    }
-    if (typeof name === "string" && (table || type === "Identifier"))
-      (table ? names.tables : names.columns).add(name);
+  const { type, name, alias } = tree as Record<string, unknown>;
+  if (typeof alias === "string") names.columns.add(alias);
+  if (type === "Identifier" && typeof name === "string")
+    names.columns.add(name);
+  for (const child of Object.values(tree)) {
+    if (type === "TableExpression" && child && typeof child === "object")
+      for (const table of [child.alias, child.name])
+        if (typeof table === "string") names.tables.add(table);
+    addNames(child, names);
   }
-  for (const child of Object.values(tree)) addNames(child, names);
 }
 // A join puts the name of its table before a column.
 const isKnown = (name: string, { columns, tables }: Names) =>
@@ -206,13 +204,13 @@ function fieldChanges(before: Contract, after: Contract, names: Names) {
     ["params", "parameter"],
     ["row", "column"],
   ] as const) {
-    // Such a query has no fixed columns to compare.
+    // A parameter can decide the columns that are calculated from it.
     if (key === "row" && (before.dynamic || after.dynamic)) {
       if (before.dynamic !== after.dynamic)
         lines.push(
           "Its columns " +
             (after.dynamic ? "now" : "no longer") +
-            " depend on its parameters.",
+            " use a parameter, so they were not compared.",
         );
       continue;
     }
@@ -898,7 +896,7 @@ export const collect = Effect.fn("CI.collect")(function* (
       name,
       status,
     }));
-    // The columns of an indeterminate query depend on its parameters.
+    // An indeterminate query calculates columns from its parameters.
     const changed = impact.contracts.filter(
       (c) =>
         c.status === "changed" ||
