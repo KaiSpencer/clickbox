@@ -26,18 +26,33 @@ export function owned(comments: Comment[]) {
       c.body?.startsWith(marker + "\n"),
   );
 }
-export function body(pr: PR, message: string) {
+// The commits a run compared. A checkout of GitHub's merge commit measures that
+// commit, not the head of the pull request.
+type Measured = { base: string; head: string };
+const short = (sha: string) => "`" + sha.slice(0, 8) + "`";
+export function body(pr: PR, message: string, measured?: Measured) {
   const env = process.env;
   const link =
     "https://github.com/" +
     env.GITHUB_REPOSITORY +
     "/actions/runs/" +
     env.GITHUB_RUN_ID;
+  const branch = pr.base.ref.replace(/[^a-zA-Z0-9_./-]/g, "");
   return [
     marker,
     "## Clickbox Bench",
     "",
-    `\`${pr.base.ref.replace(/[^a-zA-Z0-9_./-]/g, "")}@${pr.base.sha.slice(0, 8)}\` → \`${pr.head.sha.slice(0, 8)}\` · [Workflow & artifacts](${link})`,
+    "`" +
+      branch +
+      (measured ? "@" + measured.base.slice(0, 8) : "") +
+      "` → " +
+      short(pr.head.sha) +
+      (measured && measured.head !== pr.head.sha
+        ? " (measured at " + short(measured.head) + ")"
+        : "") +
+      " · [Workflow & artifacts](" +
+      link +
+      ")",
     "",
     message,
   ].join("\n");
@@ -46,6 +61,7 @@ export const publish = Effect.fn("Bench.publish")(function* (
   pr: PR | undefined,
   message: string,
   skip: boolean,
+  measured?: Measured,
   request: typeof githubRequest = githubRequest,
 ) {
   if (
@@ -74,11 +90,16 @@ export const publish = Effect.fn("Bench.publish")(function* (
   yield* request(
     existing ? "/issues/comments/" + existing.id : issue,
     existing ? "PATCH" : "POST",
-    body(pr, message),
+    body(pr, message, measured),
   );
 });
-export const notify = (pr: PR | undefined, message: string, skip: boolean) =>
-  publish(pr, message, skip).pipe(
+export const notify = (
+  pr: PR | undefined,
+  message: string,
+  skip: boolean,
+  measured?: Measured,
+) =>
+  publish(pr, message, skip, measured).pipe(
     Effect.catch(() =>
       Effect.sync(() =>
         console.error(
@@ -87,10 +108,22 @@ export const notify = (pr: PR | undefined, message: string, skip: boolean) =>
       ),
     ),
   );
-export function jobSummary(pr: PR | undefined, message: string) {
+export function jobSummary(
+  pr: PR | undefined,
+  message: string,
+  measured?: Measured,
+) {
   if (process.env.GITHUB_ACTIONS === "true" && process.env.GITHUB_STEP_SUMMARY)
     appendFileSync(
       process.env.GITHUB_STEP_SUMMARY,
-      (pr ? body(pr, message) : message) + "\n",
+      (pr
+        ? body(pr, message, measured)
+        : measured
+          ? short(measured.base) +
+            " → " +
+            short(measured.head) +
+            "\n\n" +
+            message
+          : message) + "\n",
     );
 }
