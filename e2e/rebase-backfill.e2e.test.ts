@@ -148,7 +148,7 @@ serverTests("Rebase and backfills", (it) => {
       const refused = (reason: RegExp) =>
         p.exec(["migrate", "rebase", late], reason);
       yield* refused(
-        /waited.* waits for backfill copy.*Move .*20200101000000_late out of/s,
+        /waited is not applied yet.*Move 20200101000000_late out of.*backfill status copy/s,
       );
 
       // The way out that the message describes.
@@ -167,7 +167,7 @@ serverTests("Rebase and backfills", (it) => {
         p.cwd,
       );
       yield* p.fs.rename(aside, inside);
-      yield* refused(/uncertain|resolve/i);
+      yield* refused(/finish every backfill that has started/);
 
       yield* p.fs.rename(inside, aside);
       yield* p.command("SYSTEM FLUSH LOGS");
@@ -175,7 +175,7 @@ serverTests("Rebase and backfills", (it) => {
       yield* p.exec(["backfill", "resume", "copy", "--ingestion-paused"]);
       yield* p.fs.rename(aside, inside);
       // Verified, but the migration that waited for it has not run.
-      yield* refused(/waited.*is not applied yet/s);
+      yield* refused(/waited is not applied yet/);
 
       yield* p.fs.rename(inside, aside);
       yield* p.exec(["migrate", "apply"]);
@@ -211,7 +211,7 @@ serverTests("Rebase and backfills", (it) => {
       yield* p.file("schema/events.sql", events("", " COMMENT 'late'"));
       yield* p.exec(
         ["migrate", "rebase", late],
-        /waited waits for backfill copy. The job has not started.*run clickbox migrate apply to reach this one, run the job, run clickbox migrate apply until/s,
+        /needed is not applied yet.*apply until nothing is pending, and run or reverify a backfill/s,
       );
       yield* p.fs.rename(join(p.migrations, late), join(p.dir, late));
       yield* p.exec(["migrate", "apply"], /Waiting for verified backfill/);
@@ -224,50 +224,63 @@ serverTests("Rebase and backfills", (it) => {
     }),
   );
 
-  it.effect("finishes a job that has started before a schema change", () =>
-    Effect.gen(function* () {
-      const p = yield* project;
-      yield* p.exec([
-        "backfill",
-        "run",
-        "copy",
-        "--ingestion-paused",
-        "--batches",
-        "1",
-      ]);
-      yield* p.addMigration(
-        "wider",
-        "ALTER TABLE copies ADD COLUMN extra UInt8",
-      );
-      yield* p.waiting;
-      yield* p.file(
-        "schema/copies.sql",
-        "CREATE TABLE copies (id UInt32, extra UInt8) ENGINE = MergeTree ORDER BY id COMMENT 'filled'",
-      );
-      const late = yield* p.early(
-        "late",
-        "ALTER TABLE events MODIFY COMMENT 'late'",
-      );
-      yield* p.file("schema/events.sql", events("", " COMMENT 'late'"));
-      yield* p.exec(
-        ["migrate", "rebase", late],
-        /The job has started\. Move .* finish the job before you apply anything else/s,
-      );
-      yield* p.fs.rename(join(p.migrations, late), join(p.dir, late));
-      yield* p.exec(["backfill", "resume", "copy", "--ingestion-paused"]);
-      yield* p.exec(["migrate", "apply"], /backfill reverify copy/);
-      yield* p.exec(["backfill", "reverify", "copy", "--ingestion-paused"]);
-      yield* p.exec(["migrate", "apply"]);
-      yield* p.fs.rename(join(p.dir, late), join(p.migrations, late));
-      yield* p.rebase(late);
-      yield* p.exec(["migrate", "apply"]);
-      yield* p.clean;
-      expect(yield* p.rows("SELECT id FROM copies ORDER BY id")).toEqual([
-        { id: 1 },
-        { id: 2 },
-        { id: 3 },
-      ]);
-    }),
+  it.effect.each(["pending", "moved"] as const)(
+    "a started job survives when the %s migration waits for it",
+    (waits) =>
+      Effect.gen(function* () {
+        const p = yield* project;
+        yield* p.exec([
+          "backfill",
+          "run",
+          "copy",
+          "--ingestion-paused",
+          "--batches",
+          "1",
+        ]);
+        yield* p.addMigration(
+          "wider",
+          "ALTER TABLE copies ADD COLUMN extra UInt8",
+        );
+        if (waits === "pending") yield* p.waiting;
+        yield* p.file(
+          "schema/copies.sql",
+          "CREATE TABLE copies (id UInt32, extra UInt8) ENGINE = MergeTree ORDER BY id" +
+            (waits === "pending" ? " COMMENT 'filled'" : ""),
+        );
+        const late = yield* p.early(
+          "late",
+          "ALTER TABLE events MODIFY COMMENT 'late'",
+        );
+        if (waits === "moved") yield* p.wait(late);
+        yield* p.file("schema/events.sql", events("", " COMMENT 'late'"));
+        yield* p.exec(
+          ["migrate", "rebase", late],
+          /finish every backfill that has started before you apply anything/,
+        );
+        yield* p.fs.rename(join(p.migrations, late), join(p.dir, late));
+        yield* p.exec(["backfill", "resume", "copy", "--ingestion-paused"]);
+        const back = Effect.gen(function* () {
+          yield* p.fs.rename(join(p.dir, late), join(p.migrations, late));
+          yield* p.rebase(late);
+        });
+        if (waits === "moved") {
+          yield* p.exec(["migrate", "apply"]);
+          yield* back;
+        }
+        yield* p.exec(["migrate", "apply"], /backfill reverify copy/);
+        yield* p.exec(["backfill", "reverify", "copy", "--ingestion-paused"]);
+        yield* p.exec(["migrate", "apply"]);
+        if (waits === "pending") {
+          yield* back;
+          yield* p.exec(["migrate", "apply"]);
+        }
+        yield* p.clean;
+        expect(yield* p.rows("SELECT id FROM copies ORDER BY id")).toEqual([
+          { id: 1 },
+          { id: 2 },
+          { id: 3 },
+        ]);
+      }),
   );
 
   it.effect("keeps a migration before the job that requires it", () =>
@@ -295,7 +308,7 @@ serverTests("Rebase and backfills", (it) => {
       );
       yield* p.exec(
         ["migrate", "rebase", late],
-        new RegExp(`after ${published} and before ${waited}, set requires`),
+        new RegExp(`after ${published} and before ${waited}\\.`),
       );
       const between = after(1n, "_late");
       yield* p.fs.rename(join(p.migrations, late), join(p.migrations, between));

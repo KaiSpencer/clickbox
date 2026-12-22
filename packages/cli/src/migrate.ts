@@ -564,7 +564,7 @@ const execute = Effect.fn("CLI.execute")(function* (
                 data.waiting.job +
                 ". " +
                 (data.waiting.reason ??
-                  "Run clickbox backfill plan " + data.waiting.job + "."),
+                  "See clickbox backfill status " + data.waiting.job + "."),
             ]
           : []),
         ...(data.jobs ?? []).map(

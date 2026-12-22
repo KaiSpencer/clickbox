@@ -537,6 +537,10 @@ export const rebase = Effect.fn("Migration.rebase")(function* (
   // Backfills cannot run either while this migration is out of order.
   if (pending.length) {
     const directory = (step: { path: string }) => step.path.split("/")[0]!;
+    // Give one order that is safe whatever state the jobs are in. A schema
+    // change strands a job that has started but not finished.
+    const finish =
+      "finish every backfill that has started before you apply anything";
     const dependent = pending.find(
       (s) => s.requires && jobs.includes(s.requires),
     );
@@ -551,47 +555,33 @@ export const rebase = Effect.fn("Migration.rebase")(function* (
           directory(applied) +
           " and before " +
           directory(dependent) +
-          ", set requires in backfills/" +
+          ". If none is free, first give the pending migrations later timestamps in the same order, if they are unpublished too. Set requires in backfills/" +
           dependent.requires +
-          "/backfill.json to the new name, then run clickbox migrate plan.",
+          "/backfill.json to the new name, " +
+          finish +
+          ", then run clickbox migrate apply.",
       );
-    const blocker = yield* gate(root, id, rest, pending);
-    const next = directory(pending[0]!);
-    const reached = !blocker || directory(blocker) === next;
-    const aside = " Move " + name + " out of the migrations directory, ";
-    const back = ", then move it back and rebase it.";
-    if (!blocker)
-      return yield* fault(
-        name,
-        next +
-          " is not applied yet." +
-          aside +
-          "run clickbox migrate apply" +
-          back,
-      );
-    const status = "clickbox backfill status " + blocker.job;
-    // A schema change can strand a job that has started but not finished.
-    // A job that has not started can need the migrations before its gate.
+    const waits = new Set(
+      [...pending, ...unpublished].flatMap((s) => s.requires ?? []),
+    );
     return yield* fault(
       name,
-      directory(blocker) +
-        " waits for backfill " +
-        blocker.job +
-        ". " +
-        (!blocker.reason
-          ? "The job has not started."
-          : reached
-            ? blocker.reason
-            : "The job has started.") +
-        aside +
-        (blocker.reason
-          ? "finish the job before you apply anything else (see " + status + ")"
-          : (reached
-              ? ""
-              : "finish any other job that has started, run clickbox migrate apply to reach this one, ") +
-            "run the job") +
-        ", run clickbox migrate apply until nothing is pending" +
-        back,
+      directory(pending[0]!) +
+        " is not applied yet. Move " +
+        name +
+        " out of the migrations directory and " +
+        finish +
+        (waits.size
+          ? ". Check " +
+            [...waits]
+              .map((job) => "clickbox backfill status " + job)
+              .join(" and ")
+          : "") +
+        ". Then run clickbox migrate apply until nothing is pending" +
+        (waits.size
+          ? ", and run or reverify a backfill when it stops for one"
+          : "") +
+        ". Then move the migration back and rebase it.",
     );
   }
   // The gates of applied migrations opened before they ran. A migration that
