@@ -747,10 +747,13 @@ serverTests("EXCHANGE TABLES", (it) => {
         yield* p.exec(["migrate", "plan"], reason);
         yield* drop(sql);
       }
-      // The oldest version cannot parse the first, and the newest refuses the
-      // second. No other object may be left out.
+      // The oldest version cannot parse view() here. The newest has no window
+      // views and refuses the other two. Nothing else may be left out.
       expect(
-        impossible.filter((o) => !/^TABLE x AS (view|loop)\(/.test(o)),
+        impossible.filter(
+          (o) =>
+            !/^(TABLE x AS (view|loop|mergeTreeIndex)\(|WINDOW VIEW)/.test(o),
+        ),
       ).toEqual([]);
       // None of these can use the tables.
       for (const sql of [
