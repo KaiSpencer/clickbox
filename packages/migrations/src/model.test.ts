@@ -10,6 +10,7 @@ it.effect("reads the storage clause of a table named engine", () =>
       "CREATE TABLE engine (`id` UInt32, `n` UInt8 DEFAULT 7) " + storage,
     );
     expect(describe(tokens)).toEqual({
+      computed: new Set(),
       defaults: new Map([["n", "7"]]),
       storage,
     });

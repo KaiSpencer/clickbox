@@ -1,6 +1,7 @@
 import { createAbsent, serverException, startAttempt } from "./attempt.ts";
 import { gate } from "./backfill.ts";
 import { classify } from "./model.ts";
+import { olderServer } from "./older-server.ts";
 import { drift } from "./schema.ts";
 import {
   createdIdentity,
@@ -373,6 +374,9 @@ function makeMigrator(lock: Semaphore.Semaphore) {
             ? (yield* preflight(root, steps, pending, id, history))?.token
             : undefined;
           const applied = steps.length - pending.length;
+          const older = preview
+            ? yield* olderServer(pending)
+            : new Map<string, string>();
           return {
             ...(blocked
               ? { blocked: true, path: blocked.path, attempt: blocked.attempt }
@@ -402,7 +406,7 @@ function makeMigrator(lock: Semaphore.Semaphore) {
                           ? views.rewrites.has(path)
                             ? "This change may rewrite stored data."
                             : "Historical rows without stored values can read differently."
-                          : undefined,
+                          : older.get(path),
                 target,
                 sql,
                 state:

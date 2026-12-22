@@ -1,6 +1,7 @@
 import { expect, it } from "@effect/vitest";
 import { Effect, FileSystem } from "effect";
 import { platform } from "@clickbox/core/platform";
+import { classifyMigration } from "@clickbox/core/lexer";
 import { parseSql } from "@clickbox/core/parser";
 import { join } from "node:path";
 import { generate } from "../src/generate.ts";
@@ -152,7 +153,27 @@ it.live.each([
   ],
   [
     "CREATE TABLE events (id UInt32,country String DEFAULT currentUser()) ENGINE=MergeTree ORDER BY id",
-    "Unsupported",
+    "events.country: Clickbox can only change a DEFAULT to a quoted string or an integer.",
+  ],
+  [
+    "CREATE TABLE events (id UInt32,country String,at DateTime DEFAULT now()) ENGINE=MergeTree ORDER BY id",
+    "events: Unsupported embedded replay. Not supported: non-literal DEFAULT (at).",
+  ],
+  [
+    "CREATE TABLE events (id UInt32,country String CODEC(ZSTD),INDEX i id TYPE minmax) ENGINE=MergeTree ORDER BY id",
+    "events: Clickbox cannot change these clauses on an existing table yet: CODEC (country), INDEX (i).",
+  ],
+  [
+    "CREATE TABLE events (id UInt32,country String,note String COMMENT 'x') ENGINE=MergeTree ORDER BY id",
+    "events: Clickbox cannot change these clauses on an existing table yet: column COMMENT (note).",
+  ],
+  [
+    "CREATE TABLE events (id UInt32,country String DEFAULT 'GB') ENGINE=MergeTree ORDER BY id TTL toDate(id) + INTERVAL 1 DAY SETTINGS ttl_only_drop_parts=1 COMMENT 'x'",
+    "events: Clickbox cannot change these clauses on an existing table yet: table TTL, SETTINGS (ttl_only_drop_parts), table COMMENT.",
+  ],
+  [
+    "CREATE TABLE events (id UInt32,country String MATERIALIZED 'x') ENGINE=MergeTree ORDER BY id",
+    "events: Clickbox cannot change these clauses on an existing table yet: MATERIALIZED (country).",
   ],
   [
     "CREATE TABLE events (id UInt32,country String,n UInt8 DEFAULT 256) ENGINE=MergeTree ORDER BY id",
@@ -169,6 +190,71 @@ it.live.each([
     );
     expect(String(failure)).toContain(reason);
     expect(yield* load(root)).toHaveLength(1);
+  }).pipe(Effect.provide(platform)),
+);
+
+it.live("sees a quoted setting that repeats an embedded default", () =>
+  Effect.gen(function* () {
+    const { fs, root, file, sql } = yield* fixture;
+    yield* generate(root, "init", {});
+    yield* fs.writeFileString(
+      file,
+      sql.replace(";", " SETTINGS `default_compression_codec` = 'LZ4';"),
+    );
+    expect(String(yield* Effect.flip(generate(root, "codec", {})))).toContain(
+      "SETTINGS (default_compression_codec)",
+    );
+  }).pipe(Effect.provide(platform)),
+);
+
+it.live.each(["", " SETTINGS default_compression_codec = 'LZ4'"])(
+  "a CREATE that is skipped does not describe the table with%s",
+  (settings) =>
+    Effect.gen(function* () {
+      const other = settings
+        ? ""
+        : " SETTINGS default_compression_codec = 'LZ4'";
+      const create = (guard: string, tail: string) =>
+        `CREATE TABLE ${guard}t (id UInt32) ENGINE=MergeTree ORDER BY id${tail}`;
+      const steps = (sql: readonly string[]) =>
+        Effect.forEach(sql, (sql, i) =>
+          Effect.map(classifyMigration(sql), (step) => ({
+            ...step,
+            sql,
+            path: String(i),
+            digest: "test",
+          })),
+        );
+      const first = create("", settings);
+      const skipped = create("IF NOT EXISTS ", other);
+      const expected = yield* reconstruct(yield* steps([first]));
+      expect(expected[0]!.sql.includes("default_compression_codec")).toBe(
+        settings !== "",
+      );
+      expect(yield* reconstruct(yield* steps([first, skipped]))).toEqual(
+        expected,
+      );
+      // After a drop, the same statement does create the table.
+      expect(
+        yield* reconstruct(yield* steps([first, "DROP TABLE t", skipped])),
+      ).toEqual(yield* reconstruct(yield* steps([skipped])));
+    }).pipe(Effect.provide(platform)),
+);
+
+it.live("a table rename names the other clause that changed", () =>
+  Effect.gen(function* () {
+    const { fs, root, file, sql } = yield* fixture;
+    yield* generate(root, "init", {});
+    yield* fs.writeFileString(
+      file,
+      sql.replace("events", "logs").replace("String", "String CODEC(ZSTD(1))"),
+    );
+    const error = yield* Effect.flip(
+      generate(root, "rename", { renameTable: ["events=logs"] }),
+    );
+    expect(String(error)).toContain(
+      "Apply edits separately. Clickbox cannot change these clauses on an existing table yet: CODEC (country).",
+    );
   }).pipe(Effect.provide(platform)),
 );
 

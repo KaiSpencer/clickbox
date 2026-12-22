@@ -1,12 +1,10 @@
-// Names what made validation refuse a statement. Runs only after a refusal and
-// never decides a verdict. Admission passes in its own predicates so that a
-// clause it accepts is not blamed.
+// Names what made validation refuse a statement. createClauses also decides:
+// admission accepts a CREATE TABLE only when it finds nothing to name. The
+// others run after a refusal, with admission's own predicates, so that a clause
+// it accepts is not blamed.
 type Node = Readonly<Record<string, unknown>>;
 type Accepts = {
   readonly nodes: (value: unknown) => boolean;
-  readonly engines: readonly string[];
-  readonly key: (value: unknown) => boolean;
-  readonly partition: (value: unknown) => boolean;
 };
 
 const isNode = (value: unknown): value is Node =>
@@ -74,21 +72,74 @@ function columns(found: Clauses, list: readonly Node[], accepts: Accepts) {
   }
 }
 
-export function tableClauses(ast: unknown, accepts: Accepts) {
+export function alterClauses(ast: unknown, accepts: Accepts) {
   const found = new Clauses();
   const query = node(ast);
   if (query.database) found.add("database qualifier", text(query.database));
-  if (query.type === "AlterQuery") {
-    const commands = children(query.command_list);
-    if (commands.length > 1)
-      found.add("several ALTER actions in one statement");
-    columns(
-      found,
-      commands.map((command) => node(command.col_decl)).filter((c) => c.type),
-      accepts,
-    );
-    return String(found);
-  }
+  const commands = children(query.command_list);
+  if (commands.length > 1) found.add("several ALTER actions in one statement");
+  columns(
+    found,
+    commands.map((command) => node(command.col_decl)).filter((c) => c.type),
+    accepts,
+  );
+  return String(found);
+}
+
+// The syntax reviewed for CREATE TABLE. New parser versions add nodes, so
+// anything else is refused until someone has looked at it.
+const tableNodes = new Set([
+  "CreateQuery",
+  "Columns definition",
+  "ColumnDeclaration",
+  "DataType",
+  "TupleDataType",
+  "EnumDataType",
+  "NameTypePair",
+  "ExpressionList",
+  "Identifier",
+  "Literal",
+  "Function",
+  "Collation",
+  "IndexDeclaration",
+  "ConstraintDeclaration",
+  "ProjectionDeclaration",
+  "ProjectionSelectQuery",
+  "OrderByElement",
+  "Asterisk",
+  "Storage",
+  "StorageOrderByElement",
+  "TTLElement",
+  "Assignment",
+  "SetQuery",
+]);
+// These choose where a table keeps its data, or how servers share it. That is
+// configured on each server, so replay cannot check it. A disk can also be
+// defined inline, with a path or a URL and credentials.
+const placement =
+  /^(disk|table_disk|storage_policy|search_orphaned_parts_disks|remote_fs_\w+|\w*zero_copy\w*|\w*zookeeper\w*)$/i;
+const storageClauses = new Set([
+  "type",
+  "engine",
+  "partition_by",
+  "primary_key",
+  "order_by",
+  "sample_by",
+  "ttl_table",
+  "settings",
+]);
+const membership = /^(global)?(not)?(null)?in(ignoreset)?$/i;
+const plainArgument = (value: Node) =>
+  value.type === "Identifier" ||
+  (value.type === "Function" &&
+    value.name === "tuple" &&
+    children(value.arguments).every((c) => c.type === "Identifier"));
+
+export function createClauses(ast: unknown, engines: readonly string[]) {
+  const found = new Clauses();
+  const query = node(ast);
+  if (query.database) found.add("database qualifier", text(query.database));
+  if (query.has_uuid) found.add("UUID");
   if (query.as_table_function)
     found.add("AS table function", text(node(query.as_table_function).name));
   if (query.as_table)
@@ -97,49 +148,134 @@ export function tableClauses(ast: unknown, accepts: Accepts) {
       text(query.as_table),
     );
   if (query.select) found.add("AS SELECT");
+  const copies = query.as_table_function || query.as_table || query.select;
   const list = node(query.columns_list);
-  if (
-    !list.columns &&
-    !query.as_table_function &&
-    !query.as_table &&
-    !query.select
-  )
+  if (!children(list.columns).length && !copies)
     found.add("table without a column list");
-  columns(found, children(list.columns), accepts);
+  const storage = node(query.storage);
+  const engine = node(storage.engine);
+  if (!storage.engine) {
+    if (!copies) found.add("table without an ENGINE");
+  } else if (!engines.includes(text(engine.name)))
+    found.add("ENGINE " + text(engine.name));
+  else if (!children(engine.arguments).every(plainArgument))
+    found.add("ENGINE arguments", text(engine.name));
+  for (const key of Object.keys(storage))
+    if (!storageClauses.has(key))
+      found.add(key.replaceAll("_", " ").toUpperCase());
+  if (query.targets) found.add("TO");
+  if (query.settings_ast) found.add("second SETTINGS clause");
+
+  const walk = (value: unknown, clause = "an expression") => {
+    if (!value || typeof value !== "object") return;
+    const current = node(value);
+    const type = text(current.type);
+    // ClickHouse can create a constraint with either, and then refuse inserts.
+    if (type === "ProjectionDeclaration") clause = "";
+    if (type === "ConstraintDeclaration")
+      clause = "CONSTRAINT " + text(current.name);
+    if (type === "Asterisk" && clause) found.add("* in " + clause);
+    if (current.is_window_function) {
+      found.add("window function in " + (clause || "PROJECTION"));
+      return;
+    }
+    if (type === "TTLElement" && current.mode === "MOVE")
+      found.add(
+        "TTL TO " + text(current.destination_type),
+        text(current.destination_name),
+      );
+    if (type === "SetQuery") {
+      const changes = Array.isArray(current.changes) ? current.changes : [];
+      for (const { name } of changes.map(node))
+        if (placement.test(text(name))) found.add("SETTINGS", text(name));
+    }
+    if (type === "Function" && membership.test(text(current.name))) {
+      const right = children(current.arguments)[1];
+      if (right?.type === "Identifier") found.add("table or column after IN");
+    }
+    if (type && !tableNodes.has(type)) {
+      found.add(
+        syntaxNames[type] ?? "syntax " + type,
+        type === "WithElement" ? text(current.name) : "",
+      );
+      return;
+    }
+    for (const child of Object.values(value)) walk(child, clause);
+  };
+  walk(query.columns_list);
+  walk(query.storage);
+  return String(found);
+}
+
+const literalDefault = (column: Node) =>
+  !column.default_specifier ||
+  (column.default_specifier === "DEFAULT" &&
+    node(column.default_expression).type === "Literal");
+
+// The clauses that differ between two renderings of one table. A key, an engine
+// argument or the partitioning is fixed when the table is created.
+export function changedClauses(before: unknown, after: unknown) {
+  const fixed = new Clauses();
+  const changed = new Clauses();
+  const [a, b] = [node(before), node(after)];
+  const same = (x: unknown, y: unknown) =>
+    JSON.stringify(x) === JSON.stringify(y);
+  const [from, to] = [node(a.storage), node(b.storage)];
+  for (const [key, clause] of [
+    ["engine", "ENGINE arguments"],
+    ["order_by", "ORDER BY"],
+    ["primary_key", "PRIMARY KEY"],
+    ["partition_by", "PARTITION BY"],
+    ["sample_by", "SAMPLE BY"],
+  ] as const)
+    if (!same(from[key], to[key])) fixed.add(clause);
+  const [left, right] = [node(a.columns_list), node(b.columns_list)];
+  const others = new Map(children(right.columns).map((c) => [c.name, c]));
+  for (const column of children(left.columns)) {
+    const other = others.get(column.name);
+    if (!other) continue;
+    const name = text(column.name);
+    // Generation can already change one literal DEFAULT to another.
+    if (
+      ![column, other].every(literalDefault) &&
+      (!same(column.default_specifier, other.default_specifier) ||
+        !same(column.default_expression, other.default_expression))
+    )
+      for (const { default_specifier } of [column, other])
+        if (default_specifier) changed.add(text(default_specifier), name);
+    if (!same(column.ttl, other.ttl)) changed.add("column TTL", name);
+    if (!same(column.comment, other.comment))
+      changed.add("column COMMENT", name);
+    for (const [key, clause] of Object.entries(columnClauses))
+      if (!same(column[key], other[key])) changed.add(clause, name);
+  }
   for (const [key, clause] of [
     ["indices", "INDEX"],
     ["constraints", "CONSTRAINT"],
     ["projections", "PROJECTION"],
-  ] as const)
-    for (const item of children(list[key]))
-      if (!accepts.nodes(item)) found.add(clause, text(item.name));
-
-  const storage = node(query.storage);
-  const engine = node(storage.engine);
-  if (!storage.engine) {
-    if (!query.as_table_function && !query.as_table)
-      found.add("table without an ENGINE");
-  } else if (!accepts.engines.includes(text(engine.name)))
-    found.add("ENGINE " + text(engine.name));
-  else {
-    const args = children(engine.arguments);
-    if (
-      args.length > 1 ||
-      (args.length === 1 &&
-        (engine.name !== "ReplacingMergeTree" ||
-          args[0]!.type !== "Identifier"))
-    )
-      found.add("ENGINE arguments", text(engine.name));
+  ] as const) {
+    const [old, next] = [children(left[key]), children(right[key])];
+    for (const item of [...old, ...next]) {
+      const named = (list: readonly Node[]) =>
+        list.find((other) => other.name === item.name);
+      if (!same(named(old), named(next))) changed.add(clause, text(item.name));
+    }
   }
-  if (storage.order_by && !accepts.key(storage.order_by))
-    found.add("ORDER BY expression");
-  if (storage.primary_key && !accepts.key(storage.primary_key))
-    found.add("PRIMARY KEY expression");
-  if (storage.partition_by && !accepts.partition(storage.partition_by))
-    found.add("PARTITION BY expression");
-  if (storage.sample_by) found.add("SAMPLE BY");
-  if (storage.ttl_table) found.add("table TTL");
-  return String(found);
+  if (!same(from.ttl_table, to.ttl_table)) changed.add("table TTL");
+  const settings = (value: unknown) => {
+    const list = node(value).changes;
+    return new Map(
+      (Array.isArray(list) ? list.map(node) : []).map((c) => [
+        text(c.name),
+        c.value,
+      ]),
+    );
+  };
+  const [was, now] = [settings(from.settings), settings(to.settings)];
+  for (const name of new Set([...was.keys(), ...now.keys()]))
+    if (!same(was.get(name), now.get(name))) changed.add("SETTINGS", name);
+  if (!same(a.comment, b.comment)) changed.add("table COMMENT");
+  return { fixed: String(fixed), changed: String(changed) };
 }
 
 const operators: Readonly<Record<string, string>> = {
@@ -167,7 +303,7 @@ const operators: Readonly<Record<string, string>> = {
   arrayElement: "[]",
   tupleElement: ".",
 };
-const viewNodes: Readonly<Record<string, string>> = {
+const syntaxNames: Readonly<Record<string, string>> = {
   WithElement: "WITH",
   Subquery: "subquery",
   TableJoin: "JOIN",
@@ -180,6 +316,9 @@ const viewNodes: Readonly<Record<string, string>> = {
   QualifiedAsterisk: "SELECT *",
   RefreshStrategy: "REFRESH",
   NameTypePair: "type Nested",
+  SetQuery: "SETTINGS",
+  ColumnsRegexpMatcher: "COLUMNS",
+  ColumnsListMatcher: "COLUMNS",
 };
 
 export function viewClauses(
@@ -239,7 +378,7 @@ export function viewClauses(
     } else if (type === "EnumDataType") found.add("type " + text(current.name));
     else if (type && !accepts.node(current)) {
       const name = text(current.name);
-      if (type !== "Function") found.add(viewNodes[type] ?? "syntax " + type);
+      if (type !== "Function") found.add(syntaxNames[type] ?? "syntax " + type);
       else if (current.is_operator && operators[name])
         found.add("operator " + operators[name]);
       else found.add("function", name);
@@ -264,10 +403,20 @@ export function syntaxError(
       unsupported +
       "The SQL parser ran out of stack. Shorten long operator chains or reduce nested subqueries."
     );
+  if (message.includes("Not a valid unsigned integer"))
+    return (
+      unsupported +
+      "The SQL parser cannot represent whole numbers of 2^64 or more."
+    );
   if (message.includes("'ASTObjectTypeArgument'"))
     return (
       unsupported +
       "JSON type parameters, such as max_dynamic_paths, are not supported."
+    );
+  if (message.includes("CustomType_('AST'"))
+    return (
+      unsupported +
+      "A setting whose value is a call, such as disk(...), is not supported."
     );
   if (!message.includes("Syntax error")) {
     const syntax =

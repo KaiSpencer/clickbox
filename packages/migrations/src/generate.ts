@@ -21,7 +21,12 @@ import {
 
 import { classify } from "./model.ts";
 import { validateReplay } from "./validate.ts";
-import { changes, InvalidMigration, type Options } from "./changes.ts";
+import {
+  changes,
+  InvalidMigration,
+  unsupportedChange,
+  type Options,
+} from "./changes.ts";
 export { changes, type Options };
 
 export const parseChanges = Effect.fn("Schema.parseChanges")(function* (
@@ -78,6 +83,14 @@ export const verifiedChanges = Effect.fn("Schema.verifyChanges")(function* (
     "second",
   );
   const mismatch = differences(after, rebuilt);
+  for (const { name } of mismatch) {
+    const sql = (tables: Snapshot) => tables.find((t) => t.name === name)?.sql;
+    const { reason } = yield* unsupportedChange(
+      sql(rebuilt) ?? "",
+      sql(after) ?? "",
+    );
+    if (reason) return yield* fault(name, reason);
+  }
   if (mismatch.length)
     return yield* fault(
       mismatch.map((m) => m.name).join(", "),

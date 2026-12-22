@@ -1,8 +1,9 @@
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { parseSql } from "@clickbox/core/parser";
-import { describe, editorTokens, widening } from "./model.ts";
-import { keyColumns } from "./facts.ts";
+import { describe, editorTokens, literalText, widening } from "./model.ts";
+import { keyColumns, names } from "./facts.ts";
+import { changedClauses } from "./rejection.ts";
 import type { Snapshot } from "./catalog.ts";
 
 export class InvalidMigration extends Schema.TaggedError<InvalidMigration>()(
@@ -19,6 +20,25 @@ export class InvalidMigration extends Schema.TaggedError<InvalidMigration>()(
 
 export const fault = (path: string, reason: string) =>
   new InvalidMigration({ path, reason });
+// Names what generation cannot change yet in an existing table, or nothing if
+// the definitions cannot be read.
+export const unsupportedChange = Effect.fn("Schema.unsupportedChange")(
+  function* (before: string, after: string) {
+    const [from, to] = yield* Effect.all([
+      parseSql(before),
+      parseSql(after),
+    ]).pipe(Effect.orElseSucceed(() => [undefined, undefined]));
+    const { fixed, changed } = changedClauses(from, to);
+    return {
+      fixed,
+      reason: changed
+        ? "Clickbox cannot change these clauses on an existing table yet: " +
+          changed +
+          ". It can add, drop and rename columns, change literal defaults and widen integers."
+        : undefined,
+    };
+  },
+);
 export type Options = {
   noRename?: boolean;
   rename?: string[];
@@ -110,6 +130,8 @@ export const changes = Effect.fn("Schema.changes")(function* (
     const to = renames.get(name);
     if (to) {
       const target = after.find((t) => t.name === to);
+      const other =
+        target && (yield* unsupportedChange(previous.sql, target.sql));
       if (
         !target ||
         target.engine !== previous.engine ||
@@ -118,7 +140,8 @@ export const changes = Effect.fn("Schema.changes")(function* (
       )
         return yield* fault(
           name,
-          "Rename requires an unchanged table definition. Apply edits separately.",
+          "Rename requires an unchanged table definition. Apply edits separately." +
+            (other?.reason ? " " + other.reason : ""),
         );
       renames.delete(name);
       warnings.push(name + ": old table references will break.");
@@ -141,14 +164,19 @@ export const changes = Effect.fn("Schema.changes")(function* (
       );
     const old = describe(yield* editorTokens(previous.sql)),
       desired = describe(yield* editorTokens(next.sql));
-    if (old.storage !== desired.storage)
+    const unsupported = yield* unsupportedChange(previous.sql, next.sql);
+    // A renamed column also changes the clauses that use it. Replaying the
+    // candidate then decides.
+    const renaming = [...hints].some((h) => h.startsWith(name + "."));
+    if (old.storage !== desired.storage && !(renaming && !unsupported.fixed))
       return yield* fault(
         name,
-        "rebuild_required: " +
-          old.storage +
-          " → " +
-          desired.storage +
-          ". Create a replacement and verify a backfill.",
+        (!unsupported.fixed && unsupported.reason) ||
+          "rebuild_required: " +
+            old.storage +
+            " → " +
+            desired.storage +
+            ". Create a replacement and verify a backfill.",
       );
     const ast = yield* parseSql(previous.sql).pipe(
       Effect.mapError(() => fault(name, "Cannot verify key dependencies.")),
@@ -161,18 +189,27 @@ export const changes = Effect.fn("Schema.changes")(function* (
     const removed = previous.columns.filter(([c]) => !newCols.has(c));
     const added = new Map(next.columns.filter(([c]) => !oldCols.has(c)));
     for (const [c, type] of previous.columns) {
-      if (!identifier.test(c))
-        return yield* fault(name, "Unsupported column identifier.");
       const dest = newCols.get(c),
         was = old.defaults.get(c),
         value = desired.defaults.get(c);
-      if (keys.has(c) && (type !== dest || was !== value))
+      if (
+        [...keys].some((key) => names(key, c)) &&
+        (type !== dest || was !== value)
+      )
         return yield* fault(
           name + "." + c,
           "rebuild_required: key column changed. Create a replacement and verify a backfill.",
         );
-      if (!dest || (dest === type && was === value)) continue;
+      if (dest === type && was === value) continue;
+      if (!identifier.test(c))
+        return yield* fault(name + "." + c, "Unsupported column identifier.");
+      if (!dest) continue;
       const alter = "ALTER TABLE " + name + " MODIFY COLUMN " + c + " ";
+      if (value !== undefined && was !== value && !literalText.test(value))
+        return yield* fault(
+          name + "." + c,
+          "Clickbox can only change a DEFAULT to a quoted string or an integer.",
+        );
       if (dest !== type) {
         if (
           previous.engine !== "MergeTree" ||

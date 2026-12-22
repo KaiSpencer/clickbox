@@ -334,6 +334,39 @@ serverTests("Backfill state", (it) => {
       }),
   );
 
+  it.effect("blocks a job when a DEFAULT it reads through changes", () =>
+    Effect.gen(function* () {
+      const p = yield* project({ shared: true, apply: false });
+      yield* p.addMigration(
+        "sums",
+        "CREATE TABLE raw (id UInt32, a UInt8 DEFAULT 1, b UInt8 DEFAULT a + 1) ENGINE=MergeTree ORDER BY id;\nCREATE TABLE sums (id UInt32, b UInt8) ENGINE=MergeTree ORDER BY id",
+      );
+      yield* p.exec(["migrate", "apply"]);
+      yield* p.command(
+        "INSERT INTO raw (id) SELECT number + 1 FROM numbers(10)",
+      );
+      yield* p.writeJob(
+        "sums",
+        { ...p.spec, source: "raw", destination: "sums" },
+        "INSERT INTO sums SELECT id, b FROM raw WHERE id >= {from:UInt64} AND id < {to:UInt64}",
+      );
+      expect(
+        (yield* p.run("sums", undefined, "--batches", "1")).json,
+      ).toMatchObject({ completed: 1, state: "paused" });
+      // The job never names a, but older rows can compute b from it.
+      yield* p.command("ALTER TABLE raw MODIFY COLUMN a UInt8 DEFAULT 5");
+      expect((yield* p.status("sums")).json).toMatchObject({
+        completed: 1,
+        state: "blocked",
+      });
+      yield* p.command("ALTER TABLE raw MODIFY COLUMN a UInt8 DEFAULT 1");
+      expect((yield* p.run("sums")).json).toMatchObject({
+        completed: 4,
+        state: "verified",
+      });
+    }),
+  );
+
   it.effect("refuses a job until its required migration is applied", () =>
     Effect.gen(function* () {
       const p = yield* project({ shared: true, apply: false });

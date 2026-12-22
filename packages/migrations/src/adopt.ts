@@ -18,7 +18,7 @@ import {
   projectId,
   readSteps,
 } from "./source.ts";
-import { validateDeployment } from "./validate.ts";
+import { engines, validateDeployment } from "./validate.ts";
 
 const metadata = Schema.decodeUnknownEffect(
   Schema.Array(
@@ -32,12 +32,7 @@ const metadata = Schema.decodeUnknownEffect(
   ),
 );
 // The engines the migration runner accepts, plus incremental views.
-const adoptable = [
-  "Memory",
-  "MergeTree",
-  "ReplacingMergeTree",
-  "MaterializedView",
-];
+const adoptable: readonly string[] = [...engines, "MaterializedView"];
 const reject = (path: string, reason: string) =>
   new InvalidMigration({ path, reason });
 

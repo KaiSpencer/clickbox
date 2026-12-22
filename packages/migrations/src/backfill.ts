@@ -15,7 +15,7 @@ import {
   drift,
   type Snapshot,
 } from "./schema.ts";
-import { activeTables, describe } from "./model.ts";
+import { activeTables, describe, literalText } from "./model.ts";
 import { projectId, load, type MigrationSteps } from "./source.ts";
 import {
   consistent,
@@ -216,11 +216,18 @@ const fingerprint = Effect.fn("Backfill.fingerprint")(function* (
   const queries = job.sql + "\n" + job.verify;
   const dynamic = /[*"\x60]|\bCOLUMNS\s*\(/i.test(queries);
   const words = new Set(queries.match(/\w+/g));
-  const defaults = describe(
+  const { defaults, computed } = describe(
     yield* editorTokens(objects.find((t) => t.name === source)!.sql),
-  ).defaults;
+  );
+  // An ALIAS is evaluated while the job reads it, from other columns. So is a
+  // DEFAULT, for rows that were written before the column existed.
+  const expressions = [...defaults].flatMap(([name, value]) =>
+    literalText.test(value) ? [] : [name],
+  );
+  const whole =
+    dynamic || [...computed, ...expressions].some((name) => words.has(name));
   const dependencies = objects.map((t) =>
-    t.name !== source || dynamic
+    t.name !== source || whole
       ? t
       : {
           name: t.name,

@@ -50,17 +50,9 @@ export const classifyMigration = Effect.fn("SQL.classifyMigration")(function* (
     t.type === TokenType.BareWord ? t.text.toUpperCase() : "",
   );
   const names = tokens.map((t) => t.text);
-  if (
-    words.includes("SETTINGS") &&
-    !(
-      words[0] === "CREATE" &&
-      words[1] === "TABLE" &&
-      words.indexOf("SETTINGS") === words.length - 4 &&
-      words.at(-3) === "INDEX_GRANULARITY" &&
-      tokens.at(-2)?.text === "=" &&
-      tokens.at(-1)?.type === TokenType.Number
-    )
-  )
+  // Settings can loosen what a write accepts. A CREATE is reviewed clause by
+  // clause later, so only its settings may pass here.
+  if (words.includes("SETTINGS") && words[0] !== "CREATE")
     return yield* Effect.fail(refusedSettings(words, names));
   if (words.join(" ").includes("ON CLUSTER"))
     return yield* Effect.fail(
@@ -175,38 +167,16 @@ export const classifyMigration = Effect.fn("SQL.classifyMigration")(function* (
 function refusedSettings(words: readonly string[], names: readonly string[]) {
   // The clause is always followed by name = value. Column settings add a
   // parenthesis. Anything else is an unquoted name.
-  const at = words.findIndex(
-    (word, i) =>
-      word === "SETTINGS" &&
-      (names[i + 2] === "=" || (names[i + 1] === "(" && names[i + 3] === "=")),
-  );
-  if (at < 0) return "Quote names spelled SETTINGS with backticks";
-  if (words[0] !== "CREATE" || words[1] !== "TABLE")
-    return "SETTINGS is only supported on CREATE TABLE";
-  if (names[at + 1] === "(") return "Column SETTINGS are not supported";
-  const unsupported: string[] = [];
-  let i = at + 1;
-  while (names[i + 1] === "=") {
-    if (words[i] !== "INDEX_GRANULARITY") unsupported.push(names[i]!);
-    // Values can be signed, or calls such as disk(...).
-    let depth = 0;
-    for (i += 2; i < names.length; i++) {
-      if (names[i] === "(") depth++;
-      if (names[i] === ")") depth--;
-      if (!depth && (names[i] === "," || words[i] === "COMMENT")) break;
-    }
-    if (names[i] !== ",") break;
-    i++;
-  }
-  if (unsupported.length)
-    return (
-      "Not supported in SETTINGS: " +
-      unsupported.join(", ") +
-      ". Only index_granularity is accepted"
-    );
-  if (words[i] === "COMMENT")
-    return "A table COMMENT after SETTINGS is not supported";
-  return "SETTINGS must end the statement with one numeric index_granularity";
+  if (
+    !words.some(
+      (word, i) =>
+        word === "SETTINGS" &&
+        (names[i + 2] === "=" ||
+          (names[i + 1] === "(" && names[i + 3] === "=")),
+    )
+  )
+    return "Quote names spelled SETTINGS with backticks";
+  return "SETTINGS is only supported on CREATE TABLE";
 }
 
 const alterObjects = new Set([

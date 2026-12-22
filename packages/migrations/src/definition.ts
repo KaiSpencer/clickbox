@@ -1,50 +1,64 @@
 import { editorTokens, type EditorToken } from "@clickbox/core/lexer";
+import { parseSql } from "@clickbox/core/parser";
 import * as Effect from "effect/Effect";
+import { declaredSettings } from "./facts.ts";
 
 // Compare definitions as an engine renders them, token by token. Only
 // spellings that mean the same in every supported version are equal.
 
 const upper = (token: EditorToken | undefined) =>
   token?.word ? token.text.toUpperCase() : "";
+// A setting's name may be quoted. An empty string means it is not a name.
+const settingName = (token: EditorToken | undefined) =>
+  token?.word
+    ? token.text
+    : (/^(["`])(\w+)\1$/.exec(token?.text ?? "")?.[2] ?? "");
 
 // The settings of a CREATE TABLE, with each value's span including the comma
 // that separates it from its neighbour.
 function storageSettings(tokens: readonly EditorToken[]) {
   if (upper(tokens[0]) !== "CREATE" || upper(tokens[1]) !== "TABLE") return;
   let depth = 0;
-  // A table or a key column may be named settings. The clause has "name =".
+  // A setting may have no value, which means true.
+  const ends = (t: EditorToken | undefined) =>
+    !t || t.text === "," || t.text === ";" || upper(t) === "COMMENT";
+  // A table or a key column may be named settings. The clause has "name =", or
+  // a name on its own.
   const start = tokens.findIndex((t, i) => {
     if (t.text === "(") depth++;
     if (t.text === ")") depth--;
     return (
       !depth &&
       upper(t) === "SETTINGS" &&
-      tokens[i + 1]?.word &&
-      tokens[i + 2]?.text === "="
+      settingName(tokens[i + 1]) &&
+      (tokens[i + 2]?.text === "=" ||
+        (upper(tokens[i + 1]) !== "COMMENT" && ends(tokens[i + 2])))
     );
   });
   if (start < 0) return;
   const entries: { name: string; value: string; from: number; to: number }[] =
     [];
   let i = start + 1;
-  while (tokens[i]?.word && tokens[i + 1]?.text === "=") {
+  while (
+    settingName(tokens[i]) &&
+    (tokens[i + 1]?.text === "=" || ends(tokens[i + 1]))
+  ) {
     const from = i;
-    for (i += 2; i < tokens.length; i++) {
+    const bare = ends(tokens[i + 1]);
+    for (i += bare ? 1 : 2; i < tokens.length; i++) {
       const text = tokens[i]!.text;
       if (text === "(") depth++;
       if (text === ")") depth--;
-      if (
-        !depth &&
-        (text === "," || text === ";" || upper(tokens[i]) === "COMMENT")
-      )
-        break;
+      if (!depth && ends(tokens[i])) break;
     }
     entries.push({
-      name: tokens[from]!.text,
-      value: tokens
-        .slice(from + 2, i)
-        .map((t) => t.text)
-        .join(" "),
+      name: settingName(tokens[from]),
+      value: bare
+        ? "true"
+        : tokens
+            .slice(from + 2, i)
+            .map((t) => t.text)
+            .join(" "),
       from,
       to: i,
     });
@@ -57,9 +71,14 @@ function storageSettings(tokens: readonly EditorToken[]) {
 export const settingNames = Effect.fn("Definition.settingNames")(function* (
   sql: string,
 ) {
-  return new Set(
+  const names = new Set(
     storageSettings(yield* editorTokens(sql))?.entries.map((e) => e.name),
   );
+  // People can write a name with escapes, which only the parser decodes.
+  const ast = yield* Effect.option(parseSql(sql));
+  if (ast._tag === "Some")
+    for (const name of declaredSettings(ast.value)) names.add(name);
+  return names;
 });
 
 // Embedded chDB adds these to every MergeTree table. Servers do not, and their
@@ -131,11 +150,22 @@ function sameTokens(
   a: readonly string[],
   b: readonly string[],
   { replayed, versions }: Rendering,
+  withoutParentheses = false,
 ) {
   const [replay, live] = replayed === "first" ? [a, b] : [b, a];
   let i = 0;
   let j = 0;
+  const skips = (text: string | undefined) =>
+    withoutParentheses && (text === "(" || text === ")");
   while (i < replay.length || j < live.length) {
+    if (skips(replay[i])) {
+      i++;
+      continue;
+    }
+    if (skips(live[j])) {
+      j++;
+      continue;
+    }
     if (
       versions === "inferred" &&
       stateVersion(replay, i) &&
@@ -183,6 +213,69 @@ export const sameType = Effect.fn("Definition.sameType")(function* (
   );
 });
 
+// Servers before 26.8 drop parentheses that group nothing, so ORDER BY (id)
+// comes back as ORDER BY id. The parser drops them too, and keeps the ones that
+// matter as the shape of its tree. Everything else is compared as tokens,
+// because the tree rounds large numbers. -(1) and -1 differ: they have different
+// types, and every server keeps those parentheses.
+function shape(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(shape);
+  if (!value || typeof value !== "object") return undefined;
+  const node = value as Readonly<Record<string, unknown>>;
+  // (a + 1 AS x) + x and (a + (1 AS x)) + x differ only in what x names.
+  if (node.type === "Literal") return literalShape(node.value, node.alias);
+  const list = (node.arguments as { children?: unknown[] } | undefined)
+    ?.children;
+  const args = Array.isArray(list) ? list.map(shape) : [];
+  // The parser folds an array or tuple of literals into one literal.
+  // Check the type too, because a column can also be called array.
+  if (
+    node.type === "Function" &&
+    (node.name === "array" || node.name === "tuple")
+  )
+    return [node.name, args, node.alias];
+  // The version of an aggregate state, which the tokens compare.
+  if (
+    node.type === "DataType" &&
+    node.name === "AggregateFunction" &&
+    Array.isArray(args[0]) &&
+    args[0][0] === "number"
+  )
+    args.shift();
+  return [
+    node.type,
+    args,
+    ...Object.entries(node)
+      .filter(([key]) => key !== "arguments")
+      // The settings are compared by name.
+      .filter(([, v]) => (v as { type?: unknown } | null)?.type !== "SetQuery")
+      .map(([key, v]) => [key, v && typeof v === "object" ? shape(v) : v]),
+  ];
+}
+function literalShape(value: unknown, alias?: unknown): unknown {
+  const { field_type, value: inner } = value as {
+    field_type?: unknown;
+    value?: unknown;
+  };
+  if (Array.isArray(inner))
+    return [
+      String(field_type).toLowerCase(),
+      inner.map((item) => literalShape(item)),
+      alias,
+    ];
+  const number = /^(U?Int|Float|Decimal)/.test(String(field_type));
+  return [number ? "number" : "other", [], alias];
+}
+const sameShape = Effect.fn("Definition.sameShape")(function* (
+  a: string,
+  b: string,
+) {
+  const trees = yield* Effect.option(Effect.all([parseSql(a), parseSql(b)]));
+  if (trees._tag === "None") return false;
+  const [left, right] = trees.value.map((tree) => JSON.stringify(shape(tree)));
+  return left === right;
+});
+
 export const sameDefinition = Effect.fn("Definition.same")(function* (
   a: string,
   b: string,
@@ -192,12 +285,11 @@ export const sameDefinition = Effect.fn("Definition.same")(function* (
   const split = Effect.fn("Definition.split")(function* (sql: string) {
     const tokens = yield* editorTokens(sql);
     const settings = storageSettings(tokens);
+    const rest = settings
+      ? [...tokens.slice(0, settings.start), ...tokens.slice(settings.end)]
+      : tokens;
     return {
-      rest: words(
-        settings
-          ? [...tokens.slice(0, settings.start), ...tokens.slice(settings.end)]
-          : tokens,
-      ),
+      rest: words(rest),
       settings: new Map(settings?.entries.map((e) => [e.name, e.value])),
     };
   });
@@ -206,7 +298,9 @@ export const sameDefinition = Effect.fn("Definition.same")(function* (
   return (
     left.settings.size === right.settings.size &&
     [...left.settings].every(([k, v]) => right.settings.get(k) === v) &&
-    sameTokens(left.rest, right.rest, rendering)
+    (sameTokens(left.rest, right.rest, rendering) ||
+      (sameTokens(left.rest, right.rest, rendering, true) &&
+        (yield* sameShape(a, b))))
   );
 });
 

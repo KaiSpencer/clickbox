@@ -1,7 +1,9 @@
 import { editorTokens, type EditorToken } from "@clickbox/core/lexer";
 import type { MigrationSteps } from "./source.ts";
 
-const integer = /^(U?Int)(8|16|32|64)$/;
+// A DEFAULT that is the same for every row.
+export const literalText = /^('[^]*'|-?\d+)$/;
+export const integer = /^(U?Int)(8|16|32|64)$/;
 export function widening(from: string, to: string) {
   const a = integer.exec(from),
     b = integer.exec(to);
@@ -44,14 +46,14 @@ const afterDefault = new Set([
 // After these a word is an operand, even if it is spelled like a clause.
 const awaitsOperand =
   /^(AND|OR|NOT|IN|LIKE|ILIKE|BETWEEN|IS|DIV|MOD|GLOBAL|REGEXP|CASE|WHEN|THEN|ELSE|INTERVAL)$/i;
-function expression(tokens: readonly EditorToken[], start: number) {
-  let depth = 0,
-    value = "";
-  for (let i = start; i < tokens.length; i++) {
+function expressionEnd(tokens: readonly EditorToken[], start: number) {
+  let depth = 0;
+  let i = start;
+  for (; i < tokens.length; i++) {
     const t = tokens[i]!;
     const previous = tokens[i - 1]!;
+    if (!depth && (t.text === "," || t.text === ")")) break;
     if (!depth && i > start) {
-      if (t.text === "," || t.text === ")") break;
       const operand = previous.word
         ? !awaitsOperand.test(previous.text)
         : previous.number || /^['"`)\]}]/.test(previous.text);
@@ -59,14 +61,53 @@ function expression(tokens: readonly EditorToken[], start: number) {
     }
     if ("([{".includes(t.text)) depth++;
     if (")]}".includes(t.text)) depth--;
-    // Keep operators and names apart as the engine wrote them.
-    value += (i > start && t.begin > previous.end ? " " : "") + t.text;
   }
-  return value;
+  return i;
+}
+// Keep operators and names apart as the engine wrote them.
+const expression = (tokens: readonly EditorToken[], start: number) =>
+  tokens
+    .slice(start, expressionEnd(tokens, start))
+    .reduce(
+      (value, t, i, list) =>
+        value + (i && t.begin > list[i - 1]!.end ? " " : "") + t.text,
+      "",
+    );
+
+// The expression after each DEFAULT, MATERIALIZED, ALIAS and EPHEMERAL in the
+// column list, in the order they are written.
+export function defaultExpressions(tokens: readonly EditorToken[]) {
+  const found: (readonly EditorToken[])[] = [];
+  let depth = 0;
+  for (let i = 0; i < tokens.length; i++) {
+    const t = tokens[i]!;
+    if (t.text === "(") depth++;
+    if (t.text === ")" && !--depth) break;
+    if (
+      depth === 1 &&
+      t.word &&
+      /^(DEFAULT|MATERIALIZED|ALIAS|EPHEMERAL)$/i.test(t.text) &&
+      !["(", ","].includes(tokens[i - 1]?.text ?? "")
+    ) {
+      // EPHEMERAL may stand alone.
+      const next = tokens[i + 1];
+      const alone =
+        t.text.toUpperCase() === "EPHEMERAL" &&
+        next?.word &&
+        afterDefault.has(next.text.toUpperCase());
+      const end = alone ? i + 1 : expressionEnd(tokens, i + 1);
+      found.push(tokens.slice(i + 1, end));
+      i = end - 1;
+    }
+  }
+  return found;
 }
 
+const computedKind = /^(MATERIALIZED|ALIAS|EPHEMERAL)$/i;
 export function describe(tokens: readonly EditorToken[]) {
   const defaults = new Map<string, string>();
+  // Columns whose value ClickHouse computes, or that only an INSERT reads.
+  const computed = new Set<string>();
   let depth = 0,
     column = "",
     storage = -1;
@@ -74,10 +115,12 @@ export function describe(tokens: readonly EditorToken[]) {
     if (t.text === "(") depth++;
     if (t.text === ")") depth--;
     if (depth === 1 && ["(", ","].includes(tokens[i - 1]?.text ?? ""))
-      column = t.text.replaceAll("`", "");
+      column = t.text.replace(/^(["`])([^]*)\1$/, "$2");
     if (depth === 1 && t.word && t.text.toUpperCase() === "DEFAULT") {
       defaults.set(column, expression(tokens, i + 1));
     }
+    if (depth === 1 && t.word && computedKind.test(t.text))
+      computed.add(column);
     // Rendered definitions always write "ENGINE =". A table may be named engine.
     if (
       !depth &&
@@ -90,7 +133,7 @@ export function describe(tokens: readonly EditorToken[]) {
     }
   }
   const tail = storage < 0 ? [] : tokens.slice(storage);
-  return { defaults, storage: tail.map((t) => t.text).join(" ") };
+  return { defaults, computed, storage: tail.map((t) => t.text).join(" ") };
 }
 export { editorTokens };
 

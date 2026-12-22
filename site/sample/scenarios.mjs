@@ -57,13 +57,13 @@ export const scenarios = [
     edits: [["schema/spans.sql", "duration_ms UInt32,", "duration_ms UInt32"]],
   },
   {
-    id: "default-now",
-    title: "Non-literal default",
+    id: "storage-policy",
+    title: "Unsupported storage policy",
     edits: [
       [
         "schema/events.sql",
-        "name String",
-        "name String,\n    created_at DateTime DEFAULT now()",
+        "ORDER BY (workspace_id, id)",
+        "ORDER BY (workspace_id, id)\nSETTINGS storage_policy = 'tiered'",
       ],
     ],
   },

@@ -12,20 +12,29 @@ const table = (fields: string, partition = "") =>
   partition +
   "ORDER BY id";
 const replay = /Unsupported embedded replay/;
-const deploy = /Unsupported deployment SQL/;
 
 // The server accepts every sequence. Replay validates the original DDL,
 // adoption sees only the final, server-normalized table definition.
 const probes = [
   { name: "simple", sql: [table("")] },
-  { name: "codec", sql: [table(" CODEC(ZSTD(3))")], replay, deploy },
+  { name: "codec", sql: [table(" CODEC(ZSTD(3))")] },
   { name: "partition", sql: [table("", "PARTITION BY id ")] },
   {
     name: "default",
     sql: [table(", name String DEFAULT 'anon'")],
   },
-  { name: "nested", sql: [table(", n Nested(k String,v UInt64)")], replay },
-  { name: "enum", sql: [table(", e Enum8('ok'=1)")], replay, deploy },
+  { name: "nested", sql: [table(", n Nested(k String,v UInt64)")] },
+  { name: "enum", sql: [table(", e Enum8('ok'=1)")] },
+  {
+    name: "add codec",
+    sql: [base, "ALTER TABLE m ADD COLUMN label String CODEC(ZSTD(3))"],
+    replay,
+  },
+  {
+    name: "uuid",
+    sql: [base.replace("m (", "m UUID '" + crypto.randomUUID() + "' (")],
+    replay,
+  },
   { name: "add", sql: [base, "ALTER TABLE m ADD COLUMN label String"] },
   {
     name: "modify",
@@ -70,11 +79,13 @@ serverTests("existing schemas", (it) => {
           expect(JSON.parse(checked.stdout)).toEqual({
             replayed: probe.sql.length,
           });
-        const adopted = yield* cli(
-          ["adopt", join(tmp, "exported"), "--table", "m"],
-          probe.deploy,
-        );
-        if (adopted) expect(JSON.parse(adopted.stdout).objects).toEqual(["m"]);
+        const adopted = yield* cli([
+          "adopt",
+          join(tmp, "exported"),
+          "--table",
+          "m",
+        ]);
+        expect(JSON.parse(adopted!.stdout).objects).toEqual(["m"]);
       }),
     );
 });

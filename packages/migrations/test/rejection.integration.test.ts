@@ -19,46 +19,67 @@ const steps = (statements: readonly string[]) =>
   );
 
 it.effect.each<readonly [string, string]>([
-  // A supported literal default is not blamed for another clause.
+  // Only the clause at fault is named, not the supported ones around it.
   [
     table(
       ", n UInt8 DEFAULT 1, d DateTime CODEC(Delta, ZSTD)",
-      "ENGINE=MergeTree ORDER BY id TTL d + INTERVAL 1 DAY",
+      "ENGINE=MergeTree ORDER BY id TTL d + INTERVAL 1 DAY TO VOLUME 'cold', d + INTERVAL 2 DAY SETTINGS ttl_only_drop_parts=1, storage_policy='tiered'",
     ),
-    "Not supported: CODEC (d), table TTL.",
+    "Not supported: TTL TO VOLUME (cold), SETTINGS (storage_policy).",
   ],
   [
-    table(", d DateTime DEFAULT now()"),
-    "Not supported: non-literal DEFAULT (d).",
-  ],
-  [
-    table(", a UInt8 MATERIALIZED id, b UInt8 ALIAS id, c UInt8 EPHEMERAL"),
-    "Not supported: MATERIALIZED (a), ALIAS (b), EPHEMERAL (c).",
+    table("", "ENGINE=MergeTree ORDER BY id SETTINGS DISK='s3'"),
+    "Not supported: SETTINGS (DISK).",
   ],
   [
     table(
-      ", a String CODEC(LZ4), b String CODEC(LZ4), c String CODEC(LZ4), d String CODEC(LZ4), e String CODEC(LZ4)",
+      "",
+      "ENGINE=MergeTree ORDER BY id SETTINGS disk=disk(type=s3, secret_access_key='hunter2')",
     ),
-    "Not supported: CODEC (a, b, c and 2 more).",
+    "A setting whose value is a call, such as disk(...), is not supported.",
   ],
-  [
-    table(", d DateTime, x String TTL d + INTERVAL 1 DAY"),
-    "Not supported: column TTL (x).",
-  ],
-  [
-    table(", e Enum8('a'=1), l Array(Enum16('b'=2)), n Nested(k String)"),
-    "Not supported: type Enum8 (e), type Enum16 (l), type Nested (n).",
-  ],
-  [table(", s String STATISTICS(tdigest)"), "Not supported: STATISTICS (s)."],
   [
     table(
-      ", INDEX i id TYPE minmax, CONSTRAINT c CHECK id > 0, PROJECTION p (SELECT id ORDER BY id)",
+      "",
+      "ENGINE=MergeTree ORDER BY id SETTINGS index_granularity=1 SETTINGS max_threads=1",
     ),
-    "Not supported: INDEX (i), CONSTRAINT (c), PROJECTION (p).",
+    "Not supported: second SETTINGS clause.",
   ],
   [
-    table("", "ENGINE=SummingMergeTree ORDER BY id"),
-    "Not supported: ENGINE SummingMergeTree.",
+    table(", a UInt8 DEFAULT (SELECT max(id) FROM u)"),
+    "Not supported: subquery.",
+  ],
+  [
+    table(", CONSTRAINT c CHECK id IN (SELECT id FROM u)"),
+    "Not supported: subquery.",
+  ],
+  [
+    table(", a UInt8 MATERIALIZED id IN allowed"),
+    "Not supported: table or column after IN.",
+  ],
+  [
+    table(", a String DEFAULT file('/etc/hosts')"),
+    "Migrations cannot reach outside their database: function file.",
+  ],
+  [
+    table(", PROJECTION p (SELECT dictGetString('d', 'a', id) ORDER BY id)"),
+    "Migrations cannot reach outside their database: function dictGetString.",
+  ],
+  [
+    table(", INDEX i dictGetUInt8('d', 'a', id) TYPE minmax"),
+    "Migrations cannot reach outside their database: function dictGetUInt8.",
+  ],
+  [
+    "CREATE TABLE t UUID '11111111-1111-1111-1111-111111111111' (id UInt32) ENGINE=Memory",
+    "Not supported: UUID.",
+  ],
+  [
+    table("", "ENGINE=MergeTree ORDER BY id UNIQUE KEY id"),
+    "Not supported: UNIQUE KEY.",
+  ],
+  [
+    table("", "ENGINE=ReplicatedSummingMergeTree('/a', 'r') ORDER BY id"),
+    "Not supported: ENGINE ReplicatedSummingMergeTree.",
   ],
   // Engine arguments can hold credentials. Name the engine only.
   [
@@ -66,15 +87,8 @@ it.effect.each<readonly [string, string]>([
     "Not supported: ENGINE URL.",
   ],
   [
-    table(", v UInt8, d UInt8", "ENGINE=ReplacingMergeTree(v, d) ORDER BY id"),
-    "Not supported: ENGINE arguments (ReplacingMergeTree).",
-  ],
-  [
-    table(
-      ", d Date",
-      "ENGINE=MergeTree PARTITION BY toMonday(d) PRIMARY KEY abs(id) ORDER BY abs(id) SAMPLE BY id",
-    ),
-    "Not supported: ORDER BY expression, PRIMARY KEY expression, PARTITION BY expression, SAMPLE BY.",
+    table(", d Date", "ENGINE=MergeTree(d, id, 8192)"),
+    "Not supported: ENGINE arguments (MergeTree).",
   ],
   ["CREATE TABLE t (id UInt32)", "Not supported: table without an ENGINE."],
   [
@@ -95,16 +109,182 @@ it.effect.each<readonly [string, string]>([
     table(", n UInt64 DEFAULT " + Array(40).fill("id").join("+")),
     "The SQL parser ran out of stack. Shorten long operator chains or reduce nested subqueries.",
   ],
-  [table(", default String"), "Quote names spelled DEFAULT with backticks."],
   [
-    table(", n UInt8 DEFAULT 256"),
+    "ALTER TABLE t ADD COLUMN default String",
+    "Quote names spelled DEFAULT with backticks.",
+  ],
+  [
+    "ALTER TABLE t ADD COLUMN n UInt8 DEFAULT 256",
     "DEFAULT for n must be a quoted String or an in-range integer literal on a matching type.",
+  ],
+  [table(", n UInt8 DEFAULT 256"), "DEFAULT for n is out of range for UInt8."],
+  [table(", n Int8 DEFAULT -129"), "DEFAULT for n is out of range for Int8."],
+  ...(
+    [
+      ['"n" UInt8 DEFAULT 256', "UInt8"],
+      ['"\\x6e" UInt8 DEFAULT 256', "UInt8"],
+      ["n UInt8 DEFAULT (256)", "UInt8"],
+      ["n UInt8 DEFAULT ((256))", "UInt8"],
+      ["n UInt8 DEFAULT 0x100", "UInt8"],
+      ["n UInt8 DEFAULT 1.5", "UInt8"],
+      ["n UInt8 DEFAULT '300'", "UInt8"],
+      ["n Nullable(UInt8) DEFAULT 256", "UInt8"],
+      ["n UInt8 NULL DEFAULT 256", "UInt8"],
+      ["n Array(Nullable(UInt8)) DEFAULT [1, 256]", "UInt8"],
+      ["n TINYINT DEFAULT 200", "Int8"],
+      ["n INT UNSIGNED DEFAULT -1", "UInt32"],
+      ["n UInt128 DEFAULT -1", "UInt128"],
+      ["n Int64 DEFAULT 9223372036854775808", "Int64"],
+      ["n UInt32 DEFAULT 1e18", "UInt32"],
+      ["n UInt64 DEFAULT 1e100", "UInt64"],
+      ["n UInt8 DEFAULT 1_000", "UInt8"],
+      ["n UInt64 DEFAULT 9007199254740993e0", "UInt64"],
+      ["n UInt64 DEFAULT 9007199254740993.0", "UInt64"],
+      ["n Map(String, UInt8) DEFAULT [('a', 256)]", "UInt8"],
+      ["n UInt8 DEFAULT 0b100000001", "UInt8"],
+      ["n UInt8 DEFAULT +300", "UInt8"],
+      ["n UInt8 DEFAULT -(1)", "UInt8"],
+      ["n UInt8 DEFAULT $$300$$", "UInt8"],
+      ["n Nullable(UInt8) DEFAULT '-0'", "UInt8"],
+      ["n Tuple(UInt8, UInt8) DEFAULT (1, 256)", "UInt8"],
+      ["n Tuple(a String, b UInt8) DEFAULT ('x', 256)", "UInt8"],
+      ["n Array(Tuple(UInt16, UInt8)) DEFAULT [(256, 1), (1, 256)]", "UInt8"],
+      ["n Array(UInt8) DEFAULT array('256')", "UInt8"],
+      ["n Map(String, UInt8) DEFAULT map('a', 256)", "UInt8"],
+      ["n SimpleAggregateFunction(sum, UInt64) DEFAULT -1", "UInt64"],
+      [
+        "k UInt8 ALIAS id COMMENT 'x', n UInt8 DEFAULT 256 COMMENT 'y'",
+        "UInt8",
+      ],
+    ] as const
+  ).map(
+    ([column, type]) =>
+      [
+        table(", " + column),
+        "DEFAULT for n is out of range for " + type + ".",
+      ] as const,
+  ),
+  [
+    table(", n UInt64 DEFAULT 18446744073709551616"),
+    "The SQL parser cannot represent whole numbers of 2^64 or more.",
+  ],
+  ...[
+    "Array(UInt8) DEFAULT '[256]'",
+    "Array(UInt8) DEFAULT `array`(256)",
+    "Array(UInt8) DEFAULT [true, 200]",
+    "UInt8 DEFAULT -(-128)",
+    "Map(String, UInt8) DEFAULT (['a', 'b'], [256, 2])",
+    "Tuple(UInt8, UInt8) DEFAULT `tuple`(256, 1)",
+    "UInt8 DEFAULT '\\x3256'",
+    "UInt8 DEFAULT -true",
+    "Nullable(UInt8) DEFAULT ''",
+  ].map(
+    (column) =>
+      [
+        table(", n " + column),
+        "Cannot check that the DEFAULT for n fits UInt8. Write it as a plain literal, and quote names spelled like a column clause with backticks.",
+      ] as const,
+  ),
+  ...[
+    "Int128 DEFAULT 1e21",
+    "Int128 DEFAULT -(9223372036854775809)",
+    "Int128 DEFAULT 1000000000000000000000",
+    "Int128 MATERIALIZED -1e21",
+    "Array(Nullable(Int128)) DEFAULT [1e21]",
+  ].map(
+    (column) =>
+      [
+        table(", n " + column),
+        "Cannot check that the " +
+          (column.includes("MATERIALIZED") ? "MATERIALIZED" : "DEFAULT") +
+          " for n fits Int128. Write the number in single quotes.",
+      ] as const,
+  ),
+  // An expression does not hide the numbers beside it.
+  ...(
+    [
+      ["Tuple(UInt8, UInt32) DEFAULT (256, id)", "UInt8"],
+      ["Array(UInt8) DEFAULT [id, (256)]", "UInt8"],
+      ["Tuple(UInt8, UInt32) DEFAULT `tuple`(256, id)", "UInt8"],
+      ["Tuple(UInt8, UInt32) DEFAULT (256 AS a, id)", "UInt8"],
+      ["Tuple(Array(UInt8), UInt32) DEFAULT ([1, 256] AS a, id)", "UInt8"],
+      ["Array(UInt8) DEFAULT [length('a, b]'), 256]", "UInt8"],
+      ["Map(String, UInt8) DEFAULT map('a', 256, 'b', id)", "UInt8"],
+      ["Map(String, UInt8) DEFAULT [('a', id), ('b', 256)]", "UInt8"],
+      ["Array(Tuple(UInt8, UInt8)) DEFAULT [(id, 1), (id, 256)]", "UInt8"],
+    ] as const
+  ).map(
+    ([column, type]) =>
+      [
+        table(", n " + column),
+        "DEFAULT for n is out of range for " + type + ".",
+      ] as const,
+  ),
+  [
+    table(", n Tuple(Int128, UInt32) DEFAULT (1e21, id)"),
+    "Cannot check that the DEFAULT for n fits Int128. Write the number in single quotes.",
+  ],
+  [
+    table(", n Array(Tuple(UInt8, Float64)) DEFAULT [(id > 0, 1.5), (7, 2)]"),
+    "Cannot check that the DEFAULT for n fits UInt8. Write it as a plain literal, and quote names spelled like a column clause with backticks.",
+  ],
+  [
+    table(", n Tuple(UInt32, UInt8) DEFAULT (256 AS a, a)"),
+    "Cannot check that the DEFAULT for n fits UInt8. Write it as a plain literal, and quote names spelled like a column clause with backticks.",
+  ],
+  [
+    table(
+      ", p Tuple(Bool, Float64), n Array(Tuple(UInt8, Float64)) DEFAULT [p, (7, 2)]",
+    ),
+    "Cannot check that the DEFAULT for n fits UInt8. Write it as a plain literal, and quote names spelled like a column clause with backticks.",
+  ],
+  [
+    table(
+      ", p Tuple(Bool, Float64), n Map(UInt8, Float64) DEFAULT [p, (7, 2)]",
+    ),
+    "Cannot check that the DEFAULT for n fits UInt8. Write it as a plain literal, and quote names spelled like a column clause with backticks.",
+  ],
+  [
+    table(", CONSTRAINT c CHECK cityHash64(*) != 0"),
+    "Not supported: * in CONSTRAINT c.",
+  ],
+  [
+    table(", CONSTRAINT c CHECK isNotNull(tuple(*))"),
+    "Not supported: * in CONSTRAINT c.",
+  ],
+  [
+    table(", n UInt64 DEFAULT row_number() OVER ()"),
+    "Not supported: window function in an expression.",
+  ],
+  [
+    table(", CONSTRAINT c CHECK row_number() OVER (ORDER BY id) > 0"),
+    "Not supported: window function in CONSTRAINT c.",
+  ],
+  [
+    table(", n Array(Int8) DEFAULT [id, -(-128)]"),
+    "Cannot check that the DEFAULT for n fits Int8. Write it as a plain literal, and quote names spelled like a column clause with backticks.",
+  ],
+  [
+    table(", n UInt8 MATERIALIZED 256"),
+    "MATERIALIZED for n is out of range for UInt8.",
   ],
   [
     "ALTER TABLE t ADD COLUMN x String, DROP COLUMN y",
     "Not supported: several ALTER actions in one statement.",
   ],
   ["ALTER TABLE t ADD COLUMN x String CODEC(LZ4)", "Not supported: CODEC (x)."],
+  [
+    "ALTER TABLE t ADD COLUMN x DateTime DEFAULT now()",
+    "Not supported: non-literal DEFAULT (x).",
+  ],
+  [
+    "ALTER TABLE t ADD COLUMN x UInt8 MATERIALIZED id TTL d + INTERVAL 1 DAY",
+    "Not supported: MATERIALIZED (x), column TTL (x).",
+  ],
+  [
+    view("SELECT x FROM s SETTINGS max_threads = 1"),
+    "Not supported: SETTINGS.",
+  ],
   [
     "INSERT INTO t SELECT 1",
     "INSERT needs an unqualified table and literal VALUES rows.",
@@ -147,6 +327,26 @@ it.effect.each<readonly [string, string]>([
   }),
 );
 
+it.effect("accepts defaults at the limits of their type", () =>
+  Effect.gen(function* () {
+    yield* validateReplay(
+      yield* steps([
+        table(
+          ", a UInt8 DEFAULT (255), b Int64 DEFAULT 9223372036854775807, c Int64 DEFAULT (-9223372036854775808), d UInt64 DEFAULT 18446744073709551615, e Nullable(Int8) DEFAULT NULL, f UInt8 DEFAULT true, g UInt8 DEFAULT '5', h Array(UInt8) DEFAULT [], i UInt64 DEFAULT 1e18, j UInt8 DEFAULT 256 - 1, k UInt64 MATERIALIZED 18446744073709551615, l UInt64 DEFAULT ( 18446744073709551615 ), m Array(UInt64) DEFAULT [18446744073709551615], n Tuple(UInt8, Array(Int8)) DEFAULT (255, [-128]), o UInt8 EPHEMERAL, o2 UInt8 EPHEMERAL COMMENT 'x', p Array(UInt8) DEFAULT '[]', q Enum8('a' = 1) DEFAULT 'a', r DateTime DEFAULT '2020-01-01 00:00:00', s UInt8 DEFAULT 010, s2 UInt8 DEFAULT 25e1, s3 Map(String, UInt8) DEFAULT map(), s4 Array(Array(UInt8)) DEFAULT [[], [1]], s5 Nullable(UInt8) DEFAULT 1.0, t UInt128 DEFAULT '340282366920938463463374607431768211455', t2 Int128 DEFAULT '1000000000000000000000', t3 Int128 DEFAULT 1e19, t4 Tuple(UInt8, UInt32) DEFAULT (255, id), t8 Array(Tuple(UInt32, UInt8)) DEFAULT [(id, 5), (id + 1, 6)], t5 Array(UInt8) DEFAULT [id, id - 1, 256 - 1, abs(-300)], t6 Map(String, UInt8) DEFAULT map('a', id, 'b', 2), t7 Array(UInt8) DEFAULT arrayMap(x -> (x, 256).1, [1, id])",
+        ),
+      ]),
+    );
+  }),
+);
+
+it.effect("leaves an unknown type to ClickHouse", () =>
+  Effect.gen(function* () {
+    yield* validateReplay(
+      yield* steps([table(", n UInt99999999999999999999 DEFAULT 1")]),
+    );
+  }),
+);
+
 const events =
   "CREATE TABLE t (id UInt32, n UInt16 DEFAULT 1, s String, d Date) ENGINE=MergeTree ORDER BY id";
 it.effect.each<readonly [string, string]>([
@@ -185,29 +385,113 @@ it.effect.each<readonly [string, string]>([
   }),
 );
 
+const used =
+  "CREATE TABLE t (id UInt32, d Date, n UInt16 DEFAULT 1, s String, m UInt64 MATERIALIZED n + 1, a String ALIAS upper(s), e UInt8 EPHEMERAL, x UInt8 DEFAULT n, p Tuple(q UInt8), l String TTL d + INTERVAL 1 DAY, INDEX i p.q TYPE minmax, CONSTRAINT c CHECK d > '2020-01-01', PROJECTION j (SELECT s, count() GROUP BY s), g UInt16, f UInt16, CONSTRAINT h CHECK bitNot(g) < 65536, INDEX k (f, id) TYPE minmax, w UInt16, INDEX v hex(w) TYPE minmax) ENGINE=MergeTree ORDER BY id";
+it.effect.each<readonly [readonly string[], string]>([
+  [
+    ["DROP COLUMN n"],
+    "Column t.n is used by the MATERIALIZED expression of m.",
+  ],
+  [
+    ["DROP COLUMN m", "DROP COLUMN n"],
+    "Column t.n is used by the DEFAULT expression of x.",
+  ],
+  [["DROP COLUMN d"], "Column t.d is used by the TTL of l."],
+  [["DROP COLUMN l", "DROP COLUMN d"], "Column t.d is used by CONSTRAINT c."],
+  [["DROP COLUMN p"], "Column t.p is used by INDEX i."],
+  [["DROP COLUMN a", "DROP COLUMN s"], "Column t.s is used by PROJECTION j."],
+  [["RENAME COLUMN s TO z"], "Column t.s is used by PROJECTION j."],
+  // The clause follows a rename, and so does its owner.
+  [
+    ["RENAME COLUMN n TO k", "RENAME COLUMN m TO w", "DROP COLUMN k"],
+    "Column t.k is used by the MATERIALIZED expression of w.",
+  ],
+  // Widening a column can change the result of an expression that uses it.
+  [
+    ["MODIFY COLUMN n UInt32"],
+    "Column t.n is used by the MATERIALIZED expression of m.",
+  ],
+  [
+    ["DROP COLUMN m", "MODIFY COLUMN n UInt32"],
+    "Column t.n is used by the DEFAULT expression of x.",
+  ],
+  [["MODIFY COLUMN g UInt32"], "Column t.g is used by CONSTRAINT h."],
+  [["MODIFY COLUMN w UInt32"], "Column t.w is used by INDEX v."],
+  [
+    ["MODIFY COLUMN m UInt64 DEFAULT 1"],
+    "MODIFY COLUMN does not support MATERIALIZED columns, such as t.m.",
+  ],
+  [
+    ["MODIFY COLUMN a String"],
+    "MODIFY COLUMN does not support ALIAS columns, such as t.a.",
+  ],
+  [
+    ["MODIFY COLUMN e REMOVE DEFAULT"],
+    "MODIFY COLUMN does not support EPHEMERAL columns, such as t.e.",
+  ],
+])("names the clause that keeps a column in %j", ([alters, reason]) =>
+  Effect.gen(function* () {
+    const input = yield* steps([
+      used,
+      ...alters.map((alter) => "ALTER TABLE t " + alter),
+    ]);
+    expect((yield* Effect.flip(validateReplay(input))).message).toBe(
+      alters.length + ": Unsupported embedded replay. " + reason,
+    );
+  }),
+);
+it.effect("columns are free once nothing uses them", () =>
+  Effect.gen(function* () {
+    const input = yield* steps([
+      used,
+      ...[
+        "MODIFY COLUMN f UInt32",
+        "MODIFY COLUMN n UInt16 DEFAULT 2",
+        "RENAME COLUMN n TO k",
+        "DROP COLUMN m",
+        "MODIFY COLUMN x UInt8 DEFAULT 3",
+        "MODIFY COLUMN k UInt32",
+        "DROP COLUMN k",
+      ].map((alter) => "ALTER TABLE t " + alter),
+    ]);
+    yield* validateReplay(input);
+  }),
+);
+
+it.effect("a projection of every column prevents renames, not drops", () =>
+  Effect.gen(function* () {
+    const history = (projection: string, alter: string) =>
+      steps([
+        `CREATE TABLE t (id UInt32, s String, PROJECTION j (${projection})) ENGINE=MergeTree ORDER BY id`,
+        "ALTER TABLE t " + alter,
+      ]);
+    const star = "SELECT * ORDER BY id";
+    expect(
+      (yield* Effect.flip(
+        validateReplay(yield* history(star, "RENAME COLUMN s TO z")),
+      )).message,
+    ).toBe(
+      "1: Unsupported embedded replay. Column t.s is used by PROJECTION j.",
+    );
+    yield* validateReplay(yield* history(star, "DROP COLUMN s"));
+    yield* validateReplay(
+      yield* history("SELECT id, count(*) GROUP BY id", "RENAME COLUMN s TO z"),
+    );
+  }),
+);
+
 const expected =
   "Expected CREATE TABLE, ALTER TABLE ADD COLUMN, CREATE MATERIALIZED VIEW ... TO or literal INSERT";
 it.effect.each<readonly [string, string]>([
   [
-    table(
-      "",
-      "ENGINE=MergeTree ORDER BY id SETTINGS index_granularity=1024, disk=disk(type=local, path='/x'), min_age=-1",
-    ),
-    "Not supported in SETTINGS: disk, min_age. Only index_granularity is accepted",
-  ],
-  [
-    table(
-      "",
-      "ENGINE=MergeTree ORDER BY id SETTINGS index_granularity=8192 COMMENT 'x'",
-    ),
-    "A table COMMENT after SETTINGS is not supported",
-  ],
-  [
-    table(", s String SETTINGS (min_compress_block_size=1)"),
-    "Column SETTINGS are not supported",
+    "INSERT INTO t SETTINGS async_insert=1 VALUES (1)",
+    "SETTINGS is only supported on CREATE TABLE",
   ],
   // A column can share its name with a clause.
-  [table(", settings String"), "Quote names spelled SETTINGS with backticks"],
+  [
+    "ALTER TABLE t ADD COLUMN settings String",
+    "Quote names spelled SETTINGS with backticks",
+  ],
   [table(", async UInt8"), "Quote it with backticks if it is a name"],
   [
     "CREATE TABLE t ON CLUSTER c (id UInt32) ENGINE=Memory",

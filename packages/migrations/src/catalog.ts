@@ -80,6 +80,22 @@ export const readSchema = Effect.fn("Schema.read")(function* (
   }
   return result;
 });
+// CREATE TABLE IF NOT EXISTS changes nothing when the table exists. Leave such
+// statements out, so that they do not describe the table.
+export function effective(steps: MigrationSteps) {
+  const existing = new Set<string>();
+  return steps.filter((step) => {
+    if (step.kind === "create") {
+      if (existing.has(step.target)) return false;
+      existing.add(step.target);
+    }
+    if (step.kind === "dropTable") existing.delete(step.target);
+    if (step.kind === "renameTable" && existing.delete(step.target))
+      existing.add(step.to);
+    return true;
+  });
+}
+
 // Local replay writes settings that no migration declared. Remove those, and
 // keep the ones a CREATE TABLE names itself.
 export const replayed = Effect.fn("Schema.replayed")(function* (
@@ -87,7 +103,7 @@ export const replayed = Effect.fn("Schema.replayed")(function* (
   steps: MigrationSteps,
 ) {
   const declared = new Map<string, ReadonlySet<string>>();
-  for (const step of steps) {
+  for (const step of effective(steps)) {
     if (step.kind === "create")
       declared.set(step.target, yield* settingNames(step.sql));
     if (step.kind === "renameTable") {
@@ -107,7 +123,8 @@ const declaredVersions = Effect.fn("Schema.declaredVersions")(function* (
   steps: MigrationSteps,
 ) {
   const names = new Set<string>();
-  for (const step of steps) {
+  for (const step of effective(steps)) {
+    if (step.kind === "dropTable") names.delete(step.target);
     if (step.kind === "renameTable" && names.delete(step.target))
       names.add(step.to);
     if (yield* namesStateVersion(step.sql)) names.add(step.target);
@@ -232,15 +249,40 @@ export function differences(expected: Snapshot, actual: Snapshot) {
         ];
   });
 }
+// Native messages can hold SQL and values. Repeat only the names they give, and
+// only from the start of a message, because a quoted query can contain text that
+// looks like another error.
+const replayFailures: readonly (readonly [RegExp, (name: string) => string])[] =
+  [
+    [
+      /^(?:Unknown (?:expression )?(?:or function )?identifier|Missing columns:|Unknown column)[: ]+[`'"]?([\w.]+)/i,
+      (name) => " " + name,
+    ],
+    [/^Unknown setting '(\w+)'/, (name) => " (unknown setting " + name + ")"],
+    [/^Unknown codec family: (\w+)/, (name) => " (unknown codec " + name + ")"],
+    [
+      /^Column\(s\) ([\w.]+(?:, [\w.]+)*) of the AggregatingMergeTree table are neither/,
+      (name) =>
+        " (" +
+        name +
+        ": AggregatingMergeTree keeps an arbitrary value of a column that is neither in ORDER BY nor an aggregate state. ClickHouse refuses this since 26.8 unless the table sets allow_dimensions_outside_sorting_key = 1, which 26.3 does not know)",
+    ],
+    // ClickHouse ends each message with the name of its error.
+    [
+      /\((BAD_ARGUMENTS|BAD_TTL_EXPRESSION|BAD_TYPE_OF_FIELD|DATA_TYPE_CANNOT_BE_USED_IN_KEY|INCORRECT_QUERY|SUPPORT_IS_DISABLED|SUSPICIOUS_TYPE_FOR_LOW_CARDINALITY|UNKNOWN_AGGREGATE_FUNCTION)\)\s*$/,
+      (name) => " (" + name + ")",
+    ],
+  ];
 export function replayReason(e: { reason?: string; cause: unknown }) {
-  return (
-    (e.reason ?? "check SQL and dependencies") +
-    (e.cause instanceof Error
-      ? (e.cause.message
-          .match(
-            /(?:Unknown (?:expression )?identifier|Missing columns:|Unknown column)[: ]+[`'"]?([\w.]+)/i,
-          )?.[1]
-          ?.replace(/^/, " ") ?? "")
-      : "")
+  const reason = e.reason ?? "check SQL and dependencies";
+  if (!(e.cause instanceof Error)) return reason;
+  const message = e.cause.message.replace(
+    /^(?:Query failed: )?Code: \d+\. DB::Exception: /,
+    "",
   );
+  for (const [pattern, detail] of replayFailures) {
+    const name = pattern.exec(message)?.[1];
+    if (name) return reason + detail(name);
+  }
+  return reason;
 }

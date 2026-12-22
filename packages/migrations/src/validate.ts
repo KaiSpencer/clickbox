@@ -3,16 +3,32 @@ import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { InvalidMigration } from "./changes.ts";
 import type { MigrationSteps } from "./source.ts";
-import { editorTokens, literal, widening } from "./model.ts";
+import {
+  defaultExpressions,
+  describe,
+  editorTokens,
+  integer,
+  literal,
+  widening,
+} from "./model.ts";
+import { defaultMisfit, readLiteral } from "./literals.ts";
 import {
   breaksView,
+  columnUses,
   keyColumns,
+  names,
   outside,
   queryReads,
   trigger,
+  type ColumnUse,
   type ViewFacts,
 } from "./facts.ts";
-import { syntaxError, tableClauses, viewClauses } from "./rejection.ts";
+import {
+  alterClauses,
+  createClauses,
+  syntaxError,
+  viewClauses,
+} from "./rejection.ts";
 const declaration = Schema.Struct({
   type: Schema.Literal("ColumnDeclaration"),
   name: Schema.String,
@@ -30,91 +46,65 @@ const declaration = Schema.Struct({
 });
 // This is an admission policy for trusted projects, not a SQL sandbox.
 // Inspect the upstream AST but always send the original statement to chDB.
-const identifier = Schema.Struct({ type: Schema.Literal("Identifier") });
-const orderKey = Schema.Union([
-  identifier,
-  Schema.Struct({
-    type: Schema.Literal("Function"),
-    name: Schema.Literal("tuple"),
-    arguments: Schema.Struct({
-      children: Schema.optional(Schema.Array(identifier)),
-    }),
-  }),
-]);
-const partitionKey = Schema.Union([
-  orderKey,
-  Schema.Struct({
-    type: Schema.Literal("Function"),
-    name: Schema.Literals(["toYYYYMM", "toYYYYMMDD", "toDate"]),
-    arguments: Schema.Struct({ children: Schema.Tuple([identifier]) }),
-  }),
-]);
-const engines = ["MergeTree", "Memory", "ReplacingMergeTree"] as const;
-const localTable = Schema.is(
+export const engines = [
+  "MergeTree",
+  "Memory",
+  "ReplacingMergeTree",
+  "SummingMergeTree",
+  "AggregatingMergeTree",
+  "CollapsingMergeTree",
+  "VersionedCollapsingMergeTree",
+] as const;
+// The shape of a CREATE TABLE. createClauses then refuses, by name, anything
+// inside it that has not been reviewed.
+const tableShape = Schema.is(
   Schema.Struct({
     type: Schema.Literal("CreateQuery"),
     database: Schema.Literal(""),
     table: Schema.String,
     if_not_exists: Schema.Boolean,
+    is_dictionary: Schema.Literal(false),
+    is_ordinary_view: Schema.Literal(false),
+    is_materialized_view: Schema.Literal(false),
+    is_time_series_table: Schema.Literal(false),
     select: Schema.optional(Schema.Never),
     storage: Schema.Struct({
-      engine: Schema.Struct({
-        name: Schema.Literals(engines),
-        arguments: Schema.optional(
-          Schema.Struct({ children: Schema.Tuple([identifier]) }),
-        ),
-      }),
-      order_by: Schema.optional(orderKey),
-      partition_by: Schema.optional(partitionKey),
-      primary_key: Schema.optional(orderKey),
-      sample_by: Schema.optional(Schema.Never),
-      ttl_table: Schema.optional(Schema.Never),
+      engine: Schema.Struct({ name: Schema.Literals(engines) }),
     }),
     columns_list: Schema.Struct({
       columns: Schema.Struct({
-        children: Schema.Array(declaration),
+        children: Schema.Array(
+          Schema.Struct({
+            type: Schema.Literal("ColumnDeclaration"),
+            name: Schema.String,
+            data_type: Schema.optional(
+              Schema.Struct({ name: Schema.optional(Schema.String) }),
+            ),
+            null_modifier: Schema.optional(Schema.Boolean),
+            default_specifier: Schema.optional(Schema.String),
+          }),
+        ),
       }),
     }),
   }),
 );
 
-// Disallow nested expressions even in clauses that the schema above doesn't
-// inspect (e.g. constraints, TTLs, projections or table functions).
-function simpleNodes(value: unknown, alter = false): boolean {
+// ADD COLUMN still accepts only simple declarations. Disallow expressions
+// even in clauses that the schema above doesn't inspect.
+const simpleTypes = new Set([
+  "AlterQuery",
+  "AlterCommand",
+  "Identifier",
+  "ColumnDeclaration",
+  "DataType",
+  "TupleDataType",
+  "ExpressionList",
+  "Literal",
+]);
+function simpleNodes(value: unknown): boolean {
   if (!value || typeof value !== "object") return true;
-  if (
-    "type" in value &&
-    !(
-      alter &&
-      (value.type === "AlterQuery" || value.type === "AlterCommand")
-    ) &&
-    ![
-      "CreateQuery",
-      "Identifier",
-      "Storage",
-      "SetQuery",
-      "Columns definition",
-      "ColumnDeclaration",
-      "DataType",
-      "TupleDataType",
-      "ExpressionList",
-      "Literal",
-      "Function",
-    ].includes(String(value.type))
-  )
-    return false;
-  if (
-    "type" in value &&
-    value.type === "Function" &&
-    !(
-      "name" in value &&
-      [...engines, "tuple", "toYYYYMM", "toYYYYMMDD", "toDate"].includes(
-        String(value.name),
-      )
-    )
-  )
-    return false;
-  return Object.values(value).every((child) => simpleNodes(child, alter));
+  if ("type" in value && !simpleTypes.has(String(value.type))) return false;
+  return Object.values(value).every(simpleNodes);
 }
 
 const localName = (name: string) =>
@@ -236,15 +226,9 @@ function safeView(value: unknown): boolean {
   return safeViewNode(value) && Object.values(value).every(safeView);
 }
 
-const refusedTable = (ast: unknown) =>
-  unsupported(
-    tableClauses(ast, {
-      nodes: simpleNodes,
-      engines,
-      key: Schema.is(orderKey),
-      partition: Schema.is(partitionKey),
-    }),
-  );
+const refusedTable = (ast: unknown) => unsupported(createClauses(ast, engines));
+const refusedColumn = (ast: unknown) =>
+  unsupported(alterClauses(ast, { nodes: simpleNodes }));
 const refusedView = (ast: unknown) =>
   unsupported(viewClauses(ast, { node: safeViewNode, source: localName }));
 // An empty list falls back to the general description of supported SQL.
@@ -269,7 +253,8 @@ export type ViewEdges = {
   members: readonly string[];
   destination: string;
 };
-type ColumnState = { type: string; value?: string };
+// kind is MATERIALIZED, ALIAS or EPHEMERAL.
+type ColumnState = { type: string; value?: string; kind?: string };
 const validate = Effect.fn("Migration.validate")(function* (
   steps: MigrationSteps,
   mode: "local" | "live",
@@ -279,7 +264,12 @@ const validate = Effect.fn("Migration.validate")(function* (
   const activeViews = new Map<string, ViewFacts>();
   const tables = new Map<
     string,
-    { engine: string; keys: Set<string>; columns: Map<string, ColumnState> }
+    {
+      engine: string;
+      keys: Set<string>;
+      columns: Map<string, ColumnState>;
+      uses: readonly ColumnUse[];
+    }
   >();
 
   const prefix =
@@ -306,24 +296,73 @@ const validate = Effect.fn("Migration.validate")(function* (
         activeViews.delete(step.target);
         return true;
       }
-      if (step.kind === "create" || step.kind === "addColumn") {
-        const columns =
-          step.kind === "create" &&
-          localTable(ast) &&
-          (!ast.storage.engine.arguments ||
-            ast.storage.engine.name === "ReplacingMergeTree")
-            ? ast.columns_list.columns.children
-            : step.kind === "addColumn" && addColumn(ast)
-              ? [ast.command_list.children[0].col_decl]
-              : undefined;
-        if (
-          !columns ||
-          typeof ast !== "object" ||
-          !("table" in ast) ||
-          ast.table !== step.target ||
-          !simpleNodes(ast, step.kind === "addColumn")
-        )
-          return refusedTable(ast);
+      if (step.kind === "create") {
+        const refused = refusedTable(ast);
+        if (refused || !tableShape(ast) || ast.table !== step.target)
+          return refused;
+        const tokens = yield* editorTokens(step.sql);
+        const { defaults } = describe(tokens);
+        const written = defaultExpressions(tokens);
+        // Match expressions to columns by their order, because a name can be
+        // written in several ways. An unquoted clause name breaks the count.
+        const matched =
+          written.length ===
+          ast.columns_list.columns.children.filter((c) => c.default_specifier)
+            .length;
+        const columns = new Map<string, ColumnState>();
+        for (const col of ast.columns_list.columns.children) {
+          const type = col.null_modifier
+            ? "Nullable"
+            : (col.data_type?.name ?? "");
+          const state: ColumnState = { type };
+          columns.set(col.name, state);
+          if (col.default_specifier && col.default_specifier !== "DEFAULT")
+            state.kind = col.default_specifier;
+          const expression = col.default_specifier
+            ? written.shift()
+            : undefined;
+          const number = expression && readLiteral(expression);
+          if (col.default_specifier === "DEFAULT")
+            state.value =
+              integer.test(type) && number?.kind === "number"
+                ? String(number.value)
+                : (defaults.get(col.name) ?? "");
+          const misfit = defaultMisfit(col, matched ? expression : undefined);
+          if (misfit)
+            return misfit.certain
+              ? col.default_specifier +
+                  " for " +
+                  col.name +
+                  " is out of range for " +
+                  misfit.type +
+                  "."
+              : "Cannot check that the " +
+                  col.default_specifier +
+                  " for " +
+                  col.name +
+                  " fits " +
+                  misfit.type +
+                  (/(128|256)$/.test(misfit.type)
+                    ? ". Write the number in single quotes."
+                    : ". Write it as a plain literal, and quote names spelled like a column clause with backticks.");
+        }
+        if (tables.has(step.target))
+          return (
+            ast.if_not_exists ||
+            "Table " + step.target + " already exists at this point."
+          );
+        tables.set(step.target, {
+          engine: ast.storage.engine.name,
+          keys: keyColumns(ast.storage),
+          columns,
+          uses: columnUses(ast),
+        });
+        return true;
+      }
+      if (step.kind === "addColumn") {
+        if (!addColumn(ast) || ast.table !== step.target || !simpleNodes(ast))
+          return refusedColumn(ast);
+        const columns = [ast.command_list.children[0].col_decl];
         const tokens = yield* editorTokens(step.sql);
         const defaults = tokens.flatMap((t, i) =>
           t.word && t.text.toUpperCase() === "DEFAULT" ? [i + 1] : [],
@@ -361,36 +400,22 @@ const validate = Effect.fn("Migration.validate")(function* (
         }
         if (defaults.length)
           return "Quote names spelled DEFAULT with backticks.";
-        if (step.kind === "create" && localTable(ast)) {
-          if (tables.has(step.target))
+        // Some queries stop working once the table has another column.
+        for (const [name, view] of activeViews)
+          for (const column of types.keys())
+            if (breaksView(view, step.target, column, true))
+              return yield* dependentView(step.path, name);
+        for (const [name, type] of types) {
+          if (table?.columns.has(name))
             return (
-              ast.if_not_exists ||
-              "Table " + step.target + " already exists at this point."
+              ast.command_list.children[0].if_not_exists ||
+              "Column " +
+                step.target +
+                "." +
+                name +
+                " already exists at this point."
             );
-          tables.set(step.target, {
-            engine: ast.storage.engine.name,
-            keys: keyColumns(ast.storage),
-            columns: types,
-          });
-        } else {
-          // Some queries stop working once the table has another column.
-          for (const [name, view] of activeViews)
-            for (const column of types.keys())
-              if (breaksView(view, step.target, column, true))
-                return yield* dependentView(step.path, name);
-          for (const [name, type] of types) {
-            if (table?.columns.has(name))
-              return (
-                (addColumn(ast) &&
-                  ast.command_list.children[0].if_not_exists) ||
-                "Column " +
-                  step.target +
-                  "." +
-                  name +
-                  " already exists at this point."
-              );
-            table?.columns.set(name, type);
-          }
+          table?.columns.set(name, type);
         }
         return true;
       }
@@ -411,16 +436,51 @@ const validate = Effect.fn("Migration.validate")(function* (
           return true;
         }
         const column = step.target + "." + step.column;
-        if (table?.keys.has(step.column))
+        if ([...(table?.keys ?? [])].some((key) => names(key, step.column)))
           return (
             "Column " +
             column +
             " is used by the table's engine, sorting key or partition key."
           );
+        // ClickHouse can widen a column that an expression uses, but the result
+        // of the expression can change, and later inserts can then fail.
+        const widens =
+          step.kind === "modifyColumn" &&
+          !!step.dataType &&
+          table?.columns.get(step.column)?.type !== step.dataType;
+        const used = table?.uses.find(
+          (use) =>
+            use.owner !== step.column &&
+            (step.kind === "dropColumn" ||
+              (widens && !use.plain) ||
+              (step.kind === "renameColumn" && use.projection)) &&
+            ((step.kind === "renameColumn" && use.star) ||
+              [...use.columns].some((c) => names(c, step.column))),
+        );
+        if (used)
+          return (
+            "Column " +
+            column +
+            " is used by " +
+            (used.owner
+              ? (used.clause === "TTL"
+                  ? "the TTL of "
+                  : "the " + used.clause + " expression of ") + used.owner
+              : used.clause) +
+            "."
+          );
         if (step.kind === "modifyColumn") {
           const previous = table?.columns.get(step.column);
           if (!table || !previous)
             return "No column " + column + " exists at this point.";
+          if (previous.kind)
+            return (
+              "MODIFY COLUMN does not support " +
+              previous.kind +
+              " columns, such as " +
+              column +
+              "."
+            );
           if (!/^(String|U?Int(8|16|32|64))$/.test(previous.type))
             return (
               "MODIFY COLUMN supports String and integer columns. " +
@@ -429,8 +489,15 @@ const validate = Effect.fn("Migration.validate")(function* (
               previous.type +
               "."
             );
+          // A literal takes the place of the previous default.
+          const replaced = () => {
+            table.uses = table.uses.filter(
+              (use) => use.owner !== step.column || use.clause !== "DEFAULT",
+            );
+          };
           if (!step.dataType) {
             delete previous.value;
+            replaced();
             return true;
           }
           const tokens = yield* editorTokens(step.sql);
@@ -447,6 +514,7 @@ const validate = Effect.fn("Migration.validate")(function* (
               value = BigInt(
                 valueTokens.map((t) => t.text).join(""),
               ).toString();
+            replaced();
           }
           if (previous.type !== step.dataType) {
             if (!widening(previous.type, step.dataType))
@@ -471,12 +539,19 @@ const validate = Effect.fn("Migration.validate")(function* (
           });
           return true;
         }
-        if (step.kind === "renameColumn" && table)
-          table.columns.set(
-            step.to,
-            table.columns.get(step.column) ?? { type: "" },
-          );
-        table?.columns.delete(step.column);
+        if (!table) return true;
+        if (step.kind === "renameColumn") {
+          const { column, to } = step;
+          const renamed = (name: string) => (name === column ? to : name);
+          table.columns.set(to, table.columns.get(column) ?? { type: "" });
+          table.uses = table.uses.map(({ owner, ...use }) => ({
+            ...use,
+            ...(owner && { owner: renamed(owner) }),
+            columns: new Set([...use.columns].map(renamed)),
+          }));
+        } else
+          table.uses = table.uses.filter((use) => use.owner !== step.column);
+        table.columns.delete(step.column);
         return true;
       }
       if (!incrementalView(ast) || ast.table !== step.target || !safeView(ast))

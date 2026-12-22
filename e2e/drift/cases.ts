@@ -264,12 +264,12 @@ export const cases: readonly Case[] = [
       },
     ],
     accept: {
-      refused: /^events: rebuild_required: /,
-      code: "rebuild_required",
+      refused:
+        /^events: Clickbox cannot change these clauses on an existing table yet: table TTL\. /,
     },
     restore: {
-      refused: /^events: rebuild_required: /,
-      code: "rebuild_required",
+      refused:
+        /^events: Clickbox cannot change these clauses on an existing table yet: table TTL\. /,
     },
   },
   {

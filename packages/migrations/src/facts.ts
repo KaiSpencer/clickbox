@@ -15,10 +15,25 @@ const membership = /^(global)?(not)?(null)?in(ignoreset)?$/i;
 
 function identifiers(value: unknown, found = new Set<string>()) {
   if (!value || typeof value !== "object") return found;
-  if (node(value).type === "Identifier") found.add(text(node(value).name));
+  const { type, name, column_name, arguments: list } = node(value);
+  // x -> x + a reads a. Its parameter hides any column called x.
+  if (type === "Function" && name === "lambda") {
+    const [parameters, ...body] = children(list);
+    const bound = [...identifiers(parameters)];
+    for (const used of identifiers(body))
+      if (!bound.some((parameter) => names(used, parameter))) found.add(used);
+    return found;
+  }
+  if (type === "Identifier") found.add(text(name));
+  if (type === "Assignment") found.add(text(column_name));
   for (const child of Object.values(value)) identifiers(child, found);
   return found;
 }
+
+// Whether an identifier names a column or part of it. A nested column and a
+// field of a tuple are both written column.part.
+export const names = (identifier: string, column: string) =>
+  identifier === column || identifier.startsWith(column + ".");
 
 // Columns that cannot change without rebuilding the table: its keys, and the
 // columns its engine names, such as the version of ReplacingMergeTree.
@@ -33,6 +48,69 @@ export function keyColumns(storage: unknown) {
     sample_by,
     node(engine).arguments,
   ]);
+}
+
+export type ColumnUse = {
+  readonly clause: string;
+  // The column that declares the clause. Dropping it drops the clause too.
+  readonly owner?: string;
+  readonly columns: ReadonlySet<string>;
+  readonly projection?: boolean;
+  // An index on columns alone. Any integer type works there.
+  readonly plain?: boolean;
+  // A projection that selects *. ClickHouse can drop a column that only the
+  // wildcard covers, but it refuses to rename any.
+  readonly star?: boolean;
+};
+const plainColumns = (value: unknown): boolean => {
+  const current = node(value);
+  return (
+    current.type === "Identifier" ||
+    (current.type === "Function" &&
+      current.name === "tuple" &&
+      children(current.arguments).every(plainColumns))
+  );
+};
+// Clauses other than the keys that name columns. ClickHouse refuses to drop
+// such a column. It can rename one, except in a projection.
+export function columnUses(ast: unknown): readonly ColumnUse[] {
+  const { columns_list, storage } = node(ast);
+  const list = node(columns_list);
+  const uses: ColumnUse[] = [];
+  const add = (clause: string, value: unknown, owner?: string) => {
+    const columns = identifiers(value);
+    if (columns.size) uses.push({ clause, columns, ...(owner && { owner }) });
+  };
+  for (const column of children(list.columns)) {
+    const name = text(column.name);
+    add(text(column.default_specifier), column.default_expression, name);
+    add("TTL", column.ttl, name);
+  }
+  for (const index of children(list.indices))
+    uses.push({
+      clause: "INDEX " + text(index.name),
+      columns: identifiers(index),
+      plain: plainColumns(index.expression),
+    });
+  for (const constraint of children(list.constraints))
+    add("CONSTRAINT " + text(constraint.name), constraint);
+  for (const projection of children(list.projections))
+    uses.push({
+      clause: "PROJECTION " + text(projection.name),
+      columns: identifiers(projection),
+      projection: true,
+      star: compared(projection.query).length > 0,
+    });
+  add("the table TTL", node(storage).ttl_table);
+  return uses;
+}
+
+// The settings that a CREATE TABLE names.
+export function declaredSettings(ast: unknown): readonly string[] {
+  const { changes } = node(node(node(ast).storage).settings);
+  return Array.isArray(changes)
+    ? changes.map((change) => text(node(change).name))
+    : [];
 }
 
 // The columns that ALTER TABLE ... ADD COLUMN declares.
@@ -393,9 +471,28 @@ export function breaksView(
 }
 
 // Functions that read or call something outside the database, or that wait.
+// The region functions, lemmatize, synonyms and the custom subdomain functions
+// read files that the server's configuration names. Functions that identify the
+// server or the query, such as hostName and version, are allowed.
 // After IN, some of these are table functions.
 const outsideFunctions =
-  /^(file\w*|filesystem|url\w*Cluster|url|s3\w*|gcs|oss|cosn|azureBlobStorage\w*|hdfs\w*|iceberg\w*|deltaLake\w*|hudi\w*|paimon\w*|remote|remoteSecure|cluster|clusterAllReplicas|mysql|postgresql|sqlite|mongodb|redis|jdbc|odbc|mssql|oracle|hive\w*|bigquery|elasticsearch|ytsaurus|arrow\w*|prometheusQuery\w*|executable\w*|input|eval|loop|merge|mergeTree\w+|dictionary|dictGet\w*|dictHas|dictIsIn|joinGet\w*|hasColumnInTable|catboostEvaluate|generateSerialID|naiveBayes\w*|sleep\w*|predict\w*|getMacro|getServerSetting|getMaxTableNameLengthForDatabase|ai[A-Z]\w*)$/i;
+  /^(file\w*|filesystem\w*|url\w*Cluster|url|s3\w*|gcs|oss|cosn|azureBlobStorage\w*|hdfs\w*|iceberg\w*|deltaLake\w*|hudi\w*|paimon\w*|remote|remoteSecure|cluster|clusterAllReplicas|mysql|postgresql|sqlite|mongodb|redis|jdbc|odbc|mssql|oracle|hive\w*|bigquery|elasticsearch|ytsaurus|arrow\w*|prometheusQuery\w*|executable\w*|input|eval|loop|merge|mergeTree\w+|dictionary|dictGet\w*|dictHas|dictIsIn|joinGet\w*|hasColumnInTable|catboostEvaluate|generateSerialID|naiveBayes\w*|sleep\w*|predict\w*|assignCentroid|region[A-Z]\w*|lemmatize|synonyms|\w+SubdomainCustom\w*|addressTo\w+|logTrace|showCertificate|zookeeper\w*|getMacro|getServerPort|tcpPort|displayName|getOSKernelVersion|hasThreadFuzzer|getServerSetting|getMergeTreeSetting|getMaxTableNameLengthForDatabase|ai[A-Z]\w*)$/i;
+
+// ClickHouse reads a bare name as a function in two places: APPLY(name), and
+// the first of several arguments of these functions, as in arrayMap(name, a).
+const higherOrder =
+  /^(array(All|Avg|BottomK|Compact|Count|CumSum|CumSumNonNegative|Difference|Exists|Fill|Filter|First|FirstIndex|FirstOrNull|Fold|Last|LastIndex|LastOrNull|Map|Max|MaxIndex|Min|MinIndex|PackBit\w+|PartialReverseSort|PartialSort|Product|ReverseFill|ReverseSort|ReverseSplit|Sort|Split|Sum|TopK)|map(All|Apply|Exists|Filter|PartialReverseSort|PartialSort|ReverseSort|Sort))$/i;
+function namedFunction(current: Node) {
+  if (current.type === "ColumnsApplyTransformer")
+    return text(current.func_name);
+  const [first, ...rest] = children(current.arguments);
+  return current.type === "Function" &&
+    higherOrder.test(text(current.name)) &&
+    first?.type === "Identifier" &&
+    rest.length
+    ? text(first.name)
+    : "";
+}
 
 // IN also accepts a table function, and servers keep adding them. Allow only
 // functions that build a value there.
@@ -425,6 +522,8 @@ export function outside(value: unknown): string | undefined {
   const engine = text(node(current.engine).name);
   if (type === "Storage" && engine && !localEngines.test(engine))
     return "ENGINE " + engine;
+  const reference = namedFunction(current);
+  if (outsideFunctions.test(reference)) return "function " + reference;
   if (type === "Function") {
     if (outsideFunctions.test(name)) return "function " + name;
     const right = children(current.arguments)[1];

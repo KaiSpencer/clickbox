@@ -56,6 +56,28 @@ it.live("a continued replay matches a fresh one after every statement", () =>
   }).pipe(Effect.provide(platform)),
 );
 
+const rejected = "check SQL and dependencies";
+it.live.each<readonly [string, string]>([
+  ["a UInt8 DEFAULT nope + 1", "UNKNOWN_IDENTIFIER nope"],
+  ["a UInt8, INDEX i nope TYPE minmax", "UNKNOWN_IDENTIFIER nope"],
+  ["a String CODEC(NOPE)", rejected + " (unknown codec NOPE)"],
+  // ClickHouse quotes the value. It can look like another error.
+  ["a UInt8 DEFAULT toUInt8('Unknown column SENTINEL')", rejected],
+  ["a UInt8 DEFAULT toUInt8('Unknown setting ''SENTINEL''')", rejected],
+  [
+    "a UInt8 DEFAULT toUInt8('Code: 1. DB::Exception: Missing columns: SENTINEL')",
+    rejected,
+  ],
+])("a failed replay of %s repeats names, not values", ([columns, detail]) =>
+  Effect.gen(function* () {
+    const steps = yield* parseChanges([
+      `CREATE TABLE t (id UInt32, ${columns}) ENGINE=MergeTree ORDER BY id`,
+    ]);
+    const { message } = yield* Effect.flip(reconstruct(steps));
+    expect(message.split("Schema replay failed: ")[1]).toBe(detail);
+  }).pipe(Effect.provide(platform)),
+);
+
 it.live("an empty history needs no engine, and an equal one no replay", () =>
   Effect.gen(function* () {
     const steps = (yield* parseChanges(statements)).slice(0, 2);

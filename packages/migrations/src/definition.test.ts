@@ -40,6 +40,66 @@ it.effect.each([
     false,
   ],
   [
+    "a setting without a value",
+    table(" SETTINGS index_granularity = 8192, async_insert"),
+    table(" SETTINGS async_insert = true, index_granularity = 8192"),
+    true,
+  ],
+  [
+    "a setting without a value that is off on the other side",
+    table(" SETTINGS async_insert"),
+    table(" SETTINGS async_insert = false"),
+    false,
+  ],
+  [
+    "parentheses around column expressions and conditions",
+    "CREATE TABLE t (`id` UInt32, `a` UInt32 DEFAULT (id + 1), `b` UInt32 ALIAS (id + 1), `m` UInt32 MATERIALIZED (id + 1) CODEC(LZ4), CONSTRAINT c CHECK (id > 0), CONSTRAINT z ASSUME (id > 0)) ENGINE = Memory;",
+    "CREATE TABLE t (`id` UInt32, `a` UInt32 DEFAULT id + 1, `b` UInt32 ALIAS id + 1, `m` UInt32 MATERIALIZED id + 1 CODEC(LZ4), CONSTRAINT c CHECK id > 0, CONSTRAINT z ASSUME id > 0) ENGINE = Memory;",
+    true,
+  ],
+  [
+    "parentheses that group a part",
+    "CREATE TABLE t (`id` UInt32, `a` UInt32 DEFAULT (id + 1) * 2) ENGINE = Memory;",
+    "CREATE TABLE t (`id` UInt32, `a` UInt32 DEFAULT id + 1 * 2) ENGINE = Memory;",
+    false,
+  ],
+  [
+    "a quoted setting name",
+    table(" SETTINGS `async_insert` = 1, index_granularity = 8192"),
+    table(' SETTINGS index_granularity = 8192, "async_insert" = 1'),
+    true,
+  ],
+  [
+    "parentheses around whole expressions",
+    "CREATE TABLE t (`id` UInt32, INDEX i (id) TYPE minmax GRANULARITY 1) ENGINE = SummingMergeTree((id)) PARTITION BY (id % 2) PRIMARY KEY (id) ORDER BY (id) TTL (d + 1) SETTINGS a = 1;",
+    "CREATE TABLE t (`id` UInt32, INDEX i id TYPE minmax GRANULARITY 1) ENGINE = SummingMergeTree(id) PARTITION BY id % 2 PRIMARY KEY id ORDER BY id TTL d + 1 SETTINGS a = 1;",
+    true,
+  ],
+  [
+    "parentheses that make a tuple",
+    "CREATE TABLE t (`id` UInt32) ENGINE = MergeTree ORDER BY (id, a);",
+    "CREATE TABLE t (`id` UInt32) ENGINE = MergeTree ORDER BY id, a;",
+    false,
+  ],
+  [
+    "parentheses that group part of an expression",
+    "CREATE TABLE t (`id` UInt32) ENGINE = MergeTree ORDER BY (id + 1) * 2;",
+    "CREATE TABLE t (`id` UInt32) ENGINE = MergeTree ORDER BY id + 1 * 2;",
+    false,
+  ],
+  [
+    "a function call and a column",
+    "CREATE TABLE t (`id` UInt32) ENGINE = MergeTree ORDER BY abs(id);",
+    "CREATE TABLE t (`id` UInt32) ENGINE = MergeTree ORDER BY abs id;",
+    false,
+  ],
+  [
+    "an empty key and none",
+    "CREATE TABLE t (`id` UInt32) ENGINE = MergeTree ORDER BY ();",
+    "CREATE TABLE t (`id` UInt32) ENGINE = MergeTree ORDER BY;",
+    false,
+  ],
+  [
     "another comment after equal settings",
     table(" SETTINGS index_granularity = 8192 COMMENT 'a'"),
     table(" SETTINGS index_granularity = 8192 COMMENT 'b'"),
@@ -80,6 +140,102 @@ it.effect.each([
     table("", "`s` String DEFAULT 'AggregateFunction(1, uniq, UInt8)'"),
     table("", "`s` String DEFAULT 'AggregateFunction(uniq, UInt8)'"),
     false,
+  ],
+  [
+    "parentheses around and inside an array",
+    table("", "`a` Array(UInt8) DEFAULT ([(1 + 1), 2, (3)])"),
+    table("", "`a` Array(UInt8) DEFAULT [1 + 1, 2, 3]"),
+    true,
+  ],
+  [
+    "parentheses around a TTL condition",
+    table(" TTL d + toIntervalDay(1) WHERE (id = 0)"),
+    table(" TTL d + toIntervalDay(1) WHERE id = 0"),
+    true,
+  ],
+  [
+    "parentheses in a projection",
+    table("", "`id` UInt32, PROJECTION p (SELECT (id) ORDER BY id)"),
+    table("", "`id` UInt32, PROJECTION p (SELECT id ORDER BY id)"),
+    true,
+  ],
+  [
+    "parentheses around one operand",
+    table("", "`d` DateTime DEFAULT (now()) + toIntervalDay((1))"),
+    table("", "`d` DateTime DEFAULT now() + toIntervalDay(1)"),
+    true,
+  ],
+  ...["array", "tuple", "negate", "AggregateFunction"].map(
+    (name) =>
+      [
+        "another grouping in a column named " + name,
+        table("", "`" + name + "` UInt32 DEFAULT (id + 1) * 2"),
+        table("", "`" + name + "` UInt32 DEFAULT id + (1 * 2)"),
+        false,
+      ] as const,
+  ),
+  [
+    "a negated number and a negative number",
+    table("", "`n` UInt64 DEFAULT cityHash64(-(1))"),
+    table("", "`n` UInt64 DEFAULT cityHash64(-1)"),
+    false,
+  ],
+  [
+    "a negated number inside a tuple",
+    table("", "`n` UInt64 DEFAULT cityHash64((1, -(2)))"),
+    table("", "`n` UInt64 DEFAULT cityHash64((1, -2))"),
+    false,
+  ],
+  [
+    "parentheses beside a large number",
+    table("", "`n` UInt64 DEFAULT (18446744073709551615)"),
+    table("", "`n` UInt64 DEFAULT 18446744073709551614"),
+    false,
+  ],
+  [
+    "parentheses and an aggregate state version",
+    table("", state("1, uniq, UInt64") + ", `n` UInt8 DEFAULT (1)"),
+    table("", state("uniq, UInt64") + ", `n` UInt8 DEFAULT 1"),
+    true,
+  ],
+  [
+    "tuples that are nested in another way",
+    table("", "`a` String DEFAULT toString(((1, 2), 3))"),
+    table("", "`a` String DEFAULT toString((1, (2, 3)))"),
+    false,
+  ],
+  [
+    "parentheses that group inside an array",
+    table("", "`a` Array(UInt8) DEFAULT [(1 + 1) * 2]"),
+    table("", "`a` Array(UInt8) DEFAULT [1 + 1 * 2]"),
+    false,
+  ],
+  [
+    "a tuple around arrays",
+    table("", "`a` Tuple(Array(UInt8), UInt8) DEFAULT ([1], 2)"),
+    table("", "`a` Tuple(Array(UInt8), UInt8) DEFAULT [1], 2"),
+    false,
+  ],
+  ...(
+    [
+      ["an expression", "(id + 1 AS x) + x", "(id + (1 AS x)) + x"],
+      ["an array", "length(([1, 2] AS x)) + x[1]", "length([1, (2 AS x)]) + x"],
+      ["a tuple", "((1, 2) AS x).1 + x.2", "(1, (2 AS x)).1 + x"],
+    ] as const
+  ).map(
+    ([kind, a, b]) =>
+      [
+        "an alias on " + kind + " and on a part of it",
+        table("", "`y` UInt64 DEFAULT " + a),
+        table("", "`y` UInt64 DEFAULT " + b),
+        false,
+      ] as const,
+  ),
+  [
+    "parentheses around an alias",
+    table("", "`y` UInt64 DEFAULT ((id + (1)) AS x) + (x)"),
+    table("", "`y` UInt64 DEFAULT (id + 1 AS x) + x"),
+    true,
   ],
   [
     "a literal with different spacing",
@@ -158,6 +314,12 @@ it.effect("compares state versions exactly where a migration names one", () =>
     ] as unknown as MigrationSteps;
     expect(yield* align(make("2, "), make(""), steps)).toEqual(make(""));
     expect(yield* align(make("2, "), make("2, "), steps)).toEqual(make("2, "));
+    // A CREATE that finds its table in place names nothing.
+    const skipped = [
+      { kind: "create", target: "t", sql: "CREATE TABLE t (id UInt32)" },
+      { ...steps[0]!, target: "t" },
+    ] as unknown as MigrationSteps;
+    expect(yield* align(make("2, "), make(""), skipped)).toEqual(make("2, "));
     // A live definition can also be the expected side.
     expect(yield* align(make(""), make("1, "), [], "second")).toEqual(make(""));
   }),
@@ -333,5 +495,15 @@ it.effect.each([
           ") ENGINE = MergeTree ORDER BY id",
       ),
     ).toBe(declared);
+  }),
+);
+
+it.effect("reads declared settings however their names are written", () =>
+  Effect.gen(function* () {
+    const names = yield* settingNames(
+      "CREATE TABLE t (id UInt32) ENGINE=MergeTree ORDER BY id SETTINGS `default_compression_\\x63odec` = 'LZ4', \"async_insert\" = 1",
+    );
+    expect(names.has("default_compression_codec")).toBe(true);
+    expect(names.has("async_insert")).toBe(true);
   }),
 );

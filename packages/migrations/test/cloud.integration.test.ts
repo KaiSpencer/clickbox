@@ -59,6 +59,7 @@ it.live.each([
   ["SharedMergeTree", "", "MergeTree"],
   ["SharedReplacingMergeTree", ", ver", "ReplacingMergeTree(ver)"],
   ["SharedReplacingMergeTree", "", "ReplacingMergeTree"],
+  ["SharedSummingMergeTree", ", ver", "SummingMergeTree(ver)"],
 ] as const)(
   "%s%s on Cloud matches replayed %s history",
   ([engine, args, local]) =>
@@ -117,30 +118,19 @@ const totals: Row = {
 it.live.each([
   [
     "a Shared engine Clickbox does not manage",
-    [cloud("SharedSummingMergeTree", "")],
-    /events \(SharedSummingMergeTree\): Unsupported or incomplete definitions/,
+    [cloud("SharedCoalescingMergeTree", "")],
+    /events \(SharedCoalescingMergeTree\): Unsupported or incomplete definitions/,
   ],
   [
-    "non-default table settings and names the table",
+    "a storage policy and names the table",
     [
       cloud("SharedMergeTree", ""),
       {
         ...totals,
-        sql: totals.sql.replace("8192", "1024, min_bytes_for_wide_part = 0"),
+        sql: totals.sql.replace("8192", "1024, storage_policy = 's3'"),
       },
     ],
-    /^InvalidMigration: totals: Not supported in SETTINGS: min_bytes_for_wide_part\. Only index_granularity is accepted\. Select only supported objects/,
-  ],
-  [
-    "ReplacingMergeTree with an is_deleted column",
-    [
-      cloud("SharedReplacingMergeTree", ", ver, deleted", [
-        ["id", "UInt32"],
-        ["ver", "UInt64"],
-        ["deleted", "UInt8"],
-      ]),
-    ],
-    /events: Unsupported deployment SQL\. Not supported: ENGINE arguments \(ReplacingMergeTree\)\./,
+    /^InvalidMigration: totals: Unsupported deployment SQL\. Not supported: SETTINGS \(storage_policy\)\. Select only supported objects/,
   ],
 ] as const)("adoption refuses %s from Cloud", ([, rows, reason]) =>
   Effect.gen(function* () {

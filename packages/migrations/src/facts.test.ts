@@ -5,6 +5,7 @@ import { parseSql } from "@clickbox/core/parser";
 import { reads } from "./deploy.ts";
 import {
   breaksView,
+  columnUses,
   declaredColumns,
   keyColumns,
   outside,
@@ -332,6 +333,51 @@ it.effect.each([
   [view + "e WHERE sleepEachRow(1) = 0", "function sleepEachRow"],
   [view + "e WHERE predictXGBoost('m', id) > 0", "function predictXGBoost"],
   [view + "e WHERE getMacro('shard') = '1'", "function getMacro"],
+  ...[
+    "regionToName(id)",
+    "regionHierarchy(id)",
+    "REGIONTOCITY(id)",
+    "lemmatize('en', name)",
+    "synonyms('list', name)",
+    "assignCentroid(v, 'dictionary')",
+    "cutToFirstSignificantSubdomainCustomWithWWW(url, 'list')",
+    "firstSignificantSubdomainCustom(url, 'list')",
+    "addressToLine(id)",
+    "logTrace('x')",
+    "showCertificate()",
+    "zookeeperSessionUptime()",
+    "getServerPort('tcp_port')",
+    "tcpPort()",
+    "displayName()",
+    "getOSKernelVersion()",
+    "hasThreadFuzzer()",
+    "filesystemAvailable()",
+    "getMergeTreeSetting('index_granularity')",
+  ].map(
+    (call) =>
+      [
+        table("id UInt8, a String DEFAULT toString(" + call + ")"),
+        "function " + call.split("(")[0],
+      ] as const,
+  ),
+  ...[
+    "arrayMap(file, ['a'])",
+    "arrayMap(`file`, ['a'])",
+    "arraySort((file), ['a'])",
+    "arrayPartialSort(file, 1, ['a'])",
+    "arrayMap(x -> arrayMap(file, x), [['a']])",
+    "mapApply(file, map('a', 'b'))",
+  ].map(
+    (call) =>
+      [
+        table("id UInt8, a String DEFAULT toString(" + call + ")"),
+        "function file",
+      ] as const,
+  ),
+  [
+    table("id UInt8, PROJECTION p (SELECT * APPLY(file) ORDER BY id)"),
+    "function file",
+  ],
   [
     view + "e WHERE getServerSetting('max_connections') = 1",
     "function getServerSetting",
@@ -373,6 +419,11 @@ it.effect.each([
   view + "e WHERE has(tags, 'file') AND domain(url) = 's3'",
   "CREATE MATERIALIZED VIEW v TO d AS SELECT url, file, e.input FROM e",
   table("id UInt8, url String DEFAULT 'url(1)'"),
+  table("id UInt8, region String, r String DEFAULT upper(region)"),
+  table("id UInt8, u String, s String DEFAULT firstSignificantSubdomain(u)"),
+  // Columns, and a function that stays inside.
+  view + "e WHERE arraySum(input) > 1 AND mapContains(file, 'a')",
+  view + "e WHERE has(arrayMap(toString, url), 'a')",
 ])("allows %s", (sql) =>
   Effect.gen(function* () {
     expect(outside(yield* parseSql(sql))).toBeUndefined();
@@ -410,5 +461,20 @@ it.effect("finds a joined table in another object's definition", () =>
     expect(reads(ast, "other", "app", "users")).toBe(true);
     expect(reads(ast, "other", "app", "ids")).toBe(true);
     expect(reads(ast, "other", "app", "e")).toBe(false);
+  }),
+);
+
+it.effect("tells the parameters of a lambda from columns", () =>
+  Effect.gen(function* () {
+    const ast = yield* parseSql(
+      table(
+        "id UInt8, x UInt8, y UInt8, a Array(UInt8), b Array(UInt8) DEFAULT arrayMap((x, i) -> x.1 + i + y, a, a), c Array(UInt8) DEFAULT arrayMap(x -> arrayMap(y -> x + y, a), [y]), d Array(UInt8) DEFAULT arrayMap(y -> y, [x])",
+      ),
+    );
+    expect(columnUses(ast).map((u) => [u.owner, [...u.columns]])).toEqual([
+      ["b", ["y", "a"]],
+      ["c", ["a", "y"]],
+      ["d", ["x"]],
+    ]);
   }),
 );
