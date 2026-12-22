@@ -79,11 +79,14 @@ const storage = Schema.is(
 // Reads of each column. The same rows must always give the same value, or a
 // correct job fails its check.
 const aggregates = ["count", "sum", "min", "max"] as const;
-type Aggregate = (typeof aggregates)[number];
+const states = [...aggregates, "avg", "uniqExact"] as const;
+const supported = [...aggregates, ...states.map((fn) => fn + "State")];
+type Aggregate = (typeof states)[number];
 type Key = { name: string; column: string };
 type Value = {
   name: string;
   fn: Aggregate;
+  state: boolean;
   column?: string;
   // count(*) instead of count().
   star?: true;
@@ -138,6 +141,26 @@ const bare = (type: string) =>
 // have no fixed order, as Map does.
 const exact =
   /^(U?Int(8|16|32|64|128|256)|Decimal|Bool|String|FixedString|UUID|IPv[46]|Date(32)?|DateTime(64)?|Enum(8|16)|Nullable|LowCardinality|Array|Tuple)$/;
+// A type without LowCardinality at any depth. Quoted labels and names stay.
+const plainDeep = (type: string): string => {
+  const kept: boolean[] = [];
+  return type.replace(
+    /'(?:[^'\\]|\\.|'')*'|`(?:[^`\\]|\\.)*`|\bLowCardinality\(|[()]/gs,
+    (token) => {
+      if (token === ")") return (kept.pop() ?? true) ? token : "";
+      if (!token.endsWith("(")) return token;
+      kept.push(token === "(");
+      return token === "(" ? token : "";
+    },
+  );
+};
+// The declared type of a state, without what does not change its content:
+// LowCardinality, and an argument of count.
+const stateType = (type: string) =>
+  plainDeep(type).replace(
+    /^(AggregateFunction\(count), (?!.*Nullable).*\)$/s,
+    "$1)",
+  );
 const inexact = (type: string) =>
   // An enum can have a label called Float, and a tuple a field called it's.
   !(
@@ -176,6 +199,11 @@ export function sumType(type: string): string | undefined {
   return undefined;
 }
 
+// How two results of a function combine into one.
+const mergeOf = (fn: Aggregate) => (fn === "count" ? "sum" : fn);
+// Equal sets of values can have different bytes, depending on their order.
+const isSet = ({ fn }: Value) => fn === "uniqExact";
+
 // Read the query of a view that selects plain keys and supported aggregates
 // from one table.
 export const readView = Effect.fn("Backfill.readView")(function* (
@@ -212,10 +240,20 @@ export const readView = Effect.fn("Backfill.readView")(function* (
     if (!isCall(item))
       return yield* refuse("Select only columns and aggregates.");
     const { alias } = item;
-    const fn = aggregates.find((a) => a === item.name.toLowerCase());
+    const state = item.name.endsWith("State");
+    const base = state ? item.name.slice(0, -"State".length) : item.name;
+    // ClickHouse reads SUM as sum and SUMState as sumState, but it has only one
+    // spelling of State and uniqExact.
+    const fn = (state ? states : aggregates).find(
+      (a) => a === (a === "uniqExact" ? base : base.toLowerCase()),
+    );
+    if (item.name === "uniqState")
+      return yield* refuse(
+        `${alias ?? "A column"} uses uniqState. A large uniq state keeps only a sample of its values, so Clickbox cannot prove that a copy is right. Write the job yourself. A new table can use uniqExact instead, but an existing column cannot change to it.`,
+      );
     if (!fn)
       return yield* refuse(
-        `${alias ?? "A column"} uses ${item.name}. Supported are ${aggregates.join(", ")}.`,
+        `${alias ?? "A column"} uses ${item.name}. Supported are ${supported.join(", ")}.`,
       );
     if (alias === undefined)
       return yield* refuse(`Name the result of ${item.name} with AS.`);
@@ -223,8 +261,15 @@ export const readView = Effect.fn("Backfill.readView")(function* (
     const [arg] = args;
     if (fn === "count") {
       if (args.length && !(args.length === 1 && isAsterisk(arg)))
-        return yield* refuse(`${alias} must use count() without a column.`);
-      values.push({ name: alias, fn, ...(args.length ? { star: true } : {}) });
+        return yield* refuse(
+          `${alias} must use ${item.name}() without a column.`,
+        );
+      values.push({
+        name: alias,
+        fn,
+        state,
+        ...(args.length ? { star: true } : {}),
+      });
       written.push(
         item.name + "(" + (args.length ? "*" : "") + ") AS " + ticks(alias),
       );
@@ -232,9 +277,9 @@ export const readView = Effect.fn("Backfill.readView")(function* (
     }
     if (args.length !== 1 || !isIdentifier(arg) || !types.has(arg.name))
       return yield* refuse(
-        `${alias} must use ${fn} of one column of ${source.name}.`,
+        `${alias} must use ${item.name} of one column of ${source.name}.`,
       );
-    values.push({ name: alias, fn, column: arg.name });
+    values.push({ name: alias, fn, state, column: arg.name });
     written.push(item.name + "(" + ticks(arg.name) + ") AS " + ticks(alias));
   }
   // The check selects sum(v) without a name, which would clash with a column
@@ -260,6 +305,13 @@ export const readView = Effect.fn("Backfill.readView")(function* (
   )
     return yield* refuse(
       "Select every GROUP BY column once, and at least one aggregate.",
+    );
+  const clash = values.find((v) =>
+    keys.some((k) => k.column === v.name && k.name !== v.name),
+  );
+  if (clash)
+    return yield* refuse(
+      `${clash.name} is also a key of ${source.name}, so the alias is ambiguous.`,
     );
   // Compare the whole tree, so that no other clause goes unnoticed.
   const expected = yield* parseSql(
@@ -605,25 +657,52 @@ export const checkDestination = Effect.fn("Backfill.checkDestination")(
           `The key ${name} has type ${stored} in ${destination.name}, but ${type} in ${source.name}.`,
         );
     }
-    for (const { name, fn, column } of values) {
+    const aggregating = destination.engine === "AggregatingMergeTree";
+    for (const { name, fn, state, column } of values) {
       const type = column === undefined ? "" : from.get(column)!;
       // The order of the rows decides a float sum, and max of 0.0 and -0.0.
       if (column !== undefined && inexact(type))
         return yield* refuse(
           `${name} uses ${fn} of ${column}, which has type ${type}. The same rows can give different results.`,
         );
-      const stored = to.get(name)!;
-      if (fn === "count" && holdsCount.test(stored)) continue;
-      const result =
-        fn === "count" ? "UInt64" : fn === "sum" ? sumType(type) : bare(type);
-      if (!result)
+      if ((fn === "sum" || fn === "avg") && !sumType(type))
         return yield* refuse(
-          `${name} uses sum of ${column}, which has type ${type}. Only integers and decimals are supported.`,
+          `${name} uses ${fn} of ${column}, which has type ${type}. Only integers and decimals are supported.`,
         );
-      // SummingMergeTree adds up plain numbers only.
-      if ((fn === "min" || fn === "max" ? bare(stored) : stored) !== result)
+      if (state && !aggregating)
         return yield* refuse(
-          `${name} must have type ${result} in ${destination.name}, not ${stored}. ClickHouse can change a value that does not fit without an error.`,
+          `${name} is an aggregate state, and ${destination.name} uses ${destination.engine}. Only AggregatingMergeTree is supported for states.`,
+        );
+      const stored = to.get(name)!;
+      const total = aggregating
+        ? /^SimpleAggregateFunction\(sum, (.*)\)$/.exec(stored)?.[1]
+        : stored;
+      if (fn === "count" && !state && holdsCount.test(total ?? "")) continue;
+      const result = state
+        ? `AggregateFunction(${fn}${type && ", " + plainDeep(type)})`
+        : fn === "count"
+          ? "UInt64"
+          : fn === "sum"
+            ? sumType(type)!
+            : plainDeep(type);
+      const merge = mergeOf(fn);
+      const expected =
+        state || !aggregating
+          ? result
+          : `SimpleAggregateFunction(${merge}, ${result})`;
+      const plainType = state
+        ? stateType(stored)
+        : fn !== "min" && fn !== "max"
+          ? stored // SummingMergeTree adds up plain numbers only.
+          : plainDeep(stored);
+      if (plainType !== expected)
+        return yield* refuse(
+          `${name} must have type ${expected} in ${destination.name}, not ${stored}. ` +
+            (/^(Simple)?AggregateFunction\(/.test(stored)
+              ? "The column would not merge what the view returns."
+              : aggregating
+                ? "AggregatingMergeTree keeps only one value of a column with another type."
+                : "ClickHouse can change a value that does not fit without an error."),
         );
     }
     const table = yield* parseSql(destination.sql).pipe(
@@ -648,9 +727,9 @@ export const checkDestination = Effect.fn("Backfill.checkDestination")(
         `${destination.name} has a TTL that changes values instead of deleting rows, so the results can change after the check. Use a TTL that deletes whole rows.`,
       );
     if (destination.engine === "MergeTree") return;
-    if (destination.engine !== "SummingMergeTree")
+    if (!aggregating && destination.engine !== "SummingMergeTree")
       return yield* refuse(
-        `${destination.name} uses ${destination.engine}. Supported are MergeTree, SummingMergeTree and Memory.`,
+        `${destination.name} uses ${destination.engine}. Supported are MergeTree, SummingMergeTree, AggregatingMergeTree and Memory.`,
       );
     const { engine, order_by, primary_key, partition_by, ttl_table, settings } =
       table.storage;
@@ -668,7 +747,7 @@ export const checkDestination = Effect.fn("Backfill.checkDestination")(
     for (const { name } of keys)
       if (!sorted.has(name))
         return yield* refuse(
-          `${destination.name} uses SummingMergeTree, which adds up rows with the same ORDER BY. Add the key ${name} to ORDER BY.`,
+          `${destination.name} uses ${destination.engine}, which merges rows with the same ORDER BY. Add the key ${name} to ORDER BY.`,
         );
     // Until rows merge, a group can have several. A TTL that treats them
     // differently can turn the right total into a wrong one.
@@ -696,16 +775,17 @@ export const checkDestination = Effect.fn("Backfill.checkDestination")(
       );
     const listed = identifiers(engine.arguments);
     for (const { name, fn } of values) {
-      if (fn === "min" || fn === "max")
+      if (!aggregating && (fn === "min" || fn === "max"))
         return yield* refuse(
           `${destination.name} uses SummingMergeTree, which would add up the ${fn} values in ${name}.`,
         );
-      if (fixed(name) || (listed.length && !listed.includes(name)))
+      if (fixed(name))
         return yield* refuse(
-          `${destination.name} uses SummingMergeTree, which does not add up ${name}. ` +
-            (fixed(name)
-              ? "Remove it from ORDER BY and PARTITION BY."
-              : "Add it to the columns in SummingMergeTree(…)."),
+          `${destination.name} uses ${destination.engine}, which does not merge ${name}. Remove it from ORDER BY and PARTITION BY.`,
+        );
+      if (!aggregating && listed.length && !listed.includes(name))
+        return yield* refuse(
+          `${destination.name} uses SummingMergeTree, which does not add up ${name}. Add it to the columns in SummingMergeTree(…).`,
         );
     }
     const apart = [sorting, partition_by]
@@ -719,7 +799,7 @@ export const checkDestination = Effect.fn("Backfill.checkDestination")(
     // ClickHouse deletes a row of zeros on its own, unless a sum is Nullable.
     // Then it may keep the row, and nothing tells the two outcomes apart.
     const empty = values.find((v) => to.get(v.name)!.startsWith("Nullable("));
-    if (empty && values.every((v) => v.fn !== "count"))
+    if (!aggregating && empty && values.every((v) => v.fn !== "count"))
       return yield* refuse(
         `${destination.name} uses SummingMergeTree, which can delete a group whose sums are all zero or NULL. ${empty.name} is Nullable, so add count() to the view to make every group visible.`,
       );
@@ -727,7 +807,7 @@ export const checkDestination = Effect.fn("Backfill.checkDestination")(
 );
 
 const block = (indent: string, lines: readonly string[]) =>
-  lines.map((line) => indent + line).join("\n");
+  lines.map((line) => indent + line.replaceAll("\n", "\n" + indent)).join("\n");
 const list = (items: readonly string[]) => items.join(", ");
 export function render(
   { keys, values }: ViewShape,
@@ -738,34 +818,59 @@ export function render(
   range: Key,
   quote: (name: string) => string,
 ) {
-  const expression = ({ fn, column }: Value) =>
+  const call = (fn: string, column?: string) =>
     fn + "(" + (column === undefined ? "" : quote(column)) + ")";
+  const expression = ({ fn, state, column }: Value) =>
+    call(state ? fn + "State" : fn, column);
   const groups = list(keys.map((k) => quote(k.column)));
   const names = keys.map((k) => quote(k.name));
-  const results = values.map(expression);
-  const query = (having: readonly string[]) => [
-    "SELECT " + list([...keys.map((k) => quote(k.column)), ...results]),
+  // An average hides rows that were added twice. The bytes of its state hold
+  // the sum and the count.
+  const results = values.map((v) =>
+    isSet(v)
+      ? call(v.fn, v.column)
+      : v.state
+        ? "hex(" + expression(v) + ")"
+        : expression(v),
+  );
+  const query = (
+    selected: readonly string[],
+    having: readonly string[] = [],
+  ) => [
+    "SELECT " + list([...keys.map((k) => quote(k.column)), ...selected]),
     "FROM " + source,
     "WHERE " + filter(range.column),
     "GROUP BY " + groups,
     ...having,
   ];
-  // SummingMergeTree may keep several rows of a group until it merges them. It
-  // also removes a row whose sums are all zero. A count is never zero.
-  const merges = destination.engine === "SummingMergeTree";
-  const drops = merges && values.every((v) => v.fn !== "count");
+  // These engines may keep several rows of a group until they merge them.
+  const summing = destination.engine === "SummingMergeTree";
+  const merges = summing || destination.engine === "AggregatingMergeTree";
+  // SummingMergeTree also removes a row whose sums are all zero. A count is
+  // never zero.
+  const drops = summing && values.every((v) => v.fn !== "count");
   const nonzero = (sums: readonly string[]) =>
     drops ? ["HAVING " + sums.map((s) => s + " != 0").join(" OR ")] : [];
   const totals = values.map((v) =>
-    merges ? "sum(" + quote(v.name) + ")" : quote(v.name),
+    isSet(v)
+      ? call(v.fn + "Merge", v.name)
+      : v.state
+        ? "hex(" + call(v.fn + "MergeState", v.name) + ")"
+        : merges
+          ? call(mergeOf(v.fn), v.name)
+          : quote(v.name),
   );
-  const expected = query(nonzero(results));
-  const actual = [
-    "SELECT " + list([...names, ...totals]),
+  const expected = query(results, nonzero(results));
+  const stored = (
+    selected: readonly string[],
+    having: readonly string[] = [],
+  ) => [
+    "SELECT " + list([...names, ...selected]),
     "FROM " + destination.name,
     "WHERE " + filter(range.name),
-    ...(merges ? ["GROUP BY " + list(names), ...nonzero(totals)] : []),
+    ...(merges ? ["GROUP BY " + list(names), ...having] : []),
   ];
+  const actual = stored(totals, nonzero(totals));
   const except = (
     comment: string,
     left: readonly string[],
@@ -780,10 +885,35 @@ export function render(
       "EXCEPT ALL",
       ...right,
     ]);
+  // Merge both sets. If the merged set is as large as each of them, all three
+  // are equal: it holds the values of both.
+  const sets = values.filter(isSet);
+  const same = [
+    ") AND NOT EXISTS (",
+    block("  ", [
+      `-- Groups in which ${list(sets.map((v) => quote(v.name)))} holds other values than ${source}`,
+      "SELECT " + groups,
+      "FROM (",
+      block("  ", [
+        ...query(sets.map((v) => expression(v) + " AS " + quote(v.name))),
+        "UNION ALL",
+        ...stored(sets.map((v) => call(v.fn + "MergeState", v.name))),
+      ]),
+      ")",
+      "GROUP BY " + groups,
+      "HAVING " +
+        sets
+          .map(
+            (v) =>
+              `${call(v.fn + "Merge", v.name)} != max(finalizeAggregation(${quote(v.name)}))`,
+          )
+          .join("\n  OR "),
+    ]),
+  ];
   return {
     sql: [
       `INSERT INTO ${destination.name} (${list([...names, ...values.map((v) => quote(v.name))])})`,
-      ...query([]),
+      ...query(values.map(expression)),
     ].join("\n"),
     verify: [
       "SELECT NOT EXISTS (",
@@ -793,11 +923,18 @@ export function render(
         actual,
       ),
       ") AND NOT EXISTS (",
+      ...(merges && !summing && values.every((v) => v.fn !== "count")
+        ? [
+            "  -- Duplicated rows that leave the merged result unchanged are not detected.",
+            "  -- Add count() to the view to detect every duplicated row.",
+          ]
+        : []),
       except(
         `Rows of ${destination.name} that ${source} does not explain`,
         actual,
         expected,
       ),
+      ...(sets.length ? same : []),
       ") AS ok",
     ].join("\n"),
   };
@@ -915,11 +1052,17 @@ export const scaffoldJob = Effect.fn("Backfill.create")(function* (
       );
       return trees._tag === "Some" && isDeepStrictEqual(...trees.value);
     });
+  const numeric = unsigned.test(columnType);
+  // The first release wrote only these jobs without a version.
+  const unversioned =
+    numeric && !strategy && concurrency === undefined && !unit;
   const single =
     shape.keys.length === 1 &&
     shape.values.length === 1 &&
     first?.fn === "count" &&
     !first.star &&
+    !first.state &&
+    (unversioned || target.engine !== "AggregatingMergeTree") &&
     (yield* plainAlias(first.name)) &&
     range.name === key &&
     target.columns.length === 2 &&
@@ -941,7 +1084,6 @@ export const scaffoldJob = Effect.fn("Backfill.create")(function* (
     target,
     yield* originalColumns(history, destination),
   );
-  const numeric = unsigned.test(columnType);
   // The checks above hold only once every change to these tables is applied.
   const last = effective(history).findLast(
     (s) =>
@@ -958,13 +1100,7 @@ export const scaffoldJob = Effect.fn("Backfill.create")(function* (
   let spec: Backfill | Spec;
   if (strategy !== "partition" && Number.isNaN(batchSize))
     return yield* fault(name, "Provide --batch-size for range batching.");
-  if (
-    single !== undefined &&
-    numeric &&
-    !strategy &&
-    concurrency === undefined &&
-    !unit
-  ) {
+  if (single !== undefined && unversioned) {
     if (
       ![from, to, batchSize].every(Number.isSafeInteger) ||
       from < 0 ||
