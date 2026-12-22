@@ -115,32 +115,36 @@ serverTests("Stored definitions of a backfill", (it) => {
       }),
   );
 
-  it.effect("does not verify a job whose view changed during the run", () =>
-    Effect.gen(function* () {
-      const { create, job, command, rows, fs, dir, exec } = yield* project;
-      yield* create(" --strategy range");
-      // Leave time to change the view between the insert and the last check.
-      const path = join(dir, "backfills/job/verify.sql");
-      yield* fs.writeFileString(
-        path,
-        (yield* fs.readFileString(path)).replace(
-          / AS ok\s*$/,
-          " AND sleep(1) = 0 AS ok",
-        ),
-      );
-      const changed = rows("SELECT toUInt32(count()) AS n FROM counts").pipe(
-        Effect.filterOrFail((r) => (r[0] as { n: number }).n > 0),
-        Effect.retry(Schedule.spaced("50 millis")),
-        Effect.andThen(command(query("sum(id)"))),
-      );
-      yield* Effect.all(
-        [job("run", /counts_mv changed while the job was running/), changed],
-        { concurrency: 2 },
-      );
-      expect((yield* exec(["backfill", "status", "job"])).state).toBe("paused");
-      yield* command(query("count()"));
-      expect((yield* job("resume")).state).toBe("verified");
-    }),
+  it.effect.each(formats)(
+    "does not verify a job %s whose view changed during the run",
+    ([, format]) =>
+      Effect.gen(function* () {
+        const { create, job, command, rows, fs, dir, exec } = yield* project;
+        yield* create(format);
+        // Leave time to change the view between the insert and the last check.
+        const path = join(dir, "backfills/job/verify.sql");
+        yield* fs.writeFileString(
+          path,
+          (yield* fs.readFileString(path)).replace(
+            / AS ok\s*$/,
+            " AND sleep(1) = 0 AS ok",
+          ),
+        );
+        const changed = rows("SELECT toUInt32(count()) AS n FROM counts").pipe(
+          Effect.filterOrFail((r) => (r[0] as { n: number }).n > 0),
+          Effect.retry(Schedule.spaced("50 millis")),
+          Effect.andThen(command(query("sum(id)"))),
+        );
+        yield* Effect.all(
+          [job("run", /counts_mv changed while the job was running/), changed],
+          { concurrency: 2 },
+        );
+        expect((yield* exec(["backfill", "status", "job"])).state).toBe(
+          "paused",
+        );
+        yield* command(query("count()"));
+        expect((yield* job("resume")).state).toBe("verified");
+      }),
   );
 
   it.effect("runs a job at its gate on a new database", () =>
