@@ -440,6 +440,38 @@ export const checkPlan = Effect.fn("Backfill.checkPlan")(function* (
     : job.revision;
 });
 
+// The migration that a job requires. A draft that cannot be read must not block
+// work that has nothing to do with it.
+export const jobRequires = Effect.fn("Backfill.requires")(function* (
+  root: string,
+  job: string,
+) {
+  const fs = yield* FileSystem.FileSystem;
+  return yield* fs
+    .readFileString(resolve(root, "..", "backfills", job, "backfill.json"))
+    .pipe(
+      Effect.flatMap(
+        Schema.decodeUnknownEffect(
+          Schema.fromJsonString(Schema.Struct({ requires: Schema.String })),
+        ),
+      ),
+      Effect.map((spec) => spec.requires),
+      Effect.orElseSucceed(() => undefined),
+    );
+});
+export const jobsRequiring = Effect.fn("Backfill.requiring")(function* (
+  root: string,
+  migration: string,
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const dir = resolve(root, "..", "backfills");
+  if (!(yield* fs.exists(dir))) return [];
+  const names = (yield* fs.readDirectory(dir)).sort();
+  return yield* Effect.filter(names, (name) =>
+    Effect.map(jobRequires(root, name), (requires) => requires === migration),
+  );
+});
+
 const count = (job: Job) =>
   Math.ceil((job.spec.to - job.spec.from) / job.spec.batchSize);
 const eventsFor = (events: readonly Event[], name: string) =>
