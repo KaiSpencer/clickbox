@@ -92,19 +92,22 @@ export function encoder(fields: Fields) {
     const type = definition(sql);
     return { name, sql, type, write: writer(type) };
   });
-  const header = Array.from(
-    binary.writeRows((s) => {
-      binary.writeUVarint(s, columns.length);
-      for (const c of columns) binary.writeString(s, c.name);
-      for (const c of columns) binary.writeString(s, c.sql);
-    })([null], 1024),
+  const header = Buffer.concat(
+    Array.from(
+      binary.writeRows((s) => {
+        binary.writeUVarint(s, columns.length);
+        for (const c of columns) binary.writeString(s, c.name);
+        for (const c of columns) binary.writeString(s, c.sql);
+      })([null], 1024),
+    ),
   );
-  return async (
+  // Returns the rows without the header, so several calls can share one body.
+  const encode = async (
     rows: readonly Record<string, Value>[],
     signal?: AbortSignal,
   ) => {
-    const chunks = header.slice();
-    const encode = binary.writeRows<number>((s, i) => {
+    const chunks: Buffer[] = [];
+    const write = binary.writeRows<number>((s, i) => {
       const row = rows[i];
       if (
         !Object.hasOwn(rows, i) ||
@@ -134,7 +137,7 @@ export function encoder(fields: Fields) {
         write(s, value);
       }
     });
-    for (const chunk of encode(rows.keys(), 64 * 1024)) {
+    for (const chunk of write(rows.keys(), 64 * 1024)) {
       chunks.push(chunk);
       if (signal && chunks.length % 16 === 0) {
         await setImmediate();
@@ -143,4 +146,6 @@ export function encoder(fields: Fields) {
     }
     return chunks;
   };
+  return { header, encode };
 }
+export type RowEncoder = ReturnType<typeof encoder>;

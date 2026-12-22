@@ -1,0 +1,493 @@
+import { Readable } from "node:stream";
+import { setTimeout as sleep } from "node:timers/promises";
+import { afterEach, expect, test, vi } from "vitest";
+import { ClickHouseError, type ClickHouseClient } from "@clickhouse/client";
+import { type BatchFailed, insert, type WriterOptions } from "./index.ts";
+import { decodeRows } from "./rows.ts";
+import type { Value } from "./sql.ts";
+
+type Row = Record<string, Value>;
+type Request = {
+  rows: Record<string, unknown>[];
+  settings: Record<string, unknown>;
+  signal: AbortSignal;
+  done: PromiseWithResolvers<void>;
+};
+
+// Records each request. With `hold`, a request finishes when the test says so.
+function fixture({ type = "UInt64", hold = false } = {}) {
+  const requests: Request[] = [];
+  const types = [type];
+  const query = vi.fn(async () => ({
+    json: async () => [{ name: "id", type: types.at(-1), default_type: "" }],
+  }));
+  const exec = vi.fn(
+    async (call: {
+      values: Readable;
+      abort_signal: AbortSignal;
+      clickhouse_settings: Record<string, unknown>;
+    }) => {
+      const done = Promise.withResolvers<void>();
+      const signal = call.abort_signal;
+      signal.addEventListener("abort", () => done.reject(signal.reason));
+      const rows = await Array.fromAsync(decodeRows(call.values));
+      requests.push({ rows, settings: call.clickhouse_settings, signal, done });
+      if (!hold) done.resolve();
+      await done.promise;
+      return { stream: Readable.from([]) };
+    },
+  );
+  const client = { query, exec } as unknown as ClickHouseClient;
+  const statement = insert("t", ["id"]);
+  const failures: BatchFailed<Row>[] = [];
+  const open = (options: Partial<WriterOptions<Row>> = {}) =>
+    statement.writer(client, {
+      maxWaitMs: 60_000,
+      onBatchFailed: (failure) => void failures.push(failure),
+      ...options,
+    });
+  const sent = (count: number) =>
+    vi.waitFor(() => expect(requests).toHaveLength(count));
+  return {
+    statement,
+    client,
+    query,
+    exec,
+    requests,
+    types,
+    failures,
+    open,
+    sent,
+  };
+}
+const row = (id: number) => ({ id: BigInt(id) });
+const ids = (request: { rows: readonly Record<string, unknown>[] }) =>
+  request.rows.map((r) => Number(r.id));
+const pending = Symbol("pending");
+const state = (work: Promise<unknown>) =>
+  Promise.race([work.then(() => "done"), sleep(20, pending)]);
+
+afterEach(() => vi.restoreAllMocks());
+
+test("sends one tagged batch when it reaches the row limit", async () => {
+  const { open, requests, query } = fixture();
+  const writer = open({ maxRows: 3 });
+  await Promise.all([writer.write(row(1)), writer.write([row(2), row(3)])]);
+  expect(requests.map(ids)).toEqual([[1, 2, 3]]);
+  expect(requests[0]!.settings).toMatchObject({
+    async_insert: 0,
+    wait_end_of_query: 1,
+    insert_deduplication_token: expect.stringMatching(/^[0-9a-f-]{36}$/),
+  });
+  await writer.write([row(4), row(5), row(6)]);
+  expect(query).toHaveBeenCalledTimes(1);
+  expect(requests[1]!.settings.insert_deduplication_token).not.toBe(
+    requests[0]!.settings.insert_deduplication_token,
+  );
+  await writer.close();
+});
+
+test("never splits one call, and starts a new batch when it does not fit", async () => {
+  const { open, requests } = fixture();
+  const writer = open({ maxRows: 3, maxConcurrentFlushes: 1 });
+  await writer.add([row(1), row(2)]);
+  await writer.add([row(3), row(4)]);
+  await writer.add(Array.from({ length: 5 }, (_, i) => row(10 + i)));
+  await writer.close();
+  expect(requests.map(ids)).toEqual([
+    [1, 2],
+    [3, 4],
+    [10, 11, 12, 13, 14],
+  ]);
+});
+
+test("sends by encoded size and by age", async () => {
+  const { open, requests, sent } = fixture();
+  const bySize = open({ maxBytes: 16 });
+  await bySize.add([row(1), row(2)]);
+  await sent(1);
+  const byAge = open({ maxWaitMs: 5 });
+  await byAge.add(row(3));
+  await sent(2);
+  expect(requests.map(ids)).toEqual([[1, 2], [3]]);
+  await Promise.all([bySize.close(), byAge.close()]);
+  expect(requests).toHaveLength(2);
+});
+
+test("a bad row rejects only its own call", async () => {
+  const { open, requests, failures } = fixture();
+  const writer = open();
+  await writer.add(row(1));
+  await expect(writer.add([row(2), { id: -1n }])).rejects.toMatchObject({
+    _tag: "InvalidParameter",
+    message: "Expected UInt64 for rows[1].id",
+  });
+  await writer.add(row(3));
+  await writer.add([]);
+  await writer.write([]);
+  await writer.close();
+  expect(requests.map(ids)).toEqual([[1, 3]]);
+  expect(failures).toEqual([]);
+});
+
+test("reports a failed batch once to everyone, never resends it and carries on", async () => {
+  const { open, requests, failures, sent } = fixture({ hold: true });
+  const writer = open({ maxRows: 2 });
+  await writer.add(row(1));
+  const write = writer.write(row(2));
+  await sent(1);
+  const flush = writer.flush();
+  requests[0]!.done.reject(new ClickHouseError({ message: "no", code: "1" }));
+  const failure = await write.catch((error) => error);
+  expect(failure).toMatchObject({
+    _tag: "BatchFailed",
+    outcome: "uncertain",
+    rows: [row(1), row(2)],
+    token: requests[0]!.settings.insert_deduplication_token,
+    cause: { _tag: "DatabaseRejected" },
+  });
+  await expect(flush).rejects.toMatchObject({
+    _tag: "FlushFailed",
+    failures: [failure],
+  });
+  expect(failures).toEqual([failure]);
+
+  const next = writer.write([row(3), row(4)]);
+  await sent(2);
+  requests[1]!.done.resolve();
+  await next;
+  await writer.close();
+  expect(requests.map(ids)).toEqual([
+    [1, 2],
+    [3, 4],
+  ]);
+});
+
+test.for([
+  [
+    "throws",
+    () => {
+      throw Error("callback bug");
+    },
+  ],
+  [
+    "rejects",
+    async () => {
+      throw Error("callback bug");
+    },
+  ],
+] as const)(
+  "keeps reporting and writing when onBatchFailed %s",
+  async ([, onBatchFailed]) => {
+    const warn = vi.spyOn(process, "emitWarning").mockReturnValue();
+    const { open, exec, requests } = fixture();
+    const writer = open({ onBatchFailed });
+    for (const wait of ["flush", "close"] as const) {
+      exec.mockRejectedValueOnce(Error("lost acknowledgement"));
+      const write = writer.write(row(1));
+      const waited = writer[wait]();
+      await expect(write).rejects.toMatchObject({ _tag: "BatchFailed" });
+      await expect(waited).rejects.toMatchObject({
+        failures: [{ outcome: "uncertain", rows: [row(1)] }],
+      });
+      if (wait === "flush") {
+        await writer.add(row(2));
+        await writer.flush();
+      }
+    }
+    expect(requests.map(ids)).toEqual([[2]]);
+    expect(warn).toHaveBeenCalledTimes(2);
+    expect(warn.mock.calls[0]).toEqual([
+      expect.stringContaining("batch of 1 rows"),
+      expect.objectContaining({
+        detail: expect.stringContaining("callback bug"),
+      }),
+    ]);
+  },
+);
+
+test("reports the rows as accepted after the caller changes them", async () => {
+  const type =
+    "Tuple(a Array(Nullable(String)), b Map(UInt64, Decimal(9, 2)), c DateTime64(3), d UUID, e Float64, f Bool, g LowCardinality(String), h Int8, i Date32, j DateTime)";
+  const { open, exec, failures } = fixture({ type });
+  const writer = open();
+  const value = {
+    a: ["🪿", null, ""],
+    b: [
+      [1n, "-1.25"],
+      [1n, "2.50"],
+    ],
+    c: "1969-12-31T23:59:59.123Z",
+    d: "00112233-4455-6677-8899-aabbccddeeff",
+    e: -0.5,
+    f: true,
+    g: "x",
+    h: -128,
+    i: "1901-02-03",
+    j: "2026-12-22T00:00:00Z",
+  };
+  const accepted = structuredClone(value);
+  const mutable = { id: value as unknown as Value };
+  await writer.add(mutable);
+  value.a[0] = "changed";
+  mutable.id = null;
+  exec.mockRejectedValueOnce(Error("lost acknowledgement"));
+  await expect(writer.flush()).rejects.toMatchObject({ _tag: "FlushFailed" });
+  expect(failures[0]!.rows).toEqual([{ id: accepted }]);
+  await writer.close();
+});
+
+test("holds back callers once the buffer is full, in order", async () => {
+  const { open, requests, sent } = fixture({ hold: true });
+  // Room for four encoded UInt64 rows.
+  const writer = open({ maxBufferedBytes: 32, maxConcurrentFlushes: 1 });
+  let accepted = 0;
+  const producer = (async () => {
+    for (let i = 0; i < 12; i++) {
+      await writer.add(row(i));
+      accepted++;
+    }
+  })();
+  await sent(1);
+  await sleep(20);
+  expect(accepted).toBe(4);
+  requests[0]!.done.resolve();
+  await sent(2);
+  await sleep(20);
+  expect(accepted).toBe(8);
+  requests[1]!.done.resolve();
+  await producer;
+  const close = writer.close();
+  await sent(3);
+  requests[2]!.done.resolve();
+  await close;
+  expect(requests.flatMap(ids)).toEqual(
+    Array.from({ length: 12 }, (_, i) => i),
+  );
+});
+
+test("an aborted call leaves the queue and lets a smaller one in", async () => {
+  const { open, requests, sent } = fixture({ hold: true });
+  const writer = open({ maxBufferedBytes: 32 });
+  await writer.add([row(1), row(2), row(3)]);
+  const controller = new AbortController();
+  const large = writer.add([row(4), row(5)], controller.signal);
+  const small = writer.add(row(6));
+  expect(await state(small)).toBe(pending);
+  controller.abort();
+  await expect(large).rejects.toMatchObject({ name: "AbortError" });
+  await small;
+  const close = writer.close();
+  await sent(2);
+  for (const { done } of requests) done.resolve();
+  await close;
+  expect(requests.map(ids)).toEqual([[1, 2, 3], [6]]);
+});
+
+test("onBatchFailed can add rows while the buffer is full", async () => {
+  const { statement, client, exec, requests } = fixture();
+  exec.mockRejectedValueOnce(Error("lost acknowledgement"));
+  const writer = statement.writer(client, {
+    maxRows: 1,
+    maxBufferedBytes: 8,
+    onBatchFailed: () => writer.add(row(2)),
+  });
+  await expect(writer.write(row(1))).rejects.toMatchObject({
+    _tag: "BatchFailed",
+  });
+  await writer.close();
+  expect(requests.map(ids)).toEqual([[2]]);
+});
+
+test("limits how many batches are sent at once", async () => {
+  const { open, requests, sent } = fixture({ hold: true });
+  const writer = open({ maxRows: 1 });
+  for (let i = 0; i < 4; i++) await writer.add(row(i));
+  await sent(2);
+  await sleep(20);
+  expect(requests).toHaveLength(2);
+  requests[1]!.done.resolve();
+  await sent(3);
+  requests[0]!.done.resolve();
+  requests[2]!.done.resolve();
+  await sent(4);
+  requests[3]!.done.resolve();
+  await writer.close();
+});
+
+test("flush and close include calls that nobody awaited yet", async () => {
+  const { open, requests } = fixture();
+  const writer = open();
+  const first = writer.add(row(1));
+  await writer.flush();
+  expect(requests.map(ids)).toEqual([[1]]);
+  const second = writer.add(row(2));
+  await writer.close();
+  expect(requests.map(ids)).toEqual([[1], [2]]);
+  await Promise.all([first, second]);
+  await expect(writer.add(row(3))).rejects.toMatchObject({
+    _tag: "WriterClosed",
+  });
+  await writer.close();
+});
+
+test("close waits for a running batch, queued calls and onBatchFailed", async () => {
+  const saved = Promise.withResolvers<void>();
+  const { open, requests, sent } = fixture({ hold: true });
+  const writer = open({
+    maxRows: 1,
+    maxBufferedBytes: 8,
+    onBatchFailed: () => saved.promise,
+  });
+  await writer.add(row(1));
+  const queued = writer.write(row(2));
+  await sent(1);
+  const close = writer.close();
+  expect(await state(close)).toBe(pending);
+  requests[0]!.done.resolve();
+  await sent(2);
+  requests[1]!.done.reject(Error("lost acknowledgement"));
+  await expect(queued).rejects.toMatchObject({ _tag: "BatchFailed" });
+  const settled = close.catch((error) => error);
+  expect(await state(settled)).toBe(pending);
+  saved.resolve();
+  expect(await settled).toMatchObject({ failures: [{ rows: [row(2)] }] });
+});
+
+test("aborting close cancels running batches and gives back unsent rows", async () => {
+  const { statement, client, requests, sent } = fixture({ hold: true });
+  const failures: BatchFailed<Row>[] = [];
+  const writer = statement.writer(client, {
+    maxWaitMs: 60_000,
+    maxRows: 2,
+    maxBufferedBytes: 40,
+    maxConcurrentFlushes: 1,
+    // A callback that never finishes must not outlast the deadline.
+    onBatchFailed: (failure) => {
+      failures.push(failure);
+      return new Promise<void>(() => {});
+    },
+  });
+  await writer.add([row(1), row(2)]);
+  await writer.add([row(3), row(4)]);
+  const unsent = writer.write(row(5));
+  const queued = writer.add([row(6), row(7)]);
+  await sent(1);
+  const controller = new AbortController();
+  const close = writer.close(controller.signal);
+  expect(await state(close)).toBe(pending);
+  controller.abort(Error("deadline"));
+  await expect(queued).rejects.toThrow("deadline");
+  await expect(unsent).rejects.toMatchObject({ outcome: "not-sent" });
+  const error = await close.catch((e) => e);
+  expect(error._tag).toBe("FlushFailed");
+  expect(requests[0]!.signal.aborted).toBe(true);
+  expect(requests).toHaveLength(1);
+  expect(failures).toHaveLength(3);
+  expect(error.failures).toEqual(expect.arrayContaining(failures));
+  expect(
+    failures
+      .map((f) => [f.outcome, ids(f), typeof f.token])
+      .sort(
+        (a, b) => Number((a[1] as number[])[0]) - Number((b[1] as number[])[0]),
+      ),
+  ).toEqual([
+    ["uncertain", [1, 2], "string"],
+    ["not-sent", [3, 4], "undefined"],
+    ["not-sent", [5], "undefined"],
+  ]);
+});
+
+test("aborting write or flush stops the wait, not the batch", async () => {
+  const { open, requests, failures, sent } = fixture({ hold: true });
+  const writer = open({ maxRows: 1 });
+  const controller = new AbortController();
+  const write = writer.write(row(1), controller.signal);
+  await sent(1);
+  const flush = writer.flush(controller.signal);
+  controller.abort();
+  await expect(write).rejects.toMatchObject({ name: "AbortError" });
+  await expect(flush).rejects.toMatchObject({ name: "AbortError" });
+  expect(requests[0]!.signal.aborted).toBe(false);
+  requests[0]!.done.resolve();
+  await writer.close();
+  expect(failures).toEqual([]);
+});
+
+test("disposal closes the writer without repeating a reported failure", async () => {
+  const { open, exec, requests } = fixture();
+  {
+    await using writer = open();
+    await writer.add(row(1));
+  }
+  expect(requests.map(ids)).toEqual([[1]]);
+  exec.mockRejectedValueOnce(Error("lost acknowledgement"));
+  {
+    await using writer = open();
+    await writer.add(row(2));
+    await expect(writer.close()).rejects.toMatchObject({ _tag: "FlushFailed" });
+  }
+  exec.mockRejectedValueOnce(Error("lost acknowledgement"));
+  await expect(
+    (async () => {
+      await using writer = open();
+      await writer.add(row(3));
+    })(),
+  ).rejects.toMatchObject({ _tag: "FlushFailed" });
+});
+
+test("starts a new batch when the table was described again", async () => {
+  const { statement, client, open, requests, types } = fixture();
+  const writer = open();
+  await writer.add(row(1));
+  types.push("String");
+  statement.invalidate(client);
+  await writer.add({ id: "new" });
+  await writer.close();
+  expect(requests.map((r) => r.rows)).toEqual([[{ id: 1n }], [{ id: "new" }]]);
+});
+
+test("a failed table lookup rejects the call and leaves the writer usable", async () => {
+  const { open, query, requests } = fixture();
+  const writer = open();
+  query.mockRejectedValueOnce(Error("disconnect"));
+  await expect(writer.add(row(1))).rejects.toMatchObject({
+    _tag: "TransportError",
+  });
+  await writer.add(row(2));
+  await writer.close();
+  expect(requests.map(ids)).toEqual([[2]]);
+});
+
+test("buffers single rows at their encoded size", async () => {
+  const { open } = fixture();
+  const writer = open({ maxRows: 1_000_000 });
+  const before = process.memoryUsage().arrayBuffers;
+  for (let i = 0; i < 5_000; i++) await writer.add(row(i));
+  // At one 64 KiB buffer per call this would hold over 300 MB.
+  expect(process.memoryUsage().arrayBuffers - before).toBeLessThan(100e6);
+  await writer.close();
+});
+
+test("rejects unusable options and calls that can never fit", async () => {
+  const { statement, client, open, exec } = fixture();
+  expect(() =>
+    statement.writer(client, {} as unknown as WriterOptions<Row>),
+  ).toThrow("Expected an onBatchFailed function");
+  for (const options of [
+    { maxRows: 0 },
+    { maxRows: 1_000_001 },
+    { maxBytes: 1.5 },
+    { maxWaitMs: Infinity },
+    { maxBufferedBytes: NaN },
+    { maxConcurrentFlushes: -1 },
+  ])
+    expect(() => open(options)).toThrow(Object.keys(options)[0]);
+  const writer = open({ maxBufferedBytes: 8 });
+  await expect(writer.add([row(1), row(2)])).rejects.toMatchObject({
+    _tag: "InvalidParameter",
+    message: expect.stringContaining("insert()"),
+  });
+  await writer.close();
+  expect(exec).not.toHaveBeenCalled();
+});
