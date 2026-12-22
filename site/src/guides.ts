@@ -44,6 +44,13 @@ export const guides = [
       "Find broken ClickHouse queries offline, against a live database or in CI.",
   },
   {
+    id: "ci",
+    title: "Pull request report",
+    icon: "list-checks",
+    description:
+      "See what a branch does to your ClickHouse schema and queries before you merge it, without a database.",
+  },
+  {
     id: "editor",
     title: "Editor support",
     icon: "code",
