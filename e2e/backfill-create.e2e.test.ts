@@ -584,6 +584,80 @@ serverTests("Generated backfills", (it) => {
     }),
   );
 
+  // Both sides then have the same number of values and the same estimate.
+  it.effect("finds swapped values in small and in sampled sets", () =>
+    Effect.gen(function* () {
+      const { exec, file, command, rows } = yield* fixture;
+      const cases = [
+        ["plain", "uniq", "UInt64", "user"],
+        ["nulls", "uniq", "Nullable(UInt64)", "toNullable(user)"],
+        ["precise", "uniqExact", "UInt64", "user"],
+      ] as const;
+      yield* file(
+        "schema/visits.sql",
+        [
+          "CREATE TABLE visits (id UInt32, user UInt64, guest Nullable(UInt64)) ENGINE = MergeTree ORDER BY id;",
+          ...cases.map(
+            ([name, fn, type]) =>
+              `CREATE TABLE ${name} (id UInt32, u AggregateFunction(${fn}, ${type})) ENGINE = AggregatingMergeTree ORDER BY id;
+               CREATE MATERIALIZED VIEW ${name}_mv TO ${name} AS SELECT id, ${fn}State(${name === "nulls" ? "guest" : "user"}) AS u FROM visits GROUP BY id;`,
+          ),
+        ].join("\n"),
+      );
+      yield* exec(["migrate", "generate", "visits"]);
+      yield* exec(["migrate", "apply"]);
+      const checks = new Map<string, string>();
+      for (const [name] of cases) {
+        const { verify } = yield* exec(
+          `backfill create ${name} --view ${name}_mv --from 1 --to 9 --batch-size 8`.split(
+            " ",
+          ),
+        );
+        checks.set(
+          name,
+          verify
+            .replaceAll("{from:UInt64}", "1")
+            .replaceAll("{to:UInt64}", "9"),
+        );
+      }
+      // 200,000 values are sampled at a lower rate than 100,000.
+      for (const count of [2, 100_000, 200_000]) {
+        yield* command("TRUNCATE TABLE visits");
+        for (const [name] of cases) yield* command(`TRUNCATE TABLE ${name}`);
+        yield* command(
+          `INSERT INTO visits SELECT 1, number, number FROM numbers(${count})`,
+        );
+        // Find a value that the sample holds, and one outside the set that it
+        // would hold. Only these change the state.
+        const [pick] = (yield* rows(
+          `WITH (SELECT length(hex(uniqState(number))) FROM numbers(${count})) AS full
+           SELECT
+             (SELECT toUInt32(min(v)) FROM (SELECT v FROM (SELECT arrayJoin(range(least(${count}, 40))) AS v, number FROM numbers(${count})) GROUP BY v HAVING length(hex(uniqStateIf(number, number != v))) < full)) AS old,
+             (SELECT toUInt32(min(v)) FROM (SELECT v FROM (SELECT ${count} + arrayJoin(range(40)) AS v, number FROM numbers(${count + 40})) GROUP BY v HAVING length(hex(uniqStateIf(number, number < ${count} OR number = v))) > full)) AS new`,
+        )) as { old: number; new: number }[];
+        const swapped = `SELECT 1 AS id, if(number = ${pick!.old}, ${pick!.new}, number)::UInt64 AS user FROM numbers(${count})`;
+        for (const [name, fn, , column] of cases) {
+          const label = `${name} ${count}`;
+          const ok = rows(checks.get(name)!);
+          const state = Effect.map(
+            rows(
+              `SELECT toString(${fn}Merge(u)) AS n, toString(length(hex(${fn}MergeState(u)))) AS size FROM ${name}`,
+            ),
+            ([row]) => row,
+          );
+          expect(yield* ok, label).toEqual([{ ok: 1 }]);
+          const right = yield* state;
+          yield* command(`TRUNCATE TABLE ${name}`);
+          yield* command(
+            `INSERT INTO ${name} SELECT id, ${fn}State(${column}) FROM (${swapped}) GROUP BY id`,
+          );
+          expect(yield* state, label).toEqual(right);
+          expect(yield* ok, label).toEqual([{ ok: 0 }]);
+        }
+      }
+    }),
+  );
+
   it.effect("fills a single count in an AggregatingMergeTree", () =>
     Effect.gen(function* () {
       const { exec, file, command, rows } = yield* fixture;

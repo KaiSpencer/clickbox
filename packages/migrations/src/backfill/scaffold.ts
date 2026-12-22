@@ -825,11 +825,12 @@ export function render(
       "EXCEPT ALL",
       ...right,
     ]);
-  // Two sets of the same size are equal if adding one to the other does not
-  // make it larger. A large uniq state holds only every 2nd, 4th, ... value and
-  // multiplies its size, so states of different sets can give one result. The
-  // length of a state shows how many values it holds. With the same length and
-  // result, the states are equal. Their bytes can have another order.
+  // Merge both sets. If the merged set is as large as each of them, all three
+  // are equal: it holds the values of both. A large uniq state holds only every
+  // 2nd, 4th, ... value and multiplies its size, so different sizes can give one
+  // result. The length of a state shows how many values it holds. The same
+  // length and result mean the same sample rate, so merging dropped nothing. The
+  // bytes themselves can have another order.
   const sets = values.filter(isSet);
   const approximate = sets.some((v) => v.fn === "uniq");
   const size = (state: string) => `length(hex(${state}))`;
