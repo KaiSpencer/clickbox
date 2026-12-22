@@ -63,7 +63,7 @@ Schema writes: preview first, then --confirm <token> [--allow-destructive]
 
 clickbox schema diff | push | accept | restore
 clickbox schema pull --external --table <name>
-clickbox backfill create <job> --view <name> --from START --to END [--strategy range|partition] [--batch-size N] [--unit hour|day|month] [--concurrency N]
+clickbox backfill create <job> --view <name> --from START --to END [--range-column COLUMN] [--strategy range|partition] [--batch-size N] [--unit hour|day|month] [--concurrency N]
 clickbox backfill plan | status | run | pause | resume | resolve | reverify <job> [--ingestion-paused] [--batches N] [--concurrency N] [--batch INDEX]
 
 Live commands require CLICKBOX_URL. Only run one writer per target.`;
@@ -173,6 +173,7 @@ const execute = Effect.fn("CLI.execute")(function* (
           from: { type: "string" },
           to: { type: "string" },
           "batch-size": { type: "string" },
+          "range-column": { type: "string" },
           "ingestion-paused": { type: "boolean" },
           batch: { type: "string" },
           strategy: { type: "string" },
@@ -233,6 +234,7 @@ const execute = Effect.fn("CLI.execute")(function* (
       "from",
       "to",
       "batch-size",
+      "range-column",
       "strategy",
       "unit",
       "concurrency",
@@ -300,6 +302,7 @@ const execute = Effect.fn("CLI.execute")(function* (
       values.strategy,
       values.concurrency === undefined ? undefined : Number(values.concurrency),
       values.unit,
+      values["range-column"],
     );
     return {
       data,
