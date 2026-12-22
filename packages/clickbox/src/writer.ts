@@ -279,7 +279,7 @@ export function writer(
     };
     // A failed batch keeps its space until the callback is done with its rows.
     // Otherwise failures could pile up without limit during an outage.
-    if (failure) void own(report, failure).finally(release);
+    if (failure) void own(() => report(failure).finally(release));
     else release();
     pump();
     notify();

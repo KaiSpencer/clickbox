@@ -7,6 +7,7 @@ import { runInNewContext } from "node:vm";
 import { afterEach, expect, test, vi } from "vitest";
 import { ClickHouseError, type ClickHouseClient } from "@clickhouse/client";
 import { type BatchFailed, insert, type WriterOptions } from "./index.ts";
+import { encoder } from "./encode.ts";
 import { decodeRows } from "./rows.ts";
 import type { Value } from "./sql.ts";
 
@@ -616,19 +617,16 @@ test("calls waiting for space hold only their encoded rows", async () => {
   expect(requests).toHaveLength(1);
 });
 
-test("a burst of calls does not hold a buffer for each one", async () => {
-  const { open } = fixture();
-  const writer = open({ maxRows: 1_000_000 });
-  await writer.add(row(0));
-  collect();
-  const before = process.memoryUsage().arrayBuffers;
-  const adds = Array.from({ length: 5_000 }, (_, i) => writer.add(row(i)));
-  // Nothing has been awaited yet. At 64 KiB per call this would hold 328 MB,
-  // which no collection could free.
-  collect();
-  expect(process.memoryUsage().arrayBuffers - before).toBeLessThan(150e6);
-  await Promise.all(adds);
-  await writer.close();
+test("encoding a small row does not keep the driver's large buffer", async () => {
+  const { encode } = encoder({ id: "UInt64" });
+  const chunks = await Promise.all(
+    Array.from({ length: 100 }, (_, i) => encode([row(i)])),
+  );
+  // Node packs small copies into shared buffers.
+  expect(new Set(chunks.flat().map((c) => c.buffer)).size).toBeLessThan(5);
+  const large = { id: "x".repeat(50_000) };
+  const kept = await encoder({ id: "String" }).encode([large, large]);
+  expect(kept.map((c) => c.length)).toEqual([50_003, 50_003]);
 });
 
 test("batches run in the context that created the writer", async () => {
@@ -668,6 +666,29 @@ test("batches run in the context that created the writer", async () => {
   );
   expect(seen.filter((entry) => !entry.endsWith(" owner"))).toEqual([]);
   expect(seen).toHaveLength(9);
+});
+
+test("a stuck callback does not keep the caller that aborted close", async () => {
+  const { open } = fixture();
+  const stuck = Promise.withResolvers<void>();
+  const writer = open({ onBatchFailed: () => stuck.promise });
+  await writer.add(row(1));
+  const storage = new AsyncLocalStorage<object>();
+  let context: WeakRef<object> | undefined;
+  await (async () => {
+    const store = {};
+    context = new WeakRef(store);
+    await storage.run(store, () =>
+      writer.close(AbortSignal.abort()).catch(() => {}),
+    );
+  })();
+  // The engine may still hold the latest context, so replace it.
+  await storage.run({}, () => sleep(1));
+  await vi.waitFor(() => {
+    collect();
+    expect(context!.deref()).toBeUndefined();
+  });
+  stuck.resolve();
 });
 
 test("a finished flush keeps nothing from its caller", async () => {
