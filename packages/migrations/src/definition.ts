@@ -206,10 +206,12 @@ export const sameType = Effect.fn("Definition.sameType")(function* (
 // ORDER BY (id) comes back as ORDER BY id. Remove only pairs that cannot group
 // part of a larger expression, make a tuple or belong to a function call.
 const opens = new Set(
-  "BY KEY TTL DEFAULT MATERIALIZED ALIAS EPHEMERAL CHECK ASSUME".split(" "),
+  "BY KEY TTL DEFAULT MATERIALIZED ALIAS EPHEMERAL CHECK ASSUME WITH SELECT DISTINCT PREWHERE WHERE HAVING QUALIFY ON JOIN LIMIT OFFSET".split(
+    " ",
+  ),
 );
 const closes = new Set(
-  "TYPE GRANULARITY CODEC STATISTICS ORDER PRIMARY PARTITION SAMPLE TTL SETTINGS COMMENT TO DELETE RECOMPRESS GROUP WHERE SET DESC ASC".split(
+  "TYPE GRANULARITY CODEC STATISTICS ORDER PRIMARY PARTITION SAMPLE TTL SETTINGS COMMENT TO DELETE RECOMPRESS GROUP WHERE SET DESC ASC AS FROM PREWHERE HAVING QUALIFY WINDOW LIMIT OFFSET UNION INTERSECT EXCEPT GLOBAL ANY ALL ASOF SEMI ANTI INNER LEFT RIGHT FULL CROSS PASTE JOIN ARRAY".split(
     " ",
   ),
 );
@@ -231,7 +233,12 @@ function withoutParentheses(tokens: readonly EditorToken[]) {
       upper(tokens[at - 2]) === "INDEX";
     const stops =
       !next || [")", ",", ";"].includes(next.text) || closes.has(upper(next));
-    if (starts && stops) redundant.add(at).add(i);
+    // One name or literal is never a group: -(a) and x > (1).
+    const single =
+      i === at + 2 &&
+      /^[\w`"']/.test(tokens[at + 1]!.text) &&
+      (starts || /^[-+*/%=<>!|:]+$/.test(previous?.text ?? ""));
+    if (single || (starts && stops)) redundant.add(at).add(i);
   }
   return tokens.filter((_, i) => !redundant.has(i));
 }
@@ -249,9 +256,7 @@ export const sameDefinition = Effect.fn("Definition.same")(function* (
       ? [...tokens.slice(0, settings.start), ...tokens.slice(settings.end)]
       : tokens;
     return {
-      rest: words(
-        upper(tokens[1]) === "TABLE" ? withoutParentheses(rest) : rest,
-      ),
+      rest: words(withoutParentheses(rest)),
       settings: new Map(settings?.entries.map((e) => [e.name, e.value])),
     };
   });
@@ -310,7 +315,9 @@ export const viewParts = Effect.fn("Definition.viewParts")(function* (
     destination: tokens[5]!.text,
     columns,
     // Everything except the column list.
-    rest: words([...tokens.slice(0, 6), ...tokens.slice(end)]),
+    rest: words(
+      withoutParentheses([...tokens.slice(0, 6), ...tokens.slice(end)]),
+    ),
     select: bytes.toString(
       "utf8",
       select.begin,
