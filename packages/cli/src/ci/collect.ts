@@ -6,7 +6,12 @@ import { AnalysisEngine } from "@clickbox/core";
 import { editorTokens } from "@clickbox/core/lexer";
 import { parseSql } from "@clickbox/core/parser";
 import { adaptLocal } from "@clickbox/migrations/adapt";
-import { checkJob, checkPlan, readJob } from "@clickbox/migrations/backfill";
+import {
+  checkJob,
+  checkPlan,
+  jobRequires,
+  readJob,
+} from "@clickbox/migrations/backfill";
 import type { Snapshot } from "@clickbox/migrations/local";
 import { classify } from "@clickbox/migrations/model";
 import { review } from "@clickbox/migrations/review";
@@ -246,15 +251,15 @@ const insertParts = Effect.fn("CI.insertParts")(function* (sql: string) {
 });
 
 // Checks the SQL of a job on empty tables, without running its INSERT.
-// Returns what the embedded engine could not tell.
 const describeJob = Effect.fn("CI.describeJob")(function* (
   { destination, definition }: Job,
   // A job that has run is only verified again.
   ran: boolean,
+  // Collects what the embedded engine could not tell, also when this fails.
+  unknown: string[],
 ) {
   const { sql, verify } = definition;
   const db = yield* AnalysisEngine;
-  const unknown: string[] = [];
   const invalid = (message: string) => Effect.fail(new Error(message));
   const describe = Effect.fn("CI.describe")(function* (
     file: string,
@@ -262,12 +267,20 @@ const describeJob = Effect.fn("CI.describeJob")(function* (
   ) {
     // DESCRIBE evaluates constants, so this SQL gets the same guard as any
     // query. A job may use what it refuses, such as url() or file().
+    const parsed = yield* Effect.result(parseSql(query));
+    if (parsed._tag === "Failure") {
+      const { failure } = parsed;
+      // Without a position, the SQL is valid but has no syntax tree to guard.
+      if (
+        failure._tag === "SqlSyntaxError" &&
+        (failure.start || failure.length)
+      )
+        return yield* invalid(file + " is not valid: " + failure.message);
+      unknown.push(file);
+      return undefined;
+    }
     const allowed = yield* Effect.result(
-      parseSql(query).pipe(
-        Effect.flatMap((tree) =>
-          Effect.try(() => inspectRead(tree, {}, db.disabledFunctions)),
-        ),
-      ),
+      Effect.try(() => inspectRead(parsed.success, {}, db.disabledFunctions)),
     );
     if (allowed._tag === "Failure") {
       unknown.push(file);
@@ -353,7 +366,6 @@ const describeJob = Effect.fn("CI.describeJob")(function* (
     return yield* invalid(
       "verify.sql returns ok as " + ok.type + ". Return true or 1.",
     );
-  return unknown;
 });
 
 // Whether a job copies every older row into the tables that a view uses, and
@@ -1072,16 +1084,21 @@ export const collect = Effect.fn("CI.collect")(function* (
           ),
         );
       // Deploying verifies a finished job again when its tables changed.
-      const unknown = yield* describeJob(
-        job,
-        ran || wait !== firstWait(name),
-      ).pipe(Effect.provideContext(yield* engineFor(state.root)));
-      if (unknown.length)
-        report.unchecked.push({
-          part: "Backfill job " + name,
-          reason: "The embedded engine cannot check " + unknown.join(" or "),
-          failed: false,
-        });
+      const unknown: string[] = [];
+      yield* describeJob(job, ran || wait !== firstWait(name), unknown).pipe(
+        Effect.provideContext(yield* engineFor(state.root)),
+        Effect.ensuring(
+          Effect.sync(() => {
+            if (unknown.length)
+              report.unchecked.push({
+                part: "Backfill job " + name,
+                reason:
+                  "The embedded engine cannot check " + unknown.join(" or "),
+                failed: false,
+              });
+          }),
+        ),
+      );
       return job;
     });
     const results = new Map<
@@ -1144,6 +1161,35 @@ export const collect = Effect.fn("CI.collect")(function* (
             ? result.failure.message
             : String(result.failure),
         ],
+      });
+    }
+    // Databases that ran the base branch are past these. A new one stops at a
+    // migration whose job requires a later one.
+    const passed = new Set<string>();
+    for (const step of steps) {
+      const name = step.requires;
+      if (!name || pending.includes(step) || passed.has(name)) continue;
+      passed.add(name);
+      const requires = yield* jobRequires(reviewed, name);
+      if (
+        !requires ||
+        (requires < migration(step) &&
+          steps.some((s) => migration(s) === requires))
+      )
+        continue;
+      const before = yield* Effect.forEach(bases, (b) => jobRequires(b, name));
+      if (before.includes(requires)) continue;
+      report.problems.push({
+        kind: "migration",
+        subject: migration(step),
+        message:
+          "waited for the backfill job " +
+          name +
+          ", which now requires " +
+          requires +
+          ". A new database could never run this migration. Set requires in backfills/" +
+          name +
+          "/backfill.json back to an earlier one.",
       });
     }
     // Also known when the base commit has a migration that cannot be read.

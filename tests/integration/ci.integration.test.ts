@@ -1348,6 +1348,14 @@ CREATE TABLE times (at DateTime('UTC'), n UInt64) ENGINE = MergeTree ORDER BY at
       const good = yield* report(0);
       expect(good.unchecked).toEqual([]);
       expect(kinds(good.reviews)).toContainEqual(["deploy", view]);
+      // A syntax error is no reason to skip a check.
+      const verify = `backfills/${name}/verify.sql`;
+      const valid = yield* fs.readFileString(join(project, verify));
+      yield* commit({ [verify]: valid.replace(/[\s;]*$/, " FROM") });
+      const broken = yield* report(0);
+      expect(broken.unchecked).toEqual([]);
+      expect(kinds(broken.reviews)).toContainEqual(["backfill", view]);
+      yield* commit({ [verify]: valid });
       // Each of its files is really checked.
       const directory = `backfills/${name}/`;
       for (const file of ["backfill.sql", "verify.sql"]) {
@@ -1361,6 +1369,70 @@ CREATE TABLE times (at DateTime('UTC'), n UInt64) ENGINE = MergeTree ORDER BY at
       }
       yield* fs.remove(join(project, directory), { recursive: true });
     }
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.live("also lists what it skipped of a job that cannot run", () =>
+  Effect.gen(function* () {
+    const { commit, report } = yield* repository({
+      [first]: events + "\n" + totals,
+    });
+    const files = job("history", "events", "20260101000000_initial");
+    const sql = "backfills/history/backfill.sql";
+    yield* commit({
+      ...files,
+      [sql]: files[sql]!.replace("count()", "length(file('a.txt'))"),
+      "backfills/history/verify.sql":
+        "SELECT {from:UInt64} < {to:UInt64} AS passed",
+      "migrations/20260102000000_second/requires.json":
+        '{"backfill":"history"}',
+      [second]: "ALTER TABLE events ADD COLUMN a String;",
+    });
+    const { problems, unchecked } = yield* report(1);
+    expect(problems).toMatchObject([
+      { details: ["verify.sql does not return a column named ok."] },
+    ]);
+    expect(unchecked).toMatchObject([
+      { reason: "The embedded engine cannot check backfill.sql" },
+    ]);
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.live("refuses a finished job that now requires a later migration", () =>
+  Effect.gen(function* () {
+    const spec = "backfills/history/backfill.json";
+    const requiring = (migration: string) => ({
+      [spec]: job("history", "events", migration)[spec]!,
+    });
+    const files = {
+      [first]: events + "\n" + totals,
+      ...job("history", "events", "20260101000000_initial"),
+      "migrations/20260102000000_second/requires.json":
+        '{"backfill":"history"}',
+      [second]: "ALTER TABLE events ADD COLUMN a String;",
+    };
+    const third = "20260103000000_third";
+    const added = {
+      [`migrations/${third}/migration.sql`]:
+        "ALTER TABLE events ADD COLUMN b String;",
+    };
+    const { commit, report } = yield* repository(files);
+    yield* commit(added);
+    expect((yield* report(0)).problems).toEqual([]);
+    for (const later of [third, "20260104000000_missing"]) {
+      yield* commit(requiring(later));
+      expect((yield* report(1)).problems).toMatchObject([
+        {
+          kind: "migration",
+          subject: "20260102000000_second",
+          message: expect.stringContaining("now requires " + later),
+        },
+      ]);
+    }
+    // A mistake that is already on the base branch does not fail this one.
+    const existing = yield* repository({ ...files, ...requiring(third) });
+    yield* existing.commit(added);
+    expect((yield* existing.report(0)).problems).toEqual([]);
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
