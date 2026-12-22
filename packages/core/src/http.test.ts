@@ -2,7 +2,7 @@ import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
-import { expect, test } from "vitest";
+import { expect, test, vi } from "vitest";
 import { connect, patient } from "./http.ts";
 import { connectionHint, Database } from "./index.ts";
 
@@ -33,6 +33,33 @@ test("names a rejected URL parameter without repeating any value", () => {
     );
   expect(connectionHint(new Error("socket hang up"))).toBeUndefined();
   expect(connectionHint("secret")).toBeUndefined();
+});
+
+test("only a quiet client ignores log_level", () => {
+  const lines: string[] = [];
+  const spies = (["debug", "info", "warn", "error"] as const).map((method) =>
+    vi
+      .spyOn(console, method)
+      .mockImplementation((text: string) => void lines.push(text)),
+  );
+  const open = (url: string, quiet: boolean) => {
+    lines.length = 0;
+    void connect("http://127.0.0.1:8123/db" + url, quiet).close();
+    return lines.join("\n");
+  };
+  try {
+    expect(open("?log_level=TRACE", true)).toBe("");
+    expect(open("?log_level=INFO&request_timeout=5000", true)).toBe("");
+    expect(open("?log_level=INFO", false)).toContain(
+      "Log level is set to INFO",
+    );
+  } finally {
+    for (const spy of spies) spy.mockRestore();
+  }
+  // Other parameters are still checked, and sent to the driver.
+  expect(hint("http://127.0.0.1/?log_level=INFO&request_timout=1")).toBe(
+    "Unknown CLICKBOX_URL parameters: request_timout.",
+  );
 });
 
 test("keeps driver defaults unless a statement may run for a long time", () => {
