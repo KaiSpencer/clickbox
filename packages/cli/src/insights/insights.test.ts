@@ -190,6 +190,7 @@ test("fits the limits to what an account may set", () => {
       row("max_execution_time", { min: "1", max: "5" }),
       row("max_memory_usage", { min: "2000000000" }),
       row("timeout_overflow_mode"),
+      row("read_overflow_mode", { max: "break" }),
       row("something_else"),
     ]),
   ).toEqual({
@@ -197,5 +198,8 @@ test("fits the limits to what an account may set", () => {
     max_execution_time: "5",
     max_memory_usage: "2000000000",
     timeout_overflow_mode: "throw",
+  });
+  expect(fit([row("readonly", { max: "0" }), row("max_threads")])).toEqual({
+    max_threads: 2,
   });
 });

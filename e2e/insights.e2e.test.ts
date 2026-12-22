@@ -231,14 +231,27 @@ serverTests("clickbox insights", (it) => {
               "The log has no queries",
             );
           }
-        // Tighter limits than ours are kept, not dropped with the rest.
-        yield* Effect.promise(() =>
-          p.admin.command({
-            query: `ALTER USER ${other.name} SETTINGS readonly=2, max_threads=1 MAX 1, max_execution_time=9 MAX 9, max_memory_usage=0 MAX 2000000000`,
-          }),
-        );
-        const tight = p.start(["--json"], other.url);
-        expect(JSON.parse(tight.stdout)).toMatchObject({ limited: true });
+        // One refused setting does not cost the others, and the output tells
+        // which limits really applied.
+        const own = "max_execution_time=9, max_memory_usage=500000000";
+        for (const [settings, limited] of [
+          [`readonly=1, ${own}`, false],
+          [`readonly=1, ${own}, max_threads=1`, true],
+          ["readonly=0, max_threads=8 MIN 8", false],
+          ["readonly=0 MAX 0", true],
+          [
+            "readonly=2, max_threads=1 MAX 1, max_execution_time=9 MAX 9, max_memory_usage=0 MAX 2000000000",
+            true,
+          ],
+        ] as const) {
+          yield* Effect.promise(() =>
+            p.admin.command({
+              query: `ALTER USER ${other.name} SETTINGS ${settings}`,
+            }),
+          );
+          const { stdout } = p.start(["--json"], other.url);
+          expect(JSON.parse(stdout).limited, settings + stdout).toBe(limited);
+        }
         yield* p.flush;
         const log = yield* Effect.promise(async () => {
           const result = await p.admin.query({

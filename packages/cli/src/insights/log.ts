@@ -29,7 +29,7 @@ export type Server = {
 };
 export type Log = {
   server: Server;
-  /** Whether the limits on time and memory applied. */
+  /** Whether these limits or tighter ones applied, ours or the account's. */
   limited: boolean;
   usage: Usage[];
 };
@@ -54,11 +54,12 @@ export const columns = [
 
 const seconds = 20;
 const memory = 1_000_000_000;
+const threads = 2;
 const wanted = {
   readonly: "1",
   max_execution_time: seconds,
   max_memory_usage: String(memory),
-  max_threads: 2,
+  max_threads: threads,
   // An account's own profile could otherwise return part of the log.
   timeout_overflow_mode: "throw",
   read_overflow_mode: "throw",
@@ -86,8 +87,11 @@ export function fit(constraints: Constraint[]) {
   for (const { name, min, max, readonly } of constraints) {
     const value = (wanted as Settings)[name];
     if (value === undefined || readonly !== "0") continue;
-    if (!name.startsWith("max_")) settings[name] = value;
-    else if (max !== null && Number(max) < Number(value)) settings[name] = max;
+    if (!name.startsWith("max_")) {
+      // One that the account restricts must not cost us the others.
+      if (min === null && max === null) settings[name] = value;
+    } else if (max !== null && Number(max) < Number(value))
+      settings[name] = max;
     else if (min !== null && Number(min) > Number(value)) settings[name] = min;
     else settings[name] = value;
   }
@@ -200,6 +204,7 @@ const statement = (period: number) => `SELECT
     OR (${isSet("max_rows_to_group_by")} AND ${setting("group_by_overflow_mode")} != 'throw')
     ? '1' : '0' AS mayStopEarly,
   ${isWithin("max_execution_time", seconds)} AND ${isWithin("max_memory_usage", memory)}
+    AND ${isWithin("max_threads", threads)}
     ? '1' : '0' AS limited,
   (SELECT arrayStringConcat(groupArray(line), '\n') FROM (
   SELECT arrayStringConcat([
