@@ -59,6 +59,8 @@ async function prepare(
       clickhouse_settings: { readonly: "2" },
     })
     .catch((e) => driverError(e, signal));
+  // The driver stops watching the signal once the headers arrive.
+  signal.addEventListener("abort", () => result.close(), { once: true });
   const fields = await result
     .json<{ name: string; type: string; default_type: string }>()
     .catch((e) => {

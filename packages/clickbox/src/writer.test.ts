@@ -463,6 +463,22 @@ test("aborting close cancels running batches and gives back unsent rows", async 
   ]);
 });
 
+test("aborting close stops waiting for a stuck callback", async () => {
+  const { open, exec } = fixture();
+  exec.mockRejectedValueOnce(Error("outage"));
+  const onBatchFailed = vi.fn(() => new Promise<void>(() => {}));
+  const writer = open({ maxRows: 1, onBatchFailed });
+  await writer.add(row(1));
+  await vi.waitFor(() => expect(onBatchFailed).toHaveBeenCalled());
+  const controller = new AbortController();
+  const close = writer.close(controller.signal);
+  expect(await state(close)).toBe(pending);
+  controller.abort();
+  await expect(close).rejects.toMatchObject({
+    failures: [{ outcome: "uncertain", rows: [row(1)] }],
+  });
+});
+
 test("closing with an aborted signal sends nothing", async () => {
   const { open, exec, failures } = fixture();
   const writer = open();
@@ -598,6 +614,116 @@ test("a finished flush keeps nothing from its caller", async () => {
     expect(contexts.filter((c) => c.deref()).length).toBeLessThanOrEqual(1);
   });
   await writer.close();
+});
+
+test("an abandoned flush keeps no failures while a callback is stuck", async () => {
+  const { statement, client, exec } = fixture();
+  exec.mockRejectedValue(Error("outage"));
+  const stuck = Promise.withResolvers<void>();
+  const failures: WeakRef<object>[] = [];
+  const writer = statement.writer(client, {
+    maxRows: 1,
+    maxBufferedBytes: 16,
+    onBatchFailed: (failure) => {
+      failures.push(new WeakRef(failure));
+      return failures.length === 1 ? stuck.promise : undefined;
+    },
+  });
+  const storage = new AsyncLocalStorage<object>();
+  const contexts: WeakRef<object>[] = [];
+  await writer.add(row(0));
+  for (let i = 1; i <= 20; i++) {
+    const context = {};
+    contexts.push(new WeakRef(context));
+    await storage.run(context, async () => {
+      const controller = new AbortController();
+      await writer.add(row(i));
+      const flush = writer.flush(controller.signal);
+      await vi.waitFor(() => expect(failures).toHaveLength(i + 1));
+      controller.abort();
+      await flush.catch(() => {});
+    });
+  }
+  await vi.waitFor(() => {
+    collect();
+    // The stuck batch and whatever the engine still holds from the last turn.
+    expect(failures.filter((f) => f.deref()).length).toBeLessThanOrEqual(2);
+    expect(contexts.filter((c) => c.deref()).length).toBeLessThanOrEqual(1);
+  });
+  stuck.resolve();
+  await writer.close().catch(() => {});
+});
+
+test("calls made while the writer runs outside code are not lost", async () => {
+  const { open, exec, requests } = fixture();
+  const first = open();
+  await first.add(row(0));
+  await first.flush();
+  let close: Promise<void> | undefined;
+  await first.add({
+    get id() {
+      close ??= first.close();
+      return 1n;
+    },
+  });
+  await close;
+  expect(requests.map(ids)).toEqual([[0], [1]]);
+
+  const second = open();
+  await second.add(row(2));
+  let late: Promise<void> | undefined;
+  const send = exec.getMockImplementation()!;
+  exec.mockImplementationOnce((call) => {
+    late = second.add(row(3));
+    late.catch(() => {});
+    return send(call);
+  });
+  await second.close();
+  await expect(late).rejects.toMatchObject({ _tag: "WriterClosed" });
+  expect(requests.map(ids)).toEqual([[0], [1], [2]]);
+});
+
+test("an aborted signal stops only the wait for flush", async () => {
+  const { open, requests, sent } = fixture();
+  const writer = open();
+  await writer.add(row(1));
+  await expect(writer.flush(AbortSignal.abort())).rejects.toMatchObject({
+    name: "AbortError",
+  });
+  await sent(1);
+  expect(requests.map(ids)).toEqual([[1]]);
+  await writer.close();
+});
+
+test("a flush sends calls that start together as one batch", async () => {
+  const { open, requests } = fixture();
+  const writer = open();
+  const calls = [1, 2, 3].map((id) => writer.add(row(id)));
+  await writer.flush();
+  await Promise.all(calls);
+  expect(requests.map(ids)).toEqual([[1, 2, 3]]);
+  await writer.close();
+});
+
+test("aborting close ends a table lookup whose body never arrives", async () => {
+  const { open, query, exec } = fixture();
+  const body = Promise.withResolvers<never>();
+  const closeResult = vi.fn(() => body.reject(Error("closed")));
+  query.mockResolvedValueOnce({
+    json: () => body.promise,
+    close: closeResult,
+  } as never);
+  const writer = open();
+  const add = writer.add(row(1));
+  const rejected = expect(add).rejects.toThrow("deadline");
+  await sleep(5);
+  const controller = new AbortController();
+  const close = writer.close(controller.signal);
+  controller.abort(Error("deadline"));
+  await rejected;
+  await close;
+  expect(closeResult).toHaveBeenCalledTimes(1);
+  expect(exec).not.toHaveBeenCalled();
 });
 
 test("rejects unusable options and calls that can never fit", async () => {

@@ -70,10 +70,16 @@ type Batch = {
   readonly controller: AbortController;
   rows: number;
   bytes: number;
-  // Neither promise ever rejects, so an unobserved failure stays contained.
+  // Never rejects, so an unobserved failure stays contained.
   readonly settled: PromiseWithResolvers<BatchFailed<Row> | undefined>;
-  readonly reported: PromiseWithResolvers<void>;
+  done: boolean;
+  failure?: BatchFailed<Row>;
+  // Done, and onBatchFailed has finished with it too.
+  released: boolean;
 };
+
+// A call whose rows are not in a batch yet.
+type Entry = { done: boolean; flush: boolean; batch?: Batch };
 
 type Call = { encoder: RowEncoder; body: Buffer; rows: number };
 type Waiting = Call & PromiseWithResolvers<Batch> & { signal?: AbortSignal };
@@ -146,7 +152,10 @@ export function writer(
   // call waits, so space always comes from a batch that is on its way.
   const waiting: Waiting[] = [];
   // Calls that have started but whose rows are not in a batch yet.
-  const entering = new Set<Promise<Batch | undefined>>();
+  const entering = new Set<Entry>();
+  // How many of them a flush is waiting to send.
+  let owed = 0;
+  const changed = new Set<() => void>();
   // Batches that have not finished, including their onBatchFailed call.
   const live = new Set<Batch>();
   // Aborted when close() gives up.
@@ -200,18 +209,22 @@ export function writer(
   }
 
   function finish(batch: Batch, failure?: BatchFailed<Row>) {
+    batch.done = true;
+    batch.failure = failure;
     batch.settled.resolve(failure);
     const release = () => {
       buffered -= batch.bytes;
       live.delete(batch);
-      batch.reported.resolve();
+      batch.released = true;
       admit();
+      notify();
     };
     // A failed batch keeps its space until the callback is done with its rows.
     // Otherwise failures could pile up without limit during an outage.
     if (failure) void report(failure).finally(release);
     else release();
     pump();
+    notify();
   }
 
   async function report(failure: BatchFailed<Row>) {
@@ -247,7 +260,8 @@ export function writer(
         rows: 0,
         bytes: 0,
         settled: Promise.withResolvers(),
-        reported: Promise.withResolvers(),
+        done: false,
+        released: false,
       };
       live.add(open);
       timer = setTimeout(seal, maxWaitMs);
@@ -316,14 +330,47 @@ export function writer(
       ? (input as readonly Row[])
       : [input as Row];
     if (!rows.length) return;
-    const accepted = accept(rows, signal);
-    const entry = accepted.catch(() => undefined);
+    // Registered before encoding, which can run getters that call the writer.
+    const entry: Entry = { done: false, flush: false };
     entering.add(entry);
     try {
-      return await accepted;
+      return (entry.batch = await accept(rows, signal));
     } finally {
+      entry.done = true;
       entering.delete(entry);
+      // Send once the last call that a flush covers has found its batch.
+      if (entry.flush && --owed === 0) seal();
+      notify();
     }
+  }
+
+  // Waits for writer state to change. An abort removes the listener, so a
+  // caller that gives up leaves nothing behind on a batch that is stuck.
+  function when(ready: () => boolean, signal?: AbortSignal) {
+    const { promise, resolve, reject } = Promise.withResolvers<void>();
+    const stop = () => {
+      changed.delete(check);
+      signal?.removeEventListener("abort", abort);
+    };
+    const check = () => {
+      if (!ready()) return;
+      stop();
+      resolve();
+    };
+    const abort = () => {
+      stop();
+      reject(signal!.reason);
+    };
+    if (signal?.aborted) abort();
+    else {
+      signal?.addEventListener("abort", abort, { once: true });
+      changed.add(check);
+      check();
+    }
+    return promise;
+  }
+  function notify() {
+    for (const check of changed) check();
   }
 
   // The batches and unfinished calls that a flush has to wait for.
@@ -331,22 +378,29 @@ export function writer(
     batches: new Set(live),
     calls: [...entering],
   });
+  type Work = ReturnType<typeof outstanding>;
 
-  // Never rejects and takes no signal, so that a caller who stops waiting
-  // leaves the flush itself running.
-  async function settle({ batches, calls }: ReturnType<typeof outstanding>) {
+  function send({ calls }: Work) {
+    for (const call of calls)
+      if (!call.flush) {
+        call.flush = true;
+        owed++;
+      }
     seal();
-    for (const batch of await Promise.all(calls)) if (batch) batches.add(batch);
-    if (open && batches.has(open)) seal();
-    const failures = await Promise.all(
-      Array.from(batches, (batch) => batch.settled.promise),
-    );
+  }
+
+  async function finished({ batches, calls }: Work, signal?: AbortSignal) {
+    await when(() => calls.every((call) => call.done), signal);
+    for (const { batch } of calls) if (batch) batches.add(batch);
+    const all = [...batches];
+    await when(() => all.every((batch) => batch.done), signal);
     // Once close() gives up, a slow callback must not hold it any longer.
-    await until(
-      Promise.all(Array.from(batches, (batch) => batch.reported.promise)),
-      lifetime.signal,
-    ).catch(() => {});
-    return failures.filter((failure) => failure !== undefined);
+    await when(
+      () => lifetime.signal.aborted || all.every((batch) => batch.released),
+      signal,
+    );
+    const failures = all.flatMap((batch) => batch.failure ?? []);
+    if (failures.length) throw new FlushFailed(failures);
   }
 
   function giveUp(reason: unknown) {
@@ -364,16 +418,14 @@ export function writer(
         undefined,
         reason,
       ).then((failure) => finish(batch, failure));
-  }
-
-  async function finished(failures: Promise<BatchFailed<Row>[]>) {
-    const failed = await failures;
-    if (failed.length) throw new FlushFailed(failed);
+    // close() may be waiting for a callback alone, with no batch left to finish.
+    notify();
   }
 
   async function flush(signal?: AbortSignal) {
-    signal?.throwIfAborted();
-    await finished(until(settle(outstanding()), signal));
+    const work = outstanding();
+    send(work);
+    await finished(work, signal);
   }
 
   async function close(signal?: AbortSignal) {
@@ -381,12 +433,15 @@ export function writer(
     if (closing) {
       if (signal?.aborted) abort();
     } else {
-      const work = outstanding();
-      // Give up before anything else is sent.
-      if (signal?.aborted) abort();
-      closing = finished(settle(work));
+      // Refuse new rows before running anything that could call the writer.
+      const closed = Promise.withResolvers<void>();
+      closing = closed.promise;
       // Every caller may have stopped listening. Keep the rejection handled.
       closing.catch(() => {});
+      const work = outstanding();
+      if (signal?.aborted) abort();
+      else send(work);
+      finished(work).then(closed.resolve, closed.reject);
     }
     signal?.addEventListener("abort", abort, { once: true });
     try {
