@@ -165,6 +165,15 @@ it.effect.each([
     table("", "`d` DateTime DEFAULT now() + toIntervalDay(1)"),
     true,
   ],
+  ...["array", "tuple", "negate", "AggregateFunction"].map(
+    (name) =>
+      [
+        "another grouping in a column named " + name,
+        table("", "`" + name + "` UInt32 DEFAULT (id + 1) * 2"),
+        table("", "`" + name + "` UInt32 DEFAULT id + (1 * 2)"),
+        false,
+      ] as const,
+  ),
   [
     "a negated number and a negative number",
     table("", "`n` UInt64 DEFAULT cityHash64(-(1))"),

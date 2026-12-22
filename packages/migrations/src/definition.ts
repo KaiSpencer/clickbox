@@ -227,9 +227,19 @@ function shape(value: unknown): unknown {
     ?.children;
   const args = Array.isArray(list) ? list.map(shape) : [];
   // The parser folds an array or tuple of literals into one literal.
-  if (node.name === "array" || node.name === "tuple") return [node.name, args];
+  // Check the type too, because a column can also be called array.
+  if (
+    node.type === "Function" &&
+    (node.name === "array" || node.name === "tuple")
+  )
+    return [node.name, args];
   // The version of an aggregate state, which the tokens compare.
-  if (node.name === "AggregateFunction" && args[0] === "number") args.shift();
+  if (
+    node.type === "DataType" &&
+    node.name === "AggregateFunction" &&
+    args[0] === "number"
+  )
+    args.shift();
   return [
     node.type,
     args,
