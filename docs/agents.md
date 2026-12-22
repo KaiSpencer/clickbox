@@ -24,15 +24,17 @@ Give the agent its own database account that can plan but cannot apply. Run this
 CREATE USER clickbox_planner IDENTIFIED BY 'choose-a-password';
 GRANT SHOW TABLES, SHOW COLUMNS ON my_database.* TO clickbox_planner;
 GRANT SELECT ON clickbox.migrations TO clickbox_planner;
+GRANT SELECT(name) ON system.merge_tree_settings TO clickbox_planner;
 ```
 
-The last grant covers the [journal](migrations.md#project-layout), and works before the first `apply` creates it. Some projects need a different or extra grant.
+The third line covers the [journal](migrations.md#project-layout), and works before the first `apply` creates it. The last line lets `migrate plan` check that the server knows your table settings. Some projects need a different or extra grant.
 
 | Project | Grant `SELECT` on |
 | --- | --- |
 | Has [backfills](backfills.md) | `clickbox.backfills` as well. Without it, `migrate plan` fails when a migration waits for a backfill. |
-| Sets `journal` in its [configuration](configuration.md#project-configuration) | That table instead, and the same name ending in `_backfills` if it has backfills |
-| Has no `migrations/.clickbox.json` | `my_database._clickbox_migrations` instead |
+| Sets `journal` in its [configuration](configuration.md#project-configuration) | That table instead of `clickbox.migrations`, and the same name ending in `_backfills` if it has backfills |
+| Uses the older numbered files and has never had a `migrations/.clickbox.json` | `my_database._clickbox_migrations` instead of `clickbox.migrations` |
+| Creates a materialized view with a `DEFINER` | `system.users`, limited to the name column: `GRANT SELECT(name) ON system.users` |
 
 | Command | With this account |
 | --- | --- |
@@ -42,7 +44,7 @@ The last grant covers the [journal](migrations.md#project-layout), and works bef
 | `migrate apply` | Refused by ClickHouse |
 | Reading or inserting rows in your tables | Refused by ClickHouse |
 
-The account can read table definitions, including column defaults and comments. It can also read the journal, which lists migration names and times for every project that shares it. Some plans need more access and say so. For example, a materialized view with a `DEFINER` needs `SELECT` on `system.users`.
+The account can read table definitions, including column defaults and comments. It can also read the journal, which lists migration names and times for every project that shares it.
 
 Check that the account cannot read the query log, which can hold values from other people's queries. This should fail with `ACCESS_DENIED`.
 
@@ -72,7 +74,7 @@ npx clickbox migrate apply
 
 If the job runs in CI, protect it so the agent cannot start it or change it without your approval.
 
-Approval prompts in your agent's own settings are a useful extra. They match the text of a command, so a script that runs the same command can get past them.
+Approval prompts in your agent's own settings are a useful extra. Many match the text of a command, so a script that runs the same command can get past them.
 
 ## Keep output small and private
 
