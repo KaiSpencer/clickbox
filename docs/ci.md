@@ -86,7 +86,7 @@ Slower queries and different results only inform. To fail the run, use the [benc
 
 ### Replace the benchmark workflow
 
-`clickbox ci init` removes the workflow that `clickbox bench init --github` wrote, unless you edited it. Then it tells you which step to remove. The report takes over the benchmark comment, and `clickbox bench` stops updating it.
+`clickbox ci init` removes the workflow that `clickbox bench init --github` wrote. If you edited that workflow, it stays, and the command tells you which step to remove. The report takes over the benchmark comment, and `clickbox bench` stops updating it.
 
 To keep benchmarks in a workflow of their own, pass `--skip bench` to `clickbox ci`. Each command then has its own comment.
 
