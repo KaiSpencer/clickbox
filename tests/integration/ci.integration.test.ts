@@ -1448,6 +1448,23 @@ it.live("refuses a finished job that now requires a later migration", () =>
         },
       ]);
     }
+    // Nor can it require anything once it is gone.
+    const removed = yield* repository(files);
+    yield* removed.fs.remove(join(removed.project, "backfills"), {
+      recursive: true,
+    });
+    yield* removed.commit({});
+    expect((yield* removed.report(1)).problems).toMatchObject([
+      {
+        kind: "migration",
+        subject: "20260102000000_second",
+        message: expect.stringContaining("removes or breaks"),
+      },
+    ]);
+    const { [spec]: _, ...without } = files as Record<string, string>;
+    const missing = yield* repository(without);
+    yield* missing.commit(added);
+    expect((yield* missing.report(0)).problems).toEqual([]);
     // A mistake that is already on the base branch does not fail this one.
     const existing = yield* repository({ ...files, ...requiring(third) });
     yield* existing.commit(added);

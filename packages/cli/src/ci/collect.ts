@@ -1314,13 +1314,29 @@ export const collect = Effect.fn("CI.collect")(function* (
       });
     }
     // Databases that ran the base branch are past these. A new one stops at a
-    // migration whose job requires a later one.
+    // migration whose job is missing or requires a later one.
     const passed = new Set<string>();
     for (const step of steps) {
       const name = step.requires;
       if (!name || pending.includes(step) || passed.has(name)) continue;
       passed.add(name);
-      const requires = yield* jobRequires(reviewed, name);
+      const mine = yield* Effect.result(readJob(reviewed, name));
+      if (mine._tag === "Failure") {
+        const theirs = yield* Effect.result(readJob(jobBases[0]!, name));
+        if (theirs._tag === "Success")
+          report.problems.push({
+            kind: "migration",
+            subject: migration(step),
+            message:
+              "waited for the backfill job " +
+              name +
+              ", which this branch removes or breaks. A new database could never run this migration. Restore backfills/" +
+              name +
+              " from the base branch.",
+          });
+        continue;
+      }
+      const { requires } = mine.success.spec;
       if (
         !requires ||
         (requires < migration(step) &&
