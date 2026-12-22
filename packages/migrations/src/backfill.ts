@@ -35,7 +35,7 @@ import {
   planDefinition,
   type Planned,
 } from "./backfill/planner.ts";
-import { reduceBatches } from "./backfill/progress.ts";
+import { reduceBatches, unfinished } from "./backfill/progress.ts";
 import { executeBatches, type Options } from "./backfill/executor.ts";
 import { predicate, type Spec } from "./backfill/ranges.ts";
 export {
@@ -403,6 +403,17 @@ export const jobsRequiring = Effect.fn("Backfill.requiring")(function* (
   const names = (yield* fs.readDirectory(dir)).sort();
   return yield* Effect.filter(names, (name) =>
     Effect.map(jobRequires(root, name), (requires) => requires === migration),
+  );
+});
+
+// Started jobs whose files still exist. A job without files cannot resume.
+export const unfinishedJobs = Effect.fn("Backfill.unfinished")(function* (
+  root: string,
+  id: string,
+) {
+  const fs = yield* FileSystem.FileSystem;
+  return yield* Effect.filter(unfinished(yield* jobJournal(id).read), (name) =>
+    fs.exists(resolve(root, "..", "backfills", name, "backfill.json")),
   );
 });
 
