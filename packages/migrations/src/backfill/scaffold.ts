@@ -56,9 +56,11 @@ const storage = Schema.is(
 // Reads of each column. The same rows must always give the same value, or a
 // correct job fails its check.
 const aggregates = ["count", "sum", "min", "max"] as const;
-type Aggregate = (typeof aggregates)[number];
+const states = [...aggregates, "avg", "uniq", "uniqExact"] as const;
+const supported = [...aggregates, ...states.map((fn) => fn + "State")];
+type Aggregate = (typeof states)[number];
 type Key = { name: string; column: string };
-type Value = { name: string; fn: Aggregate; column?: string };
+type Value = { name: string; fn: Aggregate; state: boolean; column?: string };
 export type ViewShape = { keys: Key[]; values: Value[] };
 
 // An unquoted NULL or TRUE is a value, and an unquoted FROM can start a clause.
@@ -96,6 +98,11 @@ export function sumType(type: string): string | undefined {
   return undefined;
 }
 
+// How two results of a function combine into one.
+const mergeOf = (fn: Aggregate) => (fn === "count" ? "sum" : fn);
+// Equal sets of values can have different bytes, depending on their order.
+const isSet = ({ fn }: Value) => fn === "uniq" || fn === "uniqExact";
+
 // Read the query of a view that selects plain keys and supported aggregates
 // from one table.
 export const readView = Effect.fn("Backfill.readView")(function* (
@@ -132,19 +139,24 @@ export const readView = Effect.fn("Backfill.readView")(function* (
     if (!isCall(item))
       return yield* refuse("Select only columns and aggregates.");
     const { alias } = item;
-    const fn = aggregates.find((a) => a === item.name.toLowerCase());
+    // ClickHouse reads SUM as sum, but the names of states are exact.
+    const stored = states.find((fn) => fn + "State" === item.name);
+    const fn = stored ?? aggregates.find((a) => a === item.name.toLowerCase());
     if (!fn)
       return yield* refuse(
-        `${alias ?? "A column"} uses ${item.name}. Supported are ${aggregates.join(", ")}.`,
+        `${alias ?? "A column"} uses ${item.name}. Supported are ${supported.join(", ")}.`,
       );
+    const state = stored !== undefined;
     if (alias === undefined)
       return yield* refuse(`Name the result of ${item.name} with AS.`);
     const args = item.arguments.children ?? [];
     const [arg] = args;
     if (fn === "count") {
       if (args.length && !(args.length === 1 && isAsterisk(arg)))
-        return yield* refuse(`${alias} must use count() without a column.`);
-      values.push({ name: alias, fn });
+        return yield* refuse(
+          `${alias} must use ${item.name}() without a column.`,
+        );
+      values.push({ name: alias, fn, state });
       written.push(
         item.name + "(" + (args.length ? "*" : "") + ") AS " + quote(alias),
       );
@@ -152,9 +164,9 @@ export const readView = Effect.fn("Backfill.readView")(function* (
     }
     if (args.length !== 1 || !isIdentifier(arg) || !types.has(arg.name))
       return yield* refuse(
-        `${alias} must use ${fn} of one column of ${source.name}.`,
+        `${alias} must use ${item.name} of one column of ${source.name}.`,
       );
-    values.push({ name: alias, fn, column: arg.name });
+    values.push({ name: alias, fn, state, column: arg.name });
     written.push(item.name + "(" + quote(arg.name) + ") AS " + quote(alias));
   }
   const groups = query.group_by.children.map((g) => g.name);
@@ -173,6 +185,13 @@ export const readView = Effect.fn("Backfill.readView")(function* (
   )
     return yield* refuse(
       "Select every GROUP BY column once, and at least one aggregate.",
+    );
+  const clash = values.find((v) =>
+    keys.some((k) => k.column === v.name && k.name !== v.name),
+  );
+  if (clash)
+    return yield* refuse(
+      `${clash.name} is also a key of ${source.name}, so the alias is ambiguous.`,
     );
   // Compare the whole tree, so that no other clause goes unnoticed.
   const expected = yield* parseSql(
@@ -215,30 +234,58 @@ export const checkDestination = Effect.fn("Backfill.checkDestination")(
           `The key ${name} has type ${to.get(name)} in ${destination.name}, but ${type} in ${source.name}.`,
         );
     }
-    for (const { name, fn, column } of values) {
+    const aggregating = destination.engine === "AggregatingMergeTree";
+    for (const { name, fn, state, column } of values) {
       const type = column === undefined ? "" : from.get(column)!;
       // The order of the rows decides a float sum, and max of 0.0 and -0.0.
       if (/Float|Dynamic|Variant|JSON|AggregateFunction/.test(type))
         return yield* refuse(
           `${name} uses ${fn} of ${column}, which has type ${type}. The same rows can give different results.`,
         );
-      const result =
-        fn === "count" ? "UInt64" : fn === "sum" ? sumType(type) : bare(type);
-      if (!result)
+      if ((fn === "sum" || fn === "avg") && !sumType(type))
         return yield* refuse(
-          `${name} uses sum of ${column}, which has type ${type}. Only integers and decimals are supported.`,
+          `${name} uses ${fn} of ${column}, which has type ${type}. Only integers and decimals are supported.`,
         );
-      // SummingMergeTree adds up plain numbers only.
-      const stored = to.get(name)!;
-      if ((fn === "min" || fn === "max" ? bare(stored) : stored) !== result)
+      if (state && !aggregating)
         return yield* refuse(
-          `${name} must have type ${result} in ${destination.name}, not ${stored}. ClickHouse can change a value that does not fit without an error.`,
+          `${name} is an aggregate state, and ${destination.name} uses ${destination.engine}. Only AggregatingMergeTree is supported for states.`,
+        );
+      const result = state
+        ? `AggregateFunction(${fn}${type && ", " + bare(type)})`
+        : fn === "count"
+          ? "UInt64"
+          : fn === "sum"
+            ? sumType(type)!
+            : bare(type);
+      const merge = mergeOf(fn);
+      const expected =
+        state || !aggregating
+          ? result
+          : `SimpleAggregateFunction(${merge}, ${result})`;
+      const stored = to.get(name)!;
+      // The first argument can be the version of the state.
+      const plainType = state
+        ? stored.replace(/^(AggregateFunction\()\d+, /, "$1")
+        : fn !== "min" && fn !== "max"
+          ? stored // SummingMergeTree adds up plain numbers only.
+          : aggregating
+            ? stored.replace(
+                /^(SimpleAggregateFunction\(\w+, )(.*)\)$/s,
+                (_, head: string, inner: string) => head + bare(inner) + ")",
+              )
+            : bare(stored);
+      if (plainType !== expected)
+        return yield* refuse(
+          `${name} must have type ${expected} in ${destination.name}, not ${stored}. ` +
+            (aggregating
+              ? "AggregatingMergeTree keeps only one value of a column with another type."
+              : "ClickHouse can change a value that does not fit without an error."),
         );
     }
     if (["MergeTree", "Memory"].includes(destination.engine)) return;
-    if (destination.engine !== "SummingMergeTree")
+    if (!aggregating && destination.engine !== "SummingMergeTree")
       return yield* refuse(
-        `${destination.name} uses ${destination.engine}. Supported are MergeTree, SummingMergeTree and Memory.`,
+        `${destination.name} uses ${destination.engine}. Supported are MergeTree, SummingMergeTree, AggregatingMergeTree and Memory.`,
       );
     const table = yield* parseSql(destination.sql).pipe(
       Effect.mapError(() => refuse(`Cannot read ${destination.name}.`)),
@@ -257,7 +304,7 @@ export const checkDestination = Effect.fn("Backfill.checkDestination")(
     for (const { name } of keys)
       if (!sorted.has(name))
         return yield* refuse(
-          `${destination.name} uses SummingMergeTree, which adds up rows with the same ORDER BY. Add the key ${name} to ORDER BY.`,
+          `${destination.name} uses ${destination.engine}, which merges rows with the same ORDER BY. Add the key ${name} to ORDER BY.`,
         );
     const fixed = new Set([
       ...identifiers(sorting),
@@ -265,23 +312,24 @@ export const checkDestination = Effect.fn("Backfill.checkDestination")(
     ]);
     const listed = identifiers(engine.arguments);
     for (const { name, fn } of values) {
-      if (fn === "min" || fn === "max")
+      if (!aggregating && (fn === "min" || fn === "max"))
         return yield* refuse(
           `${destination.name} uses SummingMergeTree, which would add up the ${fn} values in ${name}.`,
         );
-      if (fixed.has(name) || (listed.length && !listed.includes(name)))
+      if (fixed.has(name))
         return yield* refuse(
-          `${destination.name} uses SummingMergeTree, which does not add up ${name}. ` +
-            (fixed.has(name)
-              ? "Remove it from ORDER BY and PARTITION BY."
-              : "Add it to the columns in SummingMergeTree(…)."),
+          `${destination.name} uses ${destination.engine}, which does not merge ${name}. Remove it from ORDER BY and PARTITION BY.`,
+        );
+      if (!aggregating && listed.length && !listed.includes(name))
+        return yield* refuse(
+          `${destination.name} uses SummingMergeTree, which does not add up ${name}. Add it to the columns in SummingMergeTree(…).`,
         );
     }
   },
 );
 
 const block = (indent: string, lines: readonly string[]) =>
-  lines.map((line) => indent + line).join("\n");
+  lines.map((line) => indent + line.replaceAll("\n", "\n" + indent)).join("\n");
 const list = (items: readonly string[]) => items.join(", ");
 export function render(
   { keys, values }: ViewShape,
@@ -291,34 +339,59 @@ export function render(
   filter: (column: string) => string,
   range: Key,
 ) {
-  const expression = ({ fn, column }: Value) =>
+  const call = (fn: string, column?: string) =>
     fn + "(" + (column === undefined ? "" : quote(column)) + ")";
+  const expression = ({ fn, state, column }: Value) =>
+    call(state ? fn + "State" : fn, column);
   const groups = list(keys.map((k) => quote(k.column)));
   const names = keys.map((k) => quote(k.name));
-  const results = values.map(expression);
-  const query = (having: readonly string[]) => [
-    "SELECT " + list([...keys.map((k) => quote(k.column)), ...results]),
+  // An average hides rows that were added twice. The bytes of its state hold
+  // the sum and the count.
+  const results = values.map((v) =>
+    isSet(v)
+      ? call(v.fn, v.column)
+      : v.state
+        ? "hex(" + expression(v) + ")"
+        : expression(v),
+  );
+  const query = (
+    selected: readonly string[],
+    having: readonly string[] = [],
+  ) => [
+    "SELECT " + list([...keys.map((k) => quote(k.column)), ...selected]),
     "FROM " + source,
     "WHERE " + filter(range.column),
     "GROUP BY " + groups,
     ...having,
   ];
-  // SummingMergeTree may keep several rows of a group until it merges them. It
-  // also removes a row whose sums are all zero or NULL. A count is never zero.
-  const merges = destination.engine === "SummingMergeTree";
-  const drops = merges && values.every((v) => v.fn !== "count");
+  // These engines may keep several rows of a group until they merge them.
+  const summing = destination.engine === "SummingMergeTree";
+  const merges = summing || destination.engine === "AggregatingMergeTree";
+  // SummingMergeTree also removes a row whose sums are all zero or NULL. A
+  // count is never zero.
+  const drops = summing && values.every((v) => v.fn !== "count");
   const nonzero = (sums: readonly string[]) =>
     drops ? ["HAVING " + sums.map((s) => s + " != 0").join(" OR ")] : [];
   const totals = values.map((v) =>
-    merges ? "sum(" + quote(v.name) + ")" : quote(v.name),
+    isSet(v)
+      ? call(v.fn + "Merge", v.name)
+      : v.state
+        ? "hex(" + call(v.fn + "MergeState", v.name) + ")"
+        : merges
+          ? call(mergeOf(v.fn), v.name)
+          : quote(v.name),
   );
-  const expected = query(nonzero(results));
-  const actual = [
-    "SELECT " + list([...names, ...totals]),
+  const expected = query(results, nonzero(results));
+  const stored = (
+    selected: readonly string[],
+    having: readonly string[] = [],
+  ) => [
+    "SELECT " + list([...names, ...selected]),
     "FROM " + destination.name,
     "WHERE " + filter(range.name),
-    ...(merges ? ["GROUP BY " + list(names), ...nonzero(totals)] : []),
+    ...(merges ? ["GROUP BY " + list(names), ...having] : []),
   ];
+  const actual = stored(totals, nonzero(totals));
   const except = (
     comment: string,
     left: readonly string[],
@@ -333,10 +406,35 @@ export function render(
       "EXCEPT ALL",
       ...right,
     ]);
+  // Two sets of the same size are equal if adding one to the other does not
+  // make it larger.
+  const sets = values.filter(isSet);
+  const same = [
+    ") AND NOT EXISTS (",
+    block("  ", [
+      `-- Groups in which ${list(sets.map((v) => v.name))} holds other values than ${source}`,
+      "SELECT " + groups,
+      "FROM (",
+      block("  ", [
+        ...query(sets.map((v) => expression(v) + " AS " + quote(v.name))),
+        "UNION ALL",
+        ...stored(sets.map((v) => call(v.fn + "MergeState", v.name))),
+      ]),
+      ")",
+      "GROUP BY " + groups,
+      "HAVING " +
+        sets
+          .map(
+            (v) =>
+              `${call(v.fn + "Merge", v.name)} != max(finalizeAggregation(${quote(v.name)}))`,
+          )
+          .join(" OR "),
+    ]),
+  ];
   return {
     sql: [
       `INSERT INTO ${destination.name} (${list([...names, ...values.map((v) => quote(v.name))])})`,
-      ...query([]),
+      ...query(values.map(expression)),
     ].join("\n"),
     verify: [
       "SELECT NOT EXISTS (",
@@ -351,6 +449,7 @@ export function render(
         actual,
         expected,
       ),
+      ...(sets.length ? same : []),
       ") AS ok",
     ].join("\n"),
   };

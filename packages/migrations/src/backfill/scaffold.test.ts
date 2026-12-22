@@ -59,11 +59,19 @@ describe("readView", () => {
           { name: "country", column: "country" },
         ],
         values: [
-          { name: "n", fn: "count" },
-          { name: "amount", fn: "sum", column: "amount" },
-          { name: "last", fn: "max", column: "label" },
+          { name: "n", fn: "count", state: false },
+          { name: "amount", fn: "sum", state: false, column: "amount" },
+          { name: "last", fn: "max", state: false, column: "label" },
         ],
       });
+      expect(
+        (yield* read(
+          "SELECT day, countState() AS n, uniqState(user) AS users FROM events GROUP BY day",
+        )).values,
+      ).toEqual([
+        { name: "n", fn: "count", state: true },
+        { name: "users", fn: "uniq", state: true, column: "user" },
+      ]);
     }),
   );
 
@@ -98,6 +106,16 @@ describe("readView", () => {
     ["day, sum(amount + 1) AS n FROM events GROUP BY day", /of one column/],
     ["day, count(bonus) AS n FROM events GROUP BY day", /without a column/],
     ["day, sum(amount) FROM events GROUP BY day", /with AS/],
+    ["day, uniq(user) AS n FROM events GROUP BY day", /n uses uniq\./],
+    [
+      "day, quantileState(amount) AS n FROM events GROUP BY day",
+      /quantileState/,
+    ],
+    [
+      "day, uniqState(user, label) AS n FROM events GROUP BY day",
+      /of one column/,
+    ],
+    ["day AS d, count() AS day FROM events GROUP BY d", /day is also a key/],
     ["day, 1 AS n FROM events GROUP BY day", /only columns/],
     ["day, count() AS n FROM events GROUP BY day, country", /every GROUP BY/],
     ["day, country, count() AS n FROM events GROUP BY day", /every GROUP BY/],
@@ -147,12 +165,12 @@ describe("checkDestination", () => {
     [
       columns,
       "SummingMergeTree ORDER BY (day, country, total)",
-      /does not add up total. Remove it/,
+      /does not merge total. Remove it/,
     ],
     [
       columns,
       "SummingMergeTree PARTITION BY total % 2 ORDER BY (day, country)",
-      /does not add up total. Remove it/,
+      /does not merge total. Remove it/,
     ],
   ] as const)("refuses %o in %s", ([types, storage, message]) =>
     Effect.gen(function* () {
@@ -199,6 +217,148 @@ describe("checkDestination", () => {
           ),
         ),
       ).toMatch(/key ratio has type Float64/);
+    }),
+  );
+});
+
+describe("AggregatingMergeTree", () => {
+  const query =
+    "SELECT day, count() AS n, max(label) AS last, avgState(amount) AS mean, uniqState(country) AS places, countState() AS rows FROM events GROUP BY day";
+  const columns = {
+    day: "Date",
+    n: "SimpleAggregateFunction(sum, UInt64)",
+    last: "SimpleAggregateFunction(max, LowCardinality(String))",
+    mean: "AggregateFunction(avg, Int32)",
+    places: "AggregateFunction(uniq, String)",
+    rows: "AggregateFunction(count)",
+  };
+  const engine = "AggregatingMergeTree ORDER BY day";
+  it.effect("accepts states, with or without a version", () =>
+    Effect.gen(function* () {
+      yield* check(query, destination(columns, engine));
+      yield* check(
+        query,
+        destination(
+          { ...columns, places: "AggregateFunction(1, uniq, String)" },
+          engine,
+        ),
+      );
+    }),
+  );
+  it.effect.each([
+    [{ ...columns, n: "UInt64" }, engine, /n must have type SimpleAggregate/],
+    [
+      { ...columns, n: "SimpleAggregateFunction(max, UInt64)" },
+      engine,
+      /n must have type SimpleAggregateFunction\(sum, UInt64\)/,
+    ],
+    [
+      { ...columns, mean: "AggregateFunction(avg, Int64)" },
+      engine,
+      /mean must have type AggregateFunction\(avg, Int32\)/,
+    ],
+    [
+      { ...columns, places: "AggregateFunction(uniqExact, String)" },
+      engine,
+      /places must have type AggregateFunction\(uniq, String\)/,
+    ],
+    [columns, "AggregatingMergeTree ORDER BY n", /Add the key day/],
+    [columns, "AggregatingMergeTree ORDER BY (day, n)", /does not merge n/],
+  ] as const)("refuses %o in %s", ([types, storage, message]) =>
+    Effect.gen(function* () {
+      expect(yield* reason(check(query, destination(types, storage)))).toMatch(
+        message,
+      );
+    }),
+  );
+  it.effect("refuses states in other engines and states of floats", () =>
+    Effect.gen(function* () {
+      const states = (value: string, type: string, storage: string) =>
+        reason(
+          check(
+            `SELECT day, ${value} AS v FROM events GROUP BY day`,
+            destination({ day: "Date", v: type }, storage),
+          ),
+        );
+      expect(
+        yield* states(
+          "sumState(amount)",
+          "AggregateFunction(sum, Int32)",
+          "SummingMergeTree ORDER BY day",
+        ),
+      ).toMatch(/Only AggregatingMergeTree/);
+      expect(
+        yield* states(
+          "avgState(ratio)",
+          "AggregateFunction(avg, Float64)",
+          engine,
+        ),
+      ).toMatch(/has type Float64/);
+      expect(
+        yield* states("avgState(day)", "AggregateFunction(avg, Date)", engine),
+      ).toMatch(/Only integers and decimals/);
+    }),
+  );
+  it.effect("compares states by their bytes, and sets by their values", () =>
+    Effect.gen(function* () {
+      const shape = yield* read(
+        "SELECT day AS d, count() AS n, avgState(amount) AS mean, uniqState(user) AS users FROM events GROUP BY day",
+      );
+      const { sql, verify } = render(
+        shape,
+        "events",
+        destination({}, "AggregatingMergeTree ORDER BY d"),
+        (c) => `${c} >= {from:Date} AND ${c} < {to:Date}`,
+        shape.keys[0]!,
+      );
+      expect(sql).toMatchInlineSnapshot(`
+        "INSERT INTO daily (d, n, mean, users)
+        SELECT day, count(), avgState(amount), uniqState(user)
+        FROM events
+        WHERE day >= {from:Date} AND day < {to:Date}
+        GROUP BY day"
+      `);
+      expect(verify).toMatchInlineSnapshot(`
+        "SELECT NOT EXISTS (
+          -- Groups of events that are missing or different in daily
+          SELECT day, count(), hex(avgState(amount)), uniq(user)
+          FROM events
+          WHERE day >= {from:Date} AND day < {to:Date}
+          GROUP BY day
+          EXCEPT ALL
+          SELECT d, sum(n), hex(avgMergeState(mean)), uniqMerge(users)
+          FROM daily
+          WHERE d >= {from:Date} AND d < {to:Date}
+          GROUP BY d
+        ) AND NOT EXISTS (
+          -- Rows of daily that events does not explain
+          SELECT d, sum(n), hex(avgMergeState(mean)), uniqMerge(users)
+          FROM daily
+          WHERE d >= {from:Date} AND d < {to:Date}
+          GROUP BY d
+          EXCEPT ALL
+          SELECT day, count(), hex(avgState(amount)), uniq(user)
+          FROM events
+          WHERE day >= {from:Date} AND day < {to:Date}
+          GROUP BY day
+        ) AND NOT EXISTS (
+          -- Groups in which users holds other values than events
+          SELECT day
+          FROM (
+            SELECT day, uniqState(user) AS users
+            FROM events
+            WHERE day >= {from:Date} AND day < {to:Date}
+            GROUP BY day
+            UNION ALL
+            SELECT d, uniqMergeState(users)
+            FROM daily
+            WHERE d >= {from:Date} AND d < {to:Date}
+            GROUP BY d
+          )
+          GROUP BY day
+          HAVING uniqMerge(users) != max(finalizeAggregation(users))
+        ) AS ok"
+      `);
     }),
   );
 });

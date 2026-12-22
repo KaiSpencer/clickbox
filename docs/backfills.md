@@ -73,8 +73,8 @@ The view must read one table and contain only `SELECT`, `FROM` and `GROUP BY`. C
 | Part of the view | Supported |
 | --- | --- |
 | Keys | One or more columns of the source table. One of them must be an unsigned integer, a `Date` or a `DateTime`. |
-| Aggregates | `count()`, and `sum`, `min` or `max` of one column |
-| Destination | `MergeTree`, `SummingMergeTree` or `Memory`, with exactly the columns that the view returns |
+| Aggregates | `count()`, and `sum`, `min` or `max` of one column. For `AggregatingMergeTree`, also the [states](#aggregate-states) of these, of `avg`, `uniq` and `uniqExact`. |
+| Destination | `MergeTree`, `SummingMergeTree`, `AggregatingMergeTree` or `Memory`, with exactly the columns that the view returns |
 
 This view has two keys and two aggregates.
 
@@ -101,6 +101,31 @@ Some views are refused because the result could be wrong or could not be checked
 - **`SummingMergeTree` that would merge the wrong rows.** Every key must be in `ORDER BY`. If you list columns, as in `SummingMergeTree(revenue)`, the list must include every count and sum. `min` and `max` are refused, because this engine would add them up.
 
 `SummingMergeTree` removes a row when all its sums are zero or `NULL`. If the view has no `count()`, the check ignores such groups on both sides.
+
+### Aggregate states
+
+An `AggregatingMergeTree` can store states, and plain results in `SimpleAggregateFunction` columns. A column with any other type is refused, because this engine would keep only one of its values.
+
+```sql
+CREATE TABLE daily_users (
+  day Date,
+  orders SimpleAggregateFunction(sum, UInt64),
+  average AggregateFunction(avg, Int32),
+  users AggregateFunction(uniq, UInt64)
+) ENGINE = AggregatingMergeTree ORDER BY day;
+
+CREATE MATERIALIZED VIEW daily_users_mv TO daily_users AS
+SELECT day, count() AS orders, avgState(amount) AS average, uniqState(user_id) AS users
+FROM sales GROUP BY day;
+```
+
+How `verify.sql` compares a state depends on the function.
+
+- **`count`, `sum`, `min`, `max` and `avg`** are compared by their stored bytes. This finds rows that were added twice, which an average alone would hide.
+- **`uniqExact`** is compared by its values. The check fails if any value is missing or extra.
+- **`uniq`** is compared in the same way, but it is approximate. Above about 65,000 different values in a group it keeps only a sample of them, so the check can miss a small difference. It does prove that both sides return the same estimate. Use `uniqExact` if you need every value checked.
+
+Adding the same row twice does not change `min`, `max`, `uniq` or `uniqExact`. If a view has only these, the check accepts a duplicated row, and your results are still correct.
 
 ## Choose a batch strategy
 

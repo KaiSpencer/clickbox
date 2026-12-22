@@ -46,6 +46,14 @@ const jobs = [
     columns: "total Int64, extra Nullable(Int64)",
     query: "sum(amount) AS total, sum(bonus) AS extra",
   },
+  {
+    name: "states",
+    engine: `AggregatingMergeTree PARTITION BY toYYYYMM(day) ORDER BY (day, country, shop, user) ${nullable}`,
+    columns:
+      "events SimpleAggregateFunction(sum, UInt64), total SimpleAggregateFunction(sum, Int64), extra SimpleAggregateFunction(sum, Nullable(Int64)), low SimpleAggregateFunction(min, Int32), last SimpleAggregateFunction(max, String), rows_state AggregateFunction(count), total_state AggregateFunction(sum, Int32), extra_state AggregateFunction(sum, Nullable(Int32)), low_state AggregateFunction(min, Nullable(Int32)), high_state AggregateFunction(max, String), mean AggregateFunction(avg, Int32), mean_extra AggregateFunction(avg, Nullable(Int32)), paid AggregateFunction(avg, Decimal(9, 2)), labels AggregateFunction(uniq, String), bonuses AggregateFunction(uniqExact, Nullable(Int32))",
+    query:
+      "count() AS events, sum(amount) AS total, sum(bonus) AS extra, min(amount) AS low, max(label) AS last, countState() AS rows_state, sumState(amount) AS total_state, sumState(bonus) AS extra_state, minState(bonus) AS low_state, maxState(label) AS high_state, avgState(amount) AS mean, avgState(bonus) AS mean_extra, avgState(price) AS paid, uniqState(label) AS labels, uniqExactState(bonus) AS bonuses",
+  },
 ];
 
 serverTests("Generated backfills", (it) => {
@@ -142,16 +150,23 @@ serverTests("Generated backfills", (it) => {
                 yield* put(`${good} UNION ALL ${good} WHERE n = ${n}`),
                 `duplicated ${n}`,
               ).toBe(false);
-              for (const declared of columns.split(/, (?=[a-z])/)) {
+              for (const declared of columns.split(/, (?=[a-z_]+ [A-Z])/)) {
                 const [column, type] = declared.split(/ (.*)/) as [
                   string,
                   string,
                 ];
-                const value = type.includes("String")
-                  ? `concat(${column}, 'x')`
-                  : type.startsWith("Nullable")
-                    ? `if(isNull(${column}), 0, ${column} + 1)`
-                    : `${column} + 1`;
+                const state = /^AggregateFunction\((\w+)(?:, (.*))?\)$/.exec(
+                  type,
+                );
+                const value = state
+                  ? state[2]
+                    ? `initializeAggregation('${state[1]}State', CAST(${state[2].includes("String") ? "'other'" : "999"} AS ${state[2]}))`
+                    : "(SELECT countState() FROM numbers(9))"
+                  : type.includes("String")
+                    ? `concat(${column}, 'x')`
+                    : type.includes("Nullable")
+                      ? `if(isNull(${column}), 0, ${column} + 1)`
+                      : `${column} + 1`;
                 expect(
                   yield* put(changed(column, value, n)),
                   `${name}.${column} changed in ${n}`,
