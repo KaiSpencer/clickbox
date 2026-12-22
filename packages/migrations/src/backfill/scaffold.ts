@@ -140,20 +140,25 @@ const bare = (type: string) =>
 // have no fixed order, as Map does.
 const exact =
   /^(U?Int(8|16|32|64|128|256)|Decimal|Bool|String|FixedString|UUID|IPv[46]|Date(32)?|DateTime(64)?|Enum(8|16)|Nullable|LowCardinality|Array|Tuple)$/;
+// A type without LowCardinality at any depth. Quoted labels and names stay.
+const plainDeep = (type: string): string => {
+  const kept: boolean[] = [];
+  return type.replace(
+    /'(?:[^'\\]|\\.|'')*'|`(?:[^`\\]|\\.)*`|\bLowCardinality\(|[()]/gs,
+    (token) => {
+      if (token === ")") return (kept.pop() ?? true) ? token : "";
+      if (!token.endsWith("(")) return token;
+      kept.push(token === "(");
+      return token === "(" ? token : "";
+    },
+  );
+};
 // The declared type of a state, without what does not change its content: a
 // version in front, LowCardinality, and an argument of count.
-const plainDeep = (type: string): string => {
-  const next = type.replace(/LowCardinality\(((?:[^()]|\([^()]*\))*)\)/, "$1");
-  return next === type ? type : plainDeep(next);
-};
 const stateType = (type: string) =>
   plainDeep(type)
     .replace(/^(AggregateFunction\()\d+, /, "$1")
-    .replace(/^(AggregateFunction\(count), (?!.*Nullable).*\)$/s, "$1)")
-    .replace(
-      /^(AggregateFunction\(\w+, )(.*)\)$/s,
-      (_, head: string, inner: string) => head + bare(inner) + ")",
-    );
+    .replace(/^(AggregateFunction\(count), (?!.*Nullable).*\)$/s, "$1)");
 const inexact = (type: string) =>
   // An enum can have a label called Float, and a tuple a field called it's.
   !(
@@ -958,13 +963,17 @@ export const scaffoldJob = Effect.fn("Backfill.create")(function* (
       );
       return trees._tag === "Some" && isDeepStrictEqual(...trees.value);
     });
+  const numeric = unsigned.test(columnType);
+  // The first release wrote only these jobs without a version.
+  const unversioned =
+    numeric && !strategy && concurrency === undefined && !unit;
   const single =
     shape.keys.length === 1 &&
     shape.values.length === 1 &&
     first?.fn === "count" &&
     !first.star &&
     !first.state &&
-    target.engine !== "AggregatingMergeTree" &&
+    (unversioned || target.engine !== "AggregatingMergeTree") &&
     (yield* plainAlias(first.name)) &&
     range.name === key &&
     target.columns.length === 2 &&
@@ -986,16 +995,9 @@ export const scaffoldJob = Effect.fn("Backfill.create")(function* (
     target,
     yield* originalColumns(history, destination),
   );
-  const numeric = unsigned.test(columnType);
   const requires = definition.path.split("/")[0]!;
   let spec: Backfill | Spec;
-  if (
-    single !== undefined &&
-    numeric &&
-    !strategy &&
-    concurrency === undefined &&
-    !unit
-  ) {
+  if (single !== undefined && unversioned) {
     if (
       ![from, to, batchSize].every(Number.isSafeInteger) ||
       from < 0 ||

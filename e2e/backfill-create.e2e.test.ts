@@ -411,11 +411,18 @@ serverTests("Generated backfills", (it) => {
       yield* exec(["migrate", "generate", "counts"]);
       yield* exec(["migrate", "apply"]);
       for (const name of ["stored", "simple"]) {
-        yield* exec(
+        const { spec, verify } = yield* exec(
           `backfill create ${name} --view ${name}_mv --from 1 --to 9 --batch-size 8`.split(
             " ",
           ),
         );
+        // The first release already supported this one, so its files stay.
+        if (name === "simple") {
+          expect(spec).not.toHaveProperty("version");
+          expect(verify).toBe(
+            "SELECT NOT EXISTS (SELECT id, count() AS n FROM events WHERE id >= {from:UInt64} AND id < {to:UInt64} GROUP BY id EXCEPT ALL SELECT id, n FROM simple WHERE id >= {from:UInt64} AND id < {to:UInt64}) AND NOT EXISTS (SELECT id, n FROM simple WHERE id >= {from:UInt64} AND id < {to:UInt64} EXCEPT ALL SELECT id, count() AS n FROM events WHERE id >= {from:UInt64} AND id < {to:UInt64} GROUP BY id) AS ok",
+          );
+        }
         expect(
           (yield* exec(["backfill", "run", name, "--ingestion-paused"])).state,
         ).toBe("verified");

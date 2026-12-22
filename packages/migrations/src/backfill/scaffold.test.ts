@@ -21,6 +21,8 @@ const source: Table = {
   columns: [
     ["day", "Date"],
     ["country", "LowCardinality(String)"],
+    ["code", "LowCardinality(Nullable(FixedString(4)))"],
+    ["status", "Enum8('LowCardinality(x)' = 1, 'it\\'s (' = 2)"],
     ["user", "Nullable(UInt32)"],
     ["amount", "Int32"],
     ["bonus", "Nullable(Int32)"],
@@ -478,6 +480,30 @@ describe("AggregatingMergeTree", () => {
           { day: "Date", t: `SimpleAggregateFunction(min, ${type})` },
           engine,
         ),
+      );
+    }),
+  );
+  it.effect("ignores LowCardinality in types, but not in labels", () =>
+    Effect.gen(function* () {
+      const of = (fn: string, column: string, type: string) =>
+        check(
+          `SELECT day, ${fn}(${column}) AS v FROM events GROUP BY day`,
+          destination({ day: "Date", v: type }, engine),
+        );
+      const inner = "Nullable(FixedString(4))";
+      for (const type of [inner, `LowCardinality(${inner})`]) {
+        yield* of(
+          "uniqExactState",
+          "code",
+          `AggregateFunction(uniqExact, ${type})`,
+        );
+        yield* of("max", "code", `SimpleAggregateFunction(max, ${type})`);
+      }
+      const label = (name: string) =>
+        `SimpleAggregateFunction(min, Enum8('${name}' = 1, 'it\\'s (' = 2))`;
+      yield* of("min", "status", label("LowCardinality(x)"));
+      expect(yield* reason(of("min", "status", label("x")))).toMatch(
+        /v must have type/,
       );
     }),
   );
