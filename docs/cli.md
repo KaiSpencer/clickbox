@@ -157,7 +157,7 @@ clickbox migrate <command> [directory] [--json]
 | `--drop-view name` | `generate` | Drop a materialized view that is no longer defined. Needs `--allow-destructive`. |
 | `--allow-rewrite` | `generate` | Permit a change that rewrites stored data, such as widening an integer |
 | `--allow-destructive` | `generate`, `revert`, schema writes | Permit a change that loses stored data |
-| `--preserve-history` | `generate` | Keep prior results when replacing an incremental view |
+| `--preserve-history` | `generate` | Accept that existing results stay as they are when an incremental view changes |
 | `--table name` | `adopt` | Select an object. Repeat for several. |
 | `--confirm <token>` | `apply`, `rebase`, `schema` commands | Approve the plan you reviewed |
 

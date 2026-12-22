@@ -123,7 +123,8 @@ Generation never guesses when a change could lose data or has more than one mean
 | Widen an integer | Preview, then generate with `--allow-rewrite`. Plan and confirm the deployment. |
 | Rename a table | Pass `--rename-table events=archive`. Keep the definition identical and make other edits separately. Update callers of the old name. |
 | Drop a table | Pass `--drop-table archive --allow-destructive`. Verify backups first. A later revert cannot restore rows. |
-| Replace an incremental view | Pass `--allow-destructive`, and `--preserve-history` to keep prior results. Rows already in the destination keep the old transformation. Pause writes across the replacement. |
+| Change the query of an incremental view | Pass `--preserve-history`. The view changes in place and no insert is missed. Rows already in the destination keep the old transformation. |
+| Change anything else about an incremental view | Pass `--allow-destructive` and `--preserve-history`. Clickbox drops the view and creates it again. Pause writes across the replacement. |
 | Remove an incremental view | Pass `--drop-view country_counts --allow-destructive`. New source rows stop reaching its destination. Rows already there stay. |
 
 Repeat the table and view flags for independent changes. Removing or renaming a file never drops anything by itself: name the table with `--drop-table` or the view with `--drop-view`. At least one desired object must remain. With `--json`, inspect `changes` for compatibility, stored data impact and approval requirements.

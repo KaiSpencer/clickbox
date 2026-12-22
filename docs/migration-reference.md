@@ -136,6 +136,16 @@ Clickbox follows every table and column that the query uses, through joins, subq
 
 You can still change the default of a `TO` column that the view does not write. Rows that the view writes later then get the new default. If the view uses `SELECT *`, Clickbox assumes that it can write any column and refuses the change.
 
+### Changing a view
+
+`ALTER TABLE v MODIFY QUERY SELECT …` gives a materialized view a new query. The view keeps its identity and its `TO` table, and no insert is missed while it changes. The new query follows the same rules as a new view. A migration must have created the view.
+
+Only rows inserted later use the new query. Rows already in the `TO` table keep their old values, so `migrate plan` warns about this and `migrate apply` needs `--confirm`. To recompute them, see [backfills](backfills.md).
+
+`migrate generate` writes this statement when only the query of a view changed, and needs `--preserve-history`. If the name, columns, `TO` table, comment or `SQL SECURITY` of the view also changed, Clickbox drops the view and creates it again, which also needs `--allow-destructive`. It does the same if the view cannot keep working while its tables change. Rows inserted between the two statements do not reach the view, so pause writes first.
+
+Every column that the query returns must exist in the `TO` table. ClickHouse checks this for a new view, but not for `MODIFY QUERY`: it then drops the values of a misspelled column on every insert, without an error. Clickbox refuses such a query.
+
 ### Older servers
 
 The offline check runs a newer ClickHouse than your server may have. `migrate plan` warns if the server does not know a setting that a migration sets or resets. On servers before 26.8 it also warns if a column has its `COMMENT` after its `CODEC`, or a view has its `COMMENT` after its query. Those servers also ignore `STATISTICS` and `SETTINGS` on an added column without an error. `migrate plan` warns about this, because the schema then shows drift. Other new syntax can still be rejected when you apply. A rejected `CREATE` changes nothing, and neither does `MODIFY SETTING` with a setting that the server does not know. Correct the migration and apply it again, unless an earlier statement in it already ran. See [recovery](recovery.md#recover-from-a-failed-migration).
