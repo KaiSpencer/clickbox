@@ -39,9 +39,10 @@ import {
 import { validateDeployment, viewDefiner } from "./validate.ts";
 import {
   clashes,
+  columnShape,
   declaredColumns,
   queryReads,
-  viewShape,
+  storageShape,
   trigger,
   type TableFunction,
 } from "./facts.ts";
@@ -945,7 +946,11 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
       const [a, b] = yield* Effect.forEach([step.target, step.to], (name) => {
         const table = tables.find((t) => t.name === name);
         return Effect.map(parseSql(table?.sql ?? ""), (ast) =>
-          JSON.stringify([table?.columns, viewShape(ast)]),
+          JSON.stringify([
+            table?.columns,
+            columnShape(ast),
+            storageShape(ast, false),
+          ]),
         );
       });
       if (a !== b) unlike.add(step.path);
@@ -1109,7 +1114,7 @@ export const resolveAttempt = Effect.fn("Migration.resolve")(function* (
       if (!(yield* exchangeRejected(attempt, step, [a, b])))
         return yield* fault(
           path,
-          `The tables are not swapped and the statement is not running, but ClickHouse has no record that it refused it, so the request may still arrive. Do not run EXCHANGE TABLES yourself while that is possible, because a second swap undoes the first. The recovery guide says how to rule it out. ${step.target} had UUID ${a} before the swap. No history was recorded.`,
+          `The tables are not swapped and the statement is not running, but ClickHouse has no record that it refused it, so the request may still arrive. Do not run EXCHANGE TABLES yourself while that is possible, because a second swap undoes the first. The recovery guide says how to rule it out. Before the swap, ${step.target} had UUID ${a} and ${step.to} had ${b}. No history was recorded.`,
         );
       const rejected = { ...event, phase: "failed" } as const;
       yield* Effect.fromResult(plan(steps, [...events, rejected]));

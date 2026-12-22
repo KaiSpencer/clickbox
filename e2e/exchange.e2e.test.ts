@@ -186,7 +186,7 @@ serverTests("EXCHANGE TABLES", (it) => {
       const attempt = faulty.requests.find((r) => r.fault)!.queryId!;
       yield* p.exec(
         ["migrate", "resolve", attempt],
-        /The tables are not swapped.*may still arrive.*had UUID [-0-9a-f]{36}/s,
+        /The tables are not swapped.*may still arrive.*events had UUID [-0-9a-f]{36} and events_new had [-0-9a-f]{36}/s,
       );
       expect(yield* p.phases(path)).toEqual(["started", "unknown"]);
       // The way out that the recovery guide describes. The proxy dropped the request.
@@ -429,6 +429,16 @@ serverTests("EXCHANGE TABLES", (it) => {
       );
       yield* checked.addMigration("swap", swap);
       yield* checked.exec(["migrate", "plan"], /writer writes into events/);
+
+      const merging = yield* fixture;
+      yield* merging.addMigration(
+        "tables",
+        "CREATE TABLE a (id UInt32, n UInt32) ENGINE=ReplacingMergeTree ORDER BY id;\nCREATE TABLE b (id UInt32, n UInt32) ENGINE=ReplacingMergeTree ORDER BY (n, id)",
+      );
+      yield* merging.exec(["migrate", "apply"]);
+      yield* merging.command("CREATE VIEW reader AS SELECT * FROM a FINAL");
+      yield* merging.addMigration("swap", "EXCHANGE TABLES a AND b");
+      yield* merging.exec(["migrate", "plan"], /reader reads a/);
 
       const index = yield* project();
       yield* index.command(

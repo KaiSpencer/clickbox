@@ -554,7 +554,7 @@ it.live.each<readonly [string, string, string]>([
       // Offline, only the query that the view has now matters.
       const local = (list: typeof steps) =>
         AnalysisEngine.pipe(
-          Effect.provide(localAnalysis(list, undefined, true, new Set(["s"]))),
+          Effect.provide(localAnalysis(list, undefined, true, true)),
         );
       yield* local(steps);
       expect(String(yield* Effect.flip(local(steps.slice(0, 4))))).toContain(

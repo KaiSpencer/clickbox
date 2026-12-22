@@ -38,9 +38,10 @@ Proving that a rejected `CREATE` left nothing behind needs `SHOW TABLES` on the 
 In the blocked case, do not run `EXCHANGE TABLES` yourself until you have ruled out that the first request can still arrive:
 
 1. Make sure that the CLI process has ended.
-2. Restart every proxy or load balancer between the CLI and ClickHouse, or have its operator confirm that it no longer holds the request and does not send it again. Restart ClickHouse if the CLI connected to it directly.
-3. Run `migrate resolve` again. If the swap has landed, it is now recorded and you are done.
-4. If the tables are still not swapped, check that the first table still has the UUID that the message prints, run the statement once and resolve the attempt again.
+2. Restart every proxy or load balancer between the CLI and ClickHouse, or have its operator confirm that it no longer holds the request and does not send it again.
+3. Restart ClickHouse, which drops a request that it has received but not yet started.
+4. Run `migrate resolve` again. If the swap has landed, it is now recorded and you are done.
+5. If the tables are still not swapped, check that both tables still have the UUIDs that the message prints, run the statement once and resolve the attempt again.
 
 If you cannot rule it out, leave the attempt blocked. In a project whose journal records table UUIDs, `schema diff` reports both tables as replaced if they are swapped again later.
 

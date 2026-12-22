@@ -1,10 +1,10 @@
 import { Database, DatabaseError } from "@clickbox/core";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
-import { replayReason } from "./catalog.ts";
+import { readSchema, replayReason } from "./catalog.ts";
 import { parseSql } from "@clickbox/core/parser";
 import { fault } from "./changes.ts";
-import { constraints } from "./facts.ts";
+import { columnShape, readsStorage, storageShape } from "./facts.ts";
 import { appendingView, definedViews } from "./definition.ts";
 import type { MigrationSteps } from "./source.ts";
 import type { ViewEdges } from "./validate.ts";
@@ -182,21 +182,11 @@ export const checkNewQuery = Effect.fn("Schema.checkNewQuery")(function* <
   yield* checkViewWrites([view], edges);
 });
 
-const shapes = Schema.Array(
-  Schema.Struct({
-    table: Schema.String,
-    name: Schema.String,
-    kind: Schema.String,
-    expression: Schema.String,
-  }),
-);
 // Run EXCHANGE TABLES. Views follow the names, so each one that uses either name
-// gets another table. The checks of a view and of later statements go by its
-// column names, so those must stay the same. Types can differ if the view can
-// still write. Give the steps before the swap, as definedViews returns them, or
-// none to skip the checks for an applied statement. An external table can have
-// changed since the swap. Give their names if that is possible, to leave out the
-// writes of views that depend on one.
+// gets another table. A view keeps its meaning only if the columns stay the
+// same: a new type can lose values, and a new default changes what it reads. Give
+// the steps before the swap, as definedViews returns them, or none to skip the
+// checks for an applied statement.
 export const checkExchange = Effect.fn("Schema.checkExchange")(function* <
   A,
   E,
@@ -206,7 +196,6 @@ export const checkExchange = Effect.fn("Schema.checkExchange")(function* <
   before: MigrationSteps,
   edges: ReadonlyMap<string, ViewEdges>,
   change: Effect.Effect<A, E, R>,
-  external: ReadonlySet<string> = new Set(),
 ) {
   const swapped = [step.target, step.to];
   const views = new Map<string, MigrationSteps[number]>();
@@ -224,74 +213,26 @@ export const checkExchange = Effect.fn("Schema.checkExchange")(function* <
     );
   });
   if (using.length) {
-    const db = yield* Database;
-    const rows = yield* db
-      .rows(
-        "SELECT table, name, default_kind AS kind, if(default_kind IN ('ALIAS','EPHEMERAL'), default_expression, '') AS expression FROM system.columns WHERE database = currentDatabase() AND table IN ({a:String}, {b:String}) ORDER BY table, position",
-        { a: step.target, b: step.to },
-      )
-      .pipe(Effect.flatMap(Schema.decodeUnknownEffect(shapes)));
-    const [a, b] = swapped.map((table) =>
-      JSON.stringify(
-        rows
-          .filter((row) => row.table === table)
-          .map(({ name, kind, expression }) => [
-            name,
-            // Views read these alike, and a view can write both.
-            kind === "DEFAULT" ? "" : kind,
-            expression,
-          ]),
-      ),
-    );
-    if (a !== b)
+    const live = yield* readSchema(yield* Database, new Set(swapped));
+    const [a, b] = yield* Effect.forEach(swapped, (name) => {
+      const table = live.find((t) => t.name === name);
+      return Effect.map(parseSql(table?.sql ?? ""), (ast) => ({
+        columns: JSON.stringify([table?.columns, columnShape(ast)]),
+        storage: storageShape(ast, true),
+      }));
+    });
+    if (a!.columns !== b!.columns)
       return yield* fault(
         step.path,
-        `View ${using[0]!.target} uses one of these tables, so both need the same columns in the same order, and the same MATERIALIZED, ALIAS and EPHEMERAL columns. Drop the view first and create it again after the swap.`,
+        `View ${using[0]!.target} uses one of these tables, so both need the same columns with the same types and defaults, in the same order, and the same constraints. Drop the view first and create it again after the swap.`,
       );
-    // A write without rows does not test a constraint.
-    const writer = using.find((view) =>
-      swapped.includes(edges.get(view.path)!.destination),
-    );
-    if (writer) {
-      const definitions = yield* db
-        .rows(
-          "SELECT create_table_query AS query FROM system.tables WHERE database = currentDatabase() AND name IN ({a:String}, {b:String})",
-          { a: step.target, b: step.to },
-        )
-        .pipe(Effect.flatMap(Schema.decodeUnknownEffect(queries)));
-      const [first, second] = yield* Effect.forEach(definitions, ({ query }) =>
-        Effect.map(parseSql(query), (ast) => JSON.stringify(constraints(ast))),
-      );
-      if (first !== second)
-        return yield* fault(
-          step.path,
-          `View ${writer.target} writes to one of these tables, so both need the same constraints. Rows that fail a new one would make every insert into the view's source fail. Drop the view first and create it again after the swap.`,
-        );
-    }
+    if (a!.storage !== b!.storage)
+      for (const view of using)
+        if (readsStorage(yield* parseSql(view.sql)))
+          return yield* fault(
+            step.path,
+            `The query of view ${view.target} uses FINAL, SAMPLE, a virtual column or a mergeTree function, so both tables need the same engine and keys. Drop the view first and create it again after the swap.`,
+          );
   }
   yield* change;
-  // An insert into a view's table also runs the views that read from it.
-  const uncertain = (view: MigrationSteps[number]) => {
-    const found = new Set([view]);
-    for (const next of found) {
-      const edge = edges.get(next.path);
-      if (!edge) continue;
-      if ([...edge.sources, ...edge.members].some((n) => external.has(n)))
-        return true;
-      for (const other of views.values())
-        if (edges.get(other.path)?.source === edge.destination)
-          found.add(other);
-    }
-    return false;
-  };
-  yield* checkViewWrites(
-    using.filter((view) => !uncertain(view)),
-    edges,
-  ).pipe(
-    Effect.mapError((error) =>
-      error._tag === "InvalidMigration"
-        ? fault(step.path, "After this swap: " + error.reason)
-        : error,
-    ),
-  );
 });

@@ -37,8 +37,8 @@ export const localAnalysis = (
   steps: MigrationSteps,
   joinUseNulls?: boolean,
   checkViews = false,
-  // The tables among these steps that are external.
-  external: ReadonlySet<string> = new Set(),
+  // Whether some of these steps describe external tables.
+  external = false,
 ) =>
   Layer.unwrap(
     Effect.gen(function* () {
@@ -53,7 +53,7 @@ export const localAnalysis = (
           const batches = replayBatches(local);
           const checked = new Set(
             checkViews
-              ? uncertainQueries(local, external.size > 0).map((s) => s.path)
+              ? uncertainQueries(local, external).map((s) => s.path)
               : [],
           );
           let applied = 0;
@@ -85,7 +85,6 @@ export const localAnalysis = (
                 ),
                 edges,
                 applyUntil(i + 1),
-                external,
               );
             }
             if (kind === "modifyQuery" && checked.has(path)) {

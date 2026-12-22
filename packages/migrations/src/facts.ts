@@ -186,25 +186,45 @@ export function alteredSettings(ast: unknown) {
   };
 }
 
-// What a view that reads or writes a table can depend on in its CREATE TABLE,
-// apart from the names and types of its columns: their defaults, the
-// constraints, the engine, and the sampling and partition keys. A query can read
-// _partition_value, and an insert can fail a constraint.
-export function viewShape(value: unknown) {
-  const { engine, sample_by, partition_by } = node(node(value).storage);
+const defaults = (table: unknown) =>
+  declarations(table).map(({ default_specifier, default_expression }) => [
+    default_specifier,
+    default_expression,
+  ]);
+const constraints = (table: unknown) =>
+  children(node(node(table).columns_list).constraints);
+// What a query that names only columns, or a view that writes, can depend on in
+// a CREATE TABLE, apart from the names and types of the columns.
+export const columnShape = (table: unknown) =>
+  JSON.stringify([defaults(table), constraints(table)]);
+// What a query can depend on in the storage of a table. Only the engines that
+// merge rows by the sorting key let every query notice it.
+export function storageShape(table: unknown, keys: boolean) {
+  const storage = node(node(table).storage);
+  const { engine, sample_by, partition_by, order_by, primary_key } = storage;
   return JSON.stringify([
-    declarations(value).map(({ default_specifier, default_expression }) => [
-      default_specifier,
-      default_expression,
-    ]),
-    constraints(value),
     engine,
     sample_by,
     partition_by,
+    ...(keys || text(node(engine).name) !== "MergeTree"
+      ? [order_by, primary_key]
+      : []),
   ]);
 }
-export const constraints = (value: unknown) =>
-  children(node(node(value).columns_list).constraints);
+// Whether a query asks for more than the columns of its tables.
+export function readsStorage(value: unknown): boolean {
+  if (!value || typeof value !== "object") return false;
+  if (Array.isArray(value)) return value.some(readsStorage);
+  const current = node(value);
+  return (
+    !!current.final ||
+    !!current.sample_size ||
+    (current.type === "Identifier" &&
+      virtualColumn.test(text(current.name).split(".").at(-1)!)) ||
+    (current.type === "Function" && /^mergeTree/i.test(text(current.name))) ||
+    Object.values(current).some(readsStorage)
+  );
+}
 
 // The columns that ALTER TABLE ... ADD COLUMN declares.
 export const declaredColumns = (value: unknown): readonly string[] =>

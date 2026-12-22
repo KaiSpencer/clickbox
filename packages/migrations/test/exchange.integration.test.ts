@@ -32,8 +32,8 @@ it.live("swaps the definitions and leaves the views on the names", () =>
       view,
       table(
         "events_new",
-        "id UInt64, at DateTime, n UInt32 DEFAULT 1",
-        "ORDER BY (at, id) SETTINGS index_granularity = 1024",
+        "id UInt32, at DateTime, n UInt32 DEFAULT 1",
+        "PARTITION BY toYYYYMM(at) ORDER BY (at, id) SETTINGS index_granularity = 1024",
       ),
       swap,
       "ALTER TABLE events ADD COLUMN y UInt8",
@@ -105,7 +105,7 @@ it.live.each<readonly [string, readonly string[], string]>([
     "View mv uses one of these tables",
   ],
   [
-    "a type that the view cannot write",
+    "another type in a table that a view reads",
     [
       old,
       totals,
@@ -113,7 +113,7 @@ it.live.each<readonly [string, readonly string[], string]>([
       table("events_new", "id UInt32, at DateTime, n Array(UInt32)"),
       swap,
     ],
-    "After this swap: View mv returns n as Array(UInt32)",
+    "View mv uses one of these tables",
   ],
   [
     "another constraint on the table a view writes",
@@ -124,7 +124,7 @@ it.live.each<readonly [string, readonly string[], string]>([
       table("totals_new", "id UInt32, n UInt64, CONSTRAINT c CHECK n > 0"),
       "EXCHANGE TABLES totals AND totals_new",
     ],
-    "both need the same constraints",
+    "the same constraints",
   ],
   [
     "a table that a refresh replaces",
@@ -143,15 +143,51 @@ it.live.each<readonly [string, readonly string[], string]>([
   }).pipe(Effect.provide(platform)),
 );
 
-it.live("accepts another type that the view can write", () =>
-  checked([
-    old,
-    "INSERT INTO events (id) VALUES (1)",
-    totals,
-    view,
-    table("events_new", "id UInt64, at DateTime64(3), n UInt8"),
-    swap,
-  ]).pipe(Effect.provide(platform)),
+it.live.each<readonly [string, string, string]>([
+  ["type", "n UInt32", "n UInt8"],
+  ["default", "n UInt32 DEFAULT 1", "n UInt32 DEFAULT 2"],
+  ["expression", "n UInt32 MATERIALIZED 1", "n UInt32 MATERIALIZED 2"],
+])("a view does not get another %s without notice", ([, a, b]) =>
+  Effect.gen(function* () {
+    const tables = [
+      table("events", "id UInt32, " + a),
+      table("events_new", "id UInt32, " + b),
+    ];
+    // As the source of a view, then as its TO table.
+    for (const statements of [
+      [totals, view],
+      [
+        table("raw", "id UInt32"),
+        "CREATE MATERIALIZED VIEW mv TO events AS SELECT id FROM raw",
+      ],
+    ])
+      expect(
+        String(yield* Effect.flip(checked([...tables, ...statements, swap]))),
+      ).toContain("the same types and defaults");
+    yield* checked([...tables, swap]);
+  }).pipe(Effect.provide(platform)),
+);
+
+it.live.each([
+  "SELECT id, n FROM events FINAL",
+  "SELECT id, n FROM events WHERE _partition_id != ''",
+  "SELECT id, n FROM events WHERE id IN (SELECT id FROM events FINAL)",
+])("the storage matters to a view with %s", (query) =>
+  Effect.gen(function* () {
+    const replacing = (name: string, key: string) =>
+      `CREATE TABLE ${name} (id UInt32, n UInt32) ENGINE=ReplacingMergeTree ORDER BY ${key}`;
+    const history = (sql: string) => [
+      replacing("events", "id"),
+      replacing("events_new", "(n, id)"),
+      totals,
+      `CREATE MATERIALIZED VIEW mv REFRESH EVERY 1 DAY APPEND TO totals EMPTY AS ${sql}`,
+      swap,
+    ];
+    expect(String(yield* Effect.flip(checked(history(query))))).toContain(
+      "both tables need the same engine and keys",
+    );
+    yield* checked(history("SELECT id, n FROM events"));
+  }).pipe(Effect.provide(platform)),
 );
 
 it.live("names the swap even if a later statement drops the view", () =>
@@ -179,7 +215,7 @@ it.live("names the swap even if a later statement drops the view", () =>
 );
 
 // A project without schema/ replays its history this way in migrate check.
-it.live.each([[], ["contract"]])(
+it.live.each([false, true])(
   "migrate check refuses a swap whose view is dropped later, external tables %s",
   (external) =>
     Effect.gen(function* () {
@@ -187,9 +223,7 @@ it.live.each([[], ["contract"]])(
         Effect.flatMap(parseChanges(statements), (steps) =>
           Effect.void.pipe(
             Effect.andThen(AnalysisEngine),
-            Effect.provide(
-              localAnalysis(steps, undefined, true, new Set(external)),
-            ),
+            Effect.provide(localAnalysis(steps, undefined, true, external)),
           ),
         );
       const narrow = table("events_new", "id UInt32");
@@ -198,33 +232,6 @@ it.live.each([[], ["contract"]])(
       );
       expect(String(error)).toContain("Drop the view first");
       yield* check([old, totals, view, narrow, "DROP VIEW mv", swap]);
-      const contract = table("contract", "id UInt32");
-      const array = table(
-        "events_new",
-        "id UInt32, at DateTime, n Array(UInt32)",
-      );
-      expect(
-        String(
-          yield* Effect.flip(
-            check([contract, old, totals, view, array, swap, "DROP VIEW mv"]),
-          ),
-        ),
-      ).toContain("After this swap: View mv returns n as Array(UInt32)");
-      // The contract can have had other columns at the time of the swap.
-      const reading = check([
-        contract,
-        old,
-        totals,
-        view.replace(
-          "n FROM events",
-          "n FROM events WHERE id IN (SELECT id FROM contract)",
-        ),
-        array,
-        swap,
-        "DROP VIEW mv",
-      ]);
-      if (external.length) yield* reading;
-      else yield* Effect.flip(reading);
     }).pipe(Effect.provide(platform)),
 );
 
