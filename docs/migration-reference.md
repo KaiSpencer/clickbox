@@ -28,6 +28,7 @@ A migration may not reach outside its database, so Clickbox refuses:
 
 - settings that choose where data is kept or how servers share it: `disk`, `table_disk`, `storage_policy`, `search_orphaned_parts_disks` and settings whose names start with `remote_fs_` or mention zero-copy replication or ZooKeeper
 - `TTL … TO DISK` and `TTL … TO VOLUME`
+- `INTO OUTFILE`
 - functions that read files, URLs, other servers, dictionaries or the server's configuration, such as `file()`, `dictGet()`, `regionToName()` and `getServerSetting()`. Functions that identify the server or the query, such as `hostName()` and `version()`, are allowed
 - subqueries, and a table or column name after `IN`
 - `UUID`, `UNIQUE KEY`, `AS SELECT`, `AS table` and `CLONE AS`

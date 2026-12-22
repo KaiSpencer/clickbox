@@ -126,7 +126,7 @@ const tableNodes = new Set([
 // These choose where a table keeps its data, or how servers share it. That is
 // configured on each server, so replay cannot check it. A disk can also be
 // defined inline, with a path or a URL and credentials.
-const placement =
+export const placement =
   /^(disk|table_disk|storage_policy|search_orphaned_parts_disks|remote_fs_\w+|\w*zero_copy\w*|\w*zookeeper\w*)$/i;
 const storageClauses = new Set([
   "type",

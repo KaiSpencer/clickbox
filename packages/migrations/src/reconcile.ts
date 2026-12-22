@@ -18,6 +18,7 @@ import {
   type Snapshot,
 } from "./schema.ts";
 import { keepSettings, readSettings } from "./definition.ts";
+import { placement } from "./rejection.ts";
 import { load, projectId, createMigration } from "./source.ts";
 import { MigrationJournal, targetIdentity } from "./journal.ts";
 import { plan } from "./plan.ts";
@@ -40,7 +41,8 @@ import { editorTokens } from "./model.ts";
 const restorationBase = Effect.fn("Schema.restorationBase")(function* <R>(
   current: Snapshot,
   desired: Snapshot,
-  replays: (sql: string) => Effect.Effect<boolean, never, R>,
+  // Whether local replay fails because it does not know a setting.
+  unknown: (sql: string) => Effect.Effect<boolean, never, R>,
 ) {
   const resets: { target: string; sql: string }[] = [];
   const base: Snapshot[number][] = [];
@@ -59,10 +61,13 @@ const restorationBase = Effect.fn("Schema.restorationBase")(function* <R>(
     for (const [name, { sql }] of yield* readSettings(table.sql))
       if (
         !kept.has(name) &&
-        !(yield* replays(
-          "CREATE TABLE t (id UInt8) ENGINE = MergeTree ORDER BY id SETTINGS " +
-            sql,
-        ))
+        (placement.test(name) ||
+          (yield* unknown(
+            "CREATE TABLE " +
+              table.name +
+              " (id UInt8) ENGINE = MergeTree ORDER BY id SETTINGS " +
+              sql,
+          )))
       )
         extra.push(name);
     if (!extra.length) {
@@ -218,7 +223,10 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
       : yield* restorationBase(actual, desired, (sql) =>
           Effect.scoped(parseChanges([sql])).pipe(
             Effect.flatMap(replay.at),
-            Effect.match({ onFailure: () => false, onSuccess: () => true }),
+            Effect.match({
+              onFailure: (error) => String(error).includes("(unknown setting"),
+              onSuccess: () => false,
+            }),
           ),
         );
   // A replaced view is dropped before any edits. Verify from the state
@@ -285,9 +293,7 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
   // Such a setting may decide what a TTL deletes, so neither order is safe.
   for (const { target, sql } of resets)
     if (
-      verified.changes.some(
-        (c) => c.target === target && c.kind.endsWith("TTL"),
-      )
+      verified.changes.some((c) => c.target === target && /\bTTL\b/.test(c.sql))
     )
       return yield* fault(
         target,

@@ -1106,6 +1106,23 @@ it.effect("a rename cannot take over a column of a joined table", () =>
   }),
 );
 
+it.effect.each([
+  "CREATE TABLE u (id UInt32) ENGINE = MergeTree ORDER BY id",
+  "CREATE MATERIALIZED VIEW v TO t AS SELECT id FROM s",
+  "ALTER TABLE t ADD COLUMN x UInt8",
+  "ALTER TABLE t MODIFY SETTING ttl_only_drop_parts = 1",
+  "ALTER TABLE t RESET SETTING ttl_only_drop_parts",
+])("refuses INTO OUTFILE after %s", (sql) =>
+  Effect.gen(function* () {
+    const create = "CREATE TABLE t (id UInt32) ENGINE = MergeTree ORDER BY id";
+    const input = yield* steps([create, sql + " INTO OUTFILE 'x'"]);
+    for (const validate of [validateReplay, validateDeployment])
+      expect(String(yield* Effect.flip(validate(input)))).toContain(
+        "Migrations cannot reach outside their database: INTO OUTFILE.",
+      );
+  }),
+);
+
 it.effect("names a Memory table whose settings cannot be reset", () =>
   Effect.gen(function* () {
     const input = yield* steps([

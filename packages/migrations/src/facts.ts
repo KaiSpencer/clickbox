@@ -772,6 +772,7 @@ export function outside(value: unknown): string | undefined {
   const current = node(value);
   const type = text(current.type);
   const name = text(current.name);
+  if (current.out_file) return "INTO OUTFILE";
   for (const key of ["table_function", "as_table_function"])
     if (current[key]) return "table function " + text(node(current[key]).name);
   for (const key of ["database", "table_database", "as_database"])

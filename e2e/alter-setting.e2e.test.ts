@@ -100,16 +100,19 @@ serverTests("Setting changes", (it) => {
   );
 
   // Applies the table, then gives it other settings and one expired row.
-  const drifted = (recorded: string, live: string) =>
+  const drifted = (recorded: string, live: string, column = "") =>
     Effect.gen(function* () {
       const project = yield* emptyProject;
-      const base =
-        "CREATE TABLE t (id UInt32, d Date) ENGINE = MergeTree ORDER BY id ";
-      yield* project.addMigration("initial", base + recorded);
+      const table = (columns: string, tail: string) =>
+        `CREATE TABLE t (id UInt32, d Date${columns}) ENGINE = MergeTree ORDER BY id ${tail}`;
+      yield* project.addMigration(
+        "initial",
+        table(column && ", " + column, recorded),
+      );
       yield* project.exec(["migrate", "apply"]);
       yield* project.exec(["schema", "diff"]);
       yield* project.command("DROP TABLE t SYNC");
-      yield* project.command(base + live);
+      yield* project.command(table("", live));
       yield* project.command("INSERT INTO t VALUES (1, '2020-01-01')");
       const accepted = yield* project.exec(["schema", "accept"]);
       yield* project.exec([
@@ -157,16 +160,39 @@ serverTests("Setting changes", (it) => {
     }),
   );
 
+  it.effect("restore refuses a fixed setting that needs another one", () =>
+    Effect.gen(function* () {
+      const project = yield* drifted(
+        "",
+        "SETTINGS index_granularity_bytes = 512, min_index_granularity_bytes = 256",
+      );
+      yield* project.exec(
+        ["schema", "restore"],
+        /rebuild_required: SETTINGS \(index_granularity_bytes\)/,
+      );
+    }),
+  );
+
   it.effect("restore resets a setting that replay does not support first", () =>
     Effect.gen(function* () {
       const project = yield* drifted(
         "SETTINGS merge_with_ttl_timeout = 120",
         "SETTINGS merge_with_ttl_timeout = 60, storage_policy = 'default'",
       );
-      const preview = yield* project.exec(["schema", "restore"]);
-      expect(preview.sql[0]).toBe(
-        "ALTER TABLE t RESET SETTING storage_policy;",
+      // Newer than the embedded engine, on servers that have it.
+      const recent = "group_fsync_before_insert_finish";
+      const known = yield* project.rows(
+        `SELECT 1 FROM system.merge_tree_settings WHERE name = '${recent}'`,
       );
+      if (known.length)
+        yield* project.command(`ALTER TABLE t MODIFY SETTING ${recent} = 1`);
+      const preview = yield* project.exec(["schema", "restore"]);
+      expect(preview.sql.toSorted()).toEqual([
+        "ALTER TABLE t MODIFY SETTING merge_with_ttl_timeout = 120;",
+        ...(known.length ? [`ALTER TABLE t RESET SETTING ${recent};`] : []),
+        "ALTER TABLE t RESET SETTING storage_policy;",
+      ]);
+      expect(preview.sql.at(-1)).toContain("merge_with_ttl_timeout");
       yield* project.exec([
         "schema",
         "restore",
@@ -183,10 +209,16 @@ serverTests("Setting changes", (it) => {
         "TTL d + INTERVAL 1 YEAR",
         "SETTINGS storage_policy = 'default'",
       );
-      yield* project.exec(
-        ["schema", "restore"],
-        /Review and run this first: ALTER TABLE t RESET SETTING storage_policy;/,
+      const reason =
+        /Review and run this first: ALTER TABLE t RESET SETTING storage_policy;/;
+      yield* project.exec(["schema", "restore"], reason);
+      // The same for the TTL of a column that restore adds.
+      const column = yield* drifted(
+        "",
+        "SETTINGS storage_policy = 'default'",
+        "x UInt8 TTL d",
       );
+      yield* column.exec(["schema", "restore"], reason);
     }),
   );
 
