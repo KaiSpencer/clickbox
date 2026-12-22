@@ -75,11 +75,15 @@ export function alterClauses(ast: unknown) {
     const column = node(command.col_decl);
     if (!column.type) continue;
     if (command.command_type === "MODIFY_COLUMN") {
-      // Only the TTL can change here. The rest would change without a word.
+      // The codec, the comment or the TTL can change here. A TTL is reviewed on
+      // its own, because it deletes values. The rest would change without a word.
       const name = text(column.name);
       if (command.first || command.column) found.add("a new position", name);
+      const known = column.ttl ? ["ttl"] : ["codec", "comment"];
       for (const [key, value] of Object.entries(column))
-        if (value && !["type", "name", "ttl"].includes(key))
+        if (["codec", "comment"].includes(key) && column.ttl)
+          found.add(key.toUpperCase() + " and TTL in one statement", name);
+        else if (value && !["type", "name", ...known].includes(key))
           found.add(
             columnClauses[key] ?? key.replaceAll("_", " ").toUpperCase(),
             name,
@@ -258,10 +262,8 @@ export function changedClauses(before: unknown, after: unknown) {
     )
       for (const { default_specifier } of [column, other])
         if (default_specifier) changed.add(text(default_specifier), name);
-    if (!same(column.comment, other.comment))
-      changed.add("column COMMENT", name);
     for (const [key, clause] of Object.entries(columnClauses))
-      if (!same(column[key], other[key])) changed.add(clause, name);
+      if (key !== "codec" && !same(column[key], other[key])) changed.add(clause, name);
   }
   for (const [key, clause] of [
     ["constraints", "CONSTRAINT"],
@@ -287,7 +289,6 @@ export function changedClauses(before: unknown, after: unknown) {
   for (const name of new Set([...was.keys(), ...now.keys()]))
     if (fixedSettings.has(name) && !same(was.get(name), now.get(name)))
       fixed.add("SETTINGS", name);
-  if (!same(a.comment, b.comment)) changed.add("table COMMENT");
   return { fixed: String(fixed), changed: String(changed) };
 }
 

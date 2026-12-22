@@ -440,6 +440,11 @@ function makeMigrator(lock: Semaphore.Semaphore) {
                                     "The index covers only new and merged rows. Run MATERIALIZE INDEX to index the others.",
                                   ]
                                 : []),
+                              ...(kind === "modifyCodec"
+                                ? [
+                                    "The codec covers only new and merged rows.",
+                                  ]
+                                : []),
                               ...(kind === "dropIndex"
                                 ? ["Queries may be slower without the index."]
                                 : []),

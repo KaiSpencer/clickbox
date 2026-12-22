@@ -167,6 +167,40 @@ function ttlRange(tokens: readonly EditorToken[], after = 0) {
   return start < 0 ? undefined : ([start, tokens.length] as const);
 }
 
+// The codec and the comment of a rendered column, as they are written.
+const codecOf = (tokens: readonly EditorToken[]) => {
+  const start = tokens.findIndex(
+    (t, i) =>
+      t.text === "CODEC" &&
+      tokens[i + 1]?.text === "(" &&
+      startsClause(tokens, i),
+  );
+  if (start < 0) return;
+  let depth = 0;
+  const end = tokens.findIndex(({ text }, i) => {
+    if (i > start && text === "(") depth++;
+    return i > start && text === ")" && !--depth;
+  });
+  return tokens.slice(start, end + 1);
+};
+const commentOf = (tokens: readonly EditorToken[]) => {
+  const start = tokens.findIndex(
+    (t, i) =>
+      t.text === "COMMENT" &&
+      tokens[i + 1]?.text.startsWith("'") &&
+      startsClause(tokens, i),
+  );
+  return start < 0 ? undefined : tokens.slice(start + 1, start + 2);
+};
+// The comment of a rendered table comes last.
+const tableComment = (tokens: readonly EditorToken[]) => {
+  const end = tokens.length - Number(tokens.at(-1)?.text === ";");
+  return tokens[end - 2]?.text === "COMMENT" &&
+    tokens[end - 1]!.text.startsWith("'")
+    ? end - 2
+    : undefined;
+};
+
 // What follows the name of each column and index in a rendered CREATE TABLE,
 // and every TTL. ClickHouse quotes column names there, and does not quote INDEX.
 export function clausesOf(sql: string, all: readonly EditorToken[]) {
@@ -179,6 +213,8 @@ export function clausesOf(sql: string, all: readonly EditorToken[]) {
   const columns = new Map<string, Clause>();
   const indexes = new Map<string, Clause>();
   const ttls = new Map<string, Clause>();
+  const codecs = new Map<string, string>();
+  const comments = new Map<string, string>();
   let depth = 0;
   let start = 0;
   let list = 0;
@@ -195,6 +231,10 @@ export function clausesOf(sql: string, all: readonly EditorToken[]) {
       (index ? indexes : columns).set(key, clause(rest));
       const ttl = !index && ttlRange(rest);
       if (ttl) ttls.set(key, clause(rest.slice(...ttl)));
+      const codec = !index && codecOf(rest);
+      if (codec) codecs.set(key, clause(codec).sql);
+      const comment = !index && commentOf(rest);
+      if (comment) comments.set(key, clause(comment).sql);
     }
     if (end) {
       list = i + 1;
@@ -202,10 +242,14 @@ export function clausesOf(sql: string, all: readonly EditorToken[]) {
     }
   }
   const range = ttlRange(tokens, list);
+  const comment = tableComment(tokens);
   return {
     columns,
     indexes,
     ttls,
+    codecs,
+    comments,
+    comment: comment === undefined ? undefined : tokens[comment + 1]!.text,
     ttl: range && clause(tokens.slice(...range)),
   };
 }
@@ -240,12 +284,14 @@ export function describe(tokens: readonly EditorToken[]) {
     }
   }
   if (storage < 0) return { defaults, computed, storage: "" };
-  // The TTL and the settings can change in place, unlike the rest.
+  // The TTL, the settings and the comment can change in place, unlike the rest.
   const [from, to] = ttlRange(tokens, storage) ?? [0, 0];
   const { start, end } = storageSettings(tokens) ?? { start: 0, end: 0 };
+  const comment = tableComment(tokens) ?? tokens.length;
   const fixed = tokens.filter(
     (t, i) =>
       i >= storage &&
+      i < comment &&
       t.text !== ";" &&
       !(i >= from - 1 && i < to) &&
       !(i >= start && i < end),

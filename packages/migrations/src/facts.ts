@@ -159,6 +159,17 @@ export function declaredSettings(ast: unknown): readonly string[] {
     : [];
 }
 
+// The codecs that a statement names. CODEC(Default) is the table's own.
+export function codecs(value: unknown): readonly string[] {
+  if (!value || typeof value !== "object") return [];
+  const current = node(value);
+  if (current.type === "Function" && current.kind === "CODEC")
+    return children(current.arguments)
+      .map((codec) => text(codec.name))
+      .filter((name) => !/^default$/i.test(name));
+  return Object.values(value).flatMap(codecs);
+}
+
 // The settings that ALTER TABLE ... MODIFY SETTING and RESET SETTING name.
 export function alteredSettings(ast: unknown) {
   const commands = children(node(ast).command_list);

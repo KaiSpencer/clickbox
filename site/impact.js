@@ -157,12 +157,14 @@ const storage = Effect.fn("Preview.storage")(function* (sql) {
     tree: JSON.stringify(ast.storage),
   };
 });
-// The sandbox runs Memory tables, which have neither a TTL nor these settings.
+// The sandbox runs Memory tables, which have neither a TTL nor these settings. A table
+// comment is part of the declared storage too.
 const storageOnly = new Set([
   "modifyTTL",
   "removeTTL",
   "modifySetting",
   "resetSetting",
+  "modifyComment",
 ]);
 // Follow declared storage through CREATE, RENAME TABLE and DROP TABLE. A
 // statement that only changes storage gives the table its desired storage.

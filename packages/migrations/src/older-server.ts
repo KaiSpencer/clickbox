@@ -3,7 +3,7 @@ import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { parseSql } from "@clickbox/core/parser";
 import { settingNames, viewParts } from "./definition.ts";
-import { alteredSettings } from "./facts.ts";
+import { alteredSettings, codecs } from "./facts.ts";
 import { editorTokens } from "./model.ts";
 import type { MigrationSteps } from "./source.ts";
 
@@ -12,6 +12,15 @@ import type { MigrationSteps } from "./source.ts";
 // warnings and never decide whether a migration can run.
 const found = Schema.decodeUnknownEffect(
   Schema.Array(Schema.Struct({ name: Schema.String })),
+);
+// Some versions also say which codecs are experimental.
+const listed = Schema.decodeUnknownEffect(
+  Schema.Array(
+    Schema.Struct({
+      name: Schema.String,
+      is_experimental: Schema.optional(Schema.Unknown),
+    }),
+  ),
 );
 
 // No system table lists the settings of a Memory table.
@@ -46,17 +55,21 @@ export const olderServer = Effect.fn("OlderServer.warnings")(
   function* (steps: MigrationSteps) {
     const warnings = new Map<string, string>();
     const declared = new Map<string, readonly string[]>();
+    const compressed = new Map<string, readonly string[]>();
     for (const step of steps)
       if (
         step.kind === "create" ||
         step.kind === "view" ||
-        step.kind === "addColumn"
-      )
+        step.kind === "addColumn" ||
+        step.kind === "modifyCodec"
+      ) {
         declared.set(
           step.path,
           step.kind === "create" ? [...(yield* settingNames(step.sql))] : [],
         );
-      else if (step.kind === "modifySetting" || step.kind === "resetSetting") {
+        if (step.kind !== "view")
+          compressed.set(step.path, codecs(yield* parseSql(step.sql)));
+      } else if (step.kind === "modifySetting" || step.kind === "resetSetting") {
         const { set, reset } = alteredSettings(yield* parseSql(step.sql));
         declared.set(step.path, [...set, ...reset]);
       }
@@ -73,6 +86,13 @@ export const olderServer = Effect.fn("OlderServer.warnings")(
           )).map((row) => row.name)
         : [],
     );
+    const offered = new Map(
+      [...compressed.values()].some((list) => list.length)
+        ? (yield* listed(yield* db.rows("SELECT * FROM system.codecs"))).map(
+            (row) => [row.name.toLowerCase(), !Number(row.is_experimental)],
+          )
+        : [],
+    );
     const [server] = yield* Schema.decodeUnknownEffect(
       Schema.Tuple([Schema.Struct({ version: Schema.String })]),
     )(yield* db.rows("SELECT version() AS version"));
@@ -83,10 +103,21 @@ export const olderServer = Effect.fn("OlderServer.warnings")(
         (name) => !known.has(name) && !memorySetting.test(name),
       );
       const clauses =
-        beforeOrder && (step.kind === "create" || step.kind === "addColumn")
+        beforeOrder && compressed.has(step.path)
           ? yield* columnClauses(step.sql)
           : undefined;
+      const used = [...new Set(compressed.get(step.path))];
+      const missing = used.filter((name) => !offered.has(name.toLowerCase()));
+      const experimental = used.filter(
+        (name) => offered.get(name.toLowerCase()) === false,
+      );
       const reasons = [
+        ...(missing.length
+          ? ["does not know the codec " + missing.join(", ")]
+          : []),
+        ...(experimental.length
+          ? ["treats the codec " + experimental.join(", ") + " as experimental"]
+          : []),
         ...(unknown.length
           ? ["does not know the setting " + unknown.join(", ")]
           : []),

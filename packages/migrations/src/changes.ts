@@ -51,7 +51,7 @@ export const unsupportedChange = Effect.fn("Schema.unsupportedChange")(
       reason: changed
         ? "Clickbox cannot change these clauses on an existing table yet: " +
           changed +
-          ". It can add, drop and rename columns, add and drop indexes, change TTLs and settings, change literal defaults and widen integers."
+          ". It can add, drop and rename columns, add and drop indexes, change TTLs, settings, codecs and comments, change literal defaults and widen integers."
         : undefined,
     };
   },
@@ -283,7 +283,11 @@ export const changes = Effect.fn("Schema.changes")(function* (
         alter +
           (was !== undefined && value === undefined
             ? "REMOVE DEFAULT"
-            : dest + (value === undefined ? "" : " DEFAULT " + value)) +
+            : dest +
+              // A type change keeps the default, which can be an expression.
+              (value === undefined || !literalText.test(value)
+                ? ""
+                : " DEFAULT " + value)) +
           ";",
       );
     }
@@ -504,6 +508,35 @@ export const changes = Effect.fn("Schema.changes")(function* (
         });
     };
     const formerNames = new Map([...renamed].map(([from, to]) => [to, from]));
+    // Neither of these rewrites or deletes anything.
+    for (const [c] of next.columns) {
+      const from = formerNames.get(c) ?? c;
+      if (!oldCols.has(from)) continue;
+      const [codec, comment] = [written.codecs.get(c), written.comments.get(c)];
+      const recodes = former.codecs.get(from) !== codec;
+      const recomments = former.comments.get(from) !== comment;
+      if (!recodes && !recomments) continue;
+      if (!identifier.test(c))
+        return yield* fault(name + "." + c, "Unsupported column identifier.");
+      if (recodes) {
+        warnings.push(
+          name + "." + c + ": the codec covers only new and merged rows.",
+        );
+        edits.push(
+          alter + "MODIFY COLUMN " + c + " " + (codec ?? "REMOVE CODEC") + ";",
+        );
+      }
+      if (recomments)
+        edits.push(
+          alter +
+            (comment
+              ? "COMMENT COLUMN " + c + " " + comment
+              : "MODIFY COLUMN " + c + " REMOVE COMMENT") +
+            ";",
+        );
+    }
+    if (former.comment !== written.comment)
+      edits.push(alter + "MODIFY COMMENT " + (written.comment ?? "''") + ";");
     for (const column of declarations(definition)) {
       const c = String(column.name);
       const from = formerNames.get(c) ?? c;
