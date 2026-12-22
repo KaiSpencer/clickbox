@@ -501,6 +501,33 @@ const source = (list = "") =>
     },
   ] as unknown as MigrationSteps;
 
+it.effect.each([
+  "ENGINE = MergeTree ORDER BY to + 1",
+  "(`x` UInt8, to UInt8) ENGINE = MergeTree ORDER BY x",
+  "ENGINE = MergeTree PARTITION BY to ORDER BY tuple()",
+  "DEFINER = to SQL SECURITY DEFINER",
+  "EMPTY",
+])("finds no TO table in a view with %s", (clauses) =>
+  Effect.gen(function* () {
+    for (const refresh of ["", "REFRESH EVERY 1 DAY APPEND "])
+      expect(
+        yield* viewParts(
+          `CREATE MATERIALIZED VIEW v ${refresh}${clauses} AS SELECT id AS to FROM s`,
+        ),
+      ).toBeUndefined();
+  }),
+);
+
+it.effect("finds the TO table after views with the names of clauses", () =>
+  Effect.gen(function* () {
+    expect(
+      yield* viewParts(
+        "CREATE MATERIALIZED VIEW empty REFRESH EVERY 1 DAY DEPENDS ON engine, to, sql APPEND TO definer AS SELECT id AS to FROM s",
+      ),
+    ).toMatchObject({ destination: "definer" });
+  }),
+);
+
 it.effect("reads the column list and query of a view", () =>
   Effect.gen(function* () {
     expect(

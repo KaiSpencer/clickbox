@@ -35,8 +35,9 @@ export const migrationStatements = Effect.fn("SQL.migrationStatements")(
   },
 );
 
-// The TO of a view with REFRESH. A user, a view or a table can have the name of
-// a clause, and a query can also contain TO, in WITH FILL.
+// The TO of a view with REFRESH, which comes before every other clause. A view
+// without it stores its own rows, and their columns, a user or a view can have
+// the name of a clause. A query can also contain TO, in WITH FILL.
 export function viewTarget(
   tokens: readonly { readonly text: string }[],
   from: number,
@@ -44,7 +45,9 @@ export function viewTarget(
   const i = tokens.findIndex(
     ({ text }, i) =>
       i >= from &&
-      /^(TO|AS)$/i.test(text) &&
+      /^(TO|AS|\(|ENGINE|ORDER|PARTITION|PRIMARY|SAMPLE|TTL|DEFINER|SQL|EMPTY|COMMENT)$/i.test(
+        text,
+      ) &&
       !/^(ON|,|\.)$/i.test(tokens[i - 1]!.text),
   );
   return tokens[i]?.text.toUpperCase() === "TO" ? i : -1;

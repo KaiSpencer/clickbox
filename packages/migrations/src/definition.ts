@@ -319,10 +319,13 @@ export const sameDefinition = Effect.fn("Definition.same")(function* (
   );
 });
 
-// ClickHouse leaves out quotes that a name does not need. A quoted CURRENT_USER
-// is a name, and without quotes it is not.
-const plainUser = (user: string) =>
-  /^(["`])(?!CURRENT_USER\1)([a-z_]\w*)\1$/i.exec(user)?.[2] ?? user;
+// ClickHouse writes backticks, and only around a name that needs them. A quoted
+// CURRENT_USER is a name, and without quotes it is not.
+const plainUser = (user: string) => {
+  const name = /^(["`])([^"`\\]+)\1$/.exec(user)?.[2];
+  if (name === undefined) return user;
+  return /^(?!CURRENT_USER$)[a-z_]\w*$/i.test(name) ? name : "`" + name + "`";
+};
 
 // CREATE MATERIALIZED VIEW [IF NOT EXISTS] name [REFRESH …] TO target (columns) …
 // AS SELECT …

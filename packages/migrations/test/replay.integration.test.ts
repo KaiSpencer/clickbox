@@ -295,6 +295,11 @@ it.live.each<readonly [string, string, boolean]>([
     "DEFINER = `a-b` SQL SECURITY DEFINER ",
     true,
   ],
+  [
+    "DEFINER = `a-c` SQL SECURITY DEFINER ",
+    "DEFINER = `a-b` SQL SECURITY DEFINER ",
+    false,
+  ],
   ["SQL SECURITY NONE ", "DEFINER = none SQL SECURITY DEFINER ", false],
   // ClickHouse accepts and shows a user with NONE, which makes no difference.
   ["DEFINER = a SQL SECURITY NONE ", "DEFINER = a SQL SECURITY NONE ", true],
@@ -353,6 +358,16 @@ it.live.each<readonly [string, string, string]>([
     "TO x DEFINER = `current_user` SQL SECURITY DEFINER",
     "TO x",
     "DEFINER = `current_user` SQL SECURITY DEFINER ",
+  ],
+  [
+    'TO x DEFINER = "current_user" SQL SECURITY DEFINER',
+    "TO x",
+    "DEFINER = `current_user` SQL SECURITY DEFINER ",
+  ],
+  [
+    'REFRESH EVERY 1 DAY APPEND TO x DEFINER = "a-b" SQL SECURITY DEFINER EMPTY',
+    "REFRESH EVERY 1 DAY APPEND TO x",
+    "DEFINER = `a-b` SQL SECURITY DEFINER ",
   ],
   // This is a user, not the type.
   [

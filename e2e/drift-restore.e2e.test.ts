@@ -48,6 +48,24 @@ serverTests("Drift kinds", (it) => {
       expect(yield* project.rows("SELECT id FROM counts")).toEqual([{ id: 3 }]);
     }),
   );
+  it.effect("restore keeps the rows of a view that took its place", () =>
+    Effect.gen(function* () {
+      const project = yield* drifted([
+        "DROP VIEW counts",
+        // The column to is no TO clause.
+        "CREATE MATERIALIZED VIEW counts REFRESH EVERY 1 YEAR APPEND ENGINE=MergeTree ORDER BY to + 1 EMPTY AS SELECT id AS to FROM events",
+      ]);
+      yield* project.command("INSERT INTO counts VALUES (7)");
+      const result = yield* project.refused([
+        "schema",
+        "restore",
+        "--preserve-history",
+        "--allow-destructive",
+      ]);
+      expect(result.error).toMatch(/without an explicit TO table/);
+      expect(yield* project.rows("SELECT to FROM counts")).toEqual([{ to: 7 }]);
+    }),
+  );
   for (const c of cases) {
     it.effect(c.name + ": restore", () =>
       Effect.gen(function* () {
