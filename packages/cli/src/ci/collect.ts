@@ -148,16 +148,19 @@ const describeType = ({ sql, ts }: { sql: string; ts: string }) =>
 
 const describeError = (sql: string, error: NonNullable<Contract["error"]>) => {
   const at = error.span && range(sql, error.span).start;
-  return (
-    (at ? at.line + ":" + at.column + " " : "") +
-    // These messages quote the SQL. The others only hold ClickHouse's name for
-    // the error.
-    (error.code === "CB1001"
+  // Only ClickHouse's name for an error is safe to show. The rest can quote the
+  // SQL, or name the values that cause the error.
+  const [reason] = /^[A-Z][A-Z\d_]+\b/.exec(error.message) ?? [];
+  const text =
+    error.code === "CB1001"
       ? "Syntax error"
-      : error.code === "CB1002"
+      : error.code === "CB1002" || !reason
         ? "Clickbox does not support this query. Run clickbox check for details."
-        : error.message)
-  );
+        : reason === error.message
+          ? reason
+          : reason +
+            " for some parameter values. Run clickbox check for details.";
+  return (at ? at.line + ":" + at.column + " " : "") + text;
 };
 
 const plainName = /^[\p{L}_][\p{L}\p{N}_]*(\.[\p{L}_][\p{L}\p{N}_]*)*$/u;
@@ -167,6 +170,16 @@ function fieldChanges(before: Contract, after: Contract) {
     ["params", "parameter"],
     ["row", "column"],
   ] as const) {
+    // Such a query has no fixed columns to compare.
+    if (key === "row" && (before.dynamic || after.dynamic)) {
+      if (before.dynamic !== after.dynamic)
+        lines.push(
+          "Its columns " +
+            (after.dynamic ? "now" : "no longer") +
+            " depend on its parameters.",
+        );
+      continue;
+    }
     const left = before[key] ?? [];
     const right = after[key] ?? [];
     for (const name of new Set([...left, ...right].map((f) => f.name))) {
@@ -846,7 +859,13 @@ export const collect = Effect.fn("CI.collect")(function* (
       name,
       status,
     }));
-    report.queries.changed = impact.summary.changed;
+    // The columns of an indeterminate query depend on its parameters.
+    const changed = impact.contracts.filter(
+      (c) =>
+        c.status === "changed" ||
+        (c.status === "indeterminate" && !isDeepStrictEqual(c.before, c.after)),
+    );
+    report.queries.changed = changed.length;
     if (files && oldFiles) {
       report.queries.added = [...files.keys()].filter(
         (file) => !oldFiles.has(file),
@@ -855,14 +874,13 @@ export const collect = Effect.fn("CI.collect")(function* (
         (file) => !files.has(file),
       ).length;
     }
-    for (const c of impact.contracts)
-      if (c.status === "changed")
-        report.reviews.push({
-          kind: "contract",
-          subject: c.file,
-          message: "has different types. Check the code that calls it.",
-          details: fieldChanges(c.before, c.after),
-        });
+    for (const c of changed)
+      report.reviews.push({
+        kind: "contract",
+        subject: c.file,
+        message: "has different types. Check the code that calls it.",
+        details: fieldChanges(c.before, c.after),
+      });
     for (const view of impact.views) {
       const review = view.after?.review.filter(
         (line) => !view.before?.review.includes(line),

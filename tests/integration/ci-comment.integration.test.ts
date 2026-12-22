@@ -25,6 +25,32 @@ it.live("keeps one comment on a pull request up to date", () =>
     yield* pr.run(0);
     expect(pr.state.comments).toHaveLength(101);
 
+    // None of these may write.
+    const silent = Effect.fn(function* (
+      args: string[] = [],
+      env: NodeJS.ProcessEnv = {},
+    ) {
+      expect((yield* pr.run(0, args, env)).writes).toEqual([]);
+    });
+    yield* silent(["--no-comment"]);
+    yield* silent(["--base", "main"]);
+    yield* silent([], { GITHUB_TOKEN: "" });
+    yield* silent([], { GITHUB_ACTOR: "dependabot[bot]" });
+    pr.state.head = "0".repeat(40);
+    yield* silent();
+    pr.state.head = pr.head;
+    yield* pr.describe("fork/repo");
+    yield* silent();
+    yield* pr.describe();
+    // The report does not depend on GitHub.
+    pr.state.status = 403;
+    expect((yield* pr.run(0)).stderr).toContain("pull-requests: write");
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.live("keeps values of queries out of changed types", () =>
+  Effect.gen(function* () {
+    const pr = yield* pullRequest(typed);
     // A column without an alias is named after its SQL.
     for (const [sql, column] of [
       ["SELECT concat('private', note) FROM events", "1 absent → String"],
@@ -53,11 +79,28 @@ it.live("keeps one comment on a pull request up to date", () =>
       expect(text).toContain("column value absent → " + type + "`");
       expect(text).not.toContain("private");
     }
+    yield* pr.write({
+      [read]:
+        "SELECT if({v:Enum8('private' = 1, 'b' = 2)} = 'private', toString(id), id) AS v FROM events",
+    });
+    const varies = (yield* pr.run(0)).writes[0]!;
+    expect(varies).toContain("Its columns now depend on its parameters.");
+    expect(varies).not.toMatch(/private|→ absent/);
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.live("keeps the SQL of queries out of errors", () =>
+  Effect.gen(function* () {
+    const pr = yield* pullRequest(typed);
     const summary = join(pr.project, "summary.md");
     for (const [sql, message] of [
       ["SELECT day FROM events WHERE = 'private'", /1:\d+ Syntax error/],
       ["SELECT {v:UInt32 /* private */} AS v", /does not support this query/],
       ["SELECT {v:Enum8($$private$$=1)} AS v", /does not support this query/],
+      [
+        "SELECT if({v:Enum8('private' = 1, 'b' = 2)} = 'private', gone, id) AS v FROM events",
+        /UNKNOWN_IDENTIFIER for some parameter values/,
+      ],
     ] as const) {
       yield* pr.write({ [read]: sql });
       const failed = yield* pr.run(1, [], { GITHUB_STEP_SUMMARY: summary });
@@ -69,28 +112,6 @@ it.live("keeps one comment on a pull request up to date", () =>
         expect(shown).not.toContain("private");
       }
     }
-    yield* pr.write(typed);
-
-    // None of these may write.
-    const silent = Effect.fn(function* (
-      args: string[] = [],
-      env: NodeJS.ProcessEnv = {},
-    ) {
-      expect((yield* pr.run(0, args, env)).writes).toEqual([]);
-    });
-    yield* silent(["--no-comment"]);
-    yield* silent(["--base", "main"]);
-    yield* silent([], { GITHUB_TOKEN: "" });
-    yield* silent([], { GITHUB_ACTOR: "dependabot[bot]" });
-    pr.state.head = "0".repeat(40);
-    yield* silent();
-    pr.state.head = pr.head;
-    yield* pr.describe("fork/repo");
-    yield* silent();
-    yield* pr.describe();
-    // The report does not depend on GitHub.
-    pr.state.status = 403;
-    expect((yield* pr.run(0)).stderr).toContain("pull-requests: write");
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
