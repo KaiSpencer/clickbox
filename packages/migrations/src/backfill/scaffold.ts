@@ -74,8 +74,17 @@ const identifiers = (node: unknown): string[] => {
     ? Object.values(node).flatMap(identifiers)
     : [];
 };
+const unsigned = /^UInt(8|16|32|64)$/;
 const bare = (type: string) =>
   /^LowCardinality\((.*)\)$/s.exec(type)?.[1] ?? type;
+
+// Look at the constructors only. An enum can have a label called Float.
+const inexact = (type: string) =>
+  /Float|Dynamic|Variant|JSON|AggregateFunction/.test(
+    type.replace(/'(?:[^'\\]|\\.|'')*'/g, ""),
+  );
+// Every unsigned key fits into a wider one.
+const width = (type: string) => Number(unsigned.exec(type)?.[1] ?? NaN);
 
 // What sum returns, or undefined for a type whose sum is not exact.
 export function sumType(type: string): string | undefined {
@@ -182,6 +191,41 @@ export const readView = Effect.fn("Backfill.readView")(function* (
   return { keys, values } satisfies ViewShape;
 });
 
+const columnList = Schema.is(
+  Schema.Struct({
+    columns_list: Schema.Struct({
+      columns: Schema.Struct({
+        children: Schema.Array(
+          Schema.Struct({
+            name: Schema.String,
+            default_specifier: Schema.optional(Schema.String),
+          }),
+        ),
+      }),
+    }),
+  }),
+);
+// ClickHouse computes an ALIAS on every read. One like rand() never gives the
+// same value twice, so the check would fail after a correct insert.
+export const checkSource = Effect.fn("Backfill.checkSource")(function* (
+  view: string,
+  { keys, values }: ViewShape,
+  source: Snapshot[number],
+) {
+  const refuse = (reason: string) =>
+    fault(view, "Cannot create a backfill for this view. " + reason);
+  const table = yield* parseSql(source.sql).pipe(
+    Effect.mapError(() => refuse(`Cannot read ${source.name}.`)),
+  );
+  if (!columnList(table)) return yield* refuse(`Cannot read ${source.name}.`);
+  const used = new Set([...keys, ...values].map((o) => o.column));
+  for (const { name, default_specifier } of table.columns_list.columns.children)
+    if (default_specifier === "ALIAS" && used.has(name))
+      return yield* refuse(
+        `${name} is an ALIAS column of ${source.name}, which ClickHouse computes again on every read.`,
+      );
+});
+
 // Whether the destination stores what the view returns, and merges it into the
 // right totals.
 export const checkDestination = Effect.fn("Backfill.checkDestination")(
@@ -206,19 +250,20 @@ export const checkDestination = Effect.fn("Backfill.checkDestination")(
       );
     for (const { name, column } of keys) {
       const type = from.get(column)!;
-      if (/Float|Dynamic|Variant|JSON|AggregateFunction/.test(type))
+      if (inexact(type))
         return yield* refuse(
           `The key ${column} has type ${type}, which cannot be compared exactly.`,
         );
-      if (bare(type) !== bare(to.get(name)!))
+      const stored = to.get(name)!;
+      if (bare(type) !== bare(stored) && !(width(type) < width(stored)))
         return yield* refuse(
-          `The key ${name} has type ${to.get(name)} in ${destination.name}, but ${type} in ${source.name}.`,
+          `The key ${name} has type ${stored} in ${destination.name}, but ${type} in ${source.name}.`,
         );
     }
     for (const { name, fn, column } of values) {
       const type = column === undefined ? "" : from.get(column)!;
       // The order of the rows decides a float sum, and max of 0.0 and -0.0.
-      if (/Float|Dynamic|Variant|JSON|AggregateFunction/.test(type))
+      if (inexact(type))
         return yield* refuse(
           `${name} uses ${fn} of ${column}, which has type ${type}. The same rows can give different results.`,
         );
@@ -373,7 +418,6 @@ function renderCount(
   };
 }
 
-const unsigned = /^UInt(8|16|32|64)$/;
 const temporal = ["Date", "DateTime", "DateTime('UTC')"];
 
 // Every group must lie in one batch, so the range column has to be a key.
@@ -438,6 +482,12 @@ export const scaffoldJob = Effect.fn("Backfill.create")(function* (
         candidates.map((k) => k.column).join(" or ") +
         ".",
     );
+  const reserved = [range.column, range.name].find((c) => quote(c) !== c);
+  if (reserved !== undefined)
+    return yield* fault(
+      view,
+      `Cannot split batches by ${reserved}, because SQL needs quotes around that name.`,
+    );
   const key = range.column;
   const columnType = typeOf(key);
   const [first] = shape.values;
@@ -453,6 +503,8 @@ export const scaffoldJob = Effect.fn("Backfill.create")(function* (
     target.columns[1]?.[0] === first.name
       ? first.name
       : undefined;
+  yield* checkDestination(view, shape, table, target);
+  if (single === undefined) yield* checkSource(view, shape, table);
   const numeric = unsigned.test(columnType);
   const requires = definition.path.split("/")[0]!;
   let spec: Backfill | Spec;
@@ -476,16 +528,6 @@ export const scaffoldJob = Effect.fn("Backfill.create")(function* (
       );
     spec = { source, destination, from, to, batchSize, requires };
   } else {
-    if (single === undefined)
-      yield* checkDestination(view, shape, table, target);
-    else if (
-      target.columns[0]![1] !== columnType ||
-      target.columns[1]![1] !== "UInt64"
-    )
-      return yield* fault(
-        view,
-        "Match the source key type and use a UInt64 count in the destination.",
-      );
     if (strategy === "partition" && (!Number.isNaN(batchSize) || unit))
       return yield* fault(
         name,
