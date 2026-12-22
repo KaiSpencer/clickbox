@@ -1,4 +1,9 @@
-import { createRejected, granted, insertOutcome } from "./attempt.ts";
+import {
+  createRejected,
+  exchangeRejected,
+  granted,
+  insertOutcome,
+} from "./attempt.ts";
 import { editorTokens } from "@clickbox/core/lexer";
 import { parseSql } from "@clickbox/core/parser";
 import * as Schema from "effect/Schema";
@@ -36,6 +41,7 @@ import {
   clashes,
   declaredColumns,
   queryReads,
+  readerShape,
   trigger,
   type TableFunction,
 } from "./facts.ts";
@@ -492,6 +498,9 @@ const liveCycles = Effect.fn("Migration.liveCycles")(function* (
 export const liveDependencies = Effect.fn("Migration.dependencies")(function* (
   written: MigrationSteps,
   managed: readonly { name: string; engine: string; sql?: string }[],
+  // The EXCHANGE TABLES statements whose two tables readers can tell apart.
+  // Without this set, treat every pair that way.
+  unlike?: ReadonlySet<string>,
 ) {
   const pending = singleSteps(written);
   yield* checkReplacingViews(pending, managed);
@@ -516,6 +525,8 @@ export const liveDependencies = Effect.fn("Migration.dependencies")(function* (
       ].includes(step.kind)
     )
       targets.set(step.target, step.path);
+    else if (step.kind === "exchangeTables" && unlike?.has(step.path) !== false)
+      for (const name of [step.target, step.to]) targets.set(name, step.path);
   // Some queries fail once a table has another column, or read that column
   // where they meant something else with the same name.
   const added: { table: string; path: string; columns: readonly string[] }[] =
@@ -743,7 +754,9 @@ const unmanagedViews = Effect.fn("Migration.unmanagedViews")(function* (
 export const atomicOnly = Effect.fn("Migration.atomicOnly")(function* (
   pending: MigrationSteps,
 ) {
-  const step = pending.find((s) => s.kind === "view" && s.replaces);
+  const step = pending.find(
+    (s) => (s.kind === "view" && s.replaces) || s.kind === "exchangeTables",
+  );
   if (!step) return;
   const db = yield* Database;
   const rows = yield* db.rows(
@@ -756,7 +769,9 @@ export const atomicOnly = Effect.fn("Migration.atomicOnly")(function* (
   )
     return yield* fault(
       step.path,
-      "Views that replace their table are only supported in Atomic databases, so not on ClickHouse Cloud. Use APPEND, or a database with the Atomic engine.",
+      step.kind === "exchangeTables"
+        ? "EXCHANGE TABLES is only supported in Atomic databases, so not on ClickHouse Cloud."
+        : "Views that replace their table are only supported in Atomic databases, so not on ClickHouse Cloud. Use APPEND, or a database with the Atomic engine.",
     );
 });
 
@@ -848,7 +863,11 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
   // Renames and changes in place prove identity by UUID. Refuse before the
   // first statement, not after part of the migration has run.
   for (const target of new Set(
-    pending.filter((s) => altersInPlace(s.kind)).map((s) => s.target),
+    pending
+      .filter((s) => altersInPlace(s.kind))
+      .flatMap((s) =>
+        s.kind === "exchangeTables" ? [s.target, s.to] : [s.target],
+      ),
   ))
     if (names.has(target)) yield* tableIdentity(target);
   // Compare ownership against the initial live snapshot. A pending DROP VIEW
@@ -873,6 +892,11 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
         step.path,
         "Refusing to modify unmanaged object " + step.target,
       );
+    if (step.kind === "exchangeTables" && !names.has(step.to))
+      return yield* fault(
+        step.path,
+        "Refusing to modify unmanaged object " + step.to,
+      );
     if (
       step.kind === "dropView" ||
       step.kind === "dropTable" ||
@@ -888,12 +912,25 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
       names.add(step.to);
     }
   }
+  const unlike = new Set<string>();
+  for (const step of pending)
+    if (step.kind === "exchangeTables") {
+      const tables = yield* replay.at(steps.slice(0, steps.indexOf(step)));
+      const [a, b] = yield* Effect.forEach([step.target, step.to], (name) => {
+        const table = tables.find((t) => t.name === name);
+        return Effect.map(parseSql(table?.sql ?? ""), (ast) =>
+          JSON.stringify([table?.columns, readerShape(ast)]),
+        );
+      });
+      if (a !== b) unlike.add(step.path);
+    }
   const proposed = pending.length
     ? yield* expectedFrom(replay, steps, pending)
     : current;
   yield* liveDependencies(
     pending.filter((s) => !reviewed.absent.has(s.path)),
     expected,
+    unlike,
   );
   yield* checkReplacedTables(pending, expected);
   // Each statement checks its table against the identity approved here.
@@ -1006,6 +1043,43 @@ export const resolveAttempt = Effect.fn("Migration.resolve")(function* (
     yield* journal.append(verified);
     return { path, attempt };
   }
+  const event = { attempt, path, digest: step.digest };
+  const resolved = { ...event, phase: "verified" } as const;
+  if (step.kind === "exchangeTables") {
+    const [a, b] = attempt.split(":").slice(1);
+    const now = [
+      yield* tableIdentity(step.target),
+      yield* tableIdentity(step.to),
+    ];
+    if (a && b && now[0] === a && now[1] === b) {
+      if (!(yield* exchangeRejected(attempt, step, [a, b])))
+        return yield* fault(
+          path,
+          "The tables are not swapped, and Clickbox cannot prove that the statement will not run later. Pause writes to both tables and check that query " +
+            attempt +
+            " is not in system.processes on the server. Then run the EXCHANGE TABLES statement yourself, once, and resolve this attempt again. No history was recorded.",
+        );
+      const rejected = { ...event, phase: "failed" } as const;
+      yield* Effect.fromResult(plan(steps, [...events, rejected]));
+      yield* journal.append(rejected);
+      return {
+        path,
+        attempt,
+        rejected: true,
+        swap: true,
+        pinned: pinned(events, step.digest),
+      };
+    }
+    if (!a || !b || now[0] !== b || now[1] !== a)
+      return yield* fault(
+        path,
+        "Cannot prove the swap, because " +
+          step.target +
+          " or " +
+          step.to +
+          " is now another table. No history was recorded.",
+      );
+  }
   if (
     step.kind === "renameTable" &&
     !attempt.endsWith(":" + (yield* tableIdentity(step.to)))
@@ -1013,6 +1087,7 @@ export const resolveAttempt = Effect.fn("Migration.resolve")(function* (
     return yield* fault(path, "Cannot prove rename identity.");
   if (
     step.kind !== "renameTable" &&
+    step.kind !== "exchangeTables" &&
     altersInPlace(step.kind) &&
     !attempt.endsWith(":" + (yield* tableIdentity(step.target)))
   )
@@ -1039,8 +1114,6 @@ export const resolveAttempt = Effect.fn("Migration.resolve")(function* (
         step.target +
         " to finish, then inspect system.mutations before resolving.",
     );
-  const event = { attempt, path, digest: step.digest };
-  const resolved = { ...event, phase: "verified" } as const;
   yield* Effect.fromResult(plan(steps, [...events, resolved]));
   if (step.kind === "insert") {
     yield* insertOutcome(attempt, step.target);
@@ -1064,7 +1137,8 @@ export const resolveAttempt = Effect.fn("Migration.resolve")(function* (
   const after = yield* replay.at(steps.slice(0, index + 1));
   const names = new Set([...before, ...after].map((t) => t.name));
   if (
-    !differences(before, after).length ||
+    // Two tables with the same definition can swap. The UUIDs prove it.
+    (step.kind !== "exchangeTables" && !differences(before, after).length) ||
     differences(
       after,
       yield* inspectAgainst(after, steps.slice(0, index + 1), names),
@@ -1090,6 +1164,14 @@ export const resolveAttempt = Effect.fn("Migration.resolve")(function* (
     ...resolved,
     ...(id && (step.kind === "create" || replaced)
       ? { table_ids: yield* createdIdentity(replaced || step.target) }
+      : {}),
+    ...(id && step.kind === "exchangeTables"
+      ? {
+          table_ids: tableIds([
+            { name: step.target, uuid: attempt.split(":")[2]! },
+            { name: step.to, uuid: attempt.split(":")[1]! },
+          ]),
+        }
       : {}),
   });
   return { path, attempt };

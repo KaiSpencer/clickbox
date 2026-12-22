@@ -1,5 +1,6 @@
 import {
   createAbsent,
+  exchangeAbsent,
   settingRefused,
   serverException,
   startAttempt,
@@ -7,6 +8,7 @@ import {
 import { gate } from "./backfill.ts";
 import {
   altersInPlace,
+  exchange,
   classify,
   type Reviewed,
   singleSteps,
@@ -78,14 +80,18 @@ const execute = Effect.fn("Migrator.execute")(function* (
   // Such a view deletes the rows of its table.
   const table =
     step.kind === "view" && step.replaces ? step.destination : step.target;
-  const wanted = live?.identities.get(table);
-  if (wanted !== undefined && (yield* tableUuid(table)) !== wanted)
-    return yield* new InvalidMigration({
-      path: step.path,
-      reason:
-        table +
-        " was replaced after approval. This statement did not run. Review migrate plan again.",
-    });
+  for (const name of step.kind === "exchangeTables"
+    ? [step.target, step.to]
+    : [table]) {
+    const wanted = live?.identities.get(name);
+    if (wanted !== undefined && (yield* tableUuid(name)) !== wanted)
+      return yield* new InvalidMigration({
+        path: step.path,
+        reason:
+          name +
+          " was replaced after approval. This statement did not run. Review migrate plan again.",
+      });
+  }
   const nothing = live?.absent.has(step.path);
   if (nothing) yield* provenAbsent(step);
   // Keep the pre-DDL UUID with the durable attempt, even on older journals.
@@ -93,7 +99,14 @@ const execute = Effect.fn("Migrator.execute")(function* (
     live && altersInPlace(step.kind)
       ? yield* tableIdentity(step.target)
       : undefined;
-  const attempt = crypto.randomUUID() + (identity ? ":" + identity : "");
+  // The two tables of a swap, in the order of their names before it.
+  const other =
+    identity && step.kind === "exchangeTables"
+      ? yield* tableIdentity(step.to)
+      : undefined;
+  const attempt = [crypto.randomUUID(), identity, other]
+    .filter(Boolean)
+    .join(":");
   const start = performance.now();
   // Its UUID is final once the view is gone.
   const released =
@@ -104,6 +117,18 @@ const execute = Effect.fn("Migrator.execute")(function* (
       yield* journal.append({
         ...(phase === "succeeded" && live?.track && step.kind === "create"
           ? { table_ids: yield* createdIdentity(step.target) }
+          : {}),
+        ...(phase === "succeeded" &&
+        live?.track &&
+        step.kind === "exchangeTables" &&
+        identity &&
+        other
+          ? {
+              table_ids: tableIds([
+                { name: step.target, uuid: other },
+                { name: step.to, uuid: identity },
+              ]),
+            }
           : {}),
         ...(phase === "succeeded" && live?.track && released && settled
           ? { table_ids: tableIds([{ name: released, uuid: settled }]) }
@@ -129,7 +154,11 @@ const execute = Effect.fn("Migrator.execute")(function* (
   if (result._tag === "Failure") {
     const error = result.failure;
     // A server exception alone does not rule out a partially executed write.
-    const grant = rejectedGrant(error, step.target, step.kind === "insert");
+    const grant =
+      rejectedGrant(error, step.target, step.kind === "insert") ??
+      (step.kind === "exchangeTables"
+        ? rejectedGrant(error, step.to, false)
+        : undefined);
     if (grant !== undefined) {
       yield* record("failed");
       return yield* new InvalidMigration({
@@ -153,6 +182,12 @@ const execute = Effect.fn("Migrator.execute")(function* (
           "ClickHouse refused DROP TABLE (TABLE_SIZE_EXCEEDS_MAX_DROP_SIZE_LIMIT). Review the size guard and plan again.",
       });
     }
+    const swapRefused =
+      step.kind === "exchangeTables" &&
+      !!identity &&
+      !!other &&
+      serverException(error) &&
+      (yield* exchangeAbsent(attempt, step, [identity, other]));
     const refused = settingRefused(
       singleSteps([step]).map((s) => s.kind),
       error,
@@ -162,7 +197,8 @@ const execute = Effect.fn("Migrator.execute")(function* (
       (live &&
         (step.kind === "create" || step.kind === "view") &&
         serverException(error) &&
-        (yield* createAbsent(attempt, step.target)))
+        (yield* createAbsent(attempt, step.target))) ||
+      swapRefused
     ) {
       yield* record("failed");
       const history = yield* Effect.option(journal.read);
@@ -172,7 +208,7 @@ const execute = Effect.fn("Migrator.execute")(function* (
           "ClickHouse rejected this statement (" +
           (error.reason ?? "invalid setting") +
           ") and " +
-          (refused ? "changed" : "created") +
+          (refused || swapRefused ? "changed" : "created") +
           " nothing. " +
           (error.cause instanceof Error
             ? error.cause.message.trim().slice(0, 500) + "\n"
@@ -201,21 +237,28 @@ const execute = Effect.fn("Migrator.execute")(function* (
       });
     }
   }
-  if (
-    identity &&
-    (yield* tableIdentity(
-      step.kind === "renameTable" ? step.to : step.target,
-    ).pipe(
-      Effect.mapError(
-        (cause) => new ExecutionUncertain({ path: step.path, attempt, cause }),
-      ),
-    )) !== identity
-  )
-    return yield* new ExecutionUncertain({
-      path: step.path,
-      attempt,
-      cause: "DDL changed table identity.",
-    });
+  const moved: [string, string | undefined][] =
+    step.kind === "exchangeTables"
+      ? [
+          [step.target, other],
+          [step.to, identity],
+        ]
+      : [[step.kind === "renameTable" ? step.to : step.target, identity]];
+  for (const [name, expected] of moved)
+    if (
+      expected &&
+      (yield* tableIdentity(name).pipe(
+        Effect.mapError(
+          (cause) =>
+            new ExecutionUncertain({ path: step.path, attempt, cause }),
+        ),
+      )) !== expected
+    )
+      return yield* new ExecutionUncertain({
+        path: step.path,
+        attempt,
+        cause: "DDL changed table identity.",
+      });
   if (released)
     settled = yield* tableIdentity(released).pipe(
       Effect.mapError(
@@ -235,6 +278,8 @@ const execute = Effect.fn("Migrator.execute")(function* (
     live?.replaced.delete(step.target);
     live?.identities.set(released, settled);
   }
+  if (step.kind === "exchangeTables" && live)
+    exchange(live.identities, step.target, step.to);
   if (
     step.kind === "renameTable" ||
     step.kind === "dropTable" ||

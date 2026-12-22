@@ -186,6 +186,20 @@ export function alteredSettings(ast: unknown) {
   };
 }
 
+// What a query can depend on in a CREATE TABLE, apart from the names and types
+// of its columns: which columns are computed, the engine and the sampling key.
+export function readerShape(value: unknown) {
+  const { engine, sample_by } = node(node(value).storage);
+  return JSON.stringify([
+    declarations(value).map(({ default_specifier, default_expression }) => [
+      default_specifier === "DEFAULT" ? undefined : default_specifier,
+      default_specifier === "ALIAS" ? default_expression : undefined,
+    ]),
+    engine,
+    sample_by,
+  ]);
+}
+
 // The columns that ALTER TABLE ... ADD COLUMN declares.
 export const declaredColumns = (value: unknown): readonly string[] =>
   declarations(value).map((column) => text(column.name));

@@ -144,7 +144,7 @@ export const checkReplacingViews = Effect.fn("Migration.checkReplacingViews")(
         continue;
       const reason = "which can undo this change";
       uses.push({ path: step.path, table: step.target, reason });
-      if (step.kind === "renameTable")
+      if (step.kind === "renameTable" || step.kind === "exchangeTables")
         uses.push({ path: step.path, table: step.to, reason });
     }
     // A new query keeps the TO table and the schedule of its view.

@@ -1,0 +1,209 @@
+import { expect, it } from "@effect/vitest";
+import { platform } from "@clickbox/core/platform";
+import { Effect, FileSystem } from "effect";
+import { join } from "node:path";
+import { classify } from "../src/model.ts";
+import { generate, parseChanges as parse } from "../src/generate.ts";
+import { openReplay, reconstruct } from "../src/schema.ts";
+import { validateReplay } from "../src/validate.ts";
+
+const parseChanges = (sql: readonly string[]) =>
+  parse(sql.map((statement) => statement + ";"));
+const table = (name: string, columns: string, tail = "ORDER BY id") =>
+  `CREATE TABLE ${name} (${columns}) ENGINE=MergeTree ${tail}`;
+const old = table("events", "id UInt32, at DateTime, n UInt32 DEFAULT 1");
+const swap = "EXCHANGE TABLES events AND events_new";
+const totals = table("totals", "id UInt32, n UInt64");
+const view =
+  "CREATE MATERIALIZED VIEW mv TO totals AS SELECT id, n FROM events";
+const checked = (statements: readonly string[]) =>
+  Effect.gen(function* () {
+    const replay = yield* openReplay();
+    return yield* replay.checked(yield* parseChanges(statements));
+  }).pipe(Effect.scoped);
+
+it.live("swaps the definitions and leaves the views on the names", () =>
+  Effect.gen(function* () {
+    const steps = yield* parseChanges([
+      old,
+      totals,
+      view,
+      table(
+        "events_new",
+        "id UInt64, at DateTime, n UInt32 DEFAULT 1",
+        "ORDER BY (at, id) SETTINGS index_granularity = 1024",
+      ),
+      swap,
+      "ALTER TABLE events ADD COLUMN y UInt8",
+      "ALTER TABLE events_new ADD COLUMN x UInt8",
+      "RENAME TABLE events_new TO events_old",
+      "DROP TABLE events_old",
+    ]);
+    expect(steps[4]).toMatchObject({
+      kind: "exchangeTables",
+      target: "events",
+      to: "events_new",
+    });
+    expect(classify(steps[4]!, yield* validateReplay(steps))).toMatchObject({
+      approval: true,
+    });
+    const at = (n: number) => reconstruct(steps.slice(0, n));
+    const swapped = yield* at(5);
+    const sql = (name: string) => swapped.find((t) => t.name === name)?.sql;
+    expect(sql("events")).toContain("ORDER BY (at, id)");
+    expect(sql("events")).toContain("index_granularity = 1024");
+    expect(sql("events_new")).toContain("ORDER BY id");
+    expect(sql("events_new")).not.toContain("1024");
+    expect(sql("mv")).toContain("events");
+    expect((yield* at(9)).map((t) => t.name)).toEqual([
+      "events",
+      "mv",
+      "totals",
+    ]);
+  }).pipe(Effect.provide(platform)),
+);
+
+it.live.each<readonly [string, readonly string[], string]>([
+  ["an unknown table", [old, swap], "No table events_new exists"],
+  [
+    "the same table twice",
+    [old, "EXCHANGE TABLES events AND events"],
+    "Name two different tables.",
+  ],
+  [
+    "a view",
+    [old, totals, view, "EXCHANGE TABLES events AND mv"],
+    "No table mv exists",
+  ],
+  [
+    "a missing column that a view reads",
+    [old, totals, view, table("events_new", "id UInt32, at DateTime"), swap],
+    "View mv uses one of these tables",
+  ],
+  [
+    "another column order in the table a view writes",
+    [
+      old,
+      totals,
+      view,
+      table("totals_new", "n UInt64, id UInt32"),
+      "EXCHANGE TABLES totals AND totals_new",
+    ],
+    "View mv uses one of these tables",
+  ],
+  [
+    "a column that becomes MATERIALIZED",
+    [
+      old,
+      totals,
+      view,
+      table("events_new", "id UInt32, at DateTime, n UInt32 MATERIALIZED 1"),
+      swap,
+    ],
+    "View mv uses one of these tables",
+  ],
+  [
+    "a type that the view cannot write",
+    [
+      old,
+      totals,
+      view,
+      table("events_new", "id UInt32, at DateTime, n Array(UInt32)"),
+      swap,
+    ],
+    "After this swap: View mv returns n as Array(UInt32)",
+  ],
+  [
+    "a table that a refresh replaces",
+    [
+      old,
+      totals,
+      "CREATE MATERIALIZED VIEW mv REFRESH EVERY 1 DAY TO totals EMPTY AS SELECT id, n FROM events",
+      table("spare", "id UInt32, n UInt64"),
+      "EXCHANGE TABLES spare AND totals",
+    ],
+    "mv",
+  ],
+])("refuses %s", ([, statements, reason]) =>
+  Effect.gen(function* () {
+    expect(String(yield* Effect.flip(checked(statements)))).toContain(reason);
+  }).pipe(Effect.provide(platform)),
+);
+
+it.live("accepts another type that the view can write", () =>
+  checked([
+    old,
+    "INSERT INTO events (id) VALUES (1)",
+    totals,
+    view,
+    table("events_new", "id UInt64, at DateTime64(3), n UInt8"),
+    swap,
+  ]).pipe(Effect.provide(platform)),
+);
+
+it.live("names the swap even if a later statement drops the view", () =>
+  Effect.gen(function* () {
+    const error = yield* Effect.flip(
+      checked([
+        old,
+        totals,
+        view,
+        table("events_new", "id UInt32"),
+        swap,
+        "DROP VIEW mv",
+      ]),
+    );
+    expect(String(error)).toContain("Drop the view first");
+    yield* checked([
+      old,
+      totals,
+      view,
+      table("events_new", "id UInt32"),
+      "DROP VIEW mv",
+      swap,
+    ]);
+  }).pipe(Effect.provide(platform)),
+);
+
+it.effect.each([
+  "EXCHANGE TABLES a AND b, c AND d",
+  "EXCHANGE TABLES db.a AND b",
+  "EXCHANGE TABLES IF EXISTS a AND b",
+])("refuses %s", (sql) =>
+  Effect.gen(function* () {
+    expect(String(yield* Effect.flip(parseChanges([sql])))).toContain(
+      "EXCHANGE TABLES supports two unqualified tables without options",
+    );
+  }).pipe(Effect.provide(platform)),
+);
+
+it.live("does not generate a revert of a swap", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const dir = yield* fs.makeTempDirectoryScoped();
+    const root = join(dir, "migrations");
+    const write = (name: string, sql: readonly string[]) =>
+      Effect.gen(function* () {
+        yield* fs.makeDirectory(join(root, name), { recursive: true });
+        yield* fs.writeFileString(
+          join(root, name, "migration.sql"),
+          sql.join(";\n") + ";\n",
+        );
+      });
+    yield* fs.makeDirectory(root);
+    yield* fs.writeFileString(
+      join(root, ".clickbox.json"),
+      JSON.stringify({ version: 1, project: crypto.randomUUID() }),
+    );
+    yield* write("20260101000000_tables", [
+      old,
+      old.replace("events", "events_new"),
+    ]);
+    yield* write("20260102000000_swap", [swap]);
+    expect(
+      String(
+        yield* Effect.flip(generate(root, "20260102000000_swap", {}, true)),
+      ),
+    ).toContain("Cannot revert EXCHANGE TABLES automatically");
+  }).pipe(Effect.scoped, Effect.provide(platform)),
+);

@@ -638,7 +638,9 @@ const execute = Effect.fn("CLI.execute")(function* (
       text: data.rejected
         ? "ClickHouse rejected " +
           data.path +
-          " and created nothing. " +
+          " and " +
+          (data.swap ? "changed" : "created") +
+          " nothing. " +
           correction(data.pinned) +
           ", then run clickbox migrate apply."
         : "Verified " + data.path,

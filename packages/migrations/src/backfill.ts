@@ -410,17 +410,40 @@ export const gate = Effect.fn("Backfill.gate")(function* (
       replacedBy(steps.slice(0, steps.indexOf(step))),
     );
     if (blocker) continue;
+    const swaps = (s: MigrationSteps[number]) =>
+      s.kind === "exchangeTables" &&
+      [s.target, s.to].some(
+        (n) => n === job.spec.source || n === job.spec.destination,
+      );
+    // The job was verified before this migration swapped its table. It cannot be
+    // verified again, and the rest of the migration must still be able to run.
+    if (
+      steps
+        .slice(0, steps.indexOf(step))
+        .some((s) => s.digest === step.digest && swaps(s))
+    )
+      continue;
     const records = eventsFor(events, job.name);
     if (!records.length) {
       blocker = { path: step.path, job: job.name };
       continue;
     }
     const before = pending.slice(0, pending.indexOf(step));
+    // Fail before the swap, because the job can never continue after it.
+    const swap = before.find(swaps);
+    if (swap)
+      return yield* fault(
+        swap.path,
+        `EXCHANGE TABLES replaces a table of backfill ${job.name}, which has already started, and ${step.path} waits for that job. Give ${step.path} a new job that runs after the swap.`,
+      );
     const projected = before.some(
       (s) =>
         s.kind !== "insert" &&
         [job.spec.source, job.spec.destination].some(
-          (n) => n === s.target || (s.kind === "renameTable" && s.to === n),
+          (n) =>
+            n === s.target ||
+            ((s.kind === "renameTable" || s.kind === "exchangeTables") &&
+              s.to === n),
         ),
     )
       ? yield* reconstruct(steps.slice(0, steps.indexOf(step)), undefined, root)

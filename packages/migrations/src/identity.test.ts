@@ -3,6 +3,49 @@ import { it, expect } from "@effect/vitest";
 import { recordedIdentities, tableIds } from "./schema.ts";
 import type { MigrationSteps } from "./source.ts";
 
+it.effect("follows both UUIDs through a swap, recorded or not", () =>
+  Effect.gen(function* () {
+    const step = { digest: "digest", sql: "", target: "events" };
+    const steps: MigrationSteps = [
+      { ...step, kind: "create", path: "a" },
+      { ...step, kind: "create", target: "events_new", path: "b" },
+      { ...step, kind: "exchangeTables", to: "events_new", path: "c" },
+      {
+        ...step,
+        kind: "renameTable",
+        target: "events_new",
+        to: "z",
+        path: "d",
+      },
+    ];
+    const [a, b] = [crypto.randomUUID(), crypto.randomUUID()];
+    const created = (path: string, name: string, uuid: string) => ({
+      phase: "succeeded" as const,
+      path,
+      digest: step.digest,
+      attempt: crypto.randomUUID(),
+      table_ids: tableIds([{ name, uuid }]),
+    });
+    const events = [created("a", "events", a), created("b", "events_new", b)];
+    expect(yield* recordedIdentities(steps.slice(0, 3), events)).toEqual(
+      new Map([
+        ["events", b],
+        ["events_new", a],
+      ]),
+    );
+    expect(yield* recordedIdentities(steps, events)).toEqual(
+      new Map([
+        ["events", b],
+        ["z", a],
+      ]),
+    );
+    // A table created before UUIDs were recorded.
+    expect(
+      yield* recordedIdentities(steps.slice(0, 3), events.slice(1)),
+    ).toEqual(new Map([["events", b]]));
+  }),
+);
+
 it.effect("tracks UUIDs through a rename, drop and reuse of a name", () =>
   Effect.gen(function* () {
     const step = { digest: "digest", sql: "", target: "events" };

@@ -138,7 +138,44 @@ export const createAbsent = Effect.fn("Attempt.createAbsent")(function* (
   }).pipe(Effect.catch(() => Effect.succeed(false)));
 });
 
-const createException = Schema.is(
+const swap = Schema.is(
+  Schema.Tuple([
+    Schema.Struct({
+      // Only here does one server hold the whole outcome.
+      engine: Schema.Literal("Atomic"),
+      active: Schema.Literal(0),
+      a: Schema.String,
+      b: Schema.String,
+    }),
+  ]),
+);
+// Proves that an EXCHANGE TABLES which ended in a server exception swapped
+// nothing. The caller supplies the exception. Give the UUIDs from before it.
+export const exchangeAbsent = Effect.fn("Attempt.exchangeAbsent")(function* (
+  attempt: string,
+  step: { readonly target: string; readonly to: string },
+  before: readonly [string, string],
+) {
+  const db = yield* Database;
+  return yield* db
+    .rows(
+      `SELECT
+        (SELECT engine FROM system.databases WHERE name=currentDatabase()) AS engine,
+        (SELECT toUInt32(count()) FROM system.processes WHERE query_id={attempt:String}) AS active,
+        (SELECT toString(any(uuid)) FROM system.tables WHERE database=currentDatabase() AND name={target:String}) AS a,
+        (SELECT toString(any(uuid)) FROM system.tables WHERE database=currentDatabase() AND name={to:String}) AS b`,
+      { attempt, target: step.target, to: step.to },
+    )
+    .pipe(
+      Effect.map(
+        (rows) =>
+          swap(rows) && rows[0].a === before[0] && rows[0].b === before[1],
+      ),
+      Effect.catch(() => Effect.succeed(false)),
+    );
+});
+
+const loggedException = Schema.is(
   Schema.Tuple([
     Schema.Struct({
       type: Schema.Literals([
@@ -158,13 +195,39 @@ export const createRejected = Effect.fn("Attempt.createRejected")(function* (
   target: string,
   sql: string,
 ) {
+  return (
+    (yield* rejection(attempt, sql, "query_kind='Create'")) &&
+    (yield* createAbsent(attempt, target))
+  );
+});
+export const exchangeRejected = Effect.fn("Attempt.exchangeRejected")(
+  function* (
+    attempt: string,
+    step: {
+      readonly target: string;
+      readonly to: string;
+      readonly sql: string;
+    },
+    before: readonly [string, string],
+  ) {
+    return (
+      (yield* rejection(attempt, step.sql)) &&
+      (yield* exchangeAbsent(attempt, step, before))
+    );
+  },
+);
+const rejection = Effect.fn("Attempt.rejection")(function* (
+  attempt: string,
+  sql: string,
+  kind = "1",
+) {
   const db = yield* Database;
   const rows = yield* db
     .rows(
-      `SELECT type, toUInt8(current_database=currentDatabase() AND query_kind='Create' AND replaceRegexpAll(query,'^\\\\s+|[\\\\s;]+$','')={sql:String}) AS matches
+      `SELECT type, toUInt8(current_database=currentDatabase() AND ${kind} AND replaceRegexpAll(query,'^\\\\s+|[\\\\s;]+$','')={sql:String}) AS matches
     FROM system.query_log WHERE query_id={attempt:String} AND is_initial_query AND type != 'QueryStart' LIMIT 2`,
       { attempt, sql: sql.replace(/^\s+|[\s;]+$/g, "") },
     )
     .pipe(Effect.catch(() => Effect.succeed([])));
-  return createException(rows) && (yield* createAbsent(attempt, target));
+  return loggedException(rows);
 });

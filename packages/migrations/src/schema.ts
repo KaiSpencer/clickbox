@@ -14,7 +14,9 @@ import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import { externalSteps, readSteps, type MigrationSteps } from "./source.ts";
 import { validateReplay } from "./validate.ts";
+import { exchange } from "./model.ts";
 import {
+  checkExchange,
   checkNewQuery,
   checkViewWrites,
   uncertainQueries,
@@ -120,7 +122,8 @@ export const checkOwnership = Effect.fn("Schema.checkOwnership")(function* (
   for (const step of steps)
     if (
       contracts.has(step.target) ||
-      (step.kind === "renameTable" && contracts.has(step.to)) ||
+      ((step.kind === "renameTable" || step.kind === "exchangeTables") &&
+        contracts.has(step.to)) ||
       (step.kind === "view" && contracts.has(step.destination))
     )
       return yield* fault(step.target, "Cannot write to an external table.");
@@ -263,7 +266,9 @@ export const openReplay = Effect.fn("Schema.openReplay")(function* (
     if (!replay.length && !external.length) return [];
     let current: Engine = engine ?? (yield* start());
     const queries = new Set(
-      unapplied.filter((s) => s.kind === "modifyQuery").map((s) => s.path),
+      unapplied
+        .filter((s) => s.kind === "modifyQuery" || s.kind === "exchangeTables")
+        .map((s) => s.path),
     );
     const continues =
       current.done.length <= replay.length &&
@@ -303,6 +308,20 @@ export const openReplay = Effect.fn("Schema.openReplay")(function* (
     engine = undefined;
     const state = yield* Effect.gen(function* () {
       for (const step of rest) {
+        if (step.kind === "exchangeTables") {
+          yield* checkExchange(
+            step,
+            queries.has(step.path)
+              ? defined.slice(
+                  0,
+                  defined.findIndex((s) => s.path === step.path),
+                )
+              : [],
+            edges,
+            replayStep(step),
+          );
+          continue;
+        }
         yield* checkNewQuery(
           step.kind === "modifyQuery"
             ? defined.find((s) => s.path === step.path)
@@ -430,6 +449,7 @@ export const recordedIdentities = Effect.fn("Schema.recordedIdentities")(
         ids.delete(step.target);
         if (uuid && step.kind === "renameTable") ids.set(step.to, uuid);
       }
+      if (step.kind === "exchangeTables") exchange(ids, step.target, step.to);
       if (step.kind === "dropView") replaced.delete(step.target);
       if (step.kind === "view" && step.replaces) {
         replaced.set(step.target, step.destination);

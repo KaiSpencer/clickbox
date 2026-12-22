@@ -117,7 +117,10 @@ export const checkViewWrites = Effect.fn("Schema.checkViewWrites")(function* (
 // external table can have changed since a query was replaced, so then check only
 // the query that each view has now.
 export function uncertainQueries(steps: MigrationSteps, external: boolean) {
-  const queries = steps.filter((s) => s.kind === "modifyQuery");
+  const queries = steps.filter(
+    (s) =>
+      s.kind === "modifyQuery" || (!external && s.kind === "exchangeTables"),
+  );
   return external
     ? queries.filter(
         (step) =>
@@ -175,4 +178,78 @@ export const checkNewQuery = Effect.fn("Schema.checkNewQuery")(function* <
       );
   yield* change;
   yield* checkViewWrites([view], edges);
+});
+
+const shapes = Schema.Array(
+  Schema.Struct({
+    table: Schema.String,
+    name: Schema.String,
+    kind: Schema.String,
+    expression: Schema.String,
+  }),
+);
+// Run EXCHANGE TABLES. Views follow the names, so each one that uses either name
+// gets another table. The checks of a view and of later statements go by its
+// column names, so those must stay the same. Types can differ if the view can
+// still write. Give the steps before the swap, as definedViews returns them, or
+// none to skip the checks for an applied statement.
+export const checkExchange = Effect.fn("Schema.checkExchange")(function* <
+  A,
+  E,
+  R,
+>(
+  step: Extract<MigrationSteps[number], { kind: "exchangeTables" }>,
+  before: MigrationSteps,
+  edges: ReadonlyMap<string, ViewEdges>,
+  change: Effect.Effect<A, E, R>,
+) {
+  const swapped = [step.target, step.to];
+  const views = new Map<string, MigrationSteps[number]>();
+  for (const s of before) {
+    if (s.kind === "view") views.set(s.target, s);
+    if (s.kind === "dropView") views.delete(s.target);
+  }
+  const using = [...views.values()].filter((view) => {
+    const edge = edges.get(view.path);
+    return (
+      edge &&
+      swapped.some((name) =>
+        [edge.destination, ...edge.sources, ...edge.members].includes(name),
+      )
+    );
+  });
+  if (using.length) {
+    const db = yield* Database;
+    const rows = yield* db
+      .rows(
+        "SELECT table, name, default_kind AS kind, if(default_kind IN ('ALIAS','EPHEMERAL'), default_expression, '') AS expression FROM system.columns WHERE database = currentDatabase() AND table IN ({a:String}, {b:String}) ORDER BY table, position",
+        { a: step.target, b: step.to },
+      )
+      .pipe(Effect.flatMap(Schema.decodeUnknownEffect(shapes)));
+    const [a, b] = swapped.map((table) =>
+      JSON.stringify(
+        rows
+          .filter((row) => row.table === table)
+          .map(({ name, kind, expression }) => [
+            name,
+            // Views read these alike, and a view can write both.
+            kind === "DEFAULT" ? "" : kind,
+            expression,
+          ]),
+      ),
+    );
+    if (a !== b)
+      return yield* fault(
+        step.path,
+        `View ${using[0]!.target} uses one of these tables, so both need the same columns in the same order, and the same MATERIALIZED, ALIAS and EPHEMERAL columns. Drop the view first and create it again after the swap.`,
+      );
+  }
+  yield* change;
+  yield* checkViewWrites(using, edges).pipe(
+    Effect.mapError((error) =>
+      error._tag === "InvalidMigration"
+        ? fault(step.path, "After this swap: " + error.reason)
+        : error,
+    ),
+  );
 });

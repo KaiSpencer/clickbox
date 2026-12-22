@@ -158,12 +158,12 @@ During a confirmed `apply`, each statement first checks that its table is still 
 
 ## When a table needs rebuilding
 
-Changes to an existing sorting key, primary key, partition key, engine or key column require a rebuild. Clickbox reports the requirement and no flag enables automatic reconstruction. It never starts a copy or swaps tables for you.
+Changes to an existing sorting key, primary key, partition key, engine or key column require a rebuild. Clickbox reports the requirement and no flag enables automatic reconstruction. It never starts a copy or swaps tables unless you write that yourself.
 
 1. Create a side-by-side replacement table. Plan explicit column mappings and conversions.
 2. Pause ingestion or establish a separately verified delta strategy. Copy bounded batches with a [backfill](backfills.md) where it fits.
 3. Verify coverage, counts and value invariants. Review dependent views, queries and writers before cutover.
-4. Cut over as a separate, coordinated step. Keep the original table for recovery.
+4. Cut over in a separate migration with [`EXCHANGE TABLES`](migration-reference.md#swapping-two-tables), while writes are still paused. Keep the original table for recovery.
 5. Clean up only after validation, with a separately approved destructive migration.
 
 ## Project layout
