@@ -137,6 +137,21 @@ export function reduceBatches(
   return result(events.length ? "paused" : "pending");
 }
 
+// Jobs that have started and were never verified. A schema change to their tables
+// strands them. That includes a job whose only batch was rejected, because its
+// history already records the schema.
+export function unfinished(events: readonly Event[]) {
+  const verified = new Set(
+    events.filter((e) => e.phase === "verified").map((e) => e.path),
+  );
+  const names = events.flatMap((e) =>
+    e.path.includes("/") ? e.path.split("/")[0]! : [],
+  );
+  return [...new Set(names)]
+    .filter((name) => !verified.has(name + "/verified"))
+    .sort();
+}
+
 // Use observed parallelism because a resume can lower the worker ceiling. Do
 // not count time spent paused or waiting for an operator as processing time.
 export function timing(

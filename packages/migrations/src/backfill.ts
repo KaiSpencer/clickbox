@@ -34,7 +34,7 @@ import {
   planDefinition,
   type Planned,
 } from "./backfill/planner.ts";
-import { reduceBatches } from "./backfill/progress.ts";
+import { reduceBatches, unfinished } from "./backfill/progress.ts";
 import { executeBatches, type Options } from "./backfill/executor.ts";
 export {
   loadDefinition,
@@ -372,6 +372,49 @@ const refuseReplaced = (
       );
   return Effect.void;
 };
+
+// The migration that a job requires. A draft that cannot be read must not block
+// work that has nothing to do with it.
+export const jobRequires = Effect.fn("Backfill.requires")(function* (
+  root: string,
+  job: string,
+) {
+  const fs = yield* FileSystem.FileSystem;
+  return yield* fs
+    .readFileString(resolve(root, "..", "backfills", job, "backfill.json"))
+    .pipe(
+      Effect.flatMap(
+        Schema.decodeUnknownEffect(
+          Schema.fromJsonString(Schema.Struct({ requires: Schema.String })),
+        ),
+      ),
+      Effect.map((spec) => spec.requires),
+      Effect.orElseSucceed(() => undefined),
+    );
+});
+export const jobsRequiring = Effect.fn("Backfill.requiring")(function* (
+  root: string,
+  migration: string,
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const dir = resolve(root, "..", "backfills");
+  if (!(yield* fs.exists(dir))) return [];
+  const names = (yield* fs.readDirectory(dir)).sort();
+  return yield* Effect.filter(names, (name) =>
+    Effect.map(jobRequires(root, name), (requires) => requires === migration),
+  );
+});
+
+// Started jobs whose files still exist. A job without files cannot resume.
+export const unfinishedJobs = Effect.fn("Backfill.unfinished")(function* (
+  root: string,
+  id: string,
+) {
+  const fs = yield* FileSystem.FileSystem;
+  return yield* Effect.filter(unfinished(yield* jobJournal(id).read), (name) =>
+    fs.exists(resolve(root, "..", "backfills", name, "backfill.json")),
+  );
+});
 
 const count = (job: Job) =>
   Math.ceil((job.spec.to - job.spec.from) / job.spec.batchSize);

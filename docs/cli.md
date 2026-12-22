@@ -16,6 +16,7 @@ For a one-off check without installing, use `npx --package=clickbox-cli clickbox
 | [`clickbox init`](#init) | Configure typed SQL imports in `tsconfig.json` |
 | [`clickbox bench`](#bench) | Measure workloads and compare Git revisions |
 | [`clickbox check`](#check) | Validate SQL files against a schema |
+| [`clickbox explain`](#explain) | Show how much of each table a query would read on your server |
 | [`clickbox migrate`](#migrate) | Create, generate, check, plan and apply migrations |
 | [`clickbox schema`](#schema) | Detect drift and manage external definitions |
 | [`clickbox backfill`](#backfill) | Plan, run and resume backfills |
@@ -60,7 +61,7 @@ See [benchmarks](benchmarks.md) for workloads, comparisons and GitHub Actions.
 clickbox check [-p, --project <directory|tsconfig>]
                [--offline | --live | --source desired|history|live]
                [--compare history|live [--fail-on-change]]
-               [--json] [files or directories...]
+               [--performance] [--json] [files or directories...]
 ```
 
 | Option | Effect |
@@ -71,6 +72,7 @@ clickbox check [-p, --project <directory|tsconfig>]
 | `--source` | Choose `desired` (saved definitions in `schema/`), `history` (replayed migrations) or `live`. Overrides the mapper's `source` option for this run. |
 | `--compare` | Also evaluate a `history` or `live` baseline and report changed contracts. Needs the `desired` source. |
 | `--fail-on-change` | Exit 1 when a contract differs from the baseline. Needs `--compare`. |
+| `--performance` | Also print [notes about filters](checks.md#find-filters-that-miss-the-sorting-key) that cannot use a sorting key. They never change the exit code. Not available with a live schema. |
 | `--json` | Print one JSON report to stdout |
 
 See [query checks](checks.md) for how each mode works and which files are selected.
@@ -113,6 +115,7 @@ With `--json`, stdout contains exactly one versioned report, including on failur
 | `project` | The config path relative to its project root, or null when no `tsconfig.json` is used |
 | `checked` | Completed analyses, including rejected statements |
 | `diagnostics` | Ordered by file. `file` is project-relative. `range`, when present, has `start` and exclusive `end` positions with a one-based `line` and UTF-16 `column`. A diagnostic without a range applies to the whole file. |
+| `notes` | Present with `--performance`. Each note has a `code` (`sorting-key`), `message`, `file`, `table` and `range`. Null when Clickbox could not work out the notes, so an empty list means that it found none. |
 | `source`, `impact` | Present for `--source` runs and comparisons. `impact` is itself versioned and holds the baseline, candidate, schema differences, per-file contracts, affected views, limitations and a summary. |
 
 ### Diagnostic codes
@@ -125,6 +128,67 @@ With `--json`, stdout contains exactly one versioned report, including on failur
 | `CB2001` | Migration |
 | `CB3001` | Input, such as a missing path or `CLICKBOX_URL` |
 | `CB3002` | Engine, such as a failed connection, an unavailable baseline or a view whose impact could not be assessed |
+
+## explain
+
+```text Usage
+clickbox explain [--params <json>] [--json] <query.sql>
+```
+
+Plans one query on the server in `CLICKBOX_URL` and prints how much of each table it would read. ClickHouse stores rows in parts and reads them in granules, blocks of up to 8,192 rows by default.
+
+```sh
+npx clickbox explain queries/events.sql --params '{"workspaceId":"42"}'
+```
+
+```text
+events: 10 of 368 granules, 6 of 6 parts (3,000,000 rows)
+  PrimaryKey: 10 of 368 granules, (workspace_id in [42, 42])
+On localhost:8123, database app, ClickHouse 26.8.68.13
+```
+
+The indented lines are the indexes that apply, in the order that ClickHouse uses them. A table that the query reads twice has two entries.
+
+| Option | Effect |
+| --- | --- |
+| `--params` | Values for the query's parameters, as a JSON object |
+| `--json` | Print one JSON document to stdout |
+
+**Parameters.** The counts depend on the values, so every parameter needs one. Use the values that your application passes. Write large integers as strings, and dates and times as in `"2026-01-01T00:00:00Z"`. Values missing from `--params` come from [`CLICKBOX_SAMPLES`](native-sql.md#parameters-and-settings), except for arrays, tuples and maps.
+
+**What it runs.** The command sends `EXPLAIN` with a five-second limit in read-only mode. It does not run your query. ClickHouse would run some subqueries to plan a query, so the command refuses
+
+- subqueries outside `FROM` and `WITH name AS (…)`, such as `IN (SELECT …)`, `EXISTS` and `(SELECT max(id) FROM events)`
+- `IN` followed by a table or another name
+- views and tables that read from elsewhere, such as `Distributed`, because they can hide such a subquery. Explain a query on the underlying table instead.
+- tables with an `ALIAS` column that contains such an `IN` or a user-defined function
+- recursive `WITH` queries, because their plan does not show what they read
+- a `WITH` query with the same name as another table. Rename it.
+
+If a row policy on the server contains a subquery, ClickHouse still runs that.
+
+**Reading the result.** The counts come from the data on that server, so use one with realistic data. They are the most that the query can read. A `LIMIT` can stop it earlier. The account needs `SELECT` on the tables. To find filters that cannot use an index without a server, use [`clickbox check --performance`](checks.md#find-filters-that-miss-the-sorting-key). To measure time and memory, use [`clickbox bench`](benchmarks.md).
+
+### Exit codes and JSON
+
+| Code | Meaning |
+| --- | --- |
+| 0 | The query was planned |
+| 1 | Invalid SQL, a refused query, or a missing or invalid parameter value |
+| 2 | Usage, file or connection failures |
+
+With `--json`, a failure prints `error` with a [diagnostic code](#diagnostic-codes), a message and, for a syntax error, a `range`. A result has these fields.
+
+| Field | Description |
+| --- | --- |
+| `server` | `host`, `database` and `version` |
+| `tables` | The `name`, `engine` and `rows` of each table in the query. `rows` is null when ClickHouse does not know it. |
+| `reads` | One entry for each read of a `MergeTree` table, with `table`, `projection`, `parts`, `granules` and `indexes`. Counts have `selected` and `total`. |
+| `reads[].table` | Null for a read from a projection when several tables in the query have a projection of that name |
+| `reads[].parts`, `reads[].granules` | Null when ClickHouse gives no index information, for example for a filter that is always false |
+| `reads[].indexes` | Every index step in order, with `type`, `name`, `condition`, `parts` and `granules`. The condition `true` means that the index does not apply. |
+
+If `reads` has an entry without a `table`, it can belong to any table in the query with that projection. Otherwise, a table without an entry has no granules to count: it is empty, it is not a `MergeTree` table, or ClickHouse answers from metadata, as for `count()`.
 
 ## migrate
 
