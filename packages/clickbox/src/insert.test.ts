@@ -166,3 +166,60 @@ test("a late rejection cannot evict a newer preparation", async () => {
   expect(query).toHaveBeenCalledTimes(2);
   expect(exec).toHaveBeenCalledTimes(3);
 });
+
+test("groups on the server only when asked and always waits for the flush", async () => {
+  const { client, exec } = fixture();
+  const batch = insert("t", ["id"]);
+  const rows = [{ id: 1n }];
+  await batch.insert(client, rows);
+  await batch.insert(client, rows, { asyncInsert: false });
+  await batch.insert(client, rows, { asyncInsert: true });
+  await batch.insert(client, rows, { asyncInsert: true });
+  const settings = exec.mock.calls.map(
+    ([call]) =>
+      (call as unknown as { clickhouse_settings: Record<string, unknown> })
+        .clickhouse_settings,
+  );
+  for (const plain of settings.slice(0, 2)) {
+    expect(plain).toMatchObject({ async_insert: 0 });
+    expect(plain).not.toHaveProperty("insert_deduplication_token");
+  }
+  for (const grouped of settings.slice(2))
+    expect(grouped).toMatchObject({
+      async_insert: 1,
+      wait_for_async_insert: 1,
+      wait_end_of_query: 1,
+      insert_deduplication_token: expect.stringMatching(/^[0-9a-f-]{36}$/),
+    });
+  expect(settings[2]!.insert_deduplication_token).not.toBe(
+    settings[3]!.insert_deduplication_token,
+  );
+});
+
+test("takes the signal alone or among the options", async () => {
+  const { client, exec } = fixture();
+  const batch = insert("t", ["id"]);
+  const { signal } = new AbortController();
+  const rows = [{ id: 1n }];
+  await batch.insert(client, rows, signal);
+  await batch.insert(client, rows, { asyncInsert: true, signal });
+  expect(exec).toHaveBeenCalledTimes(2);
+  for (const [call] of exec.mock.calls)
+    expect(call).toMatchObject({ abort_signal: signal });
+  await expect(
+    batch.insert(client, rows, {
+      asyncInsert: true,
+      signal: AbortSignal.abort(),
+    }),
+  ).rejects.toMatchObject({ name: "AbortError" });
+  expect(exec).toHaveBeenCalledTimes(2);
+});
+
+test("never resends an async insert that failed", async () => {
+  const { client, exec } = fixture();
+  exec.mockRejectedValueOnce(Error("lost acknowledgement"));
+  await expect(
+    insert("t", ["id"]).insert(client, [{ id: 1n }], { asyncInsert: true }),
+  ).rejects.toMatchObject({ _tag: "TransportError" });
+  expect(exec).toHaveBeenCalledTimes(1);
+});
