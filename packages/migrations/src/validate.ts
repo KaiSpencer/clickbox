@@ -516,6 +516,8 @@ const validate = Effect.fn("Migration.validate")(function* (
         const refused = refusedAlter(ast);
         if (refused || !alterSettings(ast) || ast.table !== step.target)
           return refused;
+        if (step.kind === "resetSetting" && table?.engine === "Memory")
+          return "ClickHouse cannot reset the settings of a Memory table. Set each one to its default instead.";
         if (alteredSettings(ast).set.some((name) => memoryLimit.test(name)))
           expiring.set(step.path, table?.created !== migration(step.path));
         return true;

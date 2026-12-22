@@ -34,11 +34,13 @@ import {
 } from "./generate.ts";
 import { editorTokens } from "./model.ts";
 
-// Only undo settings that the recorded definition lacks. Keep every other
-// storage clause in the independently replayed definition.
-const restorationBase = Effect.fn("Schema.restorationBase")(function* (
+// Local replay cannot run some live settings, such as a storage policy or one
+// from a newer server. Take those that the recorded definition lacks out of the
+// base, to reset them separately. Generation handles every other setting.
+const restorationBase = Effect.fn("Schema.restorationBase")(function* <R>(
   current: Snapshot,
   desired: Snapshot,
+  replays: (sql: string) => Effect.Effect<boolean, never, R>,
 ) {
   const resets: { target: string; sql: string }[] = [];
   const base: Snapshot[number][] = [];
@@ -53,9 +55,16 @@ const restorationBase = Effect.fn("Schema.restorationBase")(function* (
       continue;
     }
     const kept = yield* readSettings(recorded.sql);
-    const extra = [...(yield* readSettings(table.sql)).keys()].filter(
-      (name) => !kept.has(name),
-    );
+    const extra: string[] = [];
+    for (const [name, { sql }] of yield* readSettings(table.sql))
+      if (
+        !kept.has(name) &&
+        !(yield* replays(
+          "CREATE TABLE t (id UInt8) ENGINE = MergeTree ORDER BY id SETTINGS " +
+            sql,
+        ))
+      )
+        extra.push(name);
     if (!extra.length) {
       base.push(table);
       continue;
@@ -69,7 +78,7 @@ const restorationBase = Effect.fn("Schema.restorationBase")(function* (
       });
     base.push({
       ...table,
-      sql: yield* keepSettings(table.sql, (e) => kept.has(e.name)),
+      sql: yield* keepSettings(table.sql, (e) => !extra.includes(e.name)),
     });
   }
   return { base, resets };
@@ -206,7 +215,12 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
   const { base: normalized, resets } =
     accept || push
       ? { base: actual, resets: [] }
-      : yield* restorationBase(actual, desired);
+      : yield* restorationBase(actual, desired, (sql) =>
+          Effect.scoped(parseChanges([sql])).pipe(
+            Effect.flatMap(replay.at),
+            Effect.match({ onFailure: () => false, onSuccess: () => true }),
+          ),
+        );
   // A replaced view is dropped before any edits. Verify from the state
   // immediately after that drop, without executing the old query locally.
   const replaced = new Set(
@@ -268,10 +282,23 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
       replaced,
     ),
   );
+  // Such a setting may decide what a TTL deletes, so neither order is safe.
+  for (const { target, sql } of resets)
+    if (
+      verified.changes.some(
+        (c) => c.target === target && c.kind.endsWith("TTL"),
+      )
+    )
+      return yield* fault(
+        target,
+        "Cannot restore a TTL together with a setting that local replay does not support. Review and run this first: " +
+          sql,
+      );
   const result = {
     ...verified,
+    // First, so that nothing has changed yet if the server refuses one.
+    sql: [...resets.map((reset) => reset.sql), ...verified.sql],
     changes: [
-      ...verified.changes,
       ...resets.map((reset) => ({
         ...reset,
         kind: "resetSetting",
@@ -281,6 +308,7 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
         before: actual.find((t) => t.name === reset.target)?.sql,
         after: desired.find((t) => t.name === reset.target)?.sql,
       })),
+      ...verified.changes,
     ],
   };
   if (result.rewrite) {
@@ -303,17 +331,15 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
           "The live type change is still being rewritten or has failed. Wait for mutations to finish, then inspect system.mutations.",
         );
   }
-  if (!accept && result.sql.length)
+  if (!accept && verified.sql.length)
     yield* liveDependencies(
-      yield* Effect.scoped(parseChanges(result.sql)),
+      yield* Effect.scoped(parseChanges(verified.sql)),
       actual,
     );
-  for (const reset of resets) {
-    result.sql.push(reset.sql);
+  for (const reset of resets)
     result.risks.push(
       reset.target + ": resetting a table setting restores the server default.",
     );
-  }
   const identity = yield* deploymentIdentity(id, actual);
   const token = hash([
     action,

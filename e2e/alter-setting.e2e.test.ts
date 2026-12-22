@@ -99,6 +99,97 @@ serverTests("Setting changes", (it) => {
     }),
   );
 
+  // Applies the table, then gives it other settings and one expired row.
+  const drifted = (recorded: string, live: string) =>
+    Effect.gen(function* () {
+      const project = yield* emptyProject;
+      const base =
+        "CREATE TABLE t (id UInt32, d Date) ENGINE = MergeTree ORDER BY id ";
+      yield* project.addMigration("initial", base + recorded);
+      yield* project.exec(["migrate", "apply"]);
+      yield* project.exec(["schema", "diff"]);
+      yield* project.command("DROP TABLE t SYNC");
+      yield* project.command(base + live);
+      yield* project.command("INSERT INTO t VALUES (1, '2020-01-01')");
+      const accepted = yield* project.exec(["schema", "accept"]);
+      yield* project.exec([
+        "schema",
+        "accept",
+        "--confirm",
+        accepted.confirmation,
+      ]);
+      return project;
+    });
+
+  it.effect("restore resets settings before it sets a TTL", () =>
+    Effect.gen(function* () {
+      const project = yield* drifted(
+        "TTL d + INTERVAL 1 YEAR SETTINGS merge_with_ttl_timeout = 120",
+        "SETTINGS merge_with_ttl_timeout = 60, materialize_ttl_recalculate_only = 1",
+      );
+      const preview = yield* project.exec(["schema", "restore"]);
+      expect(preview.sql).toEqual([
+        "ALTER TABLE t MODIFY SETTING merge_with_ttl_timeout = 120;",
+        "ALTER TABLE t RESET SETTING materialize_ttl_recalculate_only;",
+        "ALTER TABLE t MODIFY TTL d + toIntervalYear(1);",
+      ]);
+      yield* project.exec([
+        "schema",
+        "restore",
+        "--allow-destructive",
+        "--confirm",
+        preview.confirmation,
+      ]);
+      expect((yield* project.exec(["schema", "diff"])).changes).toEqual([]);
+    }),
+  );
+
+  it.effect("restore refuses a setting that cannot be reset", () =>
+    Effect.gen(function* () {
+      const project = yield* drifted(
+        "SETTINGS merge_with_ttl_timeout = 120",
+        "SETTINGS merge_with_ttl_timeout = 60, index_granularity_bytes = 10485760",
+      );
+      yield* project.exec(
+        ["schema", "restore"],
+        /rebuild_required: SETTINGS \(index_granularity_bytes\)/,
+      );
+    }),
+  );
+
+  it.effect("restore resets a setting that replay does not support first", () =>
+    Effect.gen(function* () {
+      const project = yield* drifted(
+        "SETTINGS merge_with_ttl_timeout = 120",
+        "SETTINGS merge_with_ttl_timeout = 60, storage_policy = 'default'",
+      );
+      const preview = yield* project.exec(["schema", "restore"]);
+      expect(preview.sql[0]).toBe(
+        "ALTER TABLE t RESET SETTING storage_policy;",
+      );
+      yield* project.exec([
+        "schema",
+        "restore",
+        "--confirm",
+        preview.confirmation,
+      ]);
+      expect((yield* project.exec(["schema", "diff"])).changes).toEqual([]);
+    }),
+  );
+
+  it.effect("restore sets no TTL with a setting that replay cannot run", () =>
+    Effect.gen(function* () {
+      const project = yield* drifted(
+        "TTL d + INTERVAL 1 YEAR",
+        "SETTINGS storage_policy = 'default'",
+      );
+      yield* project.exec(
+        ["schema", "restore"],
+        /Review and run this first: ALTER TABLE t RESET SETTING storage_policy;/,
+      );
+    }),
+  );
+
   it.effect("a setting that the server does not know can be corrected", () =>
     Effect.gen(function* () {
       const project = yield* emptyProject;

@@ -1106,6 +1106,18 @@ it.effect("a rename cannot take over a column of a joined table", () =>
   }),
 );
 
+it.effect("names a Memory table whose settings cannot be reset", () =>
+  Effect.gen(function* () {
+    const input = yield* steps([
+      "CREATE TABLE t (id UInt32) ENGINE = Memory SETTINGS max_rows_to_keep = 9",
+      "ALTER TABLE t RESET SETTING max_rows_to_keep",
+    ]);
+    expect(String(yield* Effect.flip(validateReplay(input)))).toContain(
+      "ClickHouse cannot reset the settings of a Memory table.",
+    );
+  }),
+);
+
 it.effect("a view can use a WITH query after IN", () =>
   Effect.gen(function* () {
     yield* validateReplay(

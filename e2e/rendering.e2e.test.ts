@@ -189,8 +189,7 @@ serverTests("Rendered definitions", (it) => {
       );
       const preview = yield* project.exec(["schema", "restore"]);
       expect(preview.sql).toEqual([
-        "ALTER TABLE t RESET SETTING auto_statistics_types;",
-        "ALTER TABLE t RESET SETTING default_compression_codec;",
+        "ALTER TABLE t RESET SETTING auto_statistics_types, default_compression_codec;",
       ]);
       yield* project.exec([
         "schema",

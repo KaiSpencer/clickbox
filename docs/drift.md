@@ -26,7 +26,7 @@ Finish or set aside pending work first. Each command below previews the SQL. Rev
 
 ## Before you restore
 
-Restore puts missing columns back in their recorded positions. Existing rows read the column defaults. Dropped values cannot be recovered. Restore can also reset extra MergeTree settings to server defaults. Review those defaults before confirming. `schema accept` records changed settings, except those that a migration cannot use. It names them.
+Restore puts missing columns back in their recorded positions. Existing rows read the column defaults. Dropped values cannot be recovered. Restore can also reset extra MergeTree settings to server defaults. Review those defaults before confirming. If the offline check cannot run such a setting, for example `storage_policy`, and a TTL also differs, restore stops and shows the statement to run first. `schema accept` records changed settings, except those that a migration cannot use. It names them.
 
 To replace a drifted materialized view whose live query cannot be replayed locally, pause ingestion and preview `schema restore --preserve-history --allow-destructive`. The recorded query is verified before replacement. Existing destination rows are preserved.
 
