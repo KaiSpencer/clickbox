@@ -30,6 +30,10 @@ Two more commands produce forward corrections.
 - `npx clickbox migrate revert <migration-directory-name>` generates a new migration that undoes a supported change. Update `schema/` to match. Reverting a schema cannot recover deleted rows.
 - `npx clickbox migrate rebase <migration-directory-name>` reorders an unpublished migration from your branch against a trusted target. Preview it, confirm the migration is unpublished everywhere, then repeat with the confirmation token.
 
+`rebase` needs every other migration to be applied. If one of them still waits for a [backfill](backfills.md#make-a-migration-wait-for-a-backfill), `rebase` stops and says what is left. Backfills cannot run while a migration is out of order, so move the unpublished migration out of `migrations/`, finish the job and run `npx clickbox migrate apply`. Then move it back and rebase it.
+
+A migration with its own `requires.json` keeps it. The preview shows what it waits for under `waiting`, and `migrate apply` checks the job again at the new position. The preview also lists `jobs` whose `backfill.json` names the migration. Set `requires` in those files to the new directory name after the rebase. Until then, the jobs refuse to run.
+
 ## Long-running statements
 
 Because Clickbox never retries a statement whose response was lost, commands that change the target wait for slow work instead of timing out. Commands that only read fail fast when the server stops answering.

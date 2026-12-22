@@ -373,6 +373,30 @@ const refuseReplaced = (
   return Effect.void;
 };
 
+// Jobs that name this migration in backfill.json.
+export const jobsRequiring = Effect.fn("Backfill.requiring")(function* (
+  root: string,
+  migration: string,
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const dir = resolve(root, "..", "backfills");
+  if (!(yield* fs.exists(dir))) return [];
+  const jobs: string[] = [];
+  for (const name of (yield* fs.readDirectory(dir)).sort()) {
+    const path = resolve(dir, name, "backfill.json");
+    if (!/^[a-z0-9_]+$/.test(name) || !(yield* fs.exists(path))) continue;
+    const spec = yield* Schema.decodeUnknownEffect(
+      Schema.fromJsonString(
+        Schema.Struct({ requires: Schema.optional(Schema.String) }),
+      ),
+    )(yield* fs.readFileString(path)).pipe(
+      Effect.mapError(() => fault(name, "Invalid backfill.json")),
+    );
+    if (spec.requires === migration) jobs.push(name);
+  }
+  return jobs;
+});
+
 const count = (job: Job) =>
   Math.ceil((job.spec.to - job.spec.from) / job.spec.batchSize);
 const eventsFor = (events: readonly Event[], name: string) =>

@@ -63,7 +63,7 @@ Preserve original engine arguments, cluster clauses and settings for comparison 
 | `npx clickbox migrate status` / `plan` | Show history and progress in status. Explain ordered SQL, affected objects, risks, dependencies and blockers in plan. Both are read-only. |
 | `npx clickbox migrate check` / `check` | Validate history and replay. Project checks also report affected queries, changed result types and materialized view dependencies. |
 | `npx clickbox migrate apply` | Revalidate the plan, enforce approvals and [backfill prerequisites](backfill-design.md#deployment-dependencies), then execute in order. |
-| `npx clickbox migrate rebase` | Reconcile unpublished changes against a trusted base, replay and compare the result. Refuse to rewrite started history or guess publication status. |
+| `npx clickbox migrate rebase` | Reconcile unpublished changes against a trusted base, replay and compare the result. Refuse to rewrite started history or guess publication status. A backfill gate opened before its migration ran, so gates of applied migrations do not matter. Refuse while another migration is pending. A migration that moves keeps its gate, and apply checks it again. |
 | `npx clickbox migrate revert` | Propose a new forward migration. Preserve intervening changes and flag lost data or ambiguous inverses for manual resolution. |
 | `npx clickbox schema diff` | Block deployment on managed drift. Offer a reviewed forward migration to accept verified live changes or a target-specific repair plan to restore the recorded state. Never replay already accepted changes on that target. |
 | `npx clickbox schema push` | Preview a direct development sync and require explicit confirmation. Leave migration history unchanged and report resulting drift. |

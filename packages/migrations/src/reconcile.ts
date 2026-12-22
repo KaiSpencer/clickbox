@@ -32,6 +32,7 @@ import { placement } from "./rejection.ts";
 import { checkReplacedTables, replacingViews } from "./live-views.ts";
 import { load, projectId, createMigration } from "./source.ts";
 import { MigrationJournal, targetIdentity } from "./journal.ts";
+import { gate, jobsRequiring } from "./backfill.ts";
 import { plan } from "./plan.ts";
 import {
   atomicOnly,
@@ -515,29 +516,54 @@ export const rebase = Effect.fn("Migration.rebase")(function* (
   const all = yield* load(root);
   const unpublished = all.filter((s) => s.path.startsWith(name + "/"));
   const rest = all.filter((s) => !s.path.startsWith(name + "/"));
-  if (
-    !unpublished.length ||
-    unpublished.some((s) => s.requires || s.kind === "insert") ||
-    rest.some((s) => s.requires)
-  )
+  if (!unpublished.length || unpublished.some((s) => s.kind === "insert"))
     return yield* fault(
       name,
-      "Expected independent schema-only work without backfill dependencies.",
+      "Expected an existing schema-only migration. Data writes cannot be reordered.",
     );
   const journal = yield* MigrationJournal.pipe(
     Effect.provide(MigrationJournal.clickhouse(id)),
   );
   const history = yield* journal.read;
   const pending = yield* Effect.fromResult(plan(rest, history));
-  if (
-    !history.length ||
-    pending.length ||
-    name >= rest.at(-1)!.path.split("/")[0]!
-  )
+  if (!history.length || name >= rest.at(-1)!.path.split("/")[0]!)
     return yield* fault(
       name,
       "Use a trusted target with the entire remaining history applied after the unpublished migration.",
     );
+  // Backfills cannot run either while this migration is out of order.
+  if (pending.length) {
+    const blocker = yield* gate(root, id, rest, pending);
+    const first = pending[0]!.path.split("/")[0]!;
+    return yield* fault(
+      name,
+      (blocker
+        ? blocker.path.split("/")[0]! +
+          " waits for backfill " +
+          blocker.job +
+          ". " +
+          (blocker.reason ?? "The job has not started.")
+        : first + " is not applied yet.") +
+        " Move " +
+        name +
+        " out of the migrations directory, " +
+        (blocker ? "finish the job, " : "") +
+        "run clickbox migrate apply, then move it back and rebase it.",
+    );
+  }
+  // The gates of applied migrations opened before they ran. A migration that
+  // moves keeps its own, which apply checks again at the new position.
+  const last = "99999999999999" + name.slice(14);
+  const moved = unpublished.map((s) => ({
+    ...s,
+    path: last + s.path.slice(name.length),
+  }));
+  const blocker = yield* gate(root, id, [...rest, ...moved], moved.slice(0, 1));
+  const jobs = yield* jobsRequiring(root, name);
+  const notes = {
+    ...(blocker && { waiting: { job: blocker.job, reason: blocker.reason } }),
+    ...(jobs.length && { jobs }),
+  };
   const replay = yield* openReplay(root);
   if (
     (yield* drift(rest, root, [], history, yield* expectedFrom(replay, rest)))
@@ -559,7 +585,7 @@ export const rebase = Effect.fn("Migration.rebase")(function* (
     all.map((s) => s.digest),
     yield* targetIdentity(id),
   ]).slice(0, 20);
-  if (!confirm) return { confirmation: token, path: name };
+  if (!confirm) return { confirmation: token, path: name, ...notes };
   if (confirm !== token)
     return yield* fault(name, "Stale approval. Preview again.");
   const date = new Date();
@@ -573,5 +599,5 @@ export const rebase = Effect.fn("Migration.rebase")(function* (
   const target = resolve(root, nextName);
   if (yield* fs.exists(target)) return yield* fault(target, "Already exists.");
   yield* fs.rename(resolve(root, name), target);
-  return { confirmation: null, path: target };
+  return { confirmation: null, path: target, ...notes };
 }, Effect.scoped);

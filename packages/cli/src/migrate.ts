@@ -535,10 +535,27 @@ const execute = Effect.fn("CLI.execute")(function* (
     );
     return {
       data,
-      text: data.confirmation
-        ? "Only if unpublished on every target, pass --confirm " +
-          data.confirmation
-        : "Rebased " + data.path,
+      text: [
+        ...(data.waiting
+          ? [
+              "It still waits for backfill " +
+                data.waiting.job +
+                ". " +
+                (data.waiting.reason ??
+                  "Run clickbox backfill plan " + data.waiting.job + "."),
+            ]
+          : []),
+        ...(data.jobs ?? []).map(
+          (job) =>
+            "After the rebase, set requires in backfills/" +
+            job +
+            "/backfill.json to the new directory name.",
+        ),
+        data.confirmation
+          ? "Only if unpublished on every target, pass --confirm " +
+            data.confirmation
+          : "Rebased " + data.path,
+      ].join("\n"),
     };
   }
   if (["schema-accept", "schema-restore", "schema-push"].includes(action)) {
