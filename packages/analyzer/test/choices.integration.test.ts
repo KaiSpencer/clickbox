@@ -251,6 +251,8 @@ layer(Database.chdb, { excludeTestServices: true })(
         for (const [type, difference] of [
           ["DateTime", "dateDiff('second', {start:DateTime}, {end:DateTime})"],
           ["Date", "dateDiff('month', {start:Date}, {end:Date})"],
+          ["Month", "dateDiff('day', toStartOfMonth({on:Date}), {on:Date})"],
+          ["Same", "{ratio:Float64} - {ratio:Float64}"],
           ["UInt64", "{end:UInt64} - {start:UInt64}"],
         ] as const)
           yield* check(
@@ -290,6 +292,10 @@ layer(Database.chdb, { excludeTestServices: true })(
             code: "CB1003",
             message: "CANNOT_PARSE_DATE when archived is true",
           });
+        // A column of the subquery has the name of an alias outside it.
+        yield* check(
+          "WITH {b:Bool} AS active SELECT id FROM orders WHERE if(active, id IN (SELECT id FROM (SELECT id, id = 1 AS active FROM orders) WHERE if(active, 1, id > toUInt64(splitByChar(':', {cursor:String})[2]))), 1)",
+        );
         // ClickHouse also reads the number of an Enum name.
         yield* check(
           "SELECT id FROM orders WHERE if({page:Enum8('next'=1,'first'=2)} = 'first', 1, id > toUInt64(splitByChar(':', {cursor:String})[2]))",

@@ -391,11 +391,11 @@ function otherSample(
   const two = (value: number) => String(value).padStart(2, "0");
   // Years and months apart at first, and then days, for a query that lists
   // everything between two dates.
-  const far = attempt < 4 ? step : 0;
+  const far = attempt < 4 ? attempt + step : 0;
   const day = [
     2000 + (far % 32),
     two(1 + (far % 12)),
-    two(1 + (step % 28)),
+    two(1 + ((3 * attempt + step) % 28)),
   ].join("-");
   if (element === "String") return wrap(text);
   if (/^(?:U?Int|Float|Decimal)/.test(element!))

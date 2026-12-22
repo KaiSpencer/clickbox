@@ -63,9 +63,13 @@ export function findChoices(
   const declared = new Set<unknown>();
   const calls: Node[] = [];
   const bound = new Set<string>();
-  function collect(value: unknown, hidden = none) {
+  // The SELECT that each node belongs to.
+  const scopes = new Map<unknown, Node | undefined>();
+  function collect(value: unknown, hidden = none, scope?: Node) {
     if (!value || typeof value !== "object") return;
     if (isNode(value)) {
+      scopes.set(value, scope);
+      if (value.type === "SelectQuery") scope = value;
       const name = value.type === "WithElement" ? value.name : value.alias;
       if (typeof name === "string")
         named.set(name, [...(named.get(name) ?? []), value]);
@@ -91,7 +95,7 @@ export function findChoices(
           );
       }
     }
-    for (const child of Object.values(value)) collect(child, hidden);
+    for (const child of Object.values(value)) collect(child, hidden, scope);
   }
   collect(tree);
   const lambdas = (name: string, seen = new Set<string>()): Node[] =>
@@ -243,7 +247,10 @@ export function findChoices(
     if (value.type === "Identifier") {
       const name = String(value.name);
       const targets = named.get(name) ?? [];
-      return targets.length === 1 && !bound.has(name)
+      // In a subquery, a column can have the name of an alias outside it.
+      return targets.length === 1 &&
+        !bound.has(name) &&
+        scopes.get(targets[0]) === scopes.get(value)
         ? read(targets[0])
         : undefined;
     }
@@ -316,7 +323,8 @@ export function findChoices(
     ((isNode(value) &&
       (value.type === "Function"
         ? /^(?:if|multiif)$/i.test(String(value.name))
-        : value.type === "Identifier" && fromIf.has(String(value.name)))) ||
+        : /^(?:Table)?Identifier$/.test(String(value.type)) &&
+          fromIf.has(String(value.name)))) ||
       Object.values(value).some(hasIf));
   let size;
   do {
@@ -328,10 +336,12 @@ export function findChoices(
   // The parameters that a choice brings into play: those in the branches that
   // it selects, and those of a function that takes the result of an if().
   // WITH FILL and window frames compare their bounds, like a function.
+  // ClickHouse runs a subquery that stands for a value, so a condition in it
+  // also decides whether the rest of it runs.
   function reached(choice: Choice) {
     const found = new Set<string>();
     const seen = [new Set<Node>(), new Set<Node>()] as const;
-    function visit(value: unknown, inBranch: boolean): void {
+    function visit(value: unknown, inBranch: boolean, isTable = false): void {
       if (!value || typeof value !== "object") return;
       if (Array.isArray(value)) {
         for (const item of value) visit(item, inBranch);
@@ -353,12 +363,17 @@ export function findChoices(
       if (node.type !== "Function") {
         inBranch ||=
           (node.type === "OrderByElement" ||
-            node.type === "WindowDefinition") &&
+            node.type === "WindowDefinition" ||
+            (node.type === "Subquery" && !isTable)) &&
           hasIf(node);
         for (const [key, child] of Object.entries(node))
           // Follow the names of WITH from where they are used.
           if (node.type !== "SelectQuery" || key !== "with")
-            visit(child, inBranch);
+            visit(
+              child,
+              inBranch,
+              node.type === "TableExpression" || node.type === "WithElement",
+            );
         return;
       }
       const fn = String(node.name).toLowerCase();
