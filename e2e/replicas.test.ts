@@ -272,6 +272,16 @@ it.effect("checks the backfill history that a migration waits for", () =>
       join(migrations, "20261203000000_gated", "requires.json"),
       JSON.stringify({ backfill: "copy" }),
     );
+    // A plan reads that history too, so it warns about the same table.
+    const plan = yield* clickbox(
+      ["migrate", "plan", migrations],
+      servers[0] + "/gated",
+      dir,
+    );
+    expect(plan).toMatchObject({ exitCode: 0 });
+    expect(plan.stderr).toMatch(
+      /mixed: .*in mixed\.migrations_backfills\..*2 replicas/,
+    );
     yield* apply(/mixed: .*in mixed\.migrations_backfills\..*2 replicas/);
     expect(
       yield* count(

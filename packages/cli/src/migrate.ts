@@ -413,8 +413,14 @@ const execute = Effect.fn("CLI.execute")(function* (
     /^backfill-(run|resume|reverify)$/.test(action) ||
     (/^schema-(accept|restore|push)$/.test(action) && !!values.confirm);
   // A command that writes makes the same check itself, and can refuse.
-  const advise = projectId(root).pipe(
-    Effect.flatMap((id) => adviseReplicas({ project: !!id, jobs: job })),
+  const advise = Effect.gen(function* () {
+    const id = yield* projectId(root);
+    // A plan also reads the history of the backfills that migrations wait for.
+    const jobs =
+      job ||
+      (action === "plan" && (yield* load(root)).some((step) => step.requires));
+    yield* adviseReplicas({ project: !!id, jobs });
+  }).pipe(
     Effect.provide(Database.connection(true, undefined, "read")),
     // The command itself reports a bad connection or project file.
     Effect.ignore,
