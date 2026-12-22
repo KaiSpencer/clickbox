@@ -369,11 +369,11 @@ const definite = new Set([
 function unknownName(cause: unknown) {
   if (!(cause instanceof Error)) return;
   const message = cause.message.replace(/^Code: \d+\. DB::Exception: /, "");
-  const [, quoted, bare] =
-    /^(?:Unknown expression (?:or function )?identifier|Identifier) (?:[`'](.+?)[`'](?=[.\s])|(.+?) nested path )/s.exec(
+  const names =
+    /^(?:Unknown expression (?:or function )?identifier|Identifier) (?:`(.+?)`(?=[.\s])|'(.+?)' cannot be |(.+?) nested path )/s.exec(
       message,
-    ) ?? [];
-  return quoted ?? bare;
+    );
+  return names?.slice(1).find((name) => name !== undefined);
 }
 // The check itself could not run.
 const unavailable = new Set([

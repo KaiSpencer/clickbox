@@ -51,6 +51,47 @@ const hide = (node: Node, hidden: ReadonlySet<string>) =>
     ? new Set([...hidden, ...lambdaNames(node)])
     : hidden;
 
+const children = (node: unknown): unknown[] =>
+  isNode(node) && Array.isArray(node.children) ? node.children : [];
+const selects = (node: unknown): Node[] =>
+  !isNode(node)
+    ? []
+    : node.type === "SelectQuery"
+      ? [node]
+      : [...children(node), ...children(node.list_of_selects)].flatMap(selects);
+
+// The expressions behind the columns of a subquery that take their names from
+// elsewhere: a list such as WITH page(id, cursor), or the first SELECT of a
+// UNION.
+function renamed(query: unknown, columns: unknown): [string, Node][] {
+  const all = selects(query);
+  const names = (columns ? children(columns) : children(all[0]?.select)).map(
+    (item) =>
+      isNode(item)
+        ? String(
+            item.alias ??
+              (Array.isArray(item.name_parts)
+                ? item.name_parts.at(-1)
+                : item.name),
+          )
+        : "",
+  );
+  return all.flatMap((select) => {
+    const items = children(select.select).filter(isNode);
+    // `*` moves the others to positions that are not known here.
+    const known =
+      items.length === names.length &&
+      !items.some(({ type }) => /Asterisk|Matcher/.test(String(type)));
+    return names.flatMap((name, i): [string, Node][] => {
+      const target = known ? items[i]! : select;
+      return target.alias === name ||
+        (target.type === "Identifier" && target.name === name)
+        ? []
+        : [[name, target]];
+    });
+  });
+}
+
 export function findChoices(
   tree: unknown,
   params: Fields,
@@ -84,6 +125,14 @@ export function findChoices(
             (item.type === "QueryParameter" || item.type === "Identifier")
           )
             declared.add(item);
+      for (const [name, target] of value.type === "WithElement" && value.aliases
+        ? renamed(value.subquery, value.aliases)
+        : value.type === "TableExpression" && value.column_aliases
+          ? renamed(value.subquery, value.column_aliases)
+          : value.type === "SelectWithUnionQuery" && selects(value).length > 1
+            ? renamed(value, undefined)
+            : [])
+        named.set(name, [...(named.get(name) ?? []), target]);
       if (value.type === "TableExpression")
         for (const child of Object.values(value)) tables.add(child);
       if (value.type === "WithElement") tables.add(value);

@@ -365,6 +365,12 @@ test("keeps the row type when WITH names a parameter that the row does not use",
       "WITH CAST(t, {type:String}) AS `x.y` SELECT `x.y`.status AS x FROM events",
     ),
   ).toHaveProperty("dynamic", true);
+  const rolling =
+    "WITH {n:UInt64} AS width SELECT sum(id) OVER w AS x FROM events WINDOW w AS (ORDER BY id";
+  expect(
+    inspect(rolling + " ROWS BETWEEN width PRECEDING AND CURRENT ROW)"),
+  ).toHaveProperty("dynamic", true);
+  expect(inspect(rolling + ") LIMIT width")).not.toHaveProperty("dynamic");
   const cte = "WITH {k:Bool} AS k, c AS (SELECT 2 AS v WHERE k) ";
   expect(inspect(cte + "SELECT c.v FROM c")).not.toHaveProperty("dynamic");
   expect(

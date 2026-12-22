@@ -363,6 +363,12 @@ layer(Database.chdb, { excludeTestServices: true })(
         for (const sql of [
           "WITH JSONExtract(name, {schema:String}) AS payload, payload.details AS event SELECT id FROM orders WHERE if({b:Bool}, event.status = 'x', 1)",
           "WITH JSONExtract(name, {schema:String}) AS payload, payload.status AS event SELECT id FROM orders WHERE if({b:Bool}, event = 'x', 1)",
+          "WITH JSONExtract(name, {schema:String}) AS `users' events` SELECT id FROM orders WHERE if({b:Bool}, `users' events`.status = 'x', 1)",
+          "WITH parsed(id, event) AS (SELECT id, JSONExtract(name, concat('Tuple(id UInt8', {fields:String}, ')')) FROM orders) SELECT id FROM parsed WHERE if({b:Bool}, event.status = 'x', 1)",
+          "WITH page(id, cursor) AS (SELECT id, {after:String} FROM orders) SELECT id FROM page WHERE if({b:Bool}, id > toUInt64(splitByChar(':', cursor)[2]), 1)",
+          "WITH page(id, n, d, cursor) AS (SELECT * FROM (SELECT id, name, day, {after:String} FROM orders)) SELECT id FROM page WHERE if({b:Bool}, id > toUInt64(splitByChar(':', cursor)[2]), 1)",
+          "SELECT id FROM (SELECT id, {after:String} FROM orders) AS page(id, cursor) WHERE if({b:Bool}, id > toUInt64(splitByChar(':', cursor)[2]), 1)",
+          "SELECT id FROM (SELECT id, 'a:1' AS cursor FROM orders UNION ALL SELECT id, {after:String} FROM orders) WHERE if({b:Bool}, id > toUInt64(splitByChar(':', cursor)[2]), 1)",
           "WITH JSONExtract(name, {schema:String}) AS payload, payload AS a, a AS event SELECT id FROM orders WHERE if({b:Bool}, event.status = 'x', 1)",
           "WITH JSONExtract(name, {schema:String}) AS `parsed event` SELECT id FROM orders WHERE if({b:Bool}, `parsed event`.status = 'x', 1)",
           "WITH JSONExtract(name, {schema:String}) AS `it's.an event` SELECT id FROM orders WHERE if({b:Bool}, `it's.an event`.status = 'x', 1)",

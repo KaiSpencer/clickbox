@@ -201,6 +201,9 @@ function namedParameters(tree: unknown) {
     }
     if (kind(value) === "WithElement")
       ctes.push([String((value as { name?: unknown }).name), value]);
+    // A function refers to a named window by a string.
+    if (kind(value) === "WindowListElement")
+      aliased.push([String((value as { name?: unknown }).name), value]);
     // The alias of a table is not a value.
     if (kind(value) === "TableExpression") {
       const { subquery, table_function } = value as Record<string, unknown>;
