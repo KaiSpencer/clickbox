@@ -170,36 +170,37 @@ export function connectionHint(cause: unknown) {
 // Each client closes with its scope.
 const opener = Effect.fn("Database.opener")(function* (
   quiet: boolean,
-  prepare = (url: string) => url,
+  ignored?: RegExp,
 ) {
   const url = yield* Config.Redacted("CLICKBOX_URL");
-  const { connect } = yield* Effect.tryPromise(() => import("./http.ts"));
+  const { connect, withoutParameters } = yield* Effect.tryPromise(
+    () => import("./http.ts"),
+  );
   return (timeout?: number) =>
     Effect.acquireRelease(
       Effect.try({
-        try: () => connect(prepare(Redacted.value(url)), quiet, timeout),
+        try: () => {
+          const text = Redacted.value(url);
+          return connect(
+            ignored ? withoutParameters(text, ignored) : text,
+            quiet,
+            timeout,
+          );
+        },
         catch: (cause) => new DatabaseError({ operation: "connect", cause }),
       }),
       (client) => Effect.promise(() => client.close()),
     );
 });
 
-// URL parameters override what the client is given. They could turn on driver
-// logs, which quote server errors, or send settings that an account refuses.
-function withoutOverrides(text: string) {
-  if (!URL.canParse(text)) return text;
-  const url = new URL(text);
-  const overrides = [...url.searchParams.keys()].filter((name) =>
-    /^((log_level|compression_response)$|ch_|clickhouse_setting_)/.test(name),
-  );
-  for (const name of overrides) url.searchParams.delete(name);
-  return url.href;
-}
-
 // Runs SELECTs with exactly the given settings, for accounts that refuse the
 // ones that Database always sends. The caller has to keep them read-only.
 export const reader = Effect.gen(function* () {
-  const client = yield* (yield* opener(true, withoutOverrides))();
+  // Parameters that add settings to every request.
+  const client = yield* (yield* opener(
+    true,
+    /^(compression_response$|ch_|clickhouse_setting_)/,
+  ))();
   return Effect.fn("Database.read")(function* (
     query: string,
     clickhouse_settings: ClickHouseSettings,

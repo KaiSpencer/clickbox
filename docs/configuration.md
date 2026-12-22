@@ -31,6 +31,8 @@ The variable means different things to different tools, so that a development sh
 
 Append query parameters to adjust the connection, for example `?request_timeout=600000`. See [long-running statements](recovery.md#long-running-statements). A parameter the client does not recognise is rejected before any request is sent, and the error names it. `clickbox insights` does not name it, because its output is meant to be shared.
 
+Clickbox ignores `log_level`, because the client's logs contain SQL and parameter values. It still works for clients that your application creates.
+
 Keep credentials in your shell or a secret manager, not in committed files. Use a read-only account for checks and editor analysis, and a separate account with DDL rights for migrations.
 
 ## TypeScript configuration
