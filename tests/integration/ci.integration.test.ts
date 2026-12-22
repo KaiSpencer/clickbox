@@ -1096,6 +1096,7 @@ it.live("checks the SQL of a backfill on the schema it runs on", () =>
         "selects 1 columns and writes 2",
       ],
       [{ "backfill.sql": insert.replace("n)", "day)") }, "totals.day twice"],
+      [{ "backfill.sql": insert.replace("n)", '"n""x", gone)') }, 'totals.n"x'],
       [
         {
           "verify.sql": "SELECT toString({from:UInt64} < {to:UInt64}) AS ok",
@@ -1157,6 +1158,22 @@ it.live("checks the SQL of a backfill on the schema it runs on", () =>
     });
     expect((yield* both.report(1)).problems).toMatchObject([
       { details: [expect.stringContaining("changes after it runs")] },
+    ]);
+    // It is verified again after a change to its tables, which must still work.
+    yield* both.commit({
+      "backfills/history/verify.sql":
+        "SELECT count(note) >= 0 AS ok FROM events WHERE size >= {from:UInt64} AND size < {to:UInt64}",
+      [third + "migration.sql"]:
+        "ALTER TABLE events DROP COLUMN note;\nALTER TABLE events ADD COLUMN b String;",
+    });
+    expect((yield* both.report(1)).problems).toMatchObject([
+      {
+        details: [
+          expect.stringContaining(
+            "verify.sql is not valid: UNKNOWN_IDENTIFIER",
+          ),
+        ],
+      },
     ]);
     // Other changes to its tables are fine.
     yield* both.commit({

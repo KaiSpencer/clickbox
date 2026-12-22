@@ -245,10 +245,12 @@ const insertParts = Effect.fn("CI.insertParts")(function* (sql: string) {
 
 // Checks the SQL of a job on empty tables, without running its INSERT.
 // Returns what the embedded engine could not tell.
-const describeJob = Effect.fn("CI.describeJob")(function* ({
-  destination,
-  definition: { sql, verify },
-}: Job) {
+const describeJob = Effect.fn("CI.describeJob")(function* (
+  { destination, definition }: Job,
+  // A job that has run is only verified again.
+  ran: boolean,
+) {
+  const { sql, verify } = definition;
   const db = yield* AnalysisEngine;
   const unknown: string[] = [];
   const invalid = (message: string) => Effect.fail(new Error(message));
@@ -269,44 +271,50 @@ const describeJob = Effect.fn("CI.describeJob")(function* ({
           return Effect.succeed(undefined);
         }),
       );
-  const { columns, select } = yield* insertParts(sql);
-  const selected = yield* describe("backfill.sql", select);
-  const known = yield* db
-    .rows("DESCRIBE TABLE `" + destination + "`", {})
-    .pipe(Effect.flatMap(described));
-  const takes = known.filter(
-    (c) => !["MATERIALIZED", "ALIAS"].includes(c.default_type),
-  );
-  if (Array.isArray(columns))
-    for (const [i, column] of columns.entries()) {
-      const target = destination + "." + column;
-      if (!known.some((c) => c.name === column))
-        return yield* invalid(
-          "backfill.sql writes to " + target + ", which does not exist.",
-        );
-      if (!takes.some((c) => c.name === column))
-        return yield* invalid(
-          "backfill.sql writes to " + target + ", which ClickHouse computes.",
-        );
-      if (columns.indexOf(column) !== i)
-        return yield* invalid("backfill.sql writes to " + target + " twice.");
-    }
-  const written =
-    columns === "unknown"
-      ? undefined
-      : columns === "all"
-        ? takes.filter((c) => c.default_type !== "EPHEMERAL").length
-        : columns.length;
-  if (written === undefined)
-    unknown.push("the columns that backfill.sql writes");
-  if (selected && written !== undefined && selected.length !== written)
-    return yield* invalid(
-      "backfill.sql selects " +
-        selected.length +
-        " columns and writes " +
-        written +
-        ".",
+  if (!ran) {
+    const { columns: listed, select } = yield* insertParts(sql);
+    const columns =
+      "ast" in definition
+        ? (definition.ast.columns?.children.map((c) => c.name) ?? "all")
+        : listed;
+    const selected = yield* describe("backfill.sql", select);
+    const known = yield* db
+      .rows("DESCRIBE TABLE `" + destination + "`", {})
+      .pipe(Effect.flatMap(described));
+    const takes = known.filter(
+      (c) => !["MATERIALIZED", "ALIAS"].includes(c.default_type),
     );
+    if (Array.isArray(columns))
+      for (const [i, column] of columns.entries()) {
+        const target = destination + "." + column;
+        if (!known.some((c) => c.name === column))
+          return yield* invalid(
+            "backfill.sql writes to " + target + ", which does not exist.",
+          );
+        if (!takes.some((c) => c.name === column))
+          return yield* invalid(
+            "backfill.sql writes to " + target + ", which ClickHouse computes.",
+          );
+        if (columns.indexOf(column) !== i)
+          return yield* invalid("backfill.sql writes to " + target + " twice.");
+      }
+    const written =
+      columns === "unknown"
+        ? undefined
+        : columns === "all"
+          ? takes.filter((c) => c.default_type !== "EPHEMERAL").length
+          : columns.length;
+    if (written === undefined)
+      unknown.push("the columns that backfill.sql writes");
+    if (selected && written !== undefined && selected.length !== written)
+      return yield* invalid(
+        "backfill.sql selects " +
+          selected.length +
+          " columns and writes " +
+          written +
+          ".",
+      );
+  }
   // Reading a job already proved that this is one SELECT.
   const tokens = yield* editorTokens(verify);
   const end = tokens.findLast((t) => t.text !== ";")?.end;
@@ -1044,10 +1052,11 @@ export const collect = Effect.fn("CI.collect")(function* (
             "The type of its range column or the partition key changes after it runs. Make that change after the last statement that waits for it.",
           ),
         );
-      if (ran || wait !== firstWait(name)) return job;
-      const unknown = yield* describeJob(job).pipe(
-        Effect.provideContext(yield* engineFor(state.root)),
-      );
+      // Deploying verifies a finished job again when its tables changed.
+      const unknown = yield* describeJob(
+        job,
+        ran || wait !== firstWait(name),
+      ).pipe(Effect.provideContext(yield* engineFor(state.root)));
       if (unknown.length)
         report.unchecked.push({
           part: "Backfill job " + name,
