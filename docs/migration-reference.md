@@ -37,7 +37,7 @@ Window functions, and `*` outside a projection, are refused too. ClickHouse can 
 
 Clickbox also refuses a number in a column's `DEFAULT` that does not fit its integer type, such as `UInt8 DEFAULT 256`. ClickHouse accepts it and stores a different number. This includes numbers inside an array, tuple or map, even beside an expression, such as `(256, id)`. If a literal is written in a way Clickbox cannot read exactly, such as `-(-128)` or `'\x32'`, it asks for a plain literal instead. In a 128-bit or 256-bit column, put numbers of 2^64 or more in single quotes, such as `Int128 DEFAULT '1000000000000000000000'`. Without quotes, ClickHouse can store a slightly different number.
 
-`JSON` type parameters, such as `JSON(max_dynamic_paths = 8)`, are also not supported.
+A `JSON` column can have parameters, such as `JSON(max_dynamic_paths = 8, user.id UInt64, SKIP debug)`. Clickbox does not change the parameters of an existing column, because ClickHouse can lose data. A new `SKIP` deletes the stored values of that path, and a new type for a path makes the column unreadable if a stored value does not fit. Create a new table and copy the rows with a [backfill](backfills.md) instead.
 
 A TTL deletes rows. Creating a table with one needs no approval, because the table is empty.
 
