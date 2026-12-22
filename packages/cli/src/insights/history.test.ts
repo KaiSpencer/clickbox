@@ -446,6 +446,50 @@ test("keeps the places of a version on every branch", () => {
   expect(place("A").first).toBeLessThan(place("B").last);
 });
 
+test("puts a commit after its parents when all share one second", () => {
+  const { dir, git, write, commit } = repository();
+  write("queries/a.sql", sql("zero"));
+  commit();
+  git("checkout", "-q", "-b", "feature");
+  for (const name of ["A", "B", "C"]) {
+    write("queries/a.sql", sql(name));
+    commit();
+    if (name === "B") git("branch", "half-way");
+  }
+  git("checkout", "-q", "main");
+  const { versions } = read(dir);
+  expect(
+    ["zero", "A", "B", "C"].map(
+      (name) =>
+        versions.get(sourceHash(sql(name)))!.places.get("queries/a.sql")!.first,
+    ),
+  ).toEqual([1, 2, 3, 4]);
+});
+
+test("names a deleted file that a branch changed under another name", () => {
+  const { dir, git, write, commit } = repository();
+  write("queries/a.sql", sql("one"));
+  commit();
+  git("checkout", "-q", "-b", "feature");
+  git("mv", "queries/a.sql", "queries/b.sql");
+  commit();
+  write("queries/b.sql", sql("two"));
+  commit();
+  write("queries/b.sql", sql("one"));
+  commit();
+  git("checkout", "-q", "main");
+  git("merge", "-q", "--no-ff", "feature");
+  git("rm", "-q", "queries/b.sql");
+  commit();
+  write("queries/a.sql", "SELECT 'something else entirely'\n");
+  commit();
+  const { versions, names } = read(dir);
+  expect(versions.get(sourceHash(sql("two")))?.files).toContain(
+    "queries/b.sql",
+  );
+  expect(names.get("queries/b.sql")).toContain("queries/b.sql");
+});
+
 test("follows a branch through a name that was used twice", () => {
   const { dir, git, write, commit } = repository(1);
   write("queries/a.sql", sql("one"));

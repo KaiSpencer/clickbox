@@ -266,10 +266,10 @@ export function summarize(
         order(b) - order(a) ||
         (a.versions[0]!.hash < b.versions[0]!.hash ? -1 : 1),
     );
-  const mine =
-    only === undefined
-      ? all
-      : all.filter((q) => q.files.some((name) => only.includes(name)));
+  const wanted = only && new Set(only);
+  const mine = wanted
+    ? all.filter((q) => q.files.some((name) => wanted.has(name)))
+    : all;
   const shown = only === undefined ? mine.slice(0, limit) : mine;
   const other = usage.find((u) => !u.hash && u.runs > 0);
 

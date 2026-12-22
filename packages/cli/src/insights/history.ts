@@ -133,6 +133,7 @@ export function currentNames(
   const names = follow(main);
   // What each name on the main line is called now, and the moves on branches.
   const now: Names = new Map();
+  const wasOnMain = new Set(main.map(({ path }) => path));
   const forward: Names = new Map();
   const back: Names = new Map();
   for (const [i, { from }] of main.entries())
@@ -145,15 +146,15 @@ export function currentNames(
   const candidates = (path: string) => {
     const later = reach(forward, path);
     const known = new Set<string>();
-    for (const one of [...later, ...reach(back, path)])
-      for (const name of [one, ...(now.get(one) ?? [])])
-        if (exists(name)) known.add(name);
+    for (const one of [...later, ...reach(back, path)]) {
+      if (exists(one) || (wasOnMain.has(one) && !now.has(one))) known.add(one);
+      // Also one that was deleted since, because this move did happen.
+      for (const name of now.get(one) ?? []) known.add(name);
+    }
     if (known.size) return [...known];
-    // All of them are gone, so use the last names.
-    const last = [...later].flatMap((one) =>
-      now.has(one) ? [...now.get(one)!] : forward.has(one) ? [] : [one],
-    );
-    return last.length ? [...new Set(last)] : [path];
+    // The main line never had them, so use the last names.
+    const last = [...later].filter((one) => !forward.has(one));
+    return last.length ? last : [path];
   };
   const resolved = new Map<string, string[]>();
   const all: string[][] = [];
@@ -178,6 +179,11 @@ const partial = (cause: unknown) => {
     ? { changes: parseLog(stdout?.toString("utf8") ?? ""), late: true }
     : undefined;
 };
+
+const readCommits = (root: string, deadline: number, args: string[]) =>
+  git(root, deadline, ["rev-list", ...args])
+    .toString("utf8")
+    .split("\n");
 
 function readLog(root: string, deadline: number) {
   const read = (renames: string) =>
@@ -285,21 +291,18 @@ export function history(
       missing.push("this is a shallow clone");
     const logs = deadline - forVersions;
     // The main line, where every commit follows from the one before.
-    const line = new Map(
-      git(root, logs, ["rev-list", "--first-parent", "HEAD"])
-        .toString("utf8")
-        .split("\n")
-        .map((commit, i) => [commit, i]),
-    );
+    const line = new Set(readCommits(root, logs, ["--first-parent", "HEAD"]));
     const isMain = (commit: string) => line.has(commit);
+    // By date, but never a parent before its child. `git log` does not promise
+    // that, and would print nothing until it has read all commits if asked to.
+    const order = new Map(
+      readCommits(root, logs, ["--date-order", "HEAD", "--all"]).map(
+        (commit, i) => [commit, i],
+      ),
+    );
     const log = readLog(root, logs);
-    // `git log` can show commits from one second in the wrong order.
-    const main = log.changes
-      .filter(({ commit }) => isMain(commit))
-      .sort((a, b) => line.get(a.commit)! - line.get(b.commit)!)
-      .values();
-    log.changes = log.changes.map((change) =>
-      isMain(change.commit) ? main.next().value! : change,
+    log.changes.sort(
+      (a, b) => (order.get(a.commit) ?? 0) - (order.get(b.commit) ?? 0),
     );
     const current = currentNames(
       log.changes,
