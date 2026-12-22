@@ -72,7 +72,9 @@ Do not add a changeset that names `clickbox-sql`. Bumping its version in the **V
 
 ### Build the extension
 
-Raise `version` in `editors/vscode/package.json` and add an entry to its `CHANGELOG.md`. Neither store accepts the same version twice. Merge that to main, then build from an up-to-date checkout with Node 24.
+Raise `version` in `editors/vscode/package.json` and add an entry to its `CHANGELOG.md`. Neither store accepts the same version twice. Merge that to main, then use Node 24 to build from a clean checkout of the exact commit you are publishing.
+
+The README and changelog become the store page, so they must describe that build. Check that every setting and feature they mention is in the commit, and that anything added since the last release is mentioned. Do not publish an older `.vsix`.
 
 ```sh
 nub install --frozen-lockfile
