@@ -1649,6 +1649,12 @@ it.live("refuses a job for which an earlier run does not help", () =>
         { [second]: row },
         [{ details: [expect.stringContaining("verify.sql is not valid")] }],
       ],
+      // The migration that it requires is new.
+      [
+        { [spec]: history[spec]!.replace('"column":"id"', '"column":"size"') },
+        { [second]: row },
+        refused("20260102000000_second/migration.sql"),
+      ],
       // Its table was replaced.
       [
         {},

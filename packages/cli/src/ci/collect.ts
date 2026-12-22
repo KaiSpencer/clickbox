@@ -1203,8 +1203,11 @@ export const collect = Effect.fn("CI.collect")(function* (
     ) {
       const start = pending[0];
       const tables = [job.source, job.destination];
+      const deployed = steps.filter((s) => !pending.includes(s));
       if (
         !older.has(job.name) ||
+        (job.requires &&
+          !deployed.some((s) => migration(s) === job.requires)) ||
         steps
           .slice(steps.indexOf(start!), gateOf(job.name))
           .some(

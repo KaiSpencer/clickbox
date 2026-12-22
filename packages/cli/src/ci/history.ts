@@ -54,10 +54,15 @@ export function historyFaults(
   const restore =
     " Databases that already ran it will refuse to deploy. Restore it and add a new migration instead.";
   for (const [migration, digest] of before) {
-    if (digest === undefined) continue;
+    // Unless the base branch has repaired it since, nothing deployed it.
+    if (
+      digest === undefined &&
+      (after.has(migration) || now.get(migration) === undefined)
+    )
+      continue;
     // The base branch made the same change.
     if (after.get(migration) === now.get(migration)) continue;
-    if (after.get(migration) !== digest)
+    if (!after.has(migration) || after.get(migration) !== digest)
       faults.push({
         migration,
         message:

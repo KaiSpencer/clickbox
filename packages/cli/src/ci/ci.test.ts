@@ -60,6 +60,9 @@ test("finds migrations that a deployed database refuses", () => {
   expect(historyFaults(broken, repaired, broken)).toEqual([]);
   expect(historyFaults(broken, repaired, repaired)).toEqual([]);
   expect(historyFaults(broken, broken, repaired)).toEqual([]);
+  expect(historyFaults(broken, steps("1_a"), repaired)).toMatchObject([
+    { migration: "2_b", message: expect.stringContaining("removed") },
+  ]);
   expect(historyFaults(broken, steps("1_a", "2_b=y"), repaired)).toMatchObject([
     { migration: "2_b", message: expect.stringContaining("different") },
   ]);
