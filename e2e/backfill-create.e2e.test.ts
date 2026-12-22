@@ -310,6 +310,33 @@ serverTests("Generated backfills", (it) => {
     }),
   );
 
+  it.effect("keeps line breaks in column names", () =>
+    Effect.gen(function* () {
+      const { exec, file, command, rows } = yield* fixture;
+      yield* file(
+        "schema/lines.sql",
+        `CREATE TABLE lines (id UInt32, \`x\nvalue\` UInt32, \`x\n  value\` UInt32) ENGINE = MergeTree ORDER BY id;
+         CREATE TABLE summed (id UInt32, \`all\nof it\` UInt64) ENGINE = MergeTree ORDER BY id;
+         CREATE MATERIALIZED VIEW summed_mv TO summed AS SELECT id, sum(\`x\nvalue\`) AS \`all\nof it\` FROM lines GROUP BY id;`,
+      );
+      yield* exec(["migrate", "generate", "lines"]);
+      yield* exec(["migrate", "apply"]);
+      yield* command("INSERT INTO lines VALUES (1, 1, 99)");
+      const { verify } = yield* exec(
+        "backfill create job --view summed_mv --from 1 --to 9 --strategy range --batch-size 8".split(
+          " ",
+        ),
+      );
+      const ok = rows(
+        verify.replaceAll("{from:UInt64}", "1").replaceAll("{to:UInt64}", "9"),
+      );
+      expect(yield* ok).toEqual([{ ok: 1 }]);
+      yield* command("TRUNCATE TABLE summed");
+      yield* command("INSERT INTO summed VALUES (1, 99)");
+      expect(yield* ok).toEqual([{ ok: 0 }]);
+    }),
+  );
+
   // top needs quotes at the start of a query, but not where these files use it.
   it.effect.each(["n", "top"])(
     "keeps the files of a view with one key and count() AS %s",

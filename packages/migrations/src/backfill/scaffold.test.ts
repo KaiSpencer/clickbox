@@ -273,6 +273,17 @@ describe("AggregatingMergeTree", () => {
           engine,
         ),
       );
+      yield* check(
+        query,
+        destination(
+          {
+            ...columns,
+            places: "AggregateFunction(uniq, LowCardinality(String))",
+            rows: "AggregateFunction(count, UInt64)",
+          },
+          engine,
+        ),
+      );
     }),
   );
   it.effect.each([
@@ -540,7 +551,7 @@ it.effect("writes SQL that a reviewer can read", () =>
 it.effect("quotes only the names that need it", () =>
   Effect.gen(function* () {
     const names = ["day", "date", "by", "timestamp", "order", "from"];
-    const quoted = ["Null", "true", "infinity", "NaN", "a.b", "a`b"];
+    const quoted = ["Null", "true", "infinity", "NaN", "a.b", "a`b", "a\n  b"];
     const quote = yield* quoter([...names, ...quoted]);
     expect(names.map(quote)).toEqual(names);
     expect(quoted.map(quote)).toEqual([
@@ -550,6 +561,7 @@ it.effect("quotes only the names that need it", () =>
       "`NaN`",
       "`a.b`",
       "`a\\`b`",
+      "`a\\n  b`",
     ]);
   }),
 );

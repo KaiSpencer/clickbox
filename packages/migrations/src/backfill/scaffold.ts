@@ -72,8 +72,11 @@ export type ViewShape = { keys: Key[]; values: Value[] };
 
 // Names that are values in SQL. A check would compare the value with itself.
 const value = /^(null|true|false|nan|inf(inity)?)$/i;
+// A line break must be escaped, because indenting the query would change it.
 const ticks = (name: string) =>
-  "`" + name.replaceAll("\\", "\\\\").replaceAll("`", "\\`") + "`";
+  "`" +
+  name.replaceAll("\\", "\\\\").replaceAll("`", "\\`").replaceAll("\n", "\\n") +
+  "`";
 // Without quotes, a name such as true or infinity is a value, and one such as
 // from can start a clause. Ask the parser, because a check that compares a
 // value with itself always passes. Servers can read more names as values.
@@ -109,6 +112,16 @@ const bare = (type: string) =>
 // have no fixed order, as Map does.
 const exact =
   /^(U?Int(8|16|32|64|128|256)|Decimal|Bool|String|FixedString|UUID|IPv[46]|Date(32)?|DateTime(64)?|Enum(8|16)|Nullable|LowCardinality|Array|Tuple)$/;
+// The declared type of a state, without what does not change its content: a
+// version in front, LowCardinality, and an argument of count.
+const stateType = (type: string) =>
+  type
+    .replace(/^(AggregateFunction\()\d+, /, "$1")
+    .replace(/^(AggregateFunction\(count), (?!.*Nullable).*\)$/s, "$1)")
+    .replace(
+      /^(AggregateFunction\(\w+, )(.*)\)$/s,
+      (_, head: string, inner: string) => head + bare(inner) + ")",
+    );
 const inexact = (type: string) =>
   // An enum can have a label called Float.
   !(
@@ -428,9 +441,8 @@ export const checkDestination = Effect.fn("Backfill.checkDestination")(
           ? result
           : `SimpleAggregateFunction(${merge}, ${result})`;
       const stored = to.get(name)!;
-      // The first argument can be the version of the state.
       const plainType = state
-        ? stored.replace(/^(AggregateFunction\()\d+, /, "$1")
+        ? stateType(stored)
         : fn !== "min" && fn !== "max"
           ? stored // SummingMergeTree adds up plain numbers only.
           : aggregating
@@ -442,9 +454,11 @@ export const checkDestination = Effect.fn("Backfill.checkDestination")(
       if (plainType !== expected)
         return yield* refuse(
           `${name} must have type ${expected} in ${destination.name}, not ${stored}. ` +
-            (aggregating
-              ? "AggregatingMergeTree keeps only one value of a column with another type."
-              : "ClickHouse can change a value that does not fit without an error."),
+            (/^(Simple)?AggregateFunction\(/.test(stored)
+              ? "The column would not merge what the view returns."
+              : aggregating
+                ? "AggregatingMergeTree keeps only one value of a column with another type."
+                : "ClickHouse can change a value that does not fit without an error."),
         );
     }
     if (["MergeTree", "Memory"].includes(destination.engine)) return;
@@ -585,7 +599,7 @@ export function render(
   const same = [
     ") AND NOT EXISTS (",
     block("  ", [
-      `-- Groups in which ${list(sets.map((v) => v.name))} holds other values than ${source}`,
+      `-- Groups in which ${list(sets.map((v) => quote(v.name)))} holds other values than ${source}`,
       "SELECT " + groups,
       "FROM (",
       block("  ", [
