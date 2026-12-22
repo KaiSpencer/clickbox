@@ -311,10 +311,24 @@ layer(Database.chdb, { excludeTestServices: true })(
           "JSONExtract(name, concat('Tuple(', arrayStringConcat({fields:Array(String)}, ', '), ')'))",
           "JSONExtractKeysAndValues(name, {schema:String})[1].2",
           "accurateCastOrNull((1, 'a'), {schema:String})",
+          "tupleElement(CAST((day, tuple(name)), 'Tuple(day Date, request Tuple(status String))'), {key:String})",
+          "arrayElement([tuple(name)::Tuple(status String)], {i:UInt8})",
         ])
           yield* check(
             `WITH ${event} AS event SELECT id FROM orders WHERE if({b:Bool}, event.status = 'failed', 1)`,
           );
+        // A name without a dot is not a field.
+        expect(
+          yield* fails(
+            "WITH JSONExtract(name, {schema:String}) AS event SELECT id FROM orders WHERE if({b:Bool}, toString(event) = nope, 1)",
+          ),
+        ).toMatchObject({ message: "UNKNOWN_IDENTIFIER when b is true" });
+        // Without field names, this is a type that Clickbox can't read.
+        expect(
+          yield* check(
+            "SELECT JSONExtract(name, if({details:Bool}, concat('Tuple(', arrayStringConcat({fields:Array(String)}, ', '), ')'), 'String')) AS data FROM orders",
+          ),
+        ).toMatchObject({ dynamic: true });
         // A type in the other branch doesn't excuse a mistake.
         expect(
           yield* fails(

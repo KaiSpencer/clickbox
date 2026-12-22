@@ -63,6 +63,8 @@ export function findChoices(
   const declared = new Set<unknown>();
   const calls: Node[] = [];
   const bound = new Set<string>();
+  // The first part of each name such as `event.status`.
+  const roots = new Set<string>();
   // The SELECT that each node belongs to.
   const scopes = new Map<unknown, Node | undefined>();
   function collect(value: unknown, hidden = none, scope?: Node) {
@@ -80,6 +82,8 @@ export function findChoices(
             (item.type === "QueryParameter" || item.type === "Identifier")
           )
             declared.add(item);
+      if (Array.isArray(value.name_parts) && value.name_parts.length > 1)
+        roots.add(String(value.name_parts[0]));
       if (value.type === "Function") {
         calls.push(value);
         if (value.name === "lambda") {
@@ -237,7 +241,7 @@ export function findChoices(
     )
       type = list.at(-1);
     else if (
-      /^(?:_?cast|accuratecast\w*|reinterpret|(?:dynamic|variant)element)$/.test(
+      /^(?:_?cast|accuratecast\w*|reinterpret|(?:dynamic|variant|tuple)element)$/.test(
         fn,
       )
     )
@@ -245,6 +249,11 @@ export function findChoices(
     else if (fn === "nested") type = list[0];
     walk(type, none, (name) => shapes.add(name));
   }
+  // In `event.status`, anything that `event` is calculated from can decide.
+  for (const root of roots)
+    for (const target of named.get(root) ?? [])
+      if (target.type === "Function")
+        walk(target, none, (name) => shapes.add(name));
 
   // The value of a condition for a choice. `undefined` means that it depends on
   // something else.

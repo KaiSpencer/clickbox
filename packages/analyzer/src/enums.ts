@@ -101,7 +101,12 @@ function selectScope(select: Node, parent: Scope): Scope {
         aliased.push([value.alias, value, lambda]);
         // An alias inside a lambda only exists there, and an alias for a lambda
         // is a function.
-        if (!lambda && value.type !== "Identifier" && !isLambda(value))
+        // The loop below adds the alias of another alias again.
+        if (
+          !lambda &&
+          !(value.type === "Identifier" && value.name === value.alias) &&
+          !isLambda(value)
+        )
           hidden.add(value.alias);
       }
       lambda ||= isLambda(value);

@@ -222,12 +222,19 @@ const describeChoices = Effect.fn("Analyzer.choices")(function* (
       ? first.error
       : undefined;
   const shaped = sampled.some((name) => shapes.has(name));
-  const isDefinite = (reason: string) =>
-    definite.has(reason) && !(shaped && reason === "UNKNOWN_IDENTIFIER");
+  // The name of a missing field has a dot, as in `event.status`.
+  const plainName =
+    /^[^`]*DB::Exception: Unknown expression (?:or function )?identifier `[^`.]+`/;
+  const isDefinite = ({ reason, cause }: DatabaseError) =>
+    definite.has(reason!) &&
+    (!shaped ||
+      reason !== "UNKNOWN_IDENTIFIER" ||
+      (cause instanceof Error && plainName.test(cause.message)));
   const retried: { choice: Choice; rows: unknown[] }[] = [];
   // Find a mistake that the samples can't have caused. Other samples can get
   // past the first error, to another one or to a result.
-  const mistake = Effect.fn(function* (choice: Choice, reason: string) {
+  const mistake = Effect.fn(function* (choice: Choice, failure: DatabaseError) {
+    const reason = failure.reason!;
     // Leave the other samples alone. They fail for every choice.
     const reachedNames = reached(choice);
     const replaced = sampled.filter(
@@ -236,7 +243,7 @@ const describeChoices = Effect.fn("Analyzer.choices")(function* (
         (reason === "UNKNOWN_IDENTIFIER" && shapes.has(name)),
     );
     const unrelated = !replaced.length;
-    if (isDefinite(reason) || (unrelated && (same || choice === usual)))
+    if (isDefinite(failure) || (unrelated && (same || choice === usual)))
       return { reason };
     const names = unrelated ? sampled : replaced;
     let complete = true;
@@ -250,8 +257,7 @@ const describeChoices = Effect.fn("Analyzer.choices")(function* (
       if (!Object.keys(sample).length) break;
       const { rows, error } = yield* attempt({ ...sample, ...choice });
       if (rows) return { reason: undefined, rows };
-      const other = error.reason!;
-      if (isDefinite(other)) return { reason: other };
+      if (isDefinite(error)) return { reason: error.reason! };
     }
     // Clickbox has always described the usual choice, and needs samples that
     // work for it. The others must not add an error that a sample can cause.
@@ -259,7 +265,7 @@ const describeChoices = Effect.fn("Analyzer.choices")(function* (
       reason: (unrelated && complete) || choice === usual ? reason : undefined,
     };
   });
-  if (same && (isDefinite(same.reason!) || limits.has(same.reason!)))
+  if (same && (isDefinite(same) || limits.has(same.reason!)))
     return yield* same;
   const mistakes: { choice: Choice; reason: string }[] = [];
   for (const result of results) {
@@ -268,10 +274,7 @@ const describeChoices = Effect.fn("Analyzer.choices")(function* (
       if (result.choice === usual) return yield* result.error;
       continue;
     }
-    const { reason, rows } = yield* mistake(
-      result.choice,
-      result.error.reason!,
-    );
+    const { reason, rows } = yield* mistake(result.choice, result.error);
     if (reason) mistakes.push({ choice: result.choice, reason });
     if (rows) retried.push({ choice: result.choice, rows });
     // Without `same`, one mistake is enough.
@@ -291,14 +294,21 @@ const describeChoices = Effect.fn("Analyzer.choices")(function* (
       schema: true,
     });
   const decoded = [];
-  for (const { choice, rows } of [...results, ...retried])
-    if (rows)
-      decoded.push({
-        choice,
-        result: yield* Effect.result(decodeDescription(rows)),
-      });
+  let unsupported = false;
+  for (const { choice, rows } of [...results, ...retried]) {
+    if (!rows) continue;
+    const result = yield* Effect.result(decodeDescription(rows));
+    // A sample can name a type that has no fields or that Clickbox can't read.
+    if (result._tag === "Failure" && shaped && choice !== usual)
+      unsupported = true;
+    else decoded.push({ choice, result });
+  }
   const [described] = decoded;
-  if (!described) return yield* first!.error!;
+  if (!described) {
+    const rows = results.find((result) => result.rows)?.rows;
+    if (!rows) return yield* first!.error!;
+    return { fields: yield* decodeDescription(rows), varies: true };
+  }
   const failed = decoded.find(({ result }) => result._tag === "Failure");
   if (failed?.result._tag === "Failure") {
     const { message } = failed.result.failure;
@@ -315,10 +325,12 @@ const describeChoices = Effect.fn("Analyzer.choices")(function* (
   const shape = JSON.stringify(fields);
   return {
     fields,
-    varies: decoded.some(
-      ({ result }) =>
-        result._tag === "Success" && JSON.stringify(result.success) !== shape,
-    ),
+    varies:
+      unsupported ||
+      decoded.some(
+        ({ result }) =>
+          result._tag === "Success" && JSON.stringify(result.success) !== shape,
+      ),
   };
 });
 // Reading less data could avoid these.
