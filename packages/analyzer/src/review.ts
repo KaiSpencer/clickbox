@@ -44,6 +44,15 @@ type View = {
   destination: string;
   review: string[];
 };
+// stateType keeps the argument of count if Nullable is anywhere in it, even in
+// an enum label or a field name. Those do not change what count stores.
+const stored = (state: string) =>
+  state.startsWith("AggregateFunction(count, ") &&
+  !/\bNullable\(/.test(
+    state.replace(/'(?:[^'\\]|\\.|'')*'|`(?:[^`\\]|\\.)*`/gs, ""),
+  )
+    ? "AggregateFunction(count)"
+    : stateType(state);
 // Whether a column stores what a view writes to it. ClickHouse keeps values with
 // the same type in a SimpleAggregateFunction, and merges states that only
 // differ in LowCardinality or in the argument of count.
@@ -52,7 +61,7 @@ const stores = (column: string, type: string) =>
   (column.startsWith("SimpleAggregateFunction(") &&
     column.endsWith(", " + type + ")")) ||
   ([column, type].every((t) => t.startsWith("AggregateFunction(")) &&
-    stateType(column) === stateType(type));
+    stored(column) === stored(type));
 const reads = (view: View) => [view.source, ...(view.joined ?? [])];
 // "unsupported" views have no readable source or destination.
 // "undescribed" views have both, but their projection could not be described.

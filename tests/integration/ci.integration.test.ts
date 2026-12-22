@@ -2489,7 +2489,7 @@ it.live("compares the states that views write with their destinations", () =>
   Effect.gen(function* () {
     const { commit, report } = yield* repository({
       [first]:
-        "CREATE TABLE events (id UInt32, size UInt32, low LowCardinality(String), maybe Nullable(UInt32)) ENGINE = MergeTree ORDER BY id;",
+        "CREATE TABLE events (id UInt32, size UInt32, low LowCardinality(String), maybe Nullable(UInt32), label Enum8('Nullable' = 1, 'Nullable(' = 2), pair Tuple(isNullable UInt32)) ENGINE = MergeTree ORDER BY id;",
     });
     const state = (type: string) => `AggregateFunction(${type})`;
     const simple = (type: string) => `SimpleAggregateFunction(${type})`;
@@ -2506,6 +2506,8 @@ it.live("compares the states that views write with their destinations", () =>
       ["uniqExactState(size)", state("uniqExact, LowCardinality(UInt32)")],
       ["countState(size)", state("count")],
       ["countState()", state("count, UInt32")],
+      ["countState(label)", state("count")],
+      ["countState(pair)", state("count")],
       // ClickHouse accepts these too.
       [
         "quantileState(0.5)(size)",
