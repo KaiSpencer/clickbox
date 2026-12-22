@@ -593,6 +593,30 @@ it.live.each<
     ],
   ],
   [
+    [
+      "id UInt32, and UInt32, CASE UInt32, n UInt32 DEFAULT id + and, m UInt32 DEFAULT CASE, c UInt32 DEFAULT CASE WHEN id > 1 THEN and ELSE CASE END",
+    ],
+    [
+      "id UInt32, and UInt32, CASE UInt32, n UInt32 DEFAULT id + and COMMENT 'n', m UInt32 DEFAULT CASE COMMENT 'm' CODEC(LZ4), c UInt32 DEFAULT CASE WHEN id > 1 THEN and ELSE CASE END CODEC(LZ4)",
+    ],
+    [
+      "COMMENT COLUMN n 'n'",
+      "MODIFY COLUMN m CODEC(LZ4)",
+      "COMMENT COLUMN m 'm'",
+      "MODIFY COLUMN c CODEC(LZ4)",
+    ],
+  ],
+  // ClickHouse writes a negative level as a number that a double rounds.
+  [
+    ["id UInt32 CODEC(ZSTD(-1)), n UInt32"],
+    ["id UInt32 CODEC(ZSTD(-2)), n UInt32 CODEC(ZSTD(-1)) COMMENT 'a\\0b'"],
+    [
+      "MODIFY COLUMN id CODEC(ZSTD(18446744073709551614))",
+      "MODIFY COLUMN n CODEC(ZSTD(18446744073709551615))",
+      "COMMENT COLUMN n 'a\\0b'",
+    ],
+  ],
+  [
     ["id UInt32, codec String, comment String DEFAULT codec"],
     [
       "id UInt32, codec String CODEC(ZSTD(3)), comment String DEFAULT codec COMMENT 'c'",

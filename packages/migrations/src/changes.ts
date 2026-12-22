@@ -10,7 +10,6 @@ import {
   widening,
 } from "./model.ts";
 import {
-  codecOf,
   columnUses,
   commentOf,
   comparable,
@@ -536,8 +535,10 @@ export const changes = Effect.fn("Schema.changes")(function* (
       const from = formerNames.get(c) ?? c;
       const was = declarations(ast).find((old) => old.name === from);
       if (!was) continue;
-      const [codec, comment] = [codecOf(column), commentOf(column)];
-      const recodes = codecOf(was) !== codec;
+      const [codec, comment] = [written.codecs.get(c), commentOf(column)];
+      const recodes =
+        former.codecs.get(from) !== codec ||
+        comparable(was.codec) !== comparable(column.codec);
       const recomments = commentOf(was) !== comment;
       if (!recodes && !recomments) continue;
       if (!identifier.test(c))

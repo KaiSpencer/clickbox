@@ -350,7 +350,11 @@ const replayFailures: readonly (readonly [RegExp, (name: string) => string])[] =
       (name) => " (codec " + name + " needs another one after it, such as LZ4)",
     ],
     [
-      /^The combination of compression codecs ([\w(), ]+) is meaningless/,
+      /^Bad get: has (\w+, requested \w+)/,
+      (types) => " (a parameter or value has the wrong type: " + types + ")",
+    ],
+    [
+      /^The combination of compression codecs ([\w'(), ]+) is meaningless/,
       (names) => " (codecs " + names + " cannot be combined in this order)",
     ],
     [
