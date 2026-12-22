@@ -36,6 +36,9 @@ const patterns = new Set([
   "notILike",
   "startsWith",
 ]);
+// A value can cancel one branch of these, which leaves another to use a key:
+// `id = 1 OR (name = {name} AND name != 'x')`.
+const branches = /^(?:or|xor|not|if|multiIf|caseWithExpression)$/i;
 const membership = /^(?:global)?(?:not)?(?:null)?in(?:ignoreset)?$/i;
 const limits = new Set(["limit_length", "limit_offset", "limit_by_length"]);
 
@@ -48,7 +51,8 @@ const plainPattern = (value: unknown): boolean =>
       value.name === "concat" &&
       (value.arguments?.children ?? []).every(plainPattern)));
 
-// The column in `coalesce({name}, name)`, where only null behaves differently.
+// The column in `coalesce({name}, name)`. Compared with another column, no
+// value lets it use a key.
 function fallback(value: unknown) {
   if (!isNode(value) || !/^(?:coalesce|ifNull)$/i.test(String(value.name)))
     return;
@@ -72,31 +76,50 @@ export function settled(tree: unknown): boolean {
   // Names for expressions without columns, and lambda arguments. Comparing
   // one of these with a parameter gives the same answer for every row.
   const constants = new Set<string>();
+  // Names for expressions with a parameter. Used outside AND, one could hide
+  // a branch.
+  const parameterized = new Set<string>();
   let valid = true;
+  const queries = new Map<string, number>();
+  const sources = new Map<string, number>();
 
   function visit(value: unknown, parent?: unknown): Uses {
     const uses = { parameter: false, column: false };
     if (!isNode(value)) return uses;
     if (value.type === "QueryParameter") uses.parameter = true;
-    else if (value.type === "Identifier")
-      uses.column = !constants.has(String(value.name).split(".").at(-1)!);
-    else if (value.type === "Function") {
-      let args = value.arguments?.children ?? [];
-      if (
-        comparisons.has(String(value.name)) &&
-        args.some((arg) => !fallback(arg) && visit(arg, value).column)
-      )
-        args = args.map((arg) => fallback(arg) ?? arg);
+    else if (value.type === "Identifier") {
+      const name = String(value.name).split(".").at(-1)!;
+      uses.column = !constants.has(name);
+      uses.parameter = parameterized.has(name);
+      if (uses.parameter && within(parent)) valid = false;
+    } else if (value.type === "Function") {
+      const args = value.arguments?.children ?? [];
+      const name = String(value.name);
       if (value.name === "lambda") bind(args[0]);
       // Without arguments, count() still depends on the rows.
       if (value.name === "count") uses.column = true;
       // The rows of another table decide what this matches.
-      if (membership.test(String(value.name)) && isNode(args[1]))
+      if (membership.test(name) && isNode(args[1]))
         valid &&=
           args[1].type !== "Identifier" && args[1].type !== "TableIdentifier";
       const { arguments: _, ...others } = value;
-      combine(uses, Object.values(others), value, () => false);
-      combine(uses, args, value, (arg) => accepts(value, arg));
+      combine(uses, Object.values(others), value);
+      let compared = false,
+        replaced = false;
+      const found = args.map((arg) => {
+        const column = comparisons.has(name) ? fallback(arg) : undefined;
+        const use = visit(column ?? arg, value);
+        if (column) replaced = true;
+        else compared ||= use.column;
+        return [arg, use] as const;
+      });
+      if (replaced && !compared) valid = false;
+      add(uses, found, (arg) => accepts(value, arg));
+      if (
+        uses.parameter &&
+        (branches.test(name) || (name === "and" && within(parent)))
+      )
+        valid = false;
     } else {
       // Planning runs a scalar or IN subquery, here against placeholder rows.
       if (
@@ -107,6 +130,10 @@ export function settled(tree: unknown): boolean {
         )
       )
         valid = false;
+      if (value.type === "WithElement") count(queries, value.name);
+      if (value.type === "TableIdentifier") count(sources, value.name);
+      const before =
+        value.type === "WithElement" ? sources.get(String(value.name)) : 0;
       const children = Object.entries(value).filter(
         ([key]) => !limits.has(key),
       );
@@ -114,34 +141,44 @@ export function settled(tree: unknown): boolean {
         uses,
         children.map(([, child]) => child),
         value,
-        () => false,
       );
+      // A CTE that reads a table of the same name does not read itself.
+      if (value.type === "WithElement")
+        sources.set(String(value.name), before ?? 0);
     }
     if (
       typeof value.alias === "string" &&
       value.alias &&
-      !uses.column &&
       value.type !== "TableIdentifier"
-    )
-      constants.add(value.alias);
+    ) {
+      if (!uses.column) constants.add(value.alias);
+      if (uses.parameter) parameterized.add(value.alias);
+    }
     return uses;
+  }
+  const within = (parent: unknown) =>
+    isNode(parent) && parent.type === "Function" && parent.name !== "and";
+  function count(names: Map<string, number>, name: unknown) {
+    names.set(String(name), (names.get(String(name)) ?? 0) + 1);
   }
   function bind(names: unknown) {
     if (!isNode(names)) return;
     if (names.type === "Identifier") constants.add(String(names.name));
     names.arguments?.children?.forEach(bind);
   }
-  // Adds up what the children use. A part that depends only on parameters has
-  // one value for all rows, so it must sit where any value is alike.
-  function combine(
-    uses: Uses,
-    children: readonly unknown[],
-    parent: Node,
-    accepted: (child: unknown) => boolean,
-  ) {
+  function combine(uses: Uses, children: readonly unknown[], parent: Node) {
     const found = children.map(
       (child) => [child, visit(child, parent)] as const,
     );
+    add(uses, found, () => false);
+  }
+  // Adds up what the children use. A part that depends only on parameters has
+  // one value for all rows, so it must sit where any value is alike.
+  function add(
+    uses: Uses,
+    found: readonly (readonly [unknown, Uses])[],
+    accepted: (child: unknown) => boolean,
+  ) {
     const column = uses.column || found.some(([, use]) => use.column);
     for (const [child, use] of found)
       if (use.parameter && !use.column && column && !accepted(child))
@@ -157,9 +194,15 @@ export function settled(tree: unknown): boolean {
   let known: number;
   let root: Uses;
   do {
-    known = constants.size;
+    known = constants.size + parameterized.size;
     valid = true;
+    queries.clear();
+    sources.clear();
     root = visit(tree);
-  } while (constants.size > known);
+  } while (constants.size + parameterized.size > known);
+  // ClickHouse drops a CTE that nothing reads, so its filter has no plan. Two
+  // with one name cannot be told apart.
+  for (const [name, defined] of queries)
+    if (defined > 1 || !sources.get(name)) return false;
   return valid && root.column;
 }

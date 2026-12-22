@@ -95,6 +95,60 @@ it.live("reports filters that no index can help", () =>
         "SELECT amount, count() AS n FROM logs WHERE amount = {a:Float64} GROUP BY amount HAVING n > {min:UInt64}",
         [["logs", "amount"]],
       ],
+      // A value that cancels one branch leaves the other to use the key.
+      [
+        "SELECT id FROM prefixed WHERE id = 7 OR (name = {n:String} AND name != 'internal')",
+        [],
+      ],
+      [
+        "SELECT id FROM prefixed WHERE id = 7 OR name = nullIf({n:String}, 'none')",
+        [],
+      ],
+      [
+        "SELECT id FROM prefixed WHERE id = 7 OR name = {n:Nullable(String)}",
+        [],
+      ],
+      [
+        "SELECT id FROM prefixed WHERE NOT (id != 7 AND name != {n:String})",
+        [],
+      ],
+      [
+        "SELECT id FROM prefixed WHERE (name = {n:String} AND name != 'internal') = 0",
+        [],
+      ],
+      [
+        "WITH (name = {n:String} AND name != 'internal') AS p SELECT id FROM prefixed WHERE id = 7 OR p",
+        [],
+      ],
+      [
+        "WITH (name = {n:String} AND name != 'internal') AS p SELECT id FROM prefixed WHERE p = 0",
+        [],
+      ],
+      // ClickHouse drops a CTE that nothing reads.
+      [
+        "WITH c AS (SELECT id FROM names WHERE name = 'x') SELECT id FROM names",
+        [],
+      ],
+      [
+        "WITH names AS (SELECT id FROM names WHERE id = 1) SELECT id FROM names",
+        [["names", "id"]],
+      ],
+      [
+        "WITH c AS (SELECT id FROM names WHERE id = 1), d AS (SELECT id FROM c) SELECT id FROM d",
+        [["names", "id"]],
+      ],
+      // Reading each part once keeps deep nesting fast.
+      [
+        "SELECT id FROM names WHERE " +
+          "(".repeat(25) +
+          "id = 1" +
+          ") = 1".repeat(25),
+        [["names", "id"]],
+      ],
+      [
+        "SELECT id FROM names WHERE arrayExists(`name` -> name = 'x', ['x', 'y'])",
+        [],
+      ],
       // A lambda argument that shares its name with a column.
       [
         "SELECT amount FROM logs WHERE arrayExists(amount -> amount = 1, [1, 2])",

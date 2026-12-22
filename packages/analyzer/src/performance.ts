@@ -93,8 +93,9 @@ function lambdaNames(tokens: readonly EditorToken[]) {
   tokens.forEach((token, arrow) => {
     if (token.text !== "->") return;
     let i = arrow - 1;
-    if (tokens[i]?.text !== ")") names.add(tokens[i]?.text ?? "");
-    else while (i > 0 && tokens[--i]!.text !== "(") names.add(tokens[i]!.text);
+    const add = (text = "") => names.add(text.replace(/^([`"])(.*)\1$/, "$2"));
+    if (tokens[i]?.text !== ")") add(tokens[i]?.text);
+    else while (i > 0 && tokens[--i]!.text !== "(") add(tokens[i]!.text);
   });
   return names;
 }
@@ -108,7 +109,6 @@ export const filteredTables = Effect.fn("Performance.filters")(function* (
   const tokens = yield* editorTokens(sql);
   const found = new Map<string, Span>();
   const seen = new Set<string>();
-  if (outerJoin(tokens)) return found;
   const bound = lambdaNames(tokens);
   // Numbers each WHERE and PREWHERE. Zero is any other clause.
   let filters = 0,
@@ -296,6 +296,7 @@ export const performanceQuery = Effect.fn("Performance.query")(function* (
 ) {
   const tokens = yield* editorTokens(sql);
   if (!tokens.some((t) => t.word && /^(?:PRE)?WHERE$/i.test(t.text))) return;
+  if (outerJoin(tokens)) return;
   if ((yield* comments(sql)).some(ignored)) return;
   const tree = yield* parseSql(sql);
   const statement = yield* Effect.try(() => inspectQuery(sql, tree));
