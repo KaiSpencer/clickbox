@@ -127,17 +127,26 @@ it.live(
       });
       // On a pull request the job summary names the commits it measured.
       yield* git("checkout", "-q", "--", "result.sql", "schema");
-      const event = join(root, "event.json");
-      yield* fs.writeFileString(
-        event,
-        JSON.stringify({
-          pull_request: {
-            number: 1,
-            base: { ref: "main", sha: base },
-            head: { sha: head, repo: null },
-          },
-        }),
+      const newer = yield* git(
+        "commit-tree",
+        base + "^{tree}",
+        "-p",
+        base,
+        "-m",
+        "Newer base",
       );
+      const event = join(root, "event.json");
+      const pullRequest = (sha: string) =>
+        fs.writeFileString(
+          event,
+          JSON.stringify({
+            pull_request: {
+              number: 1,
+              base: { ref: "main", sha },
+              head: { sha: head, repo: null },
+            },
+          }),
+        );
       const summary = Effect.fn(function* (name: string, ...args: string[]) {
         const path = join(root, name);
         const result = yield* capture(
@@ -156,18 +165,17 @@ it.live(
         return yield* fs.readFileString(path);
       });
       const short = (sha: string) => sha.slice(0, 8);
-      expect(yield* summary("explicit.md", "--compare", base)).toContain(
-        "`main@" + short(base) + "` → `" + short(head) + "` ·",
+      // An explicit revision is compared as given, not from the merge base.
+      yield* pullRequest(newer);
+      expect(yield* summary("explicit.md", "--compare", newer)).toContain(
+        "`main@" + short(newer) + "` → `" + short(head) + "` ·",
+      );
+      // A comparison the pull request is not about still names its commits.
+      expect(yield* summary("custom.md", "--compare", base)).toMatch(
+        new RegExp("^`" + short(base) + "` → `" + short(head) + "`\n\n"),
       );
       // GitHub's merge commit, made from a newer base than the event names.
-      const newer = yield* git(
-        "commit-tree",
-        base + "^{tree}",
-        "-p",
-        base,
-        "-m",
-        "Newer base",
-      );
+      yield* pullRequest(base);
       const merge = yield* git(
         "commit-tree",
         head + "^{tree}",

@@ -102,13 +102,12 @@ export const benchmark = (args: string[]) =>
         writeFileSync(v.html, yield* render(r, items));
       }
       const message = markdown(r, items);
-      const measured =
-        pr && base?.commit
-          ? {
-              base: base.commit,
-              head: head.commit ?? revision(target.root, "HEAD"),
-            }
-          : undefined;
+      const measured = base?.commit
+        ? {
+            base: base.commit,
+            head: head.commit ?? revision(target.root, "HEAD"),
+          }
+        : undefined;
       jobSummary(other ? undefined : pr, message, measured);
       if (v.json)
         console.log(

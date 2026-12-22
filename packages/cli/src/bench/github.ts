@@ -29,6 +29,7 @@ export function owned(comments: Comment[]) {
 // The commits a run compared. A checkout of GitHub's merge commit measures that
 // commit, not the head of the pull request.
 type Measured = { base: string; head: string };
+const short = (sha: string) => "`" + sha.slice(0, 8) + "`";
 export function body(pr: PR, message: string, measured?: Measured) {
   const env = process.env;
   const link =
@@ -36,7 +37,6 @@ export function body(pr: PR, message: string, measured?: Measured) {
     env.GITHUB_REPOSITORY +
     "/actions/runs/" +
     env.GITHUB_RUN_ID;
-  const short = (sha: string) => "`" + sha.slice(0, 8) + "`";
   const branch = pr.base.ref.replace(/[^a-zA-Z0-9_./-]/g, "");
   return [
     marker,
@@ -116,6 +116,14 @@ export function jobSummary(
   if (process.env.GITHUB_ACTIONS === "true" && process.env.GITHUB_STEP_SUMMARY)
     appendFileSync(
       process.env.GITHUB_STEP_SUMMARY,
-      (pr ? body(pr, message, measured) : message) + "\n",
+      (pr
+        ? body(pr, message, measured)
+        : measured
+          ? short(measured.base) +
+            " → " +
+            short(measured.head) +
+            "\n\n" +
+            message
+          : message) + "\n",
     );
 }
