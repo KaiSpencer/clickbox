@@ -22,6 +22,10 @@ If you installed the CLI while VS Code was open, run **Clickbox: Restart SQL Lan
 
 Follow the [getting started guide](https://clickbox.dev/docs/getting-started) to set up migrations and queries.
 
+## SQL imports in TypeScript files
+
+This extension covers `.sql` files. If VS Code reports `Cannot find module` when a TypeScript file imports one, install Microsoft's [TypeScript 7 extension](https://marketplace.visualstudio.com/items?itemName=TypeScriptTeam.native-preview). You need it until VS Code includes TypeScript 7.1 or later.
+
 ## If nothing happens in a SQL file
 
 Run **Clickbox: Restart SQL Language Server**. It warns you if no open folder has the CLI. Then check these:
@@ -43,7 +47,7 @@ Run **Clickbox: Restart SQL Language Server**. It warns you if no open folder ha
 
 ClickHouse skips data by comparing a filter with the table's sorting key. When a filter such as `WHERE lower(name) = 'signup'` can't use the key, a note appears under it. Hover a table to see its key.
 
-Notes come from your local schema, so there are none when `CLICKBOX_URL` supplies it. To silence one query, use the quick fix or add `-- clickbox-ignore sorting-key`. Notes need a `clickbox-cli` version that supports them. [Read when notes appear](https://clickbox.dev/docs/editor#sorting-key-notes).
+Notes come from your local schema, so there are none when `CLICKBOX_URL` supplies it. To silence one query, use the quick fix or add `-- clickbox-ignore sorting-key`. Notes and sorting key hover need `clickbox-cli` 0.8.0 or later. [Read when notes appear](https://clickbox.dev/docs/editor#sorting-key-notes).
 
 ## Platforms
 
