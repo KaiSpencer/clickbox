@@ -47,6 +47,14 @@ const jobs = [
     columns: "total Int64, paid Decimal(38, 2)",
     query: "sum(amount) AS total, sum(price) AS paid",
   },
+  {
+    name: "states",
+    engine: `AggregatingMergeTree PARTITION BY toYYYYMM(day) ORDER BY (day, country, shop, user) ${nullable}`,
+    columns:
+      "events SimpleAggregateFunction(sum, UInt64), total SimpleAggregateFunction(sum, Int64), extra SimpleAggregateFunction(sum, Nullable(Int64)), low SimpleAggregateFunction(min, Int32), last SimpleAggregateFunction(max, String), rows_state AggregateFunction(count), total_state AggregateFunction(sum, Int32), extra_state AggregateFunction(sum, Nullable(Int32)), low_state AggregateFunction(min, Nullable(Int32)), high_state AggregateFunction(max, String), mean AggregateFunction(avg, Int32), mean_extra AggregateFunction(avg, Nullable(Int32)), paid AggregateFunction(avg, Decimal(9, 2)), labels AggregateFunction(uniqExact, String), bonuses AggregateFunction(uniqExact, Nullable(Int32))",
+    query:
+      "count() AS events, sum(amount) AS total, sum(bonus) AS extra, min(amount) AS low, max(label) AS last, countState() AS rows_state, sumState(amount) AS total_state, sumState(bonus) AS extra_state, minState(bonus) AS low_state, maxState(label) AS high_state, avgState(amount) AS mean, avgState(bonus) AS mean_extra, avgState(price) AS paid, uniqExactState(label) AS labels, uniqExactState(bonus) AS bonuses",
+  },
 ];
 
 serverTests("Generated backfills", (it) => {
@@ -154,16 +162,23 @@ serverTests("Generated backfills", (it) => {
                 yield* put(`${good} UNION ALL ${good} WHERE n = ${n}`),
                 `duplicated ${n}`,
               ).toBe(false);
-              for (const declared of columns.split(/, (?=[a-z])/)) {
+              for (const declared of columns.split(/, (?=[a-z_]+ [A-Z])/)) {
                 const [column, type] = declared.split(/ (.*)/) as [
                   string,
                   string,
                 ];
-                const value = type.includes("String")
-                  ? `concat(${column}, 'x')`
-                  : type.startsWith("Nullable")
-                    ? `if(isNull(${column}), 0, ${column} + 1)`
-                    : `${column} + 1`;
+                const state = /^AggregateFunction\((\w+)(?:, (.*))?\)$/.exec(
+                  type,
+                );
+                const value = state
+                  ? state[2]
+                    ? `initializeAggregation('${state[1]}State', CAST(${state[2].includes("String") ? "'other'" : "999"} AS ${state[2]}))`
+                    : "(SELECT countState() FROM numbers(9))"
+                  : type.includes("String")
+                    ? `concat(${column}, 'x')`
+                    : type.includes("Nullable")
+                      ? `if(isNull(${column}), 0, ${column} + 1)`
+                      : `${column} + 1`;
                 expect(
                   yield* put(changed(column, value, n)),
                   `${name}.${column} changed in ${n}`,
@@ -183,6 +198,113 @@ serverTests("Generated backfills", (it) => {
         );
       }),
     180_000,
+  );
+
+  it.effect(
+    "accepts a duplicate only if it changes no result",
+    () =>
+      Effect.gen(function* () {
+        const { exec, file, command, rows } = yield* fixture;
+        // In group 1 the sum is zero and every w is NULL.
+        const cases = [
+          ["sum_state", "sum", "v", "Int32", true],
+          ["avg_state", "avg", "w", "Nullable(Int32)", true],
+          ["min_state", "min", "v", "Int32", true],
+          ["max_state", "max", "v", "Int32", true],
+          ["exact_state", "uniqExact", "v", "Int32", true],
+          ["sum_plain", "sum", "v", "Int64", false],
+          ["min_plain", "min", "v", "Int32", false],
+          ["max_plain", "max", "v", "Int32", false],
+          ["min_tags", "min", "tags", "Array(String)", false],
+        ] as const;
+        yield* file(
+          "schema/samples.sql",
+          [
+            "CREATE TABLE samples (id UInt32, v Int32, w Nullable(Int32), tags Array(LowCardinality(String)) MATERIALIZED [toString(v)]) ENGINE = MergeTree ORDER BY id;",
+            ...cases.map(
+              ([name, fn, column, type, state]) =>
+                `CREATE TABLE ${name} (id UInt32, r ${state ? "" : "Simple"}AggregateFunction(${fn}, ${type})) ENGINE = AggregatingMergeTree ORDER BY id;
+               CREATE MATERIALIZED VIEW ${name}_mv TO ${name} AS SELECT id, ${fn}${state ? "State" : ""}(${column}) AS r FROM samples GROUP BY id;`,
+            ),
+          ].join("\n"),
+        );
+        yield* exec(["migrate", "generate", "samples"]);
+        yield* exec(["migrate", "apply"]);
+        yield* command(
+          "INSERT INTO samples VALUES (1, -1, NULL), (1, 1, NULL), (2, 3, 3), (2, 4, 5)",
+        );
+        const checks = new Map<string, string>();
+        for (const [name] of cases) {
+          const { verify } = yield* exec(
+            `backfill create ${name} --view ${name}_mv --from 1 --to 9 --strategy range --batch-size 8`.split(
+              " ",
+            ),
+          );
+          expect(verify, name).toContain("Add count() to the view");
+          checks.set(
+            name,
+            verify
+              .replaceAll("{from:UInt64}", "1")
+              .replaceAll("{to:UInt64}", "9"),
+          );
+        }
+        const ok = (name: string) =>
+          Effect.map(rows(checks.get(name)!), ([row]) =>
+            Boolean((row as { ok: unknown }).ok),
+          );
+        const correct = ([name, fn, column, , state]: (typeof cases)[number]) =>
+          Effect.gen(function* () {
+            expect(yield* ok(name), name).toBe(true);
+            const read = (value: string, table: string) =>
+              rows(
+                `SELECT id, toString(${value}) AS r FROM ${table} GROUP BY id ORDER BY id`,
+              );
+            expect(
+              yield* read(`${fn}${state ? "Merge" : ""}(${name}.r)`, name),
+              name,
+            ).toEqual(yield* read(`${fn}(${column})`, "samples"));
+          });
+        for (const [name] of cases) {
+          yield* command(
+            `CREATE TABLE ${name}_good ENGINE = MergeTree ORDER BY id AS SELECT * FROM ${name}`,
+          );
+          yield* command(
+            `INSERT INTO ${name} SELECT * FROM ${name} WHERE id = 1`,
+          );
+        }
+        yield* Effect.forEach(cases, correct);
+        yield* command("INSERT INTO samples VALUES (1, 7, 7), (2, 9, 9)");
+        yield* Effect.forEach(cases, correct);
+
+        yield* command("TRUNCATE TABLE samples");
+        for (const [name] of cases) yield* command(`TRUNCATE TABLE ${name}`);
+        yield* command(
+          "INSERT INTO samples VALUES (1, -1, NULL), (1, 1, NULL), (2, 3, 3), (2, 4, 5)",
+        );
+        for (const [name] of cases) {
+          expect(yield* ok(name), name).toBe(true);
+          yield* command(`TRUNCATE TABLE ${name}`);
+          yield* command(
+            `INSERT INTO ${name} SELECT * FROM ${name}_good WHERE id = 2`,
+          );
+          expect(yield* ok(name), `${name} missing`).toBe(false);
+          // The average of 3 and 5 is the same twice, but its state is not.
+          if (name === "avg_state") {
+            yield* command(`INSERT INTO ${name} SELECT * FROM ${name}_good`);
+            expect(yield* ok(name), "avg_state duplicated").toBe(false);
+            yield* command(`TRUNCATE TABLE ${name}`);
+            yield* command(
+              `INSERT INTO ${name} SELECT * FROM ${name}_good WHERE id = 2`,
+            );
+          }
+          // Group 1 with the result of group 2.
+          yield* command(
+            `INSERT INTO ${name} SELECT 1, r FROM ${name}_good WHERE id = 2`,
+          );
+          expect(yield* ok(name), `${name} changed`).toBe(false);
+        }
+      }),
+    60_000,
   );
 
   it.effect("refuses jobs whose check could pass on wrong rows", () =>
@@ -400,6 +522,113 @@ serverTests("Generated backfills", (it) => {
       expect(yield* ok).toEqual([{ ok: 1 }]);
       yield* command("TRUNCATE TABLE named");
       yield* command("INSERT INTO named VALUES (2, 555)");
+      expect(yield* ok).toEqual([{ ok: 0 }]);
+    }),
+  );
+
+  // Both sets then have the same number of values.
+  it.effect("finds a swapped value in a set", () =>
+    Effect.gen(function* () {
+      const { exec, file, command, rows } = yield* fixture;
+      yield* file(
+        "schema/visits.sql",
+        `CREATE TABLE visits (id UInt32, user Nullable(UInt64)) ENGINE = MergeTree ORDER BY id;
+         CREATE TABLE users (id UInt32, u AggregateFunction(uniqExact, Nullable(UInt64))) ENGINE = AggregatingMergeTree ORDER BY id;
+         CREATE MATERIALIZED VIEW users_mv TO users AS SELECT id, uniqExactState(user) AS u FROM visits GROUP BY id;`,
+      );
+      yield* exec(["migrate", "generate", "visits"]);
+      yield* exec(["migrate", "apply"]);
+      const { verify } = yield* exec(
+        "backfill create users --view users_mv --from 1 --to 9 --batch-size 8".split(
+          " ",
+        ),
+      );
+      const ok = rows(
+        verify.replaceAll("{from:UInt64}", "1").replaceAll("{to:UInt64}", "9"),
+      );
+      for (const count of [2, 100_000]) {
+        yield* command("TRUNCATE TABLE visits");
+        yield* command("TRUNCATE TABLE users");
+        yield* command(
+          `INSERT INTO visits SELECT 1, number FROM numbers(${count})`,
+        );
+        expect(yield* ok, String(count)).toEqual([{ ok: 1 }]);
+        // The same values in several rows and another order.
+        yield* command("TRUNCATE TABLE users");
+        yield* command(
+          "INSERT INTO users SELECT id, uniqExactState(user) FROM visits GROUP BY id, user % 7",
+        );
+        expect(yield* ok, String(count)).toEqual([{ ok: 1 }]);
+        yield* command("TRUNCATE TABLE users");
+        yield* command(
+          `INSERT INTO users SELECT 1, uniqExactState(toNullable(number + 1)) FROM numbers(${count})`,
+        );
+        expect(yield* ok, String(count)).toEqual([{ ok: 0 }]);
+      }
+    }),
+  );
+
+  it.effect("fills a single count in an AggregatingMergeTree", () =>
+    Effect.gen(function* () {
+      const { exec, file, command, rows } = yield* fixture;
+      yield* command("INSERT INTO events VALUES (1),(1),(2)");
+      yield* file(
+        "schema/counts.sql",
+        `CREATE TABLE stored (id UInt32, n AggregateFunction(count)) ENGINE = AggregatingMergeTree ORDER BY id;
+         CREATE MATERIALIZED VIEW stored_mv TO stored AS SELECT id, countState() AS n FROM events GROUP BY id;
+         CREATE TABLE simple (id UInt32, n SimpleAggregateFunction(sum, UInt64)) ENGINE = AggregatingMergeTree ORDER BY id;
+         CREATE MATERIALIZED VIEW simple_mv TO simple AS SELECT id, count() AS n FROM events GROUP BY id;`,
+      );
+      yield* exec(["migrate", "generate", "counts"]);
+      yield* exec(["migrate", "apply"]);
+      for (const name of ["stored", "simple"]) {
+        const { spec, verify } = yield* exec(
+          `backfill create ${name} --view ${name}_mv --from 1 --to 9 --batch-size 8`.split(
+            " ",
+          ),
+        );
+        // The first release already supported this one, so its files stay.
+        if (name === "simple") {
+          expect(spec).not.toHaveProperty("version");
+          expect(verify).toBe(
+            "SELECT NOT EXISTS (SELECT id, count() AS n FROM events WHERE id >= {from:UInt64} AND id < {to:UInt64} GROUP BY id EXCEPT ALL SELECT id, n FROM simple WHERE id >= {from:UInt64} AND id < {to:UInt64}) AND NOT EXISTS (SELECT id, n FROM simple WHERE id >= {from:UInt64} AND id < {to:UInt64} EXCEPT ALL SELECT id, count() AS n FROM events WHERE id >= {from:UInt64} AND id < {to:UInt64} GROUP BY id) AS ok",
+          );
+        }
+        expect(
+          (yield* exec(["backfill", "run", name, "--ingestion-paused"])).state,
+        ).toBe("verified");
+      }
+      expect(
+        yield* rows(
+          "SELECT toUInt32(countMerge(n)) AS stored, (SELECT toUInt32(sum(n)) FROM simple) AS simple FROM stored",
+        ),
+      ).toEqual([{ stored: 3, simple: 3 }]);
+    }),
+  );
+
+  it.effect("keeps line breaks in column names", () =>
+    Effect.gen(function* () {
+      const { exec, file, command, rows } = yield* fixture;
+      yield* file(
+        "schema/lines.sql",
+        `CREATE TABLE lines (id UInt32, \`x\nvalue\` UInt32, \`x\n  value\` UInt32) ENGINE = MergeTree ORDER BY id;
+         CREATE TABLE summed (id UInt32, \`all\nof it\` UInt64) ENGINE = MergeTree ORDER BY id;
+         CREATE MATERIALIZED VIEW summed_mv TO summed AS SELECT id, sum(\`x\nvalue\`) AS \`all\nof it\` FROM lines GROUP BY id;`,
+      );
+      yield* exec(["migrate", "generate", "lines"]);
+      yield* exec(["migrate", "apply"]);
+      yield* command("INSERT INTO lines VALUES (1, 1, 99)");
+      const { verify } = yield* exec(
+        "backfill create job --view summed_mv --from 1 --to 9 --strategy range --batch-size 8".split(
+          " ",
+        ),
+      );
+      const ok = rows(
+        verify.replaceAll("{from:UInt64}", "1").replaceAll("{to:UInt64}", "9"),
+      );
+      expect(yield* ok).toEqual([{ ok: 1 }]);
+      yield* command("TRUNCATE TABLE summed");
+      yield* command("INSERT INTO summed VALUES (1, 99)");
       expect(yield* ok).toEqual([{ ok: 0 }]);
     }),
   );
