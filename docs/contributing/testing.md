@@ -54,6 +54,10 @@ Four workers are the default because the CI runners have four cores. On one runn
 
 A file runs its tests in order, so one long file sets the shortest possible run. Split by behaviour when a file outgrows the rest. Drift is split into accepting, restoring and identity, with its cases in [drift](../../e2e/drift). Backfills are split into process faults and job state, with their project in [backfill-jobs.ts](../../e2e/backfill-jobs.ts).
 
+### The gauntlet
+
+The `e2e/gauntlet*.e2e.test.ts` files take one project with the strangest SQL that Clickbox accepts through one command after another, to find features that break each other. Their schema, queries and seed are in [gauntlet](../../e2e/gauntlet). Expected values come from [a model](../../e2e/gauntlet/model.ts) that computes them without ClickHouse. `gauntlet-gaps.e2e.test.ts` lists what Clickbox still refuses. When you fix a gap, its test fails: delete it and use that SQL in the gauntlet.
+
 ## Server compatibility
 
 See the [compatibility guide](../../SERVER-COMPATIBILITY.md) for the release matrix, upgrades and how to reproduce a failure.
