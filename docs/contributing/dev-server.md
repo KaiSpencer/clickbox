@@ -10,7 +10,7 @@ The code is in [packages/cli/src/dev](../../packages/cli/src/dev).
 | --- | --- |
 | `clickbox dev [-- command]` | Start the server, create the objects in `external/` and `schema/`, load `seed/`, then run the command with `CLICKBOX_URL` set |
 | `clickbox dev --reset` | Delete all local rows and create the database again |
-| `clickbox dev --reset-on-change` | Do that for every saved change that is not applied in place |
+| `clickbox dev --reset-on-change` | Do that for every valid schema change that is not applied in place |
 | `clickbox dev url` | Print the address of the running database |
 | `clickbox dev list` | Show every development database on this machine |
 | `clickbox dev remove [--yes]` | Delete this project's container and data |

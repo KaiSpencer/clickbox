@@ -53,10 +53,10 @@ export const inserts = Effect.fn("Fixture.inserts")(function* ({
   if (format) return [{ file: source, format }] satisfies Insert[];
   // Comments and strings can contain anything, so look only at real tokens.
   const tokens = (yield* editorTokens(source)).map((token) => token.text);
-  const sql =
-    tokens[0]?.toUpperCase() === "INSERT"
-      ? source
-      : "INSERT INTO " + table + " " + source;
+  // Rows can follow an INSERT as they are, and those are not SQL.
+  if (tokens[0]?.toUpperCase() === "INSERT")
+    return [{ sql: source }] satisfies Insert[];
+  const sql = "INSERT INTO " + table + " " + source;
   const sized = tokens.some(
     (_, i) => tokens.slice(i, i + 5).join("") === "{size:UInt64}",
   );

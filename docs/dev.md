@@ -34,11 +34,11 @@ A new materialized view only processes rows that arrive after it, unless it has 
 
 ## Add seed data
 
-Put one file per table in `seed/`, next to `schema/`. The file name is the table's name.
+Put one file per table in `seed/`, next to `schema/`. The file name is the table's name, and Clickbox reports the rows of that table.
 
 | File | Contents |
 | --- | --- |
-| `seed/events.sql` | One `SELECT` that returns the table's columns in order, or one `INSERT` |
+| `seed/events.sql` | One `SELECT` that returns the table's columns in order, or one `INSERT` into that table |
 | `seed/events.csv` | Rows without a header |
 | `seed/events.jsonl` or `.ndjson` | One JSON object per line |
 | `seed/events.parquet` | A Parquet file |
@@ -70,7 +70,7 @@ A reset deletes **all** local rows, creates the database again from `schema/` an
 
 - In a terminal, without a command after `--`, type `r` and press Enter when Clickbox offers it.
 - With a command, stop it and run `npx clickbox dev --reset`.
-- `--reset-on-change` resets without asking for every change that would otherwise wait. That deletes all rows even for a small change, such as a removed view.
+- `--reset-on-change` resets without asking for every valid schema change that Clickbox cannot apply in place. That deletes all rows even for a small change, such as a removed view. A changed seed file alone never causes a reset.
 
 If a change fails, nobody may know which part of it ran. Clickbox then applies nothing more until you reset, even with `--reset-on-change`.
 

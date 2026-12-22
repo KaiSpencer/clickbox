@@ -17,11 +17,6 @@ it.effect("splits a query with a size into inserts that cover every row", () =>
     ]);
     expect(yield* from(source)).toHaveLength(5);
     expect(yield* from(source, 1)).toHaveLength(1);
-    // An INSERT can use them too.
-    expect((yield* from(sql))[4]).toEqual({
-      sql,
-      batch: { offset: 800, size: 200 },
-    });
   }),
 );
 
@@ -44,6 +39,7 @@ it.effect("runs a whole INSERT as it is, even after comments", () =>
       "INSERT INTO events VALUES (1)",
       "-- Two people\n/* and\nmore */ insert into events VALUES (1)",
       "# One\nINSERT/**/ INTO events VALUES (1)",
+      "INSERT INTO events FORMAT TSV\nfrom {offset:UInt64}, {size:UInt64}",
     ])
       expect(yield* from(source)).toEqual([{ sql: source }]);
     // A regular expression could take for ever here.

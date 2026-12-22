@@ -58,7 +58,7 @@ const usage = `Usage: clickbox dev [--reset] [--reset-on-change] [-- command]
   its data.
 
   --reset            Delete all local rows and create the database again
-  --reset-on-change  Do that for every saved change that needs a new database
+  --reset-on-change  Do that for every schema change that needs a new database
 
   url      Print the address of the running database
   list     Show the development databases on this machine

@@ -169,7 +169,7 @@ Needs `clickbox-cli` 0.9.0 or later, and Docker.
 | --- | --- |
 | `-- command` | Run this with `CLICKBOX_URL` set to the local database. Clickbox exits with its exit code. |
 | `--reset` | Delete all local rows, then create the tables and load `seed/` again |
-| `--reset-on-change` | Do that for every saved change that Clickbox does not [apply in place](dev.md#change-the-schema). That includes a removed view. |
+| `--reset-on-change` | Do that for every valid schema change that Clickbox does not [apply in place](dev.md#change-the-schema). That includes a removed view, but not a changed seed file. |
 | `dev url` | Print the address of the running database, with its password |
 | `dev list` | Show the development databases on this machine |
 | `dev remove` | Delete this project's container and data. `--yes` skips the question. |

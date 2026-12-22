@@ -19,7 +19,11 @@ export const sendRows = (
       query: "INSERT INTO " + table + " FORMAT " + format,
       values,
       abort_signal,
-      clickhouse_settings,
+      clickhouse_settings: {
+        ...clickhouse_settings,
+        // Otherwise a first row of text can count as a header and get lost.
+        ...(format === "CSV" && { input_format_csv_detect_header: 0 }),
+      },
     })
     .then(
       ({ stream, summary }) =>

@@ -2530,3 +2530,17 @@ it.live("a query that was a seed file before is new", () =>
     expect(queries).toEqual({ checked: 2, added: 1, removed: 0, changed: 0 });
   }).pipe(Effect.provide(NodeServices.layer)),
 );
+
+it.live("a seed file is no query before the first migration either", () =>
+  Effect.gen(function* () {
+    const { commit, report, fs, project } = yield* repository({
+      "tsconfig.json": mapper({}, { include: ["**/*.sql"] }),
+      "seed/events.sql": "SELECT 1 AS id",
+      "seed/users.sql": "SELECT 2 AS id",
+    });
+    yield* fs.remove(join(project, "seed/events.sql"));
+    yield* commit({ [first]: events, "queries/one.sql": "SELECT 1 AS id" });
+    const { queries } = yield* report(0);
+    expect(queries).toEqual({ checked: 1, added: 1, removed: 0, changed: 0 });
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
