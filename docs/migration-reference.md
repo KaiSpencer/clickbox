@@ -310,34 +310,23 @@ Each replica has its own history, so connect to the server that ran the work bef
 
 ### If you already use one
 
-Earlier versions accepted these databases, so your rows and history may be split. First find out what each replica holds, then move everything to a database on one server.
+Earlier versions accepted these databases, so your rows and history may be split between replicas. Often every connection went to one server, and the others hold only empty tables. Then you can keep that server and remove the other copies:
 
-These steps suit databases where the rows of the replicas can simply be added together. Steps 1 and 2 are safe in every case. After them, stop and plan the move by hand if any of these is true:
+1. Pause writes and [back up](https://clickhouse.com/docs/operations/backup) the database on every replica.
+2. Connect to each replica directly, not through a load balancer. Count the rows of every table, including those that views write to, and run `migrate status`. Use an account that no row policy restricts, because hidden rows look like missing ones.
+3. Continue only if one replica has the complete migration history and all other replicas have no rows in any table of this database. If not, see below.
+4. On each of the other servers, run `DROP DATABASE my_db SYNC`. This removes the copy on that server only. Do not add `ON CLUSTER`, which would remove every copy.
+5. On the server that you kept, check the rows again and run `migrate status`. It now warns about one replica, and `migrate apply` works. Point your application at this server only.
 
-- No replica has the complete migration history, or the replica that has it reports drift, or a migration that is blocked or only partly applied. Your migrations cannot recreate its tables then.
-- A table with rows has an engine that replaces, collapses or coalesces rows, such as `ReplacingMergeTree` or `CollapsingMergeTree`. This applies even if only one replica has rows. Which row survives can depend on the order in which rows were inserted, and a copy does not keep that order. An old row can then replace a newer one in a later merge, after your comparison has passed. Decide which row is right for each key first.
-- You cannot tell whether equal rows on several replicas are one event that was written twice or separate events.
+If a server no longer exists, its replica still counts. First make sure that you do not need rows that only it held. Then run `SYSTEM DROP DATABASE REPLICA 'shard|replica' FROM DATABASE my_db` on the server that you keep. Its names are in `database_shard_name` and `database_replica_name` in `system.clusters`.
 
-1. Pause writes. If the database has [views with a schedule](#views-with-a-schedule), run `SYSTEM STOP VIEW old_db.name` for each of them on every server. [Back up](https://clickhouse.com/docs/operations/backup) the database on every replica, because each can hold rows that the others lack.
-2. Connect to each replica directly, not through a load balancer. Run `migrate status`, `schema diff` and `backfill status` for each job, and count the rows of each table. Note which migrations the replica with the full history has applied. If `backfill status` reports `Backfills require managed tables`, an applied migration has removed a table that the job used. Leave that job out of the steps below, unless an applied migration waits for it. Compare the results with the list above before you continue.
-3. Create a database with `ENGINE = Atomic` on one server, and point `CLICKBOX_URL` at it. If your journal is in a `Replicated` database too, set `journal` to a table in an `Atomic` database. In a separate copy of your project, remove the migrations that the old database has not applied, so that none of them can change or drop something before its data is there. Run `migrate apply` in that copy. The new database has no history, so this creates every table as it is in the old one. Run each [backfill](backfills.md) that the old database shows as `verified` or `needs verification` while the tables are still empty, so that migrations can wait for it. If an applied migration waits for one, run that backfill, then apply again. If its verification fails on empty tables, stop and plan the move by hand. Then run `SYSTEM STOP VIEW` for each view with a schedule in the new database, so that it adds nothing while you copy.
-4. Copy your own tables one at a time. Never truncate or copy a Clickbox journal, because the new database already has its own history from step 3. That means `_clickbox_migrations`, `clickbox.migrations` and `clickbox.backfills`, or the table that you set as `journal` and the one with `_backfills` added to its name. Start with the tables that no materialized view writes to, and copy a view's `TO` table after the tables that the view reads. For each one, run `TRUNCATE TABLE` in the new database, then copy the rows from every replica, as shown below. Truncating first removes rows that your migrations inserted, and rows that views produced from the rows you copied. The old `TO` table can hold results of earlier views and backfills, which cannot be computed again. If the same rows were written to several replicas, copy them once.
+If several replicas hold rows, do not remove any of them yet. Clickbox cannot combine them, and no general procedure is safe for every table, so plan the move for your own data and try it on a copy first. Take these into account:
 
-   ```sql
-   INSERT INTO new_db.events (id, created_at)
-   SETTINGS insert_allow_materialized_columns = 1
-   SELECT id, created_at FROM remote('replica2', old_db.events, 'user', 'password');
-   ```
-
-   Name every stored column, including each `MATERIALIZED` one. `SELECT *` leaves those out, and ClickHouse then computes them again, so a value such as `now()` changes. Leave out `ALIAS` and `EPHEMERAL` columns, which are not stored.
-5. Compare the rows of every table that you copied with the replicas, including the tables that views write to. Name the `MATERIALIZED` columns here too, because row counts and `SELECT *` do not show a difference in them.
-6. Check your backfills. The new database records the jobs that you ran on empty tables in step 3 as verified, which says nothing about the rows that you copied. Run the query in each `verify.sql` for the whole range. If `backfill.json` has `"version": 2`, run it for the range of every batch first, because the whole range alone can hide a missing row in one batch and a duplicate in another. If a migration that you already applied removed a table or column that the query reads, rely on the comparison in step 5 instead. If a check does not return `ok = 1`, do not continue to step 7. Find out which rows are missing, duplicated or unexpected, correct them by hand, check the tables that views write to, and run the checks again.
-
-   If the old database had not finished a job, its destination holds only some of the rows. You can empty it and run the job again in the new database only if all of these are true: nothing else writes to the destination, no materialized view reads it, and the source still has the rows for everything in it. A TTL or a deletion can have removed some of them from the source, and the job would not report that. Otherwise keep the rows that you copied, do not run the job again and plan that recovery by hand, and check the tables that the views write to as well.
-7. Only then go back to your full project and run `migrate plan` and `migrate apply` for the remaining migrations.
-8. Run `SYSTEM START VIEW` for each view that you stopped in the new database, and move your application. If you stay with the old database, start its views again instead.
-
-Keep the old database and the backups until you have checked the new one. Clickbox never removes them.
+- Equal rows on two replicas can be one event that was written twice, or two events.
+- With an engine such as `ReplacingMergeTree` or `CollapsingMergeTree`, the row that survives can depend on the order of inserts, so a copied old row can replace a newer one in a later merge.
+- Rows that you insert into a table also run its materialized views, so results that you copy as well are counted twice.
+- `SELECT *` leaves out `MATERIALIZED` columns, and ClickHouse computes them again on insert.
+- A [backfill](backfills.md) that is recorded as verified on one replica says nothing about rows that you add later.
 
 ## What the journal records
 
