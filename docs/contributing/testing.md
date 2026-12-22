@@ -302,6 +302,8 @@ The [SQL protocol test](../../tests/integration/sql-lsp.integration.test.ts) lau
 
 Run `sh editors/vscode/test/smoke.sh` from a graphical session with VS Code on PATH, or set `CODE` to the executable. The script builds the client and uses an isolated VS Code user profile and extensions directory. It disables the trust prompt for this test process, so only run it in a trusted checkout. It checks table and result hover, inlay hints, column completion and navigation to the migration using VS Code's editor commands.
 
+That script runs the extension and CLI from the checkout. To test a packaged `.vsix` with a published or packed CLI in a new project, use [release.mts](releasing.md#build-and-test-it-locally), as CI and the release workflow do.
+
 ## Tooling bundles and memory
 
 The workspace prepare script runs [build-tools.mjs](../../scripts/build-tools.mjs). The SQL compiler check, integration tests and E2E tests rebuild the same executables shipped in the CLI package. Run `nub run build:tools` when developing the tooling outside those commands. The VS Code client launches the CLI bundle. Applications do not build these tools when importing SQL.

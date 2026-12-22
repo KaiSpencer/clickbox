@@ -27,10 +27,12 @@
   "main": "./dist/extension.cjs",
   "scripts": {
     "build": "node build.mjs",
+    "package": "vsce package --no-dependencies",
     "vscode:prepublish": "nub run build"
   },
   "devDependencies": {
     "@types/vscode": "1.90.0",
+    "@vscode/vsce": "4.1.1",
     "esbuild": "0.25.12",
     "vscode-languageclient": "9.0.1"
   },
