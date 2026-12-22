@@ -288,10 +288,12 @@ const checkBaseline = Effect.fn("Migrator.checkBaseline")(function* (
 });
 
 // Replay the exact snapshot that was validated and fingerprinted by the mapper.
+// The caller knows which steps ran. The journal cannot tell, because it orders
+// them by path, and a desired schema has its tables before its views.
 export const applySteps = Effect.fn("Migrator.applySteps")(function* (
   steps: MigrationSteps,
 ) {
-  return yield* executePending(yield* pendingSteps(steps));
+  return yield* executePending(steps);
 });
 const applyLive = Effect.fn("Migrator.applyLive")(function* (
   root: string,

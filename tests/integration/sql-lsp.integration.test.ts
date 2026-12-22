@@ -194,6 +194,13 @@ it.live(
         [": string", 11],
         [": bigint", 29],
       ]);
+      // Queries can return types that parameters cannot have.
+      const wide = yield* hover(
+        "SEL|ECT toUInt256(1) AS big, toIPv6('::1') AS ip, CAST('a', 'Enum8(\\'a\\' = 1)') AS kind",
+      );
+      expect(wide).toContain("big: bigint");
+      expect(wide).toContain("ip: string");
+      expect(wide).toContain("kind: string");
       expect(
         yield* hover(
           "SELECT {items|:Array(Nullable(UInt64))} AS xs FROM events",

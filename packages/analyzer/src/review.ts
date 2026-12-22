@@ -61,6 +61,19 @@ export const reviewViews = Effect.fn("Impact.reviewViews")(function* (
     const info = parts
       ? yield* Effect.option(
           validateReplay([
+            // A view that replaces its table is only valid after it. This
+            // reads no more than the names, so any columns and engine will do.
+            ...(parts.replaces
+              ? [
+                  {
+                    kind: "create" as const,
+                    sql: `CREATE TABLE ${parts.destination} (x UInt8) ENGINE = MergeTree ORDER BY x`,
+                    path: parts.destination,
+                    target: parts.destination,
+                    digest: "",
+                  },
+                ]
+              : []),
             {
               kind: "view",
               sql,
