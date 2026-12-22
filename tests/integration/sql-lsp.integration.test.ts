@@ -319,6 +319,24 @@ it.live(
           .poll(() => reports.get(version)?.[0]?.message)
           .toContain("UNKNOWN_IDENTIFIER"),
       );
+      const sorted =
+        "WITH {sort:Enum('id', 'name')} AS s SELECT id FROM events ORDER BY if(s = 'name', NAME, '')";
+      yield* edit(sorted.replace("NAME", "nme"));
+      yield* Effect.promise(() =>
+        expect
+          .poll(() => reports.get(version)?.[0]?.message)
+          .toContain('UNKNOWN_IDENTIFIER when sort is "name"'),
+      );
+      yield* edit(sorted.replace("s = 'name'", "s = 'nme'"));
+      yield* Effect.promise(() =>
+        expect
+          .poll(() => reports.get(version)?.[0]?.message)
+          .toContain('Enum parameter sort has no name "nme"'),
+      );
+      yield* edit(sorted.replace("NAME", "name"));
+      yield* Effect.promise(() =>
+        expect.poll(() => reports.get(version)).toEqual([]),
+      );
       yield* edit("SELECT e.name FROM events AS e");
       yield* Effect.promise(() =>
         expect.poll(() => reports.get(version)).toEqual([]),

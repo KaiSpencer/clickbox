@@ -1,4 +1,3 @@
-import { readFileSync } from "node:fs";
 import { expect } from "@effect/vitest";
 import { Effect } from "effect";
 import { AnalysisEngine, Database } from "@clickbox/core";
@@ -6,18 +5,9 @@ import { analyze } from "@clickbox/analyzer";
 import { compileBindings } from "@clickbox/analyzer/query";
 import { InvalidParameter, query } from "clickbox";
 import type { Fields, Value } from "clickbox/sql";
+import { documented } from "./documented.ts";
 import { database, serverTests } from "./server.ts";
 
-// Run the documented SQL itself, so the page cannot recommend a slow form.
-const page = readFileSync(
-  new URL("../docs/native-sql.md", import.meta.url),
-  "utf8",
-);
-function documented(heading: string) {
-  const sql = page.split("\n" + heading + "\n")[1]?.match(/```sql\n(.*?)```/s);
-  if (!sql?.[1]) throw Error("Missing SQL under " + heading);
-  return sql[1];
-}
 const filters = documented("## Optional filters");
 const missing = documented("### Filter for missing values");
 

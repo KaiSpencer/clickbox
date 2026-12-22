@@ -32,7 +32,7 @@ const connect = (answers: Answers) => {
   return Layer.merge(
     Layer.succeed(JournalName)("ops.migrations"),
     Layer.succeed(Database)({
-      rows: (sql: string, bindings?: Record<string, string>) => {
+      rows: (sql: string, bindings?: Record<string, string | null>) => {
         const by = answers.by?.[bindings?.name ?? ""];
         if (by) return Effect.succeed([{ n: by }]);
         const answer = sql.startsWith("EXISTS")

@@ -8,7 +8,7 @@ import {
 import { Parser } from "@clickbox/core/wasm";
 import { analyze } from "@clickbox/analyzer";
 import { inspectQuery } from "@clickbox/analyzer/query";
-import { AnalysisEngine, DatabaseError, schemaReason } from "@clickbox/core";
+import { AnalysisEngine, DatabaseError, errorReason } from "@clickbox/core";
 import { queryModule } from "@clickbox/mapper/editor";
 import * as Effect from "effect/Effect";
 import {
@@ -33,8 +33,9 @@ export async function rows(
 ) {
   for (const [key, value] of Object.entries(bindings)) {
     if (!/^\w+$/.test(key)) throw Error("Invalid parameter name");
+    const text = value === null ? "\\N" : String(value);
     await on.query(
-      "SET param_" + key + "='" + String(value).replace(/[\\']/g, "\\$&") + "'",
+      "SET param_" + key + "='" + text.replace(/[\\']/g, "\\$&") + "'",
     );
   }
   const r = await on.query(sql, format);
@@ -105,7 +106,7 @@ const failure = (operation, cause) =>
   new DatabaseError({
     operation,
     cause,
-    reason: schemaReason(
+    reason: errorReason(
       Number(/^Code: (\d+)\./.exec(cause?.message ?? "")?.[1]),
     ),
   });

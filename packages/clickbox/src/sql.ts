@@ -629,7 +629,7 @@ export function supportsResult(type: string) {
 export function descriptionRequest(
   sql: string,
   params: Readonly<Fields>,
-  samples: Readonly<Fields> = {},
+  samples: Readonly<Record<string, string | null>> = {},
 ) {
   const entries = Object.entries(params).map(
     ([key, type]) => [key, definition(type)] as const,
