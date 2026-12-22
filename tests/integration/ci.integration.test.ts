@@ -1498,6 +1498,10 @@ it.live(
       const existing = yield* repository({ ...files, ...requiring(third) });
       yield* existing.commit(added);
       expect((yield* existing.report(0)).problems).toEqual([]);
+      yield* existing.commit({
+        [spec]: requiring(third)[spec]!.replace(":5", ":2"),
+      });
+      expect((yield* existing.report(0)).problems).toEqual([]);
 
       // Main corrected a draft job and waited for it. This branch changed the
       // same file, and keeps what the job required before.
@@ -1562,6 +1566,34 @@ const seeding = () => {
   };
   return { view, gate, wait, history, spec, refused, row, plain, free, draft };
 };
+
+it.live("checks a changed job at every migration that waited for it", () =>
+  Effect.gen(function* () {
+    const gate = '{"backfill":"history"}';
+    const { commit, report } = yield* repository({
+      [first]: events + "\n" + totals,
+      ...job("history", "events", "20260101000000_initial"),
+      "migrations/20260102000000_second/requires.json": gate,
+      [second]: "ALTER TABLE events DROP COLUMN note;",
+      "migrations/20260103000000_third/requires.json": gate,
+      "migrations/20260103000000_third/migration.sql":
+        "ALTER TABLE events ADD COLUMN b String;",
+    });
+    const verify = (column: string) => ({
+      "backfills/history/verify.sql": `SELECT max(${column}) >= 0 AND {from:UInt64} < {to:UInt64} AS ok FROM events`,
+    });
+    yield* commit(verify("size"));
+    expect((yield* report(0)).problems).toEqual([]);
+    // Only the first one still has this column.
+    yield* commit(verify("length(note)"));
+    expect((yield* report(1)).problems).toMatchObject([
+      {
+        subject: "20260102000000_second",
+        details: [expect.stringContaining("verify.sql is not valid")],
+      },
+    ]);
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
 
 it.live("refuses a backfill whose destination already gets rows", () =>
   Effect.gen(function* () {
