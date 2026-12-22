@@ -13,7 +13,8 @@ import type { MigrationSteps } from "../source.ts";
 import { drift } from "../schema.ts";
 import { fault } from "../changes.ts";
 import { estimate, verified, type Planned } from "./planner.ts";
-import { params, type Checked } from "./ranges.ts";
+import { daysOf, params, type Checked } from "./ranges.ts";
+import { checkVisible, columnZone } from "./visible.ts";
 import { checkViewAfterRun, compareDefinitions } from "./checked.ts";
 import {
   checkPath,
@@ -232,6 +233,14 @@ export const executeBatches = Effect.fn("Backfill.executeBatches")(function* (
             verify: job.verify,
             spec,
             comparesDefinitions: !!context.checked,
+            // The first run reads this column of the whole table.
+            readsAll:
+              daysOf(spec.range) !== undefined &&
+              status.batches.every(
+                (b) => b.phase === "pending" || b.phase === "rejected",
+              )
+                ? `${spec.source}.${spec.range.column}`
+                : undefined,
           }
         : {}),
     };
@@ -289,32 +298,30 @@ export const executeBatches = Effect.fn("Backfill.executeBatches")(function* (
       "Use an empty isolated destination to avoid double counting.",
     );
   yield* journal.prepare;
-  // Days begin at another time if the server's time zone changes. The check
+  // Days begin at another time if the time zone of the column changes. The check
   // would then compare other rows than the ones that were copied, and can pass
   // although a day at the edge of the job lost some.
-  const serverZone = Effect.gen(function* () {
-    const [row] = yield* db.rows("SELECT serverTimeZone() AS zone");
-    if (!Schema.is(Schema.Struct({ zone: Schema.NonEmptyString }))(row))
-      return yield* fault(name, "Cannot read the time zone of the server.");
-    return row.zone;
-  });
   let zone = recorded;
   const sameZone = Effect.gen(function* () {
     if (!job.followsServer) return;
-    const now = yield* serverZone;
+    const { source, range } = spec;
+    const now = yield* columnZone(name, source, range.column);
+    zone ??= now;
     if (now !== zone)
       return yield* fault(
         name,
-        `The server's time zone was ${zone} when this job started and is now ${now}, so days would begin at another time. Set it back and ${action === "reverify" ? "reverify" : "resume"}. If you cannot, empty ${spec.destination} and create a new job under another name.`,
+        `The time zone of ${source}.${range.column} was ${zone} when this job started and is now ${now}, so days would begin at another time. If the server's time zone changed, set it back and ${action === "reverify" ? "reverify" : "resume"}. Otherwise empty ${spec.destination} and create a new job under another name.`,
       );
   });
-  if (job.followsServer && zone === undefined) {
-    zone = yield* serverZone;
-    // If this fails, no batch has started. The next run reads the journal.
-    yield* save(zonePath(zone), "accepted");
-  }
   // A check in another time zone would fail without naming the reason.
   yield* sameZone;
+  if (unwritten) {
+    yield* checkVisible(job);
+    yield* sameZone;
+    // If this fails, no batch has started. The next run reads the journal.
+    if (zone !== undefined && recorded === undefined)
+      yield* save(zonePath(zone), "accepted");
+  }
   if (action === "resume")
     for (let n = resumes; n < pauses; n++)
       yield* journal.append({

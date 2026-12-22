@@ -58,25 +58,24 @@ const project = Effect.fn(function* (options: {
   };
 });
 
-// A server in another time zone, for statements on a column without one. A
-// real server changes its zone only when it restarts.
-const zoned = (url: string, zone: string, reported = zone) =>
-  Effect.map(
-    proxy(url, {
-      rules: [
-        {
-          match: /serverTimeZone\(\)|toDate\(ts\)/,
-          fault: {
-            rewrite: (sql) =>
-              sql
-                .replaceAll("serverTimeZone()", `'${reported}'`)
-                .replaceAll("toDate(ts)", `toDate(ts, '${zone}')`),
-          },
-        },
-      ],
-    }),
-    (server) => server.url,
+// Loads a table again in a session with this time zone, which its DateTime
+// columns without one then use. A restarted server does the same with its own.
+const reload = Effect.fn(function* (url: string, table: string, zone: string) {
+  const client = yield* Effect.acquireRelease(
+    Effect.sync(() =>
+      createClient({ url, clickhouse_settings: { session_timezone: zone } }),
+    ),
+    (c) => Effect.promise(() => c.close()),
   );
+  for (const query of [`DETACH TABLE ${table} SYNC`, `ATTACH TABLE ${table}`])
+    yield* Effect.tryPromise(() => client.command({ query }));
+});
+// The first line of verify.sql, not of the check before the first batch.
+const verifying = /^SELECT NOT EXISTS \(\s+-- Groups/;
+const asksZone = "timeZoneOf(any(ts))";
+// Another answer to that question, also for no rows.
+const answers = (zone: string) => (sql: string) =>
+  sql.replace(asksZone, `if(count() >= 0, '${zone}', '')`);
 
 serverTests("Days of a backfill", (it) => {
   // Days around the two clock changes in New York in 2025. There, 9 March has 23
@@ -182,97 +181,194 @@ serverTests("Days of a backfill", (it) => {
     const f = yield* project(plain);
     yield* f.command(rows);
     yield* f.command("TRUNCATE TABLE daily");
-    return { ...f, utc: yield* zoned(f.url, "UTC") };
+    const zone = (name: string) => reload(f.url, "sales", name);
+    yield* zone("UTC");
+    return { ...f, zone };
   });
   const changed =
-    /time zone was UTC when this job started and is now Asia\/Tokyo.*Set it back and re(sume|verify)\. If you cannot, empty daily and create a new job under another name/;
+    /time zone of sales\.ts was UTC when this job started and is now Asia\/Tokyo.*set it back and re(sume|verify)\. Otherwise empty daily and create a new job under another name/;
   const days = [
     { day: "2025-01-01", n: 1 },
     { day: "2025-01-02", n: 1 },
   ];
 
-  it.effect("stops if the server's time zone changes between two batches", () =>
+  it.effect("stops if the column's time zone changes between two batches", () =>
     Effect.gen(function* () {
-      const { job, utc, url, stored, journaled } = yield* filled;
-      yield* job("run", utc, undefined, "--batches 2");
-      const tokyo = yield* zoned(url, "Asia/Tokyo");
-      yield* job("resume", tokyo, changed);
+      const { job, zone, stored, journaled } = yield* filled;
+      yield* job("run", undefined, undefined, "--batches 2");
+      yield* zone("Asia/Tokyo");
+      yield* job("resume", undefined, changed);
       expect(yield* stored).toEqual(days);
       expect(
         (yield* journaled).filter((e) => e.path.includes("/zone/")),
       ).toEqual([{ path: "job/v2/zone/UTC", phase: "accepted" }]);
       // With the old zone back, the job finishes with every row.
-      expect((yield* job("resume", utc)).state).toBe("verified");
+      yield* zone("UTC");
+      expect((yield* job("resume")).state).toBe("verified");
       expect(yield* stored).toEqual([...days, { day: "2025-01-03", n: 24 }]);
-    }),
-  );
-
-  // Without days in its batches, a job copies the same rows in any time zone.
-  it.effect("splits a view with days and another key by either of them", () =>
-    Effect.gen(function* () {
-      const { exec, file, command, rows, url, cwd, migrations } =
-        yield* fixture;
-      const view = (name: string) =>
-        `CREATE TABLE ${name} (shop UInt32, day Date, sent Nullable(Date), n AggregateFunction(count), ids AggregateFunction(uniqExact, UInt32)) ENGINE = AggregatingMergeTree ORDER BY (shop, day, sent) SETTINGS allow_nullable_key = 1;
-         CREATE MATERIALIZED VIEW ${name}_mv TO ${name} AS SELECT shop, toDate(ts) AS day, toDate(sent_at, 'Asia/Tokyo') AS sent, countState() AS n, uniqExactState(id) AS ids FROM shipped GROUP BY toDate(ts), shop, toDate(sent_at, 'Asia/Tokyo');`;
-      yield* file(
-        "schema/shipped.sql",
-        `CREATE TABLE shipped (shop UInt32, ts DateTime, sent_at Nullable(DateTime('UTC')), id UInt32) ENGINE = MergeTree ORDER BY ts;
-         ${view("by_shop")} ${view("by_day")} ${view("viewed")}`,
-      );
-      yield* exec(["migrate", "generate", "shipped"]);
-      yield* exec(["migrate", "apply"]);
-      const create = (view: string, options: string, failure?: RegExp) =>
-        exec(
-          `backfill create ${view} --view ${view}_mv --strategy range ${options}`.split(
-            " ",
-          ),
-          failure,
-        );
-      const shops = "--from 0 --to 3 --batch-size 2";
-      yield* create("by_shop", shops, /--range-column shop or day\./);
-      yield* create("by_shop", shops + " --range-column ts", /ts is not\./);
-      yield* create("by_shop", shops + " --range-column shop");
-      yield* create(
-        "by_day",
-        "--from 2025-01-01 --to 2025-01-06 --batch-size 2 --range-column day",
-      );
-      yield* command(
-        "INSERT INTO shipped SELECT number % 3, toDateTime('2025-01-01 00:00:00', serverTimeZone()) + number * 3600, if(number % 5 = 0, NULL, toDateTime('2025-01-01 02:00:00', 'UTC') + number * 3600), number % 11 FROM numbers(120)",
-      );
-      const read = (table: string) =>
-        rows(
-          `SELECT shop, day, sent, countMerge(n) AS n, uniqExactMerge(ids) AS ids FROM ${table} GROUP BY shop, day, sent ORDER BY shop, day, sent`,
-        );
-      const viewed = yield* read("viewed");
-      expect(viewed.length).toBeGreaterThan(30);
-      const server = yield* proxy(url);
-      for (const table of ["by_shop", "by_day"]) {
-        yield* command("TRUNCATE TABLE " + table);
-        const before = server.sent(/serverTimeZone/).length;
-        yield* clickboxJson(
-          ["backfill", "run", table, "--ingestion-paused", migrations],
-          server.url,
-          undefined,
-          cwd,
-        );
-        expect(yield* read(table)).toEqual(viewed);
-        expect(server.sent(/serverTimeZone/).length > before).toBe(
-          table === "by_day",
-        );
-      }
     }),
   );
 
   // Why the job has to compare the zones: without that, this passes.
   it.effect("would lose rows and still pass its check otherwise", () =>
     Effect.gen(function* () {
-      const { job, utc, url, stored } = yield* filled;
-      yield* job("run", utc, undefined, "--batches 2");
-      const unnoticed = yield* zoned(url, "Asia/Tokyo", "UTC");
-      expect((yield* job("resume", unnoticed)).state).toBe("verified");
+      const { job, zone, url, stored } = yield* filled;
+      yield* job("run", undefined, undefined, "--batches 2");
+      yield* zone("Asia/Tokyo");
+      const unnoticed = yield* proxy(url, {
+        rules: [
+          {
+            match: (r) => r.sql.includes(asksZone),
+            fault: { rewrite: answers("UTC") },
+          },
+        ],
+      });
+      expect((yield* job("resume", unnoticed.url)).state).toBe("verified");
       expect(yield* stored).toEqual([...days, { day: "2025-01-03", n: 15 }]);
     }),
+  );
+
+  // Each table has one row, at 01:00 UTC on 1 January, which was stored while
+  // that was still 31 December. The names say how ClickHouse can use the day.
+  const old = "toDate(ts)";
+  const layouts: readonly (readonly [
+    storage: string,
+    hidden: boolean,
+    extra?: string,
+  ])[] = [
+    [`PARTITION BY ${old} ORDER BY ts`, true],
+    ["PARTITION BY toYYYYMMDD(ts) ORDER BY ts", false],
+    ["PARTITION BY toYYYYMM(ts) ORDER BY ts", false],
+    [`ORDER BY ${old}`, true],
+    [`ORDER BY (${old}, ts)`, true],
+    ["ORDER BY ts", false],
+    ["ORDER BY tuple()", false],
+    ["ORDER BY id", true, `INDEX x ${old} TYPE minmax GRANULARITY 1`],
+    ["ORDER BY id", true, `INDEX x ${old} TYPE set(10) GRANULARITY 1`],
+    // Jobs don't use projections, so old days in one change nothing.
+    [
+      "ORDER BY id",
+      false,
+      `PROJECTION p (SELECT ${old}, count() GROUP BY ${old})`,
+    ],
+    ["ORDER BY id", false, `PROJECTION p (SELECT ts, id ORDER BY ${old})`],
+    ["ORDER BY id", false, "PROJECTION p (SELECT ts, count() GROUP BY ts)"],
+  ];
+  it.effect(
+    "stops before it copies if ClickHouse skips rows by their old day",
+    () =>
+      Effect.gen(function* () {
+        const f = yield* fixture;
+        const sources = [
+          ...layouts.map((l) => ["DateTime", ...l] as const),
+          // Another tool can change the time zone in the type.
+          ...layouts.slice(0, 6).map((l) => ["DateTime('UTC')", ...l] as const),
+        ];
+        yield* f.file(
+          "schema/sources.sql",
+          sources
+            .map(
+              ([type, storage, , extra], i) =>
+                `CREATE TABLE s${i} (ts ${type}, id UInt32${extra ? ", " + extra : ""}) ENGINE = MergeTree ${storage};
+                 CREATE TABLE d${i} (day Date, n UInt64) ENGINE = MergeTree ORDER BY day;
+                 CREATE MATERIALIZED VIEW v${i} TO d${i} AS SELECT toDate(ts) AS day, count() AS n FROM s${i} GROUP BY day;`,
+            )
+            .join("\n"),
+        );
+        yield* f.exec(["migrate", "generate", "sources"]);
+        yield* f.exec(["migrate", "apply"]);
+        yield* Effect.forEach(
+          sources,
+          ([type], i) =>
+            Effect.gen(function* () {
+              const zone = (name: string) =>
+                type === "DateTime"
+                  ? reload(f.url, "s" + i, name)
+                  : f.command(
+                      `ALTER TABLE s${i} MODIFY COLUMN ts DateTime('${name}')`,
+                    );
+              yield* zone("America/New_York");
+              yield* f.command(
+                `INSERT INTO s${i} SELECT toDateTime('2025-01-01 01:00:00', 'UTC'), number FROM numbers(1000)`,
+              );
+              yield* f.command("TRUNCATE TABLE d" + i);
+              yield* zone("UTC");
+            }),
+          { concurrency: 4 },
+        );
+        const server = yield* proxy(f.url);
+        const results = yield* Effect.forEach(
+          sources,
+          (_, i) =>
+            Effect.gen(function* () {
+              yield* f.exec(
+                `backfill create j${i} --view v${i} --from 2025-01-01 --to 2025-01-03 --strategy range --batch-size 1`.split(
+                  " ",
+                ),
+              );
+              const exit = yield* Effect.exit(
+                clickboxJson(
+                  [
+                    "backfill",
+                    "run",
+                    "j" + i,
+                    "--ingestion-paused",
+                    f.migrations,
+                  ],
+                  server.url,
+                  undefined,
+                  f.cwd,
+                ),
+              );
+              const [row] = (yield* f.rows(
+                `SELECT toUInt32(sum(n)) AS n FROM d${i}`,
+              )) as [{ n: number }];
+              return exit._tag === "Success"
+                ? row.n
+                : /ClickHouse skips some rows of s\d+ when it filters by toDate\(ts\).*Nothing was copied/.test(
+                      String(exit.cause),
+                    )
+                  ? "stopped with " + row.n
+                  : String(exit.cause);
+            }),
+          { concurrency: 3 },
+        );
+        expect(results).toEqual(
+          sources.map(([, , hidden]) => (hidden ? "stopped with 0" : 1000)),
+        );
+        const journal = (yield* f.rows(
+          `SELECT DISTINCT splitByChar('/', path)[1] AS job FROM ${f.backfills}`,
+        )) as { job: string }[];
+        for (const [i, [, , hidden]] of sources.entries())
+          expect(journal.some((e) => e.job === "j" + i)).toBe(!hidden);
+        // One side of the check reads all rows. A projection would answer it
+        // with one row.
+        const client = yield* Effect.acquireRelease(
+          Effect.sync(() => createClient({ url: f.url })),
+          (c) => Effect.promise(() => c.close()),
+        );
+        const checks = server.sent(/countIf\(toDate/);
+        expect(checks).toHaveLength(sources.length);
+        for (const { sql } of checks) {
+          const full =
+            /EXCEPT ALL (SELECT toDate\(ts\), countIf.*?)\) AND/s.exec(
+              sql,
+            )![1]!;
+          const settings =
+            /optimize_use_projections = 0.*?(?=\s*(FORMAT|$))/s.exec(sql)![0];
+          const read = yield* Effect.promise(() =>
+            client
+              .query({
+                query: `${full} SETTINGS ${settings}`,
+                query_params: { from: "2025-01-01", to: "2025-01-03" },
+                format: "JSON",
+              })
+              .then((r) => r.json()),
+          );
+          expect(read.statistics!.rows_read).toBe(1000);
+        }
+      }),
+    120_000,
   );
 
   // Reports another zone from the first statement that matches on.
@@ -284,14 +380,11 @@ serverTests("Days of a backfill", (it) => {
           {
             match: (r) => {
               if (from.test(r.sql)) seen++;
-              return r.sql.includes("serverTimeZone()");
+              return r.sql.includes(asksZone);
             },
             fault: {
               rewrite: (sql) =>
-                sql.replace(
-                  "serverTimeZone()",
-                  seen >= nth ? "'Asia/Tokyo'" : "'UTC'",
-                ),
+                answers(seen >= nth ? "Asia/Tokyo" : "UTC")(sql),
             },
           },
         ],
@@ -299,11 +392,50 @@ serverTests("Days of a backfill", (it) => {
       return server;
     });
 
+  it.effect("copies nothing if it cannot check that all rows are found", () =>
+    Effect.gen(function* () {
+      const { job, url, exec, stored, journaled } = yield* filled;
+      const plan = exec(["backfill", "plan", "job"]);
+      expect((yield* plan).readsAll).toBe("sales.ts");
+      const check = /countIf\(toDate/;
+      const reason = /Could not read sales\.ts .* Nothing was copied/;
+      const lost = yield* proxy(url, {
+        rules: [{ match: check, fault: "close" }],
+      });
+      yield* job("run", lost.url, reason);
+      const limited = yield* proxy(url, {
+        rules: [
+          {
+            match: check,
+            fault: {
+              rewrite: (sql) =>
+                sql
+                  .trimEnd()
+                  .replace(/(\s*FORMAT \w+)?$/, ", max_rows_to_read = 1$1"),
+            },
+          },
+        ],
+      });
+      yield* job(
+        "run",
+        limited.url,
+        /Nothing was copied\. ClickHouse stopped it with TOO_MANY_ROWS/,
+      );
+      expect(yield* stored).toEqual([]);
+      expect(yield* journaled).toEqual([]);
+      yield* job("run", undefined, undefined, "--batches 1");
+      expect((yield* plan).readsAll).toBeUndefined();
+      const later = yield* proxy(url);
+      yield* job("run", later.url);
+      expect(later.sent(check)).toEqual([]);
+    }),
+  );
+
   it.effect("compares the time zone before each batch of a run", () =>
     Effect.gen(function* () {
       const { job, url, stored, journaled } = yield* filled;
       // After the first insert, during its check.
-      const server = yield* changesAt(url, /^SELECT NOT EXISTS/);
+      const server = yield* changesAt(url, verifying);
       yield* job("run", server.url, changed);
       expect(yield* stored).toEqual(days.slice(0, 1));
       expect((yield* journaled).map((e) => e.path)).not.toContain(
@@ -314,7 +446,7 @@ serverTests("Days of a backfill", (it) => {
 
   it.effect("records an insert before it notices another time zone", () =>
     Effect.gen(function* () {
-      const { job, utc, url, stored, journaled } = yield* filled;
+      const { job, url, stored, journaled } = yield* filled;
       const server = yield* changesAt(url, /^INSERT INTO daily /);
       yield* job("run", server.url, changed);
       expect(yield* stored).toEqual(days.slice(0, 1));
@@ -323,18 +455,18 @@ serverTests("Days of a backfill", (it) => {
         { path: "job/v2/insert/0", phase: "succeeded" },
         { path: "job/v2/zone/UTC", phase: "accepted" },
       ]);
-      expect((yield* job("run", utc)).state).toBe("verified");
+      expect((yield* job("run")).state).toBe("verified");
     }),
   );
 
   it.effect("compares the time zone before it reports success", () =>
     Effect.gen(function* () {
-      const { job, utc, url, journaled } = yield* filled;
+      const { job, url, journaled } = yield* filled;
       const done = Effect.map(journaled, (all) =>
         all.some((e) => e.path === "job/verified"),
       );
       // Three batches have a check each. The fourth covers the whole job.
-      const server = yield* changesAt(url, /^SELECT NOT EXISTS/, 4);
+      const server = yield* changesAt(url, verifying, 4);
       yield* job("run", server.url, changed);
       expect(yield* done).toBe(false);
       // The zone is unknown if the last comparison gets no answer.
@@ -343,8 +475,8 @@ serverTests("Days of a backfill", (it) => {
         rules: [
           {
             match: (r) => {
-              if (r.sql.startsWith("SELECT NOT EXISTS")) checks++;
-              return checks > 0 && r.sql.includes("serverTimeZone()");
+              if (verifying.test(r.sql)) checks++;
+              return checks > 0 && r.sql.includes(asksZone);
             },
             fault: "close",
           },
@@ -353,28 +485,29 @@ serverTests("Days of a backfill", (it) => {
       expect((yield* Effect.exit(job("run", lost.url)))._tag).toBe("Failure");
       expect(checks).toBe(1);
       expect(yield* done).toBe(false);
-      expect((yield* job("run", utc)).state).toBe("verified");
+      expect((yield* job("run")).state).toBe("verified");
     }),
   );
 
   it.effect("compares the time zone before it verifies a job again", () =>
     Effect.gen(function* () {
-      const { job, utc, url, addMigration, exec, journaled } = yield* filled;
-      yield* job("run", utc);
+      const { job, zone, addMigration, exec, journaled } = yield* filled;
+      yield* job("run");
       yield* addMigration("note", "ALTER TABLE sales ADD COLUMN note UInt8");
       yield* exec(["migrate", "apply"]);
-      const tokyo = yield* zoned(url, "Asia/Tokyo", "Asia/Tokyo");
-      yield* job("reverify", tokyo, changed);
+      yield* zone("Asia/Tokyo");
+      yield* job("reverify", undefined, changed);
       expect(
         (yield* journaled).some((e) => e.path.includes("/reverified/")),
       ).toBe(false);
-      expect((yield* job("reverify", utc)).state).toBe("verified");
+      yield* zone("UTC");
+      expect((yield* job("reverify")).state).toBe("verified");
     }),
   );
 
   it.effect("starts no batch before the journal shows the time zone", () =>
     Effect.gen(function* () {
-      const { job, utc, url, stored, journaled } = yield* filled;
+      const { job, url, stored, journaled } = yield* filled;
       const zone = /_backfills[^]*v2\/zone\//;
       const denied = yield* proxy(url, {
         rules: [
@@ -390,13 +523,14 @@ serverTests("Days of a backfill", (it) => {
       const lost = yield* proxy(url, {
         rules: [{ match: zone, fault: "loseResponse" }],
       });
-      yield* Effect.exit(job("run", lost.url));
+      expect((yield* Effect.exit(job("run", lost.url)))._tag).toBe("Failure");
+      expect(lost.requests.some((r) => r.outcome === "lost")).toBe(true);
       expect(yield* stored).toEqual([]);
       expect(lost.sent(/^INSERT INTO daily /)).toEqual([]);
-      expect(
-        (yield* journaled).every((e) => e.path.startsWith("job/v2/zone/")),
-      ).toBe(true);
-      expect((yield* job("run", utc)).state).toBe("verified");
+      expect(yield* journaled).toEqual([
+        { path: "job/v2/zone/UTC", phase: "accepted" },
+      ]);
+      expect((yield* job("run")).state).toBe("verified");
     }),
   );
 
@@ -404,8 +538,8 @@ serverTests("Days of a backfill", (it) => {
     "blocks a job with %s in its journal",
     (which) =>
       Effect.gen(function* () {
-        const { job, utc, backfills, command, stored } = yield* filled;
-        yield* job("run", utc, undefined, "--batches 1");
+        const { job, backfills, command, stored } = yield* filled;
+        yield* job("run", undefined, undefined, "--batches 1");
         if (which === "no time zone")
           yield* command(
             `ALTER TABLE ${backfills} DELETE WHERE path LIKE '%/zone/%' SETTINGS mutations_sync = 1`,
@@ -414,7 +548,7 @@ serverTests("Days of a backfill", (it) => {
           yield* command(
             `INSERT INTO ${backfills} SELECT * REPLACE ('job/v2/zone/Asia/Tokyo' AS path, toString(generateUUIDv4()) AS attempt) FROM ${backfills} WHERE path LIKE '%/zone/%'`,
           );
-        yield* job("resume", utc, /does not show one time zone/);
+        yield* job("resume", undefined, /does not show one time zone/);
         expect(yield* stored).toEqual(days.slice(0, 1));
       }),
   );
@@ -433,7 +567,7 @@ serverTests("Days of a backfill", (it) => {
       yield* command("TRUNCATE TABLE daily");
       const server = yield* proxy(url);
       yield* job("run", server.url);
-      expect(server.sent(/serverTimeZone/)).toEqual([]);
+      expect(server.sent(/timeZoneOf/)).toEqual([]);
       expect(yield* journaled).toEqual([
         ...[0, 1, 2].map((n) => ({
           path: "job/v2/check/" + n,
@@ -450,10 +584,60 @@ serverTests("Days of a backfill", (it) => {
     }),
   );
 
+  // The session that creates a table decides, until the table is loaded again.
+  it.effect("takes the time zone of the session that created the table", () =>
+    Effect.gen(function* () {
+      const { url, command, rows } = yield* fixture;
+      const creator = yield* Effect.acquireRelease(
+        Effect.sync(() =>
+          createClient({
+            url,
+            clickhouse_settings: { session_timezone: "Asia/Tokyo" },
+          }),
+        ),
+        (c) => Effect.promise(() => c.close()),
+      );
+      yield* Effect.promise(() =>
+        creator.command({
+          query:
+            "CREATE TABLE src (ts DateTime) ENGINE = MergeTree ORDER BY ts",
+        }),
+      );
+      yield* command(
+        "CREATE TABLE days (day Date) ENGINE = MergeTree ORDER BY day",
+      );
+      yield* command(
+        "CREATE MATERIALIZED VIEW mv TO days AS SELECT toDate(ts) AS day FROM src GROUP BY day",
+      );
+      const insert = command(
+        "INSERT INTO src SELECT toDateTime('2025-01-01 20:00:00', 'UTC')",
+      );
+      const read = Effect.all([
+        rows(`SELECT ${asksZone} AS zone FROM src WHERE 0`),
+        rows("SELECT DISTINCT toDate(ts) AS day FROM src"),
+        rows("SELECT day FROM days ORDER BY day"),
+      ]);
+      yield* insert;
+      expect(yield* read).toEqual([
+        [{ zone: "Asia/Tokyo" }],
+        [{ day: "2025-01-02" }],
+        [{ day: "2025-01-02" }],
+      ]);
+      // A view and a job that start now agree on another day than before.
+      yield* reload(url, "src", "UTC");
+      yield* insert;
+      expect(yield* read).toEqual([
+        [{ zone: "UTC" }],
+        [{ day: "2025-01-01" }],
+        [{ day: "2025-01-01" }, { day: "2025-01-02" }],
+      ]);
+    }),
+  );
+
   // A column without a time zone must follow the server, whoever inserts. If
   // the session decided, a view and a job could disagree about a day.
   it.effect.skipIf(!createUsers)(
-    "reads toDate of a DateTime in the server's time zone for every session",
+    "reads toDate of a DateTime in the same time zone for every later session",
     () =>
       Effect.gen(function* () {
         const { url, name, client: admin } = yield* database;

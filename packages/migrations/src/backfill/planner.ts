@@ -233,8 +233,8 @@ const independent = Effect.fn("Backfill.independent")(function* (
     )
   );
 });
-// Without a time zone in its SQL or its column, a day begins when the server
-// says so. The batches of a job must agree on that.
+// Without a time zone in its SQL or its column, a day begins when the server or
+// the session that created the table says so. The batches of a job must agree.
 export const followsServer = (range: Spec["range"], type: string) =>
   daysOf(range) === true && type === "DateTime";
 export const planDefinition = Effect.fn("Backfill.planDefinition")(function* (

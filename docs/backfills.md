@@ -133,11 +133,12 @@ npx clickbox backfill create daily_orders --view daily_orders_mv \
 | --- | --- |
 | `toDate(ts)` of a `DateTime('Asia/Tokyo')` | The one in the column's type |
 | `toDate(ts, 'Asia/Tokyo')` | The one in the key |
-| `toDate(ts)` of a `DateTime` | The server's. `session_timezone` has no effect. |
+| `toDate(ts)` of a `DateTime` | The server's. If the session that created the table had its own `session_timezone`, that one counts until the server restarts or loads the table again. |
 
-For a new table, name the time zone in the column's type or in the key. Without one, the days depend on the configuration of the server.
+For a new table, name the time zone in the column's type or in the key. Without one, the days depend on the configuration of the server and on who created the table. The `session_timezone` of later sessions has no effect.
 
-- **During the job,** the server's time zone must stay the same. Otherwise a day could be split between two batches, and rows could be lost. Clickbox records the time zone when the job starts, compares it with every batch and stops if it differs. Set it back and `resume`. If you can't, empty the destination and create a new job under another name.
+- **Before the first batch,** Clickbox checks that ClickHouse finds every row by its day. A table with `toDate(ts)` in its partition key, sorting key or an index keeps the days from when the rows were written. If the time zone changed since, ClickHouse skips some of these rows, and the job stops before it copies anything. Copy the rows into a new table and create the job for that. The check reads `ts` of the whole table once, which can take a while for a very large table. If a limit stops it, the job stops too.
+- **During the job,** the time zone of the column must stay the same. Otherwise a day could be split between two batches, and rows could be lost. If neither the type nor the key names a time zone, Clickbox records the one in use when the job starts, compares it with every batch and stops if it differs. If the server's time zone changed, set it back and `resume`. Otherwise empty the destination and create a new job under another name.
 - **After the job,** a changed time zone still changes the days that the view writes, so later rows no longer match the copied ones.
 - **With several replicas,** all of them must have the same time zone. Clickbox can't check this, because it doesn't know which replica ran a batch.
 
@@ -249,7 +250,7 @@ A pause lets running batches finish and starts no new ones. Wait for the `run` c
 | The connection dropped and the batch is uncertain | Use `resolve`, as shown below. |
 | ClickHouse stopped a batch at a limit, such as `max_rows_to_group_by` | The batch is uncertain, because some rows can already be written. Check the destination for rows of that batch. Then raise the limit, or create another job with smaller batches for an empty destination. |
 | The view or a table changed after `create` | See [If a definition changes](#if-a-definition-changes). |
-| The server's time zone changed | See [Days of a `DateTime`](#days-of-a-datetime). |
+| The time zone of the column changed, or ClickHouse skips rows that were stored under another one | See [Days of a `DateTime`](#days-of-a-datetime). |
 | The job files or tables changed | Restore them. Clickbox won't continue a job whose inputs changed. |
 
 Clickbox never repeats an insert that may have worked, because that could duplicate rows. Instead, `resolve` looks for proof in the server's query log.
