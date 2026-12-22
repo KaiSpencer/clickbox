@@ -8,7 +8,7 @@ import {
   literalText,
   widening,
 } from "./model.ts";
-import { columnUses, keyColumns, names } from "./facts.ts";
+import { columnUses, declarations, keyColumns, names } from "./facts.ts";
 import { changedClauses } from "./rejection.ts";
 import type { Snapshot } from "./catalog.ts";
 
@@ -301,15 +301,11 @@ export const changes = Effect.fn("Schema.changes")(function* (
         edits.push("ALTER TABLE " + name + " DROP COLUMN " + c + ";");
       }
     }
-    const declarations = columnDeclarations(
-      next.sql,
-      yield* editorTokens(next.sql),
+    const written = columnDeclarations(next.sql, yield* editorTokens(next.sql));
+    const definition = yield* parseSql(next.sql).pipe(
+      Effect.mapError(() => fault(name, "Cannot verify the new columns.")),
     );
-    const uses = columnUses(
-      yield* parseSql(next.sql).pipe(
-        Effect.mapError(() => fault(name, "Cannot verify the new columns.")),
-      ),
-    );
+    const uses = columnUses(definition);
     // A new column can only use columns that are already there.
     const waits = (c: string) =>
       uses.some(
@@ -329,19 +325,23 @@ export const changes = Effect.fn("Schema.changes")(function* (
       const present = ([k]: readonly [string, string]) => !added.has(k);
       const anchor = next.columns.slice(0, index).findLast(present)?.[0];
       const last = !next.columns.slice(index + 1).some(present);
-      const declared = declarations.get(c);
+      const declared = written.get(c);
       if (!declared || [c, anchor ?? ""].some((n) => /[`\\]/.test(n)))
         return yield* fault(name, "Unsupported column identifier.");
-      if (declared.default)
+      const clauses = declarations(definition).find(
+        (column) => column.name === c,
+      );
+      const kind = String(clauses?.default_specifier ?? "");
+      if (["DEFAULT", "MATERIALIZED"].includes(kind))
         warnings.push(
           name + "." + c + ": historical rows may read the default.",
         );
-      if (declared.ttl)
+      if (clauses?.ttl)
         warnings.push(
           name +
             "." +
             c +
-            ": ClickHouse replaces expired values with the type's default.",
+            ": ClickHouse replaces expired values with the column's default.",
         );
       edits.push(
         "ALTER TABLE " +
@@ -349,9 +349,11 @@ export const changes = Effect.fn("Schema.changes")(function* (
           " ADD COLUMN " +
           quoted(c) +
           " " +
-          declared.sql +
+          declared +
           // EPHEMERAL would read AFTER or FIRST as its expression.
-          (!last && /\bEPHEMERAL$/.test(declared.sql) ? " COMMENT ''" : "") +
+          (!last && kind === "EPHEMERAL" && /\bEPHEMERAL$/.test(declared)
+            ? " COMMENT ''"
+            : "") +
           (last ? "" : anchor ? " AFTER " + quoted(anchor) : " FIRST") +
           ";",
       );

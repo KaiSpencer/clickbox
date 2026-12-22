@@ -224,6 +224,14 @@ it.live.each<readonly [string, readonly string[]]>([
       "big String SETTINGS (max_compress_block_size = 1048576)",
     ],
   ],
+  [
+    "id UInt32, country String, a Array(UInt8) DEFAULT [1, 2], m Map(String, Array(UInt8)) DEFAULT map('k', [3, 4]), e UInt8 EPHEMERAL defaultValueOfTypeName('UInt8') * id",
+    [
+      "a Array(UInt8) DEFAULT [1, 2]",
+      "m Map(String, Array(UInt8)) DEFAULT map('k', [3, 4])",
+      "e UInt8 EPHEMERAL defaultValueOfTypeName('UInt8') * id",
+    ],
+  ],
   // A name can be dotted, or spelled like a clause.
   [
     "id UInt32, `n.k` Array(String), `n.v` Array(UInt8), x UInt8, country String, settings String, `after` String, `first` String, ttl String",

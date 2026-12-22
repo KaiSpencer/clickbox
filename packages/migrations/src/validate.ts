@@ -45,6 +45,7 @@ const declaration = Schema.Struct({
   ),
   null_modifier: Schema.optional(Schema.Boolean),
   default_specifier: Schema.optional(Schema.String),
+  ttl: Schema.optional(Schema.Unknown),
 });
 // This is an admission policy for trusted projects, not a SQL sandbox.
 // Inspect the upstream AST but always send the original statement to chDB.
@@ -80,6 +81,8 @@ const tableShape = Schema.is(
     }),
   }),
 );
+
+const migration = (path: string) => path.split("/")[0]!;
 
 const localName = (name: string) =>
   /^[a-z_]\w*$/i.test(name) && name !== "_clickbox_migrations";
@@ -246,11 +249,13 @@ function addedColumn(
   command: { if_not_exists: boolean; first?: boolean; column?: unknown },
 ) {
   const start = command.if_not_exists ? 8 : 5;
-  let end = tokens.at(-1)?.text === ";" ? -1 : tokens.length;
-  if (end < 0) end += tokens.length;
+  let end = tokens.length - (tokens.at(-1)?.text === ";" ? 1 : 0);
   if (command.first) end--;
-  if (command.column)
-    end = tokens.findLastIndex((t) => t.text.toUpperCase() === "AFTER");
+  if (command.column) {
+    // Step back over AFTER and a name, which can be dotted.
+    while (tokens[end - 2]?.text === ".") end -= 2;
+    end -= 2;
+  }
   const mark = (text: string) => ({ ...tokens[0]!, text, word: false });
   return [mark("("), ...tokens.slice(start, end), mark(")")];
 }
@@ -259,7 +264,11 @@ const validate = Effect.fn("Migration.validate")(function* (
   mode: "local" | "live",
 ) {
   const rewrites = new Set<string>();
-  const views = Object.assign(new Map<string, ViewEdges>(), { rewrites });
+  const expiring = new Map<string, boolean>();
+  const views = Object.assign(new Map<string, ViewEdges>(), {
+    rewrites,
+    expiring,
+  });
   const activeViews = new Map<string, ViewFacts & Wildcard>();
   const tables = new Map<
     string,
@@ -268,6 +277,8 @@ const validate = Effect.fn("Migration.validate")(function* (
       keys: Set<string>;
       columns: Map<string, ColumnState>;
       uses: readonly ColumnUse[];
+      // The migration that certainly created it, so any rows are from there.
+      created?: string;
     }
   >();
 
@@ -323,6 +334,7 @@ const validate = Effect.fn("Migration.validate")(function* (
           keys: keyColumns(ast.storage),
           columns,
           uses: columnUses(ast),
+          ...(!ast.if_not_exists && { created: migration(step.path) }),
         });
         return true;
       }
@@ -355,6 +367,9 @@ const validate = Effect.fn("Migration.validate")(function* (
             )
               return yield* dependentView(step.path, name);
         for (const [name, type] of types) table?.columns.set(name, type);
+        // A TTL deletes values that are older than it allows.
+        if (command.col_decl.ttl)
+          expiring.set(step.path, table?.created !== migration(step.path));
         if (table)
           table.uses = [
             ...table.uses,

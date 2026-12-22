@@ -55,7 +55,7 @@ serverTests("Added columns", (it) => {
       yield* project.addMigration("later", ttl("b"));
       const plan = yield* project.exec(["migrate", "plan"]);
       expect(plan.statements.at(-1).warning).toBe(
-        "ClickHouse replaces expired values of this column with its type's default.",
+        "ClickHouse replaces expired values with the column's default.",
       );
       yield* project.exec(["migrate", "apply"], /require current approval/);
       yield* project.exec(["migrate", "apply", "--confirm", plan.confirmation]);

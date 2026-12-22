@@ -135,11 +135,13 @@ export function declaredSettings(ast: unknown): readonly string[] {
 }
 
 // The columns that ALTER TABLE ... ADD COLUMN declares.
-export function declaredColumns(value: unknown): readonly string[] {
+export const declaredColumns = (value: unknown): readonly string[] =>
+  declarations(value).map((column) => text(column.name));
+export function declarations(value: unknown): readonly Node[] {
   if (!value || typeof value !== "object") return [];
   const current = node(value);
-  if (current.type === "ColumnDeclaration") return [text(current.name)];
-  return Object.values(value).flatMap(declaredColumns);
+  if (current.type === "ColumnDeclaration") return [current];
+  return Object.values(value).flatMap(declarations);
 }
 
 // A name in WITH hides a table for the elements after it, for the query and

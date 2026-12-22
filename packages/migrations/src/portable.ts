@@ -92,6 +92,10 @@ export const portable = Effect.fn("Adopt.portable")(function* (
       word === "EPHEMERAL" &&
       tokens[i + 1]?.text === "defaultValueOfTypeName" &&
       tokens[i + 4]?.text === ")" &&
+      // The whole expression, not the start of a longer one.
+      /^([,)]|COMMENT|CODEC|STATISTICS|TTL|SETTINGS)$/.test(
+        tokens[i + 5]?.text ?? "",
+      ) &&
       tokens[i + 3]!.text.slice(1, -1).replace(/\\(.)|\s/g, "$1") ===
         tokens
           .slice(column + 1, i)

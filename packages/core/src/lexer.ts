@@ -156,17 +156,7 @@ export const classifyMigration = Effect.fn("SQL.classifyMigration")(function* (
     words[3] === "ADD" &&
     words[4] === "COLUMN"
   )
-    return {
-      kind: "addColumn",
-      target: tokens[2]?.text ?? "",
-      // A column's own name is the first word after COLUMN or EXISTS.
-      ...(words.some(
-        (word, i) =>
-          word === "TTL" &&
-          i > 5 &&
-          !["EXISTS", "AFTER"].includes(words[i - 1]!),
-      ) && { ttl: true }),
-    } as const;
+    return { kind: "addColumn", target: tokens[2]?.text ?? "" } as const;
   if (
     words[0] === "CREATE" &&
     words[1] === "MATERIALIZED" &&

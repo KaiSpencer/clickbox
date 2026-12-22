@@ -565,6 +565,52 @@ it.effect.each<readonly [readonly string[], string | undefined]>([
   }),
 );
 
+// Whether each new column has a TTL that needs approval. Undefined: no TTL.
+it.effect.each<readonly [readonly string[], boolean | undefined]>([
+  [["ALTER TABLE t ADD COLUMN x UInt8 DEFAULT after TTL d"], true],
+  [["ALTER TABLE t ADD COLUMN x UInt8 DEFAULT ttl"], undefined],
+  [["ALTER TABLE t ADD COLUMN x UInt8 DEFAULT 1 AFTER after"], undefined],
+  [["ALTER TABLE t ADD COLUMN x UInt8 DEFAULT 1 AFTER `after`;"], undefined],
+  [["ALTER TABLE t ADD COLUMN x UInt8 DEFAULT 1 AFTER after.k"], undefined],
+  [["ALTER TABLE t ADD COLUMN ttl2 UInt8 TTL d FIRST"], true],
+  [
+    [
+      "/* existing */ CREATE TABLE IF NOT EXISTS t (id UInt32, d Date) ENGINE=MergeTree ORDER BY id",
+      "ALTER TABLE t ADD COLUMN x UInt8 TTL d",
+    ],
+    true,
+  ],
+  [
+    [
+      "CREATE TABLE IF NOT EXISTS u (id UInt32, d Date) ENGINE=MergeTree ORDER BY id",
+      "ALTER TABLE u ADD COLUMN x UInt8 TTL d",
+    ],
+    true,
+  ],
+  [
+    [
+      "CREATE TABLE u (id UInt32, d Date) ENGINE=MergeTree ORDER BY id",
+      "RENAME TABLE u TO w",
+      "ALTER TABLE w ADD COLUMN x UInt8 TTL d",
+    ],
+    false,
+  ],
+])("finds the TTL of a new column in %j", ([later, approval]) =>
+  Effect.gen(function* () {
+    const all = [
+      ...(yield* steps([
+        "CREATE TABLE t (id UInt32, d Date, after UInt8, `after.k` UInt8, ttl UInt8) ENGINE=MergeTree ORDER BY id",
+      ])).map((step) => ({ ...step, path: "first/0" })),
+      ...(yield* steps(later)).map((step, i) => ({
+        ...step,
+        path: "second/" + i,
+      })),
+    ];
+    const { expiring } = yield* validateReplay(all);
+    expect(expiring.get(all.at(-1)!.path)).toBe(approval);
+  }),
+);
+
 it.effect("columns are free once nothing uses them", () =>
   Effect.gen(function* () {
     const input = yield* steps([

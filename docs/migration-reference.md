@@ -50,7 +50,7 @@ Adding a column does not rewrite the rows that are already stored. When you read
 
 A column can only use columns that already exist. If you add several that use each other, `migrate generate` puts them in the right order.
 
-Adding a column with a TTL needs [approval](migrations.md#confirm-destructive-changes) with `--confirm`, because ClickHouse replaces expired values with the default of the column's type. A table that the same migration created without `IF NOT EXISTS` needs none.
+Adding a column with a TTL needs [approval](migrations.md#confirm-destructive-changes) with `--confirm`, because ClickHouse replaces expired values with the column's default, or its type's default if it has none. A table that the same migration created without `IF NOT EXISTS` needs none.
 
 ### View queries
 
