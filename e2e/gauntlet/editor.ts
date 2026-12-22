@@ -11,10 +11,11 @@ type Found = readonly { readonly message: string }[] | undefined;
 export const openEditor = Effect.fn("Gauntlet.editor")(function* (
   dir: string,
   path: string,
+  env: NodeJS.ProcessEnv = {},
 ) {
-  const { rpc, request, notify } = yield* rpcServer(
+  const { child, stderr, rpc, request, notify } = yield* rpcServer(
     [cli, "lsp"],
-    {},
+    env,
     process.execPath,
     dir,
   );
@@ -34,6 +35,8 @@ export const openEditor = Effect.fn("Gauntlet.editor")(function* (
   });
   yield* notify("initialized", {});
   return {
+    child,
+    stderr,
     edit: (text: string) =>
       ++version === 1
         ? notify("textDocument/didOpen", {
