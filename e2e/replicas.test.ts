@@ -62,6 +62,12 @@ const replica = (server: 0 | 1, name: string) =>
     `CREATE DATABASE ${name} ENGINE = Replicated('/clickbox/${name}', '1', '{replica}')`,
   );
 
+const ranges = {
+  version: 2,
+  strategy: "range",
+  range: { column: "id", type: "UInt64", from: 0, to: 2 },
+  batchSize: 1,
+};
 const project = Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem;
   const dir = yield* fs.makeTempDirectoryScoped({ prefix: "clickbox-" });
@@ -78,32 +84,35 @@ const project = Effect.gen(function* () {
     });
   yield* migration(
     "20261201000000_initial",
-    "CREATE TABLE events (id UInt64) ENGINE = MergeTree ORDER BY id;\nCREATE TABLE copies (id UInt64) ENGINE = MergeTree ORDER BY id;\n",
+    "CREATE TABLE events (id UInt64) ENGINE = MergeTree ORDER BY id;\nCREATE TABLE copies (id UInt64) ENGINE = MergeTree ORDER BY id;\nCREATE TABLE copies_ranges (id UInt64) ENGINE = MergeTree ORDER BY id;\nCREATE TABLE copies_idle_ranges (id UInt64) ENGINE = MergeTree ORDER BY id;\n",
   );
-  const job = join(dir, "backfills", "copy");
-  yield* fs.makeDirectory(job, { recursive: true });
-  for (const [file, content] of Object.entries({
-    "backfill.json": JSON.stringify({
-      source: "events",
-      destination: "copies",
-      from: 0,
-      to: 2,
-      batchSize: 1,
-    }),
-    "backfill.sql":
-      "INSERT INTO copies SELECT id FROM events WHERE id >= {from:UInt64} AND id < {to:UInt64}",
-    "verify.sql":
-      "SELECT count() <= 2 AS ok FROM copies WHERE id >= {from:UInt64} AND id < {to:UInt64}",
-  }))
-    yield* fs.writeFileString(join(job, file), content);
-  return { fs, dir, migrations, migration };
+  const job = (name: string, version: object) =>
+    Effect.gen(function* () {
+      const to = "version" in version ? "copies_" + name : "copies";
+      const path = join(dir, "backfills", name);
+      yield* fs.makeDirectory(path, { recursive: true });
+      const bounds = "WHERE id >= {from:UInt64} AND id < {to:UInt64}";
+      for (const [file, content] of Object.entries({
+        "backfill.json": JSON.stringify({
+          source: "events",
+          destination: to,
+          ...("version" in version
+            ? version
+            : { from: 0, to: 2, batchSize: 1 }),
+        }),
+        "backfill.sql": `INSERT INTO ${to} (id) SELECT id FROM events ${bounds}`,
+        "verify.sql": `SELECT count() <= 2 AS ok FROM ${to} ${bounds}`,
+      }))
+        yield* fs.writeFileString(join(path, file), content);
+    });
+  return { fs, dir, migrations, migration, job };
 });
 
 const split = /has 2 replicas.*Nothing was changed.*#replicated-databases/;
 
 it.effect("stops writing once a database has a second replica", () =>
   Effect.gen(function* () {
-    const { migrations, migration, dir, fs } = yield* project;
+    const { migrations, migration, job, dir, fs } = yield* project;
     const at = (server: 0 | 1, args: string[], failure?: RegExp) =>
       clickboxJson([...args, migrations], servers[server] + "/app", failure);
     const text = (server: 0 | 1, args: string[]) =>
@@ -115,6 +124,23 @@ it.effect("stops writing once a database has a second replica", () =>
     expect(first).toMatchObject({ exitCode: 0 });
     expect(first.stderr).toMatch(/app: .*has one replica/);
     yield* send(0, "INSERT INTO app.events VALUES (0), (1)");
+    // Two jobs of each version. One of them has started.
+    for (const [name, version] of [
+      ["copy", {}],
+      ["idle", {}],
+      ["ranges", ranges],
+      ["idle_ranges", ranges],
+    ] as const)
+      yield* job(name, version);
+    for (const name of ["copy", "ranges"])
+      yield* at(0, [
+        "backfill",
+        "run",
+        name,
+        "--ingestion-paused",
+        "--batches",
+        "1",
+      ]);
 
     yield* replica(1, "app");
     yield* send(0, "SYSTEM SYNC DATABASE REPLICA app");
@@ -124,7 +150,7 @@ it.effect("stops writing once a database has a second replica", () =>
 
     // What only reads still works on each replica, and says why they differ.
     for (const [server, applied] of [
-      [0, 2],
+      [0, 4],
       [1, 0],
     ] as const) {
       const status = yield* text(server, ["migrate", "status"]);
@@ -136,7 +162,9 @@ it.effect("stops writing once a database has a second replica", () =>
       ["schema", "diff"],
       ["migrate", "plan"],
       ["backfill", "status", "copy"],
+      // These have started, so a pause can still reach them.
       ["backfill", "pause", "copy"],
+      ["backfill", "pause", "ranges"],
     ]) {
       const result = yield* text(0, args);
       expect(result).toMatchObject({ exitCode: 0 });
@@ -151,6 +179,8 @@ it.effect("stops writing once a database has a second replica", () =>
     const batches = yield* count(0, "clickbox.backfills");
     for (const action of ["run", "resume", "reverify"])
       yield* at(0, ["backfill", action, "copy", "--ingestion-paused"], split);
+    for (const name of ["idle", "idle_ranges"])
+      yield* at(0, ["backfill", "pause", name], split);
     for (const action of ["push", "restore", "accept"])
       yield* at(0, ["schema", action, "--confirm", "any"], split);
     yield* migration(
@@ -204,7 +234,7 @@ it.effect("refuses a history that is split when the target is not", () =>
       yield* count(0, "system.tables WHERE database IN ('local', 'ops')"),
     ).toBe(0);
     yield* send(1, "DROP DATABASE ops SYNC");
-    expect((yield* at(["migrate", "apply"])).applied).toHaveLength(2);
+    expect((yield* at(["migrate", "apply"])).applied).toHaveLength(4);
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
@@ -230,6 +260,6 @@ it.effect("names the grant that it needs to count replicas", () =>
     yield* send(0, "GRANT SELECT ON system.clusters TO deployer");
     expect(
       (yield* clickboxJson(["migrate", "apply", migrations], url)).applied,
-    ).toHaveLength(2);
+    ).toHaveLength(4);
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );

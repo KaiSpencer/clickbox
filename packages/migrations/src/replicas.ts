@@ -26,8 +26,15 @@ const unchecked = <A, E, R>(advice: Effect.Effect<A, E, R>) =>
 
 const databases = Schema.decodeUnknownEffect(
   Schema.Array(
-    Schema.Struct({ name: Schema.String, target: Schema.Literals([0, 1]) }),
+    Schema.Struct({
+      name: Schema.String,
+      engine: Schema.String,
+      target: Schema.Literals([0, 1]),
+    }),
   ),
+);
+const exists = Schema.decodeUnknownEffect(
+  Schema.Tuple([Schema.Struct({ result: Schema.Literals([0, 1]) })]),
 );
 const engines = Schema.is(
   Schema.Tuple([
@@ -84,13 +91,23 @@ const inspect = Effect.fn("Replicas.inspect")(function* ({
   const journal = yield* JournalName;
   // Without a project ID, the journal is in the target database.
   const home = project ? journal.split(".")[0]! : "";
-  const found = yield* databases(
+  const listed = yield* databases(
     yield* db.rows(
-      "SELECT name, toUInt8(name=currentDatabase()) AS target FROM system.databases WHERE engine='Replicated' AND name IN (currentDatabase(),{home:String})",
+      "SELECT name, engine, toUInt8(name=currentDatabase()) AS target FROM system.databases WHERE name IN (currentDatabase(),{home:String})",
       { home },
     ),
   );
-  if (!found.length) return undefined;
+  const found = listed.filter((row) => row.engine === "Replicated");
+  // A row policy can hide a database without an error. The one for the default
+  // journal may also not exist yet.
+  const hidden = !listed.some((row) => row.target)
+    ? "the target database"
+    : home &&
+        !listed.some((row) => row.name === home) &&
+        (yield* exists(yield* db.rows("EXISTS DATABASE " + home)))[0].result
+      ? home
+      : undefined;
+  if (!found.length && !hidden) return undefined;
   const cloud = yield* isCloud;
   if (cloud) return undefined;
   const uncertain =
@@ -98,8 +115,15 @@ const inspect = Effect.fn("Replicas.inspect")(function* ({
       ? " Clickbox could not tell whether this is ClickHouse Cloud, where this is safe."
       : "";
   const results = [];
+  if (hidden)
+    results.push({
+      name: "system.databases",
+      split: true,
+      refuse: cloud === false,
+      message: `Clickbox cannot see the engine of ${hidden}, so it cannot tell whether rows and history would differ between replicas. Check the row policies on system.databases.${uncertain}`,
+    });
   for (const { name, target } of found) {
-    let split =
+    let reason =
       "The Replicated engine of this database does not copy the rows of plain tables to other replicas, and Clickbox does not support Replicated table engines yet.";
     if (!target) {
       // Someone may have created these tables with a Replicated engine.
@@ -114,15 +138,16 @@ const inspect = Effect.fn("Replicas.inspect")(function* ({
       );
       const plain = names.filter((table) => !replicated.has(table));
       if (!plain.length) continue;
-      split = `This database holds the Clickbox history in ${plain.join(" and ")}. Its Replicated engine does not copy those rows to other replicas.`;
+      reason = `This database holds the Clickbox history in ${plain.join(" and ")}. Its Replicated engine does not copy those rows to other replicas.`;
     }
     const replicas = yield* countReplicas(name);
     results.push({
       name,
+      split: replicas !== 1,
       // Without a count, one more grant is a smaller cost than split rows.
       refuse: cloud === false && replicas !== 1,
       message:
-        split +
+        reason +
         (replicas === 1
           ? " It has one replica, so nothing is split. Do not add another one."
           : replicas === undefined
@@ -132,7 +157,10 @@ const inspect = Effect.fn("Replicas.inspect")(function* ({
               uncertain),
     });
   }
-  return results.find((result) => result.refuse) ?? results[0];
+  // The most serious one. They all lead to the same guide.
+  return (
+    results.find((r) => r.refuse) ?? results.find((r) => r.split) ?? results[0]
+  );
 });
 
 const warn = (name: string, message: string) =>

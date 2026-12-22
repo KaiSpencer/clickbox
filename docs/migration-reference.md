@@ -302,7 +302,7 @@ A database with the `Replicated` engine copies table definitions to all of its r
 | Two or more, including replicas in other shards | Refuses the commands below before they change anything |
 | Unknown, because the account cannot read `system.clusters` or `system.database_replicas`, or the server cannot reach Keeper | Refuses in the same way. Grant `SELECT` on one of those tables. |
 
-It refuses `migrate apply` with pending migrations, the first `migrate adopt --apply`, `schema push`, `restore` and `accept` with `--confirm`, and `backfill run`, `resume` and `reverify`. Other commands still work and print a warning. That includes `migrate resolve`, `backfill pause` and `backfill resolve`, which help you settle work that already started. If Clickbox cannot tell whether the server is ClickHouse Cloud, it only warns.
+It refuses `migrate apply` with pending migrations, the first `migrate adopt --apply`, `schema push`, `restore` and `accept` with `--confirm`, and `backfill run`, `resume` and `reverify`. Other commands still work and print a warning. That includes `migrate resolve`, `backfill resolve` and `backfill pause` for a job that has started, which settle work on the replica that ran it. If the account cannot see a database in `system.databases`, Clickbox refuses too. If Clickbox cannot tell whether the server is ClickHouse Cloud, it only warns.
 
 The same rules apply if only the [journal](configuration.md#project-configuration) is in a `Replicated` database, because its rows are the migration history. Keep the journal in an `Atomic` database.
 
@@ -312,11 +312,11 @@ Each replica has its own history, so connect to the server that ran the work bef
 
 Earlier versions accepted these databases, so your rows and history may be split. First find out what each replica holds, then move everything to a database on one server.
 
-1. Pause writes, and stop views with a schedule with `SYSTEM STOP VIEWS` on each server. [Back up](https://clickhouse.com/docs/operations/backup) the database on every replica, because each can hold rows that the others lack.
+1. Pause writes. If the database has [views with a schedule](#views-with-a-schedule), run `SYSTEM STOP VIEW old_db.name` for each of them on every server. [Back up](https://clickhouse.com/docs/operations/backup) the database on every replica, because each can hold rows that the others lack.
 2. Connect to each replica directly, not through a load balancer. Run `migrate status` and count the rows of each table.
-3. Create a database with `ENGINE = Atomic` on one server, and point `CLICKBOX_URL` at it. If your journal is in a `Replicated` database too, set `journal` to a table in an `Atomic` database. Run `migrate apply`. The new database has no history, so this creates every table again. If a migration waits for a backfill, run that backfill while the tables are still empty, then apply again.
+3. Create a database with `ENGINE = Atomic` on one server, and point `CLICKBOX_URL` at it. If your journal is in a `Replicated` database too, set `journal` to a table in an `Atomic` database. Run `migrate apply`. The new database has no history, so this creates every table again. If a migration waits for a backfill, run that backfill while the tables are still empty, then apply again. Then run `SYSTEM STOP VIEW` for each view with a schedule in the new database, so that it adds nothing while you copy.
 4. Copy the tables one at a time. Start with those that no materialized view writes to, and copy a view's `TO` table after the tables that the view reads. For each one, run `TRUNCATE TABLE` in the new database, then copy the rows from every replica, for example with `INSERT INTO new_db.events SELECT * FROM remote('replica2', old_db.events, 'user', 'password')`. Truncating first removes rows that your migrations inserted, and rows that views produced from the rows you copied. The old `TO` table can hold results of earlier views and backfills, which cannot be computed again. If the same rows were written to several replicas, copy them once.
-5. Compare the rows of every table with the replicas, including the tables that views write to. Then move your application.
+5. Compare the rows of every table with the replicas, including the tables that views write to. Then run `SYSTEM START VIEW` for each view that you stopped in the new database, and move your application. If you stay with the old database, start its views again instead.
 
 Keep the old database and the backups until you have checked the new one. Clickbox never removes them.
 

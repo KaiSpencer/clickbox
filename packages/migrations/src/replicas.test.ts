@@ -1,13 +1,15 @@
 import { Database, DatabaseError } from "@clickbox/core";
 import { expect, it } from "@effect/vitest";
-import { Console, Effect, Layer } from "effect";
+import { Console, Effect, Fiber, Layer } from "effect";
+import { TestClock } from "effect/testing";
 import { JournalName } from "./journal.ts";
 import { adviseReplicas, checkReplicas } from "./replicas.ts";
 
 const denied = Symbol();
 type Answer = readonly object[] | typeof denied;
-const target = { name: "app", target: 1 };
-const journal = { name: "ops", target: 0 };
+const target = { name: "app", engine: "Replicated", target: 1 };
+const journal = { name: "ops", engine: "Replicated", target: 0 };
+const local = { ...target, engine: "Atomic" };
 const selfHosted = { shared: 0, local: 1, version: "26.8.1.1" };
 const server = {
   databases: [target] as Answer,
@@ -15,6 +17,7 @@ const server = {
   clusters: [{ n: 2 }] as Answer,
   replicas: [{ n: 2 }] as Answer,
   journal: [] as Answer,
+  exists: [{ result: 0 }] as Answer,
 };
 type Answers = Partial<typeof server> & {
   // Replicas by database, instead of the same number for each.
@@ -29,15 +32,17 @@ const connect = (answers: Answers) => {
       rows: (sql: string, bindings?: Record<string, string>) => {
         const by = answers.by?.[bindings?.name ?? ""];
         if (by) return Effect.succeed([{ n: by }]);
-        const answer = sql.includes("system.databases")
-          ? all.databases
-          : sql.includes("system.table_engines")
-            ? all.engines
-            : sql.includes("system.clusters")
-              ? all.clusters
-              : sql.includes("system.database_replicas")
-                ? all.replicas
-                : all.journal;
+        const answer = sql.startsWith("EXISTS")
+          ? all.exists
+          : sql.includes("system.databases")
+            ? all.databases
+            : sql.includes("system.table_engines")
+              ? all.engines
+              : sql.includes("system.clusters")
+                ? all.clusters
+                : sql.includes("system.database_replicas")
+                  ? all.replicas
+                  : all.journal;
         return answer === denied
           ? Effect.fail(
               new DatabaseError({
@@ -79,7 +84,22 @@ const outcome = (
   });
 
 it.effect.each<readonly [string, RegExp, Answers]>([
-  ["a database that is not replicated", /^silent/, { databases: [] }],
+  ["a database that is not replicated", /^silent/, { databases: [local] }],
+  [
+    "a hidden target",
+    /^refused .*cannot see the engine of the target database/,
+    { databases: [] },
+  ],
+  [
+    "a hidden target on Cloud",
+    /^silent/,
+    { databases: [], engines: [{ ...selfHosted, shared: 8 }] },
+  ],
+  [
+    "a hidden journal database",
+    /^refused .*cannot see the engine of ops/,
+    { databases: [local], exists: [{ result: 1 }] },
+  ],
   ["two replicas", /^refused .*2 replicas/, {}],
   [
     "one replica",
@@ -118,17 +138,17 @@ it.effect.each<readonly [string, RegExp, Answers]>([
   [
     "only the journal replicated",
     /^refused ops: .*ops\.migrations/,
-    { databases: [journal] },
+    { databases: [local, journal] },
   ],
   [
     "only the journal, with a Replicated table",
     /^silent/,
-    { databases: [journal], journal: [{ name: "ops.migrations" }] },
+    { databases: [local, journal], journal: [{ name: "ops.migrations" }] },
   ],
   [
     "only the journal, with one replica",
     /^warned .*ops: .*one replica/,
-    { databases: [journal], clusters: [{ n: 1 }], replicas: [{ n: 1 }] },
+    { databases: [local, journal], clusters: [{ n: 1 }], replicas: [{ n: 1 }] },
   ],
 ])("%s", ([, expected, answers]) =>
   Effect.gen(function* () {
@@ -156,10 +176,22 @@ it.effect("a journal with more replicas than the target is refused", () =>
   }),
 );
 
+it.effect("a known split is reported before a single replica", () =>
+  Effect.gen(function* () {
+    expect(
+      yield* outcome({
+        databases: [target, journal],
+        engines: denied,
+        by: { app: 1, ops: 2 },
+      }),
+    ).toMatch(/^warned .*ops: .*2 replicas/);
+  }),
+);
+
 it.effect("a Replicated migration journal does not cover the backfills", () =>
   Effect.gen(function* () {
     const answers = {
-      databases: [journal],
+      databases: [local, journal],
       journal: [{ name: "ops.migrations" }],
     };
     expect(yield* outcome(answers, checkReplicas, true)).toMatch(
@@ -186,5 +218,29 @@ it.effect("a command that only reads says when the check failed", () =>
     expect(yield* outcome({ databases: denied }, adviseReplicas)).toMatch(
       /^warned .*Could not check whether the database is replicated/,
     );
+  }),
+);
+
+it.effect("a command that only reads does not wait for a slow check", () =>
+  Effect.gen(function* () {
+    const lines: string[] = [];
+    const console = yield* Console.Console;
+    const stalled = () => Effect.never;
+    const fiber = yield* Effect.forkChild(
+      adviseReplicas({ project: true }).pipe(
+        Effect.provideService(Database, {
+          rows: stalled,
+          command: stalled,
+          append: stalled,
+        }),
+        Effect.provideService(Console.Console, {
+          ...console,
+          error: (line: string) => void lines.push(line),
+        }),
+      ),
+    );
+    yield* TestClock.adjust("3 seconds");
+    yield* Fiber.join(fiber);
+    expect(lines.join()).toMatch(/Could not check/);
   }),
 );
