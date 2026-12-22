@@ -68,24 +68,32 @@ type Live = {
   replaced: Map<string, string>;
   rewrites: ReadonlySet<string>;
   absent: ReadonlySet<string>;
+  // Attempts in the journal at plan time, and those of this process.
+  attempts: Set<string>;
 };
 
 // Two processes can plan the same swap, and the second one would undo the first.
 // Each writes that it started and only then reads the journal, so whoever wrote
-// later always sees the other. It stops, and it has sent nothing. An attempt
-// that has already succeeded counts too, because this process can have planned
-// before it. If both see each other, both stop.
+// later always sees the other. It stops, and it has sent nothing. If both see
+// each other, both stop. Any attempt that this process neither planned from nor
+// made counts, also one that has finished, and one for another statement: a
+// migration can have another name elsewhere.
 const soleAttempt = Effect.fn("Migrator.soleAttempt")(function* (
   path: string,
   attempt: string,
   digest: string,
+  known: ReadonlySet<string>,
 ) {
   const journal = yield* MigrationJournal;
   const history = yield* Effect.result(journal.read);
-  if (
+  const current =
     history._tag === "Success" &&
+    // An answer without this attempt is too old to show the others.
+    history.success.some((e) => e.attempt === attempt);
+  if (
+    current &&
     !withoutRejections(history.success).some(
-      (e) => e.path === path && e.attempt !== attempt && e.phase !== "identity",
+      (e) => !known.has(e.attempt) && e.phase !== "identity",
     )
   )
     return;
@@ -95,8 +103,8 @@ const soleAttempt = Effect.fn("Migrator.soleAttempt")(function* (
   return yield* new InvalidMigration({
     path,
     reason:
-      (history._tag === "Success"
-        ? "Another migrate apply has started this swap. "
+      (current
+        ? "Another migrate apply has run statements since this one started. "
         : "Cannot read the journal to check for another migrate apply. ") +
       "This one did not send the statement, because a second swap undoes the first. " +
       (recorded
@@ -190,13 +198,15 @@ const execute = Effect.fn("Migrator.execute")(function* (
         duration_ms: String(Math.round(performance.now() - start)),
       });
     });
+  live?.attempts.add(attempt);
   yield* startAttempt(journal, {
     path: step.path,
     digest: step.digest,
     attempt,
   });
-  if (step.kind === "exchangeTables")
-    yield* soleAttempt(step.path, attempt, step.digest);
+  // Without a live target, no other process can take part.
+  if (step.kind === "exchangeTables" && live)
+    yield* soleAttempt(step.path, attempt, step.digest, live.attempts);
   // A durable started event blocks replay after interruption on the server.
   const result = yield* Effect.result(
     nothing
@@ -419,6 +429,7 @@ const applyLive = Effect.fn("Migrator.applyLive")(function* (
     replaced: replacedBy(steps.slice(0, steps.length - pending.length)),
     rewrites: reviewed.rewrites,
     absent: reviewed.absent,
+    attempts: new Set(history.map((e) => e.attempt)),
   };
   if (token !== confirm)
     return yield* new InvalidMigration({

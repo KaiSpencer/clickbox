@@ -688,6 +688,22 @@ it.live("follows tables that a migration swaps", () =>
         { [third + "migration.sql"]: recreate },
         missing,
       ],
+      // The view follows the name, so it never passed on the rows either.
+      [
+        { [first]: [events, rebuilt, totals, daily].join("\n") },
+        { [third + "migration.sql"]: swap + "DROP VIEW daily;\n" + daily },
+        missing,
+      ],
+      [
+        { [first]: [events, totals, daily].join("\n") },
+        {
+          [second]: rebuilt,
+          ...copy,
+          ...wait("copy"),
+          [third + "migration.sql"]: swap + "DROP VIEW daily;\n" + daily,
+        },
+        [],
+      ],
       // A new destination has the older rows only if a job copied them.
       [
         { [first]: [events, totals, daily].join("\n") },

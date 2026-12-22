@@ -213,7 +213,14 @@ serverTests("EXCHANGE TABLES", (it) => {
   );
 
   // Hold one process at a point while another one runs from start to end.
-  it.effect.each([
+  it.effect.each<
+    readonly [
+      string,
+      (sql: string, started: boolean) => boolean,
+      boolean,
+      boolean?,
+    ]
+  >([
     [
       "before it records its start",
       (sql: string) => /"phase":"started"/.test(sql),
@@ -224,7 +231,13 @@ serverTests("EXCHANGE TABLES", (it) => {
       (sql: string, started: boolean) => started && sql.startsWith("EXISTS"),
       true,
     ],
-  ] as const)("does not swap twice if one stops %s", ([, at, continues]) =>
+    [
+      "before it records its start, with another name for the migration",
+      (sql: string) => /"phase":"started"/.test(sql),
+      false,
+      true,
+    ],
+  ])("does not swap twice if one stops %s", ([, at, continues, renamed]) =>
     Effect.gen(function* () {
       const p = yield* project();
       const path = (yield* p.addMigration("swap", swap)) + "/migration.sql";
@@ -253,7 +266,29 @@ serverTests("EXCHANGE TABLES", (it) => {
       });
       const { confirmation } = yield* p.exec(["migrate", "plan"]);
       const apply = ["migrate", "apply", "--confirm", confirmation];
-      const run = start(p, slow.url, apply);
+      let first = { ...p, apply };
+      if (renamed) {
+        const migrations = p.migrations + "_renamed";
+        const name = path.split("/")[0]!;
+        yield* p.fs.copy(p.migrations, migrations);
+        yield* p.fs.rename(
+          join(migrations, name),
+          join(migrations, name + "2"),
+        );
+        const plan = yield* clickboxJson(
+          ["migrate", "plan", migrations],
+          p.url,
+          undefined,
+          p.cwd,
+        );
+        const token = (plan as { confirmation: string }).confirmation;
+        first = {
+          ...p,
+          migrations,
+          apply: ["migrate", "apply", "--confirm", token],
+        };
+      }
+      const run = start(first, slow.url, first.apply);
       yield* Effect.promise(() => waiting);
       // The second process sees the first one only if that has started.
       const fast = yield* proxy(p.url);
@@ -261,14 +296,41 @@ serverTests("EXCHANGE TABLES", (it) => {
       release();
       const output = yield* Effect.promise(() => run);
       if (!continues)
-        expect(output).toContain("Another migrate apply has started this swap");
+        expect(output).toContain("Another migrate apply has run statements");
       expect([...slow.sent(EXCHANGE), ...fast.sent(EXCHANGE)]).toHaveLength(1);
       expect(yield* p.ids("events")).toEqual([2]);
       expect([...(yield* p.phases(path))].sort()).toEqual(
-        continues
+        continues || renamed
           ? ["started", "succeeded"]
           : ["failed", "started", "started", "succeeded"],
       );
+      yield* p.clean;
+    }),
+  );
+
+  it.effect("does not swap after an old answer from the journal", () =>
+    Effect.gen(function* () {
+      const p = yield* project();
+      const path = (yield* p.addMigration("swap", swap)) + "/migration.sql";
+      let started = false;
+      const stale = yield* proxy(p.url, {
+        rules: [
+          {
+            match: ({ sql }) => {
+              started ||= /"phase":"started"/.test(sql);
+              return started && sql.startsWith("SELECT COLUMNS(");
+            },
+            // No rows.
+            fault: { status: 200, body: "" },
+            once: true,
+          },
+        ],
+      });
+      yield* p.apply(stale.url, /Cannot read the journal to check for another/);
+      expect(stale.requests.filter((r) => r.fault)).toHaveLength(1);
+      expect(stale.sent(EXCHANGE)).toEqual([]);
+      expect(yield* p.phases(path)).toEqual(["failed", "started"]);
+      yield* p.apply(p.url);
       yield* p.clean;
     }),
   );
@@ -664,6 +726,7 @@ serverTests("EXCHANGE TABLES", (it) => {
       yield* p.addMigration("swap", swap);
       // With currentDatabase(), computed names would also stop parallel tests.
       const uses = /\.x uses events/;
+      const listed = /\.x uses events\. Clickbox/;
       const unclear = /Cannot tell whether .*\.x \(\w+\) uses events/;
       const source = (options: string) =>
         `DICTIONARY x (id UInt64) PRIMARY KEY id SOURCE(CLICKHOUSE(${options})) LAYOUT(FLAT()) LIFETIME(0)`;
@@ -685,6 +748,36 @@ serverTests("EXCHANGE TABLES", (it) => {
         ],
         [
           `VIEW x AS SELECT 1 AS id WHERE hasColumnInTable('${db}', 'events', 'n')`,
+          uses,
+        ],
+        // The server lists these itself.
+        [
+          `TABLE x (id UInt32, CONSTRAINT k CHECK id IN ${db}.events) ENGINE=MergeTree ORDER BY id`,
+          listed,
+        ],
+        [
+          `TABLE x (id UInt32, d Date) ENGINE=MergeTree ORDER BY id TTL d + INTERVAL 1 DAY DELETE WHERE id NOT IN (SELECT id FROM ${db}.events)`,
+          listed,
+        ],
+        // Only their definition tells.
+        [
+          `TABLE x (id UInt32, CONSTRAINT k CHECK id IN (SELECT id FROM ${db}.events)) ENGINE=MergeTree ORDER BY id`,
+          uses,
+        ],
+        [
+          `TABLE x (id UInt32, CONSTRAINT k CHECK id IN (SELECT id FROM ${db}.events)) ENGINE=Memory`,
+          uses,
+        ],
+        [
+          `TABLE x (id UInt32, PROJECTION p (SELECT id WHERE id IN (SELECT id FROM ${db}.events) ORDER BY id)) ENGINE=MergeTree ORDER BY id`,
+          uses,
+        ],
+        [
+          `TABLE x (id UInt32, y UInt8 DEFAULT id IN ${db}.events) ENGINE=MergeTree ORDER BY id`,
+          uses,
+        ],
+        [
+          `TABLE x (id UInt32, y UInt8 DEFAULT hasColumnInTable('${db}', 'events', 'id')) ENGINE=MergeTree ORDER BY id`,
           uses,
         ],
         [`TABLE x (id UInt32) ENGINE=Merge('${db}', '^ev')`, uses],
@@ -759,6 +852,7 @@ serverTests("EXCHANGE TABLES", (it) => {
       for (const sql of [
         "VIEW x AS SELECT id FROM source",
         "TABLE x (events UInt32) ENGINE=Memory",
+        `TABLE x (events UInt32, d Date DEFAULT events, CONSTRAINT k CHECK events IN (SELECT id FROM ${db}.source)) ENGINE=MergeTree ORDER BY events TTL d + INTERVAL 1 DAY DELETE WHERE events IN (1, 2)`,
         "TABLE x AS numbers(3)",
         source(`TABLE 'source' DB '${db}'`),
         "DICTIONARY x (id UInt64) PRIMARY KEY id SOURCE(HTTP(URL 'http://127.0.0.1/events' FORMAT 'TSV')) LAYOUT(FLAT()) LIFETIME(0)",
@@ -819,6 +913,54 @@ serverTests("EXCHANGE TABLES", (it) => {
         ["migrate", "plan"],
         /Backfill copy has started and is not verified, and it uses events/,
       );
+    }),
+  );
+
+  it.effect("finds a half filled table behind a job that has not started", () =>
+    Effect.gen(function* () {
+      const p = yield* project(
+        "CREATE TABLE events_new (id UInt32) ENGINE=MergeTree ORDER BY id;\nCREATE TABLE spare (id UInt32) ENGINE=MergeTree ORDER BY id",
+      );
+      yield* p.command("TRUNCATE TABLE events_new");
+      yield* backfill(p);
+      yield* p.fs.makeDirectory(join(p.dir, "backfills/other"));
+      for (const file of ["backfill.json", "backfill.sql", "verify.sql"])
+        yield* p.file(
+          "backfills/other/" + file,
+          (yield* p.fs.readFileString(
+            join(p.dir, "backfills/copy", file),
+          )).replaceAll("events_new", "spare"),
+        );
+      let inserts = 0;
+      const faulty = yield* proxy(p.url, {
+        rules: [
+          {
+            match: ({ sql }) =>
+              sql.startsWith("INSERT INTO events_new") && ++inserts === 2,
+            fault: memory,
+          },
+        ],
+      });
+      yield* p.at(faulty.url)(
+        ["backfill", "run", "copy", "--ingestion-paused"],
+        /./,
+      );
+      expect(inserts).toBe(2);
+      const path = yield* p.addMigration("swap", swap);
+      for (const job of ["other", "copy"]) {
+        const dir = yield* p.addMigration(
+          "after_" + job,
+          `CREATE TABLE after_${job} (id UInt32) ENGINE=MergeTree ORDER BY id`,
+        );
+        yield* p.file(
+          `migrations/${dir}/requires.json`,
+          JSON.stringify({ backfill: job }),
+        );
+      }
+      const reason = new RegExp(path + ".*replaces a table of backfill copy");
+      yield* p.exec(["migrate", "plan"], reason);
+      yield* p.exec(["migrate", "apply"], /./);
+      expect(yield* p.ids("events")).toEqual([1]);
     }),
   );
 

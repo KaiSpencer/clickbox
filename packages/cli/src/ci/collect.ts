@@ -420,6 +420,9 @@ function withRows(
   // Views that a pending statement dropped. Writers wait while migrations
   // deploy, so a replacement misses nothing unless a migration adds rows.
   let dropped: ViewEdges[] = [];
+  // A view whose table a pending statement swapped, with the names that the
+  // tables have now whose rows it passed on.
+  const passed = new Map<string, ViewEdges>();
   // Jobs that ran, while both of their tables still hold the same rows.
   let copies: Job[] = [];
   // Views pass inserted rows on, also to other views.
@@ -465,9 +468,10 @@ function withRows(
         if (view.refresh && pending.has(step)) fill(view.destination, arrived);
       }
       if (step.kind === "dropView") {
-        const edge = active.get(step.target);
+        const edge = passed.get(step.target) ?? active.get(step.target);
         if (edge && !edge.refresh && pending.has(step)) dropped.push(edge);
         active.delete(step.target);
+        passed.delete(step.target);
         // A table can get its name.
         if (pending.has(step)) filled.delete(step.target);
       }
@@ -488,7 +492,8 @@ function withRows(
           source: now(edge.source),
           destination: now(edge.destination),
         });
-        for (const [name, edge] of active) active.set(name, follow(edge));
+        for (const edges of [active, passed])
+          for (const [name, edge] of edges) edges.set(name, follow(edge));
         dropped = dropped.map(follow);
         if (pending.has(step) && filled.delete(step.target))
           filled.add(step.to);
@@ -499,9 +504,9 @@ function withRows(
           table === target ? to : table === to ? target : table;
         const isCopy = (from: string, into: string) =>
           copies.some((j) => j.source === from && j.destination === into);
-        // Views follow the names. The table that gets the name of a dropped
-        // view has other rows, unless a job copied them there.
-        dropped = dropped.map((edge) => {
+        // Views follow the names. The table that gets the name has other rows,
+        // unless a job copied them there.
+        const move = (edge: ViewEdges) => {
           const { source, destination } = edge;
           const [from, into] = [other(source), other(destination)];
           return {
@@ -512,7 +517,11 @@ function withRows(
                 ? destination
                 : into,
           };
-        });
+        };
+        dropped = dropped.map(move);
+        if (pending.has(step))
+          for (const [name, edge] of active)
+            passed.set(name, move(passed.get(name) ?? edge));
         if (pending.has(step) && filled.has(target) !== filled.has(to))
           for (const table of [target, to])
             if (!filled.delete(table)) filled.add(table);

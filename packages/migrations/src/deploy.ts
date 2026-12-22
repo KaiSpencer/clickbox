@@ -529,11 +529,15 @@ const liveCycles = Effect.fn("Migration.liveCycles")(function* (
   }
 });
 
-// Engines that keep their own rows or read another system. Clickbox inspects
-// every other object, and one that it cannot read stops the swap. A table made
+// Engines that keep their own rows or read another system. Only an expression
+// in their definition can use a table, as in a TTL or a constraint. A table made
 // from a table function has no engine clause, whatever engine it reports.
-const separateEngine =
-  "^(\\\\w*MergeTree|Memory|Log|TinyLog|StripeLog|Null|Set|Join|EmbeddedRocksDB|KeeperMap|GenerateRandom|Kafka|RabbitMQ|NATS|FileLog|File|URL|S3|S3Queue|GCS|OSS|COSN|HDFS|AzureBlobStorage|AzureQueue|Iceberg\\\\w*|DeltaLake\\\\w*|Hudi|PostgreSQL|MySQL|MongoDB|Redis|SQLite)$";
+const separate = String.raw`^(\w*MergeTree|Memory|Log|TinyLog|StripeLog|Null|Set|Join|EmbeddedRocksDB|KeeperMap|GenerateRandom|Kafka|RabbitMQ|NATS|FileLog|File|URL|S3|S3Queue|GCS|OSS|COSN|HDFS|AzureBlobStorage|AzureQueue|Iceberg\w*|DeltaLake\w*|Hudi|PostgreSQL|MySQL|MongoDB|Redis|SQLite)$`;
+const separateEngine = new RegExp(separate);
+// What such an expression contains, to skip the definitions without one.
+const expressions = String.raw`(?i)in(ignoreset)?\b|select|hasColumnInTable`;
+const sqlPattern = (value: string) =>
+  "'" + value.replaceAll("\\", "\\\\") + "'";
 const alias = Schema.is(
   Schema.Struct({
     storage: Schema.Struct({
@@ -568,8 +572,13 @@ const usesTable = Effect.fnUntraced(function* (
   table: string,
 ) {
   const parsed = yield* Effect.option(parseSql(row.sql));
-  if (parsed._tag === "None") return "unclear";
+  if (parsed._tag === "None")
+    return separateEngine.test(row.engine) && !mentions(row.sql, table)
+      ? false
+      : "unclear";
   const ast = parsed.value;
+  // Also a constraint, TTL, projection or default of a table.
+  if (reads(ast, row.db, row.local, table)) return true;
   if (functionTable(ast))
     return reads(
       { type: "TableExpression", table_function: ast.as_table_function },
@@ -609,18 +618,18 @@ const usesTable = Effect.fnUntraced(function* (
       ? "unclear"
       : qualified(source, db) === row.local + "." + table;
   }
-  if (["View", "Buffer", "Distributed", "Merge"].includes(row.engine))
-    return reads(ast, row.db, row.local, table);
+  if (
+    ["View", "Buffer", "Distributed", "Merge"].includes(row.engine) ||
+    separateEngine.test(row.engine)
+  )
+    return false;
   if (row.engine !== "MaterializedView" || !destinationView(ast))
     return "unclear";
-  return (
-    reads(ast, row.db, row.local, table) ||
-    (ast.targets?.targets ?? []).some(
-      (to) =>
-        to.kind === "To" &&
-        to.table_name === table &&
-        (to.table_database || row.db) === row.local,
-    )
+  return (ast.targets?.targets ?? []).some(
+    (to) =>
+      to.kind === "To" &&
+      to.table_name === table &&
+      (to.table_database || row.db) === row.local,
   );
 });
 // Everything that uses a table follows its name, so a swap gives it another
@@ -648,11 +657,39 @@ const checkSwaps = Effect.fn("Migration.checkSwaps")(function* (
   const objects = yield* readable(
     Effect.flatMap(
       db.rows(
-        `SELECT database AS db,currentDatabase() AS local,name,engine,create_table_query AS sql FROM system.tables WHERE NOT is_temporary AND database NOT IN ('system','INFORMATION_SCHEMA','information_schema') AND NOT (engine_full != '' AND match(engine, '${separateEngine}')) ORDER BY db,name`,
+        `SELECT database AS db,currentDatabase() AS local,name,engine,create_table_query AS sql FROM system.tables WHERE NOT is_temporary AND database NOT IN ('system','INFORMATION_SCHEMA','information_schema') AND NOT (engine_full != '' AND match(engine, ${sqlPattern(separate)}) AND create_table_query != '' AND NOT match(create_table_query, ${sqlPattern(expressions)})) ORDER BY db,name`,
       ),
       viewRows,
     ),
   );
+  // The server lists some of them itself. An alias called name would hide the
+  // column that the filter needs.
+  const dependents = yield* Schema.decodeUnknownEffect(
+    Schema.Array(
+      Schema.Struct({
+        table: Schema.String,
+        db: Schema.String,
+        dependent: Schema.String,
+        local: Schema.String,
+      }),
+    ),
+  )(
+    yield* db.rows(
+      `SELECT name AS table, arrayJoin(arrayDistinct(arrayConcat(arrayZip(dependencies_database,dependencies_table),arrayZip(loading_dependent_database,loading_dependent_table)))) AS dep, dep.1 AS db, dep.2 AS dependent, currentDatabase() AS local FROM system.tables WHERE database=currentDatabase() AND ${nameFilter(swapped.keys())}`,
+    ),
+  );
+  for (const { table, db, dependent, local } of dependents)
+    if (db !== local || !own.has(dependent))
+      return yield* refuse(
+        swapped.get(table) ?? table,
+        `${db}.${dependent} uses ${table}`,
+        objects.some(
+          (o) =>
+            o.db === db &&
+            o.name === dependent &&
+            o.engine === "MaterializedView",
+        ),
+      );
   for (const row of objects) {
     if (row.db === row.local && own.has(row.name)) continue;
     const name = row.db + "." + row.name;
@@ -668,28 +705,6 @@ const checkSwaps = Effect.fn("Migration.checkSwaps")(function* (
         );
     }
   }
-  // Whatever else the server knows about.
-  const dependents = yield* Schema.decodeUnknownEffect(
-    Schema.Array(
-      Schema.Struct({
-        table: Schema.String,
-        db: Schema.String,
-        name: Schema.String,
-        local: Schema.String,
-      }),
-    ),
-  )(
-    yield* db.rows(
-      `SELECT name AS table, arrayJoin(arrayDistinct(arrayConcat(arrayZip(dependencies_database,dependencies_table),arrayZip(loading_dependent_database,loading_dependent_table)))) AS dep, dep.1 AS db, dep.2 AS name, currentDatabase() AS local FROM system.tables WHERE database=currentDatabase() AND ${nameFilter(swapped.keys())}`,
-    ),
-  );
-  for (const { table, db, name, local } of dependents)
-    if (db !== local || !own.has(name))
-      return yield* refuse(
-        swapped.get(table) ?? table,
-        `${db}.${name} uses ${table}`,
-        false,
-      );
 });
 
 export const liveDependencies = Effect.fn("Migration.dependencies")(function* (

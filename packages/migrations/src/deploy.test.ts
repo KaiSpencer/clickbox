@@ -484,6 +484,44 @@ it.live.each<
   }),
 );
 
+// One table of another database that stores its own rows.
+it.live.each<readonly [string, string, string | undefined]>([
+  ["names the table", "CREATE TABLE NEW SYNTAX app.t", "Cannot tell whether"],
+  ["does not", "CREATE TABLE NEW SYNTAX app.tt IN", undefined],
+  ["cannot be seen", "", "other.o: Cannot read"],
+])("a swap and an unreadable definition that %s", ([, sql, reason]) =>
+  Effect.gen(function* () {
+    const checked = liveDependencies(
+      [
+        {
+          kind: "exchangeTables",
+          target: "t",
+          to: "u",
+          path: "m",
+          digest: "",
+          sql: "EXCHANGE TABLES t AND u",
+        } as never,
+      ],
+      [],
+    ).pipe(
+      Effect.provide(
+        Layer.succeed(Database)({
+          rows: (query: string) =>
+            Effect.succeed(
+              query.includes("is_temporary")
+                ? [{ ...reader("View", sql), engine: "MergeTree" }]
+                : [],
+            ),
+          command: () => Effect.die("Unexpected write"),
+          append: () => Effect.die("Unexpected write"),
+        }),
+      ),
+    );
+    if (!reason) return yield* checked;
+    expect(String(yield* Effect.flip(checked))).toContain(reason);
+  }),
+);
+
 const definitionsOf = (views: Readonly<Record<string, string>>) =>
   Layer.succeed(Database)({
     rows: () =>

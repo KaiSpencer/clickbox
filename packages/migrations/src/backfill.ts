@@ -573,21 +573,22 @@ export const gate = Effect.fn("Backfill.gate")(function* (
       job.spec,
       replacedBy(steps.slice(0, steps.indexOf(step))),
     );
-    if (blocker) continue;
     if (swappedBefore(steps, step, job.spec)) continue;
     const records = eventsFor(events, job.name);
-    if (!records.length) {
-      blocker = { path: step.path, job: job.name };
-      continue;
-    }
     const before = pending.slice(0, pending.indexOf(step));
-    // Fail before the swap, because the job can never continue after it.
+    // Fail before the swap, because the job can never continue after it. An
+    // earlier blocker does not stop the swap, so check this for every job.
     const swap = before.find((s) => swaps(s, job.spec));
-    if (swap)
+    if (swap && records.length)
       return yield* fault(
         swap.path,
         `EXCHANGE TABLES replaces a table of backfill ${job.name}, which has already started, and ${step.path} waits for that job. Give ${step.path} a new job that runs after the swap.`,
       );
+    if (blocker) continue;
+    if (!records.length) {
+      blocker = { path: step.path, job: job.name };
+      continue;
+    }
     const projected = before.some(
       (s) =>
         s.kind !== "insert" &&
