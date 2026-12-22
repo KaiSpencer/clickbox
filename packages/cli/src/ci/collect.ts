@@ -145,6 +145,30 @@ const backfillJobs = Effect.fn("CI.jobs")(function* (
   return jobs;
 });
 
+type Job = Effect.Success<ReturnType<typeof backfillJobs>>[number];
+
+// Whether a job fills the tables that a view uses, and not older ones with the
+// same names.
+function covers(
+  job: Job,
+  view: { source: string; destination: string },
+  // Steps from when the job can have finished until the view exists.
+  since: MigrationSteps,
+) {
+  const tables = [job.source, job.destination];
+  return (
+    job.source === view.source &&
+    job.destination === view.destination &&
+    !since.some(
+      (s) =>
+        ((s.kind === "create" || s.kind === "dropTable") &&
+          tables.includes(s.target)) ||
+        (s.kind === "renameTable" &&
+          (tables.includes(s.target) || tables.includes(s.to))),
+    )
+  );
+}
+
 const summarize = ([first, ...rest]: readonly (readonly [string, string])[]) =>
   first!.join(": ") + (rest.length ? " and " + rest.length + " more" : "");
 
@@ -155,6 +179,8 @@ function withRows(
   steps: MigrationSteps,
   pending: ReadonlySet<MigrationSteps[number]>,
   views: ReadonlyMap<string, ViewEdges>,
+  // Jobs that must finish before a step runs.
+  finished: ReadonlyMap<MigrationSteps[number], Job>,
 ) {
   const filled = new Set(tables);
   const active = new Map<string, ViewEdges>();
@@ -168,6 +194,8 @@ function withRows(
   };
   return new Map(
     steps.map((step) => {
+      const job = finished.get(step);
+      if (job && filled.has(job.source)) fill(job.destination);
       const before = new Set(filled);
       const view = views.get(step.path);
       if (view) {
@@ -520,8 +548,30 @@ export const collect = Effect.fn("CI.collect")(function* (
             steps,
             new Set(pending),
             views,
+            new Map(
+              [...gates].flatMap(([migration, name]) => {
+                const job = jobs.find((j) => j.name === name);
+                const step = pending.find((s) =>
+                  s.path.startsWith(migration + "/"),
+                );
+                return job && step ? [[step, job] as const] : [];
+              }),
+            ),
           )
         : undefined;
+    // A job has finished before the migration that waits for it, and one from
+    // the base branch can have finished before any new migration.
+    const finishes = (name: string) => {
+      const gate = steps.findIndex((s) => s.requires === name);
+      if (gate >= 0) return gate;
+      const file = resolve(
+        before!.migrations,
+        "../backfills",
+        name,
+        "backfill.sql",
+      );
+      return existsSync(file) ? steps.indexOf(pending[0]!) : steps.length;
+    };
     for (const step of views ? pending : []) {
       const change = classify(step, views);
       const { warnings, backfill } = review(step, views!);
@@ -546,8 +596,12 @@ export const collect = Effect.fn("CI.collect")(function* (
       // A table that this branch creates has no older rows.
       if (backfill && (filled?.get(step.path)?.has(backfill.source) ?? true)) {
         const { source, destination } = backfill;
-        const job = jobs.find(
-          (j) => j.source === source && j.destination === destination,
+        const job = jobs.find((j) =>
+          covers(
+            j,
+            backfill,
+            steps.slice(finishes(j.name), steps.indexOf(step)),
+          ),
         );
         const effect =
           "only processes new rows. Rows already in " +

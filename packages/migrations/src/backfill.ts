@@ -36,7 +36,7 @@ import {
 } from "./backfill/planner.ts";
 import { reduceBatches } from "./backfill/progress.ts";
 import { executeBatches, type Options } from "./backfill/executor.ts";
-import { predicate, type Spec } from "./backfill/ranges.ts";
+import { intervals, predicate, type Spec } from "./backfill/ranges.ts";
 export {
   loadDefinition,
   planDefinition,
@@ -397,9 +397,21 @@ export const checkJob = Effect.fn("Backfill.check")(function* (
     if (!activeTables(before).has(table))
       return yield* fault(table, "Backfills require managed tables.");
   yield* refuseReplaced(name, job.spec, replacedBy(before));
-  // Later steps can remove what the job reads, so only the schema at that
-  // point could tell.
-  if (tables && !waiting && "ast" in job) yield* planDefinition(job, tables);
+  if ("ast" in job) {
+    if (tables && !waiting) yield* planDefinition(job, tables);
+    // Later steps can remove what the job reads, so this schema cannot tell.
+    // Any supported partition key shows whether the range itself is valid.
+    else
+      yield* Effect.try({
+        try: () =>
+          intervals(
+            job.spec,
+            job.spec.strategy === "partition" ? "toYYYYMM" : undefined,
+          ),
+        catch: (e) =>
+          fault(name, e instanceof Error ? e.message : "Invalid range."),
+      });
+  }
   return job.spec;
 });
 

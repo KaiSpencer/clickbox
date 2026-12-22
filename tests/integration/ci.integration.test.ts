@@ -627,6 +627,61 @@ it.live("expects rows in a newly described external table", () =>
   }).pipe(Effect.provide(NodeServices.layer)),
 );
 
+it.live("knows when a backfill job runs and which tables it fills", () =>
+  Effect.gen(function* () {
+    const view = (name: string, to: string, query: string) =>
+      `CREATE MATERIALIZED VIEW ${name} TO ${to} AS ${query};`;
+    const count = "SELECT day, count() AS n FROM events GROUP BY day";
+    const next = "migrations/20260103000000_next/";
+    const replace = `DROP TABLE totals;
+${totals}
+${view("fresh", "totals", count)}`;
+    const { commit, report } = yield* repository();
+    const history = job("history", "events");
+    yield* commit({
+      "migrations/20260102000000_change/migration.sql": view(
+        "daily",
+        "totals",
+        count,
+      ),
+      ...history,
+      [next + "requires.json"]: '{"backfill":"history"}',
+      [next + "migration.sql"]: `${totals.replace("totals", "archive")}
+${view("archiver", "archive", "SELECT day, n FROM totals")}`,
+    });
+    // The job has filled totals before the second view exists.
+    const chained = yield* report(1, "--fail-on", "backfill");
+    expect(chained.problems).toEqual([]);
+    expect(kinds(chained.reviews)).toEqual([
+      ["deploy", "daily"],
+      ["backfill", "archiver"],
+    ]);
+    // It filled the table that is replaced here, not the new one.
+    yield* commit({ [next + "migration.sql"]: "DROP VIEW daily;\n" + replace });
+    const replaced = yield* report(1, "--fail-on", "backfill");
+    expect(replaced.problems).toEqual([]);
+    expect(kinds(replaced.reviews)).toContainEqual(["backfill", "fresh"]);
+    // Nothing can run a job with empty batches.
+    const file = "backfills/history/backfill.json";
+    yield* commit({
+      [file]: history[file]!.replace('"batchSize":5', '"batchSize":0'),
+    });
+    expect((yield* report(1)).problems).toMatchObject([
+      { kind: "migration", details: [expect.stringContaining("batchSize")] },
+    ]);
+
+    // This job can have finished before the branch.
+    const old = yield* repository({
+      [first]: events + "\n" + totals,
+      ...job("history", "events", "20260101000000_initial"),
+    });
+    yield* old.commit({ [second]: view("fresh", "totals", count) });
+    yield* old.report(0, "--fail-on", "backfill");
+    yield* old.commit({ [second]: replace });
+    yield* old.report(1, "--fail-on", "backfill");
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
 it.live("explains why it cannot start", () =>
   Effect.gen(function* () {
     const { run, root, git } = yield* repository();
