@@ -1,6 +1,6 @@
 # ClickHouse types
 
-Every ClickHouse type maps to one TypeScript type, whether you use the Promise or the Effect client. The SQL type controls how [typed SQL imports](imports.md) validate inputs, bind native parameters and decode binary results. The same parameter types work in [single-row inserts](inserts.md#insert-one-row) with matching column types.
+Every ClickHouse type maps to one TypeScript type, whether you use the Promise or the Effect client. The SQL type controls how [typed SQL imports](imports.md) validate inputs, bind native parameters and decode binary results. The same parameter types, except `Enum`, work in [single-row inserts](inserts.md#insert-one-row) with matching column types.
 
 ```sql
 SELECT id, balance, tags, received_at
@@ -34,12 +34,53 @@ const row = {
 | Decimal(P, S), Decimal32/64/128/256(S) | `string` | Plain decimal text with at most S fractional digits. Results always have S digits after the point when S is positive. |
 | Nullable(T) | `T \| null` | Required property. Missing and undefined values fail validation. |
 | LowCardinality(T) | `T` | String or Nullable(String) |
+| Enum('a', 'b'), Enum8, Enum16 | `"a" \| "b"` | [Parameters only](#enum-parameters). Results are `string`. |
 | Array(T) | `ReadonlyArray<T>` | Dense arrays, including empty and nested arrays |
 | Tuple(A, B) | `readonly [A, B]` | Exact positional arity |
 | Tuple(x A, y B) | `{ readonly x: A; readonly y: B }` | All fields named, unique simple identifiers, exact keys |
 | Map(K, V) | `ReadonlyArray<readonly [K, V]>` | Ordered entries with duplicates. Keys can be String, UUID or a supported integer. |
 
 Use `as const` for tuple literals stored in variables. Map values are arrays of entries because a JavaScript `Map` would discard repeated keys. The [example query](../e2e/queries/types.sql) and its [expected values](../e2e/compatibility/types.ts) show the parameter syntax for every type.
+
+## Enum parameters
+
+Declare a parameter as an `Enum` to accept only the names you list.
+
+```sql
+SELECT user_id, occurred_at
+FROM activity
+WHERE workspace_id = {workspaceId:UInt64}
+  AND action = {action:Enum('signup', 'purchase')}
+```
+
+> [!WARNING]
+> Other clients compare an `Enum` parameter with an `Enum` column by number, not by name. If you also run the file elsewhere, give each name the number it has in the column, as in `Enum8('open' = 1, 'closed' = 2)`. Otherwise the query can return the wrong rows without an error.
+
+`action` has the type `"signup" | "purchase"`, and any other value fails with `InvalidParameter` before a request is sent. The column can be an `Enum`, a `String` or a `LowCardinality(String)`. For a column of another type, such as a `Bool` or a `Date`, ClickHouse reads the name as a value of that type, or fails if it can't. `Nullable(Enum(…))` and `Array(Enum(…))` work too, but not an `Enum` inside a `Tuple` or `Map`.
+
+SQL imports pass the value on as text, so it always matches by name. For example, `{action:Enum('signup', 'purchase')}` becomes `CAST({action:Enum('signup', 'purchase')} AS String)`. The numbers in the declaration have no effect, and a selected parameter is a `String` in the row.
+
+If you list a name that an `Enum` column doesn't have, ClickHouse either treats it as a value that no row has, or fails with `Unknown element`. Which one you get depends on the ClickHouse version, the operator and the column.
+
+Some SQL would mean something else for text than for an `Enum`. For example, `<` compares an `Enum` by number, and `CAST(… AS Int8)` returns the number. Clickbox accepts these forms and reports an error for anything else.
+
+| Use | Forms |
+|---|---|
+| Compare with a column | `column = {p}`, `column != {p}`, `column IN {p}`, `column IN ({p}, 'other')` |
+| Search an array column | `has(column, {p})`, `hasAny(column, {p})`, `hasAll(column, {p})` |
+| Choose what the query does | `{p} = 'name'`, `{p} IN ('name', 'other')`, `has({p}, 'name')`, `CASE {p} WHEN 'name' THEN …` |
+| Skip an empty filter | `{p} IS NULL`, and `empty({p})` or `length({p})` for an array parameter |
+| Return the value | `SELECT {p} AS name` in the outer query |
+
+You can name the parameter first, as in `WITH {p:Enum('signup', 'purchase')} AS sort`, and use `sort` in the same places.
+
+To match a column against an array parameter, use `column IN {p}`. Clickbox refuses `has({p}, column)` and `CASE column WHEN {p}`, because ClickHouse can miss matching rows in an `Enum` column. For the same reason, use `hasAny(array, [{p}])` instead of `has()` if the array is a constant `Enum` array in the query and not a stored column.
+
+For anything else, convert the parameter to text first with `toString({action:Enum('signup', 'purchase')})`. For an array, use `CAST({actions:Array(Enum('signup', 'purchase'))} AS Array(String))`.
+
+A name can't be a number, such as `'1'`, `'2.5'` or `'E1'`, because ClickHouse can match it with a number in the column. Use a `String` or integer parameter for those.
+
+`INSERT` statements don't support `Enum` parameters or columns yet.
 
 ## Precision and time zones
 

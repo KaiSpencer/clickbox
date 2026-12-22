@@ -9,7 +9,7 @@ interface Fixture {
   examples: {
     input: Values;
     rows: Values[];
-    embedded?: Record<string, string>;
+    embedded?: Record<string, string | null>;
     json?: unknown[];
   }[];
   invalid?: Values[];
@@ -175,5 +175,89 @@ export const cases: Fixture[] = [
       rows: [row],
     })),
     invalid: [{ value: 0 }],
+  },
+  {
+    file: "by_status.sql",
+    params: {
+      status: "Enum('sent', 'failed', 'delivered')",
+      workspaceId: "UInt64",
+      previous: "Nullable(Enum8('failed' = 1, 'sent' = 2))",
+      statuses: "Array(Enum('failed', 'sent'))",
+    },
+    columns: [
+      ["id", "UInt64"],
+      ["name", "String"],
+      ["wanted", "String"],
+    ],
+    examples: [
+      {
+        input: {
+          status: "sent",
+          workspaceId: 7n,
+          previous: null,
+          statuses: ["sent", "failed"],
+        },
+        embedded: {
+          status: "sent",
+          workspaceId: "7",
+          previous: null,
+          statuses: "['sent','failed']",
+        },
+        rows: [
+          { id: 3n, name: "sent", wanted: "sent" },
+          { id: 6n, name: "sent", wanted: "sent" },
+        ],
+      },
+      {
+        input: {
+          status: "failed",
+          workspaceId: 7n,
+          previous: "sent",
+          statuses: ["failed"],
+        },
+        embedded: {
+          status: "failed",
+          workspaceId: "7",
+          previous: "sent",
+          statuses: "['failed']",
+        },
+        rows: [{ id: 5n, name: "failed", wanted: "failed" }],
+      },
+      {
+        input: {
+          status: "sent",
+          workspaceId: 7n,
+          previous: "sent",
+          statuses: ["sent"],
+        },
+        embedded: {
+          status: "sent",
+          workspaceId: "7",
+          previous: "sent",
+          statuses: "['sent']",
+        },
+        rows: [],
+      },
+      {
+        input: {
+          status: "sent",
+          workspaceId: 7n,
+          previous: null,
+          statuses: [],
+        },
+        embedded: {
+          status: "sent",
+          workspaceId: "7",
+          previous: null,
+          statuses: "[]",
+        },
+        rows: [],
+      },
+    ],
+    invalid: [
+      { status: "queued", workspaceId: 7n, previous: null, statuses: [] },
+      { status: "sent", workspaceId: 7n, previous: "queued", statuses: [] },
+      { status: "sent", workspaceId: 7n, previous: null, statuses: [null] },
+    ],
   },
 ];
