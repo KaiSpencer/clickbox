@@ -310,6 +310,13 @@ it.effect.each<readonly [string, string]>([
     "Migrations cannot reach outside their database: qualified name other.r after IN.",
   ],
   [view("SELECT COLUMNS('x') FROM s"), "Not supported: COLUMNS."],
+  ...["x IN r", "x NOT IN (r)", "x IN (SELECT y FROM q WHERE y IN r)"].map(
+    (condition) =>
+      [
+        view("SELECT x FROM s WHERE " + condition),
+        "Not supported: table, column or alias after IN (r). Use a subquery, such as IN (SELECT id FROM r).",
+      ] as const,
+  ),
   ...[
     "SELECT db.s.x AS x FROM s",
     "SELECT x FROM s WHERE db.s.x > 0",
@@ -697,6 +704,7 @@ it.effect.each<readonly [string, string | undefined]>([
   // A Memory table has no _part, so the name belongs to the outer query.
   ["EXISTS (SELECT 1 FROM memory WHERE _part != '')", "_part"],
   // These read another table.
+  ["id IN (1, 2) AND (id, 1) IN ((1, 1), (2, 1))", undefined],
   [
     lookup + "ids FINAL SAMPLE 1 PREWHERE id > 0 WHERE ids._part = '')",
     undefined,
@@ -782,6 +790,17 @@ it.effect("a rename cannot take over a column of a joined table", () =>
     ]);
     expect(String(yield* Effect.flip(validateReplay(input)))).toContain(
       blocked,
+    );
+  }),
+);
+
+it.effect("a view can use a WITH query after IN", () =>
+  Effect.gen(function* () {
+    yield* validateReplay(
+      yield* steps([
+        ...sources,
+        to("WITH k AS (SELECT id FROM ids) SELECT id FROM u WHERE id IN k"),
+      ]),
     );
   }),
 );

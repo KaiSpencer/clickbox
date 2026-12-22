@@ -558,6 +558,17 @@ const validate = Effect.fn("Migration.validate")(function* (
       );
       if (nested)
         return "Name a table instead of the materialized view " + nested + ".";
+      // ClickHouse stores IN b as IN (db.b). If a table or an alias has the
+      // name of the database, that is column b instead.
+      const [member] = reads.members;
+      if (member !== undefined && !external)
+        return (
+          "Not supported: table, column or alias after IN (" +
+          member +
+          "). Use a subquery, such as IN (SELECT id FROM " +
+          member +
+          ")."
+        );
       const stored = new Set(
         storedUses(
           ast.select,

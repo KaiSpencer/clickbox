@@ -53,6 +53,7 @@ Clickbox refuses:
 - `INTERSECT`, `EXCEPT`, `FINAL`, `SAMPLE` and `PREWHERE` in the outermost query, or in a subquery or `WITH` that the view reads first. ClickHouse refuses these, and accepts them elsewhere, such as after `IN`
 - `FINAL`, `SAMPLE`, `PREWHERE` and virtual columns such as `_part` anywhere the view reads its source table again. There the view sees the inserted rows, not the stored table, so ClickHouse can create the view and then refuse every insert. To read a virtual column of another table, write the table name before it, as in `lookup._part`
 - `WITH RECURSIVE`, `SETTINGS` or `COLUMNS(…)` anywhere in the query
+- a table, column or alias after `IN`. Write a subquery, such as `IN (SELECT id FROM lookup)`, or the name of a `WITH` query
 - table functions, and the functions that a table definition may not use
 - database qualifiers: name tables in the target database without one
 - a view that reads from another materialized view, or writes into one: name the table that view writes into
