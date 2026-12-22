@@ -46,14 +46,14 @@ const afterDefault = new Set([
 // After these a word is an operand, even if it is spelled like a clause.
 const awaitsOperand =
   /^(AND|OR|NOT|IN|LIKE|ILIKE|BETWEEN|IS|DIV|MOD|GLOBAL|REGEXP|CASE|WHEN|THEN|ELSE|INTERVAL)$/i;
-function expression(tokens: readonly EditorToken[], start: number) {
-  let depth = 0,
-    value = "";
-  for (let i = start; i < tokens.length; i++) {
+function expressionEnd(tokens: readonly EditorToken[], start: number) {
+  let depth = 0;
+  let i = start;
+  for (; i < tokens.length; i++) {
     const t = tokens[i]!;
     const previous = tokens[i - 1]!;
+    if (!depth && (t.text === "," || t.text === ")")) break;
     if (!depth && i > start) {
-      if (t.text === "," || t.text === ")") break;
       const operand = previous.word
         ? !awaitsOperand.test(previous.text)
         : previous.number || /^['"`)\]}]/.test(previous.text);
@@ -61,10 +61,46 @@ function expression(tokens: readonly EditorToken[], start: number) {
     }
     if ("([{".includes(t.text)) depth++;
     if (")]}".includes(t.text)) depth--;
-    // Keep operators and names apart as the engine wrote them.
-    value += (i > start && t.begin > previous.end ? " " : "") + t.text;
   }
-  return value;
+  return i;
+}
+// Keep operators and names apart as the engine wrote them.
+const expression = (tokens: readonly EditorToken[], start: number) =>
+  tokens
+    .slice(start, expressionEnd(tokens, start))
+    .reduce(
+      (value, t, i, list) =>
+        value + (i && t.begin > list[i - 1]!.end ? " " : "") + t.text,
+      "",
+    );
+
+// The expression after each DEFAULT, MATERIALIZED, ALIAS and EPHEMERAL in the
+// column list, in the order they are written.
+export function defaultExpressions(tokens: readonly EditorToken[]) {
+  const found: (readonly EditorToken[])[] = [];
+  let depth = 0;
+  for (let i = 0; i < tokens.length; i++) {
+    const t = tokens[i]!;
+    if (t.text === "(") depth++;
+    if (t.text === ")" && !--depth) break;
+    if (
+      depth === 1 &&
+      t.word &&
+      /^(DEFAULT|MATERIALIZED|ALIAS|EPHEMERAL)$/i.test(t.text) &&
+      !["(", ","].includes(tokens[i - 1]?.text ?? "")
+    ) {
+      // EPHEMERAL may stand alone.
+      const next = tokens[i + 1];
+      const alone =
+        t.text.toUpperCase() === "EPHEMERAL" &&
+        next?.word &&
+        afterDefault.has(next.text.toUpperCase());
+      const end = alone ? i + 1 : expressionEnd(tokens, i + 1);
+      found.push(tokens.slice(i + 1, end));
+      i = end - 1;
+    }
+  }
+  return found;
 }
 
 const computedKind = /^(MATERIALIZED|ALIAS|EPHEMERAL)$/i;

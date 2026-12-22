@@ -136,6 +136,24 @@ it.effect.each<readonly [string, string]>([
       ["n UInt128 DEFAULT -1", "UInt128"],
       ["n Int64 DEFAULT 9223372036854775808", "Int64"],
       ["n UInt32 DEFAULT 1e18", "UInt32"],
+      ["n UInt64 DEFAULT 1e100", "UInt64"],
+      ["n UInt8 DEFAULT 1_000", "UInt8"],
+      ["n UInt8 DEFAULT 0b100000001", "UInt8"],
+      ["n UInt8 DEFAULT +300", "UInt8"],
+      ["n UInt8 DEFAULT -(1)", "UInt8"],
+      ["n UInt8 DEFAULT $$300$$", "UInt8"],
+      ["n Nullable(UInt8) DEFAULT '-0'", "UInt8"],
+      ["n Int128 DEFAULT -(9223372036854775809)", "Int128"],
+      ["n Tuple(UInt8, UInt8) DEFAULT (1, 256)", "UInt8"],
+      ["n Tuple(a String, b UInt8) DEFAULT ('x', 256)", "UInt8"],
+      ["n Array(Tuple(UInt16, UInt8)) DEFAULT [(256, 1), (1, 256)]", "UInt8"],
+      ["n Array(UInt8) DEFAULT array('256')", "UInt8"],
+      ["n Map(String, UInt8) DEFAULT map('a', 256)", "UInt8"],
+      ["n SimpleAggregateFunction(sum, UInt64) DEFAULT -1", "UInt64"],
+      [
+        "k UInt8 ALIAS id COMMENT 'x', n UInt8 DEFAULT 256 COMMENT 'y'",
+        "UInt8",
+      ],
     ] as const
   ).map(
     ([column, type]) =>
@@ -147,6 +165,10 @@ it.effect.each<readonly [string, string]>([
   [
     table(", n UInt64 DEFAULT 18446744073709551616"),
     "The SQL parser cannot represent whole numbers of 2^64 or more.",
+  ],
+  [
+    table(", n Array(UInt8) DEFAULT '[256]'"),
+    "Cannot check that the DEFAULT for n fits UInt8. Write it as a plain literal, and quote names spelled like a column clause with backticks.",
   ],
   [
     table(", n UInt8 MATERIALIZED 256"),
@@ -216,9 +238,17 @@ it.effect("accepts defaults at the limits of their type", () =>
     yield* validateReplay(
       yield* steps([
         table(
-          ", a UInt8 DEFAULT (255), b Int64 DEFAULT 9223372036854775807, c Int64 DEFAULT (-9223372036854775808), d UInt64 DEFAULT 18446744073709551615, e Nullable(Int8) DEFAULT NULL, f UInt8 DEFAULT true, g UInt8 DEFAULT '5', h Array(UInt8) DEFAULT [], i UInt64 DEFAULT 1e18, j UInt8 DEFAULT 256 - 1",
+          ", a UInt8 DEFAULT (255), b Int64 DEFAULT 9223372036854775807, c Int64 DEFAULT (-9223372036854775808), d UInt64 DEFAULT 18446744073709551615, e Nullable(Int8) DEFAULT NULL, f UInt8 DEFAULT true, g UInt8 DEFAULT '5', h Array(UInt8) DEFAULT [], i UInt64 DEFAULT 1e18, j UInt8 DEFAULT 256 - 1, k UInt64 MATERIALIZED 18446744073709551615, l UInt64 DEFAULT ( 18446744073709551615 ), m Array(UInt64) DEFAULT [18446744073709551615], n Tuple(UInt8, Array(Int8)) DEFAULT (255, [-128]), o UInt8 EPHEMERAL, o2 UInt8 EPHEMERAL COMMENT 'x', p Array(UInt8) DEFAULT '[]', q Enum8('a' = 1) DEFAULT 'a', r DateTime DEFAULT '2020-01-01 00:00:00', s UInt8 DEFAULT 010, t UInt128 DEFAULT '340282366920938463463374607431768211455'",
         ),
       ]),
+    );
+  }),
+);
+
+it.effect("leaves an unknown type to ClickHouse", () =>
+  Effect.gen(function* () {
+    yield* validateReplay(
+      yield* steps([table(", n UInt99999999999999999999 DEFAULT 1")]),
     );
   }),
 );
