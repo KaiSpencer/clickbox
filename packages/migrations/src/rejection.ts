@@ -380,41 +380,24 @@ export function viewClauses(ast: unknown, local: (name: string) => boolean) {
     for (const child of Object.values(value)) walk(child);
   };
   walk(ast);
-  // default.s.id names a column of s in another database. a.s.id can also be a
-  // field of column s, if a is a table or an alias.
+  // default.s.id can name a column of s in a database, or a field of column s
+  // in a table called default. ClickHouse decides by its current database, so
+  // refuse both.
   const tables = new Set<string>();
-  const qualified: (readonly [string, string])[] = [];
-  const collect = (
-    value: unknown,
-    visible: readonly string[],
-    star = false,
-  ) => {
+  const qualified: (readonly string[])[] = [];
+  const collect = (value: unknown, star = false) => {
     if (!value || typeof value !== "object") return;
     const { type, name, name_parts } = node(value);
     if (type === "TableIdentifier") tables.add(text(name));
-    if (type === "SelectQuery")
-      visible = children(node(value).tables).reduce((names, item) => {
-        const from = node(item.table_expression);
-        const table = node(from.database_and_table_name);
-        const subquery = node(from.subquery);
-        return [
-          ...names,
-          text(table.name),
-          text(table.alias),
-          text(subquery.alias),
-        ];
-      }, visible);
-    if (type === "Identifier" && Array.isArray(name_parts)) {
-      const [first, second] = name_parts.map(text);
-      if (name_parts.length > (star ? 1 : 2) && !visible.includes(first!))
-        qualified.push([first!, second!]);
-    }
+    if (type === "Identifier" && Array.isArray(name_parts))
+      if (name_parts.length > (star ? 1 : 2))
+        qualified.push(name_parts.map(text));
     for (const child of Object.values(value))
-      collect(child, visible, type === "QualifiedAsterisk");
+      collect(child, type === "QualifiedAsterisk");
   };
-  collect(query.select, []);
+  collect(query.select);
   for (const [database, table] of qualified)
-    if (tables.has(table)) found.add("database qualifier", database);
+    if (tables.has(table!)) found.add("database qualifier", database);
   return String(found);
 }
 

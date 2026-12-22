@@ -315,6 +315,8 @@ it.effect.each<readonly [string, string]>([
     "SELECT x FROM s WHERE db.s.x > 0",
     "SELECT db.s.* FROM s",
     "SELECT db.s.x AS x FROM s WHERE x IN (SELECT y AS db FROM r AS db)",
+    "SELECT db.s.x AS x FROM s CROSS JOIN (SELECT 1 AS y) AS db",
+    "SELECT db.s.x AS x FROM s AS db",
   ].map(
     (query) =>
       [view(query), "Not supported: database qualifier (db)."] as const,
@@ -784,13 +786,13 @@ it.effect("a rename cannot take over a column of a joined table", () =>
   }),
 );
 
-it.effect("a view can read a field of a column named like a table", () =>
+it.effect("a view can read a field of a qualified column", () =>
   Effect.gen(function* () {
     yield* validateReplay(
       yield* steps([
         ...sources,
-        "CREATE TABLE n (id UInt32, u Tuple(id UInt32)) ENGINE=MergeTree ORDER BY id",
-        to("SELECT a.id AS id FROM n AS a JOIN u ON u.id = a.u.id"),
+        "CREATE TABLE n (id UInt32, f Tuple(id UInt32)) ENGINE=MergeTree ORDER BY id",
+        to("SELECT a.id AS id FROM n AS a JOIN u ON u.id = a.f.id"),
       ]),
     );
   }),
