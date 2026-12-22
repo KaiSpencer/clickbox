@@ -1,10 +1,9 @@
 import { Effect } from "effect";
 import { expect } from "@effect/vitest";
-import { emptyProject, serverTests } from "./server.ts";
+import { before268, emptyProject, serverTests } from "./server.ts";
 
 const table =
   "CREATE TABLE t (id UInt32, d DateTime) ENGINE = MergeTree ORDER BY id";
-const oldServer = (version: string) => version.startsWith("26.3.");
 
 serverTests("Added columns", (it) => {
   it.effect("full declarations apply to stored rows without drift", () =>
@@ -73,7 +72,7 @@ serverTests("Added columns", (it) => {
         "ALTER TABLE t ADD COLUMN a UInt32 STATISTICS(uniq);\nALTER TABLE t ADD COLUMN b UInt32 CODEC(ZSTD) COMMENT 'b'",
       );
       const [server] = yield* project.rows("SELECT version() AS version");
-      const old = oldServer((server as { version: string }).version);
+      const old = before268((server as { version: string }).version);
       const plan = yield* project.exec(["migrate", "plan"]);
       expect(
         plan.statements.slice(-2).map((s: { warning?: string }) => s.warning),
