@@ -238,6 +238,50 @@ it.effect("refuses a history that is split when the target is not", () =>
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
+it.effect("checks the backfill history that a migration waits for", () =>
+  Effect.gen(function* () {
+    const { migrations, migration, job, dir, fs } = yield* project;
+    yield* send(0, "CREATE DATABASE gated ENGINE = Atomic");
+    yield* replica(0, "mixed");
+    yield* replica(1, "mixed");
+    // The migration history reaches both servers. The backfills do not.
+    yield* send(
+      0,
+      "CREATE TABLE mixed.migrations (project UUID, database_name String DEFAULT currentDatabase(), path String, digest String, attempt String, phase String, recorded_at DateTime64(3) DEFAULT now64(3), checksum_version UInt8 DEFAULT 1, query_id String ALIAS attempt, duration_ms Nullable(UInt64), table_ids String) ENGINE = ReplicatedMergeTree ORDER BY (project, database_name, path, attempt)",
+    );
+    yield* fs.writeFileString(
+      join(dir, "clickbox.config.ts"),
+      'export default { journal: "mixed.migrations" };\n',
+    );
+    yield* job("copy", {});
+    const apply = (failure?: RegExp) =>
+      clickboxJson(
+        ["migrate", "apply", migrations],
+        servers[0] + "/gated",
+        failure,
+        dir,
+      );
+    // Without a prerequisite, only the migration history matters.
+    expect((yield* apply()).applied).toHaveLength(4);
+    yield* migration(
+      "20261202000000_before",
+      "CREATE TABLE early (id UInt64) ENGINE = MergeTree ORDER BY id;\n",
+    );
+    yield* migration("20261203000000_gated", "DROP TABLE events;\n");
+    yield* fs.writeFileString(
+      join(migrations, "20261203000000_gated", "requires.json"),
+      JSON.stringify({ backfill: "copy" }),
+    );
+    yield* apply(/mixed: .*in mixed\.migrations_backfills\..*2 replicas/);
+    expect(
+      yield* count(
+        0,
+        "system.tables WHERE database = 'gated' AND name = 'early'",
+      ),
+    ).toBe(0);
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
 it.effect("names the grant that it needs to count replicas", () =>
   Effect.gen(function* () {
     const { migrations } = yield* project;

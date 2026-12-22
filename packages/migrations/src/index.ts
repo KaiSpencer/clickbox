@@ -303,7 +303,11 @@ const applyLive = Effect.fn("Migrator.applyLive")(function* (
 ) {
   const history = yield* (yield* MigrationJournal).read;
   const pending = yield* Effect.fromResult(plan(steps, history));
-  yield* (pending.length ? checkReplicas : adviseReplicas)({ project: !!id });
+  yield* (pending.length ? checkReplicas : adviseReplicas)({
+    project: !!id,
+    // A prerequisite is read from the history of the backfills.
+    jobs: pending.some((step) => step.requires),
+  });
   yield* checkBaseline(pending);
   const approved = yield* preflight(
     root,
