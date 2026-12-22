@@ -32,7 +32,7 @@ import { placement } from "./rejection.ts";
 import { checkReplacedTables, replacingViews } from "./live-views.ts";
 import { load, projectId, createMigration } from "./source.ts";
 import { MigrationJournal, targetIdentity } from "./journal.ts";
-import { jobRequires, jobsRequiring } from "./backfill.ts";
+import { jobRequires, jobsRequiring, unfinishedJobs } from "./backfill.ts";
 import { plan } from "./plan.ts";
 import { checkReplicas } from "./replicas.ts";
 import {
@@ -518,7 +518,9 @@ export const rebase = Effect.fn("Migration.rebase")(function* (
   const all = yield* load(root);
   const unpublished = all.filter((s) => s.path.startsWith(name + "/"));
   const rest = all.filter((s) => !s.path.startsWith(name + "/"));
-  if (!unpublished.length || unpublished.some((s) => s.kind === "insert"))
+  const [{ requires } = {}] = unpublished;
+  const writes = unpublished.some((s) => s.kind === "insert");
+  if (!unpublished.length || (writes && !requires))
     return yield* fault(
       name,
       "Expected an existing schema-only migration. Data writes cannot be reordered.",
@@ -540,16 +542,17 @@ export const rebase = Effect.fn("Migration.rebase")(function* (
     " Nothing was changed. Finish every backfill that has started before you apply anything.";
   if (name > directory(applied))
     return yield* fault(name, "This migration is already in order." + finish);
-  // Its job would then run after every applied migration. Nothing here can prove
+  // Its job could then run after every applied migration. Nothing here can prove
   // that it still works there: names can be hidden in functions and views, and
   // analyzing the SQL can read the target.
-  const [{ requires } = {}] = unpublished;
   if (requires)
     return yield* fault(
       name,
-      "It waits for backfill " +
+      (writes
+        ? "It writes rows, which rebase never reorders, and waits for backfill "
+        : "It waits for backfill ") +
         requires +
-        ". After a rebase, a new database would run that backfill after " +
+        ". After a rebase, a new database could run that backfill after " +
         directory(applied) +
         ", and rebase cannot check that it still works there." +
         finish +
@@ -600,7 +603,14 @@ export const rebase = Effect.fn("Migration.rebase")(function* (
         directory(earlier) +
         ".",
     );
-  const notes = jobs.length ? { jobs } : {};
+  // This is only a reminder, so it must not stop a rebase. null means unknown.
+  const unfinished = yield* unfinishedJobs(root, id).pipe(
+    Effect.orElseSucceed(() => null),
+  );
+  const notes = {
+    ...(jobs.length && { jobs }),
+    ...(unfinished?.length !== 0 && { unfinished }),
+  };
   const replay = yield* openReplay(root);
   if (
     (yield* drift(rest, root, [], history, yield* expectedFrom(replay, rest)))

@@ -1,5 +1,5 @@
 import { test, expect } from "vitest";
-import { reduceBatches, timing, type Detail } from "./progress.ts";
+import { reduceBatches, timing, unfinished, type Detail } from "./progress.ts";
 import type { Event } from "../plan.ts";
 const batches = [
   { from: "1", to: "2" },
@@ -83,4 +83,35 @@ test("reports ETA only for visible work, using actual parallelism and complete e
       true,
     ).etaMs,
   ).toBe(1000);
+});
+
+test("lists every started job until its final verification", () => {
+  const row = (path: string, phase: Event["phase"], attempt = path): Event => ({
+    path,
+    phase,
+    attempt,
+    digest: start.digest,
+  });
+  // Version 1 names a batch by its index. Version 2 checks each batch too.
+  for (const [write, checks] of [
+    ["0", []],
+    ["v2/insert/0", [row("job/v2/check/0", "verified")]],
+  ] as const) {
+    const started = row("job/" + write, "started");
+    const states: Event[][] = [
+      [started],
+      [started, row("job/" + write, "succeeded"), ...checks],
+      [started, row("job/" + write, "failed")],
+    ];
+    for (const events of states) expect(unfinished(events)).toEqual(["job"]);
+    // A schema change afterwards only needs another verification.
+    expect(
+      unfinished([...states[1]!, row("job/verified", "verified")]),
+    ).toEqual([]);
+  }
+  expect(unfinished([row("job.pause", "pause")])).toEqual([]);
+  // The rejected batch keeps the old schema, so a change strands the job.
+  const rejected: Event[] = [start, { ...start, phase: "failed" }];
+  expect(reduceBatches(rejected, start.digest, batches).state).toBe("paused");
+  expect(reduceBatches(rejected, "job:id:new", batches).state).toBe("blocked");
 });
