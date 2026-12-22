@@ -130,18 +130,33 @@ it.live.each<readonly [string, boolean]>([
 
 it.live.each([
   "CREATE MATERIALIZED VIEW w TO t AS ",
-  "ALTER TABLE v MODIFY QUERY ",
+  "ALTER TABLE E MODIFY QUERY ",
 ])("refuses a column that the TO table does not have in %s", (start) =>
   Effect.gen(function* () {
     const steps = yield* parseChanges([
       "CREATE TABLE s (id UInt32, n UInt32) ENGINE=MergeTree ORDER BY id",
       "CREATE TABLE t (id UInt32, c UInt32) ENGINE=MergeTree ORDER BY id",
-      "CREATE MATERIALIZED VIEW v TO t AS SELECT id FROM s",
+      "CREATE MATERIALIZED VIEW E TO t AS SELECT id FROM s",
       start + "SELECT id, n AS nope FROM s",
     ]);
     expect(String(yield* Effect.flip(reconstruct(steps)))).toContain(
       "#00000004: Schema replay failed: check SQL and dependencies (the TO table has no column nope, which the view returns)",
     );
+  }).pipe(Effect.provide(platform)),
+);
+
+it.live("a new query is checked for a view with any name", () =>
+  Effect.gen(function* () {
+    const tables = yield* reconstruct(
+      yield* parseChanges([
+        "CREATE TABLE s (id UInt32) ENGINE=MergeTree ORDER BY id",
+        "CREATE TABLE t (id UInt32) ENGINE=MergeTree ORDER BY id",
+        "CREATE MATERIALIZED VIEW E TO t AS SELECT id FROM s",
+        "ALTER TABLE E MODIFY QUERY SELECT id FROM s WHERE id > 1",
+      ]),
+    );
+    expect(tables.map((t) => t.name)).toEqual(["E", "s", "t"]);
+    expect(tables[0]!.sql).toContain("WHERE id > 1");
   }).pipe(Effect.provide(platform)),
 );
 

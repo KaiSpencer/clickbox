@@ -142,7 +142,7 @@ const checkQuery = (view: MigrationSteps[number] | undefined) =>
   view?.kind === "view"
     ? Effect.forEach(
         [
-          view.sql.replace(view.target, "_clickbox_view"),
+          view.sql.replace(`VIEW ${view.target} `, "VIEW _clickbox_view "),
           "DROP VIEW _clickbox_view SYNC",
         ],
         (sql) => replayStep({ ...view, sql }),
