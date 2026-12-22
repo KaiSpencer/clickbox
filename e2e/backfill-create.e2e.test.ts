@@ -3,7 +3,7 @@ import { expect } from "@effect/vitest";
 import { Database } from "@clickbox/core";
 import { join } from "node:path";
 import { clickboxJson } from "./fixtures.ts";
-import { fixture, serverTests } from "./server.ts";
+import { createUsers, fixture, role, serverTests } from "./server.ts";
 
 const source = `CREATE TABLE sales (
   day Date, country String, shop UInt8, user Nullable(UInt32),
@@ -248,7 +248,7 @@ serverTests("Generated backfills", (it) => {
 
   it.effect("waits for later changes to the tables, and for full results", () =>
     Effect.gen(function* () {
-      const { exec, file, command, dir, fs, url, migrations, cwd } =
+      const { exec, file, command, rows, dir, fs, url, migrations, cwd } =
         yield* fixture;
       yield* command("INSERT INTO events VALUES (1),(1),(2)");
       const migration = (name: string, sql: string) =>
@@ -260,7 +260,7 @@ serverTests("Generated backfills", (it) => {
         "29990101000000_counts",
         `CREATE TABLE counts (id UInt32, n UInt64 TTL toDateTime(id) + INTERVAL 1 DAY) ENGINE = MergeTree ORDER BY id;
          CREATE MATERIALIZED VIEW counts_mv TO counts AS SELECT id, count() AS n FROM events GROUP BY id;
-         CREATE TABLE wide (id UInt32, n UInt128) ENGINE = MergeTree ORDER BY id;
+         CREATE TABLE wide (id UInt128, n UInt128) ENGINE = MergeTree ORDER BY id;
          CREATE MATERIALIZED VIEW wide_mv TO wide AS SELECT id, count() AS n FROM events GROUP BY id;`,
       );
       yield* exec(["migrate", "apply"]);
@@ -296,17 +296,81 @@ serverTests("Generated backfills", (it) => {
       ];
       yield* exec(run("counts"), /Apply prerequisite 29990101000001_keep/);
 
+      yield* command("DELETE FROM events WHERE id = 2");
       const limited = new URL(url);
-      limited.searchParams.set("ch_max_rows_to_group_by", "1");
-      limited.searchParams.set("ch_group_by_overflow_mode", "any");
-      yield* clickboxJson(
+      for (const [setting, value] of [
+        ["max_rows_to_group_by", "1000"],
+        ["group_by_overflow_mode", "any"],
+        ["apply_deleted_mask", "0"],
+        ["use_query_cache", "1"],
+      ] as const)
+        limited.searchParams.set("ch_" + setting, value);
+      const done = yield* clickboxJson(
         [...run("wide"), migrations],
         limited.href,
-        /group_by_overflow_mode = any/,
+        undefined,
         cwd,
       );
-      expect((yield* exec(run("wide"))).state).toBe("verified");
+      expect(done.state).toBe("verified");
+      expect(yield* rows("SELECT toUInt32(n) AS n FROM wide")).toEqual([
+        { n: 2 },
+      ]);
     }),
+  );
+
+  it.effect.skipIf(!createUsers)(
+    "names the settings that the server does not let it change",
+    () =>
+      Effect.gen(function* () {
+        const p = yield* fixture;
+        yield* p.command("INSERT INTO events VALUES (1),(1),(2)");
+        yield* p.file(
+          "schema/counts.sql",
+          `CREATE TABLE counts (id UInt32, n UInt64) ENGINE = MergeTree ORDER BY id;
+           CREATE MATERIALIZED VIEW counts_mv TO counts AS SELECT id, count() AS n FROM events GROUP BY id;`,
+        );
+        yield* p.exec(["migrate", "generate", "counts"]);
+        yield* p.exec(["migrate", "apply"]);
+        yield* p.exec(
+          "backfill create job --view counts_mv --from 1 --to 9 --batch-size 4".split(
+            " ",
+          ),
+        );
+        const user = yield* role(p.url, [
+          `SELECT, INSERT ON ${p.database}.*`,
+          `SELECT ON ${p.journal}`,
+          `SELECT, INSERT, CREATE TABLE ON ${p.backfills}`,
+          "CREATE DATABASE ON clickbox.*",
+        ]);
+        const fix = (value: string) =>
+          p.command(
+            `ALTER USER ${user.name} SETTINGS group_by_overflow_mode = '${value}' CONST`,
+          );
+        const act = (action: string, failure?: RegExp) =>
+          clickboxJson(
+            ["backfill", action, "job", "--ingestion-paused", p.migrations],
+            user.url,
+            failure,
+            p.cwd,
+          );
+        // Stop halfway, because released jobs can be in that state too.
+        yield* clickboxJson(
+          [
+            ..."backfill run job --ingestion-paused --batches 1".split(" "),
+            p.migrations,
+          ],
+          user.url,
+          undefined,
+          p.cwd,
+        );
+        yield* fix("any");
+        yield* act(
+          "resume",
+          /Set group_by_overflow_mode = 'throw' \(now 'any'\)/,
+        );
+        yield* fix("throw");
+        expect((yield* act("resume")).state).toBe("verified");
+      }),
   );
 
   it.effect("compares columns that are named like values", () =>

@@ -459,27 +459,65 @@ export const gate = Effect.fn("Backfill.gate")(function* (
   return blocker;
 });
 
-// With these settings, ClickHouse cuts a result short without an error. The
-// insert and its check would then miss the same rows.
-const checkLimits = Effect.fn("Backfill.checkLimits")(function* (name: string) {
+// With other values, ClickHouse can leave out rows, or bring back deleted or old
+// ones, without an error. An insert and its check would then be wrong in the
+// same way. The query cache can answer a check with an older result.
+const safeSettings: Record<string, string> = {
+  read_overflow_mode: "throw",
+  read_overflow_mode_leaf: "throw",
+  group_by_overflow_mode: "throw",
+  sort_overflow_mode: "throw",
+  result_overflow_mode: "throw",
+  timeout_overflow_mode: "throw",
+  timeout_overflow_mode_leaf: "throw",
+  set_overflow_mode: "throw",
+  join_overflow_mode: "throw",
+  transfer_overflow_mode: "throw",
+  distinct_overflow_mode: "throw",
+  limit: "0",
+  offset: "0",
+  additional_table_filters: "{}",
+  additional_result_filter: "",
+  apply_deleted_mask: "1",
+  apply_patch_parts: "1",
+  skip_unavailable_shards: "0",
+  use_query_cache: "0",
+};
+
+// A connection that uses the safe settings. A server can forbid changing one.
+// That matters only if its value is not already safe.
+const safely = Effect.fn("Backfill.safely")(function* (name: string) {
   const db = yield* Database;
-  const found = yield* Schema.decodeUnknownEffect(
-    Schema.Array(Schema.Struct({ setting: Schema.String })),
-  )(
-    yield* db.rows(
-      "SELECT name || ' = ' || value AS setting FROM system.settings WHERE (name LIKE '%overflow_mode%' AND value IN ('break', 'any')) OR (name IN ('limit', 'offset') AND value != '0') OR (name = 'additional_table_filters' AND value != '{}') OR (name = 'additional_result_filter' AND value != '') ORDER BY name",
-    ),
+  const safe = db.withSettings?.(safeSettings);
+  if (safe && (yield* Effect.option(safe.rows("SELECT 1")))._tag === "Some")
+    return safe;
+  const values = yield* Schema.decodeUnknownEffect(
+    Schema.Array(Schema.Struct({ name: Schema.String, value: Schema.String })),
+  )(yield* db.rows("SELECT name, value FROM system.settings"));
+  const wrong = values.filter(
+    (s) => s.name in safeSettings && s.value !== safeSettings[s.name],
   );
-  if (found.length)
+  if (wrong.length)
     return yield* fault(
       name,
-      "Your ClickHouse user has settings that can leave rows out without an error: " +
-        found.map((s) => s.setting).join(", ") +
-        ". Reset them for this user, or run the backfill as another one.",
+      "The settings of your ClickHouse user can make a copy or its check wrong without an error, and the server does not let Clickbox change them. Set " +
+        wrong
+          .map(
+            (s) =>
+              s.name +
+              " = '" +
+              safeSettings[s.name] +
+              "' (now '" +
+              s.value +
+              "')",
+          )
+          .join(", ") +
+        ". Then run the same command again. The job continues where it stopped.",
     );
+  return db;
 });
 
-export const runJob = Effect.fn("Backfill.run")(function* (
+const runAction = Effect.fn("Backfill.action")(function* (
   root: string,
   name: string,
   action: string,
@@ -493,7 +531,6 @@ export const runJob = Effect.fn("Backfill.run")(function* (
   // resolve only settles an earlier run. So does pause, unless there is none.
   if (["run", "resume", "reverify"].includes(action))
     yield* checkReplicas({ project: true, jobs: true });
-  if (["run", "resume", "reverify"].includes(action)) yield* checkLimits(name);
   const db = yield* Database;
   const journal = jobJournal(id);
   const steps = yield* load(root);
@@ -725,4 +762,14 @@ export const runJob = Effect.fn("Backfill.run")(function* (
     "verified",
   );
   return { ...summary, completed, state: "verified" };
+});
+
+export const runJob = Effect.fn("Backfill.run")(function* (
+  ...args: Parameters<typeof runAction>
+) {
+  const [, name, action] = args;
+  const db = ["run", "resume", "reverify"].includes(action)
+    ? yield* safely(name)
+    : yield* Database;
+  return yield* runAction(...args).pipe(Effect.provideService(Database, db));
 });

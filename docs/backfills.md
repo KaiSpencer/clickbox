@@ -8,6 +8,8 @@ A backfill never starts by itself. Applying a [migration](migrations.md) doesn't
 > Stop writing to the source table before the view is created, and keep writes stopped until the backfill is verified. Rows that arrive in between can be counted twice or missed.
 >
 > Clickbox cannot pause your writers or detect late rows. The `--ingestion-paused` flag is you confirming that you did.
+>
+> Run backfills as a ClickHouse user that can see every row of both tables. If a row policy hides rows of the source, the copy and the check both miss them, so the check can pass on incomplete data. Clickbox cannot detect this.
 
 A backfill cannot read from or write to a table that a view [replaces on a schedule](migration-reference.md#views-that-replace-their-table).
 
@@ -164,7 +166,7 @@ A pause lets running batches finish and starts no new ones. Wait for the `run` c
 | --- | --- |
 | Verification failed | Find and correct the data, then `resume`. Finished batches are checked again without inserting twice. |
 | The account lacks permission on the destination | Grant what the error names, then run the job again. |
-| Your ClickHouse user has settings that can leave rows out | Reset the settings that the error names, or use another user. With `group_by_overflow_mode = 'any'`, for example, ClickHouse skips groups without an error, in the copy and in the check. |
+| The server doesn't let Clickbox change a setting | Set the value that the error names for your ClickHouse user, then run the same command again. With `group_by_overflow_mode = 'any'`, for example, ClickHouse skips groups without an error, in the copy and in the check. Clickbox sends safe values itself where the server allows it. |
 | The connection dropped and the batch is uncertain | Use `resolve`, as shown below. |
 | The job files or tables changed | Restore them. Clickbox won't continue a job whose inputs changed. |
 
@@ -199,6 +201,8 @@ npx clickbox migrate apply
 ```
 
 `reverify` never inserts rows. It can't approve an uncertain batch, a different range, changed job SQL or a recreated table. If the schema changes before the job is first verified, restore the original schema before you resume.
+
+`create` checks the view and its tables as they are when you run it. If you change the view, its query or either table before the first run, delete the job's directory and create the job again.
 
 ## Write a job yourself
 
