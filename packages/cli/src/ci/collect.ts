@@ -160,6 +160,7 @@ const describeError = (sql: string, error: NonNullable<Contract["error"]>) => {
   );
 };
 
+const plainName = /^[\p{L}_][\p{L}\p{N}_]*(\.[\p{L}_][\p{L}\p{N}_]*)*$/u;
 function fieldChanges(before: Contract, after: Contract) {
   const lines: string[] = [];
   for (const [key, label] of [
@@ -173,10 +174,13 @@ function fieldChanges(before: Contract, after: Contract) {
       const b = right.find((f) => f.name === name);
       if (a?.sql === b?.sql) continue;
       const type = (f: typeof a) => (f ? describeType(f) : "absent");
-      // Without an alias, ClickHouse names a column after its SQL.
-      const known = /^[^\d'([-][^'()]*$/.test(name);
+      // Without an alias, ClickHouse names a column after its SQL. Only plain
+      // names cannot hold values from it. Others are numbered.
       const at = (b ? right.indexOf(b) : left.indexOf(a!)) + 1;
-      const shown = known ? name : at + " (no alias)";
+      const shown =
+        plainName.test(name) && !/(^|\.)(null|true|false|inf|nan)$/i.test(name)
+          ? name
+          : at;
       lines.push(label + " " + shown + " " + type(a) + " → " + type(b));
     }
   }

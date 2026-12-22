@@ -29,8 +29,12 @@ export const githubApi = Effect.fn(function* (head: string) {
       if (method !== "GET") {
         const { body } = JSON.parse(text) as { body: string };
         state.writes.push(body);
-        if (method === "POST") add(body);
-        else state.comments.find((c) => path.endsWith("/" + c.id))!.body = body;
+        const comment = state.comments.find(
+          (c) => path === "/issues/comments/" + c.id,
+        );
+        if (method === "PATCH" && comment) comment.body = body;
+        else if (method === "POST" && path === "/issues/7/comments") add(body);
+        else throw Error("Unexpected " + method + " " + path);
       } else if (path === "/issues/7/comments") {
         const page = Number(new URL(url, "http://x").searchParams.get("page"));
         result = state.comments.slice((page - 1) * 100, page * 100);

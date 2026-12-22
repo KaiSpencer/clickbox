@@ -26,12 +26,19 @@ it.live("keeps one comment on a pull request up to date", () =>
     expect(pr.state.comments).toHaveLength(101);
 
     // A column without an alias is named after its SQL.
-    yield* pr.write({
-      [read]: "SELECT concat('private', note) FROM events",
-    });
-    const unnamed = (yield* pr.run(0)).writes[0]!;
-    expect(unnamed).toContain("column 1 (no alias) absent → String");
-    expect(unnamed).not.toMatch(/private|concat/);
+    for (const [sql, column] of [
+      ["SELECT concat('private', note) FROM events", "1 absent → String"],
+      [
+        "SELECT * FROM (SELECT 1234567) a CROSS JOIN (SELECT 1234567) b",
+        "2 absent → UInt32",
+      ],
+      ["SELECT true", "1 absent → Bool"],
+    ] as const) {
+      yield* pr.write({ [read]: sql });
+      const text = (yield* pr.run(0)).writes[0]!;
+      expect(text).toContain("column " + column);
+      expect(text).not.toMatch(/private|concat|1234567|true/);
+    }
     // Types and syntax errors can hold values too.
     for (const [sql, type] of [
       ["1 AS Enum8('private' = 1)", "Enum8(…)"],
