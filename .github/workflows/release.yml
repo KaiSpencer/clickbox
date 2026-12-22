@@ -22,6 +22,7 @@ jobs:
     timeout-minutes: 15
     outputs:
       version: ${{ steps.version.outputs.version }}
+      minimum: ${{ steps.range.outputs.minimum }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -44,6 +45,9 @@ jobs:
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$ ]]
           [[ -z "$EXPECTED" || "$EXPECTED" == "$version" ]]
           echo "version=$version" >> "$GITHUB_OUTPUT"
+      - id: range
+        if: steps.version.outputs.version
+        run: node scripts/compatibility.mjs minimum >> "$GITHUB_OUTPUT"
       - if: steps.version.outputs.version
         run: nub install --frozen-lockfile
       - if: steps.version.outputs.version
@@ -62,8 +66,40 @@ jobs:
             dist/packages/*.tgz
             dist/packages/inventory.json
 
-  stage:
+  # PR CI covers only the reference server, so check the oldest supported one
+  # before staging. A separate job can be rerun without rebuilding the packages.
+  e2e-minimum:
     needs: verify
+    if: needs.verify.outputs.version
+    name: E2E (minimum ClickHouse, ${{ matrix.shard }})
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1/2, 2/2]
+    env:
+      CLICKBOX_E2E_IMAGE: ${{ needs.verify.outputs.minimum }}
+      CLICKBOX_PROPERTY_RUNS: "256"
+      CLICKBOX_PROPERTY_SEED: ${{ github.run_number }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: nubjs/setup-nub@8c7bade1432a9acf9a7ad169aa7288713d046161
+        with:
+          nub-version: "0.11.4"
+          node-version: "24"
+          cache: true
+      - run: nub install --frozen-lockfile
+      - run: nub run build:tools
+      - run: docker compose -f e2e/compose.yaml up -d --wait clickhouse
+      - run: nub run test:server --shard=${{ matrix.shard }}
+      - if: failure()
+        run: docker compose -f e2e/compose.yaml logs --no-color clickhouse
+
+  stage:
+    needs: [verify, e2e-minimum]
     if: needs.verify.outputs.version
     concurrency:
       group: npm-stage
