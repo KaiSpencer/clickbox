@@ -9,6 +9,35 @@ const bounds = "id >= {from:UInt64} AND id < {to:UInt64}";
 const events = (columns = "", comment = "") =>
   `CREATE TABLE events (id UInt32${columns}) ENGINE = MergeTree ORDER BY id${comment}`;
 
+const rebase = Effect.fn(function* (
+  p: Effect.Success<typeof emptyProject>,
+  name: string,
+) {
+  // The new name has the current second, after the last migration.
+  const last = (yield* p.fs.readDirectory(p.migrations))
+    .filter((n) => /^\d/.test(n))
+    .sort()
+    .at(-1)!
+    .slice(0, 14);
+  yield* Effect.sync(() =>
+    new Date().toISOString().replace(/\D/g, "").slice(0, 14),
+  ).pipe(
+    Effect.repeat({
+      until: (now) => now > last,
+      schedule: Schedule.spaced("50 millis"),
+    }),
+  );
+  const preview = yield* p.exec(["migrate", "rebase", name]);
+  const result = yield* p.exec([
+    "migrate",
+    "rebase",
+    name,
+    "--confirm",
+    preview.confirmation,
+  ]);
+  return { preview, result, name: result.path.split("/").at(-1) as string };
+});
+
 // Tables with rows, a job that copies them, and a migration that waits for it.
 const project = Effect.gen(function* () {
   const p = yield* emptyProject;
@@ -107,27 +136,7 @@ const project = Effect.gen(function* () {
       yield* copies(" COMMENT 'filled'");
       return name;
     }),
-    rebase: Effect.fn(function* (name: string) {
-      // The new name has the current second, after the last migration.
-      const last = (yield* migrations).at(-1)!.slice(0, 14);
-      yield* Effect.sync(() =>
-        new Date().toISOString().replace(/\D/g, "").slice(0, 14),
-      ).pipe(
-        Effect.repeat({
-          until: (now) => now > last,
-          schedule: Schedule.spaced("50 millis"),
-        }),
-      );
-      const preview = yield* p.exec(["migrate", "rebase", name]);
-      const result = yield* p.exec([
-        "migrate",
-        "rebase",
-        name,
-        "--confirm",
-        preview.confirmation,
-      ]);
-      return { preview, result, name: result.path.split("/").at(-1) as string };
-    }),
+    rebase: (name: string) => rebase(p, name),
     clean: Effect.gen(function* () {
       expect((yield* p.exec(["migrate", "status"])).pending).toBe(0);
       expect((yield* p.exec(["schema", "diff"])).changes).toEqual([]);
@@ -440,6 +449,107 @@ serverTests("Rebase and backfills", (it) => {
       yield* p.copied;
     }),
   );
+
+  for (const version of [1, 2])
+    it.effect(
+      `refuses to move a migration whose version ${version} job lost a column`,
+      () =>
+        Effect.gen(function* () {
+          const p = yield* emptyProject;
+          const table = (name: string, columns: string, comment = "") =>
+            p.file(
+              `schema/${name}.sql`,
+              `CREATE TABLE ${name} (id UInt32, ${columns}) ENGINE = MergeTree ORDER BY id${comment}`,
+            );
+          yield* table("events", "payload String");
+          yield* table("copies", "payload String, size UInt64");
+          yield* p.exec(["migrate", "generate", "initial"]);
+          yield* p.exec(["migrate", "apply"]);
+          yield* p.command("INSERT INTO events VALUES (1, 'a'), (2, 'bb')");
+          yield* p.fs.makeDirectory(join(p.dir, "backfills/copy"), {
+            recursive: true,
+          });
+          const tables = { source: "events", destination: "copies" };
+          yield* p.file(
+            "backfills/copy/backfill.json",
+            JSON.stringify(
+              version === 1
+                ? { ...tables, from: 0, to: 4, batchSize: 2 }
+                : {
+                    ...tables,
+                    version,
+                    range: { column: "id", type: "UInt64", from: 0, to: 4 },
+                    strategy: "range",
+                    batchSize: 2,
+                  },
+            ),
+          );
+          const copy = (column: string) =>
+            p.file(
+              "backfills/copy/backfill.sql",
+              `INSERT INTO copies SELECT id, ${column}, length(${column}) FROM events WHERE ${bounds}`,
+            );
+          const check = (column: string) =>
+            p.file(
+              "backfills/copy/verify.sql",
+              `SELECT (SELECT sum(size) FROM copies WHERE ${bounds}) = (SELECT sum(length(${column})) FROM events WHERE ${bounds}) AS ok`,
+            );
+          yield* copy("payload");
+          yield* check("payload");
+          yield* p.addMigration(
+            "renamed",
+            "ALTER TABLE events RENAME COLUMN payload TO body",
+          );
+          const plan = yield* p.exec(["migrate", "plan"]);
+          yield* p.exec([
+            "migrate",
+            "apply",
+            ...(plan.confirmation ? ["--confirm", plan.confirmation] : []),
+          ]);
+          yield* table("events", "body String");
+          const added = yield* p.addMigration(
+            "late",
+            "ALTER TABLE copies MODIFY COMMENT 'filled'",
+          );
+          const late = "20200101000000_late";
+          yield* p.fs.rename(
+            join(p.migrations, added),
+            join(p.migrations, late),
+          );
+          yield* p.file(
+            `migrations/${late}/requires.json`,
+            '{"backfill":"copy"}',
+          );
+          yield* table(
+            "copies",
+            "payload String, size UInt64",
+            " COMMENT 'filled'",
+          );
+          const refused = (file: string) =>
+            p.exec(
+              ["migrate", "rebase", late],
+              new RegExp(
+                `cannot run ${file} with the tables.*UNKNOWN_IDENTIFIER.*Nothing was changed`,
+              ),
+            );
+          yield* refused("backfill.sql");
+          yield* copy("body");
+          yield* refused("verify.sql");
+          yield* check("body");
+          const { preview } = yield* rebase(p, late);
+          expect(preview.waiting).toMatchObject({ job: "copy" });
+          // The check wrote nothing.
+          expect(yield* p.rows("SELECT id FROM copies")).toEqual([]);
+          yield* p.exec(["backfill", "run", "copy", "--ingestion-paused"]);
+          yield* p.exec(["migrate", "apply"]);
+          expect((yield* p.exec(["migrate", "status"])).pending).toBe(0);
+          expect((yield* p.exec(["schema", "diff"])).changes).toEqual([]);
+          expect(yield* p.rows("SELECT * FROM copies ORDER BY id")).toEqual([
+            { id: 1, payload: "a", size: "1" },
+            { id: 2, payload: "bb", size: "2" },
+          ]);
+        }),
+    );
 
   it.effect("refuses an order that a new database could never run", () =>
     Effect.gen(function* () {

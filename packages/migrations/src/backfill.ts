@@ -14,6 +14,7 @@ import {
   hash,
   inspectSchema,
   drift,
+  replayReason,
   type Snapshot,
 } from "./schema.ts";
 import { definedViews, replacedBy, viewParts } from "./definition.ts";
@@ -37,13 +38,13 @@ import {
 } from "./backfill/planner.ts";
 import { reduceBatches } from "./backfill/progress.ts";
 import { executeBatches, type Options } from "./backfill/executor.ts";
-import { predicate, type Spec } from "./backfill/ranges.ts";
+import { params, predicate, type Spec } from "./backfill/ranges.ts";
 export {
   loadDefinition,
   planDefinition,
   verified,
 } from "./backfill/planner.ts";
-export { params } from "./backfill/ranges.ts";
+export { params };
 const identifier = Schema.String.check(Schema.isPattern(/^[A-Za-z_]\w*$/));
 const config = Schema.Struct({
   source: identifier,
@@ -374,8 +375,8 @@ const refuseReplaced = (
   return Effect.void;
 };
 
-// gate does not look at the tables of a job that has not started. Without them,
-// a migration that waits for the job could never run.
+// gate does not look at the tables of a job that has not started. If the job
+// cannot run with them, a migration that waits for it never could either.
 export const checkJobTables = Effect.fn("Backfill.checkTables")(function* (
   root: string,
   name: string,
@@ -392,8 +393,36 @@ export const checkJobTables = Effect.fn("Backfill.checkTables")(function* (
         gone.join(" or ") +
         " for this backfill. Nothing was changed. Update the backfill, or the migration that waits for it, before you rebase.",
     );
-  if ("ast" in job)
-    yield* planDefinition(job, yield* inspectSchema(new Set(names)));
+  const range =
+    "ast" in job
+      ? yield* Effect.map(
+          planDefinition(job, yield* inspectSchema(new Set(names))),
+          ({ full }) =>
+            params(job.spec.range.type, { from: full.from, to: full.from }),
+        )
+      : { from: String(job.spec.from), to: String(job.spec.from) };
+  // EXPLAIN resolves every column and writes nothing. ClickHouse can evaluate
+  // subqueries for it, so the range is empty.
+  const db = yield* Database;
+  for (const [file, sql] of [
+    ["backfill.sql", job.sql],
+    ["verify.sql", job.verify],
+  ] as const)
+    yield* db.command("EXPLAIN PIPELINE " + sql, undefined, range).pipe(
+      Effect.mapError((error) =>
+        // Without a reason, the server did not answer.
+        error.reason === undefined
+          ? error
+          : fault(
+              name,
+              "ClickHouse cannot run " +
+                file +
+                " with the tables that the applied migrations leave: " +
+                replayReason(error) +
+                ". Nothing was changed. Update the backfill, or the migration that waits for it, before you rebase.",
+            ),
+      ),
+    );
 });
 
 // Jobs that name this migration in backfill.json. A draft that cannot be read

@@ -30,9 +30,9 @@ Two more commands produce forward corrections.
 - `npx clickbox migrate revert <migration-directory-name>` generates a new migration that undoes a supported change. Update `schema/` to match. Reverting a schema cannot recover deleted rows.
 - `npx clickbox migrate rebase <migration-directory-name>` reorders an unpublished migration from your branch against a trusted target. Preview it, confirm the migration is unpublished everywhere, then repeat with the confirmation token.
 
-A migration with its own `requires.json` keeps it. If the job is not verified, the preview shows it under `waiting`. `migrate apply` always checks the job again at the new position. The preview also lists `jobs` whose `backfill.json` names the migration. Set `requires` in those files to the new directory name after the rebase. Until then, the jobs refuse to run. If the applied migrations no longer have a table that the job uses, `rebase` stops, because the migration could never run.
+A migration with its own `requires.json` keeps it. If the job is not verified, the preview shows it under `waiting`. `migrate apply` always checks the job again at the new position. The preview also lists `jobs` whose `backfill.json` names the migration. Set `requires` in those files to the new directory name after the rebase. Until then, the jobs refuse to run. `rebase` also checks that the job can still run after the applied migrations. If they renamed or dropped a table or column that `backfill.sql` or `verify.sql` uses, `rebase` stops, because the migration could never run on a new database.
 
-`rebase` also stops if a job names your migration in `requires` and an applied migration already waited for that job. Your migration would come after the one that waited, so a new database could never run either. Set `requires` back to an earlier migration.
+`rebase` stops too if a job names your migration in `requires` and an applied migration already waited for that job. Your migration would come after the one that waited, so a new database could never run either. Set `requires` back to an earlier migration.
 
 ### Rebase while other migrations are pending
 
