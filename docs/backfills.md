@@ -98,9 +98,10 @@ Some views are refused because the result could be wrong or could not be checked
 
 - **Float columns.** The order of the rows changes a float sum, so a correct copy can look wrong. Use a `Decimal`, or write the job yourself with a tolerance that suits your data.
 - **A destination type that differs from the result.** ClickHouse can shorten a large sum to fit a smaller type without an error. The message names the type to use.
+- **`ALIAS` columns.** ClickHouse computes them again on every read, so the check may see other values.
 - **`SummingMergeTree` that would merge the wrong rows.** Every key must be in `ORDER BY`. If you list columns, as in `SummingMergeTree(revenue)`, the list must include every count and sum. `min` and `max` are refused, because this engine would add them up.
 
-`SummingMergeTree` removes a row when all its sums are zero or `NULL`. If the view has no `count()`, the check ignores such groups on both sides.
+`SummingMergeTree` removes a row when all its sums are zero or `NULL`. If the view has no `count()`, the check ignores such groups on both sides. It still fails if an empty group has a value in the destination, or the other way round.
 
 ### Aggregate states
 
@@ -144,7 +145,7 @@ A job can have up to 10,000 batches. Partition batches are trimmed to your range
 
 Write dates as `YYYY-MM-DD`. Write timestamps with whole seconds and an offset, such as `2025-01-01T01:00:00+01:00`. Clickbox converts them to UTC. Integers must be non-negative and within JavaScript's safe integer range.
 
-Always pass `--strategy`, including for integers. Without it, an integer job uses the [older format](#older-integer-jobs), which verifies the whole range only at the end.
+Always pass `--strategy`, including for integers. Without it, a job for one integer key and `count()` uses the [older format](#older-integer-jobs), which verifies the whole range only at the end.
 
 ## Run batches in parallel
 

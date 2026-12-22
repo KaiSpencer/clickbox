@@ -3,6 +3,7 @@ import { describe, expect, it } from "@effect/vitest";
 import type { Snapshot } from "../catalog.ts";
 import {
   checkDestination,
+  checkSource,
   quote,
   readView,
   render,
@@ -22,8 +23,10 @@ const source: Table = {
     ["price", "Decimal(9, 2)"],
     ["ratio", "Float64"],
     ["label", "String"],
+    ["kind", "Enum8('Float' = 1, 'it\\'s JSON' = 2)"],
+    ["roll", "UInt32"],
   ],
-  sql: "",
+  sql: "CREATE TABLE events (day Date, label String, roll UInt32 ALIAS rand()) ENGINE = MergeTree ORDER BY day",
 };
 const destination = (
   columns: Record<string, string>,
@@ -40,6 +43,7 @@ const read = (query: string) => readView("daily_mv", query, source);
 const check = (query: string, target: Table) =>
   Effect.gen(function* () {
     const shape = yield* read(query);
+    yield* checkSource("daily_mv", shape, source);
     yield* checkDestination("daily_mv", shape, source, target);
     return shape;
   });
@@ -184,6 +188,7 @@ describe("checkDestination", () => {
     ["sum(ratio)", "Float64", /has type Float64/],
     ["max(ratio)", "Float64", /has type Float64/],
     ["sum(label)", "String", /Only integers and decimals/],
+    ["sum(roll)", "UInt64", /roll is an ALIAS column/],
   ] as const)("refuses %s", ([value, type, message]) =>
     Effect.gen(function* () {
       expect(
@@ -195,6 +200,16 @@ describe("checkDestination", () => {
         ),
       ).toMatch(message);
     }),
+  );
+  it.effect("accepts an enum whose labels look like types", () =>
+    check(
+      "SELECT day, kind, max(kind) AS v FROM events GROUP BY day, kind",
+      destination({
+        day: "Date",
+        kind: source.columns.find(([name]) => name === "kind")![1],
+        v: source.columns.find(([name]) => name === "kind")![1],
+      }),
+    ),
   );
   it.effect("refuses min in SummingMergeTree and a float key", () =>
     Effect.gen(function* () {

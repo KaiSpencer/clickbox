@@ -141,6 +141,17 @@ serverTests("Generated backfills", (it) => {
             const changed = (column: string, value: string, n: number) =>
               `SELECT * EXCEPT n REPLACE (if(n = ${n}, ${value}, ${column}) AS ${column}) FROM ${name}_good`;
             expect(yield* put(good), name).toBe(true);
+            // An empty group is not stored, so its absence is correct. A value
+            // in its place is wrong.
+            if (name === "sparse") {
+              const empty = `${good} WHERE total = 0 AND ifNull(extra, 0) = 0`;
+              expect(yield* put(`${good} EXCEPT ALL ${empty}`)).toBe(true);
+              expect(
+                yield* put(
+                  `${good} UNION ALL SELECT '2025-02-02', 'es', 1, 4, 1, NULL`,
+                ),
+              ).toBe(false);
+            }
             for (const { n } of all) {
               expect(
                 yield* put(`${good} WHERE n != ${n}`),
@@ -186,6 +197,34 @@ serverTests("Generated backfills", (it) => {
         );
       }),
     180_000,
+  );
+
+  it.effect("refuses jobs whose check could pass on wrong rows", () =>
+    Effect.gen(function* () {
+      const { exec, file } = yield* fixture;
+      yield* file(
+        "schema/odd.sql",
+        `CREATE TABLE odd (\`NULL\` UInt32, v UInt32) ENGINE = MergeTree ORDER BY v;
+         CREATE TABLE reserved (\`NULL\` UInt32, n UInt64) ENGINE = MergeTree ORDER BY n;
+         CREATE MATERIALIZED VIEW reserved_mv TO reserved AS SELECT \`NULL\`, sum(v) AS n FROM odd GROUP BY \`NULL\`;
+         CREATE TABLE replaced (id UInt32, n UInt64) ENGINE = ReplacingMergeTree ORDER BY id;
+         CREATE MATERIALIZED VIEW replaced_mv TO replaced AS SELECT id, count() AS n FROM events GROUP BY id;
+         CREATE TABLE short (id UInt32, n UInt8) ENGINE = MergeTree ORDER BY id;
+         CREATE MATERIALIZED VIEW short_mv TO short AS SELECT id, count() AS n FROM events GROUP BY id;`,
+      );
+      yield* exec(["migrate", "generate", "odd"]);
+      for (const [view, reason] of [
+        ["reserved", /Cannot split batches by NULL/],
+        ["replaced", /uses ReplacingMergeTree/],
+        ["short", /n must have type UInt64/],
+      ] as const)
+        yield* exec(
+          `backfill create job --view ${view}_mv --from 1 --to 9 --batch-size 4`.split(
+            " ",
+          ),
+          reason,
+        );
+    }),
   );
 
   it.effect("keeps the files of a view with one key and count()", () =>
