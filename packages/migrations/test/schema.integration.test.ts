@@ -618,15 +618,25 @@ it.live("limiting a Memory table is destructive, and cannot be reset", () =>
     yield* generate(root, "init", {});
     yield* fs.writeFileString(file, table + " SETTINGS max_rows_to_keep = 9");
     expect(String(yield* Effect.flip(generate(root, "limit", {})))).toContain(
-      "events: the oldest rows beyond the new limit will be deleted.",
+      "events: changing a setting of a Memory table deletes the rows beyond its limits.",
     );
     const { changes } = yield* generate(root, "limit", { destructive: true });
     expect(changes).toMatchObject([
       { kind: "modifySetting", dataImpact: "destructive", approval: true },
     ]);
+    // Any other setting applies the limit again.
+    yield* fs.writeFileString(
+      file,
+      table + " SETTINGS max_rows_to_keep = 9, compress = 1",
+    );
+    expect(
+      (yield* generate(root, "compress", { destructive: true })).changes,
+    ).toMatchObject([
+      { kind: "modifySetting", dataImpact: "destructive", approval: true },
+    ]);
     yield* fs.writeFileString(file, table);
     expect(String(yield* Effect.flip(generate(root, "reset", {})))).toContain(
-      "ClickHouse cannot reset the settings of a Memory table (max_rows_to_keep).",
+      "ClickHouse cannot reset the settings of a Memory table (compress, max_rows_to_keep).",
     );
   }).pipe(Effect.provide(platform)),
 );

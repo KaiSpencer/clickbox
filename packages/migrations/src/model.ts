@@ -258,8 +258,8 @@ export { editorTokens };
 export type Reviewed = {
   // Type changes that rewrite stored values.
   rewrites: ReadonlySet<string>;
-  // Statements that can delete what is stored, because they set a TTL or limit
-  // a Memory table, and whether the table can have older rows.
+  // Statements that can delete what is stored, because they set a TTL or a
+  // setting of a Memory table, and whether the table can have older rows.
   expiring: ReadonlyMap<string, boolean>;
 };
 

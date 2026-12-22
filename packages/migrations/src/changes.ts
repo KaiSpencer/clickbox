@@ -15,7 +15,6 @@ import {
   declarations,
   indexes,
   keyColumns,
-  memoryLimit,
   names,
   storageOf,
   tableTTL,
@@ -460,9 +459,10 @@ export const changes = Effect.fn("Schema.changes")(function* (
           reset.join(", ") +
           "). Set each one to its default instead.",
       );
-    if (set.some(([k]) => memoryLimit.test(k)))
+    if (set.length && previous.engine === "Memory")
       risks.push(
-        name + ": the oldest rows beyond the new limit will be deleted.",
+        name +
+          ": changing a setting of a Memory table deletes the rows beyond its limits.",
       );
     if (reset.length)
       warnings.push(

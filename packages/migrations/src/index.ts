@@ -425,7 +425,7 @@ function makeMigrator(lock: Semaphore.Semaphore) {
                                     kind === "modifyTTL"
                                       ? "ClickHouse applies the TTL to stored rows at once and deletes those that have expired."
                                       : kind === "modifySetting"
-                                        ? "ClickHouse deletes the oldest rows beyond the new limit at once."
+                                        ? "Changing a setting of a Memory table deletes the rows beyond its limits at once."
                                         : "ClickHouse replaces expired values with the column's default.",
                                   ]
                                 : []),

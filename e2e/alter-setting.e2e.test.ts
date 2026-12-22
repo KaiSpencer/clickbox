@@ -72,31 +72,43 @@ serverTests("Setting changes", (it) => {
     }),
   );
 
-  it.effect("limiting a Memory table needs approval", () =>
-    Effect.gen(function* () {
-      const project = yield* emptyProject;
-      yield* project.addMigration(
-        "initial",
-        "CREATE TABLE t (id UInt32) ENGINE = Memory",
-      );
-      yield* project.exec(["migrate", "apply"]);
-      for (const id of [1, 2, 3])
-        yield* project.command(`INSERT INTO t VALUES (${id})`);
-      yield* project.addMigration(
-        "limit",
-        "ALTER TABLE t MODIFY SETTING max_rows_to_keep = 2",
-      );
-      yield* project.exec(["migrate", "apply"], /require current approval/);
-      const rows = "SELECT id FROM t ORDER BY id";
-      expect(yield* project.rows(rows)).toHaveLength(3);
-      const plan = yield* project.exec(["migrate", "plan"]);
-      expect(plan.statements.at(-1).warning).toBe(
-        "ClickHouse deletes the oldest rows beyond the new limit at once.",
-      );
-      yield* project.exec(["migrate", "apply", "--confirm", plan.confirmation]);
-      expect(yield* project.rows(rows)).toEqual([{ id: 2 }, { id: 3 }]);
-      expect((yield* project.exec(["schema", "diff"])).changes).toEqual([]);
-    }),
+  it.effect.each<readonly [string, string, readonly number[], number]>([
+    ["", "max_rows_to_keep = 2", [1, 2, 3], 2],
+    // One insert can go beyond the limit until any setting changes.
+    ["SETTINGS max_rows_to_keep = 2", "compress = 1", [], 0],
+  ])(
+    "changing a Memory table with %s to %s needs approval",
+    ([before, change, inserts, left]) =>
+      Effect.gen(function* () {
+        const project = yield* emptyProject;
+        yield* project.addMigration(
+          "initial",
+          "CREATE TABLE t (id UInt32) ENGINE = Memory " + before,
+        );
+        yield* project.exec(["migrate", "apply"]);
+        for (const id of inserts)
+          yield* project.command(`INSERT INTO t VALUES (${id})`);
+        if (!inserts.length)
+          yield* project.command("INSERT INTO t VALUES (1), (2), (3)");
+        yield* project.addMigration(
+          "change",
+          "ALTER TABLE t MODIFY SETTING " + change,
+        );
+        yield* project.exec(["migrate", "apply"], /require current approval/);
+        expect(yield* project.rows("SELECT id FROM t")).toHaveLength(3);
+        const plan = yield* project.exec(["migrate", "plan"]);
+        expect(plan.statements.at(-1).warning).toBe(
+          "Changing a setting of a Memory table deletes the rows beyond its limits at once.",
+        );
+        yield* project.exec([
+          "migrate",
+          "apply",
+          "--confirm",
+          plan.confirmation,
+        ]);
+        expect(yield* project.rows("SELECT id FROM t")).toHaveLength(left);
+        expect((yield* project.exec(["schema", "diff"])).changes).toEqual([]);
+      }),
   );
 
   // Applies the table, then gives it other settings and one expired row.

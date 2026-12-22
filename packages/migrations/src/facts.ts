@@ -159,9 +159,6 @@ export function declaredSettings(ast: unknown): readonly string[] {
     : [];
 }
 
-// A Memory table deletes its oldest rows as soon as one of these allows fewer.
-export const memoryLimit = /^(min|max)_(rows|bytes)_to_keep$/;
-
 // The settings that ALTER TABLE ... MODIFY SETTING and RESET SETTING name.
 export function alteredSettings(ast: unknown) {
   const commands = children(node(ast).command_list);

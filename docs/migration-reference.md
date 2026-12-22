@@ -89,7 +89,7 @@ Changing a setting does not rewrite stored rows and needs no approval. A setting
 
 Some settings can only be set when a table is created, such as `index_granularity` and `enable_block_number_column`. Clickbox names them and refuses the change. It also refuses the settings listed under [table clauses](#table-clauses), and `= DEFAULT`, which ClickHouse ignores here. Use `RESET SETTING` instead.
 
-A `Memory` table deletes its oldest rows as soon as `max_rows_to_keep` or `max_bytes_to_keep` allows fewer. Changing one of these, or its `min_` counterpart, is therefore destructive: `migrate generate` needs `--allow-destructive`, and `migrate apply` needs [approval](migrations.md#confirm-destructive-changes) unless the same migration created the table. ClickHouse cannot reset the settings of a `Memory` table.
+Changing any setting of a `Memory` table makes ClickHouse apply the table's limits, such as `max_rows_to_keep`, and delete the rows beyond them. This can empty the table, even if you only change `compress`. It is therefore destructive: `migrate generate` needs `--allow-destructive`, and `migrate apply` needs [approval](migrations.md#confirm-destructive-changes) unless the same migration created the table. ClickHouse cannot reset the settings of a `Memory` table.
 
 ### View queries
 

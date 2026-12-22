@@ -24,8 +24,6 @@ import {
   type Wildcard,
   columnUses,
   indexClause,
-  alteredSettings,
-  memoryLimit,
   tableTTL,
   keyColumns,
   names,
@@ -518,7 +516,9 @@ const validate = Effect.fn("Migration.validate")(function* (
           return refused;
         if (step.kind === "resetSetting" && table?.engine === "Memory")
           return "ClickHouse cannot reset the settings of a Memory table. Set each one to its default instead.";
-        if (alteredSettings(ast).set.some((name) => memoryLimit.test(name)))
+        // Changing any setting of a Memory table applies its limits again, and
+        // deletes the rows beyond them.
+        if (table?.engine === "Memory")
           expiring.set(step.path, table?.created !== migration(step.path));
         return true;
       }
