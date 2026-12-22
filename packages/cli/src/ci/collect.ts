@@ -1147,8 +1147,8 @@ export const collect = Effect.fn("CI.collect")(function* (
     // newest come first.
     const jobBases =
       directory && !merged ? bases.slice(0, 1) : bases.toReversed();
-    // Whether a job works on the schema before a statement, and still fits the
-    // run before the first statement that waits for it.
+    // Whether a job works on the schema before a statement, and still fits a run
+    // before an earlier one.
     const checkSchema = Effect.fn("CI.checkSchema")(function* (
       job: Job,
       // A job that has run is only verified again.
@@ -1196,26 +1196,39 @@ export const collect = Effect.fn("CI.collect")(function* (
         ),
       );
     });
+    // Whether a run from before this branch would still count.
+    const canHaveRun = Effect.fn("CI.canHaveRun")(function* (
+      job: Job,
+      wait?: Step,
+    ) {
+      const start = pending[0];
+      const tables = [job.source, job.destination];
+      if (
+        !older.has(job.name) ||
+        steps
+          .slice(steps.indexOf(start!), gateOf(job.name))
+          .some(
+            (s) =>
+              (s.kind === "dropTable" && tables.includes(s.target)) ||
+              (s.kind === "renameTable" &&
+                (tables.includes(s.target) || tables.includes(s.to))),
+          )
+      )
+        return false;
+      const listed = report.unchecked.length;
+      const accepted = yield* Effect.result(
+        Effect.gen(function* () {
+          yield* checkSchema(job, false, start);
+          if (wait) yield* checkSchema(job, true, wait, start);
+        }),
+      );
+      report.unchecked.length = listed;
+      return accepted._tag === "Success";
+    });
     const check = Effect.fn("CI.check")(function* (name: string, wait?: Step) {
       const job = yield* usableJob(name, reviewed, jobBases, steps, finished);
       const ran = finished.has(name);
       if (ran && !wait) return job;
-      if (!ran) {
-        const by = written?.[gateOf(name)]?.get(job.destination);
-        if (by && older.has(name)) {
-          unsure.add(name);
-          return job;
-        }
-        if (by)
-          return yield* Effect.fail(
-            new Error(
-              by +
-                " writes to " +
-                job.destination +
-                " before this job can run. A backfill needs an empty destination.",
-            ),
-          );
-      }
       const last =
         ran &&
         wait &&
@@ -1225,21 +1238,23 @@ export const collect = Effect.fn("CI.collect")(function* (
       if (last && !changed(job, last, wait)) return job;
       const again = ran || wait !== firstWait(name);
       const first = wait && steps.find((s) => s.requires === name);
-      const result = yield* Effect.result(checkSchema(job, again, wait, first));
-      if (result._tag === "Success") return job;
-      if (!again && older.has(name)) {
-        // It can have run before this branch broke it.
-        const listed = report.unchecked.length;
-        const before = yield* Effect.result(
-          checkSchema(job, false, pending[0]),
-        );
-        report.unchecked.length = listed;
-        if (before._tag === "Success") {
-          unsure.add(name);
-          return job;
-        }
+      const works = yield* Effect.result(checkSchema(job, again, wait, first));
+      const by = !again && written?.[gateOf(name)]?.get(job.destination);
+      if (works._tag === "Success" && !by) return job;
+      if (!again && (yield* canHaveRun(job, wait))) {
+        unsure.add(name);
+        return job;
       }
-      return yield* Effect.fail(result.failure);
+      return yield* Effect.fail(
+        works._tag === "Failure"
+          ? works.failure
+          : new Error(
+              by +
+                " writes to " +
+                job.destination +
+                " before this job can run. A backfill needs an empty destination.",
+            ),
+      );
     });
     const results = new Map<
       string,
@@ -1273,10 +1288,7 @@ export const collect = Effect.fn("CI.collect")(function* (
       if (!name) continue;
       const last = waits.get(name);
       let result = last?.result ?? (yield* usable(name));
-      if (unsure.has(name)) {
-        explain(name);
-        continue;
-      }
+      if (unsure.has(name)) explain(name);
       if (
         last &&
         result._tag === "Success" &&

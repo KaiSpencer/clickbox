@@ -1565,14 +1565,7 @@ it.live("leaves it to the database whether an older job can run", () =>
       // A migration writes to its destination, before or on this branch.
       [events + "\n" + totals, { [second]: row, ...waiting }],
       [[events, totals, row].join("\n"), waiting],
-      [
-        events + "\n" + totals,
-        {
-          [second]: ["DROP TABLE totals;", totals, row].join("\n"),
-          ...waiting,
-        },
-      ],
-      // It reads a column that this branch drops.
+      // It copies a column that this branch drops.
       [
         events
           .replace("id UInt32", "key UInt32, id UInt32")
@@ -1632,6 +1625,62 @@ it.live("refuses a job that could not run on the base branch either", () =>
     expect((yield* broken.report(1)).problems).toMatchObject([
       { details: [expect.stringContaining("backfill.sql is not valid")] },
     ]);
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.live("refuses a job for which an earlier run does not help", () =>
+  Effect.gen(function* () {
+    const { gate, wait, history, spec, refused, row } = seeding();
+    const verify = "backfills/history/verify.sql";
+    const files: Record<string, string> = {
+      [first]: events + "\n" + totals,
+      ...history,
+      [spec]: history[spec]!.replace('"requires":"20260102000000_second",', ""),
+    };
+    const waiting = wait("history");
+    const last = "migrations/20260104000000_last/";
+    const cases: [Record<string, string>, Record<string, string>, unknown][] = [
+      // Its verification never worked.
+      [
+        {
+          [verify]:
+            "SELECT max(gone) > 0 AND {from:UInt64} < {to:UInt64} AS ok FROM totals",
+        },
+        { [second]: row },
+        [{ details: [expect.stringContaining("verify.sql is not valid")] }],
+      ],
+      // Its table was replaced.
+      [
+        {},
+        { [second]: ["DROP TABLE totals;", totals, row].join("\n") },
+        refused("20260102000000_second/migration.sql#00000003"),
+      ],
+      // No run fits both statements that wait for it.
+      [
+        {},
+        {
+          [second]: row,
+          [gate + "migration.sql"]:
+            "ALTER TABLE events MODIFY COLUMN size UInt64;",
+          [last + "requires.json"]: '{"backfill":"history"}',
+          [last + "migration.sql"]: "ALTER TABLE events ADD COLUMN b String;",
+        },
+        [{ details: [expect.stringContaining("range column")] }],
+      ],
+    ];
+    for (const [base, changes, problems] of cases) {
+      const { commit, report } = yield* repository({
+        ...files,
+        // The range column is not in the sorting key, so its type can change.
+        [spec]: files[spec]!.replace('"column":"id"', '"column":"size"'),
+        "backfills/history/backfill.sql": history[
+          "backfills/history/backfill.sql"
+        ]!.replaceAll("id ", "size "),
+        ...base,
+      });
+      yield* commit({ ...waiting, ...changes });
+      expect((yield* report(1)).problems).toMatchObject(problems as object[]);
+    }
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
