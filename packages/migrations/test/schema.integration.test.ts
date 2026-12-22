@@ -1028,6 +1028,22 @@ it.live.each<
     ],
   ],
   [
+    "a column with the name of a clause",
+    [
+      ", settings UInt32",
+      "",
+      "TO t AS SELECT id, count() AS n FROM s GROUP BY id",
+    ],
+    [
+      ", settings UInt32",
+      "",
+      "TO t AS SELECT id, sum(settings) AS n FROM s WHERE settings > 1 GROUP BY id",
+    ],
+    [
+      "ALTER TABLE v MODIFY QUERY SELECT id, sum(`settings`) AS n FROM s WHERE `settings` > 1 GROUP BY id;",
+    ],
+  ],
+  [
     "a column that the view starts to use",
     ["", "", "TO t AS SELECT id, count() AS n FROM s GROUP BY id"],
     [

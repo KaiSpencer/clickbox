@@ -15,12 +15,14 @@ import {
   expectedFrom,
   differences,
 } from "./schema.ts";
+import { definedViews } from "./definition.ts";
 import { altersInPlace, classify, type Reviewed } from "./model.ts";
 import { validateDeployment, viewDefiner } from "./validate.ts";
 import {
   clashes,
   declaredColumns,
   queryReads,
+  trigger,
   type TableFunction,
 } from "./facts.ts";
 import { approval } from "./generate.ts";
@@ -312,10 +314,130 @@ function nameFilter(names: Iterable<string>) {
   return values.length ? "hex(name) IN (" + values.join(",") + ")" : "0";
 }
 
+type Edge = {
+  readonly name: string;
+  readonly managed: boolean;
+  // Whether an insert into this table runs the view.
+  readonly runsOn: (table: string) => boolean;
+  readonly source?: string;
+  readonly destination: string;
+};
+const edge = Effect.fn("Migration.viewEdge")(function* (
+  view: { name: string; sql: string },
+  home: string,
+  managed: boolean,
+) {
+  const name = qualified(view.name, home);
+  const parsed = yield* Effect.option(parseSql(view.sql));
+  if (parsed._tag === "None") {
+    // Treat any table that the text names as the source.
+    const to = /^[^(]*? TO (\S+)/.exec(view.sql)?.[1]?.replaceAll("`", "");
+    return to === undefined
+      ? undefined
+      : ({
+          name,
+          managed,
+          runsOn: (table) =>
+            mentions(view.sql, table.slice(table.lastIndexOf(".") + 1)),
+          destination: qualified(to, home),
+        } satisfies Edge);
+  }
+  const ast = parsed.value;
+  const to = destinationView(ast)
+    ? ast.targets?.targets.find((t) => t.kind === "To")
+    : undefined;
+  const source = trigger((ast as { select?: unknown }).select);
+  if (!to?.table_name || !source) return undefined;
+  const table = qualified(source, home);
+  return {
+    name,
+    managed,
+    runsOn: (other) => other === table,
+    source: table,
+    destination: (to.table_database || home) + "." + to.table_name,
+  } satisfies Edge;
+});
+// Replay knows no unmanaged views. One that reads what a managed view writes,
+// and leads back to its source, makes every insert there fail.
+const liveCycles = Effect.fn("Migration.liveCycles")(function* (
+  pending: MigrationSteps,
+  managed: readonly { name: string; engine: string; sql: string }[],
+) {
+  if (!pending.some((s) => s.kind === "view" || s.kind === "modifyQuery"))
+    return;
+  const db = yield* Database;
+  const rows = yield* viewRows(
+    yield* db.rows(
+      "SELECT database AS db,currentDatabase() AS local,name,engine,create_table_query AS sql FROM system.tables WHERE engine='MaterializedView'",
+    ),
+  );
+  const views = managed.filter((t) => t.engine === "MaterializedView");
+  const names = new Set(views.map((t) => t.name));
+  const others: Edge[] = [];
+  for (const row of rows)
+    if (row.db !== row.local || !names.has(row.name)) {
+      const found = yield* edge(row, row.db, false);
+      if (found) others.push(found);
+    }
+  const home = rows[0]?.local;
+  if (home === undefined || !others.length) return;
+  const own = new Map<string, Edge>();
+  const existing = new Map<string, string>();
+  for (const view of views) {
+    const found = yield* edge(view, home, true);
+    if (!found) continue;
+    own.set(view.name, found);
+    existing.set(view.name, found.destination.slice(home.length + 1));
+  }
+  for (const step of yield* definedViews(pending, existing)) {
+    if (step.kind === "dropView") own.delete(step.target);
+    if (step.kind === "renameTable") {
+      const [from, to] = [home + "." + step.target, home + "." + step.to];
+      for (const [name, view] of own) {
+        const source = view.source === from ? to : view.source;
+        own.set(name, {
+          ...view,
+          ...(source && { source, runsOn: (table) => table === source }),
+          destination: view.destination === from ? to : view.destination,
+        });
+      }
+    }
+    if (step.kind !== "view") continue;
+    const changed = yield* edge(
+      { name: step.target, sql: step.sql },
+      home,
+      true,
+    );
+    if (!changed) continue;
+    own.set(step.target, changed);
+    // Every table that an insert into the TO table reaches, and the first
+    // unmanaged view on the way.
+    const reached = new Map<string, Edge | undefined>([
+      [changed.destination, undefined],
+    ]);
+    // Managed views come first, because replay already checks those paths.
+    const all = [...own.values(), ...others];
+    for (const [table, through] of reached)
+      for (const view of all)
+        if (view.runsOn(table) && !reached.has(view.destination))
+          reached.set(
+            view.destination,
+            through ?? (view.managed ? undefined : view),
+          );
+    const through = changed.source && reached.get(changed.source);
+    if (through)
+      return yield* fault(
+        step.path,
+        `View ${step.target} would lead back to its own source table through ${through.name}, which Clickbox does not manage. Every insert into ${changed.source!.slice(changed.source!.lastIndexOf(".") + 1)} would fail. Review and remove dependent objects first.`,
+      );
+  }
+});
+
 export const liveDependencies = Effect.fn("Migration.dependencies")(function* (
   pending: MigrationSteps,
-  managed: readonly { name: string; engine: string }[],
+  managed: readonly { name: string; engine: string; sql: string }[],
 ) {
+  yield* liveCycles(pending, managed);
   const db = yield* Database;
   // ClickHouse tracks MV source edges but omits explicit TO destinations.
   // Managed views were checked column-by-column by validateReplay.

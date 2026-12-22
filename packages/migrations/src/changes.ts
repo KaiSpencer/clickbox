@@ -3,6 +3,7 @@ import * as Schema from "effect/Schema";
 import { parseSql } from "@clickbox/core/parser";
 import {
   clausesOf,
+  written as quoteNames,
   type Clause,
   describe,
   editorTokens,
@@ -154,9 +155,11 @@ export const changes = Effect.fn("Schema.changes")(function* (
         from.head.join(" ") === to.head.join(" ") &&
         from.select !== to.select
       ) {
-        queries.push(
-          "ALTER TABLE " + name + " MODIFY QUERY " + to.select + ";",
+        const query = quoteNames(
+          Buffer.from(to.select),
+          yield* editorTokens(to.select),
         );
+        queries.push("ALTER TABLE " + name + " MODIFY QUERY " + query + ";");
         requeried.add(name);
         warnings.push(
           name +

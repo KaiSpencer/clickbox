@@ -60,7 +60,10 @@ export const verifiedChanges = Effect.fn("Schema.verifyChanges")(function* (
   before: Snapshot,
   after: Snapshot,
   options: Options,
-  rebuild: (steps: MigrationSteps) => ReturnType<typeof reconstruct>,
+  rebuild: (
+    steps: MigrationSteps,
+    unapplied: MigrationSteps,
+  ) => ReturnType<typeof reconstruct>,
   droppedViews: ReadonlySet<string> = new Set(),
 ) {
   return yield* verifiedPlan(before, after, options, (result) =>
@@ -81,7 +84,7 @@ export const verifiedChanges = Effect.fn("Schema.verifyChanges")(function* (
       // An accepted live schema can use another server's rendering.
       const rebuilt = yield* align(
         after,
-        yield* named(rebuild(replay)),
+        yield* named(rebuild(replay, parsed)),
         replay,
         "second",
       );
@@ -169,7 +172,7 @@ export const generate = Effect.fn("Schema.generate")(function* (
     before,
     after,
     options,
-    (steps) => reconstruct(steps, root),
+    (steps, unapplied) => reconstruct(steps, root, root, unapplied),
   );
   if (!result.sql.length || options.preview) return { ...result, path: null };
   if (!history.length) yield* initialize(root);

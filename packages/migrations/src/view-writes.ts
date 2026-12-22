@@ -114,14 +114,16 @@ export const checkViewWrites = Effect.fn("Schema.checkViewWrites")(function* (
 // query here that returns a column its TO table does not have, and inserts then
 // leave that column out without an error. CREATE refuses it, so create the same
 // view under another name first. Then check that the view can write. Another
-// statement may follow much later, or never, so the last one is too late.
+// statement may follow much later, or never, so the last one is too late. Give
+// no edges to skip this for an applied statement: an external table can have
+// changed since then.
 export const checkNewQuery = Effect.fn("Schema.checkNewQuery")(function* <
   A,
   E,
   R,
 >(
   view: MigrationSteps[number] | undefined,
-  edges: ReadonlyMap<string, ViewEdges>,
+  edges: ReadonlyMap<string, ViewEdges> | undefined,
   change: Effect.Effect<A, E, R>,
 ) {
   if (view?.kind !== "view") return void (yield* change);
@@ -147,5 +149,5 @@ export const checkNewQuery = Effect.fn("Schema.checkNewQuery")(function* <
         ),
       );
   yield* change;
-  yield* checkViewWrites([view], edges);
+  if (edges) yield* checkViewWrites([view], edges);
 });

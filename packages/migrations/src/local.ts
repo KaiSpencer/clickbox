@@ -32,6 +32,8 @@ export const localAnalysis = (
   steps: MigrationSteps,
   joinUseNulls?: boolean,
   checkViews = false,
+  // Whether a view must also be able to write right after each MODIFY QUERY.
+  checkQueries = false,
 ) =>
   Layer.unwrap(
     Effect.gen(function* () {
@@ -55,7 +57,7 @@ export const localAnalysis = (
               yield* applyUntil(i);
               yield* checkNewQuery(
                 defined.find((s) => s.path === path),
-                edges,
+                checkQueries ? edges : undefined,
                 applyUntil(i + 1),
               );
             }

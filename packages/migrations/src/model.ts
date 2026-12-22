@@ -143,7 +143,7 @@ export function defaultExpressions(tokens: readonly EditorToken[]) {
 
 // The original text of tokens. Migrations need two names quoted that
 // ClickHouse does not quote inside an expression.
-function written(bytes: Buffer, tokens: readonly EditorToken[]) {
+export function written(bytes: Buffer, tokens: readonly EditorToken[]) {
   let result = "";
   let from = tokens[0]?.begin ?? 0;
   for (const [i, { text, word, begin, end }] of tokens.entries()) {

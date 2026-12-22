@@ -144,7 +144,7 @@ Only rows inserted later use the new query. Rows already in the `TO` table keep 
 
 `migrate generate` writes this statement when only the query of a view changed, and needs `--preserve-history`. If the name, columns, `TO` table, comment or `SQL SECURITY` of the view also changed, Clickbox drops the view and creates it again, which also needs `--allow-destructive`. It does the same if a view could not keep working between two of the statements, for example because two views swap their source tables. Rows inserted between the two statements do not reach the view, so pause writes first.
 
-Every column that the query returns must exist in the `TO` table. ClickHouse checks this for a new view, but not for `MODIFY QUERY`: it then drops the values of a misspelled column on every insert, without an error. Clickbox refuses such a query. It also refuses one that leaves the view unable to write, even if a later statement in the migration would fix that.
+Every column that the query returns must exist in the `TO` table. ClickHouse checks this for a new view, but not for `MODIFY QUERY`: it then drops the values of a misspelled column on every insert, without an error. Clickbox refuses such a query. It also refuses one that leaves the view unable to write, even if a later statement in the migration would fix that. `migrate plan` and `migrate apply` also stop if an unmanaged view on the server would lead the view back to its own source table.
 
 ### Older servers
 

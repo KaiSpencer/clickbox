@@ -394,13 +394,18 @@ export const sameViewQuery = Effect.fn("Definition.sameViewQuery")(function* (
 // no earlier step creates stays as it is.
 export const definedViews = Effect.fn("Definition.definedViews")(function* (
   steps: MigrationSteps,
+  // The TO table of each view that exists before the first step.
+  existing: ReadonlyMap<string, string> = new Map(),
 ) {
   if (!steps.some((s) => s.kind === "modifyQuery")) return steps;
-  const destinations = new Map<string, string>();
+  const destinations = new Map(existing);
   return yield* Effect.forEach(steps, (step) =>
     Effect.gen(function* () {
       if (step.kind === "view") destinations.set(step.target, step.destination);
       if (step.kind === "dropView") destinations.delete(step.target);
+      if (step.kind === "renameTable")
+        for (const [view, table] of destinations)
+          if (table === step.target) destinations.set(view, step.to);
       const destination = destinations.get(step.target);
       if (step.kind !== "modifyQuery" || !destination) return step;
       const tokens = yield* editorTokens(step.sql);

@@ -1,3 +1,4 @@
+import { join } from "node:path";
 import { Effect } from "effect";
 import { expect } from "@effect/vitest";
 import { emptyProject, serverTests } from "./server.ts";
@@ -111,6 +112,45 @@ serverTests("View query changes", (it) => {
       yield* project.exec(["migrate", "resolve", attempt]);
       expect((yield* project.exec(["migrate", "apply"])).applied).toEqual([]);
       expect((yield* project.exec(["schema", "diff"])).changes).toEqual([]);
+    }),
+  );
+
+  it.effect("a loop through an unmanaged view is refused", () =>
+    Effect.gen(function* () {
+      const project = yield* emptyProject;
+      yield* project.addMigration(
+        "initial",
+        [
+          ...["s", "t", "u"].map(
+            (t) =>
+              `CREATE TABLE ${t} (id UInt32) ENGINE = MergeTree ORDER BY id`,
+          ),
+          view("id FROM s"),
+        ].join(";\n"),
+      );
+      yield* project.exec(["migrate", "apply"]);
+      yield* project.command(
+        "CREATE MATERIALIZED VIEW other TO u AS WITH a AS (SELECT id FROM t) SELECT id FROM a",
+      );
+      const loop = yield* project.addMigration(
+        "loop",
+        "ALTER TABLE v MODIFY QUERY SELECT id FROM u",
+      );
+      for (const command of ["plan", "apply"])
+        yield* project.exec(
+          ["migrate", command],
+          /View v would lead back to its own source table through \w+\.other, .* Every insert into u would fail/,
+        );
+      yield* project.fs.remove(join(project.migrations, loop), {
+        recursive: true,
+      });
+      yield* project.addMigration(
+        "filter",
+        "ALTER TABLE v MODIFY QUERY SELECT id FROM s WHERE id IN (SELECT id FROM u)",
+      );
+      const plan = yield* project.exec(["migrate", "plan"]);
+      yield* project.exec(["migrate", "apply", "--confirm", plan.confirmation]);
+      yield* project.command("INSERT INTO s VALUES (1)");
     }),
   );
 

@@ -50,7 +50,7 @@ it.live("a continued replay matches a fresh one after every statement", () =>
     const { result, count } = yield* sessions(
       Effect.gen(function* () {
         const replay = yield* openReplay();
-        return yield* Effect.forEach(prefixes, replay.at);
+        return yield* Effect.forEach(prefixes, (prefix) => replay.at(prefix));
       }),
     );
     expect(result).toEqual(fresh);
@@ -179,17 +179,38 @@ it.live.each<readonly [string, readonly string[], string]>([
       "CREATE MATERIALIZED VIEW b TO y AS SELECT id FROM x",
       ...changes,
     ]);
-    expect(String(yield* Effect.flip(reconstruct(steps)))).toContain(reason);
+    const replayed = reconstruct(steps, undefined, undefined, steps);
+    expect(String(yield* Effect.flip(replayed))).toContain(reason);
     expect(
       String(
         yield* Effect.flip(
           AnalysisEngine.pipe(
-            Effect.provide(localAnalysis(steps, undefined, true)),
+            Effect.provide(localAnalysis(steps, undefined, true, true)),
           ),
         ),
       ),
     ).toContain(reason);
   }).pipe(Effect.provide(platform)),
+);
+
+it.live("an applied query may fail after an external table changed", () =>
+  Effect.gen(function* () {
+    // As if x had another type when the first change was applied.
+    const steps = yield* parseChanges([
+      "CREATE TABLE s (id UInt32, x Array(UInt32)) ENGINE=MergeTree ORDER BY id",
+      "CREATE TABLE t (id UInt32) ENGINE=MergeTree ORDER BY id",
+      "CREATE MATERIALIZED VIEW v TO t AS SELECT id FROM s",
+      "ALTER TABLE v MODIFY QUERY SELECT x AS id FROM s",
+      "ALTER TABLE v MODIFY QUERY SELECT id FROM s",
+    ]);
+    const replay = yield* openReplay();
+    yield* replay.checked(steps.slice(0, 4), []);
+    const [, , view] = yield* replay.checked(steps, steps.slice(4));
+    expect(view!.sql).toContain("SELECT id FROM s");
+    expect(
+      String(yield* Effect.flip(replay.checked(steps, steps.slice(3)))),
+    ).toContain("View v returns id as Array(UInt32)");
+  }).pipe(Effect.scoped, Effect.provide(platform)),
 );
 
 it.live("a new query is checked for a view with any name", () =>
@@ -289,7 +310,7 @@ it.live("a different or shorter history never reuses an engine", () =>
     const { result, count } = yield* sessions(
       Effect.gen(function* () {
         const replay = yield* openReplay();
-        return yield* Effect.forEach(histories, replay.at);
+        return yield* Effect.forEach(histories, (prefix) => replay.at(prefix));
       }),
     );
     expect(result).toEqual(fresh);
