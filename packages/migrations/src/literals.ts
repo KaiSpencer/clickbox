@@ -22,7 +22,9 @@ type Literal =
       readonly kind: "array" | "tuple" | "map";
       readonly items: readonly Literal[];
     }
-  | { readonly kind: "null" | "boolean" };
+  // An item of an array, tuple or map can also be an expression, such as a
+  // column. Unreadable means a value that is written in an unusual way.
+  | { readonly kind: "null" | "boolean" | "expression" | "unreadable" };
 
 // ClickHouse reads a larger number as a float, and can add to it when it turns
 // that into a wide integer: Int128 DEFAULT 1e21 stores 1000000000000000000010.
@@ -57,14 +59,38 @@ export function readLiteral(
     const list: Literal[] = [];
     let commas = 0;
     while (!take(end)) {
-      const item = read();
-      if (!item) return undefined;
+      const start = at;
+      let item = read();
+      if (!item || (tokens[at]?.text !== "," && tokens[at]?.text !== end)) {
+        at = start;
+        item = other();
+      }
       list.push(item);
       if (take(",")) commas++;
       else if (tokens[at]?.text !== end) return undefined;
     }
     return { list, commas };
   };
+  // Skips an item that is not a literal.
+  function other(): Literal {
+    const start = at;
+    let depth = 0;
+    for (; at < tokens.length; at++) {
+      const { text } = tokens[at]!;
+      if (!depth && /^[,)\]]$/.test(text)) break;
+      if (/^[([{]$/.test(text)) depth++;
+      if (/^[)\]}]$/.test(text)) depth--;
+    }
+    const plain = tokens.slice(start, at).every((token, i, all) => {
+      if (token.number || /^['$]/.test(token.text)) return true;
+      if (/^[+-]$/.test(token.text))
+        return i === 0 || /^[-+,([]$/.test(all[i - 1]!.text);
+      return /^([,()[\]]|array|tuple|map|negate|null|true|false|nan|inf|infinity)$/i.test(
+        token.text.replace(/^([`"])(.*)\1$/, "$2"),
+      );
+    });
+    return { kind: plain ? "unreadable" : "expression" };
+  }
   function read(): Literal | undefined {
     if (take("+")) return signed(1n);
     if (take("-")) return signed(-1n);
@@ -164,7 +190,8 @@ function misfit(
   const last = inner.at(-1);
   if (/^(nullable|lowcardinality|simpleaggregatefunction)$/.test(name) && last)
     return misfit(last, literal, nested);
-  if (literal.kind === "null") return undefined;
+  if (literal.kind === "null" || literal.kind === "expression")
+    return undefined;
   const integer = integerType(type);
   if (integer) {
     // Beside a boolean, ClickHouse reads the numbers in an array as booleans.
@@ -222,9 +249,56 @@ function pairs(
   // all keys and all values, is not read here.
   if (name !== "map" || literal.kind !== "array") return undefined;
   const all = items.map((item) =>
-    item.kind === "tuple" ? zip(item.items) : undefined,
+    item.kind === "expression"
+      ? []
+      : item.kind === "tuple"
+        ? zip(item.items)
+        : undefined,
   );
   return all.every((item) => item !== undefined) ? all.flat() : undefined;
+}
+
+// In [(flag, 1.5), (7, 2)] ClickHouse can read 7 as a boolean, because the first
+// tuple has one in that position. The type of an expression is not known here,
+// so report every number but 0 and 1 that shares a position with one. A plain
+// array such as [flag, 7] keeps its numbers.
+function besideExpression(
+  type: Node,
+  literals: readonly Literal[],
+  depth: "single" | "item" | "nested" = "single",
+): Misfit | undefined {
+  const name = text(type.name).toLowerCase();
+  const inner = inside(type);
+  const last = inner.at(-1);
+  if (/^(nullable|lowcardinality|simpleaggregatefunction)$/.test(name) && last)
+    return besideExpression(last, literals, depth);
+  const integer = integerType(type);
+  if (integer)
+    return depth === "nested" &&
+      literals.some((item) => item.kind === "expression") &&
+      literals.some(
+        (item) =>
+          item.kind === "number" && item.value !== 0n && item.value !== 1n,
+      )
+      ? { type: integer, certain: false }
+      : undefined;
+  const positions = new Map<Node, Literal[]>();
+  for (const literal of literals)
+    for (const [target, item] of pairs(name, inner, literal) ?? [])
+      positions.set(target, [...(positions.get(target) ?? []), item]);
+  // A map can be written as an array of pairs.
+  const pairwise = name === "map" && literals.some((l) => l.kind === "array");
+  const next =
+    depth !== "single" || pairwise
+      ? "nested"
+      : name === "array" || name === "map"
+        ? "item"
+        : "single";
+  for (const [target, items] of positions) {
+    const lost = besideExpression(target, items, next);
+    if (lost) return lost;
+  }
+  return undefined;
 }
 
 // Whether an expression only writes down a value.
@@ -247,7 +321,8 @@ export function defaultMisfit(
   if (!default_expression || !data_type) return undefined;
   const type = node(data_type);
   const literal = tokens && readLiteral(tokens);
-  if (literal) return misfit(type, literal);
+  if (literal)
+    return misfit(type, literal) ?? besideExpression(type, [literal]);
   const found = firstInteger(type);
   return found && (!tokens || constant(default_expression))
     ? { type: found, certain: false }

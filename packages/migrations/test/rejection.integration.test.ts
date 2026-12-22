@@ -200,6 +200,35 @@ it.effect.each<readonly [string, string]>([
           " for n fits Int128. Write the number in single quotes.",
       ] as const,
   ),
+  // An expression does not hide the numbers beside it.
+  ...(
+    [
+      ["Tuple(UInt8, UInt32) DEFAULT (256, id)", "UInt8"],
+      ["Array(UInt8) DEFAULT [id, (256)]", "UInt8"],
+      ["Array(UInt8) DEFAULT [length('a, b]'), 256]", "UInt8"],
+      ["Map(String, UInt8) DEFAULT map('a', 256, 'b', id)", "UInt8"],
+      ["Map(String, UInt8) DEFAULT [('a', id), ('b', 256)]", "UInt8"],
+      ["Array(Tuple(UInt8, UInt8)) DEFAULT [(id, 1), (id, 256)]", "UInt8"],
+    ] as const
+  ).map(
+    ([column, type]) =>
+      [
+        table(", n " + column),
+        "DEFAULT for n is out of range for " + type + ".",
+      ] as const,
+  ),
+  [
+    table(", n Tuple(Int128, UInt32) DEFAULT (1e21, id)"),
+    "Cannot check that the DEFAULT for n fits Int128. Write the number in single quotes.",
+  ],
+  [
+    table(", n Array(Tuple(UInt8, Float64)) DEFAULT [(id > 0, 1.5), (7, 2)]"),
+    "Cannot check that the DEFAULT for n fits UInt8. Write it as a plain literal, and quote names spelled like a column clause with backticks.",
+  ],
+  [
+    table(", n Array(Int8) DEFAULT [id, -(-128)]"),
+    "Cannot check that the DEFAULT for n fits Int8. Write it as a plain literal, and quote names spelled like a column clause with backticks.",
+  ],
   [
     table(", n UInt8 MATERIALIZED 256"),
     "MATERIALIZED for n is out of range for UInt8.",
@@ -285,7 +314,7 @@ it.effect("accepts defaults at the limits of their type", () =>
     yield* validateReplay(
       yield* steps([
         table(
-          ", a UInt8 DEFAULT (255), b Int64 DEFAULT 9223372036854775807, c Int64 DEFAULT (-9223372036854775808), d UInt64 DEFAULT 18446744073709551615, e Nullable(Int8) DEFAULT NULL, f UInt8 DEFAULT true, g UInt8 DEFAULT '5', h Array(UInt8) DEFAULT [], i UInt64 DEFAULT 1e18, j UInt8 DEFAULT 256 - 1, k UInt64 MATERIALIZED 18446744073709551615, l UInt64 DEFAULT ( 18446744073709551615 ), m Array(UInt64) DEFAULT [18446744073709551615], n Tuple(UInt8, Array(Int8)) DEFAULT (255, [-128]), o UInt8 EPHEMERAL, o2 UInt8 EPHEMERAL COMMENT 'x', p Array(UInt8) DEFAULT '[]', q Enum8('a' = 1) DEFAULT 'a', r DateTime DEFAULT '2020-01-01 00:00:00', s UInt8 DEFAULT 010, s2 UInt8 DEFAULT 25e1, s3 Map(String, UInt8) DEFAULT map(), s4 Array(Array(UInt8)) DEFAULT [[], [1]], s5 Nullable(UInt8) DEFAULT 1.0, t UInt128 DEFAULT '340282366920938463463374607431768211455', t2 Int128 DEFAULT '1000000000000000000000', t3 Int128 DEFAULT 1e19",
+          ", a UInt8 DEFAULT (255), b Int64 DEFAULT 9223372036854775807, c Int64 DEFAULT (-9223372036854775808), d UInt64 DEFAULT 18446744073709551615, e Nullable(Int8) DEFAULT NULL, f UInt8 DEFAULT true, g UInt8 DEFAULT '5', h Array(UInt8) DEFAULT [], i UInt64 DEFAULT 1e18, j UInt8 DEFAULT 256 - 1, k UInt64 MATERIALIZED 18446744073709551615, l UInt64 DEFAULT ( 18446744073709551615 ), m Array(UInt64) DEFAULT [18446744073709551615], n Tuple(UInt8, Array(Int8)) DEFAULT (255, [-128]), o UInt8 EPHEMERAL, o2 UInt8 EPHEMERAL COMMENT 'x', p Array(UInt8) DEFAULT '[]', q Enum8('a' = 1) DEFAULT 'a', r DateTime DEFAULT '2020-01-01 00:00:00', s UInt8 DEFAULT 010, s2 UInt8 DEFAULT 25e1, s3 Map(String, UInt8) DEFAULT map(), s4 Array(Array(UInt8)) DEFAULT [[], [1]], s5 Nullable(UInt8) DEFAULT 1.0, t UInt128 DEFAULT '340282366920938463463374607431768211455', t2 Int128 DEFAULT '1000000000000000000000', t3 Int128 DEFAULT 1e19, t4 Tuple(UInt8, UInt32) DEFAULT (255, id), t8 Array(Tuple(UInt32, UInt8)) DEFAULT [(id, 5), (id + 1, 6)], t5 Array(UInt8) DEFAULT [id, id - 1, 256 - 1, abs(-300)], t6 Map(String, UInt8) DEFAULT map('a', id, 'b', 2), t7 Array(UInt8) DEFAULT arrayMap(x -> (x, 256).1, [1, id])",
         ),
       ]),
     );
