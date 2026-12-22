@@ -186,7 +186,7 @@ Calls made just after `flush` can join a batch it is waiting for, so callers tha
 
 Check the table before you send `uncertain` rows again.
 
-`rows` is read back from the data that was encoded, so changes you make to your objects after `add` resolves do not appear in it. The values are the same, but text can be normalised, such as a `Decimal(9, 2)` value of `1.5` becoming `1.50`.
+`rows` is read back from the data that was encoded, so changes you make to your objects after `add` resolves do not appear in it. The values are the ones that were sent, so `Float32` numbers are rounded and text can be normalised, such as a `Decimal(9, 2)` value of `1.5` becoming `1.50`.
 
 If `onBatchFailed` throws or rejects, Node prints a warning and the writer keeps working. The `write`, `flush` and `close` calls still get their errors.
 

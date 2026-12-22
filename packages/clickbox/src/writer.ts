@@ -328,6 +328,17 @@ export function writer(
     if (waiting.length) seal();
   }
 
+  // The encoder's chunks sit in 64 KiB buffers. Copy them, or every single-row
+  // call would hold on to one. This is a separate function because a call that
+  // waits for space keeps its local variables.
+  async function compact(
+    encoder: RowEncoder,
+    rows: readonly Row[],
+    stop: Pick<AbortSignal, "throwIfAborted">,
+  ) {
+    return Buffer.concat(await encoder.encode(rows, stop, maxBuffered));
+  }
+
   async function accept(
     rows: readonly Row[],
     order: number,
@@ -345,13 +356,11 @@ export function writer(
         lifetime.signal.throwIfAborted();
       },
     };
-    // The signals can abort while the lookup's result is on its way here.
+    // Either signal can abort while the result of an await is on its way here.
     stop.throwIfAborted();
-    const chunks = await encoder.encode(rows, stop, maxBuffered);
+    const body = await compact(encoder, rows, stop);
     stop.throwIfAborted();
-    // The encoder's chunks sit in 64 KiB buffers. Copy them, or every
-    // single-row call would hold on to one.
-    const call = { encoder, body: Buffer.concat(chunks), rows: count, order };
+    const call = { encoder, body, rows: count, order };
     if (!waiting.length && fits(call)) return place(call);
     const entry = { ...call, signal, ...Promise.withResolvers<Batch>() };
     waiting.push(entry);

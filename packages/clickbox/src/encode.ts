@@ -88,7 +88,8 @@ function writer(type: Definition): binary.Writer<Value> {
   }
 }
 
-// Copy the arrays and objects of a value, reading each getter once.
+// Copy the arrays and objects of a value, so that getters cannot change it
+// between the check and the write.
 // structuredClone also copies every string, into memory outside the heap that
 // is slow to be reused. Many large rows at once could then exhaust it.
 function snapshot(value: unknown, seen = new Map<object, unknown>()): unknown {

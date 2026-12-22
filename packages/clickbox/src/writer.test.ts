@@ -598,6 +598,24 @@ test("buffers single rows at their encoded size", async () => {
   await writer.close();
 });
 
+test("calls waiting for space hold only their encoded rows", async () => {
+  const { open, requests, sent } = fixture({ hold: true });
+  const writer = open({ maxBufferedBytes: 8 });
+  await writer.add(row(0));
+  collect();
+  const before = process.memoryUsage().arrayBuffers;
+  const adds = Array.from({ length: 500 }, (_, i) => writer.add(row(i)));
+  await sent(1);
+  // At one 64 KiB buffer per call this would hold 32 MB.
+  await vi.waitFor(() => {
+    collect();
+    expect(process.memoryUsage().arrayBuffers - before).toBeLessThan(5e6);
+  });
+  const close = writer.close(AbortSignal.abort()).catch(() => {});
+  await Promise.allSettled([...adds, close]);
+  expect(requests).toHaveLength(1);
+});
+
 test("a finished flush keeps nothing from its caller", async () => {
   const { open } = fixture();
   const writer = open();
