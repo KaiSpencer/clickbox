@@ -9,6 +9,7 @@ import { effective } from "../catalog.ts";
 import { definedViews, viewParts } from "../definition.ts";
 import { fault, reconstruct, type Snapshot } from "../schema.ts";
 import { load, type MigrationSteps } from "../source.ts";
+import { plainDeep, stateType } from "../state-type.ts";
 import { validateDeployment } from "../validate.ts";
 import { decodeSpec, loadDefinition, planDefinition } from "./planner.ts";
 import { bounds, dayOf, timeZone, type Spec } from "./ranges.ts";
@@ -156,26 +157,6 @@ const bare = (type: string) =>
 // have no fixed order, as Map does.
 const exact =
   /^(U?Int(8|16|32|64|128|256)|Decimal|Bool|String|FixedString|UUID|IPv[46]|Date(32)?|DateTime(64)?|Enum(8|16)|Nullable|LowCardinality|Array|Tuple)$/;
-// A type without LowCardinality at any depth. Quoted labels and names stay.
-const plainDeep = (type: string): string => {
-  const kept: boolean[] = [];
-  return type.replace(
-    /'(?:[^'\\]|\\.|'')*'|`(?:[^`\\]|\\.)*`|\bLowCardinality\(|[()]/gs,
-    (token) => {
-      if (token === ")") return (kept.pop() ?? true) ? token : "";
-      if (!token.endsWith("(")) return token;
-      kept.push(token === "(");
-      return token === "(" ? token : "";
-    },
-  );
-};
-// The declared type of a state, without what does not change its content:
-// LowCardinality, and an argument of count.
-const stateType = (type: string) =>
-  plainDeep(type).replace(
-    /^(AggregateFunction\(count), (?!.*Nullable).*\)$/s,
-    "$1)",
-  );
 const inexact = (type: string) =>
   // An enum can have a label called Float, and a tuple a field called it's.
   !(
