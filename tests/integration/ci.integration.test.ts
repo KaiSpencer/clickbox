@@ -1417,82 +1417,114 @@ it.live("also lists what it skipped of a job that cannot run", () =>
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
-it.live("refuses a finished job that now requires a later migration", () =>
-  Effect.gen(function* () {
-    const spec = "backfills/history/backfill.json";
-    const requiring = (migration: string) => ({
-      [spec]: job("history", "events", migration)[spec]!,
-    });
-    const files = {
-      [first]: events + "\n" + totals,
-      ...job("history", "events", "20260101000000_initial"),
-      "migrations/20260102000000_second/requires.json":
-        '{"backfill":"history"}',
-      [second]: "ALTER TABLE events ADD COLUMN a String;",
-    };
-    const third = "20260103000000_third";
-    const added = {
-      [`migrations/${third}/migration.sql`]:
-        "ALTER TABLE events ADD COLUMN b String;",
-    };
-    const { commit, report } = yield* repository(files);
-    yield* commit(added);
-    expect((yield* report(0)).problems).toEqual([]);
-    for (const later of [third, "20260104000000_missing"]) {
-      yield* commit(requiring(later));
-      expect((yield* report(1)).problems).toMatchObject([
+it.live(
+  "refuses changes to a finished job that a new database cannot run",
+  () =>
+    Effect.gen(function* () {
+      const spec = "backfills/history/backfill.json";
+      const requiring = (migration: string) => ({
+        [spec]: job("history", "events", migration)[spec]!,
+      });
+      const files = {
+        [first]: events + "\n" + totals,
+        ...job("history", "events", "20260101000000_initial"),
+        "migrations/20260102000000_second/requires.json":
+          '{"backfill":"history"}',
+        [second]: "ALTER TABLE events ADD COLUMN a String;",
+      };
+      const third = "20260103000000_third";
+      const added = {
+        [`migrations/${third}/migration.sql`]:
+          "ALTER TABLE events ADD COLUMN b String;",
+      };
+      const { commit, report } = yield* repository(files);
+      yield* commit(added);
+      expect((yield* report(0)).problems).toEqual([]);
+      for (const later of [third, "20260104000000_missing"]) {
+        yield* commit(requiring(later));
+        expect((yield* report(1)).problems).toMatchObject([
+          {
+            kind: "migration",
+            subject: "20260102000000_second",
+            details: ["history: Missing or cyclic prerequisite " + later],
+          },
+        ]);
+      }
+      // Every other check applies as well, on the schema of that time.
+      const good = requiring("20260101000000_initial");
+      for (const [change, detail] of [
+        [{ [spec]: good[spec]!.replace(":5", ":0") }, "batchSize"],
+        [
+          {
+            ...good,
+            "backfills/history/verify.sql":
+              "SELECT max(a) = '' AND {from:UInt64} < {to:UInt64} AS ok FROM events",
+          },
+          "verify.sql is not valid",
+        ],
+      ] as const) {
+        yield* commit(change);
+        expect((yield* report(1)).problems).toMatchObject([
+          {
+            subject: "20260102000000_second",
+            details: [expect.stringContaining(detail)],
+          },
+        ]);
+      }
+      yield* commit({
+        [spec]: good[spec]!.replace(":5", ":2"),
+        "backfills/history/verify.sql":
+          "SELECT {from:UInt64} < {to:UInt64} AS ok",
+      });
+      expect((yield* report(0)).problems).toEqual([]);
+      // Nor can it require anything once it is gone.
+      const removed = yield* repository(files);
+      yield* removed.fs.remove(join(removed.project, "backfills"), {
+        recursive: true,
+      });
+      yield* removed.commit({});
+      expect((yield* removed.report(1)).problems).toMatchObject([
         {
           kind: "migration",
           subject: "20260102000000_second",
-          message: expect.stringContaining("now requires " + later),
+          message: expect.stringContaining("Restore backfills/history"),
         },
       ]);
-    }
-    // Nor can it require anything once it is gone.
-    const removed = yield* repository(files);
-    yield* removed.fs.remove(join(removed.project, "backfills"), {
-      recursive: true,
-    });
-    yield* removed.commit({});
-    expect((yield* removed.report(1)).problems).toMatchObject([
-      {
-        kind: "migration",
-        subject: "20260102000000_second",
-        message: expect.stringContaining("removes or breaks"),
-      },
-    ]);
-    const { [spec]: _, ...without } = files as Record<string, string>;
-    const missing = yield* repository(without);
-    yield* missing.commit(added);
-    expect((yield* missing.report(0)).problems).toEqual([]);
-    // A mistake that is already on the base branch does not fail this one.
-    const existing = yield* repository({ ...files, ...requiring(third) });
-    yield* existing.commit(added);
-    expect((yield* existing.report(0)).problems).toEqual([]);
+      const { [spec]: _, ...without } = files as Record<string, string>;
+      const missing = yield* repository(without);
+      yield* missing.commit(added);
+      expect((yield* missing.report(0)).problems).toEqual([]);
+      // A mistake that is already on the base branch does not fail this one.
+      const existing = yield* repository({ ...files, ...requiring(third) });
+      yield* existing.commit(added);
+      expect((yield* existing.report(0)).problems).toEqual([]);
 
-    // Main corrected a draft job and waited for it. This branch changed the
-    // same file, and keeps what the job required before.
-    const draft = yield* repository({
-      [first]: files[first],
-      ...job("history", "events", third),
-    });
-    yield* draft.git("checkout", "-q", "main");
-    yield* draft.commit({
-      ...files,
-      ...requiring("20260101000000_initial"),
-    });
-    yield* draft.git("checkout", "-q", "feature");
-    yield* draft.commit({
-      ...added,
-      [spec]: requiring(third)[spec]!.replace('"batchSize":5', '"batchSize":2'),
-    });
-    expect((yield* draft.report(1)).problems).toMatchObject([
-      {
-        subject: "20260102000000_second",
-        message: expect.stringContaining("now requires " + third),
-      },
-    ]);
-  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+      // Main corrected a draft job and waited for it. This branch changed the
+      // same file, and keeps what the job required before.
+      const draft = yield* repository({
+        [first]: files[first],
+        ...job("history", "events", third),
+      });
+      yield* draft.git("checkout", "-q", "main");
+      yield* draft.commit({
+        ...files,
+        ...requiring("20260101000000_initial"),
+      });
+      yield* draft.git("checkout", "-q", "feature");
+      yield* draft.commit({
+        ...added,
+        [spec]: requiring(third)[spec]!.replace(
+          '"batchSize":5',
+          '"batchSize":2',
+        ),
+      });
+      expect((yield* draft.report(1)).problems).toMatchObject([
+        {
+          subject: "20260102000000_second",
+          details: ["history: Missing or cyclic prerequisite " + third],
+        },
+      ]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
 // A migration that waits for a backfill, and rows for its destination.

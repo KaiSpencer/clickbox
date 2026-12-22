@@ -6,12 +6,7 @@ import { AnalysisEngine } from "@clickbox/core";
 import { editorTokens } from "@clickbox/core/lexer";
 import { parseSql } from "@clickbox/core/parser";
 import { adaptLocal } from "@clickbox/migrations/adapt";
-import {
-  checkJob,
-  checkPlan,
-  jobRequires,
-  readJob,
-} from "@clickbox/migrations/backfill";
+import { checkJob, checkPlan, readJob } from "@clickbox/migrations/backfill";
 import type { Snapshot } from "@clickbox/migrations/local";
 import { classify } from "@clickbox/migrations/model";
 import { review } from "@clickbox/migrations/review";
@@ -174,6 +169,14 @@ const readFiles = (directory: string, name: string) =>
     Effect.map(({ spec, sql, verify }) => ({ spec, sql, verify })),
   );
 
+const jobOf = (
+  name: string,
+  definition: Effect.Success<ReturnType<typeof checkJob>>,
+) => {
+  const { source, destination, requires } = definition.spec;
+  return { name, source, destination, requires, definition };
+};
+
 // The tables of a job, or why it cannot run once every migration is applied.
 const usableJob = Effect.fn("CI.job")(function* (
   name: string,
@@ -201,9 +204,7 @@ const usableJob = Effect.fn("CI.job")(function* (
         ),
       );
   }
-  const definition = yield* checkJob(own, name, steps);
-  const { source, destination, requires } = definition.spec;
-  return { name, source, destination, requires, definition };
+  return jobOf(name, yield* checkJob(own, name, steps));
 });
 
 type Job = Effect.Success<ReturnType<typeof usableJob>>;
@@ -1196,6 +1197,18 @@ export const collect = Effect.fn("CI.collect")(function* (
         ),
       );
     });
+    // Why the destination of a job is not empty when it runs.
+    const seededBy = (job: Job) => {
+      const by = written?.[gateOf(job.name)]?.get(job.destination);
+      return by
+        ? new Error(
+            by +
+              " writes to " +
+              job.destination +
+              " before this job can run. A backfill needs an empty destination.",
+          )
+        : undefined;
+    };
     // Whether a run from before this branch would still count.
     const canHaveRun = Effect.fn("CI.canHaveRun")(function* (
       job: Job,
@@ -1242,22 +1255,13 @@ export const collect = Effect.fn("CI.collect")(function* (
       const again = ran || wait !== firstWait(name);
       const first = wait && steps.find((s) => s.requires === name);
       const works = yield* Effect.result(checkSchema(job, again, wait, first));
-      const by = !again && written?.[gateOf(name)]?.get(job.destination);
+      const by = again ? undefined : seededBy(job);
       if (works._tag === "Success" && !by) return job;
       if (!again && (yield* canHaveRun(job, wait))) {
         unsure.add(name);
         return job;
       }
-      return yield* Effect.fail(
-        works._tag === "Failure"
-          ? works.failure
-          : new Error(
-              by +
-                " writes to " +
-                job.destination +
-                " before this job can run. A backfill needs an empty destination.",
-            ),
-      );
+      return yield* Effect.fail(works._tag === "Failure" ? works.failure : by!);
     });
     const results = new Map<
       string,
@@ -1313,49 +1317,48 @@ export const collect = Effect.fn("CI.collect")(function* (
         ],
       });
     }
-    // Databases that ran the base branch are past these. A new one stops at a
-    // migration whose job is missing or requires a later one.
+    // Databases that ran the base branch are past these. A new one still runs the
+    // job, so a change to it must work there.
     const passed = new Set<string>();
     for (const step of steps) {
       const name = step.requires;
       if (!name || pending.includes(step) || passed.has(name)) continue;
       passed.add(name);
-      const mine = yield* Effect.result(readJob(reviewed, name));
-      if (mine._tag === "Failure") {
-        const theirs = yield* Effect.result(readJob(jobBases[0]!, name));
-        if (theirs._tag === "Success")
-          report.problems.push({
-            kind: "migration",
-            subject: migration(step),
-            message:
-              "waited for the backfill job " +
-              name +
-              ", which this branch removes or breaks. A new database could never run this migration. Restore backfills/" +
-              name +
-              " from the base branch.",
-          });
-        continue;
-      }
-      const { requires } = mine.success.spec;
+      const [theirs, mine] = yield* Effect.all([
+        Effect.result(readFiles(jobBases[0]!, name)),
+        Effect.result(readFiles(reviewed, name)),
+      ]);
       if (
-        !requires ||
-        (requires < migration(step) &&
-          steps.some((s) => migration(s) === requires))
+        theirs._tag === "Failure" ||
+        (mine._tag === "Success" &&
+          isDeepStrictEqual(theirs.success, mine.success))
       )
         continue;
-      // The base branch has the same mistake.
-      if (requires === (yield* jobRequires(jobBases[0]!, name))) continue;
+      const works = Effect.fn("CI.passed")(function* (directory: string) {
+        const job = jobOf(name, yield* checkJob(directory, name, steps));
+        yield* checkSchema(job, false, step);
+        const by = seededBy(job);
+        if (by) return yield* Effect.fail(by);
+      });
+      const listed = report.unchecked.length;
+      const before = yield* Effect.result(works(jobBases[0]!));
+      report.unchecked.length = listed;
+      const after = yield* Effect.result(works(reviewed));
+      if (after._tag === "Success" || before._tag === "Failure") continue;
       report.problems.push({
         kind: "migration",
         subject: migration(step),
         message:
           "waited for the backfill job " +
           name +
-          ", which now requires " +
-          requires +
-          ". A new database could never run this migration. Set requires in backfills/" +
+          ", which cannot run with the changes on this branch. A new database could never run this migration. Restore backfills/" +
           name +
-          "/backfill.json back to an earlier one.",
+          " from the base branch.",
+        details: [
+          after.failure instanceof Error
+            ? after.failure.message
+            : String(after.failure),
+        ],
       });
     }
     // Also known when the base commit has a migration that cannot be read.
