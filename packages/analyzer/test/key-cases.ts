@@ -11,6 +11,7 @@ export const ddl = [
   "CREATE TABLE matched (id UInt64, name String, tags Array(String)) ENGINE = MergeTree ORDER BY position(name, 'hello')",
   "CREATE TABLE tagged (id UInt64, tags Array(String), INDEX vip has(tags, 'vip') TYPE set(2) GRANULARITY 1) ENGINE = MergeTree ORDER BY id",
   "CREATE TABLE named (id UInt64, name String, INDEX vip equals(name, 'hello') TYPE set(2) GRANULARITY 1) ENGINE = MergeTree ORDER BY id",
+  "CREATE TABLE nested (person Tuple(id UInt64), other String) ENGINE = MergeTree ORDER BY person.id",
   "CREATE TABLE unsorted (id UInt64) ENGINE = MergeTree ORDER BY tuple()",
   "CREATE TABLE checked (id UInt64, amount UInt64, CONSTRAINT positive CHECK amount > 0) ENGINE = MergeTree ORDER BY id",
 ];

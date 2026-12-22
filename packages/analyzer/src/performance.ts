@@ -144,6 +144,13 @@ export const filteredTables = Effect.fn("Performance.filters")(function* (
     const word = token.text.toUpperCase();
     const qualified = tokens[i - 1]?.text === ".";
     if (!qualified) {
+      // `count() FILTER (WHERE ...)` chooses rows for one aggregate.
+      if (
+        word === "WHERE" &&
+        tokens[i - 1]?.text === "(" &&
+        tokens[i - 2]?.text.toUpperCase() === "FILTER"
+      )
+        continue;
       if (word === "WHERE" || word === "PREWHERE") {
         filter = ++filters;
         continue;
@@ -155,6 +162,8 @@ export const filteredTables = Effect.fn("Performance.filters")(function* (
     }
     const next = tokens[i + 1]?.text;
     if (!filter || next === "(" || next === ".") continue;
+    // `a.b.c` can be a field of a tuple.
+    if (qualified && tokens[i - 3]?.text === ".") continue;
     if (bound.has(tokens[qualified ? i - 2 : i]!.text)) continue;
     // The same name always resolves the same way within one clause.
     const key = [filter, qualified ? tokens[i - 2]?.text : "", token.text].join(

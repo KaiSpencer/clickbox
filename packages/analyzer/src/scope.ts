@@ -121,6 +121,10 @@ function scopeAt(
       ctes.set(item.name, "aliases" in item ? doubted(fields) : fields);
     }
     const joined = query.tables.children.length > 1;
+    const derived = query.tables.children.some(
+      ({ table_expression: { database_and_table_name: table } }) =>
+        !table || ctes.has(table.name),
+    );
     const sources = new Map<string, Fields>();
     for (const { table_expression: source } of query.tables.children) {
       const table = source.database_and_table_name;
@@ -166,13 +170,17 @@ function scopeAt(
     }
     // A nested visit may already have claimed the marker.
     if (!scope && references(query, marker)) {
-      // In a join, an alias or an unlisted CTE column can hide a bare name.
-      const fields = qualifier
-        ? sources.get(qualifier)
-        : joined
-          ? doubted(visible)
-          : visible;
-      if (fields) scope = { kind: "column", fields };
+      const fields = qualifier ? sources.get(qualifier) : visible;
+      // Without a join, every column comes from the same table. In one, an
+      // alias can hide a bare name. A CTE can have a column named `b.id`, and
+      // `b` can be a tuple, so a qualified name is not always sure either.
+      const sure =
+        !joined ||
+        (qualifier !== undefined &&
+          !derived &&
+          ![...sources.values()].some((source) => source.has(qualifier)));
+      if (fields)
+        scope = { kind: "column", fields: sure ? fields : doubted(fields) };
     }
     // Two columns of a join can end up with one name, in more ways than are
     // worth telling apart: `a.*`, REPLACE, aliases inside expressions.

@@ -225,7 +225,7 @@ it.live("reports filters that no index can help", () =>
       ],
       [
         "SELECT t.amount FROM (SELECT id FROM names) p JOIN totals t ON t.id = p.id WHERE t.amount = 7",
-        [["totals", "amount"]],
+        [],
       ],
       [
         "WITH w(bucket, label) AS (SELECT id, name FROM prefixed) SELECT bucket AS found FROM w JOIN totals b ON w.bucket = b.amount WHERE found = 7",
@@ -239,6 +239,23 @@ it.live("reports filters that no index can help", () =>
         "SELECT b.amount AS found FROM prefixed a JOIN totals b ON a.id = b.id WHERE b.amount = 7",
         [["totals", "amount"]],
       ],
+      [
+        "WITH j AS (SELECT a.id, b.id, b.name FROM totals a JOIN prefixed b ON a.id = b.id) SELECT j.name FROM j JOIN names b ON j.name = b.name WHERE b.id = 7",
+        [],
+      ],
+      [
+        "WITH j AS (SELECT a.id, b.id, b.name FROM totals a JOIN prefixed b ON a.id = b.id) SELECT j.name FROM j JOIN names b ON j.name = b.name WHERE j.b.id = 7",
+        [],
+      ],
+      [
+        "SELECT u.other FROM nested u JOIN names person ON u.other = person.name WHERE person.id = 7",
+        [],
+      ],
+      [
+        "SELECT count() AS total, count() FILTER (WHERE id = 7) AS matched FROM prefixed WHERE name = 'x'",
+        [["prefixed", "name"]],
+      ],
+      ["SELECT count() FILTER (WHERE name = 'x') AS n FROM prefixed", []],
       // In a join, only a qualified name is sure to be the table's column.
       [
         "SELECT a.id FROM prefixed a JOIN totals b ON a.id = b.id WHERE amount = 7",
