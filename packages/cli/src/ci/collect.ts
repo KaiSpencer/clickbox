@@ -261,12 +261,9 @@ const describeJob = Effect.fn("CI.describeJob")(function* (
   const { sql, verify } = definition;
   const db = yield* AnalysisEngine;
   const invalid = (message: string) => Effect.fail(new Error(message));
-  const describe = Effect.fn("CI.describe")(function* (
-    file: string,
-    query: string,
-  ) {
-    // DESCRIBE evaluates constants, so this SQL gets the same guard as any
-    // query. A job may use what it refuses, such as url() or file().
+  // DESCRIBE evaluates constants, so this SQL gets the same guard as any query.
+  // A job may use what it refuses, such as url() or file().
+  const guard = Effect.fn("CI.guard")(function* (file: string, query: string) {
     const parsed = yield* Effect.result(parseSql(query));
     if (parsed._tag === "Failure") {
       const { failure } = parsed;
@@ -282,11 +279,12 @@ const describeJob = Effect.fn("CI.describeJob")(function* (
     const allowed = yield* Effect.result(
       Effect.try(() => inspectRead(parsed.success, {}, db.disabledFunctions)),
     );
-    if (allowed._tag === "Failure") {
-      unknown.push(file);
-      return undefined;
-    }
-    return yield* db
+    if (allowed._tag === "Success") return { file, query };
+    unknown.push(file);
+    return undefined;
+  });
+  const describe = ({ file, query }: { file: string; query: string }) =>
+    db
       .rows(
         "DESCRIBE TABLE (\n" + query + "\n)",
         /\{\s*from\s*:\s*Date\s*\}/.test(query)
@@ -302,14 +300,23 @@ const describeJob = Effect.fn("CI.describeJob")(function* (
           return Effect.succeed(undefined);
         }),
       );
-  });
-  if (!ran) {
-    const { columns: listed, select } = yield* insertParts(sql);
+  // Guard both files first, so an error in one does not hide that the other
+  // was not checked.
+  const insert = ran ? undefined : yield* insertParts(sql);
+  const read = insert && (yield* guard("backfill.sql", insert.select));
+  // Reading a job already proved that this is one SELECT.
+  const tokens = yield* editorTokens(verify);
+  const end = tokens.findLast((t) => t.text !== ";")?.end;
+  const verification = yield* guard(
+    "verify.sql",
+    Buffer.from(verify).subarray(0, end).toString(),
+  );
+  if (insert) {
     const columns =
       "ast" in definition
         ? (definition.ast.columns?.children.map((c) => c.name) ?? "all")
-        : listed;
-    const selected = yield* describe("backfill.sql", select);
+        : insert.columns;
+    const selected = read && (yield* describe(read));
     const known = yield* db
       .rows("DESCRIBE TABLE `" + destination + "`", {})
       .pipe(Effect.flatMap(described));
@@ -347,13 +354,7 @@ const describeJob = Effect.fn("CI.describeJob")(function* (
           ".",
       );
   }
-  // Reading a job already proved that this is one SELECT.
-  const tokens = yield* editorTokens(verify);
-  const end = tokens.findLast((t) => t.text !== ";")?.end;
-  const checked = yield* describe(
-    "verify.sql",
-    Buffer.from(verify).subarray(0, end).toString(),
-  );
+  const checked = verification && (yield* describe(verification));
   const ok = checked?.find((row) => row.name === "ok");
   if (checked && !ok)
     return yield* invalid("verify.sql does not return a column named ok.");
@@ -1046,17 +1047,34 @@ export const collect = Effect.fn("CI.collect")(function* (
     });
     const firstWait = (name: string) =>
       pending.find((s) => s.requires === name);
+    // Deploying verifies a job again when its tables changed since it last did.
+    const changed = (job: Job, from: Step, to: Step) =>
+      steps
+        .slice(steps.indexOf(from), steps.indexOf(to))
+        .some(
+          (s) =>
+            s.kind !== "insert" &&
+            [job.source, job.destination].some(
+              (table) =>
+                table === s.target ||
+                (s.kind === "renameTable" && table === s.to),
+            ),
+        );
+    // A branch that cannot be merged yet has the jobs it started with. The
+    // newest come first.
+    const jobBases =
+      directory && !merged ? bases.slice(0, 1) : bases.toReversed();
     const check = Effect.fn("CI.check")(function* (name: string, wait?: Step) {
-      const job = yield* usableJob(
-        name,
-        reviewed,
-        // A branch that cannot be merged yet has the jobs it started with.
-        directory && !merged ? bases.slice(0, 1) : bases.toReversed(),
-        steps,
-        finished,
-      );
+      const job = yield* usableJob(name, reviewed, jobBases, steps, finished);
       const ran = finished.has(name);
       if (ran && !wait) return job;
+      const last =
+        ran &&
+        wait &&
+        steps
+          .slice(0, steps.indexOf(wait))
+          .findLast((s) => s.requires === name);
+      if (last && !changed(job, last, wait)) return job;
       const state = yield* stateBefore(wait);
       // It ran before the first statement that waits for it.
       const first = steps.find((s) => s.requires === name);
@@ -1083,7 +1101,6 @@ export const collect = Effect.fn("CI.collect")(function* (
             "The type of its range column or the partition key changes after it runs. Make that change after the last statement that waits for it.",
           ),
         );
-      // Deploying verifies a finished job again when its tables changed.
       const unknown: string[] = [];
       yield* describeJob(job, ran || wait !== firstWait(name), unknown).pipe(
         Effect.provideContext(yield* engineFor(state.root)),
@@ -1133,21 +1150,12 @@ export const collect = Effect.fn("CI.collect")(function* (
       if (!name) continue;
       const last = waits.get(name);
       let result = last?.result ?? (yield* usable(name));
-      if (last && result._tag === "Success") {
-        const { source, destination } = result.success;
-        const changed = steps
-          .slice(steps.indexOf(last.step), steps.indexOf(step))
-          .some(
-            (s) =>
-              s.kind !== "insert" &&
-              [source, destination].some(
-                (table) =>
-                  table === s.target ||
-                  (s.kind === "renameTable" && table === s.to),
-              ),
-          );
-        if (changed) result = yield* Effect.result(check(name, step));
-      }
+      if (
+        last &&
+        result._tag === "Success" &&
+        changed(result.success, last.step, step)
+      )
+        result = yield* Effect.result(check(name, step));
       waits.set(name, { step, result });
       if (result._tag === "Success" || refusedWaits.has(migration(step)))
         continue;
@@ -1177,8 +1185,8 @@ export const collect = Effect.fn("CI.collect")(function* (
           steps.some((s) => migration(s) === requires))
       )
         continue;
-      const before = yield* Effect.forEach(bases, (b) => jobRequires(b, name));
-      if (before.includes(requires)) continue;
+      // The base branch has the same mistake.
+      if (requires === (yield* jobRequires(jobBases[0]!, name))) continue;
       report.problems.push({
         kind: "migration",
         subject: migration(step),

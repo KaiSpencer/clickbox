@@ -1395,6 +1395,19 @@ it.live("also lists what it skipped of a job that cannot run", () =>
     expect(unchecked).toMatchObject([
       { reason: "The embedded engine cannot check backfill.sql" },
     ]);
+    // The order of the files makes no difference.
+    yield* commit({
+      [sql]: files[sql]!.replace("count()", "max(gone)"),
+      "backfills/history/verify.sql":
+        "SELECT {from:UInt64} < {to:UInt64} AND file('a.txt') = '' AS ok",
+    });
+    const other = yield* report(1);
+    expect(other.problems).toMatchObject([
+      { details: [expect.stringContaining("backfill.sql is not valid")] },
+    ]);
+    expect(other.unchecked).toMatchObject([
+      { reason: "The embedded engine cannot check verify.sql" },
+    ]);
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
@@ -1433,6 +1446,60 @@ it.live("refuses a finished job that now requires a later migration", () =>
     const existing = yield* repository({ ...files, ...requiring(third) });
     yield* existing.commit(added);
     expect((yield* existing.report(0)).problems).toEqual([]);
+
+    // Main corrected a draft job and waited for it. This branch changed the
+    // same file, and keeps what the job required before.
+    const draft = yield* repository({
+      [first]: files[first],
+      ...job("history", "events", third),
+    });
+    yield* draft.git("checkout", "-q", "main");
+    yield* draft.commit({
+      ...files,
+      ...requiring("20260101000000_initial"),
+    });
+    yield* draft.git("checkout", "-q", "feature");
+    yield* draft.commit({
+      ...added,
+      [spec]: requiring(third)[spec]!.replace('"batchSize":5', '"batchSize":2'),
+    });
+    expect((yield* draft.report(1)).problems).toMatchObject([
+      {
+        subject: "20260102000000_second",
+        message: expect.stringContaining("now requires " + third),
+      },
+    ]);
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.live("verifies a finished job again only when its tables changed", () =>
+  Effect.gen(function* () {
+    const gate = '{"backfill":"history"}';
+    const { commit, report } = yield* repository({
+      [first]: [events, totals, events.replace("events", "aux")].join("\n"),
+      ...job("history", "events", "20260101000000_initial"),
+      "backfills/history/verify.sql":
+        "SELECT count() >= 0 AND {from:UInt64} < {to:UInt64} AS ok FROM aux",
+      "migrations/20260102000000_second/requires.json": gate,
+      [second]: "ALTER TABLE events ADD COLUMN a String;",
+      "migrations/20260103000000_third/requires.json": gate,
+      "migrations/20260103000000_third/migration.sql":
+        "CREATE TABLE other (id UInt64) ENGINE = MergeTree ORDER BY id;",
+    });
+    const drop = "migrations/20260104000000_drop/migration.sql";
+    yield* commit({
+      [drop]: "DROP TABLE aux;",
+      "migrations/20260105000000_wait/requires.json": gate,
+      "migrations/20260105000000_wait/migration.sql":
+        "ALTER TABLE other ADD COLUMN b String;",
+    });
+    expect((yield* report(0)).problems).toEqual([]);
+    yield* commit({
+      [drop]: "DROP TABLE aux;\nALTER TABLE events ADD COLUMN c String;",
+    });
+    expect((yield* report(1)).problems).toMatchObject([
+      { details: [expect.stringContaining("verify.sql is not valid")] },
+    ]);
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
