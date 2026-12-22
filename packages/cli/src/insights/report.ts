@@ -110,9 +110,10 @@ function change(by: Order, now: Previous, before: Previous) {
  * that came back, which takes the whole history.
  */
 function newVersion(
-  versions: Usage[],
+  { files, versions }: { files: string[]; versions: Usage[] },
   /** All versions that can belong to one of the same files. */
   related: Usage[],
+  mayBe: (version: Usage, file: string) => boolean,
   { server, compared }: Log,
   seconds: number,
   past: History | undefined,
@@ -140,11 +141,17 @@ function newVersion(
       const own = introduced(u);
       const isEarlier = (other: Usage) => other.first < u.first;
       return (
-        own !== undefined &&
         versions.some(isEarlier) &&
-        related
-          .filter(isEarlier)
-          .every((other) => (introduced(other) ?? Infinity) < own)
+        related.filter(isEarlier).every((other) => {
+          const before = introduced(other);
+          // Each file can have had its versions in another order.
+          return files.every(
+            (file) =>
+              own?.has(file) &&
+              (!mayBe(other, file) ||
+                (before?.get(file) ?? Infinity) < own.get(file)!),
+          );
+        })
       );
     })
     .sort((a, b) => b.first - a.first)[0];
@@ -188,18 +195,22 @@ export function summarize(
     if (group) group.versions.push(u);
     else groups.set(key, { files: names, versions: [u] });
   }
-  const byFile = new Map<string, Usage[]>();
+  const byFile = new Map<string, Set<Usage>>();
   for (const group of groups.values())
-    for (const name of group.files)
-      byFile.set(name, [...(byFile.get(name) ?? []), ...group.versions]);
+    for (const name of group.files) {
+      const versions = byFile.get(name) ?? new Set();
+      for (const u of group.versions) versions.add(u);
+      byFile.set(name, versions);
+    }
   const existing = new Set([...files.values()].flat());
   const all = [...groups.values()]
     .map(({ files: names, versions }): Query => {
       const total = add(versions);
       const previous = addPrevious(versions.map((u) => u.previous));
       const since = newVersion(
-        versions,
-        names.flatMap((name) => byFile.get(name)!),
+        { files: names, versions },
+        [...new Set(names.flatMap((name) => [...byFile.get(name)!]))],
+        (version, name) => byFile.get(name)!.has(version),
         log,
         seconds,
         past,

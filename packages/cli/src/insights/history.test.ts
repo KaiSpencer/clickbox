@@ -26,7 +26,7 @@ const read = (dir: string) =>
   history(
     dir,
     (path) => existsSync(join(dir, path)),
-    (file) => file.includes("migrations"),
+    (path) => /^(app\/)?queries\//.test(path),
   );
 const sql = (name: string, extra = "") =>
   `SELECT ${name} AS a_rather_long_column\nFROM events\nWHERE id = 1\nORDER BY id\n${extra}`;
@@ -129,8 +129,8 @@ test("a revert does not make an old version new", () => {
   commit();
   const { versions } = read(dir);
   const order = (name: string) =>
-    versions.get(sourceHash(sql(name)))!.introduced;
-  expect(order("one")).toBeLessThan(order("two"));
+    versions.get(sourceHash(sql(name)))!.introduced.get("queries/a.sql");
+  expect(order("one")).toBeLessThan(order("two")!);
 });
 
 test("downloads nothing in a partial clone and reports what is missing", () => {
@@ -375,4 +375,22 @@ test("names many files with the same text", () => {
   const { versions, missing } = read(dir);
   expect(missing).toBeUndefined();
   expect(versions.get(sourceHash(sql("same")))?.files).toHaveLength(2000);
+});
+
+test("leaves out files that are not queries of the project", () => {
+  const { dir, git, write, commit } = repository();
+  write("queries/a.sql", sql("one"));
+  write("fixtures/example.sql", sql("one"));
+  write("fixtures/moved in.sql", "SELECT 'moved in'\n");
+  write("queries/moved out.sql", "SELECT 'something else entirely'\n");
+  commit();
+  git("mv", "fixtures/moved in.sql", "queries/moved in.sql");
+  git("mv", "queries/moved out.sql", "fixtures/moved out.sql");
+  commit();
+  const { versions } = read(dir);
+  expect([...versions.values()].map((v) => v.files).sort()).toEqual([
+    ["queries/a.sql"],
+    ["queries/moved in.sql"],
+    ["queries/moved out.sql"],
+  ]);
 });

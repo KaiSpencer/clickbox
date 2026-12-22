@@ -1,15 +1,14 @@
 import { sourceHash } from "@clickbox/mapper/source-hash";
 import { execFileSync } from "node:child_process";
-import { join } from "node:path";
 
 export type Version = {
   /** Every file that had this text, under its current name if it moved. */
   files: string[];
   /**
-   * Orders versions by when they were first committed. Not a time, because a
-   * rebase gives many commits the same one.
+   * Orders the versions of each file by when it first had them. Not times,
+   * because a rebase gives many commits the same one.
    */
-  introduced: number;
+  introduced: ReadonlyMap<string, number>;
 };
 export type History = {
   versions: ReadonlyMap<string, Version>;
@@ -271,9 +270,10 @@ function readBlobs(root: string, deadline: number, blobs: string[]) {
 export function history(
   root: string,
   exists: (path: string) => boolean,
-  ignored: (file: string) => boolean,
+  /** Whether a name is one of the project's queries, now or in the past. */
+  selects: (path: string) => boolean,
 ): History {
-  const found = new Map<string, { files: Set<string>; introduced: number }>();
+  const found = new Map<string, Map<string, number>>();
   const names = new Map<string, Set<string>>();
   const missing: string[] = [];
   const deadline = performance.now() + limit;
@@ -295,18 +295,36 @@ export function history(
       exists,
       deadline - forVersions / 2,
     );
-    const unnamed = current.elsewhere.length < elsewhere.changes.length;
-    const named = (list: Change[], files: string[][]) =>
-      files.map((names, i) => ({ ...list[i]!, files: names }));
+    const selected = new Map<string, boolean>();
+    const isQuery = (name: string) => {
+      const known = selected.get(name) ?? selects(name);
+      selected.set(name, known);
+      return known;
+    };
+    // Many changes share one list of names.
+    const queries = new Map<string[], string[]>();
+    let unnamed = current.elsewhere.length < elsewhere.changes.length;
+    const named = (list: Change[], names: string[][]) => {
+      const changes: (Change & { files: string[] })[] = [];
+      for (const [i, all] of names.entries()) {
+        if (performance.now() > deadline) {
+          unnamed = true;
+          break;
+        }
+        const change = list[i]!;
+        const files = queries.get(all) ?? all.filter(isQuery);
+        queries.set(all, files);
+        if (files.length) changes.push({ ...change, files });
+        // It was a query until it moved out of the project.
+        else if (isQuery(change.path))
+          changes.push({ ...change, files: [change.path] });
+      }
+      return changes;
+    };
     const changes = merge(
       named(here.changes, current.here),
       named(elsewhere.changes, current.elsewhere),
-    ).flatMap((change) => {
-      const files = change.files.filter((name) => !ignored(join(root, name)));
-      return ignored(join(root, change.path)) || !files.length
-        ? []
-        : [{ ...change, files }];
-    });
+    );
     // A deletion has no new blob.
     const blobs = [
       ...new Set(
@@ -329,16 +347,16 @@ export function history(
       }
       const order = changes.length - i;
       const hash = hashes.get(blob);
-      const version = hash === undefined ? undefined : found.get(hash);
+      const version =
+        hash === undefined ? undefined : (found.get(hash) ?? new Map());
+      if (hash !== undefined && version) found.set(hash, version);
       for (const name of files) {
         for (const old of [from, path])
           if (old !== undefined)
             names.set(old, (names.get(old) ?? new Set()).add(name));
-        version?.files.add(name);
+        // The oldest change comes last.
+        version?.set(name, order);
       }
-      if (version) version.introduced = Math.min(version.introduced, order);
-      else if (hash !== undefined)
-        found.set(hash, { files: new Set(files), introduced: order });
     }
     if (elsewhere.late || unnamed || late || unread)
       missing.push("reading all of the Git history takes too long");
@@ -348,8 +366,8 @@ export function history(
     missing.push("the Git history could not be read");
   }
   const versions = new Map<string, Version>();
-  for (const [hash, { files, introduced }] of found)
-    versions.set(hash, { files: [...files].sort(), introduced });
+  for (const [hash, introduced] of found)
+    versions.set(hash, { files: [...introduced.keys()].sort(), introduced });
   return {
     versions,
     names,

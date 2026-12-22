@@ -4,6 +4,8 @@ import {
   dirname,
   extname,
   join,
+  matchesGlob,
+  posix,
   relative,
   resolve,
   sep,
@@ -47,7 +49,7 @@ export function project(
 }
 
 /** Whether a file is not an application query, such as a migration. */
-export function ignores(
+function ignores(
   { root, config, migrations }: ReturnType<typeof project>,
   benchmarks = "benchmarks",
 ) {
@@ -67,6 +69,45 @@ export function ignores(
           part,
         ),
       );
+}
+
+/** The globs that select the SQL files of a project, relative to its root. */
+function globs(patterns: ReturnType<typeof project>["patterns"]) {
+  return {
+    include: (
+      patterns?.include ??
+      (patterns?.files ? [] : [patterns ? "**/*.sql" : "queries/**/*.sql"])
+    ).map((pattern) =>
+      !/[?*]/.test(basename(pattern)) && !extname(pattern)
+        ? join(pattern, "**/*.sql")
+        : pattern,
+    ),
+    exclude: [
+      "**/node_modules/**",
+      "**/.git/**",
+      ...(patterns?.exclude ?? []).flatMap((p) => [p, p + "/**"]),
+    ],
+  };
+}
+
+/** Whether `discover` would select a file with this name, if it existed. */
+export function selects(
+  target: ReturnType<typeof project>,
+  benchmarks?: string,
+) {
+  const { root, patterns } = target;
+  const ignored = ignores(target, benchmarks);
+  const normal = (path: string) => posix.normalize(path.split(sep).join("/"));
+  const { include, exclude } = globs(patterns);
+  const included = include.map(normal);
+  const excluded = exclude.map(normal);
+  const files = new Set((patterns?.files ?? []).map(normal));
+  return (name: string) =>
+    name.endsWith(".sql") &&
+    !ignored(resolve(root, name)) &&
+    (files.has(name) ||
+      (included.some((glob) => matchesGlob(name, glob)) &&
+        !excluded.some((glob) => matchesGlob(name, glob))));
 }
 
 export function discover(
@@ -110,16 +151,8 @@ export function discover(
     for (const name of patterns?.files ?? [])
       if (name.endsWith(".sql") && !ignored(resolve(root, name)))
         add(resolve(root, name));
-    const exclude = [
-      "**/node_modules/**",
-      "**/.git/**",
-      ...(patterns?.exclude ?? []).flatMap((p) => [p, p + "/**"]),
-    ];
-    for (const pattern of patterns?.include ??
-      (patterns?.files ? [] : [patterns ? "**/*.sql" : "queries/**/*.sql"])) {
-      const dir = !/[?*]/.test(basename(pattern)) && !extname(pattern);
-      scan(root, dir ? join(pattern, "**/*.sql") : pattern, exclude);
-    }
+    const { include, exclude } = globs(patterns);
+    for (const pattern of include) scan(root, pattern, exclude);
   }
   if (!files.size)
     throw new NoQueries(

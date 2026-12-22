@@ -9,10 +9,10 @@ import { config } from "../config.ts";
 import {
   discover,
   display,
-  ignores,
   InputError,
   NoQueries,
   project,
+  selects,
 } from "../discovery.ts";
 import { warning } from "../server-version.ts";
 import { history } from "./history.ts";
@@ -87,12 +87,13 @@ const run = Effect.fn("Insights.run")(function* (args: string[]) {
   let only = file === undefined ? undefined : [file];
   // Other files can have had the text of a current one, so Git is needed even
   // when every tag matches the working tree.
+  const isQuery = selects(target, benchmarks);
   const past =
     log.usage.some((u) => u.hash) || (file !== undefined && !current.has(file))
       ? history(
           target.root,
           (name) => current.has(name),
-          ignores(target, benchmarks),
+          (name) => current.has(name) || isQuery(name),
         )
       : undefined;
   // A name that exists means that file, not one that had the name before.

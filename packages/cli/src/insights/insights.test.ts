@@ -257,7 +257,7 @@ const past: History = {
   versions: new Map(
     (["older", "old", "a"] as const).map((hash, i) => [
       hash,
-      { files: ["a.sql"], introduced: 1000 + i },
+      { files: ["a.sql"], introduced: new Map([["a.sql", i]]) },
     ]),
   ),
   names: new Map(),
@@ -296,8 +296,8 @@ test("adds up the versions of a file and keeps each of them", () => {
 test("names every file that a version can belong to", () => {
   const shared: History = {
     versions: new Map([
-      ["x", { files: ["a.sql", "gone.sql"], introduced: 1 }],
-      ["y", { files: ["gone.sql"], introduced: 1 }],
+      ["x", { files: ["a.sql", "gone.sql"], introduced: new Map() }],
+      ["y", { files: ["gone.sql"], introduced: new Map() }],
     ]),
     names: new Map(),
   };
@@ -422,26 +422,33 @@ test("calls a version new only when the log and Git show it", () => {
       usage("older", { first: now - 2 * day }),
     ]),
   ).toBe(new Date((now - 5 * day) * 1000).toISOString());
-  // The newer version that ran before it can also be another file's.
-  const shared: History = {
-    ...past,
-    versions: new Map([
-      ...past.versions,
-      ["a", { files: ["a.sql", "b.sql"], introduced: 1002 }],
-    ]),
-  };
-  expect(
-    summarize(
-      log([
-        usage("older", { first: now - 12 * day }),
-        usage("a", { first: now - 6 * day }),
-        usage("old", { first: now - 2 * day }),
+  // The newer version that ran before it can also be another file's, which
+  // had it before this file or after.
+  for (const other of [-1, 9]) {
+    const introduced = new Map([
+      ["a.sql", 2],
+      ["b.sql", other],
+    ]);
+    const shared: History = {
+      ...past,
+      versions: new Map([
+        ...past.versions,
+        ["a", { files: ["a.sql", "b.sql"], introduced }],
       ]),
-      files,
-      options,
-      shared,
-    ).queries.map((q) => q.newVersionSince),
-  ).toEqual([null, null]);
+    };
+    expect(
+      summarize(
+        log([
+          usage("older", { first: now - 12 * day }),
+          usage("a", { first: now - 6 * day }),
+          usage("old", { first: now - 2 * day }),
+        ]),
+        files,
+        options,
+        shared,
+      ).queries.map((q) => q.newVersionSince),
+    ).toEqual([null, null]);
+  }
   // The log starts later than this period, so it may have run before.
   expect(since(fresh, { logStart: now - 6 * day })).toBeNull();
   // Earlier runs can be missing from what was read.
