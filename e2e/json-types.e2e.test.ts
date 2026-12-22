@@ -1,7 +1,8 @@
 import { Effect } from "effect";
 import { expect } from "@effect/vitest";
 import { join } from "node:path";
-import { emptyProject, serverTests } from "./server.ts";
+import { query } from "clickbox";
+import { database, emptyProject, serverTests } from "./server.ts";
 
 const table = (type: string, more = "") =>
   `CREATE TABLE t (id UInt32, j ${type}${more}) ENGINE = MergeTree ORDER BY id`;
@@ -112,6 +113,29 @@ serverTests("JSON type parameters", (it) => {
       expect((yield* project.exec(["schema", "diff"])).changes).toEqual([]);
       yield* project.command("ALTER TABLE t MODIFY COLUMN j JSON");
       yield* project.exec(["schema", "diff"], /"change":"changed"/);
+    }),
+  );
+
+  // Limits and SKIP must not change what the server sends for the column.
+  it.effect.each([
+    "JSON(max_dynamic_paths = 1)",
+    "JSON(max_dynamic_types = 1, max_dynamic_paths = 0, SKIP `e`)",
+    "JSON(SKIP REGEXP '^e')",
+  ])("a query returns %s like plain JSON", (type) =>
+    Effect.gen(function* () {
+      const { client } = yield* database;
+      const read = (type: string, value: string) =>
+        Effect.tryPromise(() =>
+          query(
+            `SELECT '${value}'::${type} AS j, [j] AS list, 'end' AS last`,
+            {},
+          ).run(client, {}),
+        );
+      const value = '{"a":"x","b":300,"c":{"d":[1,2]}';
+      const skips = type.includes("SKIP");
+      expect(yield* read(type, value + ',"e":1.5}')).toEqual(
+        yield* read("JSON", value + (skips ? "}" : ',"e":1.5}')),
+      );
     }),
   );
 });

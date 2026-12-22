@@ -133,16 +133,27 @@ function dense(
   return true;
 }
 
+// Limits and SKIP choose how the server stores a JSON value and which paths it
+// drops. They do not change how it sends one. Typed paths do, and the server
+// quotes a path that has the name of a keyword, so this never matches one.
+const jsonPath = /(?:`(?:[^`\\]|\\.|``)+`|[a-zA-Z_]\w*)/.source;
+const jsonArgument = `(?:max_dynamic_(?:paths|types)\\s*=\\s*\\d+|SKIP\\s+REGEXP\\s+'(?:[^'\\\\]|\\\\.)*'|SKIP\\s+${jsonPath}(?:\\.${jsonPath})*)`;
+const plainJson = `JSON\\(\\s*${jsonArgument}(?:\\s*,\\s*${jsonArgument})*\\s*\\)`;
+const typeTokens = new RegExp(
+  /Enum(?:8|16)\((?:'(?:[^'\\]|\\.)*'|[^')])*\)/.source +
+    "|" +
+    plainJson +
+    /|'[A-Za-z0-9_+./-]+'|`[a-zA-Z_]\w*`|[a-zA-Z_]\w*|\d+|\S/.source,
+  "g",
+);
+
 // Parse only the supported grammar. The general ClickHouse datatype parser
 // normalizes away arguments even on invalid scalars such as UInt64(1).
 function parse(source: string, output = false): Definition {
   function fail(): never {
     throw new UnsupportedType("Unsupported ClickHouse type: " + source);
   }
-  const tokens =
-    source.match(
-      /Enum(?:8|16)\((?:'(?:[^'\\]|\\.)*'|[^')])*\)|'[A-Za-z0-9_+./-]+'|`[a-zA-Z_]\w*`|[a-zA-Z_]\w*|\d+|\S/g,
-    ) ?? [];
+  const tokens = source.match(typeTokens) ?? [];
   let pos = 0;
   function take(t: string) {
     if (tokens[pos] !== t) return false;
@@ -206,8 +217,9 @@ function parse(source: string, output = false): Definition {
       }
       if (kind === "Point")
         return { ...result, ts: "readonly [number, number]" };
-      if (kind === "JSON" || kind === "Dynamic")
-        return { ...result, ts: "unknown" };
+      if (kind.startsWith("JSON(") || kind === "JSON")
+        return { ...result, kind: "JSON", sql: "JSON", ts: "unknown" };
+      if (kind === "Dynamic") return { ...result, ts: "unknown" };
     }
     if (!output && kind === "Identifier" && depth === 1)
       return {
