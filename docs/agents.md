@@ -60,7 +60,7 @@ Tell the agent to use `check --offline`, as the skill does. A plain `check` conn
 
 1. The agent edits `schema/` and the queries, generates the migration and opens a pull request.
 2. You review the whole change, not only the SQL. `clickbox.config.ts`, `package.json` and CI files can run code that reads your credentials when you or CI run a command on that branch.
-3. You run `migrate plan` with the account that will apply, and read its warnings. It can see dependencies in other databases that the agent's account cannot.
+3. You run `migrate plan` with the account that will apply, and read its warnings. It may see dependencies in other databases that the agent's account cannot.
 4. You run `migrate apply` with that account, or a protected CI job does.
 
 ```sh
