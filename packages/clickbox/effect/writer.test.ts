@@ -1,7 +1,16 @@
 import { Readable } from "node:stream";
 import type { ClickHouseClient } from "@clickhouse/client";
 import { ClickHouse, type WriterOptions } from "clickbox/effect";
-import { Cause, Context, Effect, Exit, Fiber, Layer, Scope } from "effect";
+import {
+  Cause,
+  Context,
+  Deferred,
+  Effect,
+  Exit,
+  Fiber,
+  Layer,
+  Scope,
+} from "effect";
 import { expect, it } from "@effect/vitest";
 import { vi } from "vitest";
 import { type BatchFailed, insert } from "clickbox";
@@ -43,9 +52,6 @@ function fixture() {
 const never = () => new Promise<never>(() => {});
 // Let calls that have started reach the point where they wait.
 const settle = Effect.sleep("10 millis");
-// Wait for something that the test can observe.
-const eventually = (check: () => void) =>
-  Effect.promise(() => vi.waitFor(check));
 
 it.live("sends the remaining rows when the scope closes", () =>
   Effect.gen(function* () {
@@ -119,6 +125,7 @@ it.live("a resource that onBatchFailed acquires stays open while it runs", () =>
       const { exec, open, run } = fixture();
       exec.mockRejectedValue(Error("outage"));
       const events: string[] = [];
+      const started = yield* Deferred.make<void>();
       const file = Effect.acquireRelease(
         Effect.sync(() => void events.push("open")),
         () => Effect.sync(() => void events.push("close")),
@@ -129,6 +136,7 @@ it.live("a resource that onBatchFailed acquires stays open while it runs", () =>
             onBatchFailed: () =>
               Effect.gen(function* () {
                 yield* file;
+                yield* Deferred.succeed(started, undefined);
                 yield* Effect.sleep("20 millis");
                 events.push("write");
               }),
@@ -136,7 +144,8 @@ it.live("a resource that onBatchFailed acquires stays open while it runs", () =>
           yield* writer.add(row(1));
           if (early) {
             yield* Effect.forkChild(Effect.exit(writer.flush));
-            yield* eventually(() => expect(events).toEqual(["open"]));
+            yield* Deferred.await(started);
+            expect(events).toEqual(["open"]);
           }
         }),
       );
@@ -244,7 +253,9 @@ it.live("interrupting write or flush leaves the batch to be sent", () =>
         yield* settle;
         yield* Fiber.interrupt(write);
         const flush = yield* Effect.forkChild(writer.flush);
-        yield* eventually(() => expect(exec).toHaveBeenCalledTimes(1));
+        yield* Effect.promise(() =>
+          vi.waitFor(() => expect(exec).toHaveBeenCalledTimes(1)),
+        );
         yield* Fiber.interrupt(flush);
         expect(sent).toEqual([]);
         // Answer even if a check fails, or the scope would wait forever.
