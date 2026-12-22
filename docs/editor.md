@@ -2,7 +2,7 @@
 
 Clickbox keeps SQL files as the source of truth, so the editor experience comes in two parts.
 
-- **In TypeScript**, the content mapper links your code to the SQL it imports. This works wherever your editor uses the TypeScript 7.1 language service with [typed SQL imports](imports.md) configured.
+- **In TypeScript**, the content mapper links your code to the SQL it imports. This works wherever your editor uses the TypeScript 7.1 language service with [typed SQL imports](imports.md) configured. Until VS Code includes TypeScript 7, install Microsoft's [TypeScript 7 extension](https://marketplace.visualstudio.com/items?itemName=TypeScriptTeam.native-preview) as well. Without it, VS Code reports `Cannot find module` on SQL imports.
 - **In SQL files**, the optional Clickbox language server adds completion, hover, diagnostics, quick fixes and formatting.
 
 Neither is required to run a query. There is no watcher to keep alive and no generated file to refresh.
@@ -66,7 +66,7 @@ The project needs a `tsconfig.json` whose resolved `contentMappers` include `cli
 
 ### VS Code
 
-The Clickbox SQL extension starts the server for you. It is not on the Marketplace yet. Until it is, [build the `.vsix` from the repository](contributing/releasing.md#vs-code-extension) and install it with **Extensions: Install from VSIX…**.
+Install [Clickbox SQL](https://marketplace.visualstudio.com/items?itemName=clickbox.clickbox-sql) from the Marketplace. It starts the server for you.
 
 Open your project as a trusted workspace and open a `.sql` file. The extension finds the `clickbox` executable in the workspace's `node_modules`.
 
@@ -74,7 +74,7 @@ Open your project as a trusted workspace and open a `.sql` file. The extension f
 | --- | --- |
 | `clickbox.executable` | Path to the CLI, absolute or relative to the workspace folder, when discovery fails |
 | `clickbox.inlayHints` | Set to `false` to hide the type hints beside selected fields |
-| `clickbox.performanceHints` | Set to `false` to hide [sorting key notes](#sorting-key-notes) |
+| `clickbox.performanceHints` | Set to `false` to hide [sorting key notes](#sorting-key-notes). Needs version 0.2.0 of the extension |
 | **Clickbox: Restart SQL Language Server** | Run after changing the executable or a remote schema |
 
 ### Other editors
