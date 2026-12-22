@@ -75,8 +75,8 @@ The view must read one table and contain only `SELECT`, `FROM` and `GROUP BY`. C
 | Part of the view | Supported |
 | --- | --- |
 | Keys | One or more columns of the source table. One of them must be an unsigned integer of up to 64 bits, a `Date`, or a `DateTime` in UTC or without a time zone. |
-| Aggregates | `count()`, and `sum`, `min` or `max` of one column |
-| Destination | `MergeTree`, `SummingMergeTree` or `Memory`, with exactly the columns that the view returns |
+| Aggregates | `count()`, and `sum`, `min` or `max` of one column. For `AggregatingMergeTree`, also the [states](#aggregate-states) of these, of `avg` and `uniqExact`. |
+| Destination | `MergeTree`, `SummingMergeTree`, `AggregatingMergeTree` or `Memory`, with exactly the columns that the view returns |
 
 This view has two keys and two aggregates.
 
@@ -100,6 +100,7 @@ Batches are split by the key that is a date, a time or an unsigned integer. If s
 
 Some views are refused because the result could be wrong or could not be checked. You can still [write the job yourself](#write-a-job-yourself).
 
+- **Sums and averages of anything but integers and decimals.** This includes `avgState` of a `DateTime`.
 - **Float columns, and types that contain floats, such as `Point`.** The order of the rows changes a float sum, so a correct copy can look wrong. Use a `Decimal`, or write the job yourself with a tolerance that suits your data.
 - **A destination type that differs from the result.** ClickHouse can shorten a large sum to fit a smaller type without an error. The message names the type to use. A count can also use a wider integer, such as `UInt128`.
 - **Columns whose value can change between reads.** ClickHouse computes an `ALIAS` column on every read. It does the same for a `DEFAULT` or `MATERIALIZED` column in rows that are older than the column. Clickbox accepts a constant, another column, and the [expressions listed below](#expressions-that-create-accepts). The same applies to columns of the destination. A column that was in the original `CREATE TABLE`, such as `ts DateTime DEFAULT now()`, is stored with every row and always works. For a table that you pulled from a server, Clickbox can't see whether a column was added earlier.
@@ -109,6 +110,32 @@ Some views are refused because the result could be wrong or could not be checked
 `SummingMergeTree` deletes a row when all its sums are zero. If the view has no `count()`, the check ignores such groups, because a missing row is then correct. It still fails if an empty group has a value in the destination, or the other way round. If one of the sums is `Nullable`, add `count()` to the view, so that every group stays visible.
 
 If merges change or remove rows in the source, as with `ReplacingMergeTree` or a `TTL`, the source can give another result after the copy. The check then fails, even though the copy was right when it ran. Write the job yourself for such a table, with a query and a check that suit your data.
+
+### Aggregate states
+
+An `AggregatingMergeTree` can store states, and plain results in `SimpleAggregateFunction` columns. Every key must be in `ORDER BY`. An aggregate in a column with any other type is refused, because this engine would keep only one of its values. The same [rule for a `TTL`](#what-create-supports) applies as for `SummingMergeTree`.
+
+```sql
+CREATE TABLE daily_users (
+  day Date,
+  orders SimpleAggregateFunction(sum, UInt64),
+  average AggregateFunction(avg, Int32),
+  users AggregateFunction(uniqExact, UInt64)
+) ENGINE = AggregatingMergeTree ORDER BY day;
+
+CREATE MATERIALIZED VIEW daily_users_mv TO daily_users AS
+SELECT day, count() AS orders, avgState(amount) AS average, uniqExactState(user_id) AS users
+FROM sales GROUP BY day;
+```
+
+How `verify.sql` compares a state depends on the function.
+
+- **`count`, `sum`, `min`, `max` and `avg`** are compared by their stored bytes. This finds rows that were added twice, which an average alone would hide.
+- **`uniqExact`** is compared by its values. The check fails if any value is missing or extra.
+
+`create` refuses `uniqState`. A large `uniq` state keeps only a sample of its values, so Clickbox can't prove that a copy is right. [Write the job yourself](#write-a-job-yourself) if your table stores `uniq` states. A new table can use `uniqExact`, which needs more memory and storage. Don't change the type of an existing column, because ClickHouse can't read one state as the other.
+
+The check compares what the table returns after merging. It accepts a duplicated row that changes nothing, because your results are still correct. This is always so for `min`, `max` and `uniqExact`. It also applies to a sum of zero and to an average of only `NULL` values. Add `count()` to the view if you want every duplicate to be found. Without a count, `verify.sql` has a comment that says so.
 
 ### Expressions that `create` accepts
 
@@ -122,7 +149,7 @@ These always give the same value. Clickbox refuses every other expression and na
 | `toDate`, `toMonday`, `toStartOfWeek`, `toStartOfMonth`, `toStartOfQuarter`, `toStartOfYear` | `Date`, `DateTime` |
 | `toStartOfDay`, `toStartOfHour` | `DateTime` |
 
-This list applies to the keys of a `SummingMergeTree`, and to columns that ClickHouse computes. A `MergeTree` or `Memory` destination can use any key.
+This list applies to the keys of a `SummingMergeTree` or `AggregatingMergeTree`, and to columns that ClickHouse computes. A `MergeTree` or `Memory` destination can use any key.
 
 A date function of a `DateTime` depends on a time zone. In a computed column, the type must name it, as in `DateTime('UTC')`. In a key, ClickHouse uses the time zone of the server if the type has none, so don't change that time zone later.
 
