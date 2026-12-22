@@ -1,6 +1,9 @@
+import { NodeServices } from "@effect/platform-node";
 import { Effect } from "effect";
+import * as FileSystem from "effect/FileSystem";
 import { describe, expect, it } from "@effect/vitest";
 import type { Snapshot } from "../catalog.ts";
+import { load } from "../source.ts";
 import {
   checkDestination,
   checkSource,
@@ -226,6 +229,21 @@ describe("checkDestination", () => {
       }),
     ),
   );
+  it.effect.each(["EPHEMERAL", "ALIAS 1", "MATERIALIZED 1"])(
+    "refuses a destination column that is %s",
+    (kind) =>
+      Effect.gen(function* () {
+        const target = destination({ day: "Date", v: "Int64" });
+        expect(
+          yield* reason(
+            check("SELECT day, sum(amount) AS v FROM events GROUP BY day", {
+              ...target,
+              sql: target.sql.replace("v Int64", "v Int64 " + kind),
+            }),
+          ),
+        ).toMatch(/v is \w+ in daily/);
+      }),
+  );
   it.effect("refuses min in SummingMergeTree and a float key", () =>
     Effect.gen(function* () {
       expect(
@@ -444,8 +462,8 @@ describe("checkSource", () => {
     Effect.all([use("noisy", ["noisy"]), use("deep", ["noisy"])]),
   );
   it.effect.each([
-    ["noisy", /was added to events or changed/],
-    ["dict", /was added to events or changed/],
+    ["noisy", /was added to events or redefined/],
+    ["dict", /was added to events or redefined/],
     ["stamp", /ALIAS column/],
     ["deep", /ALIAS column/],
   ] as const)("refuses %s", ([column, message]) =>
@@ -453,43 +471,42 @@ describe("checkSource", () => {
       expect(yield* reason(use(column))).toMatch(message);
     }),
   );
+  // Through the real files, because one ALTER can hold several actions.
+  const original = (sql: string) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const root = yield* fs.makeTempDirectoryScoped();
+      yield* fs.makeDirectory(root + "/20260101000000_a");
+      yield* fs.writeFileString(root + "/20260101000000_a/migration.sql", sql);
+      return [...(yield* originalColumns(yield* load(root), "events"))];
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer));
   it.effect("follows renames and changes of the source", () =>
     Effect.gen(function* () {
-      const step = (
-        kind: string,
-        target: string,
-        sql: string,
-        to?: string,
-      ) => ({
-        kind,
-        target,
-        sql,
-        to,
-        path: "1.sql",
-      });
-      const steps = [
-        step(
-          "create",
-          "old",
-          "CREATE TABLE old (a UInt8, b UInt8, c UInt8, e UInt8 ALIAS a) ENGINE = Memory",
-        ),
-        step(
-          "addColumn",
-          "old",
-          "ALTER TABLE old ADD COLUMN d UInt8 DEFAULT rand()",
-        ),
-        step(
-          "alter",
-          "old",
-          "ALTER TABLE old MODIFY COLUMN b UInt16, MODIFY COMMENT 'a'",
-        ),
-        step("renameTable", "old", "RENAME TABLE old TO events", "events"),
-        step("addColumn", "other", "ALTER TABLE other ADD COLUMN a UInt8"),
-      ] as unknown as Parameters<typeof originalColumns>[0];
-      expect([...(yield* originalColumns(steps, "events"))]).toEqual([
-        "a",
-        "c",
-      ]);
+      expect(
+        yield* original(`
+          CREATE TABLE old (a UInt8, b UInt8, c UInt8, d UInt8, e UInt8, f UInt8 ALIAS a) ENGINE = MergeTree ORDER BY a;
+          INSERT INTO old (a) VALUES (1);
+          ALTER TABLE old ADD COLUMN x UInt8 DEFAULT rand() AFTER a;
+          ALTER TABLE old MODIFY COLUMN b UInt16;
+          ALTER TABLE old COMMENT COLUMN b 'text';
+          ALTER TABLE old DROP COLUMN c;
+          ALTER TABLE old ADD COLUMN c UInt8 DEFAULT rand();
+          ALTER TABLE old DROP COLUMN d;
+          ALTER TABLE old RENAME COLUMN x TO d;
+          RENAME TABLE old TO events;
+          CREATE TABLE other (a UInt8) ENGINE = Memory;
+          ALTER TABLE other ADD COLUMN e UInt8;`),
+      ).toEqual(["a", "b", "e"]);
+    }),
+  );
+  it.effect("ignores a CREATE that changes nothing", () =>
+    Effect.gen(function* () {
+      expect(
+        yield* original(`
+          CREATE TABLE events (a UInt8) ENGINE = MergeTree ORDER BY a;
+          ALTER TABLE events ADD COLUMN b UInt8 DEFAULT rand();
+          CREATE TABLE IF NOT EXISTS events (a UInt8, b UInt8 DEFAULT rand()) ENGINE = MergeTree ORDER BY a;`),
+      ).toEqual(["a"]);
     }),
   );
 });

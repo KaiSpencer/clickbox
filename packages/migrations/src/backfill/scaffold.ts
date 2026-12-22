@@ -5,6 +5,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Schema from "effect/Schema";
 import type { Backfill } from "../backfill.ts";
+import { effective } from "../catalog.ts";
 import { definedViews, viewParts } from "../definition.ts";
 import { fault, reconstruct, type Snapshot } from "../schema.ts";
 import { load, type MigrationSteps } from "../source.ts";
@@ -276,19 +277,26 @@ const columnList = Schema.is(
   }),
 );
 const named = Schema.Struct({ name: Schema.String });
-const alterations = Schema.is(
+const alteration = Schema.is(
   Schema.Struct({
     command_list: Schema.Struct({
-      children: Schema.Array(
+      children: Schema.Tuple([
         Schema.Struct({
-          col_decl: Schema.optional(named),
+          col_decl: Schema.optional(
+            Schema.Struct({
+              name: Schema.String,
+              default_specifier: Schema.optional(Schema.String),
+            }),
+          ),
           column: Schema.optional(named),
           rename_to: Schema.optional(named),
         }),
-      ),
+      ]),
     }),
   }),
 );
+// Columns that ClickHouse does not store.
+const virtual = /^(ALIAS|EPHEMERAL)$/;
 const isLiteral = Schema.is(Schema.Struct({ type: Schema.Literal("Literal") }));
 
 // Functions that give the same result for the same arguments. Anything else,
@@ -296,20 +304,26 @@ const isLiteral = Schema.is(Schema.Struct({ type: Schema.Literal("Literal") }));
 const steady =
   /^(plus|minus|multiply|divide|intDiv|modulo|negate|equals|notEquals|less|greater|lessOrEquals|greaterOrEquals|and|or|not|if|multiIf|ifNull|coalesce|nullIf|assumeNotNull|CAST|array|tuple|concat|lower|upper|length|substring|trim|abs|floor|ceil|round|least|greatest|cityHash64|sipHash64|xxHash64|to(U?Int(8|16|32|64|128|256)|String|Date(32)?|DateTime(64)?|Decimal(32|64|128|256)|YYYYMM(DD)?|Year|Month|DayOfMonth|DayOfWeek|Hour|Minute|StartOf(Year|Quarter|Month|Week|Day|Hour|Minute)|Monday))$/i;
 
-// The columns that the CREATE TABLE of a table declares and that no later step
-// changes. Every part stores a value for them, unless they are an ALIAS.
+// The columns that every part of a table stores: those of its CREATE TABLE that
+// no later step adds again, renames or makes virtual.
 export const originalColumns = Effect.fn("Backfill.originalColumns")(function* (
   steps: MigrationSteps,
   table: string,
 ) {
   let name = table;
   const changed = new Set<string>();
-  for (const step of steps.toReversed()) {
+  for (const step of effective(steps).toReversed()) {
     if (step.kind === "renameTable" && step.to === name) {
       name = step.target;
       continue;
     }
-    if (step.target !== name) continue;
+    if (
+      step.target !== name ||
+      !/^(create|addColumn|dropColumn|renameColumn|modifyColumn)$/.test(
+        step.kind,
+      )
+    )
+      continue;
     const ast = yield* parseSql(step.sql).pipe(
       Effect.mapError(() => fault(table, "Cannot read " + step.path + ".")),
     );
@@ -319,16 +333,23 @@ export const originalColumns = Effect.fn("Backfill.originalColumns")(function* (
           ? ast.columns_list.columns.children
               .filter(
                 (c) =>
-                  !/^(ALIAS|EPHEMERAL)$/.test(c.default_specifier ?? "") &&
+                  !virtual.test(c.default_specifier ?? "") &&
                   !changed.has(c.name),
               )
               .map((c) => c.name)
           : [],
       );
-    if (alterations(ast))
-      for (const { col_decl, column, rename_to } of ast.command_list.children)
-        for (const c of [col_decl, column, rename_to])
-          if (c) changed.add(c.name);
+    if (!alteration(ast)) return new Set<string>();
+    const [{ col_decl, column, rename_to }] = ast.command_list.children;
+    // In ADD and MODIFY, column is only the place after AFTER.
+    if (
+      col_decl &&
+      (step.kind === "addColumn" ||
+        virtual.test(col_decl.default_specifier ?? ""))
+    )
+      changed.add(col_decl.name);
+    if (step.kind === "dropColumn" && column) changed.add(column.name);
+    if (rename_to) changed.add(rename_to.name);
   }
   return new Set<string>();
 });
@@ -374,7 +395,7 @@ export const checkSource = Effect.fn("Backfill.checkSource")(function* (
       return yield* refuse(
         columns.get(column)!.default_specifier === "ALIAS"
           ? `${column} is an ALIAS column of ${source.name}. ClickHouse computes it on every read, and its expression may give another value each time.`
-          : `${column} was added to ${source.name} or changed after the table was created. ClickHouse computes it on every read of older rows, and its ${columns.get(column)!.default_specifier} expression may give another value each time.`,
+          : `${column} was added to ${source.name} or redefined after the table was created. ClickHouse computes it on every read of older rows, and its ${columns.get(column)!.default_specifier} expression may give another value each time.`,
       );
 });
 
@@ -461,14 +482,22 @@ export const checkDestination = Effect.fn("Backfill.checkDestination")(
                 : "ClickHouse can change a value that does not fit without an error."),
         );
     }
+    const table = yield* parseSql(destination.sql).pipe(
+      Effect.mapError(() => refuse(`Cannot read ${destination.name}.`)),
+    );
+    if (!columnList(table))
+      return yield* refuse(`Cannot read ${destination.name}.`);
+    for (const { name, default_specifier: kind } of table.columns_list.columns
+      .children)
+      if (kind && kind !== "DEFAULT")
+        return yield* refuse(
+          `${name} is ${kind} in ${destination.name}, so a backfill cannot fill it.`,
+        );
     if (["MergeTree", "Memory"].includes(destination.engine)) return;
     if (!aggregating && destination.engine !== "SummingMergeTree")
       return yield* refuse(
         `${destination.name} uses ${destination.engine}. Supported are MergeTree, SummingMergeTree, AggregatingMergeTree and Memory.`,
       );
-    const table = yield* parseSql(destination.sql).pipe(
-      Effect.mapError(() => refuse(`Cannot read ${destination.name}.`)),
-    );
     if (!storage(table))
       return yield* refuse(`Cannot read ${destination.name}.`);
     const { engine, order_by, primary_key, partition_by } = table.storage;
