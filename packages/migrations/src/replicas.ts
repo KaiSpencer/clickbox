@@ -60,23 +60,25 @@ const isCloud = Effect.gen(function* () {
   return local ? false : undefined;
 }).pipe(Effect.orElseSucceed(() => undefined));
 
-// Either table can be hidden from the account, and system.clusters is empty
-// until the server has reached Keeper. Undefined means that neither answered.
+// Undefined means that the number is not certain. The rows of system.clusters
+// can prove that there are several replicas, but a row policy can hide some, so
+// only the total that the database reports proves that there is one.
 const countReplicas = Effect.fn("Replicas.count")(function* (name: string) {
   const db = yield* Database;
-  const counts = yield* Effect.forEach(
-    [
-      // A configured cluster can have the same name, but no such replicas.
-      "SELECT toUInt32(count()) AS n FROM system.clusters WHERE cluster={name:String} AND database_replica_name!=''",
-      "SELECT toUInt32(max(total_replicas)) AS n FROM system.database_replicas WHERE database={name:String}",
-    ],
-    (sql) =>
-      db.rows(sql, { name }).pipe(
-        Effect.map((rows) => (counted(rows) ? rows[0].n : 0)),
-        Effect.orElseSucceed(() => 0),
-      ),
+  const count = (sql: string) =>
+    db.rows(sql, { name }).pipe(
+      Effect.map((rows) => (counted(rows) ? rows[0].n : 0)),
+      Effect.orElseSucceed(() => 0),
+    );
+  const total = yield* count(
+    "SELECT toUInt32(max(total_replicas)) AS n FROM system.database_replicas WHERE database={name:String}",
   );
-  return Math.max(...counts) || undefined;
+  // A configured cluster can have the same name, but no such replicas.
+  const listed = yield* count(
+    "SELECT toUInt32(count()) AS n FROM system.clusters WHERE cluster={name:String} AND database_replica_name!=''",
+  );
+  const most = Math.max(total, listed);
+  return most > 1 || total === 1 ? most : undefined;
 });
 
 const tables = Schema.decodeUnknownEffect(
@@ -118,7 +120,7 @@ const inspect = Effect.fn("Replicas.inspect")(function* ({
   if (hidden)
     results.push({
       name: "system.databases",
-      split: true,
+      rank: 1,
       refuse: cloud === false,
       message: `Clickbox cannot see the engine of ${hidden}, so it cannot tell whether rows and history would differ between replicas. Check the row policies on system.databases.${uncertain}`,
     });
@@ -143,7 +145,7 @@ const inspect = Effect.fn("Replicas.inspect")(function* ({
     const replicas = yield* countReplicas(name);
     results.push({
       name,
-      split: replicas !== 1,
+      rank: replicas === undefined ? 1 : replicas > 1 ? 2 : 0,
       // Without a count, one more grant is a smaller cost than split rows.
       refuse: cloud === false && replicas !== 1,
       message:
@@ -151,16 +153,15 @@ const inspect = Effect.fn("Replicas.inspect")(function* ({
         (replicas === 1
           ? " It has one replica, so nothing is split. Do not add another one."
           : replicas === undefined
-            ? " Clickbox could not count its replicas. Grant SELECT on system.clusters or system.database_replicas and check that the server can reach Keeper." +
+            ? " Clickbox could not count its replicas. Grant SELECT on system.database_replicas and check that the server can reach Keeper." +
               uncertain
             : ` It has ${replicas} replicas, so each can hold different rows and a different migration history. Inspect every replica before you rely on either.` +
               uncertain),
     });
   }
-  // The most serious one. They all lead to the same guide.
-  return (
-    results.find((r) => r.refuse) ?? results.find((r) => r.split) ?? results[0]
-  );
+  // The most serious one: several replicas, then an unknown number. They all
+  // lead to the same guide.
+  return results.sort((a, b) => b.rank - a.rank)[0];
 });
 
 const warn = (name: string, message: string) =>

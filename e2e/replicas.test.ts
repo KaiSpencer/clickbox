@@ -252,12 +252,12 @@ it.effect("names the grant that it needs to count replicas", () =>
     yield* clickboxJson(
       ["migrate", "apply", migrations],
       url,
-      /could not count its replicas\. Grant SELECT on system\.clusters.*Nothing was changed/,
+      /could not count its replicas\. Grant SELECT on system\.database_replicas.*Nothing was changed/,
     );
     const status = yield* clickbox(["migrate", "status", migrations], url);
     expect(status.exitCode).toBe(0);
     expect(status.stderr).toMatch(/could not count its replicas/);
-    yield* send(0, "GRANT SELECT ON system.clusters TO deployer");
+    yield* send(0, "GRANT SELECT ON system.database_replicas TO deployer");
     expect(
       (yield* clickboxJson(["migrate", "apply", migrations], url)).applied,
     ).toHaveLength(4);

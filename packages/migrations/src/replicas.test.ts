@@ -110,8 +110,18 @@ it.effect.each<readonly [string, RegExp, Answers]>([
   ["a hidden system.clusters", /^refused .*2 replicas/, { clusters: denied }],
   [
     "no readable count",
-    /^refused .*Grant SELECT on system\.clusters/,
+    /^refused .*Grant SELECT on system\.database_replicas/,
     { clusters: denied, replicas: denied },
+  ],
+  [
+    "one visible row of system.clusters",
+    /^refused .*could not count/,
+    { clusters: [{ n: 1 }], replicas: denied },
+  ],
+  [
+    "a hidden target and a split journal",
+    /^refused ops: .*2 replicas/,
+    { databases: [journal] },
   ],
   [
     "no connection to Keeper",
