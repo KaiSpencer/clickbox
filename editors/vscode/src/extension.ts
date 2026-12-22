@@ -82,6 +82,9 @@ function restart(explicit = false) {
             inlayHints: workspace
               .getConfiguration("clickbox", folder.uri)
               .get("inlayHints", true),
+            performanceHints: workspace
+              .getConfiguration("clickbox", folder.uri)
+              .get("performanceHints", true),
           },
           documentSelector: [{ scheme: "file", language: "sql", pattern }],
           synchronize: { fileEvents: watcher },

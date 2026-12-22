@@ -5,7 +5,8 @@ import { Effect } from "effect";
 export const remoteSchema = Effect.gen(function* () {
   const started = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
-  let reads = 0;
+  let reads = 0,
+    unexpected = 0;
   const http = createServer(async (req, res) => {
     const query = await text(req);
     if (query.includes("system.functions")) {
@@ -21,7 +22,10 @@ export const remoteSchema = Effect.gen(function* () {
       started.resolve();
       await release.promise;
       res.end('{"name":"id","type":"UInt64"}\n');
-    } else res.writeHead(400).end();
+    } else {
+      unexpected++;
+      res.writeHead(400).end();
+    }
   });
   yield* Effect.addFinalizer(() =>
     Effect.promise(
@@ -43,5 +47,6 @@ export const remoteSchema = Effect.gen(function* () {
     started: Effect.promise(() => started.promise),
     release,
     reads: () => reads,
+    unexpected: () => unexpected,
   };
 });
