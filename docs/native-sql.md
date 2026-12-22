@@ -159,7 +159,7 @@ ClickHouse does not run the query itself, but it can run some subqueries to work
 | `EXISTS (SELECT …)` | Runs, and reads the rows it needs |
 | `IN (SELECT …)`, a subquery in `FROM` or a named CTE | Does not run on its own, but can run as part of a scalar subquery |
 
-A subquery that uses a column of the outer query does not run. A scalar subquery inside an `IN`, `FROM` or CTE still can.
+A subquery that uses a column of the outermost query does not run. A scalar subquery inside an `IN`, `FROM` or CTE still can.
 
 Offline, these read the disposable chDB copy of your schema. With a live database they read your real tables, each time the CLI, the TypeScript mapper or the editor describes the query. The limits above apply, so a check can fail when such a subquery reads too much. [`describe()`](clients.md#effect-client) in your application runs them too, with only the limits of your own client and account.
 
