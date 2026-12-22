@@ -33,6 +33,7 @@ import { checkReplacedTables, replacingViews } from "./live-views.ts";
 import { load, projectId, createMigration } from "./source.ts";
 import { MigrationJournal, targetIdentity } from "./journal.ts";
 import { plan } from "./plan.ts";
+import { checkReplicas } from "./replicas.ts";
 import {
   atomicOnly,
   liveDependencies,
@@ -121,6 +122,7 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
   const id = yield* projectId(root);
   if (!id)
     return yield* fault(root, "Initialize a project before reconciling.");
+  if (confirm) yield* checkReplicas(true);
   const db = yield* Database;
   const journal = yield* MigrationJournal.pipe(
     Effect.provide(MigrationJournal.clickhouse(id)),

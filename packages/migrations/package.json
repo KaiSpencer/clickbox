@@ -10,6 +10,7 @@
     "./generate": "./src/generate.ts",
     "./deploy": "./src/deploy.ts",
     "./adopt": "./src/adopt.ts",
+    "./replicas": "./src/replicas.ts",
     "./source": "./src/source.ts",
     "./local": "./src/local.ts",
     "./changes": "./src/changes.ts",

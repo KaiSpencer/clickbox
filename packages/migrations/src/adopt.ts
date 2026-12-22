@@ -20,6 +20,7 @@ import {
   projectId,
   readSteps,
 } from "./source.ts";
+import { checkReplicas } from "./replicas.ts";
 import { engines, validateDeployment } from "./validate.ts";
 
 const metadata = Schema.decodeUnknownEffect(
@@ -344,6 +345,7 @@ const record = Effect.fn("Adopt.record")(function* (root: string) {
           "Target already has migration history. Use migrate status.",
         );
     } else {
+      yield* checkReplicas(true);
       yield* journal.prepare;
       yield* journal.append({
         path: dir,

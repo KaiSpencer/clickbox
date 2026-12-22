@@ -11,7 +11,7 @@ Hand-written and generated migrations follow the same admission rules. Both the 
 - **Integer widening.** Same signedness only, on ordinary non-key MergeTree columns. Keep the default unchanged while widening and change it separately. Use a replacement column and a verified backfill for other conversions.
 - **Views.** Incremental materialized views, and views with `REFRESH`, all with an explicit `TO` destination. See [view queries](#view-queries), [views with a schedule](#views-with-a-schedule) and [views that replace their table](#views-that-replace-their-table). Adoption keeps `DEFINER` and `SQL SECURITY` exactly as rendered. Review the saved identity and its privileges on each target. Deployment checks named accounts in `system.users` before sending DDL. A hand-written `CURRENT_USER` binds to the deploying account.
 - **Data.** `INSERT … VALUES` with literal rows, for seed data.
-- **Replication.** Offline replay adapts supported `ReplicatedMergeTree` and `ReplicatedReplacingMergeTree` definitions for chDB, which tests the logical SQL only. Deployment rejects replicated engines and distributed DDL. [ClickHouse Cloud](#clickhouse-cloud) is supported because it manages replication for you.
+- **Replication.** Offline replay adapts supported `ReplicatedMergeTree` and `ReplicatedReplacingMergeTree` definitions for chDB, which tests the logical SQL only. Deployment rejects replicated engines and distributed DDL. See [Replicated databases](#replicated-databases). [ClickHouse Cloud](#clickhouse-cloud) is supported because it manages replication for you.
 
 ### Table clauses
 
@@ -289,6 +289,33 @@ A Cloud service can route each request to a different replica.
 - Before the first `apply` creates the journal, tokens fall back to the server UUID. If a confirmation is reported as stale, plan again.
 - Journal reads, backfill pause checks and the check that a backfill starts with an empty destination use `select_sequential_consistency = 1`, so an acknowledged write is visible from any replica.
 - The single-writer rule still applies. Run one CLI process per target.
+
+## Replicated databases
+
+This section is about servers that you run yourself. It does not apply to ClickHouse Cloud, or to databases with the `Atomic` engine.
+
+A database with the `Replicated` engine copies table definitions to all of its replicas. It does not copy the rows of a table with a plain engine such as `MergeTree`, and Clickbox does not support `ReplicatedMergeTree` yet. Rows then exist only on the replica that received the insert. The migration history has the same problem, so another replica can report that nothing was applied.
+
+| Replicas | What Clickbox does |
+| --- | --- |
+| One | Works, and prints a warning. Do not add a replica. |
+| Two or more, including replicas in other shards | Refuses the commands below before they change anything |
+| Unknown, because the account cannot read `system.clusters` or `system.database_replicas`, or the server cannot reach Keeper | Refuses in the same way. Grant `SELECT` on one of those tables. |
+
+It refuses `migrate apply` with pending migrations, the first `migrate adopt --apply`, `schema push`, `restore` and `accept` with `--confirm`, and `backfill run`, `resume` and `reverify`. Other commands still work and print a warning. That includes `migrate resolve`, `backfill pause` and `backfill resolve`, which help you settle work that already started. If Clickbox cannot tell whether the server is ClickHouse Cloud, it only warns.
+
+If only the journal is in a `Replicated` database, Clickbox warns and continues. Always connect to the same server, or keep the journal in an `Atomic` database.
+
+### If you already use one
+
+Earlier versions accepted these databases, so your rows and history may be split. Nothing needs to be deleted to find out.
+
+1. Pause writes. Connect to each replica directly, not through a load balancer, and run `migrate status` and `SELECT count() FROM` each table. The counts show what each replica holds.
+2. Create a database with `ENGINE = Atomic` on one server, and point `CLICKBOX_URL` at it. Your migrations have no history there, so `migrate apply` creates every table again, including rows from `INSERT` statements in your migrations.
+3. Copy the rows from every replica, for example with `INSERT INTO new_db.events SELECT * FROM remote('replica2', old_db.events, 'user', 'password')`. If you wrote the same rows to several replicas, copy them once. Leave out rows that your migrations inserted. A materialized view runs for the rows that you copy into its source table, so do not also copy the rows of the table it writes to.
+4. Compare the counts, then move your application. Keep the old database until you have checked the new one.
+
+If you only need one server, you can instead copy the missing rows to one replica. Use the replica whose `migrate status` shows your full history. Then connect to each other server directly and run `DROP DATABASE`, which deletes the rows on that server. Clickbox accepts the database once one replica is left.
 
 ## What the journal records
 

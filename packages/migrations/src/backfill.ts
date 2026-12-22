@@ -3,6 +3,7 @@ import { Database } from "@clickbox/core";
 import { parseSql } from "@clickbox/core/parser";
 import { editorTokens, migrationStatements } from "@clickbox/core/lexer";
 import { resolve } from "node:path";
+import { checkReplicas } from "./replicas.ts";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Schema from "effect/Schema";
@@ -470,6 +471,9 @@ export const runJob = Effect.fn("Backfill.run")(function* (
   const job = yield* readJob(root, name);
   const id = yield* projectId(root);
   if (!id) return yield* fault(name, "A project UUID is required.");
+  // pause and resolve only add what is needed to settle an earlier run.
+  if (["run", "resume", "reverify"].includes(action))
+    yield* checkReplicas(true);
   const db = yield* Database;
   const journal = jobJournal(id);
   const steps = yield* load(root);
