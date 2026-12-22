@@ -31,6 +31,17 @@ it.live("keeps one comment on a pull request up to date", () =>
     const unnamed = (yield* pr.run(0)).writes[0]!;
     expect(unnamed).toContain("column 1 (no alias) absent → String");
     expect(unnamed).not.toMatch(/private|concat/);
+    // Types and syntax errors can hold values too.
+    yield* pr.write({
+      [read]: "SELECT CAST(1 AS Enum8('private' = 1)) AS value FROM events",
+    });
+    const typedAs = (yield* pr.run(0)).writes[0]!;
+    expect(typedAs).toContain("column value absent → Enum8('…' = 1)");
+    expect(typedAs).not.toContain("private");
+    yield* pr.write({ [read]: "SELECT day FROM events WHERE = 'private'" });
+    const unread = (yield* pr.run(1)).writes[0]!;
+    expect(unread).toMatch(/1:\d+ Syntax error/);
+    expect(unread).not.toContain("private");
     yield* pr.write(typed);
 
     // None of these may write.
@@ -198,12 +209,20 @@ it.live("writes a workflow and retires the one for benchmarks", () =>
     yield* fs.remove(join(project, previous));
     // And another workflow with this name, which does not replace anything.
     yield* write({ [previous]: generated });
-    yield* fs.writeFileString(
-      join(root, file),
+    for (const other of [
       "name: Mine # TODO npx clickbox ci",
-    );
-    expect(yield* init()).toContain("Add a step that runs npx clickbox ci");
-    expect(yield* text(previous, project)).toBe(generated);
+      full.replace("--html clickbox-bench.html", "--skip bench"),
+    ]) {
+      yield* fs.writeFileString(join(root, file), other);
+      expect(yield* init("-p", "tsconfig.sql.json")).toContain(
+        "Check that it runs npx clickbox ci -p tsconfig.sql.json",
+      );
+      expect(yield* text(previous, project)).toBe(generated);
+      expect(yield* text(file)).toBe(other);
+    }
+    // The one it wrote does.
+    yield* fs.writeFileString(join(root, file), full);
+    expect(yield* init("-p", "tsconfig.sql.json")).toContain("Removed");
     expect((yield* run(["init", "--json"])).status).toBe(2);
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );

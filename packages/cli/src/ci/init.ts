@@ -77,20 +77,20 @@ export function init(target: ReturnType<typeof project>, benchmarks: boolean) {
     );
   const show = (file: string) => display(process.cwd(), file);
   const file = join(top, ".github", "workflows", "clickbox.yml");
+  const options = name && name !== "tsconfig.json" ? " -p " + name : "";
+  const text = workflow(directory, options, benchmarks);
+  // Only this text is known to run the benchmarks of this project.
   let ours = true;
   if (existsSync(file)) {
-    ours = /^[^#\n]*\bclickbox ci\b/m.test(readFileSync(file, "utf8"));
+    ours = readFileSync(file, "utf8") === text;
     console.log(
       "Keeping " +
         show(file) +
-        (ours ? "" : ". Add a step that runs npx clickbox ci."),
+        (ours ? "" : ". Check that it runs npx clickbox ci" + options + "."),
     );
   } else {
     mkdirSync(dirname(file), { recursive: true });
-    const options = name && name !== "tsconfig.json" ? " -p " + name : "";
-    writeFileSync(file, workflow(directory, options, benchmarks), {
-      flag: "wx",
-    });
+    writeFileSync(file, text, { flag: "wx" });
     console.log("Created " + show(file));
   }
   for (const parent of new Set([top, root])) {
@@ -107,7 +107,7 @@ export function init(target: ReturnType<typeof project>, benchmarks: boolean) {
       console.log(
         "Remove the clickbox bench step from " +
           show(old) +
-          " once clickbox ci runs. Both measure the same benchmarks.",
+          " once clickbox ci runs the benchmarks.",
       );
   }
   if (

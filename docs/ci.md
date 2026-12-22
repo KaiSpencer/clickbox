@@ -74,7 +74,7 @@ Pull requests from forks and Dependabot get the job summary without a comment, b
 Run your TypeScript check as well. It finds the code that still uses an old column name or type.
 
 > [!WARNING]
-> `clickbox ci` runs the `clickbox.config.ts` of the branch. The report contains file, table and column names, and messages about your SQL. Comments, job summaries and logs of a public repository are public.
+> `clickbox ci` runs the `clickbox.config.ts` of the branch. The report contains file, table and column names, and messages about your SQL. Values in your queries are left out. Comments, job summaries and logs of a public repository are public.
 
 ### Benchmarks
 
@@ -86,7 +86,7 @@ Slower queries and different results only inform. To fail the run, use the [benc
 
 ### Replace the benchmark workflow
 
-`clickbox ci init` removes the workflow that `clickbox bench init --github` wrote. If you edited that workflow, it stays, and the command tells you which step to remove. The report takes over the benchmark comment, and `clickbox bench` stops updating it.
+`clickbox ci init` removes the workflow that `clickbox bench init --github` wrote. If you edited that workflow, or already have another `clickbox.yml`, it stays, and the command tells you which step to remove. The report takes over the benchmark comment, and `clickbox bench` stops updating it.
 
 To keep benchmarks in a workflow of their own, pass `--skip bench` to `clickbox ci`. Each command then has its own comment.
 
