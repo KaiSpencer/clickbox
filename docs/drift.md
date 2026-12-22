@@ -43,3 +43,5 @@ If a view migration declares no column list, its live column types may differ fr
 ### Replaced tables
 
 A `replaced` difference shows the recorded and live UUIDs of a managed table, even when the definitions match. Check the replacement's data before confirming `schema accept`. This records the new identity on this target only. It creates no migration and restores no data. Run `schema diff` again to review any remaining definition changes.
+
+If a view with `REFRESH` but without `APPEND` writes to the table, every refresh replaces it. `schema diff` names that view, and `schema accept` stops until you drop it, because the next refresh would replace the table again.

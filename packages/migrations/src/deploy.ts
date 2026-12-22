@@ -17,6 +17,14 @@ import {
 } from "./schema.ts";
 import { definedViews } from "./definition.ts";
 import {
+  checkReplacingViews,
+  destinationView,
+  mentions,
+  readable,
+  replacingViews,
+  viewRows,
+} from "./live-views.ts";
+import {
   altersInPlace,
   classify,
   type Reviewed,
@@ -187,56 +195,6 @@ export const awaitRewrite = Effect.fn("Migration.awaitRewrite")(function* (
   return false;
 });
 
-const destinationView = Schema.is(
-  Schema.Struct({
-    targets: Schema.optional(
-      Schema.Struct({
-        targets: Schema.Array(
-          Schema.Struct({
-            kind: Schema.String,
-            table_database: Schema.optional(Schema.String),
-            table_name: Schema.optional(Schema.String),
-          }),
-        ),
-      }),
-    ),
-  }),
-);
-const viewRows = Schema.decodeUnknownEffect(
-  Schema.Array(
-    Schema.Struct({
-      db: Schema.String,
-      local: Schema.String,
-      name: Schema.String,
-      engine: Schema.String,
-      sql: Schema.String,
-    }),
-  ),
-);
-// The server gives an empty definition for a moment while another session
-// creates or drops the object. Some versions always do without the privilege to
-// read it. Never take an object like that for one without dependencies.
-const readable = Effect.fn("Migration.readable")(function* <
-  A extends {
-    readonly db: string;
-    readonly name: string;
-    readonly sql: string;
-  },
-  E,
-  R,
->(read: Effect.Effect<readonly A[], E, R>) {
-  for (let attempt = 0; ; attempt++) {
-    const rows = yield* read;
-    const hidden = rows.find((row) => !row.sql);
-    if (!hidden) return rows;
-    if (attempt === 5)
-      return yield* fault(
-        hidden.db + "." + hidden.name,
-        "Cannot read the definition of this object, which may depend on the tables that change. Another session may be creating or dropping it. If not, grant SHOW on it to this account.",
-      );
-    yield* Effect.sleep(200);
-  }
-});
 const proxy = Schema.is(
   Schema.Struct({
     storage: Schema.Struct({
@@ -285,8 +243,6 @@ function matches(expression: string | undefined, value: string) {
     return true;
   }
 }
-const mentions = (sql: string, table: string) =>
-  new RegExp("(^|\\W)" + table + "(\\W|$)").test(sql);
 const qualified = (name: string, home: string) =>
   name.includes(".") ? name : home + "." + name;
 // An empty database name means the one the reader is connected to, wherever the
@@ -534,9 +490,10 @@ const liveCycles = Effect.fn("Migration.liveCycles")(function* (
 
 export const liveDependencies = Effect.fn("Migration.dependencies")(function* (
   written: MigrationSteps,
-  managed: readonly { name: string; engine: string }[],
+  managed: readonly { name: string; engine: string; sql?: string }[],
 ) {
   const pending = singleSteps(written);
+  yield* checkReplacingViews(pending, managed);
   yield* liveCycles(pending, managed);
   const db = yield* Database;
   // ClickHouse tracks MV source edges but omits explicit TO destinations.
@@ -778,6 +735,20 @@ const unmanagedViews = Effect.fn("Migration.unmanagedViews")(function* (
   }
 });
 
+// Adds the view that keeps replacing a table. The drift is certain without it,
+// so report that even if the views cannot be read.
+const explained = Effect.fn("Migration.explained")(function* <
+  C extends { readonly name: string; readonly change: string },
+>(changes: readonly C[]) {
+  const views = yield* replacingViews(
+    changes.filter((c) => c.change === "replaced").map((c) => c.name),
+  ).pipe(Effect.orElseSucceed(() => new Map<string, string>()));
+  return changes.map((c): C & { view?: string } => {
+    const view = c.change === "replaced" ? views.get(c.name) : undefined;
+    return view ? { ...c, view } : c;
+  });
+});
+
 export const preflight = Effect.fn("Migration.preflight")(function* (
   root: string,
   steps: MigrationSteps,
@@ -816,6 +787,7 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
     )
   ) {
     yield* unmanagedViews(applied, pending);
+    yield* checkReplacingViews(pending, []);
     // An insert can fail in any view.
     if (
       pending.some((s) => s.kind === "view" || s.kind === "insert") &&
@@ -835,11 +807,16 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
     events,
     current,
   );
-  if (changes.length)
+  if (changes.length) {
+    const cause = (yield* explained(changes)).find((c) => c.view);
     return yield* fault(
       [...new Set(changes.map((c) => c.name))].join(", "),
-      "Managed schema drift. Run clickbox schema diff before deploying.",
+      "Managed schema drift. Run clickbox schema diff before deploying." +
+        (cause
+          ? ` View ${cause.view} replaces ${cause.name} on every refresh. Drop that view, then review schema accept.`
+          : ""),
     );
+  }
   const names = new Set(expected.map((o) => o.name));
   // Renames and changes in place prove identity by UUID. Refuse before the
   // first statement, not after part of the migration has run.
@@ -919,12 +896,13 @@ export const compareLive = Effect.fn("Schema.compareLive")(function* (
   );
   const events = yield* journal.read;
   const pending = yield* Effect.fromResult(plan(steps, events));
-  return yield* drift(
+  const found = yield* drift(
     steps.slice(0, steps.length - pending.length),
     root,
     [],
     events,
   );
+  return { ...found, changes: yield* explained(found.changes) };
 });
 
 export const resolveAttempt = Effect.fn("Migration.resolve")(function* (

@@ -45,6 +45,13 @@ const metadata = (...rows: Row[]) =>
     rows: (sql) => {
       if (sql === "CHECK GRANT SHOW TABLES ON *")
         return Effect.succeed([{ result: 1 }]);
+      // The views on the server that may write to an adopted table.
+      if (sql.includes("WHERE engine='MaterializedView'"))
+        return Effect.succeed(
+          rows
+            .filter((row) => row.engine === "MaterializedView")
+            .map((row) => ({ ...row, db: row.database, local: "default" })),
+        );
       return Effect.succeed(
         sql.includes("create_table_query AS sql")
           ? rows

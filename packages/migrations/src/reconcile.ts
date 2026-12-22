@@ -22,6 +22,7 @@ import {
 import { keepSettings, readSettings, viewParts } from "./definition.ts";
 import { declarations } from "./facts.ts";
 import { placement } from "./rejection.ts";
+import { replacingViews } from "./live-views.ts";
 import { load, projectId, createMigration } from "./source.ts";
 import { MigrationJournal, targetIdentity } from "./journal.ts";
 import { plan } from "./plan.ts";
@@ -152,6 +153,14 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
     return yield* fault(
       action,
       "Missing managed table. Check for out-of-band renames or restore the original data before reconciliation.",
+    );
+  // Each refresh would replace the table again, so there is no identity to keep.
+  for (const [table, view] of yield* replacingViews(
+    replacements.map((r) => r.name),
+  ))
+    return yield* fault(
+      table,
+      `View ${view} replaces this table on every refresh. Drop that view, then verify the data and use schema accept.`,
     );
   // A replacement can have identical DDL and entirely different data.
   // Acknowledge it separately, without inventing a portable migration.
@@ -367,6 +376,14 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
           "The live type change is still being rewritten or has failed. Wait for mutations to finish, then inspect system.mutations.",
         );
   }
+  // Resets run before anything else, also before a managed view is dropped.
+  for (const [table, view] of yield* replacingViews(
+    resets.map((reset) => reset.target),
+  ))
+    return yield* fault(
+      table,
+      `View ${view} replaces this table on every refresh, which can undo this change. Review and drop that view first.`,
+    );
   if (!accept && verified.sql.length)
     yield* liveDependencies(
       yield* Effect.scoped(parseChanges(verified.sql)),
