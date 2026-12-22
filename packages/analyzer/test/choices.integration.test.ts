@@ -292,6 +292,14 @@ layer(Database.chdb, { excludeTestServices: true })(
             code: "CB1003",
             message: "CANNOT_PARSE_DATE when archived is true",
           });
+        // A named lambda decides, and the time since midnight is not 0.
+        for (const divisor of [
+          "dateDiff('minute', toStartOfDay({at:DateTime}), {at:DateTime})",
+          "{ratio:Float64} - {ratio:Float64}",
+        ])
+          yield* check(
+            `WITH n -> if({b:Bool}, 1, n > 0) AS visible SELECT (SELECT intDiv(count(), ${divisor}) FROM orders HAVING visible(count())) AS rate`,
+          );
         // A column of the subquery has the name of an alias outside it.
         yield* check(
           "WITH {b:Bool} AS active SELECT id FROM orders WHERE if(active, id IN (SELECT id FROM (SELECT id, id = 1 AS active FROM orders) WHERE if(active, 1, id > toUInt64(splitByChar(':', {cursor:String})[2]))), 1)",

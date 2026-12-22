@@ -401,7 +401,8 @@ function otherSample(
   if (/^(?:U?Int|Float|Decimal)/.test(element!))
     return wrap(String(Number(number) + (step % 32)), "");
   if (/^Date(?:32)?$/.test(element!)) return wrap(day);
-  if (/^DateTime(?:64)?$/.test(element!)) return wrap(day + " 00:00:00");
+  if (/^DateTime(?:64)?$/.test(element!))
+    return wrap(`${day} ${two(attempt)}:${two(7 * attempt)}:${two(attempt)}`);
   if (element === "UUID")
     return wrap(
       "00000000-0000-0000-0000-" + String(step + 1).padStart(12, "0"),

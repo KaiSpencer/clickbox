@@ -321,10 +321,11 @@ export function findChoices(
     !!value &&
     typeof value === "object" &&
     ((isNode(value) &&
-      (value.type === "Function"
-        ? /^(?:if|multiif)$/i.test(String(value.name))
-        : /^(?:Table)?Identifier$/.test(String(value.type)) &&
-          fromIf.has(String(value.name)))) ||
+      ((value.type === "Function" &&
+        /^(?:if|multiif)$/i.test(String(value.name))) ||
+        // A function can be a lambda that WITH names.
+        (/^(?:Function|(?:Table)?Identifier)$/.test(String(value.type)) &&
+          fromIf.has(String(value.name))))) ||
       Object.values(value).some(hasIf));
   let size;
   do {
