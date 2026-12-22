@@ -223,6 +223,21 @@ export function findChoices(
     values.set(name, type.kind === "Nullable" ? [...list, null] : list);
   }
 
+  // The parameters that supply a type, which decides the fields that exist.
+  const shapes = new Set<string>();
+  const shape = (node: unknown) =>
+    walk(node, none, (name) => {
+      if (inner(definition(params[name]!)).kind === "String") shapes.add(name);
+    });
+  for (const call of calls) {
+    const list = args(call);
+    const fn = String(call.name).toLowerCase();
+    if (fn === "jsonextract" || fn === "defaultvalueoftypename")
+      shape(list.at(-1));
+    else if (/^(?:_?cast|accuratecast\w*|dynamicelement)$/.test(fn))
+      shape(list[1]);
+  }
+
   // The value of a condition for a choice. `undefined` means that it depends on
   // something else.
   function evaluate(value: unknown, choice: Choice, depth = 0): Result {
@@ -399,7 +414,7 @@ export function findChoices(
     visit(tree, false);
     return found;
   }
-  return { values, reached };
+  return { values, reached, shapes };
 }
 
 // The choice with the project's samples, or with `false` and the first name.

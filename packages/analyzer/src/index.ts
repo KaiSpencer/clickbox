@@ -166,7 +166,7 @@ const analyzeParsed = Effect.fn("Analyzer.analyze")(function* (
 // Describe the query once for each combination of the values that decide a
 // branch, and name the values that cause a mistake.
 const describeChoices = Effect.fn("Analyzer.choices")(function* (
-  { values, reached }: ReturnType<typeof findChoices>,
+  { values, reached, shapes }: ReturnType<typeof findChoices>,
   params: Fields,
   samples: Readonly<Fields>,
   describe: (choice: Choice) => Effect.Effect<unknown[], DatabaseError>,
@@ -221,15 +221,20 @@ const describeChoices = Effect.fn("Analyzer.choices")(function* (
     results.every(({ error }) => error?.reason === first.error.reason)
       ? first.error
       : undefined;
+  const shaped = sampled.some((name) => shapes.has(name));
+  const isDefinite = (reason: string) =>
+    definite.has(reason) && !(shaped && reason === "UNKNOWN_IDENTIFIER");
   const retried: { choice: Choice; rows: unknown[] }[] = [];
   // Find a mistake that the samples can't have caused. Other samples can get
   // past the first error, to another one or to a result.
   const mistake = Effect.fn(function* (choice: Choice, reason: string) {
     // Leave the other samples alone. They fail for every choice.
     const reachedNames = reached(choice);
-    const replaced = sampled.filter((name) => reachedNames.has(name));
+    const replaced = sampled.filter(
+      (name) => reachedNames.has(name) || shapes.has(name),
+    );
     const unrelated = !replaced.length;
-    if (definite.has(reason) || (unrelated && (same || choice === usual)))
+    if (isDefinite(reason) || (unrelated && (same || choice === usual)))
       return { reason };
     const names = unrelated ? sampled : replaced;
     let complete = true;
@@ -244,12 +249,7 @@ const describeChoices = Effect.fn("Analyzer.choices")(function* (
       const { rows, error } = yield* attempt({ ...sample, ...choice });
       if (rows) return { reason: undefined, rows };
       const other = error.reason!;
-      // As the name of a type, a sample decides which fields a value has.
-      const namesType = Object.values(sample).some(
-        (value) => value === "String" || value === "UInt8",
-      );
-      if (definite.has(other) && !(namesType && other === "UNKNOWN_IDENTIFIER"))
-        return { reason: other };
+      if (isDefinite(other)) return { reason: other };
     }
     // Clickbox has always described the usual choice, and needs samples that
     // work for it. The others must not add an error that a sample can cause.
@@ -257,7 +257,7 @@ const describeChoices = Effect.fn("Analyzer.choices")(function* (
       reason: (unrelated && complete) || choice === usual ? reason : undefined,
     };
   });
-  if (same && (definite.has(same.reason!) || limits.has(same.reason!)))
+  if (same && (isDefinite(same.reason!) || limits.has(same.reason!)))
     return yield* same;
   const mistakes: { choice: Choice; reason: string }[] = [];
   for (const result of results) {

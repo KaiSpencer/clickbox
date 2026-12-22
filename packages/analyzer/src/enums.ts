@@ -6,7 +6,7 @@ interface Parameter {
   name: string;
   array: boolean;
   names: string[];
-  // A subquery can have a column of the same name.
+  // The name could also be that of a column.
   column?: boolean;
 }
 // The Enum parameter that each alias stands for.
@@ -36,7 +36,10 @@ function enumParameter(node: unknown, scope: Scope): Parameter | undefined {
   }
   if (node.type !== "Identifier") return;
   // An Identifier parameter could name any alias.
-  if (list(node).length) return scope.values().next().value;
+  if (list(node).length) {
+    const parameter = scope.values().next().value;
+    return parameter && { ...parameter, column: true };
+  }
   return scope.get(String(node.name));
 }
 
@@ -86,7 +89,7 @@ function checkLambdaNames(tree: unknown) {
 }
 
 function selectScope(select: Node, parent: Scope): Scope {
-  const aliased: [string, Node][] = [];
+  const aliased: [string, Node, boolean][] = [];
   const hidden = new Set<string>();
   function collect(value: unknown, lambda: boolean) {
     if (!value || typeof value !== "object") return;
@@ -95,7 +98,7 @@ function selectScope(select: Node, parent: Scope): Scope {
       if (value.type === "SelectQuery" || value.type === "TableExpression")
         return;
       if (typeof value.alias === "string") {
-        aliased.push([value.alias, value]);
+        aliased.push([value.alias, value, lambda]);
         // An alias inside a lambda only exists there, and an alias for a lambda
         // is a function.
         if (!lambda && value.type !== "Identifier" && !isLambda(value))
@@ -118,9 +121,10 @@ function selectScope(select: Node, parent: Scope): Scope {
   let size;
   do {
     size = scope.size;
-    for (const [alias, node] of aliased) {
+    for (const [alias, node, lambda] of aliased) {
       const parameter = enumParameter(node, scope);
-      if (parameter) scope.set(alias, parameter);
+      if (parameter)
+        scope.set(alias, lambda ? { ...parameter, column: true } : parameter);
     }
   } while (scope.size > size);
   return scope;
@@ -259,9 +263,7 @@ export function checkEnums(tree: unknown) {
             ? args.filter((_, j) => j % 2 === 1 && j < args.length - 1)
             : [args[1 - i]];
         if (fn !== "casewithexpression" || i === 0)
-          // An Identifier parameter may name a column instead.
-          if (!isNode(arg) || !list(arg).length)
-            checkNames(enumParameter(arg, scope), compared);
+          checkNames(enumParameter(arg, scope), compared);
       }
     for (const [i, arg] of args.entries())
       if (!accepts(arg, i)) visit(arg, scope, false);

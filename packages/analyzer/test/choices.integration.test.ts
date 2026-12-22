@@ -304,6 +304,19 @@ layer(Database.chdb, { excludeTestServices: true })(
         const extracted = (field: string) =>
           `WITH JSONExtract(name, {schema:String}) AS event SELECT id FROM orders WHERE if({b:Bool}, ${field} = 'failed', 1) ORDER BY id`;
         yield* check(extracted("event.status"));
+        for (const event of [
+          "JSONExtract(name, concat('Tuple(', {fields:String}, ')'))",
+          "CAST((1, 'a'), concat('Tuple(id UInt8, ', {fields:String}, ')'))",
+        ])
+          yield* check(
+            `WITH ${event} AS event SELECT id FROM orders WHERE if({b:Bool}, event.status = 'failed', 1)`,
+          );
+        // A key is not a type.
+        expect(
+          yield* fails(
+            "SELECT id FROM orders WHERE if({b:Bool}, JSONExtract(name, {key:String}, 'String') = nope, 1)",
+          ),
+        ).toMatchObject({ message: "UNKNOWN_IDENTIFIER when b is true" });
         const schema = "Tuple(status String)";
         yield* check(extracted("event.status"), { schema });
         expect(yield* fails(extracted("event.state"), { schema })).toEqual({
