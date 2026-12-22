@@ -502,3 +502,148 @@ it.live(
       expect(result.stdout).not.toContain("private-path");
     }).pipe(Effect.provide(NodeServices.layer)),
 );
+
+it.live("lists filters that miss the sorting key only when asked", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const root = yield* fixture;
+    yield* fs.writeFileString(
+      join(root, "migrations/20260101000000_example/001_table.sql"),
+      "CREATE TABLE events (id UInt64, name String) ENGINE=MergeTree ORDER BY (id, name)",
+    );
+    const write = (name: string, sql: string) =>
+      fs.writeFileString(join(root, "queries", name), sql);
+    yield* write("a.sql", "SELECT id FROM events WHERE id = {id:UInt64}");
+    yield* write(
+      "b.sql",
+      "SELECT 'é',\r\n id FROM events WHERE lower(name) = 'x'",
+    );
+    yield* write(
+      "c.sql",
+      "-- clickbox-ignore sorting-key: small\nSELECT id FROM events WHERE lower(name) = 'x'",
+    );
+
+    const plain = yield* run(root, ["--json"]);
+    expect(JSON.parse(plain.stdout)).toEqual({
+      version: 1,
+      mode: "offline",
+      project: null,
+      checked: 3,
+      errors: 0,
+      diagnostics: [],
+    });
+
+    const message =
+      "This filter doesn't use the sorting key of events (id, name).";
+    const text = yield* run(root, ["--performance"]);
+    expect(text).toMatchObject({ status: 0, stderr: "" });
+    expect(text.stdout.trim()).toBe(
+      "queries/b.sql:2:29 note sorting-key " +
+        message +
+        "\n0 errors, 1 note, 3 files checked (offline)",
+    );
+
+    // A broken query fails the check as before, and others keep their notes.
+    yield* write("d.sql", "SELECT missing FROM events WHERE name = 'x'");
+    const json = yield* run(root, ["--performance", "--json"]);
+    expect(json.status).toBe(1);
+    expect(JSON.parse(json.stdout)).toEqual({
+      version: 1,
+      mode: "offline",
+      project: null,
+      checked: 4,
+      errors: 1,
+      diagnostics: [
+        {
+          code: "CB1003",
+          message: expect.any(String),
+          severity: "error",
+          file: "queries/d.sql",
+        },
+      ],
+      notes: [
+        {
+          code: "sorting-key",
+          message,
+          file: "queries/b.sql",
+          table: "events",
+          range: {
+            start: { line: 2, column: 29 },
+            end: { line: 2, column: 33 },
+          },
+        },
+      ],
+    });
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.live("judges filters against the schema being checked", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const root = yield* fixture;
+    const table = (key: string) =>
+      "CREATE TABLE events (id UInt64, name String) ENGINE=MergeTree ORDER BY " +
+      key;
+    yield* fs.writeFileString(
+      join(root, "migrations/20260101000000_example/001_table.sql"),
+      table("name"),
+    );
+    yield* fs.makeDirectory(join(root, "schema"));
+    yield* fs.writeFileString(join(root, "schema/events.sql"), table("id"));
+    yield* fs.writeFileString(
+      join(root, "queries/a.sql"),
+      "SELECT id FROM events WHERE name = 'x'",
+    );
+    const notes = (args: string[]) =>
+      run(root, ["--performance", "--json", ...args]).pipe(
+        Effect.map(({ stdout }) => JSON.parse(stdout).notes),
+      );
+    expect(yield* notes([])).toEqual([]);
+    expect(
+      yield* notes(["--source", "desired", "--compare", "history"]),
+    ).toMatchObject([
+      { message: "This filter doesn't use the sorting key of events (id)." },
+    ]);
+    // A schema that cannot be loaded says nothing about filters.
+    yield* fs.writeFileString(join(root, "schema/events.sql"), "SELECT )");
+    expect(yield* notes(["--source", "desired"])).toBeNull();
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.live("refuses to work out notes for a live schema", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const root = yield* fixture;
+    const refused = Effect.fn(function* (args: string[], message: string) {
+      const result = yield* run(root, ["--performance", "--json", ...args]);
+      expect(result.status).toBe(2);
+      expect(JSON.parse(result.stdout)).toMatchObject({
+        diagnostics: [
+          { code: "CB3001", message: expect.stringContaining(message) },
+        ],
+        notes: null,
+      });
+    });
+    const message = "--performance needs a schema from local files";
+    yield* refused(["--live"], message);
+    yield* refused(["--source", "live"], message);
+    // Other usage errors have the same shape.
+    yield* refused(["--project", "missing"], "");
+    yield* refused(["--unknown"], "Usage");
+    // After `--` it is a path.
+    const path = yield* run(root, ["--json", "--bad", "--", "--performance"]);
+    expect(JSON.parse(path.stdout)).not.toHaveProperty("notes");
+    yield* fs.writeFileString(
+      join(root, "tsconfig.json"),
+      JSON.stringify({
+        contentMappers: [
+          { package: "clickbox-cli", options: { source: "live" } },
+        ],
+        include: ["queries/**/*.sql"],
+      }),
+    );
+    yield* refused([], message);
+    const offline = yield* run(root, ["--performance", "--offline", "--json"]);
+    expect(JSON.parse(offline.stdout).notes).toEqual([]);
+  }).pipe(Effect.provide(NodeServices.layer)),
+);

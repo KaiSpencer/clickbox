@@ -12,9 +12,11 @@ import {
 } from "@clickbox/analyzer/impact";
 import { isSource, type Source } from "@clickbox/analyzer/project";
 import { diagnostic } from "@clickbox/analyzer/diagnostics";
+import { fileNotes } from "@clickbox/analyzer/notes";
+import { createProber } from "@clickbox/analyzer/prober";
 import { Projects, openProject, engineFor } from "@clickbox/analyzer/project";
 import { InvalidMigration, load } from "@clickbox/migrations/source";
-import { platform } from "@clickbox/core/platform";
+import { platform, processResult } from "@clickbox/core/platform";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import {
@@ -27,7 +29,7 @@ import {
 import { Report } from "./report.ts";
 
 const usage =
-  "Usage: clickbox check [-p, --project <directory|tsconfig>] [--offline | --live | --source desired|history|live] [--compare history|live [--fail-on-change]] [--json] [files or directories...]";
+  "Usage: clickbox check [-p, --project <directory|tsconfig>] [--offline | --live | --source desired|history|live] [--compare history|live [--fail-on-change]] [--performance] [--json] [files or directories...]";
 
 function options(args: string[]) {
   try {
@@ -41,6 +43,7 @@ function options(args: string[]) {
         "fail-on-change": { type: "boolean" },
         offline: { type: "boolean" },
         live: { type: "boolean" },
+        performance: { type: "boolean" },
         json: { type: "boolean" },
         help: { type: "boolean", short: "h" },
       },
@@ -121,6 +124,25 @@ const validate = Effect.fn("Check.validate")(function* (
       report.add(result.error, file, sql);
     if (result.error?.code === "CB3002") return;
     if (!baseline) report.checked++;
+  }
+  if (!baseline && report.notes !== undefined) {
+    const passed = new Map(
+      [...files].filter(([file]) => !contracts.get(file)?.error),
+    );
+    const notes = yield* Effect.acquireUseRelease(
+      Effect.sync(() => createProber()),
+      (prober) => fileNotes(passed, mode, prober),
+      (prober) => Effect.ignore(processResult(() => prober.close())),
+    ).pipe(
+      Effect.provideContext(engine.success),
+      // The report says so. Advice that is missing does not fail the check.
+      Effect.catchCause(() => Effect.succeed(undefined)),
+    );
+    if (notes) {
+      report.notes = [];
+      for (const [file, found] of notes)
+        for (const note of found) report.note(note, file, files.get(file)!);
+    }
   }
   if (!comparison) return;
   const steps = (yield* Projects).sources(root);
@@ -226,11 +248,16 @@ export const checkSaved = Effect.fn("Check.saved")(function* () {
 export const check = (args: string[]) =>
   Effect.gen(function* () {
     const report = new Report();
+    // Usage errors are reported in the requested form too.
     let json = args.includes("--json");
+    const end = args.indexOf("--");
+    if (args.slice(0, end < 0 ? undefined : end).includes("--performance"))
+      report.notes = null;
     let failure = "Cannot read project configuration";
     try {
       const { values, positionals } = options(args);
       json = !!values.json;
+      report.notes = values.performance ? null : undefined;
       if (values.help) {
         console.log(usage);
         return;
@@ -255,6 +282,11 @@ export const check = (args: string[]) =>
         (values["fail-on-change"] && !base)
       )
         throw new InputError(usage);
+      // Only a replayed schema can be copied to plan queries against.
+      if (values.performance && mode === "live")
+        throw new InputError(
+          "--performance needs a schema from local files. Use --offline or --source desired.",
+        );
       report.mode = mode === "live" ? "live" : "offline";
       if (
         values.source !== undefined ||

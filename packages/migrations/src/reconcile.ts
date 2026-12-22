@@ -32,6 +32,7 @@ import { placement } from "./rejection.ts";
 import { checkReplacedTables, replacingViews } from "./live-views.ts";
 import { load, projectId, createMigration } from "./source.ts";
 import { MigrationJournal, targetIdentity } from "./journal.ts";
+import { jobRequires, jobsRequiring } from "./backfill.ts";
 import { plan } from "./plan.ts";
 import { checkReplicas } from "./replicas.ts";
 import {
@@ -517,29 +518,89 @@ export const rebase = Effect.fn("Migration.rebase")(function* (
   const all = yield* load(root);
   const unpublished = all.filter((s) => s.path.startsWith(name + "/"));
   const rest = all.filter((s) => !s.path.startsWith(name + "/"));
-  if (
-    !unpublished.length ||
-    unpublished.some((s) => s.requires || s.kind === "insert") ||
-    rest.some((s) => s.requires)
-  )
+  if (!unpublished.length || unpublished.some((s) => s.kind === "insert"))
     return yield* fault(
       name,
-      "Expected independent schema-only work without backfill dependencies.",
+      "Expected an existing schema-only migration. Data writes cannot be reordered.",
     );
   const journal = yield* MigrationJournal.pipe(
     Effect.provide(MigrationJournal.clickhouse(id)),
   );
   const history = yield* journal.read;
   const pending = yield* Effect.fromResult(plan(rest, history));
-  if (
-    !history.length ||
-    pending.length ||
-    name >= rest.at(-1)!.path.split("/")[0]!
-  )
+  const applied = rest.at(-pending.length - 1);
+  if (!history.length || !applied)
     return yield* fault(
       name,
       "Use a trusted target with the entire remaining history applied after the unpublished migration.",
     );
+  const directory = (step: { path: string }) => step.path.split("/")[0]!;
+  // A schema change to its tables strands a job that has started.
+  const finish =
+    " Nothing was changed. Finish every backfill that has started before you apply anything.";
+  if (name > directory(applied))
+    return yield* fault(name, "This migration is already in order." + finish);
+  // Its job would then run after every applied migration. Nothing here can prove
+  // that it still works there: names can be hidden in functions and views, and
+  // analyzing the SQL can read the target.
+  const [{ requires } = {}] = unpublished;
+  if (requires)
+    return yield* fault(
+      name,
+      "It waits for backfill " +
+        requires +
+        ". After a rebase, a new database would run that backfill after " +
+        directory(applied) +
+        ", and rebase cannot check that it still works there." +
+        finish +
+        " See https://clickbox.dev/docs/recovery#move-a-migration-that-waits-for-a-backfill for the steps.",
+    );
+  // Moving to the end would put this migration after pending ones that it was
+  // written before. Applying those first can break it or strand a backfill.
+  if (pending.length) {
+    const waits = pending.find((s) => s.requires);
+    return yield* fault(
+      name,
+      directory(pending[0]!) +
+        " is not fully applied yet" +
+        (waits
+          ? ", and " +
+            directory(waits) +
+            " waits for backfill " +
+            waits.requires
+          : "") +
+        ". A rebase moves a migration to the end, so all others must be applied." +
+        finish +
+        " See https://clickbox.dev/docs/recovery#rebase-while-other-migrations-are-pending for the order. Once it is fixed, clickbox migrate plan" +
+        (waits ? " and clickbox backfill status " + waits.requires : "") +
+        " will show what is left.",
+    );
+  }
+  const jobs = yield* jobsRequiring(root, name);
+  // This target passed that gate already. A new one could never reach it.
+  // Look the job up by the name in requires.json, as apply does. A directory
+  // listing can spell it differently on a file system that ignores case.
+  let earlier;
+  for (const step of rest)
+    if (step.requires && (yield* jobRequires(root, step.requires)) === name) {
+      earlier = step;
+      break;
+    }
+  if (earlier)
+    return yield* fault(
+      name,
+      directory(earlier) +
+        " waited for backfill " +
+        earlier.requires +
+        ", which now requires this migration. A rebase would put it after " +
+        directory(earlier) +
+        ", so a new database could never run either. Nothing was changed. Set requires in backfills/" +
+        earlier.requires +
+        "/backfill.json back to a migration before " +
+        directory(earlier) +
+        ".",
+    );
+  const notes = jobs.length ? { jobs } : {};
   const replay = yield* openReplay(root);
   if (
     (yield* drift(rest, root, [], history, yield* expectedFrom(replay, rest)))
@@ -559,9 +620,10 @@ export const rebase = Effect.fn("Migration.rebase")(function* (
     id,
     name,
     all.map((s) => s.digest),
+    jobs,
     yield* targetIdentity(id),
   ]).slice(0, 20);
-  if (!confirm) return { confirmation: token, path: name };
+  if (!confirm) return { confirmation: token, path: name, ...notes };
   if (confirm !== token)
     return yield* fault(name, "Stale approval. Preview again.");
   const date = new Date();
@@ -575,5 +637,5 @@ export const rebase = Effect.fn("Migration.rebase")(function* (
   const target = resolve(root, nextName);
   if (yield* fs.exists(target)) return yield* fault(target, "Already exists.");
   yield* fs.rename(resolve(root, name), target);
-  return { confirmation: null, path: target };
+  return { confirmation: null, path: target, ...notes };
 }, Effect.scoped);

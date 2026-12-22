@@ -176,6 +176,18 @@ DROP TABLE IF EXISTS never_was`,
           },
         ]);
 
+        // Another late branch, now that a migration has waited for a job.
+        const later = yield* p.addMigration(
+          "later",
+          "ALTER TABLE ledger MODIFY COMMENT 'later'",
+        );
+        const before = "20200101000000_later";
+        yield* fs.rename(join(p.migrations, later), join(p.migrations, before));
+        yield* file("schema/ledger.sql", ledger("", " COMMENT 'later'"));
+        yield* approve("migrate", "rebase", before);
+        yield* exec(["migrate", "apply"]);
+        yield* p.clean;
+
         // Someone edits the server by hand. Undo what broke a view, an index
         // and a replaced table.
         yield* command(
@@ -197,7 +209,10 @@ DROP TABLE IF EXISTS never_was`,
         yield* approve("schema", "accept");
         yield* file(
           "schema/ledger.sql",
-          ledger(live, " SETTINGS merge_with_ttl_timeout = 7200"),
+          ledger(
+            live,
+            " SETTINGS merge_with_ttl_timeout = 7200 COMMENT 'later'",
+          ),
         );
         yield* p.clean;
         const latest = (yield* fs.readDirectory(p.migrations))
@@ -205,7 +220,7 @@ DROP TABLE IF EXISTS never_was`,
           .sort()
           .at(-1)!;
         yield* exec(["migrate", "revert", latest, ...accepted]);
-        yield* file("schema/ledger.sql", ledger(""));
+        yield* file("schema/ledger.sql", ledger("", " COMMENT 'later'"));
         yield* approve("migrate", "apply");
         yield* p.clean;
         expect((yield* exec(["migrate", "status"])).pending).toBe(0);
