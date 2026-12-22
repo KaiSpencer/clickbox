@@ -1,4 +1,3 @@
-import { DatabaseError } from "@clickbox/core";
 import { pinContext } from "@clickbox/core/docker";
 import { platform, question } from "@clickbox/core/platform";
 import * as Deferred from "effect/Deferred";
@@ -10,7 +9,7 @@ import { dirname } from "node:path";
 import { parseArgs } from "node:util";
 import { config } from "../config.ts";
 import { project } from "../discovery.ts";
-import { start } from "./child.ts";
+import { readsTerminal, start } from "./child.ts";
 import {
   belongings,
   containerName,
@@ -23,8 +22,19 @@ import {
   stopped,
   stopServer,
 } from "./container.ts";
+import { settled, take, using } from "./files.ts";
 import { guard, startGuard } from "./guard.ts";
 import { acquire, lockPath } from "./lock.ts";
+import {
+  explain,
+  follow,
+  forget,
+  objects,
+  pause,
+  report,
+  resetRequests,
+  say,
+} from "./loop.ts";
 import {
   apply,
   complete,
@@ -32,27 +42,27 @@ import {
   database,
   desired,
   ready,
+  Unfinished,
   verify,
 } from "./schema.ts";
 
-const usage = `Usage: clickbox dev [--reset] [-- command]
+const usage = `Usage: clickbox dev [--reset] [--reset-on-change] [-- command]
        clickbox dev url | list
        clickbox dev remove [--yes]
 
   Starts a local ClickHouse in Docker for this project and creates the objects in
   schema/. The command after -- runs with CLICKBOX_URL set to that database.
-  Ctrl+C stops the server and keeps its data.
+  Saved changes that keep all rows are applied at once. For any other change it
+  explains why and waits. Ctrl+C stops the server and keeps its data.
 
-  --reset  Delete all local rows and create the database again
+  --reset            Delete all local rows and create the database again
+  --reset-on-change  Do that whenever a saved change cannot keep all rows
+
   url      Print the address of the running database
   list     Show the development databases on this machine
   remove   Delete this project's container and data
 
 This never connects to the database in CLICKBOX_URL.`;
-
-// The command after -- owns stdout.
-const say = (line: string) =>
-  Effect.sync(() => console.error("clickbox: " + line));
 
 const settings = Effect.fn("Dev.settings")(function* () {
   const cwd = process.cwd();
@@ -77,17 +87,24 @@ const locked = Effect.fn("Dev.locked")(function* (root: string) {
     );
 });
 
+/** When to delete all local rows: at the start, or for a change that must. */
+type Resets = { readonly now: boolean; readonly onChange: boolean };
+const again =
+  " Run clickbox dev --reset to delete all local rows and create it again.";
+
 const serve = Effect.fn("Dev.serve")(function* (
   environment: NodeJS.ProcessEnv,
-  reset: boolean,
+  resets: Resets,
   command: readonly string[],
   forward: { to?: (signal: NodeJS.Signals) => void },
 ) {
   const { migrations, root, dev } = yield* settings();
   yield* locked(root);
   // Check the definitions before anything starts.
-  const wanted = yield* desired(migrations);
-  for (const note of wanted.notes) yield* say(note);
+  let files = yield* settled(migrations);
+  let wanted = yield* desired(migrations).pipe(using(files));
+  const notes = new Set(wanted.notes);
+  for (const note of notes) yield* say(note);
   const image = serverImage(dev?.version);
   const guarding = yield* startGuard;
   yield* pull(image.image, guarding.owns);
@@ -131,34 +148,76 @@ const serve = Effect.fn("Dev.serve")(function* (
     ),
   );
 
-  const result = yield* Effect.gen(function* () {
+  // With a command the terminal is the command's to read.
+  const keys =
+    command.length || !readsTerminal() ? undefined : yield* resetRequests;
+  const outcome = yield* Effect.gen(function* () {
     yield* ready;
     yield* verify(server, true);
-    return yield* apply(server, wanted, reset);
-  }).pipe(connected(server), Effect.raceFirst(died));
-  if (result === "outdated" || result === "damaged")
+    for (;;) {
+      const outcome = yield* apply(
+        server,
+        wanted,
+        resets.now ? "reset" : resets.onChange ? "resetRisky" : "keep",
+        // Starting can take minutes, and an old version must not delete rows.
+        () => take(migrations).key === files.key,
+      );
+      if (outcome.is !== "superseded") return outcome;
+      files = yield* settled(migrations);
+      wanted = yield* desired(migrations).pipe(using(files));
+      for (const note of wanted.notes)
+        if (!notes.has(note)) {
+          notes.add(note);
+          yield* say(note);
+        }
+    }
+  }).pipe(
+    connected(server),
+    Effect.mapError((error) =>
+      error instanceof Unfinished ? Error(error.message + again) : error,
+    ),
+    Effect.raceFirst(died),
+  );
+  yield* forget(keys);
+  const waiting = outcome.is === "risky" || outcome.is === "damaged";
+  if (waiting && !keys?.open())
     return yield* Effect.fail(
       Error(
-        (result === "outdated"
-          ? "The saved definitions changed since this database was created."
-          : "The database is incomplete, or does not match its history.") +
-          " Nothing was changed. Run clickbox dev --reset to delete all local rows and create it again.",
+        (outcome.is === "risky"
+          ? "The saved definitions changed since this database was created, and it needs to be created again:\n  " +
+            outcome.reasons.join("\n  ") +
+            "\n"
+          : "The database is incomplete, or does not match its history. ") +
+          "Nothing was changed." +
+          again,
       ),
     );
-  const { length } = wanted.statements;
-  const count = length + (length === 1 ? " object" : " objects");
-  yield* say(
-    result === "unchanged"
-      ? "Ready with the data of the last run · " + count
-      : (result === "reset" ? "Deleted all local rows · " : "") +
-          "Created " +
-          count,
-  );
-  yield* say("Listening on 127.0.0.1:" + server.port + ". Ctrl+C stops it.");
+  if (waiting) yield* pause(outcome, keys);
+  else if (outcome.is === "unchanged")
+    yield* say("Ready with the data of the last run · " + objects(wanted));
+  else yield* report(outcome, wanted);
+  let listening = false;
+  const usable = Effect.suspend(() => {
+    if (listening) return Effect.void;
+    listening = true;
+    return say("Listening on 127.0.0.1:" + server.port + ". Ctrl+C stops it.");
+  });
+  if (outcome.is !== "damaged") yield* usable;
+  const following = follow({
+    server,
+    migrations,
+    files,
+    applied: waiting ? undefined : wanted,
+    damaged: outcome.is === "damaged",
+    notes,
+    resetRisky: resets.onChange,
+    keys,
+    usable,
+  });
 
   const [file, ...rest] = command;
   // A signal ends this from outside.
-  if (file === undefined) return yield* died;
+  if (file === undefined) return yield* Effect.raceFirst(following, died);
   const url = new URL(server.url);
   url.pathname = "/" + database;
   const child = yield* Effect.acquireRelease(
@@ -177,14 +236,17 @@ const serve = Effect.fn("Dev.serve")(function* (
         return Effect.andThen(child.exited, child.cleaned);
       }),
   );
-  return yield* Effect.raceFirst(child.exited, died);
+  return yield* child.exited.pipe(
+    Effect.raceFirst(following),
+    Effect.raceFirst(died),
+  );
 });
 
 const handled = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
 /** Signals end the startup, or go to the command once it runs. */
 const withSignals = Effect.fn("Dev.withSignals")(function* (
   environment: NodeJS.ProcessEnv,
-  reset: boolean,
+  resets: Resets,
   command: readonly string[],
 ) {
   const interrupted = yield* Deferred.make<NodeJS.Signals>();
@@ -202,7 +264,9 @@ const withSignals = Effect.fn("Dev.withSignals")(function* (
         for (const signal of handled) process.off(signal, listener);
       }),
   );
-  return yield* Effect.scoped(serve(environment, reset, command, forward)).pipe(
+  return yield* Effect.scoped(
+    serve(environment, resets, command, forward),
+  ).pipe(
     Effect.raceFirst(
       Deferred.await(interrupted).pipe(
         Effect.map((signal) => 128 + constants.signals[signal]),
@@ -294,6 +358,7 @@ const main = Effect.fn("Dev.main")(function* (args: readonly string[]) {
         allowPositionals: true,
         options: {
           reset: { type: "boolean" },
+          "reset-on-change": { type: "boolean" },
           yes: { type: "boolean" },
           help: { type: "boolean", short: "h" },
         },
@@ -308,7 +373,7 @@ const main = Effect.fn("Dev.main")(function* (args: readonly string[]) {
   if (
     extra.length ||
     (at >= 0 && (action || !app.length)) ||
-    (values.reset && action) ||
+    ((values.reset || values["reset-on-change"]) && action) ||
     (values.yes && action !== "remove")
   )
     return yield* Effect.fail(Error(usage));
@@ -316,7 +381,11 @@ const main = Effect.fn("Dev.main")(function* (args: readonly string[]) {
   const environment = { ...process.env };
   yield* pinContext;
   if (action === undefined)
-    return yield* withSignals(environment, !!values.reset, app);
+    return yield* withSignals(
+      environment,
+      { now: !!values.reset, onChange: !!values["reset-on-change"] },
+      app,
+    );
   if (action === "url") return yield* url;
   if (action === "list") return yield* show;
   if (action === "remove") return yield* discard(!!values.yes);
@@ -328,16 +397,7 @@ const command = (args: readonly string[]) =>
     Effect.provide(platform),
     Effect.catch((error) =>
       Effect.sync(() => {
-        console.error(
-          error instanceof DatabaseError
-            ? "ClickHouse request failed: " +
-                (error.cause instanceof Error
-                  ? error.cause.message
-                  : error.reason)
-            : error instanceof Error
-              ? error.message
-              : String(error),
-        );
+        console.error(explain(error));
         return 1;
       }),
     ),
