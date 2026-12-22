@@ -402,8 +402,13 @@ const kinds = (node: unknown, typeOf: TypeOf): ("text" | "date")[] => {
   if (isIdentifier(node)) return ofType(typeOf(node.name) ?? "");
   if (isLiteral(node)) {
     const { value } = node.value;
+    // An array or a tuple can hold text.
     if (typeof value !== "string" || node.value.field_type !== "String")
-      return [];
+      return /^(U?Int|Float|Decimal|Bool|Null)/.test(
+        node.value.field_type ?? "",
+      )
+        ? []
+        : ["text"];
     if (/^\d{4}-\d\d-\d\d/.test(value)) return ["date"];
     return names.test(value) ? [] : ["text"];
   }

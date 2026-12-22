@@ -630,6 +630,7 @@ describe("checkStored", () => {
         implicit: "DateTime",
         stamped: "DateTime",
         many: "Array(DateTime)",
+        listed: "Array(DateTime)",
       }[name] ?? "UInt32",
     ]),
     sql: `CREATE TABLE events (day Date, fixed UInt32 DEFAULT 7,
@@ -646,6 +647,8 @@ describe("checkStored", () => {
       recast UInt32 ALIAS toYear(toDateTime(CAST(fixed, 'String'))),
       month_ UInt32 ALIAS toYear(toDateTime('Jan')) + fixed,
       varchar_ UInt32 ALIAS toYear(toDateTime(CAST(fixed, 'VARCHAR'))),
+      listed Array(DateTime) ALIAS CAST(['12-10 10:00:00'], 'Array(DateTime)'),
+      paired UInt32 ALIAS toYear(greatest(toDateTime(fixed), CAST(['12-10'], 'Array(DateTime)')[1])),
       zoned UInt32 ALIAS toYear(toDateTime(fixed, 'Europe/Berlin')),
       whole UInt32 ALIAS toYear(toDateTime('2012-12-31')) + fixed)
       ENGINE = MergeTree ORDER BY day`,
@@ -673,6 +676,8 @@ describe("checkStored", () => {
     ["cut", /ALIAS column/],
     ["recast", /ALIAS column/],
     ["month_", /ALIAS column/],
+    ["listed", /ALIAS column/],
+    ["paired", /ALIAS column/],
     ["varchar_", /ALIAS column/],
   ] as const)("refuses %s", ([column, message]) =>
     Effect.gen(function* () {

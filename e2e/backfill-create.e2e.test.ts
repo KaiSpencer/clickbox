@@ -465,9 +465,10 @@ serverTests("Generated backfills", (it) => {
           `SELECT, INSERT, CREATE TABLE ON ${p.backfills}`,
           "CREATE DATABASE ON clickbox.*",
         ]);
+        // The limit would also hide the setting from Clickbox.
         const fix = (value: string) =>
           p.command(
-            `ALTER USER ${user.name} SETTINGS group_by_overflow_mode = '${value}' CONST`,
+            `ALTER USER ${user.name} SETTINGS group_by_overflow_mode = '${value}' CONST, limit = 1`,
           );
         const act = (action: string, failure?: RegExp) =>
           clickboxJson(
@@ -489,7 +490,7 @@ serverTests("Generated backfills", (it) => {
         yield* fix("any");
         yield* act(
           "resume",
-          /Set group_by_overflow_mode = 'throw' \(now 'any'\)/,
+          /group_by_overflow_mode = 'throw' \(now ('any'|unknown)\)/,
         );
         yield* fix("throw");
         expect((yield* act("resume")).state).toBe("verified");
