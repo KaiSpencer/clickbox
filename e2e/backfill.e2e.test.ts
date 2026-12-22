@@ -373,17 +373,15 @@ serverTests("Backfills", (it) => {
           "--preserve-history",
           "--preview",
         ]);
-        expect(preview.sql[0]).toBe("DROP VIEW counts;");
-        yield* exec([
-          "migrate",
-          "generate",
-          "change",
-          "--preserve-history",
-          "--allow-destructive",
+        expect(preview.sql).toEqual([
+          "ALTER TABLE counts MODIFY QUERY SELECT id, sum(id) AS n FROM events GROUP BY id;",
         ]);
+        yield* exec(["migrate", "generate", "change", "--preserve-history"]);
         const plan = yield* exec(["migrate", "plan"]);
         yield* exec(["migrate", "apply"], /Destructive/);
-        expect(plan.statements[0].warning).toContain("Pause ingestion");
+        expect(plan.statements.at(-1).warning).toContain(
+          "Existing results remain unchanged",
+        );
         yield* exec(["migrate", "apply", "--confirm", plan.confirmation]);
         yield* command("INSERT INTO events (id) VALUES (5),(5)");
         expect(

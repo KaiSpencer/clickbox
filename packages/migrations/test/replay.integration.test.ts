@@ -4,6 +4,8 @@ import { Effect, FileSystem, Tracer } from "effect";
 import { join } from "node:path";
 import { parseChanges as parse } from "../src/generate.ts";
 import { openReplay, reconstruct } from "../src/schema.ts";
+import { AnalysisEngine } from "@clickbox/core";
+import { localAnalysis } from "../src/local.ts";
 
 // Every embedded engine opens exactly one of these spans.
 const sessions = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
@@ -48,7 +50,7 @@ it.live("a continued replay matches a fresh one after every statement", () =>
     const { result, count } = yield* sessions(
       Effect.gen(function* () {
         const replay = yield* openReplay();
-        return yield* Effect.forEach(prefixes, replay.at);
+        return yield* Effect.forEach(prefixes, (prefix) => replay.at(prefix));
       }),
     );
     expect(result).toEqual(fresh);
@@ -128,6 +130,128 @@ it.live.each<readonly [string, boolean]>([
   }).pipe(Effect.provide(platform)),
 );
 
+it.live.each([
+  "CREATE MATERIALIZED VIEW w TO t AS ",
+  "ALTER TABLE E MODIFY QUERY ",
+])("refuses a column that the TO table does not have in %s", (start) =>
+  Effect.gen(function* () {
+    const steps = yield* parseChanges([
+      "CREATE TABLE s (id UInt32, n UInt32) ENGINE=MergeTree ORDER BY id",
+      "CREATE TABLE t (id UInt32, c UInt32) ENGINE=MergeTree ORDER BY id",
+      "CREATE MATERIALIZED VIEW E TO t AS SELECT id FROM s",
+      start + "SELECT id, n AS nope FROM s",
+    ]);
+    expect(
+      String(
+        yield* Effect.flip(reconstruct(steps, undefined, undefined, steps)),
+      ),
+    ).toContain(
+      "#00000004: Schema replay failed: check SQL and dependencies (the TO table has no column nope, which the view returns)",
+    );
+  }).pipe(Effect.provide(platform)),
+);
+
+it.live.each<readonly [string, readonly string[], string]>([
+  [
+    "a column that the TO table does not have",
+    ["ALTER TABLE a MODIFY QUERY SELECT id, id AS typo FROM s"],
+    "the TO table has no column typo",
+  ],
+  [
+    "a cycle that a later statement ends",
+    [
+      "ALTER TABLE a MODIFY QUERY SELECT id FROM y",
+      "ALTER TABLE b MODIFY QUERY SELECT id FROM s",
+    ],
+    "View a writes to x, which cannot take new rows",
+  ],
+  [
+    "a type that a later statement corrects",
+    [
+      "ALTER TABLE a MODIFY QUERY SELECT [id] AS id FROM s",
+      "ALTER TABLE a MODIFY QUERY SELECT id FROM s",
+    ],
+    "View a returns id as Array(UInt32)",
+  ],
+])("both replays refuse %s", ([, changes, reason]) =>
+  Effect.gen(function* () {
+    const steps = yield* parseChanges([
+      ...["s", "x", "y"].map(
+        (t) => `CREATE TABLE ${t} (id UInt32) ENGINE=MergeTree ORDER BY id`,
+      ),
+      "CREATE MATERIALIZED VIEW a TO x AS SELECT id FROM s",
+      "CREATE MATERIALIZED VIEW b TO y AS SELECT id FROM x",
+      ...changes,
+    ]);
+    const replayed = reconstruct(steps, undefined, undefined, steps);
+    expect(String(yield* Effect.flip(replayed))).toContain(reason);
+    expect(
+      String(
+        yield* Effect.flip(
+          AnalysisEngine.pipe(
+            Effect.provide(localAnalysis(steps, undefined, true)),
+          ),
+        ),
+      ),
+    ).toContain(reason);
+  }).pipe(Effect.provide(platform)),
+);
+
+it.live.each<readonly [string, string, string]>([
+  ["x Array(UInt32)", "x AS id", "View v returns id as Array(UInt32)"],
+  ["x UInt32", "*", "the TO table has no column x"],
+])(
+  "an applied query may fail after an external table got %s",
+  ([column, query, reason]) =>
+    Effect.gen(function* () {
+      // As if the column was different when the first change was applied.
+      const steps = yield* parseChanges([
+        `CREATE TABLE s (id UInt32, ${column}) ENGINE=MergeTree ORDER BY id`,
+        "CREATE TABLE t (id UInt32) ENGINE=MergeTree ORDER BY id",
+        "CREATE MATERIALIZED VIEW v TO t AS SELECT id FROM s",
+        `ALTER TABLE v MODIFY QUERY SELECT ${query} FROM s`,
+        "ALTER TABLE v MODIFY QUERY SELECT id FROM s",
+      ]);
+      const replay = yield* openReplay();
+      yield* replay.checked(steps.slice(0, 4), []);
+      const [, , view] = yield* replay.checked(steps, steps.slice(4));
+      expect(view!.sql).toContain("SELECT id FROM s");
+      expect(
+        String(yield* Effect.flip(replay.checked(steps, steps.slice(3)))),
+      ).toContain(reason);
+      // Offline, only the query that the view has now matters.
+      const local = (list: typeof steps) =>
+        AnalysisEngine.pipe(
+          Effect.provide(localAnalysis(list, undefined, true, true)),
+        );
+      yield* local(steps);
+      expect(String(yield* Effect.flip(local(steps.slice(0, 4))))).toContain(
+        reason,
+      );
+    }).pipe(Effect.scoped, Effect.provide(platform)),
+);
+
+it.live("a new query is checked for a view with any name", () =>
+  Effect.gen(function* () {
+    const tables = yield* reconstruct(
+      yield* parseChanges([
+        "CREATE TABLE s (id UInt32) ENGINE=MergeTree ORDER BY id",
+        "CREATE TABLE t (id UInt32) ENGINE=MergeTree ORDER BY id",
+        "CREATE MATERIALIZED VIEW E TO t AS SELECT id FROM s",
+        "CREATE TABLE _clickbox_view (id UInt32) ENGINE=MergeTree ORDER BY id",
+        "ALTER TABLE E MODIFY QUERY SELECT id FROM s WHERE id > 1",
+      ]),
+    );
+    expect(tables.map((t) => t.name)).toEqual([
+      "E",
+      "_clickbox_view",
+      "s",
+      "t",
+    ]);
+    expect(tables[0]!.sql).toContain("WHERE id > 1");
+  }).pipe(Effect.provide(platform)),
+);
+
 it.live("a failed replay names both limits of a Memory table", () =>
   Effect.gen(function* () {
     const steps = yield* parseChanges([
@@ -204,7 +328,7 @@ it.live("a different or shorter history never reuses an engine", () =>
     const { result, count } = yield* sessions(
       Effect.gen(function* () {
         const replay = yield* openReplay();
-        return yield* Effect.forEach(histories, replay.at);
+        return yield* Effect.forEach(histories, (prefix) => replay.at(prefix));
       }),
     );
     expect(result).toEqual(fresh);

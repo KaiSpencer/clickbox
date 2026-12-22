@@ -3,10 +3,12 @@ import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { replayReason } from "./catalog.ts";
 import { fault } from "./changes.ts";
+import { definedViews } from "./definition.ts";
 import type { MigrationSteps } from "./source.ts";
 import type { ViewEdges } from "./validate.ts";
 
 const queries = Schema.Array(Schema.Struct({ query: Schema.String }));
+const tables = Schema.Array(Schema.Struct({ name: Schema.String }));
 const columns = Schema.Array(
   Schema.Struct({
     name: Schema.String,
@@ -32,7 +34,9 @@ export const checkViewWrites = Effect.fn("Schema.checkViewWrites")(function* (
 ) {
   const db = yield* Database;
   const views = new Map(
-    steps.flatMap((s) => (s.kind === "view" ? [[s.target, s] as const] : [])),
+    (yield* definedViews(steps)).flatMap((s) =>
+      s.kind === "view" ? [[s.target, s] as const] : [],
+    ),
   );
   let unwritable: ReturnType<typeof fault> | undefined;
   for (const [name, step] of views) {
@@ -104,4 +108,65 @@ export const checkViewWrites = Effect.fn("Schema.checkViewWrites")(function* (
     );
   }
   if (unwritable) return yield* unwritable;
+});
+
+// The MODIFY QUERY statements to check when nothing tells which are applied. An
+// external table can have changed since a query was replaced, so then check only
+// the query that each view has now.
+export function uncertainQueries(steps: MigrationSteps, external: boolean) {
+  const queries = steps.filter((s) => s.kind === "modifyQuery");
+  return external
+    ? queries.filter(
+        (step) =>
+          !steps
+            .slice(steps.indexOf(step) + 1)
+            .some(
+              (later) =>
+                later.target === step.target &&
+                (later.kind === "modifyQuery" || later.kind === "dropView"),
+            ),
+      )
+    : queries;
+}
+
+// Run a MODIFY QUERY, given as the view that it defines. ClickHouse accepts a
+// query here that returns a column its TO table does not have, and inserts then
+// leave that column out without an error. CREATE refuses it, so create the same
+// view under another name first. Then check that the view can write. Another
+// statement may follow much later, or never, so the last one is too late. Give
+// no edges to skip both for an applied statement: an external table can have
+// changed since then.
+export const checkNewQuery = Effect.fn("Schema.checkNewQuery")(function* <
+  A,
+  E,
+  R,
+>(
+  view: MigrationSteps[number] | undefined,
+  edges: ReadonlyMap<string, ViewEdges> | undefined,
+  change: Effect.Effect<A, E, R>,
+) {
+  if (view?.kind !== "view" || !edges) return void (yield* change);
+  const db = yield* Database;
+  const used = new Set(
+    (yield* db
+      .rows("SELECT name FROM system.tables WHERE database = currentDatabase()")
+      .pipe(Effect.flatMap(Schema.decodeUnknownEffect(tables)))).map(
+      (t) => t.name,
+    ),
+  );
+  let name = "_clickbox_view";
+  while (used.has(name)) name += "_";
+  for (const sql of [
+    view.sql.replace(`VIEW ${view.target} `, `VIEW ${name} `),
+    `DROP VIEW ${name} SYNC`,
+  ])
+    yield* db
+      .command(sql)
+      .pipe(
+        Effect.mapError((e) =>
+          fault(view.path, "Schema replay failed: " + replayReason(e)),
+        ),
+      );
+  yield* change;
+  yield* checkViewWrites([view], edges);
 });

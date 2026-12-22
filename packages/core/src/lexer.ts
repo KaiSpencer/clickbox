@@ -88,6 +88,15 @@ export const classifyMigration = Effect.fn("SQL.classifyMigration")(function* (
     tokens.length === 3
   )
     return { kind: "dropTable", target: names[2]! } as const;
+  if (
+    words[0] === "ALTER" &&
+    words[1] === "TABLE" &&
+    words[3] === "MODIFY" &&
+    words[4] === "QUERY" &&
+    validName(2) &&
+    tokens.length > 5
+  )
+    return { kind: "modifyQuery", target: names[2]! } as const;
   if (words[0] === "ALTER" && words[1] === "TABLE" && words[4] === "TTL") {
     const target = names[2]!;
     if (words[3] === "MODIFY") return { kind: "modifyTTL", target } as const;

@@ -3,6 +3,7 @@ import * as Schema from "effect/Schema";
 import { parseSql } from "@clickbox/core/parser";
 import {
   clausesOf,
+  written as quoteNames,
   type Clause,
   describe,
   editorTokens,
@@ -20,7 +21,7 @@ import {
   storageOf,
   tableTTL,
 } from "./facts.ts";
-import { readSettings } from "./definition.ts";
+import { readSettings, viewParts } from "./definition.ts";
 import { changedClauses } from "./rejection.ts";
 import type { Snapshot } from "./catalog.ts";
 
@@ -66,6 +67,9 @@ export type Options = {
   rewrite?: boolean;
   destructive?: boolean;
   preserve?: boolean;
+  // Where MODIFY QUERY goes among the changes to tables, or whether to drop and
+  // create the view instead.
+  views?: "last" | "first" | "replace";
   preview?: boolean;
   chooseRename?: (
     column: string,
@@ -87,12 +91,14 @@ export const changes = Effect.fn("Schema.changes")(function* (
   const drops: string[] = [],
     edits: string[] = [],
     views: string[] = [],
+    queries: string[] = [],
     risks: string[] = [];
   const hints = new Set(options.rename);
   const warnings: string[] = [];
   const renames = new Map<string, string>(),
     destinations = new Set<string>();
   const deletions = new Set(options.dropTable);
+  const requeried = new Set<string>();
   const retired = new Set(options.dropView);
   let rewrite = false;
   if (
@@ -129,7 +135,7 @@ export const changes = Effect.fn("Schema.changes")(function* (
       if (next && !options.preserve)
         return yield* fault(
           name,
-          "View transformation changed. Review historical results and use --preserve-history --allow-destructive or create a side-by-side view.",
+          "View transformation changed. Review historical results and use --preserve-history or create a side-by-side view.",
         );
       // A missing file alone never removes a view, as for tables below.
       if (!next && !retired.delete(name))
@@ -137,6 +143,30 @@ export const changes = Effect.fn("Schema.changes")(function* (
           name,
           "Refusing automatic view deletion. Specify --drop-view name explicitly.",
         );
+      const [from, to] =
+        next && options.views !== "replace"
+          ? [yield* viewParts(previous.sql), yield* viewParts(next.sql)]
+          : [];
+      // MODIFY QUERY infers the columns. If only they differ, one side declares
+      // them, and that is a change to the view itself.
+      if (
+        from &&
+        to &&
+        from.head.join(" ") === to.head.join(" ") &&
+        from.select !== to.select
+      ) {
+        const query = quoteNames(
+          Buffer.from(to.select),
+          yield* editorTokens(to.select),
+        );
+        queries.push("ALTER TABLE " + name + " MODIFY QUERY " + query + ";");
+        requeried.add(name);
+        warnings.push(
+          name +
+            ": only rows inserted later use the new query. Existing results remain unchanged.",
+        );
+        continue;
+      }
       drops.push("DROP VIEW " + name + ";");
       risks.push(
         name +
@@ -642,9 +672,9 @@ export const changes = Effect.fn("Schema.changes")(function* (
   }
   for (const t of after) {
     const previous = before.find((o) => o.name === t.name);
-    if (t.engine === "MaterializedView" && previous?.sql !== t.sql)
-      views.push(t.sql);
-    else if (!previous && !destinations.has(t.name)) edits.push(t.sql);
+    if (t.engine === "MaterializedView" && previous?.sql !== t.sql) {
+      if (!requeried.has(t.name)) views.push(t.sql);
+    } else if (!previous && !destinations.has(t.name)) edits.push(t.sql);
   }
   if (renames.size || deletions.size || retired.size)
     return yield* fault(
@@ -656,7 +686,14 @@ export const changes = Effect.fn("Schema.changes")(function* (
       "rename",
       "Unused rename hints: " + [...hints].join(", "),
     );
-  const sql = [...drops, ...edits, ...views];
+  const first = options.views === "first";
+  const sql = [
+    ...drops,
+    ...(first ? queries : []),
+    ...edits,
+    ...(first ? [] : queries),
+    ...views,
+  ];
   if (risks.length && !options.destructive && !options.preview)
     return yield* fault(
       "generation",
@@ -673,4 +710,46 @@ export const changes = Effect.fn("Schema.changes")(function* (
     destructive: risks.length > 0,
     rewrite,
   };
+});
+
+// A view can change in place, so no insert is missed. That works if its old
+// and its new query both suit the tables at that point. A new column has to come
+// first, and a column that goes away has to come last. Otherwise replace the view.
+export const verifiedPlan = Effect.fn("Schema.verifiedPlan")(function* <
+  A,
+  E,
+  R,
+>(
+  before: Snapshot,
+  after: Snapshot,
+  options: Options,
+  verify: (
+    result: Effect.Success<ReturnType<typeof changes>>,
+  ) => Effect.Effect<A, E, R>,
+) {
+  // Ask about each rename once.
+  const answers = new Map<string, string | undefined>();
+  const choose = options.chooseRename;
+  const asked: Options = {
+    ...options,
+    ...(choose && {
+      chooseRename: (column, candidates) =>
+        answers.has(column)
+          ? Effect.succeed(answers.get(column))
+          : Effect.tap(choose(column, candidates), (answer) =>
+              Effect.sync(() => answers.set(column, answer)),
+            ),
+    }),
+  };
+  const orders = options.views ? [] : (["last", "first"] as const);
+  for (const views of orders) {
+    const result = yield* changes(before, after, { ...asked, views });
+    const verified = yield* Effect.result(verify(result));
+    if (verified._tag === "Success") return verified.success;
+    if (!result.sql.some((sql) => /^ALTER TABLE \w+ MODIFY QUERY /.test(sql)))
+      return yield* Effect.fail(verified.failure);
+  }
+  return yield* verify(
+    yield* changes(before, after, { ...asked, views: "replace" }),
+  );
 });

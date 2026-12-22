@@ -15,7 +15,7 @@ import {
   drift,
   type Snapshot,
 } from "./schema.ts";
-import { viewParts } from "./definition.ts";
+import { definedViews, viewParts } from "./definition.ts";
 import { activeTables, describe, literalText } from "./model.ts";
 import { projectId, load, type MigrationSteps } from "./source.ts";
 import {
@@ -686,7 +686,9 @@ export const scaffoldJob = Effect.fn("Backfill.create")(function* (
   if (!/^[a-z0-9_]+$/.test(name) || !view)
     return yield* fault(name, "Provide a name and managed --view.");
   const history = yield* load(root);
-  const definition = history.findLast((s) => s.target === view);
+  const definition = (yield* definedViews(history)).findLast(
+    (s) => s.target === view,
+  );
   if (definition?.kind !== "view")
     return yield* fault(view, "Expected a managed incremental view.");
   const views = yield* validateDeployment(history);

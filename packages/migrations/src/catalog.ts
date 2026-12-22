@@ -7,6 +7,7 @@ import { alteredSettings, names, storedColumns } from "./facts.ts";
 import { portable } from "./portable.ts";
 import {
   keepSettings,
+  definedViews,
   namesStateVersion,
   sameDefinition,
   sameType,
@@ -170,7 +171,8 @@ const declaredVersions = Effect.fn("Schema.declaredVersions")(function* (
     if (step.kind === "renameTable" && names.delete(step.target))
       names.add(step.to);
     // Only these declare types, which a version can belong to.
-    if (!["create", "addColumn", "view"].includes(step.kind)) continue;
+    if (!["create", "addColumn", "view", "modifyQuery"].includes(step.kind))
+      continue;
     if (yield* namesStateVersion(step.sql)) names.add(step.target);
   }
   return names;
@@ -224,7 +226,7 @@ export const alignLive = Effect.fn("Schema.alignLive")(function* (
   actual: Snapshot,
 ) {
   const inferredList = new Set<string>();
-  for (const step of steps)
+  for (const step of yield* definedViews(steps))
     if (step.kind === "view") {
       if ((yield* viewParts(step.sql))?.columns.length === 0)
         inferredList.add(step.target);
@@ -313,6 +315,11 @@ const replayFailures: readonly (readonly [RegExp, (name: string) => string])[] =
     [
       /^Setting (`\w+` cannot be higher than the `\w+`)/,
       (names) => " (" + names.replaceAll("`", "") + ")",
+    ],
+    [
+      /^SELECT query outputs column with name '([^']+)', which is not found in the target table/,
+      (name) =>
+        " (the TO table has no column " + name + ", which the view returns)",
     ],
     [
       /^Trying to modify settings for column \w+ \((.+?)\)/,

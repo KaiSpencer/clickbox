@@ -1,6 +1,7 @@
 import type { EditorToken } from "@clickbox/core/lexer";
 import { parseSql, SqlSyntaxError } from "@clickbox/core/parser";
 import * as Effect from "effect/Effect";
+import { definedViews } from "./definition.ts";
 import * as Schema from "effect/Schema";
 import { InvalidMigration } from "./changes.ts";
 import type { MigrationSteps } from "./source.ts";
@@ -257,7 +258,7 @@ const dependentView = (path: string, view: string) =>
     reason:
       "Dependent materialized view " +
       view +
-      " must be removed or replaced first. Pause ingestion, remove the view in a separate migration or update its definition with --preserve-history --allow-destructive, then recreate it after the edit.",
+      " must be removed or replaced first. If its new query does not need this, change it before the edit with MODIFY QUERY. Otherwise pause ingestion, remove the view in a separate migration or update its definition with --preserve-history --allow-destructive, then recreate it after the edit.",
   });
 
 export type ViewEdges = {
@@ -373,7 +374,11 @@ const validate = Effect.fn("Migration.validate")(function* (
     mode === "local"
       ? "Unsupported embedded replay. "
       : "Unsupported deployment SQL. ";
-  for (const step of steps) {
+  const defined = yield* definedViews(steps);
+  for (const [i, written] of steps.entries()) {
+    // MODIFY QUERY gives a view that exists another definition.
+    const step = defined[i]!;
+    const alters = written.kind === "modifyQuery";
     if (!localName(step.target))
       return yield* new InvalidMigration({
         path: step.path,
@@ -386,6 +391,13 @@ const validate = Effect.fn("Migration.validate")(function* (
           step.literalSeed ||
           "INSERT needs an unqualified table and literal VALUES rows."
         );
+      if (alters) {
+        // This also finds a syntax error at its place in the file.
+        const refused = refusedAlter(yield* parseSql(written.sql));
+        if (refused) return refused;
+      }
+      if (step.kind === "modifyQuery")
+        return "No materialized view " + step.target + " exists at this point.";
       const ast = yield* parseSql(step.sql);
       external = outside(ast);
       const table = tables.get(step.target);
@@ -716,7 +728,7 @@ const validate = Effect.fn("Migration.validate")(function* (
         return "Write the TO table name without quotes.";
       // IF NOT EXISTS would keep the old query without saying so.
       for (const known of [activeViews, tables])
-        if (known.has(step.target))
+        if (!alters && known.has(step.target))
           return step.target + " already exists at this point.";
       const nested = [...reads.tables, ...reads.members, destination].find(
         (t) => activeViews.has(t),
@@ -803,7 +815,7 @@ const validate = Effect.fn("Migration.validate")(function* (
         error instanceof SqlSyntaxError
           ? new InvalidMigration({
               path: step.path,
-              reason: syntaxError(step.sql, error, prefix),
+              reason: syntaxError(written.sql, error, prefix),
             })
           : error,
       ),

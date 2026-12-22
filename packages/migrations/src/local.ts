@@ -11,7 +11,12 @@ import { adaptLocal } from "./adapt.ts";
 export { adaptLocal };
 import { MigrationJournal } from "./journal.ts";
 import { validateReplay } from "./validate.ts";
-import { checkViewWrites } from "./view-writes.ts";
+import { definedViews } from "./definition.ts";
+import {
+  checkNewQuery,
+  checkViewWrites,
+  uncertainQueries,
+} from "./view-writes.ts";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import { applySteps, type ExecutionUncertain } from "./index.ts";
@@ -31,20 +36,41 @@ export const localAnalysis = (
   steps: MigrationSteps,
   joinUseNulls?: boolean,
   checkViews = false,
+  // Whether some of these steps describe external tables.
+  external = false,
 ) =>
   Layer.unwrap(
     Effect.gen(function* () {
       // Validate before acquiring native resources or executing any statements.
       const { local } = yield* adaptLocal(steps);
       const edges = yield* validateReplay(local);
+      const defined = yield* definedViews(local);
       return Layer.effect(AnalysisEngine)(
         Effect.gen(function* () {
           const db = yield* Database;
-          yield* applySteps(replayBatches(local)).pipe(
-            Effect.catchTag("ExecutionUncertain", (error) =>
-              Effect.fail(replayFailure(error)),
-            ),
+          const batches = replayBatches(local);
+          const checked = new Set(
+            checkViews
+              ? uncertainQueries(local, external).map((s) => s.path)
+              : [],
           );
+          // The journal knows what ran, so this continues after that.
+          const applyUntil = (end: number) =>
+            applySteps(batches.slice(0, end)).pipe(
+              Effect.catchTag("ExecutionUncertain", (error) =>
+                Effect.fail(replayFailure(error)),
+              ),
+            );
+          for (const [i, { kind, path }] of batches.entries())
+            if (kind === "modifyQuery" && checked.has(path)) {
+              yield* applyUntil(i);
+              yield* checkNewQuery(
+                defined.find((s) => s.path === path),
+                edges,
+                applyUntil(i + 1),
+              );
+            }
+          yield* applyUntil(batches.length);
           if (checkViews) yield* checkViewWrites(local, edges);
           return yield* restrictAnalysis(db, joinUseNulls);
         }),

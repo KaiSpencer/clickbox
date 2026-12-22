@@ -443,6 +443,11 @@ function makeMigrator(lock: Semaphore.Semaphore) {
                               ...(kind === "modifyCodec"
                                 ? ["The codec covers only new and merged rows."]
                                 : []),
+                              ...(kind === "modifyQuery"
+                                ? [
+                                    "Only rows inserted later use the new query. Existing results remain unchanged.",
+                                  ]
+                                : []),
                               ...(kind === "dropIndex"
                                 ? ["Queries may be slower without the index."]
                                 : []),

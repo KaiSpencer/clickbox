@@ -363,7 +363,9 @@ const execute = Effect.fn("CLI.execute")(function* (
     const { local, adaptations } = yield* adaptLocal(steps);
     if (!checked || adaptations.length)
       yield* AnalysisEngine.pipe(
-        Effect.provide(localAnalysis(local, undefined, true)),
+        Effect.provide(
+          localAnalysis(local, undefined, true, external.length > 0),
+        ),
       );
     return {
       text:

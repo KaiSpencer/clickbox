@@ -339,8 +339,8 @@ export const cases: readonly Case[] = [
       },
     ],
     accept: {
-      args: ["--preserve-history", "--allow-destructive"],
-      risks: /counts: view replacement/,
+      args: ["--preserve-history"],
+      risks: /counts: only rows inserted later use the new query/,
     },
     restore: {
       args: ["--preserve-history", "--allow-destructive"],

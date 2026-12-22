@@ -143,7 +143,7 @@ export function defaultExpressions(tokens: readonly EditorToken[]) {
 
 // The original text of tokens. Migrations need two names quoted that
 // ClickHouse does not quote inside an expression.
-function written(bytes: Buffer, tokens: readonly EditorToken[]) {
+export function written(bytes: Buffer, tokens: readonly EditorToken[]) {
   let result = "";
   let from = tokens[0]?.begin ?? 0;
   for (const [i, { text, word, begin, end }] of tokens.entries()) {
@@ -369,6 +369,7 @@ export function classify(
     kind === "removeColumnTTL" ||
     kind === "modifySetting" ||
     kind === "resetSetting" ||
+    kind === "modifyQuery" ||
     (kind === "modifyColumn" && !rewrite);
   const breaking =
     destructive ||
@@ -391,6 +392,7 @@ export function classify(
     approval:
       destructive ||
       kind === "dropView" ||
+      kind === "modifyQuery" ||
       kind === "renameTable" ||
       kind === "modifyColumn" ||
       // This deletes values that are older than it allows.
@@ -398,9 +400,9 @@ export function classify(
   };
 }
 
-// These change a table in place. The attempt records which table, so recovery
+// These change a table or view in place. The attempt records which one, so recovery
 // cannot accept a replacement that only has the same definition.
 export const altersInPlace = (kind: string) =>
-  /^(renameTable|modifyColumn|modifyCodec|commentColumn|modifyComment|(add|drop)Index|(modify|remove)(Column)?TTL|(modify|reset)Setting)$/.test(
+  /^(renameTable|modifyColumn|modifyCodec|commentColumn|modifyComment|modifyQuery|(add|drop)Index|(modify|remove)(Column)?TTL|(modify|reset)Setting)$/.test(
     kind,
   );

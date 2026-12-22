@@ -731,6 +731,61 @@ it.effect.each(["w COMMENT COLUMN n 'x'", "v MODIFY COMMENT 'x'"])(
     }),
 );
 
+const queried = "ALTER TABLE v MODIFY QUERY SELECT ";
+it.effect.each<readonly [readonly string[], string | undefined]>([
+  [[queried + "id, n FROM e WHERE n > 1"], undefined],
+  // The new query decides what later statements may change.
+  [[queried + "id FROM e", "ALTER TABLE e DROP COLUMN n"], undefined],
+  [["ALTER TABLE e DROP COLUMN n"], "Dependent materialized view v"],
+  [
+    [queried + "id, k AS n FROM e", "ALTER TABLE e DROP COLUMN k"],
+    "Dependent materialized view v",
+  ],
+  [[queried + "id, n FROM f", "ALTER TABLE e DROP COLUMN n"], undefined],
+  [
+    [queried + "id, n FROM f", "ALTER TABLE f DROP COLUMN n"],
+    "Dependent materialized view v",
+  ],
+  [
+    [queried + "id, n FROM f", "ALTER TABLE t DROP COLUMN n"],
+    "Dependent materialized view v",
+  ],
+  [["DROP VIEW v", queried + "id FROM e"], "No materialized view v exists"],
+  [
+    ["ALTER TABLE e MODIFY QUERY SELECT 1"],
+    "No materialized view e exists at this point.",
+  ],
+  [
+    [queried + "id, n FROM v"],
+    "Name a table instead of the materialized view v",
+  ],
+  [[queried + "1 AS id"], "SELECT without a source table"],
+  [[queried + "id FROM file('x')"], "table function (file)"],
+  [[queried + "id FROM e INTO OUTFILE 'x'"], "outside their database"],
+  [[queried + "id FROM e FINAL"], "FINAL"],
+  [
+    [queried + "id FROM e SETTINGS max_threads = 1"],
+    "SETTINGS is only supported on CREATE TABLE",
+  ],
+  [["ALTER TABLE v MODIFY QUERY"], "is not supported"],
+  [["ALTER TABLE v MODIFY QUERY SELECT id FRM e"], "Syntax error"],
+])("follows the query of a view in %j", ([changes, reason]) =>
+  Effect.gen(function* () {
+    const checked = Effect.flatMap(
+      steps([
+        "CREATE TABLE e (id UInt32, n UInt32, k UInt32) ENGINE=MergeTree ORDER BY id",
+        "CREATE TABLE f (id UInt32, n UInt32) ENGINE=MergeTree ORDER BY id",
+        "CREATE TABLE t (id UInt32, n UInt32) ENGINE=MergeTree ORDER BY id",
+        "CREATE MATERIALIZED VIEW v TO t AS SELECT id, n FROM e",
+        ...changes,
+      ]),
+      validateReplay,
+    );
+    if (!reason) return void (yield* checked);
+    expect(String(yield* Effect.flip(checked))).toContain(reason);
+  }),
+);
+
 // Whether each statement sets a TTL that needs approval. Undefined: no TTL.
 it.effect.each<readonly [readonly string[], boolean | undefined]>([
   [["ALTER TABLE t ADD COLUMN x UInt8 DEFAULT after TTL d"], true],

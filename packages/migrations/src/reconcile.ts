@@ -213,10 +213,11 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
       source,
       source.filter(
         (s) =>
-          s.kind === "view" &&
+          (s.kind === "view" || s.kind === "modifyQuery") &&
           desired.find((t) => t.name === s.target)?.sql !==
             actual.find((t) => t.name === s.target)?.sql,
       ),
+      [],
     );
   const current = accept ? expected : actual;
   const { base: normalized, resets } =
@@ -224,7 +225,7 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
       ? { base: actual, resets: [] }
       : yield* restorationBase(actual, desired, (sql) =>
           Effect.scoped(parseChanges([sql])).pipe(
-            Effect.flatMap(replay.at),
+            Effect.flatMap((steps) => replay.at(steps)),
             Effect.match({
               onFailure: (error) => String(error).includes("(unknown setting"),
               onSuccess: () => false,
@@ -287,7 +288,12 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
       base,
       accept ? current : normalized,
       desired,
-      { ...options, preview: true },
+      {
+        ...options,
+        preview: true,
+        // The base has no such view, so nothing can change it.
+        ...(replaced.size && { views: "replace" as const }),
+      },
       replay.at,
       replaced,
     ),
