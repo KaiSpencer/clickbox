@@ -1820,6 +1820,17 @@ CREATE MATERIALIZED VIEW output_mv TO rollup AS SELECT day, n FROM input_mv;`,
     const empty = yield* into.report(0);
     expect(empty.problems).toEqual([]);
     expect(kinds(empty.reviews)).not.toContainEqual(["backfill", "output_mv"]);
+    // On the base branch, that table can have rows by now.
+    const deployed = yield* repository({
+      [first]: [events, totals, view, reused("daily")].join("\n"),
+    });
+    yield* deployed.commit({
+      [second]: `CREATE TABLE rollup (day Date, n UInt64) ENGINE = MergeTree ORDER BY day;
+CREATE MATERIALIZED VIEW output_mv TO rollup AS SELECT day, n FROM daily;`,
+    });
+    expect(kinds((yield* deployed.report(0)).reviews)).toEqual([
+      ["backfill", "output_mv"],
+    ]);
     // Rows that the source got before the view, or the destination after the
     // job, are fine.
     yield* commit({

@@ -461,7 +461,7 @@ function withRows(
         if (edge && !edge.refresh && pending.has(step)) dropped.push(edge);
         active.delete(step.target);
         // A table can get its name.
-        filled.delete(step.target);
+        if (pending.has(step)) filled.delete(step.target);
       }
       if (step.kind === "insert") {
         fill(step.target, arrived);
