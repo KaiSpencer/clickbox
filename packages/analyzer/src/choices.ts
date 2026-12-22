@@ -51,7 +51,11 @@ const hide = (node: Node, hidden: ReadonlySet<string>) =>
     ? new Set([...hidden, ...lambdaNames(node)])
     : hidden;
 
-export function findChoices(tree: unknown, params: Fields) {
+export function findChoices(
+  tree: unknown,
+  params: Fields,
+  samples: Readonly<Fields> = {},
+) {
   // By name only. Scopes can hide some of these, and those only add checks.
   const named = new Map<string, Node[]>();
   const conditions: { node: unknown; hidden: ReadonlySet<string> }[] = [];
@@ -67,7 +71,10 @@ export function findChoices(tree: unknown, params: Fields) {
         named.set(name, [...(named.get(name) ?? []), value]);
       if (value.type === "SelectQuery" && isNode(value.with))
         for (const item of value.with.children as unknown[])
-          if (isNode(item) && item.type === "QueryParameter")
+          if (
+            isNode(item) &&
+            (item.type === "QueryParameter" || item.type === "Identifier")
+          )
             declared.add(item);
       if (value.type === "Function") {
         calls.push(value);
@@ -118,8 +125,10 @@ export function findChoices(tree: unknown, params: Fields) {
       value: unknown,
       hidden: ReadonlySet<string>,
       names?: string[],
+      followed = false,
     ) {
-      if (!value || typeof value !== "object" || declared.has(value)) return;
+      if (!value || typeof value !== "object") return;
+      if (declared.has(value) && !followed) return;
       if (Array.isArray(value)) {
         for (const item of value) visit(item, hidden);
         return;
@@ -147,7 +156,7 @@ export function findChoices(tree: unknown, params: Fields) {
             const keys = seen.get(target) ?? new Set();
             if (keys.has(key)) continue;
             seen.set(target, keys.add(key));
-            visit(target, none, passed);
+            visit(target, none, passed, true);
           }
         }
       }
@@ -194,8 +203,13 @@ export function findChoices(tree: unknown, params: Fields) {
     const compared = used.get(name);
     const type = definition(params[name]!);
     const { kind, names } = inner(type);
-    // The names that nothing is compared with all behave alike, so keep one.
-    const other = names.find((item) => !compared?.has(item));
+    // The names that nothing is compared with all behave alike, so keep one:
+    // the project's sample if it is one of them.
+    const others = names.filter((item) => !compared?.has(item));
+    const other =
+      others.find(
+        (item) => Object.hasOwn(samples, name) && item === samples[name],
+      ) ?? others[0];
     const list: (string | null)[] =
       kind === "Bool"
         ? ["0", "1"]
@@ -283,6 +297,7 @@ export function findChoices(tree: unknown, params: Fields) {
 
   // The parameters that a choice brings into play: those in the branches that
   // it selects, and those of a function that takes the result of an if().
+  // WITH FILL and window frames compare their bounds, like a function.
   function reached(choice: Choice) {
     const found = new Set<string>();
     const seen = [new Set<Node>(), new Set<Node>()] as const;
@@ -306,6 +321,10 @@ export function findChoices(tree: unknown, params: Fields) {
             visit(target, inBranch);
       }
       if (node.type !== "Function") {
+        inBranch ||=
+          (node.type === "OrderByElement" ||
+            node.type === "WindowDefinition") &&
+          hasIf(node);
         for (const [key, child] of Object.entries(node))
           // Follow the names of WITH from where they are used.
           if (node.type !== "SelectQuery" || key !== "with")

@@ -241,7 +241,43 @@ layer(Database.chdb, { excludeTestServices: true })(
         yield* check(
           "SELECT day, count() AS n FROM orders GROUP BY day ORDER BY day WITH FILL STEP if({custom:Bool}, {days:UInt32}, 1)",
         );
-        // The combination with the project's own sample is the usual one.
+        for (const sql of [
+          "SELECT id FROM orders WHERE if({b:Bool}, JSONExtract('{}', 'ok', {type:String}), 1)",
+          "SELECT id FROM orders ORDER BY id WITH FILL FROM if({b:Bool}, 1, 0) TO {last:UInt64}",
+          "SELECT sum(id) OVER (ORDER BY id ROWS BETWEEN if({b:Bool}, 1, 5) FOLLOWING AND {last:UInt64} FOLLOWING) AS n FROM orders",
+        ])
+          yield* check(sql);
+        // The combination with the project's own sample is the usual one, also
+        // when its name stands for others that the query treats alike.
+        for (const page of ["next", "prev"])
+          expect(
+            yield* fails(
+              "SELECT id FROM orders WHERE if({page:Enum('first','next','prev')} = 'first', 1, id > {cursor:UInt64} AND day >= toDate('bad'))",
+              { page },
+            ),
+          ).toEqual({
+            code: "CB1003",
+            message: `CANNOT_PARSE_DATE when page is "${page}"`,
+          });
+        // Another name for the alias still counts two of the four names.
+        yield* check(
+          "WITH {p:Enum('a','b','c','d')} AS raw, raw AS s SELECT id FROM orders WHERE if({b1:Bool}, 1, 0) OR if({b2:Bool}, 1, 0) OR if({b3:Bool}, 1, 0) OR if({b4:Bool}, 1, 0) OR if({b5:Bool}, 1, 0) ORDER BY if(s = 'a', id, 0)",
+        );
+        // A sample and a mistake can fail in the same way.
+        expect(
+          yield* fails(
+            "SELECT id FROM orders WHERE if({archived:Bool}, day >= toDate('bad'), day < toDate({since:String}))",
+          ),
+        ).toEqual({
+          code: "CB1003",
+          message: "CANNOT_PARSE_DATE when archived is true",
+        });
+        // This one is about `since`, and not about `b`.
+        expect(
+          yield* fails(
+            "SELECT id FROM orders WHERE day >= toDate({since:String}) AND if({b:Bool}, id > {cursor:UInt64}, 1)",
+          ),
+        ).toMatchObject({ message: "CANNOT_PARSE_DATE" });
         for (const firstPage of ["1", "true", "TRUE"])
           yield* check(
             "SELECT id FROM orders WHERE if({firstPage:Bool}, 1, id > toUInt64(splitByChar(':', {cursor:String})[2]))",

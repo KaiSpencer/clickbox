@@ -1,5 +1,5 @@
 import { parseSql, SqlSyntaxError } from "@clickbox/core/parser";
-import { AnalysisEngine, DatabaseError, isSchemaReason } from "@clickbox/core";
+import { AnalysisEngine, DatabaseError } from "@clickbox/core";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import {
@@ -152,7 +152,7 @@ const analyzeParsed = Effect.fn("Analyzer.analyze")(function* (
     return db.rows(request.query, request.query_params, request.http);
   };
   const { fields, varies } = yield* describeChoices(
-    findChoices(tree, params),
+    findChoices(tree, params, samples),
     params,
     samples,
     describe,
@@ -196,12 +196,6 @@ const describeChoices = Effect.fn("Analyzer.choices")(function* (
     concurrency: 8,
   });
   const [first] = results;
-  // The same mistake for every value is not about the values.
-  if (
-    first?.error &&
-    results.every(({ error }) => error?.reason === first.error.reason)
-  )
-    return yield* first.error;
 
   // A sample stands in for the real value of every other parameter, so it can
   // fail in a branch that is correct. '' is not a number, a type or a time zone.
@@ -210,27 +204,36 @@ const describeChoices = Effect.fn("Analyzer.choices")(function* (
   );
   const usual = results.find(({ choice }) =>
     Object.entries(choice).every(([name, value]) => {
-      if (!Object.hasOwn(samples, name)) return value === values.get(name)![0];
-      const sample = samples[name]!;
-      return definition(params[name]!).sql.includes("Bool")
-        ? value ===
-            (/^(?:1|t|true|y|yes|on|enabled?)$/i.test(sample) ? "1" : "0")
-        : value === sample;
+      const list = values.get(name)!;
+      const sample = Object.hasOwn(samples, name) ? samples[name]! : list[0]!;
+      if (definition(params[name]!).sql.includes("Bool"))
+        return (
+          value ===
+          (/^(?:1|t|true|y|yes|on|enabled?)$/i.test(sample) ? "1" : "0")
+        );
+      return value === (list.includes(sample) ? sample : list[0]);
     }),
   )?.choice;
+  // The same mistake for every value is not about the values, unless another
+  // sample gets past it for some of them.
+  const same =
+    first?.error &&
+    results.every(({ error }) => error?.reason === first.error.reason)
+      ? first.error
+      : undefined;
   const retried: { choice: Choice; rows: unknown[] }[] = [];
   // Find a mistake that the samples can't have caused. Other samples can get
   // past the first error, to another one or to a result.
   const mistake = Effect.fn(function* (choice: Choice, reason: string) {
+    // Leave the other samples alone. They fail for every choice.
     const reachedNames = reached(choice);
-    if (
-      !sampled.some((name) => reachedNames.has(name)) ||
-      !dependsOnSample(reason)
-    )
+    const replaced = sampled.filter((name) => reachedNames.has(name));
+    const unrelated = !replaced.length;
+    if (definite.has(reason) || (unrelated && (same || choice === usual)))
       return { reason };
     for (const [text, number] of otherSamples) {
       const sample: Choice = {};
-      for (const name of sampled) {
+      for (const name of unrelated ? sampled : replaced) {
         const type = definition(params[name]!).sql;
         if (/^(?:(?:LowCardinality|Nullable)\()*String\)*$/.test(type))
           sample[name] = text;
@@ -241,12 +244,15 @@ const describeChoices = Effect.fn("Analyzer.choices")(function* (
       const { rows, error } = yield* attempt({ ...sample, ...choice });
       if (rows) return { reason: undefined, rows };
       const other = error.reason!;
-      if (!dependsOnSample(other)) return { reason: other };
+      if (definite.has(other)) return { reason: other };
     }
     // Clickbox has always described the usual choice, and needs samples that
     // work for it. The others must not add an error that a sample can cause.
-    return { reason: choice === usual ? reason : undefined };
+    return { reason: unrelated || choice === usual ? reason : undefined };
   });
+  if (same && (definite.has(same.reason!) || limits.has(same.reason!)))
+    return yield* same;
+  const mistakes: { choice: Choice; reason: string }[] = [];
   for (const result of results) {
     if (!result.error) continue;
     if (limits.has(result.error.reason!)) {
@@ -257,13 +263,24 @@ const describeChoices = Effect.fn("Analyzer.choices")(function* (
       result.choice,
       result.error.reason!,
     );
-    if (reason)
-      return yield* new InvalidQuery({
-        cause: reason + " when " + describeChoice(result.choice, params),
-        schema: true,
-      });
+    if (reason) mistakes.push({ choice: result.choice, reason });
     if (rows) retried.push({ choice: result.choice, rows });
+    // Without `same`, one mistake is enough.
+    if (reason && (!same || reason !== same.reason)) break;
   }
+  if (
+    same &&
+    !retried.length &&
+    mistakes.every(({ reason }) => reason === same.reason)
+  )
+    return yield* same;
+  const found =
+    mistakes.find(({ reason }) => reason !== same?.reason) ?? mistakes[0];
+  if (found)
+    return yield* new InvalidQuery({
+      cause: found.reason + " when " + describeChoice(found.choice, params),
+      schema: true,
+    });
   const decoded = [];
   for (const { choice, rows } of [...results, ...retried])
     if (rows)
@@ -302,20 +319,23 @@ const limits = new Set([
   "TOO_MANY_BYTES",
   "TOO_MANY_ROWS",
 ]);
-// ClickHouse also uses these when it can't read text as the type it needs, or
-// when text or a number is part of the name of a type or an argument.
-const sampleReasons = new Set([
-  "ILLEGAL_COLUMN",
-  "ILLEGAL_TYPE_OF_ARGUMENT",
-  "NO_COMMON_TYPE",
-  "NUMBER_OF_ARGUMENTS_DOESNT_MATCH",
-  "SYNTAX_ERROR",
-  "TYPE_MISMATCH",
-  "UNKNOWN_AGGREGATE_FUNCTION",
-  "UNKNOWN_TYPE",
+// A sample can't cause these. It can cause the others: ClickHouse may not be
+// able to read it as the type it needs, or it may be the name of a type.
+const definite = new Set([
+  "ALIAS_REQUIRED",
+  "AMBIGUOUS_COLUMN_NAME",
+  "AMBIGUOUS_IDENTIFIER",
+  "ILLEGAL_AGGREGATION",
+  "MULTIPLE_EXPRESSIONS_FOR_ALIAS",
+  "NOT_AN_AGGREGATE",
+  "NO_SUCH_COLUMN_IN_TABLE",
+  "TOO_FEW_ARGUMENTS_FOR_FUNCTION",
+  "TOO_MANY_ARGUMENTS_FOR_FUNCTION",
+  "UNKNOWN_DATABASE",
+  "UNKNOWN_FUNCTION",
+  "UNKNOWN_IDENTIFIER",
+  "UNKNOWN_TABLE",
 ]);
-const dependsOnSample = (reason: string) =>
-  !isSchemaReason(reason) || sampleReasons.has(reason);
 // The check itself could not run.
 const unavailable = new Set([
   "ABORTED",
