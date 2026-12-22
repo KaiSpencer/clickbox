@@ -28,6 +28,9 @@ const source: Table = {
     ["ratio", "Float64"],
     ["label", "String"],
     ["place", "Point"],
+    ["sum(amount)", "String"],
+    ["pair", "Tuple(account UInt32, `Float64 x` LowCardinality(String))"],
+    ["rates", "Tuple(low UInt32, high Float64)"],
     ["kind", "Enum8('Float' = 1, 'it\\'s JSON' = 2)"],
     ["roll", "UInt32"],
   ],
@@ -113,6 +116,10 @@ describe("readView", () => {
     ["day, day AS d, count() AS n FROM events GROUP BY day", /every GROUP BY/],
     ["day FROM events GROUP BY day", /at least one aggregate/],
     ["day AS label, count() AS n FROM events GROUP BY day", /ambiguous/],
+    [
+      "day, `sum(amount)`, sum(amount) AS n FROM events GROUP BY day, `sum(amount)`",
+      /looks like a function call/,
+    ],
   ] as const)("refuses SELECT %s", ([query, message]) =>
     Effect.gen(function* () {
       expect(yield* reason(read("SELECT " + query))).toMatch(message);
@@ -133,6 +140,7 @@ describe("checkDestination", () => {
     "MergeTree ORDER BY day",
     "Memory",
     "SummingMergeTree ORDER BY (day, country)",
+    "SummingMergeTree ORDER BY (day, country) TTL day + INTERVAL 1 YEAR",
     "SummingMergeTree((n, total, extra)) PARTITION BY toYYYYMM(day) ORDER BY (country, day)",
   ])("accepts %s", (storage) =>
     check(
@@ -173,6 +181,16 @@ describe("checkDestination", () => {
       "SummingMergeTree PARTITION BY total % 2 ORDER BY (day, country)",
       /does not add up total. Remove it/,
     ],
+    [
+      columns,
+      "SummingMergeTree ORDER BY (day, country) TTL day + INTERVAL 1 DAY DELETE WHERE total < 0",
+      /TTL that depends on total/,
+    ],
+    [
+      columns,
+      "SummingMergeTree ORDER BY (day, country) TTL day + INTERVAL 1 DAY GROUP BY day",
+      /TTL that uses GROUP BY/,
+    ],
   ] as const)("refuses %o in %s", ([types, storage, message]) =>
     Effect.gen(function* () {
       expect(yield* reason(check(sums, destination(types, storage)))).toMatch(
@@ -185,6 +203,7 @@ describe("checkDestination", () => {
     ["sum(ratio)", "Float64", /has type Float64/],
     ["max(ratio)", "Float64", /has type Float64/],
     ["max(place)", "Point", /has type Point/],
+    ["max(rates)", "Tuple(low UInt32, high Float64)", /has type Tuple/],
     ["sum(label)", "String", /Only integers and decimals/],
     ["sum(roll)", "UInt64", /roll is an ALIAS column/],
   ] as const)("refuses %s", ([value, type, message]) =>
@@ -319,10 +338,13 @@ describe("checkSource", () => {
           ALTER TABLE old ADD COLUMN c UInt8 DEFAULT rand();
           ALTER TABLE old DROP COLUMN d;
           ALTER TABLE old RENAME COLUMN x TO d;
+          ALTER TABLE old ADD COLUMN IF NOT EXISTS b UInt8 DEFAULT rand();
+          ALTER TABLE old RENAME COLUMN e TO g;
+          ALTER TABLE old ADD COLUMN IF NOT EXISTS e UInt8 DEFAULT rand();
           RENAME TABLE old TO events;
           CREATE TABLE other (a UInt8) ENGINE = Memory;
           ALTER TABLE other ADD COLUMN e UInt8;`),
-      ).toEqual(["a", "b", "e"]);
+      ).toEqual(["a", "b", "g"]);
     }),
   );
   it.effect("ignores a CREATE that changes nothing", () =>

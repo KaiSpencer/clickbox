@@ -50,6 +50,11 @@ const storage = Schema.is(
       order_by: Schema.optional(Schema.Unknown),
       primary_key: Schema.optional(Schema.Unknown),
       partition_by: Schema.optional(Schema.Unknown),
+      ttl_table: Schema.optional(
+        Schema.Struct({
+          children: Schema.Array(Schema.Struct({ mode: Schema.String })),
+        }),
+      ),
     }),
   }),
 );
@@ -110,7 +115,11 @@ const exact =
 const inexact = (type: string) =>
   // An enum can have a label called Float.
   !(
-    type.replace(/'(?:[^'\\]|\\.|'')*'/g, "").match(/[A-Za-z_]\w*/g) ?? []
+    type
+      .replace(/'(?:[^'\\]|\\.|'')*'/g, "")
+      // The field names of a tuple.
+      .replace(/([(,] ?)(`[^`]*`|\w+) (?=[A-Z])/g, "$1")
+      .match(/[A-Za-z_]\w*/g) ?? []
   ).every((word) => exact.test(word));
 // Every unsigned key fits into a wider one.
 const width = (type: string) => Number(unsigned.exec(type)?.[1] ?? NaN);
@@ -195,6 +204,13 @@ export const readView = Effect.fn("Backfill.readView")(function* (
     values.push({ name: alias, fn, column: arg.name });
     written.push(item.name + "(" + ticks(arg.name) + ") AS " + ticks(alias));
   }
+  // The check selects sum(v) without a name, which would clash with a column
+  // that is called sum(v).
+  const call = [...keys, ...values]
+    .flatMap((o) => [o.name, o.column ?? ""])
+    .find((n) => n.includes("("));
+  if (call !== undefined)
+    return yield* refuse(`The name ${call} looks like a function call.`);
   const groups = query.group_by.children.map((g) => g.name);
   // Without every key, two groups write rows that look the same.
   const grouped = groups.map(
@@ -229,6 +245,7 @@ const columnList = Schema.is(
             name: Schema.String,
             default_specifier: Schema.optional(Schema.String),
             default_expression: Schema.optional(Schema.Unknown),
+            ttl: Schema.optional(Schema.Unknown),
           }),
         ),
       }),
@@ -249,6 +266,7 @@ const alteration = Schema.is(
           ),
           column: Schema.optional(named),
           rename_to: Schema.optional(named),
+          if_not_exists: Schema.optional(Schema.Boolean),
         }),
       ]),
     }),
@@ -263,54 +281,71 @@ const isLiteral = Schema.is(Schema.Struct({ type: Schema.Literal("Literal") }));
 const steady =
   /^(plus|minus|multiply|divide|intDiv|modulo|negate|equals|notEquals|less|greater|lessOrEquals|greaterOrEquals|and|or|not|if|multiIf|ifNull|coalesce|nullIf|assumeNotNull|CAST|array|tuple|concat|lower|upper|length|substring|trim|abs|floor|ceil|round|least|greatest|cityHash64|sipHash64|xxHash64|to(U?Int(8|16|32|64|128|256)|String|Date(32)?|DateTime(64)?|Decimal(32|64|128|256)|YYYYMM(DD)?|Year|Month|DayOfMonth|DayOfWeek|Hour|Minute|StartOf(Year|Quarter|Month|Week|Day|Hour|Minute)|Monday))$/i;
 
-// The columns that every part of a table stores: those of its CREATE TABLE that
-// no later step adds again, renames or makes virtual.
+// The columns that every part of a table stores since its CREATE TABLE. A column
+// that was added later is missing from older parts, so ClickHouse computes it.
 export const originalColumns = Effect.fn("Backfill.originalColumns")(function* (
   steps: MigrationSteps,
   table: string,
 ) {
-  let name = table;
-  const changed = new Set<string>();
-  for (const step of effective(steps).toReversed()) {
-    if (step.kind === "renameTable" && step.to === name) {
-      name = step.target;
-      continue;
+  // Whether each column of each table is original.
+  const tables = new Map<string, Map<string, boolean>>();
+  for (const step of effective(steps)) {
+    if (step.kind === "dropTable") tables.delete(step.target);
+    if (step.kind === "renameTable") {
+      const columns = tables.get(step.target);
+      tables.delete(step.target);
+      if (columns) tables.set(step.to, columns);
     }
     if (
-      step.target !== name ||
       !/^(create|addColumn|dropColumn|renameColumn|modifyColumn)$/.test(
         step.kind,
       )
     )
       continue;
-    const ast = yield* parseSql(step.sql).pipe(
-      Effect.mapError(() => fault(table, "Cannot read " + step.path + ".")),
-    );
-    if (step.kind === "create")
-      return new Set(
-        columnList(ast)
-          ? ast.columns_list.columns.children
-              .filter(
-                (c) =>
-                  !virtual.test(c.default_specifier ?? "") &&
-                  !changed.has(c.name),
-              )
-              .map((c) => c.name)
-          : [],
+    const ast = yield* Effect.option(parseSql(step.sql));
+    if (step.kind === "create") {
+      const columns =
+        ast._tag === "Some" && columnList(ast.value)
+          ? ast.value.columns_list.columns.children
+          : [];
+      tables.set(
+        step.target,
+        new Map(
+          columns.map((c) => [
+            c.name,
+            !virtual.test(c.default_specifier ?? ""),
+          ]),
+        ),
       );
-    if (!alteration(ast)) return new Set<string>();
-    const [{ col_decl, column, rename_to }] = ast.command_list.children;
+      continue;
+    }
+    const columns = tables.get(step.target);
+    if (!columns) continue;
+    if (ast._tag === "None" || !alteration(ast.value)) {
+      columns.clear();
+      continue;
+    }
+    const [{ col_decl, column, rename_to, if_not_exists }] =
+      ast.value.command_list.children;
     // In ADD and MODIFY, column is only the place after AFTER.
-    if (
-      col_decl &&
-      (step.kind === "addColumn" ||
-        virtual.test(col_decl.default_specifier ?? ""))
-    )
-      changed.add(col_decl.name);
-    if (step.kind === "dropColumn" && column) changed.add(column.name);
-    if (rename_to) changed.add(rename_to.name);
+    if (step.kind === "addColumn" && col_decl) {
+      if (!if_not_exists || !columns.has(col_decl.name))
+        columns.set(col_decl.name, false);
+    } else if (col_decl) {
+      if (virtual.test(col_decl.default_specifier ?? ""))
+        columns.set(col_decl.name, false);
+    } else if (column) {
+      const original = columns.get(column.name);
+      columns.delete(column.name);
+      if (rename_to && original !== undefined)
+        columns.set(rename_to.name, original);
+    }
   }
-  return new Set<string>();
+  return new Set(
+    [...(tables.get(table) ?? [])].flatMap(([name, original]) =>
+      original ? [name] : [],
+    ),
+  );
 });
 
 // ClickHouse computes an ALIAS on every read. It does the same for a DEFAULT or
@@ -430,7 +465,8 @@ export const checkDestination = Effect.fn("Backfill.checkDestination")(
       );
     if (!storage(table))
       return yield* refuse(`Cannot read ${destination.name}.`);
-    const { engine, order_by, primary_key, partition_by } = table.storage;
+    const { engine, order_by, primary_key, partition_by, ttl_table } =
+      table.storage;
     const sorting = order_by ?? primary_key;
     // toDate(ts) in ORDER BY does not keep the values of ts apart.
     const tuple = isCall(sorting) && sorting.name === "tuple";
@@ -444,6 +480,19 @@ export const checkDestination = Effect.fn("Backfill.checkDestination")(
         return yield* refuse(
           `${destination.name} uses SummingMergeTree, which adds up rows with the same ORDER BY. Add the key ${name} to ORDER BY.`,
         );
+    // Such a TTL can delete one part of a sum, so that rows with the right total
+    // still merge into a wrong one.
+    const expiry = new Set(
+      identifiers([
+        ttl_table,
+        table.columns_list.columns.children.map((c) => c.ttl),
+      ]),
+    );
+    const expiring = values.find((v) => expiry.has(v.name));
+    if (expiring || ttl_table?.children.some((t) => t.mode === "GROUP_BY"))
+      return yield* refuse(
+        `${destination.name} has a TTL that ${expiring ? "depends on " + expiring.name : "uses GROUP BY"}, so merging its rows can change the totals. Use a TTL on the keys only.`,
+      );
     const fixed = new Set([
       ...identifiers(sorting),
       ...identifiers(partition_by),
