@@ -186,6 +186,13 @@ export function alteredSettings(ast: unknown) {
   };
 }
 
+// JSON writes -0 as 0, and both inf and nan as null.
+const everyNumber = (_: string, value: unknown) =>
+  Object.is(value, -0)
+    ? "-0"
+    : typeof value === "number" && !Number.isFinite(value)
+      ? String(value)
+      : value;
 const defaults = (table: unknown) =>
   declarations(table).map(({ default_specifier, default_expression }) => [
     default_specifier,
@@ -196,22 +203,25 @@ const constraints = (table: unknown) =>
 // What a query that names only columns, or a view that writes, can depend on in
 // a CREATE TABLE, apart from the names and types of the columns.
 export const columnShape = (table: unknown) =>
-  JSON.stringify([defaults(table), constraints(table)]);
+  JSON.stringify([defaults(table), constraints(table)], everyNumber);
 // What a query can depend on in the storage of a table. Only the engines that
 // merge rows by the sorting key let every query notice it.
 export function storageShape(table: unknown, keys: boolean) {
   const storage = node(node(table).storage);
   const { engine, sample_by, partition_by, order_by, primary_key } = storage;
   const { indices, projections } = node(node(table).columns_list);
-  return JSON.stringify([
-    engine,
-    sample_by,
-    partition_by,
-    ...(keys || text(node(engine).name) !== "MergeTree"
-      ? [order_by, primary_key]
-      : []),
-    ...(keys ? [indices, projections] : []),
-  ]);
+  return JSON.stringify(
+    [
+      engine,
+      sample_by,
+      partition_by,
+      ...(keys || text(node(engine).name) !== "MergeTree"
+        ? [order_by, primary_key]
+        : []),
+      ...(keys ? [indices, projections] : []),
+    ],
+    everyNumber,
+  );
 }
 // Whether a query fails without a certain key, index or projection, as with
 // SETTINGS force_primary_key = 1. A migration cannot create such a view.

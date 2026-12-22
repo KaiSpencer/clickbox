@@ -162,6 +162,16 @@ it.live.each<readonly [string, string, string]>([
     "n UInt64 DEFAULT cityHash64('9007199254740993')",
   ],
   [
+    "sign of a zero default",
+    "n UInt64 DEFAULT reinterpretAsUInt64(0.)",
+    "n UInt64 DEFAULT reinterpretAsUInt64(-0.)",
+  ],
+  [
+    "default that is not a finite number",
+    "n Float64 DEFAULT inf",
+    "n Float64 DEFAULT nan",
+  ],
+  [
     "large hexadecimal default",
     "n UInt64 DEFAULT 0x20000000000000",
     "n UInt64 DEFAULT 0x20000000000001",

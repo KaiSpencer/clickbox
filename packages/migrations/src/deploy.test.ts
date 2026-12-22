@@ -267,6 +267,36 @@ it.effect.each([
     ["events"],
   ],
   [
+    "remote() with an alias and a user",
+    "CREATE VIEW x.v (`id` UInt32) AS WITH 'app.events' AS t SELECT id FROM remote('127.0.0.1', t, 'reader', '')",
+    "reports",
+    ["archive", "events", "other"],
+  ],
+  [
+    "remote() with a computed qualified name",
+    "CREATE VIEW x.v (`id` UInt32) AS SELECT id FROM remote('127.0.0.1', concat('app', '.events'), 'reader', '')",
+    "reports",
+    ["archive", "events", "other"],
+  ],
+  [
+    "remote() with the current database",
+    "CREATE VIEW x.v (`id` UInt32) AS SELECT id FROM remote('127.0.0.1', currentDatabase(), events)",
+    "reports",
+    ["events"],
+  ],
+  [
+    "remote() with a named collection",
+    "CREATE VIEW x.v (`id` UInt32) AS SELECT id FROM remote(saved, table = 'events')",
+    "reports",
+    ["archive", "events", "other"],
+  ],
+  [
+    "remote() around merge() with a user",
+    "CREATE VIEW x.v (`id` UInt32) AS SELECT id FROM remote('127.0.0.1', merge('app', '^ev'), 'reader', '')",
+    "reports",
+    ["events"],
+  ],
+  [
     "an ordinary table",
     "CREATE TABLE app.t (`events` UInt32) ENGINE = MergeTree ORDER BY events",
     "app",

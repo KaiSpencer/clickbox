@@ -223,7 +223,11 @@ const text = (node: unknown) =>
         !("arguments" in node)
       ? node.name
       : undefined;
-const isUnknown = Schema.is(Schema.Struct({ type: Schema.Literal("Unknown") }));
+const isFunction = Schema.is(
+  Schema.Struct({ type: Schema.Literal("Function"), name: Schema.String }),
+);
+const databaseOrTables =
+  /^(currentDatabase|merge|view|numbers|loop|remote(Secure)?|cluster(AllReplicas)?|mergeTree\w+)$/i;
 const pattern = (node: unknown) =>
   Schema.is(
     Schema.Struct({
@@ -280,13 +284,19 @@ function functionReads(
   // These start with an address or a cluster name.
   const rest = /^(remote|cluster)/i.test(name) ? args.slice(1) : args;
   // An expression or an alias can give the table, such as concat('ev', 'ents').
-  // A single argument can also be another function, which has its own entry.
   const [first, second] = rest;
   if (
-    rest.length > 1
-      ? text(second) === undefined &&
-        [database, "", undefined].includes(text(first))
-      : isUnknown(first)
+    rest.length > 1 &&
+    text(second) === undefined &&
+    [database, "", undefined].includes(text(first))
+  )
+    return true;
+  // The first argument of the others can also give the database and the table,
+  // or be another table function, which has its own entry.
+  if (
+    !/^mergeTree/i.test(name) &&
+    text(first) === undefined &&
+    !(isFunction(first) && databaseOrTables.test(first.name))
   )
     return true;
   return rest.some(
