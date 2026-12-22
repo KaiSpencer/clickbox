@@ -21,9 +21,9 @@ Several agents often share this machine, and a full E2E run uses about five core
 
 - While working, run the unit tests and the integration or E2E files that cover your change.
 - Before handing over, also run `check:types`, `check:lint` and `check:format`.
-- Leave the full E2E suite to PR CI, which runs it on the minimum and reference ClickHouse versions. `nub run test` and an unfiltered `nub run test:e2e` both start it. Run it locally only when asked, or to reproduce a CI failure that a single file does not.
+- Leave the full E2E suite to PR CI, which runs it on the reference ClickHouse version. The nightly run and the release workflow cover the minimum. `nub run test` and an unfiltered `nub run test:e2e` both start it. Run it locally only when asked, or to reproduce a CI failure that a single file does not.
 - Run one E2E command at a time. Check `pgrep -fl '[p]roject e2e'` first (the brackets stop it matching your own shell) and wait for any run already in progress, including one from another worktree.
-- Never run several ClickHouse versions in parallel locally. To test another version, push the branch and run `gh workflow run canary.yml --ref <branch> -f version=26.12`.
+- Never run several ClickHouse versions in parallel locally. To test another version, including the minimum when a change may behave differently there, push the branch and run `gh workflow run canary.yml --ref <branch> -f version=26.12`.
 - Once a check passes, don't re-run it unless you've changed something it covers. Don't benchmark or compare old and new behaviour unless asked.
 - Exception: for changes to migration planning, journalling, recovery or backfills, and for bugs that are hard to reproduce, check as much as you need to. The limits on E2E runs still apply.
 - In your summary, say which tests you ran and which you left to CI.
