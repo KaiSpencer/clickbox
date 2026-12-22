@@ -4,6 +4,7 @@ import { Effect, FileSystem } from "effect";
 import { dirname, join, resolve } from "node:path";
 import type { Report } from "../../packages/cli/src/ci/report.ts";
 import { capture } from "./process.ts";
+import { requestCounter } from "./request-counter.ts";
 
 const cli = resolve("packages/cli/dist/index.js");
 const first = "migrations/20260101000000_initial/migration.sql";
@@ -1203,6 +1204,163 @@ it.live("checks the SQL of a backfill on the schema it runs on", () =>
         details: [expect.stringContaining("matching range column")],
       },
     ]);
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.live(
+  "neither sends requests nor reads files for the SQL of a backfill",
+  () =>
+    Effect.gen(function* () {
+      const server = yield* requestCounter;
+      // The counter works.
+      yield* Effect.promise(() => fetch(server.url));
+      expect(server.requests()).toBe(1);
+      // Without a structure, ClickHouse reads the file to find its columns.
+      const remote = `url('${server.url}/rows.tsv', 'TSV')`;
+      const name = "backfills/history/";
+      const files = job("history", "events", "20260101000000_initial");
+      const spec = JSON.parse(files[name + "backfill.json"]!);
+      const { source, destination, requires } = spec;
+      const versions = {
+        "version 2": files[name + "backfill.json"]!,
+        unversioned: JSON.stringify({
+          source,
+          destination,
+          requires,
+          from: 0,
+          to: 10,
+          batchSize: 5,
+        }),
+      };
+      const bounds = "{from:UInt64} < {to:UInt64}";
+      const { commit, report, root, write } = yield* repository({
+        [first]: events + "\n" + totals,
+      });
+      // The report must not depend on what a file contains.
+      const type = `if(file('${join(root, "local.txt")}') = 'yes', 'UInt8', 'NoSuchType')`;
+      yield* write({ "local.txt": "no" });
+      const cases = [
+        [
+          "verify.sql",
+          `SELECT count() > 0 AS ok FROM ${remote} WHERE ${bounds}`,
+        ],
+        [
+          "verify.sql",
+          `SELECT (SELECT count() FROM ${remote}) > 0 AND ${bounds} AS ok`,
+        ],
+        ["verify.sql", `SELECT ${bounds} AS ok, CAST(1, ${type}) AS other`],
+        [
+          "backfill.sql",
+          files[name + "backfill.sql"]!.replace(
+            "count()",
+            `count() + (SELECT count() FROM ${remote})`,
+          ),
+        ],
+        [
+          "backfill.sql",
+          files[name + "backfill.sql"]!.replace(
+            "count()",
+            `count() + CAST(1, ${type})`,
+          ),
+        ],
+      ] as const;
+      const seen: unknown[] = [];
+      for (const [version, json] of Object.entries(versions))
+        for (const [file, sql] of cases) {
+          yield* commit({
+            ...files,
+            [name + "backfill.json"]: json,
+            [name + file]: sql,
+            "migrations/20260103000000_view/requires.json":
+              '{"backfill":"history"}',
+            "migrations/20260103000000_view/migration.sql":
+              "CREATE MATERIALIZED VIEW daily TO totals AS SELECT day, count() AS n FROM events GROUP BY day;",
+          });
+          const result = yield* report(0);
+          seen.push([
+            version,
+            file,
+            server.requests(),
+            result.problems,
+            result.unchecked,
+          ]);
+        }
+      expect(seen).toEqual(
+        Object.keys(versions).flatMap((version) =>
+          cases.map(([file]) => [
+            version,
+            file,
+            1,
+            [],
+            [
+              {
+                part: "Backfill job history",
+                reason: "The embedded engine cannot check " + file,
+                failed: false,
+              },
+            ],
+          ]),
+        ),
+      );
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.live("fully checks the jobs that backfill create writes", () =>
+  Effect.gen(function* () {
+    const { fs, commit, report, project } = yield* repository({
+      [first]: `CREATE TABLE events (id UInt32, day Date, at DateTime('UTC')) ENGINE = MergeTree ORDER BY id;
+CREATE TABLE ids (id UInt32, n UInt64) ENGINE = MergeTree ORDER BY id;
+CREATE TABLE days (day Date, n UInt64) ENGINE = MergeTree ORDER BY day;
+CREATE TABLE times (at DateTime('UTC'), n UInt64) ENGINE = MergeTree ORDER BY at;`,
+    });
+    const views = { ids: "id", days: "day", times: "at" };
+    yield* commit({
+      [second]: Object.entries(views)
+        .map(
+          ([table, key]) =>
+            `CREATE MATERIALIZED VIEW ${table}_mv TO ${table} AS SELECT ${key}, count() AS n FROM events GROUP BY ${key};`,
+        )
+        .join("\n"),
+    });
+    const dates = ["--from", "2026-01-01", "--to", "2026-02-01"];
+    const times = [
+      "--from",
+      "2026-01-01T00:00:00Z",
+      "--to",
+      "2026-01-02T00:00:00Z",
+    ];
+    const numbers = ["--from", "0", "--to", "10", "--batch-size", "5"];
+    // The first is written without a version.
+    for (const [name, table, ...options] of [
+      ["plain", "ids", ...numbers],
+      ["ranged", "ids", ...numbers, "--strategy", "range"],
+      ["dates", "days", ...dates, "--batch-size", "7"],
+      ["times", "times", ...times, "--batch-size", "1", "--unit", "hour"],
+    ] as const) {
+      const view = table + "_mv";
+      const made = yield* capture(
+        process.execPath,
+        [cli, "backfill", "create", name, "--view", view, ...options],
+        project,
+      );
+      expect(made.status, made.stdout + made.stderr).toBe(0);
+      yield* commit({});
+      const good = yield* report(0);
+      expect(good.unchecked).toEqual([]);
+      expect(kinds(good.reviews)).toContainEqual(["deploy", view]);
+      // Each of its files is really checked.
+      const directory = `backfills/${name}/`;
+      for (const file of ["backfill.sql", "verify.sql"]) {
+        const path = directory + file;
+        const sql = yield* fs.readFileString(join(project, path));
+        yield* commit({ [path]: sql.replace("count()", "max(gone)") });
+        const bad = yield* report(0);
+        expect(bad.unchecked).toEqual([]);
+        expect(kinds(bad.reviews)).toContainEqual(["backfill", view]);
+        yield* commit({ [path]: sql });
+      }
+      yield* fs.remove(join(project, directory), { recursive: true });
+    }
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 

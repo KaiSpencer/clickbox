@@ -1,8 +1,10 @@
 import { contract, compare, inspect } from "@clickbox/analyzer/impact";
 import type { Contract } from "@clickbox/analyzer/impact";
 import { engineFor, openProject, Projects } from "@clickbox/analyzer/project";
+import { inspectRead } from "@clickbox/analyzer/query";
 import { AnalysisEngine } from "@clickbox/core";
 import { editorTokens } from "@clickbox/core/lexer";
+import { parseSql } from "@clickbox/core/parser";
 import { adaptLocal } from "@clickbox/migrations/adapt";
 import { checkJob, checkPlan, readJob } from "@clickbox/migrations/backfill";
 import type { Snapshot } from "@clickbox/migrations/local";
@@ -254,8 +256,24 @@ const describeJob = Effect.fn("CI.describeJob")(function* (
   const db = yield* AnalysisEngine;
   const unknown: string[] = [];
   const invalid = (message: string) => Effect.fail(new Error(message));
-  const describe = (file: string, query: string) =>
-    db
+  const describe = Effect.fn("CI.describe")(function* (
+    file: string,
+    query: string,
+  ) {
+    // DESCRIBE evaluates constants, so this SQL gets the same guard as any
+    // query. A job may use what it refuses, such as url() or file().
+    const allowed = yield* Effect.result(
+      parseSql(query).pipe(
+        Effect.flatMap((tree) =>
+          Effect.try(() => inspectRead(tree, {}, db.disabledFunctions)),
+        ),
+      ),
+    );
+    if (allowed._tag === "Failure") {
+      unknown.push(file);
+      return undefined;
+    }
+    return yield* db
       .rows(
         "DESCRIBE TABLE (\n" + query + "\n)",
         /\{\s*from\s*:\s*Date\s*\}/.test(query)
@@ -271,6 +289,7 @@ const describeJob = Effect.fn("CI.describeJob")(function* (
           return Effect.succeed(undefined);
         }),
       );
+  });
   if (!ran) {
     const { columns: listed, select } = yield* insertParts(sql);
     const columns =

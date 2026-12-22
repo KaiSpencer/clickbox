@@ -91,6 +91,8 @@ Run your TypeScript check as well. It finds the code that still uses an old colu
 
 The report treats every migration on the base branch as deployed. It does not know what a database has actually run, how large its tables are, or whether someone changed it by hand. Review [`clickbox migrate plan`](migrations.md#create-your-first-migration) against the target before you deploy.
 
+The SQL of a backfill job is checked without running it. A file that uses something the embedded engine must not read, such as `url()`, `file()` or `dictGet()`, is listed as not checked.
+
 Keep `.clickbox.json` when you move a migrations directory. Without that ID, Clickbox recognizes a moved directory only by a migration with the same name or content.
 
 Data loss, rewrites and backfills come from migrations. In a project with only `schema/`, the report lists them as not checked. It does the same for deployment when the base branch already has SQL that Clickbox can only analyse, such as replicated engines. New SQL of that kind then does not fail the run either.
