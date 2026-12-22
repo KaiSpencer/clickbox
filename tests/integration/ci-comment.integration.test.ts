@@ -68,12 +68,21 @@ it.live("keeps values of queries out of changed types", () =>
         "SELECT untuple(CAST((1, 2), 'Tuple(FROM Int8, b Int8)')) AS t FROM events",
         "1 absent → Int8",
       ],
+      [
+        "SELECT untuple(CAST((1, 2), 'Tuple(`id.day` Int8, b Int8)')) AS t FROM events",
+        "1 absent → Int8",
+      ],
       ["SELECT day AS `total`, * FROM events", "total absent → Date"],
+      [
+        "SELECT * FROM events JOIN (SELECT id, day FROM events) AS other USING id",
+        "other.day absent → Date",
+      ],
+      ["SELECT (SELECT max(day) FROM events) AS latest", "latest absent →"],
     ] as const) {
       yield* pr.write({ [read]: sql });
       const text = (yield* pr.run(0)).writes[0]!;
       expect(text).toContain("column " + column);
-      expect(text).not.toMatch(/private|concat|1234567|true|FROM/);
+      expect(text).not.toMatch(/private|concat|1234567|true|FROM|id\.day/);
     }
     // So can types, and ClickHouse can compute their text.
     for (const [sql, type] of [
@@ -83,6 +92,8 @@ it.live("keeps values of queries out of changed types", () =>
       ["toFixedString('x', toUInt32('912345'))", "FixedString(…)"],
       ["CAST(tuple(1) AS Tuple(private Int8))", "Tuple(…)"],
       ["CAST(tuple(1), 'Tuple(Intervalprivate Int8)')", "Tuple(…)"],
+      ["CAST(tuple(1), 'Tuple(UUID Int8)')", "Tuple(…)"],
+      ["(note, id)", "Tuple(String, UInt32) (readonly [string, number])"],
       [
         "CAST(1 AS Nullable(Decimal(9, 2)))",
         "Nullable(Decimal(9, 2)) (string | null)",

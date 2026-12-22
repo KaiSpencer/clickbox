@@ -145,15 +145,15 @@ const only = (
 const knownType =
   /^(U?Int(8|16|32|64|128|256)|BFloat16|Float(32|64)|Decimal|Bool|String|UUID|IPv[46]|Date(32)?|DateTime(64)?|Interval(Nanosecond|Microsecond|Millisecond|Second|Minute|Hour|Day|Week|Month|Quarter|Year)|Nothing|Nullable|LowCardinality|Array|Map|Tuple)$/;
 const describeType = ({ sql, ts }: { sql: string; ts: string }) => {
-  const words = sql
+  const text = sql
     .replace(/\bDecimal\(\d+, \d+\)/g, "Decimal")
     .replace(
       /\b(DateTime(?:64)?)\((\d|'[\w/+-]+'|\d, '[\w/+-]+')\)/g,
       (_, name: string) => name,
-    )
-    .split(/[(),\s]+/)
-    .filter(Boolean);
-  return words.every((word) => knownType.test(word))
+    );
+  const words = text.split(/[(),\s]+/).filter(Boolean);
+  // A space without a comma follows the name of a field.
+  return words.every((word) => knownType.test(word)) && !/\w\s+\w/.test(text)
     ? sql + " (" + ts + ")"
     : words[0] + "(…)";
 };
@@ -175,26 +175,32 @@ const describeError = (sql: string, error: NonNullable<Contract["error"]>) => {
   return (at ? at.line + ":" + at.column + " " : "") + text;
 };
 
-// The columns and aliases that a query names. Its syntax tree tells them apart
-// from keywords and values.
-function namesIn(tree: unknown): string[] {
-  if (Array.isArray(tree)) return tree.flatMap(namesIn);
-  if (!tree || typeof tree !== "object") return [];
-  const { type, name, alias } = tree as Record<string, unknown>;
-  return [
-    ...(typeof alias === "string" ? [alias] : []),
-    ...(type === "Identifier" && typeof name === "string"
-      ? [name, ...name.split(".")]
-      : []),
-    ...Object.values(tree).flatMap(namesIn),
-  ];
+// The columns and aliases that a query names, and its tables. Its syntax tree
+// tells them apart from keywords and values.
+type Names = { columns: Set<string>; tables: Set<string> };
+function addNames(tree: unknown, names: Names) {
+  if (!tree || typeof tree !== "object") return;
+  if (!Array.isArray(tree)) {
+    const { type, name, alias } = tree as Record<string, unknown>;
+    const table = /^(TableIdentifier|Subquery|WithElement)$/.test(String(type));
+    if (typeof alias === "string") {
+      if (table) names.tables.add(alias);
+      // A subquery can also be a column.
+      names.columns.add(alias);
+    }
+    if (typeof name === "string" && (table || type === "Identifier"))
+      (table ? names.tables : names.columns).add(name);
+  }
+  for (const child of Object.values(tree)) addNames(child, names);
 }
+// A join puts the name of its table before a column.
+const isKnown = (name: string, { columns, tables }: Names) =>
+  columns.has(name) ||
+  [...tables].some(
+    (t) => name.startsWith(t + ".") && columns.has(name.slice(t.length + 1)),
+  );
 
-function fieldChanges(
-  before: Contract,
-  after: Contract,
-  names: ReadonlySet<string>,
-) {
+function fieldChanges(before: Contract, after: Contract, names: Names) {
   const lines: string[] = [];
   for (const [key, label] of [
     ["params", "parameter"],
@@ -220,10 +226,7 @@ function fieldChanges(
       // Without an alias, ClickHouse names a column after its SQL, and some
       // functions take names from a string. Number the ones that are not known.
       const at = (b ? right.indexOf(b) : left.indexOf(a!)) + 1;
-      const known =
-        key === "params" ||
-        names.has(name) ||
-        name.split(".").every((n) => names.has(n));
+      const known = key === "params" || isKnown(name, names);
       const shown = known ? name : at;
       lines.push(label + " " + shown + " " + type(a) + " → " + type(b));
     }
@@ -913,21 +916,17 @@ export const collect = Effect.fn("CI.collect")(function* (
     const columns = [...previous.tables, ...after.tables].flatMap((t) =>
       t.columns.map(([name]) => name),
     );
-    for (const c of changed)
+    for (const c of changed) {
+      const names = { columns: new Set(columns), tables: new Set<string>() };
+      for (const side of [oldFiles, files])
+        addNames(yield* parseSql(side!.get(c.file)!), names);
       report.reviews.push({
         kind: "contract",
         subject: c.file,
         message: "has different types. Check the code that calls it.",
-        details: fieldChanges(
-          c.before,
-          c.after,
-          new Set([
-            ...columns,
-            ...namesIn(yield* parseSql(oldFiles!.get(c.file)!)),
-            ...namesIn(yield* parseSql(files!.get(c.file)!)),
-          ]),
-        ),
+        details: fieldChanges(c.before, c.after, names),
       });
+    }
     for (const view of impact.views) {
       const review = view.after?.review.filter(
         (line) => !view.before?.review.includes(line),
