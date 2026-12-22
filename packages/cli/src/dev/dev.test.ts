@@ -95,6 +95,10 @@ it.live("a write without an answer is reported and not repeated", () =>
               (new URL(request.url!, "http://a").searchParams.get("query") ??
                 "") + body;
             // A new server with a history table and nothing else.
+            if (sql.includes("countIf"))
+              return response.end('{"marked":1,"tables":0}\n');
+            if (sql.includes("clickbox_dev.project"))
+              return response.end('{"id":"ours","project":"/a"}\n');
             if (sql.startsWith("SELECT"))
               return response.end(
                 sql.includes("system.tables") ? '{"name":"applied"}\n' : "",
@@ -117,17 +121,18 @@ it.live("a write without an answer is reported and not repeated", () =>
       port: String(port),
       password: "",
       url: new URL("http://default@127.0.0.1:" + port),
-      marker: { id: "", project: "" },
+      marker: { id: "ours", project: "/a" },
     };
     const failure = yield* apply(
       target,
       { statements: [], notes: [] },
-      false,
+      "keep",
+      () => true,
     ).pipe(connected(target), Effect.flip);
     expect(String(failure)).toContain("may have run this statement");
-    expect(String(failure)).toContain("clickbox dev --reset");
+    expect(String(failure)).toContain("database is incomplete");
     expect(writes).toEqual(["INSERT INTO cli", "CREATE DATABASE"]);
-  }),
+  }).pipe(Effect.provide(NodeServices.layer)),
 );
 
 it.effect("a lock is exclusive until its scope closes", () =>
