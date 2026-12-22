@@ -51,9 +51,9 @@ const jobs = [
     name: "states",
     engine: `AggregatingMergeTree PARTITION BY toYYYYMM(day) ORDER BY (day, country, shop, user) ${nullable}`,
     columns:
-      "events SimpleAggregateFunction(sum, UInt64), total SimpleAggregateFunction(sum, Int64), extra SimpleAggregateFunction(sum, Nullable(Int64)), low SimpleAggregateFunction(min, Int32), last SimpleAggregateFunction(max, String), rows_state AggregateFunction(count), total_state AggregateFunction(sum, Int32), extra_state AggregateFunction(sum, Nullable(Int32)), low_state AggregateFunction(min, Nullable(Int32)), high_state AggregateFunction(max, String), mean AggregateFunction(avg, Int32), mean_extra AggregateFunction(avg, Nullable(Int32)), paid AggregateFunction(avg, Decimal(9, 2)), labels AggregateFunction(uniq, String), bonuses AggregateFunction(uniqExact, Nullable(Int32))",
+      "events SimpleAggregateFunction(sum, UInt64), total SimpleAggregateFunction(sum, Int64), extra SimpleAggregateFunction(sum, Nullable(Int64)), low SimpleAggregateFunction(min, Int32), last SimpleAggregateFunction(max, String), rows_state AggregateFunction(count), total_state AggregateFunction(sum, Int32), extra_state AggregateFunction(sum, Nullable(Int32)), low_state AggregateFunction(min, Nullable(Int32)), high_state AggregateFunction(max, String), mean AggregateFunction(avg, Int32), mean_extra AggregateFunction(avg, Nullable(Int32)), paid AggregateFunction(avg, Decimal(9, 2)), labels AggregateFunction(uniqExact, String), bonuses AggregateFunction(uniqExact, Nullable(Int32))",
     query:
-      "count() AS events, sum(amount) AS total, sum(bonus) AS extra, min(amount) AS low, max(label) AS last, countState() AS rows_state, sumState(amount) AS total_state, sumState(bonus) AS extra_state, minState(bonus) AS low_state, maxState(label) AS high_state, avgState(amount) AS mean, avgState(bonus) AS mean_extra, avgState(price) AS paid, uniqState(label) AS labels, uniqExactState(bonus) AS bonuses",
+      "count() AS events, sum(amount) AS total, sum(bonus) AS extra, min(amount) AS low, max(label) AS last, countState() AS rows_state, sumState(amount) AS total_state, sumState(bonus) AS extra_state, minState(bonus) AS low_state, maxState(label) AS high_state, avgState(amount) AS mean, avgState(bonus) AS mean_extra, avgState(price) AS paid, uniqExactState(label) AS labels, uniqExactState(bonus) AS bonuses",
   },
 ];
 
@@ -211,7 +211,6 @@ serverTests("Generated backfills", (it) => {
           ["avg_state", "avg", "w", "Nullable(Int32)", true],
           ["min_state", "min", "v", "Int32", true],
           ["max_state", "max", "v", "Int32", true],
-          ["uniq_state", "uniq", "v", "Int32", true],
           ["exact_state", "uniqExact", "v", "Int32", true],
           ["sum_plain", "sum", "v", "Int64", false],
           ["min_plain", "min", "v", "Int32", false],
@@ -349,7 +348,7 @@ serverTests("Generated backfills", (it) => {
         ["reserved", /Cannot split batches by NULL/],
         ["replaced", /uses ReplacingMergeTree/],
         ["short", /n must have type UInt64/],
-        ["expiring", /TTL that can treat rows/],
+        ["expiring", /which can treat rows/],
         ["rolled", /k is an ALIAS column/],
         ["added", /late was added to rolls/],
         ["unsure", /n was added to unsure/],
@@ -527,157 +526,44 @@ serverTests("Generated backfills", (it) => {
     }),
   );
 
-  // Above 65,536 values, uniq keeps a sample. A set with missing values can then
-  // have the same estimate, and another one after the next insert.
-  it.effect("finds missing values behind an equal uniq estimate", () =>
+  // Both sets then have the same number of values.
+  it.effect("finds a swapped value in a set", () =>
     Effect.gen(function* () {
       const { exec, file, command, rows } = yield* fixture;
       yield* file(
         "schema/visits.sql",
-        `CREATE TABLE visits (id UInt32, user UInt64, guest Nullable(UInt64)) ENGINE = MergeTree ORDER BY id;
-         CREATE TABLE plain (id UInt32, u AggregateFunction(uniq, UInt64)) ENGINE = AggregatingMergeTree ORDER BY id;
-         CREATE MATERIALIZED VIEW plain_mv TO plain AS SELECT id, uniqState(user) AS u FROM visits GROUP BY id;
-         CREATE TABLE nulls (id UInt32, u AggregateFunction(uniq, Nullable(UInt64))) ENGINE = AggregatingMergeTree ORDER BY id;
-         CREATE MATERIALIZED VIEW nulls_mv TO nulls AS SELECT id, uniqState(guest) AS u FROM visits GROUP BY id;`,
+        `CREATE TABLE visits (id UInt32, user Nullable(UInt64)) ENGINE = MergeTree ORDER BY id;
+         CREATE TABLE users (id UInt32, u AggregateFunction(uniqExact, Nullable(UInt64))) ENGINE = AggregatingMergeTree ORDER BY id;
+         CREATE MATERIALIZED VIEW users_mv TO users AS SELECT id, uniqExactState(user) AS u FROM visits GROUP BY id;`,
       );
       yield* exec(["migrate", "generate", "visits"]);
       yield* exec(["migrate", "apply"]);
-      const visits = (count: number) =>
-        `SELECT 1 AS id, 1000000 + number AS user, user AS guest FROM numbers(${count})`;
-      yield* command("INSERT INTO visits " + visits(65700));
-      const estimate = (query: string) =>
-        Effect.map(rows(query), ([row]) => (row as { n: number }).n);
-      const full = yield* estimate(
-        "SELECT toUInt32(uniq(user)) AS n FROM visits",
+      const { verify } = yield* exec(
+        "backfill create users --view users_mv --from 1 --to 9 --batch-size 8".split(
+          " ",
+        ),
       );
-      expect(full).toBeLessThan(65537);
-      for (const [name, column] of [
-        ["plain", "user"],
-        ["nulls", "guest"],
-      ] as const) {
-        const { verify } = yield* exec(
-          `backfill create ${name} --view ${name}_mv --from 1 --to 9 --batch-size 8`.split(
-            " ",
-          ),
-        );
-        const ok = rows(
-          verify
-            .replaceAll("{from:UInt64}", "1")
-            .replaceAll("{to:UInt64}", "9"),
-        );
-        // The view filled the table in several parts, in another order.
-        expect(yield* ok, name).toEqual([{ ok: 1 }]);
-        yield* command(`TRUNCATE TABLE ${name}`);
-        yield* command(
-          `INSERT INTO ${name} SELECT id, uniqState(${name === "plain" ? "user" : "toNullable(guest)"}) FROM (${visits(full)}) GROUP BY id`,
-        );
-        expect(
-          yield* estimate(`SELECT toUInt32(uniqMerge(u)) AS n FROM ${name}`),
-          name,
-        ).toBe(full);
-        expect(yield* ok, name).toEqual([{ ok: 0 }]);
-        yield* command(`TRUNCATE TABLE ${name}`);
-        yield* command(
-          `INSERT INTO ${name} SELECT id, uniqState(${column}) FROM visits GROUP BY id, user % 7`,
-        );
-        expect(yield* ok, name).toEqual([{ ok: 1 }]);
-
-        // Only values that no sample keeps. Both samples are then empty, at two
-        // rates, with the same estimate and length. The end of a state with one
-        // value is its hash.
-        const missed = (last: string) =>
-          `SELECT 1 AS id, number AS user, user AS guest FROM (SELECT number, hex(initializeAggregation('uniqState', number)) AS state FROM numbers(400000)) WHERE length(state) <= 14 AND position('${last}', substring(state, -7, 1)) > 0`;
-        yield* command("TRUNCATE TABLE visits");
-        yield* command("INSERT INTO visits " + missed("1235679ABDEF"));
-        yield* command(`TRUNCATE TABLE ${name}`);
-        yield* command(
-          `INSERT INTO ${name} SELECT id, uniqState(${name === "plain" ? "user" : "toNullable(guest)"}) FROM (${missed("13579BDF")}) GROUP BY id`,
-        );
-        const state = (value: string, table: string) =>
-          rows(
-            `SELECT toString(finalizeAggregation(s)) AS n, toString(length(hex(s))) AS size FROM (SELECT ${value} AS s FROM ${table})`,
-          );
-        expect(yield* state("uniqMergeState(u)", name), name).toEqual(
-          yield* state(`uniqState(${column})`, "visits"),
-        );
-        expect(yield* ok, name).toEqual([{ ok: 0 }]);
-        for (const table of ["visits", "plain", "nulls"])
-          yield* command("TRUNCATE TABLE " + table);
-        yield* command("INSERT INTO visits " + visits(65700));
-      }
-    }),
-  );
-
-  // Both sides then have the same number of values and the same estimate.
-  it.effect("finds swapped values in small and in sampled sets", () =>
-    Effect.gen(function* () {
-      const { exec, file, command, rows } = yield* fixture;
-      const cases = [
-        ["plain", "uniq", "UInt64", "user"],
-        ["nulls", "uniq", "Nullable(UInt64)", "toNullable(user)"],
-        ["precise", "uniqExact", "UInt64", "user"],
-      ] as const;
-      yield* file(
-        "schema/visits.sql",
-        [
-          "CREATE TABLE visits (id UInt32, user UInt64, guest Nullable(UInt64)) ENGINE = MergeTree ORDER BY id;",
-          ...cases.map(
-            ([name, fn, type]) =>
-              `CREATE TABLE ${name} (id UInt32, u AggregateFunction(${fn}, ${type})) ENGINE = AggregatingMergeTree ORDER BY id;
-               CREATE MATERIALIZED VIEW ${name}_mv TO ${name} AS SELECT id, ${fn}State(${name === "nulls" ? "guest" : "user"}) AS u FROM visits GROUP BY id;`,
-          ),
-        ].join("\n"),
+      const ok = rows(
+        verify.replaceAll("{from:UInt64}", "1").replaceAll("{to:UInt64}", "9"),
       );
-      yield* exec(["migrate", "generate", "visits"]);
-      yield* exec(["migrate", "apply"]);
-      const checks = new Map<string, string>();
-      for (const [name] of cases) {
-        const { verify } = yield* exec(
-          `backfill create ${name} --view ${name}_mv --from 1 --to 9 --batch-size 8`.split(
-            " ",
-          ),
-        );
-        checks.set(
-          name,
-          verify
-            .replaceAll("{from:UInt64}", "1")
-            .replaceAll("{to:UInt64}", "9"),
-        );
-      }
-      // 200,000 values are sampled at a lower rate than 100,000.
-      for (const count of [2, 100_000, 200_000]) {
+      for (const count of [2, 100_000]) {
         yield* command("TRUNCATE TABLE visits");
-        for (const [name] of cases) yield* command(`TRUNCATE TABLE ${name}`);
+        yield* command("TRUNCATE TABLE users");
         yield* command(
-          `INSERT INTO visits SELECT 1, number, number FROM numbers(${count})`,
+          `INSERT INTO visits SELECT 1, number FROM numbers(${count})`,
         );
-        // Find a value that the sample holds, and one outside the set that it
-        // would hold. Only these change the state.
-        const [pick] = (yield* rows(
-          `WITH (SELECT length(hex(uniqState(number))) FROM numbers(${count})) AS full
-           SELECT
-             (SELECT toUInt32(min(v)) FROM (SELECT v FROM (SELECT arrayJoin(range(least(${count}, 40))) AS v, number FROM numbers(${count})) GROUP BY v HAVING length(hex(uniqStateIf(number, number != v))) < full)) AS old,
-             (SELECT toUInt32(min(v)) FROM (SELECT v FROM (SELECT ${count} + arrayJoin(range(40)) AS v, number FROM numbers(${count + 40})) GROUP BY v HAVING length(hex(uniqStateIf(number, number < ${count} OR number = v))) > full)) AS new`,
-        )) as { old: number; new: number }[];
-        const swapped = `SELECT 1 AS id, if(number = ${pick!.old}, ${pick!.new}, number)::UInt64 AS user FROM numbers(${count})`;
-        for (const [name, fn, , column] of cases) {
-          const label = `${name} ${count}`;
-          const ok = rows(checks.get(name)!);
-          const state = Effect.map(
-            rows(
-              `SELECT toString(${fn}Merge(u)) AS n, toString(length(hex(${fn}MergeState(u)))) AS size FROM ${name}`,
-            ),
-            ([row]) => row,
-          );
-          expect(yield* ok, label).toEqual([{ ok: 1 }]);
-          const right = yield* state;
-          yield* command(`TRUNCATE TABLE ${name}`);
-          yield* command(
-            `INSERT INTO ${name} SELECT id, ${fn}State(${column}) FROM (${swapped}) GROUP BY id`,
-          );
-          expect(yield* state, label).toEqual(right);
-          expect(yield* ok, label).toEqual([{ ok: 0 }]);
-        }
+        expect(yield* ok, String(count)).toEqual([{ ok: 1 }]);
+        // The same values in several rows and another order.
+        yield* command("TRUNCATE TABLE users");
+        yield* command(
+          "INSERT INTO users SELECT id, uniqExactState(user) FROM visits GROUP BY id, user % 7",
+        );
+        expect(yield* ok, String(count)).toEqual([{ ok: 1 }]);
+        yield* command("TRUNCATE TABLE users");
+        yield* command(
+          `INSERT INTO users SELECT 1, uniqExactState(toNullable(number + 1)) FROM numbers(${count})`,
+        );
+        expect(yield* ok, String(count)).toEqual([{ ok: 0 }]);
       }
     }),
   );

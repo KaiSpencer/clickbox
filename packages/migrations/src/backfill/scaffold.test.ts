@@ -87,12 +87,12 @@ describe("readView", () => {
       });
       expect(
         (yield* read(
-          "SELECT day, countState() AS n, SUMState(amount) AS total, uniqState(user) AS users FROM events GROUP BY day",
+          "SELECT day, countState() AS n, SUMState(amount) AS total, uniqExactState(user) AS users FROM events GROUP BY day",
         )).values,
       ).toEqual([
         { name: "n", fn: "count", state: true },
         { name: "total", fn: "sum", state: true, column: "amount" },
-        { name: "users", fn: "uniq", state: true, column: "user" },
+        { name: "users", fn: "uniqExact", state: true, column: "user" },
       ]);
     }),
   );
@@ -129,13 +129,17 @@ describe("readView", () => {
     ["day, count(bonus) AS n FROM events GROUP BY day", /without a column/],
     ["day, sum(amount) FROM events GROUP BY day", /with AS/],
     ["day, UNIQState(user) AS n FROM events GROUP BY day", /n uses UNIQState/],
+    [
+      "day, uniqState(user) AS n FROM events GROUP BY day",
+      /n uses uniqState.*cannot prove that a copy is right. Write the job yourself.*new table can use uniqExact/,
+    ],
     ["day, uniq(user) AS n FROM events GROUP BY day", /n uses uniq\./],
     [
       "day, quantileState(amount) AS n FROM events GROUP BY day",
       /quantileState/,
     ],
     [
-      "day, uniqState(user, label) AS n FROM events GROUP BY day",
+      "day, uniqExactState(user, label) AS n FROM events GROUP BY day",
       /of one column/,
     ],
     ["day AS d, count() AS day FROM events GROUP BY d", /day is also a key/],
@@ -218,17 +222,32 @@ describe("checkDestination", () => {
     [
       columns,
       "SummingMergeTree ORDER BY (day, country) TTL day + INTERVAL 1 DAY DELETE WHERE total < 0",
-      /TTL that can treat rows/,
+      /the TTL DELETE WHERE total < 0, which can treat rows/,
     ],
     [
       columns,
       "SummingMergeTree ORDER BY (day, country) TTL day + INTERVAL 1 DAY DELETE WHERE extra.null",
-      /TTL that can treat rows/,
+      /the TTL DELETE WHERE extra.null, which/,
     ],
     [
       columns,
       "SummingMergeTree ORDER BY (day, country) TTL day DELETE WHERE rowNumberInBlock() = 1",
-      /TTL that can treat rows/,
+      /the TTL DELETE WHERE rowNumberInBlock\(\) = 1, which/,
+    ],
+    [
+      columns,
+      "SummingMergeTree ORDER BY (day, country) TTL toDateTime(day) + INTERVAL 1 DAY",
+      /the TTL toDateTime\(day\) \+ toIntervalDay\(1\), which/,
+    ],
+    [
+      { ...columns, extra: "Nullable(Int64)", total: "Int64" },
+      "SummingMergeTree((total, extra)) PARTITION BY toStartOfInterval(day, INTERVAL 1 MONTH) ORDER BY (day, country)",
+      /has toStartOfInterval\(day, toIntervalMonth\(1\)\) in ORDER BY or PARTITION BY/,
+    ],
+    [
+      { ...columns, extra: "Nullable(Int64)", total: "Int64" },
+      "SummingMergeTree((total, extra)) ORDER BY (day, country, (toYear(day) + 1) / 2)",
+      /has \(toYear\(day\) \+ 1\) \/ 2 in ORDER BY/,
     ],
     [
       columns,
@@ -253,7 +272,7 @@ describe("checkDestination", () => {
     [
       columns,
       "SummingMergeTree PARTITION BY day = '12-22' ORDER BY (day, country)",
-      /keep rows of one group apart/,
+      /has day = '12-22' in ORDER BY or PARTITION BY.*keep rows of one group apart/,
     ],
     [
       columns,
@@ -387,32 +406,25 @@ describe("checkDestination", () => {
 
 describe("AggregatingMergeTree", () => {
   const query =
-    "SELECT day, count() AS n, max(label) AS last, avgState(amount) AS mean, uniqState(country) AS places, countState() AS rows FROM events GROUP BY day";
+    "SELECT day, count() AS n, max(label) AS last, avgState(amount) AS mean, uniqExactState(country) AS places, countState() AS rows FROM events GROUP BY day";
   const columns = {
     day: "Date",
     n: "SimpleAggregateFunction(sum, UInt64)",
     last: "SimpleAggregateFunction(max, LowCardinality(String))",
     mean: "AggregateFunction(avg, Int32)",
-    places: "AggregateFunction(uniq, String)",
+    places: "AggregateFunction(uniqExact, String)",
     rows: "AggregateFunction(count)",
   };
   const engine = "AggregatingMergeTree ORDER BY day";
-  it.effect("accepts states, with or without a version", () =>
+  it.effect("accepts states", () =>
     Effect.gen(function* () {
       yield* check(query, destination(columns, engine));
       yield* check(
         query,
         destination(
-          { ...columns, places: "AggregateFunction(1, uniq, String)" },
-          engine,
-        ),
-      );
-      yield* check(
-        query,
-        destination(
           {
             ...columns,
-            places: "AggregateFunction(uniq, LowCardinality(String))",
+            places: "AggregateFunction(uniqExact, LowCardinality(String))",
             rows: "AggregateFunction(count, UInt64)",
             n: "SimpleAggregateFunction(sum, UInt128)",
           },
@@ -434,21 +446,21 @@ describe("AggregatingMergeTree", () => {
       /mean must have type AggregateFunction\(avg, Int32\)/,
     ],
     [
-      { ...columns, places: "AggregateFunction(uniqExact, String)" },
+      { ...columns, places: "AggregateFunction(uniq, String)" },
       engine,
-      /places must have type AggregateFunction\(uniq, String\)/,
+      /places must have type AggregateFunction\(uniqExact, String\)/,
     ],
     [columns, "AggregatingMergeTree ORDER BY n", /Add the key day/],
     [columns, "AggregatingMergeTree ORDER BY (day, n)", /does not merge n/],
     [
       columns,
       "AggregatingMergeTree ORDER BY day TTL day + INTERVAL 1 DAY DELETE WHERE n > 5",
-      /TTL that can treat rows/,
+      /which can treat rows/,
     ],
     [
       columns,
       "AggregatingMergeTree ORDER BY day TTL day + INTERVAL 1 DAY DELETE WHERE last.size > 1",
-      /TTL that can treat rows/,
+      /which can treat rows/,
     ],
     [
       columns,
@@ -544,7 +556,7 @@ describe("AggregatingMergeTree", () => {
   it.effect("compares states by their bytes, and sets by their values", () =>
     Effect.gen(function* () {
       const shape = yield* read(
-        "SELECT day AS d, count() AS n, avgState(amount) AS mean, uniqState(user) AS users FROM events GROUP BY day",
+        "SELECT day AS d, count() AS n, avgState(amount) AS mean, uniqExactState(user) AS users FROM events GROUP BY day",
       );
       const { sql, verify } = render(
         shape,
@@ -556,7 +568,7 @@ describe("AggregatingMergeTree", () => {
       );
       expect(sql).toMatchInlineSnapshot(`
         "INSERT INTO daily (d, n, mean, users)
-        SELECT day, count(), avgState(amount), uniqState(user)
+        SELECT day, count(), avgState(amount), uniqExactState(user)
         FROM events
         WHERE day >= {from:Date} AND day < {to:Date}
         GROUP BY day"
@@ -564,45 +576,42 @@ describe("AggregatingMergeTree", () => {
       expect(verify).toMatchInlineSnapshot(`
         "SELECT NOT EXISTS (
           -- Groups of events that are missing or different in daily
-          SELECT day, count(), hex(avgState(amount)), uniq(user)
+          SELECT day, count(), hex(avgState(amount)), uniqExact(user)
           FROM events
           WHERE day >= {from:Date} AND day < {to:Date}
           GROUP BY day
           EXCEPT ALL
-          SELECT d, sum(n), hex(avgMergeState(mean)), uniqMerge(users)
+          SELECT d, sum(n), hex(avgMergeState(mean)), uniqExactMerge(users)
           FROM daily
           WHERE d >= {from:Date} AND d < {to:Date}
           GROUP BY d
         ) AND NOT EXISTS (
           -- Rows of daily that events does not explain
-          SELECT d, sum(n), hex(avgMergeState(mean)), uniqMerge(users)
+          SELECT d, sum(n), hex(avgMergeState(mean)), uniqExactMerge(users)
           FROM daily
           WHERE d >= {from:Date} AND d < {to:Date}
           GROUP BY d
           EXCEPT ALL
-          SELECT day, count(), hex(avgState(amount)), uniq(user)
+          SELECT day, count(), hex(avgState(amount)), uniqExact(user)
           FROM events
           WHERE day >= {from:Date} AND day < {to:Date}
           GROUP BY day
         ) AND NOT EXISTS (
           -- Groups in which users holds other values than events
-          -- A large uniq state holds a sample. Its length shows how many values that is
           SELECT day
           FROM (
-            SELECT day, uniqState(user) AS users
+            SELECT day, uniqExactState(user) AS users
             FROM events
             WHERE day >= {from:Date} AND day < {to:Date}
             GROUP BY day
             UNION ALL
-            SELECT d, uniqMergeState(users)
+            SELECT d, uniqExactMergeState(users)
             FROM daily
             WHERE d >= {from:Date} AND d < {to:Date}
             GROUP BY d
           )
           GROUP BY day
-          HAVING uniqMerge(users) != max(finalizeAggregation(users))
-            OR groupUniqArray(length(hex(users))) != [length(hex(uniqMergeState(users)))]
-            OR (max(finalizeAggregation(users)) > 0 AND min(length(hex(users))) <= 8)
+          HAVING uniqExactMerge(users) != max(finalizeAggregation(users))
         ) AS ok"
       `);
     }),
@@ -675,6 +684,17 @@ describe("checkStored", () => {
           ? /ALIAS column.*Write the job yourself/
           : /was added to events or redefined.*Write the job yourself/,
       );
+    }),
+  );
+  it.effect("names the expression that it refuses", () =>
+    Effect.gen(function* () {
+      expect(yield* reason(use("local_day"))).toContain(
+        "its expression toDate(ts) always",
+      );
+      expect(yield* reason(use("noisy"))).toContain(
+        "its DEFAULT expression rand() is not",
+      );
+      expect(yield* reason(use("deep"))).toContain("noisy + 1");
     }),
   );
   it.effect("accepts any default that every row stores", () =>

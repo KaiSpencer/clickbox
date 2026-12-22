@@ -75,7 +75,7 @@ The view must read one table and contain only `SELECT`, `FROM` and `GROUP BY`. C
 | Part of the view | Supported |
 | --- | --- |
 | Keys | One or more columns of the source table. One of them must be an unsigned integer of up to 64 bits, a `Date`, or a `DateTime` in UTC or without a time zone. |
-| Aggregates | `count()`, and `sum`, `min` or `max` of one column. For `AggregatingMergeTree`, also the [states](#aggregate-states) of these, of `avg`, `uniq` and `uniqExact`. |
+| Aggregates | `count()`, and `sum`, `min` or `max` of one column. For `AggregatingMergeTree`, also the [states](#aggregate-states) of these, of `avg` and `uniqExact`. |
 | Destination | `MergeTree`, `SummingMergeTree`, `AggregatingMergeTree` or `Memory`, with exactly the columns that the view returns |
 
 This view has two keys and two aggregates.
@@ -103,9 +103,9 @@ Some views are refused because the result could be wrong or could not be checked
 - **Sums and averages of anything but integers and decimals.** This includes `avgState` of a `DateTime`.
 - **Float columns, and types that contain floats, such as `Point`.** The order of the rows changes a float sum, so a correct copy can look wrong. Use a `Decimal`, or write the job yourself with a tolerance that suits your data.
 - **A destination type that differs from the result.** ClickHouse can shorten a large sum to fit a smaller type without an error. The message names the type to use. A count can also use a wider integer, such as `UInt128`.
-- **Columns whose value can change between reads.** ClickHouse computes an `ALIAS` column on every read. It does the same for a `DEFAULT` or `MATERIALIZED` column in rows that are older than the column. Clickbox accepts only expressions that always give the same value: a constant, another column, whole-number arithmetic such as `id % 16`, `cityHash64`, and date functions such as `toYYYYMM`, `toDate` and `toStartOfMonth`. A date function of a `DateTime` column needs a time zone in the column's type, such as `DateTime('UTC')`. The same applies to columns of the destination. A column that was in the original `CREATE TABLE`, such as `ts DateTime DEFAULT now()`, is stored with every row and always works. For a table that you pulled from a server, Clickbox can't see whether a column was added earlier.
+- **Columns whose value can change between reads.** ClickHouse computes an `ALIAS` column on every read. It does the same for a `DEFAULT` or `MATERIALIZED` column in rows that are older than the column. Clickbox accepts a constant, another column, and the [expressions listed below](#expressions-that-create-accepts). The same applies to columns of the destination. A column that was in the original `CREATE TABLE`, such as `ts DateTime DEFAULT now()`, is stored with every row and always works. For a table that you pulled from a server, Clickbox can't see whether a column was added earlier.
 - **A destination `TTL` that changes values.** That is a `TTL` on a column, or one with `GROUP BY`. A `TTL` that deletes whole rows works.
-- **`SummingMergeTree` that would merge the wrong rows.** Every key must be in `ORDER BY`. `ORDER BY` and `PARTITION BY` may otherwise use only whole-number arithmetic such as `id % 16`, `cityHash64`, and date functions such as `toYYYYMM`, `toDate` and `toStartOfMonth`. Keep the server's time zone the same, because these functions depend on it for a `DateTime` without a time zone. If you list columns, as in `SummingMergeTree(revenue)`, the list must include every count and sum. `min` and `max` are refused, because this engine would add them up. A `TTL` on the table may use only a date or time key, with or without an interval, such as `day + INTERVAL 1 YEAR`. The setting `ttl_only_drop_parts` can't be combined with it.
+- **`SummingMergeTree` that would merge the wrong rows.** Every key must be in `ORDER BY`. `ORDER BY` and `PARTITION BY` may otherwise use only the [expressions listed below](#expressions-that-create-accepts). If you list columns, as in `SummingMergeTree(revenue)`, the list must include every count and sum. `min` and `max` are refused, because this engine would add them up. A `TTL` on the table may use only a date or time key, with or without an interval, such as `day + INTERVAL 1 YEAR`. The setting `ttl_only_drop_parts` can't be combined with it.
 
 `SummingMergeTree` deletes a row when all its sums are zero. If the view has no `count()`, the check ignores such groups, because a missing row is then correct. It still fails if an empty group has a value in the destination, or the other way round. If one of the sums is `Nullable`, add `count()` to the view, so that every group stays visible.
 
@@ -120,11 +120,11 @@ CREATE TABLE daily_users (
   day Date,
   orders SimpleAggregateFunction(sum, UInt64),
   average AggregateFunction(avg, Int32),
-  users AggregateFunction(uniq, UInt64)
+  users AggregateFunction(uniqExact, UInt64)
 ) ENGINE = AggregatingMergeTree ORDER BY day;
 
 CREATE MATERIALIZED VIEW daily_users_mv TO daily_users AS
-SELECT day, count() AS orders, avgState(amount) AS average, uniqState(user_id) AS users
+SELECT day, count() AS orders, avgState(amount) AS average, uniqExactState(user_id) AS users
 FROM sales GROUP BY day;
 ```
 
@@ -132,9 +132,26 @@ How `verify.sql` compares a state depends on the function.
 
 - **`count`, `sum`, `min`, `max` and `avg`** are compared by their stored bytes. This finds rows that were added twice, which an average alone would hide.
 - **`uniqExact`** is compared by its values. The check fails if any value is missing or extra.
-- **`uniq`** is approximate. Above 65,536 different values in a group it keeps only a sample of them, and two different values can rarely look the same to it. The check proves that both sides hold the same state, so they return the same estimate now and after later inserts. It can't see a missing value that `uniq` itself ignores. Use `uniqExact` if you need every value checked.
 
-The check compares what the table returns after merging. It accepts a duplicated row that changes nothing, because your results are still correct. This is always so for `min`, `max`, `uniq` and `uniqExact`. It also applies to a sum of zero and to an average of only `NULL` values. Add `count()` to the view if you want every duplicate to be found. Without a count, `verify.sql` has a comment that says so.
+`create` refuses `uniqState`. A large `uniq` state keeps only a sample of its values, so Clickbox can't prove that a copy is right. [Write the job yourself](#write-a-job-yourself) if your table stores `uniq` states. A new table can use `uniqExact`, which needs more memory and storage. Don't change the type of an existing column, because ClickHouse can't read one state as the other.
+
+The check compares what the table returns after merging. It accepts a duplicated row that changes nothing, because your results are still correct. This is always so for `min`, `max` and `uniqExact`. It also applies to a sum of zero and to an average of only `NULL` values. Add `count()` to the view if you want every duplicate to be found. Without a count, `verify.sql` has a comment that says so.
+
+### Expressions that `create` accepts
+
+These always give the same value. Clickbox refuses every other expression and names it in the message.
+
+| Expression | Of |
+| --- | --- |
+| `+`, `-`, `*`, `intDiv`, `%` | Integers |
+| `cityHash64`, `sipHash64` | Integers, `String`, `FixedString`, `UUID`, `Date`, `DateTime` |
+| `toYYYYMM`, `toYYYYMMDD`, `toYear`, `toQuarter`, `toMonth` | `Date`, `DateTime` |
+| `toDate`, `toMonday`, `toStartOfWeek`, `toStartOfMonth`, `toStartOfQuarter`, `toStartOfYear` | `Date`, `DateTime` |
+| `toStartOfDay`, `toStartOfHour` | `DateTime` |
+
+This list applies to the keys of a `SummingMergeTree` or `AggregatingMergeTree`, and to columns that ClickHouse computes. A `MergeTree` or `Memory` destination can use any key.
+
+A date function of a `DateTime` depends on a time zone. In a computed column, the type must name it, as in `DateTime('UTC')`. In a key, ClickHouse uses the time zone of the server if the type has none, so don't change that time zone later.
 
 ## Choose a batch strategy
 

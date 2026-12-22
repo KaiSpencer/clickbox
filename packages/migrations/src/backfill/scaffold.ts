@@ -78,7 +78,7 @@ const storage = Schema.is(
 // Reads of each column. The same rows must always give the same value, or a
 // correct job fails its check.
 const aggregates = ["count", "sum", "min", "max"] as const;
-const states = [...aggregates, "avg", "uniq", "uniqExact"] as const;
+const states = [...aggregates, "avg", "uniqExact"] as const;
 const supported = [...aggregates, ...states.map((fn) => fn + "State")];
 type Aggregate = (typeof states)[number];
 type Key = { name: string; column: string };
@@ -153,12 +153,13 @@ const plainDeep = (type: string): string => {
     },
   );
 };
-// The declared type of a state, without what does not change its content: a
-// version in front, LowCardinality, and an argument of count.
+// The declared type of a state, without what does not change its content:
+// LowCardinality, and an argument of count.
 const stateType = (type: string) =>
-  plainDeep(type)
-    .replace(/^(AggregateFunction\()\d+, /, "$1")
-    .replace(/^(AggregateFunction\(count), (?!.*Nullable).*\)$/s, "$1)");
+  plainDeep(type).replace(
+    /^(AggregateFunction\(count), (?!.*Nullable).*\)$/s,
+    "$1)",
+  );
 const inexact = (type: string) =>
   // An enum can have a label called Float, and a tuple a field called it's.
   !(
@@ -200,7 +201,7 @@ export function sumType(type: string): string | undefined {
 // How two results of a function combine into one.
 const mergeOf = (fn: Aggregate) => (fn === "count" ? "sum" : fn);
 // Equal sets of values can have different bytes, depending on their order.
-const isSet = ({ fn }: Value) => fn === "uniq" || fn === "uniqExact";
+const isSet = ({ fn }: Value) => fn === "uniqExact";
 
 // Read the query of a view that selects plain keys and supported aggregates
 // from one table.
@@ -241,10 +242,14 @@ export const readView = Effect.fn("Backfill.readView")(function* (
     const state = item.name.endsWith("State");
     const base = state ? item.name.slice(0, -"State".length) : item.name;
     // ClickHouse reads SUM as sum and SUMState as sumState, but it has only one
-    // spelling of State, uniq and uniqExact.
+    // spelling of State and uniqExact.
     const fn = (state ? states : aggregates).find(
-      (a) => a === (a.startsWith("uniq") ? base : base.toLowerCase()),
+      (a) => a === (a === "uniqExact" ? base : base.toLowerCase()),
     );
+    if (item.name === "uniqState")
+      return yield* refuse(
+        `${alias ?? "A column"} uses uniqState. A large uniq state keeps only a sample of its values, so Clickbox cannot prove that a copy is right. Write the job yourself. A new table can use uniqExact instead, but an existing column cannot change to it.`,
+      );
     if (!fn)
       return yield* refuse(
         `${alias ?? "A column"} uses ${item.name}. Supported are ${supported.join(", ")}.`,
@@ -372,6 +377,36 @@ const isLiteral = Schema.is(
   }),
 );
 
+// An expression as SQL, for a message.
+const operators: Record<string, string> = {
+  plus: "+",
+  minus: "-",
+  multiply: "*",
+  divide: "/",
+  modulo: "%",
+  equals: "=",
+  notEquals: "!=",
+  less: "<",
+  greater: ">",
+  lessOrEquals: "<=",
+  greaterOrEquals: ">=",
+};
+const show = (node: unknown, nested = false): string => {
+  if (isIdentifier(node)) return node.name;
+  if (isLiteral(node)) {
+    const { field_type: kind, value } = node.value;
+    if (kind === "String") return `'${String(value)}'`;
+    return typeof value === "object" ? (kind ?? "…") : String(value);
+  }
+  if (!isCall(node)) return "…";
+  const args = node.arguments.children ?? [];
+  const operator = operators[node.name];
+  if (!operator || args.length !== 2)
+    return `${node.name}(${args.map((a) => show(a)).join(", ")})`;
+  const text = args.map((a) => show(a, true)).join(` ${operator} `);
+  return nested ? `(${text})` : text;
+};
+
 // The few expressions that Clickbox accepts in keys and computed columns. Their
 // result does not depend on settings, the time zone of the session or the
 // version of the server. Everything else is refused, because many functions do,
@@ -425,8 +460,9 @@ const partsOf = (key: unknown): unknown[] => {
     ? (node.arguments.children ?? []).map(undirected)
     : [node];
 };
-const steadyKey = (key: unknown, typeOf: TypeOf) =>
-  partsOf(key).every((n) => steadyType(n, typeOf, true) !== undefined);
+// The first part that is not such an expression.
+const unsteadyPart = (key: unknown, typeOf: TypeOf) =>
+  partsOf(key).find((n) => steadyType(n, typeOf, true) === undefined);
 // A date or time of a key, with or without an interval.
 const steadyExpiry = (node: unknown, typeOf: TypeOf): boolean => {
   if (isCall(node) && node.name === "plus") {
@@ -580,8 +616,8 @@ export const checkStored = Effect.fn("Backfill.checkStored")(function* (
     if (!fixed(column))
       return yield* refuse(
         columns.get(column)!.default_specifier === "ALIAS"
-          ? `${column} is an ALIAS column of ${source.name}. ClickHouse computes it on every read, and Clickbox cannot tell that its expression always gives the same value. Write the job yourself.`
-          : `${column} was added to ${source.name} or redefined after the table was created. ClickHouse computes it on every read of older rows, and its ${columns.get(column)!.default_specifier} expression is not one that Clickbox knows to give the same value each time. Write the job yourself.`,
+          ? `${column} is an ALIAS column of ${source.name}. ClickHouse computes it on every read, and Clickbox cannot tell that its expression ${show(columns.get(column)!.default_expression)} always gives the same value. Write the job yourself.`
+          : `${column} was added to ${source.name} or redefined after the table was created. ClickHouse computes it on every read of older rows, and its ${columns.get(column)!.default_specifier} expression ${show(columns.get(column)!.default_expression)} is not one that Clickbox knows to give the same value each time. Write the job yourself.`,
       );
 });
 
@@ -718,12 +754,11 @@ export const checkDestination = Effect.fn("Backfill.checkDestination")(
     const expiry = (ttl_table?.children ?? [])
       .map((t) => t.ttl_expr)
       .filter((e) => e !== undefined);
-    if (
-      ttl_table?.children.some((t) => t.where_expr !== undefined) ||
-      !expiry.every((e) => steadyExpiry(e, key))
-    )
+    const where = ttl_table?.children.find((t) => t.where_expr !== undefined);
+    const expires = expiry.find((e) => !steadyExpiry(e, key));
+    if (where || expires !== undefined)
       return yield* refuse(
-        `${destination.name} has a TTL that can treat rows of one group differently, so merging can change the totals. Use a key that is a date, with or without an interval, such as day + INTERVAL 1 YEAR. Otherwise write the job yourself.`,
+        `${destination.name} has the TTL ${where ? "DELETE WHERE " + show(where.where_expr) : show(expires)}, which can treat rows of one group differently, so merging can change the totals. Use a key that is a date, with or without an interval, such as day + INTERVAL 1 YEAR. Otherwise write the job yourself.`,
       );
     const fixed = reads([sorting, partition_by]);
     // With this setting, a row expires only together with the rest of its part.
@@ -751,13 +786,13 @@ export const checkDestination = Effect.fn("Backfill.checkDestination")(
           `${destination.name} uses SummingMergeTree, which does not add up ${name}. Add it to the columns in SummingMergeTree(…).`,
         );
     }
-    if (
-      ![sorting, partition_by].every(
-        (e) => e === undefined || steadyKey(e, key),
-      )
-    )
+    const apart = [sorting, partition_by]
+      .filter((e) => e !== undefined)
+      .map((e) => unsteadyPart(e, key))
+      .find((e) => e !== undefined);
+    if (apart !== undefined)
       return yield* refuse(
-        `${destination.name} has an ORDER BY or PARTITION BY that may keep rows of one group apart. Use only the keys, toYYYYMM and similar functions of a date, and whole-number arithmetic such as id % 16. Otherwise write the job yourself.`,
+        `${destination.name} has ${show(apart)} in ORDER BY or PARTITION BY, which may keep rows of one group apart. Use only the keys, toYYYYMM and similar functions of a date, and whole-number arithmetic such as id % 16. Otherwise write the job yourself.`,
       );
     // ClickHouse deletes a row of zeros on its own, unless a sum is Nullable.
     // Then it may keep the row, and nothing tells the two outcomes apart.
@@ -849,25 +884,12 @@ export function render(
       ...right,
     ]);
   // Merge both sets. If the merged set is as large as each of them, all three
-  // are equal: it holds the values of both. A large uniq state holds only every
-  // 2nd, 4th, ... value and multiplies its size, so different sizes can give one
-  // result. The length of a state shows how many values it holds. The same
-  // length and result mean the same sample rate, so merging dropped nothing. An
-  // empty sample proves nothing. It has at most 4 bytes, which is a length of 8.
-  // The bytes themselves can have another order. In a table from before 26.12,
-  // they also have another flag, even after a correct copy.
+  // are equal: it holds the values of both.
   const sets = values.filter(isSet);
-  const approximate = sets.some((v) => v.fn === "uniq");
-  const size = (state: string) => `length(hex(${state}))`;
   const same = [
     ") AND NOT EXISTS (",
     block("  ", [
       `-- Groups in which ${list(sets.map((v) => quote(v.name)))} holds other values than ${source}`,
-      ...(approximate
-        ? [
-            "-- A large uniq state holds a sample. Its length shows how many values that is",
-          ]
-        : []),
       "SELECT " + groups,
       "FROM (",
       block("  ", [
@@ -879,15 +901,10 @@ export function render(
       "GROUP BY " + groups,
       "HAVING " +
         sets
-          .flatMap((v) => [
-            `${call(v.fn + "Merge", v.name)} != max(finalizeAggregation(${quote(v.name)}))`,
-            ...(v.fn === "uniq"
-              ? [
-                  `groupUniqArray(${size(quote(v.name))}) != [${size(call("uniqMergeState", v.name))}]`,
-                  `(max(finalizeAggregation(${quote(v.name)})) > 0 AND min(${size(quote(v.name))}) <= 8)`,
-                ]
-              : []),
-          ])
+          .map(
+            (v) =>
+              `${call(v.fn + "Merge", v.name)} != max(finalizeAggregation(${quote(v.name)}))`,
+          )
           .join("\n  OR "),
     ]),
   ];
