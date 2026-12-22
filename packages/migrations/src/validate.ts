@@ -3,7 +3,15 @@ import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { InvalidMigration } from "./changes.ts";
 import type { MigrationSteps } from "./source.ts";
-import { describe, editorTokens, integer, literal, widening } from "./model.ts";
+import {
+  defaultExpressions,
+  describe,
+  editorTokens,
+  integer,
+  literal,
+  widening,
+} from "./model.ts";
+import { defaultMisfit, readLiteral } from "./literals.ts";
 import {
   breaksView,
   columnUses,
@@ -18,7 +26,6 @@ import {
 import {
   alterClauses,
   createClauses,
-  wrappedDefault,
   syntaxError,
   viewClauses,
 } from "./rejection.ts";
@@ -293,12 +300,15 @@ const validate = Effect.fn("Migration.validate")(function* (
         const refused = refusedTable(ast);
         if (refused || !tableShape(ast) || ast.table !== step.target)
           return refused;
-        const defaults = describe(yield* editorTokens(step.sql)).defaults;
-        // The number as written, without parentheses around it.
-        const exact = (name: string) =>
-          (defaults.get(name) ?? "")
-            .replace(/^[( ]+([^()]*)[) ]+$/, "$1")
-            .replace(/^- /, "-");
+        const tokens = yield* editorTokens(step.sql);
+        const { defaults } = describe(tokens);
+        const written = defaultExpressions(tokens);
+        // Match expressions to columns by their order, because a name can be
+        // written in several ways. An unquoted clause name breaks the count.
+        const matched =
+          written.length ===
+          ast.columns_list.columns.children.filter((c) => c.default_specifier)
+            .length;
         const columns = new Map<string, ColumnState>();
         for (const col of ast.columns_list.columns.children) {
           const type = col.null_modifier
@@ -308,23 +318,31 @@ const validate = Effect.fn("Migration.validate")(function* (
           columns.set(col.name, state);
           if (col.default_specifier && col.default_specifier !== "DEFAULT")
             state.kind = col.default_specifier;
-          else if (col.default_specifier) {
-            const value = exact(col.name);
+          const expression = col.default_specifier
+            ? written.shift()
+            : undefined;
+          const number = expression && readLiteral(expression);
+          if (col.default_specifier === "DEFAULT")
             state.value =
-              integer.test(type) && /^-?\d+$/.test(value)
-                ? BigInt(value).toString()
-                : value;
-          }
-          const wrapped = wrappedDefault(col, exact(col.name));
-          if (wrapped)
-            return (
-              (col.default_specifier ?? "") +
-              " for " +
-              col.name +
-              " is out of range for " +
-              wrapped +
-              "."
-            );
+              integer.test(type) && number?.kind === "number"
+                ? String(number.value)
+                : (defaults.get(col.name) ?? "");
+          const misfit = defaultMisfit(col, matched ? expression : undefined);
+          if (misfit)
+            return misfit.certain
+              ? col.default_specifier +
+                  " for " +
+                  col.name +
+                  " is out of range for " +
+                  misfit.type +
+                  "."
+              : "Cannot check that the " +
+                  col.default_specifier +
+                  " for " +
+                  col.name +
+                  " fits " +
+                  misfit.type +
+                  ". Write it as a plain literal, and quote names spelled like a column clause with backticks.";
         }
         if (tables.has(step.target))
           return (
