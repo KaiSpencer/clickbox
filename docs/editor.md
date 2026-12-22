@@ -133,7 +133,7 @@ There are no notes for
 - columns selected by a CTE or subquery that contains a join, or renamed as in `WITH t(id) AS`
 - queries that join a CTE or subquery
 - columns without a table name or alias in front, in a query with a join
-- queries that use a parameter inside `OR`, `NOT` or a condition such as `if`, or anywhere except in a comparison or search with a column, or in `LIMIT` and `OFFSET`. The one exception is `name = coalesce({name:Nullable(String)}, name)`, or the same with `ifNull`.
+- queries that use a parameter inside `OR`, `NOT` or a condition such as `if`, or anywhere except in a comparison or search with a column, or in `LIMIT` and `OFFSET`. A conversion such as `toDate({day:String})` is fine, but not a function that can lose the value, such as `domain({url:String})`. The one exception is `name = coalesce({name:Nullable(String)}, name)`, or the same with `ifNull`.
 - tables with a projection, or with a comparison or search such as `position(name, 'x')` in a key or skip index
 - tables whose `CHECK` constraint rejects the placeholder row
 - filters that use only a later column of the key. Whether those are slow depends on your data.

@@ -173,12 +173,17 @@ function scopeAt(
       const fields = qualifier ? sources.get(qualifier) : visible;
       // Without a join, every column comes from the same table. In one, an
       // alias can hide a bare name. A CTE can have a column named `b.id`, and
-      // `b` can be a tuple, so a qualified name is not always sure either.
+      // `b` can be a tuple or Nested column, so a qualified name is not always sure either.
       const sure =
         !joined ||
         (qualifier !== undefined &&
           !derived &&
-          ![...sources.values()].some((source) => source.has(qualifier)));
+          ![...sources.values()].some((source) =>
+            // Nested columns are listed as `b.id`.
+            Array.from(source.keys()).some(
+              (key) => key.split(".")[0] === qualifier,
+            ),
+          ));
       if (fields)
         scope = { kind: "column", fields: sure ? fields : doubted(fields) };
     }

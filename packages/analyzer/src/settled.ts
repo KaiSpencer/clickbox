@@ -44,6 +44,18 @@ const branches = /^(?:or|xor|not|if|multiIf|caseWithExpression)$/i;
 const membership = /^(?:global)?(?:not)?(?:null)?in(?:ignoreset)?$/i;
 const limits = new Set(["limit_length", "limit_offset", "limit_by_length"]);
 
+// These keep a value distinct. Others, such as `domain({url})`, can turn every
+// sample into an empty value, which no index uses.
+const conversions =
+  /^(?:_?CAST|array|concat|fromUnixTimestamp(?:64\w+)?|lower|minus|multiply|now(?:64)?|plus|to(?:Date(?:32|Time|Time64)?|(?:U?Int|Float|Decimal)\d+|Interval\w+|LowCardinality|Nullable|StartOf\w+|String|TimeZone|UUID)|today|tuple|upper|yesterday)$/i;
+const plainValue = (value: unknown): boolean =>
+  isNode(value) &&
+  (value.type === "QueryParameter" ||
+    value.type === "Literal" ||
+    (value.type === "Function" &&
+      conversions.test(String(value.name)) &&
+      (value.arguments?.children ?? []).every(plainValue)));
+
 const condition = (value: unknown) =>
   isNode(value) &&
   value.type === "Function" &&
@@ -213,7 +225,7 @@ export function settled(tree: unknown): boolean {
     uses.column = column;
   }
   const accepts = ({ name }: Node, child: unknown) =>
-    comparisons.has(String(name)) ||
+    (comparisons.has(String(name)) && plainValue(child)) ||
     (patterns.has(String(name)) && plainPattern(child));
 
   // An alias may be used before it is defined, or build on another.

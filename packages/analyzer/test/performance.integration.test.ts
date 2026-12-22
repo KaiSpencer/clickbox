@@ -256,6 +256,20 @@ it.live("reports filters that no index can help", () =>
         [["prefixed", "name"]],
       ],
       ["SELECT count() FILTER (WHERE name = 'x') AS n FROM prefixed", []],
+      [
+        "SELECT o.other FROM orders o JOIN names person ON o.other = person.name WHERE person.id[1] = 7",
+        [],
+      ],
+      // Neither sample yields any text, which is all that the index can use.
+      [
+        "SELECT id FROM searched WHERE title = JSONExtractString({filters:String}, 'title')",
+        [],
+      ],
+      ["SELECT id FROM searched WHERE title = domain({url:String})", []],
+      [
+        "SELECT name FROM logs WHERE amount > toFloat64({a:UInt32}) + 1",
+        [["logs", "amount"]],
+      ],
       // In a join, only a qualified name is sure to be the table's column.
       [
         "SELECT a.id FROM prefixed a JOIN totals b ON a.id = b.id WHERE amount = 7",
