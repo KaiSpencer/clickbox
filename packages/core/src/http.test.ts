@@ -1,5 +1,6 @@
-import { createServer } from "node:http";
+import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
+import { it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import { expect, test } from "vitest";
 import { connect, patient } from "./http.ts";
@@ -46,28 +47,32 @@ test("keeps driver defaults unless a statement may run for a long time", () => {
   });
 });
 
-test("keeps ClickHouse error names that contain digits", async () => {
-  const server = createServer((_, response) => {
-    response.statusCode = 400;
-    response.end(
-      "Code: 675. DB::Exception: Cannot parse IPv4. (CANNOT_PARSE_IPV4) (version 26.8.1.1 (official build))",
+it.live("keeps ClickHouse error names that contain digits", () =>
+  Effect.gen(function* () {
+    const server = yield* Effect.acquireRelease(
+      Effect.callback<Server>((resume) => {
+        const server = createServer((_, response) => {
+          response.statusCode = 400;
+          response.end(
+            "Code: 675. DB::Exception: Cannot parse IPv4. (CANNOT_PARSE_IPV4) (version 26.8.1.1 (official build))",
+          );
+        });
+        server.listen(0, "127.0.0.1", () => resume(Effect.succeed(server)));
+      }),
+      (server) =>
+        Effect.callback<void>((resume) => {
+          server.close(() => resume(Effect.void));
+        }),
     );
-  });
-  await new Promise<void>((resolve) =>
-    server.listen(0, "127.0.0.1", () => resolve()),
-  );
-  const { port } = server.address() as AddressInfo;
-  const client = connect("http://127.0.0.1:" + port, true);
-  try {
-    const error = await Effect.runPromise(
-      Database.use((db) => db.rows("SELECT 1")).pipe(
-        Effect.flip,
-        Effect.provide(Database.borrow(client)),
-      ),
+    const { port } = server.address() as AddressInfo;
+    const client = yield* Effect.acquireRelease(
+      Effect.sync(() => connect("http://127.0.0.1:" + port, true)),
+      (client) => Effect.promise(() => client.close()),
+    );
+    const error = yield* Database.use((db) => db.rows("SELECT 1")).pipe(
+      Effect.flip,
+      Effect.provide(Database.borrow(client)),
     );
     expect(error.reason).toBe("CANNOT_PARSE_IPV4");
-  } finally {
-    await client.close();
-    await new Promise((resolve) => server.close(resolve));
-  }
-});
+  }),
+);
