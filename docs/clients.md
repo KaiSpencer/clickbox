@@ -100,9 +100,10 @@ The adapter ships in the same package. Provide the borrowed client as a layer.
 | `db.stream(query, params)` | An Effect `Stream` of rows | `query.stream()` |
 | `db.execute(command, params)` | An Effect that runs a [single-row insert](inserts.md#insert-one-row) | `command.execute()` |
 | `db.insert(insert, rows, options?)` | An Effect that sends a [bulk insert](inserts.md#bulk-inserts) | `insert.insert()` |
+| `db.writer(insert, options)` | A scoped Effect of a [batching writer](inserts.md#the-effect-writer) | `insert.writer()` |
 | `db.describe(query)` | An Effect of `{ Row, Params }` Effect Schema structs | `describe(client, query)`, which returns column names and types |
 
-Interrupting a fiber aborts the underlying request. `db.describe` asks the target database for the result columns, so call it once where you need runtime schemas and keep it off the hot path.
+Interrupting a fiber aborts the underlying request, except in a [batching writer](inserts.md#the-effect-writer), whose batches are shared. `db.describe` asks the target database for the result columns, so call it once where you need runtime schemas and keep it off the hot path.
 
 ## Errors
 

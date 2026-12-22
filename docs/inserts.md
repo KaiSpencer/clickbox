@@ -124,7 +124,7 @@ It protects you when you send a batch again by hand, but it also drops batches t
 
 A writer collects rows from many calls and sends them as one insert. Use it in a long-running process, such as an API server, that handles many small events.
 
-```ts
+```ts Promise
 import insertEvents from "./commands/insert-events.sql";
 
 const writer = insertEvents.writer(client, {
@@ -138,7 +138,27 @@ await writer.write({ id: 9n, workspace_id: 42n, name: "clicked" });
 await writer.close();
 ```
 
-The writer has no Effect version yet. Create one writer per table and share it. Each method takes an optional `AbortSignal` as its last argument.
+```ts Effect
+import { ClickHouse } from "clickbox/effect";
+import { Effect } from "effect";
+import insertEvents from "./commands/insert-events.sql";
+
+const program = Effect.gen(function* () {
+  const db = yield* ClickHouse;
+  const writer = yield* db.writer(insertEvents, {
+    onBatchFailed: ({ outcome, rows, cause }) =>
+      Effect.logError(outcome, rows.length, cause),
+  });
+  yield* writer.add({ id: 8n, workspace_id: 42n, name: "opened" });
+  yield* writer.write({ id: 9n, workspace_id: 42n, name: "clicked" });
+});
+
+await Effect.runPromise(
+  program.pipe(Effect.scoped, Effect.provide(ClickHouse.layer(client))),
+);
+```
+
+Create one writer per table and share it. Each method of the Promise writer takes an optional `AbortSignal` as its last argument. The Effect writer [differs in a few ways](#the-effect-writer).
 
 | Method | Resolves when |
 | --- | --- |
@@ -211,6 +231,35 @@ process.once("SIGTERM", async () => {
 If the signal passed to `close` aborts, batches that were never sent fail as `not-sent` and running requests are cancelled as `uncertain`. `close` then stops waiting for `onBatchFailed`, so take the failed rows from its `FlushFailed` error if you want to save them. An `add` or `write` call that is still waiting to join a batch rejects with the reason for the abort instead, and its rows are not in that error.
 
 If you abort `add` or `write` while it waits for space, its rows are dropped. Once `write` has rows in a batch, aborting it only stops the wait, and the batch is still sent. Aborting `flush` also only stops the wait.
+
+### The Effect writer
+
+`db.writer` has the same options and limits. These parts differ:
+
+- **The scope closes it.** When the scope ends, even after a failure or an interruption, the writer sends its remaining rows and waits for `onBatchFailed` to finish. Failures at that point go only to `onBatchFailed`. To share a writer, create it in a layer.
+- **`onBatchFailed` returns an Effect.** It can use services, and each call has its own scope for resources such as files. It cannot fail, so handle its errors there. It can still run while the scope closes, so provide its services outside that scope, with `Effect.scoped` before `Effect.provide` as in the example above. If it dies, Node prints a warning and the writer keeps working.
+- **`flush` and `close` are Effects, not functions.** Use `yield* writer.flush`.
+- **Interruption replaces `AbortSignal`.** Interrupting `add`, `write` or `flush` does what aborting it does. Interrupting `close` gives up on unsent rows.
+- **Errors are typed.** Use `Effect.catchTag` with `BatchFailed`, `FlushFailed` or `WriterClosed`. Calls that are still waiting to join a batch when `close` gives up fail with `WriterClosed`.
+
+The scope waits for as long as ClickHouse takes. To limit that, close the writer yourself first. The limit does not cover `onBatchFailed`, which the scope always waits for, so give a slow handler its own `Effect.timeout`.
+
+```ts
+import { ClickHouse } from "clickbox/effect";
+import { Effect } from "effect";
+import insertEvents from "./commands/insert-events.sql";
+
+const program = Effect.gen(function* () {
+  const db = yield* ClickHouse;
+  const writer = yield* db.writer(insertEvents, {
+    onBatchFailed: (failure) => Effect.logError(failure),
+  });
+  yield* Effect.addFinalizer(() =>
+    writer.close.pipe(Effect.timeout("10 seconds"), Effect.ignore),
+  );
+  yield* writer.add({ id: 8n, workspace_id: 42n, name: "opened" });
+});
+```
 
 ### Serverless functions
 
