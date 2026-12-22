@@ -88,8 +88,12 @@ serverTests("Setting changes", (it) => {
         yield* project.exec(["migrate", "apply"]);
         for (const id of inserts)
           yield* project.command(`INSERT INTO t VALUES (${id})`);
-        if (!inserts.length)
+        // ClickHouse sometimes trims these rows during the INSERT itself.
+        for (let tries = 0; !inserts.length && tries < 20; tries++) {
           yield* project.command("INSERT INTO t VALUES (1), (2), (3)");
+          if ((yield* project.rows("SELECT id FROM t")).length === 3) break;
+          yield* project.command("TRUNCATE TABLE t");
+        }
         yield* project.addMigration(
           "change",
           "ALTER TABLE t MODIFY SETTING " + change,

@@ -1,5 +1,22 @@
 # clickbox-cli
 
+## 0.7.0
+
+### Minor Changes
+
+- a44f774: Generate and accept `ADD COLUMN` with the full declaration: `DEFAULT`, `MATERIALIZED`, `ALIAS` and `EPHEMERAL` expressions, comments, codecs, statistics, settings and a TTL. Generated columns are added in an order that lets one use another. Adding a column with a TTL to a table from an earlier migration needs approval, because ClickHouse replaces expired values. `migrate plan` warns when ClickHouse before 26.8 would ignore the statistics or settings of an added column.
+- bc14b21: Change the codec and comment of an existing column, and the comment of an existing table, in hand-written migrations and with `migrate generate`, `schema accept` and `schema restore`. `migrate check` names a codec or setting that ClickHouse refuses. `migrate generate` can also widen a column whose default is an expression.
+- d1ec7c0: Add, replace and drop indexes on existing tables, in hand-written migrations and with `migrate generate`. `migrate plan` warns that a new index covers only new and merged rows, and that queries may be slower without a dropped one. A skipped `ADD COLUMN IF NOT EXISTS` for a field of a `Nested` column, or with a quoted function name, no longer shows false drift on columns with aggregate states.
+- 873cc44: Change and reset the settings of an existing table, in hand-written migrations and with `migrate generate`. `schema accept` can record changed settings, and `schema restore` can undo them. Changing a setting of a `Memory` table can delete rows, so that needs `--allow-destructive` to generate and approval to apply. `migrate generate` can also rename a column if a TTL uses a field of it.
+- 826b107: Set, change and remove the TTL of an existing table or column, in hand-written migrations and with `migrate generate`. Setting a TTL deletes what has already expired, so it needs `--allow-destructive` to generate and approval to apply, unless the same migration created the table.
+- 69de0a8: Change the query of a materialized view in place with `ALTER TABLE … MODIFY QUERY`, in hand-written migrations and with `migrate generate --preserve-history`, `schema accept` and `schema restore`. The view is no longer dropped, so no insert is missed. Clickbox refuses a new query that returns a column its `TO` table does not have, which ClickHouse accepts and then ignores.
+- 1f7fb71: Accept the table clauses that real MergeTree tables use in `CREATE TABLE`: codecs, comments, TTLs, indexes, projections, constraints, settings, key expressions, computed columns and defaults with expressions, on Summing, Aggregating, Collapsing and VersionedCollapsing tables too. Settings and TTLs that place data on a disk or storage policy are refused by name. `migrate generate` names the clauses it cannot change yet, `migrate plan` warns about settings the server does not know, and redundant parentheses in keys no longer appear as drift on ClickHouse 26.3. Widening a column that another column's expression, a TTL, a constraint, a projection or an index expression uses is now refused, because the expression could then change its result or make inserts fail.
+- ad91f2e: Accept the queries that real incremental materialized views use: expressions, functions, `WITH`, subqueries, joins, `ARRAY JOIN` and window functions, and `CREATE MATERIALIZED VIEW IF NOT EXISTS`. Offline checks follow every table and column a view uses, and refuse a rename or drop that would break it. They also refuse a view whose results ClickHouse cannot write to its `TO` table.
+
+### Patch Changes
+
+- f03f5ac: `migrate plan` and `migrate apply` no longer fail when another session is creating or dropping a view at that moment. If the account cannot read the definition of a view or proxy table, Clickbox now names it and asks for the `SHOW` privilege. Before, it could overlook an ordinary view.
+
 ## 0.6.0
 
 ### Minor Changes

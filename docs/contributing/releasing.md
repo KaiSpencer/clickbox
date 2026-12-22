@@ -46,7 +46,7 @@ CI skips all jobs for the repository’s `changeset-release/main` branch. The st
 
 ## Staging and approval
 
-Merging a version-only bump into main starts **Stage npm release**. A read-only job rebuilds the packages from the merged commit, checks matching versions, smoke tests them and uploads the inventory and tarballs. Once verification passes, the staging job automatically downloads the artifacts, checks their integrity and stages them on npm. Stable versions use `latest` and release candidates use `next`. Matching already-published packages are skipped. An integrity mismatch stops the run.
+Merging a version-only bump into main starts **Stage npm release**. A read-only job rebuilds the packages from the merged commit, checks matching versions, smoke tests them, [upgrades a project](testing.md#saved-state) from the latest npm release to them and uploads the inventory and tarballs. Once verification passes, the staging job automatically downloads the artifacts, checks their integrity and stages them on npm. Stable versions use `latest` and release candidates use `next`. Matching already-published packages are skipped. An integrity mismatch stops the run.
 
 The repository defaults to read-only workflow permissions. GitHub’s setting allowing Actions to create and approve PRs must be enabled for the built-in token. Only the version job requests contents and PR write access. It creates or updates a PR and never approves or merges it. Only the staging job requests OIDC. Both npm packages trust `KaiSpencer/clickbox`, workflow `release.yml`, environment `npm-stage`, for staging only. Keep the environment restricted to `main` without required reviewers. No npm token is needed.
 
@@ -55,8 +55,6 @@ For manual recovery dispatch **Stage npm release** from main with the exact vers
 For an interrupted batch, use `npm stage list`, `npm stage view` and `npm stage download` with a maintainer session. Compare downloaded hashes with the original inventory. Select each missing package individually on the same reviewed commit. Stop if the rebuilt inventory differs. A staged version is already occupied. Never reject a stage automatically.
 
 Only after separate approval, a maintainer runs `npm stage approve <stage-id>` with 2FA for each artifact. This publishes immediately. Approve clickbox first, then clickbox-cli. Confirm each registry version, integrity and dist-tag, then repeat the [getting started](../getting-started.md) flow in an empty directory using the published tag. For candidates specify the exact candidate version. Record the previous working tags and use a coordinated corrective version for defects.
-
-After publication, add the new stable version to [e2e/releases.json](../../e2e/releases.json) in a PR. The release upgrade test then checks that later builds continue its state.
 
 ### Interactive approval
 
