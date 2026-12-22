@@ -59,6 +59,12 @@ export function checkoutSql(
       : undefined;
   };
 
+  // A directory that still has migrations belongs to another project.
+  const remains = (history: string) =>
+    globSync("*/*.sql", { cwd: join(repo, history) }).some((file) =>
+      isMigration(dirname(file)),
+    );
+
   // The branch can move its migrations, and the old configuration is code that
   // must not run. Recognize them by project ID, then by path, then by content.
   function locate() {
@@ -72,7 +78,9 @@ export function checkoutSql(
         .filter((name) => name.endsWith("/.clickbox.json"))
         .map((name) => dirname(name))
         .filter((history) => idOf(history) === id);
-      if (same.length) return same.includes(current) ? current : same[0]!;
+      if (same.includes(current)) return current;
+      const from = same.find((history) => !remains(history));
+      if (from !== undefined) return from;
     }
     // The new place can already hold other files.
     if (
@@ -99,11 +107,7 @@ export function checkoutSql(
       if (!name.endsWith(".sql") || !isMigration(directory)) return false;
       if (!directories.has(directory) && !contents.has(blobs.get(name)!))
         return false;
-      // A directory that is still there belongs to another project.
-      const history = dirname(dirname(name));
-      return !globSync("*/*.sql", { cwd: join(repo, history) }).some((file) =>
-        isMigration(dirname(file)),
-      );
+      return !remains(dirname(dirname(name)));
     });
     return moved ? dirname(dirname(moved)) : current;
   }

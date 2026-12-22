@@ -281,20 +281,22 @@ it.live("rejects edited, invalid and missing migrations", () =>
   }).pipe(Effect.provide(NodeServices.layer)),
 );
 
-it.live("lets a branch repair a base commit with an invalid schema", () =>
-  Effect.gen(function* () {
-    const { commit, report } = yield* repository({
-      [first]: "ALTER TABLE absent DROP COLUMN note;",
-      "queries/read.sql": "SELECT id FROM events",
-    });
-    yield* commit({ [first]: events });
-    const result = yield* report(1);
-    // It cannot know whether a database ran the invalid migration.
-    expect(result.problems.map((p) => p.kind)).toEqual(["history"]);
-    expect(result.unchecked).toMatchObject([
-      { part: "Comparison with the base commit", failed: false },
-    ]);
-  }).pipe(Effect.provide(NodeServices.layer)),
+it.live(
+  "treats readable migrations as deployed although they do not replay",
+  () =>
+    Effect.gen(function* () {
+      const { commit, report } = yield* repository({
+        [first]: "ALTER TABLE absent DROP COLUMN note;",
+        "queries/read.sql": "SELECT id FROM events",
+      });
+      yield* commit({ [first]: events });
+      const result = yield* report(1);
+      // It cannot know whether a database ran the invalid migration.
+      expect(result.problems.map((p) => p.kind)).toEqual(["history"]);
+      expect(result.unchecked).toMatchObject([
+        { part: "Comparison with the base commit", failed: false },
+      ]);
+    }).pipe(Effect.provide(NodeServices.layer)),
 );
 
 it.live("supports first migrations, saved schemas and nested projects", () =>
@@ -589,6 +591,22 @@ it.live("does not confuse two projects of one repository", () =>
     expect((yield* report(1)).problems).toMatchObject([
       { kind: "migration", subject: ".clickbox.json" },
     ]);
+
+    // Copying the ID of a project that is still there does not hide a change.
+    const twins = yield* repository(
+      {
+        [first]: events,
+        "../a/migrations/.clickbox.json": projectId.replaceAll("1", "2"),
+        ["../a/" + first]: events,
+      },
+      "b",
+    );
+    yield* twins.commit({
+      "migrations/.clickbox.json": projectId.replaceAll("1", "2"),
+    });
+    expect(kinds((yield* twins.report(1)).problems)).toEqual([
+      ["history", ".clickbox.json"],
+    ]);
   }).pipe(Effect.provide(NodeServices.layer)),
 );
 
@@ -740,6 +758,17 @@ it.live("reviews SQL that Clickbox can analyse and not deploy", () =>
     expect((yield* plain.report(1)).problems).toMatchObject([
       { kind: "migration", message: "cannot be deployed by Clickbox." },
     ]);
+    // A project without an ID is not deployed by Clickbox either.
+    const bare = yield* repository();
+    yield* bare.git("checkout", "-q", "main");
+    yield* bare.git("rm", "-q", "migrations/.clickbox.json");
+    yield* bare.commit({});
+    yield* bare.git("checkout", "-q", "-b", "next");
+    yield* bare.commit({ [second]: replicated.replace("events", "copies") });
+    expect((yield* bare.report(0)).unchecked).toMatchObject([
+      { part: "Deployment", failed: false },
+      { part: "Deployment", failed: false },
+    ]);
     // Legacy files need no ID until the current format joins them.
     const legacy = yield* repository({
       "migrations/20260101000000_initial/001_events.sql": events,
@@ -835,10 +864,22 @@ ${view("archiver", "archive", "SELECT day, n FROM totals")}`,
       ["backfill", "archiver"],
     ]);
     // It filled the table that is replaced here, not the new one.
-    yield* commit({ [next + "migration.sql"]: "DROP VIEW daily;\n" + replace });
+    const after = "migrations/20260104000000_after/migration.sql";
+    yield* commit({
+      [next + "migration.sql"]: "DROP VIEW daily;",
+      [after]: replace,
+    });
     const replaced = yield* report(1, "--fail-on", "backfill");
     expect(replaced.problems).toEqual([]);
     expect(kinds(replaced.reviews)).toContainEqual(["backfill", "fresh"]);
+    // Deploying asks for the job again before each statement that waits.
+    yield* commit({
+      [next + "migration.sql"]: "DROP VIEW daily;\n" + replace,
+      [after]: "CREATE TABLE other (id UInt8) ENGINE = Memory;",
+    });
+    expect((yield* report(1)).problems).toMatchObject([
+      { details: [expect.stringContaining("removes or replaces a table")] },
+    ]);
     // It is too early for a row that arrives before the view.
     yield* commit({
       "migrations/20260102000000_change/migration.sql": totals,

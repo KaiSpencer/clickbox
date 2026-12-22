@@ -398,9 +398,24 @@ export const checkJob = Effect.fn("Backfill.check")(function* (
       return yield* fault(table, "Backfills require managed tables.");
   yield* refuseReplaced(name, job.spec, replacedBy(before));
   // Deploying checks this again at every statement that waits for the job.
-  for (const [i, step] of steps.entries())
-    if (step.requires === name)
-      yield* refuseReplaced(step.path, job.spec, replacedBy(steps.slice(0, i)));
+  for (const [i, step] of steps.entries()) {
+    if (step.requires !== name) continue;
+    yield* refuseReplaced(step.path, job.spec, replacedBy(steps.slice(0, i)));
+    const lost = steps
+      .slice(gated, i)
+      .find(
+        (s) =>
+          ((s.kind === "create" || s.kind === "dropTable") &&
+            (s.target === source || s.target === destination)) ||
+          (s.kind === "renameTable" &&
+            [s.target, s.to].some((t) => t === source || t === destination)),
+      );
+    if (lost)
+      return yield* fault(
+        step.path,
+        `It waits for ${name}, but ${lost.path} removes or replaces a table of that job first. Move it to a later migration that does not wait.`,
+      );
+  }
   if ("ast" in job) {
     const changed = steps
       .slice(before.length)

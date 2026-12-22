@@ -577,26 +577,6 @@ export const collect = Effect.fn("CI.collect")(function* (
             invalid,
           );
     const failing = report.problems.some((p) => p.kind === "migration");
-    if (refused && !failing) {
-      const path = refused instanceof InvalidMigration ? refused.path : "";
-      if (pending.some((s) => s.path === path))
-        report.problems.push({
-          kind: "migration",
-          subject: path,
-          message: "cannot be deployed by Clickbox.",
-          details: [refused.message],
-        });
-      // Something else deploys a project whose base branch already has such
-      // SQL, so new SQL of that kind is no mistake there.
-      else
-        report.unchecked.push({
-          part: "Deployment",
-          reason:
-            "The base branch already has SQL that Clickbox cannot deploy. " +
-            refused.message,
-          failed: false,
-        });
-    }
     if (!views && !report.problems.some((p) => p.kind === "migration"))
       report.unchecked.push({
         part: "Migration review",
@@ -611,6 +591,32 @@ export const collect = Effect.fn("CI.collect")(function* (
     const needsId = (s: MigrationSteps[number]) =>
       s.path.includes("/migration.sql") || s.path.includes("#");
     const deployed = new Set(steps.filter((s) => !pending.includes(s)));
+    const old = yield* load(before!.migrations).pipe(
+      Effect.orElseSucceed((): MigrationSteps => []),
+    );
+    // Something else deploys a project that Clickbox could not deploy before,
+    // so more of the same is no mistake there.
+    const analysed =
+      (!ids[0] && old.some(needsId)) ||
+      (yield* Effect.result(validateDeployment(old)))._tag === "Failure";
+    if (refused && !failing) {
+      if (analysed)
+        report.unchecked.push({
+          part: "Deployment",
+          reason:
+            "Clickbox could not deploy the base branch either. " +
+            refused.message,
+          failed: false,
+        });
+      else
+        report.problems.push({
+          kind: "migration",
+          subject:
+            refused instanceof InvalidMigration ? refused.path : "migrations",
+          message: "cannot be deployed by Clickbox.",
+          details: [refused.message],
+        });
+    }
     if (ids[0] && ids[1] !== ids[0])
       report.problems.push({
         kind: "history",
@@ -621,10 +627,7 @@ export const collect = Effect.fn("CI.collect")(function* (
           ". Clickbox finds what a database already ran by this ID. Restore the file from the base branch.",
       });
     else if (!ids[1] && steps.some(needsId)) {
-      const old = yield* load(before!.migrations).pipe(
-        Effect.orElseSucceed((): MigrationSteps => []),
-      );
-      if (old.some(needsId))
+      if (analysed)
         report.unchecked.push({
           part: "Deployment",
           reason: "The project has no ID, so Clickbox cannot deploy it.",
