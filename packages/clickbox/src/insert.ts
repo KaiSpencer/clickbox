@@ -1,14 +1,19 @@
 import { driverError, queryId } from "./driver.ts";
 import { randomUUID } from "node:crypto";
-import { Readable } from "node:stream";
-import { ClickHouseError, type ClickHouseClient } from "@clickhouse/client";
-import { encoder } from "./encode.ts";
+import { addAbortSignal, Readable } from "node:stream";
+import {
+  ClickHouseError,
+  type ClickHouseClient,
+  type ClickHouseSettings,
+} from "@clickhouse/client";
+import { encoder, type RowEncoder } from "./encode.ts";
 import {
   InvalidParameter,
   MalformedResponse,
   UnsupportedType,
 } from "./errors.ts";
 import { insertFields, validNames, type Value } from "./sql.ts";
+import { writer, type Writer, type WriterOptions } from "./writer.ts";
 
 export interface InsertOptions {
   readonly signal?: AbortSignal;
@@ -27,6 +32,11 @@ export interface Insert<R> {
     rows: readonly R[],
     options?: AbortSignal | InsertOptions,
   ): Promise<void>;
+  /**
+   * Groups rows from many calls into batches in this process. Close it before
+   * the process exits, or its buffered rows are lost.
+   */
+  writer(client: ClickHouseClient, options: WriterOptions<R>): Writer<R>;
   invalidate(client: ClickHouseClient): void;
 }
 
@@ -49,13 +59,19 @@ async function prepare(
       clickhouse_settings: { readonly: "2" },
     })
     .catch((e) => driverError(e, signal));
+  // The driver stops watching the signal once the headers arrive.
+  const cancel = () => result.close();
+  if (signal.aborted) cancel();
+  signal.throwIfAborted();
+  signal.addEventListener("abort", cancel, { once: true });
   const fields = await result
     .json<{ name: string; type: string; default_type: string }>()
     .catch((e) => {
       if (e instanceof SyntaxError)
         throw new MalformedResponse("Invalid INSERT description", { cause: e });
       return driverError(e, signal);
-    });
+    })
+    .finally(() => signal.removeEventListener("abort", cancel));
   if (
     !Array.isArray(fields) ||
     fields.some(
@@ -72,10 +88,9 @@ async function prepare(
 }
 
 type Preparation = {
-  encode?: ReturnType<typeof encoder>;
-  controller: AbortController;
-  waiting: number;
-  ready: ReturnType<typeof prepare>;
+  encoder?: RowEncoder;
+  readonly controller: AbortController;
+  readonly waiting: Set<PromiseWithResolvers<RowEncoder>>;
 };
 
 export function insert(
@@ -103,40 +118,89 @@ export function insert(
   // Concurrent callers share only the description. Cancelling the last waiter
   // aborts it, without cancelling any other caller's write.
   async function resolve(client: ClickHouseClient, signal?: AbortSignal) {
-    let entry = cache.get(client);
-    if (!entry) {
-      const controller = new AbortController();
-      entry = {
-        controller,
-        waiting: 0,
-        ready: prepare(client, table, columns, controller.signal),
-      };
-      cache.set(client, entry);
-      const pending = entry;
-      entry.ready.then(
-        (encode) => {
-          pending.encode = encode;
-        },
-        () => {
-          if (cache.get(client) === pending) cache.delete(client);
-        },
-      );
-    }
-    if (entry.encode) return entry.encode;
-    entry.waiting++;
-    const { promise, reject } = Promise.withResolvers<never>();
-    const abort = () => reject(signal!.reason);
+    const known = cache.get(client);
+    if (known?.encoder) return known.encoder;
+    const entry: Preparation = known ?? {
+      controller: new AbortController(),
+      waiting: new Set(),
+    };
+    // Not a shared promise: a cancelled caller must leave nothing behind on a
+    // description that never arrives.
+    const waiter = Promise.withResolvers<RowEncoder>();
+    const abort = () => waiter.reject(signal!.reason);
+    entry.waiting.add(waiter);
     signal?.addEventListener("abort", abort, { once: true });
+    if (signal?.aborted) abort();
+    if (!known) {
+      cache.set(client, entry);
+      void describe(client, entry);
+    }
     try {
-      return await (signal
-        ? Promise.race([entry.ready, promise])
-        : entry.ready);
+      return await waiter.promise;
     } finally {
       signal?.removeEventListener("abort", abort);
-      if (--entry.waiting === 0 && signal?.aborted && !entry.encode) {
+      entry.waiting.delete(waiter);
+      if (!entry.waiting.size && signal?.aborted && !entry.encoder) {
         if (cache.get(client) === entry) cache.delete(client);
         entry.controller.abort();
       }
+    }
+  }
+  async function describe(client: ClickHouseClient, entry: Preparation) {
+    try {
+      entry.encoder = await prepare(
+        client,
+        table,
+        columns,
+        entry.controller.signal,
+      );
+      for (const { resolve } of entry.waiting) resolve(entry.encoder);
+    } catch (error) {
+      if (cache.get(client) === entry) cache.delete(client);
+      for (const { reject } of entry.waiting) reject(error);
+    }
+  }
+  async function send(
+    client: ClickHouseClient,
+    encoder: RowEncoder,
+    chunks: Buffer[],
+    settings: ClickHouseSettings,
+    signal?: AbortSignal,
+  ) {
+    const values = Readable.from(chunks, { objectMode: false });
+    try {
+      const result = await client.exec({
+        ...queryId(sourceHash),
+        query: sql,
+        values,
+        abort_signal: signal,
+        clickhouse_settings: {
+          ...settings,
+          wait_end_of_query: 1,
+          input_format_with_names_use_header: 1,
+          input_format_with_types_use_header: 1,
+          input_format_skip_unknown_fields: 0,
+          input_format_allow_errors_num: "0",
+          input_format_allow_errors_ratio: 0,
+        },
+      });
+      // The driver stops watching the signal once the headers arrive.
+      if (signal) addAbortSignal(signal, result.stream);
+      for await (const chunk of result.stream)
+        if (chunk.length)
+          throw new MalformedResponse("Unexpected INSERT response");
+    } catch (e) {
+      // Never replay a failed write. A newer preparation may already have
+      // replaced this encoder while the request was in flight.
+      if (
+        e instanceof ClickHouseError &&
+        cache.get(client)?.encoder === encoder
+      )
+        cache.delete(client);
+      if (e instanceof MalformedResponse) throw e;
+      driverError(e, signal);
+    } finally {
+      values.destroy();
     }
   }
   return {
@@ -152,52 +216,44 @@ export function insert(
       if (!Array.isArray(rows))
         throw new InvalidParameter("Expected an array of INSERT rows");
       if (!rows.length) return;
-      const encode = await resolve(client, signal);
+      const encoder = await resolve(client, signal);
       signal?.throwIfAborted();
-      const chunks = await encode(rows, signal);
+      const chunks = await encoder.encode(rows, signal);
       signal?.throwIfAborted();
-      const values = Readable.from(chunks, { objectMode: false });
-      try {
-        const result = await client.exec({
-          ...queryId(sourceHash),
-          query: sql,
-          values,
-          abort_signal: signal,
-          clickhouse_settings: {
-            // Both are explicit because the server enables async inserts by
-            // default and a profile can turn off waiting. The token stops
-            // ClickHouse dropping equal rows from another call as a repeat.
-            ...(asyncInsert
-              ? {
-                  async_insert: 1,
-                  wait_for_async_insert: 1,
-                  insert_deduplication_token: randomUUID(),
-                }
-              : { async_insert: 0 }),
-            wait_end_of_query: 1,
-            input_format_with_names_use_header: 1,
-            input_format_with_types_use_header: 1,
-            input_format_skip_unknown_fields: 0,
-            input_format_allow_errors_num: "0",
-            input_format_allow_errors_ratio: 0,
-          },
-        });
-        for await (const chunk of result.stream)
-          if (chunk.length)
-            throw new MalformedResponse("Unexpected INSERT response");
-      } catch (e) {
-        // Never replay a failed write. A newer preparation may already have
-        // replaced this encoder while the request was in flight.
-        if (
-          e instanceof ClickHouseError &&
-          cache.get(client)?.encode === encode
-        )
-          cache.delete(client);
-        if (e instanceof MalformedResponse) throw e;
-        driverError(e, signal);
-      } finally {
-        values.destroy();
-      }
+      // Both are explicit because the server enables async inserts by default
+      // and a profile can turn off waiting. The token stops ClickHouse
+      // dropping equal rows from another call as a repeat.
+      const settings = asyncInsert
+        ? {
+            async_insert: 1 as const,
+            wait_for_async_insert: 1 as const,
+            insert_deduplication_token: randomUUID(),
+          }
+        : { async_insert: 0 as const };
+      await send(
+        client,
+        encoder,
+        [encoder.header, ...chunks],
+        settings,
+        signal,
+      );
     },
+    writer: (client, options) =>
+      writer(
+        {
+          ready: () => cache.get(client)?.encoder,
+          prepare: (signal) => resolve(client, signal),
+          // The token keeps a batch that equals an earlier one.
+          send: (encoder, body, token, signal) =>
+            send(
+              client,
+              encoder,
+              [body],
+              { async_insert: 0, insert_deduplication_token: token },
+              signal,
+            ),
+        },
+        options,
+      ),
   };
 }
