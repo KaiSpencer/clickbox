@@ -279,6 +279,27 @@ it.live.each<readonly [string, string, boolean]>([
     "DEFINER = a SQL SECURITY DEFINER ",
     false,
   ],
+  // ClickHouse shows quotes only where a name needs them.
+  [
+    "DEFINER = a SQL SECURITY DEFINER ",
+    "DEFINER = `a` SQL SECURITY DEFINER ",
+    true,
+  ],
+  [
+    "DEFINER = `table` SQL SECURITY DEFINER ",
+    "DEFINER = `table` SQL SECURITY DEFINER ",
+    true,
+  ],
+  [
+    "DEFINER = `a-b` SQL SECURITY DEFINER ",
+    "DEFINER = `a-b` SQL SECURITY DEFINER ",
+    true,
+  ],
+  ["SQL SECURITY NONE ", "DEFINER = none SQL SECURITY DEFINER ", false],
+  // ClickHouse accepts and shows a user with NONE, which makes no difference.
+  ["DEFINER = a SQL SECURITY NONE ", "DEFINER = a SQL SECURITY NONE ", true],
+  ["DEFINER = a SQL SECURITY NONE ", "SQL SECURITY NONE ", true],
+  ["DEFINER = a SQL SECURITY NONE ", "", false],
   // Both leave it to the session.
   [
     "DEFINER = deployer SQL SECURITY DEFINER ",
@@ -296,7 +317,16 @@ it.live.each<readonly [string, string, boolean]>([
     ]);
     const table = { name: "a", engine: "MaterializedView", columns: [] };
     const expected = [
-      { ...table, sql: sql(/CURRENT_USER/.test(declared) ? "" : declared) },
+      {
+        ...table,
+        sql: sql(
+          /CURRENT_USER/.test(declared)
+            ? ""
+            : declared
+                .replace(/`(\w+)`/, "$1")
+                .replace(/.*(?=SQL SECURITY NONE)/, ""),
+        ),
+      },
     ];
     const actual = yield* align(
       expected,
@@ -314,6 +344,22 @@ it.live.each<readonly [string, string, string]>([
     "DEFINER = other SQL SECURITY DEFINER ",
   ],
   ["TO x SQL SECURITY NONE", "TO x", "SQL SECURITY NONE "],
+  [
+    "TO x DEFINER = `other` SQL SECURITY DEFINER",
+    "TO x",
+    "DEFINER = other SQL SECURITY DEFINER ",
+  ],
+  [
+    "TO x DEFINER = `current_user` SQL SECURITY DEFINER",
+    "TO x",
+    "DEFINER = `current_user` SQL SECURITY DEFINER ",
+  ],
+  // This is a user, not the type.
+  [
+    "REFRESH EVERY 1 DAY APPEND TO x DEFINER = none SQL SECURITY DEFINER EMPTY",
+    "REFRESH EVERY 1 DAY APPEND TO x",
+    "DEFINER = none SQL SECURITY DEFINER ",
+  ],
   [
     "REFRESH EVERY 1 DAY APPEND TO x SQL SECURITY DEFINER DEFINER = as EMPTY",
     "REFRESH EVERY 1 DAY APPEND TO x",
@@ -347,6 +393,37 @@ it.live.each<readonly [string, string, string]>([
         `CREATE MATERIALIZED VIEW to ${head} (\`id\` UInt32) ${clause}AS SELECT id FROM s;`,
       );
     }).pipe(Effect.provide(platform)),
+);
+
+it.live.each<readonly [string, string]>([
+  ["DEFINER = a SQL SECURITY INVOKER", "SQL SECURITY INVOKER"],
+  ["SQL SECURITY INVOKER", "SQL SECURITY INVOKER"],
+  ["DEFINER = 'a' SQL SECURITY DEFINER", "quoted DEFINER"],
+  ["DEFINER = 'a@h' SQL SECURITY DEFINER", "DEFINER with a host"],
+  ["DEFINER = a@h SQL SECURITY DEFINER", ""],
+  ["DEFINER = 'a@h' SQL SECURITY NONE", ""],
+  ["DEFINER = a DEFINER = 'b@h'", ""],
+])("the offline check refuses %s", ([clause, reason]) =>
+  Effect.gen(function* () {
+    for (const head of ["TO x", "REFRESH EVERY 1 DAY APPEND TO x"]) {
+      const exit = yield* parseChanges([
+        ...["s", "x"].map(
+          (t) => `CREATE TABLE ${t} (id UInt32) ENGINE=MergeTree ORDER BY id`,
+        ),
+        `CREATE MATERIALIZED VIEW v ${head} ${clause} AS SELECT id FROM s`,
+      ]).pipe(
+        Effect.flatMap((steps) =>
+          AnalysisEngine.pipe(
+            Effect.provide(localAnalysis(steps, undefined, true)),
+          ),
+        ),
+        Effect.exit,
+      );
+      expect(exit._tag === "Failure" ? String(exit.cause) : "accepted").toMatch(
+        new RegExp("InvalidMigration.*" + reason, "s"),
+      );
+    }
+  }).pipe(Effect.provide(platform)),
 );
 
 it.live("a table can take the name of a view that refreshed", () =>

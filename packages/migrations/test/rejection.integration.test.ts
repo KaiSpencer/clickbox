@@ -865,7 +865,33 @@ it.effect.each<readonly [readonly string[], string | undefined]>([
       append,
       "ALTER TABLE r MODIFY REFRESH EVERY 1 DAY APPEND SETTINGS alter_sync = 2",
     ],
-    "cannot represent this statement",
+    "MODIFY REFRESH supports no SETTINGS after APPEND",
+  ],
+  ...["all_replicas", "refresh_retries"].flatMap(
+    (name): [readonly string[], string][] => [
+      [
+        [
+          append,
+          `ALTER TABLE r MODIFY REFRESH EVERY 1 DAY SETTINGS ${name} = DEFAULT APPEND`,
+        ],
+        `REFRESH SETTINGS with DEFAULT (${name})`,
+      ],
+      [
+        [hourly(`SETTINGS ${name} = DEFAULT APPEND TO t AS SELECT id FROM e`)],
+        `REFRESH SETTINGS with DEFAULT (${name})`,
+      ],
+    ],
+  ),
+  [
+    [hourly("SETTINGS param_foo = 1 APPEND TO t AS SELECT id FROM e")],
+    "REFRESH SETTINGS (param_*)",
+  ],
+  [
+    [
+      append,
+      "ALTER TABLE r MODIFY REFRESH EVERY 1 DAY SETTINGS param_foo = 1 APPEND",
+    ],
+    "REFRESH SETTINGS (param_*)",
   ],
   // The drop frees the column that the view read.
   [[append, "DROP VIEW IF EXISTS r", "ALTER TABLE e DROP COLUMN n"], undefined],

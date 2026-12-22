@@ -222,12 +222,18 @@ export const align = Effect.fn("Schema.align")(function* (
   const security = yield* declaredSecurity(steps);
   return yield* Effect.forEach(actual, (found) =>
     Effect.gen(function* () {
+      const declares = security.get(found.name);
+      const live =
+        declares === undefined
+          ? undefined
+          : (yield* viewParts(found.sql))?.security;
+      // Someone chose NONE. Any other user is only who created the view, unless
+      // the migration declares one. Then both sides need the same quotes.
+      const shown = declares === "" && live !== "SQL SECURITY NONE" ? "" : live;
       const table =
-        security.get(found.name) === "" &&
-        // Someone chose this one.
-        (yield* viewParts(found.sql))?.security !== "SQL SECURITY NONE"
-          ? { ...found, sql: yield* withSecurity(found.sql, "") }
-          : found;
+        shown === undefined
+          ? found
+          : { ...found, sql: yield* withSecurity(found.sql, shown) };
       const rendering: Rendering = {
         replayed,
         versions: declared.has(table.name) ? "declared" : "inferred",

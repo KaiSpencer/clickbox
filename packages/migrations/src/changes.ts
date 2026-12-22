@@ -132,9 +132,8 @@ export const changes = Effect.fn("Schema.changes")(function* (
     if (!identifier.test(name))
       return yield* fault(name, "Unsupported identifier.");
     if (previous.engine === "MaterializedView") {
-      const [from, to] = next
-        ? [yield* viewParts(previous.sql), yield* viewParts(next.sql)]
-        : [];
+      const from = yield* viewParts(previous.sql);
+      const to = next && (yield* viewParts(next.sql));
       const sameHead =
         !!from && !!to && from.head.join(" ") === to.head.join(" ");
       const reschedules =
@@ -187,7 +186,9 @@ export const changes = Effect.fn("Schema.changes")(function* (
             ? ": the view is dropped and created again. Existing results remain unchanged."
             : next
               ? ": view replacement requires paused ingestion. Existing results remain unchanged."
-              : ": new source rows will no longer reach the destination. Existing results remain unchanged."),
+              : from?.refresh
+                ? ": the view stops adding rows to its table. Existing results remain unchanged."
+                : ": new source rows will no longer reach the destination. Existing results remain unchanged."),
       );
       continue;
     }

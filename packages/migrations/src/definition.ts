@@ -319,6 +319,11 @@ export const sameDefinition = Effect.fn("Definition.same")(function* (
   );
 });
 
+// ClickHouse leaves out quotes that a name does not need. A quoted CURRENT_USER
+// is a name, and without quotes it is not.
+const plainUser = (user: string) =>
+  /^(["`])(?!CURRENT_USER\1)([a-z_]\w*)\1$/i.exec(user)?.[2] ?? user;
+
 // CREATE MATERIALIZED VIEW [IF NOT EXISTS] name [REFRESH …] TO target (columns) …
 // AS SELECT …
 export const viewParts = Effect.fn("Definition.viewParts")(function* (
@@ -376,7 +381,9 @@ export const viewParts = Effect.fn("Definition.viewParts")(function* (
   const user = starts
     .filter((i) => upper(clauses[i]) === "DEFINER")
     .map((i) => clauses[i + 2]!.text)[0];
-  const none = starts.some((i) => upper(clauses[i + 2]) === "NONE");
+  const type = starts
+    .filter((i) => upper(clauses[i]) === "SQL")
+    .map((i) => upper(clauses[i + 2]))[0];
   return {
     destination: tokens[to + 1]!.text,
     columns,
@@ -393,11 +400,12 @@ export const viewParts = Effect.fn("Definition.viewParts")(function* (
     ),
     // As ClickHouse writes it, if the statement decides who runs the query.
     // CURRENT_USER leaves that to the session.
-    security: none
-      ? "SQL SECURITY NONE"
-      : user && !/^CURRENT_USER$/i.test(user)
-        ? "DEFINER = " + user + " SQL SECURITY DEFINER"
-        : undefined,
+    security:
+      type === "NONE"
+        ? "SQL SECURITY NONE"
+        : user && !/^CURRENT_USER$/i.test(user)
+          ? "DEFINER = " + plainUser(user) + " SQL SECURITY DEFINER"
+          : undefined,
     securityAt: starts.map(
       (i) => [clauses[i]!.begin, tokens[end + i + 3]!.begin] as const,
     ),

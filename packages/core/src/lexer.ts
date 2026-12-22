@@ -192,6 +192,14 @@ const classifyStatement = Effect.fn("SQL.classifyStatement")(function* (
     words[3] === "MODIFY" &&
     words[4] === "REFRESH";
   if (
+    changesRefresh &&
+    words.includes("APPEND") &&
+    words.includes("SETTINGS", words.lastIndexOf("APPEND"))
+  )
+    return yield* Effect.fail(
+      "MODIFY REFRESH supports no SETTINGS after APPEND. Write the settings of the schedule before it",
+    );
+  if (
     words[0] !== "CREATE" &&
     words.some(
       (word, i) =>

@@ -3,7 +3,7 @@ import { Effect, FileSystem } from "effect";
 import { platform } from "@clickbox/core/platform";
 import { classifyMigration } from "@clickbox/core/lexer";
 import { parseSql } from "@clickbox/core/parser";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { generate } from "../src/generate.ts";
 import { validateBounds } from "../src/backfill.ts";
 import { reconstruct, reconstructChecked, definitions } from "../src/schema.ts";
@@ -1007,12 +1007,10 @@ it.live("removes a view only when it is named and approved", () =>
 it.live("generates changes to a view that refreshes", () =>
   Effect.gen(function* () {
     const { fs, root, file } = yield* fixture;
+    const tables =
+      "CREATE TABLE s (id UInt32, x UInt32) ENGINE=ReplacingMergeTree ORDER BY id; CREATE TABLE t (id UInt32) ENGINE=MergeTree ORDER BY id;";
     const write = (view: string) =>
-      fs.writeFileString(
-        file,
-        "CREATE TABLE s (id UInt32, x UInt32) ENGINE=ReplacingMergeTree ORDER BY id; CREATE TABLE t (id UInt32) ENGINE=MergeTree ORDER BY id; CREATE MATERIALIZED VIEW v " +
-          view,
-      );
+      fs.writeFileString(file, tables + " CREATE MATERIALIZED VIEW v " + view);
     const change = (options = {}) => generate(root, "change", options);
     yield* write("REFRESH EVERY 24 HOUR APPEND TO t AS SELECT id FROM s");
     const created = yield* change();
@@ -1039,6 +1037,14 @@ it.live("generates changes to a view that refreshes", () =>
       "ALTER TABLE v MODIFY REFRESH AFTER 1 HOUR APPEND;",
       "ALTER TABLE v MODIFY QUERY SELECT id FROM s FINAL WHERE x > 1;",
     ]);
+    yield* fs.writeFileString(file, tables);
+    const removal = { dropView: ["v"], preserve: true, destructive: true };
+    // Look at the plan only. The next change starts from the view again.
+    const removed = yield* generate(root, "remove", removal);
+    expect(removed.risks.join()).toContain(
+      "v: the view stops adding rows to its table.",
+    );
+    yield* fs.remove(dirname(removed.path!), { recursive: true });
     // It becomes another kind of view.
     yield* write("TO t AS SELECT id FROM s WHERE x > 1");
     expect((yield* change({ preserve: true, destructive: true })).sql).toEqual([

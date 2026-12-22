@@ -349,7 +349,12 @@ function refreshClauses(found: Clauses, strategy: unknown) {
   const refresh = node(strategy);
   // Each refresh would give the TO table new contents and another identity.
   if (!refresh.append) found.add("REFRESH without APPEND");
-  const { changes } = node(refresh.settings);
+  const { changes, default_settings, query_parameters } = node(
+    refresh.settings,
+  );
+  for (const name of Array.isArray(default_settings) ? default_settings : [])
+    found.add("REFRESH SETTINGS with DEFAULT", text(name));
+  if (query_parameters) found.add("REFRESH SETTINGS", "param_*");
   for (const change of Array.isArray(changes) ? changes.map(node) : [])
     if (!refreshSettings.test(text(change.name)))
       found.add("REFRESH SETTINGS", text(change.name));
