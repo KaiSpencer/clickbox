@@ -26,17 +26,23 @@ GRANT SHOW TABLES, SHOW COLUMNS ON my_database.* TO clickbox_planner;
 GRANT SELECT ON clickbox.migrations TO clickbox_planner;
 ```
 
-The second grant covers the [journal](migrations.md#project-layout), and works before the first `apply` creates it. If you set a different `journal` in [configuration](configuration.md#project-configuration), use that name.
+The last grant covers the [journal](migrations.md#project-layout), and works before the first `apply` creates it. Some projects need a different or extra grant.
+
+| Project | Grant `SELECT` on |
+| --- | --- |
+| Has [backfills](backfills.md) | `clickbox.backfills` as well. Without it, `migrate plan` fails when a migration waits for a backfill. |
+| Sets `journal` in its [configuration](configuration.md#project-configuration) | That table instead, and the same name ending in `_backfills` if it has backfills |
+| Has no `migrations/.clickbox.json` | `my_database._clickbox_migrations` instead |
 
 | Command | With this account |
 | --- | --- |
 | `migrate plan`, `migrate status`, `schema diff` | Work |
-| `check`, `migrate check`, `migrate generate`, `bench` | Work, and need no database account |
-| `check --live`, `check --source desired --compare live` | Fail, because describing a query needs `SELECT` on its tables |
+| `check --offline`, `migrate check`, `migrate generate`, `bench` | Work, and do not connect to your database |
+| `check --live`, `check --source desired --compare live` | Fail for queries that read your tables, because describing them needs `SELECT` |
 | `migrate apply` | Refused by ClickHouse |
-| Reading or inserting rows | Refused by ClickHouse |
+| Reading or inserting rows in your tables | Refused by ClickHouse |
 
-The account can read table definitions, including column defaults and comments. Some plans need more access and say so. For example, a materialized view with a `DEFINER` needs `SELECT` on `system.users`.
+The account can read table definitions, including column defaults and comments. It can also read the journal, which lists migration names and times for every project that shares it. Some plans need more access and say so. For example, a materialized view with a `DEFINER` needs `SELECT` on `system.users`.
 
 Check that the account cannot read the query log, which can hold values from other people's queries. This should fail with `ACCESS_DENIED`.
 
@@ -45,6 +51,8 @@ SELECT count() FROM system.query_log;
 ```
 
 Set the agent's `CLICKBOX_URL` to this account. Keep the URL of the account that applies migrations out of the agent's environment and out of any file it can read, including `.env`.
+
+Tell the agent to use `check --offline`, as the skill does. A plain `check` connects to `CLICKBOX_URL` if your `tsconfig.json` sets the mapper's `source` to `live`.
 
 ## Review and apply
 
