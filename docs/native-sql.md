@@ -76,7 +76,7 @@ Set `countryMissing` to `true` and `country` to `null` to get only the rows with
 
 ## What analysis does not prove
 
-The engine describes each query with sample parameter values. It does not validate every possible input, run the query against your data or guarantee the same answer on a different server. Check against the server version, database and settings you deploy to in CI.
+The engine describes each query with sample parameter values. It does not validate every possible input, check the rows that the query would return or guarantee the same answer on a different server. Check against the server version, database and settings you deploy to in CI.
 
 Offline analysis embeds chDB 3.6.0, which is ClickHouse 26.11. See the [supported server versions](getting-started.md#clickhouse-compatibility). Engines can disagree on a detail. For example, an interval expression can return `DateTime64(9)` on one version and `DateTime` on another. Both map to a TypeScript `string`, so cast to the precision you want when the exact wire type matters.
 
@@ -137,7 +137,7 @@ Write the expectation by hand or review it independently. Describing a changed s
 
 ## Analysis environment
 
-Run the compiler, editor tooling and CLI directly only in workspaces you trust. Parsing a statement cannot isolate native code or make a live server safe, and metadata analysis can evaluate constant expressions and resolve views.
+Run the compiler, editor tooling and CLI directly only in workspaces you trust. Parsing a statement cannot isolate native code or make a live server safe, and describing a query can evaluate constant expressions, run scalar subqueries and resolve views.
 
 For live analysis, use a restricted development account with
 
@@ -148,3 +148,19 @@ For live analysis, use a restricted development account with
 For each description the analyzer requests a five-second execution limit, two threads, one million input rows, 64 MiB of input, 512 MiB of memory and 50,000 output rows. Engine limits are best effort. Live analysis also checks once per connection for installed user-defined functions.
 
 To check untrusted SQL, run the CLI in a container with networking disabled, a non-root user, read-only mounts and CPU and memory limits, and mount only the SQL files. `clickbox check` with [explicit paths](checks.md#which-files-are-checked) needs no TypeScript configuration.
+
+### What describing a query reads
+
+ClickHouse does not run the query itself, but it can run some subqueries to work out the types.
+
+| In the query | While describing |
+| --- | --- |
+| Scalar subquery, such as `(SELECT max(id) FROM events)`, including one in `WITH` that the query uses | Runs, and reads the rows it needs |
+| `EXISTS (SELECT …)` | Runs, and reads the rows it needs |
+| `IN (SELECT …)`, a subquery in `FROM` or a named CTE | Does not run on its own, but can run as part of a scalar subquery |
+
+A subquery that uses a column of the outermost query does not run. A scalar subquery inside an `IN`, `FROM` or CTE still can.
+
+Offline, these read the disposable chDB copy of your schema. With a live database they read your real tables, each time the CLI, the TypeScript mapper or the editor describes the query. The limits above apply, so a check can fail when such a subquery reads too much. [`describe()`](clients.md#effect-client) in your application runs them too, with only the limits of your own client and account.
+
+To check these queries without reading your tables, use `clickbox check --offline`.

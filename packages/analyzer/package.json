@@ -9,6 +9,7 @@
     "./query": "./src/query.ts",
     "./catalog": "./src/catalog.ts",
     "./performance": "./src/performance.ts",
+    "./notes": "./src/notes.ts",
     "./prober": "./src/prober.ts",
     "./scope": "./src/scope.ts",
     "./project": "./src/project.ts",
