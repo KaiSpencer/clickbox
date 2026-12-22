@@ -3,6 +3,7 @@ import { Database } from "@clickbox/core";
 import { parseSql } from "@clickbox/core/parser";
 import { editorTokens, migrationStatements } from "@clickbox/core/lexer";
 import { resolve } from "node:path";
+import { checkReplicas } from "./replicas.ts";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Schema from "effect/Schema";
@@ -540,6 +541,9 @@ export const runJob = Effect.fn("Backfill.run")(function* (
   const job = yield* readJob(root, name);
   const id = yield* projectId(root);
   if (!id) return yield* fault(name, "A project UUID is required.");
+  // resolve only settles an earlier run. So does pause, unless there is none.
+  if (["run", "resume", "reverify"].includes(action))
+    yield* checkReplicas({ project: true, jobs: true });
   const db = yield* Database;
   const journal = jobJournal(id);
   const steps = yield* load(root);
@@ -571,6 +575,8 @@ export const runJob = Effect.fn("Backfill.run")(function* (
 
   const history = yield* journal.read;
   const records = eventsFor(history, name);
+  if (action === "pause" && !records.length)
+    yield* checkReplicas({ project: true, jobs: true });
   const pauseKey = name + ".pause";
   const pauses = history.filter((e) => e.path === pauseKey).length;
   const resumes = history.filter((e) => e.path === name + ".resume").length;
