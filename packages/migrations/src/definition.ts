@@ -217,20 +217,23 @@ function withoutParentheses(tokens: readonly EditorToken[]) {
   const redundant = new Set<number>();
   const open: { at: number; comma: boolean }[] = [];
   for (const [i, { text }] of tokens.entries()) {
-    if (text === "(") open.push({ at: i, comma: false });
+    if (text === "(" || text === "[") open.push({ at: i, comma: false });
     if (text === "," && open.length) open.at(-1)!.comma = true;
-    if (text !== ")") continue;
+    if (text !== ")" && text !== "]") continue;
     const { at, comma } = open.pop() ?? { at: -1, comma: true };
-    if (comma || i === at + 1) continue;
+    if (text === "]" || comma || i === at + 1) continue;
     const previous = tokens[at - 1];
     const next = tokens[i + 1];
     const starts =
       opens.has(upper(previous)) ||
       previous?.text === "(" ||
+      previous?.text === "[" ||
       previous?.text === "," ||
       upper(tokens[at - 2]) === "INDEX";
     const stops =
-      !next || [")", ",", ";"].includes(next.text) || closes.has(upper(next));
+      !next ||
+      [")", "]", ",", ";"].includes(next.text) ||
+      closes.has(upper(next));
     if (starts && stops) redundant.add(at).add(i);
   }
   return tokens.filter((_, i) => !redundant.has(i));

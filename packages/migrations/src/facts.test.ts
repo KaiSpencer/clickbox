@@ -347,6 +347,11 @@ it.effect.each([
     "showCertificate()",
     "zookeeperSessionUptime()",
     "getServerPort('tcp_port')",
+    "tcpPort()",
+    "displayName()",
+    "getOSKernelVersion()",
+    "hasThreadFuzzer()",
+    "filesystemAvailable()",
     "getMergeTreeSetting('index_granularity')",
   ].map(
     (call) =>

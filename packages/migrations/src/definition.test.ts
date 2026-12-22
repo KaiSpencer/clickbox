@@ -142,6 +142,24 @@ it.effect.each([
     false,
   ],
   [
+    "parentheses around and inside an array",
+    table("", "`a` Array(UInt8) DEFAULT ([(1 + 1), 2, (3)])"),
+    table("", "`a` Array(UInt8) DEFAULT [1 + 1, 2, 3]"),
+    true,
+  ],
+  [
+    "parentheses that group inside an array",
+    table("", "`a` Array(UInt8) DEFAULT [(1 + 1) * 2]"),
+    table("", "`a` Array(UInt8) DEFAULT [1 + 1 * 2]"),
+    false,
+  ],
+  [
+    "a tuple around arrays",
+    table("", "`a` Tuple(Array(UInt8), UInt8) DEFAULT ([1], 2)"),
+    table("", "`a` Tuple(Array(UInt8), UInt8) DEFAULT [1], 2"),
+    false,
+  ],
+  [
     "a literal with different spacing",
     table("", "`s` String DEFAULT 'a b'"),
     table("", "`s` String DEFAULT 'a  b'"),
