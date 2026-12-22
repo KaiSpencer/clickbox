@@ -41,7 +41,7 @@ A table that somebody drops by hand is not noticed. Tables with the `Memory` eng
 
 ## Clean up
 
-- An exclusive lock allows one process per project. The system releases it when the process dies. The file is in `~/.local/state/clickbox`, because people delete `.clickbox` to clear its cache.
+- An exclusive lock allows one process per project. The system releases it when the process dies. The file is in `~/.local/state/clickbox`, because people delete `.clickbox` to clear its cache. Other users can share the same Docker without seeing this lock, so a container that is already running is never taken over or removed.
 - The Docker context is chosen once, at the start. Switching it in another terminal does not send the clean-up to another Docker.
 - In a terminal the command shares our process group, because it may read keys. The terminal sends Ctrl+C to both. Otherwise the command gets its own group and signals go to the whole group.
 - When the command ends, its remaining processes in that group are stopped too. In a terminal the group can also hold a surrounding script, so only descendants of the command and processes that inherited its `CLICKBOX_DEV_PROCESS` mark count. macOS hides the mark of its own tools, such as `sleep`. If one of those lost its parent, the command names it instead of killing it.

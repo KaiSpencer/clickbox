@@ -1,9 +1,9 @@
 import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
 import type { Writable } from "node:stream";
-import { docker } from "@clickbox/core/docker";
 import * as Effect from "effect/Effect";
 import { terminate, type Target } from "./child.ts";
+import { stopServer } from "./container.ts";
 import { acquire } from "./lock.ts";
 
 type Owned = {
@@ -89,8 +89,7 @@ export const guard = Effect.gen(function* () {
   // Another `clickbox dev` may already use the container again. It normally
   // stops the container itself, but not if it fails before it gets that far.
   for (let i = 0; i < 60; i++) {
-    if (yield* acquire(owned.lock))
-      return yield* docker("stop", owned.container);
+    if (yield* acquire(owned.lock)) return yield* stopServer(owned.container);
     yield* Effect.sleep("1 second");
   }
 }).pipe(Effect.scoped);

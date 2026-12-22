@@ -96,7 +96,14 @@ const serve = Effect.fn("Dev.serve")(function* (
   yield* Effect.addFinalizer(() =>
     container
       ? stopServer(container).pipe(
-          Effect.catch((error) => say("Could not stop it: " + error.message)),
+          Effect.catch((error) =>
+            say(
+              error.message +
+                ". ClickHouse may still be running. Stop it with docker stop " +
+                containerName(root) +
+                ".",
+            ),
+          ),
         )
       : Effect.void,
   );

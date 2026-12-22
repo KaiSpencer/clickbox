@@ -9,6 +9,7 @@ import { spawn } from "node:child_process";
 import { createServer, type AddressInfo } from "node:net";
 import type { Writable } from "node:stream";
 import * as Effect from "effect/Effect";
+import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import type { Target } from "./child.ts";
 import range from "../../../../compatibility.json" with { type: "json" };
@@ -161,6 +162,21 @@ const loopbackOnly = Effect.fn("Dev.loopbackOnly")(function* (
     );
 });
 
+/**
+ * Our lock covers one user of one machine, but others can share this Docker. A
+ * running container may be theirs, so never take it over.
+ */
+const idle = Effect.fn("Dev.idle")(function* (container: Container) {
+  const name = container.Name.slice(1);
+  if (container.State.Running)
+    return yield* fault(
+      "Docker container " + name,
+      "It is already running, perhaps for another session. Nothing was changed. If nothing uses it, stop it with docker stop " +
+        name +
+        ".",
+    );
+});
+
 const freePort = Effect.callback<string, Error>((resume) => {
   const server = createServer()
     .on("error", (error) => resume(Effect.fail(error)))
@@ -302,7 +318,10 @@ export const startServer = Effect.fn("Dev.startServer")(function* (
 ) {
   // Look at both names before creating anything.
   const existing = yield* findContainer(root);
-  if (existing) yield* loopbackOnly(existing);
+  if (existing) {
+    yield* loopbackOnly(existing);
+    yield* idle(existing);
+  }
   const volume = volumeName(root, release);
   let [data] = yield* inspect("volume", Volume, [volume]);
   if (!data) {
@@ -369,6 +388,8 @@ export const startServer = Effect.fn("Dev.startServer")(function* (
 export const stopServer = (id: string) =>
   docker("stop", id).pipe(
     Effect.catchIf(missing, () => Effect.void),
+    // Stopping twice does no harm.
+    Effect.retry({ times: 2, schedule: Schedule.spaced("1 second") }),
     Effect.asVoid,
   );
 
@@ -455,10 +476,12 @@ export const list = Effect.gen(function* () {
 /** What `dev remove` deletes. The labels must name exactly this project. */
 export const belongings = Effect.fn("Dev.belongings")(function* (root: string) {
   const { containers, volumes } = yield* everything;
+  const own = containers.filter(
+    (c) => c.Config.Labels?.[labels.project] === root,
+  );
+  for (const container of own) yield* idle(container);
   return {
-    containers: containers
-      .filter((c) => c.Config.Labels?.[labels.project] === root)
-      .map((c) => ({ id: c.Id, name: c.Name.slice(1) })),
+    containers: own.map((c) => ({ id: c.Id, name: c.Name.slice(1) })),
     volumes: volumes
       .filter((v) => v.Labels?.[labels.project] === root)
       .map(identity),
@@ -488,7 +511,8 @@ export const remove = Effect.fn("Dev.remove")(function* (
   });
   for (const volume of volumes) yield* current(volume);
   for (const { id, name } of containers) {
-    yield* docker("rm", "-f", id);
+    // Without force, so that it fails if somebody has started it meanwhile.
+    yield* docker("rm", id);
     done("container " + name);
   }
   for (const volume of volumes)

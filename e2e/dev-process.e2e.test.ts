@@ -53,6 +53,15 @@ test("leaves no process or running container behind", async () => {
   const second = await dev(project, "--", "true");
   expect(second.code).toBe(1);
   expect(second.stderr).toContain("already running");
+  const elsewhere = spawn(process.execPath, [cli, "dev", "--", "true"], {
+    cwd: project.root,
+    env: { ...process.env, HOME: project.root },
+    stdio: ["ignore", "ignore", "pipe"],
+  });
+  let refusal = "";
+  elsewhere.stderr.on("data", (data) => (refusal += data));
+  await new Promise((resolve) => elsewhere.once("close", resolve));
+  expect(refusal).toContain("already running for");
   const inUse = await dev(project, "remove", "--yes");
   expect(inUse.stderr).toContain("already running");
   const address = await dev(project, "url");
@@ -118,17 +127,33 @@ fi`,
   expect(await isRunning(project.name)).toBe(false);
 }, 180_000);
 
+test("leaves a container alone that somebody else started", async () => {
+  const project = await createProject();
+  expect(await dev(project, "--", "true")).toMatchObject({ code: 0 });
+  // Another user of this Docker has a lock that we cannot see.
+  await docker("start", project.name);
+  for (const args of [["--reset"], ["remove", "--yes"]]) {
+    const refused = await dev(project, ...args);
+    expect(refused.code).toBe(1);
+    expect(refused.stderr).toContain("already running, perhaps for another");
+  }
+  expect(await isRunning(project.name)).toBe(true);
+}, 180_000);
+
 test("stays on one Docker context and stores large definitions", async () => {
   // Together these exceed the default limit of a query, 256 KiB.
   const large = (name: string) =>
     `CREATE TABLE ${name} (id UInt64 COMMENT '${"x".repeat(150_000)}') ENGINE = MergeTree ORDER BY id`;
   const project = await createProject({ a: large("a"), b: large("b") });
   const log = join(project.root, "contexts");
+  const real = process.env.DOCKER_CONTEXT;
+  // The first attempt to stop the container fails.
   const { DOCKER_HOST: _, ...env } = await interceptDocker(
     project,
     `if [ "$1 $2" = "context inspect" ]; then echo chosen; exit; fi
 echo "$1 $DOCKER_CONTEXT" >> "${log}"
-unset DOCKER_CONTEXT`,
+${real ? `DOCKER_CONTEXT="${real}"` : "unset DOCKER_CONTEXT"}
+if [ "$1" = stop ] && mkdir "${log}.failed" 2> /dev/null; then exit 1; fi`,
   );
   const child = spawn(
     process.execPath,
@@ -138,9 +163,13 @@ unset DOCKER_CONTEXT`,
       "--",
       process.execPath,
       "-p",
-      "process.env.DOCKER_CONTEXT ?? 'unchanged'",
+      "'app: ' + process.env.DOCKER_CONTEXT",
     ],
-    { cwd: project.root, env, stdio: ["ignore", "pipe", "pipe"] },
+    {
+      cwd: project.root,
+      env: { ...env, DOCKER_CONTEXT: "original" },
+      stdio: ["ignore", "pipe", "pipe"],
+    },
   );
   let output = "";
   child.stdout.on("data", (data) => (output += data));
@@ -148,9 +177,10 @@ unset DOCKER_CONTEXT`,
   const code = await new Promise((resolve) => child.once("close", resolve));
   expect(code, output).toBe(0);
   expect(output).toContain("Created 2 objects");
-  expect(output).toContain("unchanged");
+  expect(output).toContain("app: original");
   const calls = readFileSync(log, "utf8").trim().split("\n");
-  expect(calls).toContain("stop chosen");
+  expect(calls.filter((call) => call === "stop chosen")).toHaveLength(2);
+  expect(await isRunning(project.name)).toBe(false);
   expect(calls.filter((call) => !call.endsWith(" chosen"))).toEqual([]);
 }, 180_000);
 

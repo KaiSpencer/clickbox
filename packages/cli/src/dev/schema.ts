@@ -88,6 +88,14 @@ export const verify = Effect.fn("Dev.verify")(function* (
       `CREATE DATABASE IF NOT EXISTS ${meta};
 ${history};
 CREATE TABLE ${meta}.project ENGINE = MergeTree ORDER BY id AS SELECT ${text(server.marker.id)} AS id, ${text(server.marker.project)} AS project;`,
+    ).pipe(
+      Effect.mapError((error) =>
+        fault(
+          "ClickHouse on port " + server.port,
+          error.message +
+            ". It may be prepared only in part. It has no rows yet, so run clickbox dev remove and start again.",
+        ),
+      ),
     );
   }
   const markers = yield* db
