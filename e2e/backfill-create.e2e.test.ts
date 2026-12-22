@@ -201,7 +201,7 @@ serverTests("Generated backfills", (it) => {
 
   it.effect("refuses jobs whose check could pass on wrong rows", () =>
     Effect.gen(function* () {
-      const { exec, file } = yield* fixture;
+      const { exec, file, dir, fs } = yield* fixture;
       yield* file(
         "schema/odd.sql",
         `CREATE TABLE odd (\`NULL\` UInt32, v UInt32) ENGINE = MergeTree ORDER BY v;
@@ -210,13 +210,31 @@ serverTests("Generated backfills", (it) => {
          CREATE TABLE replaced (id UInt32, n UInt64) ENGINE = ReplacingMergeTree ORDER BY id;
          CREATE MATERIALIZED VIEW replaced_mv TO replaced AS SELECT id, count() AS n FROM events GROUP BY id;
          CREATE TABLE short (id UInt32, n UInt8) ENGINE = MergeTree ORDER BY id;
-         CREATE MATERIALIZED VIEW short_mv TO short AS SELECT id, count() AS n FROM events GROUP BY id;`,
+         CREATE MATERIALIZED VIEW short_mv TO short AS SELECT id, count() AS n FROM events GROUP BY id;
+         CREATE TABLE rolls (id UInt32, k UInt32 ALIAS rand() % 2, twice UInt32 ALIAS id * 2) ENGINE = MergeTree ORDER BY id;
+         CREATE TABLE rolled (k UInt32, n UInt64) ENGINE = MergeTree ORDER BY k;
+         CREATE MATERIALIZED VIEW rolled_mv TO rolled AS SELECT k, count() AS n FROM rolls GROUP BY k;
+         CREATE TABLE doubled (twice UInt32, n UInt64) ENGINE = MergeTree ORDER BY twice;
+         CREATE MATERIALIZED VIEW doubled_mv TO doubled AS SELECT twice, count() AS n FROM rolls GROUP BY twice;`,
       );
       yield* exec(["migrate", "generate", "odd"]);
+      for (const name of ["29990101000000_late", "29990101000001_view"])
+        yield* fs.makeDirectory(join(dir, "migrations", name));
+      yield* file(
+        "migrations/29990101000000_late/migration.sql",
+        "ALTER TABLE rolls ADD COLUMN late UInt32 DEFAULT rand() % 2;",
+      );
+      yield* file(
+        "migrations/29990101000001_view/migration.sql",
+        `CREATE TABLE added (id UInt32, total UInt64) ENGINE = MergeTree ORDER BY id;
+         CREATE MATERIALIZED VIEW added_mv TO added AS SELECT id, sum(late) AS total FROM rolls GROUP BY id;`,
+      );
       for (const [view, reason] of [
         ["reserved", /Cannot split batches by NULL/],
         ["replaced", /uses ReplacingMergeTree/],
         ["short", /n must have type UInt64/],
+        ["rolled", /k is an ALIAS column/],
+        ["added", /late was added to rolls/],
       ] as const)
         yield* exec(
           `backfill create job --view ${view}_mv --from 1 --to 9 --batch-size 4`.split(
@@ -224,6 +242,11 @@ serverTests("Generated backfills", (it) => {
           ),
           reason,
         );
+      yield* exec(
+        "backfill create job --view doubled_mv --from 1 --to 9 --batch-size 4".split(
+          " ",
+        ),
+      );
     }),
   );
 
@@ -287,38 +310,41 @@ serverTests("Generated backfills", (it) => {
     }),
   );
 
-  it.effect("keeps the files of a view with one key and count()", () =>
-    Effect.gen(function* () {
-      const { exec, file, dir, fs } = yield* fixture;
-      yield* file(
-        "schema/counts.sql",
-        `CREATE TABLE counts (id UInt32, n UInt64) ENGINE = Memory;
-         CREATE MATERIALIZED VIEW counts_mv TO counts AS SELECT id, count() AS n FROM events GROUP BY id;`,
-      );
-      yield* exec(["migrate", "generate", "counts"]);
-      const create = (name: string, ...args: string[]) =>
-        Effect.gen(function* () {
-          yield* exec(
-            `backfill create ${name} --view counts_mv --from 1 --to 9 --batch-size 4`
-              .split(" ")
-              .concat(args),
-          );
-          const read = (path: string) =>
-            fs.readFileString(join(dir, "backfills", name, path));
-          return [yield* read("backfill.sql"), yield* read("verify.sql")];
-        });
-      const range = "id >= {from:UInt64} AND id < {to:UInt64}";
-      const query = `SELECT id, count() AS n FROM events WHERE ${range} GROUP BY id`;
-      const stored = `SELECT id, n FROM counts WHERE ${range}`;
-      const verify = `SELECT NOT EXISTS (${query} EXCEPT ALL ${stored}) AND NOT EXISTS (${stored} EXCEPT ALL ${query}) AS ok\n`;
-      expect(yield* create("old")).toEqual([
-        `INSERT INTO counts ${query}\n`,
-        verify,
-      ]);
-      expect(yield* create("ranged", "--strategy", "range")).toEqual([
-        `INSERT INTO counts (id, n) ${query}\n`,
-        verify,
-      ]);
-    }),
+  // top needs quotes at the start of a query, but not where these files use it.
+  it.effect.each(["n", "top"])(
+    "keeps the files of a view with one key and count() AS %s",
+    (n) =>
+      Effect.gen(function* () {
+        const { exec, file, dir, fs } = yield* fixture;
+        yield* file(
+          "schema/counts.sql",
+          `CREATE TABLE counts (id UInt32, ${n} UInt64) ENGINE = Memory;
+         CREATE MATERIALIZED VIEW counts_mv TO counts AS SELECT id, count() AS ${n} FROM events GROUP BY id;`,
+        );
+        yield* exec(["migrate", "generate", "counts"]);
+        const create = (name: string, ...args: string[]) =>
+          Effect.gen(function* () {
+            yield* exec(
+              `backfill create ${name} --view counts_mv --from 1 --to 9 --batch-size 4`
+                .split(" ")
+                .concat(args),
+            );
+            const read = (path: string) =>
+              fs.readFileString(join(dir, "backfills", name, path));
+            return [yield* read("backfill.sql"), yield* read("verify.sql")];
+          });
+        const range = "id >= {from:UInt64} AND id < {to:UInt64}";
+        const query = `SELECT id, count() AS ${n} FROM events WHERE ${range} GROUP BY id`;
+        const stored = `SELECT id, ${n} FROM counts WHERE ${range}`;
+        const verify = `SELECT NOT EXISTS (${query} EXCEPT ALL ${stored}) AND NOT EXISTS (${stored} EXCEPT ALL ${query}) AS ok\n`;
+        expect(yield* create("old")).toEqual([
+          `INSERT INTO counts ${query}\n`,
+          verify,
+        ]);
+        expect(yield* create("ranged", "--strategy", "range")).toEqual([
+          `INSERT INTO counts (id, ${n}) ${query}\n`,
+          verify,
+        ]);
+      }),
   );
 });

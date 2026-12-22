@@ -4,6 +4,7 @@ import type { Snapshot } from "../catalog.ts";
 import {
   checkDestination,
   checkSource,
+  originalColumns,
   quoter,
   readView,
   render,
@@ -44,7 +45,7 @@ const read = (query: string) => readView("daily_mv", query, source);
 const check = (query: string, target: Table) =>
   Effect.gen(function* () {
     const shape = yield* read(query);
-    yield* checkSource("daily_mv", shape, source);
+    yield* checkSource("daily_mv", shape, source, new Set());
     yield* checkDestination("daily_mv", shape, source, target);
     return shape;
   });
@@ -389,6 +390,95 @@ describe("AggregatingMergeTree", () => {
           HAVING uniqMerge(users) != max(finalizeAggregation(users))
         ) AS ok"
       `);
+    }),
+  );
+});
+
+describe("checkSource", () => {
+  const computed = {
+    ...source,
+    columns: [
+      "day",
+      "fixed",
+      "sum_",
+      "chain",
+      "noisy",
+      "stamp",
+      "dict",
+      "deep",
+    ].map((name): [string, string] => [
+      name,
+      name === "day" ? "Date" : "UInt32",
+    ]),
+    sql: `CREATE TABLE events (day Date, fixed UInt32 DEFAULT 7,
+      sum_ UInt32 ALIAS toUInt32(fixed) + 1, chain UInt32 MATERIALIZED sum_ * 2,
+      noisy UInt32 DEFAULT rand(), stamp UInt32 ALIAS CURRENT_TIMESTAMP,
+      dict UInt32 DEFAULT dictGet('d', 'v', 1), deep UInt32 ALIAS noisy + 1)
+      ENGINE = MergeTree ORDER BY day`,
+  };
+  const use = (column: string, original: string[] = []) =>
+    checkSource(
+      "daily_mv",
+      {
+        keys: [{ name: "day", column: "day" }],
+        values: [{ name: "v", fn: "sum", column, state: false }],
+      },
+      computed,
+      new Set(original),
+    );
+  it.effect.each(["fixed", "sum_", "chain"])("accepts %s", (column) =>
+    use(column),
+  );
+  it.effect("accepts any default that every row stores", () =>
+    Effect.all([use("noisy", ["noisy"]), use("deep", ["noisy"])]),
+  );
+  it.effect.each([
+    ["noisy", /was added to events or changed/],
+    ["dict", /was added to events or changed/],
+    ["stamp", /ALIAS column/],
+    ["deep", /ALIAS column/],
+  ] as const)("refuses %s", ([column, message]) =>
+    Effect.gen(function* () {
+      expect(yield* reason(use(column))).toMatch(message);
+    }),
+  );
+  it.effect("follows renames and changes of the source", () =>
+    Effect.gen(function* () {
+      const step = (
+        kind: string,
+        target: string,
+        sql: string,
+        to?: string,
+      ) => ({
+        kind,
+        target,
+        sql,
+        to,
+        path: "1.sql",
+      });
+      const steps = [
+        step(
+          "create",
+          "old",
+          "CREATE TABLE old (a UInt8, b UInt8, c UInt8, e UInt8 ALIAS a) ENGINE = Memory",
+        ),
+        step(
+          "addColumn",
+          "old",
+          "ALTER TABLE old ADD COLUMN d UInt8 DEFAULT rand()",
+        ),
+        step(
+          "alter",
+          "old",
+          "ALTER TABLE old MODIFY COLUMN b UInt16, MODIFY COMMENT 'a'",
+        ),
+        step("renameTable", "old", "RENAME TABLE old TO events", "events"),
+        step("addColumn", "other", "ALTER TABLE other ADD COLUMN a UInt8"),
+      ] as unknown as Parameters<typeof originalColumns>[0];
+      expect([...(yield* originalColumns(steps, "events"))]).toEqual([
+        "a",
+        "c",
+      ]);
     }),
   );
 });
