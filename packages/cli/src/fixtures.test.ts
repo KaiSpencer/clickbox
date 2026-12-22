@@ -85,6 +85,10 @@ it.effect("looks for no header in the rows of an INSERT", () =>
       "INSERT INTO events FORMAT CSV\nv\nhello",
       "INSERT INTO events (select) FORMAT CSV\nselect\nhello",
       "INSERT INTO events SELECT v FROM input('v String') FORMAT CSV\nv",
+      "INSERT INTO events SELECT v FROM \"input\"('v String') FORMAT CSV\nv",
+      "INSERT INTO events SELECT v FROM `input`('v String') FORMAT CSV\nv",
+      // These rows are not SQL either.
+      "SELECT v FROM input('v String') FORMAT TSV\n{size:UInt64}",
       "INSERT INTO events (v) SETTINGS async_insert = 0 FORMAT TSV\nv\n'",
     ])
       expect(yield* settings(source), source).toMatchObject({
