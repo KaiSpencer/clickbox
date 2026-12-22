@@ -63,3 +63,40 @@ After reviewing the artifacts, run `nub run stages` with an npm CLI supporting `
 Use ↑/↓ to move, Space to toggle Yes/No and Enter to review. Check versions and tags carefully, especially older stages tagged `latest`. Select All includes every listed version. Review the publication order before confirming. Each package publishes in ascending semantic version order, so the highest selected version for each tag goes last. If a batch stops midway, earlier versions may already be live. Confirm with y to publish immediately. No leaves a stage pending. Piping the output only lists stages.
 
 The command requests an OTP from 1Password before each approval, publishes the library before the CLI and stops on failure. Earlier approvals remain published. Check the registry before retrying.
+
+## VS Code extension
+
+The extension in `editors/vscode` is published by hand and has its own version. It starts whichever `clickbox-cli` the project has installed, so it does not need a release for each CLI version.
+
+Do not add a changeset that names `clickbox-sql`. Bumping its version in the **Version Packages** PR would stop that PR counting as version-only, and npm staging would not start.
+
+### Build the extension
+
+Raise `version` in `editors/vscode/package.json` and add an entry to its `CHANGELOG.md`. Neither store accepts the same version twice. Merge that to main, then use Node 24 to build from a clean checkout of the exact commit you are publishing.
+
+The README and changelog become the store page, so they must describe that build. Check that every setting and feature they mention is in the commit, and that anything added since the last release is mentioned. Do not publish an older `.vsix`.
+
+```sh
+nub install --frozen-lockfile
+cd editors/vscode
+npm exec --yes --package=@vscode/vsce@4.1.1 -- vsce package --no-dependencies
+```
+
+Install the `.vsix` with **Extensions: Install from VSIX…**. Open a Clickbox project and check hover and completion in a `.sql` file. The [smoke test](testing.md#optional-sql-editor-tooling) checks the same features in a separate VS Code profile. Upload this same file to both stores.
+
+### VS Code Marketplace
+
+Sign in to the [publisher page](https://marketplace.visualstudio.com/manage) and upload the `.vsix` to the `clickbox` publisher. For the first release, create that publisher and add a new Visual Studio Code extension. For later ones, choose **Update** on the existing extension. No access token is needed.
+
+### Open VSX
+
+Cursor and other editors install from Open VSX. The first release needs an [Eclipse account](https://accounts.eclipse.org/user/register) with your GitHub username filled in and a signed publisher agreement, which you accept from the [Open VSX profile page](https://open-vsx.org/user-settings/profile). Create an [access token](https://open-vsx.org/user-settings/tokens), then publish from `editors/vscode` in zsh. Skip `create-namespace` after the first release.
+
+```sh
+read -s "OVSX_PAT?Open VSX token: " && export OVSX_PAT
+npx ovsx@1.5.0 create-namespace clickbox
+npx ovsx@1.5.0 publish "clickbox-sql-$(node -p 'require("./package.json").version').vsix"
+unset OVSX_PAT
+```
+
+Delete the token afterwards. The listing shows as unverified until you [claim the namespace](https://github.com/EclipseFdn/open-vsx.org/issues/new/choose). Do that after the Marketplace release, because the form asks about a matching publisher there.
