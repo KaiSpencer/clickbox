@@ -195,17 +195,32 @@ describe("checkDestination", () => {
     [
       columns,
       "SummingMergeTree ORDER BY (day, country) TTL day + INTERVAL 1 DAY DELETE WHERE total < 0",
-      /TTL that can treat rows/,
+      /the TTL DELETE WHERE total < 0, which can treat rows/,
     ],
     [
       columns,
       "SummingMergeTree ORDER BY (day, country) TTL day + INTERVAL 1 DAY DELETE WHERE extra.null",
-      /TTL that can treat rows/,
+      /the TTL DELETE WHERE extra.null, which/,
     ],
     [
       columns,
       "SummingMergeTree ORDER BY (day, country) TTL day DELETE WHERE rowNumberInBlock() = 1",
-      /TTL that can treat rows/,
+      /the TTL DELETE WHERE rowNumberInBlock\(\) = 1, which/,
+    ],
+    [
+      columns,
+      "SummingMergeTree ORDER BY (day, country) TTL toDateTime(day) + INTERVAL 1 DAY",
+      /the TTL toDateTime\(day\) \+ toIntervalDay\(1\), which/,
+    ],
+    [
+      { ...columns, extra: "Nullable(Int64)", total: "Int64" },
+      "SummingMergeTree((total, extra)) PARTITION BY toStartOfInterval(day, INTERVAL 1 MONTH) ORDER BY (day, country)",
+      /has toStartOfInterval\(day, toIntervalMonth\(1\)\) in ORDER BY or PARTITION BY/,
+    ],
+    [
+      { ...columns, extra: "Nullable(Int64)", total: "Int64" },
+      "SummingMergeTree((total, extra)) ORDER BY (day, country, (toYear(day) + 1) / 2)",
+      /has \(toYear\(day\) \+ 1\) \/ 2 in ORDER BY/,
     ],
     [
       columns,
@@ -230,7 +245,7 @@ describe("checkDestination", () => {
     [
       columns,
       "SummingMergeTree PARTITION BY day = '12-22' ORDER BY (day, country)",
-      /keep rows of one group apart/,
+      /has day = '12-22' in ORDER BY or PARTITION BY.*keep rows of one group apart/,
     ],
     [
       columns,
@@ -428,6 +443,17 @@ describe("checkStored", () => {
           ? /ALIAS column.*Write the job yourself/
           : /was added to events or redefined.*Write the job yourself/,
       );
+    }),
+  );
+  it.effect("names the expression that it refuses", () =>
+    Effect.gen(function* () {
+      expect(yield* reason(use("local_day"))).toContain(
+        "its expression toDate(ts) always",
+      );
+      expect(yield* reason(use("noisy"))).toContain(
+        "its DEFAULT expression rand() is not",
+      );
+      expect(yield* reason(use("deep"))).toContain("noisy + 1");
     }),
   );
   it.effect("accepts any default that every row stores", () =>

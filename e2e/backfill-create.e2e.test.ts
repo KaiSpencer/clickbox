@@ -226,7 +226,7 @@ serverTests("Generated backfills", (it) => {
         ["reserved", /Cannot split batches by NULL/],
         ["replaced", /uses ReplacingMergeTree/],
         ["short", /n must have type UInt64/],
-        ["expiring", /TTL that can treat rows/],
+        ["expiring", /which can treat rows/],
         ["rolled", /k is an ALIAS column/],
         ["added", /late was added to rolls/],
         ["unsure", /n was added to unsure/],
