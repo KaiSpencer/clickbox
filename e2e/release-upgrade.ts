@@ -1,6 +1,7 @@
 // Continue state written by a published CLI with the packed workspace CLI, then
 // run the published CLI again. Usage:
-//   node release-upgrade.ts <temp> '<json array of Target>'
+//   node release-upgrade.ts <temp>                  Pack and install the workspace CLI
+//   node release-upgrade.ts <temp> '<json Target>'  Then test one release
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { mkdirSync, realpathSync, writeFileSync } from "node:fs";
@@ -24,8 +25,7 @@ type Target = {
   readonly journal: string;
 };
 
-const [temp, list] = process.argv.slice(2) as [string, string];
-const targets: Target[] = JSON.parse(list);
+const [temp, input] = process.argv.slice(2) as [string, string?];
 for (const key of ["CLICKBOX_URL", "CLICKBOX_E2E_URL", "NODE_OPTIONS"])
   delete process.env[key];
 if (realpathSync(temp).startsWith(realpathSync(root) + "/"))
@@ -34,7 +34,14 @@ if (realpathSync(temp).startsWith(realpathSync(root) + "/"))
 // Both installs fetch third-party packages, so name the registry on failure.
 const install = (dir: string, label: string) => {
   try {
-    npm(dir, "install", "--prefer-offline");
+    try {
+      npm(dir, "install", "--prefer-offline");
+    } catch (error) {
+      // Cached metadata does not list versions published since it was saved.
+      if (!String((error as { stderr?: unknown }).stderr).includes("ETARGET"))
+        throw error;
+      npm(dir, "install", "--prefer-online");
+    }
   } catch (cause) {
     throw new Error(
       `Cannot install ${label} from the npm registry. The release upgrade test needs registry access or a warm npm cache.`,
@@ -43,14 +50,16 @@ const install = (dir: string, label: string) => {
   }
 };
 
-const artifacts = artifactsFor(temp);
 const current = join(temp, "current");
-mkdirSync(current);
-json(join(current, "package.json"), {
-  private: true,
-  devDependencies: { "clickbox-cli": artifacts["clickbox-cli"] },
-});
-install(current, "the packed workspace CLI");
+if (!input) {
+  const artifacts = artifactsFor(temp);
+  mkdirSync(current);
+  json(join(current, "package.json"), {
+    private: true,
+    devDependencies: { "clickbox-cli": artifacts["clickbox-cli"] },
+  });
+  install(current, "the packed workspace CLI");
+}
 const workspaceCli = join(current, "node_modules/.bin/clickbox");
 const workspaceVersion = manifest(join(root, "packages/cli")).version;
 
@@ -85,7 +94,8 @@ const write = (dir: string, path: string, content: string) => {
   writeFileSync(join(dir, path), content);
 };
 
-for (const target of targets) {
+if (input) {
+  const target: Target = JSON.parse(input);
   const { version, url, adopted, journal } = target;
   const label = "clickbox-cli@" + version;
   console.time(label);
