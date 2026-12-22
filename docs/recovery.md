@@ -49,9 +49,10 @@ If another target already has all the others, rebase against that target. If nei
 
 `rebase` does not move a migration with its own `requires.json`. On a new database, its job could then run after every migration that is already applied, and `rebase` cannot check that the job still works there. If your migration is not published anywhere, move it by hand:
 
-1. Look at each migration between the old position and the new one, which is after the last migration that has started. Check that `backfill.sql` and `verify.sql` still work after it. Include tables that they read through a function or a view, and tables that a view fills from the destination. If your migration writes rows, check that it still writes the same ones.
-2. If they do not fit and the job has not started, change its files. If it has started, leave them as they are, because a changed job cannot resume. A new database then cannot run the job in this order.
-3. Follow the steps in [Rebase while other migrations are pending](#rebase-while-other-migrations-are-pending), even if no other migration is pending. They finish started backfills before a schema change can strand them.
+1. Look at each migration between the old position and the new one, which is after the last migration that has started. Check that `backfill.sql` and `verify.sql` still work after it. Include tables that they read through a function or a view, and tables that a view fills from the destination.
+2. If your migration writes rows, move it only if nothing between the two positions reads or changes a table that it reads or writes. That includes views, and every backfill that can run in between. In the new order, they can miss the new rows or count them twice, and verification can still pass. If something does, first work out how each of those tables gets the right rows.
+3. If the job files do not fit and the job has not started, change its files. If it has started, leave them as they are, because a changed job cannot resume. A new database then cannot run the job in this order.
+4. Follow the steps in [Rebase while other migrations are pending](#rebase-while-other-migrations-are-pending), even if no other migration is pending. They finish started backfills before a schema change can strand them.
 
 ## Long-running statements
 
