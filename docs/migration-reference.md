@@ -312,9 +312,9 @@ Each replica has its own history, so connect to the server that ran the work bef
 
 Earlier versions accepted these databases, so your rows and history may be split between replicas. Often every connection went to one server, and the others hold only empty tables. Then you can keep that server and remove the other copies:
 
-1. Pause writes and [back up](https://clickhouse.com/docs/operations/backup) the database on every replica.
-2. Connect to each replica directly, not through a load balancer. Count the rows of every table, including those that views write to, and run `migrate status`. Use an account that no row policy restricts, because hidden rows look like missing ones.
-3. Continue only if one replica has the complete migration history and all other replicas have no rows in any table of this database. If not, see below.
+1. Pause writes and [back up](https://clickhouse.com/docs/operations/backup) the database on every replica. Include the [journal](configuration.md#project-configuration) and its backfill history if they are in another database.
+2. Connect to each replica directly, not through a load balancer. List all tables with `SHOW TABLES FROM my_db` and count the rows of each one, including tables that views write to and tables that Clickbox does not manage. Then run `migrate status`, and `backfill status` for each job. Use an administrator account with `SHOW TABLES` and `SELECT` on the whole database and no row policy, because a table or row that is hidden from the account looks like a missing one. If you cannot be sure that you see everything, stop here.
+3. Continue only if one replica has the complete migration and backfill history and all other replicas have no rows in any table of this database. If not, see below.
 4. On each of the other servers, run `DROP DATABASE my_db SYNC`. This removes the copy on that server only. Do not add `ON CLUSTER`, which would remove every copy.
 5. On the server that you kept, check the rows again and run `migrate status`. It now warns about one replica, and `migrate apply` works. Point your application at this server only.
 
