@@ -151,6 +151,39 @@ On ClickHouse 25.11 and later, a query that fails part way through a result reje
 > [!NOTE]
 > Clickbox never retries a write. If the connection drops before a response arrives, an insert may or may not have landed. Check the target before sending it again.
 
+## Find a file's queries in the query log
+
+Clickbox gives every request from a SQL import its own query ID, so you can find a file's queries in `system.query_log`. There is nothing to set up in Clickbox. To search the log you need `SELECT` on `system.query_log`, and query logging must be on, which is the ClickHouse default.
+
+```text
+clickbox-3f9a1c0b7d2e4a68-7c2ee3ae-8a6e-46d8-9c6d-7919054efd3f
+```
+
+After `clickbox-` come 16 characters of a hash of the file's text, then a random UUID. The ID contains no file name, path or parameter values. ClickHouse itself still logs the SQL text, including parameter values, as it does for any client.
+
+To search for a file, work out its hash first. Clickbox has no command for this yet.
+
+```sh
+shasum -a 256 queries/events.sql | cut -c1-16
+```
+
+If your checkout uses Windows line endings, convert them first with `perl -pe 's/\r\n/\n/' queries/events.sql | shasum -a 256 | cut -c1-16`.
+
+```sql
+SELECT event_time, query_duration_ms, read_rows, read_bytes, memory_usage
+FROM system.query_log
+WHERE event_date >= today() - 1
+  AND type = 'QueryFinish'
+  AND startsWith(query_id, 'clickbox-3f9a1c0b7d2e4a68-')
+ORDER BY event_time DESC
+LIMIT 20
+```
+
+- Any edit to the file changes the hash, even in a comment. Only a switch between Windows and Unix line endings does not. Files with identical text share one.
+- Upgrade `clickbox` and `clickbox-cli` together, then rebuild your bundle. If either is older, queries still run but keep the client's random ID.
+- The client's random ID also stays on `describe()` calls, on the `DESCRIBE` before a [bulk insert](inserts.md#bulk-inserts) and on queries [without a SQL import](#without-a-sql-import).
+- Clickbox does not set `log_comment`, so yours is kept.
+
 ## Without a SQL import
 
 The `query` and `command` factories accept SQL text and a map of parameter types. They skip analysis, so rows are typed as `Record<string, unknown>`.
