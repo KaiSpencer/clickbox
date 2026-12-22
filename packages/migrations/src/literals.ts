@@ -18,7 +18,10 @@ type Literal =
   // Without a value, the number is not an integer or cannot be read.
   | { readonly kind: "number"; readonly value?: bigint | undefined }
   | { readonly kind: "text"; readonly value: string }
-  | { readonly kind: "list" | "map"; readonly items: readonly Literal[] }
+  | {
+      readonly kind: "array" | "tuple" | "map";
+      readonly items: readonly Literal[];
+    }
   | { readonly kind: "null" | "boolean" };
 
 function numeric(written: string): bigint | undefined {
@@ -67,14 +70,14 @@ export function readLiteral(
     if (take("-")) return signed(-1n);
     if (take("[")) {
       const found = items("]");
-      return found && { kind: "list", items: found.list };
+      return found && { kind: "array", items: found.list };
     }
     if (take("(")) {
       const found = items(")");
       const [only] = found?.list ?? [];
       return found && only && !found.commas
         ? only
-        : found && { kind: "list", items: found.list };
+        : found && { kind: "tuple", items: found.list };
     }
     const token = tokens[at];
     if (!token) return undefined;
@@ -86,11 +89,11 @@ export function readLiteral(
     const word = token.text.toLowerCase();
     if (word === "null") return { kind: "null" };
     if (word === "true" || word === "false") return { kind: "boolean" };
-    if (!/^(array|tuple|map)$/.test(word) || !take("(")) return undefined;
+    if (word !== "array" && word !== "tuple" && word !== "map")
+      return undefined;
+    if (!take("(")) return undefined;
     const found = items(")");
-    return (
-      found && { kind: word === "map" ? "map" : "list", items: found.list }
-    );
+    return found && { kind: word, items: found.list };
   }
   function signed(sign: bigint): Literal | undefined {
     const item = read();
@@ -202,21 +205,22 @@ function pairs(
   inner: readonly Node[],
   literal: Literal,
 ): readonly (readonly [Node, Literal])[] | undefined {
-  if (literal.kind !== "list" && literal.kind !== "map") return undefined;
+  if (!("items" in literal)) return undefined;
   const { items } = literal;
   const zip = (values: readonly Literal[]) =>
     values.length === inner.length
       ? inner.map((type, i) => [type, values[i]!] as const)
       : undefined;
-  if (name === "array" && literal.kind === "list" && inner[0])
+  if (name === "array" && literal.kind === "array" && inner[0])
     return items.map((item) => [inner[0]!, item]);
-  if (name === "tuple" && literal.kind === "list") return zip(items);
+  if (name === "tuple" && literal.kind === "tuple") return zip(items);
   if (name === "map" && literal.kind === "map" && items.length % 2 === 0)
     return items.map((item, i) => [inner[i % 2]!, item]);
-  // A map can also be written as an array of pairs.
-  if (name !== "map" || literal.kind !== "list") return undefined;
+  // A map can also be written as an array of pairs. The other form, a tuple of
+  // all keys and all values, is not read here.
+  if (name !== "map" || literal.kind !== "array") return undefined;
   const all = items.map((item) =>
-    item.kind === "list" ? zip(item.items) : undefined,
+    item.kind === "tuple" ? zip(item.items) : undefined,
   );
   return all.every((item) => item !== undefined) ? all.flat() : undefined;
 }

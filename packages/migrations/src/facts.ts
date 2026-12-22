@@ -457,10 +457,11 @@ export function breaksView(
 
 // Functions that read or call something outside the database, or that wait.
 // The region functions, lemmatize, synonyms and the custom subdomain functions
-// read files that the server's configuration names.
+// read files that the server's configuration names. Functions that identify the
+// server or the query, such as hostName and version, are allowed.
 // After IN, some of these are table functions.
 const outsideFunctions =
-  /^(file\w*|filesystem|url\w*Cluster|url|s3\w*|gcs|oss|cosn|azureBlobStorage\w*|hdfs\w*|iceberg\w*|deltaLake\w*|hudi\w*|paimon\w*|remote|remoteSecure|cluster|clusterAllReplicas|mysql|postgresql|sqlite|mongodb|redis|jdbc|odbc|mssql|oracle|hive\w*|bigquery|elasticsearch|ytsaurus|arrow\w*|prometheusQuery\w*|executable\w*|input|eval|loop|merge|mergeTree\w+|dictionary|dictGet\w*|dictHas|dictIsIn|joinGet\w*|hasColumnInTable|catboostEvaluate|generateSerialID|naiveBayes\w*|sleep\w*|predict\w*|assignCentroid|region[A-Z]\w*|lemmatize|synonyms|\w+SubdomainCustom\w*|addressTo\w+|logTrace|showCertificate|zookeeper\w*|getMacro|getServerPort|getServerSetting|getMergeTreeSetting|getMaxTableNameLengthForDatabase|ai[A-Z]\w*)$/i;
+  /^(file\w*|filesystem\w*|url\w*Cluster|url|s3\w*|gcs|oss|cosn|azureBlobStorage\w*|hdfs\w*|iceberg\w*|deltaLake\w*|hudi\w*|paimon\w*|remote|remoteSecure|cluster|clusterAllReplicas|mysql|postgresql|sqlite|mongodb|redis|jdbc|odbc|mssql|oracle|hive\w*|bigquery|elasticsearch|ytsaurus|arrow\w*|prometheusQuery\w*|executable\w*|input|eval|loop|merge|mergeTree\w+|dictionary|dictGet\w*|dictHas|dictIsIn|joinGet\w*|hasColumnInTable|catboostEvaluate|generateSerialID|naiveBayes\w*|sleep\w*|predict\w*|assignCentroid|region[A-Z]\w*|lemmatize|synonyms|\w+SubdomainCustom\w*|addressTo\w+|logTrace|showCertificate|zookeeper\w*|getMacro|getServerPort|tcpPort|displayName|getOSKernelVersion|hasThreadFuzzer|getServerSetting|getMergeTreeSetting|getMaxTableNameLengthForDatabase|ai[A-Z]\w*)$/i;
 
 // IN also accepts a table function, and servers keep adding them. Allow only
 // functions that build a value there.

@@ -174,6 +174,7 @@ it.effect.each<readonly [string, string]>([
     "Array(UInt8) DEFAULT `array`(256)",
     "Array(UInt8) DEFAULT [true, 200]",
     "UInt8 DEFAULT -(-128)",
+    "Map(String, UInt8) DEFAULT (['a', 'b'], [256, 2])",
     "Tuple(UInt8, UInt8) DEFAULT `tuple`(256, 1)",
     "UInt8 DEFAULT '\\x3256'",
     "UInt8 DEFAULT -true",

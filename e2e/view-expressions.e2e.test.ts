@@ -63,6 +63,28 @@ serverTests("View expressions", (it) => {
     }),
   );
 
+  it.effect("plan warns about a view comment that older servers reject", () =>
+    Effect.gen(function* () {
+      const project = yield* emptyProject;
+      yield* project.addMigration(
+        "initial",
+        "CREATE TABLE a (id UInt32) ENGINE = MergeTree ORDER BY id;\nCREATE TABLE b (id UInt32) ENGINE = MergeTree ORDER BY id;\nCREATE MATERIALIZED VIEW v TO b AS SELECT id FROM a COMMENT 'copy'",
+      );
+      const [server] = yield* project.rows("SELECT version() AS version");
+      const old = (server as { version: string }).version.startsWith("26.3.");
+      const plan = yield* project.exec(["migrate", "plan"]);
+      expect(
+        plan.statements.map((s: { warning?: string }) => s.warning),
+      ).toEqual([
+        undefined,
+        undefined,
+        old
+          ? expect.stringMatching(/It needs a view's COMMENT before AS\.$/)
+          : undefined,
+      ]);
+    }),
+  );
+
   it.effect("IF NOT EXISTS does not adopt a view that is already there", () =>
     Effect.gen(function* () {
       const project = yield* emptyProject;
