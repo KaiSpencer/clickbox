@@ -42,6 +42,7 @@ import {
   withoutRejections,
 } from "./plan.ts";
 import {
+  adoptionSteps,
   InvalidMigration,
   projectId,
   load,
@@ -357,9 +358,7 @@ const pendingSteps = Effect.fn("Migrator.plan")(function* (
 const checkBaseline = Effect.fn("Migrator.checkBaseline")(function* (
   pending: MigrationSteps,
 ) {
-  const baseline = pending.filter((step) =>
-    /^\d{14}_adopt\/migration\.sql(?:#\d+)?$/.test(step.path),
-  );
+  const baseline = yield* adoptionSteps(pending);
   if (!baseline.length) return;
   const db = yield* Database;
   const tables = yield* Schema.decodeUnknownEffect(
@@ -371,11 +370,6 @@ const checkBaseline = Effect.fn("Migrator.checkBaseline")(function* (
   );
   const existing = new Set(tables.map((t) => t.name));
   for (const step of baseline) {
-    if (step.kind !== "create" && step.kind !== "view")
-      return yield* new InvalidMigration({
-        path: step.path,
-        reason: "An adoption baseline must contain only object definitions.",
-      });
     if (existing.has(step.target))
       return yield* new InvalidMigration({
         path: step.path,

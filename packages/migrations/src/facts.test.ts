@@ -371,6 +371,7 @@ it.effect.each([
     "arrayMap(`file`, ['a'])",
     "arraySort((file), ['a'])",
     "arrayPartialSort(file, 1, ['a'])",
+    "arrayPartialSort(file, untuple((1, ['a'])))",
     "arrayMap(x -> arrayMap(file, x), [['a']])",
     "mapApply(file, map('a', 'b'))",
   ].map(
