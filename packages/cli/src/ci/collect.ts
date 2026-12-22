@@ -29,7 +29,7 @@ import { discover, display, InputError, project } from "../discovery.ts";
 import { range } from "../report.ts";
 import { digests, historyFaults, readHistory } from "./history.ts";
 import type { Finding, Report } from "./report.ts";
-import { checkoutSql } from "./tree.ts";
+import { checkoutSql, mergeProject } from "./tree.ts";
 
 type Target = ReturnType<typeof project>;
 
@@ -207,8 +207,7 @@ function covers(
       if (i === since.length - 1) return false;
       return (
         got?.arrived.has(job.source) ||
-        ((s.kind === "create" || s.kind === "dropTable") &&
-          tables.includes(s.target)) ||
+        (s.kind === "dropTable" && tables.includes(s.target)) ||
         (s.kind === "renameTable" &&
           (tables.includes(s.target) || tables.includes(s.to)))
       );
@@ -266,10 +265,8 @@ function withRows(
       }
       if (step.kind === "dropView") active.delete(step.target);
       if (step.kind === "insert") fill(step.target, arrived);
-      if (
-        (step.kind === "create" || step.kind === "dropTable") &&
-        pending.has(step)
-      )
+      // Creating a table that is already there changes nothing.
+      if (step.kind === "dropTable" && pending.has(step))
         filled.delete(step.target);
       if (step.kind === "renameTable") {
         const now = (table: string) =>
@@ -642,28 +639,65 @@ export const collect = Effect.fn("CI.collect")(function* (
   if (mine && applied) {
     const migration = (s: MigrationSteps[number]) => s.path.split("/")[0]!;
     const alone = yield* analyse(mine);
-    // Those that the branch does not have yet run between its own ones.
-    const merged = [...newer, ...mine].sort((a, b) =>
-      migration(a) < migration(b) ? -1 : migration(a) > migration(b) ? 1 : 0,
-    );
-    const together = newer.length ? yield* analyse(merged) : alone;
-    if (alone.views && !together.views)
-      report.unchecked.push({
-        part: "Newer migrations of the base branch",
-        reason:
-          "They do not fit together with the migrations of this branch. Update the branch. " +
-          (together.refused?.message ?? ""),
-        failed: false,
-      });
-    const steps = together.views ? merged : mine;
-    const { views, refused: invalidStep } = together.views ? together : alone;
+    // The migrations and jobs once this branch is merged. Those that it does
+    // not have yet run between its own ones.
+    const directory = bases[1]
+      ? yield* attempt(
+          "Changes on the base branch",
+          Effect.sync(() =>
+            mergeProject(
+              {
+                base: before!.migrations,
+                own: target.migrations,
+                tip: bases[1]!,
+              },
+              join(scratch, "merged"),
+            ),
+          ),
+        )
+      : undefined;
+    const merged = directory
+      ? yield* attempt(
+          "Changes on the base branch",
+          Effect.gen(function* () {
+            const steps = yield* load(directory);
+            const { views, refused } = yield* analyse(steps);
+            if (!views && refused) return yield* Effect.fail(refused);
+            const { tables } = yield* inspectSide(
+              { ...target, root: dirname(directory), migrations: directory },
+              new Map(),
+            );
+            return { directory, steps, views, refused, tables };
+          }),
+          (error) =>
+            report.unchecked.push({
+              part: "Changes on the base branch",
+              reason:
+                "Its migrations do not fit together with those of this branch. Update the branch. " +
+                error.message,
+              failed: false,
+            }),
+        )
+      : undefined;
+    const {
+      directory: reviewed,
+      steps,
+      views,
+      refused: invalidStep,
+      tables,
+    } = merged ?? {
+      directory: target.migrations,
+      steps: mine,
+      ...alone,
+      tables: after?.tables,
+    };
     const deployed = new Set([
       // No database can have run one that cannot be read.
       ...[...applied].flatMap(([n, digest]) => (digest ? [n] : [])),
       ...landed,
       ...newer.map(migration),
     ]);
-    const pending = mine.filter((s) => !deployed.has(migration(s)));
+    const pending = steps.filter((s) => !deployed.has(migration(s)));
     const adoption = yield* Effect.result(adoptionSteps(pending));
     const refused =
       invalidStep ??
@@ -677,22 +711,20 @@ export const collect = Effect.fn("CI.collect")(function* (
       });
     const idOf = (directory: string) =>
       projectId(directory).pipe(Effect.orElseSucceed(() => undefined));
-    const own = yield* idOf(target.migrations);
+    const own = yield* idOf(directory ?? target.migrations);
     const started = yield* idOf(before!.migrations);
     // The base branch can have got its first migrations, and with them its ID,
     // after this branch started.
     const id =
       started ??
-      (applied.size === 0 && bases[1] && (own || mine.length > 0)
-        ? yield* idOf(bases[1])
-        : undefined);
+      (applied.size === 0 && bases[1] ? yield* idOf(bases[1]) : undefined);
     // The first format had no ID, and still deploys without one.
     const needsId = (s: MigrationSteps[number]) =>
       s.path.includes("/migration.sql") || s.path.includes("#");
     const old = [
       ...[...history!.values()].flatMap((found) => found ?? []),
       ...newer,
-      ...mine.filter((s) => landed.has(migration(s))),
+      ...steps.filter((s) => landed.has(migration(s))),
     ];
     // Whatever else is there, the readable ones were deployed.
     const legacy = !id && old.length > 0 && !old.some(needsId);
@@ -758,23 +790,14 @@ export const collect = Effect.fn("CI.collect")(function* (
     // describes a table that can already hold rows.
     const external = yield* attempt(
       "Migration review",
-      externalSteps(target.migrations),
+      externalSteps(reviewed),
       invalid,
     );
     const usable = (name: string) =>
-      Effect.result(
-        usableJob(
-          name,
-          target.migrations,
-          bases,
-          steps,
-          finished,
-          after?.tables,
-        ),
-      );
+      Effect.result(usableJob(name, reviewed, bases, steps, finished, tables));
     const jobs: Job[] = [];
     for (const file of globSync("*/backfill.json", {
-      cwd: resolve(target.migrations, "../backfills"),
+      cwd: resolve(reviewed, "../backfills"),
     }).sort()) {
       const job = yield* usable(dirname(file));
       // The backfill commands explain what is wrong with any other.
@@ -829,13 +852,9 @@ export const collect = Effect.fn("CI.collect")(function* (
     const finishes = (name: string) => {
       const gate = steps.findIndex((s) => s.requires === name);
       const latest = gate < 0 ? steps.length : gate;
-      const file = resolve(
-        before!.migrations,
-        "../backfills",
-        name,
-        "backfill.sql",
-      );
-      return existsSync(file)
+      return bases.some((base) =>
+        existsSync(resolve(base, "../backfills", name, "backfill.sql")),
+      )
         ? Math.min(steps.indexOf(pending[0]!), latest)
         : latest;
     };

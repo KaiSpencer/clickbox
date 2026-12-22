@@ -27,7 +27,7 @@ Adds `daily_mv`. Changes `events`. 3 queries checked, 1 with changed types.
 Compared with `f976bece` without connecting to a database.
 ```
 
-It compares your working tree with the commit where the branch started, so later changes on `main` are not reported as yours. A migration that has reached `main` since then, such as one from an earlier pull request that you built on, counts as deployed. Your migrations are reviewed together with the ones that `main` has gained. If they do not fit together, the report lists that and reviews yours alone. When a workflow checks out the merge commit that GitHub makes for a pull request, it compares with the base branch in that commit. Both schemas are replayed in embedded chDB, as for [`clickbox check`](checks.md#check-offline).
+It compares your working tree with the commit where the branch started, so later changes on `main` are not reported as yours. A migration that has reached `main` since then, such as one from an earlier pull request that you built on, counts as deployed. Your migrations are reviewed together with the migrations and backfill jobs that `main` has gained. If they do not fit together, the report lists that and reviews yours alone. When a workflow checks out the merge commit that GitHub makes for a pull request, it compares with the base branch in that commit. Both schemas are replayed in embedded chDB, as for [`clickbox check`](checks.md#check-offline).
 
 [`clickbox check --compare history`](checks.md#preview-a-schema-change) answers a different question. It previews a schema edit before you write its migration, and reports nothing once the migration exists.
 

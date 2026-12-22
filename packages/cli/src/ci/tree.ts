@@ -1,4 +1,12 @@
-import { existsSync, globSync, mkdirSync, readFileSync } from "node:fs";
+import {
+  existsSync,
+  globSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { dirname, join, relative, sep } from "node:path";
 import { execGit, repository } from "../git.ts";
 import { isMigration } from "./history.ts";
@@ -145,4 +153,57 @@ export function checkoutSql(
         .filter((file) => existsSync(file))
         .map((file) => readFileSync(file, "utf8")),
   };
+}
+
+// What Clickbox reads of a project, by its path in there.
+function projectFiles(migrations: string) {
+  const files = new Map<string, string>();
+  for (const [part, directory] of [
+    ["migrations", migrations],
+    ["external", join(dirname(migrations), "external")],
+    ["backfills", join(dirname(migrations), "backfills")],
+  ] as const) {
+    if (!existsSync(directory)) continue;
+    for (const name of readdirSync(directory, {
+      recursive: true,
+      encoding: "utf8",
+    })) {
+      const file = join(directory, name);
+      if (/\.(sql|json)$/.test(name) && statSync(file).isFile())
+        files.set(join(part, name), readFileSync(file, "utf8"));
+    }
+  }
+  return files;
+}
+
+/**
+ * Write the migrations, external tables and backfill jobs of a branch as they
+ * are after merging its base branch. A file that both changed stays as the
+ * branch has it. Returns undefined when the base branch brings nothing.
+ */
+export function mergeProject(
+  sides: { base: string; own: string; tip: string },
+  directory: string,
+) {
+  const base = projectFiles(sides.base);
+  const own = projectFiles(sides.own);
+  const tip = projectFiles(sides.tip);
+  const brought = [...new Set([...base.keys(), ...tip.keys()])].filter(
+    (name) =>
+      own.get(name) === base.get(name) && tip.get(name) !== base.get(name),
+  );
+  if (!brought.length) return undefined;
+  for (const name of brought) {
+    const text = tip.get(name);
+    if (text === undefined) own.delete(name);
+    else own.set(name, text);
+  }
+  const migrations = join(directory, "migrations");
+  mkdirSync(migrations, { recursive: true });
+  for (const [name, text] of own) {
+    const file = join(directory, name);
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, text);
+  }
+  return migrations;
 }

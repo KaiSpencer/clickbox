@@ -139,6 +139,13 @@ CREATE MATERIALIZED VIEW daily TO totals AS SELECT day, count() AS n FROM events
     });
     const other = yield* altered.report(1, "--fail-on", "backfill");
     expect(kinds(other.reviews)).toContainEqual(["backfill", "daily"]);
+    // Creating a table again does not remove its rows.
+    yield* altered.commit({
+      [second]: `${events.replace("TABLE", "TABLE IF NOT EXISTS")}
+CREATE MATERIALIZED VIEW again TO totals AS SELECT day, count() AS n FROM events GROUP BY day;`,
+    });
+    const again = yield* altered.report(1, "--fail-on", "backfill");
+    expect(kinds(again.reviews)).toContainEqual(["backfill", "again"]);
     // The same holds when the base branch has a migration to repair.
     yield* altered.git("checkout", "-q", "main");
     yield* altered.commit({ [second]: "ALTER TABLE (" });
@@ -817,6 +824,47 @@ it.live("reviews a branch together with rows and jobs that main has now", () =>
       },
     ]);
 
+    // A job that only main has, on a column that only main has.
+    const behind = yield* repository({ [first]: events + "\n" + totals });
+    yield* behind.commit({
+      "migrations/20260103000000_view/requires.json": gate,
+      "migrations/20260103000000_view/migration.sql":
+        "CREATE MATERIALIZED VIEW daily TO totals AS SELECT day, count() AS n FROM events GROUP BY day;",
+    });
+    yield* behind.git("checkout", "-q", "main");
+    yield* behind.commit({
+      [second]: "ALTER TABLE events ADD COLUMN seq UInt64;",
+      ...job("history", "events", "20260102000000_second", "seq"),
+    });
+    yield* behind.git("checkout", "-q", "feature");
+    const ready = yield* behind.report(0, "--fail-on", "backfill");
+    expect(kinds(ready.reviews)).toEqual([["deploy", "daily"]]);
+    // Main removes the column, and the branch still has it.
+    yield* behind.git("merge", "-q", "main", "-m", "Update");
+    yield* behind.git("checkout", "-q", "main");
+    yield* behind.commit({
+      "migrations/20260102000001_drop/migration.sql":
+        "ALTER TABLE events DROP COLUMN seq;",
+    });
+    yield* behind.git("checkout", "-q", "feature");
+    expect((yield* behind.report(1)).problems).toMatchObject([
+      { subject: "20260103000000_view" },
+    ]);
+
+    // Main dropped a table that the branch changes.
+    const dropped = yield* repository({ [first]: events + "\n" + totals });
+    yield* dropped.commit({
+      "migrations/20260103000000_add/migration.sql":
+        "ALTER TABLE events ADD COLUMN b String;",
+    });
+    yield* dropped.git("checkout", "-q", "main");
+    yield* dropped.commit({ [second]: "DROP TABLE events;" });
+    yield* dropped.git("checkout", "-q", "feature");
+    expect(yield* dropped.report(0)).toMatchObject({
+      problems: [],
+      unchecked: [{ part: "Changes on the base branch" }],
+    });
+
     // Both sides start the project, with different tables.
     const start = Effect.fn(function* (
       main: Record<string, string>,
@@ -856,7 +904,7 @@ it.live("reviews a branch together with rows and jobs that main has now", () =>
       { ...id, [second]: events },
     );
     expect((yield* clash.report(0)).unchecked).toMatchObject([
-      { part: "Newer migrations of the base branch" },
+      { part: "Changes on the base branch" },
     ]);
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );

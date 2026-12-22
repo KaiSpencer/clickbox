@@ -402,15 +402,14 @@ export const checkJob = Effect.fn("Backfill.check")(function* (
   for (const [i, step] of steps.entries()) {
     if (step.requires !== name) continue;
     yield* refuseReplaced(step.path, job.spec, replacedBy(steps.slice(0, i)));
-    const lost = steps
-      .slice(gated, i)
-      .find(
-        (s) =>
-          ((s.kind === "create" || s.kind === "dropTable") &&
-            (s.target === source || s.target === destination)) ||
-          (s.kind === "renameTable" &&
-            [s.target, s.to].some((t) => t === source || t === destination)),
-      );
+    const lost = steps.slice(gated, i).find(
+      (s) =>
+        // Creating a table that is already there changes nothing.
+        (s.kind === "dropTable" &&
+          (s.target === source || s.target === destination)) ||
+        (s.kind === "renameTable" &&
+          [s.target, s.to].some((t) => t === source || t === destination)),
+    );
     if (lost)
       return yield* fault(
         step.path,
