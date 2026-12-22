@@ -358,7 +358,14 @@ WHERE ts >= toDateTime({from:UInt32}, 'UTC')
 To split batches by the days of a `DateTime`, use the type `Date` and add `toDate`. It is `true` for `toDate(ts)`, or the name of the time zone for `toDate(ts, 'Asia/Tokyo')`.
 
 ```json
-"range": { "column": "ts", "type": "Date", "toDate": true, "from": "2025-03-01", "to": "2025-04-01" }
+{
+  "version": 2,
+  "source": "orders",
+  "destination": "daily_orders",
+  "range": { "column": "ts", "type": "Date", "toDate": true, "from": "2025-03-01", "to": "2025-04-01" },
+  "strategy": "range",
+  "batchSize": { "unit": "day", "count": 7 }
+}
 ```
 
 The `WHERE` of `backfill.sql` then has to use the same expression.
