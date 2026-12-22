@@ -266,7 +266,8 @@ serverTests("Generated backfills", (it) => {
       yield* exec(["migrate", "apply"]);
       yield* migration(
         "29990101000001_keep",
-        "ALTER TABLE counts MODIFY COLUMN n REMOVE TTL;",
+        `ALTER TABLE counts MODIFY COLUMN n REMOVE TTL;
+         CREATE TABLE IF NOT EXISTS wide (id UInt32) ENGINE = MergeTree ORDER BY id;`,
       );
       yield* migration(
         "29990101000002_finish",
