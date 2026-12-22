@@ -406,6 +406,29 @@ export const jobsRequiring = Effect.fn("Backfill.requiring")(function* (
   );
 });
 
+// Jobs that have written something and were never verified. A schema change to
+// their tables would strand them.
+export const unfinishedJobs = Effect.fn("Backfill.unfinished")(function* (
+  root: string,
+  id: string,
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const events = withoutRejections(yield* jobJournal(id).read);
+  const verified = new Set(
+    events.filter((e) => e.phase === "verified").map((e) => e.path),
+  );
+  const names = new Set(
+    events.flatMap((e) => (e.path.includes("/") ? e.path.split("/")[0]! : [])),
+  );
+  // A job whose files are gone cannot resume anyway.
+  const started = [...names].filter(
+    (name) => !verified.has(name + "/verified"),
+  );
+  return yield* Effect.filter(started.sort(), (name) =>
+    fs.exists(resolve(root, "..", "backfills", name, "backfill.json")),
+  );
+});
+
 const count = (job: Job) =>
   Math.ceil((job.spec.to - job.spec.from) / job.spec.batchSize);
 const eventsFor = (events: readonly Event[], name: string) =>

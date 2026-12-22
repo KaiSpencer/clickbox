@@ -30,7 +30,7 @@ Two more commands produce forward corrections.
 - `npx clickbox migrate revert <migration-directory-name>` generates a new migration that undoes a supported change. Update `schema/` to match. Reverting a schema cannot recover deleted rows.
 - `npx clickbox migrate rebase <migration-directory-name>` reorders an unpublished migration from your branch against a trusted target. Preview it, confirm the migration is unpublished everywhere, then repeat with the confirmation token.
 
-The preview also lists `jobs` whose `backfill.json` names the migration. Set `requires` in those files to the new directory name after the rebase. Until then, the jobs refuse to run.
+The preview also lists `jobs` whose `backfill.json` names the migration. Set `requires` in those files to the new directory name after the rebase. Until then, the jobs refuse to run. It lists backfills that have started but are not verified under `unfinished`. Finish them before you apply the migration, because a schema change to their tables would stop them from resuming.
 
 `rebase` stops if a job names your migration in `requires` and an applied migration already waited for that job. Your migration would come after the one that waited, so a new database could never run either. Set `requires` back to an earlier migration.
 
@@ -47,9 +47,9 @@ If another target already has all the others, rebase against that target. If nei
 
 ### Move a migration that waits for a backfill
 
-`rebase` does not move a migration with its own `requires.json`. On a new database, its job would then run after every migration that is already applied, and `rebase` cannot check that the job still works there. If your migration is not published anywhere, move it by hand:
+`rebase` does not move a migration with its own `requires.json`. On a new database, its job could then run after every migration that is already applied, and `rebase` cannot check that the job still works there. If your migration is not published anywhere, move it by hand:
 
-1. Look at each migration between the old position and the new one, which is after the last migration that has started. Check that `backfill.sql` and `verify.sql` still work after it. Include tables that they read through a function or a view, and tables that a view fills from the destination.
+1. Look at each migration between the old position and the new one, which is after the last migration that has started. Check that `backfill.sql` and `verify.sql` still work after it. Include tables that they read through a function or a view, and tables that a view fills from the destination. If your migration writes rows, check that it still writes the same ones.
 2. If they do not fit and the job has not started, change its files. If it has started, leave them as they are, because a changed job cannot resume. A new database then cannot run the job in this order.
 3. Follow the steps in [Rebase while other migrations are pending](#rebase-while-other-migrations-are-pending), even if no other migration is pending. They finish started backfills before a schema change can strand them.
 
