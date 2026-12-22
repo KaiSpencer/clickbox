@@ -104,6 +104,12 @@ const identifiers = (node: unknown): string[] => {
     ? Object.values(node).flatMap(identifiers)
     : [];
 };
+// Whether an expression reads a column, or a part of it such as total.null.
+const reads = (node: unknown) => {
+  const names = identifiers(node);
+  return (column: string) =>
+    names.some((n) => n === column || n.startsWith(column + "."));
+};
 const unsigned = /^UInt(8|16|32|64)$/;
 const bare = (type: string) =>
   /^LowCardinality\((.*)\)$/s.exec(type)?.[1] ?? type;
@@ -482,31 +488,26 @@ export const checkDestination = Effect.fn("Backfill.checkDestination")(
         );
     // Such a TTL can delete one part of a sum, so that rows with the right total
     // still merge into a wrong one.
-    const expiry = new Set(
-      identifiers([
-        ttl_table,
-        table.columns_list.columns.children.map((c) => c.ttl),
-      ]),
-    );
-    const expiring = values.find((v) => expiry.has(v.name));
+    const expires = reads([
+      ttl_table,
+      table.columns_list.columns.children.map((c) => c.ttl),
+    ]);
+    const expiring = values.find((v) => expires(v.name));
     if (expiring || ttl_table?.children.some((t) => t.mode === "GROUP_BY"))
       return yield* refuse(
         `${destination.name} has a TTL that ${expiring ? "depends on " + expiring.name : "uses GROUP BY"}, so merging its rows can change the totals. Use a TTL on the keys only.`,
       );
-    const fixed = new Set([
-      ...identifiers(sorting),
-      ...identifiers(partition_by),
-    ]);
+    const fixed = reads([sorting, partition_by]);
     const listed = identifiers(engine.arguments);
     for (const { name, fn } of values) {
       if (fn === "min" || fn === "max")
         return yield* refuse(
           `${destination.name} uses SummingMergeTree, which would add up the ${fn} values in ${name}.`,
         );
-      if (fixed.has(name) || (listed.length && !listed.includes(name)))
+      if (fixed(name) || (listed.length && !listed.includes(name)))
         return yield* refuse(
           `${destination.name} uses SummingMergeTree, which does not add up ${name}. ` +
-            (fixed.has(name)
+            (fixed(name)
               ? "Remove it from ORDER BY and PARTITION BY."
               : "Add it to the columns in SummingMergeTree(…)."),
         );

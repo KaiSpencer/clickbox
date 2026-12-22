@@ -188,6 +188,16 @@ describe("checkDestination", () => {
     ],
     [
       columns,
+      "SummingMergeTree ORDER BY (day, country) TTL day + INTERVAL 1 DAY DELETE WHERE extra.null",
+      /TTL that depends on extra/,
+    ],
+    [
+      columns,
+      "SummingMergeTree ORDER BY (day, country, extra.null)",
+      /does not add up extra. Remove it/,
+    ],
+    [
+      columns,
       "SummingMergeTree ORDER BY (day, country) TTL day + INTERVAL 1 DAY GROUP BY day",
       /TTL that uses GROUP BY/,
     ],
