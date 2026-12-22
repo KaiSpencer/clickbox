@@ -75,7 +75,9 @@ export function text(
             ? `a ${table.engine} table has no granules`
             : table.rows === 0
               ? "the table is empty"
-              : "no granules in the plan, for example because ClickHouse already knows the count") +
+              : reads.some((read) => read.table === null)
+                ? "the plan does not name it, but it can own a projection above"
+                : "no granules in the plan, for example because ClickHouse already knows the count") +
           rows(table.rows || null),
       );
   if (!lines.length) lines.push("The query reads no tables");

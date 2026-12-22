@@ -183,6 +183,8 @@ function fromText(type: Definition, text: string): unknown {
       : /^(?:false|0)$/.test(text)
         ? false
         : text;
+  // Number() could round other text to a different integer.
+  if (/^U?Int/.test(type.kind) && !/^-?\d+$/.test(text)) return text;
   if (type.ts === "number" && /^[-+]?[\d.]+(?:e[-+]?\d+)?$/i.test(text))
     return Number(text);
   return fromJson(type, text);
@@ -259,7 +261,7 @@ const projections = (ddl: string) =>
     Effect.map(({ columns_list }) =>
       (columns_list.projections?.children ?? []).map(({ name }) => name),
     ),
-    Effect.orElseSucceed(() => undefined),
+    Effect.orElseSucceed(() => (/\bPROJECTION\b/i.test(ddl) ? undefined : [])),
   );
 const serverRow = Schema.decodeUnknownEffect(
   Schema.Tuple([
@@ -366,7 +368,12 @@ export function reads(
       steps++;
     } else if ("Node Type" in value) {
       const type = String(value["Node Type"]);
-      const last = !("Plans" in value) || !value.Plans;
+      // The steps below another one are visited too, so only the last step can
+      // hide a read.
+      const last =
+        !("Plans" in value) ||
+        !Array.isArray(value.Plans) ||
+        !value.Plans.length;
       if ((last || type.includes("Read")) && !others.has(type))
         unknown ??= type;
       steps++;
@@ -378,8 +385,10 @@ export function reads(
   return unknown === undefined ? { reads: found } : { unknown };
 }
 
+const escaped = (name: string) =>
+  "`" + name.replaceAll("\\", "\\\\").replaceAll("`", "\\`") + "`";
 const quoted = (name: string) =>
-  /^\w+$/.test(name) ? name : "`" + name.replaceAll("`", "\\`") + "`";
+  /^[a-z_]\w*$/i.test(name) ? name : escaped(name);
 
 // These mean that the server could not plan the query, whatever it says.
 const unavailable =
@@ -451,9 +460,7 @@ export const explain = Effect.fn("Analyzer.explain")(function* (
   // Existing tables that share a name with a WITH query, which hides them.
   const hidden = new Set<string>();
   const seen = new Set<string>();
-  const projected = new Map<string, string[]>();
-  // Without every table's projections, no read can be given an owner.
-  let known = true;
+  const declarations = new Map<string, readonly string[]>();
   for (const { database, name, query } of found.tables) {
     const [table] = yield* metadata(
       yield* db.rows(
@@ -466,6 +473,15 @@ export const explain = Effect.fn("Analyzer.explain")(function* (
       quoted(name);
     if (!table) {
       if (query) continue;
+      // system.tables leaves out what the account may not read. This fails
+      // with ACCESS_DENIED for that.
+      yield* db.rows(
+        "EXISTS TABLE " +
+          escaped(database || server.database) +
+          "." +
+          escaped(name),
+        {},
+      );
       return yield* refuse("Unknown table " + label);
     }
     // A view or a remote table can hide a subquery that planning would run.
@@ -488,9 +504,11 @@ export const explain = Effect.fn("Analyzer.explain")(function* (
       );
     names.set(key, label);
     const declared = yield* projections(table.ddl);
-    known &&= declared !== undefined;
-    for (const projection of declared ?? [])
-      projected.set(projection, [...(projected.get(projection) ?? []), label]);
+    if (!declared)
+      return yield* refuse(
+        `Cannot read the projections of ${label} from its definition`,
+      );
+    declarations.set(label, declared);
     if (query) hidden.add(label);
     tables.push({
       name: label,
@@ -499,11 +517,17 @@ export const explain = Effect.fn("Analyzer.explain")(function* (
     });
   }
   // A plan names only the projection that it reads, in place of the table.
-  for (const [name, [label]] of projected)
-    if (names.has(name))
-      return yield* refuse(
-        `Cannot tell ${names.get(name)} and the projection ${quoted(name)} of ${label} apart in a query plan`,
-      );
+  const owners = new Map<string, string[]>();
+  for (const [label, declared] of declarations) {
+    if (hidden.has(label)) continue;
+    for (const name of declared) {
+      if (names.has(name))
+        return yield* refuse(
+          `Cannot tell ${names.get(name)} and the projection ${quoted(name)} of ${label} apart in a query plan`,
+        );
+      owners.set(name, [...(owners.get(name) ?? []), label]);
+    }
+  }
   const [{ explain: plan }] = yield* planRow(
     yield* db
       .rows("EXPLAIN json = 1, indexes = 1\n" + statement.text, {}, () =>
@@ -524,8 +548,8 @@ export const explain = Effect.fn("Analyzer.explain")(function* (
     plan,
     names,
     new Map(
-      [...projected].flatMap(([name, [first, ...rest]]) =>
-        known && first && !rest.length ? [[name, first]] : [],
+      [...owners].flatMap(([name, [first, ...rest]]) =>
+        first && !rest.length ? [[name, first]] : [],
       ),
     ),
   );

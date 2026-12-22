@@ -154,6 +154,7 @@ it("fails on a plan that it does not understand", () => {
     [{ "Node Type": "ReadFromRecursiveCTEStep" }, "ReadFromRecursiveCTEStep"],
     [{ "Node Type": "ReadFromMerge", Plans: [read("db.a")] }, "ReadFromMerge"],
     [{ "Node Type": "SomethingNew" }, "SomethingNew"],
+    [{ "Node Type": "SomethingNew", Plans: [] }, "SomethingNew"],
     [[], "no steps"],
   ] as const)
     expect(reads(plan, names)).toEqual({ unknown });

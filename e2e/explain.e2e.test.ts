@@ -241,6 +241,19 @@ serverTests("clickbox explain", (it) => {
         [null, "by_k"],
         ["`other.t`", null],
       ]);
+      expect(
+        yield* p.text(
+          "SELECT id FROM a WHERE k = 3 UNION ALL SELECT count() FROM `other.t`",
+        ),
+      ).toContain(
+        "a: the plan does not name it, but it can own a projection above",
+      );
+      // A table that a WITH query hides owns nothing.
+      expect(
+        yield* owners(
+          "WITH `other.t` AS (SELECT id FROM a WHERE k = 3) SELECT * FROM `other.t`",
+        ),
+      ).toEqual([["a"], [["a", "by_k"]]]);
       yield* p.command(
         `ALTER TABLE a ADD PROJECTION \`${p.database}.other.t\` (SELECT * ORDER BY k)`,
       );
@@ -301,6 +314,8 @@ serverTests("clickbox explain", (it) => {
         ["DateTime64(3)", "2020-01-02 03:04:05"],
       ] as const)
         expect((yield* sample(type, value)).status, type).toBe(0);
+      for (const value of ["1e-400", "0.99999999999999999"])
+        expect((yield* sample("UInt8", value)).status, value).toBe(1);
       // ClickHouse itself would read this as 0.
       expect(yield* sample("UInt8", "256")).toMatchObject({
         status: 1,
@@ -355,6 +370,19 @@ serverTests("clickbox explain", (it) => {
       );
       expect(output).toMatch(/^events: 1 of 1 granules, 1 of 1 parts/);
       expect(output).not.toContain(password);
+      // A table that the account cannot see is not an error in the query.
+      yield* p.command(
+        "CREATE TABLE private (id UInt64) ENGINE=MergeTree ORDER BY id",
+      );
+      const narrow = yield* role(p.url, [`SELECT ON ${p.database}.events`]);
+      expect(
+        yield* p.status("SELECT id FROM private", {
+          CLICKBOX_URL: narrow.url,
+        }),
+      ).toMatchObject({
+        status: 2,
+        output: { error: { code: "CB3002", message: "ACCESS_DENIED" } },
+      });
     }).pipe(Effect.scoped),
   );
 });
