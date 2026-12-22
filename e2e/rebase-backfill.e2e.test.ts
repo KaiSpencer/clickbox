@@ -191,6 +191,39 @@ serverTests("Rebase and backfills", (it) => {
     }),
   );
 
+  it.effect("the way out also works if the job needs a pending migration", () =>
+    Effect.gen(function* () {
+      const p = yield* project;
+      const needed = yield* p.addMigration(
+        "needed",
+        "ALTER TABLE copies ADD COLUMN extra UInt8",
+      );
+      yield* p.job(needed);
+      yield* p.waiting;
+      yield* p.file(
+        "schema/copies.sql",
+        "CREATE TABLE copies (id UInt32, extra UInt8) ENGINE = MergeTree ORDER BY id COMMENT 'filled'",
+      );
+      const late = yield* p.early(
+        "late",
+        "ALTER TABLE events MODIFY COMMENT 'late'",
+      );
+      yield* p.file("schema/events.sql", events("", " COMMENT 'late'"));
+      yield* p.exec(
+        ["migrate", "rebase", late],
+        /waited waits for backfill copy.*out of the migrations directory, run clickbox migrate apply up to that point, finish the job, run clickbox migrate apply, then/s,
+      );
+      yield* p.fs.rename(join(p.migrations, late), join(p.dir, late));
+      yield* p.exec(["migrate", "apply"], /Waiting for verified backfill/);
+      yield* p.run;
+      yield* p.exec(["migrate", "apply"]);
+      yield* p.fs.rename(join(p.dir, late), join(p.migrations, late));
+      yield* p.rebase(late);
+      yield* p.exec(["migrate", "apply"]);
+      yield* p.clean;
+    }),
+  );
+
   it.effect("a rebased migration still waits for its own backfill", () =>
     Effect.gen(function* () {
       const p = yield* project;
@@ -257,6 +290,18 @@ serverTests("Rebase and backfills", (it) => {
       );
 
       yield* p.fs.remove(join(p.migrations, late, "requires.json"));
+      // A job that appears after the preview needs a new approval, and a draft
+      // that cannot be read does not matter.
+      yield* p.job();
+      yield* p.fs.makeDirectory(join(p.dir, "backfills/draft"));
+      yield* p.file("backfills/draft/backfill.json", "{");
+      const stale = yield* p.exec(["migrate", "rebase", late]);
+      expect(stale).not.toHaveProperty("jobs");
+      yield* p.job(late);
+      yield* p.exec(
+        ["migrate", "rebase", late, "--confirm", stale.confirmation],
+        /Stale approval/,
+      );
       const { preview, result, name } = yield* p.rebase(late);
       expect(preview.jobs).toEqual(["copy"]);
       expect(result.jobs).toEqual(["copy"]);

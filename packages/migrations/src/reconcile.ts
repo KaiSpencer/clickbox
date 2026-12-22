@@ -547,6 +547,10 @@ export const rebase = Effect.fn("Migration.rebase")(function* (
         " Move " +
         name +
         " out of the migrations directory, " +
+        // The job itself can need a migration that is still pending.
+        (blocker && !blocker.path.startsWith(first + "/")
+          ? "run clickbox migrate apply up to that point, "
+          : "") +
         (blocker ? "finish the job, " : "") +
         "run clickbox migrate apply, then move it back and rebase it.",
     );
@@ -583,6 +587,7 @@ export const rebase = Effect.fn("Migration.rebase")(function* (
     id,
     name,
     all.map((s) => s.digest),
+    jobs,
     yield* targetIdentity(id),
   ]).slice(0, 20);
   if (!confirm) return { confirmation: token, path: name, ...notes };
