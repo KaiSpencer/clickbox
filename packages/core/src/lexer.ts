@@ -70,9 +70,68 @@ function refusedWaitSettings(names: readonly string[]) {
   return undefined;
 }
 
+// An ALTER TABLE with several actions, each as a statement of its own. A comma
+// starts a new action only before the words of one, because settings and TTLs
+// have commas too. Validation compares the count with the parser's.
+const action =
+  /^(ADD|ALTER|ATTACH|CLEAR|COMMENT|DELETE|DETACH|DROP|FETCH|FORGET|FREEZE|MATERIALIZE|MODIFY|MOVE|REMOVE|RENAME|REPLACE|RESET|UNFREEZE|UPDATE)$/i;
+const alterActions = Effect.fn("SQL.alterActions")(function* (sql: string) {
+  const tokens = yield* editorTokens(sql);
+  const word = (i: number) =>
+    tokens[i]?.word ? tokens[i].text.toUpperCase() : "";
+  const target = tokens[2]?.text ?? "";
+  if (word(0) !== "ALTER" || word(1) !== "TABLE" || word(4) === "QUERY")
+    return undefined;
+  const starts = [3];
+  let depth = 0;
+  for (const [i, { text }] of tokens.entries()) {
+    if (["(", "[", "{"].includes(text)) depth++;
+    if ([")", "]", "}"].includes(text)) depth--;
+    if (!depth && text === "," && action.test(word(i + 1)) && word(i + 2))
+      starts.push(i + 1);
+  }
+  if (starts.length === 1) return undefined;
+  const last = tokens.at(-1)?.text === ";" ? tokens.length - 1 : tokens.length;
+  const end = waitSettings(tokens) ?? last;
+  const bytes = Buffer.from(sql);
+  return {
+    target,
+    settings: bytes
+      .subarray(tokens[end]?.begin ?? bytes.length, tokens[last - 1]!.end)
+      .toString(),
+    actions: starts.map(
+      (start, i) =>
+        "ALTER TABLE " +
+        target +
+        " " +
+        bytes
+          .subarray(
+            tokens[start]!.begin,
+            tokens[(starts[i + 1] ?? end + 1) - 2]!.end,
+          )
+          .toString(),
+    ),
+  };
+});
+
+export const classifyMigration = Effect.fn("SQL.classifyMigration")(function* (
+  sql: string,
+) {
+  const several = yield* alterActions(sql);
+  if (!several) return yield* classifyStatement(sql);
+  const { target, settings } = several;
+  const actions = [];
+  for (const sql of several.actions) {
+    // Each action is checked with the settings, which apply to all of them.
+    const step = yield* classifyStatement(sql + " " + settings);
+    actions.push({ ...step, sql });
+  }
+  return { kind: "alter", target, actions } as const;
+});
+
 // Use ClickHouse's lexer for statement boundaries, including heredocs and
 // nested comments. Preserve the original bytes for checksums and execution.
-export const classifyMigration = Effect.fn("SQL.classifyMigration")(function* (
+const classifyStatement = Effect.fn("SQL.classifyStatement")(function* (
   sql: string,
 ) {
   const tokens = (yield* Effect.tryPromise(() => tokenize(sql))).filter((t) =>

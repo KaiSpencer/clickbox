@@ -5,7 +5,13 @@ import {
   startAttempt,
 } from "./attempt.ts";
 import { gate } from "./backfill.ts";
-import { altersInPlace, classify, type Reviewed } from "./model.ts";
+import {
+  altersInPlace,
+  classify,
+  type Reviewed,
+  type SingleStep,
+  singleSteps,
+} from "./model.ts";
 import { olderServer } from "./older-server.ts";
 import { drift } from "./schema.ts";
 import {
@@ -132,7 +138,10 @@ const execute = Effect.fn("Migrator.execute")(function* (
           "ClickHouse refused DROP TABLE (TABLE_SIZE_EXCEEDS_MAX_DROP_SIZE_LIMIT). Review the size guard and plan again.",
       });
     }
-    const refused = settingRefused(step.kind, error);
+    const refused = settingRefused(
+      singleSteps([step]).map((s) => s.kind),
+      error,
+    );
     if (
       refused ||
       (live &&
@@ -339,6 +348,53 @@ const executePending = Effect.fn("Migrator.executePending")(function* (
   });
 });
 
+function warning({ kind, path }: SingleStep, reviewed: Reviewed) {
+  return reviewed.absent.has(path)
+    ? "Nothing to drop. No earlier migration has this, so Clickbox records the statement without running it."
+    : kind === "dropView"
+      ? "Pause ingestion before dropping the view. Inserts before replacement will be missing from the destination."
+      : kind === "renameTable"
+        ? "Existing references to the old name will break."
+        : kind === "dropTable" || kind === "dropColumn"
+          ? "Stored values will be lost."
+          : kind === "modifyColumn"
+            ? reviewed.rewrites.has(path)
+              ? "This change may rewrite stored data."
+              : "Historical rows without stored values can read differently."
+            : [
+                ...(reviewed.expiring.has(path)
+                  ? [
+                      kind === "modifyTTL"
+                        ? "ClickHouse applies the TTL to stored rows at once and deletes those that have expired."
+                        : kind === "modifySetting"
+                          ? "Changing a setting of a Memory table deletes the rows beyond its limits at once."
+                          : "ClickHouse replaces expired values with the column's default.",
+                    ]
+                  : []),
+                ...(kind === "removeTTL" || kind === "removeColumnTTL"
+                  ? [
+                      "Nothing expires any more. What has expired stays deleted.",
+                    ]
+                  : []),
+                ...(kind === "addIndex"
+                  ? [
+                      "The index covers only new and merged rows. Run MATERIALIZE INDEX to index the others.",
+                    ]
+                  : []),
+                ...(kind === "modifyCodec"
+                  ? ["The codec covers only new and merged rows."]
+                  : []),
+                ...(kind === "modifyQuery"
+                  ? [
+                      "Only rows inserted later use the new query. Existing results remain unchanged.",
+                    ]
+                  : []),
+                ...(kind === "dropIndex"
+                  ? ["Queries may be slower without the index."]
+                  : []),
+              ].join(" ") || undefined;
+}
+
 function makeMigrator(lock: Semaphore.Semaphore) {
   const run = <A, E, R>(
     root: string,
@@ -415,52 +471,15 @@ function makeMigrator(lock: Semaphore.Semaphore) {
               return {
                 path,
                 kind,
-                warning: views.absent.has(path)
-                  ? "Nothing to drop. No earlier migration has this, so Clickbox records the statement without running it."
-                  : kind === "dropView"
-                    ? "Pause ingestion before dropping the view. Inserts before replacement will be missing from the destination."
-                    : kind === "renameTable"
-                      ? "Existing references to the old name will break."
-                      : kind === "dropTable" || kind === "dropColumn"
-                        ? "Stored values will be lost."
-                        : kind === "modifyColumn"
-                          ? views.rewrites.has(path)
-                            ? "This change may rewrite stored data."
-                            : "Historical rows without stored values can read differently."
-                          : [
-                              ...(views.expiring.has(path)
-                                ? [
-                                    kind === "modifyTTL"
-                                      ? "ClickHouse applies the TTL to stored rows at once and deletes those that have expired."
-                                      : kind === "modifySetting"
-                                        ? "Changing a setting of a Memory table deletes the rows beyond its limits at once."
-                                        : "ClickHouse replaces expired values with the column's default.",
-                                  ]
-                                : []),
-                              ...(kind === "removeTTL" ||
-                              kind === "removeColumnTTL"
-                                ? [
-                                    "Nothing expires any more. What has expired stays deleted.",
-                                  ]
-                                : []),
-                              ...(kind === "addIndex"
-                                ? [
-                                    "The index covers only new and merged rows. Run MATERIALIZE INDEX to index the others.",
-                                  ]
-                                : []),
-                              ...(kind === "modifyCodec"
-                                ? ["The codec covers only new and merged rows."]
-                                : []),
-                              ...(kind === "modifyQuery"
-                                ? [
-                                    "Only rows inserted later use the new query. Existing results remain unchanged.",
-                                  ]
-                                : []),
-                              ...(kind === "dropIndex"
-                                ? ["Queries may be slower without the index."]
-                                : []),
-                              ...(older.has(path) ? [older.get(path)!] : []),
-                            ].join(" ") || undefined,
+                warning:
+                  [
+                    ...new Set(
+                      singleSteps([steps[i]!]).map((s) => warning(s, views)),
+                    ),
+                    older.get(path),
+                  ]
+                    .filter(Boolean)
+                    .join(" ") || undefined,
                 target,
                 sql,
                 state:

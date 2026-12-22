@@ -20,7 +20,7 @@ import {
   type Snapshot,
 } from "./schema.ts";
 
-import { classify } from "./model.ts";
+import { classify, singleSteps } from "./model.ts";
 import { validateReplay } from "./validate.ts";
 import {
   changes,
@@ -155,7 +155,7 @@ export const generate = Effect.fn("Schema.generate")(function* (
     revert &&
     (yield* validateReplay(history).pipe(
       Effect.map(({ absent }) =>
-        history.some(
+        singleSteps(history).some(
           (s) =>
             s.path.startsWith(name + "/") &&
             (s.kind === "dropTable" || s.kind === "dropColumn") &&

@@ -3,6 +3,7 @@ import * as Schema from "effect/Schema";
 import type { DatabaseShape } from "@clickbox/core";
 import { parseSql } from "@clickbox/core/parser";
 import { fault } from "./changes.ts";
+import { singleSteps } from "./model.ts";
 import {
   alteredSettings,
   declaredColumns,
@@ -93,7 +94,7 @@ export const readSchema = Effect.fn("Schema.read")(function* (
 // statements out, so that they do not describe the table.
 export function effective(steps: MigrationSteps) {
   const existing = new Set<string>();
-  return steps.filter((step) => {
+  return singleSteps(steps).filter((step) => {
     if (step.kind === "create") {
       if (existing.has(step.target)) return false;
       existing.add(step.target);
@@ -172,7 +173,7 @@ const declaredVersions = Effect.fn("Schema.declaredVersions")(function* (
   const names = new Set<string>();
   const columns = new Map<string, Set<string>>();
   // Parsing every statement is only worth it if one can be skipped.
-  const conditional = steps.some(
+  const conditional = singleSteps(steps).some(
     (s) => s.kind === "addColumn" && /\bEXISTS\b/i.test(s.sql),
   );
   for (const step of effective(steps)) {

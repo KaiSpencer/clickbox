@@ -4,7 +4,7 @@ import * as Schema from "effect/Schema";
 import { parseSql } from "@clickbox/core/parser";
 import { settingNames, viewParts } from "./definition.ts";
 import { alteredSettings } from "./facts.ts";
-import { editorTokens } from "./model.ts";
+import { editorTokens, singleSteps, type SingleStep } from "./model.ts";
 import type { MigrationSteps } from "./source.ts";
 
 // Replay runs a newer ClickHouse than many servers. Say before applying what
@@ -43,9 +43,10 @@ const columnClauses = Effect.fn("OlderServer.columnClauses")(function* (
 });
 
 export const olderServer = Effect.fn("OlderServer.warnings")(
-  function* (steps: MigrationSteps) {
+  function* (written: MigrationSteps) {
+    const steps = singleSteps(written);
     const warnings = new Map<string, string>();
-    const declared = new Map<string, readonly string[]>();
+    const declared = new Map<SingleStep, readonly string[]>();
     for (const step of steps)
       if (
         step.kind === "create" ||
@@ -54,12 +55,12 @@ export const olderServer = Effect.fn("OlderServer.warnings")(
         step.kind === "modifyCodec"
       )
         declared.set(
-          step.path,
+          step,
           step.kind === "create" ? [...(yield* settingNames(step.sql))] : [],
         );
       else if (step.kind === "modifySetting" || step.kind === "resetSetting") {
         const { set, reset } = alteredSettings(yield* parseSql(step.sql));
-        declared.set(step.path, [...set, ...reset]);
+        declared.set(step, [...set, ...reset]);
       }
     if (!declared.size) return warnings;
     const db = yield* Database;
@@ -80,7 +81,7 @@ export const olderServer = Effect.fn("OlderServer.warnings")(
     const [year = 0, month = 0] = server.version.split(".").map(Number);
     const beforeOrder = year < 26 || (year === 26 && month < 8);
     for (const step of steps) {
-      const unknown = (declared.get(step.path) ?? []).filter(
+      const unknown = (declared.get(step) ?? []).filter(
         (name) => !known.has(name) && !memorySetting.test(name),
       );
       const clauses =
@@ -121,7 +122,11 @@ export const olderServer = Effect.fn("OlderServer.warnings")(
             ]
           : []),
       ];
-      if (warning.length) warnings.set(step.path, warning.join(". ") + ".");
+      if (!warning.length) continue;
+      const before = warnings.get(step.path);
+      const text = warning.join(". ") + ".";
+      if (!before?.includes(text))
+        warnings.set(step.path, before ? before + " " + text : text);
     }
     return warnings;
     // A warning is not worth failing a plan for, for example without access.

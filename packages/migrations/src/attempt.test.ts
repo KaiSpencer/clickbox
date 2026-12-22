@@ -31,7 +31,7 @@ it.each<readonly [string, string, string, boolean]>([
 ])("a refused setting in %s with %s %s: %s", (kind, code, message, proven) => {
   const cause = Object.assign(new Error(message), { code });
   const error = new DatabaseError({ operation: "command", cause });
-  expect(settingRefused(kind, error)).toBe(proven);
+  expect(settingRefused([kind], error)).toBe(proven);
 });
 
 const denied = Symbol();
