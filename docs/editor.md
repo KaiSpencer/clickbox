@@ -2,7 +2,7 @@
 
 Clickbox keeps SQL files as the source of truth, so the editor experience comes in two parts.
 
-- **In TypeScript**, the content mapper links your code to the SQL it imports. This works wherever your editor uses the TypeScript 7.1 language service with [typed SQL imports](imports.md) configured. Until VS Code includes TypeScript 7, install Microsoft's [TypeScript 7 extension](https://marketplace.visualstudio.com/items?itemName=TypeScriptTeam.native-preview) as well. Without it, VS Code reports `Cannot find module` on SQL imports.
+- **In TypeScript**, the content mapper links your code to the SQL it imports. This works wherever your editor uses the TypeScript 7.1 language service with [typed SQL imports](imports.md) configured. Until VS Code includes TypeScript 7.1 or later, install Microsoft's [TypeScript 7 extension](https://marketplace.visualstudio.com/items?itemName=TypeScriptTeam.native-preview) as well. Without it, VS Code reports `Cannot find module` on SQL imports.
 - **In SQL files**, the optional Clickbox language server adds completion, hover, diagnostics, quick fixes and formatting.
 
 Neither is required to run a query. There is no watcher to keep alive and no generated file to refresh.
@@ -94,7 +94,7 @@ The server resolves the nearest `tsconfig.json` inside the workspace, including 
 - **Typed parameters.** After a comparison with a known column, such as `workspace_id =`, type `{` and accept `workspaceId:UInt64}`.
 - **Type mismatch warnings.** Declare `{workspaceId:UInt32}` against a `UInt64` column and Clickbox warns, because a narrower parameter can be intentional. A Quick Fix changes the type to match the column.
 - **Row types on hover.** Hover the outer `SELECT` to see the TypeScript row. Selected fields and aliases show inlay type hints.
-- **Sorting keys.** Hover a table, or a column in its sorting key, to see the whole key. Not shown for a schema read from `CLICKBOX_URL`. A [note](#sorting-key-notes) appears under a filter that cannot use it.
+- **Sorting keys.** Hover a table, or a column in its sorting key, to see the whole key. Not shown for a schema read from `CLICKBOX_URL`. A [note](#sorting-key-notes) appears under a filter that cannot use it. Both need `clickbox-cli` 0.8.0 or later.
 - **Quick fixes.** Correct a misspelled column such as `workspce_id` in one edit, or use **Expand SELECT \*** to replace a standalone star with the ordered column names.
 - **Go to Definition.** Jump from a table or column to its declaration in your local `CREATE TABLE` migration.
 - **Insert checks.** For a [single-row insert](inserts.md#insert-one-row), the listed columns and parameter types are checked against the target table.
@@ -116,7 +116,7 @@ Clickbox asks embedded ClickHouse to plan the query against private copies of yo
 
 A note appears only when no primary key, partition key, skip index or projection helps, whichever values the parameters have. Clickbox plans the query with an empty or zero value and another value for each parameter. It gives no note when some other value could change the answer, so [optional filters](native-sql.md#optional-filters) such as `{name:Nullable(String)} IS NULL OR name = {name:Nullable(String)}` never get one.
 
-To turn notes off in VS Code, set `clickbox.performanceHints` to `false`. Extension 0.1.0 does not have that setting, but still shows notes from a newer CLI. Update the extension, or silence each query instead.
+To turn notes off in VS Code, set `clickbox.performanceHints` to `false`. That setting needs extension 0.2.0 or later. Extension 0.1.0 still shows the notes, so silence individual queries there.
 
 To silence one query, use the note's quick fix or add a comment. Formatting skips files that contain comments.
 
