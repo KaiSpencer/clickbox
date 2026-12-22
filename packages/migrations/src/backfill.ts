@@ -485,32 +485,37 @@ const safeSettings: Record<string, string> = {
 };
 
 // A connection that uses the safe settings. A server can forbid changing one.
-// That matters only if its value is not already safe.
 const safely = Effect.fn("Backfill.safely")(function* (name: string) {
   const db = yield* Database;
   const safe = db.withSettings?.(safeSettings);
   if (safe && (yield* Effect.option(safe.rows("SELECT 1")))._tag === "Some")
     return safe;
-  const values = yield* Schema.decodeUnknownEffect(
+  // The same settings can cut this answer short. A setting that it does not
+  // show counts as wrong.
+  const rows = yield* Schema.decodeUnknownEffect(
     Schema.Array(Schema.Struct({ name: Schema.String, value: Schema.String })),
-  )(yield* db.rows("SELECT name, value FROM system.settings"));
-  const wrong = values.filter(
-    (s) => s.name in safeSettings && s.value !== safeSettings[s.name],
+  )(
+    yield* db.rows(
+      "SELECT name, value FROM system.settings WHERE name IN (" +
+        Object.keys(safeSettings)
+          .map((s) => `'${s}'`)
+          .join(", ") +
+        ")",
+    ),
+  );
+  const values = new Map(rows.map((s) => [s.name, s.value]));
+  const wrong = Object.entries(safeSettings).filter(
+    ([setting, value]) => values.get(setting) !== value,
   );
   if (wrong.length)
     return yield* fault(
       name,
       "The settings of your ClickHouse user can make a copy or its check wrong without an error, and the server does not let Clickbox change them. Set " +
         wrong
-          .map(
-            (s) =>
-              s.name +
-              " = '" +
-              safeSettings[s.name] +
-              "' (now '" +
-              s.value +
-              "')",
-          )
+          .map(([setting, value]) => {
+            const now = values.get(setting);
+            return `${setting} = '${value}' (now ${now === undefined ? "unknown" : `'${now}'`})`;
+          })
           .join(", ") +
         ". Then run the same command again. The job continues where it stopped.",
     );
