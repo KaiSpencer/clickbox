@@ -39,25 +39,31 @@ const list = Effect.fn("MigrationSource.list")(function* (
   return entries.toSorted();
 });
 
+// The SQL files of one migration directory, in order.
+export const migrationFiles = Effect.fn("MigrationSource.files")(function* (
+  root: string,
+  dir: string,
+) {
+  const path = yield* Path.Path;
+  const files = yield* list(
+    path.join(root, dir),
+    /^(\d{3})_[a-z0-9_]+\.sql$/,
+    dir + "/",
+  );
+  if (!files.length)
+    return yield* new InvalidMigration({
+      path: dir,
+      reason: "Empty migration",
+    });
+  return files.map((file) => dir + "/" + file);
+});
+
 export const discover = Effect.fn("MigrationSource.discover")(function* (
   root: string,
 ) {
-  const path = yield* Path.Path;
   const dirs = yield* list(root, /^(\d{14})_[a-z0-9_]+$/);
   const groups: string[][] = [];
-  for (const dir of dirs) {
-    const files = yield* list(
-      path.join(root, dir),
-      /^(\d{3})_[a-z0-9_]+\.sql$/,
-      dir + "/",
-    );
-    if (!files.length)
-      return yield* new InvalidMigration({
-        path: dir,
-        reason: "Empty migration",
-      });
-    groups.push(files.map((file) => dir + "/" + file));
-  }
+  for (const dir of dirs) groups.push(yield* migrationFiles(root, dir));
   return groups;
 });
 
@@ -249,4 +255,20 @@ export const externalSteps = Effect.fn("MigrationSource.external")(function* (
     result.push({ ...step, path: "../external/" + step.path });
   }
   return result;
+});
+
+/** The steps of an adoption baseline, which can only define objects. */
+export const adoptionSteps = Effect.fn("Migrations.adoption")(function* (
+  steps: MigrationSteps,
+) {
+  const baseline = steps.filter((step) =>
+    /^\d{14}_adopt\/migration\.sql(?:#\d+)?$/.test(step.path),
+  );
+  for (const step of baseline)
+    if (step.kind !== "create" && step.kind !== "view")
+      return yield* new InvalidMigration({
+        path: step.path,
+        reason: "An adoption baseline must contain only object definitions.",
+      });
+  return baseline;
 });

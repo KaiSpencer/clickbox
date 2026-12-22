@@ -39,7 +39,7 @@ The third line covers the [journal](migrations.md#project-layout), and works bef
 | Command | With this account |
 | --- | --- |
 | `migrate plan`, `migrate status`, `schema diff` | Work |
-| `check --offline`, `migrate check`, `migrate generate`, `bench` | Work, and do not connect to your database |
+| `check --offline`, `ci`, `migrate check`, `migrate generate`, `bench` | Work, and do not connect to your database |
 | `check --live`, `check --source desired --compare live` | Fail for queries that read your tables, because describing them needs `SELECT` |
 | `migrate apply` | Refused by ClickHouse |
 | Reading or inserting rows in your tables | Refused by ClickHouse |
