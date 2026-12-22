@@ -103,7 +103,7 @@ The adapter ships in the same package. Provide the borrowed client as a layer.
 | `db.writer(insert, options)` | A scoped Effect of a [batching writer](inserts.md#the-effect-writer) | `insert.writer()` |
 | `db.describe(query)` | An Effect of `{ Row, Params }` Effect Schema structs | `describe(client, query)`, which returns column names and types |
 
-Interrupting a fiber aborts the underlying request. `db.describe` asks the target database for the result columns, so call it once where you need runtime schemas and keep it off the hot path.
+Interrupting a fiber aborts the underlying request, except in a [batching writer](inserts.md#the-effect-writer), whose batches are shared. `db.describe` asks the target database for the result columns, so call it once where you need runtime schemas and keep it off the hot path.
 
 ## Errors
 

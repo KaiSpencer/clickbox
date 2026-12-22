@@ -109,11 +109,48 @@ it.live("fails write, flush and close with typed errors", () =>
   }),
 );
 
+it.live("a resource that onBatchFailed acquires stays open while it runs", () =>
+  Effect.gen(function* () {
+    // The batch fails while the scope closes, or just before.
+    for (const early of [false, true]) {
+      const { exec, open, run } = fixture();
+      exec.mockRejectedValue(Error("outage"));
+      const events: string[] = [];
+      const file = Effect.acquireRelease(
+        Effect.sync(() => void events.push("open")),
+        () => Effect.sync(() => void events.push("close")),
+      );
+      yield* run(
+        Effect.gen(function* () {
+          const writer = yield* open({
+            onBatchFailed: () =>
+              Effect.gen(function* () {
+                yield* file;
+                yield* Effect.sleep("20 millis");
+                events.push("write");
+              }),
+          });
+          yield* writer.add(row(1));
+          if (early) {
+            yield* Effect.forkChild(Effect.exit(writer.flush));
+            yield* settle;
+            expect(events).toEqual(["open"]);
+          }
+        }),
+      );
+      expect(events).toEqual(["open", "write", "close"]);
+    }
+  }),
+);
+
 it.live("rejects invalid options with a typed error", () =>
   Effect.gen(function* () {
     const { open, run } = fixture();
-    const error = yield* run(Effect.flip(open({ maxRows: 0 })));
-    expect(error._tag).toBe("InvalidParameter");
+    // JavaScript callers can leave out the handler.
+    for (const options of [{ maxRows: 0 }, { onBatchFailed: undefined! }]) {
+      const error = yield* run(Effect.flip(open(options)));
+      expect(error._tag).toBe("InvalidParameter");
+    }
   }),
 );
 
@@ -190,7 +227,12 @@ it.live("a defect in onBatchFailed does not lose the failure", () =>
 
 it.live("interrupting write or flush leaves the batch to be sent", () =>
   Effect.gen(function* () {
-    const { sent, open, run } = fixture();
+    const { sent, exec, open, run } = fixture();
+    const answer = Promise.withResolvers<void>();
+    const send = exec.getMockImplementation()!;
+    exec.mockImplementationOnce((call) =>
+      answer.promise.then(() => send(call)),
+    );
     yield* run(
       Effect.gen(function* () {
         const writer = yield* open();
@@ -198,7 +240,11 @@ it.live("interrupting write or flush leaves the batch to be sent", () =>
         yield* settle;
         yield* Fiber.interrupt(write);
         const flush = yield* Effect.forkChild(writer.flush);
+        yield* settle;
+        expect(exec).toHaveBeenCalledTimes(1);
         yield* Fiber.interrupt(flush);
+        expect(sent).toEqual([]);
+        answer.resolve();
       }),
     );
     expect(sent).toEqual([[row(1)]]);

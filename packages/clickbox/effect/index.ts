@@ -37,7 +37,8 @@ export interface WriterOptions<R, RX = never> extends Omit<
   "onBatchFailed"
 > {
   /**
-   * Runs once for every batch that fails. The writer never sends it again.
+   * Runs once for every batch that fails, in a scope of its own. The writer
+   * never sends the batch again.
    * Do not run the writer's own effects here. They can be waiting for it.
    */
   readonly onBatchFailed: (
@@ -68,7 +69,11 @@ function openWriter<R, RX>(
   client: Client,
   statement: Insert<R>,
   options: WriterOptions<R, RX>,
-): Effect.Effect<Writer<R>, InvalidParameter, RX | Scope.Scope> {
+): Effect.Effect<
+  Writer<R>,
+  InvalidParameter,
+  Exclude<RX, Scope.Scope> | Scope.Scope
+> {
   const attempt = <E>(run: (signal: AbortSignal) => Promise<void>) =>
     Effect.tryPromise({
       try: run,
@@ -83,14 +88,21 @@ function openWriter<R, RX>(
       },
     });
   const open = Effect.gen(function* () {
-    const run = Effect.runPromiseWith(yield* Effect.context<RX>());
+    const run = Effect.runPromiseWith(
+      yield* Effect.context<Exclude<RX, Scope.Scope>>(),
+    );
     return yield* Effect.try({
-      try: () =>
-        statement.writer(client, {
+      try: () => {
+        if (typeof options?.onBatchFailed !== "function")
+          throw new InvalidParameter("Expected an onBatchFailed function");
+        return statement.writer(client, {
           ...options,
+          // A scope of its own keeps what the handler acquires open until it is
+          // done. The writer's scope can close while it runs.
           onBatchFailed: (batch) =>
-            run(Effect.asVoid(options.onBatchFailed(batch))),
-        }),
+            run(Effect.scoped(Effect.asVoid(options.onBatchFailed(batch)))),
+        });
+      },
       catch: (cause) => {
         if (cause instanceof InvalidParameter) return cause;
         throw cause;

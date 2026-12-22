@@ -99,5 +99,14 @@ export type WriterContracts = [
 eventWriter.add({ id: 1, workspace_id: 2n, name: "sent" });
 // @ts-expect-error Failures must be handled
 db.writer(insertEvents, {});
+const scopedHandler = db.writer(insertEvents, {
+  onBatchFailed: () => Effect.acquireRelease(Effect.void, () => Effect.void),
+});
+export type ScopedHandlerContract = Assert<
+  Equal<
+    typeof scopedHandler,
+    Effect.Effect<Writer<EventRow>, InvalidParameter, Scope.Scope>
+  >
+>;
 // @ts-expect-error The handler has no caller to fail to
 db.writer(insertEvents, { onBatchFailed: () => Effect.fail("lost") });
