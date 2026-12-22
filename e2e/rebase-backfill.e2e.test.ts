@@ -185,10 +185,15 @@ serverTests("Rebase and backfills", (it) => {
         /uncertain|unknown/i,
         p.cwd,
       );
-      yield* p.exec(["migrate", "apply"], /Uncertain writes/);
+      expect(yield* p.exec(["backfill", "status", "copy"])).toMatchObject({
+        state: "blocked",
+      });
       yield* p.command("SYSTEM FLUSH LOGS");
       yield* p.exec(["backfill", "resolve", "copy"]);
       yield* p.resume;
+      // The placed migration changes a table of the job.
+      yield* p.exec(["migrate", "apply"], /backfill reverify copy/);
+      yield* p.exec(["backfill", "reverify", "copy", "--ingestion-paused"]);
       yield* p.exec(["migrate", "apply"]);
       yield* p.clean;
       yield* p.copied;
