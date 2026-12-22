@@ -291,23 +291,23 @@ export const openReplay = Effect.fn("Schema.openReplay")(function* (
   });
   return {
     at: (steps: MigrationSteps) => run(steps),
-    // Also runs the seeds and checks the views among the created steps. A new
-    // seed can need the rows of an earlier one, so try again with all of them.
+    // Also runs the seeds and checks the views among the created steps. What a
+    // new seed does can depend on the rows of earlier ones, so run those too.
+    // One of them can fail, in a view that a created step drops. Its outcome is
+    // already known, so leave the earlier seeds out then.
     checked: (steps: MigrationSteps, created: MigrationSteps = steps) => {
       const paths = new Set(created.map((s) => s.path));
-      const seeds = steps.filter(
-        (s) => s.kind === "insert" && !paths.has(s.path),
+      const seeds = created.some((s) => s.kind === "insert")
+        ? steps.filter((s) => s.kind === "insert" && !paths.has(s.path))
+        : [];
+      return run(steps, [...seeds, ...created]).pipe(
+        Effect.catchIf(
+          (error) =>
+            error._tag === "InvalidMigration" &&
+            seeds.some((s) => s.path === error.path),
+          () => run(steps, created),
+        ),
       );
-      const checked = run(steps, created);
-      return seeds.length && created.some((s) => s.kind === "insert")
-        ? checked.pipe(
-            Effect.catch((error) =>
-              run(steps, [...seeds, ...created]).pipe(
-                Effect.mapError(() => error),
-              ),
-            ),
-          )
-        : checked;
     },
     contracts,
     external,

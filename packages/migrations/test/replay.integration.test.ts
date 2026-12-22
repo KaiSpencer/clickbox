@@ -331,6 +331,13 @@ it.live("a view may return columns that its destination lacks", () =>
 
 it.live.each<readonly [string, readonly string[], string]>([
   [
+    "a view whose query cannot run",
+    [
+      "CREATE MATERIALIZED VIEW wrong TO d AS SELECT id FROM s WHERE id IN (SELECT id FROM (SELECT id FROM s) AS a PREWHERE id = 1)",
+    ],
+    "ClickHouse cannot run the query of view wrong: check SQL and dependencies (ILLEGAL_PREWHERE).",
+  ],
+  [
     "a column that only an EPHEMERAL destination column takes",
     [
       "CREATE TABLE e (id UInt32 EPHEMERAL, x UInt32 DEFAULT id) ENGINE=MergeTree ORDER BY x",
@@ -379,5 +386,27 @@ it.live("a new seed can need the rows of an applied one", () =>
     expect(yield* Effect.flip(replay.checked(all, all.slice(6)))).toMatchObject(
       { path: all[6]!.path },
     );
+  }).pipe(Effect.scoped, Effect.provide(platform)),
+);
+
+it.live("a new seed can fail because of the rows of an applied one", () =>
+  Effect.gen(function* () {
+    const all = yield* parseChanges([
+      "CREATE TABLE s (id UInt32) ENGINE=Memory",
+      "CREATE TABLE l (id UInt32, val String) ENGINE=Memory",
+      "CREATE TABLE d (id UInt32) ENGINE=Memory",
+      "INSERT INTO l VALUES (1, 'bad')",
+      "CREATE MATERIALIZED VIEW v TO d AS SELECT toUInt32(l.val) AS id FROM s INNER JOIN l ON s.id = l.id",
+      "INSERT INTO s VALUES (1)",
+      "DROP VIEW v",
+      "INSERT INTO s VALUES (1)",
+    ]);
+    const replay = yield* openReplay();
+    expect(
+      yield* Effect.flip(replay.checked(all.slice(0, 6), all.slice(5, 6))),
+    ).toMatchObject({ path: all[5]!.path });
+    // The first insert into s has failed on the server. A migration that drops
+    // the view and inserts again still applies.
+    yield* replay.checked(all, all.slice(6));
   }).pipe(Effect.scoped, Effect.provide(platform)),
 );

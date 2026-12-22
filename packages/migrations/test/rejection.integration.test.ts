@@ -709,6 +709,15 @@ it.effect.each<readonly [string, string | undefined]>([
   ["lower(_part AS _part) != ''", "_part"],
   // A Memory table has no _part, so the name belongs to the outer query.
   ["EXISTS (SELECT 1 FROM memory WHERE _part != '')", "_part"],
+  ["id IN (SELECT _part FROM (SELECT _part FROM u))", "_part"],
+  ["id IN (WITH lower(_part) AS _part SELECT 1 WHERE _part != '')", "_part"],
+  // The query gives the name to something else.
+  ["id IN (SELECT _part FROM (SELECT id AS _part FROM u))", undefined],
+  [
+    "id IN (WITH u2 AS (SELECT id AS _part FROM u) SELECT _part FROM u2)",
+    undefined,
+  ],
+  ["id IN (WITH 1 AS _part SELECT _part)", undefined],
   // These read another table.
   ["id IN (1, 2) AND (id, 1) IN ((1, 1), (2, 1))", undefined],
   [

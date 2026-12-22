@@ -514,6 +514,11 @@ const columnNames = (value: unknown, nested: boolean): readonly Node[] => {
     ? [current]
     : Object.values(current).flatMap((v) => columnNames(v, nested));
 };
+// The names that a query gives to its columns, without those of SELECT *.
+const outputNames = (query: unknown): readonly string[] =>
+  children(node(children(node(node(query).list_of_selects))[0]).select).map(
+    (item) => text(item.alias) || (parts(item).at(-1) ?? ""),
+  );
 // What a view uses on its source table, anywhere in the query, that needs a
 // stored table. ClickHouse puts the inserted rows in place of that table, so
 // it can create such a view and then refuse every insert.
@@ -547,11 +552,25 @@ export function storedUses(
       walk(element, inner);
       inner = within({ with: { children: [element] } }, inner);
     }
+    // The names that WITH x AS name or a subquery in FROM gives to a value.
+    const given = new Set(
+      children(elements)
+        .filter((e) => {
+          const alias = text(e.alias);
+          return !columnNames(e, true).some((c) => text(c.name) === alias);
+        })
+        .map((e) => text(e.alias)),
+    );
     const others: string[] = [];
+    const returned = new Set<string>();
     let own = false;
     for (const item of children(current.tables)) {
       const from = node(item.table_expression);
       const { name, alias } = node(from.database_and_table_name);
+      const query = from.subquery
+        ? children(from.subquery)[0]
+        : children(inner.get(text(name))?.query)[0];
+      for (const output of outputNames(query)) returned.add(output);
       if (!name || inner.has(text(name))) continue;
       if (name !== source) {
         others.push(text(name));
@@ -568,7 +587,11 @@ export function storedUses(
       if (
         parts(column).length < 2 &&
         virtualColumn.test(name) &&
-        (own || !others.some((table) => declares(table, name)))
+        !given.has(name) &&
+        (own ||
+          !(
+            returned.has(name) || others.some((table) => declares(table, name))
+          ))
       )
         found.push(name);
     }

@@ -1,6 +1,7 @@
-import { Database } from "@clickbox/core";
+import { Database, DatabaseError } from "@clickbox/core";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
+import { replayReason } from "./catalog.ts";
 import { fault } from "./changes.ts";
 import type { MigrationSteps } from "./source.ts";
 import type { ViewEdges } from "./validate.ts";
@@ -57,7 +58,16 @@ export const checkViewWrites = Effect.fn("Schema.checkViewWrites")(function* (
     );
     // SELECT * can return more columns than the destination has, once the source
     // gets a new one. ClickHouse ignores the others.
-    const outputs = (yield* describe(source)).filter((c) => stored.has(c.name));
+    const outputs = (yield* describe(source).pipe(
+      Effect.mapError((error) =>
+        error instanceof DatabaseError
+          ? fault(
+              step.path,
+              `ClickHouse cannot run the query of view ${name}: ${replayReason(error)}. Every insert into the source table would fail.`,
+            )
+          : error,
+      ),
+    )).filter((c) => stored.has(c.name));
     if (!outputs.length) continue;
     const writes = (list: typeof outputs, from = source) => {
       const names = list.map((c) => quoteIdentifier(c.name)).join(", ");
