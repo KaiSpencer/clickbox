@@ -216,6 +216,27 @@ it.effect.each([
     table("", "`a` Tuple(Array(UInt8), UInt8) DEFAULT [1], 2"),
     false,
   ],
+  ...(
+    [
+      ["an expression", "(id + 1 AS x) + x", "(id + (1 AS x)) + x"],
+      ["an array", "length(([1, 2] AS x)) + x[1]", "length([1, (2 AS x)]) + x"],
+      ["a tuple", "((1, 2) AS x).1 + x.2", "(1, (2 AS x)).1 + x"],
+    ] as const
+  ).map(
+    ([kind, a, b]) =>
+      [
+        "an alias on " + kind + " and on a part of it",
+        table("", "`y` UInt64 DEFAULT " + a),
+        table("", "`y` UInt64 DEFAULT " + b),
+        false,
+      ] as const,
+  ),
+  [
+    "parentheses around an alias",
+    table("", "`y` UInt64 DEFAULT ((id + (1)) AS x) + (x)"),
+    table("", "`y` UInt64 DEFAULT (id + 1 AS x) + x"),
+    true,
+  ],
   [
     "a literal with different spacing",
     table("", "`s` String DEFAULT 'a b'"),

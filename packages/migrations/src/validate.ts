@@ -442,10 +442,17 @@ const validate = Effect.fn("Migration.validate")(function* (
             column +
             " is used by the table's engine, sorting key or partition key."
           );
+        // ClickHouse can widen a column that an expression uses, but the result
+        // of the expression can change, and later inserts can then fail.
+        const widens =
+          step.kind === "modifyColumn" &&
+          !!step.dataType &&
+          table?.columns.get(step.column)?.type !== step.dataType;
         const used = table?.uses.find(
           (use) =>
             use.owner !== step.column &&
             (step.kind === "dropColumn" ||
+              (widens && !use.clause.startsWith("INDEX ")) ||
               (step.kind === "renameColumn" && use.projection)) &&
             ((step.kind === "renameColumn" && use.star) ||
               [...use.columns].some((c) => names(c, step.column))),
