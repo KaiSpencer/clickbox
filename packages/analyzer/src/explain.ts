@@ -27,7 +27,6 @@ interface Node {
   arguments?: { children?: unknown[] };
   with?: { children?: unknown[] };
   recursive_with?: boolean;
-  func_name?: unknown;
   list_of_selects?: { children?: unknown[] };
 }
 const isNode = (value: unknown): value is Node =>
@@ -42,8 +41,6 @@ const named = (select: unknown) =>
 // reads real rows for it. This finds those, and the tables that are read.
 export function sources(tree: unknown) {
   const tables = new Map<string, TableName>();
-  // `* APPLY(name)` calls a function without a Function node.
-  const applied = new Set<string>();
   let runs: string | undefined,
     recursive = false;
   function visit(value: unknown, scope: ReadonlySet<string>, parent?: Node) {
@@ -69,7 +66,6 @@ export function sources(tree: unknown) {
       )
         runs ??= "IN with a table, a WITH query or another name";
     }
-    if (typeof value.func_name === "string") applied.add(value.func_name);
     if (value.type === "TableIdentifier") {
       const [name = "", database = ""] = (
         value.name_parts ?? [String(value.name)]
@@ -95,22 +91,8 @@ export function sources(tree: unknown) {
     recursive = outer;
   }
   visit(tree, new Set());
-  return { tables: [...tables.values()], applied, runs };
+  return { tables: [...tables.values()], runs };
 }
-
-// A user-defined function can hide an IN over a table. Analysis refuses those
-// in ordinary calls, and this covers APPLY in the same way.
-const inspectApplied = (
-  names: ReadonlySet<string>,
-  disabled?: ReadonlySet<string>,
-) =>
-  Effect.try({
-    try: () => {
-      for (const name of names)
-        inspectRead({ type: "Function", name }, {}, disabled);
-    },
-    catch: (cause) => new InvalidQuery({ cause }),
-  });
 
 // JSON has no bigint, Date or map. The result is what an application passes.
 function fromJson(type: Definition, value: unknown): unknown {
@@ -412,8 +394,8 @@ const checkAliases = Effect.fn("Explain.aliases")(function* (
     const safe = yield* parseSql("SELECT " + expression).pipe(
       Effect.map((tree) => {
         inspectRead(tree, {}, db.disabledFunctions);
-        const { runs, tables, applied } = sources(tree);
-        return !runs && !tables.length && !applied.size;
+        const { runs, tables } = sources(tree);
+        return !runs && !tables.length;
       }),
       Effect.catchCause(() => Effect.succeed(false)),
     );
@@ -447,7 +429,6 @@ export const explain = Effect.fn("Analyzer.explain")(function* (
         found.runs +
         ". ClickHouse would run it on your data to plan the query.",
     );
-  yield* inspectApplied(found.applied, db.disabledFunctions);
   const params = yield* bind(statement.params, values, db.samples ?? {});
   const [server] = yield* serverRow(
     yield* db.rows(

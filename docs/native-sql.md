@@ -21,7 +21,7 @@ QUALIFY row_number() OVER (ORDER BY max(created_at) DESC) <= 10
 
 Joins, windows, CTEs, unions and parametric aggregates are all described by the engine. Writes are deliberately narrower. See [inserts](inserts.md) for the two supported forms.
 
-Clickbox rejects direct calls to user-defined functions, selected sensitive built-ins, dynamic table names and external table functions. Local generators such as `numbers` are allowed.
+Clickbox rejects user-defined functions and selected sensitive built-ins, whether called directly or through `APPLY`. It also rejects dynamic table names and external table functions. Local generators such as `numbers` are allowed.
 
 ## Optional filters
 

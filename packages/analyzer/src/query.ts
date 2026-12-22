@@ -178,6 +178,16 @@ export function inspectRead(
     if (kind(value) === "SelectQuery") return false;
     return Object.values(value).some(depends);
   }
+  function checkFunction(fn: string) {
+    if (
+      disabled?.has(fn.toLowerCase()) ||
+      /^(?:dict(?:Get|Has|IsIn)|joinGet|addressTo|filesystem|fuzz)/i.test(fn) ||
+      /^(?:sleep|sleepEachRow|file|url|s3|s3Cluster|hdfs|azureBlobStorage|gcs|mysql|postgresql|odbc|jdbc|sqlite|mongodb|redis|remote|remoteSecure|cluster|clusterAllReplicas|executable|throwIf|catboostEvaluate|modelEvaluate|initializeAggregation|evalMLMethod|demangle|tcpPort|hostName|hasColumnInTable|getSetting|getServerSetting|getMergeTreeSetting|getClientHTTPHeader|getMacro|environment|buildId|serverUUID|readFile)$/i.test(
+        fn,
+      )
+    )
+      throw Error("Function disabled during analysis: " + fn);
+  }
   function visit(value: unknown, parent?: Record<string, unknown>) {
     if (!value || typeof value !== "object") return;
     if (Array.isArray(value)) {
@@ -224,17 +234,10 @@ export function inspectRead(
         if (kind(rhs) === "Identifier" && depends(rhs))
           throw Error("Dynamic table sources are disabled");
       }
-      if (
-        disabled?.has(fn.toLowerCase()) ||
-        /^(?:dict(?:Get|Has|IsIn)|joinGet|addressTo|filesystem|fuzz)/i.test(
-          fn,
-        ) ||
-        /^(?:sleep|sleepEachRow|file|url|s3|s3Cluster|hdfs|azureBlobStorage|gcs|mysql|postgresql|odbc|jdbc|sqlite|mongodb|redis|remote|remoteSecure|cluster|clusterAllReplicas|executable|throwIf|catboostEvaluate|modelEvaluate|initializeAggregation|evalMLMethod|demangle|tcpPort|hostName|hasColumnInTable|getSetting|getServerSetting|getMergeTreeSetting|getClientHTTPHeader|getMacro|environment|buildId|serverUUID|readFile)$/i.test(
-          fn,
-        )
-      )
-        throw Error("Function disabled during analysis: " + fn);
+      checkFunction(fn);
     }
+    // APPLY(name) calls a function without a Function node.
+    if (typeof item.func_name === "string") checkFunction(item.func_name);
     if (item.type === "SelectQuery") {
       const list = item.select as { children?: unknown[] };
       if (depends(item.with)) dynamic = true;
