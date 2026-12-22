@@ -6,7 +6,7 @@ import { resolve, dirname } from "node:path";
 import { writeFileSync, existsSync } from "node:fs";
 import { config } from "../config.ts";
 import { project, discover } from "../discovery.ts";
-import { pullRequestBase, snapshot, workload } from "./workload.ts";
+import { pullRequestBase, revision, snapshot, workload } from "./workload.ts";
 import { run } from "./engine.ts";
 import { summary, markdown } from "./report.ts";
 import { notify, pullRequest, jobSummary } from "./github.ts";
@@ -49,10 +49,9 @@ export const benchmark = (args: string[]) =>
       (v.head && v.compare === undefined && !pr)
     )
       throw Error("Expected --compare <base> [--head <candidate>]");
-    const skip =
-      !!v.head ||
-      !!v["no-comment"] ||
-      (!!v.compare && v.compare !== pr?.base.sha);
+    // Not the comparison that this pull request is about.
+    const other = !!v.head || (!!v.compare && v.compare !== pr?.base.sha);
+    const skip = other || !!v["no-comment"];
     yield* notify(
       pr,
       "⏳ **Running benchmarks** · Results for this commit are pending.",
@@ -103,7 +102,14 @@ export const benchmark = (args: string[]) =>
         writeFileSync(v.html, yield* render(r, items));
       }
       const message = markdown(r, items);
-      jobSummary(v.head || v.compare ? undefined : pr, message, ref);
+      const measured =
+        pr && base?.commit
+          ? {
+              base: base.commit,
+              head: head.commit ?? revision(target.root, "HEAD"),
+            }
+          : undefined;
+      jobSummary(other ? undefined : pr, message, measured);
       if (v.json)
         console.log(
           JSON.stringify({
@@ -117,7 +123,7 @@ export const benchmark = (args: string[]) =>
           }),
         );
       else console.log(message);
-      yield* notify(pr, message, skip, ref);
+      yield* notify(pr, message, skip, measured);
       if (
         ((v["fail-on-regression"] || options.failOnRegression) &&
           items.some((x) => x.regression)) ||

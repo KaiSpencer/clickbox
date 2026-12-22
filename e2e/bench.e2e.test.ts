@@ -110,6 +110,84 @@ it.live(
       expect(yield* fs.readFileString(join(root, "report.html"))).toContain(
         "Results changed",
       );
+      const git = Effect.fn(function* (...args: string[]) {
+        const result = yield* capture(
+          "git",
+          [
+            "-c",
+            "user.name=Clickbox",
+            "-c",
+            "user.email=test@example.invalid",
+            ...args,
+          ],
+          root,
+        );
+        expect(result.status, result.stderr).toBe(0);
+        return result.stdout.trim();
+      });
+      // On a pull request the job summary names the commits it measured.
+      yield* git("checkout", "-q", "--", "result.sql", "schema");
+      const event = join(root, "event.json");
+      yield* fs.writeFileString(
+        event,
+        JSON.stringify({
+          pull_request: {
+            number: 1,
+            base: { ref: "main", sha: base },
+            head: { sha: head, repo: null },
+          },
+        }),
+      );
+      const summary = Effect.fn(function* (name: string, ...args: string[]) {
+        const path = join(root, name);
+        const result = yield* capture(
+          process.execPath,
+          [cli, "bench", "tenant.sql", ...args],
+          root,
+          {
+            GITHUB_ACTIONS: "true",
+            GITHUB_TOKEN: "",
+            GITHUB_EVENT_NAME: "pull_request",
+            GITHUB_EVENT_PATH: event,
+            GITHUB_STEP_SUMMARY: path,
+          },
+        );
+        expect(result.status, result.stderr).toBe(0);
+        return yield* fs.readFileString(path);
+      });
+      const short = (sha: string) => sha.slice(0, 8);
+      expect(yield* summary("explicit.md", "--compare", base)).toContain(
+        "`main@" + short(base) + "` → `" + short(head) + "` ·",
+      );
+      // GitHub's merge commit, made from a newer base than the event names.
+      const newer = yield* git(
+        "commit-tree",
+        base + "^{tree}",
+        "-p",
+        base,
+        "-m",
+        "Newer base",
+      );
+      const merge = yield* git(
+        "commit-tree",
+        head + "^{tree}",
+        "-p",
+        newer,
+        "-p",
+        head,
+        "-m",
+        "Merge PR",
+      );
+      yield* git("update-ref", "HEAD", merge);
+      expect(yield* summary("merge.md")).toContain(
+        "`main@" +
+          short(newer) +
+          "` → `" +
+          short(head) +
+          "` (measured at `" +
+          short(merge) +
+          "`) ·",
+      );
       const regression = yield* run(1, "tenant.sql", "--fail-on-regression");
       expect(regression.cases).toMatchObject([
         { name: "Tenant", changed: false },

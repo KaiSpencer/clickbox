@@ -141,6 +141,14 @@ const execGit = (root: string, args: string[]) =>
     stdio: ["ignore", "pipe", "pipe"],
   });
 
+export const revision = (root: string, name: string) =>
+  execGit(root, [
+    "rev-parse",
+    "--verify",
+    "--end-of-options",
+    name + "^{commit}",
+  ]).trim();
+
 /**
  * The commit a pull request changes. The tip of its base branch can hold work
  * that the pull request does not have, which would look like the opposite change.
@@ -150,14 +158,7 @@ export function pullRequestBase(
   pr: { base: { sha: string }; head: { sha: string } },
   ref = "HEAD",
 ) {
-  const resolved = (name: string) =>
-    execGit(root, [
-      "rev-parse",
-      "--verify",
-      "--end-of-options",
-      name + "^{commit}",
-    ]).trim();
-  const head = resolved(ref);
+  const head = revision(root, ref);
   // GitHub's merge ref joins the base branch and the pull request. Its first
   // parent is the base it contains, which can be newer than the event's.
   const [, ...parents] = execGit(root, ["rev-list", "--parents", "-n1", head])
@@ -176,7 +177,7 @@ export function pullRequestBase(
     );
   let tip;
   try {
-    tip = resolved(pr.base.sha);
+    tip = revision(root, pr.base.sha);
   } catch (cause) {
     throw Error(
       "The base commit " + pr.base.sha + " is not in this clone." + full,
@@ -202,9 +203,7 @@ export function snapshot(
   ref?: string,
 ) {
   const git = (...args: string[]) => execGit(root, args);
-  const commit = ref
-    ? git("rev-parse", "--verify", "--end-of-options", ref + "^{commit}").trim()
-    : undefined;
+  const commit = ref ? revision(root, ref) : undefined;
   // Preserve the caller's path spelling (e.g. /var vs /private/var on macOS).
   const repo = commit
     ? resolve(root, git("rev-parse", "--show-cdup").trim())

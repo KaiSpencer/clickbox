@@ -100,10 +100,16 @@ it.effect(
           });
         });
       yield* publish(pr, "pending", false, undefined, api);
-      yield* publish(pr, "results", false, "feedbeef99", api);
-      expect(comments.at(-1)?.body).toContain("`main@feedbeef` → `abcd1234`");
+      yield* publish(
+        pr,
+        "results",
+        false,
+        { base: "feedbeef99", head: pr.head.sha },
+        api,
+      );
+      expect(comments.at(-1)?.body).toContain("`main@feedbeef` → `abcd1234` ·");
       // Until the comparison is resolved, only the branch is known.
-      expect(comments[1]?.body).toContain("`main` → `abcd1234`");
+      expect(comments[1]?.body).toContain("`main` → `abcd1234` ·");
       yield* publish(pr, "skip", true, undefined, api);
       yield* publish(
         { ...pr, head: { ...pr.head, repo: { full_name: "fork/repo" } } },
