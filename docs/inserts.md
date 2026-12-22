@@ -165,6 +165,7 @@ Calls made just after `flush` can join a batch it is waiting for, so callers tha
 
 - The rows of one call always stay in one batch, even if that makes it larger than `maxRows` or `maxBytes`.
 - With more than one batch in flight, a later batch can be stored first. If order matters, set `maxConcurrentFlushes` to 1 and await each `add`.
+- A batch can hold rows from many requests, so it belongs to none of them. It is sent, and `onBatchFailed` is called, in the `AsyncLocalStorage` context where you created the writer. Trace spans and log fields from the request that called `add` or `write` are not visible there. Create the writer at startup, not inside a request.
 - When the buffer is full, `add` and `write` wait for space. Await them, or rows pile up in memory while they wait. A single call larger than the whole buffer fails with `InvalidParameter`. The limit covers encoded rows. The rows you pass in, and a temporary copy of the arrays and objects in a nested value while it is encoded, use memory on top.
 
 ### When something fails

@@ -192,7 +192,11 @@ export function encoder(fields: Fields) {
       }
     });
     for (const chunk of write(rows.keys(), 64 * 1024)) {
-      chunks.push(chunk);
+      // The driver allocates 64 KiB even for one small row. Copy a chunk that
+      // leaves most of its buffer empty, before other calls can run, so that a
+      // burst of them does not hold a buffer each.
+      const sparse = chunk.length < chunk.buffer.byteLength / 2;
+      chunks.push(sparse ? Buffer.from(chunk) : chunk);
       bytes += chunk.length;
       // Stop here rather than hold rows that can never be sent.
       if (bytes > maxBytes) throw tooLarge();
