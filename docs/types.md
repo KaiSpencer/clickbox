@@ -60,7 +60,7 @@ WHERE workspace_id = {workspaceId:UInt64}
 
 SQL imports pass the value on as text, so it always matches by name. For example, `{action:Enum('signup', 'purchase')}` becomes `CAST({action:Enum('signup', 'purchase')} AS String)`. The numbers in the declaration have no effect, and a selected parameter is a `String` in the row.
 
-If you list a name that the column doesn't have, `=` and `IN` find no rows for it, and `!=` and `NOT IN` don't exclude any. Sometimes ClickHouse fails with `Unknown element` instead, for example for `IN` on a `Nullable(Enum)` column.
+If you list a name that an `Enum` column doesn't have, ClickHouse either treats it as a value that no row has, or fails with `Unknown element`. Which one you get depends on the ClickHouse version, the operator and the column.
 
 Some SQL would mean something else for text than for an `Enum`. For example, `<` compares an `Enum` by number, and `CAST(… AS Int8)` returns the number. Clickbox reports an error for these, so you can use an `Enum` parameter only in:
 
