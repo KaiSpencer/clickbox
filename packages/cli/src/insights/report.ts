@@ -71,6 +71,14 @@ export function summarize(
     .sort((a, b) => order(b) - order(a) || (a.hash < b.hash ? -1 : 1));
   const other = usage.find((u) => !u.hash);
   const notes: string[] = [];
+  if (!usage.length)
+    notes.push(
+      "The log has no queries for this database in this period. Check that CLICKBOX_URL names the database your application connects to, or try a longer --since.",
+    );
+  else if (!tagged.length)
+    notes.push(
+      "Clickbox finds a file's queries by a tag that your application sends with them. To start tagging, update clickbox and clickbox-cli to 0.8.0 or later in your application, rebuild its bundle if it has one, and deploy it. Queries that ran before that stay unmatched, and so do queries without a SQL import.",
+    );
 
   // Whatever makes the numbers lower than what the application really did.
   if (!server.logQueries)
@@ -89,7 +97,8 @@ export function summarize(
     notes.push(
       "The server logs only this account's failed queries. If your application has the same setting, its successful ones are missing here.",
     );
-  const first = Math.min(...usage.map((u) => u.first));
+  // Not Math.min(...), which fails for very many arguments.
+  const first = usage.reduce((min, u) => Math.min(min, u.first), Infinity);
   const gap = first - (server.now - seconds);
   if (usage.length && gap > seconds / 10)
     notes.push(
@@ -108,6 +117,9 @@ export function summarize(
     notes.push(
       `${plural(unknown, "query matches", "queries match")} no file here. The file was edited or deleted since it was deployed, or belongs to another project.`,
     );
+  notes.push(
+    `Read from one server, ${server.name} (ClickHouse ${server.version}). Each server keeps its own log, so queries that ran on others are not included.`,
+  );
   const seen = new Set(tagged.map((u) => u.hash));
   return {
     version: 1,
@@ -210,25 +222,10 @@ export function text(insights: Insights, totals: { tagged: number }): string {
       lines.push(
         `No runs logged for ${plural(unused.length, "file")} of this project.`,
       );
-  } else if (untagged) {
+  } else if (untagged)
     lines.push(
       `None of the ${plural(untagged.runs, "query", "queries")} logged for this database can be matched to a file (${duration(untagged.totalMs)} of query time).`,
-      "",
-      "Clickbox finds a file's queries by a tag that your application sends with them. To start tagging:",
-      "  1. Update clickbox and clickbox-cli to 0.8.0 or later in your application.",
-      "  2. Rebuild its bundle, if it has one, and deploy it.",
-      "  3. Run this command again after it has served some traffic.",
-      "Queries that ran before that stay unmatched, and so do queries without a SQL import.",
     );
-  } else
-    lines.push(
-      "The log has no queries for this database in this period.",
-      "Check that CLICKBOX_URL names the database your application connects to, or try a longer --since.",
-    );
-  if (insights.notes.length) lines.push("", ...insights.notes);
-  lines.push(
-    "",
-    `Read from one server, ${server.name} (ClickHouse ${server.version}). Each server keeps its own log, so queries that ran on others are not included.`,
-  );
-  return lines.join("\n");
+  if (lines.at(-1)) lines.push("");
+  return [...lines, insights.notes.join("\n\n")].join("\n");
 }

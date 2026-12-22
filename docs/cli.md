@@ -242,7 +242,7 @@ With `--json`, a failure prints `error` with a [diagnostic code](#diagnostic-cod
 | `omitted` | How many versions `--limit` left out |
 | `untagged` | The same totals for all queries without a tag, or null |
 | `unused` | Files without a run in the period |
-| `notes` | Sentences on why the totals can be too low, and other remarks |
+| `notes` | Sentences on why the totals can be too low, what to do when nothing matches, and other remarks. The text output ends with the same ones. |
 
 ## migrate
 

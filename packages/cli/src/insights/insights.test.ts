@@ -1,5 +1,5 @@
 import { expect, test } from "vitest";
-import type { Log, Usage } from "./log.ts";
+import { explainFailure, type Log, type Usage } from "./log.ts";
 import { duration, period, summarize, text } from "./report.ts";
 
 const now = 1_800_000_000;
@@ -72,7 +72,10 @@ test("ranks by the chosen cost and names the files", () => {
     omitted: 2,
     untagged: { totalMs: 100 },
     unused: ["c.sql"],
-    notes: [expect.stringMatching(/^1 query matches no file here/)],
+    notes: [
+      expect.stringMatching(/^1 query matches no file here/),
+      expect.stringMatching(/^Read from one server, ch-1/),
+    ],
   });
 });
 
@@ -106,7 +109,10 @@ test("tells a first-time user why nothing matches and what to do", () => {
 
 test("says when the totals can be too low", () => {
   const notes = (server: Partial<Log["server"]>, first = now - week) =>
-    summarize(log([usage("a", { first })], server), files, options).notes;
+    summarize(log([usage("a", { first })], server), files, options).notes.slice(
+      0,
+      -1,
+    );
   expect(notes({})).toEqual([]);
   expect(notes({ logQueries: false })).toEqual([
     expect.stringContaining("Query logging is off"),
@@ -130,7 +136,7 @@ test("says when the totals can be too low", () => {
   ]);
   expect(
     summarize({ ...log([usage("a")]), limited: false }, files, options).notes,
-  ).toEqual([expect.stringContaining("read without them")]);
+  ).toContainEqual(expect.stringContaining("read without them"));
 });
 
 test("formats durations", () => {
@@ -141,4 +147,33 @@ test("formats durations", () => {
     "1m 0s",
     "1h 2m",
   ]);
+});
+
+test("gives the same guidance in JSON as in text", () => {
+  for (const rows of [[], [usage("")], [usage("a")]]) {
+    const result = summarize(log(rows), files, options);
+    const output = text(result, { tagged: 0 });
+    for (const note of result.notes) expect(output).toContain(note);
+    expect(result.notes.at(-1)).toContain("Read from one server");
+  }
+  expect(summarize(log([usage("")]), files, options).notes[0]).toContain(
+    "0.8.0 or later",
+  );
+});
+
+test("summarizes more versions than a call can take arguments", () => {
+  const rows = Array.from({ length: 200_000 }, (_, i) => usage("h" + i));
+  expect(summarize(log(rows), files, options).omitted).toBe(199_980);
+});
+
+test("prints no text from a server error", () => {
+  const error = (values: object) =>
+    explainFailure(Object.assign(new Error("PROD_READER"), values), true);
+  expect(error({ code: "999", type: "PROD_READER" })).toBe(
+    "ClickHouse could not read the query log (error code 999).",
+  );
+  for (const code of ["ECONNREFUSED", "PROD_READER", undefined])
+    expect(error({ code, type: "PROD_READER" })).toBe(
+      "Could not connect to ClickHouse.",
+    );
 });

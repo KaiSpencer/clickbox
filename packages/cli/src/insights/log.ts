@@ -70,7 +70,7 @@ const refusesSettings = (cause: unknown) =>
   ["164", "452"].includes(code(cause));
 
 // Server messages can quote SQL, values and account names. Never print them.
-function explainFailure(cause: unknown, limited: boolean) {
+export function explainFailure(cause: unknown, limited: boolean) {
   switch (code(cause)) {
     case "497":
       return (
@@ -101,10 +101,10 @@ function explainFailure(cause: unknown, limited: boolean) {
         ? ""
         : " The query may still be running, because this account does not accept a time limit.")
     );
-  const type =
-    cause instanceof Error && "type" in cause ? String(cause.type) : "";
-  return /^[A-Z_]{2,80}$/.test(type)
-    ? "ClickHouse could not read the query log (" + type + ")."
+  return /^\d{1,5}$/.test(code(cause))
+    ? "ClickHouse could not read the query log (error code " +
+        code(cause) +
+        ")."
     : "Could not connect to ClickHouse.";
 }
 
