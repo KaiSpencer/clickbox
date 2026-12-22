@@ -5,3 +5,4 @@ dist/
 .profiles/
 *.vsix
 .clickbox/
+.vercel/

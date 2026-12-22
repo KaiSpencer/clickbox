@@ -6,6 +6,12 @@ The site is a private workspace. Effect UI’s Vite plugins compile the Markdown
 
 The tabs and query examples hydrate from the static HTML. Search loads when opened. The homepage uses a debounced Effect UI query for type checks. Playground uses separate switch-mode commands for query checks and migration previews, so an older response cannot overwrite a newer edit. The worker and the Node snapshot share an esbuild plugin so they consume the same sample project, compiler declarations and SQL fixtures. The UI dependency is an experimental snapshot pinned to a full commit and lockfile integrity hash. Keep it out of the published packages.
 
+## Preview deployments
+
+Vercel deploys `main` automatically and ignores pushes to other branches. To preview a change, run `nub run preview:site` at the repository root. It builds the current checkout, including uncommitted changes, uploads the result and prints the URL. Run it again after further changes, and paste the URL into the pull request if reviewers need it.
+
+You need access to the `clickbox-dev` Vercel project. Log in once with `npx vercel login`. Viewers also need a Vercel login with access, because previews are protected.
+
 ## Feature baseline
 
 [Reylo](https://reylo.dev/) introduces the toolkit with install options, an agent prompt and worked examples. Its [docs](https://reylo.dev/docs) provide search, page navigation and Markdown access. [Migrate](https://reylo.dev/migrate) has a separate introduction and the [playground](https://reylo.dev/play) analyzes editable queries.

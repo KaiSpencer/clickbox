@@ -12,6 +12,7 @@ Use Nub, not npm or pnpm. Node 24 must be on your PATH. If `node` is missing, lo
 - One E2E file: `nub run test:e2e e2e/recovery.e2e.test.ts`
 - Types, lint, format check: `nub run check:types`, `nub run check:lint`, `nub run check:format`
 - Fix formatting: `nub run format`
+- Vercel preview of the docs site: `nub run preview:site`. Pushing a branch does not create one. Run it only when asked.
 
 The CLI, integration and E2E tests run `packages/cli/dist`, not the source. The `test:integration` and `test:e2e` scripts rebuild it. If you call Vitest directly, run `nub run build:tools` first.
 
@@ -52,7 +53,7 @@ Several agents often share this machine, and a full E2E run uses about five core
 
 - `docs/*.md` is published on clickbox.dev. Contributor notes belong in `docs/contributing/`.
 - Update the matching page in `docs/` when CLI or runtime behaviour changes.
-- Changes that ship to users need a note in `.changeset/` naming `clickbox` or `clickbox-cli`, even when the code is in a private package.
+- Changes that ship to users need a note in `.changeset/` naming `clickbox` or `clickbox-cli`, even when the code is in a private package. For the VS Code extension in `editors/vscode`, name `clickbox-sql`. Its notes are shown on the Marketplace page.
 - Before opening a PR, follow `.agents/skills/clickbox-pr/SKILL.md`.
 
 ## Read when relevant

@@ -35,4 +35,7 @@ export interface DatabaseShape {
     values: Readable,
     format: FileFormat,
   ) => Effect.Effect<void, DatabaseError>;
+  // The same connection, with these settings on every statement. Only a server
+  // connection has it.
+  readonly withSettings?: (settings: Record<string, string>) => DatabaseShape;
 }

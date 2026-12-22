@@ -3,9 +3,9 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it } from "vitest";
-import { classify, touchesSite } from "./release-diff.mjs";
+import { classify, touchesExtension, touchesSite } from "./release-diff.mjs";
 
-it("selects lightweight CI only for release notes or a coordinated version diff", ({
+it("selects lightweight CI and what to release from release notes or a version diff", ({
   onTestFinished,
 }) => {
   const cwd = mkdtempSync(join(tmpdir(), "clickbox-diff-"));
@@ -29,7 +29,7 @@ it("selects lightweight CI only for release notes or a coordinated version diff"
     return git("rev-parse", "HEAD");
   };
   const update = (pkg, version, extra = {}) => {
-    const dir = "packages/" + pkg;
+    const dir = pkg === "vscode" ? "editors/vscode" : "packages/" + pkg;
     mkdirSync(join(cwd, dir), { recursive: true });
     write(dir + "/CHANGELOG.md", "## " + version + "\n");
     write(
@@ -38,30 +38,67 @@ it("selects lightweight CI only for release notes or a coordinated version diff"
     );
   };
   for (const pkg of ["cli", "clickbox"]) update(pkg, "0.1.0");
+  update("vscode", "0.2.0");
   const base = commit();
+  const kind = (from) => classify(from, cwd).kind;
+  const full = { kind: "full", npm: false, extension: false };
   mkdirSync(join(cwd, ".changeset"));
   const note = ".changeset/fast-sql.md";
   write(note, '---\n"clickbox": patch\n---\n\nFaster SQL.\n');
   const notes = commit();
-  expect(classify(base, cwd)).toBe("notes");
+  expect(kind(base)).toBe("notes");
   rmSync(join(cwd, note));
   update("clickbox", "0.1.1");
   commit();
-  expect(classify(notes, cwd)).toBe("full");
+  expect(kind(notes)).toBe("full");
   update("cli", "0.1.2");
   commit();
-  expect(classify(notes, cwd)).toBe("full");
+  expect(kind(notes)).toBe("full");
   update("cli", "0.1.1");
   commit();
-  expect(classify(notes, cwd)).toBe("version");
-  expect(classify(base, cwd)).toBe("full");
+  expect(classify(notes, cwd)).toEqual({
+    kind: "version",
+    npm: true,
+    extension: false,
+  });
+  expect(kind(base)).toBe("full");
   update("cli", "0.1.1", { scripts: { prepare: "changed" } });
   commit();
-  expect(classify(notes, cwd)).toBe("full");
+  expect(kind(notes)).toBe("full");
   update("cli", "0.1.1");
+  // The extension has its own version, released alone or with the packages.
+  update("vscode", "0.3.0");
+  commit();
+  expect(classify(notes, cwd)).toEqual({
+    kind: "version",
+    npm: true,
+    extension: true,
+  });
+  for (const pkg of ["cli", "clickbox"]) update(pkg, "0.1.0");
+  commit();
+  expect(classify(notes, cwd)).toEqual({
+    kind: "version",
+    npm: false,
+    extension: true,
+  });
+  update("cli", "0.1.1");
+  commit();
+  expect(classify(notes, cwd)).toEqual(full);
+  update("cli", "0.1.0");
+  update("vscode", "0.1.9");
+  commit();
+  expect(classify(notes, cwd)).toEqual(full);
+  update("vscode", "0.3.0", { main: "changed" });
+  commit();
+  expect(classify(notes, cwd)).toEqual(full);
+  // Deleting a note releases nothing.
+  update("vscode", "0.2.0");
+  commit();
+  expect(classify(notes, cwd)).toEqual(full);
+  update("vscode", "0.3.0");
   write("extra.ts", "export {}");
   commit();
-  expect(classify(notes, cwd)).toBe("full");
+  expect(classify(notes, cwd)).toEqual(full);
 });
 
 it("runs the site job only when the diff touches what the site reads", ({
@@ -120,4 +157,10 @@ it("runs the site job only when the diff touches what the site reads", ({
   git("mv", "site/playground.js", "playground.js");
   commit();
   expect(touchesSite("HEAD^", cwd)).toBe(true);
+  change("editors/vscode/src/extension.ts");
+  expect(touchesExtension("HEAD^", cwd)).toBe(true);
+  change(".github/workflows/release.yml");
+  expect(touchesExtension("HEAD^", cwd)).toBe(true);
+  change("packages/core/src/lexer.ts");
+  expect(touchesExtension("HEAD^", cwd)).toBe(false);
 });

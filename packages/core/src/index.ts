@@ -74,8 +74,14 @@ function adapter(
   joinUseNulls?: boolean,
   mutationClient = client,
   planning = false,
+  settings: Record<string, string> = {},
 ): DatabaseShape {
   return {
+    withSettings: (more) =>
+      adapter(client, joinUseNulls, mutationClient, planning, {
+        ...settings,
+        ...more,
+      }),
     rows: Effect.fn("Database.rows")(function* (
       query: string,
       bindings: Record<string, string> = {},
@@ -91,6 +97,7 @@ function adapter(
           format: "JSONEachRow",
           abort_signal,
           clickhouse_settings: {
+            ...settings,
             readonly: "2",
             ...(joinUseNulls === undefined
               ? {}
@@ -117,6 +124,7 @@ function adapter(
           query_params,
           abort_signal,
           clickhouse_settings: {
+            ...settings,
             wait_end_of_query: 1,
             async_insert: 0,
             ...(synchronousMutation ? { mutations_sync: "1" as const } : {}),
@@ -130,12 +138,13 @@ function adapter(
           values: [event],
           abort_signal,
           format: "JSONEachRow",
-          clickhouse_settings: { async_insert: 0 },
+          clickhouse_settings: { ...settings, async_insert: 0 },
         }),
       ).pipe(Effect.asVoid),
     insert: (table, values, format) =>
       request("insert", (abort_signal) =>
         sendRows(client, table, values, format, abort_signal, {
+          ...settings,
           wait_end_of_query: 1,
           async_insert: 0,
         }),
