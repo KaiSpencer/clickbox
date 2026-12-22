@@ -170,22 +170,22 @@ function namedParameters(tree: unknown) {
   const tables = new Set<string>();
   const aliased: [string, unknown][] = [];
   const ctes: [string, unknown][] = [];
-  function uses(value: unknown, direct = false, deep = true): boolean {
+  function uses(value: unknown, direct = false): boolean {
     if (!value || typeof value !== "object" || kind(value) === "Literal")
       return false;
     if (kind(value) === "QueryParameter") return direct;
     // inspectRead checks the select list of a subquery itself. A name can also
     // decide its value from WHERE.
-    if (kind(value) === "SelectQuery" && (direct || !deep)) return false;
+    if (kind(value) === "SelectQuery" && direct) return false;
     if (kind(value) === "TableIdentifier")
-      return deep && tables.has(String((value as { name?: unknown }).name));
+      return tables.has(String((value as { name?: unknown }).name));
     // A name can be an identifier, a function or the argument of APPLY.
     return Object.entries(value).some(([key, child]) =>
       typeof child === "string"
         ? key !== "alias" &&
           key !== "type" &&
           (names.has(child) || names.has(child.split(".")[0]!))
-        : key !== "name_parts" && uses(child, direct, deep),
+        : key !== "name_parts" && uses(child, direct),
     );
   }
   function collect(value: unknown, inWith: boolean) {
@@ -215,8 +215,7 @@ function namedParameters(tree: unknown) {
     for (const [alias, value] of aliased) if (uses(value)) names.add(alias);
     for (const [cte, value] of ctes) if (uses(value)) tables.add(cte);
   } while (names.size + tables.size > size);
-  return (value: unknown, deep = true) =>
-    names.size > 0 && uses(value, false, deep);
+  return (value: unknown) => names.size > 0 && uses(value);
 }
 
 // Walk every subtree, including window definitions, CTEs and UNION branches.
@@ -302,7 +301,9 @@ export function inspectRead(
         list?.children?.some((column) =>
           /Asterisk|Columns/.test(String(kind(column))),
         ) &&
-        usesNamed(item.tables, false)
+        (
+          item.tables as { children?: { array_join?: unknown }[] }
+        )?.children?.some((source) => usesNamed(source.array_join))
       )
         dynamic = true;
       for (const column of list?.children ?? []) {

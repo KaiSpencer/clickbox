@@ -107,6 +107,10 @@ layer(Database.chdb, { excludeTestServices: true })(
             "BAD_ARGUMENTS when raw is false",
           ],
           [
+            "SELECT if({raw:Bool}, id, sum(id) OVER wnd) AS x FROM orders WHERE if({raw:Bool}, 1, id >= {min:UInt64}) WINDOW win AS (ORDER BY day)",
+            "BAD_ARGUMENTS when raw is false",
+          ],
+          [
             "SELECT 1 AS x WHERE if({b:Bool}, toDate('x') = today(), 1) LIMIT {n:UInt8}",
             "CANNOT_PARSE_DATE when b is true",
           ],
@@ -208,6 +212,11 @@ layer(Database.chdb, { excludeTestServices: true })(
           }
         for (const sql of [
           "SELECT id FROM orders WHERE intDiv(100, {n:UInt8} + if({b:Bool}, 0, 1)) = 1",
+          "WITH if({b:Bool}, 0, 1) AS extra SELECT id FROM orders WHERE intDiv(100, {n:UInt8} + extra) = 1",
+          "SELECT CASE WHEN NOT {b:Bool} THEN 'all' WHEN day >= toDate({x:String}) THEN 'new' ELSE 'old' END AS c FROM orders",
+          "SELECT id FROM orders WHERE if(ifNull({b:Nullable(Bool)}, true), day >= toDate({x:String}), 1)",
+          "SELECT id FROM orders WHERE if(coalesce({b:Nullable(Bool)}, true), day >= toDate({x:String}), 1)",
+          "SELECT if({b:Bool}, arrayReduce({x:String}, sizes), 0) AS n FROM orders",
           "WITH {x:String} AS ref, id = ref AS found SELECT id FROM orders WHERE if({b:Bool}, found, 1)",
         ])
           yield* check(sql);

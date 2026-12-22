@@ -30,14 +30,6 @@ export function literalNames(node: unknown): string[] | undefined {
 }
 
 type Result = string | boolean | null | undefined;
-const hasIf = (value: unknown): boolean =>
-  !!value &&
-  typeof value === "object" &&
-  ((isNode(value) &&
-    value.type === "Function" &&
-    /^(?:if|multiif)$/i.test(String(value.name))) ||
-    Object.values(value).some(hasIf));
-
 // ClickHouse skips the branch of an if() that a constant rules out, so one
 // DESCRIBE hides the mistakes in the others. List every value that an Enum or
 // Bool parameter can have where it decides an if(), multiIf() or CASE WHEN.
@@ -255,6 +247,8 @@ export function findChoices(tree: unknown, params: Fields) {
     if (left === undefined) return;
     if (fn === "isnull") return left === null;
     if (fn === "isnotnull") return left !== null;
+    // Other functions, such as ifNull, can replace a NULL.
+    if (!/^(?:not|(?:not)?in|(?:not)?equals)$/.test(fn)) return;
     if (left === null) return null;
     if (fn === "not") return typeof left === "boolean" ? !left : undefined;
     if (/^(?:not)?in$/.test(fn)) {
@@ -263,13 +257,29 @@ export function findChoices(tree: unknown, params: Fields) {
         ? names.includes(left) === (fn === "in")
         : undefined;
     }
-    if (fn !== "equals" && fn !== "notequals") return;
     const right = read(list[1]);
     if (right === null) return null;
     return typeof right === typeof left
       ? (left === right) === (fn === "equals")
       : undefined;
   }
+
+  // Whether a value comes from an if(), directly or through a name.
+  const fromIf = new Set<string>();
+  const hasIf = (value: unknown): boolean =>
+    !!value &&
+    typeof value === "object" &&
+    ((isNode(value) &&
+      (value.type === "Function"
+        ? /^(?:if|multiif)$/i.test(String(value.name))
+        : value.type === "Identifier" && fromIf.has(String(value.name)))) ||
+      Object.values(value).some(hasIf));
+  let size;
+  do {
+    size = fromIf.size;
+    for (const [name, targets] of named)
+      if (!fromIf.has(name) && targets.some(hasIf)) fromIf.add(name);
+  } while (fromIf.size > size);
 
   // The parameters that a choice brings into play: those in the branches that
   // it selects, and those of a function that takes the result of an if().
@@ -312,7 +322,8 @@ export function findChoices(tree: unknown, params: Fields) {
       }
       for (let i = 0; i < list.length; i += 2) {
         if (i === list.length - 1) return visit(list[i], true);
-        visit(list[i], inBranch);
+        // ClickHouse skips a later condition once an earlier one is true.
+        visit(list[i], inBranch || i > 0);
         const result = evaluate(list[i], choice);
         if (result === undefined || result === true) visit(list[i + 1], true);
         if (result === true) return;

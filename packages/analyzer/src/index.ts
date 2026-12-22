@@ -219,12 +219,11 @@ const describeChoices = Effect.fn("Analyzer.choices")(function* (
   // past the first error, to another one or to a result.
   const mistake = Effect.fn(function* (choice: Choice, reason: string) {
     if (limits.has(reason)) return { reason: undefined };
-    const used = reached(choice);
-    if (
-      !sampled.some((name) => used.has(name)) ||
-      !(isValueReason(reason) || sampleReasons.has(reason))
-    )
+    const reachedNames = reached(choice);
+    const used = sampled.filter((name) => reachedNames.has(name));
+    if (!used.length || !(isValueReason(reason) || sampleReasons.has(reason)))
       return { reason };
+    let same = true;
     for (const [text, number] of otherSamples) {
       const sample: Choice = {};
       for (const name of sampled) {
@@ -240,8 +239,14 @@ const describeChoices = Effect.fn("Analyzer.choices")(function* (
       const other = error.reason!;
       if (!isValueReason(other) && !sampleReasons.has(other))
         return { reason: other };
+      same &&= other === reason;
     }
-    return { reason: undefined };
+    // Text, lists and maps can need content that no sample has. The numbers
+    // above are enough to rule out a number.
+    const open = used.some((name) =>
+      /String|Array|Map|Tuple/.test(definition(params[name]!).sql),
+    );
+    return { reason: same && !open ? reason : undefined };
   });
   for (const result of results) {
     if (!result.error) continue;
@@ -303,6 +308,7 @@ const sampleReasons = new Set([
   "NUMBER_OF_ARGUMENTS_DOESNT_MATCH",
   "SYNTAX_ERROR",
   "TYPE_MISMATCH",
+  "UNKNOWN_AGGREGATE_FUNCTION",
   "UNKNOWN_TYPE",
 ]);
 const otherSamples = [
