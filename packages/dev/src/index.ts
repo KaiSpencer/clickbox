@@ -1,14 +1,15 @@
 import { NodeRuntime, NodeServices } from "@effect/platform-node";
 import { Console, Effect } from "effect";
 import { Command, Prompt } from "effect/cli";
-import { label, list, publish, releaseOrder } from "./stages.ts";
+import { label, listWithLogin, publish, releaseOrder } from "./stages.ts";
 
 const stages = Command.make("stages", {}, () =>
   Effect.gen(function* () {
-    const releases = yield* list;
+    const interactive = process.stdin.isTTY && process.stdout.isTTY;
+    const releases = yield* listWithLogin(interactive);
     if (!releases.length)
       return yield* Console.log("No staged ClickBox releases.");
-    if (!process.stdin.isTTY || !process.stdout.isTTY) {
+    if (!interactive) {
       for (const stage of releases) yield* Console.log(label(stage), stage.id);
       return;
     }

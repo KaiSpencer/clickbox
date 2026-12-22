@@ -1,7 +1,14 @@
 import { Effect } from "effect";
 import { it } from "@effect/vitest";
 import { expect } from "vitest";
-import { parseStages, publish, releaseOrder } from "./stages.ts";
+import {
+  listError,
+  listWithLogin,
+  LoginRequired,
+  parseStages,
+  publish,
+  releaseOrder,
+} from "./stages.ts";
 
 const core = {
   packageName: "clickbox",
@@ -66,5 +73,47 @@ it.effect("reads an OTP per approval and stops at the first failure", () =>
     );
     expect(error.message).toBe("failed");
     expect(calls).toEqual(["otp", "clickbox fake", "otp", "clickbox-cli fake"]);
+  }),
+);
+
+it("recognises missing and expired npm logins", () => {
+  const failure = (code: string) => ({
+    stdout: JSON.stringify({ error: { code } }),
+  });
+  expect(listError(failure("E401"))).toBeInstanceOf(LoginRequired);
+  expect(listError(failure("ENEEDAUTH"))).toBeInstanceOf(LoginRequired);
+  for (const cause of [failure("E500"), { stdout: "" }, new Error("ENOENT")])
+    expect(listError(cause)).not.toBeInstanceOf(LoginRequired);
+});
+
+it.effect("logs in once, and only for an interactive auth failure", () =>
+  Effect.gen(function* () {
+    const calls: string[] = [];
+    const services = (...failures: Error[]) => ({
+      list: Effect.suspend(() => {
+        calls.push("list");
+        const failure = failures.shift();
+        return failure ? Effect.fail(failure) : Effect.succeed([core]);
+      }),
+      login: Effect.sync(() => {
+        calls.push("login");
+      }),
+    });
+    const expired = new LoginRequired({ message: "expired" });
+
+    expect(yield* listWithLogin(true, services())).toEqual([core]);
+    expect(calls.splice(0)).toEqual(["list"]);
+
+    expect(yield* listWithLogin(true, services(expired))).toEqual([core]);
+    expect(calls.splice(0)).toEqual(["list", "login", "list"]);
+
+    for (const [interactive, failures, expected] of [
+      [true, [expired, expired], ["list", "login", "list"]],
+      [false, [expired], ["list"]],
+      [true, [new Error("offline")], ["list"]],
+    ] as const) {
+      yield* Effect.flip(listWithLogin(interactive, services(...failures)));
+      expect(calls.splice(0)).toEqual(expected);
+    }
   }),
 );

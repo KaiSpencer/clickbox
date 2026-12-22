@@ -1,6 +1,7 @@
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
+import { once } from "node:events";
 import { promisify } from "node:util";
-import { Console, Effect, Schema } from "effect";
+import { Console, Data, Effect, Schema } from "effect";
 
 import semver from "semver";
 
@@ -27,13 +28,28 @@ export function parseStages(json: string) {
 export const label = (s: Stage) => `${s.packageName}@${s.version} → ${s.tag}`;
 
 const execute = promisify(execFile);
-const npm = [
-  "--registry=https://registry.npmjs.org/",
-  "--logs-max=0",
-  "--fetch-retries=0",
-];
+const registry = "--registry=https://registry.npmjs.org/";
+const npm = [registry, "--logs-max=0", "--fetch-retries=0"];
 
-export const list = Effect.tryPromise({
+export class LoginRequired extends Data.TaggedError("LoginRequired")<{
+  readonly message: string;
+}> {}
+
+/** Reads npm's `--json` error output, which goes to stdout when a command fails. */
+export function listError(cause: unknown) {
+  try {
+    const { error } = JSON.parse((cause as { stdout: string }).stdout);
+    if (error.code === "E401" || error.code === "ENEEDAUTH")
+      return new LoginRequired({
+        message: "npm login is missing or expired. Run npm login and retry.",
+      });
+  } catch {
+    // Not an npm JSON error, so report the general failure.
+  }
+  return new Error("Cannot list stages. Check npm stage list --json.");
+}
+
+const list = Effect.tryPromise({
   try: async () =>
     parseStages(
       (
@@ -42,9 +58,39 @@ export const list = Effect.tryPromise({
         })
       ).stdout,
     ),
-  catch: () =>
-    new Error("Cannot list stages. Check npm stage list --json and npm login."),
+  catch: listError,
 });
+
+// npm owns the terminal here so it can show its prompts and open the browser.
+const login = Effect.tryPromise({
+  try: async () => {
+    const child = spawn("npm", ["login", registry, "--logs-max=0"], {
+      stdio: "inherit",
+    });
+    const [code] = await once(child, "exit");
+    if (code !== 0) throw new Error();
+  },
+  catch: () => new Error("npm login did not complete."),
+});
+
+/** Lists stages, logging in at most once if npm rejects the session. */
+export const listWithLogin = (
+  interactive: boolean,
+  services: {
+    list: Effect.Effect<Stage[], Error>;
+    login: Effect.Effect<void, Error>;
+  } = { list, login },
+) =>
+  services.list.pipe(
+    Effect.catch((error) =>
+      interactive && error instanceof LoginRequired
+        ? Console.log("npm login is missing or expired. Logging in.").pipe(
+            Effect.andThen(services.login),
+            Effect.andThen(services.list),
+          )
+        : Effect.fail(error),
+    ),
+  );
 
 export const otp = Effect.tryPromise({
   try: async () => {
