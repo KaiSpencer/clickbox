@@ -32,7 +32,7 @@ A migration may not reach outside its database, so Clickbox refuses:
 - subqueries, and a table or column name after `IN`
 - `UUID`, `UNIQUE KEY`, `AS SELECT`, `AS table` and `CLONE AS`
 
-Clickbox also refuses a number in a column's `DEFAULT` that does not fit its integer type, such as `UInt8 DEFAULT 256`. ClickHouse accepts it and stores a different number.
+Clickbox also refuses a number in a column's `DEFAULT` that does not fit its integer type, such as `UInt8 DEFAULT 256`. ClickHouse accepts it and stores a different number. If a literal is written in a way Clickbox cannot read exactly, such as `-(-128)` or `'\x32'`, it asks for a plain literal instead.
 
 `JSON` type parameters, such as `JSON(max_dynamic_paths = 8)`, are also not supported.
 

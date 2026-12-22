@@ -2,7 +2,8 @@ import type { EditorToken } from "@clickbox/core/lexer";
 
 // ClickHouse stores another number, without an error, when a literal does not
 // fit an integer column. Read the literal from the statement: the parser's tree
-// rounds large numbers and reports some of them wrongly.
+// rounds large numbers and reports some of them wrongly. ClickHouse has many
+// ways to write a value, so accept only what is read exactly here.
 type Node = Readonly<Record<string, unknown>>;
 const isNode = (value: unknown): value is Node =>
   !!value && typeof value === "object" && !Array.isArray(value);
@@ -18,7 +19,7 @@ type Literal =
   | { readonly kind: "number"; readonly value?: bigint | undefined }
   | { readonly kind: "text"; readonly value: string }
   | { readonly kind: "list" | "map"; readonly items: readonly Literal[] }
-  | { readonly kind: "word" };
+  | { readonly kind: "null" | "boolean" };
 
 function numeric(written: string): bigint | undefined {
   const digits = written.replaceAll("_", "").toLowerCase();
@@ -30,8 +31,17 @@ function numeric(written: string): bigint | undefined {
       ? value
       : undefined;
   }
-  const value = Number(digits);
-  return Number.isInteger(value) ? BigInt(value) : undefined;
+  // Any other number is a float. Compare what was written with what it holds.
+  const [, units, fraction = "", exponent = "0"] =
+    /^(\d+)\.?(\d*)(?:e([+-]?\d{1,3}))?$/.exec(digits) ?? [];
+  if (units === undefined) return undefined;
+  const shift = Number(exponent) - fraction.length;
+  const amount = BigInt(units + fraction);
+  const scale = 10n ** BigInt(Math.abs(shift));
+  if (shift < 0 && amount % scale) return undefined;
+  const value = shift < 0 ? amount / scale : amount * scale;
+  const held = Number(digits);
+  return Number.isFinite(held) && BigInt(held) === value ? value : undefined;
 }
 
 // Reads a whole expression, or nothing if it is not a literal.
@@ -74,7 +84,8 @@ export function readLiteral(
     if (quoted) return { kind: "text", value: quoted[1] ?? quoted[3] ?? "" };
     if (!token.word) return undefined;
     const word = token.text.toLowerCase();
-    if (/^(null|true|false|inf|nan)$/.test(word)) return { kind: "word" };
+    if (word === "null") return { kind: "null" };
+    if (word === "true" || word === "false") return { kind: "boolean" };
     if (!/^(array|tuple|map)$/.test(word) || !take("(")) return undefined;
     const found = items(")");
     return (
@@ -83,9 +94,10 @@ export function readLiteral(
   }
   function signed(sign: bigint): Literal | undefined {
     const item = read();
-    if (item?.kind === "word") return item;
     if (item?.kind !== "number") return undefined;
     const { value } = item;
+    // ClickHouse can wrap a number that is negated twice.
+    if (value !== undefined && value < 0n) return undefined;
     // ClickHouse negates in 64 bits, or as a float.
     if (value === undefined || (sign < 0n && value > 1n << 63n))
       return { kind: "number" };
@@ -136,28 +148,33 @@ function firstInteger(type: Node): string | undefined {
 
 export type Misfit = {
   readonly type: string;
-  // False if the literal could not be read.
+  // False if the literal could not be read exactly.
   readonly certain: boolean;
 };
-function misfit(type: Node, literal: Literal): Misfit | undefined {
+function misfit(
+  type: Node,
+  literal: Literal,
+  nested = false,
+): Misfit | undefined {
   const name = text(type.name).toLowerCase();
   const inner = inside(type);
   const last = inner.at(-1);
   if (/^(nullable|lowcardinality|simpleaggregatefunction)$/.test(name) && last)
-    return misfit(last, literal);
-  if (literal.kind === "word") return undefined;
+    return misfit(last, literal, nested);
+  if (literal.kind === "null") return undefined;
   const integer = integerType(type);
   if (integer) {
+    // Beside a boolean, ClickHouse reads the numbers in an array as booleans.
+    if (literal.kind === "boolean")
+      return nested ? { type: integer, certain: false } : undefined;
     let value: bigint | undefined;
     if (literal.kind === "number") value = literal.value;
-    else if (literal.kind === "text") {
-      // ClickHouse refuses any other text itself.
-      if (!/^[+-]?\d+$/.test(literal.value)) return undefined;
+    else if (literal.kind === "text" && /^[+-]?\d+$/.test(literal.value)) {
       // '-0' becomes NULL in a nullable unsigned column.
       if (literal.value.startsWith("-") && integer.startsWith("U"))
         return { type: integer, certain: true };
       value = BigInt(literal.value.replace("+", ""));
-    } else return undefined;
+    } else return { type: integer, certain: false };
     const width = Number(/\d+$/.exec(integer)![0]);
     const kept =
       value !== undefined &&
@@ -166,27 +183,53 @@ function misfit(type: Node, literal: Literal): Misfit | undefined {
         : BigInt.asIntN(width, value));
     return kept === value ? undefined : { type: integer, certain: true };
   }
-  if (literal.kind === "text") {
-    // '[256]' is read as an array. Only an empty one is certain to fit.
-    const found = inner.length ? firstInteger(type) : undefined;
-    return found && /\d/.test(literal.value)
-      ? { type: found, certain: false }
-      : undefined;
-  }
-  if (literal.kind === "number") return undefined;
-  for (const [i, item] of literal.items.entries()) {
-    const target =
-      name === "array"
-        ? inner[0]
-        : name === "map"
-          ? inner[i % 2]
-          : name === "tuple"
-            ? inner[i]
-            : undefined;
-    const found = target && misfit(target, item);
-    if (found) return found;
+  const found = firstInteger(type);
+  // ClickHouse picks a type of Variant that holds the value, or refuses it.
+  if (!found || name === "variant") return undefined;
+  if (literal.kind === "text" && /^(\[\]|\{\})$/.test(literal.value))
+    return undefined;
+  const parts = pairs(name, inner, literal);
+  if (!parts) return { type: found, certain: false };
+  for (const [target, item] of parts) {
+    const lost = misfit(target, item, true);
+    if (lost) return lost;
   }
   return undefined;
+}
+// Each value in a literal with its type, or nothing if the shapes differ.
+function pairs(
+  name: string,
+  inner: readonly Node[],
+  literal: Literal,
+): readonly (readonly [Node, Literal])[] | undefined {
+  if (literal.kind !== "list" && literal.kind !== "map") return undefined;
+  const { items } = literal;
+  const zip = (values: readonly Literal[]) =>
+    values.length === inner.length
+      ? inner.map((type, i) => [type, values[i]!] as const)
+      : undefined;
+  if (name === "array" && literal.kind === "list" && inner[0])
+    return items.map((item) => [inner[0]!, item]);
+  if (name === "tuple" && literal.kind === "list") return zip(items);
+  if (name === "map" && literal.kind === "map" && items.length % 2 === 0)
+    return items.map((item, i) => [inner[i % 2]!, item]);
+  // A map can also be written as an array of pairs.
+  if (name !== "map" || literal.kind !== "list") return undefined;
+  const all = items.map((item) =>
+    item.kind === "list" ? zip(item.items) : undefined,
+  );
+  return all.every((item) => item !== undefined) ? all.flat() : undefined;
+}
+
+// Whether an expression only writes down a value.
+function constant(value: unknown): boolean {
+  const { type, name, arguments: list } = node(value);
+  return (
+    type === "Literal" ||
+    (type === "Function" &&
+      /^(array|tuple|map|negate)$/i.test(text(name)) &&
+      children(list).every(constant))
+  );
 }
 
 // What a column's DEFAULT would lose, if it is a literal.
@@ -200,7 +243,7 @@ export function defaultMisfit(
   const literal = tokens && readLiteral(tokens);
   if (literal) return misfit(type, literal);
   const found = firstInteger(type);
-  return found && (!tokens || node(default_expression).type === "Literal")
+  return found && (!tokens || constant(default_expression))
     ? { type: found, certain: false }
     : undefined;
 }
