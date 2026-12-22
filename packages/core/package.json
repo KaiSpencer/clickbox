@@ -7,6 +7,7 @@
     "./parser": "./src/parser.ts",
     "./lexer": "./src/lexer.ts",
     "./wasm": "./src/wasm.ts",
+    "./functions": "./src/functions.ts",
     "./docker": "./src/docker.ts",
     "./benchmark": "./src/benchmark.ts",
     "./platform": "./src/platform.ts"
