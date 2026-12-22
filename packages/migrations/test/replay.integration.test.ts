@@ -331,6 +331,14 @@ it.live("a view may return columns that its destination lacks", () =>
 
 it.live.each<readonly [string, readonly string[], string]>([
   [
+    "a column that only an EPHEMERAL destination column takes",
+    [
+      "CREATE TABLE e (id UInt32 EPHEMERAL, x UInt32 DEFAULT id) ENGINE=MergeTree ORDER BY x",
+      "CREATE MATERIALIZED VIEW wrong TO e AS SELECT [id] AS id FROM s",
+    ],
+    "View wrong returns id as Array(UInt32), which ClickHouse cannot convert to UInt32 in e.",
+  ],
+  [
     "a later view in a chain",
     [
       "CREATE MATERIALIZED VIEW first TO d AS SELECT id FROM s",
@@ -351,5 +359,25 @@ it.live.each<readonly [string, readonly string[], string]>([
     expect(yield* Effect.flip(replay.checked(steps))).toMatchObject({
       reason: expect.stringContaining(reason),
     });
+  }).pipe(Effect.scoped, Effect.provide(platform)),
+);
+
+it.live("a new seed can need the rows of an applied one", () =>
+  Effect.gen(function* () {
+    const all = yield* parseChanges([
+      "CREATE TABLE raw (id UInt32) ENGINE=MergeTree ORDER BY id",
+      "CREATE TABLE lookup (id UInt32, divisor UInt32) ENGINE=MergeTree ORDER BY id",
+      "CREATE TABLE out (id UInt32) ENGINE=MergeTree ORDER BY id",
+      "INSERT INTO lookup VALUES (1, 2)",
+      "CREATE MATERIALIZED VIEW mv TO out AS SELECT intDiv(raw.id, lookup.divisor) AS id FROM raw LEFT JOIN lookup USING (id)",
+      "INSERT INTO raw VALUES (1)",
+      "INSERT INTO raw VALUES (5)",
+    ]);
+    const replay = yield* openReplay();
+    yield* replay.checked(all.slice(0, 6), all.slice(5, 6));
+    // No lookup row matches 5, so this one divides by zero.
+    expect(yield* Effect.flip(replay.checked(all, all.slice(6)))).toMatchObject(
+      { path: all[6]!.path },
+    );
   }).pipe(Effect.scoped, Effect.provide(platform)),
 );

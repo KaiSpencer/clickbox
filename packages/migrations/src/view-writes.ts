@@ -17,6 +17,9 @@ const columns = Schema.Array(
 const quoteIdentifier = (name: string) =>
   "`" + name.replace(/[\\`]/g, "\\$&") + "`";
 
+const quoteString = (value: string) =>
+  "'" + value.replace(/[\\']/g, "\\$&") + "'";
+
 // ClickHouse creates a view whose results cannot be converted to the types of
 // its destination, and then refuses every insert into the source. Ask it to
 // plan the write without any rows. Run this only in a disposable chDB session,
@@ -66,8 +69,13 @@ export const checkViewWrites = Effect.fn("Schema.checkViewWrites")(function* (
     };
     if (yield* writes(outputs)) continue;
     // An insert into the destination also runs the views that read from it. If
-    // the table cannot take its own rows, one of those views is at fault.
-    if (!(yield* writes(outputs, destination))) {
+    // the table cannot take rows of its own types, one of those views is at fault.
+    // null() gives no rows of these types. The destination cannot be read
+    // instead, because it does not store an EPHEMERAL column.
+    const same = outputs.map(
+      (c) => quoteIdentifier(c.name) + " " + stored.get(c.name),
+    );
+    if (!(yield* writes(outputs, `null(${quoteString(same.join(", "))})`))) {
       unwritable ??= fault(
         step.path,
         `View ${name} writes to ${step.destination}, which cannot take new rows. Another view that reads from it fails, or the views lead back to their own source table. Every insert into the source table would fail.`,

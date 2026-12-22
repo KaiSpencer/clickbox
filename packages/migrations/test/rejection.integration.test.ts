@@ -741,6 +741,21 @@ it.effect.each<readonly [string, string | undefined]>([
   }),
 );
 
+it.effect("adding a column that is already there changes no view", () =>
+  Effect.gen(function* () {
+    const add = (options: string) =>
+      steps([
+        ...sources,
+        to("SELECT id, count() AS total FROM ids GROUP BY id"),
+        `ALTER TABLE d ADD COLUMN ${options}total UInt64`,
+      ]);
+    yield* validateReplay(yield* add("IF NOT EXISTS "));
+    expect(
+      String(yield* Effect.flip(validateReplay(yield* add("")))),
+    ).toContain("Column d.total already exists at this point.");
+  }),
+);
+
 it.effect.each(["MATERIALIZED id + 1", "DEFAULT id + 1", "ALIAS id + 1"])(
   "a view must not start to write a column with %s",
   (computed) =>

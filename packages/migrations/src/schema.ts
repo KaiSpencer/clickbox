@@ -291,9 +291,24 @@ export const openReplay = Effect.fn("Schema.openReplay")(function* (
   });
   return {
     at: (steps: MigrationSteps) => run(steps),
-    // Also runs the seeds and checks the views among the created steps.
-    checked: (steps: MigrationSteps, created: MigrationSteps = steps) =>
-      run(steps, created),
+    // Also runs the seeds and checks the views among the created steps. A new
+    // seed can need the rows of an earlier one, so try again with all of them.
+    checked: (steps: MigrationSteps, created: MigrationSteps = steps) => {
+      const paths = new Set(created.map((s) => s.path));
+      const seeds = steps.filter(
+        (s) => s.kind === "insert" && !paths.has(s.path),
+      );
+      const checked = run(steps, created);
+      return seeds.length && created.some((s) => s.kind === "insert")
+        ? checked.pipe(
+            Effect.catch((error) =>
+              run(steps, [...seeds, ...created]).pipe(
+                Effect.mapError(() => error),
+              ),
+            ),
+          )
+        : checked;
+    },
     contracts,
     external,
   };

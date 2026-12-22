@@ -378,15 +378,7 @@ const validate = Effect.fn("Migration.validate")(function* (
         }
         if (defaults.length)
           return "Quote names spelled DEFAULT with backticks.";
-        // Some queries stop working once the table has another column.
-        for (const [name, view] of activeViews)
-          for (const column of types.keys())
-            if (
-              breaksView(view, step.target, column, true) ||
-              startsWriting(view, step.target, column, has, returned)
-            )
-              return yield* dependentView(step.path, name);
-        for (const [name, type] of types) {
+        for (const name of types.keys())
           if (table?.columns.has(name))
             return (
               ast.command_list.children[0].if_not_exists ||
@@ -396,8 +388,15 @@ const validate = Effect.fn("Migration.validate")(function* (
                 name +
                 " already exists at this point."
             );
-          table?.columns.set(name, type);
-        }
+        // Some queries stop working once the table has another column.
+        for (const [name, view] of activeViews)
+          for (const column of types.keys())
+            if (
+              breaksView(view, step.target, column, true) ||
+              startsWriting(view, step.target, column, has, returned)
+            )
+              return yield* dependentView(step.path, name);
+        for (const [name, type] of types) table?.columns.set(name, type);
         return true;
       }
       if (step.kind !== "view") {

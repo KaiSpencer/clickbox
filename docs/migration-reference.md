@@ -63,7 +63,7 @@ Clickbox refuses:
 
 ClickHouse can create some of these views and then refuse every insert into the source table: those that read an `EPHEMERAL` column, use the source table's stored rows, return a type it cannot convert, or write into their own source. `migrate check` looks for them among the views that exist after the last migration, and `migrate plan` and `migrate apply` among the pending ones. If you already applied such a view, add a migration that drops or replaces it.
 
-Before it applies anything, Clickbox also runs pending `INSERT` statements in the embedded ClickHouse, to find a seed that fails in a view.
+Before it applies anything, Clickbox also runs pending `INSERT` statements in the embedded ClickHouse, to find a seed that fails in a view. This uses only the rows that your migrations insert, not the rows on your server.
 
 `IF NOT EXISTS` is accepted on tables and views. ClickHouse would keep an existing view with a different query, so Clickbox refuses the statement if your migrations already created that name, or if an unmanaged object on the server has it.
 

@@ -498,6 +498,44 @@ export const deploymentIdentity = Effect.fn("Migration.deploymentIdentity")(
   },
 );
 
+const occupied = (path: string, name: string) =>
+  fault(
+    path,
+    "Existing unmanaged object " + name + ". Review ownership before applying.",
+  );
+// IF NOT EXISTS keeps a view that someone else created, with its own query. A
+// project without an ID has no other ownership checks.
+const unmanagedViews = Effect.fn("Migration.unmanagedViews")(function* (
+  applied: MigrationSteps,
+  pending: MigrationSteps,
+) {
+  if (!pending.some((s) => s.kind === "view")) return;
+  const managed = new Set<string>();
+  for (const step of applied) {
+    if (step.kind === "create" || step.kind === "view")
+      managed.add(step.target);
+    if (step.kind === "dropView" || step.kind === "dropTable")
+      managed.delete(step.target);
+    if (step.kind === "renameTable") {
+      managed.delete(step.target);
+      managed.add(step.to);
+    }
+  }
+  const live = new Set((yield* inspectSchema()).map((t) => t.name));
+  for (const step of pending) {
+    if (step.kind === "view" && live.has(step.target))
+      if (!managed.has(step.target))
+        return yield* occupied(step.path, step.target);
+    // A pending statement can remove the old object first.
+    if (
+      step.kind === "dropView" ||
+      step.kind === "dropTable" ||
+      step.kind === "renameTable"
+    )
+      live.delete(step.target);
+  }
+});
+
 export const preflight = Effect.fn("Migration.preflight")(function* (
   root: string,
   steps: MigrationSteps,
@@ -530,7 +568,12 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
     !risky.length &&
     !pending.some((s) => s.kind === "renameColumn")
   ) {
-    if (pending.some((s) => s.kind === "view"))
+    yield* unmanagedViews(applied, pending);
+    // An insert can fail in any view.
+    if (
+      pending.some((s) => s.kind === "view" || s.kind === "insert") &&
+      steps.some((s) => s.kind === "view")
+    )
       yield* (yield* openReplay(root)).checked(steps, pending);
     return undefined;
   }
@@ -569,12 +612,7 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
   for (const step of pending) {
     if (step.kind === "create" || step.kind === "view") {
       if (unmanaged.has(step.target))
-        return yield* fault(
-          step.path,
-          "Existing unmanaged object " +
-            step.target +
-            ". Review ownership before applying.",
-        );
+        return yield* occupied(step.path, step.target);
       names.add(step.target);
     } else if (!names.has(step.target))
       return yield* fault(

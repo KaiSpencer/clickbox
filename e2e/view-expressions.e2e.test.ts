@@ -151,6 +151,43 @@ serverTests("View expressions", (it) => {
     }),
   );
 
+  it.effect("a project without an ID gets the same view checks", () =>
+    Effect.gen(function* () {
+      const { fs, migrations, ...project } = yield* emptyProject;
+      let count = 0;
+      const step = (sql: string) =>
+        Effect.gen(function* () {
+          const dir = join(migrations, `2026010100000${count++}_step`);
+          yield* fs.makeDirectory(dir, { recursive: true });
+          yield* fs.writeFileString(join(dir, "001_step.sql"), sql + ";\n");
+          return dir;
+        });
+      yield* fs.remove(migrations, { recursive: true, force: true });
+      yield* step("CREATE TABLE s (id UInt32) ENGINE = MergeTree ORDER BY id");
+      yield* step("CREATE TABLE d (id UInt32) ENGINE = MergeTree ORDER BY id");
+      yield* step(
+        "CREATE MATERIALIZED VIEW v TO d AS SELECT intDiv(10, id) AS id FROM s",
+      );
+      yield* project.exec(["migrate", "apply"]);
+      const seed = yield* step("INSERT INTO s VALUES (0)");
+      yield* project.exec(["migrate", "apply"], /Schema replay failed/);
+      expect(yield* project.rows("SELECT id FROM s")).toEqual([]);
+      yield* fs.remove(seed, { recursive: true });
+      yield* project.command(
+        "CREATE MATERIALIZED VIEW other TO d AS SELECT id FROM s",
+      );
+      yield* step(
+        "CREATE MATERIALIZED VIEW IF NOT EXISTS other TO d AS SELECT id + 10 AS id FROM s",
+      );
+      yield* project.exec(
+        ["migrate", "apply"],
+        /Existing unmanaged object other/,
+      );
+      yield* project.command("DROP VIEW other SYNC");
+      yield* project.exec(["migrate", "apply"]);
+    }),
+  );
+
   it.effect("migrate check refuses to write into an external table", () =>
     Effect.gen(function* () {
       const { fs, dir, ...project } = yield* emptyProject;
