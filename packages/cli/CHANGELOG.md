@@ -1,5 +1,42 @@
 # clickbox-cli
 
+## 0.8.0
+
+### Minor Changes
+
+- 31fa450: `migrate adopt`, `schema accept`, `schema restore` and `schema push` support materialized views with `REFRESH` and without `APPEND`. Adopt such a view together with the table that it replaces. `restore` and `push` drop the view before they change its table, then create it again. When you accept a view that was dropped by hand, `accept` records the identity of its table, so later replacements are reported again.
+- cc40567: Accept several changes in one `ALTER TABLE`, such as `ADD COLUMN a String, DROP COLUMN b`. Clickbox sends the statement as written, and approves and records it as a whole. `migrate plan` lists each change under `actions`. Changes that could delete rows depending on their order, or stop halfway, still need a statement of their own.
+- 6e18f1f: Accept `IF EXISTS` on `DROP TABLE`, `DROP VIEW` and `DROP COLUMN`. If no earlier migration created the object, `migrate plan` says that there is nothing to drop, and Clickbox records the statement without running it. It refuses the statement if the server has an object of that name that no migration created.
+
+  Accept `SETTINGS alter_sync` and `mutations_sync`, set to 1 or 2, at the end of an `ALTER TABLE`.
+
+- 7be3e8d: Support materialized views with `REFRESH … APPEND TO`, which add rows to a table on a schedule. Migrations can create and drop them, and change their schedule or query in place with `MODIFY REFRESH` and `MODIFY QUERY`. `migrate generate` creates them `EMPTY`, and creating one without `EMPTY` needs approval because ClickHouse runs its query at once. Clickbox refuses `DEPENDS ON` with a view that your migrations do not manage, which ClickHouse accepts and then never refreshes.
+- 3278474: `clickbox check --performance` lists filters that cannot use their table's sorting key, for a whole project or in CI. These are the notes that the editor shows. They never change the exit code, and `--json` puts them in a separate `notes` field. Output without the option is unchanged.
+- 188e714: Accept `Enum`, `Enum8` and `Enum16` query parameters, such as `{status:Enum('open', 'closed')}`. The parameter's type is a union of the names, and any other value is refused before a request is sent. Values match by name, even when the column numbers its names differently. Upgrade both packages together. A use that depends on the number, such as `<` or `CAST(… AS Int8)`, is reported as an error, and so is a name that is a number, such as `'1'`. Inserts still refuse `Enum`.
+- c8ea038: `clickbox explain query.sql --params '{"workspaceId":"42"}'` shows how many parts and granules a query would read from each table on the server in `CLICKBOX_URL`, and which indexes apply. It plans the query without running it, and refuses queries whose subqueries ClickHouse would run to plan them.
+- fc1984a: `migrate generate` and `migrate revert` support materialized views with `REFRESH` and without `APPEND`. A new query or schedule changes the view in place. When the table that the view replaces changes, the migration drops the view, changes the table and creates the view again. Creating such a view on an existing table needs `--allow-destructive`.
+- e9c8657: Return `JSON` columns with limits or `SKIP`, such as `JSON(max_dynamic_paths = 8, SKIP debug)`, from queries. They have the type `unknown`, like plain `JSON`. A column with typed paths, such as `JSON(user.id UInt64)`, still needs a projection.
+- 36c14c3: Accept `JSON` columns with parameters in migrations and adoption, such as `JSON(max_dynamic_paths = 8, user.id UInt64, SKIP debug)`. Changing the parameters of an existing column is refused, because ClickHouse can delete stored values or leave the column unreadable.
+- 0b0b50c: Support materialized views with `REFRESH` and without `APPEND` in hand-written migrations. Each refresh replaces the whole `TO` table, so creating such a view needs approval. While it exists, Clickbox refuses changes and inserts to that table, because ClickHouse can undo them without an error. Drop the view, change the table and create the view again in one migration. This needs a database with the `Atomic` engine, so it does not work on ClickHouse Cloud.
+- e71c4f7: `migrate plan` prints a token for every plan that has something to apply, not only for sensitive changes. Pass it to `migrate apply --confirm` to run exactly the plan you reviewed: `apply` refuses if the SQL or the target has changed. Plans without sensitive changes still apply without a token. With `--json`, the token is in the new `token` field, and `confirmation` is still present only when the plan needs approval.
+- b1265c2: `migrate rebase` works in projects where a migration has waited for a backfill. It refused every rebase from then on. A migration that has its own `requires.json` still has to be moved by hand, and `rebase` links to the steps. If other migrations are still pending, `rebase` names them and links to the steps that keep the order.
+- 70a85b6: Refuse to change a self-hosted database that uses the `Replicated` engine and has more than one replica. Clickbox creates plain tables, so their rows and the migration history existed on only one replica, without an error. This also applies if only the journal is in such a database. If Clickbox cannot count the replicas, it refuses too, so the deploying account now needs `SELECT` on `system.database_replicas` for such a database, even with one replica. Read-only commands still work and print a warning, as does a database with one replica. The [migration reference](https://clickbox.dev/docs/migration-reference#replicated-databases) explains how to check for split rows and return to one replica. ClickHouse Cloud is not affected.
+- d68a58f: The language server notes filters that cannot use their table's sorting key, for example `WHERE lower(name) = 'x'`. The note comes from your schema alone and never contacts your server. Silence it with `-- clickbox-ignore sorting-key`, or turn notes off with `clickbox.performanceHints`. Hovering a table now shows its sorting key.
+- 56d2b05: Queries, commands and bulk inserts from `.sql` imports now send a query ID that starts with `clickbox-` and a hash of the file's text, so you can find a file's queries in `system.query_log`. The ID contains no path or parameter values, needs no extra permission and leaves `log_comment` alone. Upgrade both packages and rebuild your bundle to get it.
+
+### Patch Changes
+
+- 73af9fe: Compare pull request benchmarks with the commit the branch started from. `clickbox bench` used the latest commit on the base branch, so changes made there after branching showed up as regressions or improvements. In a shallow clone it now stops and asks for the full history. `--compare` works as before.
+- f962155: `clickbox check --source desired` accepts materialized views with `REFRESH` and without `APPEND`. It failed with "No table … exists at this point", even if `schema/` had that table. `--compare` now also reports how a change reaches such a view, instead of calling the view unsupported.
+
+  Views with `REFRESH` can also come before their tables in `schema/`. This failed with "Could not load saved schema".
+
+- f962155: Show the row type of every query in the editor. The hover on `SELECT` and the inline type hints were missing if the query returned an enum, an IP address, `JSON`, `UInt256` or another type that parameters cannot have.
+- 187ef16: `migrate rebase` lists backfills that have started but are not verified, so you can finish them before you apply the migration. When it refuses a migration that writes rows and waits for a backfill, it now names the backfill and links to the steps for moving it by hand.
+- e781ed3: Protect managed tables that an unmanaged view with `REFRESH` and without `APPEND` replaces. ClickHouse can undo a change to such a table without an error, so `migrate plan` and `migrate apply` now refuse it and name the view. `schema diff` names the view after a refresh, and `schema accept` asks you to drop it first. `migrate adopt` refuses such a table without its view, and skips the temporary tables of refreshable views instead of stopping on them.
+- 9cc56af: Check and adopt materialized views with a named `DEFINER` or `SQL SECURITY NONE`. The offline check failed before, because the embedded ClickHouse has no such user or privilege.
+- 657ad44: Link to the Clickbox SQL extension on the VS Code Marketplace from the npm page.
+
 ## 0.7.0
 
 ### Minor Changes

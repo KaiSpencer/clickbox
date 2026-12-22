@@ -1,5 +1,16 @@
 # clickbox
 
+## 0.8.0
+
+### Minor Changes
+
+- 9d54fdc: Bulk inserts accept `{ asyncInsert: true }`, which lets ClickHouse group small requests from many callers into fewer parts. The call still waits until the rows are flushed, and equal rows from separate calls are all kept. The third argument of `insert()` is now an options object with `asyncInsert` and `signal`; passing an `AbortSignal` on its own still works. With Effect, pass the option as the third argument of `db.insert`.
+- 6b26cf0: The batching insert writer works with Effect. `db.writer(insertEvents, { onBatchFailed })` returns a scoped writer that sends its remaining rows when the scope closes. `onBatchFailed` returns an Effect that can use services, and `add`, `write`, `flush` and `close` fail with typed errors.
+- 188e714: Accept `Enum`, `Enum8` and `Enum16` query parameters, such as `{status:Enum('open', 'closed')}`. The parameter's type is a union of the names, and any other value is refused before a request is sent. Values match by name, even when the column numbers its names differently. Upgrade both packages together. A use that depends on the number, such as `<` or `CAST(… AS Int8)`, is reported as an error, and so is a name that is a number, such as `'1'`. Inserts still refuse `Enum`.
+- ce68793: Bulk inserts have a batching writer. `insertEvents.writer(client, { onBatchFailed })` collects rows from many calls and sends them by row count, size or age. `add` waits until rows are buffered, `write` until ClickHouse confirms them, and both wait when the buffer is full. A failed batch is reported with its rows and never sent again. Batches run in the `AsyncLocalStorage` context where the writer was created, never in that of one request.
+- e9c8657: Return `JSON` columns with limits or `SKIP`, such as `JSON(max_dynamic_paths = 8, SKIP debug)`, from queries. They have the type `unknown`, like plain `JSON`. A column with typed paths, such as `JSON(user.id UInt64)`, still needs a projection.
+- 56d2b05: Queries, commands and bulk inserts from `.sql` imports now send a query ID that starts with `clickbox-` and a hash of the file's text, so you can find a file's queries in `system.query_log`. The ID contains no path or parameter values, needs no extra permission and leaves `log_comment` alone. Upgrade both packages and rebuild your bundle to get it.
+
 ## 0.7.0
 
 No changes in this release.
