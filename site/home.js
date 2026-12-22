@@ -3,6 +3,7 @@ import { renderHint } from "./src/services/Hint.ts";
 import { createSqlEditor } from "./src/services/Editor.ts";
 import { mount } from "./src/mount.ts";
 import { hydrateTabs, Client, clientTabs } from "./src/Tabs.ts";
+import { typedCode } from "./src/TypedCode.ts";
 
 import { setup } from "./setup.js";
 
@@ -112,20 +113,6 @@ export async function init(home) {
   edit.hidden = false;
   $("#mode").textContent =
     "Edit the SQL to see how the TypeScript types change";
-  function highlight(parent, source) {
-    let start = 0;
-    for (const m of source.matchAll(
-      /"[^"\n]*"|\b(?:SELECT|FROM|WHERE|ORDER BY|AS|import|from|const|await|function|return|yield|export|async|type|42n|UInt64|String)\b/g,
-    )) {
-      const token = document.createElement(
-        /^(?:42n|UInt64|String|")/.test(m[0]) ? "i" : "em",
-      );
-      token.textContent = m[0];
-      parent.append(source.slice(start, m.index), token);
-      start = m.index + m[0].length;
-    }
-    parent.append(source.slice(start));
-  }
   const tip = $("#type-tip");
   const tsPane = $("#ts");
   const tsInput = $("textarea");
@@ -188,47 +175,16 @@ export async function init(home) {
     if (!tsInput.hidden) syncMirror();
   }
   function renderTypes(pane, code, data) {
-    pane.replaceChildren();
-    let offset = 0;
-    for (const node of (data.nodes || [])
-      .filter((n) => n.type === "hover" || n.type === "error")
-      .sort((a, b) => a.start - b.start)) {
-      if (node.start < offset || !node.length) continue;
-      const span = document.createElement("span");
-      span.textContent = code.slice(node.start, node.start + node.length);
-      span.tabIndex = pane === tsPane && !tsInput.hidden ? -1 : 0;
-      if (pane.id === "sql" && span.textContent.toUpperCase() === "SELECT")
-        span.classList.add("sql-keyword");
-      else if (/^[A-Z]/.test(span.textContent)) span.classList.add("type-name");
-      else if (code[node.start + node.length] === "(")
-        span.classList.add("method");
-      else if (code[node.start + node.length] === ":")
-        span.classList.add("property");
-      const signature =
-        pane.id === "client"
-          ? node.text.replace(
-              /\{\n    insert:[\s\S]*?\n\}/g,
-              "{ insert: …; execute: …; describe: …; stream: …; query: … }",
-            )
-          : node.text;
-      span.dataset.start = node.start;
-      span.dataset.type =
-        signature +
-        (/\bRow\b/.test(signature) && data.row
-          ? "\n\ntype Row = { " + data.row + " }"
-          : "");
-      span.setAttribute(
-        "aria-label",
-        span.textContent + ", " + span.dataset.type,
-      );
+    pane.innerHTML = typedCode(
+      pane.id,
+      code,
+      data,
+      pane !== tsPane || tsInput.hidden,
+    );
+    for (const span of pane.querySelectorAll("span")) {
       span.onfocus = span.onmouseenter = span.onclick = () => inspect(span);
       span.onblur = span.onmouseleave = dismiss;
-      if (node.type === "error") span.className = "invalid";
-      highlight(pane, code.slice(offset, node.start));
-      pane.append(span);
-      offset = node.start + node.length;
     }
-    highlight(pane, code.slice(offset));
   }
   const playback = player(
     $("#sql"),

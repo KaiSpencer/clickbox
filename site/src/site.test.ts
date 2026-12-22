@@ -4,6 +4,7 @@ import { HtmlServer } from "@effect/ui/html";
 import { route } from "./playground/navigation.ts";
 import { Chapters } from "./playground/Chapters.ts";
 import { matches } from "./Search.ts";
+import { typedCode } from "./TypedCode.ts";
 import { makeClient } from "./services/Worker.ts";
 
 it.effect("renders chapter links before hydration", () =>
@@ -87,3 +88,11 @@ it.effect(
       client.stop();
     }),
 );
+
+it("escapes code and types in the typed examples", () => {
+  const text = 'Array<"&">';
+  const node = { type: "hover", start: 0, length: 5, text };
+  expect(typedCode("ts", "Array<img src=x>", { nodes: [node] })).toBe(
+    '<span class="type-name" tabindex="0" data-start="0" data-type="Array&lt;&quot;&amp;&quot;&gt;" aria-label="Array, Array&lt;&quot;&amp;&quot;&gt;">Array</span>&lt;img src=x&gt;',
+  );
+});
