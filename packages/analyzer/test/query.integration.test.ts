@@ -359,6 +359,11 @@ test("keeps the row type when WITH names a parameter that the row does not use",
       "WITH {i:UInt8} AS `x.y` SELECT tupleElement(t, `x.y` + 1) AS x FROM events",
     ),
   ).toHaveProperty("dynamic", true);
+  expect(
+    inspect(
+      "WITH CAST(t, {type:String}) AS `x.y` SELECT `x.y`.status AS x FROM events",
+    ),
+  ).toHaveProperty("dynamic", true);
   const cte = "WITH {k:Bool} AS k, c AS (SELECT 2 AS v WHERE k) ";
   expect(inspect(cte + "SELECT c.v FROM c")).not.toHaveProperty("dynamic");
   expect(

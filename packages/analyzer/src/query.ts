@@ -181,11 +181,14 @@ function namedParameters(tree: unknown) {
       return tables.has(String((value as { name?: unknown }).name));
     // A name can be an identifier, a function or the argument of APPLY.
     return Object.entries(value).some(([key, child]) =>
-      typeof child === "string"
-        ? key !== "alias" &&
-          key !== "type" &&
-          (names.has(child) || names.has(child.split(".")[0]!))
-        : key !== "name_parts" && uses(child, direct),
+      // A quoted name can contain a dot, so the first part is more exact.
+      key === "name_parts"
+        ? Array.isArray(child) && names.has(String(child[0]))
+        : typeof child === "string"
+          ? key !== "alias" &&
+            key !== "type" &&
+            (names.has(child) || names.has(child.split(".")[0]!))
+          : uses(child, direct),
     );
   }
   function collect(value: unknown, inWith: boolean) {

@@ -223,19 +223,27 @@ export function findChoices(
     values.set(name, type.kind === "Nullable" ? [...list, null] : list);
   }
 
-  // The parameters that supply a type, which decides the fields that exist.
+  // The parameters that supply a type, or the names in one, and so decide which
+  // fields exist.
   const shapes = new Set<string>();
-  const shape = (node: unknown) =>
-    walk(node, none, (name) => {
-      if (inner(definition(params[name]!)).kind === "String") shapes.add(name);
-    });
   for (const call of calls) {
     const list = args(call);
     const fn = String(call.name).toLowerCase();
-    if (fn === "jsonextract" || fn === "defaultvalueoftypename")
-      shape(list.at(-1));
-    else if (/^(?:_?cast|accuratecast\w*|dynamicelement)$/.test(fn))
-      shape(list[1]);
+    let type: unknown;
+    if (
+      /^(?:jsonextract(?:keysandvalues)?(?:caseinsensitive)?|defaultvalueoftypename)$/.test(
+        fn,
+      )
+    )
+      type = list.at(-1);
+    else if (
+      /^(?:_?cast|accuratecast\w*|reinterpret|(?:dynamic|variant)element)$/.test(
+        fn,
+      )
+    )
+      type = list[1];
+    else if (fn === "nested") type = list[0];
+    walk(type, none, (name) => shapes.add(name));
   }
 
   // The value of a condition for a choice. `undefined` means that it depends on

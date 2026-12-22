@@ -307,10 +307,22 @@ layer(Database.chdb, { excludeTestServices: true })(
         for (const event of [
           "JSONExtract(name, concat('Tuple(', {fields:String}, ')'))",
           "CAST((1, 'a'), concat('Tuple(id UInt8, ', {fields:String}, ')'))",
+          "JSONExtractCaseInsensitive(name, 'event', {schema:String})",
+          "JSONExtract(name, concat('Tuple(', arrayStringConcat({fields:Array(String)}, ', '), ')'))",
+          "JSONExtractKeysAndValues(name, {schema:String})[1].2",
+          "accurateCastOrNull((1, 'a'), {schema:String})",
         ])
           yield* check(
             `WITH ${event} AS event SELECT id FROM orders WHERE if({b:Bool}, event.status = 'failed', 1)`,
           );
+        // A type in the other branch doesn't excuse a mistake.
+        expect(
+          yield* fails(
+            "SELECT id FROM orders WHERE if({byDate:Bool}, day >= toDate('bad'), JSONExtract(name, 'status', coalesce(nullIf({type:String}, ''), 'String')) = 'failed')",
+          ),
+        ).toMatchObject({
+          message: "CANNOT_PARSE_DATE when byDate is true",
+        });
         // A key is not a type.
         expect(
           yield* fails(

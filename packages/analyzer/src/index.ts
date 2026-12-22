@@ -231,7 +231,9 @@ const describeChoices = Effect.fn("Analyzer.choices")(function* (
     // Leave the other samples alone. They fail for every choice.
     const reachedNames = reached(choice);
     const replaced = sampled.filter(
-      (name) => reachedNames.has(name) || shapes.has(name),
+      (name) =>
+        reachedNames.has(name) ||
+        (reason === "UNKNOWN_IDENTIFIER" && shapes.has(name)),
     );
     const unrelated = !replaced.length;
     if (isDefinite(reason) || (unrelated && (same || choice === usual)))
