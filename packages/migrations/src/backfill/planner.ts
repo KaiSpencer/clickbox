@@ -91,6 +91,14 @@ function parameters(node: unknown, found = new Map<string, string>()) {
     for (const child of Object.values(node)) parameters(child, found);
   return found;
 }
+// Whether a statement has a SETTINGS or INTO OUTFILE clause anywhere. A column
+// can have such a name.
+export const hasSettings = (node: unknown): boolean =>
+  !!node &&
+  typeof node === "object" &&
+  (("type" in node && node.type === "SetQuery") ||
+    ("out_file" in node && !!node.out_file) ||
+    Object.values(node).some(hasSettings));
 export const decodeSpec = (raw: string, name: string) =>
   Schema.decodeUnknownEffect(Schema.fromJsonString(configV2))(raw, {
     onExcessProperty: "error",
@@ -107,7 +115,7 @@ export const loadDefinition = Effect.fn("Backfill.definition")(function* (
     const parts = yield* migrationStatements(query).pipe(
       Effect.mapError(() => fault(name, "Invalid SQL.")),
     );
-    if (parts.length !== 1 || /\b(SETTINGS|OUTFILE)\b/i.test(query))
+    if (parts.length !== 1 || hasSettings(yield* parse(query, name)))
       return yield* fault(
         name,
         "Use one statement without SETTINGS or OUTFILE.",
