@@ -102,12 +102,14 @@ export const benchmark = (args: string[]) =>
         writeFileSync(v.html, yield* render(r, items));
       }
       const message = markdown(r, items);
-      const measured = base?.commit
-        ? {
-            base: base.commit,
-            head: head.commit ?? revision(target.root, "HEAD"),
-          }
-        : undefined;
+      // Only GitHub reports name the commits. A new local branch may have none.
+      const measured =
+        base?.commit && process.env.GITHUB_ACTIONS === "true"
+          ? {
+              base: base.commit,
+              head: head.commit ?? revision(target.root, "HEAD"),
+            }
+          : undefined;
       jobSummary(other ? undefined : pr, message, measured);
       if (v.json)
         console.log(
