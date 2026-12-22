@@ -71,7 +71,6 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
-          ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-node@v6
@@ -81,7 +80,7 @@ jobs:
       - run: npx clickbox ci
 ```
 
-Keep `fetch-depth: 0`, because finding where the branch started needs the full history. This workflow uses no secrets, so it also works for pull requests from forks.
+Do not set `ref`. GitHub then checks out the pull request merged into its base branch, so the report also finds a query that only breaks together with a change on `main`. Keep `fetch-depth: 0`, because Clickbox reads the history of both branches. This workflow uses no secrets, so it also works for pull requests from forks.
 
 Run your TypeScript check as well. It finds the code that still uses an old column name or type.
 

@@ -1020,6 +1020,34 @@ it.live("does not reuse a backfill that ran before its source was filled", () =>
     expect((yield* old.report(1)).problems).toMatchObject([
       { details: [expect.stringContaining("changed after it finished")] },
     ]);
+    // The view is only replaced after that job, so it misses those rows.
+    const paused = yield* repository({
+      [first]: [events, totals, events.replace("events", "raw"), view].join(
+        "\n",
+      ),
+    });
+    yield* paused.commit({
+      ...feed,
+      [second]: "DROP VIEW daily;",
+      [gate + "migration.sql"]: view,
+      ...waiting,
+    });
+    const missed = yield* paused.report(1, "--fail-on", "backfill");
+    expect(missed.problems).toEqual([]);
+    expect(kinds(missed.reviews)).toContainEqual(["backfill", "daily"]);
+    // A job cannot have run before a new migration that it requires.
+    const history = "backfills/history/backfill.json";
+    const seeded = yield* repository({
+      [first]: events + "\n" + totals,
+      ...job("history", "events", "20260101000000_initial"),
+    });
+    yield* seeded.commit({
+      [second]: "INSERT INTO events (id) VALUES (1);",
+      [history]: job("history", "events", "20260102000000_second")[history]!,
+      [gate + "migration.sql"]: view,
+    });
+    const after = yield* seeded.report(0, "--fail-on", "backfill");
+    expect(kinds(after.reviews)).toContainEqual(["deploy", "daily"]);
     // The view itself waits for the second job.
     const next = yield* repository(files);
     yield* next.commit({ ...waiting, [gate + "migration.sql"]: view });

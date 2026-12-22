@@ -182,8 +182,13 @@ const usableJob = Effect.fn("CI.job")(function* (
         ),
       );
   }
-  const { source, destination } = yield* checkJob(own, name, steps, tables);
-  return { name, source, destination };
+  const { source, destination, requires } = yield* checkJob(
+    own,
+    name,
+    steps,
+    tables,
+  );
+  return { name, source, destination, requires };
 });
 
 type Job = Effect.Success<ReturnType<typeof usableJob>>;
@@ -252,6 +257,8 @@ function withRows(
       const job = finished.get(step);
       const copied = new Set<string>();
       if (job && filled.has(job.source)) fill(job.destination, copied);
+      // The job ran before this statement, which can be the replacement.
+      dropped = dropped.filter((edge) => !copied.has(edge.source));
       const before = new Set(filled);
       const view = views.get(step.path);
       const old =
@@ -300,7 +307,6 @@ function withRows(
       dropped = dropped.filter(
         ({ source, destination }) =>
           !arrived.has(source) &&
-          !copied.has(source) &&
           !(
             step.kind === "dropTable" &&
             [source, destination].includes(step.target)
@@ -882,14 +888,21 @@ export const collect = Effect.fn("CI.collect")(function* (
           )
         : undefined;
     // A job has finished before the migration that waits for it, and one from
-    // the base branch can have finished before any new migration.
-    const finishes = (name: string) => {
+    // the base branch can have finished before any new migration. No job runs
+    // before the migration that it requires.
+    const finishes = ({ name, requires }: Job) => {
       const gate = steps.findIndex((s) => s.requires === name);
       const latest = gate < 0 ? steps.length : gate;
       return bases.some((base) =>
         existsSync(resolve(base, "../backfills", name, "backfill.sql")),
       )
-        ? Math.min(steps.indexOf(pending[0]!), latest)
+        ? Math.min(
+            Math.max(
+              steps.indexOf(pending[0]!),
+              steps.findLastIndex((s) => migration(s) === requires) + 1,
+            ),
+            latest,
+          )
         : latest;
     };
     for (const step of views ? pending : []) {
@@ -927,7 +940,7 @@ export const collect = Effect.fn("CI.collect")(function* (
             covers(
               j,
               backfill,
-              steps.slice(finishes(j.name), steps.indexOf(step) + 1),
+              steps.slice(finishes(j), steps.indexOf(step) + 1),
               filled,
             ),
         );
