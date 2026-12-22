@@ -161,6 +161,7 @@ describe("checkDestination", () => {
     "MergeTree ORDER BY day",
     "Memory",
     "SummingMergeTree ORDER BY (day, country)",
+    "SummingMergeTree ORDER BY (day, country) TTL day + INTERVAL 1 YEAR",
     "SummingMergeTree((n, total, extra)) PARTITION BY toYYYYMM(day) ORDER BY (country, day)",
   ])("accepts %s", (storage) =>
     check(
@@ -200,6 +201,16 @@ describe("checkDestination", () => {
       columns,
       "SummingMergeTree PARTITION BY total % 2 ORDER BY (day, country)",
       /does not merge total. Remove it/,
+    ],
+    [
+      columns,
+      "SummingMergeTree ORDER BY (day, country) TTL day + INTERVAL 1 DAY DELETE WHERE total < 0",
+      /TTL that depends on total/,
+    ],
+    [
+      columns,
+      "SummingMergeTree ORDER BY (day, country) TTL day + INTERVAL 1 DAY GROUP BY day",
+      /TTL that uses GROUP BY/,
     ],
   ] as const)("refuses %o in %s", ([types, storage, message]) =>
     Effect.gen(function* () {
@@ -332,6 +343,11 @@ describe("AggregatingMergeTree", () => {
     ],
     [columns, "AggregatingMergeTree ORDER BY n", /Add the key day/],
     [columns, "AggregatingMergeTree ORDER BY (day, n)", /does not merge n/],
+    [
+      columns,
+      "AggregatingMergeTree ORDER BY day TTL day + INTERVAL 1 DAY DELETE WHERE n > 5",
+      /TTL that depends on n/,
+    ],
   ] as const)("refuses %o in %s", ([types, storage, message]) =>
     Effect.gen(function* () {
       expect(yield* reason(check(query, destination(types, storage)))).toMatch(
@@ -515,10 +531,13 @@ describe("checkSource", () => {
           ALTER TABLE old ADD COLUMN c UInt8 DEFAULT rand();
           ALTER TABLE old DROP COLUMN d;
           ALTER TABLE old RENAME COLUMN x TO d;
+          ALTER TABLE old ADD COLUMN IF NOT EXISTS b UInt8 DEFAULT rand();
+          ALTER TABLE old RENAME COLUMN e TO g;
+          ALTER TABLE old ADD COLUMN IF NOT EXISTS e UInt8 DEFAULT rand();
           RENAME TABLE old TO events;
           CREATE TABLE other (a UInt8) ENGINE = Memory;
           ALTER TABLE other ADD COLUMN e UInt8;`),
-      ).toEqual(["a", "b", "e"]);
+      ).toEqual(["a", "b", "g"]);
     }),
   );
   it.effect("ignores a CREATE that changes nothing", () =>
