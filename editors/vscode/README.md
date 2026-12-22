@@ -5,6 +5,7 @@ ClickHouse SQL editing for projects that use [Clickbox](https://clickbox.dev/).
 - **Completion** for tables, columns, aliases and typed parameters
 - **Hover** for column types, and the TypeScript row on the outer `SELECT`
 - **Diagnostics and quick fixes** for misspelled columns and mismatched parameter types
+- **Sorting key notes** under filters that can't use a table's sorting key
 - **Go to Definition** from a table or column to its local migration
 - **Type hints** beside selected fields
 - **Formatting** for `SELECT` statements
@@ -32,10 +33,17 @@ Run **Clickbox: Restart SQL Language Server**. It warns you if no open folder ha
 
 ## Settings
 
-| Setting               | Purpose                                                      |
-| --------------------- | ------------------------------------------------------------ |
-| `clickbox.executable` | Path to the CLI, absolute or relative to the opened folder   |
-| `clickbox.inlayHints` | Set to `false` to hide the type hints beside selected fields |
+| Setting                     | Purpose                                                      |
+| --------------------------- | ------------------------------------------------------------ |
+| `clickbox.executable`       | Path to the CLI, absolute or relative to the opened folder   |
+| `clickbox.inlayHints`       | Set to `false` to hide the type hints beside selected fields |
+| `clickbox.performanceHints` | Set to `false` to hide sorting key notes                     |
+
+## Sorting key notes
+
+ClickHouse skips data by comparing a filter with the table's sorting key. When a filter such as `WHERE lower(name) = 'signup'` can't use the key, a note appears under it. Hover a table to see its key.
+
+Notes come from your local schema, so there are none when `CLICKBOX_URL` supplies it. To silence one query, use the quick fix or add `-- clickbox-ignore sorting-key`. Notes need a `clickbox-cli` version that supports them. [Read when notes appear](https://clickbox.dev/docs/editor#sorting-key-notes).
 
 ## Platforms
 

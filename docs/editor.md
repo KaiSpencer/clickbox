@@ -74,6 +74,7 @@ Open your project as a trusted workspace and open a `.sql` file. The extension f
 | --- | --- |
 | `clickbox.executable` | Path to the CLI, absolute or relative to the workspace folder, when discovery fails |
 | `clickbox.inlayHints` | Set to `false` to hide the type hints beside selected fields |
+| `clickbox.performanceHints` | Set to `false` to hide [sorting key notes](#sorting-key-notes) |
 | **Clickbox: Restart SQL Language Server** | Run after changing the executable or a remote schema |
 
 ### Other editors
@@ -82,6 +83,7 @@ Configure your LSP client to run `npx clickbox lsp` over stdio for SQL files, wi
 
 - Send watched-file notifications for `**/*.sql` and `tsconfig*.json` so the server picks up saved changes.
 - Set `initializationOptions.inlayHints` to `false` to turn off inlay hints.
+- Set `initializationOptions.performanceHints` to `false` to turn off sorting key notes.
 - Restart the server after changing a base config outside the watched paths.
 
 The server resolves the nearest `tsconfig.json` inside the workspace, including inherited mapper entries, and reads `options.migrations` relative to that file.
@@ -92,10 +94,51 @@ The server resolves the nearest `tsconfig.json` inside the workspace, including 
 - **Typed parameters.** After a comparison with a known column, such as `workspace_id =`, type `{` and accept `workspaceId:UInt64}`.
 - **Type mismatch warnings.** Declare `{workspaceId:UInt32}` against a `UInt64` column and Clickbox warns, because a narrower parameter can be intentional. A Quick Fix changes the type to match the column.
 - **Row types on hover.** Hover the outer `SELECT` to see the TypeScript row. Selected fields and aliases show inlay type hints.
+- **Sorting keys.** Hover a table, or a column in its sorting key, to see the whole key. Not shown for a schema read from `CLICKBOX_URL`. A [note](#sorting-key-notes) appears under a filter that cannot use it.
 - **Quick fixes.** Correct a misspelled column such as `workspce_id` in one edit, or use **Expand SELECT \*** to replace a standalone star with the ordered column names.
 - **Go to Definition.** Jump from a table or column to its declaration in your local `CREATE TABLE` migration.
 - **Insert checks.** For a [single-row insert](inserts.md#insert-one-row), the listed columns and parameter types are checked against the target table.
 - **Formatting.** A `SELECT` is formatted only when it has no comments and the formatted statement parses to the same tree, so comments and inline data are never lost.
+
+### Sorting key notes
+
+ClickHouse skips data by comparing your filter with a table's sorting key. When a filter cannot use the key, an information note appears under its first column.
+
+```sql
+SELECT name FROM events WHERE lower(name) = 'signup'
+```
+
+```text
+This filter doesn't use the sorting key of events (workspace_id, name).
+```
+
+Clickbox asks embedded ClickHouse to plan the query against private copies of your tables, each with one placeholder row. It never contacts your server or runs the query on your data. The note says nothing about how much data a query reads, and a full scan of a small table is often fine.
+
+A note appears only when no primary key, partition key, skip index or projection helps, whichever values the parameters have. Clickbox plans the query with an empty or zero value and another value for each parameter. It gives no note when some other value could change the answer, so [optional filters](native-sql.md#optional-filters) such as `{name:Nullable(String)} IS NULL OR name = {name:Nullable(String)}` never get one.
+
+To silence the note, use its quick fix or add a comment to the query. Formatting skips files that contain comments.
+
+```sql
+-- clickbox-ignore sorting-key: small lookup table
+SELECT code FROM countries WHERE name = {name:String}
+```
+
+There are no notes for
+
+- a schema read from `CLICKBOX_URL`
+- filters on views, and queries with a union or an outer join
+- queries with an `Identifier` parameter, or more than five parameters
+- queries with a subquery outside `FROM` and `WITH`, or `IN` with a table or CTE, because the result depends on your data
+- queries with a CTE that nothing reads
+- columns selected by a CTE or subquery that contains a join, or renamed as in `WITH t(id) AS`
+- queries that join a CTE or subquery
+- columns without a table name or alias in front, in a query with a join
+- queries that use a parameter inside `OR`, `NOT` or a condition such as `if`, or anywhere except in a comparison or search with a column, or in `LIMIT` and `OFFSET`. A conversion such as `toDate({day:String})` is fine, but not a function that can lose the value, such as `domain({url:String})`. The one exception is `name = coalesce({name:Nullable(String)}, name)`, or the same with `ifNull`.
+- tables with a projection, or with a comparison or search such as `position(name, 'x')` in a key or skip index
+- tables whose `CHECK` constraint rejects the placeholder row
+- filters that use only a later column of the key. Whether those are slow depends on your data.
+
+The planner is the embedded ClickHouse version, so another server version may use a key differently. Your server may also skip some data with column statistics, which the note ignores. The copies run in a separate process that starts with the first filtered query and uses about 180 MB of memory.
 
 ### Limits
 
