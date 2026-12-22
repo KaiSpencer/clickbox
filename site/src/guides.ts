@@ -109,6 +109,13 @@ export const guides = [
       "Compare ClickHouse query speed and memory between Git revisions, locally or on pull requests.",
   },
   {
+    id: "agents",
+    title: "Coding agents",
+    icon: "bot",
+    description:
+      "Let a coding agent check ClickHouse queries and prepare migrations without giving it write access.",
+  },
+  {
     id: "cli",
     title: "CLI",
     icon: "terminal",
