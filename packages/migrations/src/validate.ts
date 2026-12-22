@@ -18,6 +18,7 @@ import {
   startsWriting,
   aliases,
   computedFrom,
+  storedUses,
   type Wildcard,
   columnUses,
   keyColumns,
@@ -557,6 +558,19 @@ const validate = Effect.fn("Migration.validate")(function* (
       );
       if (nested)
         return "Name a table instead of the materialized view " + nested + ".";
+      const stored = new Set(
+        storedUses(ast.select, source).filter(
+          (use) => !use.startsWith("_") || !has(source, use),
+        ),
+      );
+      if (stored.size)
+        return (
+          "A view cannot use " +
+          [...stored].join(", ") +
+          " on its source table " +
+          source +
+          ", because it reads the inserted rows instead of the stored table."
+        );
       const outputs = ast.select.list_of_selects.children[0].select.children;
       const writes = outputs.map(
         (t) =>

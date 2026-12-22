@@ -339,6 +339,24 @@ it.effect.each<readonly [string, string]>([
     ([operation, query]) =>
       [view(query), "Not supported: " + operation + "."] as const,
   ),
+  ...(
+    [
+      ["FINAL", "SELECT x FROM (SELECT x FROM s FINAL)"],
+      ["SAMPLE", "SELECT x FROM s SAMPLE 1"],
+      [
+        "PREWHERE",
+        "WITH a AS (SELECT x FROM s PREWHERE x > 0) SELECT x FROM a",
+      ],
+      [
+        "FINAL",
+        "SELECT x FROM (SELECT x FROM s UNION ALL SELECT x FROM r FINAL)",
+      ],
+      ["PREWHERE", "SELECT x FROM s JOIN r USING (x) PREWHERE x > 0"],
+    ] as const
+  ).map(
+    ([clause, query]) =>
+      [view(query), "Not supported: " + clause + "."] as const,
+  ),
   // Function arguments can hold credentials too.
   [
     view("SELECT x FROM url('https://user:secret@example.invalid', CSV)"),
@@ -644,6 +662,47 @@ it.effect.each<readonly [string, string, string, boolean]>([
     expect(
       result._tag === "Failure" ? String(result.failure) : undefined,
     ).toEqual(refused ? expect.stringContaining(blocked) : undefined);
+  }),
+);
+
+const lookup = "id NOT IN (SELECT id FROM ";
+it.effect.each<readonly [string, string | undefined]>([
+  [lookup + "u PREWHERE id > 0)", "PREWHERE"],
+  [
+    lookup + "u AS a FINAL SAMPLE 1 WHERE a._part = '')",
+    "FINAL, SAMPLE, _part",
+  ],
+  [lookup + "ids JOIN u USING (id) PREWHERE id > 0)", "PREWHERE"],
+  ["_part_offset > 0", "_part_offset"],
+  ["_row_exists", undefined],
+  [
+    "id IN (WITH u AS (SELECT id FROM u PREWHERE id > 0) SELECT id FROM u)",
+    "PREWHERE",
+  ],
+  // These read another table, or an alias.
+  [lookup + "ids FINAL SAMPLE 1 PREWHERE id > 0 WHERE _part = '')", undefined],
+  [
+    "id IN (WITH u AS (SELECT id FROM ids) SELECT id FROM u PREWHERE id > 0)",
+    undefined,
+  ],
+  [lookup + "u WHERE (id AS _part) > 0 AND _part > 1)", undefined],
+])("a view reads its own source with %s", ([condition, refused]) =>
+  Effect.gen(function* () {
+    const input = yield* steps([
+      "CREATE TABLE u (id UInt32, _row_exists UInt8) ENGINE=MergeTree ORDER BY id",
+      sources[2]!,
+      "CREATE TABLE d (id UInt32) ENGINE=MergeTree ORDER BY id",
+      "CREATE MATERIALIZED VIEW v TO d AS SELECT id FROM u WHERE " + condition,
+    ]);
+    const result = yield* Effect.result(validateReplay(input));
+    expect(
+      result._tag === "Failure" ? String(result.failure) : undefined,
+    ).toEqual(
+      refused &&
+        expect.stringContaining(
+          "A view cannot use " + refused + " on its source table u, because",
+        ),
+    );
   }),
 );
 

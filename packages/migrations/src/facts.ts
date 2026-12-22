@@ -451,10 +451,9 @@ export function trigger(
   return element ? trigger(element.query, element.scope) : name || undefined;
 }
 
-// INTERSECT and EXCEPT on the way to the table whose inserts run the view.
-// ClickHouse refuses them there, in any branch of a UNION. It accepts them in
-// other subqueries.
-export function setOperations(
+// Clauses on the way to the table whose inserts run the view that ClickHouse
+// refuses there, in any branch of a UNION. It accepts them in other subqueries.
+export function sourceClauses(
   query: unknown,
   scope: Scope = none,
 ): readonly string[] {
@@ -472,16 +471,90 @@ export function setOperations(
     const shared = first ? within(first, scope) : scope;
     return [
       ...own,
-      ...setOperations(first, scope),
-      ...rest.flatMap((branch) => setOperations(branch, shared)),
+      ...sourceClauses(first, scope),
+      ...rest.flatMap((branch) => sourceClauses(branch, shared)),
     ];
   }
   if (current.type !== "SelectQuery") return [];
   const inner = within(current, scope);
   const from = node(children(current.tables)[0]?.table_expression);
-  if (from.subquery) return setOperations(from.subquery, inner);
   const element = inner.get(text(node(from.database_and_table_name).name));
-  return element ? setOperations(element.query, element.scope) : [];
+  return [
+    ...storedClauses(current, from),
+    ...(from.subquery
+      ? sourceClauses(from.subquery, inner)
+      : element
+        ? sourceClauses(element.query, element.scope)
+        : []),
+  ];
+}
+// Clauses that need a stored table.
+const storedClauses = (select: Node, from: Node) => [
+  ...(from.final ? ["FINAL"] : []),
+  ...(from.sample_size ? ["SAMPLE"] : []),
+  ...(select.prewhere ? ["PREWHERE"] : []),
+];
+
+// The virtual columns of MergeTree and Memory tables, from DESCRIBE TABLE with
+// describe_include_virtual_columns. _partition_value needs a PARTITION BY.
+const virtualColumn =
+  /^_(block_number|block_offset|database|disk_name|distance|part|part_data_version|part_granule_offset|part_index|part_offset|part_starting_offset|part_uuid|partition_id|partition_value|row_exists|sample_factor|table)$/;
+// The columns that a query names itself, without those of its subqueries.
+const ownIdentifiers = (value: unknown): readonly Node[] => {
+  if (Array.isArray(value)) return value.flatMap(ownIdentifiers);
+  const current = node(value);
+  if (current.type === "Subquery") return [];
+  return current.type === "Identifier"
+    ? [current]
+    : Object.values(current).flatMap(ownIdentifiers);
+};
+// What a view uses on its source table, anywhere in the query, that needs a
+// stored table. ClickHouse puts the inserted rows in place of that table, so
+// it can create such a view and then refuse every insert.
+export function storedUses(
+  query: unknown,
+  source: string,
+  scope: Scope = none,
+): readonly string[] {
+  if (Array.isArray(query))
+    return query.flatMap((item) => storedUses(item, source, scope));
+  const current = node(query);
+  if (current.type === "SelectWithUnionQuery") {
+    const [first, ...rest] = children(current.list_of_selects);
+    const shared = first ? within(first, scope) : scope;
+    return [
+      ...storedUses(first, source, scope),
+      ...storedUses(rest, source, shared),
+    ];
+  }
+  if (current.type !== "SelectQuery")
+    return Object.values(current).flatMap((v) => storedUses(v, source, scope));
+  const { with: elements, ...rest } = current;
+  const found: string[] = [];
+  let inner = scope;
+  for (const element of children(elements)) {
+    found.push(...storedUses(element, source, inner));
+    inner = within({ with: { children: [element] } }, inner);
+  }
+  const named = aliases(current);
+  for (const item of inner.has(source) ? [] : children(current.tables)) {
+    const from = node(item.table_expression);
+    const table = node(from.database_and_table_name);
+    if (table.name !== source) continue;
+    found.push(...storedClauses(current, from));
+    for (const column of ownIdentifiers(current)) {
+      const path = parts(column);
+      const name = path.at(-1) ?? text(column.name);
+      const owner = path.at(-2);
+      if (
+        virtualColumn.test(name) &&
+        !named.includes(name) &&
+        (!owner || owner === source || owner === table.alias)
+      )
+        found.push(name);
+    }
+  }
+  return [...found, ...storedUses(Object.values(rest), source, inner)];
 }
 
 // A nested column a.b can also be read through a.
