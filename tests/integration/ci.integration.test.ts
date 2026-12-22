@@ -1672,13 +1672,22 @@ it.live("reports external tables that the first migrations take over", () =>
       { [first]: events, [adopt]: upstream },
     ];
     for (const files of attempts) {
-      const { fs, project, commit, report } = yield* repository({
+      const { fs, project, git, commit, report } = yield* repository({
         [external]: upstream,
       });
+      // Unrelated work on main does not bring the definition back.
+      yield* git("checkout", "-q", "main");
+      yield* commit({ "README.md": "Other work" });
+      yield* git("checkout", "-q", "feature");
       yield* fs.remove(join(project, external));
       yield* commit(files);
-      const { problems, reviews } = yield* report(1, "--fail-on", "deploy");
+      const { problems, reviews, unchecked } = yield* report(
+        1,
+        "--fail-on",
+        "deploy",
+      );
       expect(problems).toEqual([]);
+      expect(unchecked).toEqual([]);
       expect(reviews).toContainEqual(
         expect.objectContaining({
           kind: "deploy",
@@ -1742,6 +1751,39 @@ it.live("refuses a backfill whose destination already gets rows", () =>
         );
         expect(kinds(bad.reviews)).toContainEqual(["backfill", "daily"]);
       }
+    // An INSERT can also name the view.
+    const into = yield* repository({
+      [first]: [
+        events,
+        totals,
+        view,
+        "INSERT INTO daily (day, n) VALUES ('2026-01-01', 1);",
+      ].join("\n"),
+    });
+    yield* into.commit({
+      ...history,
+      ...wait("history"),
+      [spec]: plain,
+      [second]: "ALTER TABLE events ADD COLUMN extra String;",
+    });
+    expect((yield* into.report(1)).problems).toMatchObject(
+      refused("20260101000000_initial/migration.sql#00000004"),
+    );
+    yield* into.fs.remove(join(into.project, "backfills"), { recursive: true });
+    yield* into.fs.remove(join(into.project, gate), {
+      recursive: true,
+    });
+    yield* into.commit({
+      [second]: `CREATE TABLE fresh (day Date, n UInt64) ENGINE = MergeTree ORDER BY day;
+CREATE TABLE feed (day Date, n UInt64) ENGINE = MergeTree ORDER BY day;
+CREATE TABLE rollup (day Date, n UInt64) ENGINE = MergeTree ORDER BY day;
+CREATE MATERIALIZED VIEW input_mv TO feed AS SELECT day, n FROM fresh;
+INSERT INTO input_mv (day, n) VALUES ('2026-01-01', 1);
+CREATE MATERIALIZED VIEW output_mv TO rollup AS SELECT day, n FROM feed;`,
+    });
+    expect(kinds((yield* into.report(0)).reviews)).toEqual([
+      ["backfill", "output_mv"],
+    ]);
     // Rows that the source got before the view, or the destination after the
     // job, are fine.
     yield* commit({

@@ -461,7 +461,12 @@ function withRows(
         if (edge && !edge.refresh && pending.has(step)) dropped.push(edge);
         active.delete(step.target);
       }
-      if (step.kind === "insert") fill(step.target, arrived);
+      if (step.kind === "insert") {
+        fill(step.target, arrived);
+        // Rows inserted into a view go to its destination.
+        const into = active.get(step.target);
+        if (into) fill(into.destination, arrived);
+      }
       // Creating a table that is already there changes nothing.
       if (step.kind === "dropTable" && pending.has(step))
         filled.delete(step.target);
@@ -514,7 +519,12 @@ function writers(steps: MigrationSteps, views: ReadonlyMap<string, ViewEdges>) {
     const view = views.get(step.path);
     if (view) active.set(step.target, view);
     if (step.kind === "dropView") active.delete(step.target);
-    if (step.kind === "insert") write(step.target, step.path);
+    if (step.kind === "insert") {
+      write(step.target, step.path);
+      // Rows inserted into a view go to its destination.
+      const into = active.get(step.target);
+      if (into) write(into.destination, step.path);
+    }
     if (step.kind === "dropTable") written.delete(step.target);
     if (step.kind === "renameTable") {
       const now = (table: string) => (table === step.target ? step.to : table);
@@ -893,7 +903,7 @@ export const collect = Effect.fn("CI.collect")(function* (
           Effect.sync(() =>
             mergeProject(
               {
-                base: before!.migrations,
+                base: before!.external,
                 own: target.migrations,
                 tip: bases[1]!,
               },
