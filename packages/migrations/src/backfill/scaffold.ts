@@ -60,16 +60,43 @@ const states = [...aggregates, "avg", "uniq", "uniqExact"] as const;
 const supported = [...aggregates, ...states.map((fn) => fn + "State")];
 type Aggregate = (typeof states)[number];
 type Key = { name: string; column: string };
-type Value = { name: string; fn: Aggregate; state: boolean; column?: string };
+type Value = {
+  name: string;
+  fn: Aggregate;
+  state: boolean;
+  column?: string;
+  // count(*) instead of count().
+  star?: true;
+};
 export type ViewShape = { keys: Key[]; values: Value[] };
 
-// An unquoted NULL or TRUE is a value, and an unquoted FROM can start a clause.
-const plain =
-  /^(?!(?:ALL|AND|ANY|AS|BETWEEN|BY|CASE|CAST|DISTINCT|EXCEPT|EXISTS|FALSE|FROM|GROUP|HAVING|IN|INF|INTERSECT|INTERVAL|IS|LIKE|LIMIT|NAN|NOT|NULL|OR|ORDER|SELECT|SETTINGS|TRUE|UNION|WHERE|WITH)$)[A-Za-z_]\w*$/i;
-export const quote = (name: string) =>
-  plain.test(name)
-    ? name
-    : "`" + name.replaceAll("\\", "\\\\").replaceAll("`", "\\`") + "`";
+const ticks = (name: string) =>
+  "`" + name.replaceAll("\\", "\\\\").replaceAll("`", "\\`") + "`";
+// Without quotes, a name such as true or infinity is a value, and one such as
+// from can start a clause. Ask the parser, because a check that compares a
+// value with itself always passes. Servers can read more names as values.
+export const quoter = Effect.fn("Backfill.quoter")(function* (
+  names: Iterable<string>,
+) {
+  const plain = new Set<string>();
+  for (const name of new Set(names)) {
+    if (
+      !/^[A-Za-z_]\w*$/.test(name) ||
+      /^(null|true|false|nan|inf(inity)?)$/i.test(name)
+    )
+      continue;
+    const use = (n: string) =>
+      parseSql(
+        `SELECT ${n}, sum(${n}) FROM t WHERE ${n} >= {from:UInt64} AND ${n} < {to:UInt64} GROUP BY ${n}, ${n} HAVING sum(${n}) != 0`,
+      );
+    const trees = yield* Effect.option(
+      Effect.all([use(name), use(ticks(name))]),
+    );
+    if (trees._tag === "Some" && isDeepStrictEqual(...trees.value))
+      plain.add(name);
+  }
+  return (name: string) => (plain.has(name) ? name : ticks(name));
+});
 const identifiers = (node: unknown): string[] => {
   if (isIdentifier(node)) return [node.name];
   return node && typeof node === "object"
@@ -80,11 +107,15 @@ const unsigned = /^UInt(8|16|32|64)$/;
 const bare = (type: string) =>
   /^LowCardinality\((.*)\)$/s.exec(type)?.[1] ?? type;
 
-// Look at the constructors only. An enum can have a label called Float.
+// Types whose values compare exactly. Others can hold floats, as Point does, or
+// have no fixed order, as Map does.
+const exact =
+  /^(U?Int(8|16|32|64|128|256)|Decimal|Bool|String|FixedString|UUID|IPv[46]|Date(32)?|DateTime(64)?|Enum(8|16)|Nullable|LowCardinality|Array|Tuple)$/;
 const inexact = (type: string) =>
-  /Float|Dynamic|Variant|JSON|AggregateFunction/.test(
-    type.replace(/'(?:[^'\\]|\\.|'')*'/g, ""),
-  );
+  // An enum can have a label called Float.
+  !(
+    type.replace(/'(?:[^'\\]|\\.|'')*'/g, "").match(/[A-Za-z_]\w*/g) ?? []
+  ).every((word) => exact.test(word));
 // Every unsigned key fits into a wider one.
 const width = (type: string) => Number(unsigned.exec(type)?.[1] ?? NaN);
 
@@ -141,21 +172,24 @@ export const readView = Effect.fn("Backfill.readView")(function* (
         );
       keys.push({ name: alias ?? column, column });
       written.push(
-        quote(column) + (alias === undefined ? "" : " AS " + quote(alias)),
+        ticks(column) + (alias === undefined ? "" : " AS " + ticks(alias)),
       );
       continue;
     }
     if (!isCall(item))
       return yield* refuse("Select only columns and aggregates.");
     const { alias } = item;
-    // ClickHouse reads SUM as sum, but the names of states are exact.
-    const stored = states.find((fn) => fn + "State" === item.name);
-    const fn = stored ?? aggregates.find((a) => a === item.name.toLowerCase());
+    const state = item.name.endsWith("State");
+    const base = state ? item.name.slice(0, -"State".length) : item.name;
+    // ClickHouse reads SUM as sum and SUMState as sumState, but it has only one
+    // spelling of State, uniq and uniqExact.
+    const fn = (state ? states : aggregates).find(
+      (a) => a === (a.startsWith("uniq") ? base : base.toLowerCase()),
+    );
     if (!fn)
       return yield* refuse(
         `${alias ?? "A column"} uses ${item.name}. Supported are ${supported.join(", ")}.`,
       );
-    const state = stored !== undefined;
     if (alias === undefined)
       return yield* refuse(`Name the result of ${item.name} with AS.`);
     const args = item.arguments.children ?? [];
@@ -165,9 +199,14 @@ export const readView = Effect.fn("Backfill.readView")(function* (
         return yield* refuse(
           `${alias} must use ${item.name}() without a column.`,
         );
-      values.push({ name: alias, fn, state });
+      values.push({
+        name: alias,
+        fn,
+        state,
+        ...(args.length ? { star: true } : {}),
+      });
       written.push(
-        item.name + "(" + (args.length ? "*" : "") + ") AS " + quote(alias),
+        item.name + "(" + (args.length ? "*" : "") + ") AS " + ticks(alias),
       );
       continue;
     }
@@ -176,7 +215,7 @@ export const readView = Effect.fn("Backfill.readView")(function* (
         `${alias} must use ${item.name} of one column of ${source.name}.`,
       );
     values.push({ name: alias, fn, state, column: arg.name });
-    written.push(item.name + "(" + quote(arg.name) + ") AS " + quote(alias));
+    written.push(item.name + "(" + ticks(arg.name) + ") AS " + ticks(alias));
   }
   const groups = query.group_by.children.map((g) => g.name);
   // Without every key, two groups write rows that look the same.
@@ -204,7 +243,7 @@ export const readView = Effect.fn("Backfill.readView")(function* (
     );
   // Compare the whole tree, so that no other clause goes unnoticed.
   const expected = yield* parseSql(
-    `SELECT ${written.join(", ")} FROM ${quote(source.name)} GROUP BY ${groups.map(quote).join(", ")}`,
+    `SELECT ${written.join(", ")} FROM ${ticks(source.name)} GROUP BY ${groups.map(ticks).join(", ")}`,
   ).pipe(Effect.mapError(() => refuse(shape)));
   if (!isDeepStrictEqual(ast, expected)) return yield* refuse(shape);
   return { keys, values } satisfies ViewShape;
@@ -283,7 +322,7 @@ export const checkDestination = Effect.fn("Backfill.checkDestination")(
     for (const { name, fn, state, column } of values) {
       const type = column === undefined ? "" : from.get(column)!;
       // The order of the rows decides a float sum, and max of 0.0 and -0.0.
-      if (inexact(type))
+      if (column !== undefined && inexact(type))
         return yield* refuse(
           `${name} uses ${fn} of ${column}, which has type ${type}. The same rows can give different results.`,
         );
@@ -370,6 +409,13 @@ export const checkDestination = Effect.fn("Backfill.checkDestination")(
           `${destination.name} uses SummingMergeTree, which does not add up ${name}. Add it to the columns in SummingMergeTree(…).`,
         );
     }
+    // ClickHouse deletes a row of zeros on its own, unless a sum is Nullable.
+    // Then it may keep the row, and nothing tells the two outcomes apart.
+    const empty = values.find((v) => to.get(v.name)!.startsWith("Nullable("));
+    if (!aggregating && empty && values.every((v) => v.fn !== "count"))
+      return yield* refuse(
+        `${destination.name} uses SummingMergeTree, which can delete a group whose sums are all zero or NULL. ${empty.name} is Nullable, so add count() to the view to make every group visible.`,
+      );
   },
 );
 
@@ -383,6 +429,7 @@ export function render(
   // The range on a column of the source, or on its copy in the destination.
   filter: (column: string) => string,
   range: Key,
+  quote: (name: string) => string,
 ) {
   const call = (fn: string, column?: string) =>
     fn + "(" + (column === undefined ? "" : quote(column)) + ")";
@@ -412,8 +459,8 @@ export function render(
   // These engines may keep several rows of a group until they merge them.
   const summing = destination.engine === "SummingMergeTree";
   const merges = summing || destination.engine === "AggregatingMergeTree";
-  // SummingMergeTree also removes a row whose sums are all zero or NULL. A
-  // count is never zero.
+  // SummingMergeTree also removes a row whose sums are all zero. A count is
+  // never zero.
   const drops = summing && values.every((v) => v.fn !== "count");
   const nonzero = (sums: readonly string[]) =>
     drops ? ["HAVING " + sums.map((s) => s + " != 0").join(" OR ")] : [];
@@ -500,7 +547,7 @@ export function render(
   };
 }
 
-// One key and count(). These files keep the text of the first release.
+// One key and count(), written exactly like that. These files keep the text of the first release.
 function renderCount(
   key: string,
   alias: string,
@@ -581,6 +628,11 @@ export const scaffoldJob = Effect.fn("Backfill.create")(function* (
         candidates.map((k) => k.column).join(" or ") +
         ".",
     );
+  const quote = yield* quoter(
+    [...shape.keys, ...shape.values].flatMap((o) =>
+      o.column === undefined ? [o.name] : [o.name, o.column],
+    ),
+  );
   const reserved = [range.column, range.name].find((c) => quote(c) !== c);
   if (reserved !== undefined)
     return yield* fault(
@@ -594,9 +646,11 @@ export const scaffoldJob = Effect.fn("Backfill.create")(function* (
     shape.keys.length === 1 &&
     shape.values.length === 1 &&
     first?.fn === "count" &&
+    !first.star &&
+    !first.state &&
+    target.engine !== "AggregatingMergeTree" &&
+    quote(first.name) === first.name &&
     range.name === key &&
-    /^\w+$/.test(key) &&
-    /^\w+$/.test(first.name) &&
     target.columns.length === 2 &&
     target.columns[0]?.[0] === key &&
     target.columns[1]?.[0] === first.name
@@ -666,7 +720,7 @@ export const scaffoldJob = Effect.fn("Backfill.create")(function* (
       : column + " >= {from:UInt64} AND " + column + " < {to:UInt64}";
   const { sql, verify } =
     single === undefined
-      ? render(shape, source, target, filter, range)
+      ? render(shape, source, target, filter, range, quote)
       : renderCount(
           key,
           single,

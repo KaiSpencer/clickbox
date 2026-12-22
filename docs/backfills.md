@@ -96,12 +96,12 @@ Batches are split by the key that is a date, a time or an unsigned integer. If s
 
 Some views are refused because the result could be wrong or could not be checked.
 
-- **Float columns.** The order of the rows changes a float sum, so a correct copy can look wrong. Use a `Decimal`, or write the job yourself with a tolerance that suits your data.
+- **Float columns, and types that contain floats, such as `Point`.** The order of the rows changes a float sum, so a correct copy can look wrong. Use a `Decimal`, or write the job yourself with a tolerance that suits your data.
 - **A destination type that differs from the result.** ClickHouse can shorten a large sum to fit a smaller type without an error. The message names the type to use.
-- **`ALIAS` columns.** ClickHouse computes them again on every read, so the check may see other values.
+- **`ALIAS` columns.** ClickHouse computes them again on every read, so the check may see other values. A view with one key and `count()` can still use one.
 - **`SummingMergeTree` that would merge the wrong rows.** Every key must be in `ORDER BY`. If you list columns, as in `SummingMergeTree(revenue)`, the list must include every count and sum. `min` and `max` are refused, because this engine would add them up.
 
-`SummingMergeTree` removes a row when all its sums are zero or `NULL`. If the view has no `count()`, the check ignores such groups on both sides. It still fails if an empty group has a value in the destination, or the other way round.
+`SummingMergeTree` deletes a row when all its sums are zero. If the view has no `count()`, the check ignores such groups, because a missing row is then correct. It still fails if an empty group has a value in the destination, or the other way round. If one of the sums is `Nullable`, add `count()` to the view, so that every group stays visible.
 
 ### Aggregate states
 
@@ -124,9 +124,9 @@ How `verify.sql` compares a state depends on the function.
 
 - **`count`, `sum`, `min`, `max` and `avg`** are compared by their stored bytes. This finds rows that were added twice, which an average alone would hide.
 - **`uniqExact`** is compared by its values. The check fails if any value is missing or extra.
-- **`uniq`** is compared in the same way, but it is approximate. Above about 65,000 different values in a group it keeps only a sample of them, so the check can miss a small difference. It does prove that both sides return the same estimate. Use `uniqExact` if you need every value checked.
+- **`uniq`** is compared in the same way, but it is approximate. Above about 65,000 different values in a group it keeps only a sample of them, so the check can miss a small difference. Even in small groups, two different values can look the same to it, although this is rare. It does prove that both sides return the same estimate. Use `uniqExact` if you need every value checked.
 
-Adding the same row twice does not change `min`, `max`, `uniq` or `uniqExact`. If a view has only these, the check accepts a duplicated row, and your results are still correct.
+The check compares what the table returns after merging. It accepts a duplicated row that changes nothing, because your results are still correct. This is always so for `min`, `max`, `uniq` and `uniqExact`. It also applies to a sum of zero and to an average of only `NULL` values. Add `count()` to the view if you want every duplicate to be found.
 
 ## Choose a batch strategy
 
@@ -145,7 +145,7 @@ A job can have up to 10,000 batches. Partition batches are trimmed to your range
 
 Write dates as `YYYY-MM-DD`. Write timestamps with whole seconds and an offset, such as `2025-01-01T01:00:00+01:00`. Clickbox converts them to UTC. Integers must be non-negative and within JavaScript's safe integer range.
 
-Always pass `--strategy`, including for integers. Without it, a job for one integer key and `count()` uses the [older format](#older-integer-jobs), which verifies the whole range only at the end.
+Always pass `--strategy`, including for integers. Without it, a job for one integer key and `count()` can use the [older format](#older-integer-jobs), which verifies the whole range only at the end.
 
 ## Run batches in parallel
 

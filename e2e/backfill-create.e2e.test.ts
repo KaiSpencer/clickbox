@@ -10,7 +10,7 @@ const source = `CREATE TABLE sales (
 ) ENGINE = MergeTree PARTITION BY toYYYYMM(day) ORDER BY day;`;
 
 // Duplicates, a NULL key, a group whose values are all NULL, a sum of zero and
-// a group in which every sum is zero or NULL.
+// a group in which every sum is zero.
 const seed = `INSERT INTO sales VALUES
   ('2025-01-01','de',1,1,5,1,1.10,'a'),('2025-01-01','de',1,1,5,1,1.10,'a'),
   ('2025-01-01','de',1,NULL,7,NULL,2.00,'b'),('2025-01-01','de',1,NULL,1,3,0.50,'z'),
@@ -42,9 +42,9 @@ const jobs = [
   {
     // Without a count, ClickHouse removes the group whose sums are all empty.
     name: "sparse",
-    engine: `SummingMergeTree((total, extra)) ORDER BY (day, country, shop, user) ${nullable}`,
-    columns: "total Int64, extra Nullable(Int64)",
-    query: "sum(amount) AS total, sum(bonus) AS extra",
+    engine: `SummingMergeTree((total, paid)) ORDER BY (day, country, shop, user) ${nullable}`,
+    columns: "total Int64, paid Decimal(38, 2)",
+    query: "sum(amount) AS total, sum(price) AS paid",
   },
   {
     name: "states",
@@ -128,7 +128,7 @@ serverTests("Generated backfills", (it) => {
               `CREATE TABLE ${name}_good ENGINE = MergeTree ORDER BY n AS SELECT rowNumberInAllBlocks() AS n, * FROM ${name}`,
             );
             const all = (yield* rows(
-              `SELECT toUInt32(n) AS n FROM ${name}_good WHERE ${name === "sparse" ? "total != 0 OR extra != 0" : "1"} ORDER BY n`,
+              `SELECT toUInt32(n) AS n FROM ${name}_good WHERE ${name === "sparse" ? "total != 0 OR paid != 0" : "1"} ORDER BY n`,
             )) as { n: number }[];
             expect(all).toHaveLength(name === "sparse" ? 5 : 6);
             const put = (query: string) =>
@@ -144,11 +144,11 @@ serverTests("Generated backfills", (it) => {
             // An empty group is not stored, so its absence is correct. A value
             // in its place is wrong.
             if (name === "sparse") {
-              const empty = `${good} WHERE total = 0 AND ifNull(extra, 0) = 0`;
+              const empty = `${good} WHERE total = 0 AND paid = 0`;
               expect(yield* put(`${good} EXCEPT ALL ${empty}`)).toBe(true);
               expect(
                 yield* put(
-                  `${good} UNION ALL SELECT '2025-02-02', 'es', 1, 4, 1, NULL`,
+                  `${good} UNION ALL SELECT '2025-02-02', 'es', 1, 4, 1, 0`,
                 ),
               ).toBe(false);
             }
@@ -224,6 +224,66 @@ serverTests("Generated backfills", (it) => {
           ),
           reason,
         );
+    }),
+  );
+
+  it.effect("compares columns that are named like values", () =>
+    Effect.gen(function* () {
+      const { exec, file, command, rows } = yield* fixture;
+      yield* file(
+        "schema/named.sql",
+        `CREATE TABLE named (id UInt32, \`true\` UInt64) ENGINE = MergeTree ORDER BY id;
+         CREATE MATERIALIZED VIEW named_mv TO named AS SELECT id, count() AS \`true\` FROM events GROUP BY id;`,
+      );
+      yield* exec(["migrate", "generate", "named"]);
+      yield* command(
+        "CREATE TABLE named (id UInt32, `true` UInt64) ENGINE = MergeTree ORDER BY id",
+      );
+      const { verify } = yield* exec(
+        "backfill create job --view named_mv --from 1 --to 9 --strategy range --batch-size 8".split(
+          " ",
+        ),
+      );
+      const ok = rows(
+        verify.replaceAll("{from:UInt64}", "1").replaceAll("{to:UInt64}", "9"),
+      );
+      yield* command("INSERT INTO events VALUES (2)");
+      yield* command("INSERT INTO named VALUES (2, 1)");
+      expect(yield* ok).toEqual([{ ok: 1 }]);
+      yield* command("TRUNCATE TABLE named");
+      yield* command("INSERT INTO named VALUES (2, 555)");
+      expect(yield* ok).toEqual([{ ok: 0 }]);
+    }),
+  );
+
+  it.effect("fills a single count in an AggregatingMergeTree", () =>
+    Effect.gen(function* () {
+      const { exec, file, command, rows } = yield* fixture;
+      yield* command("INSERT INTO events VALUES (1),(1),(2)");
+      yield* file(
+        "schema/counts.sql",
+        `CREATE TABLE stored (id UInt32, n AggregateFunction(count)) ENGINE = AggregatingMergeTree ORDER BY id;
+         CREATE MATERIALIZED VIEW stored_mv TO stored AS SELECT id, countState() AS n FROM events GROUP BY id;
+         CREATE TABLE simple (id UInt32, n SimpleAggregateFunction(sum, UInt64)) ENGINE = AggregatingMergeTree ORDER BY id;
+         CREATE MATERIALIZED VIEW simple_mv TO simple AS SELECT id, count() AS n FROM events GROUP BY id;`,
+      );
+      yield* exec(["migrate", "generate", "counts"]);
+      yield* exec(["migrate", "apply"]);
+      for (const name of ["stored", "simple"]) {
+        yield* exec(
+          `backfill create ${name} --view ${name}_mv --from 1 --to 9 --batch-size 8`.split(
+            " ",
+          ),
+        );
+        expect(
+          (yield* exec(["backfill", "run", name, "--ingestion-paused"])).state,
+        ).toBe("verified");
+      }
+      expect(
+        yield* rows(
+          "SELECT toUInt32(countMerge(n)) AS stored, (SELECT toUInt32(sum(n)) FROM simple) AS simple FROM stored",
+        ),
+      ).toEqual([{ stored: 3, simple: 3 }]);
     }),
   );
 

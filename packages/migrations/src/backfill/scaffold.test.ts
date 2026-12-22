@@ -4,7 +4,7 @@ import type { Snapshot } from "../catalog.ts";
 import {
   checkDestination,
   checkSource,
-  quote,
+  quoter,
   readView,
   render,
   sumType,
@@ -23,6 +23,7 @@ const source: Table = {
     ["price", "Decimal(9, 2)"],
     ["ratio", "Float64"],
     ["label", "String"],
+    ["place", "Point"],
     ["kind", "Enum8('Float' = 1, 'it\\'s JSON' = 2)"],
     ["roll", "UInt32"],
   ],
@@ -63,17 +64,18 @@ describe("readView", () => {
           { name: "country", column: "country" },
         ],
         values: [
-          { name: "n", fn: "count", state: false },
+          { name: "n", fn: "count", state: false, star: true },
           { name: "amount", fn: "sum", state: false, column: "amount" },
           { name: "last", fn: "max", state: false, column: "label" },
         ],
       });
       expect(
         (yield* read(
-          "SELECT day, countState() AS n, uniqState(user) AS users FROM events GROUP BY day",
+          "SELECT day, countState() AS n, SUMState(amount) AS total, uniqState(user) AS users FROM events GROUP BY day",
         )).values,
       ).toEqual([
         { name: "n", fn: "count", state: true },
+        { name: "total", fn: "sum", state: true, column: "amount" },
         { name: "users", fn: "uniq", state: true, column: "user" },
       ]);
     }),
@@ -110,6 +112,7 @@ describe("readView", () => {
     ["day, sum(amount + 1) AS n FROM events GROUP BY day", /of one column/],
     ["day, count(bonus) AS n FROM events GROUP BY day", /without a column/],
     ["day, sum(amount) FROM events GROUP BY day", /with AS/],
+    ["day, UNIQState(user) AS n FROM events GROUP BY day", /n uses UNIQState/],
     ["day, uniq(user) AS n FROM events GROUP BY day", /n uses uniq\./],
     [
       "day, quantileState(amount) AS n FROM events GROUP BY day",
@@ -146,8 +149,13 @@ describe("checkDestination", () => {
     "MergeTree ORDER BY day",
     "Memory",
     "SummingMergeTree ORDER BY (day, country)",
-    "SummingMergeTree((total, extra)) PARTITION BY toYYYYMM(day) ORDER BY (country, day)",
-  ])("accepts %s", (storage) => check(sums, destination(columns, storage)));
+    "SummingMergeTree((n, total, extra)) PARTITION BY toYYYYMM(day) ORDER BY (country, day)",
+  ])("accepts %s", (storage) =>
+    check(
+      sums.replace("sum(amount)", "count() AS n, sum(amount)"),
+      destination({ ...columns, n: "UInt64" }, storage),
+    ),
+  );
 
   it.effect.each([
     [{ ...columns, total: "Int32" }, "Memory", /total must have type Int64/],
@@ -160,6 +168,11 @@ describe("checkDestination", () => {
       columns,
       "SummingMergeTree ORDER BY (toYYYYMM(day), country)",
       /Add the key day/,
+    ],
+    [
+      columns,
+      "SummingMergeTree ORDER BY (day, country)",
+      /extra is Nullable, so add count/,
     ],
     [
       columns,
@@ -187,6 +200,7 @@ describe("checkDestination", () => {
   it.effect.each([
     ["sum(ratio)", "Float64", /has type Float64/],
     ["max(ratio)", "Float64", /has type Float64/],
+    ["max(place)", "Point", /has type Point/],
     ["sum(label)", "String", /Only integers and decimals/],
     ["sum(roll)", "UInt64", /roll is an ALIAS column/],
   ] as const)("refuses %s", ([value, type, message]) =>
@@ -325,6 +339,7 @@ describe("AggregatingMergeTree", () => {
         destination({}, "AggregatingMergeTree ORDER BY d"),
         (c) => `${c} >= {from:Date} AND ${c} < {to:Date}`,
         shape.keys[0]!,
+        (name) => name,
       );
       expect(sql).toMatchInlineSnapshot(`
         "INSERT INTO daily (d, n, mean, users)
@@ -381,7 +396,7 @@ describe("AggregatingMergeTree", () => {
 it.effect("writes SQL that a reviewer can read", () =>
   Effect.gen(function* () {
     const shape = yield* read(
-      "SELECT day AS d, country, sum(amount) AS total, sum(bonus) AS extra FROM events GROUP BY day, country",
+      "SELECT day AS d, country, sum(amount) AS total, sum(price) AS paid FROM events GROUP BY day, country",
     );
     const { sql, verify } = render(
       shape,
@@ -389,10 +404,11 @@ it.effect("writes SQL that a reviewer can read", () =>
       destination({}, "SummingMergeTree ORDER BY (d, country)"),
       (c) => `${c} >= {from:Date} AND ${c} < {to:Date}`,
       shape.keys[0]!,
+      (name) => name,
     );
     expect(sql).toMatchInlineSnapshot(`
-      "INSERT INTO daily (d, country, total, extra)
-      SELECT day, country, sum(amount), sum(bonus)
+      "INSERT INTO daily (d, country, total, paid)
+      SELECT day, country, sum(amount), sum(price)
       FROM events
       WHERE day >= {from:Date} AND day < {to:Date}
       GROUP BY day, country"
@@ -401,46 +417,52 @@ it.effect("writes SQL that a reviewer can read", () =>
       "SELECT NOT EXISTS (
         -- Groups of events that are missing or different in daily
         -- HAVING skips groups that SummingMergeTree removes as empty
-        SELECT day, country, sum(amount), sum(bonus)
+        SELECT day, country, sum(amount), sum(price)
         FROM events
         WHERE day >= {from:Date} AND day < {to:Date}
         GROUP BY day, country
-        HAVING sum(amount) != 0 OR sum(bonus) != 0
+        HAVING sum(amount) != 0 OR sum(price) != 0
         EXCEPT ALL
-        SELECT d, country, sum(total), sum(extra)
+        SELECT d, country, sum(total), sum(paid)
         FROM daily
         WHERE d >= {from:Date} AND d < {to:Date}
         GROUP BY d, country
-        HAVING sum(total) != 0 OR sum(extra) != 0
+        HAVING sum(total) != 0 OR sum(paid) != 0
       ) AND NOT EXISTS (
         -- Rows of daily that events does not explain
         -- HAVING skips groups that SummingMergeTree removes as empty
-        SELECT d, country, sum(total), sum(extra)
+        SELECT d, country, sum(total), sum(paid)
         FROM daily
         WHERE d >= {from:Date} AND d < {to:Date}
         GROUP BY d, country
-        HAVING sum(total) != 0 OR sum(extra) != 0
+        HAVING sum(total) != 0 OR sum(paid) != 0
         EXCEPT ALL
-        SELECT day, country, sum(amount), sum(bonus)
+        SELECT day, country, sum(amount), sum(price)
         FROM events
         WHERE day >= {from:Date} AND day < {to:Date}
         GROUP BY day, country
-        HAVING sum(amount) != 0 OR sum(bonus) != 0
+        HAVING sum(amount) != 0 OR sum(price) != 0
       ) AS ok"
     `);
   }),
 );
 
-it("quotes only the names that need it", () => {
-  expect(["day", "date", "from", "Null", "a.b", "a`b"].map(quote)).toEqual([
-    "day",
-    "date",
-    "`from`",
-    "`Null`",
-    "`a.b`",
-    "`a\\`b`",
-  ]);
-});
+it.effect("quotes only the names that need it", () =>
+  Effect.gen(function* () {
+    const names = ["day", "date", "by", "timestamp", "order", "from"];
+    const quoted = ["Null", "true", "infinity", "NaN", "a.b", "a`b"];
+    const quote = yield* quoter([...names, ...quoted]);
+    expect(names.map(quote)).toEqual(names);
+    expect(quoted.map(quote)).toEqual([
+      "`Null`",
+      "`true`",
+      "`infinity`",
+      "`NaN`",
+      "`a.b`",
+      "`a\\`b`",
+    ]);
+  }),
+);
 
 it("knows the type of an exact sum", () => {
   expect(
