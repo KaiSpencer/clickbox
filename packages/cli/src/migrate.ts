@@ -356,7 +356,9 @@ const execute = Effect.fn("CLI.execute")(function* (
     const steps = [...(yield* externalSteps(root)), ...history];
     const { local, adaptations } = yield* adaptLocal(steps);
     if (!checked || adaptations.length)
-      yield* AnalysisEngine.pipe(Effect.provide(localAnalysis(local)));
+      yield* AnalysisEngine.pipe(
+        Effect.provide(localAnalysis(local, undefined, true)),
+      );
     return {
       text:
         "Replayed " +

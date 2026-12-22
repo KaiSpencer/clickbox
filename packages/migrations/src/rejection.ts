@@ -288,6 +288,9 @@ const syntaxNames: Readonly<Record<string, string>> = {
   SetQuery: "SETTINGS",
   ColumnsRegexpMatcher: "COLUMNS",
   ColumnsListMatcher: "COLUMNS",
+  ColumnsExceptTransformer: "SELECT * EXCEPT",
+  ColumnsReplaceTransformer: "SELECT * REPLACE",
+  ColumnsApplyTransformer: "SELECT * APPLY",
 };
 
 // The syntax reviewed for a materialized view. Functions are allowed unless
@@ -369,7 +372,11 @@ export function viewClauses(ast: unknown, local: (name: string) => boolean) {
         found.add("database qualifier", text(parts[0]));
       else if (!local(text(current.name)))
         found.add("table name", text(current.name));
-    } else if (type && !viewNodes.has(type)) {
+    } else if (
+      type &&
+      type !== "ColumnsTransformerList" &&
+      !viewNodes.has(type)
+    ) {
       const changes = Array.isArray(current.changes) ? current.changes : [];
       const names = changes.map((change) => text(node(change).name));
       for (const name of names.length ? names : [""])

@@ -594,7 +594,7 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
     }
   }
   const proposed = pending.length
-    ? yield* expectedFrom(replay, steps)
+    ? yield* expectedFrom(replay, steps, pending)
     : current;
   yield* liveDependencies(pending, expected);
   // Each statement checks its table against the identity approved here.

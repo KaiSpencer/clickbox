@@ -13,6 +13,7 @@ import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import { externalSteps, readSteps, type MigrationSteps } from "./source.ts";
 import { validateReplay } from "./validate.ts";
+import { checkViewWrites } from "./view-writes.ts";
 import {
   align,
   alignLive,
@@ -217,6 +218,8 @@ export const openReplay = Effect.fn("Schema.openReplay")(function* (
   const run = Effect.fn("Schema.reconstruct")(function* (
     steps: MigrationSteps,
     executeSeeds: boolean,
+    // Views that must be able to write, if they still exist at the end.
+    views: MigrationSteps = [],
   ) {
     yield* checkReplay(external, steps);
     const ddl = steps.filter((s) => s.kind !== "insert");
@@ -227,7 +230,12 @@ export const openReplay = Effect.fn("Schema.openReplay")(function* (
     const continues =
       current.done.length <= replay.length &&
       current.done.every((s, i) => s.sql.trim() === replay[i]!.sql.trim());
-    if (continues && current.state && current.done.length === replay.length)
+    if (
+      !views.length &&
+      continues &&
+      current.state &&
+      current.done.length === replay.length
+    )
       return current.state;
     const cache =
       root && useCache
@@ -238,6 +246,7 @@ export const openReplay = Effect.fn("Schema.openReplay")(function* (
               [...names],
               current.version,
               [...external, ...ddl].map((s) => s.sql),
+              ...(views.length ? [views.map((s) => s.sql)] : []),
             ]),
           )
         : undefined;
@@ -252,6 +261,7 @@ export const openReplay = Effect.fn("Schema.openReplay")(function* (
     engine = undefined;
     const state = yield* Effect.gen(function* () {
       yield* Effect.forEach(rest, replayStep, { discard: true });
+      yield* checkViewWrites(views);
       return (yield* replayed(yield* inspectSchema(), [
         ...external,
         ...ddl,
@@ -270,7 +280,17 @@ export const openReplay = Effect.fn("Schema.openReplay")(function* (
   });
   return {
     at: (steps: MigrationSteps) => run(steps, false),
-    withSeeds: (steps: MigrationSteps) => run(steps, true),
+    // Also refuses a view among the created steps that cannot write.
+    checked: (
+      steps: MigrationSteps,
+      created: MigrationSteps = steps,
+      executeSeeds = false,
+    ) =>
+      run(
+        steps,
+        executeSeeds,
+        created.filter((s) => s.kind === "view"),
+      ),
     contracts,
     external,
   };
@@ -280,11 +300,18 @@ export const reconstruct = Effect.fn("Schema.reconstructOnce")(function* (
   steps: MigrationSteps,
   cacheRoot?: string,
   root = cacheRoot,
-  executeSeeds = false,
 ) {
   const replay = yield* openReplay(root, cacheRoot !== undefined);
-  return yield* executeSeeds ? replay.withSeeds(steps) : replay.at(steps);
+  return yield* replay.at(steps);
 }, Effect.scoped);
+// The same, for a schema that is about to be used.
+export const reconstructChecked = Effect.fn("Schema.reconstructChecked")(
+  function* (steps: MigrationSteps, root: string, executeSeeds = false) {
+    const replay = yield* openReplay(root);
+    return yield* replay.checked(steps, steps, executeSeeds);
+  },
+  Effect.scoped,
+);
 
 export function tableIds(
   tables: readonly { name: string; uuid: string; engine?: string }[],
@@ -350,8 +377,9 @@ export type Expected = {
 export const expectedFrom = Effect.fn("Schema.expected")(function* (
   replay: Replay,
   steps: MigrationSteps,
+  created: MigrationSteps = [],
 ) {
-  const expected = yield* replay.at(steps);
+  const expected = yield* replay.checked(steps, created);
   return {
     expected,
     contracts: yield* replay.contracts,

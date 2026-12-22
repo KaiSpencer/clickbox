@@ -588,6 +588,32 @@ const validate = Effect.fn("Migration.validate")(function* (
             ? " To read a virtual column of another table, write the table name before it."
             : "")
         );
+      // ClickHouse gives a view neither an EPHEMERAL column nor an ALIAS that
+      // uses one, even if the insert names it. A MATERIALIZED column is stored.
+      for (const name of reads.tables) {
+        const table = tables.get(name);
+        const missing = [...(table?.columns ?? [])]
+          .filter(([, { kind }]) => kind === "EPHEMERAL")
+          .flatMap(([column]) => [
+            column,
+            ...computedFrom(
+              table!.uses.filter(
+                ({ owner }) =>
+                  owner && table!.columns.get(owner)?.kind === "ALIAS",
+              ),
+              column,
+            ),
+          ])
+          .find((column) => reads.columns.has(column));
+        if (missing)
+          return (
+            "A view cannot read " +
+            name +
+            "." +
+            missing +
+            ", because ClickHouse does not store EPHEMERAL columns. Read a MATERIALIZED or DEFAULT column computed from it instead."
+          );
+      }
       const outputs = ast.select.list_of_selects.children[0].select.children;
       const writes = outputs.map(
         (t) => t.alias ?? (t.type === "Identifier" ? t.name : undefined),

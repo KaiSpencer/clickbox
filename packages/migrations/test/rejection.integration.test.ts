@@ -781,6 +781,56 @@ it.effect.each<readonly [string, string, boolean]>([
   }),
 );
 
+const ephemeral = (columns: string) =>
+  `CREATE TABLE raw (id UInt32, line UInt32 EPHEMERAL, ${columns}) ENGINE=MergeTree ORDER BY id`;
+it.effect.each<readonly [string, string, string | undefined]>([
+  ["SELECT line AS id FROM raw", "n UInt8", "raw.line"],
+  ["SELECT b AS id FROM raw", "a UInt32 ALIAS line, b UInt32 ALIAS a", "raw.b"],
+  [
+    "SELECT id FROM ids WHERE id IN (SELECT line FROM raw)",
+    "n UInt8",
+    "raw.line",
+  ],
+  [
+    "SELECT id FROM ids JOIN raw AS r USING (id) WHERE r.`line` = 1",
+    "n UInt8",
+    "raw.line",
+  ],
+  ["SELECT n AS id FROM raw", "n UInt32 MATERIALIZED line", undefined],
+  [
+    "SELECT b AS id FROM raw",
+    "n UInt32 MATERIALIZED line, b UInt32 ALIAS n",
+    undefined,
+  ],
+  ["SELECT n AS id FROM raw", "n UInt32 DEFAULT line", undefined],
+  ["SELECT id FROM raw", "a UInt32 ALIAS line", undefined],
+])("%s with %s", ([query, columns, missing]) =>
+  Effect.gen(function* () {
+    const input = yield* steps([...sources, ephemeral(columns), to(query)]);
+    const result = yield* Effect.result(validateReplay(input));
+    expect(
+      result._tag === "Failure" ? String(result.failure) : undefined,
+    ).toEqual(
+      missing && expect.stringContaining(`A view cannot read ${missing},`),
+    );
+  }),
+);
+
+it.effect.each([
+  ["* EXCEPT (k)", "SELECT * EXCEPT"],
+  ["e.* EXCEPT k", "SELECT * EXCEPT"],
+  ["* REPLACE (k + 1 AS k)", "SELECT * REPLACE"],
+  ["* APPLY (toString)", "SELECT * APPLY"],
+  ["* EXCEPT (k) APPLY toString", "SELECT * EXCEPT, SELECT * APPLY"],
+])("names the wildcard clause in %s", ([columns, clause]) =>
+  Effect.gen(function* () {
+    const input = yield* steps([...sources, to(`SELECT ${columns} FROM e`)]);
+    expect(String(yield* Effect.flip(validateReplay(input)))).toContain(
+      `Not supported: ${clause}.`,
+    );
+  }),
+);
+
 const fields = [
   "CREATE TABLE f (id UInt32, payload Tuple(active UInt8, user_id UInt32), n Nested(x UInt8, y UInt8), spare String) ENGINE=MergeTree ORDER BY id",
   "CREATE TABLE g (id UInt32, n Nested(x UInt8, y UInt8), spare String) ENGINE=MergeTree ORDER BY id",

@@ -11,6 +11,7 @@ import { adaptLocal } from "./adapt.ts";
 export { adaptLocal };
 import { MigrationJournal } from "./journal.ts";
 import { validateReplay } from "./validate.ts";
+import { checkViewWrites } from "./view-writes.ts";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import { applySteps, type ExecutionUncertain } from "./index.ts";
@@ -26,7 +27,11 @@ function replayFailure(error: ExecutionUncertain) {
     : new Error(error.path + ": Embedded database unavailable");
 }
 
-export const localAnalysis = (steps: MigrationSteps, joinUseNulls?: boolean) =>
+export const localAnalysis = (
+  steps: MigrationSteps,
+  joinUseNulls?: boolean,
+  checkViews = false,
+) =>
   Layer.unwrap(
     Effect.gen(function* () {
       // Validate before acquiring native resources or executing any statements.
@@ -40,6 +45,7 @@ export const localAnalysis = (steps: MigrationSteps, joinUseNulls?: boolean) =>
               Effect.fail(replayFailure(error)),
             ),
           );
+          if (checkViews) yield* checkViewWrites(local);
           return yield* restrictAnalysis(db, joinUseNulls);
         }),
       ).pipe(Layer.provide([Database.chdb, MigrationJournal.memory]));

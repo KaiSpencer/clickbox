@@ -16,6 +16,7 @@ import {
   fault,
   hash,
   reconstruct,
+  reconstructChecked,
   type Snapshot,
 } from "./schema.ts";
 
@@ -157,7 +158,7 @@ export const generate = Effect.fn("Schema.generate")(function* (
   const desired = revert
     ? previous
     : yield* definitions(yield* desiredDirectory(root));
-  const after = yield* reconstruct(desired, root);
+  const after = yield* reconstructChecked(desired, root);
   const result = yield* verifiedChanges(
     history,
     before,
@@ -187,7 +188,7 @@ export const checkDesired = Effect.fn("Schema.checkDesired")(function* (
   if (dir === resolve(root) || !(yield* fs.exists(dir))) return false;
   const desired = yield* definitions(dir);
   const delta = differences(
-    yield* reconstruct(history, root, root, true),
+    yield* reconstructChecked(history, root, true),
     yield* reconstruct(desired, root),
   );
   if (delta.length)

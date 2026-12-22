@@ -52,10 +52,13 @@ Clickbox refuses:
 - `UNION` as the outermost query
 - `INTERSECT`, `EXCEPT`, `FINAL`, `SAMPLE` and `PREWHERE` in the outermost query, or in a subquery or `WITH` that the view reads first. ClickHouse refuses these, and accepts them elsewhere, such as after `IN`
 - `FINAL`, `SAMPLE`, `PREWHERE` and virtual columns such as `_part` anywhere the view reads its source table again. There the view sees the inserted rows, not the stored table, so ClickHouse can create the view and then refuse every insert. To read a virtual column of another table, write the table name before it, as in `lookup._part`
-- `WITH RECURSIVE`, `SETTINGS` or `COLUMNS(…)` anywhere in the query
+- `WITH RECURSIVE`, `SETTINGS`, `COLUMNS(…)` or `SELECT *` with `EXCEPT`, `REPLACE` or `APPLY` anywhere in the query
+- an `EPHEMERAL` column, or an `ALIAS` column computed from one. ClickHouse can create the view and then refuse inserts. Read a `MATERIALIZED` or `DEFAULT` column computed from it instead
+- a result that ClickHouse cannot convert to the type of the `TO` column, such as an array for a `UInt32`. A conversion that depends on the values, such as text to a number, is accepted
 - a table, column or alias after `IN`. Write a subquery, such as `IN (SELECT id FROM lookup)`, or the name of a `WITH` query
 - table functions, and the functions that a table definition may not use
 - database qualifiers: name tables in the target database without one
+- a view that writes into its own source table, directly or through other views. ClickHouse creates it and then refuses every insert
 - a view that reads from another materialized view, or writes into one: name the table that view writes into
 
 `IF NOT EXISTS` is accepted on tables and views. ClickHouse would keep an existing view with a different query, so Clickbox refuses the statement if your migrations already created that name, or if an unmanaged object on the server has it.

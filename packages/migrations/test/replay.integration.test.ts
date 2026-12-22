@@ -236,8 +236,88 @@ it.live("a shared engine still executes seeds after a DDL replay", () =>
     const expected = yield* replay.at(steps);
     expect(yield* replay.at([...steps, seed])).toEqual(expected);
     expect(
-      yield* Effect.flip(replay.withSeeds([...steps, seed])),
+      yield* Effect.flip(replay.checked([...steps, seed], [], true)),
     ).toMatchObject({ path: "seed.sql" });
     expect(yield* replay.at(steps)).toEqual(expected);
   }).pipe(Effect.provide(platform)),
+);
+
+const written = [
+  "CREATE TABLE s (id UInt32, n Nullable(UInt32), arr Array(UInt32)) ENGINE=MergeTree ORDER BY id",
+  "CREATE TABLE d (id UInt32, `odd ``name` String) ENGINE=MergeTree ORDER BY id",
+];
+const view = (query: string) => "CREATE MATERIALIZED VIEW v TO d AS " + query;
+it.live.each<readonly [string, string | undefined]>([
+  ["SELECT groupArray(id) AS id FROM s", "id as Array(UInt32)"],
+  ["SELECT arr AS id FROM s", "id as Array(UInt32)"],
+  ["SELECT (id, 1) AS id FROM s", "id as Tuple(UInt32, UInt8)"],
+  ["SELECT map(id, 1) AS id FROM s", "id as Map(UInt32, UInt8)"],
+  ["SELECT sumState(id) AS id FROM s", "id as AggregateFunction(sum, UInt32)"],
+  ["SELECT id, id AS `odd ``name` FROM s", undefined],
+  ["SELECT toString(id) AS id FROM s", undefined],
+  ["SELECT n AS id FROM s", undefined],
+  [
+    "WITH w AS (SELECT id FROM s) SELECT id + 0.5 AS id FROM w WHERE id > (SELECT max(id) FROM s)",
+    undefined,
+  ],
+])("a view must be able to write what %s returns", ([query, refused]) =>
+  Effect.gen(function* () {
+    const steps = yield* parseChanges([...written, view(query)]);
+    const replay = yield* openReplay();
+    const result = yield* Effect.result(replay.checked(steps));
+    expect(
+      result._tag === "Failure" ? String(result.failure) : undefined,
+    ).toEqual(
+      refused &&
+        expect.stringContaining(
+          `View v returns ${refused}, which ClickHouse cannot convert to UInt32 in d.`,
+        ),
+    );
+  }).pipe(Effect.scoped, Effect.provide(platform)),
+);
+
+it.live("a view that cannot write does not block its own removal", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const root = join(yield* fs.makeTempDirectoryScoped(), "migrations");
+    const history = yield* parseChanges([
+      ...written,
+      view("SELECT arr AS id FROM s"),
+    ]);
+    const fixed = [...history, ...(yield* parseChanges(["DROP VIEW v"]))];
+    const replay = yield* openReplay(root);
+    // Generation reads the history first, and caches it.
+    yield* replay.at(history);
+    // Only the pending views count when a migration is applied.
+    yield* replay.checked(history, history.slice(0, 2));
+    expect(yield* Effect.flip(replay.checked(history))).toMatchObject({
+      reason: expect.stringContaining("View v returns id"),
+    });
+    yield* replay.checked(fixed);
+  }).pipe(Effect.scoped, Effect.provide(platform)),
+);
+
+it.live.each<readonly [string, readonly string[], string]>([
+  [
+    "a later view in a chain",
+    [
+      "CREATE MATERIALIZED VIEW first TO d AS SELECT id FROM s",
+      "CREATE TABLE e (id UInt32) ENGINE=MergeTree ORDER BY id",
+      "CREATE MATERIALIZED VIEW second TO e AS SELECT groupArray(id) AS id FROM d",
+    ],
+    "View second returns id as Array(UInt32)",
+  ],
+  [
+    "a view that writes into its own source",
+    ["CREATE MATERIALIZED VIEW loop TO s AS SELECT id FROM s"],
+    "View loop writes to s, which cannot take new rows.",
+  ],
+])("names %s", ([, statements, reason]) =>
+  Effect.gen(function* () {
+    const steps = yield* parseChanges([...written, ...statements]);
+    const replay = yield* openReplay();
+    expect(yield* Effect.flip(replay.checked(steps))).toMatchObject({
+      reason: expect.stringContaining(reason),
+    });
+  }).pipe(Effect.scoped, Effect.provide(platform)),
 );

@@ -6,7 +6,7 @@ import { parseSql } from "@clickbox/core/parser";
 import { join } from "node:path";
 import { generate } from "../src/generate.ts";
 import { validateBounds } from "../src/backfill.ts";
-import { reconstruct, definitions } from "../src/schema.ts";
+import { reconstruct, reconstructChecked, definitions } from "../src/schema.ts";
 import { load } from "../src/source.ts";
 
 const fixture = Effect.gen(function* () {
@@ -315,7 +315,7 @@ it.live("a warm DDL snapshot cannot hide an invalid seed", () =>
       sql: "INSERT INTO events (missing) VALUES (1)",
     };
     const failure = yield* Effect.flip(
-      reconstruct([...history, seed], root, root, true),
+      reconstructChecked([...history, seed], root, true),
     );
     expect(failure).toMatchObject({ path: "seed.sql" });
   }).pipe(Effect.provide(platform)),
