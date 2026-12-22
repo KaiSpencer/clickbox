@@ -390,6 +390,9 @@ it.live("notices removed, moved and conflicting migrations", () =>
       "schema/events.sql": events,
       "queries/read.sql": "SELECT size FROM events",
     });
+    // The check of the saved definitions leaves nothing behind.
+    yield* report(0);
+    expect(yield* fs.exists(join(project, ".clickbox"))).toBe(false);
     // Identical saved definitions do not make up for the history.
     yield* fs.remove(join(project, "migrations"), { recursive: true });
     const removed = yield* report(1);
@@ -710,6 +713,23 @@ it.live("knows that main waited for a job after the branch started", () =>
     const result = yield* report(1, "--fail-on", "backfill");
     expect(result.problems).toEqual([]);
     expect(kinds(result.reviews)).toEqual([["backfill", "daily"]]);
+
+    // Taking over the job that main ran does not change it.
+    const file = "backfills/history/backfill.json";
+    const wider = {
+      [file]: job("history", "events", "20260101000000_initial")[file]!.replace(
+        '"to":10',
+        '"to":20',
+      ),
+    };
+    yield* git("checkout", "-q", "main");
+    yield* commit(wider);
+    yield* git("checkout", "-q", "feature");
+    yield* commit({
+      ...wider,
+      "migrations/20260103000000_view/requires.json": '{"backfill":"history"}',
+    });
+    expect((yield* report(0)).problems).toEqual([]);
   }).pipe(Effect.provide(NodeServices.layer)),
 );
 
@@ -842,8 +862,18 @@ it.live("reviews SQL that Clickbox can analyse and not deploy", () =>
     expect((yield* legacy.report(1)).problems).toMatchObject([
       { kind: "migration", message: expect.stringContaining("001_name.sql") },
     ]);
-    // An ID would start another journal.
+    // An ID would start another journal, also when it comes with a repair.
     yield* legacy.commit({ "migrations/.clickbox.json": projectId });
+    expect(kinds((yield* legacy.report(1)).problems)).toEqual([
+      ["history", ".clickbox.json"],
+    ]);
+    yield* legacy.git("checkout", "-q", "main");
+    yield* legacy.commit({ [second]: "ALTER TABLE (" });
+    yield* legacy.git("checkout", "-q", "-b", "fix");
+    yield* legacy.commit({
+      "migrations/.clickbox.json": projectId,
+      [second]: "ALTER TABLE events ADD COLUMN x UInt32;",
+    });
     expect(kinds((yield* legacy.report(1)).problems)).toEqual([
       ["history", ".clickbox.json"],
     ]);

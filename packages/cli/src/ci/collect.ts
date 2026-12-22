@@ -20,8 +20,8 @@ import {
 } from "@clickbox/migrations/validate";
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
-import { existsSync, globSync, mkdirSync, readFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { cpSync, existsSync, globSync, mkdirSync, readFileSync } from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { executeCommand } from "../command.ts";
 import { discover, display, InputError, project } from "../discovery.ts";
@@ -152,8 +152,10 @@ function fieldChanges(before: Contract, after: Contract) {
 // The tables of a job, or why it cannot run once every migration is applied.
 const usableJob = Effect.fn("CI.job")(function* (
   name: string,
-  // The migrations directories of the base commit and of the branch.
-  [old, own]: readonly [string, string],
+  own: string,
+  // The migrations directories of the base branch, when this branch started
+  // and now.
+  bases: readonly string[],
   steps: MigrationSteps,
   finished: ReadonlySet<string>,
   tables: Snapshot | undefined,
@@ -165,11 +167,13 @@ const usableJob = Effect.fn("CI.job")(function* (
       readJob(directory, name).pipe(
         Effect.map(({ spec, sql, verify }) => ({ spec, sql, verify })),
       );
-    const before = yield* Effect.result(read(old));
-    if (
-      before._tag === "Success" &&
-      !isDeepStrictEqual(before.success, yield* read(own))
-    )
+    const ran = [];
+    for (const directory of bases) {
+      const job = yield* Effect.result(read(directory));
+      if (job._tag === "Success") ran.push(job.success);
+    }
+    const mine = yield* read(own);
+    if (ran.length && !ran.some((job) => isDeepStrictEqual(job, mine)))
       return yield* Effect.fail(
         new Error(
           "The job changed after it finished. Create another job for other rows.",
@@ -362,13 +366,25 @@ export const collect = Effect.fn("CI.collect")(function* (
 
   if (managed) {
     const { CLICKBOX_URL: _, ...env } = process.env;
-    // Replays the history and compares it with the saved schema.
+    const parent = dirname(target.migrations);
+    const copy = join(scratch, "check");
+    // Replays the history and compares it with the saved schema. The check
+    // keeps a cache beside the migrations, so it works on a copy.
     const check = yield* attempt(
       "Migrations",
-      executeCommand({
-        argv: ["migrate", "check", target.migrations, "--json"],
-        cwd: target.root,
-        env,
+      Effect.suspend(() => {
+        const name = basename(target.migrations);
+        for (const part of [name, "schema", "external", "backfills"])
+          if (existsSync(join(parent, part)))
+            cpSync(join(parent, part), join(copy, part), {
+              recursive: true,
+              dereference: true,
+            });
+        return executeCommand({
+          argv: ["migrate", "check", join(copy, name), "--json"],
+          cwd: target.root,
+          env,
+        });
       }),
     );
     if (check?.exitCode)
@@ -376,7 +392,9 @@ export const collect = Effect.fn("CI.collect")(function* (
         kind: "migration",
         subject: display(target.root, target.migrations),
         message: "does not pass clickbox migrate check.",
-        details: [String(JSON.parse(check.stdout).error)],
+        details: [
+          String(JSON.parse(check.stdout).error).replaceAll(copy, parent),
+        ],
       });
   }
 
@@ -522,6 +540,7 @@ export const collect = Effect.fn("CI.collect")(function* (
       (found ?? []).flatMap((s) => (s.requires ? [s.requires] : [])),
     ),
   );
+  const bases = before ? [before.migrations] : [];
   if (before && applied) {
     const own = yield* attempt(
       "Migration history",
@@ -535,10 +554,14 @@ export const collect = Effect.fn("CI.collect")(function* (
             Effect.suspend(() => {
               const directory = join(scratch, "tip");
               mkdirSync(directory);
-              return readHistory(
-                checkoutSql(target.root, target.migrations, tip, directory)
-                  .migrations,
+              const { migrations } = checkoutSql(
+                target.root,
+                target.migrations,
+                tip,
+                directory,
               );
+              bases.push(migrations);
+              return readHistory(migrations);
             }),
           );
     for (const found of now?.values() ?? [])
@@ -606,14 +629,8 @@ export const collect = Effect.fn("CI.collect")(function* (
     const needsId = (s: MigrationSteps[number]) =>
       s.path.includes("/migration.sql") || s.path.includes("#");
     const old = [...history!.values()].flatMap((found) => found ?? []);
-    // Files show the format of a migration that cannot be read.
-    const legacy =
-      !ids[0] &&
-      old.length > 0 &&
-      !old.some(needsId) &&
-      ![...applied.keys()].some((name) =>
-        existsSync(join(before!.migrations, name, "migration.sql")),
-      );
+    // Whatever else is there, the readable ones were deployed.
+    const legacy = !ids[0] && old.length > 0 && !old.some(needsId);
     // Something else deploys a project that Clickbox could not deploy before,
     // so more of the same is no mistake there.
     const analysed =
@@ -680,7 +697,14 @@ export const collect = Effect.fn("CI.collect")(function* (
     );
     const usable = (name: string) =>
       Effect.result(
-        usableJob(name, directories, steps, finished, after?.tables),
+        usableJob(
+          name,
+          target.migrations,
+          bases,
+          steps,
+          finished,
+          after?.tables,
+        ),
       );
     const jobs: Job[] = [];
     for (const file of globSync("*/backfill.json", {
