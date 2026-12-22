@@ -1,11 +1,13 @@
 import { AnalysisEngine, Database, type DatabaseError } from "@clickbox/core";
 import { adaptLocal } from "@clickbox/migrations/adapt";
 import { fault } from "@clickbox/migrations/changes";
+import { inPlaceChanges } from "@clickbox/migrations/desired";
 import { viewParts, withSecurity } from "@clickbox/migrations/definition";
 import { desiredSteps, localAnalysis } from "@clickbox/migrations/local";
 import { externalSteps } from "@clickbox/migrations/source";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import { runInside, type Server } from "./container.ts";
@@ -163,11 +165,23 @@ const readState = Effect.gen(function* () {
     .pipe(Effect.flatMap(decode(Row)));
   return last;
 });
-const same = (
+type Statements = readonly (typeof Statement.Type)[];
+/** Whether one server would run the same statements. */
+export const same = (
   a: readonly (typeof Statement.Type)[],
   b: readonly (typeof Statement.Type)[],
 ) =>
   JSON.stringify(a.map((s) => s.sql)) === JSON.stringify(b.map((s) => s.sql));
+
+/** A write failed, so the database matches no definitions. Never repeat it. */
+export class Unfinished extends Schema.TaggedError<Unfinished>()("Unfinished", {
+  path: Schema.String,
+  reason: Schema.String,
+}) {
+  get message() {
+    return this.path + ": " + this.reason + " The database is incomplete.";
+  }
+}
 
 /** Only the server gives a reason. Without one, nobody knows what it did. */
 const describe = (error: DatabaseError) =>
@@ -176,11 +190,14 @@ const describe = (error: DatabaseError) =>
     : (error.reason ?? "unknown error")) +
   (error.reason === undefined
     ? ". ClickHouse may have run this statement."
-    : "") +
-  " The database is incomplete. Run clickbox dev --reset to delete all local rows and create it again.";
+    : "");
 
 const run = (path: string, effect: Effect.Effect<void, DatabaseError>) =>
-  effect.pipe(Effect.mapError((error) => fault(path, describe(error))));
+  effect.pipe(
+    Effect.mapError(
+      (error) => new Unfinished({ path, reason: describe(error) }),
+    ),
+  );
 
 const exists = Effect.gen(function* () {
   const found = yield* (yield* Database).rows(
@@ -209,67 +226,262 @@ export const complete = Effect.gen(function* () {
   return after?.phase === "applied" && after.position === before.position;
 });
 
+/**
+ * One write among several. The server can stop at any moment and another one
+ * can take its port, so look again before each.
+ */
+const identified = (server: Server, path: string) =>
+  verify(server, false).pipe(
+    Effect.mapError(
+      () =>
+        new Unfinished({
+          path,
+          reason:
+            "This was not run, because the server did not identify itself.",
+        }),
+    ),
+  );
+const write = (
+  server: Server,
+  path: string,
+  effect: Effect.Effect<void, DatabaseError>,
+) => Effect.andThen(identified(server, path), run(path, effect));
+
+const entry = (
+  db: Database["Service"],
+  statements: Statements,
+  position: number,
+  phase: "creating" | "applied",
+) =>
+  // As data, because all definitions together can exceed the size limit of a
+  // query.
+  db.append(meta + ".applied", {
+    position: String(position),
+    phase,
+    statements: JSON.stringify(statements),
+  });
+
+const stopped = Effect.sync(() =>
+  console.error(
+    "clickbox: Stopped before the database was complete. Run clickbox dev --reset to delete all local rows and create it again.",
+  ),
+);
+
+/** From its first history entry until its last, a change is incomplete. */
+type Progress = { begun: boolean };
+const begin = (
+  progress: Progress,
+  creating: Effect.Effect<void, DatabaseError>,
+) =>
+  Effect.suspend(() => {
+    progress.begun = true;
+    return run("history", creating);
+  });
+
 const recreate = Effect.fn("Dev.recreate")(
   function* (
+    progress: Progress,
     server: Server,
-    { statements }: Desired,
+    wanted: Desired,
     position: number,
     reset: boolean,
+    current: () => boolean,
+    /** What the database holds, if it is complete. */
+    whole?: Statements,
   ) {
+    const { statements } = wanted;
     const db = yield* Database;
-    const record = (offset: number, phase: string) =>
-      run(
-        "history",
-        // As data, because all definitions together can exceed the size limit
-        // of a query.
-        db.append(meta + ".applied", {
-          position: String(position + offset),
-          phase,
-          statements: JSON.stringify(statements),
-        }),
-      );
-    yield* record(1, "creating");
-    if (reset)
+    yield* verify(server, false);
+    if (!current()) return false;
+    const creating = entry(db, statements, position + 1, "creating");
+    if (reset) {
+      yield* run("history", db.command(history));
+      yield* identified(server, "history");
+      yield* begin(progress, creating);
+      // The last moment to notice that the user has changed their mind.
+      yield* identified(server, "database");
+      if (!current()) {
+        // An incomplete database stays one.
+        if (whole)
+          yield* write(
+            server,
+            "history",
+            entry(db, whole, position + 2, "applied"),
+          );
+        return false;
+      }
       yield* run(
         "database",
         db.command(`DROP DATABASE IF EXISTS ${database} SYNC`),
       );
-    yield* run("database", db.command(`CREATE DATABASE ${database}`));
+    } else yield* begin(progress, creating);
+    yield* write(server, "database", db.command(`CREATE DATABASE ${database}`));
     yield* Effect.gen(function* () {
       const target = yield* Database;
       for (const { path, sql } of statements)
-        yield* run(path, target.command(sql));
+        yield* write(server, path, target.command(sql));
     }).pipe(connected(server, database));
-    yield* record(2, "applied");
+    yield* write(
+      server,
+      "history",
+      entry(db, statements, position + 2, "applied"),
+    );
+    return true;
   },
-  Effect.onInterrupt(() =>
-    Effect.sync(() =>
-      console.error(
-        "clickbox: Stopped before the database was complete. Run clickbox dev --reset to create it again.",
-      ),
-    ),
-  ),
+  (effect, progress) =>
+    Effect.onInterrupt(effect, () => (progress.begun ? stopped : Effect.void)),
 );
 
+/**
+ * Half of a change costs the user all local rows, so let it finish when the
+ * session ends. A server that no longer answers must not hold up the exit.
+ */
+const finishing = <A, E, R>(
+  change: Effect.Effect<A, E, R>,
+  progress: Progress,
+) =>
+  Effect.uninterruptibleMask((restore) =>
+    Effect.gen(function* () {
+      const fiber = yield* Effect.forkDetach(change);
+      return yield* restore(Fiber.join(fiber)).pipe(
+        Effect.onInterrupt(() =>
+          Effect.gen(function* () {
+            for (let i = 0; i < 30 && !fiber.pollUnsafe(); i++)
+              yield* Effect.sleep("100 millis");
+            yield* Fiber.interrupt(fiber);
+            const exit = yield* Fiber.await(fiber);
+            if (exit._tag === "Failure" && progress.begun) yield* stopped;
+          }),
+        ),
+      );
+    }),
+  );
+
+/** Run statements that keep every row. */
+const alter = Effect.fn("Dev.alter")(function* (
+  progress: Progress,
+  server: Server,
+  wanted: Desired,
+  position: number,
+  statements: readonly string[],
+  current: () => boolean,
+  /** What the database holds. */
+  whole: Statements,
+) {
+  const db = yield* Database;
+  const applied = entry(db, wanted.statements, position + 2, "applied");
+  yield* verify(server, false);
+  if (!current()) return false;
+  if (!statements.length) {
+    yield* run("history", applied);
+    return true;
+  }
+  yield* begin(
+    progress,
+    entry(db, wanted.statements, position + 1, "creating"),
+  );
+  const done = yield* Effect.gen(function* () {
+    const target = yield* Database;
+    for (const [i, sql] of statements.entries()) {
+      const path = sql.trim().split("\n")[0]!;
+      yield* identified(server, path);
+      // To undo an edit that was applied can cost all rows, so look once more.
+      if (i === 0 && !current()) return false;
+      yield* run(path, target.command(sql));
+    }
+    return true;
+  }).pipe(connected(server, database));
+  yield* write(
+    server,
+    "history",
+    done ? applied : entry(db, whole, position + 2, "applied"),
+  );
+  return done;
+}, finishing);
+
+/** `reset` deletes all rows. `resetRisky` does so only for a risky change. */
+export type Mode = "keep" | "reset" | "resetRisky";
+export type Outcome =
+  | { readonly is: "unchanged" }
+  /** The files changed in the meantime, so the database is as it was. */
+  | { readonly is: "superseded" }
+  | { readonly is: "damaged" }
+  | { readonly is: "created" | "reset"; readonly reasons: readonly string[] }
+  | { readonly is: "risky"; readonly reasons: readonly string[] }
+  | {
+      readonly is: "altered";
+      readonly statements: readonly string[];
+      readonly notes: readonly string[];
+    };
+
+/** Make the database match these definitions, if it can keep its rows. */
 export const apply = Effect.fn("Dev.apply")(function* (
   server: Server,
   wanted: Desired,
-  reset: boolean,
+  mode: Mode,
+  /** Whether the files still say this. Reading and planning take time. */
+  current: () => boolean,
 ) {
-  if (reset) yield* run("history", (yield* Database).command(history));
-  else if (!(yield* hasHistory)) return "damaged" as const;
-  const state = yield* readState;
+  const reset = mode === "reset";
+  const progress: Progress = { begun: false };
+  const outcome = (value: Outcome) => value;
+  const known = yield* hasHistory;
+  if (!known && !reset) return outcome({ is: "damaged" });
+  const state = known ? yield* readState : undefined;
   const present = yield* exists;
+  const position = Number(state?.position ?? 0);
+  const whole =
+    state?.phase === "applied" && present ? state.statements : undefined;
   if (!reset) {
-    if (state?.phase === "applied" && present)
-      return same(state.statements, wanted.statements)
-        ? ("unchanged" as const)
-        : ("outdated" as const);
+    if (whole) {
+      if (same(whole, wanted.statements))
+        return outcome({ is: current() ? "unchanged" : "superseded" });
+      const plan = yield* inPlaceChanges(whole, wanted.statements);
+      if (!current()) return outcome({ is: "superseded" });
+      if (!plan.safe && mode === "keep")
+        return outcome({ is: "risky", reasons: plan.reasons });
+      const done = plan.safe
+        ? yield* alter(
+            progress,
+            server,
+            wanted,
+            position,
+            plan.statements,
+            current,
+            whole,
+          )
+        : yield* recreate(
+            progress,
+            server,
+            wanted,
+            position,
+            true,
+            current,
+            whole,
+          );
+      if (!done) return outcome({ is: "superseded" });
+      return outcome(
+        plan.safe
+          ? { is: "altered", ...plan }
+          : { is: "reset", reasons: plan.reasons },
+      );
+    }
     // The outcome of an unfinished creation is unknown, so do not repeat it.
     // Even an empty database can get rows at any moment, because an application
     // may know the address from an earlier run. Only a reset deletes it.
-    if (state || present) return "damaged" as const;
+    if (state || present) return outcome({ is: "damaged" });
   }
-  yield* recreate(server, wanted, Number(state?.position ?? 0), reset);
-  return reset && present ? ("reset" as const) : ("created" as const);
+  if (
+    !(yield* recreate(
+      progress,
+      server,
+      wanted,
+      position,
+      reset,
+      current,
+      whole,
+    ))
+  )
+    return outcome({ is: "superseded" });
+  return outcome({ is: reset && present ? "reset" : "created", reasons: [] });
 });

@@ -9,6 +9,7 @@
     "./reconcile": "./src/reconcile.ts",
     "./generate": "./src/generate.ts",
     "./deploy": "./src/deploy.ts",
+    "./desired": "./src/desired.ts",
     "./adopt": "./src/adopt.ts",
     "./replicas": "./src/replicas.ts",
     "./source": "./src/source.ts",
