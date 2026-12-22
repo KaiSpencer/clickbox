@@ -170,6 +170,7 @@ it.live("reports filters that no index can help", () =>
       ["SELECT id FROM projected WHERE x <= {x:UInt64}", []],
       // These keys help for one value.
       ["SELECT id FROM matched WHERE position(name, {t:String}) > 0", []],
+      ["SELECT id FROM named WHERE name = {x:String}", []],
       ["SELECT id FROM tagged WHERE has(tags, {t:String})", []],
       [
         "SELECT id FROM names n WHERE arrayExists(n -> n.name = 'x', [CAST(tuple('x') AS Tuple(name String))])",

@@ -28,7 +28,7 @@ const keyRows = Schema.Array(
   }),
 );
 const comparison =
-  /[=<>]|\b(?:has\w*|position\w*|startsWith)\s*\(|\b(?:I?LIKE|IN)\b/i;
+  /[=<>]|\b(?:has\w*|position\w*|startsWith|(?:not)?equals|(?:less|greater)(?:OrEquals)?|(?:not)?I?LIKE|(?:global)?(?:not)?(?:null)?IN)\b/i;
 export const tableKeys = Effect.gen(function* () {
   const db = yield* AnalysisEngine;
   const rows = yield* db

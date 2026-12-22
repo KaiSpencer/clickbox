@@ -1,6 +1,7 @@
 import { expect, it } from "@effect/vitest";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { Effect, FileSystem } from "effect";
+import { createRequire } from "node:module";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { remoteSchema } from "./remote-schema.ts";
@@ -254,6 +255,52 @@ it.live("notes queries opened together in two projects", () =>
     yield* until(messages, (m) => m.every((found) => found.length === 1));
     expect(messages()[0]![0]).toContain("(key_a)");
     expect(messages()[1]![0]).toContain("(key_b)");
+    yield* lsp.stop;
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.live("a slow and failing schema read delays nothing else", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const { root } = yield* project;
+    const log = join(root, "reads.txt"),
+      preload = join(root, "slow.cjs");
+    // Blocks as embedded ClickHouse does, and then fails.
+    yield* fs.writeFileString(
+      preload,
+      `const { appendFileSync } = require("node:fs");
+const { Session } = require(${JSON.stringify(createRequire(join(process.cwd(), "packages/core/package.json")).resolve("chdb"))});
+for (const name of Object.getOwnPropertyNames(Session.prototype).filter((n) => n.startsWith("query"))) {
+  const original = Session.prototype[name];
+  Session.prototype[name] = function (sql, ...rest) {
+    if (!String(sql).includes("system.projections")) return original.call(this, sql, ...rest);
+    appendFileSync(${JSON.stringify(log)}, Date.now() + "\\n");
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1500);
+    throw Error("no details");
+  };
+}`,
+    );
+    const lsp = yield* editor(
+      root,
+      {},
+      { NODE_OPTIONS: `--require ${JSON.stringify(preload)}` },
+    );
+    const warned = "SELECT name FROM logs WHERE workspace_id = {id:UInt32}";
+    yield* lsp.edit(warned);
+    yield* until(lsp.reports, (r) => r.length === 1);
+    const arrived = Date.now();
+    expect(lsp.reports()[0]).toHaveLength(1);
+    const reads = fs
+      .readFileString(log)
+      .pipe(Effect.map((text) => text.trim().split("\n").map(Number)));
+    yield* Effect.sleep("300 millis");
+    const [started] = yield* reads;
+    expect(arrived - started!).toBeLessThan(1000);
+    // The next edit does not try again.
+    yield* lsp.edit(warned + " ");
+    yield* until(lsp.reports, (r) => r.length === 1);
+    yield* Effect.sleep("300 millis");
+    expect(yield* reads).toHaveLength(1);
     yield* lsp.stop;
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );

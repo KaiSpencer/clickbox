@@ -105,6 +105,8 @@ export function start() {
   // Read together, because switching projects replays the whole schema.
   type Details = { schema: string; keys: Keys; probe: readonly ProbeTable[] };
   const details = new WeakMap<Snapshot, Details>();
+  // Schemas whose details failed to load. Another try would block as long.
+  const unreadable = new Set<string>();
   // The probe holds one schema. Another project's must wait for its answers.
   const probing = Semaphore.makeUnsafe(1);
   const pending = new Set<Promise<unknown>>();
@@ -196,17 +198,19 @@ export function start() {
       document.version === version &&
       epoch === generation;
     function publish(diagnostics: Diagnostic[] = []) {
-      if (!current()) return;
+      if (!current()) return Promise.resolve();
       published = true;
       pendingReport.resolve(report);
-      void connection.sendDiagnostics({
-        uri,
-        version,
-        diagnostics: [
-          ...report.issues.map((i) => i.diagnostic),
-          ...diagnostics,
-        ],
-      });
+      return connection
+        .sendDiagnostics({
+          uri,
+          version,
+          diagnostics: [
+            ...report.issues.map((i) => i.diagnostic),
+            ...diagnostics,
+          ],
+        })
+        .catch(() => {});
     }
     timers.set(
       uri,
@@ -241,10 +245,10 @@ export function start() {
               const result = yield* check.pipe(Effect.provideContext(context));
               if (result.kind !== "query" || !current()) return;
               report.info = resultInfo(document, tokens, result.row);
-              publish();
-              const projects = yield* Projects;
-              if (!performance || !projects.schemaIdentity(project.config))
-                return;
+              // The reads below block this process, so finish writing first.
+              yield* Effect.promise(() => publish());
+              const schema = (yield* Projects).schemaIdentity(project.config);
+              if (!performance || !schema || unreadable.has(schema)) return;
               // Nothing waits for this but notes, and the engine is ready now.
               query = yield* Effect.gen(function* () {
                 const found = yield* performanceQuery(sql);
@@ -254,7 +258,12 @@ export function start() {
                     yield* readSnapshot(project, current),
                   );
                 return found;
-              }).pipe(Effect.orElseSucceed(() => undefined));
+              }).pipe(
+                Effect.orElseSucceed(() => {
+                  unreadable.add(schema);
+                  return undefined;
+                }),
+              );
             }),
           );
         }).pipe(
@@ -264,7 +273,7 @@ export function start() {
           }),
         );
         void run(task, []).then(async (diagnostics) => {
-          if (!published) publish(diagnostics);
+          if (!published) void publish(diagnostics);
           if (!query || !current()) return;
           const notes = await run(
             notesFor(document, query, current).pipe(
@@ -274,7 +283,7 @@ export function start() {
           );
           if (!notes.length || !current()) return;
           report.issues.push(...notes);
-          publish();
+          void publish();
         });
       }, 180),
     );
