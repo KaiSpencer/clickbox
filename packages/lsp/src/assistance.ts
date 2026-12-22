@@ -27,6 +27,7 @@ import {
 } from "vscode-languageserver/node.js";
 import { parameterEnd, byteRange } from "./syntax.ts";
 import { inspect, type Snapshot } from "./sql.ts";
+import type { PerformanceNote } from "@clickbox/analyzer/performance";
 
 function span(doc: TextDocument, t: EditorToken) {
   return byteRange(doc, t.begin, t.end);
@@ -168,6 +169,29 @@ export const parameterCompletion = Effect.fn("SQL.parameterCompletion")(
     };
   },
 );
+
+export function performanceWarnings(
+  doc: TextDocument,
+  notes: readonly PerformanceNote[],
+): Warning[] {
+  const start = { line: 0, character: 0 };
+  const newline = doc.getText().includes("\r\n") ? "\r\n" : "\n";
+  return notes.map(({ code, message, span }) => ({
+    diagnostic: {
+      source: "clickbox",
+      code,
+      severity: DiagnosticSeverity.Information,
+      range: byteRange(doc, span.begin, span.end),
+      message,
+    },
+    fix: action(
+      doc,
+      "Ignore sorting key notes in this file",
+      { start, end: start },
+      "-- clickbox-ignore " + code + newline,
+    ),
+  }));
+}
 
 export interface Warning {
   diagnostic: Diagnostic;

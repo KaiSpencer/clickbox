@@ -8,6 +8,9 @@
     "./review": "./src/review.ts",
     "./query": "./src/query.ts",
     "./catalog": "./src/catalog.ts",
+    "./performance": "./src/performance.ts",
+    "./prober": "./src/prober.ts",
+    "./scope": "./src/scope.ts",
     "./project": "./src/project.ts",
     "./diagnostics": "./src/diagnostics.ts"
   },
