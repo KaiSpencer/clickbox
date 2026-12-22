@@ -8,7 +8,7 @@ import {
   discover,
   display,
   InputError,
-  NoFilesError,
+  NoQueries,
   project,
 } from "../discovery.ts";
 import { connectionMessage } from "../report.ts";
@@ -78,7 +78,7 @@ const run = Effect.fn("Insights.run")(function* (args: string[]) {
 });
 
 function failure(error: unknown) {
-  if (error instanceof NoFilesError)
+  if (error instanceof NoQueries)
     return {
       code: "CB3001",
       message:
