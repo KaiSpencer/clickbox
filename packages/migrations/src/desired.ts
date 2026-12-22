@@ -222,7 +222,7 @@ function feeds(steps: MigrationSteps, i: number, reviewed: Reviewed) {
   if (!reached.size) return false;
   const reads = reviewed.get(step.path);
   // After a rename, one name can mean two tables.
-  if (!reads || steps.some((s) => /^(rename|exchange)/.test(s.kind)))
+  if (!reads || steps.some((s) => /^(renameTable|exchange)/.test(s.kind)))
     return true;
   const fed = ({ refresh, source, sources }: typeof reads) =>
     (refresh ? sources : [source]).some((table) => reached.has(table));
@@ -271,10 +271,17 @@ export const migrationChanges = Effect.fn("Schema.migrationChanges")(
       const keys = (list: typeof old) => list.map((step) => step.key);
       if (JSON.stringify(keys(old)) === JSON.stringify(keys(next)))
         return yield* inPlaceChanges(before, after);
-      const only = (list: typeof old, other: typeof old, what: string) =>
-        list
-          .filter((step) => !keys(other).includes(step.key))
+      const only = (list: typeof old, other: typeof old, what: string) => {
+        const left = keys(other);
+        return list
+          .filter((step) => {
+            // The same statement can be there twice.
+            const at = left.indexOf(step.key);
+            if (at >= 0) left.splice(at, 1);
+            return at < 0;
+          })
           .map((step) => `${file(step.path)}: ${what}: ${firstLine(step.sql)}`);
+      };
       const causes = [
         ...only(old, next, "this ran here and has changed or is gone"),
         ...only(next, old, "this did not run here in its place"),
@@ -287,14 +294,24 @@ export const migrationChanges = Effect.fn("Schema.migrationChanges")(
       };
     }
     // A table counts as empty in the migration that creates it. Here every table
-    // from before can have rows by now, and so can a new one after an INSERT.
-    let part = 0;
+    // from before can have rows by now, and so can a new one that an INSERT or a
+    // view writes to. What follows for such a table counts as a later migration.
+    const filled = new Set<string>();
     const placed = steps.map((step, i) => {
-      if (i >= done.length && step.kind === "insert") part++;
-      const place = i < done.length ? "before" : "new" + part;
+      if (i < done.length) return { ...step, path: "before/" + i };
+      const table = step.kind === "view" ? step.destination : step.target;
+      const place = filled.has(table) ? "later" + i : "new";
+      if (step.kind === "insert" || step.kind === "view") filled.add(table);
       return { ...step, path: place + "/" + i };
     });
-    const reviewed = yield* validateReplay(placed);
+    const reviewed = yield* validateReplay(placed).pipe(
+      Effect.mapError((error) => {
+        if (!(error instanceof InvalidMigration)) return error;
+        const at = placed.findIndex((step) => step.path === error.path);
+        const { path } = steps[at] ?? error;
+        return new InvalidMigration({ path, reason: error.reason });
+      }),
+    );
     const fresh = steps
       .map((step, i) => ({ ...step, at: placed[i]!.path }))
       .slice(done.length);
@@ -318,6 +335,21 @@ export const migrationChanges = Effect.fn("Schema.migrationChanges")(
         reasons: again.map(
           ({ path, sql }) =>
             `${file(path)}: an INSERT ran here before schema/ was used, so this can add the same rows again: ${firstLine(sql)}`,
+        ),
+      };
+    // Such a Memory table deletes its oldest rows when it gets new ones, also
+    // through a view.
+    const bounded = steps.some((s) => /max_(rows|bytes)_to_keep/i.test(s.sql));
+    const adding = fresh.filter(
+      (step) =>
+        step.kind === "insert" || (step.kind === "view" && step.refresh),
+    );
+    if (bounded && adding.length)
+      return {
+        safe: false as const,
+        reasons: adding.map(
+          ({ path, sql }) =>
+            `${file(path)}: a Memory table with a limit can delete rows to make room for these: ${firstLine(sql)}`,
         ),
       };
     // The migrations never made what this drops, but the user may have.

@@ -67,6 +67,7 @@ it.live(
             "DROP TABLE IF EXISTS mine",
             "ALTER TABLE events DROP COLUMN IF EXISTS mine",
             "DROP VIEW IF EXISTS mine",
+            "ALTER TABLE events DROP INDEX IF EXISTS mine",
             add,
           ],
         ),
@@ -83,6 +84,7 @@ it.live(
           expect.stringMatching(
             /^2026_m3\/migration.sql: not run, .*DROP VIEW/,
           ),
+          expect.stringMatching(/^2026_m4.*: not run, .*DROP INDEX/),
         ],
       });
     }).pipe(Effect.provide(NodeServices.layer)),
@@ -138,6 +140,46 @@ it.live(
         (yield* migrationChanges(migration.slice(0, 1), migration)).safe,
       ).toBe(false);
       const row = "INSERT INTO m VALUES (1)";
+      const refresh = (name: string, how: string, table: string) =>
+        `CREATE MATERIALIZED VIEW ${name} REFRESH EVERY 1 HOUR ${how}TO ${table} AS SELECT id FROM events`;
+      // The first refresh can fill the table before the next statement.
+      expect(
+        yield* changes(
+          [events],
+          [events, memory, refresh("r", "APPEND ", "m"), limit],
+        ),
+      ).toMatchObject({ safe: false });
+      // But each of these replaces a table that is still empty.
+      expect(
+        yield* changes(
+          [events],
+          [
+            events,
+            totals,
+            totals.replace("totals", "others"),
+            refresh("r", "", "totals"),
+            refresh("s", "", "others"),
+          ],
+        ),
+      ).toMatchObject({ safe: true });
+      expect(
+        yield* changes([events], [events, memory, refresh("r", "", "m")]),
+      ).toMatchObject({
+        safe: false,
+        reasons: [expect.stringMatching(/^2026_m2/)],
+      });
+      // New rows push the old ones out of such a table, also through a view.
+      const bounded = memory + " SETTINGS max_rows_to_keep = 1";
+      for (const [history, fresh] of [
+        [[bounded], row],
+        [[bounded, view.replace("totals", "m")], insert],
+      ] as const)
+        expect(
+          yield* changes([events, ...history], [events, ...history, fresh]),
+        ).toMatchObject({
+          safe: false,
+          reasons: [expect.stringContaining("to make room for these")],
+        });
       for (const [rows, safe] of [
         [[], true],
         [[row, row], false],
@@ -160,6 +202,13 @@ it.live(
         "RENAME TABLE other TO events",
         "RENAME TABLE tmp TO other",
       ];
+      const rename = "ALTER TABLE events RENAME COLUMN a TO c";
+      // One of two equal statements is gone.
+      expect(
+        yield* changes([events, insert, insert], [events, insert]),
+      ).toMatchObject({
+        reasons: [expect.stringContaining("has changed or is gone")],
+      });
       for (const [name, before, after, statements] of [
         ["squashed", [events, add], [both], 0],
         ["squashed beside an insert", [events, add, insert], [both, insert], 0],
@@ -168,6 +217,19 @@ it.live(
           "view that no later insert reaches",
           [events, other, insert.replace("events", "other")],
           [events, other, totals, view, insert.replace("events", "other")],
+          2,
+        ],
+        [
+          "the same after a column was renamed",
+          [events, rename, other, insert.replace("events", "other")],
+          [
+            events,
+            rename,
+            other,
+            totals,
+            view,
+            insert.replace("events", "other"),
+          ],
           2,
         ],
       ] as const) {
@@ -350,12 +412,17 @@ it.live(
       ).toContain("restart clickbox dev to use migrations/");
       // Without migrations either, there is no schema/ to switch to.
       yield* fs.rename(migrations, join(root, "moved"));
-      expect(take(migrations, "migrations").switched).toBe(undefined);
+      const without = take(migrations, "migrations");
+      expect(without.switched).toBe(undefined);
+      yield* fs.makeDirectory(join(root, "schema"));
+      expect(take(migrations, "migrations").switched).toContain("schema/ now");
+      yield* fs.remove(join(root, "schema"), { recursive: true });
+      yield* fs.rename(join(root, "moved"), migrations);
+      // They are back on the disk, but not in this copy.
       yield* desired(migrations, "migrations").pipe(
-        using(take(migrations, "migrations")),
+        using(without),
         Effect.flip,
       );
-      yield* fs.rename(join(root, "moved"), migrations);
       // Migrations in a directory of that name have nothing beside them.
       yield* fs.rename(migrations, join(root, "schema"));
       expect(sourceOf(join(root, "schema"))).toBe("migrations");

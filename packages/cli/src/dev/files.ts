@@ -4,6 +4,7 @@ import { readText } from "@clickbox/core/data-file";
 import { fault } from "@clickbox/migrations/changes";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import { systemError } from "effect/PlatformError";
 
 /** Where the definitions of a project are. */
 export type Source = "schema" | "migrations";
@@ -94,7 +95,8 @@ export function take(migrations: string, source: Source = "schema"): Files {
   const now = sourceOf(migrations);
   const history = basename(migrations) + "/";
   const switched =
-    now === source || (source === "migrations" && !present(migrations))
+    now === source ||
+    (source === "migrations" && !present(join(dirname(migrations), "schema")))
       ? undefined
       : source === "schema"
         ? "schema/ is gone, and this session uses it. Restore it, or restart clickbox dev to use " +
@@ -149,30 +151,42 @@ export const using =
           return yield* fault(path, "Clickbox cannot read this.");
       const disk = yield* FileSystem.FileSystem;
       const known = roots(files.migrations, files.source);
+      const inside = (path: string) =>
+        known.some((root) => (resolve(path) + sep).startsWith(root + sep));
+      // What is not in the copy does not exist, even if the disk has it by now.
+      const missing = (path: string) =>
+        Effect.fail(
+          systemError({
+            _tag: "NotFound",
+            module: "FileSystem",
+            method: "read",
+            pathOrDescriptor: path,
+          }),
+        );
       return yield* effect.pipe(
         Effect.provideService(FileSystem.FileSystem, {
           ...disk,
           exists: (path) =>
             known.includes(resolve(path))
               ? Effect.succeed(files.directories.has(resolve(path)))
-              : known.some((directory) =>
-                    resolve(path).startsWith(directory + sep),
-                  )
+              : inside(path)
                 ? Effect.succeed(files.contents.has(resolve(path)))
                 : disk.exists(path),
           readDirectory: (path, options) => {
             const names = (
               options?.recursive ? files.directories : files.listings
             ).get(resolve(path));
-            return names
-              ? Effect.succeed([...names])
+            if (names) return Effect.succeed([...names]);
+            return inside(path)
+              ? missing(path)
               : disk.readDirectory(path, options);
           },
           readFileString: (path, encoding) => {
             const text = files.contents.get(resolve(path));
-            return text === undefined
-              ? disk.readFileString(path, encoding)
-              : Effect.succeed(text);
+            if (text !== undefined) return Effect.succeed(text);
+            return inside(path)
+              ? missing(path)
+              : disk.readFileString(path, encoding);
           },
         }),
       );
