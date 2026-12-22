@@ -231,7 +231,7 @@ export const checkExchange = Effect.fn("Schema.checkExchange")(function* <
         if (readsStorage(yield* parseSql(view.sql)))
           return yield* fault(
             step.path,
-            `The query of view ${view.target} uses FINAL, SAMPLE, a virtual column or a mergeTree function, so both tables need the same engine and keys. Drop the view first and create it again after the swap.`,
+            `The query of view ${view.target} uses FINAL, SAMPLE, a virtual column or a mergeTree function, so both tables need the same engine, keys, indexes and projections. Drop the view first and create it again after the swap.`,
           );
   }
   yield* change;

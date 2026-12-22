@@ -445,7 +445,12 @@ serverTests("EXCHANGE TABLES", (it) => {
         "CREATE VIEW reader AS SELECT id FROM mergeTreeIndex(currentDatabase(), events)",
       );
       yield* index.addMigration("swap", swap);
-      yield* index.exec(["migrate", "plan"], /reader reads the index/);
+      yield* index.exec(["migrate", "plan"], /reader depends on the keys/);
+      yield* index.command("DROP VIEW reader");
+      yield* index.command(
+        "CREATE VIEW reader AS SELECT id FROM events WHERE id = 1 SETTINGS force_primary_key = 1",
+      );
+      yield* index.exec(["migrate", "plan"], /reader depends on the keys/);
     }),
   );
 

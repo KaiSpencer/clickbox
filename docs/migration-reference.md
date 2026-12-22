@@ -284,7 +284,7 @@ Before a statement renames or drops a table, or changes, renames or drops one of
 - materialized views that read from it or write into it, including through a join, subquery, `WITH` or `IN`
 - ordinary views, and `Buffer`, `Merge` and `Distributed` tables, that read it from any database your account can see, including through `merge()`, `cluster()` or `remote()`
 
-It does the same for both tables of `EXCHANGE TABLES`, unless they have the same engine, partition key, sampling key, constraints and columns, including defaults. Engines that merge rows, such as `ReplacingMergeTree`, also need the same sorting key. Then only a view that reads the index or projections, for example through `mergeTreeIndex()`, stops the swap. Other objects follow the names and see the same columns.
+It does the same for both tables of `EXCHANGE TABLES`, unless they have the same engine, partition key, sampling key, constraints and columns, including defaults. Engines that merge rows, such as `ReplacingMergeTree`, also need the same sorting key. Then only a view that needs the keys, indexes or projections, for example through `mergeTreeIndex()` or `force_primary_key`, stops the swap. Other objects follow the names and see the same columns.
 
 Adding a column can also break a view, or change what it returns. Clickbox stops if an unmanaged view reads the table and any of these is true:
 

@@ -202,6 +202,7 @@ export const columnShape = (table: unknown) =>
 export function storageShape(table: unknown, keys: boolean) {
   const storage = node(node(table).storage);
   const { engine, sample_by, partition_by, order_by, primary_key } = storage;
+  const { indices, projections } = node(node(table).columns_list);
   return JSON.stringify([
     engine,
     sample_by,
@@ -209,7 +210,19 @@ export function storageShape(table: unknown, keys: boolean) {
     ...(keys || text(node(engine).name) !== "MergeTree"
       ? [order_by, primary_key]
       : []),
+    ...(keys ? [indices, projections] : []),
   ]);
+}
+// Whether a query fails without a certain key, index or projection, as with
+// SETTINGS force_primary_key = 1. A migration cannot create such a view.
+export function forcesIndex(value: unknown): boolean {
+  if (!value || typeof value !== "object") return false;
+  const { type, changes } = node(value);
+  if (type === "SetQuery" && Array.isArray(changes))
+    return changes.some((change) =>
+      text(node(change).name).startsWith("force_"),
+    );
+  return Object.values(value).some(forcesIndex);
 }
 // Whether a query asks for more than the columns of its tables.
 export function readsStorage(value: unknown): boolean {

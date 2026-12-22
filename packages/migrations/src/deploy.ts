@@ -41,6 +41,7 @@ import {
   clashes,
   columnShape,
   declaredColumns,
+  forcesIndex,
   queryReads,
   storageShape,
   trigger,
@@ -635,11 +636,12 @@ export const liveDependencies = Effect.fn("Migration.dependencies")(function* (
           (f) =>
             /^mergeTree/i.test(f.name) &&
             functionReads(f, view.home, database, table),
-        )
+        ) ||
+        (forcesIndex(view.ast) && reads(view.ast, view.home, database, table))
       )
         return yield* fault(
           path,
-          `Live dependency from ${view.name} reads the index or projections of ${table}. Review and remove dependent objects first.`,
+          `Live dependency from ${view.name} depends on the keys, indexes or projections of ${table}. Review and remove dependent objects first.`,
         );
     for (const { table, path, columns } of added) {
       const reason = additionBreaks(

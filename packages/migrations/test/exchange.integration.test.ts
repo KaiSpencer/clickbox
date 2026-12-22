@@ -184,7 +184,7 @@ it.live.each([
       swap,
     ];
     expect(String(yield* Effect.flip(checked(history(query))))).toContain(
-      "both tables need the same engine and keys",
+      "both tables need the same engine, keys",
     );
     yield* checked(history("SELECT id, n FROM events"));
   }).pipe(Effect.provide(platform)),
