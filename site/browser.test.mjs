@@ -817,7 +817,7 @@ test(
 );
 
 test(
-  "the client example is there before its script and does not move",
+  "the client example looks the same before and after its script loads",
   { skip },
   async () => {
     const context = await newContext({
