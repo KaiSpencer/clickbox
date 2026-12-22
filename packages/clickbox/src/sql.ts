@@ -149,6 +149,9 @@ const typeTokens = new RegExp(
 
 // The names of an Enum parameter, and the declaration with even spacing. Names
 // with escapes other than these are refused rather than guessed.
+// Every text that ClickHouse reads as a number. Decimals allow '-' and '1.0.0'.
+const numeric =
+  /^[+-]?(?:[\d.]*(?:e[+-]?\d+)?|inf(?:inity)?|nan(?:\(.*\))?)$/is;
 const enumEntry =
   /\s*('(?:[^'\\]|\\['\\nrt]|'')*')\s*(?:=\s*(-?\d+)\s*)?(,|$)/y;
 const escapes: Record<string, string> = { n: "\n", r: "\r", t: "\t" };
@@ -173,11 +176,7 @@ function enumeration(source: string) {
   if (new Set(names).size !== names.length) return;
   // When an Enum column has no such name, ClickHouse reads '1' as the number. It
   // also reads names as numbers to compare them with a number column.
-  const digits = names.find(
-    (name) =>
-      (name.trim() && !Number.isNaN(Number(name))) ||
-      /^\s*[+-]?(?:inf(?:inity)?|nan)\s*$/i.test(name),
-  );
+  const digits = names.find((name) => name && numeric.test(name));
   if (digits !== undefined)
     throw new UnsupportedType(
       "Enum name '" +

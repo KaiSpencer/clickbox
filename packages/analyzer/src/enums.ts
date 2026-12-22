@@ -30,13 +30,30 @@ function enumParameter(node: unknown, scope: Scope): Parameter | undefined {
   return scope.get(String(node.name));
 }
 
-// 'a', NULL, ('a', 'b') or ['a', 'b'].
+// 'a', NULL, ('a', 'b'), ['a', 'b'] or a parameter that holds text.
 function areNames(value: unknown): boolean {
   if (!isNode(value)) return false;
+  if (value.type === "QueryParameter") return isText(value.param_type);
   if (value.type === "Literal") return areNames(value.value);
   return Array.isArray(value.value)
     ? value.value.every(areNames)
     : value.field_type === "String" || value.field_type === "Null";
+}
+
+const isLambda = (node: Node) =>
+  node.type === "Function" && node.name === "lambda";
+
+// WITH (a, b) -> a < b AS equals also changes what = does.
+function ownFunctions(tree: unknown, names = new Set<string>()) {
+  if (!tree || typeof tree !== "object") return names;
+  if (
+    isNode(tree) &&
+    typeof tree.alias === "string" &&
+    (isLambda(tree) || tree.type === "Identifier")
+  )
+    names.add(tree.alias.toLowerCase());
+  for (const child of Object.values(tree)) ownFunctions(child, names);
+  return names;
 }
 
 function selectScope(select: Node, parent: Scope): Scope {
@@ -50,10 +67,12 @@ function selectScope(select: Node, parent: Scope): Scope {
         return;
       if (typeof value.alias === "string") {
         aliased.push([value.alias, value]);
-        // An alias inside a lambda only exists there.
-        if (!lambda && value.type !== "Identifier") hidden.add(value.alias);
+        // An alias inside a lambda only exists there, and an alias for a lambda
+        // is a function.
+        if (!lambda && value.type !== "Identifier" && !isLambda(value))
+          hidden.add(value.alias);
       }
-      lambda ||= value.type === "Function" && value.name === "lambda";
+      lambda ||= isLambda(value);
     }
     for (const child of Object.values(value)) collect(child, lambda);
   }
@@ -85,6 +104,7 @@ function unionScope(union: Node, parent: Scope): Scope {
 // letters for text. Accept only the forms below, where the other values are
 // names or ClickHouse fails on them, and refuse the rest.
 export function checkEnums(tree: unknown) {
+  const own = ownFunctions(tree);
   function visit(value: unknown, scope: Scope, outer: boolean): void {
     if (Array.isArray(value)) {
       for (const item of value) visit(item, scope, outer);
@@ -142,7 +162,8 @@ export function checkEnums(tree: unknown) {
       visit(args[1], inner, false);
       return;
     }
-    if (
+    if (own.has(fn)) accepts = () => false;
+    else if (
       /^(?:equals|notequals|is(?:not)?distinctfrom|is(?:not)?null|tostring)$/.test(
         fn,
       )
@@ -161,7 +182,9 @@ export function checkEnums(tree: unknown) {
       accepts = (arg) => isEnum(arg) || isList(arg);
     // ClickHouse 26.8 finds no rows for has(['a'], column) or CASE column WHEN
     // 'a' on some Enum columns, even when they have the name.
-    else if (fn === "has") accepts = (arg, i) => i === 1 && isEnum(arg);
+    else if (fn === "has")
+      accepts = (arg, i) =>
+        isEnum(arg) && (i === 1 || areNames(args[1]) || isEnum(args[1]));
     else if (fn === "casewithexpression") {
       const names = args.every(
         (arg, i) => i % 2 === 0 || i === args.length - 1 || areNames(arg),

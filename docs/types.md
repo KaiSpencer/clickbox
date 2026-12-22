@@ -68,7 +68,7 @@ Some SQL would mean something else for text than for an `Enum`. For example, `<`
 |---|---|
 | Compare with a column | `column = {p}`, `column != {p}`, `column IN {p}`, `column IN ({p}, 'other')` |
 | Search an array column | `has(column, {p})`, `hasAny(column, {p})`, `hasAll(column, {p})` |
-| Choose what the query does | `{p} = 'name'`, `{p} IN ('name', 'other')`, `CASE {p} WHEN 'name' THEN …` |
+| Choose what the query does | `{p} = 'name'`, `{p} IN ('name', 'other')`, `has({p}, 'name')`, `CASE {p} WHEN 'name' THEN …` |
 | Skip an empty filter | `{p} IS NULL`, and `empty({p})` or `length({p})` for an array parameter |
 | Return the value | `SELECT {p} AS name` in the outer query |
 
@@ -78,7 +78,7 @@ To match a column against an array parameter, use `column IN {p}`. Clickbox refu
 
 For anything else, convert the parameter to text first with `toString({action:Enum('signup', 'purchase')})`. For an array, use `CAST({actions:Array(Enum('signup', 'purchase'))} AS Array(String))`.
 
-A name can't be a number, such as `'1'` or `'2.5'`, because ClickHouse can match it with a number in the column. Use a `String` or integer parameter for those.
+A name can't be a number, such as `'1'`, `'2.5'` or `'E1'`, because ClickHouse can match it with a number in the column. Use a `String` or integer parameter for those.
 
 `INSERT` statements don't support `Enum` parameters or columns yet.
 
