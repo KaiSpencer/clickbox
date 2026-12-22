@@ -13,6 +13,8 @@ npx clickbox check
 
 Clickbox asks ClickHouse or embedded chDB to describe each statement, not to run it. One part can still run: ClickHouse can run a scalar subquery, such as `(SELECT max(id) FROM events)`, while it describes the query. In a check against a live database, that [reads your real tables](native-sql.md#what-describing-a-query-reads).
 
+When an `Enum` or `Bool` parameter decides a branch of an `if`, `multiIf` or `CASE WHEN`, Clickbox describes the query with each value, and an error names the values that cause it. See [how each choice is checked](native-sql.md#how-each-choice-is-checked).
+
 ## Choose a schema
 
 | Mode | Command | Checks against |
