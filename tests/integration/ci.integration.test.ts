@@ -1472,6 +1472,88 @@ it.live("refuses a finished job that now requires a later migration", () =>
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
+it.live("refuses a backfill whose destination already gets rows", () =>
+  Effect.gen(function* () {
+    const { fs, project, commit, report } = yield* repository({
+      [first]: events + "\n" + totals,
+    });
+    const view =
+      "CREATE MATERIALIZED VIEW daily TO totals AS SELECT day, count() AS n FROM events GROUP BY day;";
+    const gate = "migrations/20260103000000_third/";
+    const wait = (name: string) => ({
+      [gate + "requires.json"]: JSON.stringify({ backfill: name }),
+      [gate + "migration.sql"]: "ALTER TABLE events ADD COLUMN a String;",
+    });
+    const history = job("history", "events", "20260102000000_second");
+    const spec = "backfills/history/backfill.json";
+    const refused = (by: string) => [
+      {
+        details: [
+          by +
+            " writes to totals before this job can run. A backfill needs an empty destination.",
+        ],
+      },
+    ];
+    const row = "INSERT INTO totals (day, n) VALUES ('2026-01-01', 1);";
+    const plain = JSON.stringify({
+      source: "events",
+      destination: "totals",
+      requires: "20260102000000_second",
+      from: 0,
+      to: 10,
+      batchSize: 5,
+    });
+    for (const file of [history[spec]!, plain])
+      for (const insert of [row, "INSERT INTO events (id) VALUES (1);"]) {
+        yield* commit({
+          ...history,
+          ...wait("history"),
+          [spec]: file,
+          [second]: view + "\n" + insert,
+        });
+        const bad = yield* report(1);
+        expect(bad.problems).toMatchObject(
+          refused("20260102000000_second/migration.sql#0002"),
+        );
+        expect(kinds(bad.reviews)).toContainEqual(["backfill", "daily"]);
+      }
+    // Rows that the source got before the view, or the destination after the
+    // job, are fine.
+    yield* commit({
+      [second]: "INSERT INTO events (id) VALUES (1);\n" + view,
+      [gate + "migration.sql"]: row,
+    });
+    expect((yield* report(0)).problems).toEqual([]);
+    // So is a destination that was replaced.
+    yield* commit({
+      [second]: `CREATE TABLE seed (day Date, n UInt64) ENGINE = MergeTree ORDER BY day;
+INSERT INTO seed VALUES ('2026-01-01', 1);
+DROP TABLE seed;
+${view}`,
+    });
+    expect((yield* report(0)).problems).toEqual([]);
+    // Another job fills it first.
+    const last = "migrations/20260104000000_last/";
+    yield* commit({
+      ...job("other", "events", "20260102000000_second"),
+      [last + "requires.json"]: '{"backfill":"other"}',
+      [last + "migration.sql"]: "ALTER TABLE events ADD COLUMN b String;",
+    });
+    expect((yield* report(1)).problems).toMatchObject(
+      refused("The backfill job history"),
+    );
+    yield* fs.remove(join(project, last), { recursive: true });
+
+    // A job on the base branch can have run before the new rows.
+    const old = yield* repository({
+      [first]: events + "\n" + totals,
+      ...job("history", "events", "20260101000000_initial"),
+    });
+    yield* old.commit({ [second]: row, ...wait("history") });
+    expect((yield* old.report(0)).problems).toEqual([]);
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
 it.live("verifies a finished job again only when its tables changed", () =>
   Effect.gen(function* () {
     const gate = '{"backfill":"history"}';

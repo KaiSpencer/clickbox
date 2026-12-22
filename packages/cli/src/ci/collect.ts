@@ -496,6 +496,51 @@ function withRows(
   );
 }
 
+// The statement or job that first writes to each table, before each statement
+// and after all of them. A backfill only starts on an empty destination.
+function writers(
+  steps: MigrationSteps,
+  views: ReadonlyMap<string, ViewEdges>,
+  // Tables that can already hold rows.
+  existing: ReadonlySet<string>,
+  // The first statement that waits for each job.
+  waits: ReadonlyMap<MigrationSteps[number], Job>,
+) {
+  const active = new Map<string, ViewEdges>();
+  let written = new Map<string, string>();
+  const write = (table: string, by: string, seen = new Set<string>()) => {
+    if (seen.has(table)) return;
+    seen.add(table);
+    if (!written.has(table)) written.set(table, by);
+    for (const view of active.values())
+      if (!view.refresh && view.source === table)
+        write(view.destination, by, seen);
+  };
+  const before: ReadonlyMap<string, string>[] = [];
+  for (const step of steps) {
+    before.push(new Map(written));
+    const job = waits.get(step);
+    if (job && (existing.has(job.source) || written.has(job.source)))
+      write(job.destination, "The backfill job " + job.name);
+    const view = views.get(step.path);
+    if (view) active.set(step.target, view);
+    if (step.kind === "dropView") active.delete(step.target);
+    if (step.kind === "insert") write(step.target, step.path);
+    if (step.kind === "dropTable") written.delete(step.target);
+    if (step.kind === "renameTable") {
+      const now = (table: string) => (table === step.target ? step.to : table);
+      written = new Map([...written].map(([table, by]) => [now(table), by]));
+      for (const [name, edge] of active)
+        active.set(name, {
+          ...edge,
+          source: now(edge.source),
+          destination: now(edge.destination),
+        });
+    }
+  }
+  return [...before, written];
+}
+
 // Offline analysis accepts some SQL that Clickbox does not deploy, such as
 // replicated engines. It can still be reviewed. Views keep their own SQL,
 // because replay changes when they refresh.
@@ -1045,6 +1090,44 @@ export const collect = Effect.fn("CI.collect")(function* (
       states.set(step, state);
       return state;
     });
+    // Also known when the base commit has a migration that cannot be read.
+    const existing = new Set<string>();
+    for (const step of steps) {
+      if (pending.includes(step)) continue;
+      if (step.kind === "create") existing.add(step.target);
+      if (step.kind === "dropTable") existing.delete(step.target);
+      if (step.kind === "renameTable" && existing.delete(step.target))
+        existing.add(step.to);
+    }
+    const held = new Set([
+      ...existing,
+      ...(external ?? []).map((s) => s.target),
+    ]);
+    const copies = new Map<Step, Job>();
+    for (const name of new Set(steps.flatMap((s) => s.requires ?? []))) {
+      const found = yield* Effect.result(readJob(reviewed, name));
+      if (found._tag === "Failure") continue;
+      const definition = found.success;
+      const { source, destination, requires } = definition.spec;
+      copies.set(
+        steps.find((s) => s.requires === name)!,
+        {
+          name,
+          source,
+          destination,
+          requires,
+          definition,
+        },
+      );
+    }
+    const written = views && writers(steps, views, held, copies);
+    const onBase = (name: string) =>
+      bases.some((base) =>
+        existsSync(resolve(base, "../backfills", name, "backfill.sql")),
+      );
+    // Right after the migration that a job requires.
+    const ready = (requires: string | undefined) =>
+      steps.findLastIndex((s) => migration(s) === requires) + 1;
     const firstWait = (name: string) =>
       pending.find((s) => s.requires === name);
     // Deploying verifies a job again when its tables changed since it last did.
@@ -1068,6 +1151,25 @@ export const collect = Effect.fn("CI.collect")(function* (
       const job = yield* usableJob(name, reviewed, jobBases, steps, finished);
       const ran = finished.has(name);
       if (ran && !wait) return job;
+      if (!ran) {
+        const gate = steps.findIndex((s) => s.requires === name);
+        // One that is already on the base branch can have run long ago.
+        const start = onBase(name)
+          ? ready(job.requires)
+          : gate < 0
+            ? steps.length
+            : gate;
+        const by = written?.[start]?.get(job.destination);
+        if (by)
+          return yield* Effect.fail(
+            new Error(
+              by +
+                " writes to " +
+                job.destination +
+                " before this job can run. A backfill needs an empty destination.",
+            ),
+          );
+      }
       const last =
         ran &&
         wait &&
@@ -1200,19 +1302,10 @@ export const collect = Effect.fn("CI.collect")(function* (
           "/backfill.json back to an earlier one.",
       });
     }
-    // Also known when the base commit has a migration that cannot be read.
-    const existing = new Set<string>();
-    for (const step of steps) {
-      if (pending.includes(step)) continue;
-      if (step.kind === "create") existing.add(step.target);
-      if (step.kind === "dropTable") existing.delete(step.target);
-      if (step.kind === "renameTable" && existing.delete(step.target))
-        existing.add(step.to);
-    }
     const filled =
       external && views
         ? withRows(
-            [...existing, ...external.map((s) => s.target)],
+            held,
             steps,
             new Set(pending),
             views,
@@ -1230,14 +1323,9 @@ export const collect = Effect.fn("CI.collect")(function* (
     const finishes = ({ name, requires }: Job) => {
       const gate = steps.findIndex((s) => s.requires === name);
       const latest = gate < 0 ? steps.length : gate;
-      return bases.some((base) =>
-        existsSync(resolve(base, "../backfills", name, "backfill.sql")),
-      )
+      return onBase(name)
         ? Math.min(
-            Math.max(
-              steps.indexOf(pending[0]!),
-              steps.findLastIndex((s) => migration(s) === requires) + 1,
-            ),
+            Math.max(steps.indexOf(pending[0]!), ready(requires)),
             latest,
           )
         : latest;

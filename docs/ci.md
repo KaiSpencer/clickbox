@@ -37,7 +37,7 @@ It compares your working tree with the commit where the branch started, so later
 | --- | --- | --- |
 | Invalid migrations | [`migrate check`](migrations.md#generate-a-migration) fails, `schema/` and the migrations disagree, or Clickbox cannot deploy a new migration | 1 |
 | Edited or removed migration | The project ID was changed, removed, added to deployed migrations or differs from the one now on the base branch, or the migration is already on the base branch, so a database that ran it refuses to deploy. Moving the whole migrations directory is fine. | 1 |
-| Missing backfill job | A new migration [waits for a backfill](backfills.md) that does not exist or cannot run, for example because its SQL uses a missing column | 1 |
+| Missing backfill job | A new migration [waits for a backfill](backfills.md) that does not exist or cannot run, for example because its SQL uses a missing column or a migration already writes to its destination | 1 |
 | Backfill order | A migration on the base branch waited for a backfill job that now requires a later or missing migration. A new database could never run it. | 1 |
 | Migration out of order | A new migration sorts before one that is already on the base branch, or has the same name or timestamp as a different one there | 1 |
 | Invalid query | The query does not work with the new schema. Queries that were already broken are listed separately. | 1 |
@@ -92,7 +92,7 @@ Run your TypeScript check as well. It finds the code that still uses an old colu
 
 The report treats every migration on the base branch as deployed. It does not know what a database has actually run, how large its tables are, or whether someone changed it by hand. Review [`clickbox migrate plan`](migrations.md#create-your-first-migration) against the target before you deploy.
 
-The SQL of a backfill job is checked without running it. A file that uses something the embedded engine must not read, such as `url()`, `file()` or `dictGet()`, is listed as not checked.
+A backfill job needs an [empty destination](backfills.md). The report finds rows that a migration or another job writes there first, but not rows that a database already has. The SQL of a job is checked without running it. A file that uses something the embedded engine must not read, such as `url()`, `file()` or `dictGet()`, is listed as not checked.
 
 Keep `.clickbox.json` when you move a migrations directory. Without that ID, Clickbox recognizes a moved directory only by a migration with the same name or content.
 
