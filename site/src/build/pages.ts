@@ -6,6 +6,7 @@ import { App, Routes } from "../App.ts";
 
 import { StaticResults } from "../playground/Results.ts";
 import { Client } from "../Tabs.ts";
+import { typedCode } from "../TypedCode.ts";
 import { readFileSync } from "node:fs";
 import { HtmlServer } from "@effect/ui/html";
 import { Effect } from "effect";
@@ -46,7 +47,15 @@ const island = (id: string, view: HtmlServer.Rendered<unknown>) =>
 
 const bodies = {
   Home:
-    home(readFileSync("logo.svg", "utf8"), island("client-tabs", client)) +
+    home(
+      readFileSync("logo.svg", "utf8"),
+      island("client-tabs", client),
+      typedCode(
+        "client",
+        frames.clients.promise.code,
+        frames.clients.promise.data,
+      ),
+    ) +
     data("frames", frames) +
     "</div>",
   Playground:

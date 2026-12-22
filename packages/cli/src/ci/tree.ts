@@ -128,6 +128,7 @@ export function checkoutSql(
   // Queries can be anywhere in the repository. Migration directories also hold
   // a project ID and backfill requirements, and jobs a description.
   const jobs = join(dirname(history), "backfills").split(sep).join("/") + "/";
+  const seeds = join(dirname(history), "seed").split(sep).join("/") + "/";
   const wanted = names.filter(
     (name) =>
       name.endsWith(".sql") ||
@@ -143,11 +144,14 @@ export function checkoutSql(
   return {
     at: (file: string) => join(files, inside(file)),
     migrations: join(files, history),
-    /** The content of the SQL files that the checkout no longer has. */
+    /** The SQL files that the checkout no longer has, without sample data. */
     gone: () =>
       names
         .filter(
-          (name) => name.endsWith(".sql") && !existsSync(join(repo, name)),
+          (name) =>
+            name.endsWith(".sql") &&
+            !name.startsWith(seeds) &&
+            !existsSync(join(repo, name)),
         )
         .map((name) => join(files, name))
         .filter((file) => existsSync(file))

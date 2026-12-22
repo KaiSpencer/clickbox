@@ -57,7 +57,7 @@ export function ignores(
         file) ||
     inside(migrations, file) ||
     inside(resolve(root, benchmarks), file) ||
-    ["schema", "external", "backfills"].some((name) =>
+    ["schema", "external", "backfills", "seed"].some((name) =>
       inside(join(dirname(migrations), name), file),
     ) ||
     file
