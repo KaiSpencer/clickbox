@@ -13,7 +13,7 @@ import {
   readJob,
 } from "@clickbox/migrations/backfill";
 import type { Snapshot } from "@clickbox/migrations/local";
-import { activeTables, classify } from "@clickbox/migrations/model";
+import { classify } from "@clickbox/migrations/model";
 import { review } from "@clickbox/migrations/review";
 import {
   adoptionSteps,
@@ -1103,66 +1103,31 @@ export const collect = Effect.fn("CI.collect")(function* (
       const gate = steps.findIndex((s) => s.requires === name);
       return gate < 0 ? steps.length : gate;
     };
-    const between = (i: number) =>
-      i === 0 ||
-      i === steps.length ||
-      migration(steps[i]!) !== migration(steps[i - 1]!);
-    // The first statement before which a job can start. A new one starts when
-    // everything before the first statement that waits for it is deployed. One
-    // from the base branch can have run after any earlier migration on which it
-    // works. Both need an empty destination.
-    const startOf = Effect.fn("CI.start")(function* (job: Job) {
-      const { name, source, destination, requires } = job;
-      const tables = [source, destination];
-      const latest = gateOf(name);
-      const required = steps.findLastIndex((s) => migration(s) === requires);
-      // What deploying compares with the run.
-      const revision = (step: Step | undefined) =>
-        Effect.gen(function* () {
-          const state = yield* stateBefore(step);
-          if (!state) return yield* Effect.fail("unknown" as const);
-          const found = yield* checkPlan(job.definition, state.tables);
-          yield* describeJob(job, false, []).pipe(
-            Effect.provideContext(yield* engineFor(state.root)),
-          );
-          return found;
-        }).pipe(Effect.result);
-      let failed: number | undefined;
-      for (let i = older.has(name) ? required + 1 : latest; i < latest; i++) {
-        if (!between(i) || written?.[i]?.has(destination)) continue;
-        const present = activeTables(steps.slice(0, i));
-        if (!tables.every((table) => present.has(table))) continue;
-        // Deploying refuses a run on tables that were replaced since.
-        if (
-          latest < steps.length &&
-          steps
-            .slice(i, latest)
-            .some(
-              (s) =>
-                (s.kind === "dropTable" && tables.includes(s.target)) ||
-                (s.kind === "renameTable" &&
-                  (tables.includes(s.target) || tables.includes(s.to))),
-            )
-        )
-          continue;
-        // Nothing that could make the job work has changed.
-        if (
-          failed !== undefined &&
-          !steps
-            .slice(failed, i)
-            .some((s) => s.kind === "create" || tables.includes(s.target))
-        )
-          continue;
-        const then = yield* revision(steps[i]);
-        if (then._tag === "Success") {
-          if (latest === steps.length) return i;
-          const now = yield* revision(steps[latest]);
-          if (now._tag === "Failure" || now.success === then.success) return i;
-        } else if (then.failure === "unknown") return i;
-        failed = i;
-      }
-      return written?.[latest]?.has(destination) ? undefined : latest;
-    });
+    // Where this branch starts, if a job can run there.
+    const firstRun = ({ name, requires }: Job) =>
+      Math.min(
+        Math.max(
+          steps.indexOf(pending[0]!),
+          steps.findLastIndex((s) => migration(s) === requires) + 1,
+        ),
+        gateOf(name),
+      );
+    // Jobs whose first run can be over, or can no longer start. Only the
+    // database knows, so they are neither recommended nor a problem.
+    const unsure = new Set<string>();
+    const explained = new Set<string>();
+    const explain = (name: string) => {
+      if (explained.has(name)) return;
+      explained.add(name);
+      report.unchecked.push({
+        part: "Backfill job " + name,
+        reason:
+          "Whether it has already run, or still can, depends on the database. Run clickbox backfill status " +
+          name +
+          " against it.",
+        failed: false,
+      });
+    };
     const firstWait = (name: string) =>
       pending.find((s) => s.requires === name);
     // Deploying verifies a job again when its tables changed since it last did.
@@ -1182,13 +1147,66 @@ export const collect = Effect.fn("CI.collect")(function* (
     // newest come first.
     const jobBases =
       directory && !merged ? bases.slice(0, 1) : bases.toReversed();
+    // Whether a job works on the schema before a statement, and still fits the
+    // run before the first statement that waits for it.
+    const checkSchema = Effect.fn("CI.checkSchema")(function* (
+      job: Job,
+      // A job that has run is only verified again.
+      ran: boolean,
+      wait?: Step,
+      first = wait,
+    ) {
+      const { name } = job;
+      const state = yield* stateBefore(wait);
+      const original = first !== wait ? yield* stateBefore(first) : undefined;
+      if (!state || (first !== wait && !original)) {
+        // An invalid schema is already a problem of its own.
+        if (wait)
+          report.unchecked.push({
+            part: "Backfill job " + name,
+            reason:
+              "The schema before " + wait.path + " could not be replayed.",
+            failed: false,
+          });
+        return;
+      }
+      const revision = yield* checkPlan(job.definition, state.tables);
+      if (
+        original &&
+        revision !== (yield* checkPlan(job.definition, original.tables))
+      )
+        return yield* Effect.fail(
+          new Error(
+            "The type of its range column or the partition key changes after it runs. Make that change after the last statement that waits for it.",
+          ),
+        );
+      const unknown: string[] = [];
+      yield* describeJob(job, ran, unknown).pipe(
+        Effect.provideContext(yield* engineFor(state.root)),
+        Effect.ensuring(
+          Effect.sync(() => {
+            if (unknown.length)
+              report.unchecked.push({
+                part: "Backfill job " + name,
+                reason:
+                  "The embedded engine cannot check " + unknown.join(" or "),
+                failed: false,
+              });
+          }),
+        ),
+      );
+    });
     const check = Effect.fn("CI.check")(function* (name: string, wait?: Step) {
       const job = yield* usableJob(name, reviewed, jobBases, steps, finished);
       const ran = finished.has(name);
       if (ran && !wait) return job;
       if (!ran) {
         const by = written?.[gateOf(name)]?.get(job.destination);
-        if (by && (yield* startOf(job)) === undefined)
+        if (by && older.has(name)) {
+          unsure.add(name);
+          return job;
+        }
+        if (by)
           return yield* Effect.fail(
             new Error(
               by +
@@ -1205,48 +1223,23 @@ export const collect = Effect.fn("CI.collect")(function* (
           .slice(0, steps.indexOf(wait))
           .findLast((s) => s.requires === name);
       if (last && !changed(job, last, wait)) return job;
-      const state = yield* stateBefore(wait);
-      // It ran before the first statement that waits for it.
-      const first = steps.find((s) => s.requires === name);
-      const original =
-        wait && first !== wait ? yield* stateBefore(first) : undefined;
-      if (!state || (wait && first !== wait && !original)) {
-        // An invalid schema is already a problem of its own.
-        if (wait)
-          report.unchecked.push({
-            part: "Backfill job " + name,
-            reason:
-              "The schema before " + wait.path + " could not be replayed.",
-            failed: false,
-          });
-        return job;
-      }
-      const revision = yield* checkPlan(job.definition, state.tables);
-      if (
-        original &&
-        revision !== (yield* checkPlan(job.definition, original.tables))
-      )
-        return yield* Effect.fail(
-          new Error(
-            "The type of its range column or the partition key changes after it runs. Make that change after the last statement that waits for it.",
-          ),
+      const again = ran || wait !== firstWait(name);
+      const first = wait && steps.find((s) => s.requires === name);
+      const result = yield* Effect.result(checkSchema(job, again, wait, first));
+      if (result._tag === "Success") return job;
+      if (!again && older.has(name)) {
+        // It can have run before this branch broke it.
+        const listed = report.unchecked.length;
+        const before = yield* Effect.result(
+          checkSchema(job, false, pending[0]),
         );
-      const unknown: string[] = [];
-      yield* describeJob(job, ran || wait !== firstWait(name), unknown).pipe(
-        Effect.provideContext(yield* engineFor(state.root)),
-        Effect.ensuring(
-          Effect.sync(() => {
-            if (unknown.length)
-              report.unchecked.push({
-                part: "Backfill job " + name,
-                reason:
-                  "The embedded engine cannot check " + unknown.join(" or "),
-                failed: false,
-              });
-          }),
-        ),
-      );
-      return job;
+        report.unchecked.length = listed;
+        if (before._tag === "Success") {
+          unsure.add(name);
+          return job;
+        }
+      }
+      return yield* Effect.fail(result.failure);
     });
     const results = new Map<
       string,
@@ -1280,6 +1273,10 @@ export const collect = Effect.fn("CI.collect")(function* (
       if (!name) continue;
       const last = waits.get(name);
       let result = last?.result ?? (yield* usable(name));
+      if (unsure.has(name)) {
+        explain(name);
+        continue;
+      }
       if (
         last &&
         result._tag === "Success" &&
@@ -1354,14 +1351,6 @@ export const collect = Effect.fn("CI.collect")(function* (
             ),
           )
         : undefined;
-    // Nobody knows whether a job from the base branch has run already.
-    const finishes = Effect.fn("CI.finishes")(function* (job: Job) {
-      const start = (yield* startOf(job)) ?? 0;
-      return Math.min(
-        Math.max(steps.indexOf(pending[0]!), start),
-        gateOf(job.name),
-      );
-    });
     for (const step of views ? pending : []) {
       const change = classify(step, views);
       const { warnings, backfill } = review(step, views!);
@@ -1390,22 +1379,25 @@ export const collect = Effect.fn("CI.collect")(function* (
         (filled?.get(step.path)?.before.has(backfill.source) ?? true)
       ) {
         const { source, destination } = backfill;
-        let job: Job | undefined;
-        for (const candidate of jobs) {
-          if (
+        const at = steps.indexOf(step) + 1;
+        const candidates = jobs.filter(
+          (j) =>
             // A job runs once.
-            finished.has(candidate.name) ||
-            candidate.source !== source ||
-            candidate.destination !== destination
-          )
-            continue;
-          const since = steps.slice(
-            yield* finishes(candidate),
-            steps.indexOf(step) + 1,
-          );
-          if (!covers(candidate, since, filled)) continue;
-          job = candidate;
-          break;
+            !finished.has(j.name) &&
+            j.source === source &&
+            j.destination === destination &&
+            covers(j, steps.slice(gateOf(j.name), at), filled),
+        );
+        const job = candidates.find(
+          (j) =>
+            !unsure.has(j.name) &&
+            // One from the base branch can have run before this branch.
+            (!older.has(j.name) ||
+              covers(j, steps.slice(firstRun(j), at), filled)),
+        );
+        if (!job && candidates.length) {
+          for (const { name } of candidates) explain(name);
+          continue;
         }
         const effect =
           "only processes new rows. Rows already in " +

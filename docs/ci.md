@@ -92,7 +92,11 @@ Run your TypeScript check as well. It finds the code that still uses an old colu
 
 The report treats every migration on the base branch as deployed. It does not know what a database has actually run, how large its tables are, or whether someone changed it by hand. Review [`clickbox migrate plan`](migrations.md#create-your-first-migration) against the target before you deploy.
 
-A backfill job needs an [empty destination](backfills.md). The report finds rows that a migration inserts there first, also through a materialized view. It does not know about rows that a database already has, or that another job or a scheduled view writes. The SQL of a job is checked without running it. A file that uses something the embedded engine must not read, such as `url()`, `file()` or `dictGet()`, is listed as not checked.
+Some answers about a [backfill job](backfills.md) are only in the database:
+
+- The report cannot tell whether a job that is already on the base branch has run. If your branch changes its tables or adds rows so that this matters, the job is listed as not checked. Run `npx clickbox backfill status <job>` against the target.
+- A job needs an empty destination. The report finds rows that a migration inserts there first, also through a materialized view. It does not know about rows that a database already has, or that another job or a scheduled view writes.
+- The SQL of a job is checked without running it. If it uses a function or source that Clickbox refuses in queries, such as `url()` or `dictGet()`, that file is listed as not checked.
 
 Keep `.clickbox.json` when you move a migrations directory. Without that ID, Clickbox recognizes a moved directory only by a migration with the same name or content.
 

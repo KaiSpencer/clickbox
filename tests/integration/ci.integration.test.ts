@@ -101,6 +101,12 @@ const job = (
 WHERE ${column} >= {from:UInt64} AND ${column} < {to:UInt64} GROUP BY day`,
   [`backfills/${name}/verify.sql`]: "SELECT {from:UInt64} < {to:UInt64} AS ok",
 });
+const unknownRun = {
+  part: "Backfill job history",
+  reason:
+    "Whether it has already run, or still can, depends on the database. Run clickbox backfill status history against it.",
+  failed: false,
+};
 const kinds = (findings: Report["reviews"]) =>
   findings.map((f) => [f.kind, f.subject]);
 
@@ -1546,151 +1552,86 @@ ${view}`,
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
-it.live("knows when a job from the base branch can have run", () =>
+it.live("leaves it to the database whether an older job can run", () =>
   Effect.gen(function* () {
-    const { view, gate, wait, history, spec, refused, row, free, draft } =
-      seeding();
-    // A job on the base branch can have run before the new rows.
-    const old = yield* repository({
-      [first]: events + "\n" + totals,
-      ...job("history", "events", "20260101000000_initial"),
-    });
-    yield* old.commit({ [second]: row, ...wait("history") });
-    expect((yield* old.report(0)).problems).toEqual([]);
-    // But not before its tables existed, also when it requires nothing.
-    const seeded = yield* repository({
-      [first]: [events, totals, row].join("\n"),
+    const { view, gate, wait, history, spec, row, draft } = seeding();
+    const versioned = {
       ...history,
-      [spec]: JSON.stringify(free),
-    });
-    yield* seeded.commit(wait("history"));
-    expect((yield* seeded.report(1)).problems).toMatchObject(
-      refused("20260101000000_initial/migration.sql#00000003"),
-    );
-    // What happens after the first wait changes nothing.
-    const retire = {
-      "migrations/20260104000000_retire/migration.sql": "DROP TABLE events;",
+      [spec]: history[spec]!.replace('"requires":"20260102000000_second",', ""),
     };
-    yield* seeded.commit(retire);
-    expect((yield* seeded.report(1)).problems).toMatchObject(
-      refused("20260101000000_initial/migration.sql#00000003"),
-    );
-    const replaced = yield* repository({
-      [first]: events + "\n" + totals,
-      ...draft,
-    });
-    yield* replaced.commit({
-      ...wait("history"),
-      [gate + "migration.sql"]: row,
-      "migrations/20260104000000_replace/migration.sql":
-        "DROP TABLE events;\n" + events,
-    });
-    expect((yield* replaced.report(0)).problems).toEqual([]);
-    // The destination can be emptied before the job runs.
-    const emptied = yield* repository({
-      [first]: [events, totals, row].join("\n"),
-      ...draft,
-    });
-    yield* emptied.commit({
-      [second]: "DROP TABLE totals;\n" + totals,
-      ...wait("history"),
-    });
-    expect((yield* emptied.report(0)).problems).toEqual([]);
-    // It can then only have run on the new table, so it covers the view.
-    yield* emptied.commit({ [gate + "migration.sql"]: view });
-    const rebuilt = yield* emptied.report(0, "--fail-on", "backfill");
-    expect(kinds(rebuilt.reviews)).toContainEqual(["deploy", "daily"]);
-    // No job runs while the table is gone.
-    const last = "migrations/20260104000000_last/";
-    yield* emptied.fs.remove(join(emptied.project, gate, "requires.json"));
-    yield* emptied.commit({
-      [second]: "DROP TABLE totals;",
-      [gate + "migration.sql"]: totals + "\n" + row,
-      [last + "requires.json"]: '{"backfill":"history"}',
-      [last + "migration.sql"]: "ALTER TABLE events ADD COLUMN a String;",
-    });
-    expect((yield* emptied.report(1)).problems).toMatchObject(
-      refused("20260103000000_third/migration.sql#00000002"),
-    );
-  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
-);
-
-it.live("only counts a run that the waiting migration accepts", () =>
-  Effect.gen(function* () {
-    const { view, gate, wait, history, spec, refused, row, draft } = seeding();
-    // A run on the old table does not count for the new one.
-    const swapped = yield* repository({
-      [first]: events + "\n" + totals,
-      ...draft,
-    });
-    yield* swapped.commit({
-      [second]: ["DROP TABLE totals;", totals, row].join("\n"),
-      ...wait("history"),
-    });
-    expect((yield* swapped.report(1)).problems).toMatchObject(
-      refused("20260102000000_second/migration.sql#00000003"),
-    );
-    // Nor can a job have run before the columns that it reads existed.
-    for (const file of [
-      history[spec]!.replace('"requires":"20260102000000_second",', ""),
-      draft[spec],
-    ]) {
-      const keyed = yield* repository({
-        [first]: events.replaceAll("id", "key") + "\n" + totals,
-        ...draft,
-        [spec]: file,
+    const waiting = wait("history");
+    const arrive = "INSERT INTO events (id) VALUES (1);";
+    const cases = [
+      // A migration writes to its destination, before or on this branch.
+      [events + "\n" + totals, { [second]: row, ...waiting }],
+      [[events, totals, row].join("\n"), waiting],
+      [
+        events + "\n" + totals,
+        {
+          [second]: ["DROP TABLE totals;", totals, row].join("\n"),
+          ...waiting,
+        },
+      ],
+      // It reads a column that this branch drops.
+      [
+        events
+          .replace("id UInt32", "key UInt32, id UInt32")
+          .replace("BY id", "BY key") +
+          "\n" +
+          totals,
+        { [second]: "ALTER TABLE events DROP COLUMN id;", ...waiting },
+      ],
+      // Rows arrive after it can have run, and before the view.
+      [events + "\n" + totals, { [second]: arrive + "\n" + view }],
+    ] as const;
+    for (const [i, [base, changes]] of cases.entries()) {
+      const { commit, report } = yield* repository({
+        [first]: base,
+        ...(i % 2 ? versioned : draft),
       });
-      const add = "ALTER TABLE events ADD COLUMN id UInt64;\n";
-      yield* keyed.commit({
-        ...wait("history"),
-        [second]: add + row,
-        [gate + "migration.sql"]: view,
-      });
-      expect((yield* keyed.report(1)).problems).toMatchObject(
-        refused("20260102000000_second/migration.sql#00000002"),
-      );
-      yield* keyed.commit({
-        [second]: add + "INSERT INTO events (key) VALUES (1);",
-      });
-      const later = yield* keyed.report(0, "--fail-on", "backfill");
-      expect(kinds(later.reviews)).toContainEqual(["deploy", "daily"]);
+      yield* commit(changes);
+      const result = yield* report(0, "--fail-on", "backfill");
+      expect(result.unchecked).toEqual([unknownRun]);
+      expect(JSON.stringify(result.reviews)).not.toContain("history");
     }
+    // Without any of that, it still works.
+    const plain = yield* repository({
+      [first]: events + "\n" + totals,
+      ...draft,
+    });
+    yield* plain.commit({ ...waiting, [gate + "migration.sql"]: view });
+    const result = yield* plain.report(0, "--fail-on", "backfill");
+    expect(result.unchecked).toEqual([]);
+    expect(kinds(result.reviews)).toEqual([["deploy", "daily"]]);
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
-it.live("does not count a job that could not run on the base branch", () =>
+it.live("refuses a job that could not run on the base branch either", () =>
   Effect.gen(function* () {
-    const { view, wait, history, spec, refused, row, free, draft } = seeding();
-    // A job that this branch corrects cannot have run before.
-    const invalid = JSON.stringify({ ...free, batchSize: 0 });
-    const fixed = yield* repository({
-      [first]: events + "\n" + totals,
-      ...draft,
-      [spec]: invalid,
-    });
-    yield* fixed.commit({ ...draft, [second]: row, ...wait("history") });
-    expect((yield* fixed.report(1)).problems).toMatchObject(
-      refused("20260102000000_second/migration.sql"),
-    );
-    // A job that is incomplete on the base branch cannot have run there.
+    const { wait, history, spec, refused, row, free, draft } = seeding();
+    const base = { [first]: events + "\n" + totals };
     const sql = "backfills/history/backfill.sql";
-    const partial = yield* repository({
-      [first]: events + "\n" + totals,
-      [sql]: history[sql]!,
+    // The branch corrects or completes these.
+    const drafts: Record<string, string>[] = [
+      { ...draft, [spec]: JSON.stringify({ ...free, batchSize: 0 }) },
+      { [sql]: history[sql]! },
+    ];
+    for (const files of drafts) {
+      const { commit, report } = yield* repository({ ...base, ...files });
+      yield* commit({ ...draft, [second]: row, ...wait("history") });
+      expect((yield* report(1)).problems).toMatchObject(
+        refused("20260102000000_second/migration.sql"),
+      );
+    }
+    const broken = yield* repository({
+      ...base,
+      ...draft,
+      [sql]: draft[sql]!.replace("count()", "max(gone)"),
     });
-    yield* partial.commit({ ...draft, [second]: row, ...wait("history") });
-    expect((yield* partial.report(1)).problems).toMatchObject(
-      refused("20260102000000_second/migration.sql"),
-    );
-    // Nor one whose destination is new, so it also copies these rows.
-    const early = yield* repository({ [first]: events, ...draft });
-    yield* early.commit({
-      [second]: ["INSERT INTO events (id) VALUES (1);", totals, view].join(
-        "\n",
-      ),
-    });
-    const covered = yield* early.report(0, "--fail-on", "backfill");
-    expect(kinds(covered.reviews)).toContainEqual(["deploy", "daily"]);
+    yield* broken.commit(wait("history"));
+    expect((yield* broken.report(1)).problems).toMatchObject([
+      { details: [expect.stringContaining("backfill.sql is not valid")] },
+    ]);
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
@@ -2017,16 +1958,19 @@ ${view("archiver", "archive", "SELECT day, n FROM totals")}`,
     yield* old.commit({ [second]: view("fresh", "totals", count) });
     yield* old.report(0, "--fail-on", "backfill");
     yield* old.commit({ [second]: replace });
-    yield* old.report(1, "--fail-on", "backfill");
+    const lost = yield* old.report(0, "--fail-on", "backfill");
+    expect(lost.unchecked).toEqual([unknownRun]);
+    expect(kinds(lost.reviews)).toEqual([["data-loss", "totals"]]);
     // Waiting for it now does not make it run again.
     yield* old.commit({
       [second]: "INSERT INTO events VALUES (1, '2026-01-01', 1, 'a');",
       [next + "requires.json"]: '{"backfill":"history"}',
       [next + "migration.sql"]: view("fresh", "totals", count),
     });
-    const waits = yield* old.report(1, "--fail-on", "backfill");
+    const waits = yield* old.report(0, "--fail-on", "backfill");
     expect(waits.problems).toEqual([]);
-    expect(kinds(waits.reviews)).toEqual([["backfill", "fresh"]]);
+    expect(waits.unchecked).toEqual([unknownRun]);
+    expect(waits.reviews).toEqual([]);
     // Deploying the second of these refuses the replaced destination.
     yield* old.commit({
       [second]: `CREATE MATERIALIZED VIEW hourly REFRESH EVERY 1 HOUR TO totals AS ${count};`,
