@@ -1,16 +1,32 @@
 {
   "name": "clickbox-sql",
   "displayName": "Clickbox SQL",
-  "version": "0.0.2",
+  "version": "0.2.0",
   "private": true,
   "description": "ClickHouse SQL editing for Clickbox projects",
   "categories": [
     "Programming Languages"
   ],
+  "keywords": [
+    "clickbox",
+    "clickhouse",
+    "sql",
+    "typescript"
+  ],
+  "homepage": "https://clickbox.dev/",
+  "bugs": {
+    "url": "https://github.com/KaiSpencer/clickbox/issues"
+  },
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/KaiSpencer/clickbox.git",
+    "directory": "editors/vscode"
+  },
   "publisher": "clickbox",
   "main": "./dist/extension.cjs",
   "scripts": {
-    "build": "esbuild src/extension.ts --bundle --platform=node --external:vscode --outfile=dist/extension.cjs",
+    "build": "node build.mjs",
     "vscode:prepublish": "nub run build"
   },
   "devDependencies": {
@@ -52,6 +68,7 @@
   "activationEvents": [
     "onLanguage:sql"
   ],
+  "icon": "icon.png",
   "engines": {
     "vscode": "^1.90.0"
   },
