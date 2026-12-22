@@ -99,23 +99,23 @@ export function checkoutSql(
       if (!name.endsWith(".sql") || !isMigration(directory)) return false;
       if (!directories.has(directory) && !contents.has(blobs.get(name)!))
         return false;
-      // A directory that is still there belongs to another project, and so does
-      // one with another ID.
+      // A directory that is still there belongs to another project.
       const history = dirname(dirname(name));
-      return (
-        !globSync("*/*.sql", { cwd: join(repo, history) }).some((file) =>
-          isMigration(dirname(file)),
-        ) &&
-        (id === undefined || (idOf(history) ?? id) === id)
+      return !globSync("*/*.sql", { cwd: join(repo, history) }).some((file) =>
+        isMigration(dirname(file)),
       );
     });
     return moved ? dirname(dirname(moved)) : current;
   }
   const history = locate();
   // Queries can be anywhere in the repository. Migration directories also hold
-  // a project ID and backfill requirements.
+  // a project ID and backfill requirements, and jobs a description.
+  const jobs = join(dirname(history), "backfills").split(sep).join("/") + "/";
   const wanted = names.filter(
-    (name) => name.endsWith(".sql") || name.startsWith(history + "/"),
+    (name) =>
+      name.endsWith(".sql") ||
+      name.startsWith(history + "/") ||
+      name.startsWith(jobs),
   );
   // This applies the filters of the user's Git, like any checkout. Without them
   // LFS and git-crypt files would differ from the working tree.

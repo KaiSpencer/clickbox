@@ -332,8 +332,10 @@ it.live("supports first migrations, saved schemas and nested projects", () =>
     yield* saved.commit({
       "schema/events.sql": events.replace("UInt32", "UInt64"),
     });
-    expect(kinds((yield* saved.report(0)).reviews)).toEqual([
-      ["contract", "queries/read.sql"],
+    const changed = yield* saved.report(0);
+    expect(kinds(changed.reviews)).toEqual([["contract", "queries/read.sql"]]);
+    expect(changed.unchecked).toMatchObject([
+      { part: "Migration review", failed: false },
     ]);
   }).pipe(Effect.provide(NodeServices.layer)),
 );
@@ -416,6 +418,14 @@ it.live("notices removed, moved and conflicting migrations", () =>
       ["history", "20260101000000_initial"],
     ]);
     expect(kinds(edited.reviews)).toEqual([["contract", "queries/read.sql"]]);
+    // Another ID does not hide any of that.
+    yield* commit({
+      "db/changes/.clickbox.json": projectId.replaceAll("1", "2"),
+    });
+    expect(kinds((yield* report(1)).problems)).toEqual([
+      ["history", "20260101000000_initial"],
+      ["history", ".clickbox.json"],
+    ]);
     // Older projects have no ID to recognize. The new place is not empty.
     yield* git("checkout", "-q", "main");
     yield* git("rm", "-q", "migrations/.clickbox.json");
@@ -682,6 +692,15 @@ it.live("does not reuse a backfill that ran before its source was filled", () =>
     const done = yield* old.report(1, "--fail-on", "backfill");
     expect(done.problems).toEqual([]);
     expect(kinds(done.reviews)).toContainEqual(["backfill", "daily"]);
+    // A finished job cannot run again for more rows.
+    const range = "backfills/feed/backfill.json";
+    yield* old.commit({
+      [range]: feed[range]!.replace('"to":10', '"to":20'),
+      "migrations/20260104000000_view/requires.json": '{"backfill":"feed"}',
+    });
+    expect((yield* old.report(1)).problems).toMatchObject([
+      { details: [expect.stringContaining("changed after it finished")] },
+    ]);
     // The view itself waits for the second job.
     const next = yield* repository(files);
     yield* next.commit({ ...waiting, [gate + "migration.sql"]: view });
@@ -705,11 +724,41 @@ it.live("reviews SQL that Clickbox can analyse and not deploy", () =>
     expect(result.unchecked).toMatchObject([
       { part: "Deployment", failed: false },
     ]);
+    // Something else deploys this project, so another one is fine. A view
+    // still says when it runs.
+    yield* commit({
+      [second]:
+        replicated.replaceAll("events", "copies") +
+        "\nCREATE MATERIALIZED VIEW often REFRESH EVERY 1 HOUR APPEND TO copies AS SELECT * FROM events;",
+    });
+    const often = yield* report(1, "--fail-on", "deploy");
+    expect(often.problems).toEqual([]);
+    expect(kinds(often.reviews)).toEqual([["deploy", "often"]]);
     // A new one is a problem of this branch.
     const plain = yield* repository();
     yield* plain.commit({ [second]: replicated.replace("events", "copies") });
     expect((yield* plain.report(1)).problems).toMatchObject([
       { kind: "migration", message: "cannot be deployed by Clickbox." },
+    ]);
+    // Legacy files need no ID until the current format joins them.
+    const legacy = yield* repository({
+      "migrations/20260101000000_initial/001_events.sql": events,
+    });
+    yield* legacy.git("checkout", "-q", "main");
+    yield* legacy.git("rm", "-q", "migrations/.clickbox.json");
+    yield* legacy.commit({});
+    yield* legacy.git("checkout", "-q", "-b", "next");
+    yield* legacy.commit({
+      "migrations/20260102000000_second/001_add.sql":
+        "ALTER TABLE events ADD COLUMN x UInt32;",
+    });
+    yield* legacy.report(0);
+    yield* legacy.commit({
+      "migrations/20260103000000_third/migration.sql":
+        "ALTER TABLE events ADD COLUMN y UInt32;",
+    });
+    expect((yield* legacy.report(1)).problems).toMatchObject([
+      { kind: "migration", subject: ".clickbox.json" },
     ]);
     // A database is recognized by the project ID.
     yield* git("rm", "-q", "migrations/.clickbox.json");

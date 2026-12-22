@@ -2,7 +2,7 @@ import { contract, compare, inspect } from "@clickbox/analyzer/impact";
 import type { Contract } from "@clickbox/analyzer/impact";
 import { engineFor, openProject, Projects } from "@clickbox/analyzer/project";
 import { adaptLocal } from "@clickbox/migrations/adapt";
-import { checkJob } from "@clickbox/migrations/backfill";
+import { checkJob, readJob } from "@clickbox/migrations/backfill";
 import type { Snapshot } from "@clickbox/migrations/local";
 import { classify } from "@clickbox/migrations/model";
 import { review } from "@clickbox/migrations/review";
@@ -22,6 +22,7 @@ import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import { existsSync, globSync, mkdirSync, readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { executeCommand } from "../command.ts";
 import { discover, display, InputError, project } from "../discovery.ts";
 import { range } from "../report.ts";
@@ -148,32 +149,39 @@ function fieldChanges(before: Contract, after: Contract) {
   return lines.length ? lines : ["The order of its columns changed."];
 }
 
-// The backfill jobs that can run once every migration is applied. The backfill
-// commands explain what is wrong with any other.
-const backfillJobs = Effect.fn("CI.jobs")(function* (
-  migrations: string,
+// The tables of a job, or why it cannot run once every migration is applied.
+const usableJob = Effect.fn("CI.job")(function* (
+  name: string,
+  // The migrations directories of the base commit and of the branch.
+  [old, own]: readonly [string, string],
   steps: MigrationSteps,
+  applied: ReadonlySet<MigrationSteps[number]>,
   tables: Snapshot | undefined,
 ) {
-  const jobs: { name: string; source: string; destination: string }[] = [];
-  const id = yield* Effect.result(projectId(migrations));
-  if (id._tag === "Failure" || !id.success) return jobs;
-  for (const file of globSync("*/backfill.json", {
-    cwd: resolve(migrations, "../backfills"),
-  }).sort()) {
-    const name = dirname(file);
-    const spec = yield* Effect.result(
-      checkJob(migrations, name, steps, tables),
-    );
-    if (spec._tag === "Success") {
-      const { source, destination } = spec.success;
-      jobs.push({ name, source, destination });
-    }
+  if (!(yield* projectId(own)))
+    return yield* Effect.fail(new Error("The project has no ID."));
+  // A deployed migration that waited for the job proves that it finished.
+  if (steps.some((s) => s.requires === name && applied.has(s))) {
+    const read = (directory: string) =>
+      readJob(directory, name).pipe(
+        Effect.map(({ spec, sql, verify }) => ({ spec, sql, verify })),
+      );
+    const before = yield* Effect.result(read(old));
+    if (
+      before._tag === "Success" &&
+      !isDeepStrictEqual(before.success, yield* read(own))
+    )
+      return yield* Effect.fail(
+        new Error(
+          "The job changed after it finished. Create another job for other rows.",
+        ),
+      );
   }
-  return jobs;
+  const { source, destination } = yield* checkJob(own, name, steps, tables);
+  return { name, source, destination };
 });
 
-type Job = Effect.Success<ReturnType<typeof backfillJobs>>[number];
+type Job = Effect.Success<ReturnType<typeof usableJob>>;
 
 // Whether a job copies every older row into the tables that a view uses, and
 // not into earlier ones with the same names.
@@ -552,14 +560,19 @@ export const collect = Effect.fn("CI.collect")(function* (
     const refused =
       deployable._tag === "Failure" ? deployable.failure : undefined;
     // Offline analysis accepts some SQL that Clickbox does not deploy, such as
-    // replicated engines. It can still be reviewed.
+    // replicated engines. It can still be reviewed. Views keep their own SQL,
+    // because replay changes when they refresh.
     const views =
       deployable._tag === "Success"
         ? deployable.success
         : yield* attempt(
             "Migration review",
             adaptLocal(steps).pipe(
-              Effect.flatMap(({ local }) => validateReplay(local)),
+              Effect.flatMap(({ local }) =>
+                validateDeployment(
+                  steps.map((s, i) => (s.kind === "view" ? s : local[i]!)),
+                ).pipe(Effect.catch(() => validateReplay(local))),
+              ),
             ),
             invalid,
           );
@@ -573,19 +586,31 @@ export const collect = Effect.fn("CI.collect")(function* (
           message: "cannot be deployed by Clickbox.",
           details: [refused.message],
         });
-      // Every branch would fail for what the base branch already has.
+      // Something else deploys a project whose base branch already has such
+      // SQL, so new SQL of that kind is no mistake there.
       else
         report.unchecked.push({
           part: "Deployment",
-          reason: refused.message,
+          reason:
+            "The base branch already has SQL that Clickbox cannot deploy. " +
+            refused.message,
           failed: false,
         });
     }
-    const ids = yield* Effect.forEach(
-      [before!.migrations, target.migrations],
-      (directory) =>
-        projectId(directory).pipe(Effect.orElseSucceed(() => undefined)),
+    if (!views && !report.problems.some((p) => p.kind === "migration"))
+      report.unchecked.push({
+        part: "Migration review",
+        reason: refused?.message ?? "The migrations could not be analysed.",
+        failed: true,
+      });
+    const directories = [before!.migrations, target.migrations] as const;
+    const ids = yield* Effect.forEach(directories, (directory) =>
+      projectId(directory).pipe(Effect.orElseSucceed(() => undefined)),
     );
+    // The first format had no ID, and still deploys without one.
+    const needsId = (s: MigrationSteps[number]) =>
+      s.path.includes("/migration.sql") || s.path.includes("#");
+    const deployed = new Set(steps.filter((s) => !pending.includes(s)));
     if (ids[0] && ids[1] !== ids[0])
       report.problems.push({
         kind: "history",
@@ -595,13 +620,11 @@ export const collect = Effect.fn("CI.collect")(function* (
           (ids[1] ? "changed" : "removed") +
           ". Clickbox finds what a database already ran by this ID. Restore the file from the base branch.",
       });
-    else if (
-      !ids[1] &&
-      steps.some(
-        (s) => s.path.includes("/migration.sql") || s.path.includes("#"),
-      )
-    ) {
-      if (applied.size)
+    else if (!ids[1] && steps.some(needsId)) {
+      const old = yield* load(before!.migrations).pipe(
+        Effect.orElseSucceed((): MigrationSteps => []),
+      );
+      if (old.some(needsId))
         report.unchecked.push({
           part: "Deployment",
           reason: "The project has no ID, so Clickbox cannot deploy it.",
@@ -622,7 +645,18 @@ export const collect = Effect.fn("CI.collect")(function* (
       externalSteps(target.migrations),
       invalid,
     );
-    const jobs = yield* backfillJobs(target.migrations, steps, after?.tables);
+    const usable = (name: string) =>
+      Effect.result(
+        usableJob(name, directories, steps, deployed, after?.tables),
+      );
+    const jobs: Job[] = [];
+    for (const file of globSync("*/backfill.json", {
+      cwd: resolve(target.migrations, "../backfills"),
+    }).sort()) {
+      const job = yield* usable(dirname(file));
+      // The backfill commands explain what is wrong with any other.
+      if (job._tag === "Success") jobs.push(job.success);
+    }
     // Deploying stops at a migration whose backfill cannot run.
     const gates = new Map(
       pending.flatMap((s): [string, string][] =>
@@ -630,15 +664,7 @@ export const collect = Effect.fn("CI.collect")(function* (
       ),
     );
     for (const [migration, name] of gates) {
-      const gate = yield* Effect.result(
-        projectId(target.migrations).pipe(
-          Effect.flatMap((id) =>
-            id
-              ? checkJob(target.migrations, name, steps, after?.tables)
-              : Effect.fail(new Error("The project has no ID.")),
-          ),
-        ),
-      );
+      const gate = yield* usable(name);
       if (gate._tag === "Failure")
         report.problems.push({
           kind: "migration",

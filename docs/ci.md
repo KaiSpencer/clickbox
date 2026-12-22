@@ -94,7 +94,7 @@ The report treats every migration on the base branch as deployed. It does not kn
 
 Keep `.clickbox.json` when you move a migrations directory. Without that ID, Clickbox recognizes a moved directory only by a migration with the same name or content.
 
-Data loss, rewrites and backfills come from migrations. In a project with only `schema/`, the report lists them as not checked. It does the same for deployment when the base branch already has SQL that Clickbox can only analyse, such as replicated engines.
+Data loss, rewrites and backfills come from migrations. In a project with only `schema/`, the report lists them as not checked. It does the same for deployment when the base branch already has SQL that Clickbox can only analyse, such as replicated engines. New SQL of that kind then does not fail the run either.
 
 It needs a migrations directory or saved definitions in `schema/`. Projects that only have a [schema export](checks.md#check-against-a-schema-export) can use `clickbox check`.
 
