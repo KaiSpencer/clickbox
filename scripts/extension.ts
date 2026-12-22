@@ -35,7 +35,7 @@ export async function checkReviewer(
   request: Fetch = get,
 ) {
   const setup =
-    "Follow the one-time setup in docs/contributing/releasing.md, then rerun the failed jobs.";
+    "Follow the one-time setup in docs/contributing/releasing.md, then rerun this job.";
   const response = await request(
     "https://api.github.com/repos/" +
       repository +
@@ -52,9 +52,11 @@ export async function checkReviewer(
     throw Error("There is no " + environment + " environment. " + setup);
   if (!response.ok)
     throw Error("Could not read the environment: HTTP " + response.status);
-  const { protection_rules: rules } = (await response.json()) as {
-    protection_rules?: { type: string; reviewers?: unknown[] }[];
-  };
+  const { protection_rules: rules, can_admins_bypass: bypass } =
+    (await response.json()) as {
+      can_admins_bypass?: boolean;
+      protection_rules?: { type: string; reviewers?: unknown[] }[];
+    };
   if (
     !rules?.some(
       (rule) => rule.type === "required_reviewers" && rule.reviewers?.length,
@@ -62,6 +64,14 @@ export async function checkReviewer(
   )
     throw Error(
       "The " + environment + " environment has no required reviewer. " + setup,
+    );
+  // On by default. It lets an administrator start the job without a review.
+  if (bypass !== false)
+    throw Error(
+      "Administrators can bypass the approval in the " +
+        environment +
+        " environment. " +
+        setup,
     );
 }
 
@@ -118,7 +128,7 @@ export async function checkCli(version: string, request: Fetch = get) {
     throw Error(
       "Publish clickbox-cli " +
         version +
-        " first, then rerun the failed jobs. Nothing was published.",
+        " first, then rerun this job. Nothing was published.",
     );
   if (!response.ok) throw Error("Could not read npm: HTTP " + response.status);
 }

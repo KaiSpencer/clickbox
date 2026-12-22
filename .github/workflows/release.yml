@@ -224,6 +224,10 @@ jobs:
   extension-publish:
     needs: [verify, extension-test, extension-gate]
     name: Publish the VS Code extension
+    # One at a time, so a second run sees what the first one published.
+    concurrency:
+      group: vscode-marketplace
+      cancel-in-progress: false
     environment: vscode-marketplace
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 45

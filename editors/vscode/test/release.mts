@@ -128,8 +128,14 @@ try {
   );
   const text = existsSync(result) ? readFileSync(result, "utf8") : "";
   console.log(text);
-  if (!text.endsWith("passed\n")) {
-    console.log(run.stdout, run.stderr, run.error ?? "");
+  if (run.status !== 0 || !text.endsWith("passed\n")) {
+    console.log(
+      run.status,
+      run.signal,
+      run.stdout,
+      run.stderr,
+      run.error ?? "",
+    );
     throw Error("The extension smoke test failed");
   }
 } finally {

@@ -78,28 +78,30 @@ Merging a **Version Packages** PR that raises the extension's version starts the
 
 1. **verify** builds the `.vsix` once and keeps it as the `clickbox-sql` artifact with its SHA-256.
 2. **Test the VS Code extension** installs that file in VS Code and checks it with the CLI from the same commit. If only the extension changed, it uses the published CLI with the version in `packages/cli/package.json`.
-3. **Check that publishing needs approval** fails if the `vscode-marketplace` environment is missing or has no required reviewer. GitHub would otherwise create the environment without protection and publish straight away.
-4. **Publish the VS Code extension** waits for your approval.
+3. **Check that publishing needs approval** fails if the `vscode-marketplace` environment is missing, has no required reviewer or lets administrators bypass the approval. GitHub would otherwise create the environment without protection and publish straight away.
+4. **Publish the VS Code extension** waits for your approval. The request can appear before npm staging has finished.
 
 If the release includes npm packages, [publish them](#staging-and-approval) first. Then open the run, choose **Review deployments**, select `vscode-marketplace` and approve. The job checks that the matching `clickbox-cli` is on npm, tests the extension with it, checks the file's hash and uploads that file. It finishes when the Marketplace lists the version, which took eight minutes for 0.1.0.
 
 | The job says | What to do |
 | --- | --- |
-| Publish clickbox-cli X first | Nothing was published. Publish the CLI, then rerun the failed jobs and approve again. |
+| Publish clickbox-cli X first | Nothing was published. Publish the CLI, then rerun this job and approve again. |
 | Already on the Marketplace | Nothing. The job passes without publishing. |
-| Could not sign in to the Marketplace | Nothing was published. Check the Trusted Publishing policy below, then rerun the failed jobs. |
-| The outcome is unknown | Check the [publisher page](https://marketplace.visualstudio.com/manage/publishers/clickbox). If the version is not there, rerun the failed jobs. |
+| Could not sign in to the Marketplace | Nothing was published. Check the Trusted Publishing policy below, then rerun this job. |
+| The outcome is unknown | Check the [publisher page](https://marketplace.visualstudio.com/manage/publishers/clickbox). If the version is not there, rerun this job. |
 | Has not listed it after 20 minutes | The upload was accepted. Check the publisher page for a verification error. Do not upload the file again. |
+
+Rerun only the extension job, using the rerun button beside it. **Re-run failed jobs** would also repeat a failed npm staging job, which you must [reconcile](#staging-and-approval) first.
 
 The job never uploads twice by itself. On a rerun, it first checks the Marketplace, and `vsce` refuses a version that is already uploaded, even if it is still being verified.
 
-GitHub cancels a job that waits more than 30 days for approval, and a run can be rerun only within 30 days. After that, dispatch **Stage npm release** from main with package `clickbox-sql` and the version in `editors/vscode/package.json`. This builds and tests a new file from the latest main, so check first that main has no unreleased extension changes.
+GitHub cancels a job that waits more than 30 days for approval, and a run can be rerun only within 30 days. After that, dispatch **Stage npm release** from main with package `clickbox-sql` and the version in `editors/vscode/package.json`. This builds and tests a new file from the latest main, so check first that main has no unreleased extension changes. Reject or cancel an older run that still waits for approval, because only one publish job runs at a time.
 
 ### One-time setup
 
 Do this before the first automated release. Until then the workflow stops before publishing.
 
-1. In the repository, open **Settings → Environments** and create `vscode-marketplace`. Turn on **Required reviewers** and add yourself. Leave **Prevent self-review** off, because you may also be the person who merged. Under **Deployment branches and tags**, choose **Selected branches and tags** and add `main`.
+1. In the repository, open **Settings → Environments** and create `vscode-marketplace`. Turn on **Required reviewers** and add yourself. Leave **Prevent self-review** off, because you may also be the person who merged. Turn off **Allow administrators to bypass configured protection rules**, which is on by default. Under **Deployment branches and tags**, choose **Selected branches and tags** and add `main`.
 2. On the [publisher page](https://marketplace.visualstudio.com/manage/publishers/clickbox), open **Trusted Publishing**, expand **Create** and enter:
 
 | Field | Value |

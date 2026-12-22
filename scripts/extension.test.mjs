@@ -34,18 +34,23 @@ it("requires an environment with a reviewer", async () => {
   const check = (body, status) =>
     checkReviewer("owner/repo", "token", reply(body, status));
   const rule = { type: "required_reviewers", reviewers: [{ type: "User" }] };
-  await check({ protection_rules: [{ type: "branch_policy" }, rule] });
+  const rules = [{ type: "branch_policy" }, rule];
+  await check({ protection_rules: rules, can_admins_bypass: false });
+  for (const bypass of [true, undefined])
+    await expect(
+      check({ protection_rules: rules, can_admins_bypass: bypass }),
+    ).rejects.toThrow("Administrators can bypass");
   await expect(check({}, 404)).rejects.toThrow("There is no");
   await expect(check({}, 403)).rejects.toThrow("HTTP 403");
-  for (const rules of [
+  for (const missing of [
     undefined,
     [],
     [{ type: "branch_policy" }],
     [{ type: "required_reviewers", reviewers: [] }],
   ])
-    await expect(check({ protection_rules: rules })).rejects.toThrow(
-      "no required reviewer",
-    );
+    await expect(
+      check({ protection_rules: missing, can_admins_bypass: false }),
+    ).rejects.toThrow("no required reviewer");
 });
 
 it("reads the listed versions and refuses to go back", async () => {
