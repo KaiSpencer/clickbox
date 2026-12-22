@@ -98,10 +98,12 @@ Some views are refused because the result could be wrong or could not be checked
 
 - **Float columns, and types that contain floats, such as `Point`.** The order of the rows changes a float sum, so a correct copy can look wrong. Use a `Decimal`, or write the job yourself with a tolerance that suits your data.
 - **A destination type that differs from the result.** ClickHouse can shorten a large sum to fit a smaller type without an error. The message names the type to use.
-- **`ALIAS` columns.** ClickHouse computes them again on every read, so the check may see other values. A view with one key and `count()` can still use one.
+- **Columns whose value can change between reads.** ClickHouse computes an `ALIAS` column on every read. It does the same for a `DEFAULT` or `MATERIALIZED` column in rows that are older than the column. Clickbox accepts them if the expression uses only constants, other columns, operators and common functions such as `toDate`. It refuses `rand()`, `now()` and dictionary lookups. A column that was in the original `CREATE TABLE`, such as `ts DateTime DEFAULT now()`, is stored with every row and always works. For a table that you pulled from a server, Clickbox can't see whether a column was added earlier.
 - **`SummingMergeTree` that would merge the wrong rows.** Every key must be in `ORDER BY`. If you list columns, as in `SummingMergeTree(revenue)`, the list must include every count and sum. `min` and `max` are refused, because this engine would add them up.
 
 `SummingMergeTree` deletes a row when all its sums are zero. If the view has no `count()`, the check ignores such groups, because a missing row is then correct. It still fails if an empty group has a value in the destination, or the other way round. If one of the sums is `Nullable`, add `count()` to the view, so that every group stays visible.
+
+If merges change or remove rows in the source, as with `ReplacingMergeTree` or a `TTL`, the source can give another result after the copy. The check then fails, even though the copy was right when it ran. Write the job yourself for such a table, with a query and a check that suit your data.
 
 ## Choose a batch strategy
 

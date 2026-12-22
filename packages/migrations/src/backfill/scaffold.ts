@@ -7,7 +7,7 @@ import * as Schema from "effect/Schema";
 import type { Backfill } from "../backfill.ts";
 import { definedViews, viewParts } from "../definition.ts";
 import { fault, reconstruct, type Snapshot } from "../schema.ts";
-import { load } from "../source.ts";
+import { load, type MigrationSteps } from "../source.ts";
 import { validateDeployment } from "../validate.ts";
 import { decodeSpec, loadDefinition, planDefinition } from "./planner.ts";
 import { predicate, type Spec } from "./ranges.ts";
@@ -67,6 +67,8 @@ type Value = {
 };
 export type ViewShape = { keys: Key[]; values: Value[] };
 
+// Names that are values in SQL. A check would compare the value with itself.
+const value = /^(null|true|false|nan|inf(inity)?)$/i;
 const ticks = (name: string) =>
   "`" + name.replaceAll("\\", "\\\\").replaceAll("`", "\\`") + "`";
 // Without quotes, a name such as true or infinity is a value, and one such as
@@ -77,11 +79,7 @@ export const quoter = Effect.fn("Backfill.quoter")(function* (
 ) {
   const plain = new Set<string>();
   for (const name of new Set(names)) {
-    if (
-      !/^[A-Za-z_]\w*$/.test(name) ||
-      /^(null|true|false|nan|inf(inity)?)$/i.test(name)
-    )
-      continue;
+    if (!/^[A-Za-z_]\w*$/.test(name) || value.test(name)) continue;
     const use = (n: string) =>
       parseSql(
         `SELECT ${n}, sum(${n}) FROM t WHERE ${n} >= {from:UInt64} AND ${n} < {to:UInt64} GROUP BY ${n}, ${n} HAVING sum(${n}) != 0`,
@@ -229,18 +227,79 @@ const columnList = Schema.is(
           Schema.Struct({
             name: Schema.String,
             default_specifier: Schema.optional(Schema.String),
+            default_expression: Schema.optional(Schema.Unknown),
           }),
         ),
       }),
     }),
   }),
 );
-// ClickHouse computes an ALIAS on every read. One like rand() never gives the
-// same value twice, so the check would fail after a correct insert.
+const named = Schema.Struct({ name: Schema.String });
+const alterations = Schema.is(
+  Schema.Struct({
+    command_list: Schema.Struct({
+      children: Schema.Array(
+        Schema.Struct({
+          col_decl: Schema.optional(named),
+          column: Schema.optional(named),
+          rename_to: Schema.optional(named),
+        }),
+      ),
+    }),
+  }),
+);
+const isLiteral = Schema.is(Schema.Struct({ type: Schema.Literal("Literal") }));
+
+// Functions that give the same result for the same arguments. Anything else,
+// such as rand, now or a dictionary lookup, may not.
+const steady =
+  /^(plus|minus|multiply|divide|intDiv|modulo|negate|equals|notEquals|less|greater|lessOrEquals|greaterOrEquals|and|or|not|if|multiIf|ifNull|coalesce|nullIf|assumeNotNull|CAST|array|tuple|concat|lower|upper|length|substring|trim|abs|floor|ceil|round|least|greatest|cityHash64|sipHash64|xxHash64|to(U?Int(8|16|32|64|128|256)|String|Date(32)?|DateTime(64)?|Decimal(32|64|128|256)|YYYYMM(DD)?|Year|Month|DayOfMonth|DayOfWeek|Hour|Minute|StartOf(Year|Quarter|Month|Week|Day|Hour|Minute)|Monday))$/i;
+
+// The columns that the CREATE TABLE of a table declares and that no later step
+// changes. Every part stores a value for them, unless they are an ALIAS.
+export const originalColumns = Effect.fn("Backfill.originalColumns")(function* (
+  steps: MigrationSteps,
+  table: string,
+) {
+  let name = table;
+  const changed = new Set<string>();
+  for (const step of steps.toReversed()) {
+    if (step.kind === "renameTable" && step.to === name) {
+      name = step.target;
+      continue;
+    }
+    if (step.target !== name) continue;
+    const ast = yield* parseSql(step.sql).pipe(
+      Effect.mapError(() => fault(table, "Cannot read " + step.path + ".")),
+    );
+    if (step.kind === "create")
+      return new Set(
+        columnList(ast)
+          ? ast.columns_list.columns.children
+              .filter(
+                (c) =>
+                  !/^(ALIAS|EPHEMERAL)$/.test(c.default_specifier ?? "") &&
+                  !changed.has(c.name),
+              )
+              .map((c) => c.name)
+          : [],
+      );
+    if (alterations(ast))
+      for (const { col_decl, column, rename_to } of ast.command_list.children)
+        for (const c of [col_decl, column, rename_to])
+          if (c) changed.add(c.name);
+  }
+  return new Set<string>();
+});
+
+// ClickHouse computes an ALIAS on every read. It does the same for a DEFAULT or
+// MATERIALIZED column in rows that are older than the column. One like rand()
+// can then give the check another value than the insert, and hide a wrong row.
 export const checkSource = Effect.fn("Backfill.checkSource")(function* (
   view: string,
   { keys, values }: ViewShape,
   source: Snapshot[number],
+  original: ReadonlySet<string>,
 ) {
   const refuse = (reason: string) =>
     fault(view, "Cannot create a backfill for this view. " + reason);
@@ -248,11 +307,33 @@ export const checkSource = Effect.fn("Backfill.checkSource")(function* (
     Effect.mapError(() => refuse(`Cannot read ${source.name}.`)),
   );
   if (!columnList(table)) return yield* refuse(`Cannot read ${source.name}.`);
-  const used = new Set([...keys, ...values].map((o) => o.column));
-  for (const { name, default_specifier } of table.columns_list.columns.children)
-    if (default_specifier === "ALIAS" && used.has(name))
+  const columns = new Map(
+    table.columns_list.columns.children.map((c) => [c.name, c]),
+  );
+  const repeats = (node: unknown): boolean => {
+    if (isLiteral(node)) return true;
+    if (isIdentifier(node)) return columns.has(node.name) && fixed(node.name);
+    return (
+      isCall(node) &&
+      steady.test(node.name) &&
+      (node.arguments.children ?? []).every(repeats)
+    );
+  };
+  const fixed = (name: string): boolean => {
+    const column = columns.get(name);
+    if (!column?.default_specifier) return true;
+    if (column.default_specifier !== "ALIAS" && original.has(name)) return true;
+    return (
+      column.default_specifier !== "EPHEMERAL" &&
+      repeats(column.default_expression)
+    );
+  };
+  for (const { column } of [...keys, ...values])
+    if (column !== undefined && !fixed(column))
       return yield* refuse(
-        `${name} is an ALIAS column of ${source.name}, which ClickHouse computes again on every read.`,
+        columns.get(column)!.default_specifier === "ALIAS"
+          ? `${column} is an ALIAS column of ${source.name}. ClickHouse computes it on every read, and its expression may give another value each time.`
+          : `${column} was added to ${source.name} or changed after the table was created. ClickHouse computes it on every read of older rows, and its ${columns.get(column)!.default_specifier} expression may give another value each time.`,
       );
 });
 
@@ -534,12 +615,26 @@ export const scaffoldJob = Effect.fn("Backfill.create")(function* (
   const key = range.column;
   const columnType = typeOf(key);
   const [first] = shape.values;
+  // The first release accepted some aliases that need quotes elsewhere, such as
+  // top. They are safe if its two queries read them as names.
+  const plainAlias = (alias: string) =>
+    Effect.gen(function* () {
+      if (!/^\w+$/.test(alias) || value.test(alias)) return false;
+      const use = (n: string) =>
+        parseSql(
+          `SELECT k, count() AS ${n} FROM t GROUP BY k EXCEPT ALL SELECT k, ${n} FROM t WHERE k < 1`,
+        );
+      const trees = yield* Effect.option(
+        Effect.all([use(alias), use(ticks(alias))]),
+      );
+      return trees._tag === "Some" && isDeepStrictEqual(...trees.value);
+    });
   const single =
     shape.keys.length === 1 &&
     shape.values.length === 1 &&
     first?.fn === "count" &&
     !first.star &&
-    quote(first.name) === first.name &&
+    (yield* plainAlias(first.name)) &&
     range.name === key &&
     target.columns.length === 2 &&
     target.columns[0]?.[0] === key &&
@@ -547,7 +642,12 @@ export const scaffoldJob = Effect.fn("Backfill.create")(function* (
       ? first.name
       : undefined;
   yield* checkDestination(view, shape, table, target);
-  if (single === undefined) yield* checkSource(view, shape, table);
+  yield* checkSource(
+    view,
+    shape,
+    table,
+    yield* originalColumns(history, source),
+  );
   const numeric = unsigned.test(columnType);
   const requires = definition.path.split("/")[0]!;
   let spec: Backfill | Spec;
