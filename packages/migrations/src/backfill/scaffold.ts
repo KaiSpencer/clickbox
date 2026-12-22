@@ -322,39 +322,62 @@ const isLiteral = Schema.is(
 // assumeNotNull, which shows what a NULL hides.
 const steady =
   /^(plus|minus|multiply|divide|intDiv|modulo|negate|equals|notEquals|less|greater|lessOrEquals|greaterOrEquals|and|or|not|if|multiIf|ifNull|coalesce|nullIf|CAST|array|tuple|concat|lower|upper|length|substring|trim|abs|floor|ceil|round|least|greatest|cityHash64|sipHash64|xxHash64|dateTrunc|date_trunc|to(U?Int(8|16|32|64|128|256)|String|Date(32)?|DateTime(64)?|Decimal(32|64|128|256)|YYYYMM(DD)?|Year|Quarter|Month|DayOfMonth|DayOfWeek|DayOfYear|ISOWeek|ISOYear|Week|YearWeek|UnixTimestamp|Hour|Minute|StartOf(Year|ISOYear|Quarter|Month|Week|Day|Hour|Minute|Interval)|Monday|Interval\w+))$/i;
-// Whether an expression can be text. The literal 2025-01-01 is a complete date.
 type TypeOf = (column: string) => string | undefined;
-const isText = (node: unknown, typeOf: TypeOf): boolean => {
-  if (isLiteral(node))
-    return (
-      typeof node.value.value === "string" &&
-      node.value.field_type === "String" &&
-      !/^\d{4}-\d\d-\d\d/.test(node.value.value)
-    );
-  if (isIdentifier(node))
-    return /String|JSON|Dynamic|Variant/.test(typeOf(node.name) ?? "");
-  if (!isCall(node)) return true;
+const isSteady = (node: unknown, typeOf: TypeOf): boolean =>
+  isLiteral(node) ||
+  (isDirected(node) && isSteady(undirected(node), typeOf)) ||
+  (isIdentifier(node)
+    ? typeOf(node.name) !== undefined
+    : isCall(node) &&
+      steady.test(node.name) &&
+      (node.arguments.children ?? []).every((n) => isSteady(n, typeOf)));
+// Whether an expression holds text or dates. A text that starts with a full
+// date is only a date. One without digits, such as a time zone, is neither.
+const kinds = (node: unknown, typeOf: TypeOf): ("text" | "date")[] => {
+  const ofType = (type: string) => [
+    ...(/String|JSON|Dynamic|Variant/.test(type) ? ["text" as const] : []),
+    ...(/Date|Time/i.test(type) ? ["date" as const] : []),
+  ];
+  if (isDirected(node)) return kinds(undirected(node), typeOf);
+  if (isIdentifier(node)) return ofType(typeOf(node.name) ?? "");
+  if (isLiteral(node)) {
+    const { value } = node.value;
+    if (typeof value !== "string" || !/\d/.test(value)) return [];
+    if (/^\d{4}-\d\d-\d\d/.test(value)) return ["date"];
+    return node.value.field_type === "String" ? ["text"] : [];
+  }
+  if (!isCall(node)) return [];
   const args = node.arguments.children ?? [];
-  if (/^(if|multiIf|ifNull|coalesce|nullIf|least|greatest)$/i.test(node.name))
-    return args.some((a) => isText(a, typeOf));
-  return /^(toString|concat|lower|upper|substring|trim|CAST)$/i.test(node.name);
+  const [value, target] = args;
+  if (/^CAST$/i.test(node.name) && isLiteral(target))
+    return [
+      ...kinds(value, typeOf),
+      ...ofType(String(target.value.value)).filter((k) => k === "date"),
+    ];
+  return [
+    ...(/date|time|^to(YYYY|Year|Quarter|Month|Day|ISO|Week|Hour|Minute|StartOf|Monday|Interval)/i.test(
+      node.name,
+    )
+      ? ["date" as const]
+      : []),
+    ...args.flatMap((n) => kinds(n, typeOf)),
+  ];
 };
 // Whether an expression always gives the same value for the same columns. Each
-// column that it may use has a type.
-const repeats = (node: unknown, typeOf: TypeOf): boolean => {
-  if (isLiteral(node)) return true;
-  if (isDirected(node)) return repeats(undirected(node), typeOf);
-  if (isIdentifier(node)) return typeOf(node.name) !== undefined;
-  if (!isCall(node) || !steady.test(node.name)) return false;
-  const args = node.arguments.children ?? [];
-  // Text without a year gets one from today's date.
-  const [value, target] = args;
-  const dates =
-    /^to(Date(32)?|DateTime(64)?|UnixTimestamp)$/i.test(node.name) ||
-    (/^CAST$/i.test(node.name) &&
-      !(isLiteral(target) && !/Date/i.test(String(target.value.value))));
+// column that it may use has a type. ClickHouse can read a text without a year
+// as a date in the current year, so an expression may not hold both.
+const repeats = (node: unknown, typeOf: TypeOf, result = ""): boolean => {
+  const key = undirected(node);
+  // Each part of a sorting or partition key stands alone.
+  if (isCall(key) && key.name === "tuple" && !result)
+    return (key.arguments.children ?? []).every((n) => repeats(n, typeOf));
+  const found = kinds(key, typeOf);
   return (
-    !(dates && isText(value, typeOf)) && args.every((n) => repeats(n, typeOf))
+    isSteady(key, typeOf) &&
+    !(
+      found.includes("text") &&
+      (found.includes("date") || /Date|Time/i.test(result))
+    )
   );
 };
 
@@ -459,8 +482,10 @@ export const checkStored = Effect.fn("Backfill.checkStored")(function* (
     if (column.default_specifier !== "ALIAS" && original.has(name)) return true;
     return (
       column.default_specifier !== "EPHEMERAL" &&
-      repeats(column.default_expression, (n) =>
-        columns.has(n) && fixed(n) ? types.get(n) : undefined,
+      repeats(
+        column.default_expression,
+        (n) => (columns.has(n) && fixed(n) ? types.get(n) : undefined),
+        types.get(name) ?? "unknown",
       )
     );
   };
@@ -538,13 +563,21 @@ export const checkDestination = Effect.fn("Backfill.checkDestination")(
         return yield* refuse(
           `${name} is ${kind} in ${destination.name}, so a backfill cannot fill it.`,
         );
-    if (["MergeTree", "Memory"].includes(destination.engine)) return;
+    if (destination.engine === "Memory") return;
+    if (!storage(table))
+      return yield* refuse(`Cannot read ${destination.name}.`);
+    if (
+      table.columns_list.columns.children.some((c) => c.ttl !== undefined) ||
+      table.storage.ttl_table?.children.some((t) => t.mode === "GROUP_BY")
+    )
+      return yield* refuse(
+        `${destination.name} has a TTL that changes values instead of deleting rows, so the results can change after the check. Use a TTL that deletes whole rows.`,
+      );
+    if (destination.engine === "MergeTree") return;
     if (destination.engine !== "SummingMergeTree")
       return yield* refuse(
         `${destination.name} uses ${destination.engine}. Supported are MergeTree, SummingMergeTree and Memory.`,
       );
-    if (!storage(table))
-      return yield* refuse(`Cannot read ${destination.name}.`);
     const { engine, order_by, primary_key, partition_by, ttl_table, settings } =
       table.storage;
     const sorting = undirected(order_by ?? primary_key);
@@ -570,14 +603,9 @@ export const checkDestination = Effect.fn("Backfill.checkDestination")(
     const expiry = (ttl_table?.children ?? [])
       .flatMap((t) => [t.ttl_expr, t.where_expr])
       .filter((e) => e !== undefined);
-    // A column TTL can reset each row before or after they merge.
-    if (
-      table.columns_list.columns.children.some((c) => c.ttl !== undefined) ||
-      ttl_table?.children.some((t) => t.mode === "GROUP_BY") ||
-      !expiry.every((e) => repeats(e, key))
-    )
+    if (!expiry.every((e) => repeats(e, key)))
       return yield* refuse(
-        `${destination.name} has a TTL that can treat rows of one group differently, so merging can change the totals. Use a TTL for whole rows, with only the keys, dates and intervals in it.`,
+        `${destination.name} has a TTL that can treat rows of one group differently, so merging can change the totals. Use only the keys, dates and intervals in it.`,
       );
     const fixed = reads([sorting, partition_by]);
     // With this setting, a row expires only together with the rest of its part.
@@ -862,6 +890,8 @@ export const scaffoldJob = Effect.fn("Backfill.create")(function* (
       );
     if (numeric && unit)
       return yield* fault(name, "Use --unit only for temporal ranges.");
+    if (strategy !== "partition" && Number.isNaN(batchSize))
+      return yield* fault(name, "Provide --batch-size for range batching.");
     spec = yield* decodeSpec(
       JSON.stringify({
         version: 2,
