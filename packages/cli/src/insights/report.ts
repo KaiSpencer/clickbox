@@ -1,10 +1,11 @@
-import type { Log, Usage } from "./log.ts";
+import type { History } from "./history.ts";
+import type { Cost, Log, Previous, Usage } from "./log.ts";
 
 export const orders = {
-  time: (u: Usage) => u.totalMs,
-  rows: (u: Usage) => u.readRows,
-  bytes: (u: Usage) => u.readBytes,
-  memory: (u: Usage) => u.peakMemory,
+  time: (u: Previous) => u.totalMs,
+  rows: (u: Previous) => u.readRows,
+  bytes: (u: Previous) => u.readBytes,
+  memory: (u: Previous) => u.peakMemory,
 };
 export type Order = keyof typeof orders;
 export const isOrder = (value: string): value is Order =>
@@ -18,7 +19,29 @@ export function period(text: string) {
   return value >= 3600 && value <= 366 * 86400 ? value : undefined;
 }
 
-type Cost = Omit<Usage, "hash" | "first">;
+export type Version = Cost & {
+  hash: string;
+  /** Whether a file in the working tree has exactly this text. */
+  current: boolean;
+  p95Ms: number;
+  previous: Previous | null;
+  /** Its first run in the part of the log that was read. */
+  firstSeen: string;
+};
+export type Query = Cost & {
+  /** Every file that these versions can belong to. */
+  files: string[];
+  /** The files that no longer exist. */
+  deleted: string[];
+  /** The highest p95 of the versions, which is at least the p95 of all runs. */
+  p95MsUpperBound: number;
+  previous: Previous | null;
+  /** Change of the cost for each run, or of peak memory. 0.1 is 10% more. */
+  change: number | null;
+  /** When a new version of the file first ran. */
+  newVersionSince: string | null;
+  versions: Version[];
+};
 export type Insights = {
   version: 1;
   server: { host: string; name: string; database: string; version: string };
@@ -26,15 +49,18 @@ export type Insights = {
   by: Order;
   /** Whether at most 20 seconds, 1 GB and two threads were allowed. */
   limits: Log["limits"];
-  queries: (Cost & { files: string[]; hash: string })[];
-  /** Tagged queries that --limit left out. */
+  /** Whether the log could be compared with the period before. */
+  compared: boolean;
+  queries: Query[];
+  /** Queries that --limit left out. */
   omitted: number;
-  untagged: Cost | null;
+  untagged: (Cost & { p95Ms: number }) | null;
   /** Files of this project that the log has no runs for. */
   unused: string[];
   notes: string[];
 };
 
+const minRuns = 20;
 const number = (value: number) => value.toLocaleString("en-US");
 const plural = (n: number, one: string, many = one + "s") =>
   number(n) + " " + (n === 1 ? one : many);
@@ -45,19 +71,74 @@ const percent = (part: number, whole: number) => {
     ? "under 1%"
     : Math.floor(Number(value.toFixed(6))) + "%";
 };
+const iso = (seconds: number) => new Date(seconds * 1000).toISOString();
+const minute = (time: string) => time.slice(0, 16).replace("T", " ") + " UTC";
 
-const cost = (u: Usage): Cost => ({
+const cost = (u: Cost): Cost => ({
   runs: u.runs,
   failed: u.failed,
+  refused: u.refused,
   totalMs: u.totalMs,
-  p95Ms: u.p95Ms,
   readRows: u.readRows,
   readBytes: u.readBytes,
   peakMemory: u.peakMemory,
 });
+const addPrevious = (all: Previous[]): Previous => ({
+  runs: all.reduce((sum, u) => sum + u.runs, 0),
+  totalMs: all.reduce((sum, u) => sum + u.totalMs, 0),
+  readRows: all.reduce((sum, u) => sum + u.readRows, 0),
+  readBytes: all.reduce((sum, u) => sum + u.readBytes, 0),
+  peakMemory: all.reduce((most, u) => Math.max(most, u.peakMemory), 0),
+});
+const add = (all: Cost[]): Cost => ({
+  ...addPrevious(all),
+  failed: all.reduce((sum, u) => sum + u.failed, 0),
+  refused: all.reduce((sum, u) => sum + u.refused, 0),
+});
+
+function change(by: Order, now: Previous, before: Previous) {
+  if (now.runs < minRuns || before.runs < minRuns) return null;
+  const each = (u: Previous) => orders[by](u) / (by === "memory" ? 1 : u.runs);
+  return each(before) > 0 ? each(now) / each(before) - 1 : null;
+}
+
+/**
+ * When a version of a file first ran in production. Undefined unless the log
+ * shows that it did not run before, and Git that it is not an earlier version
+ * that came back, which takes the whole history.
+ */
+function newVersion(
+  versions: Usage[],
+  { server, compared }: Log,
+  seconds: number,
+  past: History | undefined,
+) {
+  const start = server.now - seconds;
+  if (server.logStart > start || past?.missing) return undefined;
+  const readFrom = Math.max(
+    server.logStart,
+    compared ? start - seconds : start,
+  );
+  const introduced = (u: Usage) => past?.versions.get(u.hash)?.introduced;
+  const newest = versions
+    .filter((u) => {
+      // A version that ran all along shows up soon after the log starts.
+      if (u.first < start || u.first - readFrom < seconds / 10) return false;
+      const own = introduced(u);
+      const earlier = versions.filter((other) => other.first < u.first);
+      return (
+        own !== undefined &&
+        earlier.length > 0 &&
+        earlier.every((other) => (introduced(other) ?? Infinity) < own)
+      );
+    })
+    .sort((a, b) => b.first - a.first)[0];
+  return newest?.first;
+}
 
 export function summarize(
-  { server, limits, usage }: Log,
+  log: Log,
+  /** The files with each text in the working tree. */
   files: ReadonlyMap<string, string[]>,
   options: {
     host: string;
@@ -65,20 +146,80 @@ export function summarize(
     seconds: number;
     by: Order;
     limit: number;
+    /** Show only the queries of this file. */
+    file?: string;
   },
+  past?: History,
 ): Insights {
-  const { host, since, seconds, by, limit } = options;
+  const { server, limits, usage } = log;
+  const { host, since, seconds, by, limit, file } = options;
   const order = orders[by];
-  const tagged = usage
-    .filter((u) => u.hash)
-    .sort((a, b) => order(b) - order(a) || (a.hash < b.hash ? -1 : 1));
-  const other = usage.find((u) => !u.hash);
+  const start = server.now - seconds;
+  const compared =
+    log.compared && !server.mayStopEarly && server.logStart <= start - seconds;
+
+  // Versions belong together when they can belong to exactly the same files.
+  const groups = new Map<string, { files: string[]; versions: Usage[] }>();
+  for (const u of usage) {
+    if (!u.hash) continue;
+    const names = [
+      ...new Set([
+        ...(files.get(u.hash) ?? []),
+        ...(past?.versions.get(u.hash)?.files ?? []),
+      ]),
+    ].sort();
+    const key = names.length ? names.join("\0") : u.hash;
+    const group = groups.get(key);
+    if (group) group.versions.push(u);
+    else groups.set(key, { files: names, versions: [u] });
+  }
+  const existing = new Set([...files.values()].flat());
+  const all = [...groups.values()]
+    .map(({ files: names, versions }): Query => {
+      const total = add(versions);
+      const previous = addPrevious(versions.map((u) => u.previous));
+      const since = newVersion(versions, log, seconds, past);
+      return {
+        files: names,
+        deleted: names.filter((name) => !existing.has(name)),
+        ...total,
+        p95MsUpperBound: versions.reduce(
+          (most, u) => Math.max(most, u.p95Ms),
+          0,
+        ),
+        previous: compared ? previous : null,
+        change: compared ? change(by, total, previous) : null,
+        newVersionSince: since === undefined ? null : iso(since),
+        versions: versions
+          .sort((a, b) => b.first - a.first || (a.hash < b.hash ? -1 : 1))
+          .map((u) => ({
+            hash: u.hash,
+            current: files.has(u.hash),
+            ...cost(u),
+            p95Ms: u.p95Ms,
+            previous: compared ? u.previous : null,
+            firstSeen: iso(u.first),
+          })),
+      };
+    })
+    // Without a run in this period there is nothing to rank.
+    .filter((q) => q.runs > 0)
+    .sort(
+      (a, b) =>
+        order(b) - order(a) ||
+        (a.versions[0]!.hash < b.versions[0]!.hash ? -1 : 1),
+    );
+  const mine =
+    file === undefined ? all : all.filter((q) => q.files.includes(file));
+  const shown = file === undefined ? mine.slice(0, limit) : mine;
+  const other = usage.find((u) => !u.hash && u.runs > 0);
+
   const notes: string[] = [];
-  if (!usage.length)
+  if (!all.length && !other)
     notes.push(
       "The log has no queries for this database in this period. Check that CLICKBOX_URL names the database your application connects to, or try a longer --since.",
     );
-  else if (!tagged.length)
+  else if (!all.length)
     notes.push(
       "Clickbox finds a file's queries by a tag that your application sends with them. To start tagging, update clickbox and clickbox-cli to 0.8.0 or later in your application, rebuild its bundle if it has one, and deploy it. Queries that ran before that stay unmatched, and so do queries without a SQL import.",
     );
@@ -100,16 +241,22 @@ export function summarize(
     notes.push(
       "The server logs only this account's failed queries. If your application has the same setting, its successful ones are missing here.",
     );
-  // Not Math.min(...), which fails for very many arguments.
-  const first = usage.reduce((min, u) => Math.min(min, u.first), Infinity);
-  const gap = first - (server.now - seconds);
-  if (usage.length && gap > seconds / 10)
+  if (server.logStart > start)
     notes.push(
-      `The first query logged in this period ran at ${new Date(first * 1000).toISOString().slice(0, 16).replace("T", " ")} UTC. If your application ran before that, part of the log is missing, for example because the server deleted it, and the totals are too low.`,
+      `The log of this server starts at ${minute(iso(server.logStart))}. Queries that ran before that are missing, so the totals can be too low.`,
     );
   if (server.mayStopEarly)
     notes.push(
       "This account's settings let ClickHouse stop early and return part of the log, so queries can be missing here and the totals can be too low.",
+    );
+  if (all.length && !compared)
+    notes.push(
+      `There is no comparison with the previous ${since}, because ` +
+        (!log.compared
+          ? "reading both periods needed more time, memory or rows than allowed."
+          : server.mayStopEarly
+            ? "part of the log can be missing."
+            : `the log starts at ${minute(iso(server.logStart))}.`),
     );
   const missing = Object.entries(limits).flatMap(([name, applied]) =>
     applied ? [] : [name],
@@ -118,15 +265,20 @@ export function summarize(
     notes.push(
       `This account does not accept all of Clickbox's limits. The log was read without a limit of ours on: ${missing.join(", ")}.`,
     );
-  const unknown = tagged.filter((u) => !files.has(u.hash)).length;
-  if (unknown)
+  const unknown = all.filter((q) => !q.files.length).length;
+  if (unknown && file === undefined)
     notes.push(
-      `${plural(unknown, "query matches", "queries match")} no file here. The file was edited or deleted since it was deployed, or belongs to another project.`,
+      `${plural(unknown, "query matches", "queries match")} no version of a file here. ` +
+        (past?.missing
+          ? `Older versions can be unknown, because ${past.missing}.`
+          : "They can belong to another project, or to a version that was never committed."),
     );
+  else if (file !== undefined && past?.missing)
+    notes.push(`Older versions can be missing here, because ${past.missing}.`);
   notes.push(
     `Read from one server, ${server.name} (ClickHouse ${server.version}). Each server keeps its own log, so queries that ran on others are not included.`,
   );
-  const seen = new Set(tagged.map((u) => u.hash));
+  const seen = new Set(all.flatMap((q) => q.files));
   return {
     version: 1,
     server: {
@@ -138,16 +290,11 @@ export function summarize(
     since,
     by,
     limits,
-    queries: tagged.slice(0, limit).map((u) => ({
-      files: files.get(u.hash) ?? [],
-      hash: u.hash,
-      ...cost(u),
-    })),
-    omitted: Math.max(0, tagged.length - limit),
-    untagged: other ? cost(other) : null,
-    unused: [...files].flatMap(([hash, names]) =>
-      seen.has(hash) ? [] : names,
-    ),
+    compared,
+    queries: shown,
+    omitted: mine.length - shown.length,
+    untagged: other ? { ...cost(other), p95Ms: other.p95Ms } : null,
+    unused: [...existing].filter((name) => !seen.has(name)).sort(),
     notes,
   };
 }
@@ -175,6 +322,12 @@ export function duration(ms: number) {
     return minutes + "m " + Math.floor((ms % 60_000) / 1000) + "s";
   return number(Math.floor(minutes / 60)) + "h " + (minutes % 60) + "m";
 }
+export function ago(seconds: number) {
+  const hours = Math.floor(seconds / 3600);
+  if (hours < 1) return plural(Math.floor(seconds / 60), "minute") + " ago";
+  if (hours < 48) return plural(hours, "hour") + " ago";
+  return plural(Math.floor(hours / 24), "day") + " ago";
+}
 
 const labels = {
   time: "total time",
@@ -183,38 +336,105 @@ const labels = {
   memory: "peak memory",
 } satisfies Record<Order, string>;
 
-export function text(insights: Insights, totals: { tagged: number }): string {
+function table(lines: string[][]) {
+  const widths = lines[0]!.map((_, i) =>
+    Math.max(...lines.map((line) => line[i]!.length)),
+  );
+  return lines.map((line) =>
+    line
+      .map((cell, i) =>
+        i ? cell.padStart(widths[i]!) : cell.padEnd(widths[i]!),
+      )
+      .join("  ")
+      .trimEnd(),
+  );
+}
+const heads = ["Runs", "Failed", "Total", "p95", "Rows", "Read", "Peak memory"];
+const cells = (u: Cost, p95: string) => [
+  number(u.runs),
+  number(u.failed),
+  duration(u.totalMs),
+  p95,
+  rows(u.readRows),
+  bytes(u.readBytes),
+  bytes(u.peakMemory),
+];
+const name = (q: Query) =>
+  q.files
+    .map((file) => file + (q.deleted.includes(file) ? " (deleted)" : ""))
+    .join(", ") || "unknown version " + q.versions[0]!.hash;
+
+function trend(q: Query, now: number) {
+  const parts: string[] = [];
+  if (q.change !== null) {
+    const value = Math.round(q.change * 100);
+    parts.push(
+      Math.abs(q.change) < 0.1
+        ? "same"
+        : (value > 0 ? "+" : "") + number(value) + "%",
+    );
+  } else if (q.previous) parts.push("too few runs");
+  if (q.newVersionSince)
+    parts.push(
+      `(new version ${ago(now - Date.parse(q.newVersionSince) / 1000)})`,
+    );
+  return parts.join(" ");
+}
+
+export function text(
+  insights: Insights,
+  { tagged, now, file }: { tagged: number; now: number; file?: string },
+): string {
   const { server, since, by, queries, omitted, untagged, unused } = insights;
   const lines = [
-    `${server.host}, database ${server.database}, last ${since}, by ${labels[by]}`,
+    `${server.host}, database ${server.database}, last ${since}` +
+      (file === undefined ? `, by ${labels[by]}` : ""),
     "",
   ];
-  const all = totals.tagged + (untagged?.totalMs ?? 0);
-  if (queries.length) {
-    const table = [
-      ["File", "Runs", "Failed", "Total", "p95", "Rows", "Read", "Peak memory"],
-      ...queries.map((q) => [
-        q.files.join(", ") || "unknown version " + q.hash,
-        number(q.runs),
-        number(q.failed),
-        duration(q.totalMs),
-        duration(q.p95Ms),
-        rows(q.readRows),
-        bytes(q.readBytes),
-        bytes(q.peakMemory),
-      ]),
-    ];
-    const widths = table[0]!.map((_, i) =>
-      Math.max(...table.map((row) => row[i]!.length)),
-    );
-    for (const row of table)
+  const per =
+    by === "memory" ? "peak" : `${labels[by].replace("total ", "")} per run`;
+  const against = `${per[0]!.toUpperCase()}${per.slice(1)} vs previous ${since}`;
+  if (file !== undefined) {
+    if (!queries.length) lines.push(`No runs logged for ${file}.`);
+    for (const q of queries) {
+      if (lines.at(-1)) lines.push("");
+      lines.push(name(q));
       lines.push(
-        row
-          .map((cell, i) =>
-            i ? cell.padStart(widths[i]!) : cell.padEnd(widths[i]!),
-          )
-          .join("  "),
+        ...table([
+          ["Version", "First seen", ...heads],
+          ...q.versions
+            .filter((v) => v.runs)
+            .map((v) => [
+              v.hash + (v.current ? " (current)" : ""),
+              minute(v.firstSeen),
+              ...cells(v, duration(v.p95Ms)),
+            ]),
+        ]),
       );
+      if (q.failed)
+        lines.push(
+          `Failed: ${number(q.refused)} before running, ${number(q.failed - q.refused)} while running.`,
+        );
+      const shown = trend(q, now);
+      if (shown) lines.push(against + ": " + shown);
+    }
+  } else if (queries.length) {
+    const trends = queries.map((q) => trend(q, now));
+    const compare = trends.some(Boolean);
+    lines.push(
+      ...table([
+        ["File", ...heads, ...(compare ? [against] : [])],
+        ...queries.map((q, i) => [
+          name(q),
+          ...cells(
+            q,
+            (q.versions.filter((v) => v.runs).length > 1 ? "≤ " : "") +
+              duration(q.p95MsUpperBound),
+          ),
+          ...(compare ? [trends[i]!] : []),
+        ]),
+      ]),
+    );
     if (omitted)
       lines.push(
         `${plural(omitted, "more query", "more queries")}. Use --limit to see more.`,
@@ -222,7 +442,7 @@ export function text(insights: Insights, totals: { tagged: number }): string {
     lines.push("");
     if (untagged)
       lines.push(
-        `Untagged: ${plural(untagged.runs, "query", "queries")}, ${percent(untagged.totalMs, all)} of the query time in this database.`,
+        `Untagged: ${plural(untagged.runs, "query", "queries")}, ${percent(untagged.totalMs, tagged + untagged.totalMs)} of the query time in this database.`,
       );
     if (unused.length)
       lines.push(

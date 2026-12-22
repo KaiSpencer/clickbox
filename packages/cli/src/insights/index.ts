@@ -3,27 +3,31 @@ import { sourceHash } from "@clickbox/mapper/source-hash";
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { config } from "../config.ts";
 import {
   discover,
   display,
+  ignores,
   InputError,
   NoQueries,
   project,
 } from "../discovery.ts";
 import { warning } from "../server-version.ts";
+import { history } from "./history.ts";
 import { LogError, readLog } from "./log.ts";
 import { isOrder, period, summarize, text } from "./report.ts";
 
 const usage =
-  "Usage: clickbox insights [--since <period>] [--by time|rows|bytes|memory] [--limit <n>] [-p, --project <directory|tsconfig>] [--json]\n\nRanks the project's SQL files by what they cost on the server in CLICKBOX_URL, from its query log. A period is a number of hours or days, such as 12h or 7d. Changes nothing on the server.";
+  "Usage: clickbox insights [query.sql] [--since <period>] [--by time|rows|bytes|memory] [--limit <n>] [-p, --project <directory|tsconfig>] [--json]\n\nRanks the project's SQL files by what they cost on the server in CLICKBOX_URL, from its query log. Name one file to see each of its versions. A period is a number of hours or days, such as 12h or 7d. Changes nothing on the server.";
 
 function options(args: string[]) {
-  let values;
+  let values, positionals;
   try {
-    ({ values } = parseArgs({
+    ({ values, positionals } = parseArgs({
       args,
+      allowPositionals: true,
       options: {
         project: { type: "string", short: "p" },
         since: { type: "string", default: "7d" },
@@ -36,6 +40,7 @@ function options(args: string[]) {
   } catch {
     throw new InputError(usage);
   }
+  if (positionals.length > 1) throw new InputError(usage);
   const { since, by, limit } = values;
   const seconds = period(since);
   if (seconds === undefined)
@@ -46,11 +51,11 @@ function options(args: string[]) {
     throw new InputError("Expected --by time, rows, bytes or memory");
   if (!/^[1-9]\d{0,3}$/.test(limit))
     throw new InputError("Expected --limit from 1 to 9999");
-  return { ...values, by, seconds, limit: Number(limit) };
+  return { ...values, by, seconds, limit: Number(limit), path: positionals[0] };
 }
 
 const run = Effect.fn("Insights.run")(function* (args: string[]) {
-  const { help, json, ...values } = options(args);
+  const { help, json, path, ...values } = options(args);
   if (help) return usage;
   const url = process.env.CLICKBOX_URL;
   if (!url)
@@ -60,21 +65,46 @@ const run = Effect.fn("Insights.run")(function* (args: string[]) {
     Effect.mapError(() => new InputError("Invalid clickbox.config.ts")),
   );
   if (settings.migrations) target.migrations = settings.migrations;
+  const benchmarks = settings.benchmarks?.directory;
   // Files with the same text share a hash.
   const files = new Map<string, string[]>();
-  for (const file of discover(target, [], settings.benchmarks?.directory)) {
+  for (const file of discover(target, [], benchmarks)) {
     const hash = sourceHash(readFileSync(file, "utf8"));
     files.set(hash, [...(files.get(hash) ?? []), display(target.root, file)]);
   }
   const log = yield* readLog(values.seconds);
   // The connection worked, so the URL is valid. Leave out its credentials.
   const { host } = new URL(url);
-  const insights = summarize(log, files, { ...values, host });
+  const current = new Set([...files.values()].flat());
+  let file = path && display(target.root, resolve(path));
+  // Git is only needed for versions that differ from the working tree.
+  const past =
+    log.usage.some((u) => u.hash && !files.has(u.hash)) ||
+    (file !== undefined && !current.has(file))
+      ? history(
+          target.root,
+          (name) => current.has(name),
+          ignores(target, benchmarks),
+        )
+      : undefined;
+  if (file !== undefined && !current.has(file)) {
+    const names = past?.names.get(file);
+    if (!names)
+      throw new InputError(
+        `${file} is not a SQL file of this project` +
+          (past?.missing
+            ? `. Its history can be incomplete, because ${past.missing}.`
+            : ", now or in its Git history."),
+      );
+    // A file that moved has one new name.
+    if (names.size === 1) [file] = names;
+  }
+  const insights = summarize(log, files, { ...values, host, file }, past);
   const message = warning(log.server.version);
   if (message) console.error("Clickbox: " + message);
   if (json) return JSON.stringify(insights);
   const tagged = log.usage.reduce((ms, u) => ms + (u.hash ? u.totalMs : 0), 0);
-  return text(insights, { tagged });
+  return text(insights, { tagged, now: log.server.now, file });
 });
 
 function failure(error: unknown) {

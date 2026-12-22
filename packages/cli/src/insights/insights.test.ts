@@ -1,6 +1,7 @@
 import { expect, test } from "vitest";
 import { explainFailure, fit, type Log, type Usage } from "./log.ts";
-import { duration, period, summarize, text } from "./report.ts";
+import type { History } from "./history.ts";
+import { ago, duration, period, summarize, text } from "./report.ts";
 
 const now = 1_800_000_000;
 const week = 7 * 86400;
@@ -8,12 +9,20 @@ const usage = (hash: string, values: Partial<Usage> = {}): Usage => ({
   hash,
   runs: 10,
   failed: 0,
+  refused: 0,
   totalMs: 1000,
   p95Ms: 100,
   readRows: 5000,
   readBytes: 2048,
   peakMemory: 1024,
-  first: now - week,
+  first: now - 2 * week,
+  previous: {
+    runs: 0,
+    totalMs: 0,
+    readRows: 0,
+    readBytes: 0,
+    peakMemory: 0,
+  },
   ...values,
 });
 const log = (rows: Usage[], server: Partial<Log["server"]> = {}): Log => ({
@@ -22,6 +31,7 @@ const log = (rows: Usage[], server: Partial<Log["server"]> = {}): Log => ({
     database: "app",
     version: "26.8.1.1",
     now,
+    logStart: 0,
     logQueries: true,
     logProbability: 1,
     logMinMs: 0,
@@ -29,6 +39,7 @@ const log = (rows: Usage[], server: Partial<Log["server"]> = {}): Log => ({
     mayStopEarly: false,
     ...server,
   },
+  compared: true,
   limits: { time: true, memory: true, threads: true },
   usage: rows,
 });
@@ -61,7 +72,9 @@ test("ranks by the chosen cost and names the files", () => {
     usage("", { totalMs: 100 }),
   ]);
   const order = (by: "time" | "rows" | "bytes" | "memory") =>
-    summarize(read, files, { ...options, by }).queries.map((q) => q.hash);
+    summarize(read, files, { ...options, by }).queries.map(
+      (q) => q.versions[0]!.hash,
+    );
   expect(order("time")).toEqual(["b", "f", "a"]);
   expect(order("rows")).toEqual(["b", "f", "a"]);
   expect(order("bytes")).toEqual(["a", "f", "b"]);
@@ -73,7 +86,7 @@ test("ranks by the chosen cost and names the files", () => {
     untagged: { totalMs: 100 },
     unused: ["c.sql"],
     notes: [
-      expect.stringMatching(/^1 query matches no file here/),
+      expect.stringMatching(/^1 query matches no version of a file here/),
       expect.stringMatching(/^Read from one server, ch-1/),
     ],
   });
@@ -87,6 +100,7 @@ test("shows shares of the whole period, not only of the listed queries", () => {
   ]);
   const output = text(summarize(read, files, { ...options, limit: 1 }), {
     tagged: 75,
+    now,
   });
   expect(output).toContain("Untagged: 10 queries, 25% of the query time");
   expect(output).toContain("1 more query. Use --limit");
@@ -97,22 +111,19 @@ test("shows shares of the whole period, not only of the listed queries", () => {
 test("tells a first-time user why nothing matches and what to do", () => {
   const untagged = text(
     summarize(log([usage("", { runs: 1234 })]), files, options),
-    { tagged: 0 },
+    { tagged: 0, now },
   );
   expect(untagged).toContain("None of the 1,234 queries logged");
   expect(untagged).toContain("0.8.0 or later");
   expect(untagged).not.toContain("File ");
-  const empty = text(summarize(log([]), files, options), { tagged: 0 });
+  const empty = text(summarize(log([]), files, options), { tagged: 0, now });
   expect(empty).toContain("no queries for this database in this period");
   expect(empty).toContain("CLICKBOX_URL names the database");
 });
 
 test("says when the totals can be too low", () => {
-  const notes = (server: Partial<Log["server"]>, first = now - week) =>
-    summarize(log([usage("a", { first })], server), files, options).notes.slice(
-      0,
-      -1,
-    );
+  const notes = (server: Partial<Log["server"]>) =>
+    summarize(log([usage("a")], server), files, options).notes.slice(0, -1);
   expect(notes({})).toEqual([]);
   expect(notes({ logQueries: false })).toEqual([
     expect.stringContaining("Query logging is off"),
@@ -131,12 +142,17 @@ test("says when the totals can be too low", () => {
   ]);
   expect(notes({ mayStopEarly: true })).toEqual([
     expect.stringContaining("stop early"),
+    expect.stringContaining("part of the log can be missing"),
   ]);
-  // A log that covers most of the period needs no warning.
-  expect(notes({}, now - week * 0.95)).toEqual([]);
-  expect(notes({}, now - week / 2)).toEqual([
-    expect.stringContaining("part of the log is missing"),
+  expect(notes({ logStart: now - week / 2 })).toEqual([
+    expect.stringMatching(/^The log of this server starts at 20/),
+    expect.stringContaining("no comparison with the previous 7d"),
   ]);
+  // It covers this period, but not all of the one before.
+  expect(notes({ logStart: now - 2 * week + 1 })).toEqual([
+    expect.stringContaining("no comparison with the previous 7d"),
+  ]);
+  expect(notes({ logStart: now - 2 * week })).toEqual([]);
   const without = (time: boolean, memory: boolean, threads: boolean) =>
     summarize(
       { ...log([usage("a")]), limits: { time, memory, threads } },
@@ -160,7 +176,7 @@ test("formats durations", () => {
 test("gives the same guidance in JSON as in text", () => {
   for (const rows of [[], [usage("")], [usage("a")]]) {
     const result = summarize(log(rows), files, options);
-    const output = text(result, { tagged: 0 });
+    const output = text(result, { tagged: 0, now });
     for (const note of result.notes) expect(output).toContain(note);
     expect(result.notes.at(-1)).toContain("Read from one server");
   }
@@ -210,4 +226,240 @@ test("fits the limits to what an account may set", () => {
   expect(fit([row("readonly", { max: "0" }), row("max_threads")])).toEqual({
     max_threads: 2,
   });
+});
+
+const day = 86400;
+const before = (runs: number, totalMs: number) => ({
+  runs,
+  totalMs,
+  readRows: runs * 10,
+  readBytes: 0,
+  peakMemory: 500,
+});
+// The current file has text "a". It had "old" and "older" before.
+const past: History = {
+  versions: new Map(
+    (["older", "old", "a"] as const).map((hash, i) => [
+      hash,
+      { files: ["a.sql"], introduced: 1000 + i },
+    ]),
+  ),
+  names: new Map(),
+};
+
+test("adds up the versions of a file and keeps each of them", () => {
+  const { queries, unused } = summarize(
+    log([
+      usage("a", { runs: 30, failed: 2, refused: 1, p95Ms: 50 }),
+      usage("old", { runs: 10, p95Ms: 400, peakMemory: 9000 }),
+      usage("b", { totalMs: 1 }),
+    ]),
+    files,
+    options,
+    past,
+  );
+  expect(queries).toHaveLength(2);
+  expect(queries[0]).toMatchObject({
+    files: ["a.sql"],
+    deleted: [],
+    runs: 40,
+    failed: 2,
+    refused: 1,
+    totalMs: 2000,
+    p95MsUpperBound: 400,
+    peakMemory: 9000,
+  });
+  expect(
+    Object.fromEntries(queries[0]!.versions.map((v) => [v.hash, v.current])),
+  ).toEqual({ a: true, old: false });
+  // One version has the same shape.
+  expect(queries[1]!.versions).toMatchObject([{ hash: "b", current: true }]);
+  expect(unused).toEqual(["c.sql"]);
+});
+
+test("names every file that a version can belong to", () => {
+  const shared: History = {
+    versions: new Map([
+      ["x", { files: ["a.sql", "gone.sql"], introduced: 1 }],
+      ["y", { files: ["gone.sql"], introduced: 1 }],
+    ]),
+    names: new Map(),
+  };
+  const result = summarize(
+    log([usage("a"), usage("x", { totalMs: 9 }), usage("y", { totalMs: 5 })]),
+    files,
+    options,
+    shared,
+  );
+  expect(result.queries.map((q) => [q.files, q.deleted])).toEqual([
+    [["a.sql"], []],
+    [["a.sql", "gone.sql"], ["gone.sql"]],
+    [["gone.sql"], ["gone.sql"]],
+  ]);
+  const output = text(result, { tagged: 0, now });
+  expect(output).toContain("a.sql, gone.sql (deleted) ");
+});
+
+test("compares the cost of a run, not the traffic", () => {
+  const change = (
+    values: Partial<Usage>,
+    by: "time" | "rows" | "memory" = "time",
+    changed: Partial<Log> = {},
+  ) =>
+    summarize({ ...log([usage("a", values)]), ...changed }, files, {
+      ...options,
+      by,
+    }).queries[0]!.change;
+  // Ten times the runs at the same cost each.
+  expect(
+    change({ runs: 1000, totalMs: 5000, previous: before(100, 500) }),
+  ).toBeCloseTo(0);
+  const slower = { runs: 100, totalMs: 1380, previous: before(100, 1000) };
+  expect(change(slower)).toBeCloseTo(0.38);
+  expect(change({ ...slower, readRows: 500 }, "rows")).toBeCloseTo(-0.5);
+  expect(change({ ...slower, peakMemory: 1000 }, "memory")).toBeCloseTo(1);
+  // Too few runs on either side.
+  expect(change({ ...slower, runs: 19 })).toBeNull();
+  expect(change({ ...slower, previous: before(19, 1000) })).toBeNull();
+  // Nothing to compare with.
+  expect(change({ ...slower, previous: before(100, 0) })).toBeNull();
+  const { server } = log([]);
+  expect(change(slower, "time", { compared: false })).toBeNull();
+  expect(
+    change(slower, "time", {
+      server: { ...server, logStart: now - 2 * week + 60 },
+    }),
+  ).toBeNull();
+  expect(
+    change(slower, "time", { server: { ...server, mayStopEarly: true } }),
+  ).toBeNull();
+  const show = (values: Partial<Usage>) =>
+    text(summarize(log([usage("a", values)]), files, options), {
+      tagged: 0,
+      now,
+    });
+  expect(show(slower)).toMatch(/Time per run vs previous 7d\n.* \+38%\n/);
+  expect(show({ ...slower, totalMs: 1050 })).toMatch(/ same\n/);
+  expect(show({ ...slower, runs: 3 })).toMatch(/ too few runs\n/);
+});
+
+test("keeps the current numbers when both periods are too much", () => {
+  const result = summarize(
+    { ...log([usage("a")]), compared: false },
+    files,
+    options,
+  );
+  expect(result).toMatchObject({
+    compared: false,
+    queries: [{ runs: 10, previous: null, versions: [{ previous: null }] }],
+  });
+  expect(result.notes[0]).toContain("more time, memory or rows than allowed");
+});
+
+test("calls a version new only when the log and Git show it", () => {
+  const since = (
+    rows: Usage[],
+    server: Partial<Log["server"]> = {},
+    known: History | undefined = past,
+  ) =>
+    summarize(log(rows, server), files, options, known).queries[0]!
+      .newVersionSince;
+  const start = now - 2 * week;
+  const fresh = [
+    usage("old", { first: start, previous: before(50, 100) }),
+    usage("a", { first: now - 3 * day }),
+  ];
+  expect(since(fresh)).toBe(new Date((now - 3 * day) * 1000).toISOString());
+  const output = text(summarize(log(fresh), files, options, past), {
+    tagged: 0,
+    now,
+  });
+  expect(output).toContain("(new version 3 days ago)");
+
+  // A rollback brings an earlier version back.
+  expect(
+    since([
+      usage("a", { first: start }),
+      usage("old", { first: now - 3 * day }),
+    ]),
+  ).toBeNull();
+  // The newest version came in between, and an earlier one is back now.
+  expect(
+    since([
+      usage("old", { first: start }),
+      usage("a", { first: now - 5 * day }),
+      usage("older", { first: now - 2 * day }),
+    ]),
+  ).toBe(new Date((now - 5 * day) * 1000).toISOString());
+  // The log starts later than this period, so it may have run before.
+  expect(since(fresh, { logStart: now - 6 * day })).toBeNull();
+  // It ran in the first hours that the log holds.
+  expect(
+    since(
+      [
+        usage("old", { first: now - week - 60 }),
+        usage("a", { first: now - week + 60 }),
+      ],
+      { logStart: now - week - 60 },
+    ),
+  ).toBeNull();
+  // It already ran in the previous period.
+  expect(since([fresh[0]!, usage("a", { first: now - 8 * day })])).toBeNull();
+  // The first version of a file is not a new version of it.
+  expect(since([fresh[1]!])).toBeNull();
+  // An earlier commit that is not in this clone may have had it already.
+  expect(
+    since(fresh, {}, { ...past, missing: "this is a shallow clone" }),
+  ).toBeNull();
+  // Git does not know when it was made.
+  const partial = { ...past, versions: new Map(past.versions) };
+  partial.versions.delete("a");
+  expect(
+    summarize(log(fresh), files, options, partial).queries.map(
+      (q) => q.newVersionSince,
+    ),
+  ).toEqual([null]);
+});
+
+test("shows every version of one file", () => {
+  const rows = [
+    usage("a", { runs: 25, failed: 3, refused: 1, first: now - 3 * day }),
+    usage("old", { runs: 5, previous: before(40, 4000) }),
+    usage("b"),
+  ];
+  const result = summarize(
+    log(rows),
+    files,
+    { ...options, limit: 1, file: "a.sql" },
+    past,
+  );
+  expect(result.queries.map((q) => q.files)).toEqual([["a.sql"]]);
+  expect(result.omitted).toBe(0);
+  const output = text(result, { tagged: 0, now, file: "a.sql" });
+  expect(output).toMatch(/^a \(current\) +2027-/m);
+  expect(output).toMatch(/^old +20/m);
+  expect(output).toContain("Failed: 1 before running, 2 while running.");
+  expect(output).toMatch(/^Time per run vs previous 7d: .*new version 3 days/m);
+  expect(
+    text(summarize(log(rows), files, { ...options, file: "c.sql" }, past), {
+      tagged: 0,
+      now,
+      file: "c.sql",
+    }),
+  ).toContain("No runs logged for c.sql.");
+});
+
+test("says why an older version can be unknown", () => {
+  const note = (known?: History) =>
+    summarize(log([usage("f")]), files, options, known).notes[0];
+  expect(note(past)).toContain("another project");
+  expect(note({ ...past, missing: "this is a shallow clone" })).toContain(
+    "because this is a shallow clone.",
+  );
+  expect([90, 5400, 47 * 3600, 3 * day].map(ago)).toEqual([
+    "1 minute ago",
+    "1 hour ago",
+    "47 hours ago",
+    "3 days ago",
+  ]);
 });

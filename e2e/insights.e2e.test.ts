@@ -1,7 +1,7 @@
 import { query } from "clickbox";
 import { expect } from "vitest";
 import { Effect } from "effect";
-import { spawnSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { join } from "node:path";
 import { sourceHash } from "../packages/mapper/src/source-hash.ts";
 import { columns } from "../packages/cli/src/insights/log.ts";
@@ -113,7 +113,9 @@ serverTests("clickbox insights", (it) => {
           omitted: 0,
           unused: ["queries/unused.sql"],
         });
-        expect(found.queries[0].hash).toBe(sourceHash(big));
+        expect(found.queries[0].versions).toMatchObject([
+          { hash: sourceHash(big), current: true, runs: 2 },
+        ]);
         expect(found.untagged.runs).toBeGreaterThan(0);
 
         const text = p.start(["--by", "rows", "--limit", "1"], url);
@@ -152,7 +154,9 @@ serverTests("clickbox insights", (it) => {
         yield* p.file("queries/big.sql", big + "-- edited\n");
         const edited = p.start(["--by", "rows"], url);
         expect(edited.stdout).toContain("unknown version " + sourceHash(big));
-        expect(edited.stdout).toContain("1 query matches no file here");
+        expect(edited.stdout).toContain(
+          "1 query matches no version of a file here",
+        );
       }),
   );
 
@@ -302,6 +306,140 @@ serverTests("clickbox insights", (it) => {
       }),
   );
 
+  it.effect.skipIf(!createUsers)(
+    "joins the versions of a file and compares it with the period before",
+    () =>
+      Effect.gen(function* () {
+        const p = yield* project;
+        const { url } = yield* p.account;
+        const git = (...args: string[]) =>
+          execFileSync("git", args, { cwd: p.dir, stdio: "ignore" });
+        git("init", "-q");
+        git("config", "user.name", "Test");
+        git("config", "user.email", "test@example.com");
+        git("config", "commit.gpgsign", "false");
+        const versions = [1, 2, 3].map(
+          (n) => `SELECT id, ${n} AS version FROM people\n`,
+        );
+        for (const sql of versions) {
+          yield* p.file("queries/people.sql", sql);
+          git("add", "-A");
+          git("commit", "-q", "-m", "x");
+        }
+        const at = Math.floor(Date.now() / 1000);
+        const hour = 3600;
+        // ClickHouse lets an administrator add entries to its log.
+        const log = (
+          sql: string,
+          hoursAgo: number,
+          runs: number,
+          ms: number,
+          tagged = true,
+        ) =>
+          Effect.promise(() =>
+            p.admin.command({
+              query: `INSERT INTO system.query_log (type, event_date, event_time,
+                  query_duration_ms, query_id, current_database,
+                  is_initial_query, read_rows)
+                SELECT 'QueryFinish', toDate(event_time), toDateTime({at:UInt32}) AS event_time,
+                  {ms:UInt64}, {tag:String} || toString(generateUUIDv4(number)),
+                  {name:String}, 1, 100 FROM numbers({runs:UInt64})`,
+              query_params: {
+                at: at - hoursAgo * hour,
+                ms,
+                tag: !tagged ? "other-" : `clickbox-${sourceHash(sql)}-`,
+                name: p.database,
+                runs,
+              },
+            }),
+          );
+        const [first, second, third] = versions as [string, string, string];
+        // Older than both periods, so the log covers them.
+        yield* log(first, 24 * 40, 1, 1);
+        yield* log(second, 24 * 10, 50, 100);
+        yield* log(third, 24 * 3, 50, 150);
+
+        const read = (...args: string[]) => {
+          const { status, stdout, stderr } = p.start(["--json", ...args], url);
+          expect(status, stdout + stderr).toBe(0);
+          return JSON.parse(stdout);
+        };
+        const found = read();
+        expect(found.compared).toBe(true);
+        expect(found.queries).toHaveLength(1);
+        expect(found.queries[0]).toMatchObject({
+          files: ["queries/people.sql"],
+          deleted: [],
+          runs: 50,
+          totalMs: 7500,
+          previous: { runs: 50, totalMs: 5000 },
+          versions: [
+            { hash: sourceHash(third), current: true, runs: 50 },
+            { hash: sourceHash(second), current: false, runs: 0 },
+          ],
+        });
+        expect(found.queries[0].change).toBeCloseTo(0.5);
+        expect(Date.parse(found.queries[0].newVersionSince)).toBe(
+          (at - 24 * 3 * hour) * 1000,
+        );
+        const text = p.start([], url).stdout;
+        expect(text).toContain("Time per run vs previous 7d");
+        expect(text).toMatch(/ \+50% \(new version 3 days ago\)$/m);
+
+        // A rollback to a version from before both periods is not new.
+        yield* log(first, 24, 50, 100);
+        const back = read().queries[0];
+        expect(back.versions.map((v: { hash: string }) => v.hash)).toEqual(
+          [first, third, second].map(sourceHash),
+        );
+        expect(Date.parse(back.newVersionSince)).toBe(
+          (at - 24 * 3 * hour) * 1000,
+        );
+        const one = p.start(["queries/people.sql"], url).stdout;
+        expect(one).toMatch(
+          new RegExp(`^${sourceHash(third)} \\(current\\) +20`, "m"),
+        );
+        expect(one).toMatch(new RegExp(`^${sourceHash(first)} +20`, "m"));
+        expect(p.start(["queries/none.sql"], url).stderr).toContain(
+          "error CB3001 queries/none.sql is not a SQL file of this project",
+        );
+
+        // The log does not go back two years.
+        expect(read("--since", "366d")).toMatchObject({
+          compared: false,
+          queries: [{ previous: null, change: null, newVersionSince: null }],
+        });
+
+        // Both periods are too much for this account, but one is not.
+        const other = yield* p.account;
+        yield* log("", 94, 300_000, 1, false);
+        const [{ rows }] = (yield* Effect.promise(async () =>
+          (
+            await p.admin.query({
+              query: `SELECT toUInt32(count()) AS rows FROM system.query_log
+                WHERE event_date >= today() - 3`,
+              format: "JSONEachRow",
+            })
+          ).json(),
+        )) as [{ rows: number }];
+        yield* Effect.promise(() =>
+          p.admin.command({
+            query: `ALTER USER ${other.name} SETTINGS readonly=2, max_rows_to_read=${rows + 100_000}`,
+          }),
+        );
+        const limited = p.start(["--json", "--since", "2d"], other.url);
+        expect(limited.status, limited.stdout + limited.stderr).toBe(0);
+        const partial = JSON.parse(limited.stdout);
+        expect(partial).toMatchObject({
+          compared: false,
+          queries: [{ runs: 50, previous: null }],
+        });
+        expect(partial.notes.join("\n")).toContain(
+          "more time, memory or rows than allowed",
+        );
+      }),
+  );
+
   it.effect("explains an empty result to a first-time user", () =>
     Effect.gen(function* () {
       const p = yield* project;
@@ -384,7 +522,7 @@ serverTests("clickbox insights", (it) => {
           [["--since", "1w"], "Expected --since"],
           [["--by", "cost"], "Expected --by"],
           [["--limit", "0"], "Expected --limit"],
-          [["extra"], "Usage: clickbox insights"],
+          [["one.sql", "two.sql"], "Usage: clickbox insights"],
         ] as const) {
           const result = p.start([...args], url);
           expect(result.status).toBe(2);

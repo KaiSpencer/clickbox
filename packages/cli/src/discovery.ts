@@ -46,13 +46,12 @@ export function project(
   };
 }
 
-export function discover(
-  { root, config, migrations, patterns }: ReturnType<typeof project>,
-  paths: string[],
+/** Whether a file is not an application query, such as a migration. */
+export function ignores(
+  { root, config, migrations }: ReturnType<typeof project>,
   benchmarks = "benchmarks",
 ) {
-  const files = new Set<string>();
-  const ignored = (file: string) =>
+  return (file: string) =>
     (process.env.CLICKBOX_SCHEMA !== undefined &&
       resolve(config ? dirname(config) : root, process.env.CLICKBOX_SCHEMA) ===
         file) ||
@@ -68,6 +67,16 @@ export function discover(
           part,
         ),
       );
+}
+
+export function discover(
+  target: ReturnType<typeof project>,
+  paths: string[],
+  benchmarks?: string,
+) {
+  const { root, patterns } = target;
+  const files = new Set<string>();
+  const ignored = ignores(target, benchmarks);
   function add(file: string) {
     if (
       ignored(file) ||

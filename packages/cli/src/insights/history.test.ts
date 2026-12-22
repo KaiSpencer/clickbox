@@ -1,0 +1,251 @@
+import { sourceHash } from "@clickbox/mapper/source-hash";
+import { execFileSync } from "node:child_process";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { afterEach, expect, test } from "vitest";
+import { currentNames, history, parseLog } from "./history.ts";
+
+const made: string[] = [];
+afterEach(() => {
+  for (const dir of made.splice(0)) rmSync(dir, { recursive: true });
+});
+const directory = () => {
+  const dir = mkdtempSync(join(tmpdir(), "clickbox-history-"));
+  made.push(dir);
+  return dir;
+};
+const read = (dir: string) =>
+  history(
+    dir,
+    (path) => existsSync(join(dir, path)),
+    (file) => file.includes("migrations"),
+  );
+const sql = (name: string, extra = "") =>
+  `SELECT ${name} AS a_rather_long_column\nFROM events\nWHERE id = 1\nORDER BY id\n${extra}`;
+
+function repository() {
+  const dir = directory();
+  const time = 1_700_000_000;
+  const git = (...args: string[]) =>
+    execFileSync("git", args, {
+      cwd: dir,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+      env: {
+        ...process.env,
+        GIT_COMMITTER_DATE: `${time} +0000`,
+        GIT_AUTHOR_DATE: `${time} +0000`,
+      },
+    });
+  git("init", "-q", "-b", "main");
+  git("config", "user.name", "Test");
+  git("config", "user.email", "test@example.com");
+  git("config", "commit.gpgsign", "false");
+  git("config", "uploadpack.allowFilter", "true");
+  const write = (path: string, text: string) => {
+    mkdirSync(dirname(join(dir, path)), { recursive: true });
+    writeFileSync(join(dir, path), text);
+  };
+  return {
+    dir,
+    git,
+    write,
+    // All in the same second, as after a rebase.
+    commit: () => {
+      git("add", "-A");
+      git("commit", "-q", "-m", "change");
+    },
+  };
+}
+
+test("links old versions to the current name of a file", () => {
+  const { dir, git, write, commit } = repository();
+  write("queries/old.sql", sql("one"));
+  commit();
+  write("queries/old.sql", sql("two").replaceAll("\n", "\r\n"));
+  commit();
+  git("mv", "queries/old.sql", "queries/new.sql");
+  write("queries/new.sql", sql("two", "-- moved\n"));
+  commit();
+  // Another file takes the old name.
+  write("queries/old.sql", "SELECT 'something else entirely'\n");
+  commit();
+  write("migrations/one.sql", "SELECT 'migration'\n");
+  commit();
+  const { versions, names, missing } = read(dir);
+  expect(missing).toBeUndefined();
+  expect(versions.get(sourceHash(sql("one")))?.files).toEqual([
+    "queries/new.sql",
+  ]);
+  expect(versions.get(sourceHash(sql("two")))?.files).toEqual([
+    "queries/new.sql",
+  ]);
+  expect(
+    versions.get(sourceHash("SELECT 'something else entirely'\n"))?.files,
+  ).toEqual(["queries/old.sql"]);
+  expect(versions.has(sourceHash("SELECT 'migration'\n"))).toBe(false);
+  expect(names.get("queries/old.sql")).toEqual(
+    new Set(["queries/new.sql", "queries/old.sql"]),
+  );
+});
+
+test("names every file that had a text, also deleted ones and other branches", () => {
+  const { dir, git, write, commit } = repository();
+  write("queries/a.sql", sql("shared"));
+  commit();
+  write("queries/copy.sql", sql("shared"));
+  commit();
+  write("queries/copy.sql", "SELECT 'different now'\n");
+  commit();
+  git("checkout", "-q", "-b", "never-merged");
+  write("queries/branch only.sql", sql("branch"));
+  commit();
+  git("checkout", "-q", "main");
+  const { versions } = read(dir);
+  expect(versions.get(sourceHash(sql("shared")))?.files).toEqual([
+    "queries/a.sql",
+    "queries/copy.sql",
+  ]);
+  expect(versions.get(sourceHash(sql("branch")))?.files).toEqual([
+    "queries/branch only.sql",
+  ]);
+});
+
+test("a revert does not make an old version new", () => {
+  const { dir, write, commit } = repository();
+  write("queries/a.sql", sql("one"));
+  commit();
+  write("queries/a.sql", sql("two"));
+  commit();
+  write("queries/a.sql", sql("one"));
+  commit();
+  const { versions } = read(dir);
+  const order = (name: string) =>
+    versions.get(sourceHash(sql(name)))!.introduced;
+  expect(order("one")).toBeLessThan(order("two"));
+});
+
+test("downloads nothing in a partial clone and reports what is missing", () => {
+  const { dir, git, write, commit } = repository();
+  write("queries/old.sql", sql("one"));
+  commit();
+  git("mv", "queries/old.sql", "queries/a.sql");
+  commit();
+  write("queries/a.sql", sql("two"));
+  commit();
+  const clone = join(directory(), "clone");
+  git(
+    "clone",
+    "-q",
+    "--no-local",
+    "--filter=blob:none",
+    "file://" + dir,
+    clone,
+  );
+  const absent = () =>
+    execFileSync("git", ["rev-list", "--objects", "--all", "--missing=print"], {
+      cwd: clone,
+      encoding: "utf8",
+    }).match(/^\?/gm)?.length ?? 0;
+  expect(absent()).toBe(1);
+  const { versions, missing } = read(clone);
+  expect(absent()).toBe(1);
+  expect(missing).toContain("does not have the text of every version");
+  expect(versions.get(sourceHash(sql("two")))?.files).toEqual([
+    "queries/a.sql",
+  ]);
+  expect(versions.has(sourceHash(sql("one")))).toBe(false);
+});
+
+test("reads a shallow clone and says that it is one", () => {
+  const { dir, git, write, commit } = repository();
+  write("queries/a.sql", sql("one"));
+  commit();
+  write("queries/a.sql", sql("two"));
+  commit();
+  const clone = join(directory(), "clone");
+  git("clone", "-q", "--depth=1", "file://" + dir, clone);
+  const { versions, missing } = read(clone);
+  expect(missing).toContain("shallow clone");
+  expect([...versions.keys()]).toEqual([sourceHash(sql("two"))]);
+});
+
+test("runs no program that the repository configures", () => {
+  const { dir, git, write, commit } = repository();
+  const marker = join(directory(), "ran");
+  const script = join(directory(), "program.sh");
+  writeFileSync(script, `#!/bin/sh\necho ran >> '${marker}'\ncat "$1"\n`);
+  chmodSync(script, 0o755);
+  write("queries/a.sql", sql("one"));
+  write(".gitattributes", "*.sql diff=evil filter=evil\n");
+  commit();
+  write("queries/a.sql", sql("two"));
+  commit();
+  for (const [name, value] of [
+    ["diff.external", script],
+    ["diff.evil.command", script],
+    ["diff.evil.textconv", script],
+    ["filter.evil.smudge", script],
+    ["core.fsmonitor", script],
+    ["core.pager", script],
+    ["gpg.program", script],
+    ["log.showSignature", "true"],
+  ] as const)
+    git("config", name, value);
+  const { versions, missing } = read(dir);
+  expect(missing).toBeUndefined();
+  expect(versions.size).toBe(2);
+  expect(existsSync(marker)).toBe(false);
+});
+
+test("reads a project in a subdirectory and works without a repository", () => {
+  const { dir, write, commit } = repository();
+  write("app/queries/a.sql", sql("one"));
+  write("other/queries/b.sql", sql("other"));
+  commit();
+  const { versions } = read(join(dir, "app"));
+  expect([...versions.values()].map((v) => v.files)).toEqual([
+    ["queries/a.sql"],
+  ]);
+  const none = read(directory());
+  expect(none.versions.size).toBe(0);
+  expect(none.missing).toContain("could not be read");
+  const path = process.env.PATH;
+  try {
+    process.env.PATH = directory();
+    expect(read(dir).missing).toContain("could not be read");
+  } finally {
+    process.env.PATH = path;
+  }
+});
+
+test("drops a record that Git did not finish", () => {
+  const record = `:100644 100644 ${"a".repeat(40)} ${"b".repeat(40)} M\0q/a.sql\0`;
+  const full = "100\0\n" + record + "90\0\n" + record;
+  expect(parseLog(full)).toHaveLength(2);
+  expect(parseLog(full.slice(0, -3))).toEqual([
+    { blob: "b".repeat(40), path: "q/a.sql" },
+  ]);
+});
+
+test("follows a file that another branch moved", () => {
+  const blob = "b".repeat(40);
+  expect(
+    currentNames(
+      [
+        { blob, path: "old.sql" },
+        { blob, from: "old.sql", path: "new.sql" },
+        { blob, path: "old.sql" },
+      ],
+      (path) => path === "new.sql",
+    ),
+  ).toEqual(["new.sql", "new.sql", "new.sql"]);
+});
