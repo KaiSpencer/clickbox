@@ -52,7 +52,13 @@ const storage = Schema.is(
       partition_by: Schema.optional(Schema.Unknown),
       ttl_table: Schema.optional(
         Schema.Struct({
-          children: Schema.Array(Schema.Struct({ mode: Schema.String })),
+          children: Schema.Array(
+            Schema.Struct({
+              mode: Schema.String,
+              ttl_expr: Schema.Unknown,
+              where_expr: Schema.optional(Schema.Unknown),
+            }),
+          ),
         }),
       ),
     }),
@@ -285,7 +291,15 @@ const isLiteral = Schema.is(Schema.Struct({ type: Schema.Literal("Literal") }));
 // Functions that give the same result for the same arguments. Anything else,
 // such as rand, now or a dictionary lookup, may not.
 const steady =
-  /^(plus|minus|multiply|divide|intDiv|modulo|negate|equals|notEquals|less|greater|lessOrEquals|greaterOrEquals|and|or|not|if|multiIf|ifNull|coalesce|nullIf|assumeNotNull|CAST|array|tuple|concat|lower|upper|length|substring|trim|abs|floor|ceil|round|least|greatest|cityHash64|sipHash64|xxHash64|to(U?Int(8|16|32|64|128|256)|String|Date(32)?|DateTime(64)?|Decimal(32|64|128|256)|YYYYMM(DD)?|Year|Month|DayOfMonth|DayOfWeek|Hour|Minute|StartOf(Year|Quarter|Month|Week|Day|Hour|Minute)|Monday))$/i;
+  /^(plus|minus|multiply|divide|intDiv|modulo|negate|equals|notEquals|less|greater|lessOrEquals|greaterOrEquals|and|or|not|if|multiIf|ifNull|coalesce|nullIf|assumeNotNull|CAST|array|tuple|concat|lower|upper|length|substring|trim|abs|floor|ceil|round|least|greatest|cityHash64|sipHash64|xxHash64|to(U?Int(8|16|32|64|128|256)|String|Date(32)?|DateTime(64)?|Decimal(32|64|128|256)|YYYYMM(DD)?|Year|Month|DayOfMonth|DayOfWeek|Hour|Minute|StartOf(Year|Quarter|Month|Week|Day|Hour|Minute)|Monday|Interval\w+))$/i;
+// Whether an expression always gives the same value for the same columns.
+const repeats = (node: unknown, column: (name: string) => boolean): boolean =>
+  isLiteral(node) ||
+  (isIdentifier(node)
+    ? column(node.name)
+    : isCall(node) &&
+      steady.test(node.name) &&
+      (node.arguments.children ?? []).every((n) => repeats(n, column)));
 
 // The columns that every part of a table stores since its CREATE TABLE. A column
 // that was added later is missing from older parts, so ClickHouse computes it.
@@ -345,6 +359,15 @@ export const originalColumns = Effect.fn("Backfill.originalColumns")(function* (
       columns.delete(column.name);
       if (rename_to && original !== undefined)
         columns.set(rename_to.name, original);
+      // DROP COLUMN a also drops a.b.
+      const under = [...columns.keys()].filter((n) =>
+        n.startsWith(column.name + "."),
+      );
+      for (const name of under) {
+        columns.delete(name);
+        if (rename_to)
+          columns.set(rename_to.name + name.slice(column.name.length), false);
+      }
     }
   }
   return new Set(
@@ -372,22 +395,13 @@ export const checkSource = Effect.fn("Backfill.checkSource")(function* (
   const columns = new Map(
     table.columns_list.columns.children.map((c) => [c.name, c]),
   );
-  const repeats = (node: unknown): boolean => {
-    if (isLiteral(node)) return true;
-    if (isIdentifier(node)) return columns.has(node.name) && fixed(node.name);
-    return (
-      isCall(node) &&
-      steady.test(node.name) &&
-      (node.arguments.children ?? []).every(repeats)
-    );
-  };
   const fixed = (name: string): boolean => {
     const column = columns.get(name);
     if (!column?.default_specifier) return true;
     if (column.default_specifier !== "ALIAS" && original.has(name)) return true;
     return (
       column.default_specifier !== "EPHEMERAL" &&
-      repeats(column.default_expression)
+      repeats(column.default_expression, (n) => columns.has(n) && fixed(n))
     );
   };
   for (const { column } of [...keys, ...values])
@@ -486,16 +500,19 @@ export const checkDestination = Effect.fn("Backfill.checkDestination")(
         return yield* refuse(
           `${destination.name} uses SummingMergeTree, which adds up rows with the same ORDER BY. Add the key ${name} to ORDER BY.`,
         );
-    // Such a TTL can delete one part of a sum, so that rows with the right total
-    // still merge into a wrong one.
-    const expires = reads([
-      ttl_table,
-      table.columns_list.columns.children.map((c) => c.ttl),
-    ]);
-    const expiring = values.find((v) => expires(v.name));
-    if (expiring || ttl_table?.children.some((t) => t.mode === "GROUP_BY"))
+    // Until rows merge, a group can have several. A TTL that treats them
+    // differently can turn the right total into a wrong one.
+    const key = (name: string) => keys.some((k) => k.name === name);
+    const expiry = [
+      ...(ttl_table?.children ?? []).flatMap((t) => [t.ttl_expr, t.where_expr]),
+      ...table.columns_list.columns.children.map((c) => c.ttl),
+    ].filter((e) => e !== undefined);
+    if (
+      ttl_table?.children.some((t) => t.mode === "GROUP_BY") ||
+      !expiry.every((e) => repeats(e, key))
+    )
       return yield* refuse(
-        `${destination.name} has a TTL that ${expiring ? "depends on " + expiring.name : "uses GROUP BY"}, so merging its rows can change the totals. Use a TTL on the keys only.`,
+        `${destination.name} has a TTL that can treat rows of one group differently, so merging can change the totals. Use only the keys, dates and intervals in it.`,
       );
     const fixed = reads([sorting, partition_by]);
     const listed = identifiers(engine.arguments);
