@@ -496,16 +496,10 @@ function withRows(
   );
 }
 
-// The statement or job that first writes to each table, before each statement
-// and after all of them. A backfill only starts on an empty destination.
-function writers(
-  steps: MigrationSteps,
-  views: ReadonlyMap<string, ViewEdges>,
-  // Tables that can already hold rows.
-  existing: ReadonlySet<string>,
-  // The first statement that waits for each job.
-  waits: ReadonlyMap<MigrationSteps[number], Job>,
-) {
+// The statement that first inserts rows into each table, before each statement
+// and after all of them. A backfill only starts on an empty destination. When
+// other jobs and scheduled views write is unknown.
+function writers(steps: MigrationSteps, views: ReadonlyMap<string, ViewEdges>) {
   const active = new Map<string, ViewEdges>();
   let written = new Map<string, string>();
   const write = (table: string, by: string, seen = new Set<string>()) => {
@@ -519,9 +513,6 @@ function writers(
   const before: ReadonlyMap<string, string>[] = [];
   for (const step of steps) {
     before.push(new Map(written));
-    const job = waits.get(step);
-    if (job && (existing.has(job.source) || written.has(job.source)))
-      write(job.destination, "The backfill job " + job.name);
     const view = views.get(step.path);
     if (view) active.set(step.target, view);
     if (step.kind === "dropView") active.delete(step.target);
@@ -1090,37 +1081,7 @@ export const collect = Effect.fn("CI.collect")(function* (
       states.set(step, state);
       return state;
     });
-    // Also known when the base commit has a migration that cannot be read.
-    const existing = new Set<string>();
-    for (const step of steps) {
-      if (pending.includes(step)) continue;
-      if (step.kind === "create") existing.add(step.target);
-      if (step.kind === "dropTable") existing.delete(step.target);
-      if (step.kind === "renameTable" && existing.delete(step.target))
-        existing.add(step.to);
-    }
-    const held = new Set([
-      ...existing,
-      ...(external ?? []).map((s) => s.target),
-    ]);
-    const copies = new Map<Step, Job>();
-    for (const name of new Set(steps.flatMap((s) => s.requires ?? []))) {
-      const found = yield* Effect.result(readJob(reviewed, name));
-      if (found._tag === "Failure") continue;
-      const definition = found.success;
-      const { source, destination, requires } = definition.spec;
-      copies.set(
-        steps.find((s) => s.requires === name)!,
-        {
-          name,
-          source,
-          destination,
-          requires,
-          definition,
-        },
-      );
-    }
-    const written = views && writers(steps, views, held, copies);
+    const written = views && writers(steps, views);
     const onBase = (name: string) =>
       bases.some((base) =>
         existsSync(resolve(base, "../backfills", name, "backfill.sql")),
@@ -1128,6 +1089,26 @@ export const collect = Effect.fn("CI.collect")(function* (
     // Right after the migration that a job requires.
     const ready = (requires: string | undefined) =>
       steps.findLastIndex((s) => migration(s) === requires) + 1;
+    // Right after the migrations that add the tables of a job. Unless one
+    // fails, a migration finishes before anyone can start a job.
+    const created = (job: Job) => {
+      const since = new Map<string, number>();
+      for (const s of steps) {
+        if (s.kind === "dropTable" || s.kind === "renameTable")
+          since.delete(s.target);
+        // Creating a table that is already there changes nothing.
+        const made =
+          s.kind === "create"
+            ? s.target
+            : s.kind === "renameTable"
+              ? s.to
+              : undefined;
+        if (made && !since.has(made)) since.set(made, ready(migration(s)));
+      }
+      return Math.max(
+        ...[job.source, job.destination].map((table) => since.get(table) ?? 0),
+      );
+    };
     const firstWait = (name: string) =>
       pending.find((s) => s.requires === name);
     // Deploying verifies a job again when its tables changed since it last did.
@@ -1155,7 +1136,7 @@ export const collect = Effect.fn("CI.collect")(function* (
         const gate = steps.findIndex((s) => s.requires === name);
         // One that is already on the base branch can have run long ago.
         const start = onBase(name)
-          ? ready(job.requires)
+          ? Math.max(ready(job.requires), created(job))
           : gate < 0
             ? steps.length
             : gate;
@@ -1302,10 +1283,19 @@ export const collect = Effect.fn("CI.collect")(function* (
           "/backfill.json back to an earlier one.",
       });
     }
+    // Also known when the base commit has a migration that cannot be read.
+    const existing = new Set<string>();
+    for (const step of steps) {
+      if (pending.includes(step)) continue;
+      if (step.kind === "create") existing.add(step.target);
+      if (step.kind === "dropTable") existing.delete(step.target);
+      if (step.kind === "renameTable" && existing.delete(step.target))
+        existing.add(step.to);
+    }
     const filled =
       external && views
         ? withRows(
-            held,
+            [...existing, ...external.map((s) => s.target)],
             steps,
             new Set(pending),
             views,

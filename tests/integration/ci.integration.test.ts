@@ -1474,7 +1474,7 @@ it.live("refuses a finished job that now requires a later migration", () =>
 
 it.live("refuses a backfill whose destination already gets rows", () =>
   Effect.gen(function* () {
-    const { fs, project, commit, report } = yield* repository({
+    const { commit, report } = yield* repository({
       [first]: events + "\n" + totals,
     });
     const view =
@@ -1532,18 +1532,6 @@ DROP TABLE seed;
 ${view}`,
     });
     expect((yield* report(0)).problems).toEqual([]);
-    // Another job fills it first.
-    const last = "migrations/20260104000000_last/";
-    yield* commit({
-      ...job("other", "events", "20260102000000_second"),
-      [last + "requires.json"]: '{"backfill":"other"}',
-      [last + "migration.sql"]: "ALTER TABLE events ADD COLUMN b String;",
-    });
-    expect((yield* report(1)).problems).toMatchObject(
-      refused("The backfill job history"),
-    );
-    yield* fs.remove(join(project, last), { recursive: true });
-
     // A job on the base branch can have run before the new rows.
     const old = yield* repository({
       [first]: events + "\n" + totals,
@@ -1551,6 +1539,17 @@ ${view}`,
     });
     yield* old.commit({ [second]: row, ...wait("history") });
     expect((yield* old.report(0)).problems).toEqual([]);
+    // But not before its tables existed, also when it requires nothing.
+    const { requires: _, ...free } = JSON.parse(plain);
+    const seeded = yield* repository({
+      [first]: [events, totals, row].join("\n"),
+      ...history,
+      [spec]: JSON.stringify(free),
+    });
+    yield* seeded.commit(wait("history"));
+    expect((yield* seeded.report(1)).problems).toMatchObject(
+      refused("20260101000000_initial/migration.sql#00000003"),
+    );
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
