@@ -661,6 +661,15 @@ export function descriptionRequest(
   };
 }
 
+// Checks values as an application passes them, and binds them for HTTP.
+export async function httpParameters(
+  params: Readonly<Fields>,
+  values: Readonly<Record<string, unknown>>,
+): Promise<Record<string, unknown>> {
+  const { parameters } = await import("./bindings.ts");
+  return parameters(params).bind(values as Record<string, Value>);
+}
+
 // DESCRIBE may include unsupported types outside the explicit column list.
 export function insertFields(
   table: string,
