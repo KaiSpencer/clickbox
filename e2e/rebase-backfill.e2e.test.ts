@@ -1,7 +1,7 @@
 import { join } from "node:path";
 import { Effect, Schedule } from "effect";
 import { expect } from "@effect/vitest";
-import { clickboxJson } from "./fixtures.ts";
+import { clickbox, clickboxJson } from "./fixtures.ts";
 import { proxy } from "./proxy.ts";
 import { emptyProject, serverTests } from "./server.ts";
 
@@ -391,7 +391,7 @@ serverTests("Rebase and backfills", (it) => {
     yield* p.exec(
       ["migrate", "rebase", name],
       new RegExp(
-        `It waits for backfill copy\\. .* after ${last}, .* Nothing was changed\\. Finish every backfill that has started before you apply anything\\. See https://clickbox.dev/docs/recovery#move-a-migration-that-waits-for-a-backfill`,
+        `It waits for backfill copy\\. .* could run that backfill after ${last}, .* Nothing was changed\\. Finish every backfill that has started before you apply anything\\. See https://clickbox.dev/docs/recovery#move-a-migration-that-waits-for-a-backfill`,
       ),
     );
     expect(yield* p.fs.exists(join(p.migrations, name))).toBe(true);
@@ -518,6 +518,89 @@ serverTests("Rebase and backfills", (it) => {
       yield* p.rebase(late);
       yield* p.exec(["migrate", "apply"]);
       yield* p.clean;
+    }),
+  );
+
+  it.effect("names the backfill of a migration that writes rows", () =>
+    Effect.gen(function* () {
+      const p = yield* project;
+      yield* p.run;
+      yield* publish(p, "published", other);
+      yield* p.file("schema/other.sql", other);
+      const late = yield* p.later(
+        yield* p.addMigration("late", "INSERT INTO events VALUES (9)"),
+        1,
+      );
+      yield* p.exec(["migrate", "rebase", late], /Data writes cannot/);
+      yield* p.wait(late);
+      yield* p.exec(
+        ["migrate", "rebase", late],
+        /It writes rows, which rebase never reorders, and waits for backfill copy\..* Nothing was changed\..*#move-a-migration-that-waits-for-a-backfill/,
+      );
+    }),
+  );
+
+  it.effect("lists started backfills until they are verified", () =>
+    Effect.gen(function* () {
+      const p = yield* project;
+      const late = yield* p.early(
+        "late",
+        "ALTER TABLE copies MODIFY COMMENT 'filled'",
+      );
+      const aside = join(p.dir, late);
+      const moveAside = p.fs.rename(join(p.migrations, late), aside);
+      const moveBack = p.fs.rename(aside, join(p.migrations, late));
+      const preview = Effect.gen(function* () {
+        yield* p.copies(" COMMENT 'filled'");
+        const { stdout } = yield* clickbox(
+          ["migrate", "rebase", late, p.migrations],
+          p.url,
+          p.cwd,
+        );
+        return {
+          text: stdout,
+          data: yield* p.exec(["migrate", "rebase", late]),
+        };
+      });
+      expect((yield* preview).data).not.toHaveProperty("unfinished");
+
+      yield* moveAside;
+      yield* p.copies();
+      yield* p.exec([
+        "backfill",
+        "run",
+        "copy",
+        "--ingestion-paused",
+        "--batches",
+        "1",
+      ]);
+      yield* moveBack;
+      const started = yield* preview;
+      expect(started.data.unfinished).toEqual(["copy"]);
+      expect(started.text).toContain(
+        "Finish backfill copy before you apply this migration.",
+      );
+      // A history that cannot be verified does not stop a rebase.
+      yield* p.command(`RENAME TABLE ${p.backfills} TO ${p.backfills}_kept`);
+      yield* p.command(
+        `CREATE VIEW ${p.backfills} AS SELECT * FROM ${p.backfills}_kept`,
+      );
+      const unknown = yield* preview;
+      expect(unknown.data.unfinished).toBeNull();
+      expect(unknown.data.confirmation).toBe(started.data.confirmation);
+      expect(unknown.text).toContain("Could not read the backfill history.");
+      yield* p.command(`DROP VIEW ${p.backfills}`);
+      yield* p.command(`RENAME TABLE ${p.backfills}_kept TO ${p.backfills}`);
+
+      yield* moveAside;
+      yield* p.copies();
+      yield* p.resume;
+      yield* moveBack;
+      expect((yield* preview).data).not.toHaveProperty("unfinished");
+      yield* p.rebase(late);
+      yield* p.exec(["migrate", "apply"]);
+      yield* p.clean;
+      yield* p.copied;
     }),
   );
 
