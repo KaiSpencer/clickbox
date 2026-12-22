@@ -27,7 +27,7 @@ const session = Effect.fn(function* (
     fs.writeFileString(join(root, "schema/events.sql"), text);
   yield* save(table("id UInt64"));
   const applied = [{ path: "events.sql", sql: table("id UInt64") }];
-  const { server, writes, replace, reads } = yield* devServer(
+  const { server, writes, replace, reads, loads } = yield* devServer(
     root,
     applied,
     onAlter,
@@ -76,6 +76,7 @@ const session = Effect.fn(function* (
     writes,
     replace,
     reads,
+    loads,
     said,
     keys,
     fiber,
@@ -784,6 +785,164 @@ it.live(
       yield* fs.symlink(join(root, "gone.sql"), broken);
       yield* save(table("id UInt64, a String, b String, c String"));
       yield* heard("Queries are not checked.");
+    }).pipe(Effect.provide(NodeServices.layer)),
+  20_000,
+);
+
+it.live(
+  "a seed file that changes withdraws the offer of a reset",
+  () =>
+    Effect.gen(function* () {
+      const { root, writes, keys, reads, loads, heard } = yield* session(
+        () => {},
+      );
+      const fs = yield* FileSystem.FileSystem;
+      const seed = join(root, "seed/events.sql");
+      yield* fs.makeDirectory(join(root, "seed"));
+      yield* fs.writeFileString(seed, "SELECT 1");
+      yield* heard("seed/ has changed.");
+      yield* fs.writeFileString(seed, "SELECT 23");
+      keys.reset = true;
+      yield* heard("so r was not used");
+      yield* heard("seed/ has changed.");
+      expect(writes).toEqual([]);
+
+      // This change comes after the answer, but before the drop.
+      reads.on = () => {
+        if (writes.length !== 2) return;
+        reads.on = undefined;
+        files.write(seed, "SELECT 456");
+      };
+      keys.reset = true;
+      yield* heard("so r was not used");
+      yield* heard("seed/ has changed.");
+      expect(writes).not.toContain("DROP DATABASE");
+      expect(loads).toEqual([]);
+      keys.reset = true;
+      yield* heard("seeded events");
+      expect(loads).toEqual(["INSERT INTO events SELECT 456"]);
+    }).pipe(Effect.provide(NodeServices.layer)),
+  20_000,
+);
+
+it.live(
+  "stopping after the last history entry does not recommend a reset",
+  () =>
+    Effect.gen(function* () {
+      const said: string[] = [];
+      const { error } = console;
+      yield* Effect.acquireRelease(
+        Effect.sync(() => {
+          console.error = (line: string) => void said.push(line);
+        }),
+        () => Effect.sync(() => void (console.error = error)),
+      );
+      const old = [{ path: "events.sql", sql: table("id UInt64") }];
+      const { seeds } = yield* seeded({ "events.sql": "SELECT 1" });
+      const { server, reads, history } = yield* devServer(
+        "/project",
+        old,
+        () => {},
+      );
+      let stop = () => {};
+      reads.on = () => {
+        // Only the number of rows is read after this.
+        if (history.length > 1 && history.at(-1)!.phase === "applied") stop();
+      };
+      const fiber = yield* apply(
+        server,
+        { statements: old, notes: [], tables: ["events"] },
+        "reset",
+        () => true,
+        seeds,
+      ).pipe(connected(server), Effect.forkScoped);
+      stop = () => fiber.interruptUnsafe();
+      const exit = yield* Fiber.await(fiber);
+      expect(exit._tag).toBe("Failure");
+      expect(history.at(-1)!.phase).toBe("applied");
+      expect(said).toEqual([]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  20_000,
+);
+
+it.live(
+  "a data file that becomes a pipe or disappears stops the reset, not the exit",
+  () =>
+    Effect.gen(function* () {
+      const old = [{ path: "events.sql", sql: table("id UInt64") }];
+      for (const pipe of [true, false]) {
+        const { root, seeds } = yield* seeded({ "events.csv": "1\n" });
+        const { server, reads, writes, loads } = yield* devServer(
+          "/project",
+          old,
+          () => {},
+        );
+        reads.on = () => {
+          if (!writes.includes("DROP DATABASE")) return;
+          reads.on = undefined;
+          files.remove(join(root, "seed/events.csv"));
+          if (pipe) files.pipe(join(root, "seed/events.csv"));
+        };
+        const failure = yield* apply(
+          server,
+          { statements: old, notes: [], tables: ["events"] },
+          "reset",
+          () => true,
+          seeds,
+        ).pipe(connected(server), Effect.flip, Effect.timeout("5 seconds"));
+        expect(String(failure)).toContain("seed/events.csv");
+        expect(String(failure)).not.toContain("may have run");
+        expect(loads).toEqual([]);
+      }
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  20_000,
+);
+
+it.live(
+  "no seed goes to another server that takes the port",
+  () =>
+    Effect.gen(function* () {
+      const old = [{ path: "events.sql", sql: table("id UInt64") }];
+      const { seeds } = yield* seeded({
+        "events.sql":
+          "SELECT number FROM numbers({offset:UInt64}, {size:UInt64})",
+      });
+      const { server, reads, loads, replace } = yield* devServer(
+        "/project",
+        old,
+        () => {},
+      );
+      reads.on = () => {
+        if (loads.length === 2) replace();
+      };
+      const failure = yield* apply(
+        server,
+        { statements: old, notes: [], tables: ["events"] },
+        "reset",
+        () => true,
+        seeds,
+      ).pipe(connected(server), Effect.flip);
+      expect(String(failure)).toContain("did not identify itself");
+      expect(loads).toHaveLength(2);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  20_000,
+);
+
+it.live(
+  "a table that is added in place stays empty",
+  () =>
+    Effect.gen(function* () {
+      const { root, loads, heard } = yield* session(() => {});
+      const fs = yield* FileSystem.FileSystem;
+      yield* fs.makeDirectory(join(root, "seed"));
+      yield* fs.writeFileString(join(root, "seed/users.sql"), "SELECT 1");
+      yield* fs.writeFileString(
+        join(root, "schema/users.sql"),
+        table("id UInt64").replace("events", "users"),
+      );
+      yield* heard("CREATE TABLE users");
+      yield* heard("seed/ has changed.");
+      expect(loads).toEqual([]);
     }).pipe(Effect.provide(NodeServices.layer)),
   20_000,
 );

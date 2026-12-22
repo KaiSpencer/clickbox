@@ -49,7 +49,7 @@ export const run = (
         const { table, rows: count } = fixture;
         const rates = { baseline: [] as number[], candidate: [] as number[] };
         let loaded: number | undefined;
-        for (const [i, load] of inserts(fixture).entries()) {
+        for (const [i, load] of (yield* inserts(fixture)).entries()) {
           const batch = "sql" in load ? load.batch : undefined;
           for (const db of batch ? ordered(i) : sides) {
             const start = performance.now();

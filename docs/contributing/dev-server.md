@@ -10,7 +10,7 @@ The code is in [packages/cli/src/dev](../../packages/cli/src/dev).
 | --- | --- |
 | `clickbox dev [-- command]` | Start the server, create the objects in `external/` and `schema/`, load `seed/`, then run the command with `CLICKBOX_URL` set |
 | `clickbox dev --reset` | Delete all local rows and create the database again |
-| `clickbox dev --reset-on-change` | Do that whenever a saved change cannot keep all rows |
+| `clickbox dev --reset-on-change` | Do that for every saved change that is not applied in place |
 | `clickbox dev url` | Print the address of the running database |
 | `clickbox dev list` | Show every development database on this machine |
 | `clickbox dev remove [--yes]` | Delete this project's container and data |
@@ -35,7 +35,7 @@ After each valid save the project's queries are checked against `schema/`, as `c
 
 A reset always deletes all local rows, so it needs a decision:
 
-- In a terminal without a command after `--`, it is `r` and Enter. A single key is too easy to press by accident. It only counts as the answer to an offer, and only if the files are the same as in that offer. At any other moment it leads to a question first. A terminal sends whole lines, so an `r` typed before the offer counts if the user presses Enter after it.
+- In a terminal without a command after `--`, it is `r` and Enter. A single key is too easy to press by accident. It only counts as the answer to an offer, and only if the files, including those in `seed/`, are the same as in that offer. At any other moment it leads to a question first. A terminal sends whole lines, so an `r` typed before the offer counts if the user presses Enter after it.
 - With a command, the command may read the terminal, so there is no key. The user stops it and runs `clickbox dev --reset`.
 - `--reset-on-change` decides in advance.
 - A background job such as `clickbox dev &` has no key either, because the system suspends a background job that reads the terminal.

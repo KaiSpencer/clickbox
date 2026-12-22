@@ -23,12 +23,12 @@ Save a file in `schema/` or `external/`, and Clickbox compares it with what the 
 | Your change | What happens |
 | --- | --- |
 | Keeps every row, such as a new column, table or view | It is applied at once |
-| Loses or rewrites rows, or needs a new table, such as a removed column or another `ORDER BY` | Nothing changes. Clickbox says why and waits for you to [reset](#reset-the-database). |
+| Loses or rewrites rows, needs a new table or removes a view, such as a removed column or another `ORDER BY` | Nothing changes. Clickbox says why and waits for you to [reset](#reset-the-database). The same goes for any change that Clickbox cannot plan. |
 | Is not valid | Nothing changes. Clickbox shows the error and waits for the next save. |
 
 After each valid schema change, your queries are checked against the new schema, as with [`clickbox check --source desired`](checks.md#preview-a-schema-change). Saving only a query does not start a check. The [editor](editor.md) and TypeScript do that.
 
-A new materialized view only processes rows that arrive after it. To fill it from the seed data, reset the database.
+A new materialized view only processes rows that arrive after it, unless it has a `REFRESH` schedule. To fill it from the seed data, reset the database.
 
 `clickbox dev` writes no migrations. When the definitions are ready, run [`npx clickbox migrate generate <name>`](migrations.md#generate-a-migration).
 
@@ -38,7 +38,7 @@ Put one file per table in `seed/`, next to `schema/`. The file name is the table
 
 | File | Contents |
 | --- | --- |
-| `seed/events.sql` | A `SELECT` that returns the table's columns in order, or one `INSERT` statement |
+| `seed/events.sql` | One `SELECT` that returns the table's columns in order, or one `INSERT` |
 | `seed/events.csv` | Rows without a header |
 | `seed/events.jsonl` or `.ndjson` | One JSON object per line |
 | `seed/events.parquet` | A Parquet file |
@@ -70,13 +70,13 @@ A reset deletes **all** local rows, creates the database again from `schema/` an
 
 - In a terminal, without a command after `--`, type `r` and press Enter when Clickbox offers it.
 - With a command, stop it and run `npx clickbox dev --reset`.
-- `--reset-on-change` resets without asking whenever a saved change cannot keep all rows.
+- `--reset-on-change` resets without asking for every change that would otherwise wait. That deletes all rows even for a small change, such as a removed view.
 
 If a change fails, nobody may know which part of it ran. Clickbox then applies nothing more until you reset, even with `--reset-on-change`.
 
 ## Keep or remove the data
 
-Local rows stay until you reset or remove the database. The address and password stay the same between runs unless another program takes the port.
+Local rows stay until you reset or remove the database, except in tables with the `Memory` engine. ClickHouse empties those when it stops, and a later run does not load their seed files again. The address and password stay the same between runs unless another program takes the port.
 
 ```sh
 npx clickbox dev list
@@ -96,7 +96,7 @@ export CLICKBOX_URL="$(npx clickbox dev url)"
 npx clickbox explain queries/events.sql
 ```
 
-The address contains the password. Any Clickbox command that you run in this shell now uses the local database, so close the shell when you are done.
+The address contains the password. Commands in this shell that [read `CLICKBOX_URL`](configuration.md#how-clickbox_url-is-used) now use the local database, so close the shell when you are done.
 
 Do not run `clickbox migrate apply` on this database. It already has the objects from `schema/`, and it has no migration journal.
 

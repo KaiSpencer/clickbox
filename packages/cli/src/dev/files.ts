@@ -1,11 +1,6 @@
-import {
-  lstatSync,
-  readdirSync,
-  readFileSync,
-  realpathSync,
-  statSync,
-} from "node:fs";
+import { lstatSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { dirname, join, relative, resolve, sep } from "node:path";
+import { readText } from "@clickbox/core/data-file";
 import { fault } from "@clickbox/migrations/changes";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -54,14 +49,8 @@ export function take(migrations: string): Files {
         const wanted = entry.endsWith(".sql") || entry === "requires.json";
         if (wanted) definitions.push(relative(root, path));
         try {
-          const stat = statSync(path);
-          // Reading a named pipe would block the whole process.
-          if (wanted)
-            contents.set(
-              path,
-              stat.isFile() ? readFileSync(path, "utf8") : undefined,
-            );
-          else if (stat.isDirectory()) walk(path, [...parents, real]);
+          if (wanted) contents.set(path, readText(path));
+          else if (statSync(path).isDirectory()) walk(path, [...parents, real]);
         } catch {
           contents.set(path, undefined);
         }

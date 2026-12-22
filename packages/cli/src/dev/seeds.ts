@@ -64,13 +64,18 @@ export const readSeeds = Effect.fn("Dev.seeds")(function* (
     const file = join(path, name);
     const seed = yield* Effect.try({
       try: () => {
-        // Opening a named pipe would wait for ever.
         if (!statSync(file).isFile()) throw Error("Not a file");
         return fixtureFile(table, file, generated);
       },
       catch: () => fault(shown, "Clickbox cannot read this file."),
     });
-    seeds.push({ path: shown, table, inserts: inserts(seed) });
+    seeds.push({
+      path: shown,
+      table,
+      inserts: yield* inserts(seed).pipe(
+        Effect.mapError(() => fault(shown, "Clickbox cannot read this SQL.")),
+      ),
+    });
   }
   return seeds;
 });

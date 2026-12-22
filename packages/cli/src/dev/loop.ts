@@ -94,7 +94,7 @@ const next = Effect.fn("Dev.next")(function* (
   reset: () => boolean,
   /** Runs as soon as any file is different, even if it changes back. */
   changed: () => void,
-  /** The seed files that the user already knows about. */
+  /** The seed files of the last offer, because a reset loads them too. */
   seeds: string,
 ) {
   let previous = seen;
@@ -103,14 +103,14 @@ const next = Effect.fn("Dev.next")(function* (
     yield* Effect.sleep(interval);
     const files = take(migrations);
     const same = files.key === seen?.key;
-    if (!same) changed();
+    const key = seedKey(migrations);
+    if (!same || key !== seeds) changed();
     if (reset()) {
-      if (same) return { reset: true, files };
+      if (same && key === seeds) return { reset: true, files };
       yield* say("The files have changed since, so r was not used.");
     }
     if (!same && files.key === previous?.key) return { reset: false, files };
     previous = files;
-    const key = seedKey(migrations);
     if (same && key !== seeds && key === seeding)
       return { reset: false, seeds: key, files };
     seeding = key;
@@ -258,7 +258,9 @@ export const follow = Effect.fn("Dev.follow")(function* (session: {
           server,
           wanted,
           reset ? "reset" : session.resetRisky ? "resetRisky" : "keep",
-          () => take(migrations).key === files.key,
+          () =>
+            take(migrations).key === files.key &&
+            (!reset || seedKey(migrations) === seeds),
           readSeeds(migrations, wanted.tables),
         ),
       ),

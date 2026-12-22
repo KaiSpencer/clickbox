@@ -270,7 +270,7 @@ const stopped = Effect.sync(() =>
   ),
 );
 
-/** From its first history entry until its last, a change is incomplete. */
+/** Whether the history says that the database is incomplete. */
 type Progress = { begun: boolean };
 const begin = (
   progress: Progress,
@@ -363,6 +363,7 @@ const recreate = Effect.fn("Dev.recreate")(
       "history",
       entry(db, statements, position + 2, "applied"),
     );
+    progress.begun = false;
     return yield* Effect.forEach(
       [...new Set(loads.map((load) => load.table))],
       counted,

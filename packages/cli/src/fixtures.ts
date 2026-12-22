@@ -1,5 +1,7 @@
 import type { FileFormat } from "@clickbox/core";
-import { readFileSync } from "node:fs";
+import { readText } from "@clickbox/core/data-file";
+import { editorTokens } from "@clickbox/core/lexer";
+import * as Effect from "effect/Effect";
 
 /** Rows for one table: a data file, or SQL that generates them. */
 export type Fixture = {
@@ -29,7 +31,7 @@ export function fixtureFile(
     table,
     rows,
     format,
-    source: format ? file : readFileSync(file, "utf8"),
+    source: format ? file : readText(file),
   };
 }
 
@@ -37,18 +39,28 @@ export type Insert =
   | { readonly file: string; readonly format: FileFormat }
   | {
       readonly sql: string;
-      /** Only for a SELECT that Clickbox splits. */
+      /** Only for a query that Clickbox splits. */
       readonly batch?: { readonly offset: number; readonly size: number };
     };
-/** An INSERT, even after comments. */
-const complete = /^(?:\s|--[^\n]*(?:\n|$)|\/\*[\s\S]*?\*\/)*INSERT\s/i;
 
 /** The requests that load a fixture, in order. */
-export function inserts({ table, source, format, rows }: Fixture): Insert[] {
-  if (format) return [{ file: source, format }];
-  if (complete.test(source)) return [{ sql: source }];
-  const sql = "INSERT INTO " + table + " " + source;
-  if (!source.includes("{size:UInt64}")) return [{ sql }];
+export const inserts = Effect.fn("Fixture.inserts")(function* ({
+  table,
+  source,
+  format,
+  rows,
+}: Fixture) {
+  if (format) return [{ file: source, format }] satisfies Insert[];
+  // Comments and strings can contain anything, so look only at real tokens.
+  const tokens = (yield* editorTokens(source)).map((token) => token.text);
+  const sql =
+    tokens[0]?.toUpperCase() === "INSERT"
+      ? source
+      : "INSERT INTO " + table + " " + source;
+  const sized = tokens.some(
+    (_, i) => tokens.slice(i, i + 5).join("") === "{size:UInt64}",
+  );
+  if (!sized) return [{ sql }] satisfies Insert[];
   const batch = Math.ceil(rows / 5);
   const split: Insert[] = [];
   for (let offset = 0; offset < rows; offset += batch)
@@ -57,4 +69,4 @@ export function inserts({ table, source, format, rows }: Fixture): Insert[] {
       batch: { offset, size: Math.min(batch, rows - offset) },
     });
   return split;
-}
+});

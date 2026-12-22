@@ -51,13 +51,14 @@ const usage = `Usage: clickbox dev [--reset] [--reset-on-change] [-- command]
        clickbox dev url | list
        clickbox dev remove [--yes]
 
-  Starts a local ClickHouse in Docker for this project and creates the objects in
+  Starts a local ClickHouse in Docker for this project, creates the objects in
   schema/ and loads the rows in seed/. The command after -- runs with CLICKBOX_URL
-  set to that database. Saved changes that keep all rows are applied at once. For any other change it
-  explains why and waits. Ctrl+C stops the server and keeps its data.
+  set to that database. Saved changes that keep all rows are applied at once. For
+  any other change it explains why and waits. Ctrl+C stops the server and keeps
+  its data.
 
   --reset            Delete all local rows and create the database again
-  --reset-on-change  Do that whenever a saved change cannot keep all rows
+  --reset-on-change  Do that for every saved change that needs a new database
 
   url      Print the address of the running database
   list     Show the development databases on this machine
