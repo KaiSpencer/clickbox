@@ -110,12 +110,16 @@ it.effect.each<readonly [string, string]>([
     "The SQL parser ran out of stack. Shorten long operator chains or reduce nested subqueries.",
   ],
   [
-    "ALTER TABLE t ADD COLUMN default String",
-    "Quote names spelled DEFAULT with backticks.",
+    "ALTER TABLE t ADD COLUMN n UInt8 DEFAULT 256",
+    "DEFAULT for n is out of range for UInt8.",
   ],
   [
-    "ALTER TABLE t ADD COLUMN n UInt8 DEFAULT 256",
-    "DEFAULT for n must be a quoted String or an in-range integer literal on a matching type.",
+    "ALTER TABLE t ADD COLUMN IF NOT EXISTS n Int8 DEFAULT -129 AFTER id",
+    "DEFAULT for n is out of range for Int8.",
+  ],
+  [
+    "ALTER TABLE t ADD COLUMN n UInt8 MATERIALIZED 256 FIRST",
+    "MATERIALIZED for n is out of range for UInt8.",
   ],
   [table(", n UInt8 DEFAULT 256"), "DEFAULT for n is out of range for UInt8."],
   [table(", n Int8 DEFAULT -129"), "DEFAULT for n is out of range for Int8."],
@@ -272,14 +276,33 @@ it.effect.each<readonly [string, string]>([
     "ALTER TABLE t ADD COLUMN x String, DROP COLUMN y",
     "Not supported: several ALTER actions in one statement.",
   ],
-  ["ALTER TABLE t ADD COLUMN x String CODEC(LZ4)", "Not supported: CODEC (x)."],
   [
-    "ALTER TABLE t ADD COLUMN x DateTime DEFAULT now()",
-    "Not supported: non-literal DEFAULT (x).",
+    "ALTER TABLE t ADD COLUMN x UInt8 DEFAULT 1 PRIMARY KEY",
+    "Not supported: PRIMARY KEY (x).",
   ],
   [
-    "ALTER TABLE t ADD COLUMN x UInt8 MATERIALIZED id TTL d + INTERVAL 1 DAY",
-    "Not supported: MATERIALIZED (x), column TTL (x).",
+    "ALTER TABLE t ADD COLUMN x DEFAULT 1",
+    "Not supported: column without a type (x).",
+  ],
+  [
+    "ALTER TABLE t ADD COLUMN x UInt8 DEFAULT (SELECT 1)",
+    "Not supported: subquery.",
+  ],
+  [
+    "ALTER TABLE t ADD COLUMN x UInt8 DEFAULT id IN (u)",
+    "Not supported: table or column after IN.",
+  ],
+  [
+    "ALTER TABLE t ADD COLUMN x UInt8 DEFAULT count() OVER ()",
+    "Not supported: window function in an expression.",
+  ],
+  [
+    "ALTER TABLE t ADD COLUMN x String COLLATE binary",
+    "Not supported: COLLATE (x).",
+  ],
+  [
+    "ALTER TABLE t ADD COLUMN x String SETTINGS (storage_policy = 'x')",
+    "Not supported: SETTINGS (storage_policy).",
   ],
   [
     view("SELECT x FROM s SETTINGS max_threads = 1"),
@@ -514,6 +537,34 @@ it.effect.each<readonly [readonly string[], string]>([
     );
   }),
 );
+it.effect.each<readonly [readonly string[], string | undefined]>([
+  [
+    ["ADD COLUMN x UInt32 DEFAULT n", "DROP COLUMN n"],
+    "Column u.n is used by the DEFAULT expression of x.",
+  ],
+  [
+    ["ADD COLUMN x String TTL d", "DROP COLUMN d"],
+    "Column u.d is used by the TTL of x.",
+  ],
+  [
+    ["ADD COLUMN x UInt32 DEFAULT n", "DROP COLUMN x", "DROP COLUMN n"],
+    undefined,
+  ],
+  // Nothing is added, so nothing uses n.
+  [["ADD COLUMN IF NOT EXISTS d Date DEFAULT n", "DROP COLUMN n"], undefined],
+])("follows the columns that a new column uses in %j", ([alters, reason]) =>
+  Effect.gen(function* () {
+    const checked = validateReplay(
+      yield* steps([
+        "CREATE TABLE u (id UInt32, n UInt32, d Date) ENGINE=MergeTree ORDER BY id",
+        ...alters.map((alter) => "ALTER TABLE u " + alter),
+      ]),
+    );
+    if (!reason) return yield* checked;
+    expect((yield* Effect.flip(checked)).message).toContain(reason);
+  }),
+);
+
 it.effect("columns are free once nothing uses them", () =>
   Effect.gen(function* () {
     const input = yield* steps([

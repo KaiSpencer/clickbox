@@ -1,6 +1,6 @@
 import { createAbsent, serverException, startAttempt } from "./attempt.ts";
 import { gate } from "./backfill.ts";
-import { classify } from "./model.ts";
+import { classify, expires } from "./model.ts";
 import { olderServer } from "./older-server.ts";
 import { drift } from "./schema.ts";
 import {
@@ -388,7 +388,7 @@ function makeMigrator(lock: Semaphore.Semaphore) {
               : undefined,
             pending: pending.length,
             changes: pending.map((s) =>
-              classify(s, views.rewrites.has(s.path)),
+              classify(s, steps, views.rewrites.has(s.path)),
             ),
             statements: steps.map(({ path, kind, target, sql }, i) => {
               const view = views.get(path);
@@ -406,7 +406,14 @@ function makeMigrator(lock: Semaphore.Semaphore) {
                           ? views.rewrites.has(path)
                             ? "This change may rewrite stored data."
                             : "Historical rows without stored values can read differently."
-                          : older.get(path),
+                          : [
+                              ...(expires(steps[i]!)
+                                ? [
+                                    "ClickHouse replaces expired values of this column with its type's default.",
+                                  ]
+                                : []),
+                              ...(older.has(path) ? [older.get(path)!] : []),
+                            ].join(" ") || undefined,
                 target,
                 sql,
                 state:

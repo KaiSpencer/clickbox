@@ -6,28 +6,35 @@ import { editorTokens } from "./model.ts";
 import type { MigrationSteps } from "./source.ts";
 
 // Replay runs a newer ClickHouse than many servers. Say before applying what
-// this server may reject. A rejected CREATE changes nothing, so these are
+// this server may reject. A rejected statement changes nothing, so these are
 // warnings and never decide whether a migration can run.
 const found = Schema.decodeUnknownEffect(
   Schema.Array(Schema.Struct({ name: Schema.String })),
 );
 
-// Before 26.8 a column's COMMENT had to come before its CODEC.
-const commentAfterCodec = Effect.fn("OlderServer.commentAfterCodec")(function* (
+// The clauses of each column, by the server that reads them differently.
+const columnClauses = Effect.fn("OlderServer.columnClauses")(function* (
   sql: string,
 ) {
+  const tokens = yield* editorTokens(sql);
+  const list = tokens[0]?.text.toUpperCase() === "ALTER" ? 0 : 1;
   let depth = 0;
   let codec = false;
-  for (const { text, word } of yield* editorTokens(sql)) {
+  let commentAfterCodec = false;
+  const ignored = new Set<string>();
+  for (const [i, { text, word }] of tokens.entries()) {
     if (text === "(") depth++;
     if (text === ")") depth--;
-    if (depth !== 1) continue;
+    if (depth !== list) continue;
     if (text === ",") codec = false;
     if (!word) continue;
-    if (text.toUpperCase() === "CODEC") codec = true;
-    if (codec && text.toUpperCase() === "COMMENT") return true;
+    const clause = text.toUpperCase();
+    if (clause === "CODEC") codec = true;
+    if (codec && clause === "COMMENT") commentAfterCodec = true;
+    if (/^(STATISTICS|SETTINGS)$/.test(clause) && tokens[i + 1]?.text === "(")
+      ignored.add(clause);
   }
-  return false;
+  return { commentAfterCodec, ignored: [...ignored] };
 });
 
 export const olderServer = Effect.fn("OlderServer.warnings")(
@@ -35,7 +42,11 @@ export const olderServer = Effect.fn("OlderServer.warnings")(
     const warnings = new Map<string, string>();
     const declared = new Map<string, readonly string[]>();
     for (const step of steps)
-      if (step.kind === "create" || step.kind === "view")
+      if (
+        step.kind === "create" ||
+        step.kind === "view" ||
+        step.kind === "addColumn"
+      )
         declared.set(
           step.path,
           step.kind === "create" ? [...(yield* settingNames(step.sql))] : [],
@@ -62,13 +73,16 @@ export const olderServer = Effect.fn("OlderServer.warnings")(
       const unknown = (declared.get(step.path) ?? []).filter(
         (name) => !known.has(name),
       );
+      const clauses =
+        beforeOrder && (step.kind === "create" || step.kind === "addColumn")
+          ? yield* columnClauses(step.sql)
+          : undefined;
       const reasons = [
         ...(unknown.length
           ? ["does not know the setting " + unknown.join(", ")]
           : []),
-        ...(step.kind === "create" &&
-        beforeOrder &&
-        (yield* commentAfterCodec(step.sql))
+        // Before 26.8 a column's COMMENT had to come before its CODEC.
+        ...(clauses?.commentAfterCodec
           ? ["needs a column's COMMENT before its CODEC"]
           : []),
         // Also before 26.8.
@@ -78,15 +92,23 @@ export const olderServer = Effect.fn("OlderServer.warnings")(
           ? ["needs a view's COMMENT before AS"]
           : []),
       ];
-      if (reasons.length)
-        warnings.set(
-          step.path,
-          "ClickHouse " +
-            server.version +
-            " may reject this statement. It " +
-            reasons.join(" and ") +
-            ".",
-        );
+      // Also before 26.8, and without an error.
+      const ignored = step.kind === "addColumn" ? (clauses?.ignored ?? []) : [];
+      const name = "ClickHouse " + server.version;
+      const warning = [
+        ...(reasons.length
+          ? [name + " may reject this statement. It " + reasons.join(" and ")]
+          : []),
+        ...(ignored.length
+          ? [
+              name +
+                " ignores the " +
+                ignored.join(" and ") +
+                " of a new column, which leaves schema drift",
+            ]
+          : []),
+      ];
+      if (warning.length) warnings.set(step.path, warning.join(". ") + ".");
     }
     return warnings;
     // A warning is not worth failing a plan for, for example without access.

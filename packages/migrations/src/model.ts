@@ -103,6 +103,47 @@ export function defaultExpressions(tokens: readonly EditorToken[]) {
   return found;
 }
 
+// What follows the name of each column in a rendered CREATE TABLE. ClickHouse
+// quotes column names there, and does not quote INDEX and the like.
+export function columnDeclarations(
+  sql: string,
+  tokens: readonly EditorToken[],
+) {
+  const bytes = Buffer.from(sql);
+  const found = new Map<
+    string,
+    { sql: string; default: boolean; ttl: boolean }
+  >();
+  let depth = 0;
+  let start = 0;
+  for (const [i, t] of tokens.entries()) {
+    if (t.text === "(" && !depth++) start = i + 1;
+    if (t.text === ")") depth--;
+    const end = !depth && t.text === ")";
+    if (!end && !(depth === 1 && t.text === ",")) continue;
+    const [name, ...rest] = tokens.slice(start, i);
+    start = i + 1;
+    if (name?.text.startsWith("`") && rest.length) {
+      let level = 0;
+      const clauses = rest.filter((r) => {
+        if (r.text === ")") level--;
+        const outer = !level;
+        if (r.text === "(") level++;
+        return outer && r.word;
+      });
+      const has = (clause: string) =>
+        clauses.some((r) => r.text.toUpperCase() === clause);
+      found.set(name.text.slice(1, -1), {
+        sql: bytes.toString("utf8", rest[0]!.begin, rest.at(-1)!.end),
+        default: has("DEFAULT") || has("MATERIALIZED"),
+        ttl: has("TTL"),
+      });
+    }
+    if (end) break;
+  }
+  return found;
+}
+
 const computedKind = /^(MATERIALIZED|ALIAS|EPHEMERAL)$/i;
 export function describe(tokens: readonly EditorToken[]) {
   const defaults = new Map<string, string>();
@@ -137,7 +178,31 @@ export function describe(tokens: readonly EditorToken[]) {
 }
 export { editorTokens };
 
-export function classify(step: MigrationSteps[number], rewrite = false) {
+// Whether a step changes a table that its own migration created. Its rows, if
+// any, also come from that migration.
+export const changesNewTable = (
+  step: MigrationSteps[number],
+  steps: MigrationSteps,
+) => {
+  const migration = (path: string) => path.split("/")[0];
+  return steps
+    .slice(0, steps.indexOf(step))
+    .some(
+      (s) =>
+        s.kind === "create" &&
+        s.target === step.target &&
+        migration(s.path) === migration(step.path) &&
+        !/^\s*CREATE\s+TABLE\s+IF\b/i.test(s.sql),
+    );
+};
+export const expires = (step: MigrationSteps[number]) =>
+  step.kind === "addColumn" && !!step.ttl;
+
+export function classify(
+  step: MigrationSteps[number],
+  steps: MigrationSteps,
+  rewrite = false,
+) {
   const { kind, target, sql } = step;
   const destructive = kind === "dropTable" || kind === "dropColumn";
   const behavioral = kind === "modifyColumn" && !rewrite;
@@ -163,6 +228,8 @@ export function classify(step: MigrationSteps[number], rewrite = false) {
       destructive ||
       kind === "dropView" ||
       kind === "renameTable" ||
-      kind === "modifyColumn",
+      kind === "modifyColumn" ||
+      // A TTL deletes values that are older than it allows.
+      (expires(step) && !changesNewTable(step, steps)),
   };
 }

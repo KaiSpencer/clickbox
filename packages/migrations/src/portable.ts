@@ -33,6 +33,8 @@ export const portable = Effect.fn("Adopt.portable")(function* (
   const ambiguous = tokens.some(
     (t, i) => names.has(t.text) && tokens[i + 1]?.text !== ".",
   );
+  // The first token of the current column in CREATE TABLE.
+  let column = 0;
   // Parenthesis depths whose FROM list is still open.
   const lists = new Set<number>();
   for (const [i, t] of tokens.entries()) {
@@ -80,6 +82,25 @@ export const portable = Effect.fn("Adopt.portable")(function* (
         start = rest?.begin ?? args[4]!.end;
         if (engine === name.text) local = logical;
       }
+      continue;
+    }
+    if (table && depth === 1 && ["(", ","].includes(t.text)) column = i + 1;
+    // ALTER TABLE stores a plain EPHEMERAL with the default that it stands for.
+    if (
+      table &&
+      depth === 1 &&
+      word === "EPHEMERAL" &&
+      tokens[i + 1]?.text === "defaultValueOfTypeName" &&
+      tokens[i + 4]?.text === ")" &&
+      tokens[i + 3]!.text.slice(1, -1).replace(/\\(.)|\s/g, "$1") ===
+        tokens
+          .slice(column + 1, i)
+          .map((part) => part.text)
+          .join("")
+          .replace(/\s/g, "")
+    ) {
+      result += bytes.toString("utf8", start, t.end);
+      start = tokens[i + 4]!.end;
       continue;
     }
     // Older servers write IN (name.table), newer ones leave it unqualified.

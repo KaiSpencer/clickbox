@@ -93,7 +93,7 @@ it.live("replays a column addition and incremental view across batches", () =>
 
 it.effect.each([
   "ALTER TABLE t ADD COLUMN x String, DROP COLUMN secret",
-  "ALTER TABLE t ADD COLUMN x String DEFAULT currentUser()",
+  "ALTER TABLE t ADD COLUMN x String DEFAULT file('x')",
   "CREATE MATERIALIZED VIEW mv TO totals AS SELECT x FROM other.events",
   "CREATE MATERIALIZED VIEW mv TO totals AS SELECT x FROM file('foo')",
   "CREATE MATERIALIZED VIEW mv TO totals AS SELECT x FROM _clickbox_migrations",

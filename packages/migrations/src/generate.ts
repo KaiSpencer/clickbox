@@ -113,7 +113,7 @@ export const verifiedChanges = Effect.fn("Schema.verifyChanges")(function* (
   return {
     ...result,
     changes: parsed.map((s) => ({
-      ...classify(s, rewrites.has(s.path)),
+      ...classify(s, replay, rewrites.has(s.path)),
       before: before.find((t) => t.name === s.target)?.sql,
       after: after.find(
         (t) => t.name === (s.kind === "renameTable" ? s.to : s.target),

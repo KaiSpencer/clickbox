@@ -1,7 +1,9 @@
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import type { DatabaseShape } from "@clickbox/core";
+import { parseSql } from "@clickbox/core/parser";
 import { fault } from "./changes.ts";
+import { declaredColumns } from "./facts.ts";
 import { portable } from "./portable.ts";
 import {
   keepSettings,
@@ -119,11 +121,44 @@ export const replayed = Effect.fn("Schema.replayed")(function* (
   );
 });
 
+// Follows the columns of each table. ADD COLUMN IF NOT EXISTS changes nothing
+// when the column exists, so its declaration does not describe the table.
+const addsNothing = Effect.fn("Schema.addsNothing")(function* (
+  step: MigrationSteps[number],
+  tables: Map<string, Set<string>>,
+) {
+  const table = tables.get(step.target);
+  if (step.kind === "dropTable") tables.delete(step.target);
+  if (step.kind === "renameTable" && table) {
+    tables.delete(step.target);
+    tables.set(step.to, table);
+  }
+  if (step.kind === "dropColumn") table?.delete(step.column);
+  if (step.kind === "renameColumn" && table?.delete(step.column))
+    table.add(step.to);
+  if (step.kind !== "create" && step.kind !== "addColumn") return false;
+  const declared = declaredColumns(yield* parseSql(step.sql));
+  if (step.kind === "create") tables.set(step.target, new Set(declared));
+  else {
+    if (declared.every((name) => table?.has(name))) return true;
+    for (const name of declared) table?.add(name);
+  }
+  return false;
+});
+
 const declaredVersions = Effect.fn("Schema.declaredVersions")(function* (
   steps: MigrationSteps,
 ) {
   const names = new Set<string>();
+  const columns = new Map<string, Set<string>>();
+  // Parsing every statement is only worth it if one can be skipped.
+  const conditional = steps.some(
+    (s) =>
+      s.kind === "addColumn" &&
+      /\bIF\s+NOT\s+EXISTS\b[^]*AggregateFunction/i.test(s.sql),
+  );
   for (const step of effective(steps)) {
+    if (conditional && (yield* addsNothing(step, columns))) continue;
     if (step.kind === "dropTable") names.delete(step.target);
     if (step.kind === "renameTable" && names.delete(step.target))
       names.add(step.to);

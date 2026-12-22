@@ -562,7 +562,7 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
       return yield* missing;
   }
   const applied = steps.slice(0, steps.length - pending.length);
-  const risky = pending.filter((s) => classify(s).approval);
+  const risky = pending.filter((s) => classify(s, steps).approval);
   if (
     !project &&
     !risky.length &&
