@@ -10,7 +10,7 @@ import {
   TextEdit,
   type Position,
 } from "vscode-languageserver/node.js";
-import { supportsResult, resultType } from "clickbox/sql";
+import { supported, supportsResult, resultType, typeOf } from "clickbox/sql";
 import type { Catalog, Column } from "@clickbox/analyzer/catalog";
 
 import { cursorScope, type CursorScope } from "@clickbox/analyzer/scope";
@@ -190,7 +190,11 @@ function resolve(
     for (const key of scope.ctes.keys())
       visible.set(key, { detail: "Common table expression" });
   } else if (scope.kind === "parameter") {
-    visible.set(scope.word, { detail: detail(scope.type) });
+    visible.set(scope.word, {
+      detail: supported(scope.type)
+        ? scope.type + " → " + typeOf(scope.type)
+        : scope.type,
+    });
   } else {
     for (const [key, { column, definition, uncertain }] of scope.fields) {
       const path = column && column.table + "." + column.name;
