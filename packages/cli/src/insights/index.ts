@@ -68,7 +68,14 @@ const run = Effect.fn("Insights.run")(function* (args: string[]) {
   const benchmarks = settings.benchmarks?.directory;
   // Files with the same text share a hash.
   const files = new Map<string, string[]>();
-  for (const file of discover(target, [], benchmarks)) {
+  let found: Iterable<string> = [];
+  try {
+    found = discover(target, [], benchmarks);
+  } catch (error) {
+    // The only query of a project can be the deleted one that was named.
+    if (path === undefined || !(error instanceof NoQueries)) throw error;
+  }
+  for (const file of found) {
     const hash = sourceHash(readFileSync(file, "utf8"));
     files.set(hash, [...(files.get(hash) ?? []), display(target.root, file)]);
   }

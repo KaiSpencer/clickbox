@@ -352,6 +352,7 @@ test("compares the cost of a run, not the traffic", () => {
   expect(label(900, before(100, 1000))).toMatch(/ -10%$/);
   expect(label(901, before(100, 1000))).toMatch(/ same$/);
   expect(label(900, before(100, 0))).toMatch(/ was 0$/);
+  expect(label(0, before(100, 0))).toMatch(/ same$/);
   expect(label(900, before(19, 1000))).toMatch(/ too few runs$/);
   const { server } = log([]);
   expect(change(slower, "time", { compared: false })).toBeNull();
@@ -574,12 +575,12 @@ it.live("reads one period when both take longer than the client waits", () =>
     expect(requests).toHaveLength(2);
     expect(requests[0]).toContain("INTERVAL 7200 SECOND");
     expect(requests[1]).not.toContain("INTERVAL 7200 SECOND");
+    // Estimates have fractions, and p95 is used as an upper bound.
+    expect(requests[1]).toMatch(/toUInt64\(ceil\([^\n]*quantileTDigestIf/);
     expect(found).toMatchObject({ compared: false, abandoned: true });
-    const { notes } = summarize(
-      { ...found, usage: [usage("a")] },
-      files,
-      options,
-    );
+    // Also when the log has nothing for this project.
+    expect(found.usage).toEqual([]);
+    const { notes } = summarize(found, files, options);
     expect(notes.join("\n")).toContain("That query may still be running");
   }),
 );

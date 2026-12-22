@@ -98,7 +98,7 @@ The last column compares the cost of one run with the period of the same length 
 There is no comparison:
 
 - For a file with fewer than 20 runs in either period. The column says `too few runs`.
-- For a file that cost nothing per run before, such as one that read no rows. The column says `was 0`.
+- For a file whose cost went up from zero, such as one that read no rows before. The column says `was 0`.
 - When the log does not go back to the start of the previous period. The command looks at the oldest entry in the log, not at how long the server is set to keep entries.
 - When reading both periods needs more time, memory or rows than allowed. The command then reads only the current period.
 

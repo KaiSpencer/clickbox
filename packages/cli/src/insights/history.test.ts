@@ -267,6 +267,27 @@ test("keeps a file when a branch that was never merged moved it", () => {
   expect(names.get("queries/b.sql")).toEqual(new Set(["queries/a.sql"]));
 });
 
+test("names both files when two branches use one name differently", () => {
+  const { dir, git, write, commit } = repository();
+  write("queries/a.sql", sql("one"));
+  commit();
+  git("checkout", "-q", "-b", "never-merged");
+  git("mv", "queries/a.sql", "queries/b.sql");
+  commit();
+  write("queries/b.sql", sql("one", "-- on the branch\n"));
+  commit();
+  git("checkout", "-q", "main");
+  write("queries/b.sql", "SELECT 'something else entirely'\n");
+  commit();
+  const { versions } = read(dir);
+  expect(
+    versions.get(sourceHash(sql("one", "-- on the branch\n")))?.files,
+  ).toEqual(["queries/a.sql", "queries/b.sql"]);
+  expect(
+    versions.get(sourceHash("SELECT 'something else entirely'\n"))?.files,
+  ).toEqual(["queries/b.sql"]);
+});
+
 test("follows a file on a branch that still has its old name", () => {
   const time = 1;
   const blob = "b".repeat(40);

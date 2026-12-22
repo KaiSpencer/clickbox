@@ -44,7 +44,8 @@ const git = (root: string, deadline: number, args: string[], input?: string) =>
       input,
       // Zero would mean no limit.
       timeout: Math.max(1, Math.ceil(deadline - performance.now())),
-      maxBuffer: 256 * 1024 * 1024,
+      // About 200,000 changes, which take well under a second to go through.
+      maxBuffer: 32 * maxSize,
       stdio: [input === undefined ? "ignore" : "pipe", "pipe", "ignore"],
       env: {
         ...process.env,
@@ -116,28 +117,23 @@ export function currentNames(
     }
     return name;
   };
-  const existing = (paths: string[]) => [
-    ...new Set(paths.flatMap((path) => [path, last(path)]).filter(exists)),
-  ];
   const origins = new Map<string, string>();
   for (const { from, path } of elsewhere)
     if (from !== undefined) origins.set(path, from);
   return {
     here: names.map((name) => [exists(name) ? name : last(name)]),
-    // If this branch gave the old name to a new file, it can be either.
+    // A move that was never merged is still the file that this branch has. When
+    // this branch uses the same names for other files, it can be any of them.
     elsewhere: follow(elsewhere).names.map((name, i) => {
-      let known = existing([elsewhere[i]!.path, name]);
-      // A move that was never merged is still the file that this branch has.
-      const seen = new Set<string>();
-      for (
-        let from = origins.get(name);
-        !known.length && from !== undefined && !seen.has(from);
-        from = origins.get(from)
-      ) {
-        seen.add(from);
-        known = existing([from]);
+      const all = new Set([elsewhere[i]!.path, name]);
+      for (const one of all) {
+        const from = origins.get(one);
+        if (from !== undefined) all.add(from);
       }
-      return known.length ? known : [last(name)];
+      const known = new Set(
+        [...all].flatMap((one) => [one, last(one)]).filter(exists),
+      );
+      return known.size ? [...known] : [last(name)];
     }),
   };
 }

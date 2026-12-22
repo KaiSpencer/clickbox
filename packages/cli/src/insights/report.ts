@@ -260,7 +260,7 @@ export function summarize(
     notes.push(
       "This account's settings let ClickHouse stop early and return part of the log, so queries can be missing here and the totals can be too low.",
     );
-  if (all.length && !compared)
+  if (!compared && (all.length || !log.compared))
     notes.push(
       `There is no comparison with the previous ${since}, because ` +
         (!log.compared

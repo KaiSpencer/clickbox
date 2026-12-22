@@ -452,6 +452,19 @@ serverTests("clickbox insights", (it) => {
         expect(partial.notes.join("\n")).toContain(
           "more time, memory or rows than allowed",
         );
+
+        // Without any query left, the deleted ones can still be named.
+        yield* p.fs.remove(join(p.dir, "queries"), { recursive: true });
+        const [gone] = read("queries/people.sql").queries;
+        expect(gone).toMatchObject({
+          files: ["queries/people.sql"],
+          deleted: ["queries/people.sql"],
+          runs: 100,
+        });
+        expect(p.start(["queries/people.sql"], url).stdout).toContain(
+          "queries/people.sql (deleted)",
+        );
+        expect(p.start([], url).stderr).toContain("Found no SQL files");
       }),
   );
 

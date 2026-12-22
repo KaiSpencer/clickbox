@@ -186,7 +186,7 @@ const measures = (period: number) => {
     `countIf(${now} AND type != 'QueryFinish')`,
     `countIf(${now} AND type = 'ExceptionBeforeStart')`,
     time,
-    `toUInt64(ifNotFinite(quantileTDigestIf(0.95)(query_duration_ms, ${now}), 0))`,
+    `toUInt64(ceil(ifNotFinite(quantileTDigestIf(0.95)(query_duration_ms, ${now}), 0)))`,
     rows,
     bytes,
     peak,
