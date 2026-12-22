@@ -166,6 +166,8 @@ Without `--confirm`, `apply` runs every pending migration unless one of them nee
 
 `migrate plan` prints a token for every plan that has something to apply. Pass it to `apply`, and nothing runs if the SQL or the target has changed since. The token is optional unless the plan contains sensitive changes.
 
+The target is this database, its Clickbox history and the tables your migrations manage. The token does not cover rows, or whether a table described in `external/` was replaced by one with the same definition.
+
 This suits a CI job that waits for approval:
 
 1. One job runs `migrate plan`. The reviewer reads its output.

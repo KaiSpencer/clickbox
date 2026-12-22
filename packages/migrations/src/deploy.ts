@@ -854,16 +854,23 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
       steps.some((s) => s.kind === "view")
     )
       yield* (yield* openReplay(root)).checked(steps, pending);
-    // Pending statements can use a table that no migration created.
+    if (!pin) return { ...(yield* approve([])), proposed: undefined };
+    // This path has no drift check, and pending statements can use a table that
+    // no migration created. The token therefore includes live definitions.
+    const { external } = yield* openReplay(root);
     const names = new Set(
-      steps.flatMap((s) =>
+      [...external, ...steps].flatMap((s) =>
         s.kind === "renameTable" ? [s.target, s.to] : [s.target],
       ),
     );
-    return {
-      ...(yield* approve([...names].map((name) => ({ name })))),
-      proposed: undefined,
-    };
+    const live = yield* Schema.decodeUnknownEffect(
+      Schema.Array(Schema.Struct({ name: Schema.String, sql: Schema.String })),
+    )(
+      yield* (yield* Database).rows(
+        `SELECT name, create_table_query AS sql FROM system.tables WHERE database = currentDatabase() AND ${nameFilter(names)} ORDER BY name`,
+      ),
+    );
+    return { ...(yield* approve(live)), proposed: undefined };
   }
   // One engine replays the applied history, then continues with the pending
   // statements. It closes before any of them reaches the target.

@@ -642,12 +642,17 @@ serverTests("Tokens for plans that need no approval", (it) => {
       yield* fs.makeDirectory(insert);
       yield* fs.writeFileString(
         join(insert, "001_step.sql"),
-        "INSERT INTO outside VALUES (1);\n",
+        "INSERT INTO outside (id) VALUES (1);\n",
       );
       const seed = yield* legacy(["migrate", "plan"]);
       expect(seed).not.toHaveProperty("confirmation");
       yield* replaceWithCopy(command, rows, "outside");
       yield* legacy(["migrate", "apply", "--confirm", seed.token], notCurrent);
+      expect(yield* rows("SELECT id FROM outside")).toEqual([]);
+      // Nor is there a drift check, so a changed definition matters as well.
+      const { token: before } = yield* legacy(["migrate", "plan"]);
+      yield* command("ALTER TABLE outside ADD COLUMN n UInt8 DEFAULT 1");
+      yield* legacy(["migrate", "apply", "--confirm", before], notCurrent);
       expect(yield* rows("SELECT id FROM outside")).toEqual([]);
       const again = yield* legacy(["migrate", "plan"]);
       yield* legacy(["migrate", "apply", "--confirm", again.token]);
