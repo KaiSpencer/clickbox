@@ -156,12 +156,8 @@ it.live.each([
     "events.country: Clickbox can only change a DEFAULT to a quoted string or an integer.",
   ],
   [
-    "CREATE TABLE events (id UInt32,country String CODEC(ZSTD),INDEX i id TYPE minmax) ENGINE=MergeTree ORDER BY id",
-    "events: Clickbox cannot change these clauses on an existing table yet: CODEC (country).",
-  ],
-  [
-    "CREATE TABLE events (id UInt32,country String DEFAULT 'GB') ENGINE=MergeTree ORDER BY id TTL toDate(id) + INTERVAL 1 DAY SETTINGS ttl_only_drop_parts=1 COMMENT 'x'",
-    "events: Clickbox cannot change these clauses on an existing table yet: table COMMENT.",
+    "CREATE TABLE events (id UInt32,country String CODEC(ZSTD) STATISTICS(uniq),INDEX i id TYPE minmax) ENGINE=MergeTree ORDER BY id COMMENT 'x'",
+    "events: Clickbox cannot change these clauses on an existing table yet: STATISTICS (country).",
   ],
   [
     "CREATE TABLE events (id UInt32,country String,INDEX `a\\`b` id TYPE minmax) ENGINE=MergeTree ORDER BY id",
@@ -508,6 +504,175 @@ it.live.each<
   }).pipe(Effect.provide(platform)),
 );
 
+// [old columns and storage, new ones, generated statements, rename]
+it.live.each<
+  readonly [
+    readonly [string, string?],
+    readonly [string, string?],
+    readonly string[],
+    string?,
+  ]
+>([
+  [
+    ["id UInt32, s String, d Date CODEC(Delta, ZSTD(1))"],
+    [
+      "id UInt32 CODEC(Delta, LZ4), s String COMMENT 'é \\'CODEC(LZ4)\\', x' CODEC(ZSTD(5)), d Date",
+      "COMMENT 'it''s'",
+    ],
+    [
+      "MODIFY COLUMN id CODEC(Delta(4), LZ4)",
+      "MODIFY COLUMN s CODEC(ZSTD(5))",
+      "COMMENT COLUMN s 'é \\'CODEC(LZ4)\\', x'",
+      "MODIFY COLUMN d REMOVE CODEC",
+      "MODIFY COMMENT 'it\\'s'",
+    ],
+  ],
+  [
+    ["id UInt32 COMMENT 'a', s String COMMENT 'b'", "COMMENT 'c'"],
+    ["id UInt32, s String COMMENT ''"],
+    ["COMMENT COLUMN id ''", "COMMENT COLUMN s ''", "MODIFY COMMENT ''"],
+  ],
+  // The comment of a computed column can change too, next to other clauses.
+  [
+    [
+      "id UInt32, a UInt32 ALIAS id + 1, m UInt32 MATERIALIZED id * 2 TTL toDate(id), e UInt8 EPHEMERAL",
+      "SETTINGS ttl_only_drop_parts = 1",
+    ],
+    [
+      "id UInt32, a UInt32 ALIAS id + 1 COMMENT 'a', m UInt32 MATERIALIZED id * 2 CODEC(T64, LZ4) TTL toDate(id), e UInt8 EPHEMERAL COMMENT 'e'",
+      "SETTINGS ttl_only_drop_parts = 1 COMMENT 'SETTINGS a = 1'",
+    ],
+    [
+      "COMMENT COLUMN a 'a'",
+      "MODIFY COLUMN m CODEC(T64, LZ4)",
+      "COMMENT COLUMN e 'e'",
+      "MODIFY COMMENT 'SETTINGS a = 1'",
+    ],
+  ],
+  // A codec follows a rename by itself.
+  [
+    ["id UInt32, s String CODEC(ZSTD(3)) COMMENT 'x', t UInt8 CODEC(LZ4)"],
+    ["id UInt32, r String CODEC(ZSTD(3)) COMMENT 'y', t UInt8 CODEC(LZ4)"],
+    ["RENAME COLUMN s TO r", "COMMENT COLUMN r 'y'"],
+    "events.s=r",
+  ],
+  // The engine writes the width of the type into the codec.
+  [
+    ["id UInt32, n UInt16 DEFAULT 1 + 1 CODEC(Delta, LZ4)"],
+    ["id UInt32, n UInt32 DEFAULT 1 + 1 CODEC(Delta, LZ4)"],
+    ["MODIFY COLUMN n UInt32", "MODIFY COLUMN n CODEC(Delta(4), LZ4)"],
+  ],
+  [
+    ["id UInt32, n UInt16 CODEC(T64) COMMENT 'n'"],
+    ["id UInt32, n UInt32 CODEC(T64) COMMENT 'n'"],
+    ["MODIFY COLUMN n UInt32"],
+  ],
+  // ClickHouse keeps an empty comment from CREATE but not from ALTER.
+  [
+    ["id UInt32", "COMMENT 'old'"],
+    ["id UInt32", "COMMENT ''"],
+    ["MODIFY COMMENT ''"],
+  ],
+  [
+    ["id UInt32", "COMMENT ''"],
+    ["id UInt32", "COMMENT 'a\\nb'"],
+    ["MODIFY COMMENT 'a\\nb'"],
+  ],
+  // Names can be spelled like an operator or a clause.
+  [
+    [
+      "id UInt32, and UInt32, CASE UInt32, n UInt32 DEFAULT and, m UInt32 MATERIALIZED CASE",
+    ],
+    [
+      "id UInt32, and UInt32, CASE UInt32, n UInt32 DEFAULT and CODEC(LZ4), m UInt32 MATERIALIZED CASE COMMENT 'x' CODEC(T64('bit'), LZ4)",
+    ],
+    [
+      "MODIFY COLUMN n CODEC(LZ4)",
+      "MODIFY COLUMN m CODEC(T64('bit'), LZ4)",
+      "COMMENT COLUMN m 'x'",
+    ],
+  ],
+  [
+    [
+      "id UInt32, and UInt32, CASE UInt32, n UInt32 DEFAULT id + and, m UInt32 DEFAULT CASE, c UInt32 DEFAULT CASE WHEN id > 1 THEN and ELSE CASE END",
+    ],
+    [
+      "id UInt32, and UInt32, CASE UInt32, n UInt32 DEFAULT id + and COMMENT 'n', m UInt32 DEFAULT CASE COMMENT 'm' CODEC(LZ4), c UInt32 DEFAULT CASE WHEN id > 1 THEN and ELSE CASE END CODEC(LZ4)",
+    ],
+    [
+      "COMMENT COLUMN n 'n'",
+      "MODIFY COLUMN m CODEC(LZ4)",
+      "COMMENT COLUMN m 'm'",
+      "MODIFY COLUMN c CODEC(LZ4)",
+    ],
+  ],
+  // An unchanged TTL does not run again.
+  [
+    [
+      "id UInt32, AND UInt32, CASE UInt32, d Date, n UInt32 DEFAULT id + AND TTL d, m UInt32 DEFAULT CASE TTL d + toIntervalDay(3), e UInt8 EPHEMERAL 1 TTL d",
+      "TTL d + toIntervalDay(id + AND)",
+    ],
+    [
+      "id UInt32, AND UInt32, CASE UInt32, d Date, n UInt32 DEFAULT id + AND CODEC(LZ4) TTL d, m UInt32 DEFAULT CASE COMMENT 'm' CODEC(LZ4) TTL d + toIntervalDay(3), e UInt8 EPHEMERAL 1 COMMENT 'e' TTL d",
+      "TTL d + toIntervalDay(id + AND) COMMENT 't'",
+    ],
+    [
+      "MODIFY COLUMN n CODEC(LZ4)",
+      "MODIFY COLUMN m CODEC(LZ4)",
+      "COMMENT COLUMN m 'm'",
+      "COMMENT COLUMN e 'e'",
+      "MODIFY COMMENT 't'",
+    ],
+  ],
+  [
+    [
+      "id UInt32, AND UInt32, d Date, n UInt32 DEFAULT id + AND CODEC(LZ4) TTL d",
+    ],
+    ["id UInt32, AND UInt32, d Date, n UInt32 DEFAULT id + AND TTL d"],
+    ["MODIFY COLUMN n REMOVE CODEC"],
+  ],
+  // ClickHouse writes a negative level as a number that a double rounds.
+  [
+    ["id UInt32 CODEC(ZSTD(-1)), n UInt32"],
+    ["id UInt32 CODEC(ZSTD(-2)), n UInt32 CODEC(ZSTD(-1)) COMMENT 'a\\0b'"],
+    [
+      "MODIFY COLUMN id CODEC(ZSTD(18446744073709551614))",
+      "MODIFY COLUMN n CODEC(ZSTD(18446744073709551615))",
+      "COMMENT COLUMN n 'a\\0b'",
+    ],
+  ],
+  [
+    ["id UInt32, codec String, comment String DEFAULT codec"],
+    [
+      "id UInt32, codec String CODEC(ZSTD(3)), comment String DEFAULT codec COMMENT 'c'",
+    ],
+    ["MODIFY COLUMN codec CODEC(ZSTD(3))", "COMMENT COLUMN comment 'c'"],
+  ],
+])(
+  "generates codec and comment changes from %j to %j",
+  ([old, next, expected, rename]) =>
+    Effect.gen(function* () {
+      const { fs, root, file } = yield* fixture;
+      const write = ([columns, tail = ""]: readonly [string, string?]) =>
+        fs.writeFileString(
+          file,
+          `CREATE TABLE events (${columns}) ENGINE=MergeTree ORDER BY id ${tail}`,
+        );
+      yield* write(old);
+      yield* generate(root, "init", {});
+      yield* write(next);
+      const result = yield* generate(root, "codecs", {
+        rewrite: true,
+        ...(rename && { rename: [rename] }),
+      });
+      expect(result.sql).toEqual(
+        expected.map((change) => `ALTER TABLE events ${change};`),
+      );
+      expect(result.destructive).toBe(false);
+      expect((yield* generate(root, "noop", {})).path).toBeNull();
+    }).pipe(Effect.provide(platform)),
+);
+
 // [old settings, new settings, generated statements]
 it.live.each<readonly [string, string, readonly string[]]>([
   [
@@ -784,13 +949,15 @@ it.live("a table rename names the other clause that changed", () =>
     yield* generate(root, "init", {});
     yield* fs.writeFileString(
       file,
-      sql.replace("events", "logs").replace("String", "String CODEC(ZSTD(1))"),
+      sql
+        .replace("events", "logs")
+        .replace("String", "String STATISTICS(uniq)"),
     );
     const error = yield* Effect.flip(
       generate(root, "rename", { renameTable: ["events=logs"] }),
     );
     expect(String(error)).toContain(
-      "Apply edits separately. Clickbox cannot change these clauses on an existing table yet: CODEC (country).",
+      "Apply edits separately. Clickbox cannot change these clauses on an existing table yet: STATISTICS (country).",
     );
   }).pipe(Effect.provide(platform)),
 );

@@ -44,24 +44,56 @@ const afterDefault = new Set([
   "COLLATE",
   "PRIMARY",
 ]);
-// After these a word is an operand, even if it is spelled like a clause.
-const awaitsOperand =
-  /^(AND|OR|NOT|IN|LIKE|ILIKE|BETWEEN|IS|DIV|MOD|GLOBAL|REGEXP|CASE|WHEN|THEN|ELSE|INTERVAL)$/i;
+// These join two operands, so another operand follows.
+const infix =
+  /^(AND|OR|NOT|IN|LIKE|ILIKE|BETWEEN|IS|AS|DIV|MOD|GLOBAL|REGEXP|WHEN|THEN|ELSE)$/i;
+// These can start an operand. They can also be the names of columns.
+const startsOperand = /^(NOT|CASE|INTERVAL)$/i;
+const unit =
+  /^((NANO|MICRO|MILLI)?SECOND|MINUTE|HOUR|DAY|WEEK|MONTH|QUARTER|YEAR)S?$/i;
 function expressionEnd(tokens: readonly EditorToken[], start: number) {
+  const symbol = (t: EditorToken | undefined) =>
+    !t || (!t.word && !t.number && !/^['"`([{]/.test(t.text));
+  // A clause that no expression can be mistaken for.
+  const clause = (i: number) => {
+    const next = tokens[i + 1]?.text ?? "";
+    return /^COMMENT$/i.test(tokens[i]?.text ?? "")
+      ? next.startsWith("'")
+      : /^PRIMARY$/i.test(tokens[i]?.text ?? "")
+        ? /^KEY$/i.test(next)
+        : /^TTL$/i.test(tokens[i]?.text ?? "")
+          ? // A column can have this name too, as in CASE ttl WHEN 1 or
+            // INTERVAL ttl DAY.
+            !symbol(tokens[i + 1]) &&
+            !infix.test(next) &&
+            !(/^INTERVAL$/i.test(tokens[i - 1]?.text ?? "") && unit.test(next))
+          : /^(CODEC|STATISTICS|SETTINGS)$/i.test(tokens[i]?.text ?? "") &&
+            next === "(";
+  };
   let depth = 0;
+  // Whether an operand comes next. A word is then not a clause.
+  let operand = true;
   let i = start;
   for (; i < tokens.length; i++) {
     const t = tokens[i]!;
-    const previous = tokens[i - 1]!;
     if (!depth && (t.text === "," || t.text === ")")) break;
-    if (!depth && i > start) {
-      const operand = previous.word
-        ? !awaitsOperand.test(previous.text)
-        : previous.number || /^['"`)\]}]/.test(previous.text);
-      if (operand && t.word && afterDefault.has(t.text.toUpperCase())) break;
-    }
     if ("([{".includes(t.text)) depth++;
-    if (")]}".includes(t.text)) depth--;
+    else if (")]}".includes(t.text)) {
+      depth--;
+      operand = false;
+    } else if (depth) continue;
+    else if (!operand && t.word) {
+      if (afterDefault.has(t.text.toUpperCase())) break;
+      operand = infix.test(t.text);
+    } else if (t.word && startsOperand.test(t.text)) {
+      const next = tokens[i + 1];
+      operand =
+        next?.text === "-" ||
+        !(symbol(next) || clause(i + 1) || infix.test(next!.text)) ||
+        /^WHEN$/i.test(next?.text ?? "");
+      // In CASE WHEN a THEN b, WHEN is not a name.
+      if (/^CASE$/i.test(t.text) && /^WHEN$/i.test(next?.text ?? "")) i++;
+    } else operand = symbol(t);
   }
   return i;
 }
@@ -75,6 +107,17 @@ const expression = (tokens: readonly EditorToken[], start: number) =>
       "",
     );
 
+const defaultKind = /^(DEFAULT|MATERIALIZED|ALIAS|EPHEMERAL)$/i;
+// Where the expression after one of these words ends.
+function defaultEnd(tokens: readonly EditorToken[], i: number) {
+  // EPHEMERAL may stand alone.
+  const next = tokens[i + 1];
+  const alone =
+    tokens[i]!.text.toUpperCase() === "EPHEMERAL" &&
+    next?.word &&
+    afterDefault.has(next.text.toUpperCase());
+  return alone ? i + 1 : expressionEnd(tokens, i + 1);
+}
 // The expression after each DEFAULT, MATERIALIZED, ALIAS and EPHEMERAL in the
 // column list, in the order they are written.
 export function defaultExpressions(tokens: readonly EditorToken[]) {
@@ -87,16 +130,10 @@ export function defaultExpressions(tokens: readonly EditorToken[]) {
     if (
       depth === 1 &&
       t.word &&
-      /^(DEFAULT|MATERIALIZED|ALIAS|EPHEMERAL)$/i.test(t.text) &&
+      defaultKind.test(t.text) &&
       !["(", ","].includes(tokens[i - 1]?.text ?? "")
     ) {
-      // EPHEMERAL may stand alone.
-      const next = tokens[i + 1];
-      const alone =
-        t.text.toUpperCase() === "EPHEMERAL" &&
-        next?.word &&
-        afterDefault.has(next.text.toUpperCase());
-      const end = alone ? i + 1 : expressionEnd(tokens, i + 1);
+      const end = defaultEnd(tokens, i);
       found.push(tokens.slice(i + 1, end));
       i = end - 1;
     }
@@ -142,6 +179,14 @@ function startsClause(tokens: readonly EditorToken[], i: number): boolean {
   if (!beforeName.test(previous.text)) return true;
   if (prefix.test(previous.text)) return false;
   const before = tokens[i - 2];
+  // In ORDER BY id + AND TTL d, AND is a column.
+  if (
+    before &&
+    !before.word &&
+    !before.number &&
+    !/^['"`)\]}]/.test(before.text)
+  )
+    return true;
   if (before?.text === "NOT" && negated.test(previous.text)) return false;
   // In ORDER BY KEY TTL d, KEY is a column.
   return (
@@ -150,8 +195,21 @@ function startsClause(tokens: readonly EditorToken[], i: number): boolean {
     !startsClause(tokens, i - 1)
   );
 }
-// Where the TTL of a rendered table or column starts and ends. ClickHouse
-// writes its clauses in capitals.
+// Where the TTL of a rendered column starts and ends, after its name.
+function columnTTL(tokens: readonly EditorToken[]) {
+  let depth = 0;
+  for (let i = 0; i < tokens.length; i++) {
+    const { text, word } = tokens[i]!;
+    if ("([{".includes(text)) depth++;
+    if (")]}".includes(text)) depth--;
+    if (depth || !word) continue;
+    if (defaultKind.test(text)) i = defaultEnd(tokens, i) - 1;
+    else if (text === "TTL")
+      return [i + 1, expressionEnd(tokens, i + 1)] as const;
+  }
+  return undefined;
+}
+// The same for a rendered table. ClickHouse writes its clauses in capitals.
 function ttlRange(tokens: readonly EditorToken[], after = 0) {
   let depth = 0;
   let start = -1;
@@ -167,6 +225,29 @@ function ttlRange(tokens: readonly EditorToken[], after = 0) {
   return start < 0 ? undefined : ([start, tokens.length] as const);
 }
 
+// The codec of a rendered column, as it is written. The parser rounds a large
+// number, and ClickHouse writes ZSTD(-1) as one.
+function codecIn(tokens: readonly EditorToken[]) {
+  let depth = 0;
+  let start = -1;
+  for (const [i, { text }] of tokens.entries()) {
+    if (text === "(") depth++;
+    if (text === ")" && !--depth && start >= 0)
+      return tokens.slice(start, i + 1);
+    if (!depth && text === "CODEC" && tokens[i + 1]?.text === "(") start = i;
+  }
+  return undefined;
+}
+
+// The comment of a rendered table comes last.
+const tableComment = (tokens: readonly EditorToken[]) => {
+  const end = tokens.length - Number(tokens.at(-1)?.text === ";");
+  return tokens[end - 2]?.text.toUpperCase() === "COMMENT" &&
+    tokens[end - 1]!.text.startsWith("'")
+    ? end - 2
+    : undefined;
+};
+
 // What follows the name of each column and index in a rendered CREATE TABLE,
 // and every TTL. ClickHouse quotes column names there, and does not quote INDEX.
 export function clausesOf(sql: string, all: readonly EditorToken[]) {
@@ -179,6 +260,7 @@ export function clausesOf(sql: string, all: readonly EditorToken[]) {
   const columns = new Map<string, Clause>();
   const indexes = new Map<string, Clause>();
   const ttls = new Map<string, Clause>();
+  const codecs = new Map<string, string>();
   let depth = 0;
   let start = 0;
   let list = 0;
@@ -193,8 +275,10 @@ export function clausesOf(sql: string, all: readonly EditorToken[]) {
     if (name && (index || name.text.startsWith("`")) && rest.length) {
       const key = name.text.replace(/^`([^]*)`$/, "$1");
       (index ? indexes : columns).set(key, clause(rest));
-      const ttl = !index && ttlRange(rest);
+      const ttl = index ? undefined : columnTTL(rest);
       if (ttl) ttls.set(key, clause(rest.slice(...ttl)));
+      const codec = index ? undefined : codecIn(rest);
+      if (codec) codecs.set(key, clause(codec).sql);
     }
     if (end) {
       list = i + 1;
@@ -206,6 +290,7 @@ export function clausesOf(sql: string, all: readonly EditorToken[]) {
     columns,
     indexes,
     ttls,
+    codecs,
     ttl: range && clause(tokens.slice(...range)),
   };
 }
@@ -240,12 +325,14 @@ export function describe(tokens: readonly EditorToken[]) {
     }
   }
   if (storage < 0) return { defaults, computed, storage: "" };
-  // The TTL and the settings can change in place, unlike the rest.
+  // The TTL, the settings and the comment can change in place, unlike the rest.
   const [from, to] = ttlRange(tokens, storage) ?? [0, 0];
   const { start, end } = storageSettings(tokens) ?? { start: 0, end: 0 };
+  const comment = tableComment(tokens) ?? tokens.length;
   const fixed = tokens.filter(
     (t, i) =>
       i >= storage &&
+      i < comment &&
       t.text !== ";" &&
       !(i >= from - 1 && i < to) &&
       !(i >= start && i < end),
@@ -310,3 +397,10 @@ export function classify(
       !!expiring?.get(step.path),
   };
 }
+
+// These change a table in place. The attempt records which table, so recovery
+// cannot accept a replacement that only has the same definition.
+export const altersInPlace = (kind: string) =>
+  /^(renameTable|modifyColumn|modifyCodec|commentColumn|modifyComment|(add|drop)Index|(modify|remove)(Column)?TTL|(modify|reset)Setting)$/.test(
+    kind,
+  );

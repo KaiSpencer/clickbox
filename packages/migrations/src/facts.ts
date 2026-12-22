@@ -159,6 +159,18 @@ export function declaredSettings(ast: unknown): readonly string[] {
     : [];
 }
 
+const quoteString = (value: string) =>
+  "'" +
+  value
+    .replace(/[\\']/g, "\\$&")
+    .replaceAll("\n", "\\n")
+    .replaceAll("\0", "\\0") +
+  "'";
+// The SQL of a comment. ClickHouse treats an empty one as none.
+export const commentOf = (declaration: unknown) => {
+  const value = text(node(node(node(declaration).comment).value).value);
+  return value ? quoteString(value) : undefined;
+};
 // The settings that ALTER TABLE ... MODIFY SETTING and RESET SETTING name.
 export function alteredSettings(ast: unknown) {
   const commands = children(node(ast).command_list);

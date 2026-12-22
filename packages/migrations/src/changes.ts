@@ -11,6 +11,7 @@ import {
 } from "./model.ts";
 import {
   columnUses,
+  commentOf,
   comparable,
   declarations,
   indexes,
@@ -51,7 +52,7 @@ export const unsupportedChange = Effect.fn("Schema.unsupportedChange")(
       reason: changed
         ? "Clickbox cannot change these clauses on an existing table yet: " +
           changed +
-          ". It can add, drop and rename columns, add and drop indexes, change TTLs and settings, change literal defaults and widen integers."
+          ". It can add, drop and rename columns, add and drop indexes, change TTLs, settings, codecs and comments, change literal defaults and widen integers."
         : undefined,
     };
   },
@@ -283,7 +284,11 @@ export const changes = Effect.fn("Schema.changes")(function* (
         alter +
           (was !== undefined && value === undefined
             ? "REMOVE DEFAULT"
-            : dest + (value === undefined ? "" : " DEFAULT " + value)) +
+            : dest +
+              // A type change keeps the default, which can be an expression.
+              (value === undefined || !literalText.test(value)
+                ? ""
+                : " DEFAULT " + value)) +
           ";",
       );
     }
@@ -487,7 +492,10 @@ export const changes = Effect.fn("Schema.changes")(function* (
     ) => {
       if (
         comparable(had.ast, renamed) !== comparable(ast) ||
-        had.clause?.numbers !== change.wants?.numbers
+        // An unchanged TTL must never run again, because it deletes data.
+        (had.clause &&
+          change.wants &&
+          had.clause.numbers !== change.wants.numbers)
       )
         ttls.push({
           ...change,
@@ -504,6 +512,37 @@ export const changes = Effect.fn("Schema.changes")(function* (
         });
     };
     const formerNames = new Map([...renamed].map(([from, to]) => [to, from]));
+    // Neither of these rewrites or deletes anything.
+    for (const column of declarations(definition)) {
+      const c = String(column.name);
+      const from = formerNames.get(c) ?? c;
+      const was = declarations(ast).find((old) => old.name === from);
+      if (!was) continue;
+      const [codec, comment] = [written.codecs.get(c), commentOf(column)];
+      const recodes =
+        former.codecs.get(from) !== codec ||
+        comparable(was.codec) !== comparable(column.codec);
+      const recomments = commentOf(was) !== comment;
+      if (!recodes && !recomments) continue;
+      if (!identifier.test(c))
+        return yield* fault(name + "." + c, "Unsupported column identifier.");
+      if (recodes) {
+        warnings.push(
+          name + "." + c + ": the codec covers only new and merged rows.",
+        );
+        edits.push(
+          alter + "MODIFY COLUMN " + c + " " + (codec ?? "REMOVE CODEC") + ";",
+        );
+      }
+      if (recomments)
+        edits.push(
+          // ClickHouse refuses REMOVE COMMENT on a sign or is_deleted column.
+          alter + "COMMENT COLUMN " + c + " " + (comment ?? "''") + ";",
+        );
+    }
+    const comment = commentOf(definition);
+    if (commentOf(ast) !== comment)
+      edits.push(alter + "MODIFY COMMENT " + (comment ?? "''") + ";");
     for (const column of declarations(definition)) {
       const c = String(column.name);
       const from = formerNames.get(c) ?? c;

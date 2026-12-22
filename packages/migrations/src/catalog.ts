@@ -76,7 +76,8 @@ export const readSchema = Effect.fn("Schema.read")(function* (
     result.push({
       name: row.name,
       engine,
-      sql: yield* keepSettings(sql),
+      // ClickHouse keeps an empty comment from CREATE but not from ALTER.
+      sql: (yield* keepSettings(sql)).replace(/ COMMENT ''(;?)$/, "$1"),
       columns: row.columns,
     });
   }
@@ -302,14 +303,53 @@ const replayFailures: readonly (readonly [RegExp, (name: string) => string])[] =
       (name) => " " + name,
     ],
     [
-      /^(?:Unknown setting|Cannot reset setting) '(\w+)'/,
+      /^(?:Unknown setting|Cannot reset setting) '([^'\s]+)'/,
       (name) => " (unknown setting " + name + ")",
     ],
     [
       /^Setting '(\w+)' is readonly/,
       (name) => " (" + name + " can only be set when a table is created)",
     ],
+    [
+      /^Setting (`\w+` cannot be higher than the `\w+`)/,
+      (names) => " (" + names.replaceAll("`", "") + ")",
+    ],
+    [
+      /^Trying to modify settings for column \w+ \((.+?)\)/,
+      (name) =>
+        " (" +
+        name +
+        " is the sign or is_deleted column of the engine. ClickHouse can only change its comment, with COMMENT COLUMN)",
+    ],
     [/^Unknown codec family: (\w+)/, (name) => " (unknown codec " + name + ")"],
+    [
+      /^Codec (\w+) is (?:experimental|in beta)/,
+      (name) => " (codec " + name + " is not enabled by default)",
+    ],
+    [
+      /^Codec '?(\w+)'? is not applicable/,
+      (name) => " (codec " + name + " does not support the type of the column)",
+    ],
+    [
+      /^(\w+) codec is not supported for/,
+      (name) => " (codec " + name + " does not support the type of the column)",
+    ],
+    [
+      /^(?:(?:Argument|Delta) value for (?=\w+ codec can be)|Compression codec (?=\w+ cannot have arguments)|Wrong modification for |(?=\w+ codec (?:can't|argument|must)))(\w+)/,
+      (name) => " (invalid parameters of codec " + name + ")",
+    ],
+    [
+      /^Compression codec (\w+)[^.]* does not compress anything/,
+      (name) => " (codec " + name + " needs another one after it, such as LZ4)",
+    ],
+    [
+      /^Bad get: has (\w+, requested \w+)/,
+      (types) => " (a parameter or value has the wrong type: " + types + ")",
+    ],
+    [
+      /^The combination of compression codecs ([\w'(), ]+) is meaningless/,
+      (names) => " (codecs " + names + " cannot be combined in this order)",
+    ],
     [
       /^Column\(s\) ([\w.]+(?:, [\w.]+)*) of the AggregatingMergeTree table are neither/,
       (name) =>

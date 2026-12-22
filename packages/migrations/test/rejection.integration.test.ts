@@ -641,8 +641,14 @@ it.effect.each<readonly [readonly string[], string | undefined]>([
   [["MODIFY COLUMN n TTL d + dictGet('a', 'b', n)"], "outside their database"],
   [["MODIFY COLUMN n TTL e FIRST"], "Not supported: a new position (n)."],
   [["MODIFY COLUMN n TTL e AFTER id"], "Not supported: a new position (n)."],
-  [["MODIFY COLUMN n TTL e COMMENT 'x'"], "Not supported: COMMENT (n)."],
-  [["MODIFY COLUMN n TTL e CODEC(ZSTD)"], "Not supported: CODEC (n)."],
+  [
+    ["MODIFY COLUMN n TTL e COMMENT 'x'"],
+    "Not supported: COMMENT and TTL in one statement (n).",
+  ],
+  [
+    ["MODIFY COLUMN n TTL e CODEC(ZSTD)"],
+    "Not supported: CODEC and TTL in one statement (n).",
+  ],
 ])("follows the TTLs of a table in %j", ([alters, reason]) =>
   Effect.gen(function* () {
     const checked = validateReplay(
@@ -654,6 +660,75 @@ it.effect.each<readonly [readonly string[], string | undefined]>([
     if (!reason) return yield* checked;
     expect((yield* Effect.flip(checked)).message).toContain(reason);
   }),
+);
+
+it.effect.each<readonly [string, string | undefined]>([
+  ["MODIFY COLUMN n CODEC(Delta, ZSTD(3))", undefined],
+  ["MODIFY COLUMN n CODEC(LZ4) COMMENT 'x'", undefined],
+  ["MODIFY COLUMN n COMMENT 'x' CODEC(LZ4)", undefined],
+  ["MODIFY COLUMN n COMMENT 'CODEC(LZ4) TTL d'", undefined],
+  ["COMMENT COLUMN n 'x'", undefined],
+  ["COMMENT COLUMN a 'x'", undefined],
+  ["MODIFY COMMENT 'x'", undefined],
+  ["MODIFY COLUMN x CODEC(LZ4)", "No column u.x exists at this point."],
+  ["COMMENT COLUMN x 'x'", "No column u.x exists at this point."],
+  [
+    "MODIFY COLUMN n CODEC(LZ4) TTL d",
+    "Not supported: CODEC and TTL in one statement (n).",
+  ],
+  [
+    "MODIFY COLUMN n COMMENT 'x' TTL d",
+    "Not supported: COMMENT and TTL in one statement (n).",
+  ],
+  ["MODIFY COLUMN n CODEC(LZ4) FIRST", "Not supported: a new position (n)."],
+  [
+    "MODIFY COLUMN n CODEC(LZ4) STATISTICS(uniq)",
+    "Not supported: STATISTICS (n).",
+  ],
+  [
+    "MODIFY COLUMN n CODEC(LZ4), MODIFY COLUMN d CODEC(LZ4)",
+    "Not supported: several ALTER actions in one statement.",
+  ],
+  [
+    "COMMENT COLUMN n 'x' INTO OUTFILE 'y'",
+    "COMMENT COLUMN supports one unquoted column without options",
+  ],
+  [
+    "MODIFY COLUMN n CODEC(LZ4) INTO OUTFILE 'y'",
+    "Migrations cannot reach outside their database: INTO OUTFILE.",
+  ],
+])("checks a codec or comment change in %s", ([change, reason]) =>
+  Effect.gen(function* () {
+    const checked = Effect.flatMap(
+      steps([
+        // Nothing here affects what a view reads.
+        "CREATE TABLE u (id UInt32, n UInt32, d Date, a UInt32 ALIAS n) ENGINE=MergeTree ORDER BY id",
+        "CREATE TABLE w (n UInt32) ENGINE=MergeTree ORDER BY n",
+        "CREATE MATERIALIZED VIEW v TO w AS SELECT n FROM u",
+        "ALTER TABLE u " + change,
+      ]),
+      validateReplay,
+    );
+    if (!reason) return yield* checked;
+    expect(String(yield* Effect.flip(checked))).toContain(reason);
+  }),
+);
+
+it.effect.each(["w COMMENT COLUMN n 'x'", "v MODIFY COMMENT 'x'"])(
+  "refuses ALTER TABLE %s, which names no table here",
+  (change) =>
+    Effect.gen(function* () {
+      const input = yield* steps([
+        "CREATE TABLE s (n UInt32) ENGINE=MergeTree ORDER BY n",
+        "CREATE TABLE t (n UInt32) ENGINE=MergeTree ORDER BY n",
+        "CREATE MATERIALIZED VIEW v TO t AS SELECT n FROM s",
+        "ALTER TABLE " + change,
+      ]);
+      for (const validate of [validateReplay, validateDeployment])
+        expect(String(yield* Effect.flip(validate(input)))).toContain(
+          "No table " + change[0] + " exists at this point.",
+        );
+    }),
 );
 
 // Whether each statement sets a TTL that needs approval. Undefined: no TTL.
@@ -1242,6 +1317,14 @@ it.effect.each<readonly [string, string]>([
   [
     "ALTER TABLE t MODIFY COLUMN s LowCardinality(String)",
     "MODIFY COLUMN supports one plain type with an optional literal DEFAULT",
+  ],
+  [
+    "ALTER TABLE t MODIFY COLUMN s String CODEC(ZSTD)",
+    "or a CODEC, COMMENT or TTL without the type",
+  ],
+  [
+    "ALTER TABLE t COMMENT COLUMN IF EXISTS s 'x'",
+    "COMMENT COLUMN supports one unquoted column without options",
   ],
   [
     "ALTER TABLE t DROP COLUMN IF EXISTS s",

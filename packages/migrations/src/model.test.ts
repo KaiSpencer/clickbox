@@ -21,8 +21,8 @@ it.effect.each([
   ["TTL d", ""],
   ["TTL d;", ""],
   ["TTL d SETTINGS a = 1, b = 'x';", ""],
-  ["SETTINGS a = 1 COMMENT 'c';", " COMMENT 'c'"],
-  ["TTL d SETTINGS a COMMENT 'c'", " COMMENT 'c'"],
+  ["SETTINGS a = 1 COMMENT 'c';", ""],
+  ["TTL d SETTINGS a COMMENT 'c'", ""],
 ])("leaves what can change in place out of the storage: %s", ([tail, kept]) =>
   Effect.gen(function* () {
     const tokens = yield* editorTokens(

@@ -7,7 +7,7 @@ The SQL that migrations accept, how Clickbox behaves on ClickHouse Cloud, and wh
 Hand-written and generated migrations follow the same admission rules. Both the offline check and deployment validate the whole migration before running anything. A refusal names the clauses that are not supported and the columns that use them, for example `Not supported: SETTINGS (storage_policy), TTL TO VOLUME (cold)`.
 
 - **New tables.** `CREATE TABLE` with a column list, on `MergeTree`, `ReplacingMergeTree`, `SummingMergeTree`, `AggregatingMergeTree`, `CollapsingMergeTree`, `VersionedCollapsingMergeTree` or `Memory`. See [table clauses](#table-clauses).
-- **Changes to existing tables.** Column additions, drops and renames, index additions and drops, TTL and setting changes, literal defaults and integer widening. A literal default can also replace a default that is an expression, or the default can be removed. An added column can use everything that a column in a new table can, except `COLLATE` and `PRIMARY KEY`. See [added columns](#added-columns), [indexes](#indexes), [TTLs](#ttls) and [settings](#settings). A changed default must be a quoted string for `String`, or an in-range decimal integer for the signed and unsigned 8, 16, 32 and 64-bit types. Clickbox cannot yet change the codec or comment of an existing column, a computed column, or the projections, constraints and comment of an existing table. `migrate generate` names the clause it cannot change.
+- **Changes to existing tables.** Column additions, drops and renames, index additions and drops, TTL, setting, codec and comment changes, literal defaults and integer widening. A literal default can also replace a default that is an expression, or the default can be removed. An added column can use everything that a column in a new table can, except `COLLATE` and `PRIMARY KEY`. See [added columns](#added-columns), [indexes](#indexes), [TTLs](#ttls), [settings](#settings) and [codecs and comments](#codecs-and-comments). A changed default must be a quoted string for `String`, or an in-range decimal integer for the signed and unsigned 8, 16, 32 and 64-bit types. Clickbox cannot yet change the expression of a computed column, or the projections and constraints of an existing table. `migrate generate` names the clause it cannot change.
 - **Integer widening.** Same signedness only, on ordinary non-key MergeTree columns. Keep the default unchanged while widening and change it separately. Use a replacement column and a verified backfill for other conversions.
 - **Views.** Incremental materialized views with an explicit `TO` destination. See [view queries](#view-queries). Adoption keeps `DEFINER` and `SQL SECURITY` exactly as rendered. Review the saved identity and its privileges on each target. Deployment checks named accounts in `system.users` before sending DDL. A hand-written `CURRENT_USER` binds to the deploying account.
 - **Data.** `INSERT … VALUES` with literal rows, for seed data.
@@ -41,7 +41,7 @@ Clickbox also refuses a number in a column's `DEFAULT` that does not fit its int
 
 A TTL deletes rows. Creating a table with one needs no approval, because the table is empty.
 
-ClickHouse refuses to drop a column that another clause uses, or to rename one that a projection uses. `SELECT *` in a projection uses every column for this purpose. Clickbox reports this offline and names the clause, for example `Column events.total is used by INDEX totals`. Clickbox also refuses to widen a column that another column's expression, a TTL, a constraint, a projection or an expression in an index uses, because the expression can then return something else or make inserts fail. `MODIFY COLUMN` is not supported on computed or `EPHEMERAL` columns.
+ClickHouse refuses to drop a column that another clause uses, or to rename one that a projection uses. `SELECT *` in a projection uses every column for this purpose. Clickbox reports this offline and names the clause, for example `Column events.total is used by INDEX totals`. Clickbox also refuses to widen a column that another column's expression, a TTL, a constraint, a projection or an expression in an index uses, because the expression can then return something else or make inserts fail. The type and default of a computed or `EPHEMERAL` column cannot change.
 
 ### Added columns
 
@@ -91,6 +91,22 @@ Some settings can only be set when a table is created, such as `index_granularit
 
 Changing any setting of a `Memory` table makes ClickHouse apply the table's limits, such as `max_rows_to_keep`, and delete the rows beyond them. This can empty the table, even if you only change `compress`. It is therefore destructive: `migrate generate` needs `--allow-destructive`, and `migrate apply` needs [approval](migrations.md#confirm-destructive-changes) unless the same migration created the table. ClickHouse cannot reset the settings of a `Memory` table.
 
+### Codecs and comments
+
+These statements are supported:
+
+```sql
+ALTER TABLE events MODIFY COLUMN payload CODEC(ZSTD(3));
+ALTER TABLE events MODIFY COLUMN payload REMOVE CODEC;
+ALTER TABLE events COMMENT COLUMN payload 'Raw request body';
+ALTER TABLE events MODIFY COLUMN payload REMOVE COMMENT;
+ALTER TABLE events MODIFY COMMENT 'One row for each request';
+```
+
+`MODIFY COLUMN payload COMMENT '…'` also works, and you can set a codec and a comment in one statement. Leave out the column's type. ClickHouse accepts only `COMMENT COLUMN` for the `sign` or `is_deleted` column of an engine. Use an empty string to remove the comment. A migration must have created the table.
+
+These changes delete nothing and need no approval. A new codec covers only rows that are inserted or merged later. Rows that are already stored keep their old codec until then. An encryption codec, such as `AES_128_GCM_SIV`, needs a key in the server's configuration. Clickbox cannot check for one, and without it inserts fail. Codecs that ClickHouse marks as experimental or beta are not supported.
+
 ### View queries
 
 The query of a materialized view can use expressions, aggregate and window functions, `WITH`, subqueries, joins and `ARRAY JOIN`. The first table in its outermost `FROM`, or in the subquery or `WITH` query it reads there, is the source: ClickHouse runs the view when rows are inserted into that table. The other tables are only read.
@@ -122,7 +138,7 @@ You can still change the default of a `TO` column that the view does not write. 
 
 ### Older servers
 
-The offline check runs a newer ClickHouse than your server may have. `migrate plan` warns if the server does not know a setting that a migration sets or resets. On servers before 26.8 it also warns if a new column has its `COMMENT` after its `CODEC`, or a view has its `COMMENT` after its query. Those servers also ignore `STATISTICS` and `SETTINGS` on an added column without an error. `migrate plan` warns about this, because the schema then shows drift. Other new syntax can still be rejected when you apply. A rejected `CREATE` changes nothing, and neither does `MODIFY SETTING` with a setting that the server does not know. Correct the migration and apply it again, unless an earlier statement in it already ran. See [recovery](recovery.md#recover-from-a-failed-migration).
+The offline check runs a newer ClickHouse than your server may have. `migrate plan` warns if the server does not know a setting that a migration sets or resets. On servers before 26.8 it also warns if a column has its `COMMENT` after its `CODEC`, or a view has its `COMMENT` after its query. Those servers also ignore `STATISTICS` and `SETTINGS` on an added column without an error. `migrate plan` warns about this, because the schema then shows drift. Other new syntax can still be rejected when you apply. A rejected `CREATE` changes nothing, and neither does `MODIFY SETTING` with a setting that the server does not know. Correct the migration and apply it again, unless an earlier statement in it already ran. See [recovery](recovery.md#recover-from-a-failed-migration).
 
 The offline check can also be stricter than an older server. Since 26.8, ClickHouse refuses an `AggregatingMergeTree` table that has an aggregate column and also a column that is neither an aggregate nor in the sorting key. The setting that allows it, `allow_dimensions_outside_sorting_key`, does not exist in 26.3, so Clickbox cannot create or adopt such a table there.
 

@@ -15,7 +15,7 @@ import {
   expectedFrom,
   differences,
 } from "./schema.ts";
-import { classify, type Reviewed } from "./model.ts";
+import { altersInPlace, classify, type Reviewed } from "./model.ts";
 import { validateDeployment, viewDefiner } from "./validate.ts";
 import {
   clashes,
@@ -567,12 +567,10 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
   if (
     !project &&
     !risky.length &&
-    !pending.some(
-      // The live table can have another engine, where a setting deletes rows.
-      (s) =>
-        s.kind === "renameColumn" ||
-        s.kind === "modifySetting" ||
-        s.kind === "resetSetting",
+    // Everything else needs a replay to find what ClickHouse refuses, and a
+    // live table can have another engine, where a setting deletes rows.
+    pending.every((s) =>
+      ["create", "view", "insert", "addColumn"].includes(s.kind),
     )
   ) {
     yield* unmanagedViews(applied, pending);
@@ -601,12 +599,10 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
       "Managed schema drift. Run clickbox schema diff before deploying.",
     );
   const names = new Set(expected.map((o) => o.name));
-  // Renames and column changes prove identity by UUID. Refuse before the
+  // Renames and changes in place prove identity by UUID. Refuse before the
   // first statement, not after part of the migration has run.
   for (const target of new Set(
-    pending
-      .filter((s) => s.kind === "renameTable" || s.kind === "modifyColumn")
-      .map((s) => s.target),
+    pending.filter((s) => altersInPlace(s.kind)).map((s) => s.target),
   ))
     if (names.has(target)) yield* tableIdentity(target);
   // Compare ownership against the initial live snapshot. A pending DROP VIEW
@@ -708,12 +704,15 @@ export const resolveAttempt = Effect.fn("Migration.resolve")(function* (
   )
     return yield* fault(path, "Cannot prove rename identity.");
   if (
-    step.kind === "modifyColumn" &&
+    step.kind !== "renameTable" &&
+    altersInPlace(step.kind) &&
     !attempt.endsWith(":" + (yield* tableIdentity(step.target)))
   )
     return yield* fault(
       path,
-      "Cannot prove column change on the original table.",
+      step.kind === "modifyColumn"
+        ? "Cannot prove column change on the original table."
+        : "Cannot prove the change on the original table.",
     );
   if (
     rewrites.has(path) &&

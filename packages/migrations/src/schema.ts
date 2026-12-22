@@ -253,7 +253,7 @@ export const openReplay = Effect.fn("Schema.openReplay")(function* (
         ? yield* snapshotCache(
             root,
             hash([
-              "schema-v4",
+              "schema-v5",
               [...names],
               current.version,
               [...external, ...ddl].map((s) => s.sql),

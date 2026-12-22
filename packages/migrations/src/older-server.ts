@@ -50,7 +50,8 @@ export const olderServer = Effect.fn("OlderServer.warnings")(
       if (
         step.kind === "create" ||
         step.kind === "view" ||
-        step.kind === "addColumn"
+        step.kind === "addColumn" ||
+        step.kind === "modifyCodec"
       )
         declared.set(
           step.path,
@@ -83,7 +84,10 @@ export const olderServer = Effect.fn("OlderServer.warnings")(
         (name) => !known.has(name) && !memorySetting.test(name),
       );
       const clauses =
-        beforeOrder && (step.kind === "create" || step.kind === "addColumn")
+        beforeOrder &&
+        (step.kind === "create" ||
+          step.kind === "addColumn" ||
+          step.kind === "modifyCodec")
           ? yield* columnClauses(step.sql)
           : undefined;
       const reasons = [

@@ -92,6 +92,7 @@ it.live.each<readonly [string, string]>([
     "merge_with_ttl_timeout = ': while setting ''SENTINEL'' to value '",
     rejected + " (invalid value of setting merge_with_ttl_timeout)",
   ],
+  ["`foo-bar` = 1", rejected + " (unknown setting foo-bar)"],
 ])("a failed replay of %s names the setting", ([setting, detail]) =>
   Effect.gen(function* () {
     const steps = yield* parseChanges([
@@ -100,6 +101,73 @@ it.live.each<readonly [string, string]>([
     ]);
     const { message } = yield* Effect.flip(reconstruct(steps));
     expect(message.split("Schema replay failed: ")[1]).toBe(detail);
+  }).pipe(Effect.provide(platform)),
+);
+
+it.live.each<readonly [string, boolean]>([
+  ["MODIFY COLUMN gone CODEC(LZ4)", true],
+  ["MODIFY COLUMN gone REMOVE COMMENT", true],
+  ["COMMENT COLUMN gone 'x'", false],
+  ["COMMENT COLUMN gone ''", false],
+])("replays %s on an is_deleted column", ([change, refused]) =>
+  Effect.gen(function* () {
+    const steps = yield* parseChanges([
+      "CREATE TABLE t (id UInt32, v UInt32, gone UInt8 COMMENT 'c') ENGINE=ReplacingMergeTree(v, gone) ORDER BY id",
+      "ALTER TABLE t " + change,
+    ]);
+    const result = yield* Effect.result(reconstruct(steps));
+    expect(
+      result._tag === "Failure" ? String(result.failure) : undefined,
+    ).toEqual(
+      refused
+        ? expect.stringContaining(
+            "(gone is the sign or is_deleted column of the engine.",
+          )
+        : undefined,
+    );
+  }).pipe(Effect.provide(platform)),
+);
+
+it.live("a failed replay names both limits of a Memory table", () =>
+  Effect.gen(function* () {
+    const steps = yield* parseChanges([
+      "CREATE TABLE t (id UInt32) ENGINE=Memory",
+      "ALTER TABLE t MODIFY SETTING min_rows_to_keep = 10, max_rows_to_keep = 2",
+    ]);
+    expect(String(yield* Effect.flip(reconstruct(steps)))).toContain(
+      "(min_rows_to_keep cannot be higher than the max_rows_to_keep)",
+    );
+  }).pipe(Effect.provide(platform)),
+);
+
+it.live.each<readonly [string, string]>([
+  ["n CODEC(NOPE)", "unknown codec NOPE"],
+  ["f CODEC(ALP)", "codec ALP is not enabled by default"],
+  ["s CODEC(Delta, LZ4)", "codec Delta does not support the type"],
+  ["f CODEC(T64, LZ4)", "codec T64 does not support the type"],
+  ["n CODEC(Delta)", "codec Delta needs another one after it, such as LZ4"],
+  ["n CODEC(ZSTD(99))", "invalid parameters of codec ZSTD"],
+  ["n CODEC(Delta(3), LZ4)", "invalid parameters of codec delta"],
+  ["n CODEC(DoubleDelta(9))", "invalid parameters of codec DoubleDelta"],
+  ["n CODEC(LZ4(3))", "invalid parameters of codec LZ4"],
+  ["n CODEC(T64('x'), LZ4)", "invalid parameters of codec T64"],
+  ["n CODEC(FPC, LZ4)", "codec FPC does not support the type"],
+  ["n CODEC(ZSTD(3), LZ4)", "codecs ZSTD(3), LZ4 cannot be combined"],
+  [
+    "n CODEC(T64('bit'), ZSTD(3), LZ4)",
+    "codecs T64('bit'), ZSTD(3), LZ4 cannot be combined",
+  ],
+  ["n CODEC(ZSTD('x'))", "a parameter or value has the wrong type: String,"],
+  ["n CODEC(ZSTD(0.5))", "a parameter or value has the wrong type: "],
+])("a failed replay of %s names the codec", ([change, detail]) =>
+  Effect.gen(function* () {
+    const steps = yield* parseChanges([
+      "CREATE TABLE t (n UInt32, s String, f Float64) ENGINE=MergeTree ORDER BY n",
+      "ALTER TABLE t MODIFY COLUMN " + change,
+    ]);
+    expect(String(yield* Effect.flip(reconstruct(steps)))).toContain(
+      "(" + detail,
+    );
   }).pipe(Effect.provide(platform)),
 );
 

@@ -169,6 +169,7 @@ for (const [change, tail] of [
     "a TTL",
     "ORDER BY (workspace_id, id)\nTTL toDateTime(id) + toIntervalYear(1)",
   ],
+  ["a table comment", "ORDER BY (workspace_id, id)\ncomment 'raw events'"],
 ])
   test("CLI parity: " + change + " on an existing table", async () => {
     const path = "schema/events.sql";
@@ -181,6 +182,21 @@ for (const [change, tail] of [
     assert.equal(expected.plan.sql.length, 1);
     assertParity(await worker.impact({ files }), expected);
   });
+
+test("CLI parity: a codec and a comment on an existing column", async () => {
+  const path = "schema/events.sql";
+  const files = {
+    ...sample.files,
+    [path]: sample.files[path].replace(
+      /(\n\s*name \w+)/,
+      "$1 COMMENT 'shown' CODEC(ZSTD(3))",
+    ),
+  };
+  assert.notEqual(files[path], sample.files[path]);
+  const expected = oracle(files);
+  assert.equal(expected.plan.sql.length, 2);
+  assertParity(await worker.impact({ files }), expected);
+});
 
 test("CLI parity: a chosen rename", async () => {
   const files = applyScenario(sample.files, "rename-name");

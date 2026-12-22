@@ -97,6 +97,15 @@ export const classifyMigration = Effect.fn("SQL.classifyMigration")(function* (
   if (
     words[0] === "ALTER" &&
     words[1] === "TABLE" &&
+    words[3] === "MODIFY" &&
+    words[4] === "COMMENT" &&
+    validName(2) &&
+    tokens.length === 6
+  )
+    return { kind: "modifyComment", target: names[2]! } as const;
+  if (
+    words[0] === "ALTER" &&
+    words[1] === "TABLE" &&
     words[4] === "COLUMN" &&
     validName(2) &&
     validName(5)
@@ -111,6 +120,16 @@ export const classifyMigration = Effect.fn("SQL.classifyMigration")(function* (
       tokens.length === 8
     )
       return { kind: "removeColumnTTL", ...column } as const;
+    // Validation refuses any other clause after these.
+    const clause =
+      words[6] === "REMOVE" && tokens.length === 8 ? words[7] : words[6];
+    if (words[3] === "MODIFY" && (clause === "CODEC" || clause === "COMMENT"))
+      return {
+        kind: words.includes("CODEC", 6) ? "modifyCodec" : "commentColumn",
+        ...column,
+      } as const;
+    if (words[3] === "COMMENT" && tokens.length === 7)
+      return { kind: "commentColumn", ...column } as const;
     if (words[3] === "MODIFY") {
       const remove =
         words[6] === "REMOVE" && words[7] === "DEFAULT" && tokens.length === 8;
@@ -254,8 +273,8 @@ function refusedStatement(words: readonly string[], names: readonly string[]) {
       return "Database qualifiers are not supported on ALTER TABLE";
     const [action = "", target = ""] = words.slice(3);
     if (target === "COLUMN" && action === "MODIFY")
-      return "MODIFY COLUMN supports one plain type with an optional literal DEFAULT, or only a TTL";
-    if (target === "COLUMN" && (action === "DROP" || action === "RENAME"))
+      return "MODIFY COLUMN supports one plain type with an optional literal DEFAULT, or a CODEC, COMMENT or TTL without the type";
+    if (target === "COLUMN" && /^(COMMENT|DROP|RENAME)$/.test(action))
       return action + " COLUMN supports one unquoted column without options";
     return refuse(
       "ALTER TABLE " + action + (alterObjects.has(target) ? " " + target : ""),
