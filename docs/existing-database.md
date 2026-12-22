@@ -35,7 +35,7 @@ The runner applies the committed migration SQL, not the files in `schema/`. Afte
 - Full adoption checks database-wide `SHOW TABLES` with `CHECK GRANT`. With narrower permissions, name each intended object using `--table`. Missing or invisible names stop capture.
 - Adoption covers one database and the [supported SQL](migration-reference.md#supported-sql). Select specific objects to leave out unsupported engines and ordinary views.
 - For a materialized view, include its destination, and either select its source or [pull it as an external contract](#tables-you-do-not-manage) first.
-- A view with `REFRESH` but without `APPEND`, and the table it writes to, cannot be adopted. Each refresh gives that table a new identity. Use `--table` to select other objects.
+- A table that a view [replaces on a schedule](migration-reference.md#views-that-replace-their-table) can only be adopted together with that view, because each refresh gives the table a new identity. This needs a database with the `Atomic` engine. If the view is in another database, use `--table` to select other objects.
 - Full adoption skips the temporary tables that ClickHouse makes for a refresh, named `.tmp.inner_id.<uuid>`, and lists them. A server crash can leave one behind.
 - Database qualifiers are removed, so the target database can have a different name in each environment.
 - Verification compares server-rendered definitions conservatively. A formatting or version difference can need review even when the schemas are equivalent.

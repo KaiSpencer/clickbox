@@ -416,6 +416,14 @@ export const recordedIdentities = Effect.fn("Schema.recordedIdentities")(
     });
     for (const event of events)
       if (event.phase === "adopted" && event.table_ids) yield* apply(event);
+    // One event can cover every statement of an accepted migration.
+    const accepted = Map.groupBy(
+      events.filter((e) => e.phase === "accepted" && e.table_ids),
+      (e) =>
+        steps.findLast(
+          (s) => s.path === e.path || s.path.startsWith(e.path + "/"),
+        )?.path,
+    );
     for (const step of steps) {
       if (step.kind === "dropTable" || step.kind === "renameTable") {
         const uuid = ids.get(step.target);
@@ -427,6 +435,7 @@ export const recordedIdentities = Effect.fn("Schema.recordedIdentities")(
         replaced.set(step.target, step.destination);
         ids.delete(step.destination);
       }
+      for (const event of accepted.get(step.path) ?? []) yield* apply(event);
       const group = byPath.get(step.path) ?? [];
       for (const event of group)
         if (event.phase === "succeeded" || event.phase === "verified")

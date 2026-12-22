@@ -222,7 +222,7 @@ SELECT toDate(at) AS day, count() AS events FROM events GROUP BY day;
 
 Everything in [views with a schedule](#views-with-a-schedule) applies, with these differences.
 
-**Where it works.** `migrate adopt`, `schema accept`, `schema restore` and `schema push` cannot create or change such a view, or its table, yet. The target database must use the `Atomic` engine, so ClickHouse Cloud is not supported. The `TO` table must exist and use an engine of the MergeTree family.
+**Where it works.** The target database must use the `Atomic` engine, so ClickHouse Cloud is not supported. The `TO` table must exist and use an engine of the MergeTree family.
 
 **Approval.** `EMPTY` keeps the rows only until the first refresh, so creating the view is destructive and `migrate apply` needs `--confirm`. It does not if the same migration creates the table and nothing writes to it before the view.
 
@@ -241,7 +241,7 @@ SELECT toDate(at) AS day, count() AS events, uniq(user_id) AS users FROM events 
 
 **Other views.** No other view can write to the table, because the next refresh would delete its rows. An incremental view cannot use the table as its source, because refreshed rows do not run incremental views. A view with `REFRESH` can read it. A [backfill](backfills.md) cannot read from or write to the table.
 
-**Identity.** Every refresh gives the table a new UUID. While the view exists, Clickbox compares only the table's definition. It does not notice if someone swaps in another table with the same definition. `DROP VIEW` records the UUID that the table has then, and Clickbox checks it again from there.
+**Identity.** Every refresh gives the table a new UUID. While the view exists, Clickbox compares only the table's definition. It does not notice if someone swaps in another table with the same definition. `DROP VIEW`, or `schema accept` after someone dropped the view by hand, records the UUID that the table has then, and Clickbox checks it again from there.
 
 ### Older servers
 

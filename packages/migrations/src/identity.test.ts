@@ -79,6 +79,28 @@ it.effect("knows no UUID of a table while a view replaces it", () =>
     expect(
       yield* recordedIdentities(steps.slice(0, 3), [event("a", created)]),
     ).toEqual(new Map());
+    // One event can accept both statements, or a single one.
+    const dir = "20261222000000_accept_drift";
+    const statement = (n: number) => `${dir}/migration.sql#0000000${n}`;
+    for (const [path, dropped] of [
+      [
+        dir,
+        [
+          { ...drop, path: statement(1) },
+          { ...step, kind: "create", target: "u", path: statement(2) },
+        ],
+      ],
+      [dir + "/migration.sql", [{ ...drop, path: dir + "/migration.sql" }]],
+    ] as const)
+      expect(
+        (yield* recordedIdentities(
+          [...steps.slice(0, 2), ...dropped],
+          [
+            event("a", created),
+            { ...event(path, released), phase: "accepted" },
+          ],
+        )).get("t"),
+      ).toBe(released);
     // An append view leaves the table as it is.
     const { replaces: _, ...appends } = view;
     expect(

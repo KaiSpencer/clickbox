@@ -21,7 +21,12 @@ import {
   storageOf,
   tableTTL,
 } from "./facts.ts";
-import { emptyView, readSettings, viewParts } from "./definition.ts";
+import {
+  emptyView,
+  readSettings,
+  replacedIn,
+  viewParts,
+} from "./definition.ts";
 import { changedClauses } from "./rejection.ts";
 import type { Snapshot } from "./catalog.ts";
 
@@ -70,27 +75,18 @@ export type Options = {
   // Where MODIFY QUERY goes among the changes to tables, or whether to drop and
   // create the view instead.
   views?: "last" | "first" | "replace";
-  // Whether views with REFRESH and without APPEND can change.
-  replacing?: boolean;
   preview?: boolean;
   chooseRename?: (
     column: string,
     candidates: string[],
   ) => Effect.Effect<string | undefined, unknown>;
 };
-const replacingView = (name: string) =>
-  fault(
-    name,
-    "This command cannot change a view with REFRESH and without APPEND, or its table, yet. Write a migration for a new change. Undo a change that was made on the server there.",
-  );
 const identifier = /^[a-z_]\w*$/i;
 // Unquoted, these names would read as a clause of ADD COLUMN.
 const clauseName =
   /^(AFTER|ALIAS|ASYNC|CODEC|COLLATE|COMMENT|CONSTRAINT|DEFAULT|EPHEMERAL|FIRST|IF|INDEX|MATERIALIZED|NOT|NULL|PRIMARY|PROJECTION|SETTINGS|STATISTICS|TTL)$/i;
 const quoted = (name: string) =>
   identifier.test(name) && !clauseName.test(name) ? name : "`" + name + "`";
-
-const unquoted = (name: string) => name.replace(/^`(.*)`$/, "$1");
 
 export const changes = Effect.fn("Schema.changes")(function* (
   before: Snapshot,
@@ -112,14 +108,12 @@ export const changes = Effect.fn("Schema.changes")(function* (
   // A refresh can undo a change to the table that it replaces, so its view goes
   // before the change and comes back after it.
   const recreated = new Set<string>();
-  for (const { name, engine, sql } of before) {
-    const parts = engine === "MaterializedView" && (yield* viewParts(sql));
-    if (!parts || !parts.replaces) continue;
-    const table = unquoted(parts.destination);
+  for (const [name, table] of yield* replacedIn(before)) {
     const former = before.find((t) => t.name === table);
     if (former?.sql !== after.find((t) => t.name === table)?.sql)
       recreated.add(name);
   }
+  const replaced = yield* replacedIn(after);
   let rewrite = false;
   if (
     deletions.size !== (options.dropTable?.length ?? 0) ||
@@ -154,8 +148,6 @@ export const changes = Effect.fn("Schema.changes")(function* (
     if (previous.engine === "MaterializedView") {
       const from = yield* viewParts(previous.sql);
       const to = next && (yield* viewParts(next.sql));
-      if ((from?.replaces || to?.replaces) && !options.replacing)
-        return yield* replacingView(name);
       const sameHead =
         !!from && !!to && from.head.join(" ") === to.head.join(" ");
       const reschedules =
@@ -732,16 +724,15 @@ export const changes = Effect.fn("Schema.changes")(function* (
       (previous?.sql !== t.sql || recreated.has(t.name))
     ) {
       if (requeried.has(t.name)) continue;
-      const parts = yield* viewParts(t.sql);
-      if (parts?.replaces) {
-        if (!options.replacing) return yield* replacingView(t.name);
-        const table = unquoted(parts.destination);
-        // A table that this migration creates has no rows to lose.
-        if (before.some((o) => o.name === table) || destinations.has(table))
-          risks.push(
-            `${t.name}: each refresh deletes all rows in ${table} and replaces them with the result of its query.`,
-          );
-      }
+      const table = replaced.get(t.name);
+      // A table that this migration creates has no rows to lose.
+      if (
+        table &&
+        (before.some((o) => o.name === table) || destinations.has(table))
+      )
+        risks.push(
+          `${t.name}: each refresh deletes all rows in ${table} and replaces them with the result of its query.`,
+        );
       const sql = yield* emptyView(t.sql);
       if (sql !== t.sql)
         warnings.push(

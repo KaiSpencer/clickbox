@@ -177,7 +177,7 @@ export const generate = Effect.fn("Schema.generate")(function* (
     history,
     before,
     after,
-    { ...options, replacing: true },
+    options,
     (steps, unapplied) => reconstruct(steps, root, root, unapplied),
   );
   if (!result.sql.length || options.preview) return { ...result, path: null };

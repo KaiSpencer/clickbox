@@ -7,7 +7,8 @@ import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import { JournalName, backfillTable, MigrationJournal } from "./journal.ts";
-import { replacingViews } from "./live-views.ts";
+import { atomicOnly } from "./deploy.ts";
+import { checkReplacedTables, replacingViews } from "./live-views.ts";
 import { localAnalysis } from "./local.ts";
 import { plan } from "./plan.ts";
 import {
@@ -32,7 +33,7 @@ const metadata = Schema.decodeUnknownEffect(
     }),
   ),
 );
-// The engines the migration runner accepts, plus incremental views.
+// The engines the migration runner accepts, plus materialized views.
 const adoptable: readonly string[] = [...engines, "MaterializedView"];
 // Where ClickHouse builds the result of a refresh before it swaps in the table.
 // A crash can leave one behind.
@@ -143,17 +144,21 @@ const inspect = Effect.fn("Adopt.inspect")(function* (
   return { objects, skipped };
 });
 
-// Clickbox identifies a table by its UUID, and each refresh would change that.
+// Clickbox identifies a table by its UUID, unless it also manages the view that
+// changes it on every refresh.
 const checkReplaced = Effect.fn("Adopt.checkReplaced")(function* (
   objects: Effect.Success<ReturnType<typeof inspect>>["objects"],
 ) {
   const views = yield* replacingViews(
     objects.filter((o) => o.engine !== "MaterializedView").map((o) => o.name),
+    new Set(
+      objects.filter((o) => o.engine === "MaterializedView").map((o) => o.name),
+    ),
   );
   for (const [table, view] of views)
     return yield* reject(
       table,
-      `View ${view} replaces this table on every refresh. Clickbox cannot adopt such a view or its table yet. Select other objects with --table.`,
+      `View ${view} replaces this table on every refresh. Adopt that view too if it is in this database, or select other objects with --table.`,
     );
 });
 
@@ -229,6 +234,18 @@ const verifyDefinitions = Effect.fn("Adopt.verifyDefinitions")(function* (
   objects: Effect.Success<ReturnType<typeof inspect>>["objects"],
   external: Effect.Success<ReturnType<typeof externalSteps>>,
 ) {
+  const tables = new Set(
+    objects.filter((o) => o.engine !== "MaterializedView").map((o) => o.name),
+  );
+  const missing = (view: string, table: string) =>
+    reject(
+      view,
+      "Include dependency --table " + table + " or exclude this view.",
+    );
+  // The validator needs the table of such a view to be there.
+  for (const step of steps)
+    if (step.kind === "view" && step.replaces && !tables.has(step.destination))
+      return yield* missing(step.target, step.destination);
   const views = yield* validateDeployment(steps).pipe(
     Effect.mapError((error) => {
       if (!(error instanceof InvalidMigration)) return error;
@@ -240,9 +257,6 @@ const verifyDefinitions = Effect.fn("Adopt.verifyDefinitions")(function* (
           )
         : error;
     }),
-  );
-  const tables = new Set(
-    objects.filter((o) => o.engine !== "MaterializedView").map((o) => o.name),
   );
   for (const e of external)
     if (objects.some((o) => o.name === e.target))
@@ -264,10 +278,7 @@ const verifyDefinitions = Effect.fn("Adopt.verifyDefinitions")(function* (
             view.sources.includes(dep) && external.some((e) => e.target === dep)
           )
         )
-          return yield* reject(
-            step.target,
-            "Include dependency --table " + dep + " or exclude this view.",
-          );
+          return yield* missing(step.target, dep);
   }
   const { unmet } = views;
   if (unmet)
@@ -277,6 +288,15 @@ const verifyDefinitions = Effect.fn("Adopt.verifyDefinitions")(function* (
     );
   if (steps.length !== objects.length)
     return yield* reject("adopt", "Incomplete schema export.");
+  yield* atomicOnly(steps).pipe(
+    Effect.andThen(checkReplacedTables(steps, objects)),
+    Effect.mapError((error) => {
+      const step =
+        error instanceof InvalidMigration &&
+        steps.find((s) => s.path === error.path);
+      return step ? reject(step.target, error.reason) : error;
+    }),
+  );
 });
 
 const record = Effect.fn("Adopt.record")(function* (root: string) {
