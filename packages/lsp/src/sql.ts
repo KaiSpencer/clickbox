@@ -104,7 +104,11 @@ export const inspect = Effect.fn("SQL.inspect")(function* (
   const range = byteRange(doc, scope.span.begin, scope.span.end);
   const visible = resolve(doc, scope, snapshot);
   const current = visible.get(word);
-  const fields = kind === "table" ? tables.get(word) : undefined;
+  // A CTE hides a table of the same name.
+  const fields =
+    scope.kind === "table" && !scope.ctes.has(word)
+      ? tables.get(word)
+      : undefined;
   const description = fields
     ? word +
       "\n" +

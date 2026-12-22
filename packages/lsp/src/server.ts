@@ -358,9 +358,10 @@ export function start() {
     const cached = details.get(snapshot);
     if (cached) return cached;
     if (snapshots.get(project.config) !== snapshot) return;
-    const context = yield* engine(project.config, project.directory);
+    // Check first, because the engine may have to replay the schema.
     const schema = (yield* Projects).schemaIdentity(project.config);
     if (!schema || unreadable.has(schema)) return;
+    const context = yield* engine(project.config, project.directory);
     const read = yield* Effect.all({
       schema: Effect.succeed(schema),
       keys: tableKeys,

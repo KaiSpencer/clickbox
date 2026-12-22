@@ -154,6 +154,19 @@ it.live("the editor notes a filter that misses the sorting key", () =>
     );
     expect(tables.map((t) => t.label)).toEqual(["logs"]);
 
+    // A CTE with a table's name is not that table.
+    const shadowed =
+      "WITH logs AS (SELECT 1 AS amount) SELECT amount FROM logs WHERE amount = 1";
+    yield* lsp.edit(shadowed);
+    const cte = yield* lsp.request<{ contents: { value: string } }>(
+      "textDocument/hover",
+      {
+        textDocument: lsp.textDocument,
+        position: { line: 0, character: shadowed.lastIndexOf("logs") + 1 },
+      },
+    );
+    expect(cte.contents.value).toBe("Common table expression");
+
     // An ignored file, a filter on the key and an invalid query, each followed
     // by a noted one to prove that the probe was still running.
     for (const quiet of [
@@ -213,39 +226,45 @@ it.live("no notes when turned off or with a live schema", () =>
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
+const twoProjects = Effect.gen(function* () {
+  const fs = yield* FileSystem.FileSystem;
+  const root = yield* fs.makeTempDirectoryScoped({
+    prefix: "clickbox-perf-",
+  });
+  const uris: string[] = [];
+  for (const name of ["a", "b"]) {
+    yield* fs.makeDirectory(join(root, name, "schema"), { recursive: true });
+    yield* fs.writeFileString(
+      join(root, name, "tsconfig.json"),
+      JSON.stringify({
+        contentMappers: [
+          { package: "clickbox-cli", options: { source: "desired" } },
+        ],
+      }),
+    );
+    yield* fs.writeFileString(
+      join(root, name, "schema/logs.sql"),
+      `CREATE TABLE logs (key_${name} UInt64, amount UInt64) ENGINE = MergeTree ORDER BY key_${name}`,
+    );
+    uris.push(pathToFileURL(join(root, name, "query.sql")).href);
+  }
+  return { root, uris };
+});
+const open = (lsp: Effect.Success<ReturnType<typeof editor>>, uri: string) =>
+  lsp.notify("textDocument/didOpen", {
+    textDocument: {
+      uri,
+      languageId: "sql",
+      version: 1,
+      text: "SELECT amount FROM logs WHERE amount = 1",
+    },
+  });
+
 it.live("notes queries opened together in two projects", () =>
   Effect.gen(function* () {
-    const fs = yield* FileSystem.FileSystem;
-    const root = yield* fs.makeTempDirectoryScoped({
-      prefix: "clickbox-perf-",
-    });
-    const uris: string[] = [];
-    for (const name of ["a", "b"]) {
-      yield* fs.makeDirectory(join(root, name, "schema"), { recursive: true });
-      yield* fs.writeFileString(
-        join(root, name, "tsconfig.json"),
-        JSON.stringify({
-          contentMappers: [
-            { package: "clickbox-cli", options: { source: "desired" } },
-          ],
-        }),
-      );
-      yield* fs.writeFileString(
-        join(root, name, "schema/logs.sql"),
-        `CREATE TABLE logs (key_${name} UInt64, amount UInt64) ENGINE = MergeTree ORDER BY key_${name}`,
-      );
-      uris.push(pathToFileURL(join(root, name, "query.sql")).href);
-    }
+    const { root, uris } = yield* twoProjects;
     const lsp = yield* editor(root);
-    for (const uri of uris)
-      yield* lsp.notify("textDocument/didOpen", {
-        textDocument: {
-          uri,
-          languageId: "sql",
-          version: 1,
-          text: "SELECT amount FROM logs WHERE amount = 1",
-        },
-      });
+    for (const uri of uris) yield* open(lsp, uri);
     const messages = () =>
       uris.map((uri) =>
         lsp.published
@@ -259,40 +278,56 @@ it.live("notes queries opened together in two projects", () =>
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
-it.live("a slow and failing schema read delays nothing else", () =>
-  Effect.gen(function* () {
-    const fs = yield* FileSystem.FileSystem;
-    const { root } = yield* project;
-    const log = join(root, "reads.txt"),
-      preload = join(root, "slow.cjs");
-    // Blocks as embedded ClickHouse does, and then fails.
-    yield* fs.writeFileString(
-      preload,
-      `const { appendFileSync } = require("node:fs");
-const { Session } = require(${JSON.stringify(createRequire(join(process.cwd(), "packages/core/package.json")).resolve("chdb"))});
+// Makes the schema read for notes block, as embedded ClickHouse does, and then
+// fail. Records when each of those and each CREATE TABLE ran.
+const failingReads = Effect.fn(function* (root: string, delay: number) {
+  const fs = yield* FileSystem.FileSystem;
+  const log = join(root, "queries.txt"),
+    preload = join(root, "failing.cjs");
+  const chdb = createRequire(
+    join(process.cwd(), "packages/core/package.json"),
+  ).resolve("chdb");
+  yield* fs.writeFileString(
+    preload,
+    `const { appendFileSync } = require("node:fs");
+const { Session } = require(${JSON.stringify(chdb)});
+const record = (kind) => appendFileSync(${JSON.stringify(log)}, kind + " " + Date.now() + "\\n");
 for (const name of Object.getOwnPropertyNames(Session.prototype).filter((n) => n.startsWith("query"))) {
   const original = Session.prototype[name];
   Session.prototype[name] = function (sql, ...rest) {
+    if (String(sql).startsWith("CREATE TABLE")) record("create");
     if (!String(sql).includes("system.projections")) return original.call(this, sql, ...rest);
-    appendFileSync(${JSON.stringify(log)}, Date.now() + "\\n");
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1500);
+    record("read");
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ${delay});
     throw Error("no details");
   };
 }`,
-    );
-    const lsp = yield* editor(
-      root,
-      {},
-      { NODE_OPTIONS: `--require ${JSON.stringify(preload)}` },
-    );
+  );
+  return {
+    env: { NODE_OPTIONS: `--require ${JSON.stringify(preload)}` },
+    times: (kind: string) =>
+      fs.readFileString(log).pipe(
+        Effect.map((text) =>
+          text
+            .split("\n")
+            .filter((line) => line.startsWith(kind))
+            .map((line) => Number(line.split(" ")[1])),
+        ),
+      ),
+  };
+});
+
+it.live("a slow and failing schema read delays nothing else", () =>
+  Effect.gen(function* () {
+    const { root } = yield* project;
+    const { env, times } = yield* failingReads(root, 1500);
+    const lsp = yield* editor(root, {}, env);
     const warned = "SELECT name FROM logs WHERE workspace_id = {id:UInt32}";
     yield* lsp.edit(warned);
     yield* until(lsp.reports, (r) => r.length === 1);
     const arrived = Date.now();
     expect(lsp.reports()[0]).toHaveLength(1);
-    const reads = fs
-      .readFileString(log)
-      .pipe(Effect.map((text) => text.trim().split("\n").map(Number)));
+    const reads = times("read");
     yield* Effect.sleep("300 millis");
     const [started] = yield* reads;
     expect(arrived - started!).toBeLessThan(1000);
@@ -310,6 +345,34 @@ for (const name of Object.getOwnPropertyNames(Session.prototype).filter((n) => n
     );
     expect(hover.contents.value).toContain("logs");
     expect(yield* reads).toHaveLength(1);
+    yield* lsp.stop;
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.live("hovers replay no schema whose details failed to load", () =>
+  Effect.gen(function* () {
+    const { root, uris } = yield* twoProjects;
+    const { env, times } = yield* failingReads(root, 0);
+    const lsp = yield* editor(root, {}, env);
+    for (const uri of uris) yield* open(lsp, uri);
+    yield* until(
+      () => new Set(lsp.published.map((p) => p.uri)).size,
+      (n) => n === 2,
+    );
+    const hovers = Effect.forEach([...uris, ...uris], (uri) =>
+      lsp.request<{ contents: { value: string } }>("textDocument/hover", {
+        textDocument: { uri },
+        position: { line: 0, character: "SELECT amount FROM l".length },
+      }),
+    );
+    // The first ones may still wait for the reads above.
+    yield* hovers;
+    const created = (yield* times("create")).length;
+    expect(created).toBeGreaterThan(0);
+    for (const hover of yield* hovers)
+      expect(hover.contents.value).toContain("amount");
+    expect(yield* times("create")).toHaveLength(created);
+    expect(yield* times("read")).toHaveLength(2);
     yield* lsp.stop;
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
