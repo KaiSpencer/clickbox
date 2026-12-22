@@ -43,19 +43,36 @@ export const parseStatement = Effect.fn("SQL.parse")(function* (sql: string) {
 export const parseSql = (sql: string) =>
   parseStatement(sql).pipe(Effect.map((result) => result.tree));
 
+const insertQuery = Schema.is(
+  Schema.Struct({
+    type: Schema.Literal("InsertQuery"),
+    database: Schema.optional(Schema.Struct({ name: Schema.NonEmptyString })),
+    // A parameter has no name here, and a function is not a table.
+    table: Schema.Struct({ name: Schema.NonEmptyString }),
+  }),
+);
+
 /**
- * The SQL before the rows that follow an INSERT, if there are any after a
- * FORMAT. ClickHouse decides where they start, because they can contain
- * anything. A statement that it cannot parse has none that we know of.
+ * What ClickHouse reads in an INSERT. Only its parser knows where the rows
+ * start and how a name is spelled. Nothing if it cannot parse the statement.
  */
-export const beforeRows = Effect.fn("SQL.beforeRows")(function* (sql: string) {
+export const readInsert = Effect.fn("SQL.readInsert")(function* (sql: string) {
   yield* Effect.tryPromise(() => Parser.init());
   const { ast_error, highlights } = yield* Effect.try(() => Parser.parse(sql));
-  const last = highlights?.at(-1);
-  // The tree of such a statement is missing, but its tokens are marked. VALUES
-  // is a keyword and a format is a name.
-  return ast_error?.startsWith("INSERT with inline data") &&
-    last?.type !== "keyword"
-    ? Buffer.from(sql).toString("utf8", 0, last?.end)
+  // There is no tree if rows follow, but the tokens before them are marked.
+  const last = ast_error?.startsWith("INSERT with inline data")
+    ? highlights?.at(-1)
     : undefined;
+  const head = last && Buffer.from(sql).toString("utf8", 0, last.end);
+  const tree = yield* parseSql(head ?? sql).pipe(
+    Effect.orElseSucceed(() => undefined),
+  );
+  return {
+    /** The table, after its database if the statement names one. */
+    target: insertQuery(tree)
+      ? [...(tree.database ? [tree.database.name] : []), tree.table.name]
+      : undefined,
+    /** The SQL before rows in a format. VALUES is a keyword and no format. */
+    beforeRows: last?.type === "keyword" ? undefined : head,
+  };
 });

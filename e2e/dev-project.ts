@@ -65,9 +65,11 @@ async function removeData(root: string) {
     if (volume.startsWith(name) && created.test(volume.slice(name.length)))
       await docker("volume", "rm", "-f", volume);
 }
-async function removeProject(root: string) {
+async function removeProject(root: string, keepMarker = false) {
   await removeData(root);
-  await rm(root, { recursive: true, force: true });
+  for (const name of keepMarker ? await readdir(root) : [])
+    if (name !== ours) await rm(join(root, name), { recursive: true });
+  if (!keepMarker) await rm(root, { recursive: true, force: true });
   for (const suffix of ["", "-journal"])
     await rm(lockPath(root) + suffix, { force: true });
 }
@@ -99,11 +101,10 @@ async function removeAbandoned() {
     // Another run can remove the same project at the same time.
     if (!(await isOurs(root).catch(() => false))) continue;
     // Docker can still be creating something for a run that was just killed.
-    // Keep the directory for a while, so that a later run finds that too.
+    // Keep the marker for a while, so that a later run finds that too.
     const remove = async () => {
       const { mtimeMs } = await lstat(join(root, ours));
-      const old = Date.now() - mtimeMs > 3_600_000;
-      await (old ? removeProject : removeData)(root);
+      await removeProject(root, Date.now() - mtimeMs < 3_600_000);
     };
     await remove().catch(() => {});
   }
@@ -125,7 +126,9 @@ afterAll(async () => {
   production.close();
   await Promise.all(Array.from(children, stop));
   // One that fails must not keep the others.
-  const removed = await Promise.allSettled(roots.map(removeProject));
+  const removed = await Promise.allSettled(
+    roots.map((root) => removeProject(root)),
+  );
   for (const result of removed)
     if (result.status === "rejected") throw result.reason;
 });
