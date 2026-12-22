@@ -76,12 +76,17 @@ const project = Effect.gen(function* () {
     wait,
     later,
     // Follow the advice of a rebase that is refused.
-    place: Effect.fn(function* (name: string, first: string, also = /./) {
-      for (const reason of [
-        new RegExp(`after ${initial} and before ${first}\\.`),
-        also,
-      ])
-        yield* p.exec(["migrate", "rebase", name], reason);
+    // A rebase that is refused changes nothing. Then follow the steps in
+    // docs/recovery.md, which place it after the first migration.
+    place: Effect.fn(function* (name: string, first: string) {
+      const before = yield* migrations;
+      yield* p.exec(
+        ["migrate", "rebase", name],
+        new RegExp(
+          `${first} is not fully applied yet.* Nothing was changed. Finish every backfill that has started`,
+        ),
+      );
+      expect(yield* migrations).toEqual(before);
       return yield* later(name, 1);
     }),
     run: p.exec(["backfill", "run", "copy", "--ingestion-paused"]),
@@ -164,7 +169,7 @@ serverTests("Rebase and backfills", (it) => {
     Effect.gen(function* () {
       const p = yield* project;
       const waited = yield* p.later(yield* p.waiting, 5);
-      yield* p.exec(["migrate", "rebase", waited], /trusted target/);
+      yield* p.exec(["migrate", "rebase", waited], /already in order/);
       const late = yield* p.early(
         "late",
         "ALTER TABLE events MODIFY COMMENT 'late'",
@@ -173,7 +178,7 @@ serverTests("Rebase and backfills", (it) => {
       const placed = yield* p.place(late, waited);
       yield* p.exec(
         ["migrate", "rebase", placed],
-        /already in order\. Finish every backfill that has started before/,
+        /already in order\. Nothing was changed\. Finish every backfill/,
       );
 
       // The job works again, even after a lost reply.
@@ -238,9 +243,9 @@ serverTests("Rebase and backfills", (it) => {
       yield* p.file("schema/events.sql", events("", " COMMENT 'late'"));
       yield* p.exec(
         ["migrate", "rebase", late],
-        new RegExp(`late is unpublished .* timestamp after ${half}\\. Update`),
+        new RegExp(`${half} is not fully applied yet`),
       );
-      const next = yield* p.later(
+      yield* p.later(
         yield* p.addMigration(
           "next",
           "ALTER TABLE events ADD COLUMN extra UInt8",
@@ -253,7 +258,7 @@ serverTests("Rebase and backfills", (it) => {
       );
       yield* p.exec(
         ["migrate", "rebase", late],
-        new RegExp(`timestamp after ${half} and before ${next}\\.`),
+        new RegExp(`${half} is not fully applied yet`),
       );
       yield* p.later(late, 4);
       yield* p.exec(["migrate", "apply"]);
@@ -340,11 +345,7 @@ serverTests("Rebase and backfills", (it) => {
       yield* p.fs.copyFile(spec, other);
       const waited = yield* p.later(yield* p.waiting, 5);
       yield* p.copies(" COMMENT 'filled'", ", extra UInt8");
-      const placed = yield* p.place(
-        late,
-        waited,
-        /backfills\/again\/backfill\.json and backfills\/copy\/backfill\.json/,
-      );
+      const placed = yield* p.place(late, waited);
       yield* p.job(placed);
       yield* p.fs.copyFile(spec, other);
       yield* p.exec(["migrate", "apply"], /Waiting for verified backfill/);
@@ -403,6 +404,41 @@ serverTests("Rebase and backfills", (it) => {
         yield* p.exec(["migrate", "apply"]);
         yield* p.clean;
       }),
+  );
+
+  it.effect("refuses to move a migration whose job lost its table", () =>
+    Effect.gen(function* () {
+      const p = yield* project;
+      yield* p.addMigration("renamed", "RENAME TABLE events TO archive");
+      const plan = yield* p.exec(["migrate", "plan"]);
+      yield* p.exec([
+        "migrate",
+        "apply",
+        ...(plan.confirmation ? ["--confirm", plan.confirmation] : []),
+      ]);
+      yield* p.file("schema/events.sql", events().replace("events", "archive"));
+      const late = yield* p.early(
+        "late",
+        "ALTER TABLE copies MODIFY COMMENT 'filled'",
+      );
+      yield* p.wait(late);
+      yield* p.copies(" COMMENT 'filled'");
+      yield* p.exec(
+        ["migrate", "rebase", late],
+        /leave no table events for this backfill\. Nothing was changed/,
+      );
+      // The job has not started, so it can use the new name.
+      for (const file of ["backfill.json", "backfill.sql", "verify.sql"]) {
+        const path = join(p.dir, "backfills/copy", file);
+        const text = yield* p.fs.readFileString(path);
+        yield* p.fs.writeFileString(path, text.replaceAll("events", "archive"));
+      }
+      yield* p.rebase(late);
+      yield* p.run;
+      yield* p.exec(["migrate", "apply"]);
+      yield* p.clean;
+      yield* p.copied;
+    }),
   );
 
   it.effect("reports jobs that name the migration, and refuses a cycle", () =>

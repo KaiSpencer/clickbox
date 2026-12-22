@@ -32,7 +32,7 @@ import { placement } from "./rejection.ts";
 import { checkReplacedTables, replacingViews } from "./live-views.ts";
 import { load, projectId, createMigration } from "./source.ts";
 import { MigrationJournal, targetIdentity } from "./journal.ts";
-import { gate, jobsRequiring } from "./backfill.ts";
+import { checkJobTables, gate, jobsRequiring } from "./backfill.ts";
 import { plan } from "./plan.ts";
 import { checkReplicas } from "./replicas.ts";
 import {
@@ -528,50 +528,42 @@ export const rebase = Effect.fn("Migration.rebase")(function* (
   );
   const history = yield* journal.read;
   const pending = yield* Effect.fromResult(plan(rest, history));
-  if (!history.length || name >= rest.at(-1)!.path.split("/")[0]!)
+  const applied = rest.at(-pending.length - 1);
+  if (!history.length || !applied)
     return yield* fault(
       name,
       "Use a trusted target with the entire remaining history applied after the unpublished migration.",
     );
-  const jobs = yield* jobsRequiring(root, name);
+  const directory = (step: { path: string }) => step.path.split("/")[0]!;
+  // A schema change to its tables strands a job that has started.
+  const finish =
+    " Nothing was changed. Finish every backfill that has started before you apply anything.";
+  if (name > directory(applied))
+    return yield* fault(name, "This migration is already in order." + finish);
   // Moving to the end would put this migration after pending ones that it was
-  // written before. Applying those first can break it or strand a backfill, so
-  // the way out keeps the order.
+  // written before. Applying those first can break it or strand a backfill.
   if (pending.length) {
-    const directory = (step: { path: string }) => step.path.split("/")[0]!;
-    // A migration that has started counts as applied, because its directory
-    // can no longer be renamed.
-    const last = rest.at(-pending.length - 1);
-    const started = last && directory(last);
-    const next = pending.map(directory).find((dir) => dir !== started);
-    const apply =
-      " Finish every backfill that has started before you run clickbox migrate apply.";
-    if (!started || name > started)
-      return yield* fault(name, "This migration is already in order." + apply);
+    const waits = pending.find((s) => s.requires);
     return yield* fault(
       name,
       directory(pending[0]!) +
-        " is not fully applied yet. If another target has every other migration, rebase against that target. If " +
-        name +
-        (next ? " and the migrations from " + next + " on are" : " is") +
-        " unpublished on every target, rename the directory to a timestamp after " +
-        started +
-        (next
-          ? " and before " +
-            next +
-            ". If none is free, first give the migrations from " +
-            next +
-            " on later timestamps in the same order."
-          : ".") +
-        " Update requires in every backfill.json that names a renamed directory" +
-        (jobs.length
-          ? ", such as " +
-            jobs.map((job) => `backfills/${job}/backfill.json`).join(" and ")
+        " is not fully applied yet" +
+        (waits
+          ? ", and " +
+            directory(waits) +
+            " waits for backfill " +
+            waits.requires
           : "") +
-        "." +
-        apply,
+        ". A rebase moves a migration to the end, so all others must be applied." +
+        finish +
+        " See https://clickbox.dev/docs/recovery#rebase-while-other-migrations-are-pending for the order. Once it is fixed, clickbox migrate plan" +
+        (waits ? " and clickbox backfill status " + waits.requires : "") +
+        " will show what is left.",
     );
   }
+  const jobs = yield* jobsRequiring(root, name);
+  const [{ requires } = {}] = unpublished;
+  if (requires) yield* checkJobTables(root, requires, rest);
   // The gates of applied migrations opened before they ran. A migration that
   // moves keeps its own, which apply checks again at the new position.
   const last = "99999999999999" + name.slice(14);

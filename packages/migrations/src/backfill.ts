@@ -374,6 +374,28 @@ const refuseReplaced = (
   return Effect.void;
 };
 
+// gate does not look at the tables of a job that has not started. Without them,
+// a migration that waits for the job could never run.
+export const checkJobTables = Effect.fn("Backfill.checkTables")(function* (
+  root: string,
+  name: string,
+  applied: MigrationSteps,
+) {
+  const job = yield* readJob(root, name);
+  const names = [job.spec.source, job.spec.destination];
+  const active = activeTables(applied);
+  const gone = names.filter((table) => !active.has(table));
+  if (gone.length)
+    return yield* fault(
+      name,
+      "The applied migrations leave no table " +
+        gone.join(" or ") +
+        " for this backfill. Nothing was changed. Update the backfill, or the migration that waits for it, before you rebase.",
+    );
+  if ("ast" in job)
+    yield* planDefinition(job, yield* inspectSchema(new Set(names)));
+});
+
 // Jobs that name this migration in backfill.json. A draft that cannot be read
 // must not block work that has nothing to do with it.
 export const jobsRequiring = Effect.fn("Backfill.requiring")(function* (
