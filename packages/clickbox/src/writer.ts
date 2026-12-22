@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import { inspect } from "node:util";
 import type { RowEncoder } from "./encode.ts";
@@ -179,6 +180,9 @@ export function writer(
   const maxBuffered = limit(options, "maxBufferedBytes", 64 * 1024 * 1024);
   const maxFlushes = limit(options, "maxConcurrentFlushes", 2);
 
+  // A batch holds rows from many callers. Send and report it in the async context
+  // that created the writer, so that it never belongs to one of them.
+  const own = AsyncLocalStorage.snapshot();
   let open: Batch | undefined;
   let timer: NodeJS.Timeout | undefined;
   let buffered = 0;
@@ -207,7 +211,8 @@ export function writer(
   }
 
   function pump() {
-    while (sending < maxFlushes && ready.length) void dispatch(ready.shift()!);
+    while (sending < maxFlushes && ready.length)
+      void own(dispatch, ready.shift()!);
   }
 
   async function dispatch(batch: Batch) {
@@ -274,7 +279,7 @@ export function writer(
     };
     // A failed batch keeps its space until the callback is done with its rows.
     // Otherwise failures could pile up without limit during an outage.
-    if (failure) void report(failure).finally(release);
+    if (failure) void own(report, failure).finally(release);
     else release();
     pump();
     notify();
@@ -319,7 +324,7 @@ export function writer(
         first: order,
       };
       live.add(open);
-      timer = setTimeout(seal, maxWaitMs);
+      timer = own(() => setTimeout(seal, maxWaitMs));
     }
     const batch = open;
     batch.parts.push(body);
@@ -345,9 +350,8 @@ export function writer(
     if (waiting.length) seal();
   }
 
-  // The encoder's chunks sit in 64 KiB buffers. Copy them, or every single-row
-  // call would hold on to one. This is a separate function because a call that
-  // waits for space keeps its local variables.
+  // Join the encoder's chunks. This is a separate function because a call that
+  // waits for space keeps its local variables, which would include the chunks.
   async function compact(
     encoder: RowEncoder,
     rows: readonly Row[],

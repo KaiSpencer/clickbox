@@ -616,6 +616,60 @@ test("calls waiting for space hold only their encoded rows", async () => {
   expect(requests).toHaveLength(1);
 });
 
+test("a burst of calls does not hold a buffer for each one", async () => {
+  const { open } = fixture();
+  const writer = open({ maxRows: 1_000_000 });
+  await writer.add(row(0));
+  collect();
+  const before = process.memoryUsage().arrayBuffers;
+  const adds = Array.from({ length: 5_000 }, (_, i) => writer.add(row(i)));
+  // Nothing has been awaited yet. At 64 KiB per call this would hold 328 MB,
+  // which no collection could free.
+  collect();
+  expect(process.memoryUsage().arrayBuffers - before).toBeLessThan(150e6);
+  await Promise.all(adds);
+  await writer.close();
+});
+
+test("batches run in the context that created the writer", async () => {
+  const { open, exec } = fixture();
+  const storage = new AsyncLocalStorage<string>();
+  const seen: string[] = [];
+  const outage = async () => {
+    seen.push("send " + storage.getStore());
+    throw Error("outage");
+  };
+  const options = {
+    maxConcurrentFlushes: 1,
+    onBatchFailed: () => void seen.push("report " + storage.getStore()),
+  };
+  const create = (extra: Partial<WriterOptions<Row>>) =>
+    storage.run("owner", () => open({ ...options, ...extra }));
+
+  // Sent by a full batch, the second one when the first finishes.
+  exec.mockImplementation(outage as never);
+  const full = create({ maxRows: 1 });
+  await Promise.allSettled(
+    ["a", "b"].map((name, i) => storage.run(name, () => full.write(row(i)))),
+  );
+  await storage.run("c", () => full.close());
+  // Sent by the timer.
+  const timed = create({ maxWaitMs: 1 });
+  await storage.run("a", () => timed.write(row(1)).catch(() => {}));
+  await storage.run("c", () => timed.close());
+  // Sent by a flush.
+  const flushed = create({});
+  await storage.run("a", () => flushed.add(row(1)));
+  await storage.run("b", () => flushed.flush().catch(() => {}));
+  // Given up by close.
+  await storage.run("a", () => flushed.add(row(2)));
+  await storage.run("b", () =>
+    flushed.close(AbortSignal.abort()).catch(() => {}),
+  );
+  expect(seen.filter((entry) => !entry.endsWith(" owner"))).toEqual([]);
+  expect(seen).toHaveLength(9);
+});
+
 test("a finished flush keeps nothing from its caller", async () => {
   const { open } = fixture();
   const writer = open();
@@ -691,8 +745,7 @@ test("an aborted write keeps nothing from its caller", async () => {
   }
   await vi.waitFor(() => {
     collect();
-    // The first call started the batch's timer, and the engine may hold the last.
-    expect(contexts.filter((c) => c.deref()).length).toBeLessThanOrEqual(2);
+    expect(contexts.filter((c) => c.deref()).length).toBeLessThanOrEqual(1);
   });
   const close = writer.close();
   await sent(1);
