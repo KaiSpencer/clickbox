@@ -63,6 +63,8 @@ export function findChoices(
   const declared = new Set<unknown>();
   const calls: Node[] = [];
   const bound = new Set<string>();
+  // The sources of FROM and JOIN, whose aliases are not values, and CTEs.
+  const tables = new Set<unknown>();
   // The first part of each name such as `event.status`.
   const roots = new Set<string>();
   // The SELECT that each node belongs to.
@@ -82,6 +84,9 @@ export function findChoices(
             (item.type === "QueryParameter" || item.type === "Identifier")
           )
             declared.add(item);
+      if (value.type === "TableExpression")
+        for (const child of Object.values(value)) tables.add(child);
+      if (value.type === "WithElement") tables.add(value);
       if (Array.isArray(value.name_parts) && value.name_parts.length > 1)
         roots.add(String(value.name_parts[0]));
       if (value.type === "Function") {
@@ -251,10 +256,25 @@ export function findChoices(
   // Those that decide which fields exist. In `event.status`, that is anything
   // that `event` is calculated from.
   const shapes = new Set(types);
+  const definedBy = (alias: string) => {
+    const found = new Set<string>();
+    for (const target of named.get(alias) ?? [])
+      if (!tables.has(target)) walk(target, none, (name) => found.add(name));
+    return found;
+  };
   for (const root of roots)
-    for (const target of named.get(root) ?? [])
-      if (target.type === "Function")
-        walk(target, none, (name) => shapes.add(name));
+    for (const name of definedBy(root)) shapes.add(name);
+  // The same for one name that ClickHouse does not know. A column such as
+  // `orders.status` does not depend on any parameter.
+  function fieldParameters(name: string): ReadonlySet<string> {
+    const path = "." + name;
+    const within = (part: string) => path.includes("." + part + ".");
+    // The argument of a lambda can be any value.
+    if ([...bound].some(within)) return shapes;
+    return new Set(
+      [...named.keys()].filter(within).flatMap((part) => [...definedBy(part)]),
+    );
+  }
 
   // The value of a condition for a choice. `undefined` means that it depends on
   // something else.
@@ -360,7 +380,10 @@ export function findChoices(
         (value.type === "QueryParameter" && values.has(String(value.name))) ||
         // A function can be a lambda that WITH names.
         (/^(?:Function|(?:Table)?Identifier)$/.test(String(value.type)) &&
-          differing.has(String(value.name))))) ||
+          [
+            value.name,
+            ...(Array.isArray(value.name_parts) ? value.name_parts : []),
+          ].some((name) => differing.has(String(name)))))) ||
       Object.values(value).some(differs));
   let size;
   do {
@@ -432,7 +455,7 @@ export function findChoices(
     visit(tree, false);
     return found;
   }
-  return { values, reached, shapes, types };
+  return { values, reached, shapes, types, fieldParameters };
 }
 
 // The choice with the project's samples, or with `false` and the first name.

@@ -166,7 +166,13 @@ const analyzeParsed = Effect.fn("Analyzer.analyze")(function* (
 // Describe the query once for each combination of the values that decide a
 // branch, and name the values that cause a mistake.
 const describeChoices = Effect.fn("Analyzer.choices")(function* (
-  { values, reached, shapes, types }: ReturnType<typeof findChoices>,
+  {
+    values,
+    reached,
+    shapes,
+    types,
+    fieldParameters,
+  }: ReturnType<typeof findChoices>,
   params: Fields,
   samples: Readonly<Fields>,
   describe: (choice: Choice) => Effect.Effect<unknown[], DatabaseError>,
@@ -222,15 +228,14 @@ const describeChoices = Effect.fn("Analyzer.choices")(function* (
       ? first.error
       : undefined;
   const shaped = sampled.some((name) => shapes.has(name));
-  // The name of a missing field has a dot, as in `event.status`. The HTTP client
-  // leaves out the start of the message.
-  const plainName =
-    /^(?:[^`]*DB::Exception: )?Unknown expression (?:or function )?identifier `[^`.]+`/;
-  const isDefinite = ({ reason, cause }: DatabaseError) =>
-    definite.has(reason!) &&
-    (!shaped ||
-      reason !== "UNKNOWN_IDENTIFIER" ||
-      (cause instanceof Error && plainName.test(cause.message)));
+  const isDefinite = ({ reason, cause }: DatabaseError) => {
+    if (reason !== "UNKNOWN_IDENTIFIER" || !shaped)
+      return definite.has(reason!);
+    const name = unknownName(cause);
+    if (name === undefined) return false;
+    const deciding = fieldParameters(name);
+    return !sampled.some((parameter) => deciding.has(parameter));
+  };
   const retried: { choice: Choice; rows: unknown[] }[] = [];
   // Find a mistake that the samples can't have caused. Other samples can get
   // past the first error, to another one or to a result.
@@ -359,6 +364,13 @@ const definite = new Set([
   "UNKNOWN_IDENTIFIER",
   "UNKNOWN_TABLE",
 ]);
+// The HTTP client leaves out the start of the message.
+const unknownName = (cause: unknown) =>
+  cause instanceof Error
+    ? /^(?:[^`']*DB::Exception: )?(?:Unknown expression (?:or function )?identifier|Identifier) [`']?([^`' ]+)/.exec(
+        cause.message,
+      )?.[1]
+    : undefined;
 // The check itself could not run.
 const unavailable = new Set([
   "ABORTED",
