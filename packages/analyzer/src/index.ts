@@ -170,7 +170,7 @@ const analyzeParsed = Effect.fn("Analyzer.analyze")(function* (
 // Describe the query once for each combination of the values that decide a
 // branch, and name the values that cause a mistake.
 const describeChoices = Effect.fn("Analyzer.choices")(function* (
-  values: ReturnType<typeof findChoices>,
+  { values, reached }: ReturnType<typeof findChoices>,
   params: Fields,
   samples: Readonly<Fields>,
   describe: (choice: Choice) => Effect.Effect<unknown[], DatabaseError>,
@@ -214,47 +214,50 @@ const describeChoices = Effect.fn("Analyzer.choices")(function* (
   const sampled = Object.keys(params).filter(
     (name) => !values.has(name) && !Object.hasOwn(samples, name),
   );
-  const texts = sampled.filter((name) =>
-    /^(?:(?:LowCardinality|Nullable)\()*String\)*$/.test(
-      definition(params[name]!).sql,
-    ),
-  );
-  const numbers = sampled.filter((name) =>
-    /^(?:Nullable\()?(?:U?Int|Float|Decimal)/.test(
-      definition(params[name]!).sql,
-    ),
-  );
-  // Find the mistake that no sample would avoid.
+  const retried: { choice: Choice; rows: unknown[] }[] = [];
+  // Find a mistake that the samples can't have caused. Other samples can get
+  // past the first error, to another one or to a result.
   const mistake = Effect.fn(function* (choice: Choice, reason: string) {
-    if (isValueReason(reason))
-      return sampled.length || limits.has(reason) ? undefined : reason;
-    if ((!texts.length && !numbers.length) || !sampleReasons.has(reason))
-      return reason;
-    let same = true;
+    if (limits.has(reason)) return { reason: undefined };
+    const used = reached(choice);
+    if (
+      !sampled.some((name) => used.has(name)) ||
+      !(isValueReason(reason) || sampleReasons.has(reason))
+    )
+      return { reason };
     for (const [text, number] of otherSamples) {
-      const sample = Object.fromEntries([
-        ...texts.map((name) => [name, text] as const),
-        ...numbers.map((name) => [name, number] as const),
-      ]);
-      const { error } = yield* attempt({ ...sample, ...choice });
-      const other = error?.reason;
-      if (!other || isValueReason(other)) return;
-      if (!sampleReasons.has(other)) return other;
-      same &&= other === reason;
+      const sample: Choice = {};
+      for (const name of sampled) {
+        const type = definition(params[name]!).sql;
+        if (/^(?:(?:LowCardinality|Nullable)\()*String\)*$/.test(type))
+          sample[name] = text;
+        else if (/^(?:Nullable\()?(?:U?Int|Float|Decimal)/.test(type))
+          sample[name] = number;
+      }
+      if (!Object.keys(sample).length) break;
+      const { rows, error } = yield* attempt({ ...sample, ...choice });
+      if (rows) return { reason: undefined, rows };
+      const other = error.reason!;
+      if (!isValueReason(other) && !sampleReasons.has(other))
+        return { reason: other };
     }
-    // Two parameters can need different samples, and then the reason changes.
-    return same ? reason : undefined;
+    return { reason: undefined };
   });
-  for (const { choice, error } of results) {
-    const reason = error && (yield* mistake(choice, error.reason!));
+  for (const result of results) {
+    if (!result.error) continue;
+    const { reason, rows } = yield* mistake(
+      result.choice,
+      result.error.reason!,
+    );
     if (reason)
       return yield* new InvalidQuery({
-        cause: reason + " when " + describeChoice(choice, params),
+        cause: reason + " when " + describeChoice(result.choice, params),
         schema: true,
       });
+    if (rows) retried.push({ choice: result.choice, rows });
   }
   const decoded = [];
-  for (const { choice, rows } of results)
+  for (const { choice, rows } of [...results, ...retried])
     if (rows)
       decoded.push({
         choice,
@@ -292,7 +295,7 @@ const limits = new Set([
   "TOO_MANY_ROWS",
 ]);
 // ClickHouse also uses these when it can't read text as the type it needs, or
-// when text or a number is part of the name of a type.
+// when text or a number is part of the name of a type or an argument.
 const sampleReasons = new Set([
   "ILLEGAL_COLUMN",
   "ILLEGAL_TYPE_OF_ARGUMENT",

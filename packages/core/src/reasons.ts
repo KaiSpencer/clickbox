@@ -13,6 +13,7 @@ const schemaErrors = new Map<number, string>([
   [53, "TYPE_MISMATCH"],
   [57, "TABLE_ALREADY_EXISTS"],
   [60, "UNKNOWN_TABLE"],
+  [63, "UNKNOWN_AGGREGATE_FUNCTION"],
   [62, "SYNTAX_ERROR"],
   [81, "UNKNOWN_DATABASE"],
   [179, "MULTIPLE_EXPRESSIONS_FOR_ALIAS"],

@@ -184,8 +184,8 @@ function namedParameters(tree: unknown) {
       typeof child === "string"
         ? key !== "alias" &&
           key !== "type" &&
-          (names.has(child) || child.split(".").some((part) => names.has(part)))
-        : uses(child, direct, deep),
+          (names.has(child) || names.has(child.split(".")[0]!))
+        : key !== "name_parts" && uses(child, direct, deep),
     );
   }
   function collect(value: unknown, inWith: boolean) {

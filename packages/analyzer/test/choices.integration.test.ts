@@ -103,6 +103,22 @@ layer(Database.chdb, { excludeTestServices: true })(
             "INCORRECT_RESULT_OF_SCALAR_SUBQUERY when b is true",
           ],
           [
+            "SELECT if({raw:Bool}, id, sum(id) OVER wnd) AS x FROM orders WHERE id >= {min:UInt64} WINDOW win AS (ORDER BY day)",
+            "BAD_ARGUMENTS when raw is false",
+          ],
+          [
+            "SELECT 1 AS x WHERE if({b:Bool}, toDate('x') = today(), 1) LIMIT {n:UInt8}",
+            "CANNOT_PARSE_DATE when b is true",
+          ],
+          [
+            "SELECT id FROM orders WHERE multiIf({s:Enum('a', 'b', 'c')} IN ('a', 'b'), id = {x:UInt8}, NOT ({b:Nullable(Bool)} IS NULL), toDate('x') = day, 1)",
+            'CANNOT_PARSE_DATE when s is "c" and b is false',
+          ],
+          [
+            "SELECT if({b:Bool}, arrayReduce('smm', sizes), 0) AS x FROM orders",
+            "UNKNOWN_AGGREGATE_FUNCTION when b is true",
+          ],
+          [
             "SELECT if({b:Bool}, base64Decode('!'), 'a') AS x",
             "INCORRECT_DATA when b is true",
           ],
@@ -175,6 +191,9 @@ layer(Database.chdb, { excludeTestServices: true })(
           "substring(name, {n:UInt8}) = 'a'",
           "id IN {ids:Array(UInt64)}",
           "(SELECT id FROM orders WHERE id = {n:UInt8}) = 1",
+          "id > splitByChar(':', {x:String})[2]",
+          "id > JSONExtractString({x:String}, 'min_id')",
+          "id > {m:Map(String, String)}['min_id']",
           "note IS NULL",
         ])
           for (const sql of [
@@ -187,6 +206,11 @@ layer(Database.chdb, { excludeTestServices: true })(
             expect(result, sql).toMatchObject({ row: { id: "UInt64" } });
             expect(result, sql).toMatchObject({ dynamic: undefined });
           }
+        for (const sql of [
+          "SELECT id FROM orders WHERE intDiv(100, {n:UInt8} + if({b:Bool}, 0, 1)) = 1",
+          "WITH {x:String} AS ref, id = ref AS found SELECT id FROM orders WHERE if({b:Bool}, found, 1)",
+        ])
+          yield* check(sql);
         // With a sample that should work, the failure is a real one.
         const text =
           "SELECT id FROM orders WHERE if({on:Bool}, id = {x:String}, 1)";
@@ -274,6 +298,11 @@ layer(Database.chdb, { excludeTestServices: true })(
           expect(error.message).toContain("Unsupported ClickHouse type: JSON");
           expect(error.message).toContain(`when b is ${value}`);
         }
+        // The first sample for `id` fails before there is a result.
+        const { message } = yield* fails(
+          "SELECT JSONExtract(name, if({b:Bool}, 'JSON(a UInt64)', 'String')) AS x FROM orders WHERE if({b:Bool}, id = {id:String}, 1)",
+        );
+        expect(message).toContain("when b is true");
       }),
     );
 

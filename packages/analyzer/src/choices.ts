@@ -29,6 +29,15 @@ export function literalNames(node: unknown): string[] | undefined {
   return node.field_type === "Null" ? [] : undefined;
 }
 
+type Result = string | boolean | null | undefined;
+const hasIf = (value: unknown): boolean =>
+  !!value &&
+  typeof value === "object" &&
+  ((isNode(value) &&
+    value.type === "Function" &&
+    /^(?:if|multiif)$/i.test(String(value.name))) ||
+    Object.values(value).some(hasIf));
+
 // ClickHouse skips the branch of an if() that a constant rules out, so one
 // DESCRIBE hides the mistakes in the others. List every value that an Enum or
 // Bool parameter can have where it decides an if(), multiIf() or CASE WHEN.
@@ -57,6 +66,7 @@ export function findChoices(tree: unknown, params: Fields) {
   // A name that is only declared, as in WITH {p} AS name.
   const declared = new Set<unknown>();
   const calls: Node[] = [];
+  const bound = new Set<string>();
   function collect(value: unknown, hidden = none) {
     if (!value || typeof value !== "object") return;
     if (isNode(value)) {
@@ -69,7 +79,10 @@ export function findChoices(tree: unknown, params: Fields) {
             declared.add(item);
       if (value.type === "Function") {
         calls.push(value);
-        if (value.name === "lambda") hidden = hide(value, hidden);
+        if (value.name === "lambda") {
+          hidden = hide(value, hidden);
+          for (const name of lambdaNames(value)) bound.add(name);
+        }
         const list = args(value);
         if (/^(?:if|multiif)$/i.test(String(value.name)))
           conditions.push(
@@ -199,7 +212,116 @@ export function findChoices(tree: unknown, params: Fields) {
           );
     values.set(name, type.kind === "Nullable" ? [...list, null] : list);
   }
-  return values;
+
+  // The value of a condition for a choice. `undefined` means that it depends on
+  // something else.
+  function evaluate(value: unknown, choice: Choice, depth = 0): Result {
+    if (!isNode(value) || depth > 32) return;
+    const read = (node: unknown) => evaluate(node, choice, depth + 1);
+    if (value.type === "QueryParameter") {
+      const name = String(value.name);
+      if (!Object.hasOwn(choice, name)) return;
+      return inner(definition(params[name]!)).kind === "Bool"
+        ? choice[name] && choice[name] === "1"
+        : choice[name];
+    }
+    if (value.type === "Literal" && isNode(value.value)) {
+      const { field_type, value: literal } = value.value;
+      if (field_type === "Null") return null;
+      if (field_type === "String") return String(literal);
+      if (field_type === "Bool") return !!literal;
+      return field_type === "UInt64" && /^[01]$/.test(String(literal))
+        ? String(literal) === "1"
+        : undefined;
+    }
+    if (value.type === "Identifier") {
+      const name = String(value.name);
+      const targets = named.get(name) ?? [];
+      return targets.length === 1 && !bound.has(name)
+        ? read(targets[0])
+        : undefined;
+    }
+    if (value.type !== "Function") return;
+    const fn = String(value.name).toLowerCase();
+    const list = args(value);
+    if (fn === "and" || fn === "or") {
+      const results = list.map(read);
+      const decisive = fn === "or";
+      if (results.includes(decisive)) return decisive;
+      if (results.includes(undefined)) return;
+      return results.includes(null) ? null : !decisive;
+    }
+    const left = read(list[0]);
+    if (left === undefined) return;
+    if (fn === "isnull") return left === null;
+    if (fn === "isnotnull") return left !== null;
+    if (left === null) return null;
+    if (fn === "not") return typeof left === "boolean" ? !left : undefined;
+    if (/^(?:not)?in$/.test(fn)) {
+      const names = literalNames(list[1]);
+      return names && typeof left === "string"
+        ? names.includes(left) === (fn === "in")
+        : undefined;
+    }
+    if (fn !== "equals" && fn !== "notequals") return;
+    const right = read(list[1]);
+    if (right === null) return null;
+    return typeof right === typeof left
+      ? (left === right) === (fn === "equals")
+      : undefined;
+  }
+
+  // The parameters that a choice brings into play: those in the branches that
+  // it selects, and those of a function that takes the result of an if().
+  function reached(choice: Choice) {
+    const found = new Set<string>();
+    const seen = [new Set<Node>(), new Set<Node>()] as const;
+    function visit(value: unknown, inBranch: boolean): void {
+      if (!value || typeof value !== "object") return;
+      if (Array.isArray(value)) {
+        for (const item of value) visit(item, inBranch);
+        return;
+      }
+      const node = value as Node;
+      if (seen[inBranch ? 1 : 0].has(node)) return;
+      seen[inBranch ? 1 : 0].add(node);
+      if (node.type === "QueryParameter") {
+        if (inBranch) found.add(String(node.name));
+        return;
+      }
+      if (typeof node.name === "string") {
+        const parts = Array.isArray(node.name_parts) ? node.name_parts : [];
+        for (const name of new Set([node.name, ...parts]))
+          for (const target of named.get(String(name)) ?? [])
+            visit(target, inBranch);
+      }
+      if (node.type !== "Function") {
+        for (const [key, child] of Object.entries(node))
+          // Follow the names of WITH from where they are used.
+          if (node.type !== "SelectQuery" || key !== "with")
+            visit(child, inBranch);
+        return;
+      }
+      const fn = String(node.name).toLowerCase();
+      const list = args(node);
+      if (fn !== "if" && fn !== "multiif") {
+        const takes = !/^(?:and|or|not|tuple|array)$/.test(fn) && hasIf(list);
+        for (const child of Object.values(node))
+          visit(child, inBranch || takes);
+        return;
+      }
+      for (let i = 0; i < list.length; i += 2) {
+        if (i === list.length - 1) return visit(list[i], true);
+        visit(list[i], inBranch);
+        const result = evaluate(list[i], choice);
+        if (result === undefined || result === true) visit(list[i + 1], true);
+        if (result === true) return;
+      }
+    }
+    visit(tree, false);
+    return found;
+  }
+  return { values, reached };
 }
 
 export const maxChoices = 64;
