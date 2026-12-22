@@ -1,6 +1,6 @@
 import { importConfig } from "@clickbox/core/platform";
 import * as Effect from "effect/Effect";
-import { globSync, readFileSync } from "node:fs";
+import { existsSync, globSync, readFileSync } from "node:fs";
 import { registerHooks } from "node:module";
 import { basename, dirname, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -133,6 +133,12 @@ export const workload = Effect.fn("Bench.workload")(function* (
     throw Error("Duplicate fixture table");
   return { tests, fixtures };
 });
+/** Where the tables are defined. Migrations are the fallback. */
+export function schemaDirectory(migrations: string) {
+  const desired = resolve(dirname(migrations), "schema");
+  return existsSync(desired) ? desired : migrations;
+}
+export class NoSchema extends Error {}
 export function snapshot(
   root: string,
   directory: string,
@@ -171,7 +177,7 @@ export function snapshot(
         resolve(directory, f),
       );
   if (!files.length)
-    throw Error(
+    throw new NoSchema(
       "No SQL schema in " + directory + " at " + (ref ?? "working tree"),
     );
   const tracked = commit

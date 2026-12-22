@@ -1,6 +1,15 @@
-import { expect, test } from "vitest";
+import { it } from "@effect/vitest";
+import * as Effect from "effect/Effect";
+import { expect, test, vi } from "vitest";
 import { historyFaults } from "./history.ts";
-import { markdown, status, type Finding, type Report } from "./report.ts";
+import { publish } from "./comment.ts";
+import {
+  markdown,
+  quiet,
+  status,
+  type Finding,
+  type Report,
+} from "./report.ts";
 
 const steps = (...entries: string[]) =>
   new Map(
@@ -75,6 +84,7 @@ const report = (over: Partial<Report> = {}): Report => ({
   reviews: [],
   schema: [],
   queries: { checked: 2, added: 0, removed: 0, changed: 0 },
+  benchmarks: null,
   unchecked: [],
   ...over,
 });
@@ -111,7 +121,7 @@ test("puts the most serious findings first and keeps a quiet report short", () =
       "",
       "No schema changes. 2 queries checked.",
       "",
-      "Compared with `01234567` without connecting to a database.",
+      "Compared with `01234567` without connecting to your database.",
     ].join("\n"),
   );
   const text = markdown(
@@ -184,3 +194,69 @@ test("limits long reports", () => {
   expect(text).toContain("- and 470 more");
   expect(text).toContain("  - and 40 more");
 });
+
+test("fails for benchmarks only when asked to", () => {
+  const measured = (over: object) =>
+    report({
+      benchmarks: {
+        version: "26.8",
+        compared: true,
+        cases: [
+          {
+            name: "www.evil.example [x](y)",
+            status: "Regression",
+            regression: false,
+            changed: false,
+            directions: {},
+            fails: false,
+            ...over,
+          },
+        ],
+      },
+    });
+  const slower = measured({ regression: true });
+  const different = measured({ changed: true });
+  expect(status(slower, [])).toBe(0);
+  expect(status(slower, ["results"])).toBe(0);
+  expect(status(slower, ["regression"])).toBe(1);
+  expect(status(different, ["regression"])).toBe(0);
+  expect(status(different, ["results"])).toBe(1);
+  expect(status(measured({ fails: true }), [])).toBe(1);
+  expect(markdown(slower, "| table |")).toContain(
+    "## Clickbox: 1 benchmark regression\n",
+  );
+  expect(markdown(measured({ fails: true }), "| table |")).toContain(
+    "❌ Not allowed by the benchmark settings: `www.evil.example [x](y)`\n\n| table |",
+  );
+  // Even without a change, the results are worth a comment.
+  expect(quiet(measured({}))).toBe(false);
+  expect(quiet(report())).toBe(true);
+});
+
+it.effect("keeps a comment below the size that GitHub accepts", () =>
+  Effect.gen(function* () {
+    vi.stubEnv("GITHUB_TOKEN", "test").stubEnv("GITHUB_REPOSITORY", "o/r");
+    vi.stubEnv("GITHUB_ACTOR", "someone");
+    const pr = {
+      number: 1,
+      base: { sha: "1", ref: "main" },
+      head: { sha: "2", repo: { full_name: "o/r" } },
+    };
+    let body = "";
+    yield* publish(
+      pr,
+      { text: "<details>\n" + "line\n".repeat(50_000), create: true },
+      (path, method, text) =>
+        Effect.sync(() => {
+          if (method) body = text!;
+          return path.startsWith("/pulls/") ? pr : [];
+        }),
+    );
+    vi.unstubAllEnvs();
+    expect(body.length).toBeLessThan(65_536);
+    expect(body).toContain(
+      "line\n\n</details>\n\nThe rest is in the job summary.",
+    );
+    expect(body).toContain("Workflow & artifacts");
+  }),
+);

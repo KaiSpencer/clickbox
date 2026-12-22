@@ -579,6 +579,7 @@ export const collect = Effect.fn("CI.collect")(function* (
     reviews: [],
     schema: null,
     queries: { checked: 0, added: 0, removed: 0, changed: 0 },
+    benchmarks: null,
     unchecked: [],
   };
   // One failing part must not hide what the others found.

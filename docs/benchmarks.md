@@ -7,12 +7,12 @@ You need Node.js 24 or later, Git and Docker running. Your project needs [typed 
 ## Run your first benchmark
 
 ```sh
-npx clickbox bench init --github
+npx clickbox bench init
 npx clickbox bench
 npx clickbox bench --compare main --html bench.html
 ```
 
-`init` picks a `SELECT` from your project, then writes a benchmark and sample data for it. Leave out `--github` if you don't want the [pull request workflow](#run-on-pull-requests). Existing files are kept.
+`init` picks a `SELECT` from your project, then writes a benchmark and sample data for it. Existing files are kept.
 
 Review the generated values and data before you trust the numbers. Complex views, unsupported parameters and unusual schemas may need sample data written by hand.
 
@@ -124,7 +124,9 @@ npx clickbox bench --compare main --fail-on-regression --fail-on-change
 
 ## Run on pull requests
 
-`npx clickbox bench init --github` adds a GitHub Actions workflow for an npm project at the top level of your repository. Change the install step if you use another package manager.
+The [pull request report](ci.md) runs your benchmarks together with checks of the schema and queries. Run `npx clickbox ci init` to set it up.
+
+For a workflow with only benchmarks, `npx clickbox bench init --github` adds one for an npm project at the top level of your repository. Change the install step if you use another package manager.
 
 On a pull request, `clickbox bench` compares against the commit the branch started from, writes a job summary and keeps one comment up to date. Later changes on the base branch don't affect the result. If you merge the base branch into the pull request, it compares against the merged commit instead.
 
@@ -133,7 +135,7 @@ The workflow needs the full Git history, so keep `fetch-depth: 0` on the checkou
 > [!WARNING]
 > Pass `GITHUB_TOKEN` with `pull-requests: write` only to trusted runs from the same repository. Run contributions from forks as read-only `pull_request` jobs without secrets.
 
-Forks and Dependabot get the summary without a comment. Pass `--no-comment` to turn comments off. Comparing against a different revision also turns them off. A cancelled run can leave a pending comment until the next run.
+Forks and Dependabot get the summary without a comment. Pass `--no-comment` to turn comments off. Comparing against a different revision also turns them off, and so does a [pull request report](ci.md#replace-the-benchmark-workflow) that includes the benchmarks. A cancelled run can leave a pending comment until the next run.
 
 ## Read the JSON output
 

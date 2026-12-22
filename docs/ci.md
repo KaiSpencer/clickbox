@@ -1,6 +1,6 @@
 # Pull request report
 
-`clickbox ci` tells you what a branch does to your ClickHouse schema and queries, in one report. It needs no database, no credentials and no Docker. The command needs `clickbox-cli` 0.9.0 or later.
+`clickbox ci` tells you what a branch does to your ClickHouse schema and queries, in one report. It needs no database and no credentials. Only [benchmarks](#benchmarks) need Docker. The command needs `clickbox-cli` 0.9.0 or later.
 
 ```sh
 npx clickbox ci --base main
@@ -24,7 +24,7 @@ Adds `daily_mv`. Changes `events`. 3 queries checked, 1 with changed types.
 - **Changed types:** `queries/read.sql` has different types. Check the code that calls it.
   - `column workspace_id UInt32 (number) → UInt64 (bigint)`
 
-Compared with `f976bece` without connecting to a database.
+Compared with `f976bece` without connecting to your database.
 ```
 
 It compares your working tree with the commit where the branch started, so later changes on `main` are not reported as yours. A migration that has reached `main` since then, such as one from an earlier pull request that you built on, counts as deployed. Your migrations are reviewed together with the migrations and backfill jobs that `main` has gained. If they do not fit together, the report lists that and reviews yours alone. When a workflow checks out the merge commit that GitHub makes for a pull request, it compares with the base branch in that commit. Both schemas are replayed in embedded chDB, as for [`clickbox check`](checks.md#check-offline).
@@ -53,40 +53,42 @@ A statement that does several things is listed once, under the most serious kind
 npx clickbox ci --fail-on data-loss,rewrite
 ```
 
-The values are `data-loss`, `rewrite`, `backfill`, `contract` (changed types), `view` and `deploy`.
+The values are `data-loss`, `rewrite`, `backfill`, `contract` (changed types), `view` and `deploy`, and for [benchmarks](#benchmarks) `regression` and `results`.
 
 If a part cannot finish, the report still shows the others, lists what was not checked and exits 2. When the schema of the base commit is invalid, there is nothing to compare with. The report says so and still checks your branch and its migration history.
 
 ## Run on pull requests
 
-On a GitHub `pull_request` workflow, leave out `--base`. Clickbox reads it from the event and also writes the report to the job summary.
-
-```yaml
-name: Clickbox
-on: pull_request
-permissions:
-  contents: read
-jobs:
-  report:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - uses: actions/setup-node@v6
-        with:
-          node-version: 24
-      - run: npm ci
-      - run: npx clickbox ci
+```sh
+npx clickbox ci init
 ```
 
-Do not set `ref`. GitHub then checks out the pull request merged into its base branch, so the report also finds a query that only breaks together with a change on `main`. Keep `fetch-depth: 0`, because Clickbox reads the history of both branches. This workflow uses no secrets, so it also works for pull requests from forks.
+This writes `.github/workflows/clickbox.yml` for an npm project. Change the install step if you use another package manager, then commit the file. An existing file is kept.
+
+On each push to a pull request, the workflow runs `clickbox ci`, writes the report to the job summary and keeps one comment up to date. Clickbox reads the base branch from the pull request, so it needs no `--base`. When a pull request changes nothing that the report covers, there is no comment.
+
+Do not set `ref` on the checkout step. GitHub then checks out the pull request merged into its base branch, so the report also finds a query that only breaks together with a change on `main`. Keep `fetch-depth: 0`, because Clickbox reads the history of both branches.
+
+Pull requests from forks and Dependabot get the job summary without a comment, because their runs get no token that can write. Leave it that way: a `pull_request_target` workflow would give that token to code from the fork. Pass `--no-comment` to turn comments off. A cancelled run can leave a comment that says benchmarks are running until the next run.
 
 Run your TypeScript check as well. It finds the code that still uses an old column name or type.
 
 > [!WARNING]
-> `clickbox ci` runs the `clickbox.config.ts` of the branch. The report contains file, table and column names, and messages about your SQL. Job summaries and logs of a public repository are public.
+> `clickbox ci` runs the `clickbox.config.ts` of the branch. The report contains file, table and column names, and messages about your SQL. Comments, job summaries and logs of a public repository are public.
+
+### Benchmarks
+
+If the project has [benchmarks](benchmarks.md), `clickbox ci` runs them too and adds the results. They need Docker, and use sample data in a temporary server. The other results are posted first. Benchmarks do not run when the tables and queries that they use are the same on both sides, or while the report has other problems.
+
+Slower queries and different results only inform. To fail the run, use the [benchmark settings](configuration.md#project-configuration), `results: "equal"` on a benchmark, or `--fail-on regression,results`. If benchmarks cannot run, for example without Docker, the exit code is 2. Pass `--skip bench` to leave them out, also on your own machine.
+
+`--html <file>` writes the full comparison with SQL and query plans. The generated workflow uploads it as an artifact. The comment and the job summary contain neither.
+
+### Replace the benchmark workflow
+
+`clickbox ci init` removes the workflow that `clickbox bench init --github` wrote, unless you edited it. Then it tells you which step to remove. The report takes over the benchmark comment, and `clickbox bench` stops updating it.
+
+To keep benchmarks in a workflow of their own, pass `--skip bench` to `clickbox ci`. Each command then has its own comment.
 
 ## What it cannot see
 
@@ -118,4 +120,5 @@ It needs a migrations directory or saved definitions in `schema/`. Projects that
 | `reviews` | Findings that only inform, in the same form |
 | `schema` | Objects whose definition changed, with `status` `added`, `changed` or `removed`. Null when there was nothing to compare with. |
 | `queries` | How many queries were checked, added and removed, and how many changed types |
+| `benchmarks` | The ClickHouse `version`, whether results were `compared` with the base commit, and `cases` with the `status` of each benchmark. `fails` is true when your settings do not allow it. Null when no benchmarks ran. |
 | `unchecked` | Parts without a result, with a `reason`. `failed` is true for the ones that cause exit code 2. |

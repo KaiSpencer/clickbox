@@ -19,6 +19,23 @@ export type Finding = {
   /** The base commit has the same problem. */
   existing?: true;
 };
+export type Benchmarks = {
+  /** The ClickHouse version. */
+  version: string;
+  /** Whether the base commit had a schema to compare with. */
+  compared: boolean;
+  cases: {
+    name: string;
+    status: string;
+    regression: boolean;
+    /** The query returns something else. */
+    changed: boolean;
+    directions: Record<string, string>;
+    /** The configuration or the benchmark does not allow this. */
+    fails: boolean;
+  }[];
+};
+export const benchmarkKinds = ["regression", "results"] as const;
 export type Report = {
   version: 1;
   base: string;
@@ -27,6 +44,8 @@ export type Report = {
   /** Objects whose definition changed, or null without a comparison. */
   schema: { name: string; status: string }[] | null;
   queries: { checked: number; added: number; removed: number; changed: number };
+  /** Null when there are none, they were skipped or nothing they use changed. */
+  benchmarks: Benchmarks | null;
   /** Parts without a result. `failed` ones make the run incomplete. */
   unchecked: { part: string; reason: string; failed: boolean }[];
 };
@@ -35,9 +54,26 @@ export const status = (report: Report, failOn: readonly string[]) =>
   report.unchecked.some((u) => u.failed)
     ? 2
     : report.problems.length ||
-        report.reviews.some((r) => failOn.includes(r.kind))
+        report.reviews.some((r) => failOn.includes(r.kind)) ||
+        report.benchmarks?.cases.some(
+          (c) =>
+            c.fails ||
+            (c.regression && failOn.includes("regression")) ||
+            (c.changed && failOn.includes("results")),
+        )
       ? 1
       : 0;
+
+/** Whether a pull request has nothing to say about this. */
+export const quiet = (report: Report) =>
+  !report.problems.length &&
+  !report.reviews.length &&
+  !report.schema?.length &&
+  !report.queries.added &&
+  !report.queries.removed &&
+  !report.queries.changed &&
+  !report.benchmarks &&
+  !report.unchecked.some((u) => u.failed);
 
 const limit = (text: string) =>
   text.length > 300 ? text.slice(0, 300) + "…" : text;
@@ -88,14 +124,26 @@ function list(findings: readonly Finding[]) {
   return lines;
 }
 
-export function markdown(report: Report) {
+export function markdown(
+  report: Report,
+  // The table of benchmarks, or what happens with them.
+  measured?: string,
+) {
   const { problems, reviews, schema, queries, unchecked } = report;
+  const cases = report.benchmarks?.cases ?? [];
+  const slower = cases.filter((c) => c.regression).length;
+  const different = cases.filter((c) => c.changed).length;
+  const failing = cases.filter((c) => c.fails);
   const caused = problems.filter((p) => !p.existing);
   const existing = problems.filter((p) => p.existing);
   const failed = unchecked.some((u) => u.failed);
   const verdict = [
     ...(problems.length ? [count(problems.length, "problem")] : []),
     ...(reviews.length ? [count(reviews.length, "thing") + " to review"] : []),
+    ...(slower ? [count(slower, "benchmark regression")] : []),
+    ...(different
+      ? [count(different, "benchmark") + " with other results"]
+      : []),
   ].join(", ");
   const names = (status: string, verb: string) => {
     const all = (schema ?? []).filter((o) => o.status === status);
@@ -152,9 +200,21 @@ export function markdown(report: Report) {
           ...unchecked.map((u) => "- " + u.part + ": " + code(u.reason)),
         ]
       : []),
+    ...(measured ? ["", "### Benchmarks", ""] : []),
+    ...(failing.length
+      ? [
+          "❌ Not allowed by the benchmark settings: " +
+            failing
+              .slice(0, shown)
+              .map((c) => code(c.name))
+              .join(", "),
+          "",
+        ]
+      : []),
+    ...(measured ? [measured] : []),
     "",
     "Compared with " +
       code(report.base.slice(0, 8)) +
-      " without connecting to a database.",
+      " without connecting to your database.",
   ].join("\n");
 }

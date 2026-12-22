@@ -16,7 +16,7 @@ Run `npx clickbox` from the project root and read its text output. `--json` on a
 2. Run `npx clickbox check --source desired --compare history`. It lists the queries that change or break. Fix those that the change breaks.
 3. Run `npx clickbox migrate generate <name> --preview`, then again without `--preview`.
 4. Run `npx clickbox migrate check` and `npx clickbox check --offline`.
-5. Run `npx clickbox ci --base main` with the branch the work will merge into. It needs `clickbox-cli` 0.9.0 or later but no database, and also finds data loss, missing backfills and migrations that a deployed database would refuse. Exit 0 can still list things to review, so give those to the user. [Pull request report](https://clickbox.dev/docs/ci)
+5. Run `npx clickbox ci --base main --skip bench` with the branch the work will merge into. It needs `clickbox-cli` 0.9.0 or later but no database or Docker, and also finds data loss, missing backfills and migrations that a deployed database would refuse. Exit 0 can still list things to review, so give those to the user. [Pull request report](https://clickbox.dev/docs/ci)
 
 If `generate` asks for a flag, check that the choice is yours to make. `--rename`, `--allow-destructive`, `--allow-rewrite` and similar flags decide what happens to stored data. Use one only when the user's request already settles that. Otherwise ask. [Changes that need a decision](https://clickbox.dev/docs/migrations#changes-that-need-a-decision)
 

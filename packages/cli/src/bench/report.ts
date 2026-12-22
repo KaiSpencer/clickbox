@@ -125,7 +125,11 @@ export function summary(r: Report, options: Options) {
 }
 export type Summary = ReturnType<typeof summary>;
 const safe = (s: string) =>
-  s.replace(/[^\p{L}\p{N} .·_/-]/gu, " ").slice(0, 90);
+  s
+    .replace(/[^\p{L}\p{N} .·_/-]/gu, " ")
+    // GitHub links these even without markup.
+    .replace(/www\./gi, "www ")
+    .slice(0, 90);
 export function markdown(r: Report, items: Summary) {
   const cases = items.slice(0, -1),
     load = items.at(-1)!;
