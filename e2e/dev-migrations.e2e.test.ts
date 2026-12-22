@@ -76,7 +76,10 @@ INSERT INTO events VALUES (3, 'later');
   expect(refused.stderr).toContain("clickbox migrate plan");
   await rm(join(project.root, dirname(third)), { recursive: true });
   const all = "1\tseeded\n2\tknown\n3\tlater\n";
-  const kept = await dev(project, ...sql(rows, "SELECT id FROM totals ORDER BY id"));
+  const kept = await dev(
+    project,
+    ...sql(rows, "SELECT id FROM totals ORDER BY id"),
+  );
   expect(kept, kept.stderr).toMatchObject({ code: 0, stdout: all + "3\n" });
 
   // Saved definitions that say the same take over without a reset.

@@ -8,7 +8,7 @@ The code is in [packages/cli/src/dev](../../packages/cli/src/dev).
 
 | Command | Effect |
 | --- | --- |
-| `clickbox dev [-- command]` | Start the server, create the objects in `external/` and `schema/`, load `seed/`, then run the command with `CLICKBOX_URL` set |
+| `clickbox dev [-- command]` | Start the server, create the objects in `external/` and in `schema/` or the migrations, load `seed/`, then run the command with `CLICKBOX_URL` set |
 | `clickbox dev --reset` | Delete all local rows and create the database again |
 | `clickbox dev --reset-on-change` | Do that for every valid schema change that is not applied in place |
 | `clickbox dev url` | Print the address of the running database |
@@ -17,11 +17,9 @@ The code is in [packages/cli/src/dev](../../packages/cli/src/dev).
 
 `dev: { version: "26.3" }` in `clickbox.config.ts` selects a release or an exact version. The default is the reference release. Each release has its own data volume.
 
-Still to come: projects that only have migrations.
-
 ## Apply every save
 
-[loop.ts](../../packages/cli/src/dev/loop.ts) looks at `schema/` and `external/` four times a second and acts once the files stop changing. File events are not used, because they stop when a directory is replaced, as a Git checkout does. An edit that arrives while another one is applied changes the files again, so the next round picks it up.
+[loop.ts](../../packages/cli/src/dev/loop.ts) looks at `external/` and at `schema/` or the migrations four times a second and acts once the files stop changing. File events are not used, because they stop when a directory is replaced, as a Git checkout does. An edit that arrives while another one is applied changes the files again, so the next round picks it up.
 
 Each round takes one copy of the contents of all files ([files.ts](../../packages/cli/src/dev/files.ts)) and starts once two copies in a row are equal, because a single copy can mix two versions. Reading, planning and the query check use only that copy, so they always describe the same save. The files are compared with it again right before the first write, and once more right before the first statement that changes the database or deletes it. If they differ by then, the round is dropped, the history says again what the database holds, and the files are read afresh. A directory or file that exists but cannot be read makes the save invalid. It never counts as deleted. The same goes for a link to one of its own parent directories, which would never end. The start of a session does the same, because downloading the image can take minutes. Several quick saves can end up in one round.
 
@@ -31,7 +29,7 @@ Each round takes one copy of the contents of all files ([files.ts](../../package
 - **Rows or values would be lost or rewritten, or the planner refuses:** nothing changes, and the command says why. A deleted view also waits. The database is changed only by a reset, never by copying rows. A possible rename counts as a loss, because only the user knows whether it is one.
 - **The files are not valid:** nothing changes and the session goes on.
 
-After each valid save the project's queries are checked against `schema/`, as `clickbox check --source desired` does. Saving a query does not start a check, because the editor does that.
+After each valid save the project's queries are checked against the same definitions, as `clickbox check --source desired` or `--source history` does. Saving a query does not start a check, because the editor does that.
 
 A reset always deletes all local rows, so it needs a decision:
 
@@ -41,6 +39,17 @@ A reset always deletes all local rows, so it needs a decision:
 - A background job such as `clickbox dev &` has no key either, because the system suspends a background job that reads the terminal.
 
 A change to `dev.version` or `migrations` in `clickbox.config.ts` needs a restart.
+
+## Use migrations without `schema/`
+
+`sourceOf` in [files.ts](../../packages/cli/src/dev/files.ts) decides once, at the start. An existing `schema/` directory wins, even an empty one, which is then refused as in every other command. If it appears or disappears during a session, every save is refused until a restart. Otherwise a Git checkout that removes it for a moment could lead to a reset.
+
+The history holds the statements that the database was built from: `external/`, then every statement of every migration. `migrationChanges` in [desired.ts](../../packages/migrations/src/desired.ts) compares that list with the saved one. It ignores comments, white space and a final `;`, because a second statement in a file changes those of the first.
+
+- **The old list is a prefix of the new one:** only the rest is new. It runs as written if each statement in it is an `INSERT` or of a kind that is listed as harmless and has no impact on data. A kind that is not in the list needs a reset, so a new kind of statement is safe before anyone thinks of `clickbox dev`. Each statement counts by itself, because dropping and creating a table, or swapping two, leaves the same schema and other rows.
+- **Otherwise** both lists are replayed and compared as for `schema/`. Before that, the statements that move rows must be equal in both, in the same order. So must the views from before the last `INSERT`, because its rows pass through them.
+
+If `schema/` takes over later, only the resulting definitions count, as for any change to `schema/`. Rows from an `INSERT` in a migration stay until a reset. In the other direction the rules above apply, so migrations with an `INSERT` or a dropped column need a reset.
 
 ## Load seed data
 

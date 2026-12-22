@@ -1,12 +1,13 @@
 # Local development
 
-`clickbox dev` runs a local ClickHouse for your project. It creates your tables from `schema/`, loads sample rows from `seed/` and applies schema changes when you save them. The command needs `clickbox-cli` 0.9.0 or later, Docker running on your machine, and [saved table definitions](migrations.md) in `schema/`.
+`clickbox dev` runs a local ClickHouse for your project. It creates your tables from `schema/` or `migrations/`, loads sample rows from `seed/` and applies schema changes when you save them. The command needs `clickbox-cli` 0.9.0 or later, Docker running on your machine, and [table definitions](migrations.md) in one of those directories.
 
 ```sh
 npx clickbox dev -- npm run dev
 ```
 
 ```text
+clickbox: Using the definitions in schema/
 clickbox: Starting ClickHouse 26.8
 clickbox: Created 3 objects · seeded events (1,000 rows)
 clickbox: Listening on 127.0.0.1:51423. Ctrl+C stops it.
@@ -17,6 +18,8 @@ The command after `--` runs with `CLICKBOX_URL` set to the local database. Click
 `clickbox dev` never connects to the database in your own `CLICKBOX_URL`. It only uses a container that it created for this project, on `127.0.0.1` and with a random password.
 
 ## Change the schema
+
+If your project has a `schema/` directory, `clickbox dev` uses that and ignores your migrations. [`migrate check`](migrations.md#generate-a-migration) tells you when the two disagree. Without it, `clickbox dev` [runs your migrations](#use-only-migrations). The choice is made at the start, so restart after you add or remove `schema/`.
 
 Save a file in `schema/` or `external/`, and Clickbox compares it with what the local database has.
 
@@ -32,9 +35,23 @@ A new materialized view only processes rows that arrive after it, unless it has 
 
 `clickbox dev` writes no migrations. When the definitions are ready, run [`npx clickbox migrate generate <name>`](migrations.md#generate-a-migration).
 
+## Use only migrations
+
+Without a `schema/` directory, a new local database gets `external/`, then all your migrations in order, then `seed/`. When you save a migration, Clickbox compares its statements with those that built the local database.
+
+| Your change | What happens |
+| --- | --- |
+| New statements at the end that keep every row, in a new migration or in the one you are writing | They run at once, as written. An `INSERT` runs once. |
+| A new statement that drops, renames or rewrites something | Nothing changes, and Clickbox offers a [reset](#reset-the-database). This holds even if the tables would look the same afterwards. |
+| Earlier statements are edited, removed or squashed | Clickbox compares the resulting tables, and applies the difference if it keeps every row. If an `INSERT`, or a statement that drops, renames or rewrites something, is added, changed or gone, it offers a reset. |
+
+A reset is only about your local rows, so the migration can still be right. [`migrate plan`](migrations.md) shows what it does to a real database. `clickbox dev` keeps no migration journal and does not know which migrations you have deployed.
+
+Backfills do not run here. A migration that [waits for a backfill](backfills.md) is applied without it, and Clickbox says so.
+
 ## Add seed data
 
-Put one file per table in `seed/`, next to `schema/`. The file name is the table's name.
+Put one file per table in `seed/`, next to `schema/` or `migrations/`. The file name is the table's name.
 
 | File | Contents |
 | --- | --- |
@@ -66,7 +83,7 @@ Seed files load only when the database is created: on the first run, for each Cl
 
 ## Reset the database
 
-A reset deletes **all** local rows, creates the database again from `schema/` and loads `seed/`.
+A reset deletes **all** local rows, creates the database again from your definitions and loads `seed/`.
 
 - In a terminal, without a command after `--`, type `r` and press Enter when Clickbox offers it.
 - With a command, stop it and run `npx clickbox dev --reset`.
@@ -98,7 +115,7 @@ npx clickbox explain queries/events.sql
 
 The address contains the password. Commands in this shell that [read `CLICKBOX_URL`](configuration.md#how-clickbox_url-is-used) now use the local database, so close the shell when you are done.
 
-Do not run `clickbox migrate apply` on this database. It already has the objects from `schema/`, and it has no migration journal.
+Do not run `clickbox migrate apply` on this database. It already has your tables, and it has no migration journal.
 
 ## Match your production version
 
@@ -116,7 +133,6 @@ Each release keeps its own data.
 
 ## Limits
 
-- Projects that have only `migrations/` and no `schema/` are not supported yet.
 - One local server cannot replicate data. A replicated table runs as a plain one, and Clickbox says so.
 - Views run without their `DEFINER` or `SQL SECURITY` clause.
 - ClickHouse Cloud can behave differently from a local server.
