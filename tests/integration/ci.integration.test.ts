@@ -2445,16 +2445,7 @@ CREATE MATERIALIZED VIEW ${name}_mv TO ${name} AS SELECT ${query} FROM events GR
         })
         .join("\n"),
     });
-    // The report cannot name the result types of a view that writes states.
-    const states = {
-      kind: "view",
-      subject: "materialized views",
-      message: "could not all be checked. Review these by hand.",
-      details: [expect.stringContaining("states_mv")],
-    };
-    const missing = yield* report(1, "--fail-on", "backfill");
-    expect(missing.reviews[0]).toEqual(states);
-    expect(kinds(missing.reviews.slice(1))).toEqual(
+    expect(kinds((yield* report(1, "--fail-on", "backfill")).reviews)).toEqual(
       names.map((name) => ["backfill", name + "_mv"]),
     );
     for (const name of names) {
@@ -2488,9 +2479,78 @@ CREATE MATERIALIZED VIEW ${name}_mv TO ${name} AS SELECT ${query} FROM events GR
     const covered = yield* report(0, "--fail-on", "backfill");
     expect(covered.problems).toEqual([]);
     expect(covered.unchecked).toEqual([]);
-    expect(covered.reviews[0]).toEqual(states);
-    expect(kinds(covered.reviews.slice(1))).toEqual(
+    expect(kinds(covered.reviews)).toEqual(
       names.map((name) => ["deploy", name + "_mv"]),
+    );
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.live("compares the states that views write with their destinations", () =>
+  Effect.gen(function* () {
+    const { commit, report } = yield* repository({
+      [first]:
+        "CREATE TABLE events (id UInt32, size UInt32, low LowCardinality(String), maybe Nullable(UInt32)) ENGINE = MergeTree ORDER BY id;",
+    });
+    const state = (type: string) => `AggregateFunction(${type})`;
+    const simple = (type: string) => `SimpleAggregateFunction(${type})`;
+    // What a view writes, its destination, and the type in the report if they
+    // differ.
+    const views: [string, string, string?][] = [
+      ["count()", simple("sum, UInt64")],
+      ["max(size)", simple("max, UInt32")],
+      ["groupUniqArray(size)", simple("groupUniqArrayArray, Array(UInt32)")],
+      ["avgState(size)", state("avg, UInt32")],
+      ["uniqState(size)", state("uniq, UInt32")],
+      ["quantilesState(0.5, 0.9)(size)", state("quantiles(0.5, 0.9), UInt32")],
+      ["argMaxState(low, size)", state("argMax, String, UInt32")],
+      ["uniqExactState(size)", state("uniqExact, LowCardinality(UInt32)")],
+      ["countState(size)", state("count")],
+      ["countState()", state("count, UInt32")],
+      // ClickHouse accepts these too.
+      [
+        "quantileState(0.5)(size)",
+        state("quantile(0.9), UInt32"),
+        state("quantile(0.5), UInt32"),
+      ],
+      ["uniqState(size)", state("0, uniq, UInt32"), state("1, uniq, UInt32")],
+      ["countState(maybe)", state("count"), state("count, Nullable(UInt32)")],
+      [
+        "toLowCardinality(max(low))",
+        simple("max, String"),
+        "LowCardinality(String)",
+      ],
+      ["max(size)", simple("max, UInt64"), "UInt32"],
+      ["max(maybe)", simple("max, UInt32"), "Nullable(UInt32)"],
+      ["max(size)", "UInt64", "UInt32"],
+    ];
+    yield* commit({
+      [second]: views
+        .map(
+          ([sql, type], i) =>
+            `CREATE TABLE t${i} (id UInt32, v ${type}) ENGINE = AggregatingMergeTree ORDER BY id SETTINGS allow_suspicious_low_cardinality_types = 1;
+CREATE MATERIALIZED VIEW mv${i} TO t${i} AS SELECT id, ${sql} AS v FROM events GROUP BY id;`,
+        )
+        .join("\n"),
+    });
+    const { problems, reviews } = yield* report(0);
+    expect(problems).toEqual([]);
+    const found = reviews.filter((r) => r.kind === "view");
+    expect(
+      Object.fromEntries(found.map((r) => [r.subject, r.details])),
+    ).toEqual(
+      Object.fromEntries(
+        // ClickHouse leaves out version 0.
+        views.flatMap(([, type, written], i) =>
+          written
+            ? [
+                [
+                  "mv" + i,
+                  [`v ${written} → ${type.replace("(0, ", "(")} destination`],
+                ],
+              ]
+            : [],
+        ),
+      ),
     );
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );

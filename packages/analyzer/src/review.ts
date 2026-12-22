@@ -1,10 +1,11 @@
 import * as Effect from "effect/Effect";
 import { viewParts } from "@clickbox/migrations/definition";
+import { stateType } from "@clickbox/migrations/state-type";
 import { validateReplay } from "@clickbox/migrations/validate";
 import type { Snapshot } from "@clickbox/migrations/local";
 import type { MigrationSteps } from "@clickbox/migrations/source";
 import { resultType, typeOf, type Fields } from "clickbox/sql";
-import { analyze, InvalidQuery } from "./index.ts";
+import { analyze, describeView, InvalidQuery } from "./index.ts";
 import { diagnostic } from "./diagnostics.ts";
 
 function fields(values: Fields, output = false) {
@@ -43,9 +44,18 @@ type View = {
   destination: string;
   review: string[];
 };
+// Whether a column stores what a view writes to it. ClickHouse keeps values with
+// the same type in a SimpleAggregateFunction, and merges states that only
+// differ in LowCardinality or in the argument of count.
+const stores = (column: string, type: string) =>
+  column === type ||
+  (column.startsWith("SimpleAggregateFunction(") &&
+    column.endsWith(", " + type + ")")) ||
+  ([column, type].every((t) => t.startsWith("AggregateFunction(")) &&
+    stateType(column) === stateType(type));
 const reads = (view: View) => [view.source, ...(view.joined ?? [])];
 // "unsupported" views have no readable source or destination.
-// "undescribed" views have both, but their projection could not be typed.
+// "undescribed" views have both, but their projection could not be described.
 type Limitation = { view: string; reason: "unsupported" | "undescribed" };
 // Browser-safe: callers supply the schema snapshot and definitions.
 export const reviewViews = Effect.fn("Impact.reviewViews")(function* (
@@ -90,7 +100,7 @@ export const reviewViews = Effect.fn("Impact.reviewViews")(function* (
       limitations.push({ view: table.name, reason: "unsupported" });
       continue;
     }
-    const description = yield* Effect.result(analyze(parts.select));
+    const description = yield* Effect.result(describeView(parts.select));
     const target = new Map(
       tables.find((t) => t.name === edge.destination)?.columns,
     );
@@ -98,15 +108,11 @@ export const reviewViews = Effect.fn("Impact.reviewViews")(function* (
     if (description._tag === "Failure")
       limitations.push({ view: table.name, reason: "undescribed" });
     else
-      for (const [name, type] of Object.entries(description.success.row)) {
-        if (target.get(name) !== type)
+      for (const { name, type } of description.success) {
+        const column = target.get(name);
+        if (column === undefined || !stores(column, type))
           review.push(
-            name +
-              " " +
-              type +
-              " → " +
-              (target.get(name) ?? "missing") +
-              " destination",
+            name + " " + type + " → " + (column ?? "missing") + " destination",
           );
       }
     // Tables read by a join or subquery also affect the destination.
