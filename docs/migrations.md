@@ -125,6 +125,7 @@ Generation never guesses when a change could lose data or has more than one mean
 | Drop a table | Pass `--drop-table archive --allow-destructive`. Verify backups first. A later revert cannot restore rows. |
 | Change the query of an incremental view | Pass `--preserve-history`. The view changes in place and no insert is missed. Rows already in the destination keep the old transformation. |
 | Change anything else about an incremental view | Pass `--allow-destructive` and `--preserve-history`. Clickbox drops the view and creates it again. Pause writes across the replacement. |
+| Change a table that a view [replaces on a schedule](migration-reference.md#views-that-replace-their-table) | Pass `--allow-destructive`. Clickbox drops the view, changes the table and creates the view again. The new definition fills at the next refresh. |
 | Remove an incremental view | Pass `--drop-view country_counts --allow-destructive`. New source rows stop reaching its destination. Rows already there stay. |
 
 Repeat the table and view flags for independent changes. Removing or renaming a file never drops anything by itself: name the table with `--drop-table` or the view with `--drop-view`. At least one desired object must remain. With `--json`, inspect `changes` for compatibility, stored data impact and approval requirements.

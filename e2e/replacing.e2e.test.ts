@@ -395,33 +395,100 @@ serverTests("Managed views that replace their table", (it) => {
     }),
   );
 
-  it.effect("generation leaves the view alone, and refuses to change it", () =>
+  it.effect("generates and reverts changes to the view and its table", () =>
+    Effect.gen(function* () {
+      const project = yield* managed;
+      yield* project.fs.remove(join(project.dir, "schema", "events.sql"));
+      const schema = (next: readonly string[]) =>
+        project.file("schema/all.sql", next.join(";\n"));
+      const generate = (name: string, ...flags: string[]) =>
+        project.exec(["migrate", "generate", name, ...flags]);
+      const ids = "SELECT id FROM t ORDER BY id";
+
+      yield* schema([...tables, created()]);
+      yield* project.exec(
+        ["migrate", "generate", "view"],
+        /each refresh deletes all rows in t.*--allow-destructive/,
+      );
+      expect((yield* generate("view", "--allow-destructive")).sql).toHaveLength(
+        1,
+      );
+      yield* project.confirm;
+      yield* project.refresh;
+
+      const before = yield* project.rows(
+        "SELECT toString(uuid) AS uuid FROM system.tables WHERE database = currentDatabase() AND name = 'v'",
+      );
+      yield* schema([...tables, created("id + 10 AS id FROM s")]);
+      expect((yield* generate("query")).sql).toEqual([
+        "ALTER TABLE v MODIFY QUERY SELECT id + 10 AS id FROM s;",
+      ]);
+      yield* project.confirm;
+      yield* project.refresh;
+      expect(
+        yield* project.rows(
+          "SELECT toString(uuid) AS uuid FROM system.tables WHERE database = currentDatabase() AND name = 'v'",
+        ),
+      ).toEqual(before);
+      expect(yield* project.rows(ids)).toEqual([{ id: 11 }, { id: 12 }]);
+
+      yield* schema([
+        tables[0]!,
+        tables[1]!.replace("(id UInt32", "(id UInt32, n UInt8 DEFAULT 7"),
+        tables[2]!,
+        created("id + 10 AS id FROM s"),
+      ]);
+      const { sql } = yield* generate("column", "--allow-destructive");
+      expect(sql).toHaveLength(3);
+      expect(sql.slice(0, 2)).toEqual([
+        "DROP VIEW v;",
+        "ALTER TABLE t ADD COLUMN n UInt8 DEFAULT 7;",
+      ]);
+      yield* project.confirm;
+      // The rows stay until the next refresh.
+      expect(yield* project.rows(ids)).toEqual([{ id: 11 }, { id: 12 }]);
+      yield* project.refresh;
+      expect(yield* project.rows("SELECT DISTINCT n FROM t")).toEqual([
+        { n: 7 },
+      ]);
+
+      const column = (yield* project.fs.readDirectory(project.migrations)).find(
+        (name) => name.endsWith("_column"),
+      )!;
+      yield* schema([...tables, created("id + 10 AS id FROM s")]);
+      const reverted = yield* project.exec([
+        "migrate",
+        "revert",
+        column,
+        "--allow-destructive",
+      ]);
+      expect(reverted.sql.slice(0, 2)).toEqual([
+        "DROP VIEW v;",
+        "ALTER TABLE t DROP COLUMN n;",
+      ]);
+      yield* project.confirm;
+      yield* project.refresh;
+      expect(yield* project.rows(ids)).toEqual([{ id: 11 }, { id: 12 }]);
+    }),
+  );
+
+  it.effect("accept and restore refuse to change the view or its table", () =>
     Effect.gen(function* () {
       const project = yield* managed;
       yield* project.addMigration("view", created());
       yield* project.confirm;
-      const schema = (next: readonly string[]) =>
-        project.file("schema/all.sql", next.join(";\n"));
-      yield* project.fs.remove(join(project.dir, "schema", "events.sql"));
-      const next = [
-        ...tables.slice(0, 2),
-        tables[2]!.replace("(id UInt32", "(id UInt32, n UInt8"),
-      ];
-      yield* schema([...next, created()]);
-      const { sql } = yield* project.exec(["migrate", "generate", "other"]);
-      expect(sql).toEqual(["ALTER TABLE other ADD COLUMN n UInt8;"]);
-      yield* project.exec(["migrate", "apply"]);
-      yield* schema([...next, created("id + 1 AS id FROM s")]);
-      yield* project.exec(
-        ["migrate", "generate", "view", "--preserve-history"],
-        /Clickbox cannot generate changes to a view with REFRESH and without APPEND yet/,
-      );
+      const refused = Effect.gen(function* () {
+        for (const action of ["accept", "restore"])
+          yield* project.exec(
+            ["schema", action, "--preserve-history", "--allow-destructive"],
+            /This command cannot change a view with REFRESH and without APPEND, or its table, yet/,
+          );
+      });
+      yield* project.command("ALTER TABLE t ADD COLUMN n UInt8");
+      yield* refused;
+      yield* project.command("ALTER TABLE t DROP COLUMN n");
       yield* project.command("DROP VIEW v");
-      for (const action of ["accept", "restore"])
-        yield* project.exec(
-          ["schema", action, "--preserve-history", "--allow-destructive"],
-          /Clickbox cannot generate changes to a view with REFRESH/,
-        );
+      yield* refused;
     }),
   );
 
