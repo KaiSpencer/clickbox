@@ -1,5 +1,6 @@
 import { expect } from "vitest";
 import { Effect, FileSystem } from "effect";
+import { spawnSync } from "node:child_process";
 import { join } from "node:path";
 import { cli, run } from "./fixtures.ts";
 import { createUsers, emptyProject, role, serverTests } from "./server.ts";
@@ -20,7 +21,12 @@ const project = Effect.gen(function* () {
   const base = yield* emptyProject;
   const fs = yield* FileSystem.FileSystem;
   const file = join(base.dir, "query.sql");
-  const start = (sql: string, args: string[], url: string, failure?: RegExp) =>
+  const start = (
+    sql: string,
+    args: string[],
+    url: string,
+    failure?: RegExp | RegExp[],
+  ) =>
     fs
       .writeFileString(file, sql)
       .pipe(
@@ -43,8 +49,24 @@ const project = Effect.gen(function* () {
       start(sql, ["--json", "--params", JSON.stringify(params)], base.url).pipe(
         Effect.map((result) => JSON.parse(result!.stdout) as Output),
       ),
-    refused: (sql: string, failure: RegExp, params = {}) =>
+    refused: (sql: string, failure: RegExp | RegExp[], params = {}) =>
       start(sql, ["--params", JSON.stringify(params)], base.url, failure),
+    status: (sql: string, env = {}) =>
+      Effect.andThen(
+        fs.writeFileString(file, sql),
+        Effect.sync(() => {
+          const { status, stdout } = spawnSync(
+            process.execPath,
+            [cli, "explain", "--json", file],
+            {
+              cwd: base.cwd,
+              encoding: "utf8",
+              env: { ...process.env, CLICKBOX_URL: base.url, ...env },
+            },
+          );
+          return { status, output: JSON.parse(stdout) };
+        }),
+      ),
   };
 });
 
@@ -138,6 +160,136 @@ serverTests("clickbox explain", (it) => {
         { id: "secret" },
       );
       yield* p.refused("SELECT * FROM missing", /Unknown table missing/);
+
+      // An IN in a computed column would read the other table.
+      yield* p.command(
+        "CREATE TABLE computed (id UInt64, twice UInt64 ALIAS id * 2) ENGINE=MergeTree ORDER BY id",
+      );
+      yield* p.text("SELECT twice FROM computed");
+      yield* p.command(
+        "ALTER TABLE computed ADD COLUMN known UInt8 ALIAS id IN events",
+      );
+      yield* p.refused(
+        "SELECT id FROM computed PREWHERE known",
+        /planning could run the expression of its ALIAS column known/,
+      );
+      yield* p.refused(
+        "WITH RECURSIVE w AS (SELECT id FROM events WHERE id = 1 UNION ALL SELECT id + 1 FROM w WHERE id < 3) SELECT * FROM w",
+        /its plan contains \w*Recursive/,
+      );
+      // The server answered, so these are errors in the query.
+      expect(
+        yield* p.status("SELECT id FROM events WHERE id = intDiv(1, 0)"),
+      ).toMatchObject({
+        status: 1,
+        output: { error: { code: "CB1002", message: "ILLEGAL_DIVISION" } },
+      });
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("names the table of every read", () =>
+    Effect.gen(function* () {
+      const p = yield* project;
+      yield* p.command(
+        "CREATE TABLE a (id UInt64, k UInt64, PROJECTION by_k (SELECT * ORDER BY k)) ENGINE=MergeTree ORDER BY id",
+      );
+      yield* p.command(
+        "INSERT INTO a SELECT number, number * 7 % 100003 FROM numbers(100000)",
+      );
+      yield* p.command(
+        "CREATE TABLE `other.t` (id UInt64) ENGINE=MergeTree ORDER BY id",
+      );
+      yield* p.command("INSERT INTO `other.t` VALUES (1)");
+      const owners = (sql: string) =>
+        p
+          .json(sql)
+          .pipe(
+            Effect.map(({ tables, reads }) => [
+              tables.map((t) => t.name),
+              reads.map((r) => [r.table, r.projection]),
+            ]),
+          );
+      expect(yield* owners("SELECT id FROM a WHERE k = 3")).toEqual([
+        ["a"],
+        [["a", "by_k"]],
+      ]);
+      // The plan names only the projection, so it could belong to either.
+      expect(
+        yield* owners(
+          "SELECT id FROM a WHERE k = 3 UNION ALL SELECT id FROM `other.t`",
+        ),
+      ).toEqual([
+        ["a", "`other.t`"],
+        [
+          [null, "by_k"],
+          ["`other.t`", null],
+        ],
+      ]);
+
+      // Engines and steps without granules, on every supported version.
+      for (const engine of ["Memory", "Log", "TinyLog", "StripeLog"]) {
+        yield* p.command(
+          `CREATE TABLE t_${engine} (id UInt64) ENGINE=${engine}`,
+        );
+        yield* p.command(`INSERT INTO t_${engine} VALUES (1)`);
+        expect(yield* p.text(`SELECT id FROM t_${engine}`)).toContain(
+          `t_${engine}: a ${engine} table has no granules`,
+        );
+      }
+      for (const sql of [
+        "SELECT 1",
+        "SELECT * FROM numbers(5)",
+        "SELECT * FROM zeros(5)",
+      ])
+        expect(yield* p.text(sql)).toContain("The query reads no tables");
+      for (const sql of [
+        "SELECT count() FROM a",
+        "SELECT * FROM a ORDER BY id LIMIT 3",
+        "SELECT min(id), max(id) FROM a",
+        "SELECT id FROM a WHERE 0",
+      ])
+        expect(yield* p.text(sql)).toMatch(/^a: /);
+      // The WITH query hides the table of the same name.
+      expect(
+        yield* owners(
+          "WITH t_Memory AS (SELECT id FROM a WHERE id = 1) SELECT * FROM t_Memory",
+        ),
+      ).toEqual([["a"], [["a", null]]]);
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("checks samples like other values", () =>
+    Effect.gen(function* () {
+      const p = yield* project;
+      yield* p.command(
+        "CREATE TABLE t (id UInt8, at DateTime64(3, 'UTC')) ENGINE=MergeTree ORDER BY id",
+      );
+      yield* p.command("INSERT INTO t VALUES (1, now64(3))");
+      const sample = (type: string, value: string) =>
+        p.status(`SELECT id FROM t WHERE id = toUInt8({v:${type}} IS NULL)`, {
+          CLICKBOX_SAMPLES: JSON.stringify({ v: value }),
+        });
+      for (const [type, value] of [
+        ["UInt8", "255"],
+        ["Int64", "-5"],
+        ["Float64", "1.5"],
+        ["Bool", "true"],
+        ["String", "it's"],
+        ["Nullable(String)", "\\N"],
+        ["Date", "2020-01-02"],
+        ["DateTime", "2020-01-02 03:04:05"],
+        ["DateTime64(3)", "2020-01-02 03:04:05"],
+      ] as const)
+        expect((yield* sample(type, value)).status, type).toBe(0);
+      // ClickHouse itself would read this as 0.
+      expect(yield* sample("UInt8", "256")).toMatchObject({
+        status: 1,
+        output: { error: { message: "Expected UInt8 for v" } },
+      });
+      expect(yield* sample("Array(UInt8)", "[1]")).toMatchObject({
+        status: 1,
+        output: { error: { message: expect.stringMatching(/^Pass v with/) } },
+      });
     }).pipe(Effect.scoped),
   );
 

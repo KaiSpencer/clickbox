@@ -1,4 +1,4 @@
-import { AnalysisEngine } from "@clickbox/core";
+import { AnalysisEngine, isSchemaReason } from "@clickbox/core";
 import { loadModule } from "@clickbox/core/platform";
 import { parseSql } from "@clickbox/core/parser";
 import {
@@ -10,32 +10,42 @@ import {
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { InvalidQuery } from "./index.ts";
-import { inspectQuery } from "./query.ts";
+import { inspectQuery, inspectRead } from "./query.ts";
 
 const refuse = (cause: string) => new InvalidQuery({ cause });
 
 interface TableName {
   database: string;
   name: string;
+  // Every use of the name is a WITH query.
+  query: boolean;
 }
 interface Node {
   type?: unknown;
   name?: unknown;
   name_parts?: string[];
   arguments?: { children?: unknown[] };
+  with?: { children?: unknown[] };
+  recursive_with?: boolean;
+  list_of_selects?: { children?: unknown[] };
 }
 const isNode = (value: unknown): value is Node =>
   typeof value === "object" && value !== null;
+
+const named = (select: unknown) =>
+  (isNode(select) ? (select.with?.children ?? []) : []).flatMap((child) =>
+    isNode(child) && child.type === "WithElement" ? [String(child.name)] : [],
+  );
 
 // ClickHouse runs a scalar, EXISTS or IN subquery to plan the statement, and
 // reads real rows for it. This finds those, and the tables that are read.
 export function sources(tree: unknown) {
   const tables = new Map<string, TableName>();
-  const queries = new Set<string>();
-  let runs: string | undefined;
-  function visit(value: unknown, parent?: Node) {
+  let runs: string | undefined,
+    recursive = false;
+  function visit(value: unknown, scope: ReadonlySet<string>, parent?: Node) {
     if (Array.isArray(value)) {
-      for (const child of value) visit(child, parent);
+      for (const child of value) visit(child, scope, parent);
       return;
     }
     if (!isNode(value)) return;
@@ -45,7 +55,6 @@ export function sources(tree: unknown) {
       parent?.type !== "TableExpression"
     )
       runs ??= "a subquery outside FROM and WITH … AS (…)";
-    if (value.type === "WithElement") queries.add(String(value.name));
     if (
       value.type === "Function" &&
       /^(?:global)?(?:not)?(?:null)?in(?:ignoreset)?$/i.test(String(value.name))
@@ -61,12 +70,28 @@ export function sources(tree: unknown) {
       const [name = "", database = ""] = (
         value.name_parts ?? [String(value.name)]
       ).toReversed();
-      tables.set(JSON.stringify([database, name]), { database, name });
+      const key = JSON.stringify([database, name]);
+      const query = !database && scope.has(name);
+      tables.set(key, {
+        database,
+        name,
+        query: query && (tables.get(key)?.query ?? true),
+      });
     }
-    for (const child of Object.values(value)) visit(child, value);
+    let inner = scope;
+    // The first branch of a union names queries for the others too.
+    const names = named(value.list_of_selects?.children?.[0] ?? value);
+    if (names.length) inner = new Set([...scope, ...names]);
+    // Inside its own query, the name means the table, unless it is recursive.
+    if (value.type === "WithElement" && !recursive)
+      inner = new Set([...scope].filter((name) => name !== String(value.name)));
+    const outer = recursive;
+    if (value.type === "SelectQuery") recursive = !!value.recursive_with;
+    for (const child of Object.values(value)) visit(child, inner, value);
+    recursive = outer;
   }
-  visit(tree);
-  return { tables: [...tables.values()], queries, runs };
+  visit(tree, new Set());
+  return { tables: [...tables.values()], runs };
 }
 
 // JSON has no bigint, Date or map. The result is what an application passes.
@@ -113,6 +138,38 @@ function fromJson(type: Definition, value: unknown): unknown {
   }
 }
 
+// Samples are ClickHouse text. This reads the types whose text is one plain
+// value, so they are checked like any other and nothing wraps or truncates.
+function fromText(type: Definition, text: string): unknown {
+  switch (type.kind) {
+    case "Nullable":
+      return text === "\\N" ? null : fromText(type.children[0]!, text);
+    case "LowCardinality":
+      return fromText(type.children[0]!, text);
+    case "DateTime":
+    case "DateTime64": {
+      const [, date, time, fraction = ""] =
+        /^(\S+) ([\d:]+)(?:\.(\d+))?$/.exec(text) ?? [];
+      if (!date || !time || fraction.length > (type.scale ?? 0)) return text;
+      return (
+        `${date}T${time}` +
+        (type.scale ? "." + fraction.padEnd(type.scale, "0") : "") +
+        "Z"
+      );
+    }
+  }
+  if (type.children.length) return undefined;
+  if (type.ts === "boolean")
+    return /^(?:true|1)$/.test(text)
+      ? true
+      : /^(?:false|0)$/.test(text)
+        ? false
+        : text;
+  if (type.ts === "number" && /^[-+]?[\d.]+(?:e[-+]?\d+)?$/i.test(text))
+    return Number(text);
+  return fromJson(type, text);
+}
+
 const bind = Effect.fn("Explain.bind")(function* (
   params: Fields,
   values: Readonly<Record<string, unknown>>,
@@ -132,22 +189,21 @@ const bind = Effect.fn("Explain.bind")(function* (
         missing.join(", ") +
         ". Pass it with --params or CLICKBOX_SAMPLES.",
     );
-  const given = names.filter((k) => Object.hasOwn(values, k));
-  const bound = yield* loadModule(() =>
-    httpParameters(
-      Object.fromEntries(given.map((k) => [k, params[k]!])),
-      Object.fromEntries(
-        given.map((k) => [k, fromJson(definition(params[k]!), values[k])]),
-      ),
-    ),
-  ).pipe(
+  const given: Record<string, unknown> = Object.create(null);
+  for (const key of names) {
+    const type = definition(params[key]!);
+    if (Object.hasOwn(values, key)) given[key] = fromJson(type, values[key]);
+    else given[key] = fromText(type, samples[key]!);
+    if (given[key] === undefined)
+      return yield* refuse(
+        `Pass ${key} with --params. A sample cannot give a value for ${params[key]!}.`,
+      );
+  }
+  return yield* loadModule(() => httpParameters(params, given)).pipe(
     Effect.mapError(({ cause }) =>
       refuse(cause instanceof Error ? cause.message : "Invalid parameters"),
     ),
   );
-  for (const key of names)
-    if (!Object.hasOwn(bound, key)) bound[key] = samples[key];
-  return bound;
 });
 
 const metadata = Schema.decodeUnknownEffect(
@@ -158,6 +214,11 @@ const metadata = Schema.decodeUnknownEffect(
       engine: Schema.String,
       rows: Schema.NullOr(Schema.String),
     }),
+  ),
+);
+const aliases = Schema.decodeUnknownEffect(
+  Schema.Array(
+    Schema.Struct({ name: Schema.String, expression: Schema.String }),
   ),
 );
 const serverRow = Schema.decodeUnknownEffect(
@@ -210,10 +271,29 @@ export interface Read {
   indexes: Index[];
 }
 
-// `names` maps the plan's database.table to the name to report.
-export function reads(plan: unknown, names: ReadonlyMap<string, string>) {
+// Steps that read something without granules, or that belong to another read.
+const others = new Set([
+  "LazilyReadFromMergeTree",
+  "ReadFromMemoryStorage",
+  "ReadFromPreparedSource",
+  "ReadFromStorage",
+  "ReadFromStorageLog",
+  "ReadFromSystemNumbers",
+  "ReadFromSystemOne",
+  "ReadNothing",
+]);
+
+// `names` maps the plan's database.table to the name to report, and `owner` is
+// the only table that a projection can belong to. A step that is not known
+// could hide a read, so it fails and is never left out.
+export function reads(
+  plan: unknown,
+  names: ReadonlyMap<string, string>,
+  owner: string | null = null,
+): { reads: Read[] } | { unknown: string } {
   const found: Read[] = [];
-  let invalid = false;
+  let unknown: string | undefined,
+    steps = 0;
   function visit(value: unknown) {
     if (!value || typeof value !== "object") return;
     if (isRead(value)) {
@@ -230,35 +310,70 @@ export function reads(plan: unknown, names: ReadonlyMap<string, string>) {
       }));
       const first = indexes[0],
         last = indexes.at(-1);
-      const table = names.get(Description) ?? null;
+      const table = names.get(Description);
       const across = (key: "parts" | "granules") =>
         first && last
           ? { selected: last[key].selected, total: first[key].total }
           : null;
       found.push({
-        table,
+        table: table ?? owner,
         // A read of a projection names only the projection.
-        projection: table === null ? Description : null,
+        projection: table === undefined ? Description : null,
         parts: across("parts"),
         granules: across("granules"),
         indexes,
       });
-    } else if (
-      "Node Type" in value &&
-      value["Node Type"] === "ReadFromMergeTree"
-    )
-      invalid = true;
+      steps++;
+    } else if ("Node Type" in value) {
+      const type = String(value["Node Type"]);
+      const last = !("Plans" in value) || !value.Plans;
+      if ((last || type.includes("Read")) && !others.has(type))
+        unknown ??= type;
+      steps++;
+    }
     for (const child of Object.values(value)) visit(child);
   }
   visit(plan);
-  if (invalid) return;
-  const rest = [...names.values()].filter(
-    (name) => !found.some((read) => read.table === name),
-  );
-  if (rest.length === 1)
-    for (const read of found) read.table ??= rest[0] ?? null;
-  return found;
+  if (!steps) unknown = "no steps";
+  return unknown === undefined ? { reads: found } : { unknown };
 }
+
+const quoted = (name: string) =>
+  /^\w+$/.test(name) ? name : "`" + name.replaceAll("`", "\\`") + "`";
+
+// These mean that the server could not plan the query, whatever it says.
+const unavailable =
+  /^(?:ACCESS_DENIED|AUTHENTICATION_FAILED|MEMORY_LIMIT_EXCEEDED|QUERY_WAS_CANCELLED|READONLY|SETTING_CONSTRAINT_VIOLATION|TIMEOUT_EXCEEDED|TOO_MANY_\w+|UNKNOWN_SETTING)$/;
+
+// A computed column can hold an IN over another table, which planning runs. A
+// user-defined function in one can hide the same.
+const checkAliases = Effect.fn("Explain.aliases")(function* (
+  database: string,
+  table: string,
+  label: string,
+) {
+  const db = yield* AnalysisEngine;
+  const columns = yield* aliases(
+    yield* db.rows(
+      "SELECT name, default_expression AS expression FROM system.columns WHERE database = {database:String} AND table = {table:String} AND default_kind = 'ALIAS'",
+      { database, table },
+    ),
+  );
+  for (const { name, expression } of columns) {
+    const safe = yield* parseSql("SELECT " + expression).pipe(
+      Effect.map((tree) => {
+        inspectRead(tree, {}, db.disabledFunctions);
+        const { runs, tables } = sources(tree);
+        return !runs && !tables.length;
+      }),
+      Effect.catchCause(() => Effect.succeed(false)),
+    );
+    if (!safe)
+      return yield* refuse(
+        `Cannot explain a query that reads ${label}, because planning could run the expression of its ALIAS column ${quoted(name)}`,
+      );
+  }
+});
 
 const local =
   /^(?:(?:Replicated|Shared)?\w*MergeTree|Memory|Log|TinyLog|StripeLog)$/;
@@ -292,7 +407,10 @@ export const explain = Effect.fn("Analyzer.explain")(function* (
   );
   const tables: { name: string; engine: string; rows: number | null }[] = [];
   const names = new Map<string, string>();
-  for (const { database, name } of found.tables) {
+  // Existing tables that share a name with a WITH query, which hides them.
+  const hidden = new Set<string>();
+  const seen = new Set<string>();
+  for (const { database, name, query } of found.tables) {
     const [table] = yield* metadata(
       yield* db.rows(
         "SELECT database, name, engine, toString(total_rows) AS rows FROM system.tables WHERE database = {database:String} AND name = {name:String}",
@@ -300,9 +418,10 @@ export const explain = Effect.fn("Analyzer.explain")(function* (
       ),
     );
     const label =
-      database && database !== server.database ? database + "." + name : name;
+      (database && database !== server.database ? quoted(database) + "." : "") +
+      quoted(name);
     if (!table) {
-      if (!database && found.queries.has(name)) continue;
+      if (query) continue;
       return yield* refuse("Unknown table " + label);
     }
     // A view or a remote table can hide a subquery that planning would run.
@@ -310,8 +429,21 @@ export const explain = Effect.fn("Analyzer.explain")(function* (
       return yield* refuse(
         `Cannot explain a query that reads ${label}, because its engine is ${table.engine}. Explain a query on the underlying table instead.`,
       );
-    if (names.has(table.database + "." + table.name)) continue;
-    names.set(table.database + "." + table.name, label);
+    yield* checkAliases(table.database, table.name, label);
+    // `events` and `app.events` can be one table.
+    const identity = JSON.stringify([table.database, table.name]);
+    if (seen.has(identity)) {
+      if (!query) hidden.delete(label);
+      continue;
+    }
+    seen.add(identity);
+    const key = table.database + "." + table.name;
+    if (names.has(key))
+      return yield* refuse(
+        `Cannot tell ${names.get(key)} and ${label} apart in a query plan. Explain them separately.`,
+      );
+    names.set(key, label);
+    if (query) hidden.add(label);
     tables.push({
       name: label,
       engine: table.engine,
@@ -319,13 +451,38 @@ export const explain = Effect.fn("Analyzer.explain")(function* (
     });
   }
   const [{ explain: plan }] = yield* planRow(
-    yield* db.rows("EXPLAIN json = 1, indexes = 1\n" + statement.text, {}, () =>
-      Promise.resolve(params),
-    ),
+    yield* db
+      .rows("EXPLAIN json = 1, indexes = 1\n" + statement.text, {}, () =>
+        Promise.resolve(params),
+      )
+      .pipe(
+        // The server answered before, so this is about the query.
+        Effect.mapError((error) =>
+          error.reason &&
+          !isSchemaReason(error.reason) &&
+          !unavailable.test(error.reason)
+            ? refuse(error.reason)
+            : error,
+        ),
+      ),
   );
-  const measured = reads(plan, names);
-  if (!measured)
-    return yield* refuse("This server's query plan has an unknown format");
-  return { server, tables, reads: measured };
+  const owners = tables.filter((t) => t.engine.endsWith("MergeTree"));
+  const measured = reads(
+    plan,
+    names,
+    owners.length === 1 ? owners[0]!.name : null,
+  );
+  if ("unknown" in measured)
+    return yield* refuse(
+      `Cannot measure this query, because its plan contains ${measured.unknown}`,
+    );
+  return {
+    server,
+    tables: tables.filter(
+      (t) =>
+        !hidden.has(t.name) || measured.reads.some((r) => r.table === t.name),
+    ),
+    reads: measured.reads,
+  };
 });
 export type Explanation = Effect.Success<ReturnType<typeof explain>>;

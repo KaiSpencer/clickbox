@@ -32,19 +32,51 @@ it.effect("finds everything that ClickHouse would run to plan a query", () =>
   }),
 );
 
-it.effect("lists the tables that a statement names", () =>
+it.effect("tells tables from the WITH queries that hide them", () =>
   Effect.gen(function* () {
-    const { tables, queries } = sources(
-      yield* parseSql(
+    const found = (sql: string) =>
+      parseSql(sql).pipe(
+        Effect.map((tree) =>
+          sources(tree).tables.map((t) => [t.database, t.name, t.query]),
+        ),
+      );
+    // Each of these was checked against what ClickHouse reads.
+    for (const [sql, expected] of [
+      [
         "WITH c AS (SELECT * FROM x.`we.ird`) SELECT * FROM c JOIN a USING id JOIN a AS b USING id",
-      ),
-    );
-    expect(tables).toEqual([
-      { database: "x", name: "we.ird" },
-      { database: "", name: "c" },
-      { database: "", name: "a" },
-    ]);
-    expect([...queries]).toEqual(["c"]);
+        [
+          ["x", "we.ird", false],
+          ["", "c", true],
+          ["", "a", false],
+        ],
+      ],
+      ["WITH b AS (SELECT * FROM b) SELECT * FROM b", [["", "b", false]]],
+      [
+        "WITH RECURSIVE b AS (SELECT 1 AS n UNION ALL SELECT n FROM b) SELECT * FROM b",
+        [["", "b", true]],
+      ],
+      ["WITH b AS (SELECT 1) SELECT * FROM x.b", [["x", "b", false]]],
+      [
+        "WITH a AS (SELECT * FROM b), b AS (SELECT 5) SELECT * FROM a",
+        [
+          ["", "b", true],
+          ["", "a", true],
+        ],
+      ],
+      [
+        "WITH b AS (SELECT 1) SELECT * FROM b UNION ALL SELECT * FROM b",
+        [["", "b", true]],
+      ],
+      [
+        "SELECT * FROM (WITH b AS (SELECT 1) SELECT * FROM b) UNION ALL SELECT * FROM b",
+        [["", "b", false]],
+      ],
+      [
+        "WITH b AS (SELECT 1) SELECT * FROM (SELECT * FROM b)",
+        [["", "b", true]],
+      ],
+    ] as const)
+      expect(yield* found(sql), sql).toEqual(expected);
   }),
 );
 
@@ -75,11 +107,11 @@ it("counts from the first index to the last", () => {
       },
     },
   ];
-  const one = new Map([
+  const names = new Map([
     ["db.a", "a"],
     ["db.b", "b"],
   ]);
-  expect(reads(plan, one)).toMatchObject([
+  const found = [
     {
       table: "a",
       projection: null,
@@ -87,14 +119,37 @@ it("counts from the first index to the last", () => {
       granules: { selected: 3, total: 100 },
     },
     { table: "a", parts: null, granules: null, indexes: [] },
-    // The only table without a read of its own.
-    { table: "b", projection: "by_name", granules: { selected: 1, total: 9 } },
-  ]);
-  const two = new Map([...one, ["db.c", "c"]]);
-  expect(reads(plan, two)?.[2]).toMatchObject({
-    table: null,
-    projection: "by_name",
+  ];
+  // The plan does not say which table a projection belongs to.
+  expect(reads(plan, names)).toMatchObject({
+    reads: [
+      ...found,
+      {
+        table: null,
+        projection: "by_name",
+        granules: { selected: 1, total: 9 },
+      },
+    ],
   });
-  // Never report a read whose counts are not understood as one without them.
-  expect(reads(read("db.a", [{ Type: "PrimaryKey" }]), one)).toBeUndefined();
+  expect(reads(plan, names, "b")).toMatchObject({
+    reads: [...found, { table: "b", projection: "by_name" }],
+  });
+});
+
+it("fails on a plan that it does not understand", () => {
+  const names = new Map([["db.a", "a"]]);
+  for (const [plan, unknown] of [
+    [read("db.a", [{ Type: "PrimaryKey" }]), "ReadFromMergeTree"],
+    [{ "Node Type": "ReadFromRecursiveCTEStep" }, "ReadFromRecursiveCTEStep"],
+    [{ "Node Type": "ReadFromMerge", Plans: [read("db.a")] }, "ReadFromMerge"],
+    [{ "Node Type": "SomethingNew" }, "SomethingNew"],
+    [[], "no steps"],
+  ] as const)
+    expect(reads(plan, names)).toEqual({ unknown });
+  expect(
+    reads(
+      { "Node Type": "Filter", Plans: [{ "Node Type": "ReadNothing" }] },
+      names,
+    ),
+  ).toEqual({ reads: [] });
 });
