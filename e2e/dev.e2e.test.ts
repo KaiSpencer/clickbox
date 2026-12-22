@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { writeFile } from "node:fs/promises";
+import { readFile, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { join } from "node:path";
 import { it } from "@effect/vitest";
@@ -209,8 +209,6 @@ test("refuses a container or volume that it did not create", async () => {
     project.name,
     "--label",
     labels.project + "=" + project.root,
-    "--label",
-    labels.image + "=" + image,
     "-P",
     "-p",
     "127.0.0.1::8123",
@@ -231,8 +229,6 @@ test("refuses a container or volume that it did not create", async () => {
     project.name,
     "--label",
     labels.project + "=" + project.root,
-    "--label",
-    labels.image + "=" + image,
     "-p",
     "8123",
     "-v",
@@ -271,6 +267,35 @@ fi`,
   // The container is gone, so nothing ever ran on that volume.
   await expect(docker("inspect", project.name)).rejects.toThrow();
   await docker("volume", "inspect", volume);
+}, 180_000);
+
+test("lets only one of two sessions that start together run", async () => {
+  const project = await createProject();
+  expect(await dev(project, "--", "true")).toMatchObject({ code: 0 });
+  // Another user of this Docker has a lock that we cannot see. Their session
+  // gets the name between our look at the old container and our own.
+  const env = await interceptDocker(
+    project,
+    `if [ "$1" = rm ] && mkdir "${project.root}/raced" 2> /dev/null; then
+  docker rm ${project.name} > /dev/null
+  docker create --name ${project.name} --label ${labels.project}=${project.root} -v ${project.name}-${serverImage().release}:/var/lib/clickhouse ${serverImage().image} > "${project.root}/theirs"
+  docker start ${project.name} > /dev/null
+fi`,
+  );
+  const child = spawn(process.execPath, [cli, "dev", "--reset", "--", "true"], {
+    cwd: project.root,
+    env,
+    stdio: ["ignore", "ignore", "pipe"],
+  });
+  let output = "";
+  child.stderr.on("data", (data) => (output += data));
+  const code = await new Promise((resolve) => child.once("close", resolve));
+  expect(code, output).toBe(1);
+  expect(output).toContain("Another session has just started");
+  expect(await isRunning(project.name)).toBe(true);
+  expect(await docker("inspect", "-f", "{{.Id}}", project.name)).toBe(
+    (await readFile(join(project.root, "theirs"), "utf8")).trim(),
+  );
 }, 180_000);
 
 test("writes nothing to a server without its own marker", async () => {

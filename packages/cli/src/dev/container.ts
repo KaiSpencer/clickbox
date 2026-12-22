@@ -18,7 +18,6 @@ export const labels = {
   project: "clickbox.dev.project",
   release: "clickbox.dev.release",
   id: "clickbox.dev.id",
-  image: "clickbox.dev.image",
 };
 
 /** One container per directory that holds the schema. */
@@ -250,8 +249,6 @@ const create = Effect.fn("Dev.create")(function* (
     containerName(root),
     "--label",
     labels.project + "=" + root,
-    "--label",
-    labels.image + "=" + image,
     "-v",
     volume + ":" + dataDirectory,
     // Reachable from this machine only.
@@ -310,7 +307,7 @@ export type Guard = {
   readonly pipe: Writable;
 };
 
-/** Start this project's server, or create it. */
+/** Start a server on this project's data. */
 export const startServer = Effect.fn("Dev.startServer")(function* (
   root: string,
   { release, image }: { release: string; image: string },
@@ -341,42 +338,40 @@ export const startServer = Effect.fn("Dev.startServer")(function* (
   if (!data) return yield* Effect.fail(Error("Docker did not keep " + volume));
   yield* owned("volume", root, data);
 
-  // Keep the address and password when only the image or release changes.
+  // Every session has its own container. Docker gives a name to only one of
+  // them, so of two that start together one fails here, before anything runs.
+  // The volume keeps the data, and the address and password stay the same.
   const previous = existing && connection(existing);
-  let id = existing?.Id;
-  if (
-    existing &&
-    (existing.Config.Labels?.[labels.image] !== image ||
-      mounted(existing) !== volume)
-  ) {
-    yield* docker("stop", existing.Id);
-    yield* docker("rm", existing.Id);
-    id = undefined;
-  }
   const password = previous?.password || randomUUID();
-  // A container with the wrong volume must not stay to be used next time.
-  const checked = (container: string) =>
-    mountedVolume(root, container, data).pipe(
-      Effect.tapError(() => docker("rm", container).pipe(Effect.ignore)),
+  if (existing)
+    yield* docker("rm", existing.Id).pipe(
+      Effect.catchIf(missing, () => Effect.void),
     );
-  id ??= yield* create(
-    root,
-    image,
-    volume,
-    previous?.port || (yield* freePort),
-    password,
-  );
-  yield* checked(id);
-  claim(id);
+  const prepare = Effect.fn("Dev.prepare")(function* (port: string) {
+    const id = yield* create(root, image, volume, port, password).pipe(
+      Effect.mapError((error) =>
+        /is already in use by container/i.test(error.message)
+          ? Error(
+              "Another session has just started clickbox dev for " + root + ".",
+            )
+          : error,
+      ),
+    );
+    // A container with the wrong volume must not stay.
+    yield* mountedVolume(root, id, data).pipe(
+      Effect.tapError(() => docker("rm", id).pipe(Effect.ignore)),
+    );
+    claim(id);
+    return id;
+  });
+  let id = yield* prepare(previous?.port || (yield* freePort));
   const moved = yield* dockerHolding(pipe, "start", id).pipe(
     Effect.as(false),
     Effect.catchIf(portTaken, () => Effect.succeed(true)),
   );
   if (moved) {
     yield* docker("rm", id);
-    id = yield* create(root, image, volume, yield* freePort, password);
-    yield* checked(id);
-    claim(id);
+    id = yield* prepare(yield* freePort);
     yield* dockerHolding(pipe, "start", id);
   }
   const [container] = yield* inspect("container", Container, [id]);

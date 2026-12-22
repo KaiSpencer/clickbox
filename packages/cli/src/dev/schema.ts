@@ -61,7 +61,7 @@ export const verify = Effect.fn("Dev.verify")(function* (
     fault(
       "ClickHouse on port " + server.port,
       reason +
-        " Nothing was changed. If you want to delete it and start again, run clickbox dev remove.",
+        " Nothing was changed. To delete it and start again, run clickbox dev remove. That also deletes the data of every other ClickHouse release of this project.",
     );
   const [state] = yield* db
     .rows(
@@ -93,7 +93,7 @@ CREATE TABLE ${meta}.project ENGINE = MergeTree ORDER BY id AS SELECT ${text(ser
         fault(
           "ClickHouse on port " + server.port,
           error.message +
-            ". It may be prepared only in part. It has no rows yet, so run clickbox dev remove and start again.",
+            ". It may be prepared only in part. It has no rows yet. To start again, run clickbox dev remove. That also deletes the data of every other ClickHouse release of this project.",
         ),
       ),
     );
