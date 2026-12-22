@@ -58,7 +58,8 @@ afterAll(async () => {
     for (const volume of volumes.split("\n").filter(Boolean))
       await docker("volume", "rm", volume);
     await rm(root, { recursive: true, force: true });
-    await rm(lockPath(root), { force: true });
+    for (const suffix of ["", "-journal"])
+      await rm(lockPath(root) + suffix, { force: true });
   }
 });
 
