@@ -1,8 +1,8 @@
 import { expect, it } from "@effect/vitest";
 import { classifyMigration } from "@clickbox/core/lexer";
 import { Effect } from "effect";
-import { classify } from "../src/model.ts";
 import type { MigrationSteps } from "../src/source.ts";
+import { classify } from "../src/model.ts";
 import { validateDeployment, validateReplay } from "../src/validate.ts";
 
 const table = (columns: string, tail = "ENGINE=MergeTree ORDER BY id") =>
@@ -272,10 +272,6 @@ it.effect.each<readonly [string, string]>([
   [
     table(", n UInt8 MATERIALIZED 256"),
     "MATERIALIZED for n is out of range for UInt8.",
-  ],
-  [
-    "ALTER TABLE t ADD COLUMN x String, DROP COLUMN y",
-    "Not supported: several ALTER actions in one statement.",
   ],
   [
     "ALTER TABLE t ADD COLUMN x UInt8 DEFAULT 1 PRIMARY KEY",
@@ -604,9 +600,10 @@ it.effect.each<readonly [readonly string[], string | undefined]>([
   [["ADD INDEX IF NOT EXISTS a n TYPE minmax", "DROP COLUMN n"], undefined],
   [["DROP INDEX b"], "No index u.b exists at this point."],
   [["DROP INDEX IF EXISTS b"], undefined],
+  [["ADD INDEX b n TYPE minmax, DROP INDEX a"], undefined],
   [
-    ["ADD INDEX b n TYPE minmax, DROP INDEX a"],
-    "Not supported: several ALTER actions in one statement.",
+    ["ADD INDEX b n TYPE minmax, DROP INDEX a", "DROP INDEX a"],
+    "No index u.a exists at this point.",
   ],
   [
     ["ADD INDEX b file('x') TYPE minmax"],
@@ -687,8 +684,8 @@ it.effect.each<readonly [string, string | undefined]>([
     "Not supported: STATISTICS (n).",
   ],
   [
-    "MODIFY COLUMN n CODEC(LZ4), MODIFY COLUMN d CODEC(LZ4)",
-    "Not supported: several ALTER actions in one statement.",
+    "MODIFY COLUMN n CODEC(LZ4), MODIFY COLUMN n COMMENT 'x'",
+    "One ALTER TABLE cannot change n twice.",
   ],
   [
     "COMMENT COLUMN n 'x' INTO OUTFILE 'y'",
@@ -847,7 +844,34 @@ it.effect.each<readonly [readonly string[], string | undefined]>([
       append,
       "ALTER TABLE r MODIFY REFRESH EVERY 1 DAY APPEND, MODIFY COMMENT 'x'",
     ],
-    "several ALTER actions in one statement",
+    "MODIFY REFRESH must be in a statement of its own.",
+  ],
+  [
+    [
+      append,
+      "ALTER TABLE r MODIFY COMMENT 'x', MODIFY REFRESH EVERY 1 DAY SETTINGS refresh_retries = 1 APPEND",
+    ],
+    "not refresh_retries",
+  ],
+  [
+    [
+      append,
+      "ALTER TABLE r MODIFY REFRESH EVERY 1 DAY SETTINGS alter_sync = 2 APPEND",
+    ],
+    "REFRESH SETTINGS (alter_sync)",
+  ],
+  [
+    [
+      append,
+      "ALTER TABLE r MODIFY REFRESH EVERY 1 DAY APPEND SETTINGS alter_sync = 2",
+    ],
+    "cannot represent this statement",
+  ],
+  // The drop frees the column that the view read.
+  [[append, "DROP VIEW IF EXISTS r", "ALTER TABLE e DROP COLUMN n"], undefined],
+  [
+    [append, "ALTER TABLE e ADD COLUMN x UInt8, DROP COLUMN n"],
+    "Dependent materialized view r",
   ],
   [
     [append, "DROP VIEW r", "ALTER TABLE r MODIFY REFRESH EVERY 1 DAY APPEND"],
@@ -884,6 +908,8 @@ it.effect("a view that refreshes at once needs approval", () =>
       append.replace("VIEW r", "VIEW now").replace(" EMPTY", ""),
       "ALTER TABLE now MODIFY QUERY SELECT id FROM e",
       "DROP VIEW now",
+      "DROP VIEW IF EXISTS r",
+      "DROP VIEW IF EXISTS r",
     ]);
     const reviewed = yield* validateReplay(all);
     expect([...reviewed.refreshing.values()]).toEqual([
@@ -891,7 +917,10 @@ it.effect("a view that refreshes at once needs approval", () =>
       true,
       false,
       false,
+      false,
     ]);
+    // Only the last statement has nothing to drop.
+    expect([...reviewed.absent]).toEqual(["7"]);
     expect(all.map((s) => classify(s, reviewed).approval)).toEqual([
       false,
       false,
@@ -899,6 +928,8 @@ it.effect("a view that refreshes at once needs approval", () =>
       true,
       true,
       true,
+      true,
+      false,
     ]);
   }),
 );
@@ -1499,12 +1530,65 @@ it.effect.each<readonly [string, string]>([
     "COMMENT COLUMN supports one unquoted column without options",
   ],
   [
-    "ALTER TABLE t DROP COLUMN IF EXISTS s",
-    "DROP COLUMN supports one unquoted column without options",
+    "ALTER TABLE t DROP COLUMN IF EXISTS s CASCADE",
+    "DROP COLUMN supports one unquoted column, and only IF EXISTS as an option",
+  ],
+  // Each action of a statement is checked like one of its own.
+  [
+    "ALTER TABLE t ADD COLUMN n UInt8, DELETE WHERE id = 1",
+    "ALTER TABLE DELETE is not supported",
+  ],
+  [
+    "ALTER TABLE t ON CLUSTER c ADD COLUMN n UInt8, DROP COLUMN s",
+    "ON CLUSTER is not supported",
+  ],
+  [
+    "ALTER TABLE db.t ADD COLUMN n UInt8, DROP COLUMN s",
+    "Database qualifiers are not supported on ALTER TABLE",
+  ],
+  [
+    "ALTER TABLE t ADD COLUMN n UInt8, DROP COLUMN s SETTINGS max_threads = 1",
+    "in SETTINGS, not max_threads",
   ],
   [
     "DROP TABLE t SYNC",
-    "DROP TABLE supports one unqualified table without options",
+    "DROP TABLE supports one unqualified table, and only IF EXISTS as an option",
+  ],
+  [
+    "DROP VIEW IF EXISTS db.v",
+    "DROP VIEW supports one unqualified view, and only IF EXISTS as an option",
+  ],
+  [
+    "RENAME TABLE IF EXISTS t TO u",
+    "RENAME TABLE supports one unqualified table without options",
+  ],
+  [
+    "ALTER TABLE t DROP COLUMN s SETTINGS alter_sync = 0",
+    "alter_sync must be 1 or 2",
+  ],
+  [
+    "ALTER TABLE t DROP COLUMN s SETTINGS alter_sync = 2, mutations_sync = '1'",
+    "mutations_sync must be 1 or 2",
+  ],
+  [
+    "ALTER TABLE t DROP COLUMN s SETTINGS alter_sync = 2, max_threads = 1",
+    "ALTER TABLE supports only alter_sync and mutations_sync in SETTINGS, not max_threads",
+  ],
+  [
+    "ALTER TABLE t DROP COLUMN s SETTINGS `max_threads` = 1",
+    "in SETTINGS, not max_threads",
+  ],
+  [
+    "ALTER TABLE v MODIFY QUERY SELECT id FROM t SETTINGS alter_sync = 2",
+    "SETTINGS is only supported on CREATE TABLE and after ALTER TABLE",
+  ],
+  [
+    "DROP TABLE t SETTINGS alter_sync = 2",
+    "SETTINGS is only supported on CREATE TABLE and after ALTER TABLE",
+  ],
+  [
+    "ALTER TABLE t DROP COLUMN s SETTINGS alter_sync = 2 SETTINGS alter_sync = 2",
+    "SETTINGS is only supported on CREATE TABLE and after ALTER TABLE",
   ],
   [
     "CREATE OR REPLACE TABLE t (id UInt32) ENGINE=Memory",
@@ -1562,4 +1646,281 @@ it.live.each([
         expect(error.message).not.toContain("sentinel");
       }
     }),
+);
+
+// Each history ends in the statement to check. "absent" means that it has
+// nothing to drop.
+it.effect.each<readonly [readonly string[], true | "absent" | string]>([
+  [["DROP TABLE IF EXISTS t"], true],
+  [["DROP TABLE IF EXISTS other"], "absent"],
+  [["DROP TABLE t", "DROP TABLE IF EXISTS t"], "absent"],
+  [["RENAME TABLE t TO u", "DROP TABLE IF EXISTS t"], "absent"],
+  [["RENAME TABLE t TO u", "DROP TABLE IF EXISTS u"], true],
+  [["DROP VIEW IF EXISTS v"], "absent"],
+  [["DROP VIEW IF EXISTS t"], "t is a table. Use DROP TABLE."],
+  [["ALTER TABLE t DROP COLUMN IF EXISTS s"], true],
+  [["ALTER TABLE t DROP COLUMN IF EXISTS s;"], true],
+  [["ALTER TABLE t DROP COLUMN IF EXISTS other"], "absent"],
+  // ClickHouse removes nothing here, and says nothing.
+  [["ALTER TABLE t DROP COLUMN IF EXISTS nested"], "Leave out IF EXISTS"],
+  [
+    [
+      "ALTER TABLE t DROP COLUMN nested",
+      "ALTER TABLE t DROP COLUMN IF EXISTS nested",
+    ],
+    "absent",
+  ],
+  // The name of a group is taken, so nothing is added here.
+  [
+    [
+      "ALTER TABLE t ADD COLUMN `n.x` Array(UInt8)",
+      "ALTER TABLE t ADD COLUMN IF NOT EXISTS n UInt8",
+      "ALTER TABLE t DROP COLUMN IF EXISTS n",
+    ],
+    "Leave out IF EXISTS",
+  ],
+  [
+    [
+      "ALTER TABLE t ADD COLUMN `n.x` Array(UInt8)",
+      "ALTER TABLE t ADD COLUMN n UInt8",
+      "ALTER TABLE t DROP COLUMN n",
+    ],
+    "t.n already exists at this point",
+  ],
+  // What uses n.x does not use a separate column n, but can use a field of one.
+  [
+    [
+      "ALTER TABLE t ADD COLUMN n UInt8",
+      "ALTER TABLE t ADD COLUMN `n.x` Array(UInt8)",
+      "ALTER TABLE t ADD COLUMN a UInt8 DEFAULT length(`n.x`)",
+      "ALTER TABLE t DROP COLUMN IF EXISTS n",
+    ],
+    true,
+  ],
+  [
+    [
+      "ALTER TABLE t ADD COLUMN n Tuple(x UInt8)",
+      "ALTER TABLE t ADD COLUMN a UInt8 DEFAULT n.x",
+      "ALTER TABLE t DROP COLUMN IF EXISTS n",
+    ],
+    "is used by the DEFAULT expression of a",
+  ],
+  // A column goes before the fields of a group with its name.
+  [
+    [
+      "ALTER TABLE t ADD COLUMN n UInt8",
+      "ALTER TABLE t ADD COLUMN `n.x` Array(UInt8)",
+      "ALTER TABLE t DROP COLUMN IF EXISTS n",
+    ],
+    true,
+  ],
+  [
+    [
+      "ALTER TABLE t ADD COLUMN n UInt8",
+      "ALTER TABLE t ADD COLUMN `n.x` Array(UInt8)",
+      "ALTER TABLE t DROP COLUMN n",
+      "ALTER TABLE t DROP COLUMN IF EXISTS n",
+    ],
+    "Leave out IF EXISTS",
+  ],
+  [
+    [
+      "ALTER TABLE t ADD COLUMN a UInt8",
+      "ALTER TABLE t ADD COLUMN `n.x` Array(UInt8) DEFAULT [a]",
+      "ALTER TABLE t DROP COLUMN n",
+      "ALTER TABLE t DROP COLUMN IF EXISTS a",
+    ],
+    true,
+  ],
+  [
+    [
+      "ALTER TABLE t ADD COLUMN `n.x` Array(UInt8)",
+      "ALTER TABLE t DROP COLUMN n",
+      "ALTER TABLE t DROP COLUMN IF EXISTS n",
+    ],
+    "absent",
+  ],
+  [
+    [
+      "ALTER TABLE t DROP COLUMN s",
+      "ALTER TABLE t DROP COLUMN IF EXISTS s SETTINGS alter_sync = 2",
+    ],
+    "absent",
+  ],
+  [["ALTER TABLE t DROP COLUMN IF EXISTS id"], "sorting key"],
+  [["ALTER TABLE other DROP COLUMN IF EXISTS s"], "No table other exists"],
+  [
+    [
+      "CREATE MATERIALIZED VIEW v TO d AS SELECT id FROM t",
+      "DROP VIEW IF EXISTS v",
+    ],
+    true,
+  ],
+  [
+    [
+      "CREATE MATERIALIZED VIEW v TO d AS SELECT id FROM t",
+      "DROP TABLE IF EXISTS v",
+    ],
+    "v is a materialized view. Use DROP VIEW.",
+  ],
+  [
+    [
+      "CREATE MATERIALIZED VIEW v TO d AS SELECT id FROM t",
+      "DROP TABLE IF EXISTS d",
+    ],
+    "Dependent materialized view v must be removed",
+  ],
+])("knows whether there is anything to drop in %j", ([changes, expected]) =>
+  Effect.gen(function* () {
+    const checked = Effect.flatMap(
+      steps([
+        table(", s String, nested Nested(a UInt8)"),
+        "CREATE TABLE d (id UInt32) ENGINE=MergeTree ORDER BY id",
+        ...changes,
+      ]),
+      (all) =>
+        Effect.map(validateReplay(all), (reviewed) => ({
+          absent: reviewed.absent.has(all.at(-1)!.path),
+          ...classify(all.at(-1)!, reviewed),
+        })),
+    );
+    if (expected !== true && expected !== "absent")
+      return void expect(String(yield* Effect.flip(checked))).toContain(
+        expected,
+      );
+    const absent = expected === "absent";
+    expect(yield* checked).toMatchObject({
+      absent,
+      approval: !absent,
+      compatibility: absent ? "additive" : "breaking",
+    });
+  }),
+);
+
+// The settings must not become part of the change.
+it.effect.each<string>([
+  "ADD COLUMN x UInt8",
+  "ADD COLUMN x UInt8 DEFAULT 1",
+  "ADD COLUMN x UInt8 DEFAULT `settings`",
+  "ADD COLUMN x UInt8 AFTER s",
+  "ADD COLUMN x UInt8 FIRST",
+  "ADD COLUMN x String SETTINGS (max_compress_block_size = 1)",
+  "ADD INDEX i s TYPE set(0)",
+  "DROP INDEX IF EXISTS i",
+  "DROP COLUMN s",
+  "RENAME COLUMN s TO x",
+  "MODIFY COLUMN n UInt16",
+  "MODIFY COLUMN n UInt8 DEFAULT 2",
+  "MODIFY COLUMN n REMOVE DEFAULT",
+  "MODIFY COLUMN s CODEC(ZSTD)",
+  "MODIFY COLUMN s REMOVE COMMENT",
+  "COMMENT COLUMN s 'x'",
+  "MODIFY COMMENT 'x'",
+  "MODIFY TTL d + INTERVAL 1 DAY",
+  "REMOVE TTL",
+  "MODIFY COLUMN s TTL d + INTERVAL 1 DAY",
+  "MODIFY SETTING merge_with_ttl_timeout = 1",
+  "RESET SETTING merge_with_ttl_timeout",
+])("accepts how long to wait after %s", (action) =>
+  Effect.gen(function* () {
+    const before = table(
+      ", s String COMMENT 'c', n UInt8 DEFAULT 1, d DateTime, `settings` UInt8",
+      "ENGINE=MergeTree ORDER BY id TTL d + INTERVAL 1 YEAR SETTINGS merge_with_ttl_timeout = 2",
+    );
+    const plain = "ALTER TABLE t " + action;
+    for (const tail of [
+      " SETTINGS alter_sync = 2",
+      " settings mutations_sync=1, alter_sync=2;",
+      " SETTINGS `alter_sync` = 1",
+    ]) {
+      const [created, step] = yield* steps([before, plain + tail]);
+      const [, same] = yield* steps([before, plain]);
+      expect({ ...step, sql: "" }).toEqual({ ...same, sql: "" });
+      yield* validateReplay([created!, step!]);
+      yield* validateDeployment([created!, step!]);
+    }
+  }),
+);
+
+// Several actions in one ALTER TABLE.
+const together = (actions: string) =>
+  steps([
+    table(
+      ", a UInt8, b UInt8 DEFAULT 1, s String, d DateTime, INDEX i b TYPE minmax",
+    ),
+    "ALTER TABLE t " + actions,
+  ]);
+it.effect.each<readonly [string, readonly string[], object]>([
+  [
+    "ADD COLUMN x UInt8 DEFAULT 1 COMMENT 'a, DROP COLUMN b', ADD COLUMN y UInt8 DEFAULT x AFTER x",
+    ["addColumn", "addColumn"],
+    { compatibility: "additive", dataImpact: "none", approval: false },
+  ],
+  [
+    "ADD COLUMN x Tuple(a UInt8, b UInt8) /* , */, DROP INDEX i, DROP COLUMN b SETTINGS alter_sync = 2, mutations_sync = 2;",
+    ["addColumn", "dropIndex", "dropColumn"],
+    { compatibility: "breaking", dataImpact: "destructive", approval: true },
+  ],
+  [
+    "comment column s 'x', modify column a codec(ZSTD), modify setting merge_with_ttl_timeout = 1, merge_max_block_size = 2",
+    ["commentColumn", "modifyCodec", "modifySetting"],
+    { compatibility: "behavioral", approval: false },
+  ],
+  [
+    "RENAME COLUMN a TO x, ADD COLUMN y UInt8 DEFAULT x, ADD INDEX j x TYPE minmax",
+    ["renameColumn", "addColumn", "addIndex"],
+    { compatibility: "breaking", dataImpact: "none", approval: false },
+  ],
+  [
+    "MODIFY COLUMN b UInt8 DEFAULT 2, ADD COLUMN x UInt8",
+    ["modifyColumn", "addColumn"],
+    { approval: true },
+  ],
+])("reads every action of %s", ([actions, kinds, expected]) =>
+  Effect.gen(function* () {
+    const all = yield* together(actions);
+    const reviewed = yield* validateReplay(all);
+    yield* validateDeployment(all);
+    const result = classify(all[1]!, reviewed);
+    expect(result).toMatchObject({ kind: "alter", target: "t", ...expected });
+    expect(result.actions!.map((a) => a.kind)).toEqual(kinds);
+  }),
+);
+it.effect.each<readonly [string, string]>([
+  ["ADD COLUMN x UInt8, COMMENT COLUMN x 'x'", "cannot change x twice"],
+  ["RENAME COLUMN a TO x, ADD COLUMN a UInt8", "cannot change a twice"],
+  ["DROP COLUMN a, ADD COLUMN a String", "cannot change a twice"],
+  ["ADD COLUMN `x.a` Array(UInt8), ADD COLUMN `x` UInt8", "change x twice"],
+  ["DROP INDEX i, ADD INDEX i a TYPE minmax", "cannot change INDEX i twice"],
+  ["ADD COLUMN x UInt8, MODIFY TTL d", "A TTL change must be in"],
+  ["MODIFY COLUMN s REMOVE TTL, DROP COLUMN a", "A TTL change must be in"],
+  ["ADD COLUMN x UInt8 TTL d, ADD COLUMN y UInt8", "new column with a TTL"],
+  ["ADD COLUMN x UInt8, MODIFY COLUMN a UInt16", "A type change must be in"],
+  ["MODIFY COLUMN a UInt16, ADD COLUMN x UInt8", "A type change must be in"],
+  ["DROP COLUMN IF EXISTS x, DROP COLUMN a", "no column t.x to drop"],
+  ["ADD COLUMN x UInt8, MODIFY QUERY SELECT 1", "MODIFY QUERY must be in"],
+  ["DROP COLUMN a, DROP COLUMN b", "is used by INDEX i"],
+  ["DROP COLUMN a, DROP COLUMN id", "sorting key"],
+  ["(ADD COLUMN x UInt8), (DROP COLUMN a)", "is not supported"],
+  // A settings change takes the rest of the statement.
+  [
+    "MODIFY SETTING merge_with_ttl_timeout = 1, ADD COLUMN x UInt8",
+    "Syntax error",
+  ],
+])("refuses to combine %s", ([actions, reason]) =>
+  Effect.gen(function* () {
+    const checked = Effect.flatMap(together(actions), validateReplay);
+    expect(String(yield* Effect.flip(checked))).toContain(reason);
+  }),
+);
+it.effect("refuses a combined setting change of a Memory table", () =>
+  Effect.gen(function* () {
+    const all = yield* steps([
+      table("", "ENGINE=Memory"),
+      "ALTER TABLE t ADD COLUMN x UInt8, MODIFY SETTING compress = 1",
+    ]);
+    expect(String(yield* Effect.flip(validateReplay(all)))).toContain(
+      "A setting change of a Memory table must be in",
+    );
+  }),
 );

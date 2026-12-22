@@ -20,7 +20,7 @@ import {
   type Snapshot,
 } from "./schema.ts";
 
-import { classify } from "./model.ts";
+import { classify, singleSteps } from "./model.ts";
 import { validateReplay } from "./validate.ts";
 import {
   changes,
@@ -154,11 +154,16 @@ export const generate = Effect.fn("Schema.generate")(function* (
     );
   if (
     revert &&
-    history.some(
-      (s) =>
-        s.path.startsWith(name + "/") &&
-        (s.kind === "dropTable" || s.kind === "dropColumn"),
-    )
+    (yield* validateReplay(history).pipe(
+      Effect.map(({ absent }) =>
+        singleSteps(history).some(
+          (s) =>
+            s.path.startsWith(name + "/") &&
+            (s.kind === "dropTable" || s.kind === "dropColumn") &&
+            !absent.has(s.path),
+        ),
+      ),
+    ))
   )
     return yield* fault(
       name,

@@ -15,7 +15,7 @@ import {
   InvalidMigration,
   verifiedPlan,
 } from "@clickbox/migrations/changes";
-import { activeTables, classify } from "@clickbox/migrations/model";
+import { classify } from "@clickbox/migrations/model";
 import { validateReplay } from "@clickbox/migrations/validate";
 import { range, Report } from "../packages/cli/src/report.ts";
 import {
@@ -225,10 +225,13 @@ const snapshot = Effect.fn("Preview.snapshot")(
   },
 );
 const managed = (steps) => {
-  const names = activeTables(steps);
+  // In order, because a table can take the name of a dropped view.
+  const names = new Set();
   for (const s of steps) {
-    if (s.kind === "view") names.add(s.target);
-    if (s.kind === "dropView") names.delete(s.target);
+    if (s.kind === "create" || s.kind === "view") names.add(s.target);
+    if (["dropTable", "dropView", "renameTable"].includes(s.kind))
+      names.delete(s.target);
+    if (s.kind === "renameTable") names.add(s.to);
   }
   return names;
 };

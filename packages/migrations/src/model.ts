@@ -23,6 +23,17 @@ export function literal(type: string, tokens: readonly EditorToken[]) {
   return BigInt(value) >= (signed ? -limit : 0n) && BigInt(value) < limit;
 }
 
+// Every action of an ALTER TABLE as a step of its own, with the path of the
+// statement. For following what the steps do, never for running them.
+type Written = MigrationSteps[number];
+export type SingleStep = Exclude<Written, { kind: "alter" }>;
+export const singleSteps = (steps: MigrationSteps): SingleStep[] =>
+  steps.flatMap((step): SingleStep[] => {
+    if (step.kind !== "alter") return [step];
+    const { actions, path, digest } = step;
+    return actions.map((action) => ({ ...action, path, digest }));
+  });
+
 export function activeTables(steps: MigrationSteps) {
   const names = new Set<string>();
   for (const s of steps) {
@@ -351,17 +362,49 @@ export type Reviewed = {
   // Statements on views with REFRESH, and whether the statement also runs the
   // query at once.
   refreshing: ReadonlyMap<string, boolean>;
+  // DROP … IF EXISTS of something that the migrations before it do not have.
+  absent: ReadonlySet<string>;
 };
 
+type Classified = Omit<ReturnType<typeof classifySingle>, "kind"> & {
+  kind: Written["kind"];
+  actions?: ReturnType<typeof classifySingle>[];
+};
+// One statement is approved as a whole, so its strictest action decides.
 export function classify(
-  step: MigrationSteps[number],
-  { rewrites, expiring, refreshing }: Partial<Reviewed> = {},
+  step: Written,
+  reviewed: Partial<Reviewed> = {},
+): Classified {
+  if (step.kind !== "alter") return classifySingle(step, reviewed);
+  const actions = singleSteps([step]).map((s) => classifySingle(s, reviewed));
+  const { kind, target, sql } = step;
+  const strictest = <const T>(order: readonly T[], of: (a: Classified) => T) =>
+    order.find((level) => actions.some((a) => of(a) === level))!;
+  return {
+    kind,
+    target,
+    sql,
+    actions,
+    compatibility: strictest(
+      ["breaking", "behavioral", "additive"],
+      (a) => a.compatibility,
+    ),
+    dataImpact: strictest(
+      ["destructive", "rewrite", "none"],
+      (a) => a.dataImpact,
+    ),
+    approval: actions.some((a) => a.approval),
+  };
+}
+function classifySingle(
+  step: SingleStep,
+  { rewrites, expiring, refreshing, absent }: Partial<Reviewed>,
 ) {
   const rewrite = !!rewrites?.has(step.path);
   const { kind, target, sql } = step;
+  const drops = !absent?.has(step.path);
   const destructive =
-    kind === "dropTable" ||
-    kind === "dropColumn" ||
+    (drops && (kind === "dropTable" || kind === "dropColumn")) ||
     // ClickHouse deletes what has expired as soon as the TTL changes.
     ((kind === "modifyTTL" || kind === "modifyColumnTTL") &&
       expiring?.get(step.path) !== false) ||
@@ -380,7 +423,7 @@ export function classify(
     rewrite ||
     kind === "renameTable" ||
     kind === "renameColumn" ||
-    kind === "dropView";
+    (drops && kind === "dropView");
   return {
     kind,
     target,
@@ -395,7 +438,7 @@ export function classify(
     dataImpact: destructive ? "destructive" : rewrite ? "rewrite" : "none",
     approval:
       destructive ||
-      kind === "dropView" ||
+      (drops && kind === "dropView") ||
       kind === "modifyQuery" ||
       kind === "modifyRefresh" ||
       kind === "renameTable" ||
@@ -409,6 +452,6 @@ export function classify(
 // These change a table or view in place. The attempt records which one, so recovery
 // cannot accept a replacement that only has the same definition.
 export const altersInPlace = (kind: string) =>
-  /^(renameTable|modifyColumn|modifyCodec|commentColumn|modifyComment|modifyQuery|modifyRefresh|(add|drop)Index|(modify|remove)(Column)?TTL|(modify|reset)Setting)$/.test(
+  /^(alter|renameTable|modifyColumn|modifyCodec|commentColumn|modifyComment|modifyQuery|modifyRefresh|(add|drop)Index|(modify|remove)(Column)?TTL|(modify|reset)Setting)$/.test(
     kind,
   );

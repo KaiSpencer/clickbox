@@ -124,6 +124,25 @@ serverTests("Views that append on a schedule", (it) => {
       yield* project.exec(["migrate", "apply", "--confirm", plan.confirmation]);
       yield* project.command("SYSTEM WAIT VIEW v");
       expect(yield* project.rows(stored)).toEqual([{ id: 1, n: 1 }]);
+
+      // The second statement has nothing to drop, and says so.
+      yield* project.addMigration(
+        "remove",
+        "DROP VIEW IF EXISTS v; DROP VIEW IF EXISTS v",
+      );
+      const removal = yield* project.exec(["migrate", "plan"]);
+      expect(
+        removal.statements
+          .slice(-2)
+          .map((s: { warning: string }) => s.warning.split(".")[0]),
+      ).toEqual(["The view stops adding rows to its table", "Nothing to drop"]);
+      yield* project.exec([
+        "migrate",
+        "apply",
+        "--confirm",
+        removal.confirmation,
+      ]);
+      expect((yield* project.exec(["schema", "diff"])).changes).toEqual([]);
     }),
   );
 

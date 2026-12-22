@@ -91,10 +91,10 @@ export const serverException = (error: {
 // or read-only one proves that nothing ran. The error of another replica has the
 // same code but another message, and this one may have changed.
 export const settingRefused = (
-  kind: string,
+  kinds: readonly string[],
   error: Parameters<typeof serverException>[0],
 ) =>
-  kind === "modifySetting" &&
+  kinds.includes("modifySetting") &&
   error.cause instanceof Error &&
   "code" in error.cause &&
   ["115", "472"].includes(String(error.cause.code)) &&
@@ -111,7 +111,7 @@ const absence = Schema.is(
     }),
   ]),
 );
-const granted = Schema.is(
+export const granted = Schema.is(
   Schema.Tuple([Schema.Struct({ result: Schema.Literal(1) })]),
 );
 // Proves that a CREATE which ended in a server exception left nothing behind.

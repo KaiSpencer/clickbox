@@ -5,13 +5,20 @@ import {
   startAttempt,
 } from "./attempt.ts";
 import { gate } from "./backfill.ts";
-import { altersInPlace, classify, type Reviewed } from "./model.ts";
+import {
+  altersInPlace,
+  classify,
+  type Reviewed,
+  type SingleStep,
+  singleSteps,
+} from "./model.ts";
 import { olderServer } from "./older-server.ts";
 import { drift } from "./schema.ts";
 import {
   createdIdentity,
   awaitRewrite,
   preflight,
+  provenAbsent,
   tableIdentity,
   tableUuid,
 } from "./deploy.ts";
@@ -52,6 +59,7 @@ type Live = {
   // Table UUIDs bound into the approval, followed through renames.
   identities: Map<string, string>;
   rewrites: ReadonlySet<string>;
+  absent: ReadonlySet<string>;
 };
 
 const execute = Effect.fn("Migrator.execute")(function* (
@@ -70,6 +78,8 @@ const execute = Effect.fn("Migrator.execute")(function* (
         step.target +
         " was replaced after approval. This statement did not run. Review migrate plan again.",
     });
+  const nothing = live?.absent.has(step.path);
+  if (nothing) yield* provenAbsent(step);
   // Keep the pre-DDL UUID with the durable attempt, even on older journals.
   const identity =
     live && altersInPlace(step.kind)
@@ -97,7 +107,9 @@ const execute = Effect.fn("Migrator.execute")(function* (
   });
   // A durable started event blocks replay after interruption on the server.
   const result = yield* Effect.result(
-    db.command(step.sql, attempt, undefined, step.kind === "modifyColumn"),
+    nothing
+      ? Effect.void
+      : db.command(step.sql, attempt, undefined, step.kind === "modifyColumn"),
   );
   if (result._tag === "Failure") {
     const error = result.failure;
@@ -126,7 +138,10 @@ const execute = Effect.fn("Migrator.execute")(function* (
           "ClickHouse refused DROP TABLE (TABLE_SIZE_EXCEEDS_MAX_DROP_SIZE_LIMIT). Review the size guard and plan again.",
       });
     }
-    const refused = settingRefused(step.kind, error);
+    const refused = settingRefused(
+      singleSteps([step]).map((s) => s.kind),
+      error,
+    );
     if (
       refused ||
       (live &&
@@ -273,6 +288,7 @@ const applyLive = Effect.fn("Migrator.applyLive")(function* (
     track: !!id,
     identities: approved?.identities ?? new Map(),
     rewrites: reviewed.rewrites,
+    absent: reviewed.absent,
   };
   if (token !== confirm)
     return yield* new InvalidMigration({
@@ -331,6 +347,70 @@ const executePending = Effect.fn("Migrator.executePending")(function* (
     concurrency: 1,
   });
 });
+
+function warning({ kind, path }: SingleStep, reviewed: Reviewed) {
+  return reviewed.absent.has(path)
+    ? "Nothing to drop. No earlier migration has this, so Clickbox records the statement without running it."
+    : kind === "dropView" && reviewed.refreshing.has(path)
+      ? "The view stops adding rows to its table. Existing rows remain."
+      : kind === "dropView"
+        ? "Pause ingestion before dropping the view. Inserts before replacement will be missing from the destination."
+        : kind === "renameTable"
+          ? "Existing references to the old name will break."
+          : kind === "dropTable" || kind === "dropColumn"
+            ? "Stored values will be lost."
+            : kind === "modifyColumn"
+              ? reviewed.rewrites.has(path)
+                ? "This change may rewrite stored data."
+                : "Historical rows without stored values can read differently."
+              : [
+                  ...(reviewed.expiring.has(path)
+                    ? [
+                        kind === "modifyTTL"
+                          ? "ClickHouse applies the TTL to stored rows at once and deletes those that have expired."
+                          : kind === "modifySetting"
+                            ? "Changing a setting of a Memory table deletes the rows beyond its limits at once."
+                            : "ClickHouse replaces expired values with the column's default.",
+                      ]
+                    : []),
+                  ...(kind === "removeTTL" || kind === "removeColumnTTL"
+                    ? [
+                        "Nothing expires any more. What has expired stays deleted.",
+                      ]
+                    : []),
+                  ...(kind === "addIndex"
+                    ? [
+                        "The index covers only new and merged rows. Run MATERIALIZE INDEX to index the others.",
+                      ]
+                    : []),
+                  ...(kind === "modifyCodec"
+                    ? ["The codec covers only new and merged rows."]
+                    : []),
+                  ...(reviewed.refreshing.get(path)
+                    ? [
+                        "ClickHouse runs this query as soon as it creates the view, and adds the rows to its table. Write EMPTY before AS to wait for the schedule.",
+                      ]
+                    : []),
+                  ...(kind === "modifyRefresh"
+                    ? [
+                        "The view follows the new schedule from now on. Existing rows remain unchanged.",
+                      ]
+                    : []),
+                  ...(kind === "modifyQuery" && reviewed.refreshing.has(path)
+                    ? [
+                        "The next refresh uses the new query. Existing rows remain unchanged.",
+                      ]
+                    : []),
+                  ...(kind === "modifyQuery" && !reviewed.refreshing.has(path)
+                    ? [
+                        "Only rows inserted later use the new query. Existing results remain unchanged.",
+                      ]
+                    : []),
+                  ...(kind === "dropIndex"
+                    ? ["Queries may be slower without the index."]
+                    : []),
+                ].join(" ") || undefined;
+}
 
 function makeMigrator(lock: Semaphore.Semaphore) {
   const run = <A, E, R>(
@@ -409,71 +489,14 @@ function makeMigrator(lock: Semaphore.Semaphore) {
                 path,
                 kind,
                 warning:
-                  kind === "dropView" && views.refreshing.has(path)
-                    ? "The view stops adding rows to its table. Existing rows remain."
-                    : kind === "dropView"
-                      ? "Pause ingestion before dropping the view. Inserts before replacement will be missing from the destination."
-                      : kind === "renameTable"
-                        ? "Existing references to the old name will break."
-                        : kind === "dropTable" || kind === "dropColumn"
-                          ? "Stored values will be lost."
-                          : kind === "modifyColumn"
-                            ? views.rewrites.has(path)
-                              ? "This change may rewrite stored data."
-                              : "Historical rows without stored values can read differently."
-                            : [
-                                ...(views.expiring.has(path)
-                                  ? [
-                                      kind === "modifyTTL"
-                                        ? "ClickHouse applies the TTL to stored rows at once and deletes those that have expired."
-                                        : kind === "modifySetting"
-                                          ? "Changing a setting of a Memory table deletes the rows beyond its limits at once."
-                                          : "ClickHouse replaces expired values with the column's default.",
-                                    ]
-                                  : []),
-                                ...(kind === "removeTTL" ||
-                                kind === "removeColumnTTL"
-                                  ? [
-                                      "Nothing expires any more. What has expired stays deleted.",
-                                    ]
-                                  : []),
-                                ...(kind === "addIndex"
-                                  ? [
-                                      "The index covers only new and merged rows. Run MATERIALIZE INDEX to index the others.",
-                                    ]
-                                  : []),
-                                ...(kind === "modifyCodec"
-                                  ? [
-                                      "The codec covers only new and merged rows.",
-                                    ]
-                                  : []),
-                                ...(views.refreshing.get(path)
-                                  ? [
-                                      "ClickHouse runs this query as soon as it creates the view, and adds the rows to its table. Write EMPTY before AS to wait for the schedule.",
-                                    ]
-                                  : []),
-                                ...(kind === "modifyRefresh"
-                                  ? [
-                                      "The view follows the new schedule from now on. Existing rows remain unchanged.",
-                                    ]
-                                  : []),
-                                ...(kind === "modifyQuery" &&
-                                views.refreshing.has(path)
-                                  ? [
-                                      "The next refresh uses the new query. Existing rows remain unchanged.",
-                                    ]
-                                  : []),
-                                ...(kind === "modifyQuery" &&
-                                !views.refreshing.has(path)
-                                  ? [
-                                      "Only rows inserted later use the new query. Existing results remain unchanged.",
-                                    ]
-                                  : []),
-                                ...(kind === "dropIndex"
-                                  ? ["Queries may be slower without the index."]
-                                  : []),
-                                ...(older.has(path) ? [older.get(path)!] : []),
-                              ].join(" ") || undefined,
+                  [
+                    ...new Set(
+                      singleSteps([steps[i]!]).map((s) => warning(s, views)),
+                    ),
+                    older.get(path),
+                  ]
+                    .filter(Boolean)
+                    .join(" ") || undefined,
                 target,
                 sql,
                 state:

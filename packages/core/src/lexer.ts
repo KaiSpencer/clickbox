@@ -50,9 +50,103 @@ export function viewTarget(
   return tokens[i]?.text.toUpperCase() === "TO" ? i : -1;
 }
 
+// Where the SETTINGS after an ALTER TABLE start, if it has any. Column settings
+// are in parentheses, and are not these.
+export function waitSettings(
+  tokens: readonly { readonly text: string; readonly word: boolean }[],
+) {
+  const start = tokens.findLastIndex(
+    (t, i) =>
+      t.word &&
+      t.text.toUpperCase() === "SETTINGS" &&
+      tokens[i + 2]?.text === "=",
+  );
+  return tokens[0]?.text.toUpperCase() === "ALTER" && start > 0
+    ? start
+    : undefined;
+}
+// These only say how long ClickHouse waits. With 0 it answers before the change
+// is done, and Clickbox would record it as done.
+function refusedWaitSettings(names: readonly string[]) {
+  for (let i = 0; i < names.length; i += 4) {
+    const [quoted = "", , value = "", next] = names.slice(i, i + 4);
+    const name = quoted.replace(/^([`"])(.*)\1$/, "$2");
+    if (!/^(alter|mutations)_sync$/.test(name))
+      return (
+        "ALTER TABLE supports only alter_sync and mutations_sync in SETTINGS, not " +
+        name
+      );
+    if (!/^[12]$/.test(value) || (next !== undefined && next !== ","))
+      return (
+        name +
+        " must be 1 or 2, so that ClickHouse finishes the change before Clickbox records it"
+      );
+  }
+  return undefined;
+}
+
+// An ALTER TABLE with several actions, each as a statement of its own. A comma
+// starts a new action only before the words of one, because settings and TTLs
+// have commas too. Validation compares the count with the parser's.
+const action =
+  /^(ADD|ALTER|ATTACH|CLEAR|COMMENT|DELETE|DETACH|DROP|FETCH|FORGET|FREEZE|MATERIALIZE|MODIFY|MOVE|REMOVE|RENAME|REPLACE|RESET|UNFREEZE|UPDATE)$/i;
+const alterActions = Effect.fn("SQL.alterActions")(function* (sql: string) {
+  const tokens = yield* editorTokens(sql);
+  const word = (i: number) =>
+    tokens[i]?.word ? tokens[i].text.toUpperCase() : "";
+  const target = tokens[2]?.text ?? "";
+  if (word(0) !== "ALTER" || word(1) !== "TABLE" || word(4) === "QUERY")
+    return undefined;
+  const starts = [3];
+  let depth = 0;
+  for (const [i, { text }] of tokens.entries()) {
+    if (["(", "[", "{"].includes(text)) depth++;
+    if ([")", "]", "}"].includes(text)) depth--;
+    if (!depth && text === "," && action.test(word(i + 1)) && word(i + 2))
+      starts.push(i + 1);
+  }
+  if (starts.length === 1) return undefined;
+  const last = tokens.at(-1)?.text === ";" ? tokens.length - 1 : tokens.length;
+  const end = waitSettings(tokens) ?? last;
+  const bytes = Buffer.from(sql);
+  return {
+    target,
+    settings: bytes
+      .subarray(tokens[end]?.begin ?? bytes.length, tokens[last - 1]!.end)
+      .toString(),
+    actions: starts.map(
+      (start, i) =>
+        "ALTER TABLE " +
+        target +
+        " " +
+        bytes
+          .subarray(
+            tokens[start]!.begin,
+            tokens[(starts[i + 1] ?? end + 1) - 2]!.end,
+          )
+          .toString(),
+    ),
+  };
+});
+
+export const classifyMigration = Effect.fn("SQL.classifyMigration")(function* (
+  sql: string,
+) {
+  const several = yield* alterActions(sql);
+  if (!several) return yield* classifyStatement(sql);
+  const { target, settings } = several;
+  const actions = [];
+  for (const sql of several.actions) {
+    // Each action is checked with the settings, which apply to all of them.
+    const step = yield* classifyStatement(sql + " " + settings);
+    actions.push({ ...step, sql });
+  }
+  return { kind: "alter", target, actions } as const;
+});
+
 // Use ClickHouse's lexer for statement boundaries, including heredocs and
 // nested comments. Preserve the original bytes for checksums and execution.
-export const classifyMigration = Effect.fn("SQL.classifyMigration")(function* (
+const classifyStatement = Effect.fn("SQL.classifyStatement")(function* (
   sql: string,
 ) {
   const tokens = (yield* Effect.tryPromise(() => tokenize(sql))).filter((t) =>
@@ -61,6 +155,27 @@ export const classifyMigration = Effect.fn("SQL.classifyMigration")(function* (
   if (tokens.at(-1)?.type === TokenType.Semicolon) tokens.pop();
   if (tokens.some((t) => isError(t.type) || t.type === TokenType.Semicolon))
     return yield* Effect.fail("Expected one complete SQL statement");
+  // The settings of MODIFY QUERY belong to the query, and those of MODIFY
+  // REFRESH to the schedule.
+  const settings =
+    tokens[3]?.text.toUpperCase() === "MODIFY" &&
+    /^(QUERY|REFRESH)$/i.test(tokens[4]?.text ?? "")
+      ? undefined
+      : waitSettings(
+          tokens.map((t) => ({
+            text: t.text,
+            word: t.type === TokenType.BareWord,
+          })),
+        );
+  if (settings !== undefined) {
+    const refused = refusedWaitSettings(
+      tokens
+        .splice(settings)
+        .slice(1)
+        .map((t) => t.text),
+    );
+    if (refused) return yield* Effect.fail(refused);
+  }
   const words = tokens.map((t) =>
     t.type === TokenType.BareWord ? t.text.toUpperCase() : "",
   );
@@ -96,6 +211,14 @@ export const classifyMigration = Effect.fn("SQL.classifyMigration")(function* (
     );
   // Consume the entire token sequence. Never admit a trailing ALTER clause.
   const validName = (i: number) => /^[a-z_]\w*$/i.test(names[i] ?? "");
+  // DROP TABLE, DROP VIEW and DROP COLUMN take one name, after IF EXISTS or not.
+  const dropped = (i: number) => {
+    const ifExists = words[i] === "IF" && words[i + 1] === "EXISTS";
+    const at = ifExists ? i + 2 : i;
+    return validName(at) && tokens.length === at + 1
+      ? { name: names[at]!, ...(ifExists && { ifExists }) }
+      : undefined;
+  };
   if (
     tokens.length === 5 &&
     words[0] === "RENAME" &&
@@ -105,13 +228,28 @@ export const classifyMigration = Effect.fn("SQL.classifyMigration")(function* (
     validName(4)
   )
     return { kind: "renameTable", target: names[2]!, to: names[4]! } as const;
+  if (words[0] === "DROP" && (words[1] === "TABLE" || words[1] === "VIEW")) {
+    const { name: target, ...options } = dropped(2) ?? {};
+    if (target && words[1] === "TABLE")
+      return { kind: "dropTable", target, ...options } as const;
+    if (target) return { kind: "dropView", target, ...options } as const;
+  }
   if (
-    words[0] === "DROP" &&
+    words[0] === "ALTER" &&
     words[1] === "TABLE" &&
-    validName(2) &&
-    tokens.length === 3
-  )
-    return { kind: "dropTable", target: names[2]! } as const;
+    words[3] === "DROP" &&
+    words[4] === "COLUMN" &&
+    validName(2)
+  ) {
+    const { name: column, ...options } = dropped(5) ?? {};
+    if (column)
+      return {
+        kind: "dropColumn",
+        target: names[2]!,
+        column,
+        ...options,
+      } as const;
+  }
   if (
     words[0] === "ALTER" &&
     words[1] === "TABLE" &&
@@ -195,20 +333,7 @@ export const classifyMigration = Effect.fn("SQL.classifyMigration")(function* (
         column: names[5]!,
         to: names[7]!,
       } as const;
-    if (words[3] === "DROP" && tokens.length === 6)
-      return {
-        kind: "dropColumn",
-        target: names[2]!,
-        column: names[5]!,
-      } as const;
   }
-  if (
-    words[0] === "DROP" &&
-    words[1] === "VIEW" &&
-    validName(2) &&
-    tokens.length === 3
-  )
-    return { kind: "dropView", target: names[2]! } as const;
   if (words[0] === "INSERT" && words[1] === "INTO")
     return {
       kind: "insert",
@@ -270,7 +395,7 @@ function refusedSettings(words: readonly string[], names: readonly string[]) {
     )
   )
     return "Quote names spelled SETTINGS with backticks";
-  return "SETTINGS is only supported on CREATE TABLE";
+  return "SETTINGS is only supported on CREATE TABLE and after ALTER TABLE";
 }
 
 const alterObjects = new Set([
@@ -313,16 +438,24 @@ function refusedStatement(words: readonly string[], names: readonly string[]) {
     const [action = "", target = ""] = words.slice(3);
     if (target === "COLUMN" && action === "MODIFY")
       return "MODIFY COLUMN supports one plain type with an optional literal DEFAULT, or a CODEC, COMMENT or TTL without the type";
-    if (target === "COLUMN" && /^(COMMENT|DROP|RENAME)$/.test(action))
+    if (target === "COLUMN" && action === "DROP")
+      return "DROP COLUMN supports one unquoted column, and only IF EXISTS as an option";
+    if (target === "COLUMN" && /^(COMMENT|RENAME)$/.test(action))
       return action + " COLUMN supports one unquoted column without options";
     return refuse(
       "ALTER TABLE " + action + (alterObjects.has(target) ? " " + target : ""),
     );
   }
-  if ((verb === "DROP" || verb === "RENAME") && object === "TABLE")
-    return verb + " TABLE supports one unqualified table without options";
-  if (verb === "DROP" && object === "VIEW")
-    return "DROP VIEW supports one unqualified view without options";
+  if (verb === "RENAME" && object === "TABLE")
+    return "RENAME TABLE supports one unqualified table without options";
+  if (verb === "DROP" && (object === "TABLE" || object === "VIEW"))
+    return (
+      "DROP " +
+      object +
+      " supports one unqualified " +
+      object.toLowerCase() +
+      ", and only IF EXISTS as an option"
+    );
   return refuse((verb + " " + object).trim());
 }
 

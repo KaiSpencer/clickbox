@@ -3,7 +3,13 @@ import * as Schema from "effect/Schema";
 import type { DatabaseShape } from "@clickbox/core";
 import { parseSql } from "@clickbox/core/parser";
 import { fault } from "./changes.ts";
-import { alteredSettings, names, storedColumns } from "./facts.ts";
+import { singleSteps } from "./model.ts";
+import {
+  alteredSettings,
+  declaredColumns,
+  names,
+  storedColumns,
+} from "./facts.ts";
 import { portable } from "./portable.ts";
 import {
   keepSettings,
@@ -89,7 +95,7 @@ export const readSchema = Effect.fn("Schema.read")(function* (
 // statements out, so that they do not describe the table.
 export function effective(steps: MigrationSteps) {
   const existing = new Set<string>();
-  return steps.filter((step) => {
+  return singleSteps(steps).filter((step) => {
     if (step.kind === "create") {
       if (existing.has(step.target)) return false;
       existing.add(step.target);
@@ -160,16 +166,21 @@ const addsNothing = Effect.fn("Schema.addsNothing")(function* (
     tables.delete(step.target);
     tables.set(step.to, table);
   }
-  if (step.kind === "dropColumn")
+  // An exact name goes first. Otherwise this drops the fields of a Nested column.
+  if (step.kind === "dropColumn" && !table?.delete(step.column))
     for (const name of table ?? [])
       if (names(name, step.column)) table?.delete(name);
   if (step.kind === "renameColumn" && table?.delete(step.column))
     table.add(step.to);
   if (step.kind !== "create" && step.kind !== "addColumn") return false;
-  const declared = storedColumns(yield* parseSql(step.sql));
+  const ast = yield* parseSql(step.sql);
+  const declared = storedColumns(ast);
   if (step.kind === "create") tables.set(step.target, new Set(declared));
   else {
-    if (declared.every((name) => table?.has(name))) return true;
+    // The name is also taken if a field of a Nested column starts with it.
+    const taken = (column: string) =>
+      [...(table ?? [])].some((name) => names(name, column));
+    if (declaredColumns(ast).every(taken)) return true;
     for (const name of declared) table?.add(name);
   }
   return false;
@@ -181,7 +192,7 @@ const declaredVersions = Effect.fn("Schema.declaredVersions")(function* (
   const names = new Set<string>();
   const columns = new Map<string, Set<string>>();
   // Parsing every statement is only worth it if one can be skipped.
-  const conditional = steps.some(
+  const conditional = singleSteps(steps).some(
     (s) => s.kind === "addColumn" && /\bEXISTS\b/i.test(s.sql),
   );
   for (const step of effective(steps)) {

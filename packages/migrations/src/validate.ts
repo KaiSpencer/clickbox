@@ -1,4 +1,4 @@
-import type { EditorToken } from "@clickbox/core/lexer";
+import { waitSettings, type EditorToken } from "@clickbox/core/lexer";
 import { parseSql, SqlSyntaxError } from "@clickbox/core/parser";
 import * as Effect from "effect/Effect";
 import { definedViews } from "./definition.ts";
@@ -10,6 +10,8 @@ import {
   defaultExpressions,
   describe,
   editorTokens,
+  type SingleStep,
+  singleSteps,
   integer,
   literal,
   widening,
@@ -17,6 +19,7 @@ import {
 import { defaultMisfit, readLiteral } from "./literals.ts";
 import {
   columnsIn,
+  declaredColumns,
   breaksView,
   renameBreaksView,
   startsWriting,
@@ -88,6 +91,11 @@ const tableShape = Schema.is(
 
 const migration = (path: string) => path.split("/")[0]!;
 
+const actionList = Schema.is(
+  Schema.Struct({
+    command_list: Schema.Struct({ children: Schema.Array(Schema.Unknown) }),
+  }),
+);
 const alterIndex = Schema.is(
   Schema.Struct({
     type: Schema.Literal("AlterQuery"),
@@ -373,7 +381,9 @@ function addedColumn(
   command: { if_not_exists: boolean; first?: boolean; column?: unknown },
 ) {
   const start = command.if_not_exists ? 8 : 5;
-  let end = tokens.length - (tokens.at(-1)?.text === ";" ? 1 : 0);
+  let end =
+    waitSettings(tokens) ??
+    tokens.length - (tokens.at(-1)?.text === ";" ? 1 : 0);
   if (command.first) end--;
   if (command.column) {
     // Step back over AFTER and a name, which can be dotted.
@@ -383,17 +393,90 @@ function addedColumn(
   const mark = (text: string) => ({ ...tokens[0]!, text, word: false });
   return [mark("("), ...tokens.slice(start, end), mark(")")];
 }
+// What a name stands for in ADD COLUMN and DROP COLUMN: the column of that name,
+// or else every field of a Nested column, stored as columns such as n.x.
+function namedColumns(
+  columns: ReadonlyMap<string, ColumnState>,
+  column: string,
+) {
+  const exact = columns.get(column);
+  if (exact && exact.type !== "Nested") return { group: false, all: [column] };
+  return {
+    group: true,
+    all: [...columns.keys()].filter((name) => names(name, column)),
+  };
+}
+// What an action of an ALTER TABLE changes, by name.
+const changedNames = Effect.fn("Migration.changedNames")(function* (
+  step: SingleStep,
+) {
+  const ast = yield* parseSql(step.sql);
+  if (alterIndex(ast)) {
+    const [command] = ast.command_list.children;
+    return [
+      "INDEX " +
+        (command.command_type === "ADD_INDEX"
+          ? command.index_decl.name
+          : command.index.name),
+    ];
+  }
+  if (step.kind === "addColumn") return declaredColumns(ast);
+  return [
+    ...("column" in step && step.column ? [step.column] : []),
+    ...(step.kind === "renameColumn" ? [step.to] : []),
+  ];
+});
+// ClickHouse checks every action before it changes the table, so a statement
+// with several is applied as a whole. Refuse what can still end halfway, and
+// what depends on the order of the actions.
+const refusedTogether = Effect.fn("Migration.refusedTogether")(function* (
+  step: Extract<MigrationSteps[number], { kind: "alter" }>,
+) {
+  const parsed = yield* parseSql(step.sql);
+  if (
+    !actionList(parsed) ||
+    parsed.command_list.children.length !== step.actions.length
+  )
+    return "Cannot tell the actions of this ALTER TABLE apart. Write one action in each statement.";
+  const seen: string[] = [];
+  for (const action of singleSteps([step])) {
+    if (action.kind.endsWith("TTL"))
+      return "A TTL change must be in a statement of its own.";
+    if (action.kind === "modifyQuery" || action.kind === "modifyRefresh")
+      return (
+        (action.kind === "modifyQuery" ? "MODIFY QUERY" : "MODIFY REFRESH") +
+        " must be in a statement of its own."
+      );
+    for (const name of yield* changedNames(action)) {
+      if (seen.some((other) => names(other, name) || names(name, other)))
+        return (
+          "One ALTER TABLE cannot change " +
+          name +
+          " twice. Write these actions in separate statements."
+        );
+      seen.push(name);
+    }
+  }
+  return undefined;
+});
 const validate = Effect.fn("Migration.validate")(function* (
-  steps: MigrationSteps,
+  written: MigrationSteps,
   mode: "local" | "live",
 ) {
+  const steps = singleSteps(written);
+  const together = new Map(
+    written.flatMap((s) => (s.kind === "alter" ? [[s.path, s] as const] : [])),
+  );
+  let checked: string | undefined;
   const rewrites = new Set<string>();
   const expiring = new Map<string, boolean>();
   const refreshing = new Map<string, boolean>();
+  const absent = new Set<string>();
   const views: ValidatedViews = Object.assign(new Map<string, ViewEdges>(), {
     rewrites,
     expiring,
     refreshing,
+    absent,
   });
   // The active views with REFRESH, and the views that each one waits for.
   const schedules = new Map<
@@ -427,18 +510,29 @@ const validate = Effect.fn("Migration.validate")(function* (
       ? "Unsupported embedded replay. "
       : "Unsupported deployment SQL. ";
   const defined = yield* definedViews(steps);
-  for (const [i, written] of steps.entries()) {
+  for (const [i, original] of steps.entries()) {
     // These give a view that exists another definition.
     const step = defined[i]!;
     const alters =
-      written.kind === "modifyQuery" || written.kind === "modifyRefresh";
+      original.kind === "modifyQuery" || original.kind === "modifyRefresh";
     if (!localName(step.target))
       return yield* new InvalidMigration({
         path: step.path,
         reason: "Expected a local table name",
       });
     let external: string | undefined;
+    const whole = together.get(step.path);
+    const separate = (what: string) =>
+      what + " must be in a statement of its own.";
     const verdict = yield* Effect.gen(function* () {
+      if (whole && checked !== step.path) {
+        checked = step.path;
+        const refused = yield* refusedTogether(whole);
+        if (refused) return refused;
+        // What may be combined depends on the table.
+        if (!tables.has(step.target))
+          return "No table " + step.target + " exists at this point.";
+      }
       if (step.kind === "insert")
         return (
           step.literalSeed ||
@@ -446,7 +540,7 @@ const validate = Effect.fn("Migration.validate")(function* (
         );
       if (alters) {
         // This also finds a syntax error at its place in the file.
-        const refused = refusedAlter(yield* parseSql(written.sql));
+        const refused = refusedAlter(yield* parseSql(original.sql));
         if (refused) return refused;
       }
       if (step.kind === "modifyQuery")
@@ -457,10 +551,48 @@ const validate = Effect.fn("Migration.validate")(function* (
       external = outside(ast);
       const table = tables.get(step.target);
       if (step.kind === "dropView") {
-        activeViews.delete(step.target);
+        if (step.ifExists && tables.has(step.target))
+          return step.target + " is a table. Use DROP TABLE.";
+        if (!activeViews.delete(step.target) && step.ifExists) {
+          absent.add(step.path);
+          return true;
+        }
         if (schedules.delete(step.target)) refreshing.set(step.path, false);
         removed.set(step.target, step.path);
         return true;
+      }
+      // ClickHouse would drop the view.
+      if (step.kind === "dropTable" && activeViews.has(step.target))
+        return step.target + " is a materialized view. Use DROP VIEW.";
+      if (step.kind === "dropTable" && step.ifExists && !table) {
+        absent.add(step.path);
+        return true;
+      }
+      if (step.kind === "dropColumn" && step.ifExists) {
+        if (!table) return "No table " + step.target + " exists at this point.";
+        const { group, all } = namedColumns(table.columns, step.column);
+        if (!all.length) {
+          // The rest of the statement has to run, and this part must not.
+          if (whole)
+            return (
+              "There is no column " +
+              step.target +
+              "." +
+              step.column +
+              " to drop. " +
+              separate("DROP COLUMN IF EXISTS of a missing column")
+            );
+          absent.add(step.path);
+          return true;
+        }
+        if (group)
+          return (
+            "ClickHouse ignores DROP COLUMN IF EXISTS for a Nested column, such as " +
+            step.target +
+            "." +
+            step.column +
+            ". Leave out IF EXISTS."
+          );
       }
       if (step.kind === "create") {
         const refused = refusedTable(ast);
@@ -497,7 +629,7 @@ const validate = Effect.fn("Migration.validate")(function* (
         );
         if (typeof types === "string") return types;
         for (const name of types.keys())
-          if (table?.columns.has(name))
+          if (table && namedColumns(table.columns, name).all.length)
             return (
               command.if_not_exists ||
               "Column " +
@@ -515,6 +647,8 @@ const validate = Effect.fn("Migration.validate")(function* (
             )
               return yield* dependentView(step.path, name);
         for (const [name, type] of types) table?.columns.set(name, type);
+        if (whole && command.col_decl.ttl)
+          return separate("A new column with a TTL");
         // A TTL deletes values that are older than it allows.
         if (command.col_decl.ttl)
           expiring.set(step.path, table?.created !== migration(step.path));
@@ -604,6 +738,8 @@ const validate = Effect.fn("Migration.validate")(function* (
         if (!table) return "No table " + step.target + " exists at this point.";
         if (step.kind === "resetSetting" && table.engine === "Memory")
           return "ClickHouse cannot reset the settings of a Memory table. Set each one to its default instead.";
+        if (whole && table.engine === "Memory")
+          return separate("A setting change of a Memory table");
         // Changing any setting of a Memory table applies its limits again, and
         // deletes the rows beyond them.
         if (table.engine === "Memory")
@@ -656,7 +792,13 @@ const validate = Effect.fn("Migration.validate")(function* (
           return true;
         }
         const column = step.target + "." + step.column;
-        if ([...(table?.keys ?? [])].some((key) => names(key, step.column)))
+        // With a column n, another column can be called n.x and is not part of it.
+        const alone =
+          !!table && !namedColumns(table.columns, step.column).group;
+        const includes = (name: string) =>
+          names(name, step.column) &&
+          (name === step.column || !alone || !table.columns.has(name));
+        if ([...(table?.keys ?? [])].some(includes))
           return (
             "Column " +
             column +
@@ -675,7 +817,7 @@ const validate = Effect.fn("Migration.validate")(function* (
               (widens && !use.plain) ||
               (step.kind === "renameColumn" && use.projection)) &&
             ((step.kind === "renameColumn" && use.star) ||
-              [...use.columns].some((c) => names(c, step.column))),
+              [...use.columns].some(includes)),
         );
         if (used)
           return (
@@ -721,7 +863,9 @@ const validate = Effect.fn("Migration.validate")(function* (
             return true;
           }
           const tokens = yield* editorTokens(step.sql);
-          const valueTokens = tokens.slice(8).filter((t) => t.text !== ";");
+          const valueTokens = tokens
+            .slice(8, waitSettings(tokens))
+            .filter((t) => t.text !== ";");
           let value = previous.value;
           if (tokens[7]?.text.toUpperCase() === "DEFAULT") {
             if (!literal(step.dataType, valueTokens))
@@ -751,6 +895,7 @@ const validate = Effect.fn("Migration.validate")(function* (
               return "Widening a column needs a MergeTree table.";
             if (value !== previous.value)
               return "Change the type and the DEFAULT in separate statements.";
+            if (whole) return separate("A type change");
             rewrites.add(step.path);
           }
           table.columns.set(step.column, {
@@ -769,9 +914,14 @@ const validate = Effect.fn("Migration.validate")(function* (
             ...(owner && { owner: renamed(owner) }),
             columns: new Set([...use.columns].map(renamed)),
           }));
-        } else
-          table.uses = table.uses.filter((use) => use.owner !== step.column);
-        table.columns.delete(step.column);
+          table.columns.delete(column);
+          return true;
+        }
+        const gone = new Set(namedColumns(table.columns, step.column).all);
+        table.uses = table.uses.filter(
+          ({ owner }) => owner === undefined || !gone.has(owner),
+        );
+        for (const name of gone) table.columns.delete(name);
         return true;
       }
       const refused = refusedView(ast);
@@ -883,7 +1033,7 @@ const validate = Effect.fn("Migration.validate")(function* (
         error instanceof SqlSyntaxError
           ? new InvalidMigration({
               path: step.path,
-              reason: syntaxError(written.sql, error, prefix),
+              reason: syntaxError((whole ?? original).sql, error, prefix),
             })
           : error,
       ),
