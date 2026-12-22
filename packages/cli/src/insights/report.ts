@@ -111,6 +111,8 @@ function change(by: Order, now: Previous, before: Previous) {
  */
 function newVersion(
   versions: Usage[],
+  /** All versions that can belong to one of the same files. */
+  related: Usage[],
   { server, compared }: Log,
   seconds: number,
   past: History | undefined,
@@ -136,11 +138,13 @@ function newVersion(
       // A version that ran all along shows up soon after the log starts.
       if (u.first < start || u.first - readFrom < seconds / 10) return false;
       const own = introduced(u);
-      const earlier = versions.filter((other) => other.first < u.first);
+      const isEarlier = (other: Usage) => other.first < u.first;
       return (
         own !== undefined &&
-        earlier.length > 0 &&
-        earlier.every((other) => (introduced(other) ?? Infinity) < own)
+        versions.some(isEarlier) &&
+        related
+          .filter(isEarlier)
+          .every((other) => (introduced(other) ?? Infinity) < own)
       );
     })
     .sort((a, b) => b.first - a.first)[0];
@@ -184,12 +188,22 @@ export function summarize(
     if (group) group.versions.push(u);
     else groups.set(key, { files: names, versions: [u] });
   }
+  const byFile = new Map<string, Usage[]>();
+  for (const group of groups.values())
+    for (const name of group.files)
+      byFile.set(name, [...(byFile.get(name) ?? []), ...group.versions]);
   const existing = new Set([...files.values()].flat());
   const all = [...groups.values()]
     .map(({ files: names, versions }): Query => {
       const total = add(versions);
       const previous = addPrevious(versions.map((u) => u.previous));
-      const since = newVersion(versions, log, seconds, past);
+      const since = newVersion(
+        versions,
+        names.flatMap((name) => byFile.get(name)!),
+        log,
+        seconds,
+        past,
+      );
       return {
         files: names,
         deleted: names.filter((name) => !existing.has(name)),

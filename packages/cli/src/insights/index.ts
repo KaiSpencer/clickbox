@@ -95,6 +95,7 @@ const run = Effect.fn("Insights.run")(function* (args: string[]) {
           ignores(target, benchmarks),
         )
       : undefined;
+  // A name that exists means that file, not one that had the name before.
   if (file !== undefined && !current.has(file)) {
     const names = past?.names.get(file);
     if (!names)

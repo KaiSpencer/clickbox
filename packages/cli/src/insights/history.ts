@@ -273,7 +273,7 @@ export function history(
   exists: (path: string) => boolean,
   ignored: (file: string) => boolean,
 ): History {
-  const versions = new Map<string, Version>();
+  const found = new Map<string, { files: Set<string>; introduced: number }>();
   const names = new Map<string, Set<string>>();
   const missing: string[] = [];
   const deadline = performance.now() + limit;
@@ -321,28 +321,35 @@ export function history(
     const { hashes, late } = wanted.length
       ? readBlobs(root, deadline, wanted)
       : { hashes: new Map<string, string>(), late: false };
-    if (elsewhere.late || unnamed || late)
-      missing.push("reading all of the Git history takes too long");
-    else if (hashes.size < wanted.length)
-      missing.push("this clone does not have the text of every version");
+    let unread = false;
     for (const [i, { blob, from, path, files }] of changes.entries()) {
+      if (performance.now() > deadline) {
+        unread = true;
+        break;
+      }
       const order = changes.length - i;
       const hash = hashes.get(blob);
-      const version = hash === undefined ? undefined : versions.get(hash);
+      const version = hash === undefined ? undefined : found.get(hash);
       for (const name of files) {
         for (const old of [from, path])
           if (old !== undefined)
             names.set(old, (names.get(old) ?? new Set()).add(name));
-        if (version && !version.files.includes(name)) version.files.push(name);
+        version?.files.add(name);
       }
       if (version) version.introduced = Math.min(version.introduced, order);
       else if (hash !== undefined)
-        versions.set(hash, { files: [...files], introduced: order });
+        found.set(hash, { files: new Set(files), introduced: order });
     }
+    if (elsewhere.late || unnamed || late || unread)
+      missing.push("reading all of the Git history takes too long");
+    else if (hashes.size < wanted.length)
+      missing.push("this clone does not have the text of every version");
   } catch {
     missing.push("the Git history could not be read");
   }
-  for (const version of versions.values()) version.files.sort();
+  const versions = new Map<string, Version>();
+  for (const [hash, { files, introduced }] of found)
+    versions.set(hash, { files: [...files].sort(), introduced });
   return {
     versions,
     names,

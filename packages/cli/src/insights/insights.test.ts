@@ -422,6 +422,26 @@ test("calls a version new only when the log and Git show it", () => {
       usage("older", { first: now - 2 * day }),
     ]),
   ).toBe(new Date((now - 5 * day) * 1000).toISOString());
+  // The newer version that ran before it can also be another file's.
+  const shared: History = {
+    ...past,
+    versions: new Map([
+      ...past.versions,
+      ["a", { files: ["a.sql", "b.sql"], introduced: 1002 }],
+    ]),
+  };
+  expect(
+    summarize(
+      log([
+        usage("older", { first: now - 12 * day }),
+        usage("a", { first: now - 6 * day }),
+        usage("old", { first: now - 2 * day }),
+      ]),
+      files,
+      options,
+      shared,
+    ).queries.map((q) => q.newVersionSince),
+  ).toEqual([null, null]);
   // The log starts later than this period, so it may have run before.
   expect(since(fresh, { logStart: now - 6 * day })).toBeNull();
   // Earlier runs can be missing from what was read.

@@ -367,3 +367,12 @@ test("stops after ten seconds in total and keeps what it found", () => {
     clock.mockRestore();
   }
 });
+
+test("names many files with the same text", () => {
+  const { dir, write, commit } = repository();
+  for (let i = 0; i < 2000; i++) write(`queries/${i}.sql`, sql("same"));
+  commit();
+  const { versions, missing } = read(dir);
+  expect(missing).toBeUndefined();
+  expect(versions.get(sourceHash(sql("same")))?.files).toHaveLength(2000);
+});
