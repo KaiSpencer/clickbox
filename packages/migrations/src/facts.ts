@@ -464,11 +464,17 @@ export function setOperations(
     const own = (Array.isArray(modes) ? modes : [])
       .map((mode) => text(mode).split("_")[0]!)
       .filter((mode) => mode !== "UNION");
-    const branches =
+    const [first, ...rest] =
       current.type === "Subquery"
         ? children(current)
         : children(current.list_of_selects);
-    return [...own, ...branches.flatMap((b) => setOperations(b, scope))];
+    // The first query's WITH also applies to the queries after it.
+    const shared = first ? within(first, scope) : scope;
+    return [
+      ...own,
+      ...setOperations(first, scope),
+      ...rest.flatMap((branch) => setOperations(branch, shared)),
+    ];
   }
   if (current.type !== "SelectQuery") return [];
   const inner = within(current, scope);

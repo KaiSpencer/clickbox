@@ -330,6 +330,10 @@ it.effect.each<readonly [string, string]>([
         "EXCEPT",
         "SELECT x FROM (SELECT x FROM s UNION ALL SELECT x FROM (SELECT x FROM s EXCEPT SELECT x FROM r))",
       ],
+      [
+        "EXCEPT",
+        "SELECT x FROM (WITH a AS (SELECT x FROM s EXCEPT SELECT x FROM r) SELECT x FROM s UNION ALL SELECT x FROM a)",
+      ],
     ] as const
   ).map(
     ([operation, query]) =>
