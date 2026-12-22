@@ -362,6 +362,7 @@ export function viewClauses(ast: unknown, local: (name: string) => boolean) {
         found.add(syntaxNames[type] ?? "syntax " + type, name);
       return;
     }
+    if (current.recursive_with) found.add("WITH RECURSIVE");
     for (const child of Object.values(value)) walk(child);
   };
   walk(ast);

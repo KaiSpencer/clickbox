@@ -77,6 +77,12 @@ it.effect.each([
     ["e"],
     "e",
   ],
+  [
+    "a WITH that only claims to be recursive",
+    "WITH RECURSIVE u AS (SELECT id FROM u) SELECT e.id FROM e JOIN u ON u.id = e.id",
+    ["e", "u"],
+    "e",
+  ],
 ] as const)("finds every table read by %s", ([, sql, tables, source]) =>
   Effect.gen(function* () {
     const query = yield* select(sql);

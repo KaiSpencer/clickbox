@@ -148,6 +148,42 @@ it.effect.each([
     true,
   ],
   [
+    "parentheses around a TTL condition",
+    table(" TTL d + toIntervalDay(1) WHERE (id = 0)"),
+    table(" TTL d + toIntervalDay(1) WHERE id = 0"),
+    true,
+  ],
+  [
+    "parentheses in a projection",
+    table("", "`id` UInt32, PROJECTION p (SELECT (id) ORDER BY id)"),
+    table("", "`id` UInt32, PROJECTION p (SELECT id ORDER BY id)"),
+    true,
+  ],
+  [
+    "parentheses around one operand",
+    table("", "`d` DateTime DEFAULT (now()) + toIntervalDay(-(1))"),
+    table("", "`d` DateTime DEFAULT now() + toIntervalDay(-1)"),
+    true,
+  ],
+  [
+    "parentheses beside a large number",
+    table("", "`n` UInt64 DEFAULT (18446744073709551615)"),
+    table("", "`n` UInt64 DEFAULT 18446744073709551614"),
+    false,
+  ],
+  [
+    "parentheses and an aggregate state version",
+    table("", state("1, uniq, UInt64") + ", `n` UInt8 DEFAULT (1)"),
+    table("", state("uniq, UInt64") + ", `n` UInt8 DEFAULT 1"),
+    true,
+  ],
+  [
+    "tuples that are nested in another way",
+    table("", "`a` String DEFAULT toString(((1, 2), 3))"),
+    table("", "`a` String DEFAULT toString((1, (2, 3)))"),
+    false,
+  ],
+  [
     "parentheses that group inside an array",
     table("", "`a` Array(UInt8) DEFAULT [(1 + 1) * 2]"),
     table("", "`a` Array(UInt8) DEFAULT [1 + 1 * 2]"),

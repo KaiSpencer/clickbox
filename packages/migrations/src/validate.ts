@@ -14,6 +14,7 @@ import {
 import { defaultMisfit, readLiteral } from "./literals.ts";
 import {
   breaksView,
+  renameBreaksView,
   columnUses,
   keyColumns,
   names,
@@ -378,7 +379,11 @@ const validate = Effect.fn("Migration.validate")(function* (
       }
       if (step.kind !== "view") {
         for (const [name, v] of activeViews)
-          if (breaksView(v, step.target, step.column))
+          if (
+            breaksView(v, step.target, step.column) ||
+            (step.kind === "renameColumn" &&
+              renameBreaksView(v, step.target, step.to))
+          )
             return yield* dependentView(step.path, name);
         if (step.kind === "dropTable" || step.kind === "renameTable") {
           if (!table)
@@ -517,8 +522,8 @@ const validate = Effect.fn("Migration.validate")(function* (
       for (const known of [activeViews, tables])
         if (known.has(step.target))
           return step.target + " already exists at this point.";
-      const nested = [...reads.tables, destination].find((t) =>
-        activeViews.has(t),
+      const nested = [...reads.tables, ...reads.members, destination].find(
+        (t) => activeViews.has(t),
       );
       if (nested)
         return "Name a table instead of the materialized view " + nested + ".";
@@ -564,8 +569,8 @@ const validate = Effect.fn("Migration.validate")(function* (
           prefix +
           (allowed ||
             (mode === "local"
-              ? "Use a simple local table, supported column DDL, single-source view or literal INSERT VALUES."
-              : "Use a local Memory or MergeTree table, supported column DDL, single-source materialized view with TO, or literal INSERT VALUES.")),
+              ? "Use a simple local table, supported column DDL, incremental materialized view or literal INSERT VALUES."
+              : "Use a local Memory or MergeTree table, supported column DDL, incremental materialized view with TO, or literal INSERT VALUES.")),
       });
   }
   return views;

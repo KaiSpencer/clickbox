@@ -47,14 +47,14 @@ The query of a materialized view can use expressions, aggregate and window funct
 Clickbox refuses:
 
 - `REFRESH`, `POPULATE`, and views without a `TO` table
-- `UNION` as the outermost query, and `SETTINGS` or `COLUMNS(…)` anywhere in the query
+- `UNION` as the outermost query, and `WITH RECURSIVE`, `SETTINGS` or `COLUMNS(…)` anywhere in the query
 - table functions, and the functions that a table definition may not use
 - database qualifiers: name tables in the target database without one
 - a view that reads from another materialized view, or writes into one: name the table that view writes into
 
 `IF NOT EXISTS` is accepted on tables and views. ClickHouse would keep an existing view with a different query, so Clickbox refuses the statement if your migrations already created that name, or if an unmanaged object on the server has it.
 
-Clickbox follows every table and column that the query uses, through joins, subqueries and `WITH`. ClickHouse lets you rename a column that a view reads, and then refuses every insert into the source table. It also lets you drop a joined table or the `TO` table. Clickbox refuses these changes offline and names the view.
+Clickbox follows every table and column that the query uses, through joins, subqueries and `WITH`. ClickHouse lets you rename a column that a view reads, and then refuses every insert into the source table. It also lets you drop a joined table or the `TO` table. A renamed column can also take a name that the query already uses for a column of another table. Clickbox refuses these changes offline and names the view.
 
 ### Older servers
 

@@ -452,6 +452,16 @@ it.effect.each<readonly [string, string, string | undefined]>([
     undefined,
   ],
   ["a new unrelated column", "ALTER TABLE e ADD COLUMN note String", undefined],
+  [
+    "a rename to a name the query already uses",
+    "ALTER TABLE e RENAME COLUMN extra TO s",
+    blocked,
+  ],
+  [
+    "a rename to an unused name",
+    "ALTER TABLE e RENAME COLUMN extra TO note",
+    undefined,
+  ],
 ])("a view with WITH, JOIN and IN guards %s", ([, change, reason]) =>
   Effect.gen(function* () {
     const input = yield* steps([...sources, joined, change]);
@@ -466,6 +476,19 @@ it.effect.each<readonly [string, string, string | undefined]>([
   }),
 );
 
+it.effect("a rename cannot take over a column of a joined table", () =>
+  Effect.gen(function* () {
+    const input = yield* steps([
+      ...sources,
+      to("SELECT e.id AS id, w AS total FROM e LEFT JOIN u ON e.id = u.id"),
+      "ALTER TABLE e RENAME COLUMN extra TO w",
+    ]);
+    expect(String(yield* Effect.flip(validateReplay(input)))).toContain(
+      blocked,
+    );
+  }),
+);
+
 it.effect.each<readonly [string, string, string]>([
   [
     to("SELECT id, w AS total FROM u"),
@@ -476,6 +499,16 @@ it.effect.each<readonly [string, string, string]>([
     to("SELECT id, w AS total FROM u"),
     "CREATE MATERIALIZED VIEW x TO d AS SELECT id, total FROM v",
     "Name a table instead of the materialized view v.",
+  ],
+  [
+    to("SELECT id, w AS total FROM u"),
+    "CREATE MATERIALIZED VIEW x TO d AS SELECT id, v AS total FROM e WHERE id IN v",
+    "Name a table instead of the materialized view v.",
+  ],
+  [
+    to("SELECT id, w AS total FROM u"),
+    "CREATE MATERIALIZED VIEW x TO d AS WITH RECURSIVE u AS (SELECT id FROM u) SELECT id FROM u",
+    "Not supported: WITH RECURSIVE.",
   ],
 ])("refuses an ambiguous view after %s", ([first, second, reason]) =>
   Effect.gen(function* () {

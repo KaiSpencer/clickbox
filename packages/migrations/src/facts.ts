@@ -108,7 +108,8 @@ export function declaredColumns(value: unknown): readonly string[] {
 
 // A name in WITH hides a table for the elements after it, for the query and
 // for everything nested in it. An element that reads its own name reads the
-// table, unless the query is recursive.
+// table. With RECURSIVE it reads itself, but only in a UNION and only after the
+// first query of that UNION.
 type Scope = ReadonlyMap<
   string,
   { readonly query: unknown; readonly scope: Scope }
@@ -317,7 +318,12 @@ export function queryReads(query: unknown): Reads {
             query: element.subquery,
             scope: inner,
           });
-        walk(element, current.recursive_with ? next : inner);
+        const selects = children(
+          node(children(element.subquery)[0]).list_of_selects,
+        );
+        const recursive = !!current.recursive_with && selects.length > 1;
+        if (recursive) walk(selects[0], inner);
+        walk(element, recursive ? next : inner);
         inner = next;
       }
       expand(current, compared(current), inner);
@@ -432,6 +438,9 @@ export type ViewFacts = {
 };
 // Whether a change to a table, or to one of its columns, can break a view.
 // ClickHouse allows most of these changes, and later inserts then fail.
+// A renamed column can also take a name that the query uses for something else.
+export const renameBreaksView = (view: ViewFacts, table: string, to: string) =>
+  view.reads.tables.has(table) && clashes(view.reads, to);
 export function breaksView(
   view: ViewFacts,
   table: string,
