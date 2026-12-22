@@ -124,6 +124,8 @@ These are the same notes as [in the editor](editor.md#sorting-key-notes), which 
 - If Clickbox cannot plan the queries, it prints `Could not work out performance notes` and the rest of the check still counts.
 - With `--compare`, notes describe the desired schema and not the baseline.
 
+To see how much of a table a query reads on a real server, use [`clickbox explain`](cli.md#explain).
+
 ## Which files are checked
 
 Run the command once per project. Discovery starts at the nearest `tsconfig.json`.

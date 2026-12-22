@@ -41,6 +41,15 @@ const analysisLimits = {
   max_result_rows: "50000",
   max_threads: 2,
 } as const;
+// EXPLAIN reads no rows, but ClickHouse applies the read limits to the rows it
+// would read. The others make the counts describe the table, not a replica or
+// what an earlier query cached.
+const explainSettings = {
+  max_rows_to_read: "0",
+  max_bytes_to_read: "0",
+  enable_parallel_replicas: 0,
+  use_query_condition_cache: 0,
+} as const;
 export const restrictAnalysis = Effect.fn("Analysis.restrict")(function* (
   db: DatabaseShape,
   joinUseNulls = false,
@@ -59,6 +68,7 @@ function adapter(
   client: ClickHouseClient,
   joinUseNulls?: boolean,
   mutationClient = client,
+  planning = false,
 ): DatabaseShape {
   return {
     rows: Effect.fn("Database.rows")(function* (
@@ -82,6 +92,7 @@ function adapter(
               : {
                   ...analysisLimits,
                   join_use_nulls: joinUseNulls ? (1 as const) : (0 as const),
+                  ...(planning ? explainSettings : {}),
                 }),
           },
         }),
@@ -148,7 +159,7 @@ export class Database extends Context.Service<Database, DatabaseShape>()(
   static connection(
     quiet: boolean,
     joinUseNulls?: boolean,
-    work: "read" | "write" | "apply" = "write",
+    work: "read" | "write" | "apply" | "explain" = "write",
   ) {
     return Layer.effect(Database)(
       Effect.gen(function* () {
@@ -172,6 +183,7 @@ export class Database extends Context.Service<Database, DatabaseShape>()(
           client,
           joinUseNulls,
           work === "apply" ? yield* open(30 * 60 * 1000) : client,
+          work === "explain",
         );
       }),
     );
@@ -192,7 +204,7 @@ export class AnalysisEngine extends Context.Service<
     ) => Effect.Effect<unknown[], DatabaseError>;
   }
 >()("@clickbox/AnalysisEngine") {
-  static remote = (joinUseNulls?: boolean) =>
+  static remote = (joinUseNulls?: boolean, work?: "explain") =>
     Layer.effect(AnalysisEngine)(
       Effect.gen(function* () {
         const db = yield* Database;
@@ -212,5 +224,7 @@ export class AnalysisEngine extends Context.Service<
             disabledFunctions.add(fn.name.toLowerCase());
         return { rows: db.rows, disabledFunctions };
       }),
-    ).pipe(Layer.provide(Database.connection(true, joinUseNulls ?? false)));
+    ).pipe(
+      Layer.provide(Database.connection(true, joinUseNulls ?? false, work)),
+    );
 }

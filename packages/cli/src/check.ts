@@ -1,5 +1,5 @@
 import { checkServer } from "./server-version.ts";
-import { DatabaseError, connectionHint } from "@clickbox/core";
+import { DatabaseError } from "@clickbox/core";
 import { config as loadConfig } from "./config.ts";
 import * as FileSystem from "effect/FileSystem";
 import { resolve } from "node:path";
@@ -20,7 +20,7 @@ import { platform, processResult } from "@clickbox/core/platform";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import { discover, display, InputError, project } from "./discovery.ts";
-import { Report } from "./report.ts";
+import { connectionMessage, Report } from "./report.ts";
 
 const usage =
   "Usage: clickbox check [-p, --project <directory|tsconfig>] [--offline | --live | --source desired|history|live] [--compare history|live [--fail-on-change]] [--performance] [--json] [files or directories...]";
@@ -72,12 +72,7 @@ const validate = Effect.fn("Check.validate")(function* (
   const engine = yield* Effect.result(engineFor(root));
   if (engine._tag === "Failure") {
     const error = engine.failure;
-    // The driver rejects a bad URL before any request is sent.
-    const url =
-      error instanceof DatabaseError && error.operation === "connect"
-        ? "Cannot use CLICKBOX_URL. " +
-          (connectionHint(error.cause) ?? "Check its format and parameters.")
-        : undefined;
+    const url = connectionMessage(error);
     if (url) report.add({ code: "CB3002", message: url });
     else if (baseline)
       report.add({
