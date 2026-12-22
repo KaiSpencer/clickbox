@@ -241,6 +241,11 @@ describe("checkDestination", () => {
       /keep rows of one group apart/,
     ],
     [
+      { ...columns, extra: "Nullable(Int64)", total: "Int64" },
+      "SummingMergeTree((total, extra)) PARTITION BY toUInt32(CAST('12-23', concat('Date', 'Time'))) ORDER BY (day, country)",
+      /keep rows of one group apart/,
+    ],
+    [
       columns,
       "MergeTree ORDER BY day TTL day + INTERVAL 1 DAY GROUP BY day SET total = sum(total)",
       /TTL that changes values/,
@@ -650,6 +655,7 @@ describe("checkStored", () => {
       varchar_ UInt32 ALIAS toYear(toDateTime(CAST(fixed, 'VARCHAR'))),
       listed Array(DateTime) ALIAS CAST(['12-10 10:00:00'], 'Array(DateTime)'),
       paired UInt32 ALIAS toYear(greatest(toDateTime(fixed), CAST(['12-10'], 'Array(DateTime)')[1])),
+      built UInt32 ALIAS toUInt32(CAST('12-23', concat('Date', 'Time'))) + fixed,
       zoned UInt32 ALIAS toYear(toDateTime(fixed, 'Europe/Berlin')),
       whole UInt32 ALIAS toYear(toDateTime('2012-12-31')) + fixed)
       ENGINE = MergeTree ORDER BY day`,
@@ -677,6 +683,7 @@ describe("checkStored", () => {
     ["cut", /ALIAS column/],
     ["recast", /ALIAS column/],
     ["month_", /ALIAS column/],
+    ["built", /ALIAS column/],
     ["listed", /ALIAS column/],
     ["paired", /ALIAS column/],
     ["varchar_", /ALIAS column/],

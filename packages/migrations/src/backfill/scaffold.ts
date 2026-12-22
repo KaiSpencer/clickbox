@@ -385,6 +385,8 @@ const isSteady = (node: unknown, typeOf: TypeOf): boolean =>
     ? typeOf(node.name) !== undefined
     : isCall(node) &&
       steady.test(node.name) &&
+      // The target type of a CAST can be an expression too.
+      (!/^CAST$/i.test(node.name) || isLiteral(node.arguments.children?.[1])) &&
       (node.arguments.children ?? []).every((n) => isSteady(n, typeOf)));
 const makesText = /^(toString|concat|substring|lower|upper|trim)$/i;
 // Whether an expression holds text or dates. A text that starts with a full
@@ -1043,7 +1045,7 @@ export const scaffoldJob = Effect.fn("Backfill.create")(function* (
     yield* originalColumns(history, destination),
   );
   // The checks above hold only once every change to these tables is applied.
-  const last = history.findLast(
+  const last = effective(history).findLast(
     (s) =>
       s.path === definition.path ||
       (s.kind !== "insert" &&
