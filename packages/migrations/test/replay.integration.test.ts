@@ -6,6 +6,7 @@ import { parseChanges as parse } from "../src/generate.ts";
 import { align, differences, openReplay, reconstruct } from "../src/schema.ts";
 import { AnalysisEngine } from "@clickbox/core";
 import { localAnalysis } from "../src/local.ts";
+import { validateDeployment } from "../src/validate.ts";
 
 // Every embedded engine opens exactly one of these spans.
 const sessions = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
@@ -355,6 +356,11 @@ it.live.each<readonly [string, string, string]>([
     "DEFINER = other SQL SECURITY DEFINER ",
   ],
   [
+    "TO x (id UInt32,) DEFINER = other SQL SECURITY DEFINER",
+    "TO x",
+    "DEFINER = other SQL SECURITY DEFINER ",
+  ],
+  [
     "TO x DEFINER = `current_user` SQL SECURITY DEFINER",
     "TO x",
     "DEFINER = `current_user` SQL SECURITY DEFINER ",
@@ -433,8 +439,6 @@ it.live.each<readonly [string, string]>([
   ["DEFINER = a@h SQL SECURITY DEFINER", ""],
   ["DEFINER = 'a@h' SQL SECURITY NONE", ""],
   ["DEFINER = a DEFINER = 'b@h'", ""],
-  ['DEFINER = "a\\x2db" SQL SECURITY DEFINER', "without escapes"],
-  ['DEFINER = "a""b" SQL SECURITY DEFINER', "without escapes"],
 ])("the offline check refuses %s", ([clause, reason]) =>
   Effect.gen(function* () {
     for (const head of ["TO x", "REFRESH EVERY 1 DAY APPEND TO x"]) {
@@ -456,6 +460,31 @@ it.live.each<readonly [string, string]>([
       );
     }
   }).pipe(Effect.provide(platform)),
+);
+
+// Migrations that earlier versions applied must still pass.
+it.live.each<readonly [string, boolean]>([
+  ["(id UInt32,) DEFINER = default SQL SECURITY DEFINER", true],
+  ["(id UInt32,)", true],
+  ["(id) DEFINER = default SQL SECURITY DEFINER", false],
+  ['DEFINER = "a\\x2db" SQL SECURITY DEFINER', false],
+  ['DEFINER = "a""b" SQL SECURITY DEFINER', false],
+])(
+  "validation takes %s with a schedule only if it can read it",
+  ([clauses, reads]) =>
+    Effect.gen(function* () {
+      const check = (refresh: string) =>
+        parseChanges([
+          ...["s", "x"].map(
+            (t) => `CREATE TABLE ${t} (id UInt32) ENGINE=MergeTree ORDER BY id`,
+          ),
+          `CREATE MATERIALIZED VIEW v ${refresh}TO x ${clauses} AS SELECT id FROM s`,
+        ]).pipe(Effect.flatMap(validateDeployment), Effect.exit);
+      expect((yield* check(""))._tag).toBe("Success");
+      const scheduled = yield* check("REFRESH EVERY 1 DAY APPEND ");
+      if (reads) expect(scheduled._tag).toBe("Success");
+      else expect(String(scheduled)).toContain("Cannot read the clauses");
+    }).pipe(Effect.provide(platform)),
 );
 
 it.live("a table can take the name of a view that refreshed", () =>

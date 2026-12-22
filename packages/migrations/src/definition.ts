@@ -319,9 +319,9 @@ export const sameDefinition = Effect.fn("Definition.same")(function* (
   );
 });
 
-// A name with an escape in it stays as it is written, and misreadView refuses it.
+// Undefined for a name that is written with escapes.
 const userName = (user: string) =>
-  /^(["`])([^"`\\]+)\1$/.exec(user)?.[2] ?? user;
+  /^["`]/.test(user) ? /^(["`])([^"`\\]+)\1$/.exec(user)?.[2] : user;
 // ClickHouse writes backticks, and only around a name that needs them. A quoted
 // CURRENT_USER is a name, and without quotes it is not.
 const writtenUser = (name: string) =>
@@ -351,6 +351,8 @@ export const viewParts = Effect.fn("Definition.viewParts")(function* (
       const text = tokens[end]!.text;
       if (/^[([{]$/.test(text)) depth++;
       if (/^[)\]}]$/.test(text)) depth--;
+      // The list can end in a comma.
+      if (!depth && end === name && columns.length) break;
       if (!depth || (depth === 1 && text === ",")) {
         const [first, type] = [tokens[name], tokens[name + 1]];
         if (!first || !type || end <= name + 1) return undefined;
@@ -457,14 +459,17 @@ export const misreadView = Effect.fn("Definition.misreadView")(function* (
   };
   const { security_type: type, definer } = parsed.sql_security ?? {};
   const user = definer?.username?.name;
+  const none = type === "NONE";
   const same = parts
-    ? parts.definer === user &&
-      (parts.security === "SQL SECURITY NONE") === (type === "NONE") &&
+    ? // The user makes no difference with NONE.
+      (none || parts.definer === user) &&
+      (parts.security === "SQL SECURITY NONE") === none &&
       parts.empty === !!parsed.is_create_empty &&
       !!parts.refresh === !!parsed.refresh_strategy
-    : // Without these nothing depends on the parts.
-      !parsed.refresh_strategy && user === undefined && type !== "NONE";
-  return same
+    : false;
+  // Without a schedule, only the security clause is ever rewritten. Clickbox
+  // leaves one that it cannot read as it is, so earlier migrations still work.
+  return same || (!parsed.refresh_strategy && !parts?.security)
     ? false
     : "Cannot read the clauses of this view. Write its DEFINER without escapes, and only names and types in its column list.";
 });
