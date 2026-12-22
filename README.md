@@ -40,6 +40,12 @@ Backfill historical rows in batches, resume interrupted jobs and verify the resu
 
 [Try a backfill ↗](https://clickbox.dev/playground/?demo=backfills) · [Read the backfill guide](https://clickbox.dev/docs/backfills)
 
+### Local ClickHouse for development
+
+Run `npx clickbox dev -- npm run dev` to start a local ClickHouse in Docker with your tables and seed data. Schema changes that keep all rows are applied when you save them.
+
+[Local development guide](https://clickbox.dev/docs/dev)
+
 ### Compare query performance
 
 Run `npx clickbox bench init --github` to scaffold a workload and PR workflow. Edit the generated fixtures, then run `npx clickbox bench --compare main` to compare results, latency, reads and memory in a disposable ClickHouse server.

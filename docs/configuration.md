@@ -22,6 +22,7 @@ The variable means different things to different tools, so that a development sh
 | Tool | Behaviour |
 | --- | --- |
 | `clickbox bench` | Ignores the URL and starts a local Docker container |
+| `clickbox dev` | Ignores the URL and runs a local Docker container. Sets the variable for the command after `--`. |
 | `clickbox check` | Uses it only for live analysis: `--live`, `--source live`, `--compare live` or a mapper `source` of `live`. Offline is the default. |
 | `clickbox explain` | Requires it, and plans the query on that server without running it |
 | `clickbox insights` | Requires it, and reads the query log of that server for the database it names |
@@ -83,8 +84,9 @@ export default defineConfig({
 
 | Option | Default | Purpose |
 | --- | --- | --- |
-| `migrations` | `migrations` | Migrations directory, relative to the config file. `schema/`, `external/` and `backfills/` are its siblings, so do not name the migrations directory `schema` if you keep saved definitions. |
+| `migrations` | `migrations` | Migrations directory, relative to the config file. `schema/`, `external/` and `backfills/` are its siblings, so do not name the migrations directory `schema` if you keep saved definitions. The same goes for `seed/`, the [sample data for local development](dev.md#add-seed-data). |
 | `benchmarks` | Defaults shown above | [Benchmark](benchmarks.md) directory, paired iterations (4–1,000), warmups (1–100), thresholds and CI enforcement |
+| `dev` | `{ version: "26.8" }` | ClickHouse release or exact version for [`clickbox dev`](dev.md#match-your-production-version). Needs `clickbox-cli` 0.9.0 or later. |
 | `journal` | `clickbox.migrations` | Journal table as `database.table`. Create a custom journal database yourself first. The default database is created on first use. |
 
 The file is trusted code that the CLI imports, so use it only in projects you trust. It needs a Node.js version that can import TypeScript, which Node.js 24 does. If you set `migrations` here, set the same path in the mapper's `options.migrations` so the CLI and the editor agree.

@@ -8,6 +8,7 @@
     "./lexer": "./src/lexer.ts",
     "./wasm": "./src/wasm.ts",
     "./functions": "./src/functions.ts",
+    "./data-file": "./src/data-file.ts",
     "./docker": "./src/docker.ts",
     "./benchmark": "./src/benchmark.ts",
     "./platform": "./src/platform.ts"

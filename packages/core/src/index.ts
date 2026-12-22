@@ -7,8 +7,13 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Redacted from "effect/Redacted";
 
-import { DatabaseError, type DatabaseShape } from "./database.ts";
-export { DatabaseError, type DatabaseShape };
+import {
+  DatabaseError,
+  type DatabaseShape,
+  type FileFormat,
+} from "./database.ts";
+import { sendRows } from "./send-rows.ts";
+export { DatabaseError, type DatabaseShape, type FileFormat };
 // Promise interop lives at the official driver's boundary. Keep SQL and
 // credentials out of the operation names used for tracing.
 function request<A>(
@@ -134,6 +139,14 @@ function adapter(
           abort_signal,
           format: "JSONEachRow",
           clickhouse_settings: { ...settings, async_insert: 0 },
+        }),
+      ).pipe(Effect.asVoid),
+    insert: (table, values, format) =>
+      request("insert", (abort_signal) =>
+        sendRows(client, table, values, format, abort_signal, {
+          ...settings,
+          wait_end_of_query: 1,
+          async_insert: 0,
         }),
       ).pipe(Effect.asVoid),
   };
