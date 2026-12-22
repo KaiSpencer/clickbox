@@ -442,7 +442,7 @@ it.effect("keeps whole DEFAULT expressions apart", () =>
       editorTokens(sql).pipe(Effect.map((t) => [...describe(t).defaults]));
     expect(
       yield* defaults(
-        "CREATE TABLE t (`a` Date DEFAULT toDate(t), `b` Date DEFAULT toDate(id) COMMENT 'x, y', `c` Int8 DEFAULT -5, `d` String DEFAULT 'a, b' CODEC(ZSTD(1)), `e` UInt8 DEFAULT if(id > 1, 2, 3) TTL t + toIntervalDay(1), `f` Array(UInt8) DEFAULT [1, 2], `g` UInt8 DEFAULT id + ttl, `h` UInt8 DEFAULT ttl TTL t, `i` UInt8 DEFAULT NOT comment COMMENT 'c', `j` UInt8 DEFAULT a.1 CODEC(NONE), `k` UInt8 DEFAULT id + and COMMENT 'k', `l` UInt8 DEFAULT CASE CODEC(NONE), `m` UInt8 DEFAULT id AND comment TTL t, `n` UInt8 DEFAULT CASE WHEN ttl THEN codec ELSE not END COMMENT 'n', `o` UInt8 DEFAULT CASE comment WHEN 1 THEN 2 END CODEC(NONE), `p` UInt8 DEFAULT id NOT IN (1, 2) COMMENT 'p', `q` UInt8 DEFAULT not AND -and TTL t, `r` UInt8 DEFAULT id IS NOT NULL CODEC(NONE), `s` Int8 DEFAULT NOT -ttl COMMENT 's') ENGINE = Memory",
+        "CREATE TABLE t (`a` Date DEFAULT toDate(t), `b` Date DEFAULT toDate(id) COMMENT 'x, y', `c` Int8 DEFAULT -5, `d` String DEFAULT 'a, b' CODEC(ZSTD(1)), `e` UInt8 DEFAULT if(id > 1, 2, 3) TTL t + toIntervalDay(1), `f` Array(UInt8) DEFAULT [1, 2], `g` UInt8 DEFAULT id + ttl, `h` UInt8 DEFAULT ttl TTL t, `i` UInt8 DEFAULT NOT comment COMMENT 'c', `j` UInt8 DEFAULT a.1 CODEC(NONE), `k` UInt8 DEFAULT id + and COMMENT 'k', `l` UInt8 DEFAULT CASE CODEC(NONE), `m` UInt8 DEFAULT id AND comment TTL t, `n` UInt8 DEFAULT CASE WHEN ttl THEN codec ELSE not END COMMENT 'n', `o` UInt8 DEFAULT CASE comment WHEN 1 THEN 2 END CODEC(NONE), `p` UInt8 DEFAULT id NOT IN (1, 2) COMMENT 'p', `q` UInt8 DEFAULT not AND -and TTL t, `r` UInt8 DEFAULT id IS NOT NULL CODEC(NONE), `s` Int8 DEFAULT NOT -ttl COMMENT 's', `u` UInt8 DEFAULT CASE TTL t + toIntervalDay(1), `v` UInt8 DEFAULT CASE ttl WHEN 1 THEN 2 END TTL t, `w` DateTime DEFAULT t + INTERVAL ttl DAY TTL t) ENGINE = Memory",
       ),
     ).toEqual([
       ["a", "toDate(t)"],
@@ -464,6 +464,9 @@ it.effect("keeps whole DEFAULT expressions apart", () =>
       ["q", "not AND -and"],
       ["r", "id IS NOT NULL"],
       ["s", "NOT -ttl"],
+      ["u", "CASE"],
+      ["v", "CASE ttl WHEN 1 THEN 2 END"],
+      ["w", "t + INTERVAL ttl DAY"],
     ]);
   }),
 );
