@@ -224,6 +224,11 @@ export const same = (
 ) =>
   JSON.stringify(a.map((s) => s.sql)) === JSON.stringify(b.map((s) => s.sql));
 
+// The path of an INSERT from a migration whose rows are still here, although
+// schema/ has taken over. The definitions no longer show them.
+const earlier = "earlier/";
+const isEarlier = ({ path }: Statements[number]) => path.startsWith(earlier);
+
 /** A write failed, so the database matches no definitions. Never repeat it. */
 export class Unfinished extends Schema.TaggedError<Unfinished>()("Unfinished", {
   path: Schema.String,
@@ -461,17 +466,22 @@ const alter = Effect.fn("Dev.alter")(function* (
   whole: Statements,
 ) {
   const db = yield* Database;
-  const applied = entry(db, wanted.statements, position + 2, "applied");
+  const kept = whole
+    .filter(
+      (s) =>
+        isEarlier(s) ||
+        (wanted.source !== "migrations" && /^INSERT\b/i.test(s.sql)),
+    )
+    .map((s) => (isEarlier(s) ? s : { ...s, path: earlier + s.path }));
+  const next = [...wanted.statements, ...kept];
+  const applied = entry(db, next, position + 2, "applied");
   yield* verify(server, false);
   if (!current()) return false;
   if (!statements.length) {
     yield* run("history", applied);
     return true;
   }
-  yield* begin(
-    progress,
-    entry(db, wanted.statements, position + 1, "creating"),
-  );
+  yield* begin(progress, entry(db, next, position + 1, "creating"));
   const done = yield* Effect.gen(function* () {
     const target = yield* Database;
     for (const [i, sql] of statements.entries()) {
@@ -532,11 +542,12 @@ export const apply = Effect.fn("Dev.apply")(function* (
     state?.phase === "applied" && present ? state.statements : undefined;
   if (!reset) {
     if (whole) {
-      if (same(whole, wanted.statements))
+      const base = whole.filter((s) => !isEarlier(s));
+      if (same(base, wanted.statements))
         return outcome({ is: current() ? "unchanged" : "superseded" });
-      const plan = yield* (
-        wanted.source === "migrations" ? migrationChanges : inPlaceChanges
-      )(whole, wanted.statements);
+      const plan = yield* wanted.source === "migrations"
+        ? migrationChanges(base, wanted.statements, whole.filter(isEarlier))
+        : inPlaceChanges(base, wanted.statements);
       if (!current()) return outcome({ is: "superseded" });
       if (!plan.safe && mode === "keep")
         return outcome({ is: "risky", reasons: plan.reasons });

@@ -495,6 +495,17 @@ export const emptyView = Effect.fn("Definition.emptyView")(function* (
     ? sql
     : splice(sql, [parts.asAt, parts.asAt], "EMPTY ");
 });
+// Undoes emptyView.
+export const eagerView = Effect.fn("Definition.eagerView")(function* (
+  sql: string,
+) {
+  const parts = yield* viewParts(sql);
+  if (!parts?.empty) return sql;
+  const from = parts.asAt - "EMPTY ".length;
+  return Buffer.from(sql).toString("utf8", from, parts.asAt) === "EMPTY "
+    ? splice(sql, [from, parts.asAt], "")
+    : sql;
+});
 // The same view, adding its rows. ClickHouse refuses a second view that replaces
 // a table, but not this one beside it.
 export const appendingView = Effect.fn("Definition.appendingView")(function* (

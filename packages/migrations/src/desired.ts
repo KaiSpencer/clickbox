@@ -1,7 +1,7 @@
 import { classifyMigration, editorTokens } from "@clickbox/core/lexer";
 import * as Effect from "effect/Effect";
 import { InvalidMigration } from "./changes.ts";
-import { replacedIn } from "./definition.ts";
+import { eagerView, replacedIn, viewParts } from "./definition.ts";
 import { verifiedChanges } from "./generate.ts";
 import { classify } from "./model.ts";
 import { openReplay, type Snapshot } from "./schema.ts";
@@ -112,16 +112,25 @@ export const inPlaceChanges = Effect.fn("Schema.inPlaceChanges")(
       };
     const replaced = yield* replacedIn(to);
     const created = result.changes.filter((change) => change.kind === "view");
+    // A migration makes a new view wait for its schedule. Here it runs at once,
+    // as it does when the whole database is created.
+    const statements = yield* Effect.forEach(
+      result.changes,
+      Effect.fn(function* ({ kind, target, sql }) {
+        if (kind !== "view") return sql;
+        const last = wanted.findLast((step) => step.target === target);
+        if (last?.kind === "view") return last.sql;
+        // A later statement changed it, so only the result has all of it.
+        const view = wanted.findLast(
+          (step) => step.target === target && step.kind === "view",
+        );
+        const waits = view && (yield* viewParts(view.sql))?.empty;
+        return waits ? sql : yield* eagerView(sql);
+      }),
+    );
     return {
       safe: true as const,
-      statements: result.changes.map((change) => {
-        // A migration makes a new view wait for its schedule. Here it runs at
-        // once, as it does when the whole database is created.
-        const last = wanted.findLast((step) => step.target === change.target);
-        return change.kind === "view" && last?.kind === "view"
-          ? last.sql
-          : change.sql;
-      }),
+      statements,
       notes: [
         // Its table holds only the result of the view, and any refresh replaces
         // that. A reset would delete more, so say it instead of stopping.
@@ -201,6 +210,31 @@ const signature = (sql: string) =>
   );
 
 /**
+ * Whether the rows of later INSERTs can pass through the view that this step
+ * creates or changes. Every query that a view ever had counts.
+ */
+function feeds(steps: MigrationSteps, i: number, reviewed: Reviewed) {
+  const step = steps[i]!;
+  if (step.kind !== "view" && step.kind !== "modifyQuery") return false;
+  const reached = new Set(
+    steps.slice(i).flatMap((s) => (s.kind === "insert" ? [s.target] : [])),
+  );
+  if (!reached.size) return false;
+  const reads = reviewed.get(step.path);
+  // After a rename, one name can mean two tables.
+  if (!reads || steps.some((s) => /^(rename|exchange)/.test(s.kind)))
+    return true;
+  const fed = ({ refresh, source, sources }: typeof reads) =>
+    (refresh ? sources : [source]).some((table) => reached.has(table));
+  for (let size = 0; size !== reached.size;) {
+    size = reached.size;
+    for (const view of reviewed.values())
+      if (fed(view)) reached.add(view.destination);
+  }
+  return fed(reads);
+}
+
+/**
  * The statements whose effect on rows a comparison of schemas does not show, and
  * the views that the rows of an INSERT pass through.
  */
@@ -208,11 +242,8 @@ const movesRows = Effect.fn("Schema.movesRows")(function* (
   steps: MigrationSteps,
 ) {
   const reviewed = yield* validateReplay(steps);
-  const lastInsert = steps.findLastIndex((step) => step.kind === "insert");
   const found = steps.filter(
-    (step, i) =>
-      !keepsRows(step, reviewed) ||
-      (i < lastInsert && /^(view|modifyQuery)$/.test(step.kind)),
+    (step, i) => !keepsRows(step, reviewed) || feeds(steps, i, reviewed),
   );
   return yield* Effect.forEach(found, ({ path, sql }) =>
     Effect.map(signature(sql), (key) => ({ path, sql, key })),
@@ -225,7 +256,12 @@ const movesRows = Effect.fn("Schema.movesRows")(function* (
  * trace in the schema, so what they do counts too, and not only the result.
  */
 export const migrationChanges = Effect.fn("Schema.migrationChanges")(
-  function* (before: readonly Definition[], after: readonly Definition[]) {
+  function* (
+    before: readonly Definition[],
+    after: readonly Definition[],
+    /** Each INSERT that ran here before schema/ took over for a while. */
+    ran: readonly Definition[] = [],
+  ) {
     const done = yield* Effect.forEach(before, (s) => signature(s.sql));
     const all = yield* Effect.forEach(after, (s) => signature(s.sql));
     const steps = yield* parsed(after);
@@ -250,19 +286,22 @@ export const migrationChanges = Effect.fn("Schema.migrationChanges")(
           : ["Statements that add, move or remove rows are in another order."],
       };
     }
-    // Every table from before can have rows by now, even if it was created in
-    // the same migration.
-    const reviewed = yield* validateReplay(
-      steps.map((step, i) => ({
-        ...step,
-        path: (i < done.length ? "before/" : "new/") + i,
-      })),
-    );
-    const fresh = steps.slice(done.length);
+    // A table counts as empty in the migration that creates it. Here every table
+    // from before can have rows by now, and so can a new one after an INSERT.
+    let part = 0;
+    const placed = steps.map((step, i) => {
+      if (i >= done.length && step.kind === "insert") part++;
+      const place = i < done.length ? "before" : "new" + part;
+      return { ...step, path: place + "/" + i };
+    });
+    const reviewed = yield* validateReplay(placed);
+    const fresh = steps
+      .map((step, i) => ({ ...step, at: placed[i]!.path }))
+      .slice(done.length);
     const risky = fresh.filter(
-      (step, i) =>
+      (step) =>
         step.kind !== "insert" &&
-        !keepsRows({ ...step, path: "new/" + (done.length + i) }, reviewed),
+        !keepsRows({ ...step, path: step.at }, reviewed),
     );
     if (risky.length)
       return {
@@ -272,10 +311,25 @@ export const migrationChanges = Effect.fn("Schema.migrationChanges")(
             `${file(path)}: this can delete, move or rewrite local rows, or removes a view: ${firstLine(sql)}`,
         ),
       };
-    const notes = fresh.flatMap((step, i) => {
+    const again = fresh.filter((step) => step.kind === "insert");
+    if (ran.length && again.length)
+      return {
+        safe: false as const,
+        reasons: again.map(
+          ({ path, sql }) =>
+            `${file(path)}: an INSERT ran here before schema/ was used, so this can add the same rows again: ${firstLine(sql)}`,
+        ),
+      };
+    // The migrations never made what this drops, but the user may have.
+    const needless = (step: (typeof fresh)[number]) =>
+      reviewed.absent.has(step.at);
+    const notes = fresh.flatMap((step) => {
+      if (needless(step))
+        return [
+          `${file(step.path)}: not run, because no migration before it creates this: ${firstLine(step.sql)}`,
+        ];
       if (step.kind === "view" && !step.refresh) return [onlyNew(step.target)];
-      const path = "new/" + (done.length + i);
-      if (reviewed.replacing.get(path)?.does !== "change") return [];
+      if (reviewed.replacing.get(step.at)?.does !== "change") return [];
       const view = steps.findLast(
         (s) => s.kind === "view" && s.target === step.target,
       );
@@ -285,7 +339,9 @@ export const migrationChanges = Effect.fn("Schema.migrationChanges")(
     });
     return {
       safe: true as const,
-      statements: fresh.map((step) => step.sql),
+      statements: fresh
+        .filter((step) => !needless(step))
+        .map((step) => step.sql),
       notes: [...new Set(notes)],
     };
   },

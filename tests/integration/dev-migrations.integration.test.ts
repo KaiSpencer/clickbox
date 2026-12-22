@@ -36,7 +36,6 @@ it.live(
         [[events], [insert]],
         [[events], [totals, view, insert]],
         [[events, insert], [insert]],
-        [[events], ["DROP TABLE IF EXISTS nothing"]],
         [[events], ["ALTER TABLE events MODIFY COLUMN a String DEFAULT 'x'"]],
       ] as const)
         expect(
@@ -58,6 +57,33 @@ it.live(
         yield* changes([events, totals], [events, totals, view]),
       ).toMatchObject({
         notes: ["v: only rows inserted from now on reach it."],
+      });
+      // Only the local database can have these, so they are not ours to drop.
+      expect(
+        yield* changes(
+          [events],
+          [
+            events,
+            "DROP TABLE IF EXISTS mine",
+            "ALTER TABLE events DROP COLUMN IF EXISTS mine",
+            "DROP VIEW IF EXISTS mine",
+            add,
+          ],
+        ),
+      ).toMatchObject({
+        safe: true,
+        statements: [add],
+        notes: [
+          expect.stringMatching(
+            /^2026_m1\/migration.sql: not run, .*DROP TABLE/,
+          ),
+          expect.stringMatching(
+            /^2026_m2\/migration.sql: not run, .*DROP COLUMN/,
+          ),
+          expect.stringMatching(
+            /^2026_m3\/migration.sql: not run, .*DROP VIEW/,
+          ),
+        ],
       });
     }).pipe(Effect.provide(NodeServices.layer)),
   20_000,
@@ -111,6 +137,14 @@ it.live(
       expect(
         (yield* migrationChanges(migration.slice(0, 1), migration)).safe,
       ).toBe(false);
+      const row = "INSERT INTO m VALUES (1)";
+      for (const [rows, safe] of [
+        [[], true],
+        [[row, row], false],
+      ] as const)
+        expect(
+          (yield* changes([events], [events, memory, ...rows, limit])).safe,
+        ).toBe(safe);
     }).pipe(Effect.provide(NodeServices.layer)),
   20_000,
 );
@@ -130,6 +164,12 @@ it.live(
         ["squashed", [events, add], [both], 0],
         ["squashed beside an insert", [events, add, insert], [both, insert], 0],
         ["column added", [events, totals], [both, totals], 1],
+        [
+          "view that no later insert reaches",
+          [events, other, insert.replace("events", "other")],
+          [events, other, totals, view, insert.replace("events", "other")],
+          2,
+        ],
       ] as const) {
         const result = yield* changes([...before], [...after]);
         expect(result, name).toMatchObject({ safe: true });
@@ -149,6 +189,18 @@ it.live(
           "view before an insert",
           [events, totals, insert, view],
           [events, totals, view, insert],
+        ],
+        [
+          "view behind a view before an insert",
+          [events, totals, other, view, insert],
+          [
+            events,
+            totals,
+            other,
+            view,
+            "CREATE MATERIALIZED VIEW w TO other AS SELECT id, 'x' AS a FROM totals",
+            insert,
+          ],
         ],
         [
           "drop and create",
@@ -186,6 +238,37 @@ it.live(
       }
     }).pipe(Effect.provide(NodeServices.layer)),
   30_000,
+);
+
+it.live(
+  "a new view that a later migration changed still runs at once",
+  () =>
+    Effect.gen(function* () {
+      const both = events.replace("a String", "a String, b String");
+      const query =
+        "ALTER TABLE r MODIFY QUERY SELECT id + 1 AS id FROM events";
+      for (const [empty, waits] of [
+        ["", false],
+        ["EMPTY ", true],
+      ] as const) {
+        const result = yield* changes(
+          [events, totals],
+          [
+            both,
+            totals,
+            `CREATE MATERIALIZED VIEW r REFRESH EVERY 1 HOUR APPEND TO totals ${empty}AS SELECT id FROM events`,
+            query,
+          ],
+        );
+        expect(result).toMatchObject({ safe: true });
+        const created =
+          "statements" in result &&
+          result.statements.find((s) => s.includes("MATERIALIZED VIEW"));
+        expect(created).toContain("id + 1");
+        expect(String(created).includes("EMPTY")).toBe(waits);
+      }
+    }).pipe(Effect.provide(NodeServices.layer)),
+  20_000,
 );
 
 const project = Effect.fn(function* (files: Record<string, string>) {
@@ -265,6 +348,14 @@ it.live(
           yield* desired(migrations).pipe(using(take(migrations)), Effect.flip),
         ),
       ).toContain("restart clickbox dev to use migrations/");
+      // Without migrations either, there is no schema/ to switch to.
+      yield* fs.rename(migrations, join(root, "moved"));
+      expect(take(migrations, "migrations").switched).toBe(undefined);
+      yield* desired(migrations, "migrations").pipe(
+        using(take(migrations, "migrations")),
+        Effect.flip,
+      );
+      yield* fs.rename(join(root, "moved"), migrations);
       // Migrations in a directory of that name have nothing beside them.
       yield* fs.rename(migrations, join(root, "schema"));
       expect(sourceOf(join(root, "schema"))).toBe("migrations");
@@ -310,6 +401,59 @@ it.live(
         is: "altered",
         writes: ["INSERT INTO", "INSERT INTO", "INSERT INTO"],
       });
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  20_000,
+);
+
+it.live(
+  "an INSERT never runs twice after a time with schema/",
+  () =>
+    Effect.gen(function* () {
+      const { server, loads, history } = yield* devServer(
+        "/project",
+        steps(events, insert),
+        (_, answer) => answer(),
+      );
+      const start = (source: "schema" | "migrations", ...after: string[]) =>
+        apply(
+          server,
+          { statements: steps(...after), notes: [], tables: [], source },
+          "keep",
+          () => true,
+        ).pipe(connected(server));
+      expect(yield* start("schema", events)).toMatchObject({ is: "altered" });
+      expect(yield* start("migrations", events, insert)).toMatchObject({
+        is: "risky",
+        reasons: [expect.stringContaining("add the same rows again")],
+      });
+      // Nor after other changes in between.
+      expect(yield* start("schema", events, totals)).toMatchObject({
+        is: "altered",
+      });
+      expect(yield* start("migrations", events, totals, add)).toMatchObject({
+        is: "altered",
+      });
+      expect(
+        yield* start("migrations", events, totals, add, insert),
+      ).toMatchObject({ is: "risky" });
+      expect(loads).toEqual([]);
+      // A reset deletes those rows, so it also forgets them.
+      yield* apply(
+        server,
+        {
+          statements: steps(events),
+          notes: [],
+          tables: [],
+          source: "migrations",
+        },
+        "reset",
+        () => true,
+      ).pipe(connected(server));
+      expect(history.at(-1)!.statements).not.toContain("INSERT");
+      expect(yield* start("migrations", events, insert)).toMatchObject({
+        is: "altered",
+      });
+      expect(loads).toHaveLength(1);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   20_000,
 );

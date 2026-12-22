@@ -94,14 +94,14 @@ export function take(migrations: string, source: Source = "schema"): Files {
   const now = sourceOf(migrations);
   const history = basename(migrations) + "/";
   const switched =
-    now === source
+    now === source || (source === "migrations" && !present(migrations))
       ? undefined
       : source === "schema"
         ? "schema/ is gone, and this session uses it. Restore it, or restart clickbox dev to use " +
           history
         : "There is a schema/ now, and this session uses " +
           history +
-          " Restart clickbox dev to use schema/";
+          " Restart clickbox dev to use schema/, or remove it";
   const key = JSON.stringify([
     switched ?? "",
     [...directories.keys()],

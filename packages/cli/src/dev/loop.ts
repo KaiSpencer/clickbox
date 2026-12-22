@@ -142,10 +142,12 @@ export const report = Effect.fn("Dev.report")(function* (
         (outcome.seeded.length ? " · seeded " + outcome.seeded.join(", ") : ""),
     );
   }
-  if (outcome.is === "unchanged" || !outcome.statements.length)
-    return yield* say(
+  if (outcome.is === "unchanged" || !outcome.statements.length) {
+    yield* say(
       "The database matches the saved definitions · " + objects(wanted),
     );
+    return yield* list(outcome.is === "unchanged" ? [] : outcome.notes);
+  }
   const { length } = outcome.statements;
   yield* say(
     "Applied " + length + (length === 1 ? " change" : " changes") + ":",

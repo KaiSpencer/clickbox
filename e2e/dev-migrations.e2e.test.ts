@@ -22,6 +22,8 @@ test("a project with only migrations", async () => {
     await mkdir(dirname(file), { recursive: true });
     await writeFile(file, text);
   };
+  // A table that only this database has.
+  const mine = "CREATE TABLE mine (id UInt64) ENGINE = MergeTree ORDER BY id";
   const first = "migrations/20260101000000_events/migration.sql";
   const second = "migrations/20260102000000_totals/migration.sql";
   const third = "migrations/20260103000000_drop/migration.sql";
@@ -37,6 +39,8 @@ test("a project with only migrations", async () => {
   expect(created.stderr).toContain("Using the definitions in migrations/");
   expect(created.stderr).toContain("Created 1 object · seeded events (1 row)");
 
+  await dev(project, ...sql(mine, "INSERT INTO mine VALUES (7)"));
+
   // Another statement in the same file, and a new migration, during a session.
   const session = start(project);
   const said = (text: string) =>
@@ -51,6 +55,7 @@ test("a project with only migrations", async () => {
     second,
     `CREATE TABLE totals (id UInt64) ENGINE = MergeTree ORDER BY id;
 CREATE MATERIALIZED VIEW copies TO totals AS SELECT id FROM events;
+DROP TABLE IF EXISTS mine;
 INSERT INTO events VALUES (3, 'later');
 `,
   );
@@ -60,6 +65,7 @@ INSERT INTO events VALUES (3, 'later');
   );
   await said("20260102000000_totals: its backfill job does not run here");
   await said("copies: only rows inserted from now on reach it.");
+  await said("not run, because no migration before it creates this");
   await said("Checked 1 query against migrations/ · no errors");
   await write(
     third,
@@ -78,9 +84,12 @@ INSERT INTO events VALUES (3, 'later');
   const all = "1\tseeded\n2\tknown\n3\tlater\n";
   const kept = await dev(
     project,
-    ...sql(rows, "SELECT id FROM totals ORDER BY id"),
+    ...sql(rows, "SELECT id FROM totals ORDER BY id", "SELECT id FROM mine"),
   );
-  expect(kept, kept.stderr).toMatchObject({ code: 0, stdout: all + "3\n" });
+  expect(kept, kept.stderr).toMatchObject({
+    code: 0,
+    stdout: all + "3\n7\n",
+  });
 
   // Saved definitions that say the same take over without a reset.
   await write("schema/events.sql", events + ";\n");

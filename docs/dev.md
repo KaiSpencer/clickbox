@@ -41,7 +41,7 @@ Without a `schema/` directory, a new local database gets `external/`, then all y
 
 | Your change | What happens |
 | --- | --- |
-| New statements at the end that keep every row, in a new migration or in the one you are writing | They run at once, as written. An `INSERT` runs once. |
+| New statements at the end that keep every row, in a new migration or in the one you are writing | They run at once, as written. An `INSERT` runs once. A `DROP … IF EXISTS` of something that your migrations never created does not run, because it could be a table of your own. |
 | A new statement that drops, renames or rewrites something | Nothing changes, and Clickbox offers a [reset](#reset-the-database). This holds even if the tables would look the same afterwards. |
 | Earlier statements are edited, removed or squashed | Clickbox compares the resulting tables, and applies the difference if it keeps every row. If an `INSERT`, or a statement that drops, renames or rewrites something, is added, changed or gone, it offers a reset. |
 
