@@ -60,14 +60,18 @@ async function prepare(
     })
     .catch((e) => driverError(e, signal));
   // The driver stops watching the signal once the headers arrive.
-  signal.addEventListener("abort", () => result.close(), { once: true });
+  const cancel = () => result.close();
+  if (signal.aborted) cancel();
+  signal.throwIfAborted();
+  signal.addEventListener("abort", cancel, { once: true });
   const fields = await result
     .json<{ name: string; type: string; default_type: string }>()
     .catch((e) => {
       if (e instanceof SyntaxError)
         throw new MalformedResponse("Invalid INSERT description", { cause: e });
       return driverError(e, signal);
-    });
+    })
+    .finally(() => signal.removeEventListener("abort", cancel));
   if (
     !Array.isArray(fields) ||
     fields.some(
@@ -85,9 +89,8 @@ async function prepare(
 
 type Preparation = {
   encoder?: RowEncoder;
-  controller: AbortController;
-  waiting: number;
-  ready: ReturnType<typeof prepare>;
+  readonly controller: AbortController;
+  readonly waiting: Set<PromiseWithResolvers<RowEncoder>>;
 };
 
 export function insert(
@@ -115,40 +118,46 @@ export function insert(
   // Concurrent callers share only the description. Cancelling the last waiter
   // aborts it, without cancelling any other caller's write.
   async function resolve(client: ClickHouseClient, signal?: AbortSignal) {
-    let entry = cache.get(client);
-    if (!entry) {
-      const controller = new AbortController();
-      entry = {
-        controller,
-        waiting: 0,
-        ready: prepare(client, table, columns, controller.signal),
-      };
-      cache.set(client, entry);
-      const pending = entry;
-      entry.ready.then(
-        (encoder) => {
-          pending.encoder = encoder;
-        },
-        () => {
-          if (cache.get(client) === pending) cache.delete(client);
-        },
-      );
-    }
-    if (entry.encoder) return entry.encoder;
-    entry.waiting++;
-    const { promise, reject } = Promise.withResolvers<never>();
-    const abort = () => reject(signal!.reason);
+    const known = cache.get(client);
+    if (known?.encoder) return known.encoder;
+    const entry: Preparation = known ?? {
+      controller: new AbortController(),
+      waiting: new Set(),
+    };
+    // Not a shared promise: a cancelled caller must leave nothing behind on a
+    // description that never arrives.
+    const waiter = Promise.withResolvers<RowEncoder>();
+    const abort = () => waiter.reject(signal!.reason);
+    entry.waiting.add(waiter);
     signal?.addEventListener("abort", abort, { once: true });
+    if (signal?.aborted) abort();
+    if (!known) {
+      cache.set(client, entry);
+      void describe(client, entry);
+    }
     try {
-      return await (signal
-        ? Promise.race([entry.ready, promise])
-        : entry.ready);
+      return await waiter.promise;
     } finally {
       signal?.removeEventListener("abort", abort);
-      if (--entry.waiting === 0 && signal?.aborted && !entry.encoder) {
+      entry.waiting.delete(waiter);
+      if (!entry.waiting.size && signal?.aborted && !entry.encoder) {
         if (cache.get(client) === entry) cache.delete(client);
         entry.controller.abort();
       }
+    }
+  }
+  async function describe(client: ClickHouseClient, entry: Preparation) {
+    try {
+      entry.encoder = await prepare(
+        client,
+        table,
+        columns,
+        entry.controller.signal,
+      );
+      for (const { resolve } of entry.waiting) resolve(entry.encoder);
+    } catch (error) {
+      if (cache.get(client) === entry) cache.delete(client);
+      for (const { reject } of entry.waiting) reject(error);
     }
   }
   async function send(

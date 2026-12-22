@@ -79,7 +79,8 @@ type Batch = {
 };
 
 // A call whose rows are not in a batch yet.
-type Entry = { done: boolean; flush: boolean; batch?: Batch };
+// `boundary` marks the last call that some flush covers.
+type Entry = { done: boolean; boundary: boolean; batch?: Batch };
 
 type Call = { encoder: RowEncoder; body: Buffer; rows: number };
 type Waiting = Call & PromiseWithResolvers<Batch> & { signal?: AbortSignal };
@@ -153,8 +154,6 @@ export function writer(
   const waiting: Waiting[] = [];
   // Calls that have started but whose rows are not in a batch yet.
   const entering = new Set<Entry>();
-  // How many of them a flush is waiting to send.
-  let owed = 0;
   const changed = new Set<() => void>();
   // Batches that have not finished, including their onBatchFailed call.
   const live = new Set<Batch>();
@@ -179,10 +178,21 @@ export function writer(
     batch.parts.length = 0;
     const token = randomUUID();
     let failure: BatchFailed<Row> | undefined;
+    let outcome: BatchFailed["outcome"] = "not-sent";
+    // The client can be a wrapper that calls this writer. Start requests on an
+    // empty stack, so that it never sees a half-finished change of state.
+    await Promise.resolve();
     try {
+      batch.controller.signal.throwIfAborted();
+      outcome = "uncertain";
       await target.send(batch.encoder, body, token, batch.controller.signal);
     } catch (cause) {
-      failure = await failed("uncertain", body, token, cause);
+      failure = await failed(
+        outcome,
+        body,
+        outcome === "not-sent" ? undefined : token,
+        cause,
+      );
     }
     sending--;
     finish(batch, failure);
@@ -228,6 +238,8 @@ export function writer(
   }
 
   async function report(failure: BatchFailed<Row>) {
+    // Like a request, this can call the writer.
+    await Promise.resolve();
     try {
       await options.onBatchFailed(failure);
     } catch (error) {
@@ -331,17 +343,30 @@ export function writer(
       : [input as Row];
     if (!rows.length) return;
     // Registered before encoding, which can run getters that call the writer.
-    const entry: Entry = { done: false, flush: false };
+    const entry: Entry = { done: false, boundary: false };
     entering.add(entry);
     try {
       return (entry.batch = await accept(rows, signal));
     } finally {
       entry.done = true;
-      entering.delete(entry);
-      // Send once the last call that a flush covers has found its batch.
-      if (entry.flush && --owed === 0) seal();
+      leave(entry);
       notify();
     }
+  }
+
+  // Sends once every call up to a flush's boundary has found its batch. If the
+  // boundary call leaves first, the call before it becomes the boundary.
+  function leave(entry: Entry) {
+    let previous: Entry | undefined;
+    if (entry.boundary)
+      for (const other of entering) {
+        if (other === entry) break;
+        previous = other;
+      }
+    entering.delete(entry);
+    if (!entry.boundary) return;
+    if (previous) previous.boundary = true;
+    else seal();
   }
 
   // Waits for writer state to change. An abort removes the listener, so a
@@ -381,11 +406,8 @@ export function writer(
   type Work = ReturnType<typeof outstanding>;
 
   function send({ calls }: Work) {
-    for (const call of calls)
-      if (!call.flush) {
-        call.flush = true;
-        owed++;
-      }
+    const last = calls.at(-1);
+    if (last) last.boundary = true;
     seal();
   }
 
@@ -430,6 +452,7 @@ export function writer(
 
   async function close(signal?: AbortSignal) {
     const abort = () => giveUp(signal!.reason);
+    signal?.addEventListener("abort", abort, { once: true });
     if (closing) {
       if (signal?.aborted) abort();
     } else {
@@ -443,7 +466,6 @@ export function writer(
       else send(work);
       finished(work).then(closed.resolve, closed.reject);
     }
-    signal?.addEventListener("abort", abort, { once: true });
     try {
       await closing;
     } finally {

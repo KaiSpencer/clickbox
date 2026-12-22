@@ -683,6 +683,127 @@ test("calls made while the writer runs outside code are not lost", async () => {
   expect(requests.map(ids)).toEqual([[0], [1], [2]]);
 });
 
+test("a client that aborts close while the writer works sends nothing more", async () => {
+  const { open, exec, requests } = fixture();
+  const send = exec.getMockImplementation()!;
+  // Closing from inside the request that a later call set off.
+  const first = open({ maxRows: 2, maxConcurrentFlushes: 1 });
+  let close: Promise<unknown> | undefined;
+  exec.mockImplementationOnce((call) => {
+    close = first.close(AbortSignal.abort()).catch((error) => error);
+    return send(call);
+  });
+  await first.add(row(1));
+  await first.add([row(2), row(3)]).catch(() => {});
+  await vi.waitFor(() => expect(close).toBeDefined());
+  expect(await close).toMatchObject({
+    failures: [
+      { outcome: "uncertain", rows: [row(1)] },
+      { outcome: "not-sent", rows: [row(2), row(3)] },
+    ],
+  });
+  expect(requests.length).toBeLessThanOrEqual(1);
+
+  // Aborting the signal of the close() that sends the batch.
+  const second = open();
+  await second.add(row(4));
+  const controller = new AbortController();
+  let signal: AbortSignal | undefined;
+  exec.mockImplementationOnce(({ abort_signal }) => {
+    controller.abort(Error("deadline"));
+    signal = abort_signal;
+    return Promise.reject(Error("aborted"));
+  });
+  await expect(second.close(controller.signal)).rejects.toMatchObject({
+    failures: [{ outcome: "uncertain" }],
+  });
+  expect(signal?.aborted).toBe(true);
+});
+
+test("a queued call whose batch was sent does not reject", async () => {
+  const { open, exec, requests, sent } = fixture({ hold: true });
+  const writer = open({ maxRows: 1, maxBufferedBytes: 8 });
+  await writer.add(row(1));
+  await sent(1);
+  const send = exec.getMockImplementation()!;
+  const controller = new AbortController();
+  exec.mockImplementationOnce((call) => {
+    controller.abort();
+    return send(call);
+  });
+  const queued = writer.add(row(2), controller.signal);
+  requests[0]!.done.resolve();
+  await queued;
+  await sent(2);
+  requests[1]!.done.resolve();
+  await writer.close();
+});
+
+test("a client that closes the writer during a table lookup stops it", async () => {
+  const { open, query, exec } = fixture();
+  const writer = open();
+  let close: Promise<void> | undefined;
+  let signal: AbortSignal | undefined;
+  query.mockImplementationOnce(((call: { abort_signal: AbortSignal }) => {
+    signal = call.abort_signal;
+    close = writer.close(AbortSignal.abort(Error("deadline")));
+    return new Promise(() => {});
+  }) as never);
+  await expect(writer.add(row(1))).rejects.toThrow("deadline");
+  await close;
+  expect(signal?.aborted).toBe(true);
+  expect(exec).not.toHaveBeenCalled();
+});
+
+test("a stalled table lookup keeps nothing from callers that gave up", async () => {
+  const { open, query } = fixture();
+  const lookup = Promise.withResolvers<never>();
+  query.mockReturnValueOnce(lookup.promise);
+  const writer = open();
+  const patient = writer.add(row(0)).catch((error) => error);
+  const storage = new AsyncLocalStorage<object>();
+  const contexts: WeakRef<object>[] = [];
+  for (let i = 1; i <= 20; i++) {
+    const context = {};
+    contexts.push(new WeakRef(context));
+    await storage.run(context, async () => {
+      const controller = new AbortController();
+      const add = writer.add(row(i), controller.signal);
+      const flush = writer.flush(controller.signal);
+      controller.abort();
+      await Promise.allSettled([add, flush]);
+    });
+  }
+  await vi.waitFor(() => {
+    collect();
+    expect(contexts.filter((c) => c.deref()).length).toBeLessThanOrEqual(1);
+  });
+  lookup.reject(Error("disconnect"));
+  expect(await patient).toMatchObject({ _tag: "TransportError" });
+  await writer.close();
+});
+
+test("a flush does not wait for calls made after it", async () => {
+  const { statement, client, open, query, requests, sent } = fixture();
+  const writer = open();
+  await writer.add(row(0));
+  await writer.flush();
+  const first = writer.add(row(1));
+  const flushed = writer.flush();
+  statement.invalidate(client);
+  const lookup = Promise.withResolvers<never>();
+  query.mockReturnValueOnce(lookup.promise);
+  const second = writer.add(row(2)).catch(() => {});
+  const later = writer.flush();
+  await first;
+  await flushed;
+  await sent(2);
+  expect(requests.map(ids)).toEqual([[0], [1]]);
+  lookup.reject(Error("disconnect"));
+  await Promise.all([second, later]);
+  await writer.close();
+});
+
 test("an aborted signal stops only the wait for flush", async () => {
   const { open, requests, sent } = fixture();
   const writer = open();

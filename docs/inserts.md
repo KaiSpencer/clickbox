@@ -205,7 +205,7 @@ process.once("SIGTERM", async () => {
 });
 ```
 
-If the signal passed to `close` aborts, rows that were never sent fail as `not-sent` and running requests are cancelled as `uncertain`. `close` then stops waiting for `onBatchFailed`, so take the failed rows from its `FlushFailed` error if you want to save them.
+If the signal passed to `close` aborts, batches that were never sent fail as `not-sent` and running requests are cancelled as `uncertain`. `close` then stops waiting for `onBatchFailed`, so take the failed rows from its `FlushFailed` error if you want to save them. An `add` or `write` call that is still waiting to join a batch rejects with the reason for the abort instead, and its rows are not in that error.
 
 If you abort `add` or `write` while it waits for space, its rows are dropped. Once `write` has rows in a batch, aborting it only stops the wait, and the batch is still sent. Aborting `flush` also only stops the wait.
 
