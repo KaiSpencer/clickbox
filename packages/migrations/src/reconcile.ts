@@ -538,30 +538,38 @@ export const rebase = Effect.fn("Migration.rebase")(function* (
   // written before. Applying those first can break it or strand a backfill, so
   // the way out keeps the order.
   if (pending.length) {
-    const first = pending[0]!.path.split("/")[0]!;
-    const applied = rest.at(-pending.length - 1)?.path.split("/")[0];
-    if (!applied || name > applied)
-      return yield* fault(
-        name,
-        "This migration is already in order. Run clickbox migrate apply.",
-      );
+    const directory = (step: { path: string }) => step.path.split("/")[0]!;
+    // A migration that has started counts as applied, because its directory
+    // can no longer be renamed.
+    const last = rest.at(-pending.length - 1);
+    const started = last && directory(last);
+    const next = pending.map(directory).find((dir) => dir !== started);
+    const apply =
+      " Finish every backfill that has started before you run clickbox migrate apply.";
+    if (!started || name > started)
+      return yield* fault(name, "This migration is already in order." + apply);
     return yield* fault(
       name,
-      first +
-        " is not applied yet. If another target has it, rebase against that target. If " +
+      directory(pending[0]!) +
+        " is not fully applied yet. If another target has every other migration, rebase against that target. If " +
         name +
-        " and the pending migrations are unpublished on every target, rename the directory to a timestamp after " +
-        applied +
-        " and before " +
-        first +
-        ". If none is free, first give the pending migrations later timestamps in the same order." +
+        (next ? " and the migrations from " + next + " on are" : " is") +
+        " unpublished on every target, rename the directory to a timestamp after " +
+        started +
+        (next
+          ? " and before " +
+            next +
+            ". If none is free, first give the migrations from " +
+            next +
+            " on later timestamps in the same order."
+          : ".") +
         " Update requires in every backfill.json that names a renamed directory" +
         (jobs.length
           ? ", such as " +
             jobs.map((job) => `backfills/${job}/backfill.json`).join(" and ")
           : "") +
         "." +
-        " Then finish every backfill that has started before you run clickbox migrate apply.",
+        apply,
     );
   }
   // The gates of applied migrations opened before they ran. A migration that

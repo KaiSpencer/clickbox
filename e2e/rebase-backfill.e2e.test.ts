@@ -171,7 +171,10 @@ serverTests("Rebase and backfills", (it) => {
       );
       yield* p.file("schema/events.sql", events("", " COMMENT 'late'"));
       const placed = yield* p.place(late, waited);
-      yield* p.exec(["migrate", "rebase", placed], /already in order/);
+      yield* p.exec(
+        ["migrate", "rebase", placed],
+        /already in order\. Finish every backfill that has started before/,
+      );
 
       // The job works again, even after a lost reply.
       const deaf = yield* proxy(p.url, {
@@ -197,6 +200,64 @@ serverTests("Rebase and backfills", (it) => {
       yield* p.exec(["migrate", "apply"]);
       yield* p.clean;
       yield* p.copied;
+    }),
+  );
+
+  it.effect("keeps a migration that is half applied in its place", () =>
+    Effect.gen(function* () {
+      const p = yield* project;
+      const half = yield* p.later(
+        yield* p.addMigration(
+          "half",
+          "ALTER TABLE copies ADD COLUMN extra UInt8;\nALTER TABLE copies MODIFY COMMENT 'filled'",
+        ),
+        2,
+      );
+      yield* p.copies(" COMMENT 'filled'", ", extra UInt8");
+      const deaf = yield* proxy(p.url, {
+        rules: [
+          { match: /ADD COLUMN extra/, fault: "loseResponse", once: true },
+        ],
+      });
+      yield* Effect.flip(
+        clickboxJson(
+          ["migrate", "apply", p.migrations],
+          deaf.url,
+          undefined,
+          p.cwd,
+        ),
+      );
+      const lost = deaf.sent(/ADD COLUMN extra/).at(-1)!;
+      yield* p.exec(["migrate", "resolve", lost.queryId!]);
+      expect((yield* p.exec(["migrate", "status"])).pending).toBe(1);
+
+      const late = yield* p.early(
+        "late",
+        "ALTER TABLE events MODIFY COMMENT 'late'",
+      );
+      yield* p.file("schema/events.sql", events("", " COMMENT 'late'"));
+      yield* p.exec(
+        ["migrate", "rebase", late],
+        new RegExp(`late is unpublished .* timestamp after ${half}\\. Update`),
+      );
+      const next = yield* p.later(
+        yield* p.addMigration(
+          "next",
+          "ALTER TABLE events ADD COLUMN extra UInt8",
+        ),
+        6,
+      );
+      yield* p.file(
+        "schema/events.sql",
+        events(", extra UInt8", " COMMENT 'late'"),
+      );
+      yield* p.exec(
+        ["migrate", "rebase", late],
+        new RegExp(`timestamp after ${half} and before ${next}\\.`),
+      );
+      yield* p.later(late, 4);
+      yield* p.exec(["migrate", "apply"]);
+      yield* p.clean;
     }),
   );
 
