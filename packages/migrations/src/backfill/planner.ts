@@ -295,7 +295,6 @@ export const planDefinition = Effect.fn("Backfill.planDefinition")(function* (
       range: {
         column: spec.range.column,
         type,
-        ...(zone === undefined ? {} : { toDate: zone }),
         ...layout.full,
       },
     },
