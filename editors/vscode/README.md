@@ -23,7 +23,7 @@ Follow the [getting started guide](https://clickbox.dev/docs/getting-started) to
 
 ## If nothing happens in a SQL file
 
-Run **Clickbox: Restart SQL Language Server**. It warns you if the CLI was not found. Then check these:
+Run **Clickbox: Restart SQL Language Server**. It warns you if no open folder has the CLI. Then check these:
 
 - **The CLI is installed in the folder you opened.** In a monorepo, the CLI may be in a package or in a parent folder instead. Set `clickbox.executable` to its path, relative to the folder you opened. For example, use `packages/app/node_modules/.bin/clickbox` or `../../node_modules/.bin/clickbox`.
 - **The nearest `tsconfig.json` has a `clickbox-cli` content mapper**, directly or through `extends`. `npx clickbox init` adds it.
@@ -39,10 +39,10 @@ Run **Clickbox: Restart SQL Language Server**. It warns you if the CLI was not f
 
 ## Platforms
 
-Analysis runs locally in embedded ClickHouse (chDB) on macOS and glibc-based Linux. chDB has no build for Windows or Alpine. The extension is untested on those platforms. Set `CLICKBOX_URL` in the editor's environment to use a ClickHouse server for analysis instead.
+Analysis runs locally in embedded ClickHouse (chDB) on macOS and glibc-based Linux. chDB has no build for Windows or Alpine. The extension is untested on those platforms. To use a ClickHouse server for analysis instead, set `CLICKBOX_URL` in the editor's environment and leave `source` unset in the content mapper's `options`, or set it to `live`. With `source` set to `history` or `desired`, analysis always needs chDB.
 
 ## Trust and data
 
-Only open projects you trust. The extension runs the CLI from your workspace, which replays your local migrations in chDB. When `CLICKBOX_URL` is set, supported queries are sent to that server for description. Avoid production credentials.
+Only open projects you trust. The extension runs the CLI from your workspace, which replays your local migrations in chDB. When it analyzes against `CLICKBOX_URL`, it sends supported queries to that server for description. Avoid production credentials.
 
 See [editor support](https://clickbox.dev/docs/editor) for everything the editor can do and its limits. Report problems on [GitHub](https://github.com/KaiSpencer/clickbox/issues).

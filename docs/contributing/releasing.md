@@ -90,11 +90,11 @@ Sign in to the [publisher page](https://marketplace.visualstudio.com/manage) and
 
 ### Open VSX
 
-Cursor and other editors install from Open VSX. The first release needs an [Eclipse account](https://accounts.eclipse.org/user/register) with your GitHub username filled in and a signed publisher agreement, which you accept from the [Open VSX profile page](https://open-vsx.org/user-settings/profile). Create an [access token](https://open-vsx.org/user-settings/tokens), then publish from `editors/vscode` in zsh.
+Cursor and other editors install from Open VSX. The first release needs an [Eclipse account](https://accounts.eclipse.org/user/register) with your GitHub username filled in and a signed publisher agreement, which you accept from the [Open VSX profile page](https://open-vsx.org/user-settings/profile). Create an [access token](https://open-vsx.org/user-settings/tokens), then publish from `editors/vscode` in zsh. Skip `create-namespace` after the first release.
 
 ```sh
 read -s "OVSX_PAT?Open VSX token: " && export OVSX_PAT
-npx ovsx@1.5.0 create-namespace clickbox # first release only
+npx ovsx@1.5.0 create-namespace clickbox
 npx ovsx@1.5.0 publish clickbox-sql-<version>.vsix
 unset OVSX_PAT
 ```

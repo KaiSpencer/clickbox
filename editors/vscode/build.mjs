@@ -17,12 +17,14 @@ const folders = new Set();
 for (const input of Object.keys(metafile.inputs)) {
   const match = input.match(/^.*node_modules\/(?:@[^/]+\/)?[^/]+/);
   if (match) folders.add(match[0]);
+  else if (!input.startsWith("src/"))
+    throw Error("Unexpected bundle input: " + input);
 }
 const notices = [];
 for (const folder of folders) {
   const meta = JSON.parse(await readFile(join(folder, "package.json"), "utf8"));
   const files = (await readdir(folder)).filter((f) =>
-    /^(licen[sc]e|notice)(\..*)?$/i.test(f),
+    /^(licen[sc]e|notice|third-?party-?notices?)(\..*)?$/i.test(f),
   );
   if (!files.length) throw Error("Missing third-party notice: " + meta.name);
   notices.push(meta.name + "@" + meta.version + " " + meta.license);
