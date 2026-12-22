@@ -178,7 +178,7 @@ const inspect = Effect.fn("Replicas.inspect")(function* ({
       message:
         reason +
         (replicas === 1
-          ? " It has one replica, so nothing is split. Do not add another one."
+          ? " It has one replica now, so new rows are not split. Do not add another one."
           : replicas === undefined
             ? " Clickbox could not count its replicas. Grant SELECT on system.database_replicas and check that the server can reach Keeper." +
               uncertain
