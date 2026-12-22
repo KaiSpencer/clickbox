@@ -56,9 +56,20 @@ export type ColumnUse = {
   readonly owner?: string;
   readonly columns: ReadonlySet<string>;
   readonly projection?: boolean;
+  // An index on columns alone. Any integer type works there.
+  readonly plain?: boolean;
   // A projection that selects *. ClickHouse can drop a column that only the
   // wildcard covers, but it refuses to rename any.
   readonly star?: boolean;
+};
+const plainColumns = (value: unknown): boolean => {
+  const current = node(value);
+  return (
+    current.type === "Identifier" ||
+    (current.type === "Function" &&
+      current.name === "tuple" &&
+      children(current.arguments).every(plainColumns))
+  );
 };
 // Clauses other than the keys that name columns. ClickHouse refuses to drop
 // such a column. It can rename one, except in a projection.
@@ -76,7 +87,11 @@ export function columnUses(ast: unknown): readonly ColumnUse[] {
     add("TTL", column.ttl, name);
   }
   for (const index of children(list.indices))
-    add("INDEX " + text(index.name), index);
+    uses.push({
+      clause: "INDEX " + text(index.name),
+      columns: identifiers(index),
+      plain: plainColumns(index.expression),
+    });
   for (const constraint of children(list.constraints))
     add("CONSTRAINT " + text(constraint.name), constraint);
   for (const projection of children(list.projections))

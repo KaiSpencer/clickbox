@@ -435,7 +435,7 @@ const validate = Effect.fn("Migration.validate")(function* (
           (use) =>
             use.owner !== step.column &&
             (step.kind === "dropColumn" ||
-              (widens && !use.clause.startsWith("INDEX ")) ||
+              (widens && !use.plain) ||
               (step.kind === "renameColumn" && use.projection)) &&
             ((step.kind === "renameColumn" && use.star) ||
               [...use.columns].some((c) => names(c, step.column))),
