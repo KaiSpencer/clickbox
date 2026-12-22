@@ -1,7 +1,7 @@
 import type { FileFormat } from "@clickbox/core";
 import { readText } from "@clickbox/core/data-file";
 import { editorTokens } from "@clickbox/core/lexer";
-import { beforeRows } from "@clickbox/core/parser";
+import { readInsert } from "@clickbox/core/parser";
 import * as Effect from "effect/Effect";
 
 /** Rows for one table: a data file, or SQL that generates them. */
@@ -44,7 +44,7 @@ export type Insert =
       readonly settings?: Record<string, string>;
       /**
        * The table that a whole INSERT names, after its database if it has one.
-       * Nothing if that is not plain to see.
+       * Nothing for a function or a parameter.
        */
       readonly target?: readonly string[];
       /** Only for a query that Clickbox splits. */
@@ -57,39 +57,6 @@ const everyRow = {
   input_format_tsv_detect_header: "0",
   input_format_custom_detect_header: "0",
 };
-const upper = (token?: string) => token?.toUpperCase() ?? "";
-
-/** The table that an INSERT names, if that is plain to see. */
-function plainTarget(tokens: readonly string[]) {
-  let i = upper(tokens[1]) === "INTO" ? 2 : 1;
-  if (upper(tokens[i]) === "TABLE") i++;
-  const names: string[] = [];
-  for (;;) {
-    const [, quoted, plain] =
-      /^(?:[`"]([^`"\\]+)[`"]|([a-zA-Z_]\w*))$/.exec(tokens[i] ?? "") ?? [];
-    const name = quoted ?? plain;
-    // Without a name that is easy to read, say nothing about this INSERT.
-    if (!name) return undefined;
-    names.push(name);
-    if (tokens[++i] !== ".") break;
-    i++;
-  }
-  // The columns, unless this is a query. A column can be called select.
-  const query =
-    /^(SELECT|WITH|\()$/i.test(tokens[i + 1] ?? "") &&
-    !/^[,)]$/.test(tokens[i + 2] ?? "");
-  if (tokens[i] === "(" && !query) {
-    let depth = 0;
-    do {
-      if (tokens[i] === "(") depth++;
-      if (tokens[i] === ")") depth--;
-    } while (++i < tokens.length && depth);
-  }
-  // Otherwise a word such as FUNCTION was not the name.
-  return /^(VALUES|FORMAT|SETTINGS|SELECT|WITH|FROM|\()$/.test(upper(tokens[i]))
-    ? names
-    : undefined;
-}
 
 const once = (insert: Insert): Insert[] => [insert];
 
@@ -105,14 +72,14 @@ export const inserts = Effect.fn("Fixture.inserts")(function* ({
   const texts = (sql: string) =>
     editorTokens(sql).pipe(Effect.map((all) => all.map((token) => token.text)));
   const tokens = yield* texts(source);
-  const whole = upper(tokens[0]) === "INSERT";
+  const whole = tokens[0]?.toUpperCase() === "INSERT";
   const sql = whole ? source : "INSERT INTO " + table + " " + source;
   // Rows can follow either one, for a query that reads them with input(). Any
   // other query can read files of its own, and those may have headers.
-  const head = yield* beforeRows(sql);
-  const settings = head === undefined ? undefined : everyRow;
-  if (whole) return once({ sql, settings, target: plainTarget(tokens) });
-  const query = head === undefined ? tokens : yield* texts(head);
+  const { target, beforeRows } = yield* readInsert(sql);
+  const settings = beforeRows === undefined ? undefined : everyRow;
+  if (whole) return once({ sql, settings, target });
+  const query = beforeRows === undefined ? tokens : yield* texts(beforeRows);
   const sized = query.some(
     (_, i) => query.slice(i, i + 5).join("") === "{size:UInt64}",
   );

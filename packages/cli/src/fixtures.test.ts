@@ -63,13 +63,17 @@ it.effect("runs a whole INSERT as it is, even after comments", () =>
   }),
 );
 
-it.effect("reads the table that an INSERT names, if that is plain", () =>
+it.effect("reads the table that an INSERT names", () =>
   Effect.gen(function* () {
     for (const [source, target] of [
       ["INSERT INTO events VALUES (1)", ["events"]],
       ["insert into table `events` (id, `a)`) values (1)", ["events"]],
       ['INSERT INTO "dev".events SELECT 1', ["dev", "events"]],
-      ["INSERT events FORMAT CSV\n1", ["events"]],
+      ["INSERT INTO events (FROM numbers(1) SELECT number)", ["events"]],
+      ["INSERT INTO events$old SELECT 1", ["events$old"]],
+      ["INSERT INTO `ev\\x65nts` SELECT 1", ["events"]],
+      ["INSERT INTO events SELECT '{}'::JSON(a Int8)", ["events"]],
+      ["INSERT INTO dev.events FORMAT CSV\n1", ["dev", "events"]],
       ["INSERT INTO events (SELECT 1)", ["events"]],
       ["INSERT INTO events (* EXCEPT(b)) SETTINGS a = 1 SELECT 1", ["events"]],
       ["INSERT INTO `dev.events` VALUES (1)", ["dev.events"]],
@@ -79,7 +83,7 @@ it.effect("reads the table that an INSERT names, if that is plain", () =>
       ["INSERT INTO FUNCTION file('a.csv') SELECT 1", undefined],
       ["INSERT INTO TABLE FUNCTION null('a Int8') VALUES (1)", undefined],
       ["INSERT INTO {t:Identifier} VALUES (1)", undefined],
-      ["INSERT INTO `a\\`b` VALUES (1)", undefined],
+      ["INSERT INTO `a\\`b` VALUES (1)", ["a`b"]],
       ["INSERT INTO", undefined],
     ] as const) {
       const [insert] = yield* from(source);

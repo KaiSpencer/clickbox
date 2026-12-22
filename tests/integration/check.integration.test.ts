@@ -351,8 +351,8 @@ it.live(
       const fs = yield* FileSystem.FileSystem;
       const root = yield* fixture;
       const ddl = (events: string, other: string) =>
-        `CREATE TABLE events (${events}) ENGINE=MergeTree ORDER BY id; CREATE TABLE sink (n UInt64) ENGINE=MergeTree ORDER BY n; CREATE MATERIALIZED VIEW mv TO sink AS SELECT n FROM events; CREATE TABLE other (id ${other}) ENGINE=Memory;`;
-      const columns = "id UInt64, n SimpleAggregateFunction(sum, UInt64)";
+        `CREATE TABLE events (${events}) ENGINE=MergeTree ORDER BY id; CREATE TABLE sink (n UInt64) ENGINE=MergeTree ORDER BY n; CREATE MATERIALIZED VIEW mv TO sink AS SELECT n + throwIf(n = 0) AS n FROM events; CREATE TABLE other (id ${other}) ENGINE=Memory;`;
+      const columns = "id UInt64, n UInt64";
       yield* fs.writeFileString(
         join(root, "migrations/20260101000000_example/001_table.sql"),
         ddl(columns, "UInt32"),
@@ -402,6 +402,46 @@ it.live(
       expect(text.stderr.split(message)).toHaveLength(2);
       expect(text.stderr).toContain("1 error, 1 file checked (offline)");
     }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.live("compares the states of a view that the change reaches", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const root = yield* fixture;
+    const ddl = (level: string) =>
+      `CREATE TABLE events (id UInt64, size UInt32) ENGINE=MergeTree ORDER BY id; CREATE TABLE sink (id UInt64, n SimpleAggregateFunction(sum, UInt64), q AggregateFunction(quantile(0.9), UInt32)) ENGINE=AggregatingMergeTree ORDER BY id; CREATE MATERIALIZED VIEW mv TO sink AS SELECT id, count() AS n, quantileState(${level})(size) AS q FROM events GROUP BY id;`;
+    yield* fs.writeFileString(
+      join(root, "migrations/20260101000000_example/001_table.sql"),
+      ddl("0.9"),
+    );
+    yield* fs.makeDirectory(join(root, "schema"));
+    yield* fs.writeFileString(join(root, "schema/tables.sql"), ddl("0.5"));
+    const result = yield* run(root, [
+      "--source",
+      "desired",
+      "--compare",
+      "history",
+      "--json",
+    ]);
+    expect(result.status, result.stdout).toBe(0);
+    expect(JSON.parse(result.stdout)).toMatchObject({
+      diagnostics: [],
+      impact: {
+        limitations: [],
+        views: [
+          {
+            name: "mv",
+            before: { review: [] },
+            after: {
+              review: [
+                "q AggregateFunction(quantile(0.5), UInt32) → AggregateFunction(quantile(0.9), UInt32) destination",
+              ],
+            },
+          },
+        ],
+      },
+    });
+  }).pipe(Effect.provide(NodeServices.layer)),
 );
 
 it.live("reads views that replace their table from the desired schema", () =>
