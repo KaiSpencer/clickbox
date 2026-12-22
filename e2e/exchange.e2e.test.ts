@@ -668,8 +668,32 @@ serverTests("EXCHANGE TABLES", (it) => {
         p.command(
           `DROP ${/^(DICTIONARY|TABLE)/.exec(sql)?.[0] ?? "VIEW"} x SYNC`,
         );
+      // The oldest version needs a setting for Alias, which later ones may drop.
+      const needed = (yield* p.rows(
+        "SELECT name FROM system.settings WHERE name = 'allow_experimental_alias_table_engine'",
+      )) as { name: string }[];
+      const client = yield* connect(p.url);
+      const create = (sql: string) =>
+        Effect.promise(() =>
+          client
+            .command({
+              query: "CREATE " + sql,
+              clickhouse_settings: Object.fromEntries(
+                needed.map(({ name }) => [name, 1]),
+              ),
+            })
+            .then(
+              () => true,
+              (error: Error) => {
+                // Newer versions refuse some of these themselves.
+                if (/cannot be used to create a table/.test(error.message))
+                  return false;
+                throw error;
+              },
+            ),
+        );
       for (const [sql, reason] of refused) {
-        yield* p.command("CREATE " + sql);
+        if (!(yield* create(sql))) continue;
         yield* p.exec(["migrate", "plan"], reason);
         yield* drop(sql);
       }
