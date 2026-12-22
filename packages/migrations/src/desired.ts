@@ -24,35 +24,30 @@ const plain = (reason: string) =>
     .replace(/ Create a replacement and verify a backfill\.$/, "");
 
 /**
- * Why a reset is needed. The planner also says what a migration would keep in
- * the table of a view, which is wrong for a reset.
+ * Why a reset is needed. The planner also says what a migration would do to
+ * rows that stay and when a new view would run. A reset does neither, so keep
+ * only what is lost or rewritten.
  */
 function reasons(
-  {
-    risks,
-    changes,
-  }: {
-    risks: readonly string[];
-    changes: readonly { kind: string; target: string }[];
-  },
+  risks: readonly string[],
+  dropped: readonly string[],
   after: Snapshot,
 ) {
-  const views = new Set(
-    changes
-      .filter(({ kind }) => /^(dropView|modifyQuery|modifyRefresh)$/.test(kind))
-      .map(({ target }) => target),
-  );
-  const dropped = changes.filter(({ kind }) => kind === "dropView");
-  return [
-    ...risks.filter((risk) => !views.has(risk.split(":")[0]!)),
+  const causes = [
+    ...risks.filter((risk) =>
+      /will be (lost|deleted|replaced)|: .* deletes |can rewrite stored data/.test(
+        risk,
+      ),
+    ),
     ...dropped.map(
-      ({ target }) =>
-        target +
-        (after.some((t) => t.name === target)
+      (name) =>
+        name +
+        (after.some((t) => t.name === name)
           ? ": the view cannot change in place."
           : ": the view is no longer defined."),
     ),
   ];
+  return causes.length ? causes : risks;
 }
 
 /**
@@ -88,7 +83,16 @@ export const inPlaceChanges = Effect.fn("Schema.inPlaceChanges")(
       result.rewrite ||
       result.changes.some((change) => change.dataImpact !== "none")
     )
-      return { safe: false as const, reasons: reasons(result, to) };
+      return {
+        safe: false as const,
+        reasons: reasons(
+          result.risks,
+          result.changes
+            .filter((change) => change.kind === "dropView")
+            .map((change) => change.target),
+          to,
+        ),
+      };
     const created = result.changes.filter((change) => change.kind === "view");
     return {
       safe: true as const,

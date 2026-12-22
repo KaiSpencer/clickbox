@@ -65,11 +65,10 @@ export const resetRequests = Effect.acquireRelease(
   Effect.sync(() => {
     let asked = false;
     let open = true;
-    let text = "";
-    // Not readline, which also reports a last line without Enter.
+    // The terminal sends whole lines. Text without Enter comes from Ctrl+D, so
+    // do not keep it for a later Enter.
     const read = (data: string | Buffer) => {
-      const lines = (text + String(data)).split("\n");
-      text = lines.pop()!;
+      const lines = String(data).split("\n").slice(0, -1);
       if (lines.some((line) => line.trim().toLowerCase() === "r")) asked = true;
     };
     const end = () => {
@@ -111,7 +110,10 @@ export const forget = (keys: Keys | undefined) =>
 
 const interval = "250 millis";
 
-/** Wait for `r`, or for saved files that have stopped changing. */
+/**
+ * Wait for `r`, or for saved files that have stopped changing. A save comes
+ * first, because what it needs can change the user's mind.
+ */
 const next = Effect.fn("Dev.next")(function* (
   migrations: string,
   seen: string,
@@ -121,7 +123,10 @@ const next = Effect.fn("Dev.next")(function* (
   for (;;) {
     yield* Effect.sleep(interval);
     const current = fingerprint(migrations);
-    if (reset()) return { reset: true, seen: current };
+    if (reset()) {
+      if (current === seen) return { reset: true, seen };
+      yield* say("The files have changed since, so r was not used.");
+    }
     if (current !== seen && current === previous)
       return { reset: false, seen: current };
     previous = current;
@@ -222,26 +227,35 @@ export const follow = Effect.fn("Dev.follow")(function* (session: {
   const { server, migrations, notes, keys } = session;
   let { seen, applied, damaged } = session;
   let hinted = false;
+  // A reset must answer an offer, and nothing may have changed since. So an `r`
+  // from any other moment only leads to a question.
+  let offered = applied === undefined;
+  let valid = false;
+  const offer = Effect.fn("Dev.offer")(function* (reason: string) {
+    yield* forget(keys);
+    yield* say(reason);
+    offered = true;
+  });
   const save = Effect.fn("Dev.save")(function* (reset: boolean) {
     const before = applied;
     // Until this save succeeds, even an undone edit deserves an answer.
     applied = undefined;
+    offered = false;
+    valid = false;
     const wanted = yield* desired(migrations);
+    valid = true;
     for (const note of wanted.notes)
       if (!notes.has(note)) {
         notes.add(note);
         yield* say(note);
       }
-    if (damaged && !reset) {
-      yield* say(
+    if (damaged && !reset)
+      return yield* offer(
         "Not applied, because the database is incomplete. " + remedy(keys),
       );
-      return yield* checkQueries(notes);
-    }
     if (!reset && before && same(before.statements, wanted.statements)) {
       applied = before;
-      // An engine that only differs elsewhere can still break a query.
-      return yield* checkQueries(notes);
+      return;
     }
     const outcome = yield* verify(server, false).pipe(
       Effect.andThen(
@@ -254,24 +268,30 @@ export const follow = Effect.fn("Dev.follow")(function* (session: {
       connected(server),
     );
     damaged = outcome.is === "damaged";
-    if (outcome.is === "damaged" || outcome.is === "risky")
+    if (outcome.is === "damaged" || outcome.is === "risky") {
       yield* pause(outcome, keys);
-    else {
-      applied = wanted;
-      yield* report(outcome, wanted);
-      yield* session.usable;
-      if (!hinted && outcome.is !== "unchanged") {
-        hinted = true;
-        yield* say(
-          "This writes no migration. When the definitions are ready, run clickbox migrate generate <name>.",
-        );
-      }
+      offered = true;
+      return;
     }
-    yield* checkQueries(notes);
+    applied = wanted;
+    yield* report(outcome, wanted);
+    yield* session.usable;
+    if (!hinted && outcome.is !== "unchanged") {
+      hinted = true;
+      yield* say(
+        "This writes no migration. When the definitions are ready, run clickbox migrate generate <name>.",
+      );
+    }
   });
   for (;;) {
     const event = yield* next(migrations, seen, () => keys?.take() ?? false);
     seen = event.seen;
+    if (event.reset && !offered) {
+      yield* offer(
+        "This deletes all local rows and creates the database again. To confirm, type r and press Enter.",
+      );
+      continue;
+    }
     yield* save(event.reset).pipe(
       Effect.catch((error) => {
         if (!(error instanceof Unfinished))
@@ -279,11 +299,10 @@ export const follow = Effect.fn("Dev.follow")(function* (session: {
             explain(error).replace(/[.\s]*$/, ". Nothing was changed."),
           );
         damaged = true;
-        return Effect.andThen(
-          forget(keys),
-          Effect.suspend(() => say(error.message + " " + remedy(keys))),
-        );
+        return offer(error.message + " " + remedy(keys));
       }),
     );
+    // Whatever happened to the database, the queries depend only on the files.
+    if (valid) yield* checkQueries(notes);
   }
 });

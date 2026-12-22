@@ -33,7 +33,7 @@ After each valid save the project's queries are checked against `schema/`, as `c
 
 A reset always deletes all local rows, so it needs a decision:
 
-- In a terminal without a command after `--`, it is `r` and Enter. A single key is too easy to press by accident. An `r` from before the warning is dropped, also at startup.
+- In a terminal without a command after `--`, it is `r` and Enter. A single key is too easy to press by accident. It only counts as the answer to an offer, and only if no file has changed since. At any other moment it leads to a question first. A terminal sends whole lines, so an `r` typed before the offer counts if the user presses Enter after it.
 - With a command, the command may read the terminal, so there is no key. The user stops it and runs `clickbox dev --reset`.
 - `--reset-on-change` decides in advance.
 - A background job such as `clickbox dev &` has no key either, because the system suspends a background job that reads the terminal.

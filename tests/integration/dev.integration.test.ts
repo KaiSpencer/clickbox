@@ -66,10 +66,13 @@ const session = Effect.fn(function* (
     keys,
     fiber,
     until,
-    heard: (text: string) =>
-      until(text, () => said.some((line) => line.includes(text))).pipe(
-        Effect.andThen(Effect.sync(() => void (said.length = 0))),
-      ),
+    /** Wait for a line, and forget it and everything before it. */
+    heard: (text: string) => {
+      const at = () => said.findIndex((line) => line.includes(text));
+      return until(text, () => at() >= 0).pipe(
+        Effect.andThen(Effect.sync(() => void said.splice(0, at() + 1))),
+      );
+    },
   };
 });
 const changing = ["INSERT INTO", "ALTER TABLE"];
@@ -84,19 +87,11 @@ it.live(
         keys.reset = true;
         drop();
       });
-      yield* save(table("id UInt64, a String"));
-      yield* heard("may have run this statement");
-      yield* Effect.sleep("600 millis");
-      expect(writes).toEqual(changing);
-      yield* save(table("id UInt64, a String, b String"));
-      yield* heard("Not applied, because the database is incomplete.");
-      expect(writes).toEqual(changing);
-
-      // Queries can still be checked, because that needs no database.
+      // Checking queries needs no database, so a failure does not stop it.
       yield* fs.makeDirectory(join(root, "queries"));
       yield* fs.writeFileString(
         join(root, "queries/names.sql"),
-        "SELECT b FROM events\n",
+        "SELECT missing FROM events\n",
       );
       const cwd = process.cwd();
       yield* Effect.acquireRelease(
@@ -104,6 +99,12 @@ it.live(
         () => Effect.sync(() => process.chdir(cwd)),
       );
       yield* save(table("id UInt64, a String"));
+      yield* heard("may have run this statement");
+      yield* heard("queries/names.sql");
+      yield* Effect.sleep("600 millis");
+      expect(writes).toEqual(changing);
+      yield* save(table("id UInt64, a String, b String"));
+      yield* heard("Not applied, because the database is incomplete.");
       yield* heard("queries/names.sql");
       expect(writes).toEqual(changing);
 

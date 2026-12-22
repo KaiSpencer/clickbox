@@ -139,6 +139,23 @@ it.live("refuses what loses or rewrites rows, and says why", () =>
         [events(), totals, counts()],
       ),
     ).toBe("counts: the view cannot change in place.");
+    // A migration would let this view wait. A reset runs it at once.
+    expect(
+      yield* reasons(
+        [
+          events("id UInt64"),
+          totals,
+          counts(undefined, "REFRESH EVERY 1 DAY APPEND"),
+        ],
+        [events(), totals],
+      ),
+    ).toBe("events.name: stored values will be lost.");
+    expect(
+      yield* reasons(
+        [events("id UInt64, n UInt64")],
+        [events("id UInt64, n UInt32")],
+      ),
+    ).toContain("UInt32 → UInt64");
     // A view that replaces an existing table deletes the rows in it.
     expect(
       yield* reasons(

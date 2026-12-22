@@ -212,7 +212,14 @@ test("r deletes local rows in a terminal, and only then", async () => {
   const query = await connect(project);
   await query("INSERT INTO events VALUES (1, 'a')");
 
+  // Nothing asked for a reset, so this only leads to a question.
+  session.type("r\n");
+  await session.said("To confirm, type r and press Enter.");
+
+  // The answer to that question does not cover a save that comes in between.
   await save(project, table("id UInt64"));
+  session.type("r\n");
+  await session.said("so r was not used");
   await session.said(
     "Type r and press Enter to delete all local rows and create the database again.",
   );
@@ -221,11 +228,18 @@ test("r deletes local rows in a terminal, and only then", async () => {
   await session.said("Nothing was changed.");
   // Never delete rows for definitions that cannot be created.
   session.type("r\n");
+  await session.said("To confirm, type r and press Enter.");
+  session.type("r\n");
   await session.said("Nothing was changed.");
   expect(await query("SELECT count() FROM events")).toBe("1");
 
+  // Ctrl+D sends an r without Enter. A later Enter does not complete it.
+  session.type("r\x04");
   await save(project, table("id UInt64"));
   await session.said("Type r and press Enter");
+  session.type("\n");
+  await new Promise((resolve) => setTimeout(resolve, 1000));
+  expect(await query("SELECT count() FROM events")).toBe("1");
   session.type("r\n");
   await session.said("Deleted all local rows");
   expect(await query(columns)).toBe("id");
