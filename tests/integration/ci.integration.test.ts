@@ -2318,6 +2318,75 @@ ${view("archiver", "archive", "SELECT day, n FROM totals")}`,
   }).pipe(Effect.provide(NodeServices.layer)),
 );
 
+it.live("accepts the jobs that backfill create writes", () =>
+  Effect.gen(function* () {
+    const { commit, report, project } = yield* repository();
+    const jobs = {
+      // The format of the first release, and version 2.
+      single: ["id, count() AS n", "id UInt32, n UInt64", "MergeTree"],
+      several: [
+        "id, day, count() AS n, sum(size) AS total, max(note) AS last",
+        "id UInt32, day Date, n UInt64, total UInt64, last String",
+        "MergeTree",
+      ],
+      // Without a count, the check skips empty groups.
+      summed: [
+        "id, note, sum(size) AS total",
+        "id UInt32, note String, total UInt64",
+        "SummingMergeTree",
+      ],
+    } as const;
+    const keys = { single: "id", several: "id, day", summed: "id, note" };
+    const names = ["single", "several", "summed"] as const;
+    yield* commit({
+      [second]: names
+        .map((name) => {
+          const [query, columns, engine] = jobs[name];
+          return `CREATE TABLE ${name} (${columns}) ENGINE = ${engine} ORDER BY (${keys[name]});
+CREATE MATERIALIZED VIEW ${name}_mv TO ${name} AS SELECT ${query} FROM events GROUP BY ${keys[name]};`;
+        })
+        .join("\n"),
+    });
+    expect(kinds((yield* report(1, "--fail-on", "backfill")).reviews)).toEqual(
+      names.map((name) => ["backfill", name + "_mv"]),
+    );
+    for (const name of names) {
+      const created = yield* capture(
+        process.execPath,
+        [
+          cli,
+          ...`backfill create ${name} --view ${name}_mv --range-column id --from 0 --to 10 --batch-size 5`.split(
+            " ",
+          ),
+        ],
+        project,
+      );
+      expect(created.status, created.stdout + created.stderr).toBe(0);
+    }
+    // A migration that waits for a job makes the report check its SQL.
+    yield* commit(
+      Object.fromEntries(
+        names.flatMap((name, i) => {
+          const gated = `migrations/2026010${i + 3}000000_after_${name}/`;
+          return [
+            [
+              gated + "migration.sql",
+              `ALTER TABLE ${name} ADD COLUMN more UInt32;`,
+            ],
+            [gated + "requires.json", JSON.stringify({ backfill: name })],
+          ];
+        }),
+      ),
+    );
+    const covered = yield* report(0, "--fail-on", "backfill");
+    expect(covered.problems).toEqual([]);
+    expect(covered.unchecked).toEqual([]);
+    expect(kinds(covered.reviews)).toEqual(
+      names.map((name) => ["deploy", name + "_mv"]),
+    );
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
 it.live("explains why it cannot start", () =>
   Effect.gen(function* () {
     const { run, root, git } = yield* repository();
