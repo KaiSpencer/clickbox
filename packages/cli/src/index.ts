@@ -53,6 +53,9 @@ else if (process.argv[2] === "init") {
 } else if (process.argv[2] === "check") {
   const { check } = await loadCli(() => import("./check.ts"));
   await run(check(args));
+} else if (process.argv[2] === "explain") {
+  const { explain } = await loadCli(() => import("./explain.ts"));
+  await run(explain(args));
 } else if (process.argv[2] === "dev") {
   // Handles signals itself, so it can return the exit code of its command.
   const { dev } = await loadCli(() => import("./dev/index.ts"));
@@ -65,7 +68,7 @@ else if (process.argv[2] === "init") {
   await run(migrate(projectArgs(process.argv.slice(2))));
 } else {
   console.log(
-    "Usage: clickbox --version | clickbox init [--dry-run] | clickbox bench [options] | clickbox check [options] [paths...] | clickbox lsp | clickbox migrate --help | clickbox schema --help | clickbox backfill --help",
+    "Usage: clickbox --version | clickbox init [--dry-run] | clickbox bench [options] | clickbox check [options] [paths...] | clickbox explain [options] <query.sql> | clickbox lsp | clickbox migrate --help | clickbox schema --help | clickbox backfill --help",
   );
   if (!["--help", "-h"].includes(process.argv[2] ?? "")) process.exitCode = 1;
 }

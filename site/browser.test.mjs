@@ -1278,12 +1278,12 @@ test("docs switch clients, copy the visible panel and show inferred types", asyn
     const inserts = page.locator('article[data-guide="inserts"]');
     assert.equal(
       await inserts.locator('[data-api="Effect"]:visible').count(),
-      3,
+      4,
     );
     await inserts.locator('[data-client="Promise"]').last().click();
     assert.equal(
       await inserts.locator('[data-api="Promise"]:visible').count(),
-      3,
+      4,
     );
     assert.equal(
       await page.locator("pre[data-api]:not(:has([data-hint]))").count(),

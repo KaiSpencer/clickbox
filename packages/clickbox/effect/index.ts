@@ -1,5 +1,9 @@
-import { Context, Effect, Layer, Schema, Stream } from "effect";
+import { Context, Effect, Layer, Schema, type Scope, Stream } from "effect";
 import {
+  BatchFailed,
+  FlushFailed,
+  InvalidParameter,
+  WriterClosed,
   describe,
   isQueryError,
   type QueryError,
@@ -7,6 +11,7 @@ import {
   type Insert,
   type InsertOptions,
   type Query,
+  type WriterOptions as PromiseWriterOptions,
 } from "clickbox";
 
 import {
@@ -16,11 +21,122 @@ import {
   type Fields,
 } from "clickbox/sql";
 type Client = Parameters<Query<unknown, unknown>["run"]>[0];
-export type { QueryError } from "clickbox";
+export type {
+  BatchFailed,
+  FlushFailed,
+  QueryError,
+  WriterClosed,
+} from "clickbox";
 // The runtime errors already carry literal tags for Effect.catchTag.
 function failure(cause: unknown): QueryError {
   if (isQueryError(cause)) return cause;
   throw cause;
+}
+export interface WriterOptions<R, RX = never> extends Omit<
+  PromiseWriterOptions<R>,
+  "onBatchFailed"
+> {
+  /**
+   * Runs once for every batch that fails, in a scope of its own. The writer
+   * never sends the batch again.
+   * Do not run the writer's own effects here. They can be waiting for it.
+   */
+  readonly onBatchFailed: (
+    failure: BatchFailed<R>,
+  ) => Effect.Effect<unknown, never, RX>;
+}
+export interface Writer<R> {
+  /**
+   * Succeeds once the rows are checked and buffered. They are not in
+   * ClickHouse yet.
+   */
+  readonly add: (
+    rows: R | readonly R[],
+  ) => Effect.Effect<void, QueryError | WriterClosed>;
+  /** Succeeds once ClickHouse has confirmed the batch that holds the rows. */
+  readonly write: (
+    rows: R | readonly R[],
+  ) => Effect.Effect<void, QueryError | WriterClosed | BatchFailed<R>>;
+  /** Sends what is buffered and waits for every call made so far. */
+  readonly flush: Effect.Effect<void, FlushFailed<R>>;
+  /**
+   * Refuses new rows, then flushes. The scope does this too. Interrupting it
+   * gives up on unsent rows and cancels the requests that are running.
+   */
+  readonly close: Effect.Effect<void, FlushFailed<R>>;
+}
+function openWriter<R, RX>(
+  client: Client,
+  statement: Insert<R>,
+  options: WriterOptions<R, RX>,
+): Effect.Effect<
+  Writer<R>,
+  InvalidParameter,
+  Exclude<RX, Scope.Scope> | Scope.Scope
+> {
+  const attempt = <E>(run: (signal: AbortSignal) => Promise<void>) =>
+    Effect.tryPromise({
+      try: run,
+      catch: (cause) => {
+        if (
+          cause instanceof BatchFailed ||
+          cause instanceof FlushFailed ||
+          cause instanceof WriterClosed
+        )
+          return cause as E;
+        return failure(cause) as E;
+      },
+    });
+  const open = Effect.gen(function* () {
+    const run = Effect.runPromiseWith(
+      yield* Effect.context<Exclude<RX, Scope.Scope>>(),
+    );
+    return yield* Effect.try({
+      try: () => {
+        if (typeof options?.onBatchFailed !== "function")
+          throw new InvalidParameter("Expected an onBatchFailed function");
+        return statement.writer(client, {
+          ...options,
+          // A scope of its own keeps what the handler acquires open until it is
+          // done. The writer's scope can close while it runs.
+          onBatchFailed: (batch) =>
+            run(Effect.scoped(Effect.asVoid(options.onBatchFailed(batch)))),
+        });
+      },
+      catch: (cause) => {
+        if (cause instanceof InvalidParameter) return cause;
+        throw cause;
+      },
+    });
+  });
+  return Effect.acquireRelease(open, (writer) =>
+    // onBatchFailed has these failures. An interrupted close() leaves callbacks
+    // running, and flush() waits for them, so that they never outlive the
+    // services they use.
+    Effect.promise(() =>
+      writer
+        .close()
+        .catch(() => {})
+        .then(() => writer.flush())
+        .catch(() => {}),
+    ),
+  ).pipe(
+    Effect.map((writer) => ({
+      add: (rows) => attempt((signal) => writer.add(rows, signal)),
+      write: (rows) => attempt((signal) => writer.write(rows, signal)),
+      flush: attempt((signal) => writer.flush(signal)),
+      close: attempt((signal) => {
+        // Calls that wait for space fail with this reason, so give it a tag.
+        const controller = new AbortController();
+        signal.addEventListener("abort", () =>
+          controller.abort(
+            new WriterClosed("The writer closed before sending these rows"),
+          ),
+        );
+        return writer.close(controller.signal);
+      }),
+    })),
+  );
 }
 function schemaFor(type: Definition, output: boolean): Schema.Schema<unknown> {
   const children = type.children.map((child) => schemaFor(child, output));
@@ -115,6 +231,11 @@ function borrow(client: Client) {
         try: (signal) => statement.insert(client, rows, { ...options, signal }),
         catch: failure,
       }),
+    /** A batching writer that sends its remaining rows when the scope closes. */
+    writer: <R, RX = never>(
+      statement: Insert<R>,
+      options: WriterOptions<NoInfer<R>, RX>,
+    ) => openWriter(client, statement, options),
     execute: <P>(command: Command<P>, params: NoInfer<P>) =>
       Effect.tryPromise({
         try: (signal) => command.execute(client, params, signal),

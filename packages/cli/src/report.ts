@@ -1,4 +1,13 @@
+import { DatabaseError, connectionHint } from "@clickbox/core";
 import type { AnalysisDiagnostic } from "@clickbox/analyzer/diagnostics";
+import type { PerformanceNote } from "@clickbox/analyzer/performance";
+
+// The driver rejects a bad URL before any request is sent.
+export const connectionMessage = (error: unknown) =>
+  error instanceof DatabaseError && error.operation === "connect"
+    ? "Cannot use CLICKBOX_URL. " +
+      (connectionHint(error.cause) ?? "Check its format and parameters.")
+    : undefined;
 
 export function range(
   sql: string,
@@ -34,6 +43,27 @@ export class Report {
       range?: ReturnType<typeof range>;
     }
   > = [];
+  // Present with --performance only. Null until every query has been judged.
+  // Notes are advice, so they are kept apart from errors and never fail a run.
+  notes?: Array<
+    Pick<PerformanceNote, "code" | "message" | "table"> & {
+      file: string;
+      range: ReturnType<typeof range>;
+    }
+  > | null;
+  note(
+    { code, message, table, span }: PerformanceNote,
+    file: string,
+    sql: string,
+  ) {
+    (this.notes ??= []).push({
+      code,
+      message,
+      file,
+      table,
+      range: range(sql, { start: span.begin, length: span.end - span.begin }),
+    });
+  }
   add(
     { code, message, span }: AnalysisDiagnostic,
     file?: string,
@@ -71,6 +101,11 @@ export class Report {
         .filter(Boolean)
         .join(" ");
     });
+    for (const { file, range, code, message } of this.notes ?? [])
+      lines.push(
+        `${file}:${range.start.line}:${range.start.column} note ${code} ${message}`,
+      );
+    if (this.notes === null) lines.push("Could not work out performance notes");
     if (this.source)
       lines.unshift(
         this.impact ? this.impact.base + " → " + this.source : this.source,
@@ -148,6 +183,10 @@ export class Report {
     lines.push(
       this.errors +
         (this.errors === 1 ? " error, " : " errors, ") +
+        (this.notes
+          ? this.notes.length +
+            (this.notes.length === 1 ? " note, " : " notes, ")
+          : "") +
         this.checked +
         (this.checked === 1 ? " file checked" : " files checked") +
         (this.mode ? " (" + this.mode + ")" : ""),
