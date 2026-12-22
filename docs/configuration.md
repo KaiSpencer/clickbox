@@ -28,7 +28,7 @@ The variable means different things to different tools, so that a development sh
 | `clickbox migrate`, `schema`, `backfill` | Commands that read or write the target require it. `migrate check`, `create` and `generate` work offline. |
 | Mapper and language server | Use live analysis when the variable is set and no `source` option is configured |
 
-Append query parameters to adjust the connection, for example `?request_timeout=600000`. See [long-running statements](recovery.md#long-running-statements). A parameter the client does not recognise is rejected before any request is sent, and the error names it.
+Append query parameters to adjust the connection, for example `?request_timeout=600000`. See [long-running statements](recovery.md#long-running-statements). A parameter the client does not recognise is rejected before any request is sent, and the error names it. `clickbox insights` does not name it, because its output is meant to be shared.
 
 Keep credentials in your shell or a secret manager, not in committed files. Use a read-only account for checks and editor analysis, and a separate account with DDL rights for migrations.
 

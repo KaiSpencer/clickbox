@@ -1,3 +1,4 @@
+import { DatabaseError } from "@clickbox/core";
 import { sourceHash } from "@clickbox/mapper/source-hash";
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
@@ -11,7 +12,6 @@ import {
   NoQueries,
   project,
 } from "../discovery.ts";
-import { connectionMessage } from "../report.ts";
 import { warning } from "../server-version.ts";
 import { LogError, readLog } from "./log.ts";
 import { isOrder, period, summarize, text } from "./report.ts";
@@ -91,7 +91,11 @@ function failure(error: unknown) {
     message:
       error instanceof LogError
         ? error.message
-        : (connectionMessage(error) ?? "Could not read the query log."),
+        : error instanceof DatabaseError && error.operation === "connect"
+          ? // Never name unknown parameters. A password with an unescaped & in
+            // it ends up as one.
+            "Cannot use CLICKBOX_URL. Check its format and parameters, and that special characters in the password are escaped."
+          : "Could not read the query log.",
   };
 }
 

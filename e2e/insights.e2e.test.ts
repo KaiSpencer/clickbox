@@ -173,7 +173,7 @@ serverTests("clickbox insights", (it) => {
         // Settings that change how JSON looks, or cut a result short.
         for (const [extra, partial] of [
           [
-            "output_format_json_named_tuples_as_objects=0, output_format_json_quote_64bit_floats=1, output_format_json_quote_64bit_integers=1, output_format_json_array_of_rows=1, empty_result_for_aggregation_by_empty_set=1",
+            "output_format_json_named_tuples_as_objects=0, output_format_json_quote_64bit_floats=1, output_format_json_quote_64bit_integers=1, output_format_json_array_of_rows=1, empty_result_for_aggregation_by_empty_set=1, session_timezone='Pacific/Kiritimati'",
             false,
           ],
           ["max_rows_to_group_by=1, group_by_overflow_mode='any'", true],
@@ -184,7 +184,10 @@ serverTests("clickbox insights", (it) => {
                 query: `ALTER USER ${other.name} SETTINGS readonly=${readonly}, ${extra}`,
               }),
             );
-            const { status, stdout } = p.start(["--json"], other.url);
+            const { status, stdout } = p.start(
+              ["--json", "--since", "1h"],
+              other.url,
+            );
             const found = JSON.parse(stdout);
             if (partial && readonly === 2) {
               expect(status).toBe(2);
@@ -293,6 +296,12 @@ serverTests("clickbox insights", (it) => {
               u.searchParams.set("log_level", "ERROR");
             }),
             "refused the credentials in CLICKBOX_URL",
+          ],
+          [
+            change((u) => {
+              u.search = `?http_header_X-ClickHouse-Key=abc&${wrong}`;
+            }),
+            "Cannot use CLICKBOX_URL",
           ],
           [`not a url ${password}`, "Cannot use CLICKBOX_URL"],
         ] as const)

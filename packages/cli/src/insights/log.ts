@@ -152,7 +152,7 @@ const isSet = (name: string) => `toFloat64(getSetting('${name}')) > 0`;
 // One statement, because a load balancer can send two to different servers.
 // Everything is text, because settings of the account change how JSON shows
 // numbers and tuples. event_date is the partition and sorting key, so older
-// days are not read.
+// days are not read. It is in the time zone of the server, not of the account.
 const statement = (period: number) => `SELECT
   hostName() AS name, currentDatabase() AS database, version() AS version,
   toString(toUnixTimestamp(now())) AS now,
@@ -172,7 +172,7 @@ const statement = (period: number) => `SELECT
     ${measures}
   ], ' ') AS line
   FROM system.query_log
-  WHERE event_date >= toDate(now() - INTERVAL ${period} SECOND)
+  WHERE event_date >= toDate(now() - INTERVAL ${period} SECOND, serverTimezone())
     AND event_time >= now() - INTERVAL ${period} SECOND
     AND type != 'QueryStart' AND is_initial_query
     AND current_database = currentDatabase()
