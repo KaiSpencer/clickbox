@@ -76,7 +76,7 @@ The view must read one table and contain only `SELECT`, `FROM` and `GROUP BY`. C
 | --- | --- |
 | Keys | One or more columns of the source table. One of them must be an unsigned integer of up to 64 bits, a `Date`, or a `DateTime` in UTC or without a time zone. |
 | Aggregates | `count()`, and `sum`, `min` or `max` of one column. For `AggregatingMergeTree`, also the [states](#aggregate-states) of these, of `avg` and `uniqExact`. |
-| Destination | `MergeTree`, `SummingMergeTree`, `AggregatingMergeTree` or `Memory`, with exactly the columns that the view returns |
+| Destination | `MergeTree`, `SummingMergeTree`, `AggregatingMergeTree` or `Memory`, with exactly the columns that the view returns. A `Memory` table can't have `max_rows_to_keep` or `max_bytes_to_keep` |
 
 This view has two keys and two aggregates.
 
@@ -212,6 +212,7 @@ A pause lets running batches finish and starts no new ones. Wait for the `run` c
 | Verification failed | Find and correct the data, then `resume`. Finished batches are checked again without inserting twice. |
 | The account lacks permission on the destination | Grant what the error names, then run the job again. |
 | The server doesn't let Clickbox change a setting | Set the value that the error names for your ClickHouse user, then run the same command again. With `group_by_overflow_mode = 'any'`, for example, ClickHouse skips groups without an error, in the copy and in the check. Clickbox sends safe values itself where the server allows it. |
+| The error is `AMBIGUOUS_COLUMN_NAME` and your ClickHouse user has `enable_analyzer = 0` | Set it to 1, the default, then run the same command again. |
 | The connection dropped and the batch is uncertain | Use `resolve`, as shown below. |
 | ClickHouse stopped a batch at a limit, such as `max_rows_to_group_by` | The batch is uncertain, because some rows can already be written. Check the destination for rows of that batch. Then raise the limit, or create another job with smaller batches for an empty destination. |
 | The job files or tables changed | Restore them. Clickbox won't continue a job whose inputs changed. |

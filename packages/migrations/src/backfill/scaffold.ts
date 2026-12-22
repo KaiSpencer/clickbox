@@ -1072,7 +1072,7 @@ export const scaffoldJob = Effect.fn("Backfill.create")(function* (
     !first.star &&
     !first.state &&
     // This check compares rows, and a group there can have several until merges.
-    target.engine !== "AggregatingMergeTree" &&
+    !["AggregatingMergeTree", "SummingMergeTree"].includes(target.engine) &&
     (yield* plainAlias(first.name)) &&
     range.name === key &&
     target.columns.length === 2 &&

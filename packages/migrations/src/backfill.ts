@@ -180,9 +180,18 @@ export const readJob = Effect.fn("Backfill.read")(function* (
   const ast = yield* parseSql(sql).pipe(
     Effect.mapError(() => fault(name, "Invalid backfill SQL.")),
   );
+  // Older versions accepted SETTINGS in the check, but refused the word anywhere
+  // in the insert. Where only a name has it, the check can't have the clause.
+  const named = /\bSETTINGS\b/i.test(sql);
+  const check = named
+    ? yield* parseSql(verify).pipe(
+        Effect.mapError(() => fault(name, "Invalid verification SQL.")),
+      )
+    : undefined;
   if (
     !validateBounds(ast, source, destination) ||
     hasSettings(ast) ||
+    hasSettings(check) ||
     !/^SELECT\s/i.test(verify)
   )
     return yield* fault(

@@ -594,7 +594,7 @@ serverTests("Generated backfills", (it) => {
     }),
   );
 
-  it.effect("fills a single count in an AggregatingMergeTree", () =>
+  it.effect("fills a single count in a table that merges rows", () =>
     Effect.gen(function* () {
       const { exec, file, command, rows } = yield* fixture;
       yield* command("INSERT INTO events VALUES (1),(1),(2)");
@@ -603,11 +603,13 @@ serverTests("Generated backfills", (it) => {
         `CREATE TABLE stored (id UInt32, n AggregateFunction(count)) ENGINE = AggregatingMergeTree ORDER BY id;
          CREATE MATERIALIZED VIEW stored_mv TO stored AS SELECT id, countState() AS n FROM events GROUP BY id;
          CREATE TABLE simple (id UInt32, n SimpleAggregateFunction(sum, UInt64)) ENGINE = AggregatingMergeTree ORDER BY id;
-         CREATE MATERIALIZED VIEW simple_mv TO simple AS SELECT id, count() AS n FROM events GROUP BY id;`,
+         CREATE MATERIALIZED VIEW simple_mv TO simple AS SELECT id, count() AS n FROM events GROUP BY id;
+         CREATE TABLE summed (id UInt32, n UInt64) ENGINE = SummingMergeTree ORDER BY id;
+         CREATE MATERIALIZED VIEW summed_mv TO summed AS SELECT id, count() AS n FROM events GROUP BY id;`,
       );
       yield* exec(["migrate", "generate", "counts"]);
       yield* exec(["migrate", "apply"]);
-      for (const name of ["stored", "simple"]) {
+      for (const name of ["stored", "simple", "summed"]) {
         const { spec, verify } = yield* exec(
           `backfill create ${name} --view ${name}_mv --from 1 --to 9 --batch-size 8`.split(
             " ",
@@ -646,9 +648,9 @@ serverTests("Generated backfills", (it) => {
       }
       expect(
         yield* rows(
-          "SELECT toUInt32(countMerge(n)) AS stored, (SELECT toUInt32(sum(n)) FROM simple) AS simple FROM stored",
+          "SELECT toUInt32(countMerge(n)) AS stored, (SELECT toUInt32(sum(n)) FROM simple) AS simple, (SELECT toUInt32(sum(n)) FROM summed) AS summed FROM stored",
         ),
-      ).toEqual([{ stored: 3, simple: 3 }]);
+      ).toEqual([{ stored: 3, simple: 3, summed: 3 }]);
     }),
   );
 

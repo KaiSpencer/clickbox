@@ -1,6 +1,8 @@
 import { expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import { stoppedBy } from "../attempt.ts";
+import { readJob } from "../backfill.ts";
 import { loadDefinition } from "./planner.ts";
 import type { Spec } from "./ranges.ts";
 
@@ -38,6 +40,35 @@ it.effect.each([
     expect(result._tag === "Failure" && String(result.failure.reason)).toMatch(
       /without SETTINGS or OUTFILE/,
     );
+  }),
+);
+
+it.effect("reads the older format with the same columns", () =>
+  Effect.gen(function* () {
+    const read = (sql: string, check: string) =>
+      Effect.result(readJob("schema", "job")).pipe(
+        Effect.provide(
+          FileSystem.layerNoop({
+            readFileString: (path) =>
+              Effect.succeed(
+                path.endsWith("backfill.json")
+                  ? '{"source":"events","destination":"copies","from":0,"to":10,"batchSize":5}'
+                  : path.endsWith("verify.sql")
+                    ? check
+                    : sql,
+              ),
+          }),
+        ),
+        Effect.map((result) => result._tag),
+      );
+    const plain = insert.replaceAll("settings", "n");
+    const clause =
+      " SETTINGS additional_table_filters = {'events': 'id < 2', 'copies': 'id < 2'}";
+    expect(yield* read(insert, verify)).toBe("Success");
+    expect(yield* read(insert, verify + clause)).toBe("Failure");
+    expect(yield* read(insert + clause, verify)).toBe("Failure");
+    // Released versions accept this one, so a job that has started can finish.
+    expect(yield* read(plain, verify + clause)).toBe("Success");
   }),
 );
 
