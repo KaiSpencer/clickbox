@@ -13,7 +13,7 @@ import {
   readJob,
 } from "@clickbox/migrations/backfill";
 import type { Snapshot } from "@clickbox/migrations/local";
-import { classify } from "@clickbox/migrations/model";
+import { activeTables, classify } from "@clickbox/migrations/model";
 import { review } from "@clickbox/migrations/review";
 import {
   adoptionSteps,
@@ -168,6 +168,12 @@ function fieldChanges(before: Contract, after: Contract) {
   return lines.length ? lines : ["The order of its columns changed."];
 }
 
+// What `readJob` finds in the files of a job.
+const readFiles = (directory: string, name: string) =>
+  readJob(directory, name).pipe(
+    Effect.map(({ spec, sql, verify }) => ({ spec, sql, verify })),
+  );
+
 // The tables of a job, or why it cannot run once every migration is applied.
 const usableJob = Effect.fn("CI.job")(function* (
   name: string,
@@ -180,18 +186,14 @@ const usableJob = Effect.fn("CI.job")(function* (
   if (!(yield* projectId(own)))
     return yield* Effect.fail(new Error("The project has no ID."));
   if (finished.has(name)) {
-    const read = (directory: string) =>
-      readJob(directory, name).pipe(
-        Effect.map(({ spec, sql, verify }) => ({ spec, sql, verify })),
-      );
     let ran;
     for (const directory of bases) {
-      const job = yield* Effect.result(read(directory));
+      const job = yield* Effect.result(readFiles(directory, name));
       if (job._tag === "Failure") continue;
       ran = job.success;
       break;
     }
-    const mine = yield* read(own);
+    const mine = yield* readFiles(own, name);
     if (ran && !isDeepStrictEqual(ran, mine))
       return yield* Effect.fail(
         new Error(
@@ -1082,43 +1084,48 @@ export const collect = Effect.fn("CI.collect")(function* (
       return state;
     });
     const written = views && writers(steps, views);
-    // Jobs that could already run on the base branch.
+    // Jobs that the base branch has too. One that changed cannot have run there,
+    // because a changed job does not resume.
     const older = new Set<string>();
     for (const base of bases)
       for (const file of globSync("*/backfill.json", {
         cwd: resolve(base, "../backfills"),
       })) {
         const name = dirname(file);
-        const found = yield* Effect.result(readJob(base, name));
-        if (found._tag === "Success") older.add(name);
+        const [theirs, ours] = yield* Effect.all([
+          Effect.result(readFiles(base, name)),
+          Effect.result(readFiles(reviewed, name)),
+        ]);
+        if (
+          theirs._tag === "Success" &&
+          ours._tag === "Success" &&
+          isDeepStrictEqual(theirs.success, ours.success)
+        )
+          older.add(name);
       }
-    // The statements between which a job runs: from when it can first start to
-    // the first one that waits for it. A new job starts when everything before
-    // that is deployed. One from the base branch can have run as soon as its
-    // tables first existed and the migration that it requires was deployed.
-    // Unless one fails, a migration finishes before anyone can start a job.
-    const runs = ({ name, source, destination, requires }: Job) => {
+    // The first statement that waits for a job, or the end.
+    const gateOf = (name: string) => {
       const gate = steps.findIndex((s) => s.requires === name);
-      const latest = gate < 0 ? steps.length : gate;
-      if (!older.has(name)) return { earliest: latest, latest };
-      const before = steps.slice(0, latest);
-      const after = (found: Step | undefined) =>
-        found
-          ? steps.findLastIndex((s) => migration(s) === migration(found)) + 1
-          : 0;
-      const earliest = Math.max(
-        after(before.find((s) => migration(s) === requires)),
-        ...[source, destination].map((table) =>
-          after(
-            before.find(
-              (s) =>
-                (s.kind === "create" && s.target === table) ||
-                (s.kind === "renameTable" && s.to === table),
-            ),
-          ),
-        ),
-      );
-      return { earliest: Math.min(earliest, latest), latest };
+      return gate < 0 ? steps.length : gate;
+    };
+    // The statements before which a job can start. A new one starts when
+    // everything before the first statement that waits for it is deployed. One
+    // from the base branch can have run after any earlier migration. Both need
+    // their tables, and a destination without rows.
+    const starts = ({ name, source, destination, requires }: Job) => {
+      const latest = gateOf(name);
+      const required = steps.findLastIndex((s) => migration(s) === requires);
+      const found: number[] = [];
+      for (let i = older.has(name) ? required + 1 : latest; i <= latest; i++) {
+        const between =
+          i === 0 ||
+          i === latest ||
+          migration(steps[i]!) !== migration(steps[i - 1]!);
+        if (!between || written?.[i]?.has(destination)) continue;
+        const present = activeTables(steps.slice(0, i));
+        if (present.has(source) && present.has(destination)) found.push(i);
+      }
+      return found;
     };
     const firstWait = (name: string) =>
       pending.find((s) => s.requires === name);
@@ -1144,17 +1151,8 @@ export const collect = Effect.fn("CI.collect")(function* (
       const ran = finished.has(name);
       if (ran && !wait) return job;
       if (!ran) {
-        const { earliest, latest } = runs(job);
-        const empty = written?.some(
-          (tables, i) =>
-            i >= earliest &&
-            i <= latest &&
-            (i === latest ||
-              i === 0 ||
-              migration(steps[i]!) !== migration(steps[i - 1]!)) &&
-            !tables.has(job.destination),
-        );
-        const by = !empty && written?.[latest]?.get(job.destination);
+        const by =
+          !starts(job).length && written?.[gateOf(name)]?.get(job.destination);
         if (by)
           return yield* Effect.fail(
             new Error(
@@ -1322,10 +1320,11 @@ export const collect = Effect.fn("CI.collect")(function* (
           )
         : undefined;
     // Nobody knows whether a job from the base branch has run already.
-    const finishes = (job: Job) => {
-      const { earliest, latest } = runs(job);
-      return Math.min(Math.max(steps.indexOf(pending[0]!), earliest), latest);
-    };
+    const finishes = (job: Job) =>
+      Math.min(
+        Math.max(steps.indexOf(pending[0]!), starts(job)[0] ?? 0),
+        gateOf(job.name),
+      );
     for (const step of views ? pending : []) {
       const change = classify(step, views);
       const { warnings, backfill } = review(step, views!);

@@ -1555,7 +1555,9 @@ ${view}`,
       "migrations/20260104000000_retire/migration.sql": "DROP TABLE events;",
     };
     yield* seeded.commit(retire);
-    expect((yield* seeded.report(1)).problems).toHaveLength(1);
+    expect((yield* seeded.report(1)).problems).toMatchObject(
+      refused("20260101000000_initial/migration.sql#00000003"),
+    );
     const draft = { ...history, [spec]: JSON.stringify(free) };
     const replaced = yield* repository({
       [first]: events + "\n" + totals,
@@ -1578,6 +1580,33 @@ ${view}`,
       ...wait("history"),
     });
     expect((yield* emptied.report(0)).problems).toEqual([]);
+    // It can then only have run on the new table, so it covers the view.
+    yield* emptied.commit({ [gate + "migration.sql"]: view });
+    const rebuilt = yield* emptied.report(0, "--fail-on", "backfill");
+    expect(kinds(rebuilt.reviews)).toContainEqual(["deploy", "daily"]);
+    // No job runs while the table is gone.
+    const last = "migrations/20260104000000_last/";
+    yield* emptied.fs.remove(join(emptied.project, gate, "requires.json"));
+    yield* emptied.commit({
+      [second]: "DROP TABLE totals;",
+      [gate + "migration.sql"]: totals + "\n" + row,
+      [last + "requires.json"]: '{"backfill":"history"}',
+      [last + "migration.sql"]: "ALTER TABLE events ADD COLUMN a String;",
+    });
+    expect((yield* emptied.report(1)).problems).toMatchObject(
+      refused("20260103000000_third/migration.sql#00000002"),
+    );
+    // A job that this branch corrects cannot have run before.
+    const invalid = JSON.stringify({ ...free, batchSize: 0 });
+    const fixed = yield* repository({
+      [first]: events + "\n" + totals,
+      ...draft,
+      [spec]: invalid,
+    });
+    yield* fixed.commit({ ...draft, [second]: row, ...wait("history") });
+    expect((yield* fixed.report(1)).problems).toMatchObject(
+      refused("20260102000000_second/migration.sql"),
+    );
     // A job that is incomplete on the base branch cannot have run there.
     const sql = "backfills/history/backfill.sql";
     const partial = yield* repository({
