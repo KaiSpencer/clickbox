@@ -27,6 +27,7 @@ interface Node {
   arguments?: { children?: unknown[] };
   with?: { children?: unknown[] };
   recursive_with?: boolean;
+  func_name?: unknown;
   list_of_selects?: { children?: unknown[] };
 }
 const isNode = (value: unknown): value is Node =>
@@ -41,6 +42,8 @@ const named = (select: unknown) =>
 // reads real rows for it. This finds those, and the tables that are read.
 export function sources(tree: unknown) {
   const tables = new Map<string, TableName>();
+  // `* APPLY(name)` calls a function without a Function node.
+  const applied = new Set<string>();
   let runs: string | undefined,
     recursive = false;
   function visit(value: unknown, scope: ReadonlySet<string>, parent?: Node) {
@@ -66,6 +69,7 @@ export function sources(tree: unknown) {
       )
         runs ??= "IN with a table, a WITH query or another name";
     }
+    if (typeof value.func_name === "string") applied.add(value.func_name);
     if (value.type === "TableIdentifier") {
       const [name = "", database = ""] = (
         value.name_parts ?? [String(value.name)]
@@ -91,8 +95,22 @@ export function sources(tree: unknown) {
     recursive = outer;
   }
   visit(tree, new Set());
-  return { tables: [...tables.values()], runs };
+  return { tables: [...tables.values()], applied, runs };
 }
+
+// A user-defined function can hide an IN over a table. Analysis refuses those
+// in ordinary calls, and this covers APPLY in the same way.
+const inspectApplied = (
+  names: ReadonlySet<string>,
+  disabled?: ReadonlySet<string>,
+) =>
+  Effect.try({
+    try: () => {
+      for (const name of names)
+        inspectRead({ type: "Function", name }, {}, disabled);
+    },
+    catch: (cause) => new InvalidQuery({ cause }),
+  });
 
 // JSON has no bigint, Date or map. The result is what an application passes.
 function fromJson(type: Definition, value: unknown): unknown {
@@ -213,6 +231,7 @@ const metadata = Schema.decodeUnknownEffect(
       name: Schema.String,
       engine: Schema.String,
       rows: Schema.NullOr(Schema.String),
+      ddl: Schema.String,
     }),
   ),
 );
@@ -221,6 +240,27 @@ const aliases = Schema.decodeUnknownEffect(
     Schema.Struct({ name: Schema.String, expression: Schema.String }),
   ),
 );
+const definitionTree = Schema.decodeUnknownEffect(
+  Schema.Struct({
+    columns_list: Schema.Struct({
+      projections: Schema.optional(
+        Schema.Struct({
+          children: Schema.Array(Schema.Struct({ name: Schema.String })),
+        }),
+      ),
+    }),
+  }),
+);
+// From the table's definition, because system.projections needs a grant of its
+// own. A newer server can use syntax that the parser does not know.
+const projections = (ddl: string) =>
+  parseSql(ddl).pipe(
+    Effect.flatMap(definitionTree),
+    Effect.map(({ columns_list }) =>
+      (columns_list.projections?.children ?? []).map(({ name }) => name),
+    ),
+    Effect.orElseSucceed(() => undefined),
+  );
 const serverRow = Schema.decodeUnknownEffect(
   Schema.Tuple([
     Schema.Struct({ version: Schema.String, database: Schema.String }),
@@ -261,7 +301,7 @@ export interface Index {
   granules: Count;
 }
 export interface Read {
-  // Null if a projection is read and several tables could own it.
+  // Null if several tables have a projection of that name.
   table: string | null;
   projection: string | null;
   // Null when ClickHouse lists no indexes, such as for WHERE 0.
@@ -283,13 +323,13 @@ const others = new Set([
   "ReadNothing",
 ]);
 
-// `names` maps the plan's database.table to the name to report, and `owner` is
-// the only table that a projection can belong to. A step that is not known
+// `names` maps the plan's database.table to the name to report, and `owners`
+// maps a projection to the only table that can own it. A step that is not known
 // could hide a read, so it fails and is never left out.
 export function reads(
   plan: unknown,
   names: ReadonlyMap<string, string>,
-  owner: string | null = null,
+  owners: ReadonlyMap<string, string> = new Map(),
 ): { reads: Read[] } | { unknown: string } {
   const found: Read[] = [];
   let unknown: string | undefined,
@@ -316,7 +356,7 @@ export function reads(
           ? { selected: last[key].selected, total: first[key].total }
           : null;
       found.push({
-        table: table ?? owner,
+        table: table ?? owners.get(Description) ?? null,
         // A read of a projection names only the projection.
         projection: table === undefined ? Description : null,
         parts: across("parts"),
@@ -363,8 +403,8 @@ const checkAliases = Effect.fn("Explain.aliases")(function* (
     const safe = yield* parseSql("SELECT " + expression).pipe(
       Effect.map((tree) => {
         inspectRead(tree, {}, db.disabledFunctions);
-        const { runs, tables } = sources(tree);
-        return !runs && !tables.length;
+        const { runs, tables, applied } = sources(tree);
+        return !runs && !tables.length && !applied.size;
       }),
       Effect.catchCause(() => Effect.succeed(false)),
     );
@@ -398,6 +438,7 @@ export const explain = Effect.fn("Analyzer.explain")(function* (
         found.runs +
         ". ClickHouse would run it on your data to plan the query.",
     );
+  yield* inspectApplied(found.applied, db.disabledFunctions);
   const params = yield* bind(statement.params, values, db.samples ?? {});
   const [server] = yield* serverRow(
     yield* db.rows(
@@ -410,10 +451,13 @@ export const explain = Effect.fn("Analyzer.explain")(function* (
   // Existing tables that share a name with a WITH query, which hides them.
   const hidden = new Set<string>();
   const seen = new Set<string>();
+  const projected = new Map<string, string[]>();
+  // Without every table's projections, no read can be given an owner.
+  let known = true;
   for (const { database, name, query } of found.tables) {
     const [table] = yield* metadata(
       yield* db.rows(
-        "SELECT database, name, engine, toString(total_rows) AS rows FROM system.tables WHERE database = {database:String} AND name = {name:String}",
+        "SELECT database, name, engine, toString(total_rows) AS rows, create_table_query AS ddl FROM system.tables WHERE database = {database:String} AND name = {name:String}",
         { database: database || server.database, name },
       ),
     );
@@ -443,6 +487,10 @@ export const explain = Effect.fn("Analyzer.explain")(function* (
         `Cannot tell ${names.get(key)} and ${label} apart in a query plan. Explain them separately.`,
       );
     names.set(key, label);
+    const declared = yield* projections(table.ddl);
+    known &&= declared !== undefined;
+    for (const projection of declared ?? [])
+      projected.set(projection, [...(projected.get(projection) ?? []), label]);
     if (query) hidden.add(label);
     tables.push({
       name: label,
@@ -450,6 +498,12 @@ export const explain = Effect.fn("Analyzer.explain")(function* (
       rows: table.rows === null ? null : Number(table.rows),
     });
   }
+  // A plan names only the projection that it reads, in place of the table.
+  for (const [name, [label]] of projected)
+    if (names.has(name))
+      return yield* refuse(
+        `Cannot tell ${names.get(name)} and the projection ${quoted(name)} of ${label} apart in a query plan`,
+      );
   const [{ explain: plan }] = yield* planRow(
     yield* db
       .rows("EXPLAIN json = 1, indexes = 1\n" + statement.text, {}, () =>
@@ -466,11 +520,14 @@ export const explain = Effect.fn("Analyzer.explain")(function* (
         ),
       ),
   );
-  const owners = tables.filter((t) => t.engine.endsWith("MergeTree"));
   const measured = reads(
     plan,
     names,
-    owners.length === 1 ? owners[0]!.name : null,
+    new Map(
+      [...projected].flatMap(([name, [first, ...rest]]) =>
+        known && first && !rest.length ? [[name, first]] : [],
+      ),
+    ),
   );
   if ("unknown" in measured)
     return yield* refuse(

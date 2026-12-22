@@ -173,6 +173,17 @@ serverTests("clickbox explain", (it) => {
         "SELECT id FROM computed PREWHERE known",
         /planning could run the expression of its ALIAS column known/,
       );
+      // A function can hide one too, and APPLY calls it by name.
+      const name = "cb_fn_" + crypto.randomUUID().replaceAll("-", "");
+      yield* Effect.acquireRelease(
+        p.command(`CREATE FUNCTION ${name} AS x -> x IN (1, 2)`),
+        () => Effect.orDie(p.command("DROP FUNCTION IF EXISTS " + name)),
+      );
+      yield* p.refused(
+        `SELECT * APPLY(${name}) FROM events`,
+        /Function disabled during analysis/,
+      );
+      yield* p.text("SELECT * APPLY(toString) FROM events");
       yield* p.refused(
         "WITH RECURSIVE w AS (SELECT id FROM events WHERE id = 1 UNION ALL SELECT id + 1 FROM w WHERE id < 3) SELECT * FROM w",
         /its plan contains \w*Recursive/,
@@ -213,18 +224,27 @@ serverTests("clickbox explain", (it) => {
         ["a"],
         [["a", "by_k"]],
       ]);
-      // The plan names only the projection, so it could belong to either.
-      expect(
-        yield* owners(
-          "SELECT id FROM a WHERE k = 3 UNION ALL SELECT id FROM `other.t`",
-        ),
-      ).toEqual([
+      const both =
+        "SELECT id FROM a WHERE k = 3 UNION ALL SELECT id FROM `other.t`";
+      expect(yield* owners(both)).toEqual([
         ["a", "`other.t`"],
         [
-          [null, "by_k"],
+          ["a", "by_k"],
           ["`other.t`", null],
         ],
       ]);
+      // The plan names only the projection, so now it could belong to either.
+      yield* p.command(
+        "ALTER TABLE `other.t` ADD PROJECTION by_k (SELECT * ORDER BY id)",
+      );
+      expect((yield* owners(both))[1]).toEqual([
+        [null, "by_k"],
+        ["`other.t`", null],
+      ]);
+      yield* p.command(
+        `ALTER TABLE a ADD PROJECTION \`${p.database}.other.t\` (SELECT * ORDER BY k)`,
+      );
+      yield* p.refused(both, /Cannot tell `other.t` and the projection/);
 
       // Engines and steps without granules, on every supported version.
       for (const engine of ["Memory", "Log", "TinyLog", "StripeLog"]) {

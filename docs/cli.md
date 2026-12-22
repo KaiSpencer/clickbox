@@ -183,7 +183,7 @@ With `--json`, a failure prints `error` with a [diagnostic code](#diagnostic-cod
 | `server` | `host`, `database` and `version` |
 | `tables` | The `name`, `engine` and `rows` of each table in the query. `rows` is null when ClickHouse does not know it. |
 | `reads` | One entry for each read of a `MergeTree` table, with `table`, `projection`, `parts`, `granules` and `indexes`. Counts have `selected` and `total`. |
-| `reads[].table` | Null for a read from a projection when the query names several `MergeTree` tables, because the plan does not say which one owns it |
+| `reads[].table` | Null for a read from a projection when several tables in the query have a projection of that name |
 | `reads[].parts`, `reads[].granules` | Null when ClickHouse gives no index information, for example for a filter that is always false |
 | `reads[].indexes` | Every index step in order, with `type`, `name`, `condition`, `parts` and `granules`. The condition `true` means that the index does not apply. |
 

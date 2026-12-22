@@ -32,6 +32,17 @@ it.effect("finds everything that ClickHouse would run to plan a query", () =>
   }),
 );
 
+it.effect("finds functions that APPLY calls by name", () =>
+  Effect.gen(function* () {
+    for (const sql of [
+      "SELECT * APPLY(f) FROM a",
+      "SELECT a.* APPLY f(1) FROM a",
+      "SELECT * FROM (SELECT COLUMNS('x') APPLY(f) FROM a)",
+    ])
+      expect([...sources(yield* parseSql(sql)).applied], sql).toEqual(["f"]);
+  }),
+);
+
 it.effect("tells tables from the WITH queries that hide them", () =>
   Effect.gen(function* () {
     const found = (sql: string) =>
@@ -131,7 +142,7 @@ it("counts from the first index to the last", () => {
       },
     ],
   });
-  expect(reads(plan, names, "b")).toMatchObject({
+  expect(reads(plan, names, new Map([["by_name", "b"]]))).toMatchObject({
     reads: [...found, { table: "b", projection: "by_name" }],
   });
 });
