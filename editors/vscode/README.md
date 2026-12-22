@@ -1,21 +1,48 @@
 # Clickbox SQL
 
-Open a trusted Clickbox workspace to get ClickHouse SQL completion, hover, diagnostics, formatting and navigation to local table declarations. The extension starts the workspace CLI over stdio. It does not bundle a database or install the CLI.
+ClickHouse SQL editing for projects that use [Clickbox](https://clickbox.dev/).
 
-Use Node 24+ and install workspace dependencies first. The project needs a tsconfig.json with a direct or inherited clickbox-cli content mapper entry. Local analysis replays supported migrations in embedded chDB. Setting CLICKBOX_URL in the editor environment sends query analysis to that server instead. Only open trusted projects.
+- **Completion** for tables, columns, aliases and typed parameters
+- **Hover** for column types, and the TypeScript row on the outer `SELECT`
+- **Diagnostics and quick fixes** for misspelled columns and mismatched parameter types
+- **Go to Definition** from a table or column to its local migration
+- **Type hints** beside selected fields
+- **Formatting** for `SELECT` statements
 
-Hover the outer SELECT to see the TypeScript row. Type `{` after a column equality for a typed parameter. Use Quick Fix on mismatched parameter types or misspelled columns, or expand a standalone SELECT star. Set `clickbox.inlayHints` to false to hide projected field types.
+## Get started
 
-Set `clickbox.executable` to the CLI path if discovery fails. Use **Clickbox: Restart SQL Language Server** after changing the executable or remote schema.
+You need Node 24 or later. The extension uses the Clickbox CLI installed in your project and does not include it.
 
-## Build from source
+1. Install the CLI with `npm install -D clickbox-cli`.
+2. Run `npx clickbox init`. It adds the `clickbox-cli` entry to your `tsconfig.json`. If your config uses `extends`, `references`, `files` or `exclude`, [add the entry yourself](https://clickbox.dev/docs/imports#configure-typescript).
+3. Open the project in VS Code, trust the workspace and open a `.sql` file.
 
-The extension is not on the Marketplace yet. To build the `.vsix`, clone [the repository](https://github.com/KaiSpencer/clickbox) and use Node 24+ with [Nub](https://nubjs.com/) 0.11.4.
+If you installed the CLI while VS Code was open, run **Clickbox: Restart SQL Language Server** from the Command Palette.
 
-```sh
-nub install --frozen-lockfile
-cd editors/vscode
-npm exec --yes --package=@vscode/vsce@4.1.1 -- vsce package --no-dependencies --allow-missing-repository --skip-license
-```
+Follow the [getting started guide](https://clickbox.dev/docs/getting-started) to set up migrations and queries.
 
-Install the resulting file with **Extensions: Install from VSIX…**, then open your own project. The extension uses the `clickbox-cli` installed in that project.
+## If nothing happens in a SQL file
+
+Run **Clickbox: Restart SQL Language Server**. It warns you if no open folder has the CLI. Then check these:
+
+- **The CLI is installed in the folder you opened.** In a monorepo, the CLI may be in a package or in a parent folder instead. Set `clickbox.executable` to its path, relative to the folder you opened. For example, use `packages/app/node_modules/.bin/clickbox` or `../../node_modules/.bin/clickbox`.
+- **The nearest `tsconfig.json` has a `clickbox-cli` content mapper**, directly or through `extends`. See [Configure TypeScript](https://clickbox.dev/docs/imports#configure-typescript).
+- **The workspace is trusted.** The extension stays off in Restricted Mode.
+- **The folder path has no square brackets.** Folders with names such as `[app]` are not supported yet.
+
+## Settings
+
+| Setting               | Purpose                                                      |
+| --------------------- | ------------------------------------------------------------ |
+| `clickbox.executable` | Path to the CLI, absolute or relative to the opened folder   |
+| `clickbox.inlayHints` | Set to `false` to hide the type hints beside selected fields |
+
+## Platforms
+
+Analysis runs locally in embedded ClickHouse (chDB) on macOS and glibc-based Linux. chDB has no build for Windows or Alpine. The extension is untested on those platforms. To use a ClickHouse server for analysis instead, set `CLICKBOX_URL` in the editor's environment and leave `source` unset in the content mapper's `options`, or set it to `live`. With `source` set to `history` or `desired`, analysis always needs chDB.
+
+## Trust and data
+
+Only open projects you trust. The extension runs the CLI from your workspace, which replays your local migrations in chDB. When it analyzes against `CLICKBOX_URL`, it sends supported queries to that server for description. Avoid production credentials.
+
+See [editor support](https://clickbox.dev/docs/editor) for everything the editor can do and its limits. Report problems on [GitHub](https://github.com/KaiSpencer/clickbox/issues).
