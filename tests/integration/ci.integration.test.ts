@@ -1513,7 +1513,7 @@ it.live("refuses a backfill whose destination already gets rows", () =>
         });
         const bad = yield* report(1);
         expect(bad.problems).toMatchObject(
-          refused("20260102000000_second/migration.sql#0002"),
+          refused("20260102000000_second/migration.sql#00000002"),
         );
         expect(kinds(bad.reviews)).toContainEqual(["backfill", "daily"]);
       }
