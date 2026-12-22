@@ -211,7 +211,7 @@ serverTests("Rebase and backfills", (it) => {
       yield* p.file("schema/events.sql", events("", " COMMENT 'late'"));
       yield* p.exec(
         ["migrate", "rebase", late],
-        /waited waits for backfill copy.*out of the migrations directory, run clickbox migrate apply up to that point, finish the job, run clickbox migrate apply, then/s,
+        /waited waits for backfill copy. The job has not started.*run clickbox migrate apply to reach this one, run the job, run clickbox migrate apply until/s,
       );
       yield* p.fs.rename(join(p.migrations, late), join(p.dir, late));
       yield* p.exec(["migrate", "apply"], /Waiting for verified backfill/);
@@ -219,6 +219,90 @@ serverTests("Rebase and backfills", (it) => {
       yield* p.exec(["migrate", "apply"]);
       yield* p.fs.rename(join(p.dir, late), join(p.migrations, late));
       yield* p.rebase(late);
+      yield* p.exec(["migrate", "apply"]);
+      yield* p.clean;
+    }),
+  );
+
+  it.effect("finishes a job that has started before a schema change", () =>
+    Effect.gen(function* () {
+      const p = yield* project;
+      yield* p.exec([
+        "backfill",
+        "run",
+        "copy",
+        "--ingestion-paused",
+        "--batches",
+        "1",
+      ]);
+      yield* p.addMigration(
+        "wider",
+        "ALTER TABLE copies ADD COLUMN extra UInt8",
+      );
+      yield* p.waiting;
+      yield* p.file(
+        "schema/copies.sql",
+        "CREATE TABLE copies (id UInt32, extra UInt8) ENGINE = MergeTree ORDER BY id COMMENT 'filled'",
+      );
+      const late = yield* p.early(
+        "late",
+        "ALTER TABLE events MODIFY COMMENT 'late'",
+      );
+      yield* p.file("schema/events.sql", events("", " COMMENT 'late'"));
+      yield* p.exec(
+        ["migrate", "rebase", late],
+        /The job has started\. Move .* finish the job before you apply anything else/s,
+      );
+      yield* p.fs.rename(join(p.migrations, late), join(p.dir, late));
+      yield* p.exec(["backfill", "resume", "copy", "--ingestion-paused"]);
+      yield* p.exec(["migrate", "apply"], /backfill reverify copy/);
+      yield* p.exec(["backfill", "reverify", "copy", "--ingestion-paused"]);
+      yield* p.exec(["migrate", "apply"]);
+      yield* p.fs.rename(join(p.dir, late), join(p.migrations, late));
+      yield* p.rebase(late);
+      yield* p.exec(["migrate", "apply"]);
+      yield* p.clean;
+      expect(yield* p.rows("SELECT id FROM copies ORDER BY id")).toEqual([
+        { id: 1 },
+        { id: 2 },
+        { id: 3 },
+      ]);
+    }),
+  );
+
+  it.effect("keeps a migration before the job that requires it", () =>
+    Effect.gen(function* () {
+      const p = yield* project;
+      const published = yield* p.addMigration(
+        "published",
+        "ALTER TABLE events MODIFY COMMENT 'published'",
+      );
+      yield* p.exec(["migrate", "apply"]);
+      yield* p.file("schema/events.sql", events("", " COMMENT 'published'"));
+      const late = yield* p.early(
+        "late",
+        "ALTER TABLE copies ADD COLUMN extra UInt8",
+      );
+      yield* p.job(late);
+      const added = yield* p.waiting;
+      const after = (seconds: bigint, name: string) =>
+        String(BigInt(published.slice(0, 14)) + seconds) + name;
+      const waited = after(9n, "_waited");
+      yield* p.fs.rename(join(p.migrations, added), join(p.migrations, waited));
+      yield* p.file(
+        "schema/copies.sql",
+        "CREATE TABLE copies (id UInt32, extra UInt8) ENGINE = MergeTree ORDER BY id COMMENT 'filled'",
+      );
+      yield* p.exec(
+        ["migrate", "rebase", late],
+        new RegExp(`after ${published} and before ${waited}, set requires`),
+      );
+      const between = after(1n, "_late");
+      yield* p.fs.rename(join(p.migrations, late), join(p.migrations, between));
+      yield* p.job(between);
+      yield* p.exec(["migrate", "plan"]);
+      yield* p.exec(["migrate", "apply"], /Waiting for verified backfill/);
+      yield* p.run;
       yield* p.exec(["migrate", "apply"]);
       yield* p.clean;
     }),

@@ -30,7 +30,14 @@ Two more commands produce forward corrections.
 - `npx clickbox migrate revert <migration-directory-name>` generates a new migration that undoes a supported change. Update `schema/` to match. Reverting a schema cannot recover deleted rows.
 - `npx clickbox migrate rebase <migration-directory-name>` reorders an unpublished migration from your branch against a trusted target. Preview it, confirm the migration is unpublished everywhere, then repeat with the confirmation token.
 
-`rebase` needs every other migration to be applied. If one of them still waits for a [backfill](backfills.md#make-a-migration-wait-for-a-backfill), `rebase` stops and says what is left. Backfills cannot run while a migration is out of order, so move the unpublished migration out of `migrations/` first. Run `npx clickbox migrate apply`, which stops at the migration that waits. Finish the job and run `apply` again. Then move the unpublished migration back and rebase it.
+`rebase` needs every other migration to be applied. If one of them still waits for a [backfill](backfills.md#make-a-migration-wait-for-a-backfill), `rebase` stops and says what is left. Backfills cannot run while a migration is out of order, so:
+
+1. Move the unpublished migration out of `migrations/`.
+2. Finish every backfill that has started. If you apply a schema change to its tables first, the job can no longer resume.
+3. Run `npx clickbox migrate apply`. It stops at a migration that waits. Run or reverify that job, and apply again until nothing is pending.
+4. Move the unpublished migration back and rebase it.
+
+`rebase` moves a migration to the end. If a pending migration waits for a job that itself requires the one you want to move, that order would be wrong, and `rebase` tells you between which two migrations it belongs. If it is unpublished on every target, rename its directory by hand and set `requires` in `backfill.json` to the new name.
 
 A migration with its own `requires.json` keeps it. The preview shows what it waits for under `waiting`, and `migrate apply` checks the job again at the new position. The preview also lists `jobs` whose `backfill.json` names the migration. Set `requires` in those files to the new directory name after the rebase. Until then, the jobs refuse to run.
 

@@ -531,28 +531,65 @@ export const rebase = Effect.fn("Migration.rebase")(function* (
       name,
       "Use a trusted target with the entire remaining history applied after the unpublished migration.",
     );
+  const jobs = yield* jobsRequiring(root, name);
   // Backfills cannot run either while this migration is out of order.
   if (pending.length) {
+    const directory = (step: { path: string }) => step.path.split("/")[0]!;
+    const dependent = pending.find(
+      (s) => s.requires && jobs.includes(s.requires),
+    );
+    const applied = rest.at(-pending.length - 1);
+    if (dependent && applied)
+      return yield* fault(
+        name,
+        directory(dependent) +
+          " waits for backfill " +
+          dependent.requires +
+          ", which requires this migration, so it cannot move to the end. If it is unpublished on every target, rename its directory yourself to a timestamp after " +
+          directory(applied) +
+          " and before " +
+          directory(dependent) +
+          ", set requires in backfills/" +
+          dependent.requires +
+          "/backfill.json to the new name, then run clickbox migrate plan.",
+      );
     const blocker = yield* gate(root, id, rest, pending);
-    const first = pending[0]!.path.split("/")[0]!;
+    const next = directory(pending[0]!);
+    const reached = !blocker || directory(blocker) === next;
+    const aside = " Move " + name + " out of the migrations directory, ";
+    const back = ", then move it back and rebase it.";
+    if (!blocker)
+      return yield* fault(
+        name,
+        next +
+          " is not applied yet." +
+          aside +
+          "run clickbox migrate apply" +
+          back,
+      );
+    const status = "clickbox backfill status " + blocker.job;
+    // A schema change can strand a job that has started but not finished.
+    // A job that has not started can need the migrations before its gate.
     return yield* fault(
       name,
-      (blocker
-        ? blocker.path.split("/")[0]! +
-          " waits for backfill " +
-          blocker.job +
-          ". " +
-          (blocker.reason ?? "The job has not started.")
-        : first + " is not applied yet.") +
-        " Move " +
-        name +
-        " out of the migrations directory, " +
-        // The job itself can need a migration that is still pending.
-        (blocker && !blocker.path.startsWith(first + "/")
-          ? "run clickbox migrate apply up to that point, "
-          : "") +
-        (blocker ? "finish the job, " : "") +
-        "run clickbox migrate apply, then move it back and rebase it.",
+      directory(blocker) +
+        " waits for backfill " +
+        blocker.job +
+        ". " +
+        (!blocker.reason
+          ? "The job has not started."
+          : reached
+            ? blocker.reason
+            : "The job has started.") +
+        aside +
+        (blocker.reason
+          ? "finish the job before you apply anything else (see " + status + ")"
+          : (reached
+              ? ""
+              : "finish any other job that has started, run clickbox migrate apply to reach this one, ") +
+            "run the job") +
+        ", run clickbox migrate apply until nothing is pending" +
+        back,
     );
   }
   // The gates of applied migrations opened before they ran. A migration that
@@ -563,7 +600,6 @@ export const rebase = Effect.fn("Migration.rebase")(function* (
     path: last + s.path.slice(name.length),
   }));
   const blocker = yield* gate(root, id, [...rest, ...moved], moved.slice(0, 1));
-  const jobs = yield* jobsRequiring(root, name);
   const notes = {
     ...(blocker && { waiting: { job: blocker.job, reason: blocker.reason } }),
     ...(jobs.length && { jobs }),
