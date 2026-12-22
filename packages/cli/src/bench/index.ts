@@ -6,7 +6,8 @@ import { resolve, dirname } from "node:path";
 import { writeFileSync, existsSync } from "node:fs";
 import { config } from "../config.ts";
 import { project, discover } from "../discovery.ts";
-import { pullRequestBase, revision, snapshot, workload } from "./workload.ts";
+import { pullRequestBase, revision } from "../git.ts";
+import { snapshot, workload } from "./workload.ts";
 import { run } from "./engine.ts";
 import { summary, markdown } from "./report.ts";
 import { notify, pullRequest, jobSummary } from "./github.ts";
@@ -77,7 +78,15 @@ export const benchmark = (args: string[]) =>
           discover(target, [], options.directory),
           !!v.github,
         );
-      const ref = v.compare ?? (pr && pullRequestBase(target.root, pr, v.head));
+      const ref =
+        v.compare ??
+        (pr &&
+          pullRequestBase(
+            target.root,
+            pr,
+            v.head,
+            "pass --compare <revision>",
+          ));
       const file = positionals[0] ? resolve(positionals[0]) : undefined;
       const work = yield* workload(dir, file, v.fixture, v.params);
       const head = snapshot(target.root, directory, work.tests, v.head);

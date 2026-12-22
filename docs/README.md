@@ -11,6 +11,7 @@ Read these guides on the [documentation site](https://clickbox.dev/docs/), which
 | [Promise and Effect clients](clients.md) | Running queries, streaming, cancellation and errors |
 | [Inserts](inserts.md) | Single-row and bulk inserts |
 | [Query checks](checks.md) | Offline, live and desired-schema checks, and CI |
+| [Pull request report](ci.md) | What a branch changes, breaks and needs before it deploys |
 | [Editor support](editor.md) | TypeScript navigation and the SQL language server |
 | [Migrations](migrations.md) | Writing, generating and applying migrations |
 | [Existing databases](existing-database.md) | Adopting a database, and tables you do not manage |

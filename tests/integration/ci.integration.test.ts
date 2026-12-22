@@ -1,0 +1,339 @@
+import { expect, it } from "@effect/vitest";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import { Effect, FileSystem } from "effect";
+import { dirname, join, resolve } from "node:path";
+import type { Report } from "../../packages/cli/src/ci/report.ts";
+import { capture } from "./process.ts";
+
+const cli = resolve("packages/cli/dist/index.js");
+const first = "migrations/20260101000000_initial/migration.sql";
+const events =
+  "CREATE TABLE events (id UInt32, day Date, size UInt32, note String) ENGINE = MergeTree ORDER BY id;";
+const totals =
+  "CREATE TABLE totals (day Date, n UInt64) ENGINE = MergeTree ORDER BY day;";
+
+// A repository whose main branch has one migration and two queries.
+const repository = Effect.fn(function* (
+  files: Record<string, string> = {
+    [first]: events + "\n" + totals,
+    "queries/read.sql": "SELECT id, size FROM events",
+    "queries/note.sql": "SELECT note FROM events",
+  },
+  directory = "",
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const root = yield* fs.makeTempDirectoryScoped({ prefix: "clickbox-ci-" });
+  const project = join(root, directory);
+  const git = Effect.fn(function* (...args: string[]) {
+    const config = [
+      "user.name=Clickbox",
+      "user.email=test@example.invalid",
+      "commit.gpgsign=false",
+      "core.hooksPath=/dev/null",
+    ].flatMap((value) => ["-c", value]);
+    const result = yield* capture("git", [...config, ...args], root);
+    if (result.status !== 0) throw Error(result.stderr);
+    return result.stdout.trim();
+  });
+  const write = Effect.fn(function* (changes: Record<string, string>) {
+    for (const [path, text] of Object.entries(changes)) {
+      const file = join(project, path);
+      yield* fs.makeDirectory(dirname(file), { recursive: true });
+      yield* fs.writeFileString(file, text);
+    }
+  });
+  const commit = Effect.fn(function* (changes: Record<string, string>) {
+    yield* write(changes);
+    yield* git("add", "-A");
+    yield* git("commit", "-q", "--allow-empty", "-m", "Change");
+    return yield* git("rev-parse", "HEAD");
+  });
+  const run = Effect.fn(function* (
+    args: string[],
+    env: NodeJS.ProcessEnv = {},
+  ) {
+    return yield* capture(process.execPath, [cli, "ci", ...args], project, {
+      // An address that nothing answers proves that no server is needed.
+      CLICKBOX_URL: "http://default:secret@127.0.0.1:1",
+      GITHUB_ACTIONS: "false",
+      ...env,
+    });
+  });
+  const report = Effect.fn(function* (exit: number, ...args: string[]) {
+    const result = yield* run(["--base", "main", "--json", ...args]);
+    expect(result.status, result.stdout + result.stderr).toBe(exit);
+    expect(result.stdout + result.stderr).not.toContain("secret");
+    return JSON.parse(result.stdout) as Report;
+  });
+  yield* git("init", "-q", "-b", "main");
+  const base = yield* commit({
+    "migrations/.clickbox.json":
+      '{"id":"11111111-1111-4111-8111-111111111111"}',
+    ".gitignore": ".clickbox/\n",
+    ...files,
+  });
+  yield* git("checkout", "-q", "-b", "feature");
+  return { fs, root, project, git, write, commit, run, report, base };
+});
+const kinds = (findings: Report["reviews"]) =>
+  findings.map((f) => [f.kind, f.subject]);
+
+it.live("reports what a committed migration changes", () =>
+  Effect.gen(function* () {
+    const { commit, report, git, base } = yield* repository();
+    yield* commit({
+      "migrations/20260102000000_change/migration.sql": `ALTER TABLE events MODIFY COLUMN size UInt64;
+ALTER TABLE events DROP COLUMN note;
+CREATE TABLE copies (id UInt64) ENGINE = MergeTree ORDER BY id;
+CREATE TABLE later (id UInt64) ENGINE = MergeTree ORDER BY id;
+CREATE MATERIALIZED VIEW daily TO totals AS SELECT day, count() AS n FROM events GROUP BY day;
+CREATE MATERIALIZED VIEW fresh TO later AS SELECT id FROM copies;`,
+      "queries/added.sql": "SELECT id FROM copies",
+    });
+    const result = yield* report(1);
+    expect(result.base).toBe(base);
+    expect(result.problems).toEqual([
+      {
+        kind: "query",
+        subject: "queries/note.sql",
+        message: "is not valid.",
+        details: ["UNKNOWN_IDENTIFIER"],
+      },
+    ]);
+    expect(kinds(result.reviews)).toEqual([
+      ["contract", "queries/read.sql"],
+      ["rewrite", "events.size"],
+      ["data-loss", "events.note"],
+      // The source of "fresh" is new, so it has no older rows.
+      ["backfill", "daily"],
+    ]);
+    expect(result.reviews[0]?.details).toEqual([
+      "column size UInt32 (number) → UInt64 (bigint)",
+    ]);
+    expect(result.reviews.at(-1)?.message).toContain("No backfill job");
+    expect(result.queries).toEqual({
+      checked: 3,
+      added: 1,
+      removed: 0,
+      changed: 1,
+    });
+    expect(result.unchecked).toEqual([]);
+    expect(yield* git("status", "--porcelain")).toBe("");
+
+    yield* commit({
+      "queries/note.sql": "SELECT day FROM events",
+      "backfills/history/backfill.json":
+        '{"source":"events","destination":"totals"}',
+    });
+    const fixed = yield* report(0);
+    expect(fixed.reviews.at(-1)?.message).toContain("backfill job history");
+    yield* report(0, "--fail-on", "view");
+    yield* report(1, "--fail-on", "view,data-loss");
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.live("separates problems that the base commit already has", () =>
+  Effect.gen(function* () {
+    const { commit, report, run } = yield* repository({
+      [first]: events,
+      "queries/old.sql": "SELECT missing FROM events",
+      "queries/fixed.sql": "SELECT missing FROM events",
+    });
+    yield* commit({
+      "queries/fixed.sql": "SELECT id FROM events",
+      "queries/new.sql": "SELECT\n  )",
+    });
+    const { problems } = yield* report(1);
+    expect(problems).toMatchObject([
+      { subject: "queries/new.sql", details: [expect.stringMatching(/^2:3 /)] },
+      { subject: "queries/old.sql", existing: true },
+    ]);
+    expect(problems[0]).not.toHaveProperty("existing");
+    const text = (yield* run(["--base", "main"])).stdout;
+    expect(text.indexOf("queries/new.sql")).toBeLessThan(
+      text.indexOf("Already broken before this change"),
+    );
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.live("ignores work that reached main after the branch started", () =>
+  Effect.gen(function* () {
+    const { commit, report, git, base } = yield* repository();
+    yield* commit({ "README.md": "Hello" });
+    yield* git("checkout", "-q", "main");
+    yield* commit({
+      "migrations/20260103000000_later/migration.sql":
+        "ALTER TABLE events DROP COLUMN note;",
+    });
+    yield* git("checkout", "-q", "feature");
+    expect(yield* report(0)).toMatchObject({
+      base,
+      problems: [],
+      reviews: [],
+      schema: [],
+      queries: { checked: 2, changed: 0 },
+    });
+    // Deploying this after main's migration would fail.
+    yield* commit({
+      "migrations/20260102000000_early/migration.sql":
+        "ALTER TABLE events ADD COLUMN region String;",
+    });
+    const early = yield* report(1);
+    expect(kinds(early.problems)).toEqual([
+      ["history", "20260102000000_early"],
+    ]);
+    expect(early.schema).toEqual([{ name: "events", status: "changed" }]);
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.live("rejects edited, invalid and missing migrations", () =>
+  Effect.gen(function* () {
+    const { commit, report, write } = yield* repository();
+    yield* write({ [first]: events.replace("String", "String DEFAULT 'x'") });
+    const edited = yield* report(1);
+    expect(kinds(edited.problems)).toEqual([
+      ["history", "20260101000000_initial"],
+    ]);
+    // Saved definitions without their migration.
+    yield* commit({
+      [first]: events + "\n" + totals,
+      "schema/events.sql": events.replace("note", "text"),
+      "schema/totals.sql": totals,
+    });
+    const missing = yield* report(1);
+    expect(missing.problems).toMatchObject([
+      {
+        kind: "migration",
+        details: [expect.stringContaining("differs from migration history")],
+      },
+    ]);
+    // An invalid schema is one problem, not a failure of every later part.
+    yield* write({
+      "migrations/20260102000000_bad/migration.sql":
+        "ALTER TABLE absent DROP COLUMN note;",
+    });
+    const invalid = yield* report(1);
+    expect(invalid.problems.map((p) => p.kind)).toEqual(["migration"]);
+    expect(invalid.unchecked).toMatchObject([
+      { part: "Queries", failed: false },
+    ]);
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.live("lets a branch repair a base commit with an invalid schema", () =>
+  Effect.gen(function* () {
+    const { commit, report } = yield* repository({
+      [first]: "ALTER TABLE absent DROP COLUMN note;",
+      "queries/read.sql": "SELECT id FROM events",
+    });
+    yield* commit({ [first]: events });
+    const result = yield* report(1);
+    // It cannot know whether a database ran the invalid migration.
+    expect(result.problems.map((p) => p.kind)).toEqual(["history"]);
+    expect(result.unchecked).toMatchObject([
+      { part: "Comparison with the base commit", failed: false },
+    ]);
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.live("supports first migrations, saved schemas and nested projects", () =>
+  Effect.gen(function* () {
+    const empty = yield* repository({ "README.md": "Hello" }, "apps/api");
+    yield* empty.fs.remove(join(empty.project, "migrations"), {
+      recursive: true,
+    });
+    yield* empty.commit({});
+    yield* empty.git("branch", "-f", "main");
+    yield* empty.commit({
+      [first]: events,
+      "queries/read.sql": "SELECT id FROM events",
+      // Another project in the same repository.
+      "../web/queries/other.sql": "SELECT nothing FROM nowhere",
+    });
+    const initial = yield* empty.report(0);
+    expect(initial).toMatchObject({
+      problems: [],
+      schema: [{ name: "events", status: "added" }],
+      queries: { checked: 1, added: 1 },
+      unchecked: [],
+    });
+
+    const saved = yield* repository({
+      "schema/events.sql": events,
+      "queries/read.sql": "SELECT id FROM events",
+    });
+    yield* saved.fs.remove(join(saved.project, "migrations"), {
+      recursive: true,
+    });
+    yield* saved.commit({});
+    yield* saved.git("branch", "-f", "main");
+    yield* saved.commit({
+      "schema/events.sql": events.replace("UInt32", "UInt64"),
+    });
+    expect(kinds((yield* saved.report(0)).reviews)).toEqual([
+      ["contract", "queries/read.sql"],
+    ]);
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.live("finds the base of a pull request and writes the job summary", () =>
+  Effect.gen(function* () {
+    const { commit, run, git, base, root, fs } = yield* repository();
+    const head = yield* commit({
+      "queries/read.sql": "SELECT day FROM events",
+    });
+    const event = join(root, ".git", "event.json");
+    const summary = join(root, ".git", "summary.md");
+    yield* fs.writeFileString(
+      event,
+      JSON.stringify({
+        pull_request: {
+          number: 1,
+          base: { ref: "main", sha: base },
+          head: { sha: head, repo: null },
+        },
+      }),
+    );
+    const env = {
+      GITHUB_ACTIONS: "true",
+      GITHUB_EVENT_NAME: "pull_request",
+      GITHUB_EVENT_PATH: event,
+      GITHUB_STEP_SUMMARY: summary,
+    };
+    const result = yield* run([], env);
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout).toContain("**Changed types:** `queries/read.sql`");
+    expect(yield* fs.readFileString(summary)).toBe(result.stdout);
+
+    // A merge commit made from a newer base than the event names.
+    yield* git("checkout", "-q", "main");
+    const newer = yield* commit({
+      "queries/note.sql": "SELECT id FROM events",
+    });
+    yield* git("merge", "-q", "--no-ff", "-m", "Merge PR", "feature");
+    const merged = JSON.parse((yield* run(["--json"], env)).stdout);
+    expect(merged.base).toBe(newer);
+    expect(kinds(merged.reviews)).toEqual([["contract", "queries/read.sql"]]);
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.live("explains why it cannot start", () =>
+  Effect.gen(function* () {
+    const { run, root, git } = yield* repository();
+    const fails = Effect.fn(function* (args: string[], message: RegExp) {
+      const result = yield* run(args);
+      expect(result.status).toBe(2);
+      expect(result.stdout).toBe("");
+      expect(result.stderr).toMatch(message);
+    });
+    yield* fails([], /Pass --base <revision>/);
+    yield* fails(["--base", "nope"], /Unknown revision nope/);
+    yield* fails(["--base", "main", "--fail-on", "typo"], /Usage: clickbox ci/);
+    yield* git("checkout", "-q", "--orphan", "unrelated");
+    yield* git("commit", "-q", "-m", "Unrelated");
+    yield* fails(["--base", "main"], /shares no history/);
+    const clone = join(root, ".git", "shallow");
+    yield* git("clone", "-q", "--depth=1", "file://" + root, clone);
+    yield* fails(["-p", clone, "--base", "HEAD"], /shallow clone.*fetch-depth/);
+  }).pipe(Effect.provide(NodeServices.layer)),
+);

@@ -114,6 +114,8 @@ Use `-p` or `--project` to select a specific config file or directory. Clickbox 
 
 ## Run in CI
 
+For a report on what a branch changes, breaks and needs before it deploys, use [`clickbox ci`](ci.md). To only validate the queries:
+
 ```sh
 npx clickbox check --offline --json
 npx tsrs --noEmit --runExternalCode

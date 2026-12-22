@@ -1,0 +1,148 @@
+import { expect, test } from "vitest";
+import { historyFaults } from "./history.ts";
+import { markdown, status, type Finding, type Report } from "./report.ts";
+
+const steps = (...entries: string[]) =>
+  entries.map((entry) => {
+    const [name, digest = "same"] = entry.split("=");
+    return { path: name + "/migration.sql#00000001", digest };
+  });
+
+test("finds migrations that a deployed database refuses", () => {
+  const start = steps("1_a", "2_b");
+  const faults = (branch: string[], tip = start) =>
+    historyFaults(start, steps(...branch), tip).map((f) => [
+      f.migration,
+      f.message.match(/removed|edited|sorts before \w+/)?.[0],
+    ]);
+  expect(faults(["1_a", "2_b"])).toEqual([]);
+  expect(faults(["1_a", "2_b", "3_c"])).toEqual([]);
+  expect(faults(["1_a", "2_b=other"])).toEqual([["2_b", "edited"]]);
+  expect(faults(["1_a"])).toEqual([["2_b", "removed"]]);
+  expect(faults(["1_a", "1_z", "2_b"])).toEqual([["1_z", "sorts before 2_b"]]);
+  // The base branch gained a migration after this branch started.
+  const moved = steps("1_a", "2_b", "4_d");
+  expect(faults(["1_a", "2_b", "3_c"], moved)).toEqual([
+    ["3_c", "sorts before 4_d"],
+  ]);
+  expect(faults(["1_a", "2_b", "5_e"], moved)).toEqual([]);
+  // That is not a removal.
+  expect(faults(["1_a", "2_b"], moved)).toEqual([]);
+  expect(historyFaults([], steps("1_a"), [])).toEqual([]);
+});
+
+const report = (over: Partial<Report> = {}): Report => ({
+  version: 1,
+  base: "0123456789",
+  problems: [],
+  reviews: [],
+  schema: [],
+  queries: { checked: 2, added: 0, removed: 0, changed: 0 },
+  unchecked: [],
+  ...over,
+});
+const finding = (over: Partial<Finding> = {}): Finding => ({
+  kind: "query",
+  subject: "queries/a.sql",
+  message: "is not valid.",
+  ...over,
+});
+
+test("exits by the most serious outcome", () => {
+  const loss = finding({ kind: "data-loss" });
+  const unchecked = (failed: boolean) => [
+    { part: "Queries", reason: "No engine", failed },
+  ];
+  expect(status(report(), [])).toBe(0);
+  expect(status(report({ reviews: [loss] }), [])).toBe(0);
+  expect(status(report({ reviews: [loss] }), ["rewrite"])).toBe(0);
+  expect(status(report({ reviews: [loss] }), ["data-loss"])).toBe(1);
+  expect(status(report({ problems: [finding()] }), [])).toBe(1);
+  expect(status(report({ problems: [finding({ existing: true })] }), [])).toBe(
+    1,
+  );
+  expect(status(report({ unchecked: unchecked(false) }), [])).toBe(0);
+  expect(
+    status(report({ problems: [finding()], unchecked: unchecked(true) }), []),
+  ).toBe(2);
+});
+
+test("puts the most serious findings first and keeps a quiet report short", () => {
+  expect(markdown(report())).toBe(
+    [
+      "## Clickbox: no problems found",
+      "",
+      "No schema changes. 2 queries checked.",
+      "",
+      "Compared with `01234567` without connecting to a database.",
+    ].join("\n"),
+  );
+  const text = markdown(
+    report({
+      problems: [
+        finding({ subject: "old.sql", existing: true }),
+        finding({ subject: "new.sql" }),
+      ],
+      reviews: [
+        finding({ kind: "deploy", subject: "d" }),
+        finding({ kind: "contract", subject: "c" }),
+        finding({ kind: "data-loss", subject: "l" }),
+      ],
+    }),
+  );
+  expect(text).toContain("## Clickbox: 2 problems, 3 things to review");
+  const order = [
+    "Must fix",
+    "`new.sql`",
+    "Already broken before this change",
+    "`old.sql`",
+    "Data loss:** `l`",
+    "Changed types:** `c`",
+    "Deployment:** `d`",
+  ].map((part) => text.indexOf(part));
+  expect(order).not.toContain(-1);
+  expect(order).toEqual(order.toSorted((a, b) => a - b));
+  expect(
+    markdown(
+      report({ unchecked: [{ part: "Queries", reason: "x", failed: true }] }),
+    ),
+  ).toContain("## Clickbox: could not check everything");
+});
+
+test("renders names and messages from the branch as inert text", () => {
+  const hostile = "a`\n\n# <img src=x> [x](http://evil) @team";
+  const text = markdown(
+    report({
+      problems: [
+        finding({ subject: hostile, message: hostile, details: [hostile] }),
+      ],
+      schema: [{ name: hostile, status: "added" }],
+      unchecked: [{ part: "Queries", reason: hostile, failed: true }],
+    }),
+  );
+  // What is left outside code spans has no markup, links or mentions.
+  const outside = text
+    .split("\n")
+    .map((line) => {
+      expect(line.split("`").length % 2, line).toBe(1);
+      return line.replace(/`[^`]*`/g, "");
+    })
+    .join("\n");
+  expect(outside).not.toMatch(/[<>@[\]]/);
+  expect(outside.match(/^#/gm)).toHaveLength(1);
+});
+
+test("limits long reports", () => {
+  const text = markdown(
+    report({
+      problems: Array.from({ length: 500 }, (_, i) =>
+        finding({
+          subject: "q" + i,
+          details: Array.from({ length: 50 }, () => "x".repeat(1000)),
+        }),
+      ),
+    }),
+  );
+  expect(text).toContain("- and 470 more");
+  expect(text).toContain("  - and 40 more");
+});

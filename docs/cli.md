@@ -16,6 +16,7 @@ For a one-off check without installing, use `npx --package=clickbox-cli clickbox
 | [`clickbox init`](#init) | Configure typed SQL imports in `tsconfig.json` |
 | [`clickbox bench`](#bench) | Measure workloads and compare Git revisions |
 | [`clickbox check`](#check) | Validate SQL files against a schema |
+| [`clickbox ci`](#ci) | Report what a branch changes, for pull requests |
 | [`clickbox migrate`](#migrate) | Create, generate, check, plan and apply migrations |
 | [`clickbox schema`](#schema) | Detect drift and manage external definitions |
 | [`clickbox backfill`](#backfill) | Plan, run and resume backfills |
@@ -125,6 +126,28 @@ With `--json`, stdout contains exactly one versioned report, including on failur
 | `CB2001` | Migration |
 | `CB3001` | Input, such as a missing path or `CLICKBOX_URL` |
 | `CB3002` | Engine, such as a failed connection, an unavailable baseline or a view whose impact could not be assessed |
+
+## ci
+
+```text Usage
+clickbox ci [--base <revision>] [-p, --project <directory|tsconfig>]
+            [--fail-on <kinds>] [--json]
+```
+
+| Option | Effect |
+| --- | --- |
+| `--base <revision>` | The branch this work will merge into, such as `main`. Read from the event in a GitHub `pull_request` workflow. |
+| `-p`, `--project` | Use a specific `tsconfig.json` or the one in a directory |
+| `--fail-on <kinds>` | Exit 1 for these findings too: `data-loss`, `rewrite`, `backfill`, `contract`, `view`, `deploy`. Separate them with commas. |
+| `--json` | Print one JSON report to stdout |
+
+| Exit code | Meaning |
+| --- | --- |
+| 0 | No problems |
+| 1 | An invalid, edited or out-of-order migration, an invalid query, or a finding named in `--fail-on` |
+| 2 | Part of the report could not be produced |
+
+Never connects to a database. See the [pull request report](ci.md).
 
 ## migrate
 

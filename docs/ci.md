@@ -1,0 +1,108 @@
+# Pull request report
+
+`clickbox ci` tells you what a branch does to your ClickHouse schema and queries, in one report. It needs no database, no credentials and no Docker.
+
+```sh
+npx clickbox ci --base main
+```
+
+```md
+## Clickbox: 1 problem, 4 things to review
+
+Adds `daily_mv`. Changes `events`. 3 queries checked, 1 with changed types.
+
+**❌ Must fix**
+
+- `queries/legacy.sql` is not valid.
+  - `UNKNOWN_IDENTIFIER`
+
+**⚠️ Review before deploying**
+
+- **Data loss:** `events.legacy`: Stored values will be lost.
+- **Rewrite:** `events.workspace_id`: This change may rewrite stored data.
+- **Backfill:** `daily_mv` only processes new rows. Rows already in events do not reach daily. No backfill job fills that table.
+- **Changed types:** `queries/read.sql` has different types. Check the code that calls it.
+  - `column workspace_id UInt32 (number) → UInt64 (bigint)`
+
+Compared with `f976bece` without connecting to a database.
+```
+
+It compares your working tree with the commit where the branch started, so later changes on `main` are not reported as yours. Both schemas are replayed in embedded chDB, as for [`clickbox check`](checks.md#check-offline).
+
+[`clickbox check --compare history`](checks.md#preview-a-schema-change) answers a different question. It previews a schema edit before you write its migration, and reports nothing once the migration exists.
+
+## What it reports
+
+| Finding | Meaning | Exit code |
+| --- | --- | --- |
+| Invalid migrations | [`migrate check`](migrations.md#generate-a-migration) fails, or `schema/` and the migrations disagree | 1 |
+| Edited or removed migration | The migration is already on the base branch, so a database that ran it refuses to deploy | 1 |
+| Migration out of order | A new migration sorts before one that is already on the base branch | 1 |
+| Invalid query | The query does not work with the new schema. Queries that were already broken are listed separately. | 1 |
+| Data loss, rewrite | A statement deletes or rewrites stored data | 0 |
+| Backfill | A new materialized view reads a table that already existed, so its older rows are missing. The report names the [backfill job](backfills.md) for its destination if there is one. | 0 |
+| Changed types | A query returns or accepts different types | 0 |
+| View | A materialized view writes types that differ from its destination, or could not be checked | 0 |
+| Deployment | Anything else that `migrate plan` warns about | 0 |
+
+Findings with exit code 0 only inform. Choose the ones that should fail the run:
+
+```sh
+npx clickbox ci --fail-on data-loss,rewrite
+```
+
+The values are `data-loss`, `rewrite`, `backfill`, `contract` (changed types), `view` and `deploy`.
+
+If a part cannot finish, the report still shows the others, lists what was not checked and exits 2. When the schema of the base commit is invalid, there is nothing to compare with. The report says so and still checks your branch.
+
+## Run on pull requests
+
+On a GitHub `pull_request` workflow, leave out `--base`. Clickbox reads it from the event and also writes the report to the job summary.
+
+```yaml
+name: Clickbox
+on: pull_request
+permissions:
+  contents: read
+jobs:
+  report:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - run: npm ci
+      - run: npx clickbox ci
+```
+
+Keep `fetch-depth: 0`, because finding where the branch started needs the full history. This workflow uses no secrets, so it also works for pull requests from forks.
+
+Run your TypeScript check as well. It finds the code that still uses an old column name or type.
+
+> [!WARNING]
+> `clickbox ci` runs the `clickbox.config.ts` of the branch. The report contains file, table and column names, and messages about your SQL. Job summaries and logs of a public repository are public.
+
+## What it cannot see
+
+The report treats every migration on the base branch as deployed. It does not know what a database has actually run, how large its tables are, or whether someone changed it by hand. Review [`clickbox migrate plan`](migrations.md#create-your-first-migration) against the target before you deploy.
+
+It needs a migrations directory or saved definitions in `schema/`. Projects that only have a [schema export](checks.md#check-against-a-schema-export) can use `clickbox check`.
+
+## JSON output
+
+`--json` prints one document instead of the report. The job summary is still written.
+
+| Field | Contents |
+| --- | --- |
+| `version` | Always 1 |
+| `base` | The commit the branch was compared with |
+| `problems` | Findings that must be fixed, with `kind`, `subject`, `message` and optional `details`. `existing` is true when the base commit has the same broken query. |
+| `reviews` | Findings that only inform, in the same form |
+| `schema` | Objects whose definition changed, with `status` `added`, `changed` or `removed` |
+| `queries` | How many queries were checked, added and removed, and how many changed types |
+| `unchecked` | Parts without a result, with a `reason`. `failed` is true for the ones that cause exit code 2. |
