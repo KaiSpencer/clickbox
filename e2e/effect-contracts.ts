@@ -1,5 +1,13 @@
-import { ClickHouse, type QueryError } from "clickbox/effect";
-import { Effect, type Stream } from "effect";
+import {
+  type BatchFailed,
+  ClickHouse,
+  type FlushFailed,
+  type QueryError,
+  type Writer,
+  type WriterClosed,
+} from "clickbox/effect";
+import type { InvalidParameter } from "clickbox";
+import { Effect, type Scope, type Stream } from "effect";
 
 import type { Assert, Equal, Boundary, Stats } from "./contracts.ts";
 import getEvents, { type Row, type Params } from "./queries/get_events.sql";
@@ -58,3 +66,47 @@ db.insert(insertEvents, [], { asyncInsert: true });
 db.insert(insertEvents, [], { signal: AbortSignal.timeout(1_000) });
 // @ts-expect-error Effect preserves the inferred row
 db.insert(insertEvents, [{ id: 1, workspace_id: 2n, name: "sent" }]);
+
+import type { Row as EventRow } from "./commands/insert-events.sql";
+declare const save: (
+  failure: BatchFailed<EventRow>,
+) => Effect.Effect<void, never, ClickHouse>;
+const opened = db.writer(insertEvents, { onBatchFailed: save });
+declare const eventWriter: Writer<EventRow>;
+const confirmed = eventWriter.write({ id: 1n, workspace_id: 2n, name: "sent" });
+export type WriterContracts = [
+  Assert<
+    Equal<
+      typeof opened,
+      Effect.Effect<
+        Writer<EventRow>,
+        InvalidParameter,
+        ClickHouse | Scope.Scope
+      >
+    >
+  >,
+  Assert<
+    Equal<
+      typeof confirmed,
+      Effect.Effect<void, QueryError | WriterClosed | BatchFailed<EventRow>>
+    >
+  >,
+  Assert<
+    Equal<typeof eventWriter.flush, Effect.Effect<void, FlushFailed<EventRow>>>
+  >,
+];
+// @ts-expect-error Effect preserves the inferred row
+eventWriter.add({ id: 1, workspace_id: 2n, name: "sent" });
+// @ts-expect-error Failures must be handled
+db.writer(insertEvents, {});
+const scopedHandler = db.writer(insertEvents, {
+  onBatchFailed: () => Effect.acquireRelease(Effect.void, () => Effect.void),
+});
+export type ScopedHandlerContract = Assert<
+  Equal<
+    typeof scopedHandler,
+    Effect.Effect<Writer<EventRow>, InvalidParameter, Scope.Scope>
+  >
+>;
+// @ts-expect-error The handler has no caller to fail to
+db.writer(insertEvents, { onBatchFailed: () => Effect.fail("lost") });
