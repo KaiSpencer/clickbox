@@ -93,6 +93,7 @@ The server resolves the nearest `tsconfig.json` inside the workspace, including 
 - **Completion.** Columns, tables and aliases, resolved through table aliases, joins, CTEs and aliased subqueries. Try Ctrl+Space after `SELECT e.` in `SELECT e. FROM events AS e`. Bare suggestions leave out columns that would be ambiguous across a join.
 - **Typed parameters.** After a comparison with a known column, such as `workspace_id =`, type `{` and accept `workspaceId:UInt64}`.
 - **Type mismatch warnings.** Declare `{workspaceId:UInt32}` against a `UInt64` column and Clickbox warns, because a narrower parameter can be intentional. A Quick Fix changes the type to match the column.
+- **Mistakes in every branch.** When an `Enum` or `Bool` parameter [decides what the query does](native-sql.md#how-each-choice-is-checked), each value is checked, and the error names the value that fails.
 - **Row types on hover.** Hover the outer `SELECT` to see the TypeScript row. Selected fields and aliases show inlay type hints.
 - **Sorting keys.** Hover a table, or a column in its sorting key, to see the whole key. Not shown for a schema read from `CLICKBOX_URL`. A [note](#sorting-key-notes) appears under a filter that cannot use it. Both need `clickbox-cli` 0.8.0 or later.
 - **Quick fixes.** Correct a misspelled column such as `workspce_id` in one edit, or use **Expand SELECT \*** to replace a standalone star with the ordered column names.
