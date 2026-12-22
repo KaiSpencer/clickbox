@@ -103,6 +103,45 @@ WHERE ${column} >= {from:UInt64} AND ${column} < {to:UInt64} GROUP BY day`,
 const kinds = (findings: Report["reviews"]) =>
   findings.map((f) => [f.kind, f.subject]);
 
+it.live("only reports a missing backfill where rows are left behind", () =>
+  Effect.gen(function* () {
+    // The base branch squashed an earlier pull request that this one builds on.
+    const stacked = yield* repository({ [first]: events });
+    yield* stacked.commit({ [second]: totals });
+    yield* stacked.git("checkout", "-q", "main");
+    yield* stacked.commit({ "README.md": "Other work" });
+    yield* stacked.commit({ [second]: totals });
+    yield* stacked.git("checkout", "-q", "feature");
+    yield* stacked.commit({
+      "migrations/20260103000000_archive/migration.sql": `CREATE TABLE archive (day Date, n UInt64) ENGINE = MergeTree ORDER BY day;
+CREATE MATERIALIZED VIEW archiver TO archive AS SELECT day, n FROM totals;`,
+    });
+    const { reviews } = yield* stacked.report(1, "--fail-on", "backfill");
+    expect(kinds(reviews)).toEqual([["backfill", "archiver"]]);
+
+    // The view already passes on the rows of its table.
+    const altered = yield* repository({
+      [first]: `${events}
+${totals}
+CREATE TABLE copies (day Date, note String) ENGINE = MergeTree ORDER BY day;
+CREATE MATERIALIZED VIEW daily TO totals AS SELECT day, count() AS n FROM events GROUP BY day;`,
+    });
+    yield* altered.commit({
+      [second]:
+        "ALTER TABLE daily MODIFY QUERY SELECT day, count() AS n FROM events WHERE size > 1 GROUP BY day;",
+    });
+    const same = yield* altered.report(0, "--fail-on", "backfill");
+    expect(kinds(same.reviews)).toEqual([["deploy", "daily"]]);
+    // Another source has rows that the view never saw.
+    yield* altered.commit({
+      [second]:
+        "ALTER TABLE daily MODIFY QUERY SELECT day, count() AS n FROM copies GROUP BY day;",
+    });
+    const other = yield* altered.report(1, "--fail-on", "backfill");
+    expect(kinds(other.reviews)).toContainEqual(["backfill", "daily"]);
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
 it.live("reports what a committed migration changes", () =>
   Effect.gen(function* () {
     const { commit, report, git, base } = yield* repository();

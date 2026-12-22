@@ -250,6 +250,14 @@ function withRows(
       if (job && filled.has(job.source)) fill(job.destination, copied);
       const before = new Set(filled);
       const view = views.get(step.path);
+      const old = active.get(step.target);
+      // A new query for a view that already passes these rows on.
+      const connected =
+        !!view &&
+        !!old &&
+        !old.refresh &&
+        old.source === view.source &&
+        old.destination === view.destination;
       if (view) {
         active.set(step.target, view);
         // Its schedule can run at any time.
@@ -274,7 +282,10 @@ function withRows(
         if (pending.has(step) && filled.delete(step.target))
           filled.add(step.to);
       }
-      return [step.path, { before, arrived, copied, job: job?.name }];
+      return [
+        step.path,
+        { before, arrived, copied, connected, job: job?.name },
+      ];
     }),
   );
 }
@@ -541,6 +552,9 @@ export const collect = Effect.fn("CI.collect")(function* (
     ),
   );
   const bases = before ? [before.migrations] : [];
+  // Migrations that reached the base branch after this one started, such as
+  // those of an earlier pull request that this one builds on.
+  const landed = new Set<string>();
   if (before && applied) {
     const own = yield* attempt(
       "Migration history",
@@ -568,6 +582,13 @@ export const collect = Effect.fn("CI.collect")(function* (
       for (const step of found ?? [])
         if (step.requires) finished.add(step.requires);
     const latest = now && digests(now);
+    for (const [name, digest] of own ?? [])
+      if (
+        digest !== undefined &&
+        applied.get(name) === undefined &&
+        latest?.get(name) === digest
+      )
+        landed.add(name);
     for (const fault of own
       ? historyFaults(applied, own, latest ?? applied)
       : [])
@@ -591,9 +612,10 @@ export const collect = Effect.fn("CI.collect")(function* (
       failed: false,
     });
   if (steps && applied) {
-    const pending = steps.filter(
+    const added = steps.filter(
       (s) => applied.get(s.path.split("/")[0]!) === undefined,
     );
+    const pending = added.filter((s) => !landed.has(s.path.split("/")[0]!));
     const deployable = yield* Effect.result(validateDeployment(steps));
     const refused =
       deployable._tag === "Failure" ? deployable.failure : undefined;
@@ -734,13 +756,18 @@ export const collect = Effect.fn("CI.collect")(function* (
           ],
         });
     }
+    const deployed = new Set(previous?.tables.map((t) => t.name));
+    for (const step of added) {
+      if (pending.includes(step)) continue;
+      if (step.kind === "create") deployed.add(step.target);
+      if (step.kind === "dropTable") deployed.delete(step.target);
+      if (step.kind === "renameTable" && deployed.delete(step.target))
+        deployed.add(step.to);
+    }
     const filled =
       previous && external && views
         ? withRows(
-            [
-              ...previous.tables.map((t) => t.name),
-              ...external.map((s) => s.target),
-            ],
+            [...deployed, ...external.map((s) => s.target)],
             steps,
             new Set(pending),
             views,
@@ -791,6 +818,7 @@ export const collect = Effect.fn("CI.collect")(function* (
       // A table that this branch creates has no older rows.
       if (
         backfill &&
+        !filled?.get(step.path)?.connected &&
         (filled?.get(step.path)?.before.has(backfill.source) ?? true)
       ) {
         const { source, destination } = backfill;
