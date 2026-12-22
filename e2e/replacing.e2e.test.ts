@@ -69,6 +69,29 @@ serverTests("Unmanaged views that replace a managed table", (it) => {
     }),
   );
 
+  it.effect("schema restore leaves the table alone", () =>
+    Effect.gen(function* () {
+      const project = yield* emptyProject;
+      yield* project.addMigration("tables", tables.join(";\n"));
+      yield* project.exec(["migrate", "apply"]);
+      yield* project.command(replacing);
+      const flags = ["--preserve-history", "--allow-destructive"];
+      const refused =
+        /View \w+\.w.* replaces .* on every refresh, which can undo this change/;
+      // Local replay cannot run this setting, so restore resets it separately.
+      yield* project.command(
+        "ALTER TABLE t MODIFY SETTING storage_policy = 'default'",
+      );
+      yield* project.exec(["schema", "restore", ...flags], refused);
+      yield* project.command("ALTER TABLE t RESET SETTING storage_policy");
+      yield* project.command("ALTER TABLE t MODIFY COMMENT 'by hand'");
+      yield* project.exec(["schema", "restore", ...flags], refused);
+      yield* project.command("DROP VIEW w");
+      const { sql } = yield* project.exec(["schema", "restore", ...flags]);
+      expect(sql).toHaveLength(1);
+    }),
+  );
+
   it.effect(
     "adoption skips temporary tables and refuses the replaced one",
     () =>

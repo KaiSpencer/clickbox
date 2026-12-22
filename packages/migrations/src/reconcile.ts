@@ -376,6 +376,14 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
           "The live type change is still being rewritten or has failed. Wait for mutations to finish, then inspect system.mutations.",
         );
   }
+  // Resets run before anything else, also before a managed view is dropped.
+  for (const [table, view] of yield* replacingViews(
+    resets.map((reset) => reset.target),
+  ))
+    return yield* fault(
+      table,
+      `View ${view} replaces this table on every refresh, which can undo this change. Review and drop that view first.`,
+    );
   if (!accept && verified.sql.length)
     yield* liveDependencies(
       yield* Effect.scoped(parseChanges(verified.sql)),
