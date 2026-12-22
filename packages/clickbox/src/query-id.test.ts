@@ -66,6 +66,14 @@ test("keeps the tag when a result contract is attached", async () => {
   await expectResult(q, { n: "UInt8" }).run(client, {});
   expect(requests[0]?.query_id).toMatch(tagged);
 });
+test("never sends a source that is not a file hash", async () => {
+  const { client, requests } = fixture();
+  for (const source of ["/private/customers.sql", "", "0123456789ABCDEF"])
+    await query({ compiled: "SELECT 1 AS n", source }, {}).run(client, {});
+  expect(requests).toHaveLength(3);
+  for (const request of requests)
+    expect(request).not.toHaveProperty("query_id");
+});
 test("leaves the query ID to the client without a source", async () => {
   const { client, requests } = fixture();
   await query("SELECT 1 AS n", {}).run(client, {});

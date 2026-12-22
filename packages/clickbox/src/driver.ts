@@ -14,11 +14,12 @@ export function driverError(cause: unknown, signal?: AbortSignal): never {
 }
 
 // SQL imports carry a hash of their file. ClickHouse refuses a second running
-// query with the same ID, so every request needs a new one.
+// query with the same ID, so every request needs a new one. Never send any
+// other value, such as a path that a caller keeps on its own statement object.
 export const queryId = (source?: string) =>
-  source === undefined
-    ? {}
-    : { query_id: "clickbox-" + source + "-" + randomUUID() };
+  typeof source === "string" && /^[0-9a-f]{16}$/.test(source)
+    ? { query_id: "clickbox-" + source + "-" + randomUUID() }
+    : {};
 
 const marker = "\r\n__exception__\r\n";
 export const exceptionTag = (headers: Record<string, unknown> | undefined) => {

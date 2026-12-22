@@ -167,7 +167,7 @@ To search for a file, work out its hash first. Clickbox has no command for this 
 shasum -a 256 queries/events.sql | cut -c1-16
 ```
 
-If your checkout uses Windows line endings, convert them first with `tr -d '\r' < queries/events.sql | shasum -a 256 | cut -c1-16`.
+If your checkout uses Windows line endings, convert them first with `perl -pe 's/\r\n/\n/' queries/events.sql | shasum -a 256 | cut -c1-16`.
 
 ```sql
 SELECT event_time, query_duration_ms, read_rows, read_bytes, memory_usage
@@ -179,7 +179,7 @@ ORDER BY event_time DESC
 LIMIT 20
 ```
 
-- Any edit to the file changes the hash, even in a comment. Files with identical text share one.
+- Any edit to the file changes the hash, even in a comment. Only a switch between Windows and Unix line endings does not. Files with identical text share one.
 - Upgrade `clickbox` and `clickbox-cli` together, then rebuild your bundle. If either is older, queries still run but keep the client's random ID.
 - The client's random ID also stays on `describe()` calls, on the `DESCRIBE` before a [bulk insert](inserts.md#bulk-inserts) and on queries [without a SQL import](#without-a-sql-import).
 - Clickbox does not set `log_comment`, so yours is kept.
