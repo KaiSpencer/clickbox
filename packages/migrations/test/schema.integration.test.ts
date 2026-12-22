@@ -1109,6 +1109,39 @@ it.live.each<
   }).pipe(Effect.provide(platform)),
 );
 
+const swapped = (a: string, b: string) =>
+  ["s", "x", "y"]
+    .map((t) => `CREATE TABLE ${t} (id UInt32) ENGINE=MergeTree ORDER BY id;`)
+    .join(" ") +
+  `CREATE MATERIALIZED VIEW a TO x AS SELECT id FROM ${a}; CREATE MATERIALIZED VIEW b TO y AS SELECT id FROM ${b};`;
+const one = (columns: string) =>
+  `CREATE TABLE s (id UInt32) ENGINE=MergeTree ORDER BY id; CREATE TABLE t (id UInt32) ENGINE=MergeTree ORDER BY id; CREATE MATERIALIZED VIEW v TO t ${columns}AS SELECT id FROM s;`;
+it.live.each<readonly [string, string, string, RegExp]>([
+  [
+    "queries that would form a cycle in between",
+    swapped("s", "x"),
+    swapped("y", "s"),
+    /^DROP VIEW a;/,
+  ],
+  ["a type that it no longer declares", one("(id UInt64) "), one(""), /^DROP/],
+])("replaces a view for %s", ([, old, next, expected]) =>
+  Effect.gen(function* () {
+    const { fs, root, file } = yield* fixture;
+    yield* fs.writeFileString(file, old);
+    yield* generate(root, "init", {});
+    yield* fs.writeFileString(file, next);
+    expect(
+      String(yield* Effect.flip(generate(root, "view", { preserve: true }))),
+    ).toContain("--allow-destructive");
+    const { sql } = yield* generate(root, "view", {
+      preserve: true,
+      destructive: true,
+    });
+    expect(sql[0]).toMatch(expected);
+    expect((yield* generate(root, "noop", {})).path).toBeNull();
+  }).pipe(Effect.provide(platform)),
+);
+
 it.live("asks about a rename once when it tries several plans", () =>
   Effect.gen(function* () {
     const { fs, root, file } = yield* fixture;

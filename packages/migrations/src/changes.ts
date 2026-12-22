@@ -146,7 +146,14 @@ export const changes = Effect.fn("Schema.changes")(function* (
         next && options.views !== "replace"
           ? [yield* viewParts(previous.sql), yield* viewParts(next.sql)]
           : [];
-      if (from && to && from.head.join(" ") === to.head.join(" ")) {
+      // MODIFY QUERY infers the columns. If only they differ, one side declares
+      // them, and that is a change to the view itself.
+      if (
+        from &&
+        to &&
+        from.head.join(" ") === to.head.join(" ") &&
+        from.select !== to.select
+      ) {
         queries.push(
           "ALTER TABLE " + name + " MODIFY QUERY " + to.select + ";",
         );

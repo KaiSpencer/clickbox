@@ -142,9 +142,9 @@ You can still change the default of a `TO` column that the view does not write. 
 
 Only rows inserted later use the new query. Rows already in the `TO` table keep their old values, so `migrate plan` warns about this and `migrate apply` needs `--confirm`. To recompute them, see [backfills](backfills.md).
 
-`migrate generate` writes this statement when only the query of a view changed, and needs `--preserve-history`. If the name, columns, `TO` table, comment or `SQL SECURITY` of the view also changed, Clickbox drops the view and creates it again, which also needs `--allow-destructive`. It does the same if the view cannot keep working while its tables change. Rows inserted between the two statements do not reach the view, so pause writes first.
+`migrate generate` writes this statement when only the query of a view changed, and needs `--preserve-history`. If the name, columns, `TO` table, comment or `SQL SECURITY` of the view also changed, Clickbox drops the view and creates it again, which also needs `--allow-destructive`. It does the same if a view could not keep working between two of the statements, for example because two views swap their source tables. Rows inserted between the two statements do not reach the view, so pause writes first.
 
-Every column that the query returns must exist in the `TO` table. ClickHouse checks this for a new view, but not for `MODIFY QUERY`: it then drops the values of a misspelled column on every insert, without an error. Clickbox refuses such a query.
+Every column that the query returns must exist in the `TO` table. ClickHouse checks this for a new view, but not for `MODIFY QUERY`: it then drops the values of a misspelled column on every insert, without an error. Clickbox refuses such a query. It also refuses one that leaves the view unable to write, even if a later statement in the migration would fix that.
 
 ### Older servers
 

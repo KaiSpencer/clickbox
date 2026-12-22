@@ -4,6 +4,8 @@ import { Effect, FileSystem, Tracer } from "effect";
 import { join } from "node:path";
 import { parseChanges as parse } from "../src/generate.ts";
 import { openReplay, reconstruct } from "../src/schema.ts";
+import { AnalysisEngine } from "@clickbox/core";
+import { localAnalysis } from "../src/local.ts";
 
 // Every embedded engine opens exactly one of these spans.
 const sessions = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
@@ -145,6 +147,51 @@ it.live.each([
   }).pipe(Effect.provide(platform)),
 );
 
+it.live.each<readonly [string, readonly string[], string]>([
+  [
+    "a column that the TO table does not have",
+    ["ALTER TABLE a MODIFY QUERY SELECT id, id AS typo FROM s"],
+    "the TO table has no column typo",
+  ],
+  [
+    "a cycle that a later statement ends",
+    [
+      "ALTER TABLE a MODIFY QUERY SELECT id FROM y",
+      "ALTER TABLE b MODIFY QUERY SELECT id FROM s",
+    ],
+    "View a writes to x, which cannot take new rows",
+  ],
+  [
+    "a type that a later statement corrects",
+    [
+      "ALTER TABLE a MODIFY QUERY SELECT [id] AS id FROM s",
+      "ALTER TABLE a MODIFY QUERY SELECT id FROM s",
+    ],
+    "View a returns id as Array(UInt32)",
+  ],
+])("both replays refuse %s", ([, changes, reason]) =>
+  Effect.gen(function* () {
+    const steps = yield* parseChanges([
+      ...["s", "x", "y"].map(
+        (t) => `CREATE TABLE ${t} (id UInt32) ENGINE=MergeTree ORDER BY id`,
+      ),
+      "CREATE MATERIALIZED VIEW a TO x AS SELECT id FROM s",
+      "CREATE MATERIALIZED VIEW b TO y AS SELECT id FROM x",
+      ...changes,
+    ]);
+    expect(String(yield* Effect.flip(reconstruct(steps)))).toContain(reason);
+    expect(
+      String(
+        yield* Effect.flip(
+          AnalysisEngine.pipe(
+            Effect.provide(localAnalysis(steps, undefined, true)),
+          ),
+        ),
+      ),
+    ).toContain(reason);
+  }).pipe(Effect.provide(platform)),
+);
+
 it.live("a new query is checked for a view with any name", () =>
   Effect.gen(function* () {
     const tables = yield* reconstruct(
@@ -152,10 +199,16 @@ it.live("a new query is checked for a view with any name", () =>
         "CREATE TABLE s (id UInt32) ENGINE=MergeTree ORDER BY id",
         "CREATE TABLE t (id UInt32) ENGINE=MergeTree ORDER BY id",
         "CREATE MATERIALIZED VIEW E TO t AS SELECT id FROM s",
+        "CREATE TABLE _clickbox_view (id UInt32) ENGINE=MergeTree ORDER BY id",
         "ALTER TABLE E MODIFY QUERY SELECT id FROM s WHERE id > 1",
       ]),
     );
-    expect(tables.map((t) => t.name)).toEqual(["E", "s", "t"]);
+    expect(tables.map((t) => t.name)).toEqual([
+      "E",
+      "_clickbox_view",
+      "s",
+      "t",
+    ]);
     expect(tables[0]!.sql).toContain("WHERE id > 1");
   }).pipe(Effect.provide(platform)),
 );

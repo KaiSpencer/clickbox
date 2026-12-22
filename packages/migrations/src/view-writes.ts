@@ -8,6 +8,7 @@ import type { MigrationSteps } from "./source.ts";
 import type { ViewEdges } from "./validate.ts";
 
 const queries = Schema.Array(Schema.Struct({ query: Schema.String }));
+const tables = Schema.Array(Schema.Struct({ name: Schema.String }));
 const columns = Schema.Array(
   Schema.Struct({
     name: Schema.String,
@@ -107,4 +108,44 @@ export const checkViewWrites = Effect.fn("Schema.checkViewWrites")(function* (
     );
   }
   if (unwritable) return yield* unwritable;
+});
+
+// Run a MODIFY QUERY, given as the view that it defines. ClickHouse accepts a
+// query here that returns a column its TO table does not have, and inserts then
+// leave that column out without an error. CREATE refuses it, so create the same
+// view under another name first. Then check that the view can write. Another
+// statement may follow much later, or never, so the last one is too late.
+export const checkNewQuery = Effect.fn("Schema.checkNewQuery")(function* <
+  A,
+  E,
+  R,
+>(
+  view: MigrationSteps[number] | undefined,
+  edges: ReadonlyMap<string, ViewEdges>,
+  change: Effect.Effect<A, E, R>,
+) {
+  if (view?.kind !== "view") return void (yield* change);
+  const db = yield* Database;
+  const used = new Set(
+    (yield* db
+      .rows("SELECT name FROM system.tables WHERE database = currentDatabase()")
+      .pipe(Effect.flatMap(Schema.decodeUnknownEffect(tables)))).map(
+      (t) => t.name,
+    ),
+  );
+  let name = "_clickbox_view";
+  while (used.has(name)) name += "_";
+  for (const sql of [
+    view.sql.replace(`VIEW ${view.target} `, `VIEW ${name} `),
+    `DROP VIEW ${name} SYNC`,
+  ])
+    yield* db
+      .command(sql)
+      .pipe(
+        Effect.mapError((e) =>
+          fault(view.path, "Schema replay failed: " + replayReason(e)),
+        ),
+      );
+  yield* change;
+  yield* checkViewWrites([view], edges);
 });

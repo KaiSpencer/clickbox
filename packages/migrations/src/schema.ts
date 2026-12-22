@@ -14,7 +14,7 @@ import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import { externalSteps, readSteps, type MigrationSteps } from "./source.ts";
 import { validateReplay } from "./validate.ts";
-import { checkViewWrites } from "./view-writes.ts";
+import { checkNewQuery, checkViewWrites } from "./view-writes.ts";
 import {
   align,
   alignLive,
@@ -134,21 +134,6 @@ const replayStep = (step: MigrationSteps[number]) =>
       fault(step.path, "Schema replay failed: " + replayReason(e)),
     ),
   );
-
-// CREATE refuses a view that returns a column its TO table does not have. MODIFY
-// QUERY accepts it, and inserts then leave that column out without an error.
-// So let the engine create the same view under another name first.
-const checkQuery = (view: MigrationSteps[number] | undefined) =>
-  view?.kind === "view"
-    ? Effect.forEach(
-        [
-          view.sql.replace(`VIEW ${view.target} `, "VIEW _clickbox_view "),
-          "DROP VIEW _clickbox_view SYNC",
-        ],
-        (sql) => replayStep({ ...view, sql }),
-        { discard: true },
-      )
-    : Effect.void;
 
 // A snapshot is reused only for the same DDL, contracts and engine version.
 const snapshotCache = Effect.fn("Schema.snapshotCache")(function* (
@@ -289,9 +274,13 @@ export const openReplay = Effect.fn("Schema.openReplay")(function* (
     engine = undefined;
     const state = yield* Effect.gen(function* () {
       for (const step of rest) {
-        if (step.kind === "modifyQuery")
-          yield* checkQuery(defined.find((s) => s.path === step.path));
-        yield* replayStep(step);
+        yield* checkNewQuery(
+          step.kind === "modifyQuery"
+            ? defined.find((s) => s.path === step.path)
+            : undefined,
+          edges,
+          replayStep(step),
+        );
       }
       yield* checkViewWrites(views, edges);
       return (yield* replayed(yield* inspectSchema(), [
