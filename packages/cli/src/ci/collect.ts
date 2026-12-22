@@ -143,7 +143,7 @@ const only = (
 // them in types, as in Enum8('a' = 1), and can compute the text of a type. Show
 // one only if all of it is known. Decimals and times keep their arguments.
 const knownType =
-  /^(U?Int(8|16|32|64|128|256)|B?Float(16|32|64)|Decimal|Bool|String|UUID|IPv[46]|Date(32)?|DateTime(64)?|Interval[A-Z][a-z]+|Nothing|Nullable|LowCardinality|Array|Map|Tuple)$/;
+  /^(U?Int(8|16|32|64|128|256)|BFloat16|Float(32|64)|Decimal|Bool|String|UUID|IPv[46]|Date(32)?|DateTime(64)?|Interval(Nanosecond|Microsecond|Millisecond|Second|Minute|Hour|Day|Week|Month|Quarter|Year)|Nothing|Nullable|LowCardinality|Array|Map|Tuple)$/;
 const describeType = ({ sql, ts }: { sql: string; ts: string }) => {
   const words = sql
     .replace(/\bDecimal\(\d+, \d+\)/g, "Decimal")

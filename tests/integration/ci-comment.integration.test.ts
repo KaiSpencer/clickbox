@@ -77,6 +77,7 @@ it.live("keeps values of queries out of changed types", () =>
       ["CAST('{}', concat('JSON(SKIP ', 'private', ')'))", "JSON(…)"],
       ["toFixedString('x', toUInt32('912345'))", "FixedString(…)"],
       ["CAST(tuple(1) AS Tuple(private Int8))", "Tuple(…)"],
+      ["CAST(tuple(1), 'Tuple(Intervalprivate Int8)')", "Tuple(…)"],
       [
         "CAST(1 AS Nullable(Decimal(9, 2)))",
         "Nullable(Decimal(9, 2)) (string | null)",
