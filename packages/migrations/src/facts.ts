@@ -283,14 +283,35 @@ export type TableFunction = {
   readonly name: string;
   readonly arguments: readonly unknown[];
 };
+// An argument that names an alias or a query parameter gives a value that only
+// ClickHouse knows. Do not let it pass for the name of a table.
+const argument = (value: Node, named: ReadonlySet<string>): Node => {
+  if (value.type === "Function" && value.arguments)
+    return {
+      ...value,
+      arguments: {
+        ...node(value.arguments),
+        children: children(value.arguments).map((c) => argument(c, named)),
+      },
+    };
+  const name = text(value.name);
+  return value.type === "QueryParameter" ||
+    (value.type === "Identifier" &&
+      (!name || named.has(name) || named.has(parts(value)[0] ?? "")))
+    ? { type: "Unknown" }
+    : value;
+};
 // remote('host', merge('db', 'x')) nests one function in another.
-const tableFunctions = (value: unknown): readonly TableFunction[] => {
+const tableFunctions = (
+  value: unknown,
+  named: ReadonlySet<string>,
+): readonly TableFunction[] => {
   const current = node(value);
   if (current.type !== "Function") return [];
-  const args = children(current.arguments);
+  const args = children(current.arguments).map((c) => argument(c, named));
   return [
     { name: text(current.name), arguments: args },
-    ...args.flatMap(tableFunctions),
+    ...args.flatMap((arg) => tableFunctions(arg, named)),
   ];
 };
 
@@ -365,6 +386,7 @@ function compared(value: unknown): readonly Node[] {
   return [...(grows(type) ? [value] : []), ...compared(Object.values(value))];
 }
 export function queryReads(query: unknown): Reads {
+  const aliased = new Set(aliases(query));
   const tables = new Set<string>();
   const members = new Set<string>();
   const width = new Set<string>();
@@ -380,7 +402,7 @@ export function queryReads(query: unknown): Reads {
     if (from.subquery) widen(from.subquery, scope);
     else if (named) widen(named.query, named.scope);
     else if (name) width.add(name);
-    for (const item of tableFunctions(from.table_function)) {
+    for (const item of tableFunctions(from.table_function, aliased)) {
       functionWidth.add(item);
       // view(SELECT ...) is a subquery.
       for (const query of item.arguments) widen(query, scope);
@@ -497,7 +519,7 @@ export function queryReads(query: unknown): Reads {
       return;
     }
     if (type === "TableExpression")
-      for (const item of tableFunctions(current.table_function))
+      for (const item of tableFunctions(current.table_function, aliased))
         functions.add(item);
     // c(a, b) AS (SELECT ...) must list every column.
     if (type === "WithElement" && current.aliases)

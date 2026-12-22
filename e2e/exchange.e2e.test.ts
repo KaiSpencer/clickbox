@@ -491,14 +491,20 @@ serverTests("EXCHANGE TABLES", (it) => {
       yield* merging.exec(["migrate", "plan"], /reader reads a/);
 
       const index = yield* project();
+      // With currentDatabase(), these views would also stop tests in parallel.
       yield* index.command(
-        "CREATE VIEW reader AS SELECT id FROM mergeTreeIndex(currentDatabase(), events)",
+        `CREATE VIEW reader AS SELECT id FROM mergeTreeIndex('${index.database}', events)`,
       );
       yield* index.addMigration("swap", swap);
       yield* index.exec(["migrate", "plan"], /reader depends on the keys/);
       yield* index.command("DROP VIEW reader");
       yield* index.command(
-        "CREATE VIEW reader AS SELECT id FROM mergeTreeIndex(currentDatabase(), concat('ev', 'ents'))",
+        `CREATE VIEW reader AS SELECT id FROM mergeTreeIndex('${index.database}', concat('ev', 'ents'))`,
+      );
+      yield* index.exec(["migrate", "plan"], /reader/);
+      yield* index.command("DROP VIEW reader");
+      yield* index.command(
+        `CREATE VIEW reader AS WITH 'events' AS t SELECT id FROM mergeTreeIndex('${index.database}', t)`,
       );
       yield* index.exec(["migrate", "plan"], /reader/);
       yield* index.command("DROP VIEW reader");

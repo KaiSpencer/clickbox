@@ -73,22 +73,26 @@ export function storageSettings(tokens: readonly EditorToken[]) {
   return entries.length ? { start, end: i, entries } : undefined;
 }
 
-// The parser rounds integers beyond 2^53. For comparisons, read them as strings
-// that no string of the user's equals, because 'x' and x can hash differently.
-export const parseExact = Effect.fn("Definition.parseExact")(function* (
+// Describe a definition for an exact comparison. The parser rounds integers
+// beyond 2^53, so read the statement again with those as strings. The first
+// reading tells a number from a string, and the second has all its digits.
+export const exactly = Effect.fn("Definition.exactly")(function* (
   sql: string,
+  describe: (ast: unknown) => string,
 ) {
   const bytes = Buffer.from(sql);
   let exact = "";
   let end = 0;
   for (const token of yield* editorTokens(sql))
     if (/^\d\w{15,}$/.test(token.text)) {
-      exact +=
-        bytes.toString("utf8", end, token.begin) +
-        `'clickbox exact integer ${token.text}'`;
+      exact += bytes.toString("utf8", end, token.begin) + `'${token.text}'`;
       end = token.end;
     }
-  return yield* parseSql(exact + bytes.toString("utf8", end));
+  exact += bytes.toString("utf8", end);
+  return JSON.stringify([
+    describe(yield* parseSql(sql)),
+    describe(yield* parseSql(exact)),
+  ]);
 });
 
 export const settingNames = Effect.fn("Definition.settingNames")(function* (

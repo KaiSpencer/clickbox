@@ -5,7 +5,7 @@ import { readSchema, replayReason } from "./catalog.ts";
 import { parseSql } from "@clickbox/core/parser";
 import { fault } from "./changes.ts";
 import { columnShape, readsStorage, storageShape } from "./facts.ts";
-import { appendingView, definedViews, parseExact } from "./definition.ts";
+import { appendingView, definedViews, exactly } from "./definition.ts";
 import type { MigrationSteps } from "./source.ts";
 import type { ViewEdges } from "./validate.ts";
 
@@ -216,10 +216,13 @@ export const checkExchange = Effect.fn("Schema.checkExchange")(function* <
     const live = yield* readSchema(yield* Database, new Set(swapped));
     const [a, b] = yield* Effect.forEach(swapped, (name) => {
       const table = live.find((t) => t.name === name);
-      return Effect.map(parseExact(table?.sql ?? ""), (ast) => ({
-        columns: JSON.stringify([table?.columns, columnShape(ast)]),
-        storage: storageShape(ast, true),
-      }));
+      const sql = table?.sql ?? "";
+      return Effect.all({
+        columns: Effect.map(exactly(sql, columnShape), (shape) =>
+          JSON.stringify([table?.columns, shape]),
+        ),
+        storage: exactly(sql, (ast) => storageShape(ast, true)),
+      });
     });
     if (a!.columns !== b!.columns)
       return yield* fault(

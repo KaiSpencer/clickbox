@@ -20,7 +20,7 @@ import {
   expectedFrom,
   differences,
 } from "./schema.ts";
-import { definedViews, parseExact, replacedBy } from "./definition.ts";
+import { definedViews, exactly, replacedBy } from "./definition.ts";
 import {
   checkReplacingViews,
   checkReplacedTables,
@@ -223,6 +223,7 @@ const text = (node: unknown) =>
         !("arguments" in node)
       ? node.name
       : undefined;
+const isUnknown = Schema.is(Schema.Struct({ type: Schema.Literal("Unknown") }));
 const pattern = (node: unknown) =>
   Schema.is(
     Schema.Struct({
@@ -276,10 +277,18 @@ function functionReads(
       ? home === database && matches(text(args[0]), table)
       : merges(args, database, table);
   if (!/^(remote|cluster|loop$|mergeTree)/i.test(name)) return false;
-  // Any expression can give the table of these, such as concat('ev', 'ents').
-  if (/^mergeTree/i.test(name) && text(args[1]) === undefined) return true;
   // These start with an address or a cluster name.
   const rest = /^(remote|cluster)/i.test(name) ? args.slice(1) : args;
+  // An expression or an alias can give the table, such as concat('ev', 'ents').
+  // A single argument can also be another function, which has its own entry.
+  const [first, second] = rest;
+  if (
+    rest.length > 1
+      ? text(second) === undefined &&
+        [database, "", undefined].includes(text(first))
+      : isUnknown(first)
+  )
+    return true;
   return rest.some(
     (arg, i) =>
       text(arg) === database + "." + table ||
@@ -1020,7 +1029,7 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
       const tables = yield* replay.at(steps.slice(0, steps.indexOf(step)));
       const [a, b] = yield* Effect.forEach([step.target, step.to], (name) => {
         const table = tables.find((t) => t.name === name);
-        return Effect.map(parseExact(table?.sql ?? ""), (ast) =>
+        return exactly(table?.sql ?? "", (ast) =>
           JSON.stringify([
             table?.columns,
             columnShape(ast),
