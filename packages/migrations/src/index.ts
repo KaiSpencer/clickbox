@@ -312,11 +312,12 @@ const applyLive = Effect.fn("Migrator.applyLive")(function* (
     reviewed,
     id,
     history,
+    confirm !== undefined,
   );
-  const token = approved?.token;
+  const { token, sensitive } = approved;
   const live = {
     track: !!id,
-    identities: approved?.identities ?? new Map(),
+    identities: approved.identities,
     replaced: replacedBy(steps.slice(0, steps.length - pending.length)),
     rewrites: reviewed.rewrites,
     absent: reviewed.absent,
@@ -326,7 +327,9 @@ const applyLive = Effect.fn("Migrator.applyLive")(function* (
       path: "apply",
       reason: !token
         ? "No approval required. Remove --confirm and review migrate plan."
-        : "Destructive or sensitive changes require current approval. Review migrate plan then use --confirm <token>.",
+        : sensitive
+          ? "Destructive or sensitive changes require current approval. Review migrate plan then use --confirm <token>."
+          : "This token is not for the current plan. Review migrate plan again, then use --confirm <token>.",
     });
   // Check all descriptors before dispatch. Earlier DDL can invalidate a
   // verified job, so refresh its fingerprint at each migration boundary.
@@ -349,7 +352,7 @@ const applyLive = Effect.fn("Migrator.applyLive")(function* (
       });
   }
   completed.push(...(yield* executePending(pending.slice(start), live)));
-  if (pending.length && (id || token)) {
+  if (pending.length && (id || sensitive)) {
     // Compare the target as it is now with the schema validated before the
     // first statement. The inputs of that schema were read once.
     const result = yield* drift(
@@ -357,7 +360,7 @@ const applyLive = Effect.fn("Migrator.applyLive")(function* (
       root,
       pending,
       history,
-      approved?.proposed,
+      approved.proposed,
     );
     if (result.changes.length)
       return yield* new InvalidMigration({
@@ -431,9 +434,8 @@ function makeMigrator(lock: Semaphore.Semaphore) {
             history.filter((e) => e.phase === "failed").map((e) => e.path),
           );
           if (preview) yield* checkBaseline(pending);
-          const confirmation = preview
-            ? (yield* preflight(root, steps, pending, views, id, history))
-                ?.token
+          const approved = preview
+            ? yield* preflight(root, steps, pending, views, id, history, true)
             : undefined;
           const applied = steps.length - pending.length;
           const older = preview
@@ -444,7 +446,9 @@ function makeMigrator(lock: Semaphore.Semaphore) {
               ? { blocked: true, path: blocked.path, attempt: blocked.attempt }
               : {}),
             applied,
-            confirmation,
+            // Only a sensitive plan needs its token. Any other can be pinned.
+            confirmation: approved?.sensitive ? approved.token : undefined,
+            token: approved?.token,
             blocker: preview
               ? yield* gate(root, id, steps, pending)
               : undefined,

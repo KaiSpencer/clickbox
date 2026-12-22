@@ -182,7 +182,7 @@ clickbox migrate <command> [directory] [--json]
 | `--allow-destructive` | `generate`, `revert`, schema writes | Permit a change that loses stored data |
 | `--preserve-history` | `generate` | Accept that existing results stay as they are when an incremental view changes |
 | `--table name` | `adopt` | Select an object. Repeat for several. |
-| `--confirm <token>` | `apply`, `rebase`, `schema` commands | Approve the plan you reviewed |
+| `--confirm <token>` | `apply`, `rebase`, `schema` commands | Approve the plan you reviewed. `apply` refuses if the plan has changed. |
 
 See [migrations](migrations.md) for the workflows.
 
