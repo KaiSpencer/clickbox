@@ -130,16 +130,14 @@ export const checkReplacingViews = Effect.fn("Migration.checkReplacingViews")(
     managed: readonly { name: string; engine: string; sql?: string }[],
   ) {
     const own = managed.filter((t) => t.engine === "MaterializedView");
-    const views = new Set(own.map((t) => t.name));
-    for (const step of pending)
-      if (step.kind === "view") views.add(step.target);
     const uses: { path: string; table: string; reason: string }[] = [];
     for (const step of pending) {
       if (
         step.kind === "create" ||
         step.kind === "view" ||
         step.kind === "dropView" ||
-        views.has(step.target)
+        step.kind === "modifyQuery" ||
+        step.kind === "modifyRefresh"
       )
         continue;
       const reason = "which can undo this change";

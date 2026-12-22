@@ -269,7 +269,7 @@ const merges = (args: readonly unknown[], database: string, table: string) => {
       : name === "" || name === database) && matches(text(args[1]), table)
   );
 };
-// Whether a function in FROM reads a local table.
+// Whether a function reads a local table or its definition.
 function functionReads(
   { name, arguments: args }: TableFunction,
   home: string,
@@ -280,6 +280,14 @@ function functionReads(
     return args.length === 1
       ? home === database && matches(text(args[0]), table)
       : merges(args, database, table);
+  // The host, user and password are optional and come first.
+  if (/^hasColumnInTable$/i.test(name)) {
+    const [db, target] = args.slice(-3).map(text);
+    return (
+      [database, "", undefined].includes(db) &&
+      [table, undefined].includes(target)
+    );
+  }
   if (!/^(remote|cluster|loop$|mergeTree)/i.test(name)) return false;
   // These start with an address or a cluster name.
   const rest = /^(remote|cluster)/i.test(name) ? args.slice(1) : args;
@@ -991,6 +999,21 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
       ),
   ))
     if (names.has(target)) yield* tableIdentity(target);
+  // The token leaves out tables that an applied view replaces, because each
+  // refresh gives them another UUID. A swap must not run without that check.
+  const moving = new Set(replacedBy(applied).values());
+  for (const step of pending) {
+    if (step.kind === "renameTable" && moving.delete(step.target))
+      moving.add(step.to);
+    if (step.kind === "dropTable") moving.delete(step.target);
+    if (step.kind !== "exchangeTables") continue;
+    const table = [step.target, step.to].find((name) => moving.has(name));
+    if (table)
+      return yield* fault(
+        step.path,
+        `A view on the target replaces ${table} on every refresh, so an approval cannot cover that table yet. Apply the migration that drops the view first, without this swap. Then plan the swap.`,
+      );
+  }
   // Compare ownership against the initial live snapshot. A pending DROP VIEW
   // removes the name from the simulated state before its replacement CREATE.
   const unmanaged = new Set(

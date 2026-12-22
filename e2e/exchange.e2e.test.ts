@@ -496,6 +496,15 @@ serverTests("EXCHANGE TABLES", (it) => {
       yield* binary.addMigration("swap", "EXCHANGE TABLES a AND b");
       yield* binary.exec(["migrate", "plan"], /reader reads a/);
 
+      const column = yield* project(
+        "CREATE TABLE events_new (id UInt32, n UInt8) ENGINE=MergeTree ORDER BY id",
+      );
+      yield* column.command(
+        `CREATE VIEW reader AS SELECT 1 AS id WHERE hasColumnInTable('${column.database}', 'events', 'n')`,
+      );
+      yield* column.addMigration("swap", swap);
+      yield* column.exec(["migrate", "plan"], /reader reads events/);
+
       const merging = yield* fixture;
       yield* merging.addMigration(
         "tables",
@@ -537,6 +546,31 @@ serverTests("EXCHANGE TABLES", (it) => {
       );
       yield* index.exec(["migrate", "plan"], /outer_v depends on the keys/);
     }),
+  );
+
+  it.effect(
+    "plans a swap only once the view that replaced its table is gone",
+    () =>
+      Effect.gen(function* () {
+        const p = yield* project();
+        yield* p.addMigration(
+          "view",
+          "CREATE MATERIALIZED VIEW mv REFRESH EVERY 1 YEAR TO events_new EMPTY AS SELECT id FROM events",
+        );
+        const apply = Effect.gen(function* () {
+          const { confirmation } = yield* p.exec(["migrate", "plan"]);
+          yield* p.exec(["migrate", "apply", "--confirm", confirmation]);
+        });
+        yield* apply;
+        yield* p.addMigration("drop", "DROP VIEW mv");
+        const path = yield* p.addMigration("swap", swap);
+        yield* p.exec(["migrate", "plan"], /cannot cover that table yet/);
+        yield* p.fs.remove(join(p.migrations, path), { recursive: true });
+        yield* apply;
+        yield* p.addMigration("swap", swap);
+        yield* apply;
+        expect(yield* p.ids("events_new")).toEqual([1]);
+      }),
   );
 
   it.effect("continues a migration that waited for a backfill", () =>

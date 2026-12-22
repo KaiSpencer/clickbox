@@ -297,6 +297,30 @@ it.effect.each([
     ["events"],
   ],
   [
+    "hasColumnInTable()",
+    "CREATE VIEW x.v (`id` UInt32) AS SELECT 1 AS id WHERE hasColumnInTable('app', 'events', 'n')",
+    "reports",
+    ["events"],
+  ],
+  [
+    "hasColumnInTable() with a host",
+    "CREATE VIEW x.v (`id` UInt32) AS SELECT 1 AS id WHERE hasColumnInTable('127.0.0.1', 'reader', '', 'app', 'events', 'n')",
+    "reports",
+    ["events"],
+  ],
+  [
+    "hasColumnInTable() with a computed name",
+    "CREATE VIEW x.v (`id` UInt32) AS SELECT hasColumnInTable(currentDatabase(), concat('ev', 'ents'), 'n') AS id",
+    "reports",
+    ["archive", "events", "other"],
+  ],
+  [
+    "hasColumnInTable() in another database",
+    "CREATE VIEW x.v (`id` UInt32) AS SELECT 1 AS id WHERE hasColumnInTable('reports', 'events', 'n')",
+    "reports",
+    [],
+  ],
+  [
     "an ordinary table",
     "CREATE TABLE app.t (`events` UInt32) ENGINE = MergeTree ORDER BY events",
     "app",
@@ -613,5 +637,33 @@ it.effect.each([
       const error = String(yield* Effect.flip(checked));
       expect(error).toContain("View app.w, which Clickbox does not manage");
       expect(error).toContain(reason);
+    }),
+);
+
+// A managed view had the first name of the swap before.
+it.effect.each(["EXCHANGE TABLES v AND t", "EXCHANGE TABLES t AND v"])(
+  "a replaced table in %s",
+  (sql) =>
+    Effect.gen(function* () {
+      const names = sql.split(" ");
+      const change = {
+        kind: "exchangeTables",
+        path: "x",
+        digest: "x",
+        sql,
+        target: names[2]!,
+        to: names[4]!,
+      } as const;
+      const error = yield* Effect.flip(
+        checkReplacingViews(
+          [change],
+          [{ name: "v", engine: "MaterializedView", sql: incremental }],
+        ).pipe(
+          Effect.provide(
+            definitionsOf({ "app.w": replaces("app.w", "app.t") }),
+          ),
+        ),
+      );
+      expect(String(error)).toContain("replaces t on every refresh");
     }),
 );

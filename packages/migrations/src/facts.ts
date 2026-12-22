@@ -335,6 +335,7 @@ export type Reads = {
   readonly width: ReadonlySet<string>;
   // Functions in FROM, such as merge('db', '^events_'), and those of them that
   // must keep their number of columns. Their arguments can name local tables.
+  // The first set also has every hasColumnInTable().
   readonly functions: ReadonlySet<TableFunction>;
   readonly functionWidth: ReadonlySet<TableFunction>;
   // Every name used as a column, without telling which table has it.
@@ -536,6 +537,11 @@ export function queryReads(query: unknown): Reads {
       widen(current.subquery, scope);
     if (type === "TableIdentifier" && !scope.has(text(current.name)))
       tables.add(text(current.name));
+    if (type === "Function" && /^hasColumnInTable$/i.test(text(current.name)))
+      functions.add({
+        name: text(current.name),
+        arguments: children(current.arguments).map((c) => argument(c, aliased)),
+      });
     if (type === "Function" && membership.test(text(current.name))) {
       const right = children(current.arguments)[1];
       if (right?.type === "Identifier") {
