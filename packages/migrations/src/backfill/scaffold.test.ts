@@ -31,6 +31,7 @@ const source: Table = {
     ["sum(amount)", "String"],
     ["pair", "Tuple(account UInt32, `Float64 x` LowCardinality(String))"],
     ["rates", "Tuple(low UInt32, high Float64)"],
+    ["marks", "Tuple(`it's` Float64, `b's` UInt32)"],
     ["kind", "Enum8('Float' = 1, 'it\\'s JSON' = 2)"],
     ["roll", "UInt32"],
   ],
@@ -220,6 +221,7 @@ describe("checkDestination", () => {
     ["max(ratio)", "Float64", /has type Float64/],
     ["max(place)", "Point", /has type Point/],
     ["max(rates)", "Tuple(low UInt32, high Float64)", /has type Tuple/],
+    ["max(marks)", "Tuple(`it's` Float64, `b's` UInt32)", /has type Tuple/],
     ["sum(label)", "String", /Only integers and decimals/],
     ["sum(roll)", "UInt64", /roll is an ALIAS column/],
   ] as const)("refuses %s", ([value, type, message]) =>
@@ -258,6 +260,25 @@ describe("checkDestination", () => {
           ),
         ).toMatch(/v is \w+ in daily/);
       }),
+  );
+  it.effect("refuses a TTL on a column that is added up", () =>
+    Effect.gen(function* () {
+      const target = destination(
+        { day: "Date", v: "Int64" },
+        "SummingMergeTree ORDER BY day",
+      );
+      expect(
+        yield* reason(
+          check("SELECT day, sum(amount) AS v FROM events GROUP BY day", {
+            ...target,
+            sql: target.sql.replace(
+              "v Int64",
+              "v Int64 DEFAULT 7 TTL day + INTERVAL 1 DAY",
+            ),
+          }),
+        ),
+      ).toMatch(/Use a TTL for whole rows/);
+    }),
   );
   it.effect("refuses min in SummingMergeTree and a float key", () =>
     Effect.gen(function* () {

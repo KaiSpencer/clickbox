@@ -125,12 +125,11 @@ const bare = (type: string) =>
 const exact =
   /^(U?Int(8|16|32|64|128|256)|Decimal|Bool|String|FixedString|UUID|IPv[46]|Date(32)?|DateTime(64)?|Enum(8|16)|Nullable|LowCardinality|Array|Tuple)$/;
 const inexact = (type: string) =>
-  // An enum can have a label called Float.
+  // An enum can have a label called Float, and a tuple a field called it's.
   !(
     type
-      .replace(/'(?:[^'\\]|\\.|'')*'/g, "")
-      // The field names of a tuple.
-      .replace(/([(,] ?)(`[^`]*`|\w+) (?=[A-Z])/g, "$1")
+      .replace(/`(?:[^`\\]|\\.)*`|'(?:[^'\\]|\\.|'')*'/gs, "")
+      .replace(/([(,] ?)\w+ (?=[A-Z])/g, "$1")
       .match(/[A-Za-z_]\w*/g) ?? []
   ).every((word) => exact.test(word));
 // Every unsigned key fits into a wider one.
@@ -503,16 +502,17 @@ export const checkDestination = Effect.fn("Backfill.checkDestination")(
     // Until rows merge, a group can have several. A TTL that treats them
     // differently can turn the right total into a wrong one.
     const key = (name: string) => keys.some((k) => k.name === name);
-    const expiry = [
-      ...(ttl_table?.children ?? []).flatMap((t) => [t.ttl_expr, t.where_expr]),
-      ...table.columns_list.columns.children.map((c) => c.ttl),
-    ].filter((e) => e !== undefined);
+    const expiry = (ttl_table?.children ?? [])
+      .flatMap((t) => [t.ttl_expr, t.where_expr])
+      .filter((e) => e !== undefined);
+    // A column TTL can reset each row before or after they merge.
     if (
+      table.columns_list.columns.children.some((c) => c.ttl !== undefined) ||
       ttl_table?.children.some((t) => t.mode === "GROUP_BY") ||
       !expiry.every((e) => repeats(e, key))
     )
       return yield* refuse(
-        `${destination.name} has a TTL that can treat rows of one group differently, so merging can change the totals. Use only the keys, dates and intervals in it.`,
+        `${destination.name} has a TTL that can treat rows of one group differently, so merging can change the totals. Use a TTL for whole rows, with only the keys, dates and intervals in it.`,
       );
     const fixed = reads([sorting, partition_by]);
     const listed = identifiers(engine.arguments);
