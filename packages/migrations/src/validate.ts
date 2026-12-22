@@ -15,6 +15,9 @@ import { defaultMisfit, readLiteral } from "./literals.ts";
 import {
   breaksView,
   renameBreaksView,
+  startsWriting,
+  aliases,
+  type Wildcard,
   columnUses,
   keyColumns,
   names,
@@ -221,7 +224,7 @@ const validate = Effect.fn("Migration.validate")(function* (
 ) {
   const rewrites = new Set<string>();
   const views = Object.assign(new Map<string, ViewEdges>(), { rewrites });
-  const activeViews = new Map<string, ViewFacts>();
+  const activeViews = new Map<string, ViewFacts & Wildcard>();
   const tables = new Map<
     string,
     {
@@ -232,6 +235,12 @@ const validate = Effect.fn("Migration.validate")(function* (
     }
   >();
 
+  // SELECT * leaves out computed columns. Assume that an unknown table has any.
+  const returned = (name: string, column: string) => {
+    const table = tables.get(name);
+    const found = table?.columns.get(column);
+    return !table || (!!found && !found.kind);
+  };
   const prefix =
     mode === "local"
       ? "Unsupported embedded replay. "
@@ -361,7 +370,10 @@ const validate = Effect.fn("Migration.validate")(function* (
         // Some queries stop working once the table has another column.
         for (const [name, view] of activeViews)
           for (const column of types.keys())
-            if (breaksView(view, step.target, column, true))
+            if (
+              breaksView(view, step.target, column, true) ||
+              startsWriting(view, step.target, column, returned)
+            )
               return yield* dependentView(step.path, name);
         for (const [name, type] of types) {
           if (table?.columns.has(name))
@@ -537,6 +549,9 @@ const validate = Effect.fn("Migration.validate")(function* (
         destination,
         reads,
         writes: new Set(writes.filter((n) => n !== undefined)),
+        wildcard: outputs.some((t) => t.type.endsWith("Asterisk"))
+          ? new Set(aliases(ast.select))
+          : undefined,
         implicit: writes.includes(undefined),
       });
       views.set(step.path, {

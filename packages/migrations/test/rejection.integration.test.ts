@@ -476,6 +476,65 @@ it.effect.each<readonly [string, string, string | undefined]>([
   }),
 );
 
+it.effect.each<readonly [string, string, string, boolean]>([
+  [
+    "a source column that the destination has",
+    "SELECT * FROM ids",
+    "ALTER TABLE ids ADD COLUMN total UInt64",
+    true,
+  ],
+  [
+    "a source column that the destination lacks",
+    "SELECT * FROM ids",
+    "ALTER TABLE ids ADD COLUMN note UInt64",
+    false,
+  ],
+  [
+    "a source column beside named outputs",
+    "SELECT id, count() FROM ids GROUP BY id",
+    "ALTER TABLE ids ADD COLUMN total UInt64",
+    false,
+  ],
+  [
+    "a destination column that the source has",
+    "SELECT * FROM e",
+    "ALTER TABLE d ADD COLUMN extra String",
+    true,
+  ],
+  [
+    "a destination column that a subquery names",
+    "SELECT * FROM (SELECT id, id + 1 AS next FROM ids)",
+    "ALTER TABLE d ADD COLUMN next UInt64",
+    true,
+  ],
+  [
+    "a destination column that the view returns",
+    "SELECT id, id + 1 AS next FROM ids",
+    "ALTER TABLE d ADD COLUMN next UInt64",
+    true,
+  ],
+  [
+    "a destination column with a new name",
+    "SELECT * FROM e",
+    "ALTER TABLE d ADD COLUMN note UInt64",
+    false,
+  ],
+  [
+    "a renamed destination column that the view returns",
+    "SELECT id, id + 1 AS next FROM ids",
+    "ALTER TABLE d RENAME COLUMN spare TO next",
+    true,
+  ],
+])("a view must not start to write %s", ([, query, change, refused]) =>
+  Effect.gen(function* () {
+    const input = yield* steps([...sources, to(query), change]);
+    const result = yield* Effect.result(validateReplay(input));
+    expect(
+      result._tag === "Failure" ? String(result.failure) : undefined,
+    ).toEqual(refused ? expect.stringContaining(blocked) : undefined);
+  }),
+);
+
 it.effect("a rename cannot take over a column of a joined table", () =>
   Effect.gen(function* () {
     const input = yield* steps([

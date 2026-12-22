@@ -440,7 +440,35 @@ export type ViewFacts = {
 // ClickHouse allows most of these changes, and later inserts then fail.
 // A renamed column can also take a name that the query uses for something else.
 export const renameBreaksView = (view: ViewFacts, table: string, to: string) =>
-  view.reads.tables.has(table) && clashes(view.reads, to);
+  (view.reads.tables.has(table) && clashes(view.reads, to)) ||
+  (view.destination === table && view.writes.has(to));
+// ClickHouse matches what a view returns to its destination by name and ignores
+// the rest. A new column on one side can complete a pair, so that the view
+// starts to write a column that had its default until now. The callback says
+// whether a table has the column where SELECT * would return it.
+export type Wildcard = {
+  // Every alias in the query, if the view returns SELECT *.
+  readonly wildcard: ReadonlySet<string> | undefined;
+};
+export const startsWriting = (
+  view: ViewFacts & Wildcard,
+  table: string,
+  column: string,
+  has: (table: string, column: string) => boolean,
+) =>
+  (!!view.wildcard &&
+    view.reads.tables.has(table) &&
+    has(view.destination, column)) ||
+  (view.destination === table &&
+    (view.writes.has(column) ||
+      (!!view.wildcard &&
+        (view.wildcard.has(column) ||
+          [...view.reads.tables].some((source) => has(source, column))))));
+export function aliases(value: unknown): readonly string[] {
+  if (!value || typeof value !== "object") return [];
+  const own = text(node(value).alias);
+  return [...(own ? [own] : []), ...Object.values(value).flatMap(aliases)];
+}
 export function breaksView(
   view: ViewFacts,
   table: string,
