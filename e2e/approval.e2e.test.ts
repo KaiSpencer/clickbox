@@ -12,6 +12,8 @@ import { databaseName } from "./setup.ts";
 // exact target it was taken from.
 const stale =
   /Destructive or sensitive changes require current approval\. Review migrate plan/;
+const notCurrent =
+  /This token is not for the current plan\. Review migrate plan/;
 const dropLabel = "ALTER TABLE events DROP COLUMN label";
 
 // Run the CLI the way exec does, against any URL and migrations directory.
@@ -83,6 +85,7 @@ const planDrop = Effect.fn("Approval.planDrop")(function* (
   const plan = yield* project.exec(["migrate", "plan"]);
   expect(plan.pending).toBe(1);
   expect(plan.confirmation).toMatch(/^[0-9a-f]{20}$/);
+  expect(plan.token).toBe(plan.confirmation);
   // Without a token nothing destructive runs.
   yield* project.exec(["migrate", "apply"], stale);
   return {
@@ -476,6 +479,161 @@ serverTests("Approval tokens through the CLI", (it) => {
       );
       yield* legacy(["migrate", "apply"], /Managed schema drift/);
       expect(yield* count).toEqual([{ n: 3 }]);
+    }),
+  );
+});
+
+// A plan that needs no approval also has a token. Passing it is optional, and
+// limits `migrate apply` to that plan.
+serverTests("Tokens for plans that need no approval", (it) => {
+  const addNote = "ALTER TABLE events ADD COLUMN note String";
+  const pendingNote = Effect.fn("Approval.pendingNote")(function* () {
+    const project = yield* labelled();
+    const name = yield* project.addMigration("add_note", addNote);
+    const plan = yield* project.exec(["migrate", "plan"]);
+    expect(plan.pending).toBe(1);
+    expect(plan.token).toMatch(/^[0-9a-f]{20}$/);
+    // Scripts pass --confirm when this field is present.
+    expect(plan).not.toHaveProperty("confirmation");
+    return {
+      ...project,
+      token: plan.token as string,
+      path: join(project.migrations, name, "migration.sql"),
+      hasNote: project
+        .rows(
+          "SELECT name FROM system.columns WHERE database=currentDatabase() AND table='events' AND name='note'",
+        )
+        .pipe(Effect.map((r) => r.length === 1)),
+    };
+  });
+
+  it.effect("are optional", () =>
+    Effect.gen(function* () {
+      const { exec, hasNote } = yield* pendingNote();
+      expect((yield* exec(["migrate", "apply"])).applied).toHaveLength(1);
+      expect(yield* hasNote).toBe(true);
+      const after = yield* exec(["migrate", "plan"]);
+      expect(after.pending).toBe(0);
+      expect(after).not.toHaveProperty("token");
+    }),
+  );
+
+  it.effect("apply the plan once", () =>
+    Effect.gen(function* () {
+      const { exec, token, hasNote } = yield* pendingNote();
+      expect((yield* exec(["migrate", "plan"])).token).toBe(token);
+      expect(yield* exec(["migrate", "status"])).not.toHaveProperty("token");
+      expect(
+        (yield* exec(["migrate", "apply", "--confirm", token])).applied,
+      ).toHaveLength(1);
+      expect(yield* hasNote).toBe(true);
+      yield* exec(
+        ["migrate", "apply", "--confirm", token],
+        /No approval required\. Remove --confirm/,
+      );
+    }),
+  );
+
+  it.effect("refuse a wrong or empty token", () =>
+    Effect.gen(function* () {
+      const { exec, hasNote } = yield* pendingNote();
+      yield* exec(
+        ["migrate", "apply", "--confirm", "0".repeat(20)],
+        notCurrent,
+      );
+      // A CI variable that was never set.
+      yield* exec(["migrate", "apply", "--confirm", ""], notCurrent);
+      expect(yield* hasNote).toBe(false);
+    }),
+  );
+
+  it.effect("go stale when the SQL is edited or a migration is added", () =>
+    Effect.gen(function* () {
+      const project = yield* pendingNote();
+      const { exec, fs, token, path, hasNote } = project;
+      yield* fs.writeFileString(path, addNote + " DEFAULT 'x';\n");
+      yield* exec(["migrate", "apply", "--confirm", token], notCurrent);
+      yield* fs.writeFileString(path, addNote + ";\n");
+      expect((yield* exec(["migrate", "plan"])).token).toBe(token);
+      yield* project.addMigration(
+        "more",
+        "CREATE TABLE more (id UInt32) ENGINE=MergeTree ORDER BY id",
+      );
+      yield* exec(["migrate", "apply", "--confirm", token], notCurrent);
+      // Nor does it approve a destructive change that joined the plan.
+      yield* project.addMigration("drop_label", dropLabel);
+      yield* exec(["migrate", "apply", "--confirm", token], stale);
+      expect(yield* hasNote).toBe(false);
+    }),
+  );
+
+  it.effect("go stale when the journal or a managed table is replaced", () =>
+    Effect.gen(function* () {
+      const { exec, command, rows, journal, token, hasNote } =
+        yield* pendingNote();
+      yield* replaceWithCopy(command, rows, journal);
+      yield* exec(["migrate", "apply", "--confirm", token], notCurrent);
+      const { token: fresh } = yield* exec(["migrate", "plan"]);
+      yield* replaceWithCopy(command, rows, "events");
+      yield* exec(
+        ["migrate", "apply", "--confirm", fresh],
+        /Managed schema drift/,
+      );
+      expect(yield* hasNote).toBe(false);
+    }),
+  );
+
+  it.effect("work for a first apply before the journal exists", () =>
+    Effect.gen(function* () {
+      const { exec, addMigration, rows, journal } = yield* emptyProject;
+      yield* addMigration(
+        "initial",
+        "CREATE TABLE events (id UInt32) ENGINE=MergeTree ORDER BY id",
+      );
+      const plan = yield* exec(["migrate", "plan"]);
+      expect(plan).not.toHaveProperty("confirmation");
+      expect(yield* tableUuid(rows, journal)).toEqual([]);
+      expect(
+        (yield* exec(["migrate", "apply", "--confirm", plan.token])).applied,
+      ).toHaveLength(1);
+    }),
+  );
+
+  it.effect("work for legacy projects", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const dir = yield* fs.makeTempDirectoryScoped();
+      const migrations = join(dir, "migrations");
+      const { url, db } = yield* database;
+      const rows = (sql: string) =>
+        Effect.flatMap(Database, (d) => d.rows(sql)).pipe(Effect.provide(db));
+      const command = (sql: string) =>
+        Effect.flatMap(Database, (d) => d.command(sql)).pipe(
+          Effect.provide(db),
+        );
+      const legacy = cliAt(dir, migrations, url);
+      const create = (name: string, table: string) =>
+        Effect.gen(function* () {
+          yield* fs.makeDirectory(join(migrations, name), { recursive: true });
+          yield* fs.writeFileString(
+            join(migrations, name, "001_step.sql"),
+            "CREATE TABLE " +
+              table +
+              " (id UInt32) ENGINE = MergeTree ORDER BY id;\n",
+          );
+        });
+      yield* create("20261201000000_initial", "events");
+      expect((yield* legacy(["migrate", "apply"])).applied).toHaveLength(1);
+      yield* create("20261201000100_more", "more");
+      const plan = yield* legacy(["migrate", "plan"]);
+      expect(plan.token).toMatch(/^[0-9a-f]{20}$/);
+      expect(plan).not.toHaveProperty("confirmation");
+      yield* replaceWithCopy(command, rows, "events");
+      yield* legacy(["migrate", "apply", "--confirm", plan.token], notCurrent);
+      const { token } = yield* legacy(["migrate", "plan"]);
+      expect(
+        (yield* legacy(["migrate", "apply", "--confirm", token])).applied,
+      ).toHaveLength(1);
     }),
   );
 });

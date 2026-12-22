@@ -65,9 +65,13 @@ CREATE MATERIALIZED VIEW country_counts TO totals AS
 SELECT country, count() AS n FROM events GROUP BY country;
 ! events → country_counts → totals
   Existing rows are not processed by this view. Review historical coverage before backfilling.
+
+To apply only this plan, pass --confirm 5d0c9f3be1a84e27760b
 ```
 
-The plan calls out that a new materialized view only sees rows inserted after it exists. See [backfills](backfills.md) for the historical rows. Apply the plan and check the result.
+The plan calls out that a new materialized view only sees rows inserted after it exists. See [backfills](backfills.md) for the historical rows. The token on the last line is optional here. See [apply only the plan you reviewed](#apply-only-the-plan-you-reviewed).
+
+Apply the plan and check the result.
 
 ```sh
 npx clickbox migrate apply
@@ -155,6 +159,22 @@ npx clickbox migrate apply --confirm 1b7a2ecac03124b73857
 The token is bound to the reviewed SQL and the target. Plan again if either changes. Tokens detect a stale plan. They are not a lock, so still serialize writers yourself.
 
 During a confirmed `apply`, each statement first checks that its table is still the one you approved. If a table was replaced after the plan, that statement does not run and `apply` stops. Earlier statements stay applied, so review the target and plan again.
+
+## Apply only the plan you reviewed
+
+Without `--confirm`, `apply` runs every pending migration unless one of them needs approval. A migration merged after your review runs too.
+
+`migrate plan` prints a token for every plan that has something to apply. Pass it to `apply`, and nothing runs if the SQL or the target has changed since. The token is optional unless the plan contains sensitive changes.
+
+This suits a CI job that waits for approval:
+
+1. One job runs `migrate plan`. The reviewer reads its output.
+2. The reviewer starts the protected job with the token from that output.
+3. The protected job runs `migrate apply --confirm "$PLAN_TOKEN"`. An empty token is refused, so an unset variable cannot apply an unreviewed plan.
+
+With `--json`, `plan` returns the token as `token`. It also returns it as `confirmation`, but only when the plan needs approval. A job that plans and passes on `token` by itself has not reviewed anything.
+
+A token covers one plan. If `apply` stops part way, or a migration has to wait for a [backfill](backfills.md), plan again for the rest. Once everything is applied, `apply` refuses a leftover token.
 
 ## When a table needs rebuilding
 
