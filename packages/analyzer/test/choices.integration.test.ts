@@ -361,12 +361,18 @@ layer(Database.chdb, { excludeTestServices: true })(
               ).pipe(Effect.flip, Effect.map(diagnostic)),
             ).toMatchObject({ message: "UNKNOWN_IDENTIFIER when b is true" });
         for (const sql of [
+          "WITH JSONExtract(name, {schema:String}) AS payload, payload.details AS event SELECT id FROM orders WHERE if({b:Bool}, event.status = 'x', 1)",
+          "WITH JSONExtract(name, {schema:String}) AS payload, payload.status AS event SELECT id FROM orders WHERE if({b:Bool}, event = 'x', 1)",
+          "WITH JSONExtract(name, {schema:String}) AS payload, payload AS a, a AS event SELECT id FROM orders WHERE if({b:Bool}, event.status = 'x', 1)",
+          "WITH JSONExtract(name, {schema:String}) AS `parsed event` SELECT id FROM orders WHERE if({b:Bool}, `parsed event`.status = 'x', 1)",
+          "WITH JSONExtract(name, {schema:String}) AS `it's.an event` SELECT id FROM orders WHERE if({b:Bool}, `it's.an event`.status = 'x', 1)",
+          "SELECT id FROM orders WHERE if({b:Bool}, arrayExists(`an event` -> `an event`.status = 'x', JSONExtract(name, {type:String})), 1)",
           "SELECT id FROM orders WHERE if({b:Bool}, arrayExists(e -> e.status = 'x', JSONExtract(name, {type:String})), 1)",
           "SELECT id FROM (SELECT id, JSONExtract(name, concat('Tuple(id UInt8', {more:String}, ')')) AS event FROM orders) AS o WHERE if({b:Bool}, o.event.status = 'x', 1)",
           "WITH (SELECT JSONExtract(max(name), concat('Tuple(id UInt8', {more:String}, ')')) FROM orders) AS event SELECT id FROM orders WHERE if({b:Bool}, event.status = 'x', 1)",
           "WITH CAST(tuple(if({b:Bool}, 3, 1)), 'Tuple(part UInt8)') AS cfg SELECT id FROM orders WHERE id > toUInt64(splitByChar(':', concat('0:', {cursor:String}))[cfg.part])",
         ])
-          yield* check(sql);
+          for (const shorten of [false, true]) yield* check(sql, {}, shorten);
         // A key doesn't decide the type of another value.
         expect(
           yield* fails(

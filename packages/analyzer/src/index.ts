@@ -364,13 +364,17 @@ const definite = new Set([
   "UNKNOWN_IDENTIFIER",
   "UNKNOWN_TABLE",
 ]);
-// The HTTP client leaves out the start of the message.
-const unknownName = (cause: unknown) =>
-  cause instanceof Error
-    ? /^(?:[^`']*DB::Exception: )?(?:Unknown expression (?:or function )?identifier|Identifier) [`']?([^`' ]+)/.exec(
-        cause.message,
-      )?.[1]
-    : undefined;
+// The HTTP client leaves out the start of the message. A quoted name can have
+// spaces in it.
+function unknownName(cause: unknown) {
+  if (!(cause instanceof Error)) return;
+  const message = cause.message.replace(/^Code: \d+\. DB::Exception: /, "");
+  const [, quoted, bare] =
+    /^(?:Unknown expression (?:or function )?identifier|Identifier) (?:[`'](.+?)[`'](?=[.\s])|(.+?) nested path )/s.exec(
+      message,
+    ) ?? [];
+  return quoted ?? bare;
+}
 // The check itself could not run.
 const unavailable = new Set([
   "ABORTED",

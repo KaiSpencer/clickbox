@@ -65,7 +65,7 @@ export function findChoices(
   const bound = new Set<string>();
   // The sources of FROM and JOIN, whose aliases are not values, and CTEs.
   const tables = new Set<unknown>();
-  // The first part of each name such as `event.status`.
+  // What is read from in each name, such as `event` in `event.status`.
   const roots = new Set<string>();
   // The SELECT that each node belongs to.
   const scopes = new Map<unknown, Node | undefined>();
@@ -87,8 +87,9 @@ export function findChoices(
       if (value.type === "TableExpression")
         for (const child of Object.values(value)) tables.add(child);
       if (value.type === "WithElement") tables.add(value);
-      if (Array.isArray(value.name_parts) && value.name_parts.length > 1)
-        roots.add(String(value.name_parts[0]));
+      if (Array.isArray(value.name_parts))
+        for (const part of value.name_parts.slice(0, -1))
+          roots.add(String(part));
       if (value.type === "Function") {
         calls.push(value);
         if (value.name === "lambda") {
@@ -190,7 +191,7 @@ export function findChoices(
       if (fn === "lambda") hidden = hide(node, hidden);
       for (const child of Object.values(node)) visit(child, hidden);
     }
-    visit(root, hidden);
+    visit(root, hidden, undefined, true);
   }
 
   const deciding = new Set<string>();
@@ -268,7 +269,9 @@ export function findChoices(
   // `orders.status` does not depend on any parameter.
   function fieldParameters(name: string): ReadonlySet<string> {
     const path = "." + name;
-    const within = (part: string) => path.includes("." + part + ".");
+    // An alias of a missing field is unknown by its own name.
+    const within = (part: string) =>
+      part === name || path.includes("." + part + ".");
     // The argument of a lambda can be any value.
     if ([...bound].some(within)) return shapes;
     return new Set(
