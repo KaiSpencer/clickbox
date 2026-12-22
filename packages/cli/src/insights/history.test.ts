@@ -506,6 +506,9 @@ test("does not order parallel commits from one second", () => {
     a: 4,
     z: 1,
   });
+  // The clock of d was behind, so its parent c is not next to b.
+  const skewed = [...placeCommits(["5 b a", "4 d c", "5 c a", "1 a"])];
+  expect(skewed.map(([, { place }]) => place)).toEqual([4, 4, 4, 1]);
   const { dir, git, write, commit } = repository();
   write("queries/a.sql", sql("zero"));
   commit();
@@ -544,6 +547,43 @@ test("names a deleted file that took the name of a moved one", () => {
   expect(
     versions.get(sourceHash("SELECT 'something else, changed'\n"))?.files,
   ).toEqual(["queries/a.sql", "queries/b.sql"]);
+});
+
+test("names a new file that a branch made under the old name of another", () => {
+  const { dir, git, write, commit } = repository();
+  write("queries/a.sql", sql("one"));
+  commit();
+  git("mv", "queries/a.sql", "queries/b.sql");
+  commit();
+  git("checkout", "-q", "-b", "never-merged");
+  write("queries/a.sql", "SELECT 'something else entirely'\n");
+  commit();
+  git("checkout", "-q", "main");
+  const { versions } = read(dir);
+  expect(versions.get(sourceHash(sql("one")))?.files).toEqual([
+    "queries/b.sql",
+  ]);
+  expect(
+    versions.get(sourceHash("SELECT 'something else entirely'\n"))?.files,
+  ).toEqual(["queries/a.sql", "queries/b.sql"]);
+});
+
+test("follows a file that a branch made and the main line moved", () => {
+  const { dir, git, write, commit } = repository();
+  write("queries/other.sql", "SELECT 0\n");
+  commit();
+  git("checkout", "-q", "-b", "feature");
+  write("queries/a.sql", sql("one"));
+  commit();
+  git("checkout", "-q", "main");
+  git("merge", "-q", "--squash", "feature");
+  commit();
+  git("mv", "queries/a.sql", "queries/b.sql");
+  commit();
+  const { versions } = read(dir);
+  expect(versions.get(sourceHash(sql("one")))?.files).toEqual([
+    "queries/b.sql",
+  ]);
 });
 
 test("follows a branch through a name that was used twice", () => {

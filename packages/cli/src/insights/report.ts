@@ -21,7 +21,10 @@ export function period(text: string) {
 
 export type Version = Cost & {
   hash: string;
-  /** Whether a file in the working tree has exactly this text. */
+  /**
+   * Whether a file in the working tree has exactly this text. If a file was
+   * named, that one.
+   */
   current: boolean;
   p95Ms: number;
   previous: Previous | null;
@@ -225,6 +228,7 @@ export function summarize(
     return known;
   };
   const existing = new Set([...files.values()].flat());
+  const wanted = only && new Set(only);
   const all = [...groups.values()]
     .map(({ files: names, versions }): Query => {
       const total = add(versions);
@@ -251,7 +255,9 @@ export function summarize(
           .sort((a, b) => b.first - a.first || (a.hash < b.hash ? -1 : 1))
           .map((u) => ({
             hash: u.hash,
-            current: files.has(u.hash),
+            current: (files.get(u.hash) ?? []).some(
+              (name) => !wanted || wanted.has(name),
+            ),
             ...cost(u),
             p95Ms: u.p95Ms,
             previous: compared ? u.previous : null,
@@ -266,7 +272,6 @@ export function summarize(
         order(b) - order(a) ||
         (a.versions[0]!.hash < b.versions[0]!.hash ? -1 : 1),
     );
-  const wanted = only && new Set(only);
   const mine = wanted
     ? all.filter((q) => q.files.some((name) => wanted.has(name)))
     : all;

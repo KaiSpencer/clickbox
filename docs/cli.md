@@ -267,7 +267,7 @@ With `--json`, a failure prints `error` with a [diagnostic code](#diagnostic-cod
 | `queries[].previous` | `runs`, `totalMs`, `readRows`, `readBytes` and `peakMemory` in the period before, or null without a comparison |
 | `queries[].change` | Change of the cost of one run, in the unit of `by`. `0.1` is 10% more. Null without a comparison, with fewer than 20 runs in either period, or when the cost went up from 0. |
 | `queries[].newVersionSince` | When a new version first ran, or null. See [changes over time](insights.md#changes-over-time). |
-| `queries[].versions` | Always present, the latest `firstSeen` first. Each has `hash`, `current` (a file in the working tree has this text), `firstSeen`, `p95Ms`, `previous` and the same totals. A version that only ran in the period before has no `runs`. |
+| `queries[].versions` | Always present, the latest `firstSeen` first. Each has `hash`, `current` (a file in the working tree has this text, or the file you named does), `firstSeen`, `p95Ms`, `previous` and the same totals. A version that only ran in the period before has no `runs`. |
 | `omitted` | How many entries `--limit` left out |
 | `untagged` | The same totals and `p95Ms` for all queries without a tag, or null |
 | `unused` | Files without a run in the period |

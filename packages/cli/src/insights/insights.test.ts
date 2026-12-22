@@ -656,3 +656,28 @@ it.live.each([
     expect(warned).toBe(!refusal);
   }),
 );
+
+test("marks the version that the named file has now", () => {
+  // a.sql had "b" before, which b.sql has now.
+  const moved: History = {
+    versions: new Map([
+      ["b", { files: ["a.sql", "b.sql"], places: new Map() }],
+    ]),
+    names: new Map(),
+  };
+  const current = (only?: string[]) =>
+    Object.fromEntries(
+      summarize(
+        log([usage("a"), usage("b")]),
+        new Map([
+          ["a", ["a.sql"]],
+          ["b", ["b.sql"]],
+        ]),
+        { ...options, only },
+        moved,
+      ).queries.flatMap((q) => q.versions.map((v) => [v.hash, v.current])),
+    );
+  expect(current()).toEqual({ a: true, b: true });
+  expect(current(["a.sql"])).toEqual({ a: true, b: false });
+  expect(current(["b.sql"])).toEqual({ b: true });
+});

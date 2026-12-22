@@ -63,7 +63,14 @@ const git = (root: string, deadline: number, args: string[], input?: string) =>
     },
   );
 
-type Change = { commit: string; blob: string; from?: string; path: string };
+type Change = {
+  commit: string;
+  blob: string;
+  from?: string;
+  path: string;
+  /** Whether this commit made the file. */
+  added?: boolean;
+};
 /** Reads `git log --raw -z`, which can end in the middle of a record. */
 export function parseLog(output: string): Change[] {
   const tokens = output.split("\0").slice(0, -1);
@@ -81,7 +88,12 @@ export function parseLog(output: string): Change[] {
     if (first === undefined || second === undefined) break;
     changes.push(
       first === second
-        ? { commit, blob: blob!, path: first }
+        ? {
+            commit,
+            blob: blob!,
+            path: first,
+            ...(status === "A" ? { added: true } : {}),
+          }
         : { commit, blob: blob!, from: first, path: second },
     );
   }
@@ -136,30 +148,38 @@ export function currentNames(
   const lastNames = new Set(names);
   const forward: Names = new Map();
   const back: Names = new Map();
+  const addedOnBranch = new Set<string>();
   for (const [i, { from }] of main.entries())
     if (from !== undefined) link(now, from, names[i]!);
-  for (const { commit, from, path } of changes)
-    if (from !== undefined && !isMain(commit)) {
+  for (const { commit, from, path, added } of changes) {
+    if (isMain(commit)) continue;
+    if (added) addedOnBranch.add(path);
+    if (from !== undefined) {
       link(forward, from, path);
       link(back, path, from);
     }
+  }
   const candidates = (path: string) => {
     const later = reach(forward, path);
+    const earlier = reach(back, path);
     const known = new Set<string>();
-    for (const one of [...later, ...reach(back, path)]) {
+    for (const one of [...later, ...earlier]) {
       // Also a file that the main line deleted under this name.
       if (exists(one) || lastNames.has(one)) known.add(one);
       for (const name of now.get(one) ?? []) known.add(name);
     }
-    if (known.size) return [...known];
-    // The main line never had them, so use the last names.
-    const last = [...later].filter((one) => !forward.has(one));
-    return last.length ? last : [path];
+    // What the file was called last if the main line never had it.
+    const ends = [...later].filter((one) => !forward.has(one));
+    const own = ends.length ? ends : [path];
+    const merged = known.size ? [...known] : own;
+    const isNew = [...earlier].some((one) => addedOnBranch.has(one));
+    return { merged, all: isNew ? [...new Set([...merged, ...own])] : merged };
   };
-  const resolved = new Map<string, string[]>();
+  const resolved = new Map<string, ReturnType<typeof candidates>>();
+  const onMain = new Set(main.map(({ path, blob }) => path + "\0" + blob));
   const all: string[][] = [];
   let next = 0;
-  for (const { commit, path } of changes) {
+  for (const { commit, path, blob } of changes) {
     if (performance.now() > deadline) break;
     if (isMain(commit)) {
       all.push([names[next++]!]);
@@ -167,7 +187,8 @@ export function currentNames(
     }
     const files = resolved.get(path) ?? candidates(path);
     resolved.set(path, files);
-    all.push(files);
+    // A file that the main line got with this text is not another new one.
+    all.push(onMain.has(path + "\0" + blob) ? files.merged : files.all);
   }
   return all;
 }
@@ -194,11 +215,16 @@ const readCommits = (root: string, deadline: number, args: string[]) =>
  */
 export function placeCommits(lines: string[]) {
   const commits = lines.map((line) => line.split(" "));
+  // A wrong clock can give a commit an earlier time than its parent. Never go
+  // back in time, or two parallel commits from one second could end up apart.
+  const times = commits.map(([time]) => Number(time));
+  for (let i = times.length - 2; i >= 0; i--)
+    times[i] = Math.max(times[i]!, times[i + 1]!);
   const places = new Map<string, { order: number; place: number }>();
   for (let from = 0; from < commits.length;) {
     let to = from + 1;
     let isLine = true;
-    for (; commits[to]?.[0] === commits[from]![0]; to++)
+    for (; times[to] === times[from]; to++)
       isLine &&= commits[to - 1]!.includes(commits[to]![1]!, 2);
     for (let i = from; i < to; i++)
       places.set(commits[i]![1]!, {
