@@ -207,6 +207,63 @@ serverTests("Days of a backfill", (it) => {
     }),
   );
 
+  // Without days in its batches, a job copies the same rows in any time zone.
+  it.effect("splits a view with days and another key by either of them", () =>
+    Effect.gen(function* () {
+      const { exec, file, command, rows, url, cwd, migrations } =
+        yield* fixture;
+      const view = (name: string) =>
+        `CREATE TABLE ${name} (shop UInt32, day Date, sent Nullable(Date), n AggregateFunction(count), ids AggregateFunction(uniqExact, UInt32)) ENGINE = AggregatingMergeTree ORDER BY (shop, day, sent) SETTINGS allow_nullable_key = 1;
+         CREATE MATERIALIZED VIEW ${name}_mv TO ${name} AS SELECT shop, toDate(ts) AS day, toDate(sent_at, 'Asia/Tokyo') AS sent, countState() AS n, uniqExactState(id) AS ids FROM shipped GROUP BY toDate(ts), shop, toDate(sent_at, 'Asia/Tokyo');`;
+      yield* file(
+        "schema/shipped.sql",
+        `CREATE TABLE shipped (shop UInt32, ts DateTime, sent_at Nullable(DateTime('UTC')), id UInt32) ENGINE = MergeTree ORDER BY ts;
+         ${view("by_shop")} ${view("by_day")} ${view("viewed")}`,
+      );
+      yield* exec(["migrate", "generate", "shipped"]);
+      yield* exec(["migrate", "apply"]);
+      const create = (view: string, options: string, failure?: RegExp) =>
+        exec(
+          `backfill create ${view} --view ${view}_mv --strategy range ${options}`.split(
+            " ",
+          ),
+          failure,
+        );
+      const shops = "--from 0 --to 3 --batch-size 2";
+      yield* create("by_shop", shops, /--range-column shop or day\./);
+      yield* create("by_shop", shops + " --range-column ts", /ts is not\./);
+      yield* create("by_shop", shops + " --range-column shop");
+      yield* create(
+        "by_day",
+        "--from 2025-01-01 --to 2025-01-06 --batch-size 2 --range-column day",
+      );
+      yield* command(
+        "INSERT INTO shipped SELECT number % 3, toDateTime('2025-01-01 00:00:00', serverTimeZone()) + number * 3600, if(number % 5 = 0, NULL, toDateTime('2025-01-01 02:00:00', 'UTC') + number * 3600), number % 11 FROM numbers(120)",
+      );
+      const read = (table: string) =>
+        rows(
+          `SELECT shop, day, sent, countMerge(n) AS n, uniqExactMerge(ids) AS ids FROM ${table} GROUP BY shop, day, sent ORDER BY shop, day, sent`,
+        );
+      const viewed = yield* read("viewed");
+      expect(viewed.length).toBeGreaterThan(30);
+      const server = yield* proxy(url);
+      for (const table of ["by_shop", "by_day"]) {
+        yield* command("TRUNCATE TABLE " + table);
+        const before = server.sent(/serverTimeZone/).length;
+        yield* clickboxJson(
+          ["backfill", "run", table, "--ingestion-paused", migrations],
+          server.url,
+          undefined,
+          cwd,
+        );
+        expect(yield* read(table)).toEqual(viewed);
+        expect(server.sent(/serverTimeZone/).length > before).toBe(
+          table === "by_day",
+        );
+      }
+    }),
+  );
+
   // Why the job has to compare the zones: without that, this passes.
   it.effect("would lose rows and still pass its check otherwise", () =>
     Effect.gen(function* () {
@@ -242,6 +299,19 @@ serverTests("Days of a backfill", (it) => {
       return server;
     });
 
+  it.effect("compares the time zone before each batch of a run", () =>
+    Effect.gen(function* () {
+      const { job, url, stored, journaled } = yield* filled;
+      // After the first insert, during its check.
+      const server = yield* changesAt(url, /^SELECT NOT EXISTS/);
+      yield* job("run", server.url, changed);
+      expect(yield* stored).toEqual(days.slice(0, 1));
+      expect((yield* journaled).map((e) => e.path)).not.toContain(
+        "job/v2/insert/1",
+      );
+    }),
+  );
+
   it.effect("records an insert before it notices another time zone", () =>
     Effect.gen(function* () {
       const { job, utc, url, stored, journaled } = yield* filled;
@@ -273,7 +343,7 @@ serverTests("Days of a backfill", (it) => {
         rules: [
           {
             match: (r) => {
-              if (/^SELECT NOT EXISTS/.test(r.sql)) checks++;
+              if (r.sql.startsWith("SELECT NOT EXISTS")) checks++;
               return checks > 0 && r.sql.includes("serverTimeZone()");
             },
             fault: "close",

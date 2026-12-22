@@ -1119,7 +1119,7 @@ export const scaffoldJob = Effect.fn("Backfill.create")(function* (
     const type = typeOf(k.column);
     return k.day === undefined
       ? unsigned.test(type) || temporal.includes(type)
-      : dayType(type) === "Date";
+      : dayType(type) === "Date" && bare(type) === type;
   });
   // A name in the source can stand for two keys, ts and toDate(ts).
   const label = (k: Key) => (k.day === undefined ? k.column : k.name);

@@ -74,7 +74,7 @@ The view must read one table and contain only `SELECT`, `FROM` and `GROUP BY`. C
 
 | Part of the view | Supported |
 | --- | --- |
-| Keys | One or more columns of the source table. One of them must be an unsigned integer of up to 64 bits, a `Date`, or a `DateTime` in UTC or without a time zone. |
+| Keys | One or more columns of the source table, or [`toDate` of a `DateTime`](#days-of-a-datetime). One of them must be an unsigned integer of up to 64 bits, a `Date`, a `DateTime` in UTC or without a time zone, or `toDate` of a `DateTime`. |
 | Aggregates | `count()`, and `sum`, `min` or `max` of one column. For `AggregatingMergeTree`, also the [states](#aggregate-states) of these, of `avg` and `uniqExact`. |
 | Destination | `MergeTree`, `SummingMergeTree`, `AggregatingMergeTree` or `Memory`, with exactly the columns that the view returns. A `Memory` table must have `max_rows_to_keep` and `max_bytes_to_keep` at 0, the default |
 
@@ -96,7 +96,7 @@ npx clickbox backfill create daily_sales --view daily_sales_mv \
 
 `--strategy partition` needs a source table that is partitioned by `day`, for example with `PARTITION BY toYYYYMM(day)`. For other tables, use [`--strategy range`](#choose-a-batch-strategy).
 
-Batches are split by the key that is a date, a time or an unsigned integer. If several keys qualify, choose one with `--range-column day`. Use the name of the column in the source table.
+Batches are split by the key that is a date, a time or an unsigned integer. If several keys qualify, choose one with `--range-column day`. Use the name of the column in the source table, or the alias of a `toDate` key.
 
 Some views are refused because the result could be wrong or could not be checked. You can still [write the job yourself](#write-a-job-yourself).
 
@@ -110,6 +110,38 @@ Some views are refused because the result could be wrong or could not be checked
 `SummingMergeTree` deletes a row when all its sums are zero. If the view has no `count()`, the check ignores such groups, because a missing row is then correct. It still fails if an empty group has a value in the destination, or the other way round. If one of the sums is `Nullable`, add `count()` to the view, so that every group stays visible.
 
 If merges change or remove rows in the source, as with `ReplacingMergeTree` or a `TTL`, the source can give another result after the copy. The check then fails, even though the copy was right when it ran. Write the job yourself for such a table, with a query and a check that suit your data.
+
+### Days of a `DateTime`
+
+A view can turn a `DateTime` into days.
+
+```sql
+CREATE TABLE daily_orders (day Date, orders UInt64) ENGINE = SummingMergeTree ORDER BY day;
+
+CREATE MATERIALIZED VIEW daily_orders_mv TO daily_orders AS
+SELECT toDate(ts) AS day, count() AS orders FROM orders GROUP BY day;
+```
+
+```sh
+npx clickbox backfill create daily_orders --view daily_orders_mv \
+  --from 2025-03-01 --to 2025-04-01 --strategy range --batch-size 7
+```
+
+**`--from` and `--to` are days as the view writes them, not days in UTC.** If `ts` is a `DateTime('Asia/Tokyo')`, `--from 2025-03-01` starts at midnight in Tokyo, which is 15:00 UTC on 28 February. Each day is copied as a whole, including days with 23 or 25 hours.
+
+| Key | Time zone of the days |
+| --- | --- |
+| `toDate(ts)` of a `DateTime('Asia/Tokyo')` | The one in the column's type |
+| `toDate(ts, 'Asia/Tokyo')` | The one in the key |
+| `toDate(ts)` of a `DateTime` | The server's. `session_timezone` has no effect. |
+
+For a new table, name the time zone in the column's type or in the key. Without one, the days depend on the configuration of the server.
+
+- **During the job,** the server's time zone must stay the same. Otherwise a day could be split between two batches, and rows could be lost. Clickbox records the time zone when the job starts, compares it with every batch and stops if it differs. Set it back and `resume`. If you can't, empty the destination and create a new job under another name.
+- **After the job,** a changed time zone still changes the days that the view writes, so later rows no longer match the copied ones.
+- **With several replicas,** all of them must have the same time zone. Clickbox can't check this, because it doesn't know which replica ran a batch.
+
+`toDate(ts, 'Asia/Tokyo')` needs `--strategy range`, because the partitions may follow another time zone. Jobs that split batches by `toDate` run one batch at a time. `toDate` of a `DateTime64` or `Date32` is refused, because it turns a time outside the years 1970 to 2149 into another day.
 
 ### Aggregate states
 
@@ -168,6 +200,7 @@ A job can have up to 10,000 batches. Partition batches are trimmed to your range
 | --- | --- | --- |
 | `Date` | Column itself, `toDate`, `toYYYYMMDD`, `toYYYYMM` | Days or calendar months |
 | `DateTime` | `toDate`, `toYYYYMMDD`, `toYYYYMM` on `DateTime('UTC')` | UTC hours or days |
+| `toDate` of a `DateTime` | `toDate`, `toYYYYMMDD`, `toYYYYMM` of the same column | Days or calendar months |
 | Unsigned integer | Use `range` | A plain number with no unit |
 
 Write dates as `YYYY-MM-DD`. Write timestamps with whole seconds and an offset, such as `2025-01-01T01:00:00+01:00`. Clickbox converts them to UTC. Integers must be non-negative and within JavaScript's safe integer range.
@@ -216,6 +249,7 @@ A pause lets running batches finish and starts no new ones. Wait for the `run` c
 | The connection dropped and the batch is uncertain | Use `resolve`, as shown below. |
 | ClickHouse stopped a batch at a limit, such as `max_rows_to_group_by` | The batch is uncertain, because some rows can already be written. Check the destination for rows of that batch. Then raise the limit, or create another job with smaller batches for an empty destination. |
 | The view or a table changed after `create` | See [If a definition changes](#if-a-definition-changes). |
+| The server's time zone changed | See [Days of a `DateTime`](#days-of-a-datetime). |
 | The job files or tables changed | Restore them. Clickbox won't continue a job whose inputs changed. |
 
 Clickbox never repeats an insert that may have worked, because that could duplicate rows. Instead, `resolve` looks for proof in the server's query log.
@@ -321,9 +355,21 @@ WHERE ts >= toDateTime({from:UInt32}, 'UTC')
   AND ts < toDateTime({to:UInt32}, 'UTC')
 ```
 
+To split batches by the days of a `DateTime`, use the type `Date` and add `toDate`. It is `true` for `toDate(ts)`, or the name of the time zone for `toDate(ts, 'Asia/Tokyo')`.
+
+```json
+"range": { "column": "ts", "type": "Date", "toDate": true, "from": "2025-03-01", "to": "2025-04-01" }
+```
+
+The `WHERE` of `backfill.sql` then has to use the same expression.
+
+```sql
+WHERE toDate(ts) >= {from:Date} AND toDate(ts) < {to:Date}
+```
+
 ## Limits
 
-Clickbox doesn't handle continuous ingestion, automatic cutovers, partitions chosen by physical ID, `Date32`, `DateTime64` or local-time calendar boundaries.
+Clickbox doesn't handle continuous ingestion, automatic cutovers, partitions chosen by physical ID, `Date32` or `DateTime64`. Batches by hour, and batches of a `DateTime` that is not turned into days, follow UTC.
 
 ### Older integer jobs
 

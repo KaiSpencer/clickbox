@@ -3,8 +3,8 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import { stoppedBy } from "../attempt.ts";
 import { readJob } from "../backfill.ts";
-import { loadDefinition } from "./planner.ts";
-import type { Spec } from "./ranges.ts";
+import { decodeSpec, loadDefinition, planDefinition } from "./planner.ts";
+import { predicate, type Spec } from "./ranges.ts";
 
 const spec: Spec = {
   version: 2,
@@ -108,6 +108,135 @@ it.effect("keeps the stored definitions out of a job's revision", () =>
         undefined,
       );
     }
+  }),
+);
+
+const planned = Effect.fn(function* (
+  range: object,
+  type: string,
+  partition = "",
+  more: object = {},
+) {
+  const spec = yield* decodeSpec(
+    JSON.stringify({
+      version: 2,
+      source: "s",
+      destination: "d",
+      strategy: partition ? "partition" : "range",
+      range: { column: "k", ...range },
+      batchSize: partition
+        ? undefined
+        : "type" in range && range.type === "UInt64"
+          ? 7
+          : { unit: "day", count: 1 },
+      ...more,
+    }),
+    "j",
+  );
+  const where = predicate(spec.range);
+  const table = (name: string, rest = "") => ({
+    name,
+    engine: "MergeTree",
+    columns: [["k", type]] as [string, string][],
+    sql: `CREATE TABLE ${name} (k ${type}) ENGINE = MergeTree ${rest}`,
+  });
+  const job = yield* loadDefinition(
+    "j",
+    spec,
+    `INSERT INTO d (k) SELECT k FROM s WHERE ${where}`,
+    `SELECT count() > 0 AS ok FROM d WHERE ${where}`,
+  );
+  return yield* planDefinition(job, [
+    table("s", partition && "PARTITION BY " + partition),
+    table("d"),
+  ]);
+});
+const january = { type: "Date", from: "2025-01-15", to: "2025-04-02" };
+
+// Values from before a range could be days of a DateTime. Another revision
+// blocks a job that has started.
+it.effect.each([
+  [
+    "UInt32",
+    { type: "UInt64", from: 0, to: 40 },
+    "",
+    "27376fdf90494111e8a1c6e797d97564c1c7695c5095cd1a0defa9fddad1e353",
+  ],
+  [
+    "Date",
+    january,
+    "toYYYYMM(k)",
+    "3665702f0957acdcf60f6b0569b8ef29685eb5bb7edf5f70fcffaed0ff05702e",
+  ],
+  [
+    "DateTime('UTC')",
+    {
+      type: "DateTime",
+      from: "2025-01-01T00:30:00Z",
+      to: "2025-01-03T00:00:00Z",
+    },
+    "toDate(k)",
+    "a12cccc59b204130d8b2b56d1e96cbe7dd8c88f740c24bc11574d7609ca974f3",
+  ],
+] as const)(
+  "keeps the revision of a job by %s",
+  ([type, range, partition, revision]) =>
+    Effect.gen(function* () {
+      const job = yield* planned(range, type, partition);
+      expect(job).toMatchObject({ revision, followsServer: false });
+    }),
+);
+
+it.effect("plans days of a DateTime, by partition or by range", () =>
+  Effect.gen(function* () {
+    const server = { ...january, toDate: true };
+    const zone = { ...january, toDate: "Asia/Tokyo" };
+    const revisions = new Set<string>();
+    for (const [range, type, partition, batches, followsServer] of [
+      [server, "DateTime", "", 77, true],
+      [server, "DateTime", "toYYYYMM(k)", 4, true],
+      [server, "DateTime('Asia/Tokyo')", "toYYYYMMDD(k)", 77, false],
+      [server, "DateTime('UTC')", "toDate(k)", 77, false],
+      [zone, "DateTime", "", 77, false],
+      [{ ...zone, toDate: "UTC" }, "DateTime", "", 77, false],
+    ] as const) {
+      const job = yield* planned(range, type, partition);
+      expect(job.followsServer).toBe(followsServer);
+      expect(job.batches).toHaveLength(batches);
+      revisions.add(job.revision);
+    }
+    expect(revisions.size).toBe(6);
+  }),
+);
+
+it.effect.each([
+  [{ ...january, toDate: "UTC" }, "DateTime", "toDate(k)", /another time zone/],
+  // Batches of the column itself are times, not days.
+  [{ ...january, toDate: true }, "DateTime", "k", /supported calendar key/],
+  [{ ...january, toDate: true }, "Date", "", /has type Date\./],
+  [{ ...january, toDate: true }, "DateTime64(3)", "", /DateTime64\(3\)/],
+  [january, "DateTime", "", /matching range column/],
+  [{ ...january, toDate: false }, "DateTime", "", /Invalid version 2/],
+  [{ ...january, toDate: "UTC')--" }, "DateTime", "", /Invalid version 2/],
+  [
+    { ...january, type: "DateTime", toDate: true },
+    "DateTime",
+    "",
+    /Invalid version 2/,
+  ],
+] as const)("refuses the range %o on %s", ([range, type, partition, reason]) =>
+  Effect.gen(function* () {
+    const error = yield* Effect.flip(planned(range, type, partition));
+    expect(error.reason).toMatch(reason);
+  }),
+);
+
+it.effect("runs days of a DateTime one batch at a time", () =>
+  Effect.gen(function* () {
+    const error = yield* Effect.flip(
+      planned({ ...january, toDate: true }, "DateTime", "", { concurrency: 2 }),
+    );
+    expect(error.reason).toMatch(/Use concurrency 1/);
   }),
 );
 

@@ -313,6 +313,7 @@ export const executeBatches = Effect.fn("Backfill.executeBatches")(function* (
     // If this fails, no batch has started. The next run reads the journal.
     yield* save(zonePath(zone), "accepted");
   }
+  // A check in another time zone would fail without naming the reason.
   yield* sameZone;
   if (action === "resume")
     for (let n = resumes; n < pauses; n++)
