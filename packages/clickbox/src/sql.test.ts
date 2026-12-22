@@ -1,7 +1,7 @@
 import { expect, test, vi } from "vitest";
 import type { ClickHouseClient } from "@clickhouse/client";
 import { command, query } from "./index.ts";
-import { definition, typeOf, resultType } from "./sql.ts";
+import { definition, typeOf, resultDefinition, resultType } from "./sql.ts";
 import { decodeRows } from "./rows.ts";
 
 test("integer parameters must be exact and in range", () => {
@@ -307,6 +307,30 @@ test.each([
 ])("keeps %s output codecs independent from bindings", (type, ts) => {
   expect(resultType(type)).toBe(ts);
   expect(() => definition(type)).toThrow();
+});
+
+test.each([
+  "JSON(max_dynamic_paths=8)",
+  "JSON(max_dynamic_types = 4, max_dynamic_paths = 8)",
+  "JSON(SKIP a, SKIP `b c`.d, SKIP REGEXP '^x\\'),y UInt8')",
+])("reads %s as plain JSON", (type) => {
+  expect(resultDefinition(type).sql).toBe("JSON");
+  expect(resultType(type)).toBe("unknown");
+  expect(resultType(`Array(Nullable(${type}))`)).toBe(
+    "ReadonlyArray<unknown | null>",
+  );
+  expect(() => definition(type)).toThrow("Unsupported");
+});
+
+// The server sends the value of a typed path without its type.
+test.each([
+  "JSON(a UInt8)",
+  "JSON(max_dynamic_paths=8, `skip` String, SKIP b)",
+  "JSON(SKIP a, b JSON(SKIP c))",
+  "JSON(SKIP REGEXP 'a', `max_dynamic_paths` UInt8)",
+  "Variant(String, JSON(SKIP a))",
+])("refuses %s", (type) => {
+  expect(() => resultType(type)).toThrow("Unsupported ClickHouse type");
 });
 
 // ClickHouse 25.11+ ends a failed 200 response with this tagged block.
