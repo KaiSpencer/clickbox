@@ -41,7 +41,7 @@ serverTests("Table clauses", (it) => {
         (known as { n: number }).n
           ? undefined
           : expect.stringMatching(
-              /^ClickHouse 26\.3\.\S+ may reject this statement\. It does not know the setting allow_dimensions_outside_sorting_key\.$/,
+              /^ClickHouse \d+\.\d+\.\S+ may reject this statement\. It does not know the setting allow_dimensions_outside_sorting_key\.$/,
             ),
       ]);
     }),

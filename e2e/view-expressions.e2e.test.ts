@@ -4,7 +4,7 @@ import { expect } from "@effect/vitest";
 import { classifyMigration } from "@clickbox/core/lexer";
 import { viewParts } from "@clickbox/migrations/definition";
 import { views } from "../packages/migrations/test/statements/index.ts";
-import { emptyProject, fixture, serverTests } from "./server.ts";
+import { before268, emptyProject, fixture, serverTests } from "./server.ts";
 
 serverTests("View expressions", (it) => {
   it.effect("real materialized views apply without drift", () =>
@@ -115,7 +115,7 @@ serverTests("View expressions", (it) => {
         "CREATE TABLE a (id UInt32) ENGINE = MergeTree ORDER BY id;\nCREATE TABLE b (id UInt32) ENGINE = MergeTree ORDER BY id;\nCREATE MATERIALIZED VIEW v TO b AS SELECT id FROM a COMMENT 'copy'",
       );
       const [server] = yield* project.rows("SELECT version() AS version");
-      const old = (server as { version: string }).version.startsWith("26.3.");
+      const old = before268((server as { version: string }).version);
       const plan = yield* project.exec(["migrate", "plan"]);
       expect(
         plan.statements.map((s: { warning?: string }) => s.warning),
