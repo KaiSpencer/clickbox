@@ -114,20 +114,20 @@ const inspect = Effect.fn("Replicas.inspect")(function* ({
       ),
     ).pipe(Effect.flatMap(databases));
   let listed = yield* list();
-  let hidden = listed.some((row) => row.target)
-    ? undefined
-    : "the target database";
   // A row policy can hide a database without an error. The one for the default
   // journal may also not exist yet, or another run may have just created it.
-  const unlisted = () => !!home && !listed.some((row) => row.name === home);
-  if (
-    !hidden &&
-    unlisted() &&
-    (yield* exists(yield* db.rows("EXISTS DATABASE " + home)))[0].result
-  ) {
-    listed = yield* list();
-    if (unlisted()) hidden = home;
-  }
+  const missing = () => !!home && !listed.some((row) => row.name === home);
+  const seesTarget = () => listed.some((row) => row.target);
+  const present =
+    seesTarget() &&
+    missing() &&
+    (yield* exists(yield* db.rows("EXISTS DATABASE " + home)))[0].result;
+  if (present) listed = yield* list();
+  const hidden = !seesTarget()
+    ? "the target database"
+    : present && missing()
+      ? home
+      : undefined;
   const found = listed.filter((row) => row.engine === "Replicated");
   if (!found.length && !hidden) return undefined;
   const cloud = yield* isCloud;

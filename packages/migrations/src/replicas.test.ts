@@ -207,6 +207,10 @@ it.effect(
       expect(yield* outcome({ ...race, later: [local, journal] })).toMatch(
         /^refused ops: .*2 replicas/,
       );
+      // The second listing must still show the target.
+      expect(
+        yield* outcome({ ...race, databases: [target], later: [created] }),
+      ).toMatch(/^refused .*cannot see the engine of the target database/);
       // A second look does not show one that a row policy hides.
       expect(yield* outcome({ ...race, later: [local] })).toMatch(
         /^refused .*cannot see the engine of ops/,
