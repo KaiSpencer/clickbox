@@ -302,6 +302,7 @@ clickbox schema pull --external --table <name>
 
 ```text Usage
 clickbox backfill create <job> --view <name> --from START --to END
+                         [--range-column COLUMN]
                          [--strategy range|partition] [--batch-size N]
                          [--unit hour|day|month] [--concurrency N]
 clickbox backfill plan | status | pause <job>

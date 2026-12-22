@@ -2,15 +2,22 @@
 import { execFileSync } from "node:child_process";
 import { appendFileSync } from "node:fs";
 
-const packages = ["packages/clickbox", "packages/cli"];
-const manifests = packages.map((dir) => dir + "/package.json");
-const logs = packages.map((dir) => dir + "/CHANGELOG.md");
+// Each group has its own version. A release bumps one group or both.
+const groups = {
+  npm: ["packages/clickbox", "packages/cli"],
+  extension: ["editors/vscode"],
+};
+const files = (dirs) =>
+  dirs.flatMap((dir) => [dir + "/package.json", dir + "/CHANGELOG.md"]);
+const versioned = Object.values(groups).flatMap(files);
 const note = /^\.changeset\/(?!README\.md$)[\w-]+\.md$/;
 const stable = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
 
+// The kind of change, and which groups a version change releases.
 export function classify(base, cwd = process.cwd()) {
+  const full = { kind: "full", npm: false, extension: false };
   const git = (...args) => execFileSync("git", args, { cwd, encoding: "utf8" });
-  const files = git(
+  const diff = git(
     "diff",
     "--raw",
     "--no-renames",
@@ -21,58 +28,53 @@ export function classify(base, cwd = process.cwd()) {
   ).split("\0");
   const notes = [];
   const changed = new Set();
-  for (let i = 0; i < files.length - 1; i += 2) {
-    const [oldMode, newMode, , , status] = files[i].slice(1).split(" ");
-    const path = files[i + 1];
+  for (let i = 0; i < diff.length - 1; i += 2) {
+    const [oldMode, newMode, , , status] = diff[i].slice(1).split(" ");
+    const path = diff[i + 1];
     if (
       !["100644", "000000"].includes(oldMode) ||
       !["100644", "000000"].includes(newMode)
     )
-      return "full";
+      return full;
     if (note.test(path)) notes.push(status);
-    else if (
-      status === "M" &&
-      (manifests.includes(path) || logs.includes(path))
-    )
-      changed.add(path);
-    else return "full";
+    else if (status === "M" && versioned.includes(path)) changed.add(path);
+    else return full;
   }
-  if (!notes.length) return "full";
+  if (!notes.length) return full;
   if (!changed.size && notes.every((s) => s === "A" || s === "M"))
-    return "notes";
-  if (
-    changed.size !== manifests.length + logs.length ||
-    notes.some((s) => s !== "D")
-  )
-    return "full";
-  let version;
-  for (const path of manifests) {
+    return { ...full, kind: "notes" };
+  if (!changed.size || notes.some((s) => s !== "D")) return full;
+  const released = {};
+  for (const [group, dirs] of Object.entries(groups)) {
+    const paths = files(dirs);
+    released[group] = paths.some((path) => changed.has(path));
+    if (!released[group]) continue;
+    if (!paths.every((path) => changed.has(path)) || !raised(dirs)) return full;
+  }
+  return { kind: "version", ...released };
+
+  // Whether the only edit is one higher version, shared by the whole group.
+  function raised(dirs) {
+    const versions = dirs.map((dir) => next(dir + "/package.json"));
+    return versions[0] && versions.every((v) => v === versions[0]);
+  }
+  function next(path) {
     const before = git("show", base + ":" + path);
     const after = git("show", "HEAD:" + path);
-    const old = JSON.parse(before).version;
-    const next = JSON.parse(after).version;
-    if (
-      !stable.test(old) ||
-      !stable.test(next) ||
-      (version && version !== next)
-    )
-      return "full";
-    const parts = old.split(".").map(Number);
-    const delta = next
+    const from = JSON.parse(before).version;
+    const to = JSON.parse(after).version;
+    if (!stable.test(from) || !stable.test(to)) return;
+    const parts = from.split(".").map(Number);
+    const delta = to
       .split(".")
       .map((n, i) => Number(n) - parts[i])
       .find((n) => n !== 0);
-    if (
-      !(delta > 0) ||
-      before.replace(
-        '"version": "' + old + '"',
-        '"version": "' + next + '"',
-      ) !== after
-    )
-      return "full";
-    version = next;
+    const edited = before.replace(
+      '"version": "' + from + '"',
+      '"version": "' + to + '"',
+    );
+    if (delta > 0 && edited === after) return to;
   }
-  return "version";
 }
 
 // What the docs site build and its tests read. A trailing slash matches a directory.
@@ -95,27 +97,54 @@ const sitePaths = [
   "scripts/release-diff.mjs",
 ];
 
-export function touchesSite(base, cwd = process.cwd()) {
-  const files = execFileSync(
+// What the packaged extension and its smoke test depend on, besides the CLI
+// features that the other jobs already cover.
+const extensionPaths = [
+  "editors/",
+  "packages/lsp/",
+  "package.json",
+  "pnpm-lock.yaml",
+  "scripts/extension.ts",
+  "scripts/packages.ts",
+  "scripts/release-diff.mjs",
+  ".github/workflows/ci.yml",
+  ".github/workflows/release.yml",
+];
+
+function changedFiles(base, cwd) {
+  return execFileSync(
     "git",
     ["diff", "--name-only", "--no-renames", "-z", base, "HEAD", "--"],
     { cwd, encoding: "utf8" },
   ).split("\0");
+}
+const matches = (paths, file) =>
+  paths.some((path) =>
+    path.endsWith("/") ? file.startsWith(path) : file === path,
+  );
+
+export function touchesSite(base, cwd = process.cwd()) {
   // The site reads top-level guides, excluding contributor notes.
-  return files.some(
-    (file) =>
-      /^docs\/[^/]+\.md$/.test(file) ||
-      sitePaths.some((path) =>
-        path.endsWith("/") ? file.startsWith(path) : file === path,
-      ),
+  return changedFiles(base, cwd).some(
+    (file) => /^docs\/[^/]+\.md$/.test(file) || matches(sitePaths, file),
   );
 }
 
+export function touchesExtension(base, cwd = process.cwd()) {
+  return changedFiles(base, cwd).some((file) => matches(extensionPaths, file));
+}
+
 if (import.meta.main) {
-  const kind = classify(process.argv[2]);
-  console.log("Change type", kind);
-  appendFileSync(process.env.GITHUB_OUTPUT, "kind=" + kind + "\n");
-  const site = touchesSite(process.argv[2]);
-  console.log("Site affected", site);
-  appendFileSync(process.env.GITHUB_OUTPUT, "site=" + site + "\n");
+  const base = process.argv[2];
+  const { kind, npm, extension } = classify(base);
+  const outputs = {
+    kind,
+    npm,
+    extension,
+    site: touchesSite(base),
+    editor: touchesExtension(base),
+  };
+  console.log(outputs);
+  for (const [name, value] of Object.entries(outputs))
+    appendFileSync(process.env.GITHUB_OUTPUT, name + "=" + value + "\n");
 }

@@ -8,6 +8,8 @@ A backfill never starts by itself. Applying a [migration](migrations.md) doesn't
 > Stop writing to the source table before the view is created, and keep writes stopped until the backfill is verified. Rows that arrive in between can be counted twice or missed.
 >
 > Clickbox cannot pause your writers or detect late rows. The `--ingestion-paused` flag is you confirming that you did.
+>
+> Run backfills as a ClickHouse user that can see every row of both tables. If a row policy hides rows of the source, the copy and the check both miss them, so the check can pass on incomplete data. Clickbox cannot detect this.
 
 A backfill cannot read from or write to a table that a view [replaces on a schedule](migration-reference.md#views-that-replace-their-table).
 
@@ -44,7 +46,7 @@ This writes three files to `backfills/daily_counts/`. Review them and commit the
 | `backfill.sql` | The `INSERT` that runs once per batch |
 | `verify.sql` | A query that checks the copied rows against the source |
 
-`create` can write these files when the view selects one key and `count()`, grouped by that key. The key must be an unsigned integer, a `Date` or a `DateTime`. For anything else, [write the job yourself](#write-a-job-yourself).
+`create` supports the most common aggregating views. See [what `create` supports](#what-create-supports). For anything else, [write the job yourself](#write-a-job-yourself).
 
 ### 2. Check the plan
 
@@ -66,6 +68,64 @@ npx clickbox backfill resume daily_counts --ingestion-paused
 
 Clickbox verifies every batch, then the full range. When `status` reports `verified`, you can start writing to the source table again.
 
+## What `create` supports
+
+The view must read one table and contain only `SELECT`, `FROM` and `GROUP BY`. Clickbox refuses other views and tells you which part it can't handle.
+
+| Part of the view | Supported |
+| --- | --- |
+| Keys | One or more columns of the source table. One of them must be an unsigned integer of up to 64 bits, a `Date`, or a `DateTime` in UTC or without a time zone. |
+| Aggregates | `count()`, and `sum`, `min` or `max` of one column |
+| Destination | `MergeTree`, `SummingMergeTree` or `Memory`, with exactly the columns that the view returns |
+
+This view has two keys and two aggregates.
+
+```sql
+CREATE TABLE daily_sales (day Date, country String, orders UInt64, revenue Int64)
+ENGINE = SummingMergeTree ORDER BY (day, country);
+
+CREATE MATERIALIZED VIEW daily_sales_mv TO daily_sales AS
+SELECT day, country, count() AS orders, sum(amount) AS revenue
+FROM sales GROUP BY day, country;
+```
+
+```sh
+npx clickbox backfill create daily_sales --view daily_sales_mv \
+  --from 2025-01-01 --to 2025-07-01 --strategy partition
+```
+
+`--strategy partition` needs a source table that is partitioned by `day`, for example with `PARTITION BY toYYYYMM(day)`. For other tables, use [`--strategy range`](#choose-a-batch-strategy).
+
+Batches are split by the key that is a date, a time or an unsigned integer. If several keys qualify, choose one with `--range-column day`. Use the name of the column in the source table.
+
+Some views are refused because the result could be wrong or could not be checked. You can still [write the job yourself](#write-a-job-yourself).
+
+- **Float columns, and types that contain floats, such as `Point`.** The order of the rows changes a float sum, so a correct copy can look wrong. Use a `Decimal`, or write the job yourself with a tolerance that suits your data.
+- **A destination type that differs from the result.** ClickHouse can shorten a large sum to fit a smaller type without an error. The message names the type to use. A count can also use a wider integer, such as `UInt128`.
+- **Columns whose value can change between reads.** ClickHouse computes an `ALIAS` column on every read. It does the same for a `DEFAULT` or `MATERIALIZED` column in rows that are older than the column. Clickbox accepts a constant, another column, and the [expressions listed below](#expressions-that-create-accepts). The same applies to columns of the destination. A column that was in the original `CREATE TABLE`, such as `ts DateTime DEFAULT now()`, is stored with every row and always works. For a table that you pulled from a server, Clickbox can't see whether a column was added earlier.
+- **A destination `TTL` that changes values.** That is a `TTL` on a column, or one with `GROUP BY`. A `TTL` that deletes whole rows works.
+- **`SummingMergeTree` that would merge the wrong rows.** Every key must be in `ORDER BY`. `ORDER BY` and `PARTITION BY` may otherwise use only the [expressions listed below](#expressions-that-create-accepts). If you list columns, as in `SummingMergeTree(revenue)`, the list must include every count and sum. `min` and `max` are refused, because this engine would add them up. A `TTL` on the table may use only a date or time key, with or without an interval, such as `day + INTERVAL 1 YEAR`. The setting `ttl_only_drop_parts` can't be combined with it.
+
+`SummingMergeTree` deletes a row when all its sums are zero. If the view has no `count()`, the check ignores such groups, because a missing row is then correct. It still fails if an empty group has a value in the destination, or the other way round. If one of the sums is `Nullable`, add `count()` to the view, so that every group stays visible.
+
+If merges change or remove rows in the source, as with `ReplacingMergeTree` or a `TTL`, the source can give another result after the copy. The check then fails, even though the copy was right when it ran. Write the job yourself for such a table, with a query and a check that suit your data.
+
+### Expressions that `create` accepts
+
+These always give the same value. Clickbox refuses every other expression and names it in the message.
+
+| Expression | Of |
+| --- | --- |
+| `+`, `-`, `*`, `intDiv`, `%` | Integers |
+| `cityHash64`, `sipHash64` | Integers, `String`, `FixedString`, `UUID`, `Date`, `DateTime` |
+| `toYYYYMM`, `toYYYYMMDD`, `toYear`, `toQuarter`, `toMonth` | `Date`, `DateTime` |
+| `toDate`, `toMonday`, `toStartOfWeek`, `toStartOfMonth`, `toStartOfQuarter`, `toStartOfYear` | `Date`, `DateTime` |
+| `toStartOfDay`, `toStartOfHour` | `DateTime` |
+
+This list applies to the keys of a `SummingMergeTree`, and to columns that ClickHouse computes. A `MergeTree` or `Memory` destination can use any key.
+
+A date function of a `DateTime` depends on a time zone. In a computed column, the type must name it, as in `DateTime('UTC')`. In a key, ClickHouse uses the time zone of the server if the type has none, so don't change that time zone later.
+
 ## Choose a batch strategy
 
 | Strategy | Use it when | Example |
@@ -83,7 +143,7 @@ A job can have up to 10,000 batches. Partition batches are trimmed to your range
 
 Write dates as `YYYY-MM-DD`. Write timestamps with whole seconds and an offset, such as `2025-01-01T01:00:00+01:00`. Clickbox converts them to UTC. Integers must be non-negative and within JavaScript's safe integer range.
 
-Always pass `--strategy`, including for integers. Without it, an integer job uses the [older format](#older-integer-jobs), which verifies the whole range only at the end.
+Always pass `--strategy`, including for integers. Without it, a job for one integer key and `count()` can use the [older format](#older-integer-jobs), which verifies the whole range only at the end.
 
 ## Run batches in parallel
 
@@ -122,6 +182,7 @@ A pause lets running batches finish and starts no new ones. Wait for the `run` c
 | --- | --- |
 | Verification failed | Find and correct the data, then `resume`. Finished batches are checked again without inserting twice. |
 | The account lacks permission on the destination | Grant what the error names, then run the job again. |
+| The server doesn't let Clickbox change a setting | Set the value that the error names for your ClickHouse user, then run the same command again. With `group_by_overflow_mode = 'any'`, for example, ClickHouse skips groups without an error, in the copy and in the check. Clickbox sends safe values itself where the server allows it. |
 | The connection dropped and the batch is uncertain | Use `resolve`, as shown below. |
 | The job files or tables changed | Restore them. Clickbox won't continue a job whose inputs changed. |
 
@@ -156,6 +217,8 @@ npx clickbox migrate apply
 ```
 
 `reverify` never inserts rows. It can't approve an uncertain batch, a different range, changed job SQL or a recreated table. If the schema changes before the job is first verified, restore the original schema before you resume.
+
+`create` checks the view and its tables as they are when you run it. If you change the view, its query or either table before the first run, delete the job's directory and create the job again.
 
 ## Write a job yourself
 
