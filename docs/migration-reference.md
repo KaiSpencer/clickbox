@@ -312,15 +312,19 @@ Each replica has its own history, so connect to the server that ran the work bef
 
 Earlier versions accepted these databases, so your rows and history may be split between replicas. Often every connection went to one server, and the others hold only empty tables. Then you can keep that server and remove the other copies:
 
-1. Pause writes and [back up](https://clickhouse.com/docs/operations/backup) the database on every replica. Include the [journal](configuration.md#project-configuration) and its backfill history if they are in another database.
-2. Connect to each replica directly, not through a load balancer. List all tables with `SHOW TABLES FROM my_db` and count the rows of each one, including tables that views write to and tables that Clickbox does not manage. Then run `migrate status`, and `backfill status` for each job. Use an administrator account with `SHOW TABLES` and `SELECT` on the whole database and no row policy, because a table or row that is hidden from the account looks like a missing one. If you cannot be sure that you see everything, stop here.
-3. Continue only if one replica has the complete migration and backfill history and all other replicas have no rows in any table of this database. If not, see below.
+1. Pause writes, run `SYSTEM FLUSH ASYNC INSERT QUEUE` on every server, and [back up](https://clickhouse.com/docs/operations/backup) the database on every replica. Include the [journal](configuration.md#project-configuration) and its backfill history if they are in another database.
+2. Connect to each replica directly, not through a load balancer. List all tables and their engines with `SELECT name, engine FROM system.tables WHERE database = 'my_db'`, and count the rows of each one, including tables that views write to and tables that Clickbox does not manage. Then run `migrate status`, and `backfill status` for each job. Use an administrator account with `SHOW TABLES` and `SELECT` on the whole database and no row policy, because a table or row that is hidden from the account looks like a missing one. If you cannot be sure that you see everything, stop here.
+3. Continue only if one replica has the complete migration and backfill history, and all of these are true for every other replica:
+   - It has no rows in any table of this database, and no parts of them in `system.detached_parts`.
+   - Every table in the database is a view or uses a `MergeTree` engine. Others, such as `Distributed` and `Buffer`, can hold accepted rows that a count does not show, and dropping them loses those rows.
+
+   If not, see below.
 4. On each of the other servers, run `DROP DATABASE my_db SYNC`. This removes the copy on that server only. Do not add `ON CLUSTER`, which would remove every copy.
-5. On the server that you kept, check the rows again and run `migrate status`. It now warns about one replica, and `migrate apply` works. Point your application at this server only.
+5. On the server that you kept, check the rows again and run `migrate status`. It now warns about one replica, and `migrate apply` works. If it names another database, such as the one with your journal, follow the same steps for that one. Point your application at this server only.
 
 If a server no longer exists, its replica still counts. First make sure that you do not need rows that only it held. Then run `SYSTEM DROP DATABASE REPLICA 'shard|replica' FROM DATABASE my_db` on the server that you keep. Its names are in `database_shard_name` and `database_replica_name` in `system.clusters`.
 
-If several replicas hold rows, do not remove any of them yet. Clickbox cannot combine them, and no general procedure is safe for every table, so plan the move for your own data and try it on a copy first. Take these into account:
+If several replicas hold rows, or you cannot be sure, do not remove any of them yet. Clickbox cannot combine them, and no general procedure is safe for every table, so plan the move for your own data and try it on a copy first. Take these into account:
 
 - Equal rows on two replicas can be one event that was written twice, or two events.
 - With an engine such as `ReplacingMergeTree` or `CollapsingMergeTree`, the row that survives can depend on the order of inserts, so a copied old row can replace a newer one in a later merge.

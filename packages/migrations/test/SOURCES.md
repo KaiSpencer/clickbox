@@ -44,3 +44,10 @@ The Keeper arguments in every Shared row come from the SharedMergeTree page. Whe
 | adoption refuses                     | `SharedCoalescingMergeTree(…)`                                  | Constructed from documentation: SharedMergeTree and CoalescingMergeTree pages.                                                                     |
 | adoption refuses                     | `SharedMergeTree` with a `storage_policy`                       | Constructed from documentation: SharedMergeTree page.                                                                                              |
 | adoption preserves view security     | materialized view with `DEFINER = default SQL SECURITY DEFINER` | Constructed from documentation: CREATE VIEW page, with the tables from the SharedMergeTree page.                                                   |
+
+## `src/replicas.test.ts`
+
+| Test            | Fixture                                                           | Source                                                                                                                                               |
+| --------------- | ----------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Cloud engines   | a count of 8 `Shared*MergeTree` engines in `system.table_engines` | Constructed. The SharedMergeTree page says that every MergeTree engine has a Shared analog. It does not show this table, and the count is arbitrary. |
+| a Cloud version | `26.8.1.1-cloud` from `version()`                                 | Constructed. No documentation page or service was checked for this format.                                                                           |
