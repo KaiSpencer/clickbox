@@ -19,10 +19,13 @@ import {
 
 export const pair =
   "UTC embedded=" + versions.embedded + " server=" + versions.server;
-const bindings = (input: Record<string, unknown>) =>
-  Object.fromEntries(
-    Object.entries(input).map(([key, value]) => [key, String(value)]),
-  );
+// chDB binds text, and null for a Nullable parameter. Clickbox itself only
+// sends it samples, which are never null.
+const bindings = ({ input, embedded }: (typeof cases)[number]["examples"][0]) =>
+  (embedded ??
+    Object.fromEntries(
+      Object.entries(input).map(([key, value]) => [key, String(value)]),
+    )) as Record<string, string>;
 
 export const verifyAnalysis = Effect.fn("Compatibility.analysis")(function* (
   engine: keyof typeof versions,
@@ -51,7 +54,7 @@ export const verifyAnalysis = Effect.fn("Compatibility.analysis")(function* (
       const rows = yield* db
         .rows(
           "DESCRIBE TABLE (\n" + compileBindings(sql, fixture.params) + "\n)",
-          example.embedded ?? bindings(example.input),
+          bindings(example),
           async () => parameters(fixture.params).bind(example.input),
         )
         .pipe(
@@ -86,10 +89,7 @@ const verifyEmbeddedRows = Effect.gen(function* () {
       const compiled = compileBindings(sql, fixture.params);
       const context = pair + " embedded queries/" + fixture.file + " #" + i;
       const rows = yield* db
-        .rows(
-          fixture.projectJson?.(compiled) ?? compiled,
-          example.embedded ?? bindings(example.input),
-        )
+        .rows(fixture.projectJson?.(compiled) ?? compiled, bindings(example))
         .pipe(Effect.mapError(() => Error(context + " execution failed")));
       const expected = example.rows.map((row) =>
         Object.fromEntries(
