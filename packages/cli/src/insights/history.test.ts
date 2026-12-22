@@ -244,10 +244,11 @@ test("reads a project in a subdirectory and works without a repository", () => {
 
 test("drops a record that Git did not finish", () => {
   const record = `:100644 100644 ${"a".repeat(40)} ${"b".repeat(40)} M\0q/a.sql\0`;
-  const full = "100\0\n" + record + "90\0\n" + record;
+  const commit = "c".repeat(40);
+  const full = `${commit}\0\n${record}${"d".repeat(40)}\0\n${record}`;
   expect(parseLog(full)).toHaveLength(2);
   expect(parseLog(full.slice(0, -3))).toEqual([
-    { time: 100, blob: "b".repeat(40), path: "q/a.sql" },
+    { commit, blob: "b".repeat(40), path: "q/a.sql" },
   ]);
 });
 
@@ -311,46 +312,107 @@ test("keeps apart what several unmerged branches moved to one name", () => {
 });
 
 test("follows ten thousand moves, and stops at its deadline", () => {
-  const time = 1;
+  const commit = "";
   const blob = "b".repeat(40);
   const chain = Array.from({ length: 10_000 }, (_, i) => ({
-    time,
+    commit,
     blob,
     from: `${9999 - i}.sql`,
     path: `${10_000 - i}.sql`,
   }));
   const isFirst = (path: string) => path === "0.sql";
-  const { elsewhere } = currentNames([], chain.slice(-500), isFirst);
-  expect(new Set(elsewhere.flat())).toEqual(new Set(["0.sql"]));
+  const never = () => false;
+  const files = currentNames(chain.slice(-500), never, isFirst);
+  expect(new Set(files.flat())).toEqual(new Set(["0.sql"]));
   const start = performance.now();
-  const late = currentNames([], chain, isFirst, start + 200);
+  const late = currentNames(chain, never, isFirst, start + 200);
   expect(performance.now() - start).toBeLessThan(2000);
-  expect(late.elsewhere.length).toBeLessThan(chain.length);
+  expect(late.length).toBeLessThan(chain.length);
 });
 
 test("follows a file on a branch that still has its old name", () => {
-  const time = 1;
   const blob = "b".repeat(40);
-  const here = [
-    { time, blob, from: "old.sql", path: "new.sql" },
-    { time, blob, path: "old.sql" },
-  ];
-  const branch = [{ time, blob, path: "old.sql" }];
-  expect(currentNames(here, branch, (path) => path === "new.sql")).toEqual({
-    here: [["new.sql"], ["new.sql"]],
-    elsewhere: [["new.sql"]],
-  });
+  const names = (paths: string[], changes: [string, string, string?][]) =>
+    currentNames(
+      changes.map(([commit, path, from]) => ({
+        commit,
+        blob,
+        path,
+        ...(from ? { from } : {}),
+      })),
+      (commit) => commit === "main",
+      (path) => paths.includes(path),
+    );
+  expect(
+    names(
+      ["new.sql"],
+      [
+        ["branch", "old.sql"],
+        ["main", "new.sql", "old.sql"],
+        ["main", "old.sql"],
+      ],
+    ),
+  ).toEqual([["new.sql"], ["new.sql"], ["new.sql"]]);
   // With another file under the old name, it can be either.
   expect(
-    currentNames(
-      [{ time, blob, path: "old.sql" }, ...here],
-      branch,
-      () => true,
+    names(
+      ["new.sql", "old.sql"],
+      [
+        ["main", "old.sql"],
+        ["branch", "old.sql"],
+        ["main", "new.sql", "old.sql"],
+        ["main", "old.sql"],
+      ],
     ),
-  ).toEqual({
-    here: [["old.sql"], ["new.sql"], ["new.sql"]],
-    elsewhere: [["old.sql", "new.sql"]],
-  });
+  ).toEqual([["old.sql"], ["old.sql", "new.sql"], ["new.sql"], ["new.sql"]]);
+});
+
+test("does not give a merged branch to a file that took the old name", () => {
+  const { dir, git, write, commit } = repository();
+  write("queries/a.sql", sql("one"));
+  commit();
+  git("checkout", "-q", "-b", "feature");
+  write("queries/a.sql", sql("two"));
+  commit();
+  write("queries/a.sql", sql("three"));
+  commit();
+  git("checkout", "-q", "main");
+  git("mv", "queries/a.sql", "queries/b.sql");
+  commit();
+  write("queries/a.sql", "SELECT 'something else entirely'\n");
+  commit();
+  git("merge", "-q", "--no-commit", "-s", "ours", "feature");
+  write("queries/b.sql", sql("three"));
+  commit();
+  const { versions } = read(dir);
+  const files = (text: string) => versions.get(sourceHash(text))?.files;
+  expect(files(sql("one"))).toEqual(["queries/b.sql"]);
+  expect(files(sql("three"))).toEqual(["queries/b.sql"]);
+  // Only the branch had this one.
+  expect(files(sql("two"))).toEqual(["queries/a.sql", "queries/b.sql"]);
+  expect(files("SELECT 'something else entirely'\n")).toEqual([
+    "queries/a.sql",
+  ]);
+});
+
+test("orders versions by when the main line got them", () => {
+  const { dir, git, write, commit } = repository();
+  write("queries/a.sql", sql("one"));
+  commit();
+  git("checkout", "-q", "-b", "feature");
+  write("queries/a.sql", sql("three"));
+  commit();
+  git("checkout", "-q", "main");
+  write("queries/a.sql", sql("two"));
+  commit();
+  git("merge", "-q", "--no-commit", "-s", "ours", "feature");
+  write("queries/a.sql", sql("three"));
+  commit();
+  const { versions } = read(dir);
+  const order = (name: string) =>
+    versions.get(sourceHash(sql(name)))!.introduced.get("queries/a.sql")!;
+  expect(order("one")).toBeLessThan(order("two"));
+  expect(order("two")).toBeLessThan(order("three"));
 });
 
 test("stops after ten seconds in total and keeps what it found", () => {

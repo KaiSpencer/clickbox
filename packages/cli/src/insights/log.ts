@@ -172,7 +172,8 @@ export function explainFailure(cause: unknown, limited: boolean) {
 
 const isCurrent = (period: number) =>
   `event_time >= now() - INTERVAL ${period} SECOND`;
-// The values of each Usage, in the order that parseUsage reads them.
+// The values of each Usage, in the order that parseUsage reads them. A setting
+// can make them null instead of 0, and joining them would leave those out.
 const measures = (period: number) => {
   const now = isCurrent(period);
   const both = (value: string, combine: string) =>
@@ -261,7 +262,7 @@ const statement = (period: number, compare: boolean) => {
   (SELECT arrayStringConcat(groupArray(line), '\\n') FROM (
   SELECT concat(${tag} AS hash, ' ', arrayStringConcat([
     ${measures(period)
-      .map((value) => `toString(${value})`)
+      .map((value) => `toString(ifNull(${value}, 0))`)
       .join(",\n    ")}
   ], ' ')) AS line
   FROM system.query_log

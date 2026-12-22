@@ -26,6 +26,7 @@ const maxVersions = 50_000;
 const maxSize = 1024 * 1024;
 // Counts a text once for each file that had it.
 const maxFiles = 500_000;
+const tooLong = "reading all of the Git history takes too long";
 
 // The repository's own configuration can make Git run programs or download
 // objects. Transports are blocked too, because Git before 2.45 does not know
@@ -62,16 +63,16 @@ const git = (root: string, deadline: number, args: string[], input?: string) =>
     },
   );
 
-type Change = { time: number; blob: string; from?: string; path: string };
+type Change = { commit: string; blob: string; from?: string; path: string };
 /** Reads `git log --raw -z`, which can end in the middle of a record. */
 export function parseLog(output: string): Change[] {
   const tokens = output.split("\0").slice(0, -1);
   const changes: Change[] = [];
-  let time = 0;
+  let commit = "";
   for (let i = 0; i < tokens.length; i++) {
     const token = tokens[i]!.trimStart();
     if (!token.startsWith(":")) {
-      if (/^\d+$/.test(token)) time = Number(token);
+      if (/^[0-9a-f]{40,}$/.test(token)) commit = token;
       continue;
     }
     const [, , , blob, status] = token.split(" ");
@@ -80,8 +81,8 @@ export function parseLog(output: string): Change[] {
     if (first === undefined || second === undefined) break;
     changes.push(
       first === second
-        ? { time, blob: blob!, path: first }
-        : { time, blob: blob!, from: first, path: second },
+        ? { commit, blob: blob!, path: first }
+        : { commit, blob: blob!, from: first, path: second },
     );
   }
   return changes;
@@ -117,16 +118,20 @@ function follow(changes: Change[]) {
 }
 
 /**
- * Names the files of each change, on this branch and on others. Stops at the
- * deadline, and then names only the newest changes.
+ * Names the files that each change can belong to. Renames are certain on the
+ * main line, which is what `git log --first-parent` shows. Other branches,
+ * merged or not, can use a name for something else at the same time. Stops at
+ * the deadline, and then names only the newest changes.
  */
 export function currentNames(
-  here: Change[],
-  elsewhere: Change[],
+  changes: Change[],
+  isMain: (commit: string) => boolean,
   exists: (path: string) => boolean,
   deadline = Infinity,
 ) {
-  const { names, moved } = follow(here);
+  const main = changes.filter(({ commit }) => isMain(commit));
+  const branches = changes.filter(({ commit }) => !isMain(commit));
+  const { names, moved } = follow(main);
   // A branch can still use the old name after another branch moved the file.
   const latest = new Map<string, string>();
   const last = (path: string) => {
@@ -147,7 +152,7 @@ export function currentNames(
   };
   // Several branches can give the same name to different files.
   const origins = new Map<string, Set<string>>();
-  for (const { from, path } of elsewhere)
+  for (const { from, path } of branches)
     if (from !== undefined)
       origins.set(path, (origins.get(path) ?? new Set()).add(from));
   // A move that was never merged is still the file that this branch has. When
@@ -162,34 +167,23 @@ export function currentNames(
     return known.size ? [...known] : [last(name)];
   };
   const resolved = new Map<string, string[]>();
-  const others: string[][] = [];
-  for (const [i, { name }] of follow(elsewhere).names.entries()) {
+  const onBranches = follow(branches).names;
+  const all: string[][] = [];
+  let nextMain = 0;
+  let nextBranch = 0;
+  for (const { commit, path } of changes) {
     if (performance.now() > deadline) break;
-    const { path } = elsewhere[i]!;
+    if (isMain(commit)) {
+      const { name, ended } = names[nextMain++]!;
+      all.push([ended || exists(name) ? name : last(name)]);
+      continue;
+    }
+    const { name } = onBranches[nextBranch++]!;
     const key = path + "\0" + name;
     const files = resolved.get(key) ?? candidates(path, name);
     resolved.set(key, files);
-    others.push(files);
+    all.push(files);
   }
-  return {
-    here: names.map(({ name, ended }) => [
-      ended || exists(name) ? name : last(name),
-    ]),
-    elsewhere: others,
-  };
-}
-
-/** Merges two lists that are both newest first, and keeps the order of each. */
-function merge<T extends { time: number }>(here: T[], elsewhere: T[]) {
-  const all: T[] = [];
-  let i = 0;
-  for (const change of here) {
-    // A branch is newer than the commit it started from, also in one second.
-    while (i < elsewhere.length && elsewhere[i]!.time >= change.time)
-      all.push(elsewhere[i++]!);
-    all.push(change);
-  }
-  for (; i < elsewhere.length; i++) all.push(elsewhere[i]!);
   return all;
 }
 
@@ -201,11 +195,13 @@ const partial = (cause: unknown) => {
     : undefined;
 };
 
-function readLog(root: string, deadline: number, commits: string[]) {
+function readLog(root: string, deadline: number) {
   const read = (renames: string) =>
     git(root, deadline, [
       "log",
-      ...commits,
+      "--all",
+      // It can be on no branch.
+      "HEAD",
       // Sorting by topology would print nothing until all commits are read.
       "--full-history",
       "--diff-merges=first-parent",
@@ -217,7 +213,7 @@ function readLog(root: string, deadline: number, commits: string[]) {
       "--relative",
       "--raw",
       "-z",
-      "--format=%ct",
+      "--format=%H",
       renames,
       "--",
       ":(glob)**/*.sql",
@@ -292,7 +288,8 @@ export function history(
   /** Whether a name is one of the project's queries, now or in the past. */
   selects: (path: string) => boolean,
 ): History {
-  const found = new Map<string, Map<string, number>>();
+  type Orders = Map<string, number>;
+  const found = new Map<string, { main: Orders; branches: Orders }>();
   const names = new Map<string, Set<string>>();
   const missing: string[] = [];
   const deadline = performance.now() + limit;
@@ -304,13 +301,26 @@ export function history(
     )
       missing.push("this is a shallow clone");
     const logs = deadline - forVersions;
-    const here = readLog(root, logs, ["HEAD"]);
-    const elsewhere = here.late
-      ? { changes: [], late: true }
-      : readLog(root, logs, ["--all", "--not", "HEAD"]);
+    // The main line, where every commit follows from the one before.
+    const line = new Map(
+      git(root, logs, ["rev-list", "--first-parent", "HEAD"])
+        .toString("utf8")
+        .split("\n")
+        .map((commit, i) => [commit, i]),
+    );
+    const isMain = (commit: string) => line.has(commit);
+    const log = readLog(root, logs);
+    // `git log` can show commits from one second in the wrong order.
+    const main = log.changes
+      .filter(({ commit }) => isMain(commit))
+      .sort((a, b) => line.get(a.commit)! - line.get(b.commit)!)
+      .values();
+    log.changes = log.changes.map((change) =>
+      isMain(change.commit) ? main.next().value! : change,
+    );
     const current = currentNames(
-      here.changes,
-      elsewhere.changes,
+      log.changes,
+      isMain,
       exists,
       deadline - forVersions / 2,
     );
@@ -322,30 +332,33 @@ export function history(
     };
     // Many changes share one list of names.
     const queries = new Map<string[], string[]>();
-    let unnamed = current.elsewhere.length < elsewhere.changes.length;
-    const named = (list: Change[], names: string[][]) => {
-      const changes: (Change & { files: string[] })[] = [];
-      for (const [i, all] of names.entries()) {
-        if (performance.now() > deadline) {
-          unnamed = true;
-          break;
-        }
-        const change = list[i]!;
-        const files = queries.get(all) ?? all.filter(isQuery);
-        queries.set(all, files);
-        // Also a text from a directory that is not included now. Only imports
-        // send tags, so if the log has it, the application used it.
-        if (files.length) changes.push({ ...change, files });
-        // It was a query until it moved out of the project.
-        else if (isQuery(change.path))
-          changes.push({ ...change, files: [change.path] });
+    const changes: (Change & { files: string[] })[] = [];
+    // The files that had a text on the main line.
+    const onMain = new Map<string, Set<string>>();
+    let unnamed = current.length < log.changes.length;
+    for (const [i, all] of current.entries()) {
+      if (performance.now() > deadline) {
+        unnamed = true;
+        break;
       }
-      return changes;
-    };
-    const changes = merge(
-      named(here.changes, current.here),
-      named(elsewhere.changes, current.elsewhere),
-    );
+      const change = log.changes[i]!;
+      // Also a text from a directory that is not included now. Only imports
+      // send tags, so if the log has it, the application used it.
+      let files = queries.get(all) ?? all.filter(isQuery);
+      queries.set(all, files);
+      // It was a query until it moved out of the project.
+      if (!files.length && isQuery(change.path)) files = [change.path];
+      if (!files.length) continue;
+      changes.push({ ...change, files });
+      if (isMain(change.commit))
+        onMain.set(
+          change.blob,
+          files.reduce(
+            (known, name) => known.add(name),
+            onMain.get(change.blob) ?? new Set<string>(),
+          ),
+        );
+    }
     // A deletion has no new blob.
     const blobs = [
       ...new Set(
@@ -362,7 +375,7 @@ export function history(
       : { hashes: new Map<string, string>(), late: false };
     let unread = false;
     let total = 0;
-    for (const [i, { blob, from, path, files }] of changes.entries()) {
+    for (const [i, { commit, blob, from, path, files }] of changes.entries()) {
       total += files.length;
       if (performance.now() > deadline || total > maxFiles) {
         unread = true;
@@ -371,26 +384,38 @@ export function history(
       const order = changes.length - i;
       const hash = hashes.get(blob);
       const version =
-        hash === undefined ? undefined : (found.get(hash) ?? new Map());
+        hash === undefined
+          ? undefined
+          : (found.get(hash) ?? { main: new Map(), branches: new Map() });
       if (hash !== undefined && version) found.set(hash, version);
-      for (const name of files) {
+      // The main line can show which of several files a branch changed.
+      const certain = onMain.get(blob);
+      const known =
+        files.length > 1 && certain
+          ? files.filter((name) => certain.has(name))
+          : [];
+      for (const name of known.length ? known : files) {
         for (const old of [from, path])
           if (old !== undefined)
             names.set(old, (names.get(old) ?? new Set()).add(name));
         // The oldest change comes last.
-        version?.set(name, order);
+        version?.[isMain(commit) ? "main" : "branches"].set(name, order);
       }
     }
-    if (elsewhere.late || unnamed || late || unread)
-      missing.push("reading all of the Git history takes too long");
+    if (log.late || unnamed || late || unread) missing.push(tooLong);
     else if (hashes.size < wanted.length)
       missing.push("this clone does not have the text of every version");
-  } catch {
-    missing.push("the Git history could not be read");
+  } catch (cause) {
+    missing.push(
+      partial(cause) ? tooLong : "the Git history could not be read",
+    );
   }
   const versions = new Map<string, Version>();
-  for (const [hash, introduced] of found)
+  for (const [hash, { main, branches }] of found) {
+    // A branch can be merged long after its commits were made.
+    const introduced = new Map([...branches, ...main]);
     versions.set(hash, { files: [...introduced.keys()].sort(), introduced });
+  }
   return {
     versions,
     names,

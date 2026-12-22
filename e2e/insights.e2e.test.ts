@@ -425,6 +425,16 @@ serverTests("clickbox insights", (it) => {
         ]);
         expect(both.unused).toEqual([]);
 
+        // This setting makes empty aggregates null instead of 0.
+        const nulls = yield* p.account;
+        yield* Effect.promise(() =>
+          p.admin.command({
+            query: `ALTER USER ${nulls.name} SETTINGS aggregate_functions_null_for_empty=1`,
+          }),
+        );
+        const { stdout: asNull } = p.start(["--json"], nulls.url);
+        expect(JSON.parse(asNull).queries).toEqual(both.queries);
+
         // Both periods are too much for this account, but one is not.
         const other = yield* p.account;
         yield* log("", 94, 300_000, 1, false);

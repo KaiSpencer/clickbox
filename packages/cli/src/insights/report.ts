@@ -104,6 +104,24 @@ function change(by: Order, now: Previous, before: Previous) {
   return Number((each(now) / each(before) - 1).toFixed(6));
 }
 
+/** The versions of a file that are newer in Git than all that ran before. */
+function newer(file: string, versions: Iterable<Usage>, past?: History) {
+  const introduced = (u: Usage) =>
+    past?.versions.get(u.hash)?.introduced.get(file) ?? Infinity;
+  const sorted = [...versions].sort((a, b) => a.first - b.first);
+  const found = new Set<Usage>();
+  let newest = -Infinity;
+  for (let i = 0; i < sorted.length;) {
+    // The log has whole seconds, so one from the same second can be earlier.
+    const from = i;
+    for (; sorted[i]?.first === sorted[from]!.first; i++)
+      newest = Math.max(newest, introduced(sorted[i]!));
+    for (const u of sorted.slice(from, i))
+      if (newest < Infinity && introduced(u) === newest) found.add(u);
+  }
+  return found;
+}
+
 /**
  * When a version of a file first ran in production. Undefined unless the log
  * shows that it did not run before, and Git that it is not an earlier version
@@ -111,9 +129,7 @@ function change(by: Order, now: Previous, before: Previous) {
  */
 function newVersion(
   { files, versions }: { files: string[]; versions: Usage[] },
-  /** All versions that can belong to one of the same files. */
-  related: Usage[],
-  mayBe: (version: Usage, file: string) => boolean,
+  newerIn: (file: string) => ReadonlySet<Usage>,
   { server, compared }: Log,
   seconds: number,
   past: History | undefined,
@@ -133,7 +149,6 @@ function newVersion(
     server.logStart,
     compared ? start - seconds : start,
   );
-  const introduced = (u: Usage) => past?.versions.get(u.hash)?.introduced;
   const oldest = versions.reduce(
     (least, u) => Math.min(least, u.first),
     Infinity,
@@ -143,22 +158,7 @@ function newVersion(
     .find((u) => {
       // A version that ran all along shows up soon after the log starts.
       if (u.first < start || u.first - readFrom < seconds / 10) return false;
-      const own = introduced(u);
-      return (
-        oldest < u.first &&
-        related.every((other) => {
-          // The log has whole seconds, so the same one can be earlier too.
-          if (other === u || other.first > u.first) return true;
-          const before = introduced(other);
-          // Each file can have had its versions in another order.
-          return files.every(
-            (file) =>
-              own?.has(file) &&
-              (!mayBe(other, file) ||
-                (before?.get(file) ?? Infinity) < own.get(file)!),
-          );
-        })
-      );
+      return oldest < u.first && files.every((file) => newerIn(file).has(u));
     });
   return newest?.first;
 }
@@ -207,6 +207,13 @@ export function summarize(
       for (const u of group.versions) versions.add(u);
       byFile.set(name, versions);
     }
+  const newerVersions = new Map<string, Set<Usage>>();
+  const newerIn = (file: string) => {
+    const known =
+      newerVersions.get(file) ?? newer(file, byFile.get(file) ?? [], past);
+    newerVersions.set(file, known);
+    return known;
+  };
   const existing = new Set([...files.values()].flat());
   const all = [...groups.values()]
     .map(({ files: names, versions }): Query => {
@@ -214,8 +221,7 @@ export function summarize(
       const previous = addPrevious(versions.map((u) => u.previous));
       const since = newVersion(
         { files: names, versions },
-        [...new Set(names.flatMap((name) => [...byFile.get(name)!]))],
-        (version, name) => byFile.get(name)!.has(version),
+        newerIn,
         log,
         seconds,
         past,
