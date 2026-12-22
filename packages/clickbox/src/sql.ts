@@ -140,12 +140,51 @@ const jsonPath = /(?:`(?:[^`\\]|\\.|``)+`|[a-zA-Z_]\w*)/.source;
 const jsonArgument = `(?:max_dynamic_(?:paths|types)\\s*=\\s*\\d+|SKIP\\s+REGEXP\\s+'(?:[^'\\\\]|\\\\.)*'|SKIP\\s+${jsonPath}(?:\\.${jsonPath})*)`;
 const plainJson = `JSON\\(\\s*${jsonArgument}(?:\\s*,\\s*${jsonArgument})*\\s*\\)`;
 const typeTokens = new RegExp(
-  /Enum(?:8|16)\((?:'(?:[^'\\]|\\.)*'|[^')])*\)/.source +
+  /Enum(?:8|16)?\((?:'(?:[^'\\]|\\.)*'|[^')])*\)/.source +
     "|" +
     plainJson +
     /|'[A-Za-z0-9_+./-]+'|`[a-zA-Z_]\w*`|[a-zA-Z_]\w*|\d+|\S/.source,
   "g",
 );
+
+// The names of an Enum parameter, and the declaration with even spacing. Names
+// with escapes other than these are refused rather than guessed.
+// Every text that ClickHouse reads as a number. Decimals allow '-' and '1.0.0'.
+const numeric =
+  /^[+-]?(?:[\d.]*(?:e[+-]?\d+)?|inf(?:inity)?|nan(?:\(.*\))?)$/is;
+const enumEntry =
+  /\s*('(?:[^'\\]|\\['\\nrt]|'')*')\s*(?:=\s*(-?\d+)\s*)?(,|$)/y;
+const escapes: Record<string, string> = { n: "\n", r: "\r", t: "\t" };
+function enumeration(source: string) {
+  const open = source.indexOf("(");
+  const body = source.slice(open + 1, -1);
+  const names: string[] = [];
+  const entries: string[] = [];
+  enumEntry.lastIndex = 0;
+  for (;;) {
+    const match = enumEntry.exec(body);
+    if (!match) return;
+    const [, text, number, end] = match;
+    names.push(
+      text!
+        .slice(1, -1)
+        .replace(/\\(.)|''/g, (_, c?: string) => (c ? (escapes[c] ?? c) : "'")),
+    );
+    entries.push(text + (number === undefined ? "" : " = " + number));
+    if (!end) break;
+  }
+  if (new Set(names).size !== names.length) return;
+  // When an Enum column has no such name, ClickHouse reads '1' as the number. It
+  // also reads names as numbers to compare them with a number column.
+  const digits = names.find((name) => name && numeric.test(name));
+  if (digits !== undefined)
+    throw new UnsupportedType(
+      "Enum name '" +
+        digits +
+        "' could match a number instead of a name. Use a String or integer parameter",
+    );
+  return { names, sql: source.slice(0, open + 1) + entries.join(", ") + ")" };
+}
 
 // Parse only the supported grammar. The general ClickHouse datatype parser
 // normalizes away arguments even on invalid scalars such as UInt64(1).
@@ -220,6 +259,18 @@ function parse(source: string, output = false): Definition {
       if (kind.startsWith("JSON(") || kind === "JSON")
         return { ...result, kind: "JSON", sql: "JSON", ts: "unknown" };
       if (kind === "Dynamic") return { ...result, ts: "unknown" };
+    }
+    if (!output && /^Enum(?:8|16)?\(/.test(kind)) {
+      const { names, sql } = enumeration(kind) ?? fail();
+      return {
+        ...base,
+        kind: "Enum",
+        sql,
+        names,
+        ts: names.map((name) => JSON.stringify(name)).join(" | "),
+        sample: names[0]!,
+        accepts: (v) => typeof v === "string" && names.includes(v),
+      };
     }
     if (!output && kind === "Identifier" && depth === 1)
       return {
@@ -376,6 +427,8 @@ function parse(source: string, output = false): Definition {
           children.push(read(depth + 1));
         } while (take(","));
         expect(")");
+        // Its fields could be read or ordered one by one, by number.
+        if (!output && children.some(hasEnum)) fail();
         if (
           names.length &&
           (!validNames(names) || names.length !== children.length)
@@ -431,12 +484,13 @@ function parse(source: string, output = false): Definition {
         const value = read(depth + 1);
         expect(")");
         if (
-          !(
+          (!output && hasEnum(value)) ||
+          (!(
             output &&
             (key.sql === "LowCardinality(String)" ||
               /^(IPv[46]|U?Int(128|256)|FixedString|Enum)$/.test(key.kind))
           ) &&
-          !/^(String|UUID|U?Int(8|16|32|64))$/.test(key.kind)
+            !/^(String|UUID|U?Int(8|16|32|64))$/.test(key.kind))
         )
           fail();
         return {
@@ -504,6 +558,17 @@ export function wireType(type: Definition, container = false): string {
       .join(", ") +
     ")"
   );
+}
+export function hasEnum(type: Definition): boolean {
+  return type.kind === "Enum" || type.children.some(hasEnum);
+}
+// The type of a parameter inside the query. ClickHouse compares two Enums by
+// number, so a parameter that lists its names in another order than the column
+// would match the wrong rows. As text it matches by name.
+export function queryType(type: Definition): string {
+  if (type.kind === "Enum") return "String";
+  if (!hasEnum(type)) return type.sql;
+  return type.kind + "(" + queryType(type.children[0]!) + ")";
 }
 // Output codecs are independent of parameter validation. Never send an
 // unknown wire type through as opaque bytes: the reader must know its width.
@@ -611,7 +676,7 @@ export function insertFields(
         throw new UnsupportedType(
           "Cannot insert into " + field.default_type + " column " + target,
         );
-      if (!supported(field.type))
+      if (!supported(field.type) || hasEnum(definition(field.type)))
         throw new UnsupportedType(
           "Unsupported INSERT type for " + target + ": " + field.type,
         );
