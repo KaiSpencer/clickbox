@@ -606,6 +606,31 @@ it.live.each<
       "MODIFY COLUMN c CODEC(LZ4)",
     ],
   ],
+  // An unchanged TTL does not run again.
+  [
+    [
+      "id UInt32, AND UInt32, CASE UInt32, d Date, n UInt32 DEFAULT id + AND TTL d, m UInt32 DEFAULT CASE TTL d + toIntervalDay(3), e UInt8 EPHEMERAL 1 TTL d",
+      "TTL d + toIntervalDay(id + AND)",
+    ],
+    [
+      "id UInt32, AND UInt32, CASE UInt32, d Date, n UInt32 DEFAULT id + AND CODEC(LZ4) TTL d, m UInt32 DEFAULT CASE COMMENT 'm' CODEC(LZ4) TTL d + toIntervalDay(3), e UInt8 EPHEMERAL 1 COMMENT 'e' TTL d",
+      "TTL d + toIntervalDay(id + AND) COMMENT 't'",
+    ],
+    [
+      "MODIFY COLUMN n CODEC(LZ4)",
+      "MODIFY COLUMN m CODEC(LZ4)",
+      "COMMENT COLUMN m 'm'",
+      "COMMENT COLUMN e 'e'",
+      "MODIFY COMMENT 't'",
+    ],
+  ],
+  [
+    [
+      "id UInt32, AND UInt32, d Date, n UInt32 DEFAULT id + AND CODEC(LZ4) TTL d",
+    ],
+    ["id UInt32, AND UInt32, d Date, n UInt32 DEFAULT id + AND TTL d"],
+    ["MODIFY COLUMN n REMOVE CODEC"],
+  ],
   // ClickHouse writes a negative level as a number that a double rounds.
   [
     ["id UInt32 CODEC(ZSTD(-1)), n UInt32"],

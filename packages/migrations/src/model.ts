@@ -49,6 +49,8 @@ const infix =
   /^(AND|OR|NOT|IN|LIKE|ILIKE|BETWEEN|IS|AS|DIV|MOD|GLOBAL|REGEXP|WHEN|THEN|ELSE)$/i;
 // These can start an operand. They can also be the names of columns.
 const startsOperand = /^(NOT|CASE|INTERVAL)$/i;
+const unit =
+  /^((NANO|MICRO|MILLI)?SECOND|MINUTE|HOUR|DAY|WEEK|MONTH|QUARTER|YEAR)S?$/i;
 function expressionEnd(tokens: readonly EditorToken[], start: number) {
   const symbol = (t: EditorToken | undefined) =>
     !t || (!t.word && !t.number && !/^['"`([{]/.test(t.text));
@@ -59,8 +61,14 @@ function expressionEnd(tokens: readonly EditorToken[], start: number) {
       ? next.startsWith("'")
       : /^PRIMARY$/i.test(tokens[i]?.text ?? "")
         ? /^KEY$/i.test(next)
-        : /^(CODEC|STATISTICS|SETTINGS)$/i.test(tokens[i]?.text ?? "") &&
-          next === "(";
+        : /^TTL$/i.test(tokens[i]?.text ?? "")
+          ? // A column can have this name too, as in CASE ttl WHEN 1 or
+            // INTERVAL ttl DAY.
+            !symbol(tokens[i + 1]) &&
+            !infix.test(next) &&
+            !(/^INTERVAL$/i.test(tokens[i - 1]?.text ?? "") && unit.test(next))
+          : /^(CODEC|STATISTICS|SETTINGS)$/i.test(tokens[i]?.text ?? "") &&
+            next === "(";
   };
   let depth = 0;
   // Whether an operand comes next. A word is then not a clause.
@@ -99,6 +107,17 @@ const expression = (tokens: readonly EditorToken[], start: number) =>
       "",
     );
 
+const defaultKind = /^(DEFAULT|MATERIALIZED|ALIAS|EPHEMERAL)$/i;
+// Where the expression after one of these words ends.
+function defaultEnd(tokens: readonly EditorToken[], i: number) {
+  // EPHEMERAL may stand alone.
+  const next = tokens[i + 1];
+  const alone =
+    tokens[i]!.text.toUpperCase() === "EPHEMERAL" &&
+    next?.word &&
+    afterDefault.has(next.text.toUpperCase());
+  return alone ? i + 1 : expressionEnd(tokens, i + 1);
+}
 // The expression after each DEFAULT, MATERIALIZED, ALIAS and EPHEMERAL in the
 // column list, in the order they are written.
 export function defaultExpressions(tokens: readonly EditorToken[]) {
@@ -111,16 +130,10 @@ export function defaultExpressions(tokens: readonly EditorToken[]) {
     if (
       depth === 1 &&
       t.word &&
-      /^(DEFAULT|MATERIALIZED|ALIAS|EPHEMERAL)$/i.test(t.text) &&
+      defaultKind.test(t.text) &&
       !["(", ","].includes(tokens[i - 1]?.text ?? "")
     ) {
-      // EPHEMERAL may stand alone.
-      const next = tokens[i + 1];
-      const alone =
-        t.text.toUpperCase() === "EPHEMERAL" &&
-        next?.word &&
-        afterDefault.has(next.text.toUpperCase());
-      const end = alone ? i + 1 : expressionEnd(tokens, i + 1);
+      const end = defaultEnd(tokens, i);
       found.push(tokens.slice(i + 1, end));
       i = end - 1;
     }
@@ -166,6 +179,14 @@ function startsClause(tokens: readonly EditorToken[], i: number): boolean {
   if (!beforeName.test(previous.text)) return true;
   if (prefix.test(previous.text)) return false;
   const before = tokens[i - 2];
+  // In ORDER BY id + AND TTL d, AND is a column.
+  if (
+    before &&
+    !before.word &&
+    !before.number &&
+    !/^['"`)\]}]/.test(before.text)
+  )
+    return true;
   if (before?.text === "NOT" && negated.test(previous.text)) return false;
   // In ORDER BY KEY TTL d, KEY is a column.
   return (
@@ -174,8 +195,21 @@ function startsClause(tokens: readonly EditorToken[], i: number): boolean {
     !startsClause(tokens, i - 1)
   );
 }
-// Where the TTL of a rendered table or column starts and ends. ClickHouse
-// writes its clauses in capitals.
+// Where the TTL of a rendered column starts and ends, after its name.
+function columnTTL(tokens: readonly EditorToken[]) {
+  let depth = 0;
+  for (let i = 0; i < tokens.length; i++) {
+    const { text, word } = tokens[i]!;
+    if ("([{".includes(text)) depth++;
+    if (")]}".includes(text)) depth--;
+    if (depth || !word) continue;
+    if (defaultKind.test(text)) i = defaultEnd(tokens, i) - 1;
+    else if (text === "TTL")
+      return [i + 1, expressionEnd(tokens, i + 1)] as const;
+  }
+  return undefined;
+}
+// The same for a rendered table. ClickHouse writes its clauses in capitals.
 function ttlRange(tokens: readonly EditorToken[], after = 0) {
   let depth = 0;
   let start = -1;
@@ -241,7 +275,7 @@ export function clausesOf(sql: string, all: readonly EditorToken[]) {
     if (name && (index || name.text.startsWith("`")) && rest.length) {
       const key = name.text.replace(/^`([^]*)`$/, "$1");
       (index ? indexes : columns).set(key, clause(rest));
-      const ttl = !index && ttlRange(rest);
+      const ttl = index ? undefined : columnTTL(rest);
       if (ttl) ttls.set(key, clause(rest.slice(...ttl)));
       const codec = index ? undefined : codecIn(rest);
       if (codec) codecs.set(key, clause(codec).sql);

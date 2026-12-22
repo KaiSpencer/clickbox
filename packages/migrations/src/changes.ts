@@ -512,7 +512,10 @@ export const changes = Effect.fn("Schema.changes")(function* (
     ) => {
       if (
         comparable(had.ast, renamed) !== comparable(ast) ||
-        had.clause?.numbers !== change.wants?.numbers
+        // An unchanged TTL must never run again, because it deletes data.
+        (had.clause &&
+          change.wants &&
+          had.clause.numbers !== change.wants.numbers)
       )
         ttls.push({
           ...change,
