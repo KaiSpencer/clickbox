@@ -854,8 +854,9 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
       steps.some((s) => s.kind === "view")
     )
       yield* (yield* openReplay(root)).checked(steps, pending);
+    // Pending statements can use a table that no migration created.
     const names = new Set(
-      applied.flatMap((s) =>
+      steps.flatMap((s) =>
         s.kind === "renameTable" ? [s.target, s.to] : [s.target],
       ),
     );

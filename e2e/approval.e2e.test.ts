@@ -634,6 +634,24 @@ serverTests("Tokens for plans that need no approval", (it) => {
       expect(
         (yield* legacy(["migrate", "apply", "--confirm", token])).applied,
       ).toHaveLength(1);
+      // A legacy project can insert into a table that no migration created.
+      yield* command(
+        "CREATE TABLE outside (id UInt32) ENGINE = MergeTree ORDER BY id",
+      );
+      const insert = join(migrations, "20261201000200_seed");
+      yield* fs.makeDirectory(insert);
+      yield* fs.writeFileString(
+        join(insert, "001_step.sql"),
+        "INSERT INTO outside VALUES (1);\n",
+      );
+      const seed = yield* legacy(["migrate", "plan"]);
+      expect(seed).not.toHaveProperty("confirmation");
+      yield* replaceWithCopy(command, rows, "outside");
+      yield* legacy(["migrate", "apply", "--confirm", seed.token], notCurrent);
+      expect(yield* rows("SELECT id FROM outside")).toEqual([]);
+      const again = yield* legacy(["migrate", "plan"]);
+      yield* legacy(["migrate", "apply", "--confirm", again.token]);
+      expect(yield* rows("SELECT id FROM outside")).toEqual([{ id: 1 }]);
     }),
   );
 });
