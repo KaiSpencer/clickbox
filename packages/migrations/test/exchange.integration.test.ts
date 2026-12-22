@@ -6,6 +6,8 @@ import { classify } from "../src/model.ts";
 import { generate, parseChanges as parse } from "../src/generate.ts";
 import { openReplay, reconstruct } from "../src/schema.ts";
 import { validateReplay } from "../src/validate.ts";
+import { AnalysisEngine } from "@clickbox/core";
+import { localAnalysis } from "../src/local.ts";
 
 const parseChanges = (sql: readonly string[]) =>
   parse(sql.map((statement) => statement + ";"));
@@ -163,6 +165,27 @@ it.live("names the swap even if a later statement drops the view", () =>
       swap,
     ]);
   }).pipe(Effect.provide(platform)),
+);
+
+// A project without schema/ replays its history this way in migrate check.
+it.live.each([false, true])(
+  "migrate check refuses a swap whose view is dropped later, external %s",
+  (external) =>
+    Effect.gen(function* () {
+      const check = (statements: readonly string[]) =>
+        Effect.flatMap(parseChanges(statements), (steps) =>
+          Effect.void.pipe(
+            Effect.andThen(AnalysisEngine),
+            Effect.provide(localAnalysis(steps, undefined, true, external)),
+          ),
+        );
+      const narrow = table("events_new", "id UInt32");
+      const error = yield* Effect.flip(
+        check([old, totals, view, narrow, swap, "DROP VIEW mv"]),
+      );
+      expect(String(error)).toContain("Drop the view first");
+      yield* check([old, totals, view, narrow, "DROP VIEW mv", swap]);
+    }).pipe(Effect.provide(platform)),
 );
 
 it.effect.each([

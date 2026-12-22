@@ -13,6 +13,7 @@ import { MigrationJournal } from "./journal.ts";
 import { validateReplay } from "./validate.ts";
 import { definedViews } from "./definition.ts";
 import {
+  checkExchange,
   checkNewQuery,
   checkViewWrites,
   uncertainQueries,
@@ -73,6 +74,19 @@ export const localAnalysis = (
               // existing ones.
               yield* applyUntil(i + 1);
               yield* db.command("SYSTEM STOP VIEWS");
+            }
+            if (kind === "exchangeTables" && checked.has(path)) {
+              yield* applyUntil(i);
+              yield* checkExchange(
+                step,
+                defined.slice(
+                  0,
+                  defined.findIndex((s) => s.path === path),
+                ),
+                edges,
+                applyUntil(i + 1),
+                !external,
+              );
             }
             if (kind === "modifyQuery" && checked.has(path)) {
               yield* applyUntil(i);

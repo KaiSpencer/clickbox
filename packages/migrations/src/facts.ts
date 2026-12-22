@@ -187,9 +187,10 @@ export function alteredSettings(ast: unknown) {
 }
 
 // What a query can depend on in a CREATE TABLE, apart from the names and types
-// of its columns: which columns are computed, the engine and the sampling key.
+// of its columns: which columns are computed, the engine, and the
+// sampling and partition keys. A query can read _partition_value.
 export function readerShape(value: unknown) {
-  const { engine, sample_by } = node(node(value).storage);
+  const { engine, sample_by, partition_by } = node(node(value).storage);
   return JSON.stringify([
     declarations(value).map(({ default_specifier, default_expression }) => [
       default_specifier === "DEFAULT" ? undefined : default_specifier,
@@ -197,6 +198,7 @@ export function readerShape(value: unknown) {
     ]),
     engine,
     sample_by,
+    partition_by,
   ]);
 }
 

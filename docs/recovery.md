@@ -26,11 +26,13 @@ Proving that a rejected `CREATE` left nothing behind needs `SHOW TABLES` on the 
 
 ## Recover from a lost table swap
 
-`EXCHANGE TABLES` that runs twice puts the original tables back, so Clickbox never sends it again after an unknown outcome. Each attempt records the UUIDs of both tables. Keep writes paused and run `npx clickbox migrate resolve <attempt-id>`:
+`EXCHANGE TABLES` that runs twice puts the original tables back, so Clickbox never sends it again after an unknown outcome. Each attempt records the UUIDs of both tables. Keep writes paused and run `npx clickbox migrate resolve <attempt-id>`. This needs `SELECT` on `system.processes`.
+
+- **The statement is still running.** Clickbox records nothing. Try again later, and do not run the statement yourself.
 
 - **The tables are swapped.** Clickbox records the statement. Run `migrate plan` and `migrate apply` for the rest of the migration.
 - **The tables are not swapped, and `system.query_log` shows that ClickHouse refused the statement.** Clickbox records the rejection. Correct the cause and apply again.
-- **The tables are not swapped, and there is no such record.** The attempt stays blocked, because the request could still arrive. Check that the attempt ID is not a query ID in `system.processes`, and that no proxy still holds the request. Then run the `EXCHANGE TABLES` statement yourself, once, and resolve the attempt again.
+- **The tables are not swapped, and there is no such record.** The attempt stays blocked, because the request could still arrive and would then undo a swap that you made. Make sure that the CLI has stopped and that no proxy still holds the request, then resolve again. If you get the same answer, compare the UUID of the first table in `system.tables` with the one in the message. If they match, run the `EXCHANGE TABLES` statement yourself, once, and resolve the attempt again. If the original request still arrives later, `schema diff` reports both tables as replaced.
 - **One of the names now has a third table.** The attempt stays blocked. Find out who replaced it before you continue.
 
 If the migration stops between `EXCHANGE TABLES events AND events_new` and `RENAME TABLE events_new TO events_old`, then `events` is already the rebuilt table and `events_new` holds the original rows. Do not drop `events_new`. Run `migrate plan` and `migrate apply` again, which continue with the rename. If the rename itself has an unknown outcome, resolve it first. When it never ran, run it yourself and then resolve it.

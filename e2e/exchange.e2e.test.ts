@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { join } from "node:path";
-import { Effect, Fiber } from "effect";
+import { Effect, Fiber, Schedule } from "effect";
 import { expect } from "@effect/vitest";
 import { cli, clickboxJson } from "./fixtures.ts";
 import { proxy } from "./proxy.ts";
@@ -186,7 +186,7 @@ serverTests("EXCHANGE TABLES", (it) => {
       const attempt = faulty.requests.find((r) => r.fault)!.queryId!;
       yield* p.exec(
         ["migrate", "resolve", attempt],
-        /The tables are not swapped.*yourself, once/s,
+        /The tables are not swapped.*still has UUID [-0-9a-f]{36}.*yourself, once/s,
       );
       expect(yield* p.phases(path)).toEqual(["started", "unknown"]);
       // The way out that the message describes.
@@ -194,6 +194,46 @@ serverTests("EXCHANGE TABLES", (it) => {
       yield* p.exec(["migrate", "resolve", attempt]);
       expect(yield* p.ids("events")).toEqual([2]);
       yield* p.clean;
+    }),
+  );
+
+  it.effect("does not call a swap absent while its query runs", () =>
+    Effect.gen(function* () {
+      const p = yield* project();
+      yield* p.addMigration("swap", swap);
+      const faulty = yield* proxy(p.url, {
+        rules: [{ match: EXCHANGE, fault: "close", once: true }],
+      });
+      yield* p.apply(faulty.url, /Unknown outcome/);
+      const attempt = faulty.requests.find((r) => r.fault)!.queryId!;
+      // Any running query with this ID stands in for a slow swap.
+      const other = yield* connect(p.url);
+      const running = other
+        .command({
+          query:
+            "SELECT sleepEachRow(1) FROM numbers(60) SETTINGS max_block_size = 1, function_sleep_max_microseconds_per_block = 0",
+          query_id: attempt,
+        })
+        .catch(() => {});
+      yield* p
+        .rows(`SELECT 1 FROM system.processes WHERE query_id = '${attempt}'`)
+        .pipe(
+          Effect.repeat({
+            until: (rows) => rows.length > 0,
+            schedule: Schedule.spaced("50 millis"),
+          }),
+          Effect.timeout("10 seconds"),
+        );
+      yield* p.exec(
+        ["migrate", "resolve", attempt],
+        /EXCHANGE TABLES is still running/,
+      );
+      yield* p.command(`KILL QUERY WHERE query_id = '${attempt}' SYNC`);
+      yield* Effect.promise(() => running);
+      yield* p.exec(
+        ["migrate", "resolve", attempt],
+        /The tables are not swapped/,
+      );
     }),
   );
 
@@ -366,6 +406,24 @@ serverTests("EXCHANGE TABLES", (it) => {
       yield* other.command("CREATE VIEW reader AS SELECT id FROM events_new");
       yield* other.addMigration("swap", swap);
       yield* other.exec(["migrate", "plan"], /reader reads events_new/);
+
+      const parts = yield* project(
+        "CREATE TABLE events_new (id UInt32) ENGINE=MergeTree PARTITION BY id ORDER BY id",
+      );
+      yield* parts.command(
+        "CREATE VIEW reader AS SELECT _partition_value FROM events_new",
+      );
+      yield* parts.addMigration("swap", swap);
+      yield* parts.exec(["migrate", "plan"], /reader reads events_new/);
+      yield* parts.command("DROP VIEW reader");
+      yield* parts.exec(["migrate", "plan"]);
+
+      const index = yield* project();
+      yield* index.command(
+        "CREATE VIEW reader AS SELECT id FROM mergeTreeIndex(currentDatabase(), events)",
+      );
+      yield* index.addMigration("swap", swap);
+      yield* index.exec(["migrate", "plan"], /reader reads the index/);
     }),
   );
 

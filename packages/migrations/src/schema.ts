@@ -252,7 +252,10 @@ export const openReplay = Effect.fn("Schema.openReplay")(function* (
     created: MigrationSteps = [],
     // A view must be able to write right after each MODIFY QUERY here.
     unapplied: MigrationSteps = [],
+    // Whether nothing tells which statements are applied.
+    uncertain = false,
   ) {
+    const writes = !uncertain || !external.length;
     const edges = yield* checkReplay(external, steps);
     if (created.length && edges.unmet) return yield* edges.unmet;
     const paths = new Set(created.map((s) => s.path));
@@ -292,7 +295,7 @@ export const openReplay = Effect.fn("Schema.openReplay")(function* (
               [...external, ...ddl].map((s) => s.sql),
               ...(views.length ? [views.map((s) => s.sql)] : []),
               ...(queries.size
-                ? [{ unapplied: ddl.map((s) => queries.has(s.path)) }]
+                ? [{ unapplied: ddl.map((s) => queries.has(s.path)), writes }]
                 : []),
             ]),
           )
@@ -319,6 +322,7 @@ export const openReplay = Effect.fn("Schema.openReplay")(function* (
               : [],
             edges,
             replayStep(step),
+            writes,
           );
           continue;
         }
@@ -365,12 +369,13 @@ export const openReplay = Effect.fn("Schema.openReplay")(function* (
       const seeds = created.some((s) => s.kind === "insert")
         ? steps.filter((s) => s.kind === "insert" && !paths.has(s.path))
         : [];
-      return run(steps, [...seeds, ...created], unapplied).pipe(
+      const uncertain = created === steps;
+      return run(steps, [...seeds, ...created], unapplied, uncertain).pipe(
         Effect.catchIf(
           (error) =>
             error._tag === "InvalidMigration" &&
             seeds.some((s) => s.path === error.path),
-          () => run(steps, created, unapplied),
+          () => run(steps, created, unapplied, uncertain),
         ),
       );
     },

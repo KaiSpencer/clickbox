@@ -113,17 +113,17 @@ export const checkViewWrites = Effect.fn("Schema.checkViewWrites")(function* (
   if (unwritable) return yield* unwritable;
 });
 
-// The MODIFY QUERY statements to check when nothing tells which are applied. An
-// external table can have changed since a query was replaced, so then check only
-// the query that each view has now.
+// The MODIFY QUERY and EXCHANGE TABLES statements to check when nothing tells
+// which are applied. An external table can have changed since a query was
+// replaced, so then check only the query that each view has now.
 export function uncertainQueries(steps: MigrationSteps, external: boolean) {
   const queries = steps.filter(
-    (s) =>
-      s.kind === "modifyQuery" || (!external && s.kind === "exchangeTables"),
+    (s) => s.kind === "modifyQuery" || s.kind === "exchangeTables",
   );
   return external
     ? queries.filter(
         (step) =>
+          step.kind === "exchangeTables" ||
           !steps
             .slice(steps.indexOf(step) + 1)
             .some(
@@ -192,7 +192,8 @@ const shapes = Schema.Array(
 // gets another table. The checks of a view and of later statements go by its
 // column names, so those must stay the same. Types can differ if the view can
 // still write. Give the steps before the swap, as definedViews returns them, or
-// none to skip the checks for an applied statement.
+// none to skip the checks for an applied statement. An external table can have
+// changed since the swap, so do not ask for the writes if that is possible.
 export const checkExchange = Effect.fn("Schema.checkExchange")(function* <
   A,
   E,
@@ -202,6 +203,7 @@ export const checkExchange = Effect.fn("Schema.checkExchange")(function* <
   before: MigrationSteps,
   edges: ReadonlyMap<string, ViewEdges>,
   change: Effect.Effect<A, E, R>,
+  writes: boolean,
 ) {
   const swapped = [step.target, step.to];
   const views = new Map<string, MigrationSteps[number]>();
@@ -245,6 +247,7 @@ export const checkExchange = Effect.fn("Schema.checkExchange")(function* <
       );
   }
   yield* change;
+  if (!writes) return;
   yield* checkViewWrites(using, edges).pipe(
     Effect.mapError((error) =>
       error._tag === "InvalidMigration"

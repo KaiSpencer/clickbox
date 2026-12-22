@@ -527,6 +527,15 @@ export const liveDependencies = Effect.fn("Migration.dependencies")(function* (
       targets.set(step.target, step.path);
     else if (step.kind === "exchangeTables" && unlike?.has(step.path) !== false)
       for (const name of [step.target, step.to]) targets.set(name, step.path);
+  // mergeTreeIndex and similar functions return the columns of the primary key,
+  // which can differ between any two tables.
+  const swapped = new Map(
+    pending.flatMap((s) =>
+      s.kind === "exchangeTables"
+        ? [s.target, s.to].map((name) => [name, s.path] as const)
+        : [],
+    ),
+  );
   // Some queries fail once a table has another column, or read that column
   // where they meant something else with the same name.
   const added: { table: string; path: string; columns: readonly string[] }[] =
@@ -538,7 +547,7 @@ export const liveDependencies = Effect.fn("Migration.dependencies")(function* (
         path: step.path,
         columns: declaredColumns(yield* parseSql(step.sql)),
       });
-  if (!targets.size && !added.length) return;
+  if (!targets.size && !added.length && !swapped.size) return;
   const views = yield* readable(
     Effect.flatMap(
       db.rows(
@@ -554,7 +563,9 @@ export const liveDependencies = Effect.fn("Migration.dependencies")(function* (
     if (
       parsed._tag === "None" &&
       !targets.size &&
-      !added.some(({ table }) => mentions(row.sql, table))
+      ![...swapped.keys(), ...added.map((a) => a.table)].some((table) =>
+        mentions(row.sql, table),
+      )
     )
       continue;
     if (parsed._tag === "None")
@@ -587,7 +598,10 @@ export const liveDependencies = Effect.fn("Migration.dependencies")(function* (
       if (ast._tag === "Some")
         wide.push({ name, home: row.db, ast: ast.value });
       else
-        for (const { table, path } of added)
+        for (const { table, path } of [
+          ...added,
+          ...[...swapped].map(([table, path]) => ({ table, path })),
+        ])
           if (mentions(row.sql, table))
             return yield* fault(
               path,
@@ -614,6 +628,18 @@ export const liveDependencies = Effect.fn("Migration.dependencies")(function* (
   const database = (views[0] ?? readers[0])?.local;
   for (const view of wide) {
     if (!database) break;
+    for (const [table, path] of swapped)
+      if (
+        [...queryReads(view.ast).functions].some(
+          (f) =>
+            /^mergeTree/i.test(f.name) &&
+            functionReads(f, view.home, database, table),
+        )
+      )
+        return yield* fault(
+          path,
+          `Live dependency from ${view.name} reads the index or projections of ${table}. Review and remove dependent objects first.`,
+        );
     for (const { table, path, columns } of added) {
       const reason = additionBreaks(
         view.ast,
@@ -1009,6 +1035,32 @@ const dropEnded = Effect.fn("Migration.dropEnded")(function* (
     );
 });
 
+// The UUIDs prove nothing while the swap can still finish.
+const exchangeEnded = Effect.fn("Migration.exchangeEnded")(function* (
+  attempt: string,
+  path: string,
+) {
+  const db = yield* Database;
+  const rows = yield* db
+    .rows(
+      "SELECT toUInt32(count()) AS n FROM system.processes WHERE query_id={attempt:String}",
+      { attempt },
+    )
+    .pipe(
+      Effect.mapError(() =>
+        fault(
+          path,
+          "Cannot check whether EXCHANGE TABLES is still running. Grant SELECT on system.processes. No history was recorded.",
+        ),
+      ),
+    );
+  if (!Schema.is(Schema.Tuple([Schema.Struct({ n: Schema.Literal(0) })]))(rows))
+    return yield* fault(
+      path,
+      "EXCHANGE TABLES is still running. Try again later, and do not run it yourself. No history was recorded.",
+    );
+});
+
 export const resolveAttempt = Effect.fn("Migration.resolve")(function* (
   root: string,
   attempt: string,
@@ -1047,6 +1099,8 @@ export const resolveAttempt = Effect.fn("Migration.resolve")(function* (
   const resolved = { ...event, phase: "verified" } as const;
   if (step.kind === "exchangeTables") {
     const [a, b] = attempt.split(":").slice(1);
+    // Look for the statement first. If it ends in between, the UUIDs show it.
+    yield* exchangeEnded(attempt, path);
     const now = [
       yield* tableIdentity(step.target),
       yield* tableIdentity(step.to),
@@ -1055,9 +1109,7 @@ export const resolveAttempt = Effect.fn("Migration.resolve")(function* (
       if (!(yield* exchangeRejected(attempt, step, [a, b])))
         return yield* fault(
           path,
-          "The tables are not swapped, and Clickbox cannot prove that the statement will not run later. Pause writes to both tables and check that query " +
-            attempt +
-            " is not in system.processes on the server. Then run the EXCHANGE TABLES statement yourself, once, and resolve this attempt again. No history was recorded.",
+          `The tables are not swapped and the statement is not running, but ClickHouse has no record that it refused it. A client or proxy may still deliver the request, and a second swap undoes the first. Keep writes paused and make sure that nothing still holds the request. Then run migrate resolve again. If it gives this answer again, check that ${step.target} still has UUID ${a}, run the EXCHANGE TABLES statement yourself, once, and resolve this attempt again. No history was recorded.`,
         );
       const rejected = { ...event, phase: "failed" } as const;
       yield* Effect.fromResult(plan(steps, [...events, rejected]));
