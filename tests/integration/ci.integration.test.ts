@@ -788,6 +788,79 @@ it.live("knows that main waited for a job after the branch started", () =>
   }).pipe(Effect.provide(NodeServices.layer)),
 );
 
+it.live("reviews a branch together with rows and jobs that main has now", () =>
+  Effect.gen(function* () {
+    // Main ran the job, and then this branch replaces its table.
+    const gate = '{"backfill":"history"}';
+    const stale = yield* repository({
+      [first]: events + "\n" + totals,
+      ...job("history", "events", "20260101000000_initial"),
+    });
+    yield* stale.commit({
+      "migrations/20260103000000_replace/migration.sql":
+        "DROP TABLE totals;\n" + totals,
+      "migrations/20260104000000_wait/requires.json": gate,
+      "migrations/20260104000000_wait/migration.sql":
+        "ALTER TABLE events ADD COLUMN b String;",
+    });
+    yield* stale.report(0);
+    yield* stale.git("checkout", "-q", "main");
+    yield* stale.commit({
+      "migrations/20260102000000_second/requires.json": gate,
+      [second]: "ALTER TABLE events ADD COLUMN a String;",
+    });
+    yield* stale.git("checkout", "-q", "feature");
+    expect((yield* stale.report(1)).problems).toMatchObject([
+      {
+        subject: "20260104000000_wait",
+        details: [expect.stringContaining("removes or replaces a table")],
+      },
+    ]);
+
+    // Both sides start the project, with different tables.
+    const start = Effect.fn(function* (
+      main: Record<string, string>,
+      branch: Record<string, string>,
+    ) {
+      const repo = yield* repository({ "README.md": "No tables yet" });
+      yield* repo.git("checkout", "-q", "main");
+      yield* repo.git("rm", "-q", "migrations/.clickbox.json");
+      yield* repo.commit({});
+      yield* repo.git("checkout", "-q", "-b", "start");
+      yield* repo.commit(branch);
+      yield* repo.git("checkout", "-q", "main");
+      yield* repo.commit(main);
+      yield* repo.git("checkout", "-q", "start");
+      return repo;
+    });
+    const id = { "migrations/.clickbox.json": projectId };
+    const legacy = yield* start(
+      { "migrations/20260101000000_initial/001_events.sql": events },
+      { ...id, [second]: totals },
+    );
+    expect((yield* legacy.report(1)).problems).toMatchObject([
+      { message: expect.stringContaining("adds a project ID") },
+    ]);
+    const replicated = (sql: string) =>
+      sql.replace("MergeTree", "ReplicatedMergeTree('/tables/t', 'one')");
+    const cluster = yield* start(
+      { ...id, [first]: replicated(events) },
+      { ...id, [second]: replicated(totals) },
+    );
+    expect(yield* cluster.report(0)).toMatchObject({
+      problems: [],
+      unchecked: [{ part: "Deployment", failed: false }],
+    });
+    const clash = yield* start(
+      { ...id, [first]: events },
+      { ...id, [second]: events },
+    );
+    expect((yield* clash.report(0)).unchecked).toMatchObject([
+      { part: "Newer migrations of the base branch" },
+    ]);
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
 it.live("does not reuse a backfill that ran before its source was filled", () =>
   Effect.gen(function* () {
     const view =

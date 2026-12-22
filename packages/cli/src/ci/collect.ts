@@ -291,6 +291,28 @@ function withRows(
   );
 }
 
+// Offline analysis accepts some SQL that Clickbox does not deploy, such as
+// replicated engines. It can still be reviewed. Views keep their own SQL,
+// because replay changes when they refresh.
+const analyse = Effect.fn("CI.analyse")(function* (steps: MigrationSteps) {
+  const deployable = yield* Effect.result(validateDeployment(steps));
+  if (deployable._tag === "Success")
+    return { views: deployable.success, refused: undefined };
+  const reviewed = yield* Effect.result(
+    adaptLocal(steps).pipe(
+      Effect.flatMap(({ local }) =>
+        validateDeployment(
+          steps.map((s, i) => (s.kind === "view" ? s : local[i]!)),
+        ).pipe(Effect.catch(() => validateReplay(local))),
+      ),
+    ),
+  );
+  return {
+    views: reviewed._tag === "Success" ? reviewed.success : undefined,
+    refused: deployable.failure,
+  };
+});
+
 export const collect = Effect.fn("CI.collect")(function* (
   target: Target,
   // Where the branch started, and its base branch now.
@@ -556,6 +578,8 @@ export const collect = Effect.fn("CI.collect")(function* (
   // Migrations that reached the base branch after this one started, such as
   // those of an earlier pull request that this one builds on.
   const landed = new Set<string>();
+  // And those that this branch does not have yet.
+  const newer: MigrationSteps[number][] = [];
   if (before && applied) {
     const own = yield* attempt(
       "Migration history",
@@ -590,6 +614,9 @@ export const collect = Effect.fn("CI.collect")(function* (
         latest?.get(name) === digest
       )
         landed.add(name);
+    for (const [name, found] of now ?? [])
+      if (own && !applied.has(name) && !own.has(name))
+        newer.push(...(found ?? []));
     for (const fault of own
       ? historyFaults(applied, own, latest ?? applied)
       : [])
@@ -602,7 +629,7 @@ export const collect = Effect.fn("CI.collect")(function* (
 
   // Invalid SQL is already a problem of the migration check.
   const invalid = () => {};
-  const steps = managed
+  const mine = managed
     ? yield* attempt("Migration review", load(target.migrations), invalid)
     : undefined;
   if (!managed)
@@ -612,36 +639,35 @@ export const collect = Effect.fn("CI.collect")(function* (
         "There are no migrations, so data loss, rewrites and backfills are unknown.",
       failed: false,
     });
-  if (steps && applied) {
-    const added = steps.filter(
-      (s) => applied.get(s.path.split("/")[0]!) === undefined,
+  if (mine && applied) {
+    const migration = (s: MigrationSteps[number]) => s.path.split("/")[0]!;
+    const alone = yield* analyse(mine);
+    // Those that the branch does not have yet run between its own ones.
+    const merged = [...newer, ...mine].sort((a, b) =>
+      migration(a) < migration(b) ? -1 : migration(a) > migration(b) ? 1 : 0,
     );
-    const pending = added.filter((s) => !landed.has(s.path.split("/")[0]!));
-    const deployable = yield* Effect.result(validateDeployment(steps));
+    const together = newer.length ? yield* analyse(merged) : alone;
+    if (alone.views && !together.views)
+      report.unchecked.push({
+        part: "Newer migrations of the base branch",
+        reason:
+          "They do not fit together with the migrations of this branch. Update the branch. " +
+          (together.refused?.message ?? ""),
+        failed: false,
+      });
+    const steps = together.views ? merged : mine;
+    const { views, refused: invalidStep } = together.views ? together : alone;
+    const deployed = new Set([
+      // No database can have run one that cannot be read.
+      ...[...applied].flatMap(([n, digest]) => (digest ? [n] : [])),
+      ...landed,
+      ...newer.map(migration),
+    ]);
+    const pending = mine.filter((s) => !deployed.has(migration(s)));
     const adoption = yield* Effect.result(adoptionSteps(pending));
     const refused =
-      deployable._tag === "Failure"
-        ? deployable.failure
-        : adoption._tag === "Failure"
-          ? adoption.failure
-          : undefined;
-    // Offline analysis accepts some SQL that Clickbox does not deploy, such as
-    // replicated engines. It can still be reviewed. Views keep their own SQL,
-    // because replay changes when they refresh.
-    const views =
-      deployable._tag === "Success"
-        ? deployable.success
-        : yield* attempt(
-            "Migration review",
-            adaptLocal(steps).pipe(
-              Effect.flatMap(({ local }) =>
-                validateDeployment(
-                  steps.map((s, i) => (s.kind === "view" ? s : local[i]!)),
-                ).pipe(Effect.catch(() => validateReplay(local))),
-              ),
-            ),
-            invalid,
-          );
+      invalidStep ??
+      (adoption._tag === "Failure" ? adoption.failure : undefined);
     const failing = report.problems.some((p) => p.kind === "migration");
     if (!views && !report.problems.some((p) => p.kind === "migration"))
       report.unchecked.push({
@@ -657,7 +683,7 @@ export const collect = Effect.fn("CI.collect")(function* (
     // after this branch started.
     const id =
       started ??
-      (applied.size === 0 && bases[1] && (own || landed.size > 0)
+      (applied.size === 0 && bases[1] && (own || mine.length > 0)
         ? yield* idOf(bases[1])
         : undefined);
     // The first format had no ID, and still deploys without one.
@@ -665,14 +691,15 @@ export const collect = Effect.fn("CI.collect")(function* (
       s.path.includes("/migration.sql") || s.path.includes("#");
     const old = [
       ...[...history!.values()].flatMap((found) => found ?? []),
-      ...added.filter((s) => !pending.includes(s)),
+      ...newer,
+      ...mine.filter((s) => landed.has(migration(s))),
     ];
     // Whatever else is there, the readable ones were deployed.
     const legacy = !id && old.length > 0 && !old.some(needsId);
     // Something else deploys a project that Clickbox could not deploy before,
     // so more of the same is no mistake there.
     const analysed =
-      (!id && !legacy && applied.size + landed.size > 0) ||
+      (!id && !legacy && applied.size + deployed.size > 0) ||
       (yield* Effect.result(validateDeployment(old)))._tag === "Failure";
     if (refused && !failing) {
       if (analysed)
@@ -709,7 +736,7 @@ export const collect = Effect.fn("CI.collect")(function* (
         message:
           "This adds a project ID to migrations that were deployed without one. Clickbox would no longer find what a database already ran. Remove the file and keep the older format.",
       });
-    else if (!own && steps.some(needsId)) {
+    else if (!own && mine.some(needsId)) {
       if (analysed)
         report.unchecked.push({
           part: "Deployment",
@@ -774,18 +801,18 @@ export const collect = Effect.fn("CI.collect")(function* (
         });
     }
     // Also known when the base commit has a migration that cannot be read.
-    const deployed = new Set<string>();
+    const existing = new Set<string>();
     for (const step of steps) {
       if (pending.includes(step)) continue;
-      if (step.kind === "create") deployed.add(step.target);
-      if (step.kind === "dropTable") deployed.delete(step.target);
-      if (step.kind === "renameTable" && deployed.delete(step.target))
-        deployed.add(step.to);
+      if (step.kind === "create") existing.add(step.target);
+      if (step.kind === "dropTable") existing.delete(step.target);
+      if (step.kind === "renameTable" && existing.delete(step.target))
+        existing.add(step.to);
     }
     const filled =
       external && views
         ? withRows(
-            [...deployed, ...external.map((s) => s.target)],
+            [...existing, ...external.map((s) => s.target)],
             steps,
             new Set(pending),
             views,
