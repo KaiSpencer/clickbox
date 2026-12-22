@@ -1,7 +1,12 @@
 import { AnalysisEngine } from "@clickbox/core";
 import { comments, editorTokens, type EditorToken } from "@clickbox/core/lexer";
 import { parseSql } from "@clickbox/core/parser";
-import { definition, type Definition, type Fields } from "clickbox/sql";
+import {
+  definition,
+  hasEnum,
+  type Definition,
+  type Fields,
+} from "clickbox/sql";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import type { Catalog } from "./catalog.ts";
@@ -188,7 +193,7 @@ export const filteredTables = Effect.fn("Performance.filters")(function* (
 // switches off is switched on here.
 function alternative(type: Definition): string {
   const quoted = (child: Definition) =>
-    child.ts.startsWith("string")
+    child.ts.startsWith("string") || hasEnum(child)
       ? "'" + alternative(child) + "'"
       : alternative(child);
   switch (type.kind) {
@@ -204,6 +209,9 @@ function alternative(type: Definition): string {
     case "String":
       // Long enough, and with a whole word, for a skip index to use it.
       return "xxxx xxxx xxxx";
+    case "Enum":
+      // Only its names are valid. An index is most likely to use the longest.
+      return type.names.reduce((a, b) => (b.length > a.length ? b : a));
     case "UUID":
       return "00000000-0000-4000-8000-000000000001";
     case "Date":

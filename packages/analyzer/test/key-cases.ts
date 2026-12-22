@@ -13,6 +13,7 @@ export const ddl = [
   "CREATE TABLE named (id UInt64, name String, INDEX vip equals(name, 'hello') TYPE set(2) GRANULARITY 1) ENGINE = MergeTree ORDER BY id",
   "CREATE TABLE nested (person Tuple(id UInt64), other String) ENGINE = MergeTree ORDER BY person.id",
   "CREATE TABLE orders (person Nested(id UInt64, title String), other String) ENGINE = MergeTree ORDER BY person.id[1]",
+  "CREATE TABLE tickets (id UInt64, state Enum8('' = 0, 'it\\'s' = 1, 'open' = 2), title String, INDEX words title TYPE tokenbf_v1(1024, 2, 0) GRANULARITY 1) ENGINE = MergeTree ORDER BY id",
   "CREATE TABLE unsorted (id UInt64) ENGINE = MergeTree ORDER BY tuple()",
   "CREATE TABLE checked (id UInt64, amount UInt64, CONSTRAINT positive CHECK amount > 0) ENGINE = MergeTree ORDER BY id",
 ];

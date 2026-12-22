@@ -270,6 +270,16 @@ it.live("reports filters that no index can help", () =>
         "SELECT name FROM logs WHERE amount > toFloat64({a:UInt32}) + 1",
         [["logs", "amount"]],
       ],
+      // Enum parameters. Only their own names are valid.
+      [
+        "SELECT id FROM tickets WHERE state = {s:Enum('', 'it\\'s')}",
+        [["tickets", "state"]],
+      ],
+      [
+        "SELECT id FROM tickets WHERE state IN {s:Array(Enum('', 'open'))}",
+        [["tickets", "state"]],
+      ],
+      ["SELECT id FROM tickets WHERE title = {s:Enum('', 'team')}", []],
       // In a join, only a qualified name is sure to be the table's column.
       [
         "SELECT a.id FROM prefixed a JOIN totals b ON a.id = b.id WHERE amount = 7",
