@@ -42,7 +42,7 @@ This writes three files to `backfills/daily_counts/`. Review them and commit the
 
 | File | Purpose |
 | --- | --- |
-| `backfill.json` | The tables, range and batch settings |
+| `backfill.json` | The tables, range and batch settings, and the [definitions that `create` checked](#if-a-definition-changes) |
 | `backfill.sql` | The `INSERT` that runs once per batch |
 | `verify.sql` | A query that checks the copied rows against the source |
 
@@ -54,7 +54,7 @@ This writes three files to `backfills/daily_counts/`. Review them and commit the
 npx clickbox backfill plan daily_counts
 ```
 
-The plan lists each batch with an estimate of its rows and size. It reads metadata only and never scans your rows.
+The plan lists each batch with an estimate of its rows and size. It reads metadata only and never scans your rows. It also doesn't compare the view and its tables with the definitions in the job. `run` does that before it copies anything.
 
 ### 3. Run one batch, then the rest
 
@@ -215,6 +215,7 @@ A pause lets running batches finish and starts no new ones. Wait for the `run` c
 | The error is `AMBIGUOUS_COLUMN_NAME` and your ClickHouse user has `enable_analyzer = 0` | Set it to 1, the default, then run the same command again. |
 | The connection dropped and the batch is uncertain | Use `resolve`, as shown below. |
 | ClickHouse stopped a batch at a limit, such as `max_rows_to_group_by` | The batch is uncertain, because some rows can already be written. Check the destination for rows of that batch. Then raise the limit, or create another job with smaller batches for an empty destination. |
+| The view or a table changed after `create` | See [If a definition changes](#if-a-definition-changes). |
 | The job files or tables changed | Restore them. Clickbox won't continue a job whose inputs changed. |
 
 Clickbox never repeats an insert that may have worked, because that could duplicate rows. Instead, `resolve` looks for proof in the server's query log.
@@ -249,7 +250,28 @@ npx clickbox migrate apply
 
 `reverify` never inserts rows. It can't approve an uncertain batch, a different range, changed job SQL or a recreated table. If the schema changes before the job is first verified, restore the original schema before you resume.
 
-`create` checks the view and its tables as they are when you run it. If you change the view, its query or either table before the first run, delete the job's directory and create the job again.
+`reverify` proves that the destination still matches the job's own SQL. It doesn't compare the current view with the job. If the view's query changed, new rows can follow another rule than the copied ones, even though `reverify` passes.
+
+### If a definition changes
+
+`create` checks the view and its tables as they are when you run it, and stores their definitions as `checked` in `backfill.json`. If one of them changes later, the copied rows could be wrong, so `run` and `resume` compare them and stop.
+
+| When | What is compared |
+| --- | --- |
+| Before the first batch | The source, the destination and the view |
+| After the first batch, until the job is verified | The view. A change to a table already blocks the job. |
+| Just before the job is recorded as verified | The view, in case it changed during a long run |
+
+Any change counts, even a comment or a new column that the job doesn't use.
+
+- **Before the first batch,** delete the job's directory and create the job again. If you edited the job, you can compare it with the new definitions yourself and remove `checked` from `backfill.json`. You then accept the risk that the job copies wrong rows.
+- **After a batch,** restore the view that the job was created for and `resume`. Otherwise inspect the destination and start over with an empty table and a new job. Don't remove `checked` to get past the error: some rows would then follow the old query and some the new one.
+
+On a new database, all migrations run before a job that none of them waits for. If a later one changes the view, the old job stops there too. A migration that [waits for the job](#make-a-migration-wait-for-a-backfill) prevents this, because the job then runs before the later changes.
+
+Jobs that you wrote yourself, or created with an older version, have no `checked` and run without this comparison. The same goes for a job whose view or tables contain bytes that aren't UTF-8. `create` tells you when it leaves the field out, and `plan` says when a job has none.
+
+Use the same version of Clickbox everywhere before you commit a new job. Version 0.8.0 and earlier refuse a job with `"version": 2` and `checked` as `Invalid version 2 backfill.json`. They run a job without a version, but ignore the field and compare nothing.
 
 ## Write a job yourself
 

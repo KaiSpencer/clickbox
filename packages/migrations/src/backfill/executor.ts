@@ -13,7 +13,8 @@ import type { MigrationSteps } from "../source.ts";
 import { drift } from "../schema.ts";
 import { fault } from "../changes.ts";
 import { estimate, verified, type Planned } from "./planner.ts";
-import { params } from "./ranges.ts";
+import { params, type Checked } from "./ranges.ts";
+import { checkViewAfterRun, compareDefinitions } from "./checked.ts";
 import {
   checkPath,
   reduceBatches,
@@ -42,6 +43,7 @@ export const executeBatches = Effect.fn("Backfill.executeBatches")(function* (
     applied: MigrationSteps;
     migrationEvents: readonly Event[];
     root: string;
+    checked: Checked | undefined;
   },
 ) {
   const {
@@ -213,7 +215,14 @@ export const executeBatches = Effect.fn("Backfill.executeBatches")(function* (
       estimates: estimates ?? null,
       workMs,
       etaMs,
-      ...(action === "plan" ? { sql: job.sql, verify: job.verify, spec } : {}),
+      ...(action === "plan"
+        ? {
+            sql: job.sql,
+            verify: job.verify,
+            spec,
+            comparesDefinitions: !!context.checked,
+          }
+        : {}),
     };
   }
   if (status.state === "blocked") return yield* fault(name, status.reason!);
@@ -235,12 +244,30 @@ export const executeBatches = Effect.fn("Backfill.executeBatches")(function* (
     );
   if (limit !== undefined && (!Number.isSafeInteger(limit) || limit < 1))
     return yield* fault(name, "Expected positive --batches.");
-  if ((yield* drift(applied, root, [], context.migrationEvents)).changes.length)
+  const { changes, expected } = yield* drift(
+    applied,
+    root,
+    [],
+    context.migrationEvents,
+  );
+  if (changes.length)
     return yield* fault(name, "Schema drift. Run schema diff.");
+  const unwritten = status.batches.every(
+    (b) => b.phase === "pending" || b.phase === "rejected",
+  );
+  const view =
+    context.checked && action !== "reverify"
+      ? yield* compareDefinitions(
+          name,
+          spec,
+          context.checked,
+          expected,
+          applied,
+          !unwritten,
+        )
+      : undefined;
   if (
-    status.batches.every(
-      (b) => b.phase === "pending" || b.phase === "rejected",
-    ) &&
+    unwritten &&
     (yield* db.rows(
       "SELECT 1 FROM " + spec.destination + " LIMIT 1" + consistent,
     )).length
@@ -400,6 +427,8 @@ export const executeBatches = Effect.fn("Backfill.executeBatches")(function* (
       name,
       "Full-range verification failed. Fix the data and resume without reinserting.",
     );
+  if (view !== undefined)
+    yield* checkViewAfterRun(name, view, spec.destination, expected, applied);
   yield* save(
     action === "reverify" ? "reverified/" + digest : "verified",
     "verified",
