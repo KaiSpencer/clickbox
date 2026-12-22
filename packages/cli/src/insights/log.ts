@@ -133,8 +133,8 @@ const code = (cause: unknown) =>
 const refusesSettings = (cause: unknown) =>
   ["164", "452"].includes(code(cause));
 
-// Limits on time, memory, rows and bytes.
-const overLimit = ["158", "159", "160", "241", "307"];
+// Limits on time, memory, rows, bytes and the size of the result.
+const overLimit = ["158", "159", "160", "241", "307", "396"];
 
 const timedOut = (cause: unknown) =>
   cause instanceof Error && cause.message === "Timeout error.";

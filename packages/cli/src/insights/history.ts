@@ -133,7 +133,7 @@ export function currentNames(
   const names = follow(main);
   // What each name on the main line is called now, and the moves on branches.
   const now: Names = new Map();
-  const wasOnMain = new Set(main.map(({ path }) => path));
+  const lastNames = new Set(names);
   const forward: Names = new Map();
   const back: Names = new Map();
   for (const [i, { from }] of main.entries())
@@ -147,8 +147,8 @@ export function currentNames(
     const later = reach(forward, path);
     const known = new Set<string>();
     for (const one of [...later, ...reach(back, path)]) {
-      if (exists(one) || (wasOnMain.has(one) && !now.has(one))) known.add(one);
-      // Also one that was deleted since, because this move did happen.
+      // Also a file that the main line deleted under this name.
+      if (exists(one) || lastNames.has(one)) known.add(one);
       for (const name of now.get(one) ?? []) known.add(name);
     }
     if (known.size) return [...known];
@@ -183,7 +183,32 @@ const partial = (cause: unknown) => {
 const readCommits = (root: string, deadline: number, args: string[]) =>
   git(root, deadline, ["rev-list", ...args])
     .toString("utf8")
+    .trimEnd()
     .split("\n");
+
+/**
+ * Numbers all commits, the oldest first. The input has the time, name and
+ * parents of each, by date but never a parent before its child. Commits on
+ * parallel branches from the same second get one place, because nothing shows
+ * which came first. Their order still puts parents first.
+ */
+export function placeCommits(lines: string[]) {
+  const commits = lines.map((line) => line.split(" "));
+  const places = new Map<string, { order: number; place: number }>();
+  for (let from = 0; from < commits.length;) {
+    let to = from + 1;
+    let isLine = true;
+    for (; commits[to]?.[0] === commits[from]![0]; to++)
+      isLine &&= commits[to - 1]!.includes(commits[to]![1]!, 2);
+    for (let i = from; i < to; i++)
+      places.set(commits[i]![1]!, {
+        order: commits.length - i,
+        place: commits.length - (isLine ? i : from),
+      });
+    from = to;
+  }
+  return places;
+}
 
 function readLog(root: string, deadline: number) {
   const read = (renames: string) =>
@@ -295,15 +320,18 @@ export function history(
     const isMain = (commit: string) => line.has(commit);
     // By date, but never a parent before its child. `git log` does not promise
     // that, and would print nothing until it has read all commits if asked to.
-    const order = new Map(
-      readCommits(root, logs, ["--date-order", "HEAD", "--all"]).map(
-        (commit, i) => [commit, i],
-      ),
+    const commits = placeCommits(
+      readCommits(root, logs, [
+        "--date-order",
+        "--timestamp",
+        "--parents",
+        "HEAD",
+        "--all",
+      ]),
     );
+    const orderOf = ({ commit }: Change) => commits.get(commit)?.order ?? 0;
     const log = readLog(root, logs);
-    log.changes.sort(
-      (a, b) => (order.get(a.commit) ?? 0) - (order.get(b.commit) ?? 0),
-    );
+    log.changes.sort((a, b) => orderOf(b) - orderOf(a));
     const current = currentNames(
       log.changes,
       isMain,
@@ -351,13 +379,14 @@ export function history(
       : { hashes: new Map<string, string>(), late: false };
     let unread = false;
     let total = 0;
-    for (const [i, { blob, from, path, files }] of changes.entries()) {
+    for (const change of changes) {
+      const { blob, from, path, files } = change;
       total += files.length;
       if (performance.now() > deadline || total > maxFiles) {
         unread = true;
         break;
       }
-      const place = changes.length - i;
+      const place = commits.get(change.commit)?.place ?? 0;
       const hash = hashes.get(blob);
       const places =
         hash === undefined ? undefined : (found.get(hash) ?? new Map());

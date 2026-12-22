@@ -580,11 +580,12 @@ it.live.each([
   ["accepts no settings", "max_execution_time 1  \nmax_threads 1  "],
   ["allows only no time limit", "max_execution_time 0  0\nmax_threads 1  "],
   ["has settings that take too long to read", undefined],
-])("reads one period after a client timeout if an account %s", ([, lines]) =>
+  ["limits the size of a result", "max_execution_time 1  ", "396"],
+])("reads one period when an account %s", ([, lines, refusal]) =>
   Effect.gen(function* () {
     const requests: string[] = [];
-    // Refuses all settings, like an account with readonly=1, and never answers
-    // the first query that it accepts.
+    // Refuses all settings, like an account with readonly=1. Never answers the
+    // first query that it accepts, or refuses its result.
     const server = yield* Effect.acquireRelease(
       Effect.callback<ReturnType<typeof createServer>>((resume) => {
         const http = createServer((request, response) => {
@@ -593,15 +594,17 @@ it.live.each([
           request.on("end", () => {
             const params = new URL(request.url!, "http://localhost")
               .searchParams;
-            if (params.has("max_threads")) {
+            const fail = (code: string) => {
               response.statusCode = 500;
-              response.setHeader("X-ClickHouse-Exception-Code", "164");
-              return response.end("Code: 164. DB::Exception: No. (READONLY)");
-            }
+              response.setHeader("X-ClickHouse-Exception-Code", code);
+              response.end(`Code: ${code}. DB::Exception: No. (REFUSED)`);
+            };
+            if (params.has("max_threads")) return fail("164");
             const settings = body.includes("FROM system.settings");
             if (settings && lines === undefined) return;
             if (!settings) requests.push(body);
-            if (!settings && requests.length === 1) return;
+            if (!settings && requests.length === 1)
+              return refusal && fail(refusal);
             response.end(
               JSON.stringify({
                 data: [
@@ -645,10 +648,11 @@ it.live.each([
     expect(requests[1]).not.toContain("INTERVAL 7200 SECOND");
     // Estimates have fractions, and p95 is used as an upper bound.
     expect(requests[1]).toMatch(/toUInt64\(ceil\([^\n]*quantileTDigestIf/);
-    expect(found).toMatchObject({ compared: false, abandoned: true });
+    expect(found).toMatchObject({ compared: false, abandoned: !refusal });
     // Also when the log has nothing for this project.
     expect(found.usage).toEqual([]);
     const { notes } = summarize(found, files, options);
-    expect(notes.join("\n")).toContain("That query may still be running");
+    const warned = notes.join("\n").includes("That query may still be running");
+    expect(warned).toBe(!refusal);
   }),
 );

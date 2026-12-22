@@ -11,7 +11,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, expect, test, vi } from "vitest";
-import { currentNames, history, parseLog } from "./history.ts";
+import { currentNames, history, parseLog, placeCommits } from "./history.ts";
 
 const made: string[] = [];
 afterEach(() => {
@@ -488,6 +488,62 @@ test("names a deleted file that a branch changed under another name", () => {
     "queries/b.sql",
   );
   expect(names.get("queries/b.sql")).toContain("queries/b.sql");
+});
+
+test("does not order parallel commits from one second", () => {
+  // c and b are parallel, d merges them, and e to f are one line.
+  const lines = ["9 f e", "9 e d", "7 d c b", "5 c a", "5 b a", "5 a z", "1 z"];
+  const places = [...placeCommits(lines)];
+  expect(places.map(([, { order }]) => order)).toEqual([7, 6, 5, 4, 3, 2, 1]);
+  expect(
+    Object.fromEntries(places.map(([commit, { place }]) => [commit, place])),
+  ).toEqual({
+    f: 7,
+    e: 6,
+    d: 5,
+    c: 4,
+    b: 4,
+    a: 4,
+    z: 1,
+  });
+  const { dir, git, write, commit } = repository();
+  write("queries/a.sql", sql("zero"));
+  commit();
+  for (const name of ["alpha", "beta"]) {
+    git("checkout", "-q", "-b", name, "main");
+    write("queries/a.sql", sql(name));
+    commit();
+  }
+  const placesNow = () => {
+    const { versions } = read(dir);
+    return ["alpha", "beta"].map((name) =>
+      versions.get(sourceHash(sql(name)))!.places.get("queries/a.sql"),
+    );
+  };
+  const [alpha, beta] = placesNow();
+  expect(alpha).toEqual(beta);
+  git("branch", "-m", "alpha", "zeta");
+  expect(placesNow()).toEqual([alpha, beta]);
+});
+
+test("names a deleted file that took the name of a moved one", () => {
+  const { dir, git, write, commit } = repository();
+  write("queries/a.sql", sql("one"));
+  commit();
+  git("mv", "queries/a.sql", "queries/b.sql");
+  commit();
+  write("queries/a.sql", "SELECT 'something else entirely'\n");
+  commit();
+  git("checkout", "-q", "-b", "feature");
+  write("queries/a.sql", "SELECT 'something else, changed'\n");
+  commit();
+  git("checkout", "-q", "main");
+  git("rm", "-q", "queries/a.sql");
+  commit();
+  const { versions } = read(dir);
+  expect(
+    versions.get(sourceHash("SELECT 'something else, changed'\n"))?.files,
+  ).toEqual(["queries/a.sql", "queries/b.sql"]);
 });
 
 test("follows a branch through a name that was used twice", () => {
