@@ -23,6 +23,7 @@ import { UnsupportedType, MalformedResponse, isQueryError } from "./errors.ts";
 export * from "./errors.ts";
 
 export * from "./insert.ts";
+export type { Writer, WriterOptions } from "./writer.ts";
 async function* responseBytes(
   source: AsyncIterable<Buffer>,
   signal?: AbortSignal,
