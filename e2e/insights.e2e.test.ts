@@ -141,6 +141,7 @@ serverTests("clickbox insights", (it) => {
         yield* p.use("queries/small.sql", small, 1);
         yield* p.flush;
         const { url, name } = yield* p.account;
+        const other = yield* p.account;
         for (const [readonly, limited] of [
           [0, true],
           [2, true],
@@ -168,6 +169,35 @@ serverTests("clickbox insights", (it) => {
           );
         }
         yield* p.flush;
+        // Settings that change how JSON looks, or cut a result short.
+        for (const [extra, partial] of [
+          [
+            "output_format_json_named_tuples_as_objects=0, output_format_json_quote_64bit_floats=1, output_format_json_quote_64bit_integers=1",
+            false,
+          ],
+          ["max_rows_to_group_by=1, group_by_overflow_mode='any'", true],
+        ] as const)
+          for (const readonly of [1, 2]) {
+            yield* Effect.promise(() =>
+              p.admin.command({
+                query: `ALTER USER ${other.name} SETTINGS readonly=${readonly}, ${extra}`,
+              }),
+            );
+            const { status, stdout } = p.start(["--json"], other.url);
+            const found = JSON.parse(stdout);
+            if (partial && readonly === 2) {
+              expect(status).toBe(2);
+              expect(found.error.message).toContain("than allowed");
+              continue;
+            }
+            expect(status, stdout).toBe(0);
+            expect(found.notes.join("\n").includes("stop early")).toBe(partial);
+            if (partial) continue;
+            expect(found.queries).toMatchObject([
+              { files: ["queries/small.sql"], runs: 1 },
+            ]);
+            expect(typeof found.untagged.totalMs).toBe("number");
+          }
         const log = yield* Effect.promise(async () => {
           const result = await p.admin.query({
             query: `SELECT query_kind AS kind,

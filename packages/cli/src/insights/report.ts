@@ -95,6 +95,10 @@ export function summarize(
     notes.push(
       `The first query logged in this period ran at ${new Date(first * 1000).toISOString().slice(0, 16).replace("T", " ")} UTC. If your application ran before that, part of the log is missing, for example because the server deleted it, and the totals are too low.`,
     );
+  if (server.mayStopEarly)
+    notes.push(
+      "This account's settings let ClickHouse stop early and return part of the log, so queries can be missing here and the totals can be too low.",
+    );
   if (!limited)
     notes.push(
       "This account does not accept time and memory limits, so the log was read without them.",

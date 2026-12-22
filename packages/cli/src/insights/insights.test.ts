@@ -22,10 +22,11 @@ const log = (rows: Usage[], server: Partial<Log["server"]> = {}): Log => ({
     database: "app",
     version: "26.8.1.1",
     now,
-    logQueries: 1,
+    logQueries: true,
     logProbability: 1,
     logMinMs: 0,
     logMinType: "QUERY_START",
+    mayStopEarly: false,
     ...server,
   },
   limited: true,
@@ -107,7 +108,7 @@ test("says when the totals can be too low", () => {
   const notes = (server: Partial<Log["server"]>, first = now - week) =>
     summarize(log([usage("a", { first })], server), files, options).notes;
   expect(notes({})).toEqual([]);
-  expect(notes({ logQueries: 0 })).toEqual([
+  expect(notes({ logQueries: false })).toEqual([
     expect.stringContaining("Query logging is off"),
   ]);
   expect(notes({ logProbability: 0.1 })).toEqual([
@@ -118,6 +119,9 @@ test("says when the totals can be too low", () => {
   ]);
   expect(notes({ logMinType: "EXCEPTION_WHILE_PROCESSING" })).toEqual([
     expect.stringContaining("only this account's failed queries"),
+  ]);
+  expect(notes({ mayStopEarly: true })).toEqual([
+    expect.stringContaining("stop early"),
   ]);
   // A log that covers most of the period needs no warning.
   expect(notes({}, now - week * 0.95)).toEqual([]);

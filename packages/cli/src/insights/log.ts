@@ -20,10 +20,12 @@ export type Server = {
   version: string;
   /** Unix seconds. */
   now: number;
-  logQueries: number;
+  logQueries: boolean;
   logProbability: number;
   logMinMs: number;
   logMinType: string;
+  /** The account lets ClickHouse return part of a result as if complete. */
+  mayStopEarly: boolean;
 };
 export type Log = { server: Server; limited: boolean; usage: Usage[] };
 
@@ -53,6 +55,8 @@ const limits = {
   // An account's own profile could otherwise return part of the log.
   timeout_overflow_mode: "throw",
   read_overflow_mode: "throw",
+  read_overflow_mode_leaf: "throw",
+  group_by_overflow_mode: "throw",
   use_query_cache: 0,
 } as const;
 type Settings = Partial<typeof limits> & { readonly?: "1" };
@@ -88,7 +92,7 @@ function explainFailure(cause: unknown, limited: boolean) {
     case "160":
     case "241":
     case "307":
-      return "Reading the query log needed more time or memory than allowed. Try a shorter period, such as --since 1d.";
+      return "Reading the query log needed more time, memory or rows than allowed. Try a shorter period, such as --since 1d.";
   }
   if (cause instanceof Error && cause.message === "Timeout error.")
     return (
@@ -104,41 +108,70 @@ function explainFailure(cause: unknown, limited: boolean) {
     : "Could not connect to ClickHouse.";
 }
 
-const usageTypes = [
-  "hash String",
-  "runs Float64",
-  "failed Float64",
-  "totalMs Float64",
-  "p95Ms Float64",
-  "readRows Float64",
-  "readBytes Float64",
-  "peakMemory Float64",
-  "first UInt32",
-].join(", ");
+// The values of each Usage, in the order that parseUsage reads them.
+const measures = [
+  "extract(query_id, '^clickbox-([0-9a-f]{16})-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$') AS hash",
+  "toString(count())",
+  "toString(countIf(type != 'QueryFinish'))",
+  "toString(sum(query_duration_ms))",
+  "toString(toUInt64(quantileTDigest(0.95)(query_duration_ms)))",
+  "toString(sum(read_rows))",
+  "toString(sum(read_bytes))",
+  "toString(max(memory_usage))",
+  "toString(toUnixTimestamp(min(event_time)))",
+].join(",\n    ");
+function parseUsage(line: string): Usage {
+  const [hash, ...values] = line.split(" ");
+  const [runs, failed, totalMs, p95Ms, readRows, readBytes, peakMemory, first] =
+    values.map(Number) as [
+      number,
+      number,
+      number,
+      number,
+      number,
+      number,
+      number,
+      number,
+    ];
+  return {
+    hash: hash!,
+    runs,
+    failed,
+    totalMs,
+    p95Ms,
+    readRows,
+    readBytes,
+    peakMemory,
+    first,
+  };
+}
+
+const setting = (name: string) => `toString(getSetting('${name}'))`;
+const isSet = (name: string) => `toFloat64(getSetting('${name}')) > 0`;
 
 // One statement, because a load balancer can send two to different servers.
-// Floats, because servers differ in whether JSON quotes 64-bit integers.
-// event_date is the partition and sorting key, so older days are not read.
+// Everything is text, because settings of the account change how JSON shows
+// numbers and tuples. event_date is the partition and sorting key, so older
+// days are not read.
 const statement = (period: number) => `SELECT
   hostName() AS name, currentDatabase() AS database, version() AS version,
-  toUInt32(now()) AS now,
-  toUInt8(getSetting('log_queries')) AS logQueries,
-  toFloat64(getSetting('log_queries_probability')) AS logProbability,
-  toFloat64(getSetting('log_queries_min_query_duration_ms')) AS logMinMs,
-  toString(getSetting('log_queries_min_type')) AS logMinType,
-  toJSONString(CAST(groupArray(usage), 'Array(Tuple(${usageTypes}))')) AS usages
+  toString(toUnixTimestamp(now())) AS now,
+  ${setting("log_queries")} IN ('1', 'true') ? '1' : '0' AS logQueries,
+  ${setting("log_queries_probability")} AS logProbability,
+  toString(toFloat64(getSetting('log_queries_min_query_duration_ms'))) AS logMinMs,
+  ${setting("log_queries_min_type")} AS logMinType,
+  (${isSet("max_execution_time")} AND ${setting("timeout_overflow_mode")} != 'throw')
+    OR ((${isSet("max_rows_to_read")} OR ${isSet("max_bytes_to_read")})
+      AND ${setting("read_overflow_mode")} != 'throw')
+    OR ((${isSet("max_rows_to_read_leaf")} OR ${isSet("max_bytes_to_read_leaf")})
+      AND ${setting("read_overflow_mode_leaf")} != 'throw')
+    OR (${isSet("max_rows_to_group_by")} AND ${setting("group_by_overflow_mode")} != 'throw')
+    ? '1' : '0' AS mayStopEarly,
+  arrayStringConcat(groupArray(line), '\n') AS lines
 FROM (
-  SELECT tuple(
-    extract(query_id, '^clickbox-([0-9a-f]{16})-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$') AS hash,
-    count(),
-    countIf(type != 'QueryFinish'),
-    sum(query_duration_ms),
-    quantileTDigest(0.95)(query_duration_ms),
-    sum(read_rows),
-    sum(read_bytes),
-    max(memory_usage),
-    min(event_time)
-  ) AS usage
+  SELECT arrayStringConcat([
+    ${measures}
+  ], ' ') AS line
   FROM system.query_log
   WHERE event_date >= toDate(now() - INTERVAL ${period} SECOND)
     AND event_time >= now() - INTERVAL ${period} SECOND
@@ -146,6 +179,8 @@ FROM (
     AND current_database = currentDatabase()
   GROUP BY hash
 )`;
+
+type Row = Record<keyof Server | "lines", string>;
 
 export const readLog = Effect.fn("Insights.readLog")(function* (
   period: number,
@@ -160,10 +195,22 @@ export const readLog = Effect.fn("Insights.readLog")(function* (
         if (limited && refusesSettings(answer.failure.cause)) continue;
         return yield* Effect.fail(answer.failure);
       }
-      const [row] = answer.success as [Server & { usages: string }];
-      const { usages, ...server } = row;
-      const usage = JSON.parse(usages) as Usage[];
-      return { server, limited, usage } satisfies Log;
+      const [row] = answer.success as [Row];
+      return {
+        server: {
+          name: row.name,
+          database: row.database,
+          version: row.version,
+          now: Number(row.now),
+          logQueries: row.logQueries === "1",
+          logProbability: Number(row.logProbability),
+          logMinMs: Number(row.logMinMs),
+          logMinType: row.logMinType,
+          mayStopEarly: row.mayStopEarly === "1",
+        },
+        limited,
+        usage: row.lines ? row.lines.split("\n").map(parseUsage) : [],
+      } satisfies Log;
     }
     return yield* Effect.die(new Error("No settings left to try"));
   });
