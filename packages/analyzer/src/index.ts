@@ -156,13 +156,12 @@ const analyzeParsed = Effect.fn("Analyzer.analyze")(function* (
     const request = descriptionRequest(text, params, { ...samples, ...choice });
     return db.rows(request.query, request.query_params, request.http);
   };
-  const { rows, varies } = yield* describeChoices(
+  const { fields, varies } = yield* describeChoices(
     findChoices(tree, params),
     params,
     samples,
     describe,
   );
-  const fields = yield* decodeDescription(rows);
   const row = Object.fromEntries(fields.map(({ name, type }) => [name, type]));
   const dynamic = statement.dynamic || varies || undefined;
   return { params, row, kind: "query" as const, dynamic };
@@ -183,7 +182,10 @@ const describeChoices = Effect.fn("Analyzer.choices")(function* (
         `Too many combinations to check: the values of ${[...values.keys()].join(", ")} choose branches of if, multiIf or CASE in ${count} ways, and the limit is ${maxChoices}. ` +
         "Use fewer of these parameters or names in one query",
     });
-  if (count === 1) return { rows: yield* describe({}), varies: false };
+  if (count === 1) {
+    const fields = yield* decodeDescription(yield* describe({}));
+    return { fields, varies: false };
+  }
   const attempt = (choice: Choice) =>
     // Let the editor answer other requests between two of these.
     Effect.yieldNow.pipe(
@@ -199,7 +201,6 @@ const describeChoices = Effect.fn("Analyzer.choices")(function* (
   const results = yield* Effect.forEach(listChoices(values), attempt, {
     concurrency: 8,
   });
-  const described = results.flatMap(({ rows }) => (rows ? [rows] : []));
   const [first] = results;
   // The same mistake for every value is not about the values.
   if (
@@ -218,21 +219,30 @@ const describeChoices = Effect.fn("Analyzer.choices")(function* (
       definition(params[name]!).sql,
     ),
   );
-  // Find the mistake that no text would avoid.
+  const numbers = sampled.filter((name) =>
+    /^(?:Nullable\()?(?:U?Int|Float|Decimal)/.test(
+      definition(params[name]!).sql,
+    ),
+  );
+  // Find the mistake that no sample would avoid.
   const mistake = Effect.fn(function* (choice: Choice, reason: string) {
     if (isValueReason(reason))
       return sampled.length || limits.has(reason) ? undefined : reason;
-    if (!texts.length || !textReasons.has(reason)) return reason;
+    if ((!texts.length && !numbers.length) || !sampleReasons.has(reason))
+      return reason;
     let same = true;
-    for (const text of otherTexts) {
-      const sample = Object.fromEntries(texts.map((name) => [name, text]));
+    for (const [text, number] of otherSamples) {
+      const sample = Object.fromEntries([
+        ...texts.map((name) => [name, text] as const),
+        ...numbers.map((name) => [name, number] as const),
+      ]);
       const { error } = yield* attempt({ ...sample, ...choice });
       const other = error?.reason;
       if (!other || isValueReason(other)) return;
-      if (!textReasons.has(other)) return other;
+      if (!sampleReasons.has(other)) return other;
       same &&= other === reason;
     }
-    // Two parameters can need different texts, and then the reason changes.
+    // Two parameters can need different samples, and then the reason changes.
     return same ? reason : undefined;
   });
   for (const { choice, error } of results) {
@@ -243,27 +253,60 @@ const describeChoices = Effect.fn("Analyzer.choices")(function* (
         schema: true,
       });
   }
-  const [rows] = described;
-  if (!rows) return yield* first!.error!;
-  const shape = JSON.stringify(rows);
+  const decoded = [];
+  for (const { choice, rows } of results)
+    if (rows)
+      decoded.push({
+        choice,
+        result: yield* Effect.result(decodeDescription(rows)),
+      });
+  const [usual] = decoded;
+  if (!usual) return yield* first!.error!;
+  const failed = decoded.find(({ result }) => result._tag === "Failure");
+  if (failed?.result._tag === "Failure") {
+    const { message } = failed.result.failure;
+    return yield* decoded.every(
+      ({ result }) =>
+        result._tag === "Failure" && result.failure.message === message,
+    )
+      ? failed.result.failure
+      : new InvalidQuery({
+          cause: message + " when " + describeChoice(failed.choice, params),
+        });
+  }
+  const fields = yield* Effect.fromResult(usual.result);
+  const shape = JSON.stringify(fields);
   return {
-    rows,
-    varies: described.some((other) => JSON.stringify(other) !== shape),
+    fields,
+    varies: decoded.some(
+      ({ result }) =>
+        result._tag === "Success" && JSON.stringify(result.success) !== shape,
+    ),
   };
 });
+// Reading less data could avoid these.
 const limits = new Set([
-  "INCORRECT_RESULT_OF_SCALAR_SUBQUERY",
   "MEMORY_LIMIT_EXCEEDED",
   "TIMEOUT_EXCEEDED",
   "TOO_MANY_BYTES",
   "TOO_MANY_ROWS",
 ]);
-// ClickHouse also uses these when it can't read text as the type it needs.
-const textReasons = new Set([
+// ClickHouse also uses these when it can't read text as the type it needs, or
+// when text or a number is part of the name of a type.
+const sampleReasons = new Set([
+  "ILLEGAL_COLUMN",
   "ILLEGAL_TYPE_OF_ARGUMENT",
   "NO_COMMON_TYPE",
+  "NUMBER_OF_ARGUMENTS_DOESNT_MATCH",
   "SYNTAX_ERROR",
   "TYPE_MISMATCH",
   "UNKNOWN_TYPE",
 ]);
-const otherTexts = ["0", "64", "2000-01-01", "UTC", "String", "UInt8"];
+const otherSamples = [
+  ["0", "1"],
+  ["64", "8"],
+  ["2000-01-01", "2"],
+  ["UTC", "3"],
+  ["String", "16"],
+  ["UInt8", "64"],
+] as const;

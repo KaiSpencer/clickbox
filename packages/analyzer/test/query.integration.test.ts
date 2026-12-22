@@ -315,6 +315,7 @@ test("allows other names where the parameter is not compared with them", () => {
     "SELECT CASE P WHEN 'a' THEN 'c' ELSE 'd' END AS x FROM events",
     "SELECT id FROM events WHERE hasAny(names, [P, 'c'])",
     "SELECT id FROM events WHERE toString(P) = 'c'",
+    "WITH P AS s SELECT 1 AS x WHERE s = 'a' AND EXISTS (SELECT 1 FROM other WHERE s = 'c')",
     "WITH P AS v SELECT id FROM events WHERE {c:Identifier} = 'c' AND v = 'a'",
   ])
     expect(() => enums(sql), sql).not.toThrow();

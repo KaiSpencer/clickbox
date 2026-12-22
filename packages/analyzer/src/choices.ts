@@ -33,14 +33,31 @@ export function literalNames(node: unknown): string[] | undefined {
 // DESCRIBE hides the mistakes in the others. List every value that an Enum or
 // Bool parameter can have where it decides an if(), multiIf() or CASE WHEN.
 // CASE x WHEN checks all of its branches.
+// The names that a lambda gives to its arguments.
+function lambdaNames(node: unknown): string[] {
+  if (!isNode(node) || node.type !== "Function" || node.name !== "lambda")
+    return [];
+  const [names] = args(node);
+  return isNode(names)
+    ? args(names).map((name) => (isNode(name) ? String(name.name) : ""))
+    : [];
+}
+const none: ReadonlySet<string> = new Set();
+// Inside a lambda without an alias, such as that of arrayMap, these hide the
+// aliases of the query.
+const hide = (node: Node, hidden: ReadonlySet<string>) =>
+  node.alias === undefined
+    ? new Set([...hidden, ...lambdaNames(node)])
+    : hidden;
+
 export function findChoices(tree: unknown, params: Fields) {
   // By name only. Scopes can hide some of these, and those only add checks.
   const named = new Map<string, Node[]>();
-  const conditions: unknown[] = [];
+  const conditions: { node: unknown; hidden: ReadonlySet<string> }[] = [];
   // A name that is only declared, as in WITH {p} AS name.
   const declared = new Set<unknown>();
   const calls: Node[] = [];
-  function collect(value: unknown) {
+  function collect(value: unknown, hidden = none) {
     if (!value || typeof value !== "object") return;
     if (isNode(value)) {
       const name = value.type === "WithElement" ? value.name : value.alias;
@@ -52,42 +69,54 @@ export function findChoices(tree: unknown, params: Fields) {
             declared.add(item);
       if (value.type === "Function") {
         calls.push(value);
+        if (value.name === "lambda") hidden = hide(value, hidden);
         const list = args(value);
         if (/^(?:if|multiif)$/i.test(String(value.name)))
           conditions.push(
-            ...list.filter((_, i) => i % 2 === 0 && i < list.length - 1),
+            ...list
+              .filter((_, i) => i % 2 === 0 && i < list.length - 1)
+              .map((node) => ({ node, hidden })),
           );
       }
     }
-    Object.values(value).forEach(collect);
+    for (const child of Object.values(value)) collect(child, hidden);
   }
   collect(tree);
+  const lambdas = (name: string, seen = new Set<string>()): Node[] =>
+    seen.has(name)
+      ? []
+      : (named.get(name) ?? []).flatMap((target) =>
+          target.type === "Identifier"
+            ? lambdas(String(target.name), seen.add(name))
+            : target.name === "lambda"
+              ? [target]
+              : [],
+        );
   // The arguments of a lambda that WITH names stand for what a call passes.
   for (const call of calls)
-    for (const target of named.get(String(call.name)) ?? []) {
-      if (target.type !== "Function" || target.name !== "lambda") continue;
-      const [names] = args(target);
-      for (const [i, name] of (isNode(names) ? args(names) : []).entries()) {
+    for (const target of lambdas(String(call.name)))
+      for (const [i, name] of lambdaNames(target).entries()) {
         const value = args(call)[i];
-        if (isNode(name) && isNode(value))
-          named.set(String(name.name), [
-            ...(named.get(String(name.name)) ?? []),
-            value,
-          ]);
+        if (isNode(value)) named.set(name, [...(named.get(name) ?? []), value]);
       }
-    }
 
   // Follow aliases and CTEs. `names` are the literals that the node is compared
   // with, when it is compared with nothing else.
   function walk(
     root: unknown,
+    hidden: ReadonlySet<string>,
     found: (parameter: string, names?: string[]) => void,
   ) {
-    const seen = new Set<Node>();
-    function visit(value: unknown, names?: string[]) {
+    // Follow each name once for each list that it is compared with.
+    const seen = new Map<Node, Set<string>>();
+    function visit(
+      value: unknown,
+      hidden: ReadonlySet<string>,
+      names?: string[],
+    ) {
       if (!value || typeof value !== "object" || declared.has(value)) return;
       if (Array.isArray(value)) {
-        for (const item of value) visit(item);
+        for (const item of value) visit(item, hidden);
         return;
       }
       const node = value as Node;
@@ -101,53 +130,53 @@ export function findChoices(tree: unknown, params: Fields) {
         node.type === "Function"
       ) {
         const parts = Array.isArray(node.name_parts) ? node.name_parts : [];
-        for (const name of new Set([node.name, ...parts]))
+        for (const name of new Set([node.name, ...parts])) {
+          if (hidden.has(String(name))) continue;
           for (const target of named.get(String(name)) ?? []) {
-            if (
-              target.type === "QueryParameter" ||
-              target.type === "Identifier"
-            ) {
-              if (target !== node && !seen.has(target)) {
-                // The same alias can be compared with other names later.
-                seen.add(target);
-                if (target.type === "QueryParameter")
-                  found(String(target.name), names);
-                else visit(target, names);
-                seen.delete(target);
-              }
-            } else if (!seen.has(target)) {
-              seen.add(target);
-              visit(target);
+            if (target.type === "QueryParameter") {
+              found(String(target.name), names);
+              continue;
             }
+            const passed = target.type === "Identifier" ? names : undefined;
+            const key = JSON.stringify(passed) ?? "";
+            const keys = seen.get(target) ?? new Set();
+            if (keys.has(key)) continue;
+            seen.set(target, keys.add(key));
+            visit(target, none, passed);
           }
+        }
       }
       const fn =
         node.type === "Function" ? String(node.name).toLowerCase() : "";
       const list = args(node);
-      if (/^is(?:not)?null$/.test(fn)) return visit(list[0], []);
+      if (/^is(?:not)?null$/.test(fn)) return visit(list[0], hidden, []);
       if (
         list.length === 2 &&
-        /^(?:(?:not)?equals|is(?:not)?distinctfrom|(?:not)?in)$/.test(fn)
+        /^(?:(?:not)?equals|is(?:not)?distinctfrom|(?:global)?(?:not)?in)$/.test(
+          fn,
+        )
       ) {
-        visit(list[0], literalNames(list[1]));
-        visit(list[1], literalNames(list[0]));
+        visit(list[0], hidden, literalNames(list[1]));
+        visit(list[1], hidden, literalNames(list[0]));
         return;
       }
-      for (const child of Object.values(node)) visit(child);
+      if (fn === "lambda") hidden = hide(node, hidden);
+      for (const child of Object.values(node)) visit(child, hidden);
     }
-    visit(root);
+    visit(root, hidden);
   }
 
   const deciding = new Set<string>();
-  walk(conditions, (name) => {
-    const { kind } = inner(definition(params[name]!));
-    if (kind === "Enum" || kind === "Bool") deciding.add(name);
-  });
+  for (const { node, hidden } of conditions)
+    walk(node, hidden, (name) => {
+      const { kind } = inner(definition(params[name]!));
+      if (kind === "Enum" || kind === "Bool") deciding.add(name);
+    });
   // The names that each parameter is compared with anywhere in the query.
   // `undefined` means that any of them could matter.
   const used = new Map<string, Set<string> | undefined>();
   const anyName = Object.values(params).includes("Identifier");
-  walk(tree, (name, names) => {
+  walk(tree, none, (name, names) => {
     const known = used.has(name) ? used.get(name) : new Set<string>();
     used.set(
       name,

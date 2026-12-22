@@ -95,6 +95,18 @@ layer(Database.chdb, { excludeTestServices: true })(
             'BAD_ARGUMENTS when p is "c"',
           ],
           [
+            "WITH x -> if(x, nope, 0) AS f, f AS g SELECT g({b:Bool}) AS y",
+            "UNKNOWN_IDENTIFIER when b is true",
+          ],
+          [
+            "SELECT if({b:Bool}, (SELECT number FROM numbers(2)), 0) AS x",
+            "INCORRECT_RESULT_OF_SCALAR_SUBQUERY when b is true",
+          ],
+          [
+            "SELECT if({b:Bool}, base64Decode('!'), 'a') AS x",
+            "INCORRECT_DATA when b is true",
+          ],
+          [
             "SELECT toDate(if({b:Bool}, 'bad', '2025-01-01')) AS x",
             "CANNOT_PARSE_DATE when b is true",
           ],
@@ -155,6 +167,8 @@ layer(Database.chdb, { excludeTestServices: true })(
           "JSONExtract(name, 'a', {x:String}) = 1",
           "match(name, {x:String})",
           "CAST(1, concat('UInt', {x:String})) = 1",
+          "CAST(1, concat('UInt', {n:UInt8})) = 1",
+          "notEmpty(JSONExtract(name, concat('Array(', {x:String}, ')')))",
           "has(sizes, 1) AND id = {x:String} AND toStartOfInterval(at, INTERVAL 1 DAY, {y:String}) = at",
           "intDiv(id, {n:UInt8}) = 1",
           "sizes[{n:UInt8}] = 1",
@@ -243,6 +257,40 @@ layer(Database.chdb, { excludeTestServices: true })(
         expect(yield* seen(`${from}if(${p} = 'c', id, 0)`, { p: "c" })).toEqual(
           ["a", "c"],
         );
+      }),
+    );
+
+    it.effect("checks the result of every value", () =>
+      Effect.gen(function* () {
+        const { fails } = yield* setup;
+        for (const [condition, value] of [
+          ["{b:Bool}", true],
+          ["NOT {b:Bool}", false],
+        ] as const) {
+          const error = yield* fails(
+            `SELECT CAST('{}', if(${condition}, 'JSON(a UInt64)', 'String')) AS x`,
+          );
+          expect(error.code).toBe("CB1002");
+          expect(error.message).toContain("Unsupported ClickHouse type: JSON");
+          expect(error.message).toContain(`when b is ${value}`);
+        }
+      }),
+    );
+
+    it.effect("follows names once, and not into a lambda that hides them", () =>
+      Effect.gen(function* () {
+        const { calls, check } = yield* setup;
+        yield* check(
+          "WITH {status:Enum('a', 'b')} AS status SELECT arrayMap(status -> if(status = '', 'none', status), ['x']) AS r, name FROM orders WHERE name = status",
+        );
+        expect(calls.length).toBe(1);
+        // Every branch declares an alias that could stand for the others.
+        yield* check(
+          Array(40)
+            .fill("SELECT n.number AS number FROM numbers(1) AS n")
+            .join(" UNION ALL "),
+        );
+        expect(calls.length).toBe(1);
       }),
     );
 

@@ -6,6 +6,8 @@ interface Parameter {
   name: string;
   array: boolean;
   names: string[];
+  // A subquery can have a column of the same name.
+  column?: boolean;
 }
 // The Enum parameter that each alias stands for.
 type Scope = ReadonlyMap<string, Parameter>;
@@ -104,7 +106,13 @@ function selectScope(select: Node, parent: Scope): Scope {
     for (const child of Object.values(value)) collect(child, lambda);
   }
   for (const child of Object.values(select)) collect(child, false);
-  const scope = new Map(parent);
+  const scope = new Map(
+    select.tables
+      ? [...parent].map(
+          ([alias, p]) => [alias, { ...p, column: true }] as const,
+        )
+      : parent,
+  );
   for (const alias of hidden) scope.delete(alias);
   // An alias can refer to one that is declared after it.
   let size;
@@ -128,7 +136,7 @@ function unionScope(union: Node, parent: Scope): Scope {
 
 // A misspelled name is never equal to the parameter, and ClickHouse can't tell.
 function checkNames(parameter: Parameter | undefined, compared: unknown[]) {
-  if (!parameter) return;
+  if (!parameter || parameter.column) return;
   const { name, names } = parameter;
   const literals = (value: unknown): string[] =>
     literalNames(value) ??
