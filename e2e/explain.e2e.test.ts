@@ -173,16 +173,20 @@ serverTests("clickbox explain", (it) => {
         "SELECT id FROM computed PREWHERE known",
         /planning could run the expression of its ALIAS column known/,
       );
-      // A function can hide one too, and APPLY calls it by name.
+      // A function can hide one too, also when it is called by name.
+      yield* p.command(
+        "CREATE TABLE hidden (id UInt64) ENGINE=MergeTree ORDER BY id",
+      );
       const name = "cb_fn_" + crypto.randomUUID().replaceAll("-", "");
       yield* Effect.acquireRelease(
-        p.command(`CREATE FUNCTION ${name} AS x -> x IN (1, 2)`),
+        p.command(`CREATE FUNCTION ${name} AS x -> x IN hidden`),
         () => Effect.orDie(p.command("DROP FUNCTION IF EXISTS " + name)),
       );
-      yield* p.refused(
+      for (const sql of [
         `SELECT * APPLY(${name}) FROM events`,
-        /Function disabled during analysis/,
-      );
+        `SELECT id FROM events WHERE arrayExists(${name}, [id])`,
+      ])
+        yield* p.refused(sql, /Function disabled during analysis/);
       yield* p.text("SELECT * APPLY(toString) FROM events");
       yield* p.refused(
         "WITH RECURSIVE w AS (SELECT id FROM events WHERE id = 1 UNION ALL SELECT id + 1 FROM w WHERE id < 3) SELECT * FROM w",

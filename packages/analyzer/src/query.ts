@@ -1,3 +1,4 @@
+import { namedFunction } from "@clickbox/core/functions";
 import { replaceParameters, withoutTerminator } from "@clickbox/core/wasm";
 import {
   definition,
@@ -236,8 +237,11 @@ export function inspectRead(
       }
       checkFunction(fn);
     }
-    // APPLY(name) calls a function without a Function node.
-    if (typeof item.func_name === "string") checkFunction(item.func_name);
+    // APPLY(name) and arrayMap(name, xs) call a function by its bare name.
+    const named = namedFunction(item);
+    if (named === "")
+      throw Error("Only column identifiers can be bound dynamically");
+    if (named) checkFunction(named);
     if (item.type === "SelectQuery") {
       const list = item.select as { children?: unknown[] };
       if (depends(item.with)) dynamic = true;

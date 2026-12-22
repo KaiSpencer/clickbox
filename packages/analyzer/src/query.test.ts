@@ -8,7 +8,7 @@ const inspect = (sql: string) =>
     Effect.map((tree) => () => inspectQuery(sql, tree, new Set(["my_udf"]))),
   );
 
-it.effect("refuses a disabled function that APPLY calls", () =>
+it.effect("refuses a disabled function that is called by name", () =>
   Effect.gen(function* () {
     for (const fn of ["sleep", "SLEEP", "my_udf", "My_UDF"])
       for (const sql of [
@@ -23,6 +23,14 @@ it.effect("refuses a disabled function that APPLY calls", () =>
         `SELECT COLUMNS('id') APPLY(${fn}) FROM t`,
         `SELECT COLUMNS(id, n) APPLY(${fn}) FROM t`,
         `SELECT 1 FROM t WHERE tuple(* APPLY(${fn})) = tuple(1)`,
+        `SELECT arrayMap(${fn}, xs) FROM t`,
+        `SELECT arrayMap(\`${fn}\`, xs) FROM t`,
+        `SELECT arrayMap((${fn}) AS f, xs) FROM t`,
+        `SELECT arrayMap(x -> arrayMap(${fn}, x), xs) FROM t`,
+        `SELECT arraySum(${fn}, xs) FROM t`,
+        `SELECT arrayPartialSort(${fn}, 1, xs) FROM t`,
+        `SELECT mapApply(${fn}, m) FROM t`,
+        `SELECT id FROM t WHERE arrayExists(${fn}, xs)`,
         `WITH c AS (SELECT * APPLY(${fn}) FROM t) SELECT * FROM c`,
       ])
         expect(yield* inspect(sql), sql).toThrow(
@@ -31,7 +39,21 @@ it.effect("refuses a disabled function that APPLY calls", () =>
   }),
 );
 
-it.effect("allows other functions in APPLY", () =>
+it.effect("refuses a parameter that would name a function", () =>
+  Effect.gen(function* () {
+    expect(
+      yield* inspect("SELECT arrayMap({f:Identifier}, xs) FROM t"),
+    ).toThrow("Only column identifiers can be bound dynamically");
+    for (const sql of [
+      "SELECT arrayMap(x -> x, {c:Identifier}) FROM t",
+      "SELECT arraySum({c:Identifier}) FROM t",
+      "SELECT arrayPartialSort({c:Identifier}, xs) FROM t",
+    ])
+      expect(yield* inspect(sql), sql).not.toThrow();
+  }),
+);
+
+it.effect("allows other functions, and columns that share a name", () =>
   Effect.gen(function* () {
     for (const sql of [
       "SELECT * APPLY(sum) FROM t",
@@ -39,8 +61,13 @@ it.effect("allows other functions in APPLY", () =>
       "SELECT * APPLY(toString, 'p_') FROM t",
       "SELECT * APPLY(x -> x + 1) FROM t",
       "SELECT COLUMNS('id') APPLY(toString) APPLY(length) FROM t",
-      // Only the function is checked, not a column of the same name.
+      "SELECT arrayMap(toString, xs), arraySort(negate, xs) FROM t",
+      // These read columns called sleep, url, file and my_udf.
       "SELECT COLUMNS(sleep, url) APPLY(max) FROM t",
+      "SELECT arrayMap(x -> x, url), arrayMap(toString, file) FROM t",
+      "SELECT arraySum(url), arraySort(my_udf), arrayExists(file) FROM t",
+      "SELECT arrayPartialSort(sleep, xs), arrayTopK(my_udf, xs) FROM t",
+      "SELECT has(url, 'a'), arrayConcat(url, file) FROM t",
     ])
       expect(yield* inspect(sql), sql).not.toThrow();
   }),
