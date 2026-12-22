@@ -1,5 +1,6 @@
 import * as binary from "@clickhouse/rowbinary/writer";
 import { setImmediate } from "node:timers/promises";
+import { types } from "node:util";
 import { definition, type Definition, type Fields, type Value } from "./sql.ts";
 import { InvalidParameter, UnsupportedType } from "./errors.ts";
 import { invalidValue } from "./bindings.ts";
@@ -87,6 +88,47 @@ function writer(type: Definition): binary.Writer<Value> {
   }
 }
 
+// Copy the arrays and objects of a value, reading each getter once.
+// structuredClone also copies every string, into memory outside the heap that
+// is slow to be reused. Many large rows at once could then exhaust it.
+function snapshot(value: unknown, seen = new Map<object, unknown>()): unknown {
+  if (value === null || typeof value !== "object") {
+    if (typeof value === "function" || typeof value === "symbol")
+      throw new TypeError("Expected plain data");
+    return value;
+  }
+  // A value can hold the same object several times, or itself.
+  if (seen.has(value)) return seen.get(value);
+  if (!types.isProxy(value) && Array.isArray(value)) {
+    const copy: unknown[] = [];
+    seen.set(value, copy);
+    const { length } = value;
+    for (let i = 0; i < length; i++) {
+      // No type accepts a hole. Keep the first one and skip the rest.
+      if (!Object.hasOwn(value, i)) {
+        copy.length = length;
+        break;
+      }
+      copy.push(snapshot(value[i], seen));
+    }
+    return copy;
+  }
+  if (
+    types.isProxy(value) ||
+    Object.prototype.toString.call(value) !== "[object Object]"
+  )
+    return structuredClone(value);
+  const copy = {};
+  seen.set(value, copy);
+  for (const key of Object.keys(value))
+    // Assigning to __proto__ would not create a property.
+    Object.defineProperty(copy, key, {
+      value: snapshot((value as Record<string, unknown>)[key], seen),
+      enumerable: true,
+    });
+  return copy;
+}
+
 export function encoder(fields: Fields) {
   const columns = Object.entries(fields).map(([name, sql]) => {
     const type = definition(sql);
@@ -136,7 +178,7 @@ export function encoder(fields: Fields) {
         // to the unchecked binary writers. Snapshot only container values.
         if (value !== null && typeof value === "object") {
           try {
-            value = structuredClone(value);
+            value = snapshot(value) as Value;
           } catch {
             throw new InvalidParameter(
               "Expected plain data for rows[" + i + "]." + name,

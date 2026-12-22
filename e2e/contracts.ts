@@ -27,7 +27,7 @@ import byValue, {
   type Row as ValueRow,
   type Params as ValueParams,
 } from "./queries/by_value.sql";
-import type { Query } from "clickbox";
+import type { BatchFailed, Query, Writer } from "clickbox";
 
 export type Equal<A, B> =
   (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2
@@ -211,6 +211,13 @@ void eventWriter.add(batch);
 void eventWriter.write({ id: 1n, workspace_id: 1n, name: "sent" });
 // @ts-expect-error Wrong integer representation
 void eventWriter.add({ id: 1, workspace_id: 1n, name: "sent" });
+insertEvents.writer(client, {
+  // @ts-expect-error The rows have no email
+  onBatchFailed: (_failure: BatchFailed<EventRow & { email: string }>) => {},
+});
+// @ts-expect-error This would allow rows without the other columns
+const partialWriter: Writer<Pick<EventRow, "id">> = eventWriter;
+void partialWriter;
 // @ts-expect-error Failures must be handled
 insertEvents.writer(client, {});
 // @ts-expect-error Each listed column is required

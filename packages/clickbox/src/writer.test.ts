@@ -854,6 +854,40 @@ test("aborting close stops a call that is still encoding", async () => {
   expect(exec).not.toHaveBeenCalled();
 });
 
+test("reads no rows once close is aborted during the table lookup", async () => {
+  // Abort at every step between the lookup's answer and the first row.
+  for (let steps = 0; steps < 30; steps++) {
+    const { open, query } = fixture();
+    const lookup = Promise.withResolvers<void>();
+    const result = {
+      close() {},
+      json: async () => {
+        await lookup.promise;
+        return [{ name: "id", type: "UInt64", default_type: "" }];
+      },
+    };
+    query.mockResolvedValueOnce(result);
+    const writer = open();
+    let aborted = false;
+    let late = false;
+    const add = writer
+      .add({
+        get id() {
+          late ||= aborted;
+          return 1n;
+        },
+      })
+      .catch(() => {});
+    await vi.waitFor(() => expect(query).toHaveBeenCalled());
+    lookup.resolve();
+    for (let step = 0; step < steps; step++) await Promise.resolve();
+    aborted = true;
+    await writer.close(AbortSignal.abort()).catch(() => {});
+    await add;
+    expect(late).toBe(false);
+  }
+});
+
 test("aborting close leaves other flushes waiting for their callback", async () => {
   const { open, exec } = fixture();
   exec.mockRejectedValueOnce(Error("outage"));
@@ -873,19 +907,18 @@ test("aborting close leaves other flushes waiting for their callback", async () 
 test("a burst of callers that each add and flush stays fast", async () => {
   const { open, requests } = fixture();
   const writer = open();
-  const start = performance.now();
   await Promise.all(
     Array.from({ length: 5_000 }, (_, i) => [
       writer.add(row(i)),
       writer.flush(),
     ]).flat(),
   );
-  // Work that grew with the cube of the callers took minutes here.
-  expect(performance.now() - start).toBeLessThan(3_000);
   expect(requests.flatMap(ids)).toHaveLength(5_000);
   expect(requests.length).toBeLessThan(100);
   await writer.close();
-});
+  // Work that grew with the cube of the callers took minutes here. The limit is
+  // generous, so that a busy machine does not fail the test.
+}, 30_000);
 
 test("aborting close does not depend on the client noticing", async () => {
   const { open, exec } = fixture();

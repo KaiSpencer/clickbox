@@ -10,6 +10,8 @@ import {
 import { decodeRows } from "./rows.ts";
 import type { Value } from "./sql.ts";
 
+// Functions that take rows are properties, not methods, because TypeScript
+// does not check the parameters of methods strictly.
 export interface WriterOptions<R> {
   /** Send a batch once it holds this many rows. Default 10,000. */
   readonly maxRows?: number;
@@ -29,7 +31,7 @@ export interface WriterOptions<R> {
    * Called once for every batch that fails. The writer never sends it again.
    * Do not await the writer's own methods here. They can be waiting for it.
    */
-  onBatchFailed(failure: BatchFailed<R>): void | PromiseLike<void>;
+  readonly onBatchFailed: (failure: BatchFailed<R>) => void | PromiseLike<void>;
 }
 
 export interface Writer<R> extends AsyncDisposable {
@@ -37,9 +39,12 @@ export interface Writer<R> extends AsyncDisposable {
    * Resolves once the rows are checked and buffered. They are not in
    * ClickHouse yet.
    */
-  add(rows: R | readonly R[], signal?: AbortSignal): Promise<void>;
+  readonly add: (rows: R | readonly R[], signal?: AbortSignal) => Promise<void>;
   /** Resolves once ClickHouse has confirmed the batch that holds the rows. */
-  write(rows: R | readonly R[], signal?: AbortSignal): Promise<void>;
+  readonly write: (
+    rows: R | readonly R[],
+    signal?: AbortSignal,
+  ) => Promise<void>;
   /** Sends what is buffered and waits for every call made so far. */
   flush(signal?: AbortSignal): Promise<void>;
   /**
@@ -340,6 +345,8 @@ export function writer(
         lifetime.signal.throwIfAborted();
       },
     };
+    // The signals can abort while the lookup's result is on its way here.
+    stop.throwIfAborted();
     const chunks = await encoder.encode(rows, stop, maxBuffered);
     stop.throwIfAborted();
     // The encoder's chunks sit in 64 KiB buffers. Copy them, or every
