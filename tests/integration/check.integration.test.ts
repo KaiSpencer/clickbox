@@ -612,13 +612,35 @@ it.live("judges filters against the schema being checked", () =>
 
 it.live("refuses to work out notes for a live schema", () =>
   Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
     const root = yield* fixture;
-    for (const args of [["--live"], ["--source", "live"]]) {
+    const refused = Effect.fn(function* (args: string[], message: string) {
       const result = yield* run(root, ["--performance", "--json", ...args]);
       expect(result.status).toBe(2);
-      expect(JSON.parse(result.stdout).diagnostics).toMatchObject([
-        { code: "CB3001", message: expect.stringContaining("--performance") },
-      ]);
-    }
+      expect(JSON.parse(result.stdout)).toMatchObject({
+        diagnostics: [
+          { code: "CB3001", message: expect.stringContaining(message) },
+        ],
+        notes: null,
+      });
+    });
+    const message = "--performance needs a schema from local files";
+    yield* refused(["--live"], message);
+    yield* refused(["--source", "live"], message);
+    // Other usage errors have the same shape.
+    yield* refused(["--project", "missing"], "");
+    yield* refused(["--unknown"], "Usage");
+    yield* fs.writeFileString(
+      join(root, "tsconfig.json"),
+      JSON.stringify({
+        contentMappers: [
+          { package: "clickbox-cli", options: { source: "live" } },
+        ],
+        include: ["queries/**/*.sql"],
+      }),
+    );
+    yield* refused([], message);
+    const offline = yield* run(root, ["--performance", "--offline", "--json"]);
+    expect(JSON.parse(offline.stdout).notes).toEqual([]);
   }).pipe(Effect.provide(NodeServices.layer)),
 );

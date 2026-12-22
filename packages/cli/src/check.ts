@@ -206,11 +206,14 @@ const run = Effect.fn("Check.run")(function* (
 export const check = (args: string[]) =>
   Effect.gen(function* () {
     const report = new Report();
+    // Usage errors are reported in the requested form too.
     let json = args.includes("--json");
+    if (args.includes("--performance")) report.notes = null;
     let failure = "Cannot read project configuration";
     try {
       const { values, positionals } = options(args);
       json = !!values.json;
+      report.notes = values.performance ? null : undefined;
       if (values.help) {
         console.log(usage);
         return;
@@ -240,7 +243,6 @@ export const check = (args: string[]) =>
         throw new InputError(
           "--performance needs a schema from local files. Use --offline or --source desired.",
         );
-      if (values.performance) report.notes = null;
       report.mode = mode === "live" ? "live" : "offline";
       if (
         values.source !== undefined ||
