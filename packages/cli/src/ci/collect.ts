@@ -371,32 +371,27 @@ const describeJob = Effect.fn("CI.describeJob")(function* (
     );
 });
 
-// Whether a job copies every older row into the tables that a view uses, and
-// not into earlier ones with the same names.
+// Whether a job with the tables of a view copies every older row, and not into
+// earlier tables with the same names.
 function covers(
   job: Job,
-  view: { source: string; destination: string },
   // From when the job can have finished to the statement that adds the view.
   since: MigrationSteps,
   rows: ReturnType<typeof withRows> | undefined,
 ) {
   const tables = [job.source, job.destination];
-  return (
-    job.source === view.source &&
-    job.destination === view.destination &&
-    !since.some((s, i) => {
-      const got = rows?.get(s.path);
-      // Rows that arrive after the job, and too early for the view.
-      if (got?.copied.has(job.source) && got.job !== job.name) return true;
-      if (i === since.length - 1) return false;
-      return (
-        got?.arrived.has(job.source) ||
-        (s.kind === "dropTable" && tables.includes(s.target)) ||
-        (s.kind === "renameTable" &&
-          (tables.includes(s.target) || tables.includes(s.to)))
-      );
-    })
-  );
+  return !since.some((s, i) => {
+    const got = rows?.get(s.path);
+    // Rows that arrive after the job, and too early for the view.
+    if (got?.copied.has(job.source) && got.job !== job.name) return true;
+    if (i === since.length - 1) return false;
+    return (
+      got?.arrived.has(job.source) ||
+      (s.kind === "dropTable" && tables.includes(s.target)) ||
+      (s.kind === "renameTable" &&
+        (tables.includes(s.target) || tables.includes(s.to)))
+    );
+  });
 }
 
 const summarize = ([first, ...rest]: readonly (readonly [string, string])[]) =>
@@ -1108,25 +1103,66 @@ export const collect = Effect.fn("CI.collect")(function* (
       const gate = steps.findIndex((s) => s.requires === name);
       return gate < 0 ? steps.length : gate;
     };
-    // The statements before which a job can start. A new one starts when
+    const between = (i: number) =>
+      i === 0 ||
+      i === steps.length ||
+      migration(steps[i]!) !== migration(steps[i - 1]!);
+    // The first statement before which a job can start. A new one starts when
     // everything before the first statement that waits for it is deployed. One
-    // from the base branch can have run after any earlier migration. Both need
-    // their tables, and a destination without rows.
-    const starts = ({ name, source, destination, requires }: Job) => {
+    // from the base branch can have run after any earlier migration on which it
+    // works. Both need an empty destination.
+    const startOf = Effect.fn("CI.start")(function* (job: Job) {
+      const { name, source, destination, requires } = job;
+      const tables = [source, destination];
       const latest = gateOf(name);
       const required = steps.findLastIndex((s) => migration(s) === requires);
-      const found: number[] = [];
-      for (let i = older.has(name) ? required + 1 : latest; i <= latest; i++) {
-        const between =
-          i === 0 ||
-          i === latest ||
-          migration(steps[i]!) !== migration(steps[i - 1]!);
-        if (!between || written?.[i]?.has(destination)) continue;
+      // What deploying compares with the run.
+      const revision = (step: Step | undefined) =>
+        Effect.gen(function* () {
+          const state = yield* stateBefore(step);
+          if (!state) return yield* Effect.fail("unknown" as const);
+          const found = yield* checkPlan(job.definition, state.tables);
+          yield* describeJob(job, false, []).pipe(
+            Effect.provideContext(yield* engineFor(state.root)),
+          );
+          return found;
+        }).pipe(Effect.result);
+      let failed: number | undefined;
+      for (let i = older.has(name) ? required + 1 : latest; i < latest; i++) {
+        if (!between(i) || written?.[i]?.has(destination)) continue;
         const present = activeTables(steps.slice(0, i));
-        if (present.has(source) && present.has(destination)) found.push(i);
+        if (!tables.every((table) => present.has(table))) continue;
+        // Deploying refuses a run on tables that were replaced since.
+        if (
+          latest < steps.length &&
+          steps
+            .slice(i, latest)
+            .some(
+              (s) =>
+                (s.kind === "dropTable" && tables.includes(s.target)) ||
+                (s.kind === "renameTable" &&
+                  (tables.includes(s.target) || tables.includes(s.to))),
+            )
+        )
+          continue;
+        // Nothing that could make the job work has changed.
+        if (
+          failed !== undefined &&
+          !steps
+            .slice(failed, i)
+            .some((s) => s.kind === "create" || tables.includes(s.target))
+        )
+          continue;
+        const then = yield* revision(steps[i]);
+        if (then._tag === "Success") {
+          if (latest === steps.length) return i;
+          const now = yield* revision(steps[latest]);
+          if (now._tag === "Failure" || now.success === then.success) return i;
+        } else if (then.failure === "unknown") return i;
+        failed = i;
       }
-      return found;
-    };
+      return written?.[latest]?.has(destination) ? undefined : latest;
+    });
     const firstWait = (name: string) =>
       pending.find((s) => s.requires === name);
     // Deploying verifies a job again when its tables changed since it last did.
@@ -1151,9 +1187,8 @@ export const collect = Effect.fn("CI.collect")(function* (
       const ran = finished.has(name);
       if (ran && !wait) return job;
       if (!ran) {
-        const by =
-          !starts(job).length && written?.[gateOf(name)]?.get(job.destination);
-        if (by)
+        const by = written?.[gateOf(name)]?.get(job.destination);
+        if (by && (yield* startOf(job)) === undefined)
           return yield* Effect.fail(
             new Error(
               by +
@@ -1320,11 +1355,13 @@ export const collect = Effect.fn("CI.collect")(function* (
           )
         : undefined;
     // Nobody knows whether a job from the base branch has run already.
-    const finishes = (job: Job) =>
-      Math.min(
-        Math.max(steps.indexOf(pending[0]!), starts(job)[0] ?? 0),
+    const finishes = Effect.fn("CI.finishes")(function* (job: Job) {
+      const start = (yield* startOf(job)) ?? 0;
+      return Math.min(
+        Math.max(steps.indexOf(pending[0]!), start),
         gateOf(job.name),
       );
+    });
     for (const step of views ? pending : []) {
       const change = classify(step, views);
       const { warnings, backfill } = review(step, views!);
@@ -1353,17 +1390,23 @@ export const collect = Effect.fn("CI.collect")(function* (
         (filled?.get(step.path)?.before.has(backfill.source) ?? true)
       ) {
         const { source, destination } = backfill;
-        const job = jobs.find(
-          (j) =>
+        let job: Job | undefined;
+        for (const candidate of jobs) {
+          if (
             // A job runs once.
-            !finished.has(j.name) &&
-            covers(
-              j,
-              backfill,
-              steps.slice(finishes(j), steps.indexOf(step) + 1),
-              filled,
-            ),
-        );
+            finished.has(candidate.name) ||
+            candidate.source !== source ||
+            candidate.destination !== destination
+          )
+            continue;
+          const since = steps.slice(
+            yield* finishes(candidate),
+            steps.indexOf(step) + 1,
+          );
+          if (!covers(candidate, since, filled)) continue;
+          job = candidate;
+          break;
+        }
         const effect =
           "only processes new rows. Rows already in " +
           source +

@@ -1472,37 +1472,48 @@ it.live("refuses a finished job that now requires a later migration", () =>
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
+// A migration that waits for a backfill, and rows for its destination.
+const seeding = () => {
+  const view =
+    "CREATE MATERIALIZED VIEW daily TO totals AS SELECT day, count() AS n FROM events GROUP BY day;";
+  const gate = "migrations/20260103000000_third/";
+  const wait = (name: string) => ({
+    [gate + "requires.json"]: JSON.stringify({ backfill: name }),
+    [gate + "migration.sql"]: "ALTER TABLE events ADD COLUMN a String;",
+  });
+  const history = job("history", "events", "20260102000000_second");
+  const spec = "backfills/history/backfill.json";
+  const refused = (by: string) => [
+    {
+      details: [
+        by +
+          " writes to totals before this job can run. A backfill needs an empty destination.",
+      ],
+    },
+  ];
+  const row = "INSERT INTO totals (day, n) VALUES ('2026-01-01', 1);";
+  const plain = JSON.stringify({
+    source: "events",
+    destination: "totals",
+    requires: "20260102000000_second",
+    from: 0,
+    to: 10,
+    batchSize: 5,
+  });
+  const { requires: _, ...free } = JSON.parse(plain);
+  const draft: Record<string, string> = {
+    ...history,
+    [spec]: JSON.stringify(free),
+  };
+  return { view, gate, wait, history, spec, refused, row, plain, free, draft };
+};
+
 it.live("refuses a backfill whose destination already gets rows", () =>
   Effect.gen(function* () {
     const { commit, report } = yield* repository({
       [first]: events + "\n" + totals,
     });
-    const view =
-      "CREATE MATERIALIZED VIEW daily TO totals AS SELECT day, count() AS n FROM events GROUP BY day;";
-    const gate = "migrations/20260103000000_third/";
-    const wait = (name: string) => ({
-      [gate + "requires.json"]: JSON.stringify({ backfill: name }),
-      [gate + "migration.sql"]: "ALTER TABLE events ADD COLUMN a String;",
-    });
-    const history = job("history", "events", "20260102000000_second");
-    const spec = "backfills/history/backfill.json";
-    const refused = (by: string) => [
-      {
-        details: [
-          by +
-            " writes to totals before this job can run. A backfill needs an empty destination.",
-        ],
-      },
-    ];
-    const row = "INSERT INTO totals (day, n) VALUES ('2026-01-01', 1);";
-    const plain = JSON.stringify({
-      source: "events",
-      destination: "totals",
-      requires: "20260102000000_second",
-      from: 0,
-      to: 10,
-      batchSize: 5,
-    });
+    const { view, gate, wait, history, spec, refused, row, plain } = seeding();
     for (const file of [history[spec]!, plain])
       for (const insert of [row, "INSERT INTO events (id) VALUES (1);"]) {
         yield* commit({
@@ -1532,6 +1543,13 @@ DROP TABLE seed;
 ${view}`,
     });
     expect((yield* report(0)).problems).toEqual([]);
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.live("knows when a job from the base branch can have run", () =>
+  Effect.gen(function* () {
+    const { view, gate, wait, history, spec, refused, row, free, draft } =
+      seeding();
     // A job on the base branch can have run before the new rows.
     const old = yield* repository({
       [first]: events + "\n" + totals,
@@ -1540,7 +1558,6 @@ ${view}`,
     yield* old.commit({ [second]: row, ...wait("history") });
     expect((yield* old.report(0)).problems).toEqual([]);
     // But not before its tables existed, also when it requires nothing.
-    const { requires: _, ...free } = JSON.parse(plain);
     const seeded = yield* repository({
       [first]: [events, totals, row].join("\n"),
       ...history,
@@ -1558,7 +1575,6 @@ ${view}`,
     expect((yield* seeded.report(1)).problems).toMatchObject(
       refused("20260101000000_initial/migration.sql#00000003"),
     );
-    const draft = { ...history, [spec]: JSON.stringify(free) };
     const replaced = yield* repository({
       [first]: events + "\n" + totals,
       ...draft,
@@ -1596,6 +1612,55 @@ ${view}`,
     expect((yield* emptied.report(1)).problems).toMatchObject(
       refused("20260103000000_third/migration.sql#00000002"),
     );
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.live("only counts a run that the waiting migration accepts", () =>
+  Effect.gen(function* () {
+    const { view, gate, wait, history, spec, refused, row, draft } = seeding();
+    // A run on the old table does not count for the new one.
+    const swapped = yield* repository({
+      [first]: events + "\n" + totals,
+      ...draft,
+    });
+    yield* swapped.commit({
+      [second]: ["DROP TABLE totals;", totals, row].join("\n"),
+      ...wait("history"),
+    });
+    expect((yield* swapped.report(1)).problems).toMatchObject(
+      refused("20260102000000_second/migration.sql#00000003"),
+    );
+    // Nor can a job have run before the columns that it reads existed.
+    for (const file of [
+      history[spec]!.replace('"requires":"20260102000000_second",', ""),
+      draft[spec],
+    ]) {
+      const keyed = yield* repository({
+        [first]: events.replaceAll("id", "key") + "\n" + totals,
+        ...draft,
+        [spec]: file,
+      });
+      const add = "ALTER TABLE events ADD COLUMN id UInt64;\n";
+      yield* keyed.commit({
+        ...wait("history"),
+        [second]: add + row,
+        [gate + "migration.sql"]: view,
+      });
+      expect((yield* keyed.report(1)).problems).toMatchObject(
+        refused("20260102000000_second/migration.sql#00000002"),
+      );
+      yield* keyed.commit({
+        [second]: add + "INSERT INTO events (key) VALUES (1);",
+      });
+      const later = yield* keyed.report(0, "--fail-on", "backfill");
+      expect(kinds(later.reviews)).toContainEqual(["deploy", "daily"]);
+    }
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.live("does not count a job that could not run on the base branch", () =>
+  Effect.gen(function* () {
+    const { view, wait, history, spec, refused, row, free, draft } = seeding();
     // A job that this branch corrects cannot have run before.
     const invalid = JSON.stringify({ ...free, batchSize: 0 });
     const fixed = yield* repository({
