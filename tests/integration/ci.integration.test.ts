@@ -2335,9 +2335,19 @@ it.live("accepts the jobs that backfill create writes", () =>
         "id UInt32, note String, total UInt64",
         "SummingMergeTree",
       ],
+      states: [
+        "id, count() AS n, avgState(size) AS mean, uniqExactState(note) AS notes",
+        "id UInt32, n SimpleAggregateFunction(sum, UInt64), mean AggregateFunction(avg, UInt32), notes AggregateFunction(uniqExact, String)",
+        "AggregatingMergeTree",
+      ],
     } as const;
-    const keys = { single: "id", several: "id, day", summed: "id, note" };
-    const names = ["single", "several", "summed"] as const;
+    const keys = {
+      single: "id",
+      several: "id, day",
+      summed: "id, note",
+      states: "id",
+    };
+    const names = ["single", "several", "summed", "states"] as const;
     yield* commit({
       [second]: names
         .map((name) => {
@@ -2347,7 +2357,16 @@ CREATE MATERIALIZED VIEW ${name}_mv TO ${name} AS SELECT ${query} FROM events GR
         })
         .join("\n"),
     });
-    expect(kinds((yield* report(1, "--fail-on", "backfill")).reviews)).toEqual(
+    // The report cannot name the result types of a view that writes states.
+    const states = {
+      kind: "view",
+      subject: "materialized views",
+      message: "could not all be checked. Review these by hand.",
+      details: [expect.stringContaining("states_mv")],
+    };
+    const missing = yield* report(1, "--fail-on", "backfill");
+    expect(missing.reviews[0]).toEqual(states);
+    expect(kinds(missing.reviews.slice(1))).toEqual(
       names.map((name) => ["backfill", name + "_mv"]),
     );
     for (const name of names) {
@@ -2381,7 +2400,8 @@ CREATE MATERIALIZED VIEW ${name}_mv TO ${name} AS SELECT ${query} FROM events GR
     const covered = yield* report(0, "--fail-on", "backfill");
     expect(covered.problems).toEqual([]);
     expect(covered.unchecked).toEqual([]);
-    expect(kinds(covered.reviews)).toEqual(
+    expect(covered.reviews[0]).toEqual(states);
+    expect(kinds(covered.reviews.slice(1))).toEqual(
       names.map((name) => ["deploy", name + "_mv"]),
     );
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
