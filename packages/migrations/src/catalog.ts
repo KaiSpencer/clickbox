@@ -141,7 +141,8 @@ const addsNothing = Effect.fn("Schema.addsNothing")(function* (
     tables.delete(step.target);
     tables.set(step.to, table);
   }
-  if (step.kind === "dropColumn")
+  // An exact name goes first. Otherwise this drops the fields of a Nested column.
+  if (step.kind === "dropColumn" && !table?.delete(step.column))
     for (const name of table ?? [])
       if (names(name, step.column)) table?.delete(name);
   if (step.kind === "renameColumn" && table?.delete(step.column))

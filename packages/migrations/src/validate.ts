@@ -341,6 +341,19 @@ function addedColumn(
   const mark = (text: string) => ({ ...tokens[0]!, text, word: false });
   return [mark("("), ...tokens.slice(start, end), mark(")")];
 }
+// What DROP COLUMN removes: the column of that name, or else every field of a
+// Nested column, which ClickHouse stores as columns such as n.x.
+function droppedColumns(
+  columns: ReadonlyMap<string, ColumnState>,
+  column: string,
+) {
+  const exact = columns.get(column);
+  if (exact && exact.type !== "Nested") return { group: false, all: [column] };
+  return {
+    group: true,
+    all: [...columns.keys()].filter((name) => names(name, column)),
+  };
+}
 const validate = Effect.fn("Migration.validate")(function* (
   steps: MigrationSteps,
   mode: "local" | "live",
@@ -421,10 +434,19 @@ const validate = Effect.fn("Migration.validate")(function* (
       }
       if (step.kind === "dropColumn" && step.ifExists) {
         if (!table) return "No table " + step.target + " exists at this point.";
-        if (![...table.columns.keys()].some((c) => names(c, step.column))) {
+        const { group, all } = droppedColumns(table.columns, step.column);
+        if (!all.length) {
           absent.add(step.path);
           return true;
         }
+        if (group)
+          return (
+            "ClickHouse ignores DROP COLUMN IF EXISTS for a Nested column, such as " +
+            step.target +
+            "." +
+            step.column +
+            ". Leave out IF EXISTS."
+          );
       }
       if (step.kind === "create") {
         const refused = refusedTable(ast);
@@ -735,15 +757,14 @@ const validate = Effect.fn("Migration.validate")(function* (
             ...(owner && { owner: renamed(owner) }),
             columns: new Set([...use.columns].map(renamed)),
           }));
-        } else
-          table.uses = table.uses.filter((use) => use.owner !== step.column);
-        for (const name of table.columns.keys())
-          if (
-            step.kind === "dropColumn"
-              ? names(name, step.column)
-              : name === step.column
-          )
-            table.columns.delete(name);
+          table.columns.delete(column);
+          return true;
+        }
+        const gone = new Set(droppedColumns(table.columns, step.column).all);
+        table.uses = table.uses.filter(
+          ({ owner }) => owner === undefined || !gone.has(owner),
+        );
+        for (const name of gone) table.columns.delete(name);
         return true;
       }
       const refused = refusedView(ast);

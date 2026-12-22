@@ -1497,7 +1497,42 @@ it.effect.each<readonly [readonly string[], true | "absent" | string]>([
   [["ALTER TABLE t DROP COLUMN IF EXISTS s"], true],
   [["ALTER TABLE t DROP COLUMN IF EXISTS s;"], true],
   [["ALTER TABLE t DROP COLUMN IF EXISTS other"], "absent"],
-  [["ALTER TABLE t DROP COLUMN IF EXISTS nested"], true],
+  // ClickHouse removes nothing here, and says nothing.
+  [["ALTER TABLE t DROP COLUMN IF EXISTS nested"], "Leave out IF EXISTS"],
+  [
+    [
+      "ALTER TABLE t DROP COLUMN nested",
+      "ALTER TABLE t DROP COLUMN IF EXISTS nested",
+    ],
+    "absent",
+  ],
+  // A column goes before the fields of a group with its name.
+  [
+    [
+      "ALTER TABLE t ADD COLUMN n UInt8",
+      "ALTER TABLE t ADD COLUMN `n.x` Array(UInt8)",
+      "ALTER TABLE t DROP COLUMN IF EXISTS n",
+    ],
+    true,
+  ],
+  [
+    [
+      "ALTER TABLE t ADD COLUMN n UInt8",
+      "ALTER TABLE t ADD COLUMN `n.x` Array(UInt8)",
+      "ALTER TABLE t DROP COLUMN n",
+      "ALTER TABLE t DROP COLUMN IF EXISTS n",
+    ],
+    "Leave out IF EXISTS",
+  ],
+  [
+    [
+      "ALTER TABLE t ADD COLUMN a UInt8",
+      "ALTER TABLE t ADD COLUMN `n.x` Array(UInt8) DEFAULT [a]",
+      "ALTER TABLE t DROP COLUMN n",
+      "ALTER TABLE t DROP COLUMN IF EXISTS a",
+    ],
+    true,
+  ],
   [
     [
       "ALTER TABLE t ADD COLUMN `n.x` Array(UInt8)",

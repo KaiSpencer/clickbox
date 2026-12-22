@@ -59,7 +59,7 @@ Adding a column with a TTL needs [approval](migrations.md#confirm-destructive-ch
 
 If they did not, there is nothing to drop. `migrate plan` says so, no approval is needed, and Clickbox records the statement without sending it to the server. This lets a migration start with `DROP TABLE IF EXISTS events` before it creates `events`. If the server has a table, view or column of that name that no migration created, Clickbox stops and leaves it alone. To see it, the deploying account needs `SHOW TABLES` on that name, or `SHOW COLUMNS` for a column.
 
-ClickHouse also drops a materialized view with `DROP TABLE`. Clickbox refuses that. Use `DROP VIEW`.
+ClickHouse also drops a materialized view with `DROP TABLE`. Clickbox refuses that. Use `DROP VIEW`. For a `Nested` column, ClickHouse ignores `DROP COLUMN IF EXISTS` and keeps every field, so Clickbox refuses that too. Leave out `IF EXISTS`.
 
 ### Waiting for a change
 
