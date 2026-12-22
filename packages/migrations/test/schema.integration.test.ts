@@ -315,7 +315,7 @@ it.live("a warm DDL snapshot cannot hide an invalid seed", () =>
       sql: "INSERT INTO events (missing) VALUES (1)",
     };
     const failure = yield* Effect.flip(
-      reconstructChecked([...history, seed], root, true),
+      reconstructChecked([...history, seed], root),
     );
     expect(failure).toMatchObject({ path: "seed.sql" });
   }).pipe(Effect.provide(platform)),

@@ -61,6 +61,10 @@ Clickbox refuses:
 - a view that writes into its own source table, directly or through other views. ClickHouse creates it and then refuses every insert
 - a view that reads from another materialized view, or writes into one: name the table that view writes into
 
+ClickHouse can create some of these views and then refuse every insert into the source table: those that read an `EPHEMERAL` column, use the source table's stored rows, return a type it cannot convert, or write into their own source. `migrate check` looks for them among the views that exist after the last migration, and `migrate plan` and `migrate apply` among the pending ones. If you already applied such a view, add a migration that drops or replaces it.
+
+Before it applies anything, Clickbox also runs pending `INSERT` statements in the embedded ClickHouse, to find a seed that fails in a view.
+
 `IF NOT EXISTS` is accepted on tables and views. ClickHouse would keep an existing view with a different query, so Clickbox refuses the statement if your migrations already created that name, or if an unmanaged object on the server has it.
 
 Clickbox follows every table and column that the query uses, through joins, subqueries and `WITH`. ClickHouse lets you rename a column that a view reads, and then refuses every insert into the source table. It also lets you drop a joined table or the `TO` table. A renamed column can also take a name that the query already uses for a column of another table. ClickHouse matches what a view returns to the `TO` table by name, so a new column on either side can make the view start to write a column that had its default until then. Clickbox refuses these changes offline and names the view. It also refuses to change the type or default of a column that the view reads, even through a computed column.

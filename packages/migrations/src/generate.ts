@@ -188,7 +188,7 @@ export const checkDesired = Effect.fn("Schema.checkDesired")(function* (
   if (dir === resolve(root) || !(yield* fs.exists(dir))) return false;
   const desired = yield* definitions(dir);
   const delta = differences(
-    yield* reconstructChecked(history, root, true),
+    yield* reconstructChecked(history, root),
     yield* reconstruct(desired, root),
   );
   if (delta.length)

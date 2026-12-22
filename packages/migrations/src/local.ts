@@ -36,7 +36,7 @@ export const localAnalysis = (
     Effect.gen(function* () {
       // Validate before acquiring native resources or executing any statements.
       const { local } = yield* adaptLocal(steps);
-      yield* validateReplay(local);
+      const edges = yield* validateReplay(local);
       return Layer.effect(AnalysisEngine)(
         Effect.gen(function* () {
           const db = yield* Database;
@@ -45,7 +45,7 @@ export const localAnalysis = (
               Effect.fail(replayFailure(error)),
             ),
           );
-          if (checkViews) yield* checkViewWrites(local);
+          if (checkViews) yield* checkViewWrites(local, edges);
           return yield* restrictAnalysis(db, joinUseNulls);
         }),
       ).pipe(Layer.provide([Database.chdb, MigrationJournal.memory]));
@@ -97,4 +97,9 @@ export const desiredSteps = Effect.fn("Replay.desired")(function* (
   return [...external, ...steps];
 });
 
-export { readSchema, replayed, type Snapshot } from "./schema.ts";
+export {
+  checkOwnership,
+  readSchema,
+  replayed,
+  type Snapshot,
+} from "./schema.ts";

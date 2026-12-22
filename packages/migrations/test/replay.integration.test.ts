@@ -236,14 +236,14 @@ it.live("a shared engine still executes seeds after a DDL replay", () =>
     const expected = yield* replay.at(steps);
     expect(yield* replay.at([...steps, seed])).toEqual(expected);
     expect(
-      yield* Effect.flip(replay.checked([...steps, seed], [], true)),
+      yield* Effect.flip(replay.checked([...steps, seed], [seed])),
     ).toMatchObject({ path: "seed.sql" });
     expect(yield* replay.at(steps)).toEqual(expected);
   }).pipe(Effect.provide(platform)),
 );
 
 const written = [
-  "CREATE TABLE s (id UInt32, n Nullable(UInt32), arr Array(UInt32)) ENGINE=MergeTree ORDER BY id",
+  "CREATE TABLE s (id UInt32, n Nullable(UInt32), arr Array(UInt32), e UInt32 EPHEMERAL) ENGINE=MergeTree ORDER BY id",
   "CREATE TABLE d (id UInt32, `odd ``name` String) ENGINE=MergeTree ORDER BY id",
 ];
 const view = (query: string) => "CREATE MATERIALIZED VIEW v TO d AS " + query;
@@ -276,24 +276,56 @@ it.live.each<readonly [string, string | undefined]>([
   }).pipe(Effect.scoped, Effect.provide(platform)),
 );
 
-it.live("a view that cannot write does not block its own removal", () =>
+it.live.each<readonly [string, string]>([
+  ["SELECT arr AS id FROM s", "View v returns id"],
+  ["SELECT e AS id FROM s", "A view cannot read s.e"],
+  ["SELECT id FROM s WHERE _part != ''", "A view cannot use _part"],
+])("%s does not block its own removal", ([query, reason]) =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const root = join(yield* fs.makeTempDirectoryScoped(), "migrations");
-    const history = yield* parseChanges([
-      ...written,
-      view("SELECT arr AS id FROM s"),
-    ]);
-    const fixed = [...history, ...(yield* parseChanges(["DROP VIEW v"]))];
+    const all = yield* parseChanges([...written, view(query), "DROP VIEW v"]);
+    const history = all.slice(0, -1);
     const replay = yield* openReplay(root);
     // Generation reads the history first, and caches it.
     yield* replay.at(history);
     // Only the pending views count when a migration is applied.
     yield* replay.checked(history, history.slice(0, 2));
     expect(yield* Effect.flip(replay.checked(history))).toMatchObject({
-      reason: expect.stringContaining("View v returns id"),
+      reason: expect.stringContaining(reason),
     });
-    yield* replay.checked(fixed);
+    yield* replay.checked(all);
+  }).pipe(Effect.scoped, Effect.provide(platform)),
+);
+
+it.live("a seed cannot run through a broken view that is dropped later", () =>
+  Effect.gen(function* () {
+    const all = yield* parseChanges([
+      ...written,
+      view("SELECT arr AS id FROM s"),
+      "INSERT INTO s (id) VALUES (1)",
+      "DROP VIEW v",
+    ]);
+    const replay = yield* openReplay();
+    expect(yield* Effect.flip(replay.checked(all, all.slice(2)))).toMatchObject(
+      { path: all[3]!.path },
+    );
+    // The seed was applied before.
+    yield* replay.checked(all, all.slice(4));
+  }).pipe(Effect.scoped, Effect.provide(platform)),
+);
+
+it.live("a view may return columns that its destination lacks", () =>
+  Effect.gen(function* () {
+    const replay = yield* openReplay();
+    yield* replay.checked(
+      yield* parseChanges([
+        "CREATE TABLE a (id UInt32) ENGINE=MergeTree ORDER BY id",
+        "CREATE TABLE b (id UInt32) ENGINE=MergeTree ORDER BY id",
+        "CREATE MATERIALIZED VIEW v TO b AS SELECT * FROM a",
+        "ALTER TABLE a ADD COLUMN extra UInt32",
+      ]),
+    );
   }).pipe(Effect.scoped, Effect.provide(platform)),
 );
 

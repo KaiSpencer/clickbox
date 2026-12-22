@@ -529,8 +529,11 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
     !project &&
     !risky.length &&
     !pending.some((s) => s.kind === "renameColumn")
-  )
+  ) {
+    if (pending.some((s) => s.kind === "view"))
+      yield* (yield* openReplay(root)).checked(steps, pending);
     return undefined;
+  }
   // One engine replays the applied history, then continues with the pending
   // statements. It closes before any of them reaches the target.
   const replay = yield* openReplay(root);

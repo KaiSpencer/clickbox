@@ -683,6 +683,12 @@ it.effect.each<readonly [string, string, string, boolean]>([
   }),
 );
 
+// Why ClickHouse would create the last view and then refuse its inserts.
+const brokenView = (statements: readonly string[]) =>
+  Effect.map(
+    Effect.flatMap(steps(statements), validateReplay),
+    (views) => [...views.values()].at(-1)?.broken,
+  );
 const lookup = "id NOT IN (SELECT id FROM ";
 it.effect.each<readonly [string, string | undefined]>([
   [lookup + "u PREWHERE id > 0)", "PREWHERE"],
@@ -717,7 +723,7 @@ it.effect.each<readonly [string, string | undefined]>([
   [lookup + "ids AS a WHERE a._part = '')", undefined],
 ])("a view reads its own source with %s", ([condition, refused]) =>
   Effect.gen(function* () {
-    const input = yield* steps([
+    const broken = yield* brokenView([
       "CREATE TABLE u (id UInt32, _row_exists UInt8) ENGINE=MergeTree ORDER BY id",
       sources[2]!,
       "CREATE TABLE memory (id UInt32) ENGINE=Memory",
@@ -726,10 +732,7 @@ it.effect.each<readonly [string, string | undefined]>([
       "CREATE MATERIALIZED VIEW v TO d AS SELECT id FROM u AS s WHERE " +
         condition,
     ]);
-    const result = yield* Effect.result(validateReplay(input));
-    expect(
-      result._tag === "Failure" ? String(result.failure) : undefined,
-    ).toEqual(
+    expect(broken).toEqual(
       refused &&
         expect.stringContaining(
           "A view cannot use " + refused + " on its source table u, because",
@@ -806,10 +809,8 @@ it.effect.each<readonly [string, string, string | undefined]>([
   ["SELECT id FROM raw", "a UInt32 ALIAS line", undefined],
 ])("%s with %s", ([query, columns, missing]) =>
   Effect.gen(function* () {
-    const input = yield* steps([...sources, ephemeral(columns), to(query)]);
-    const result = yield* Effect.result(validateReplay(input));
     expect(
-      result._tag === "Failure" ? String(result.failure) : undefined,
+      yield* brokenView([...sources, ephemeral(columns), to(query)]),
     ).toEqual(
       missing && expect.stringContaining(`A view cannot read ${missing},`),
     );

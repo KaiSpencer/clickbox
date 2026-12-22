@@ -218,6 +218,10 @@ export type ViewEdges = {
   // Names after IN, which may be tables or columns.
   members: readonly string[];
   destination: string;
+  // Why inserts through the view fail, although ClickHouse creates it. An
+  // applied migration can hold such a view, and a later one must be able to
+  // drop it, so checkViewWrites decides when this is an error.
+  broken?: string;
 };
 // kind is MATERIALIZED, ALIAS or EPHEMERAL.
 type ColumnState = { type: string; value?: string; kind?: string };
@@ -577,8 +581,9 @@ const validate = Effect.fn("Migration.validate")(function* (
           (table, column) => !!tables.get(table)?.columns.has(column),
         ).filter((use) => !use.startsWith("_") || !has(source, use)),
       );
+      let broken: string | undefined;
       if (stored.size)
-        return (
+        broken =
           "A view cannot use " +
           [...stored].join(", ") +
           " on its source table " +
@@ -586,8 +591,7 @@ const validate = Effect.fn("Migration.validate")(function* (
           ", because it reads the inserted rows instead of the stored table." +
           ([...stored].some((use) => use.startsWith("_"))
             ? " To read a virtual column of another table, write the table name before it."
-            : "")
-        );
+            : "");
       // ClickHouse gives a view neither an EPHEMERAL column nor an ALIAS that
       // uses one, even if the insert names it. A MATERIALIZED column is stored.
       for (const name of reads.tables) {
@@ -606,13 +610,12 @@ const validate = Effect.fn("Migration.validate")(function* (
           ])
           .find((column) => reads.columns.has(column));
         if (missing)
-          return (
+          broken ??=
             "A view cannot read " +
             name +
             "." +
             missing +
-            ", because ClickHouse does not store EPHEMERAL columns. Read a MATERIALIZED or DEFAULT column computed from it instead."
-          );
+            ", because ClickHouse does not store EPHEMERAL columns. Read a MATERIALIZED or DEFAULT column computed from it instead.";
       }
       const outputs = ast.select.list_of_selects.children[0].select.children;
       const writes = outputs.map(
@@ -632,6 +635,7 @@ const validate = Effect.fn("Migration.validate")(function* (
         sources: [...reads.tables],
         members: [...reads.members],
         destination: step.destination,
+        ...(broken && { broken }),
       });
       return true;
     }).pipe(

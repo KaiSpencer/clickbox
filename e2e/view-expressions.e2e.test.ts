@@ -1,7 +1,8 @@
+import { join } from "node:path";
 import { Effect } from "effect";
 import { expect } from "@effect/vitest";
 import { views } from "../packages/migrations/test/statements/index.ts";
-import { emptyProject, serverTests } from "./server.ts";
+import { emptyProject, fixture, serverTests } from "./server.ts";
 
 serverTests("View expressions", (it) => {
   it.effect("real materialized views apply without drift", () =>
@@ -102,6 +103,71 @@ serverTests("View expressions", (it) => {
       );
       yield* project.exec(["migrate", "apply"], /\bv\b/);
       yield* project.command("DROP VIEW v SYNC");
+    }),
+  );
+
+  it.effect("no command creates a view that cannot write", () =>
+    Effect.gen(function* () {
+      const project = yield* fixture;
+      const { fs, dir, migrations } = project;
+      const tables = project.rows(
+        "SELECT name FROM system.tables WHERE database = currentDatabase()",
+      );
+      const s =
+        "CREATE TABLE s (id UInt32, arr Array(UInt32)) ENGINE = MergeTree ORDER BY id";
+      const d = "CREATE TABLE d (id UInt32) ENGINE = MergeTree ORDER BY id";
+      const v = "CREATE MATERIALIZED VIEW v TO d AS SELECT arr AS id FROM s";
+      const refused = /View v returns id as Array\(UInt32\)/;
+      for (const [name, sql] of Object.entries({ s, d, v }))
+        yield* project.file(`schema/${name}.sql`, sql + ";\n");
+      yield* project.exec(["migrate", "generate", "bad"], refused);
+      yield* project.exec(["schema", "push"], refused);
+      yield* fs.remove(join(dir, "schema"), { recursive: true });
+      yield* project.addMigration("initial", [s, d, v].join(";\n"));
+      yield* project.exec(["migrate", "check"], refused);
+      yield* project.exec(["migrate", "plan"], refused);
+      yield* project.exec(["migrate", "apply"], refused);
+      // The seed would reach the view before the last statement drops it.
+      yield* project.addMigration(
+        "seed",
+        "INSERT INTO s (id) VALUES (1);\nDROP VIEW v",
+      );
+      const seeded = /migration\.sql#00000001/;
+      yield* project.exec(["migrate", "check"], seeded);
+      yield* project.exec(["migrate", "plan"], seeded);
+      // A project without an ID has a journal of its own.
+      const legacy = join(migrations, "20260101000000_legacy");
+      yield* fs.remove(migrations, { recursive: true });
+      yield* fs.makeDirectory(legacy, { recursive: true });
+      for (const [i, sql] of [s, d, v].entries())
+        yield* fs.writeFileString(
+          join(legacy, `00${i + 1}_step.sql`),
+          sql + ";\n",
+        );
+      yield* project.exec(["migrate", "apply"], refused);
+      expect(
+        (yield* tables).filter((t) => /"(s|d|v)"/.test(JSON.stringify(t))),
+      ).toEqual([]);
+    }),
+  );
+
+  it.effect("migrate check refuses to write into an external table", () =>
+    Effect.gen(function* () {
+      const { fs, dir, ...project } = yield* emptyProject;
+      yield* fs.remove(join(dir, "schema"), { recursive: true });
+      yield* fs.makeDirectory(join(dir, "external"));
+      yield* project.file(
+        "external/d.sql",
+        "CREATE TABLE d (id UInt32) ENGINE = MergeTree ORDER BY id;\n",
+      );
+      yield* project.addMigration(
+        "initial",
+        "CREATE TABLE s (id UInt32) ENGINE = MergeTree ORDER BY id;\nCREATE MATERIALIZED VIEW v TO d AS SELECT id FROM s",
+      );
+      yield* project.exec(
+        ["migrate", "check"],
+        /Cannot write to an external table/,
+      );
     }),
   );
 });

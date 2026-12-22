@@ -3,10 +3,15 @@ import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { fault } from "./changes.ts";
 import type { MigrationSteps } from "./source.ts";
+import type { ViewEdges } from "./validate.ts";
 
 const queries = Schema.Array(Schema.Struct({ query: Schema.String }));
 const columns = Schema.Array(
-  Schema.Struct({ name: Schema.String, type: Schema.String }),
+  Schema.Struct({
+    name: Schema.String,
+    type: Schema.String,
+    default_type: Schema.String,
+  }),
 );
 
 const quoteIdentifier = (name: string) =>
@@ -19,6 +24,7 @@ const quoteIdentifier = (name: string) =>
 // block that migration.
 export const checkViewWrites = Effect.fn("Schema.checkViewWrites")(function* (
   steps: MigrationSteps,
+  edges: ReadonlyMap<string, ViewEdges>,
 ) {
   const db = yield* Database;
   const views = new Map(
@@ -33,13 +39,23 @@ export const checkViewWrites = Effect.fn("Schema.checkViewWrites")(function* (
       )
       .pipe(Effect.flatMap(Schema.decodeUnknownEffect(queries)));
     if (!view) continue;
+    const broken = edges.get(step.path)?.broken;
+    if (broken) return yield* fault(step.path, broken);
     const describe = (source: string) =>
       db
         .rows("DESCRIBE TABLE " + source)
         .pipe(Effect.flatMap(Schema.decodeUnknownEffect(columns)));
     const source = "(" + view.query + ")";
     const destination = quoteIdentifier(step.destination);
-    const outputs = yield* describe(source);
+    const stored = new Map(
+      (yield* describe(destination))
+        .filter((c) => !/^(MATERIALIZED|ALIAS)$/.test(c.default_type))
+        .map((c) => [c.name, c.type]),
+    );
+    // SELECT * can return more columns than the destination has, once the source
+    // gets a new one. ClickHouse ignores the others.
+    const outputs = (yield* describe(source)).filter((c) => stored.has(c.name));
+    if (!outputs.length) continue;
     const writes = (list: typeof outputs, from = source) => {
       const names = list.map((c) => quoteIdentifier(c.name)).join(", ");
       return db
@@ -54,16 +70,15 @@ export const checkViewWrites = Effect.fn("Schema.checkViewWrites")(function* (
     if (!(yield* writes(outputs, destination))) {
       unwritable ??= fault(
         step.path,
-        `View ${name} writes to ${step.destination}, which cannot take new rows. A view must not lead back to its own source table. Every insert into the source table would fail.`,
+        `View ${name} writes to ${step.destination}, which cannot take new rows. Another view that reads from it fails, or the views lead back to their own source table. Every insert into the source table would fail.`,
       );
       continue;
     }
-    const types = yield* describe(destination);
     for (const output of outputs)
       if (!(yield* writes([output])))
         return yield* fault(
           step.path,
-          `View ${name} returns ${output.name} as ${output.type}, which ClickHouse cannot convert to ${types.find((c) => c.name === output.name)?.type ?? "its type"} in ${step.destination}. Every insert into the source table would fail.`,
+          `View ${name} returns ${output.name} as ${output.type}, which ClickHouse cannot convert to ${stored.get(output.name)} in ${step.destination}. Every insert into the source table would fail.`,
         );
     return yield* fault(
       step.path,
