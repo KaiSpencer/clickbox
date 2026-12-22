@@ -1,4 +1,5 @@
 import { driverError, queryId } from "./driver.ts";
+import { randomUUID } from "node:crypto";
 import { Readable } from "node:stream";
 import { ClickHouseError, type ClickHouseClient } from "@clickhouse/client";
 import { encoder } from "./encode.ts";
@@ -9,13 +10,22 @@ import {
 } from "./errors.ts";
 import { insertFields, validNames, type Value } from "./sql.ts";
 
+export interface InsertOptions {
+  readonly signal?: AbortSignal;
+  /**
+   * Let ClickHouse group this request with others before it writes a part.
+   * The call still waits until the rows are flushed.
+   */
+  readonly asyncInsert?: boolean;
+}
+
 export interface Insert<R> {
   readonly sql: string;
   readonly columns: readonly string[];
   insert(
     client: ClickHouseClient,
     rows: readonly R[],
-    signal?: AbortSignal,
+    options?: AbortSignal | InsertOptions,
   ): Promise<void>;
   invalidate(client: ClickHouseClient): void;
 }
@@ -135,7 +145,9 @@ export function insert(
     invalidate(client) {
       cache.delete(client);
     },
-    async insert(client, rows, signal) {
+    async insert(client, rows, options = {}) {
+      const { signal, asyncInsert = false }: InsertOptions =
+        "aborted" in options ? { signal: options } : options;
       signal?.throwIfAborted();
       if (!Array.isArray(rows))
         throw new InvalidParameter("Expected an array of INSERT rows");
@@ -152,7 +164,16 @@ export function insert(
           values,
           abort_signal: signal,
           clickhouse_settings: {
-            async_insert: 0,
+            // Both are explicit because the server enables async inserts by
+            // default and a profile can turn off waiting. The token stops
+            // ClickHouse dropping equal rows from another call as a repeat.
+            ...(asyncInsert
+              ? {
+                  async_insert: 1,
+                  wait_for_async_insert: 1,
+                  insert_deduplication_token: randomUUID(),
+                }
+              : { async_insert: 0 }),
             wait_end_of_query: 1,
             input_format_with_names_use_header: 1,
             input_format_with_types_use_header: 1,

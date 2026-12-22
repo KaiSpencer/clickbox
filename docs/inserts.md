@@ -6,6 +6,7 @@ Write rows with the same typed imports you use for reads. Clickbox checks the co
 | --- | --- | --- |
 | [Single-row insert](#insert-one-row) | One row built from typed parameters | `execute()` |
 | [Bulk insert](#bulk-inserts) | A batch of rows in one binary request | `insert()` |
+| [Async insert](#async-inserts) | A few rows at a time from many processes | `insert()` with `asyncInsert` |
 
 ## Insert one row
 
@@ -86,7 +87,7 @@ await Effect.runPromise(
 );
 ```
 
-With Effect, use `yield* db.insert(insertEvents, rows)`. Both APIs take a readonly array. The Promise API accepts an `AbortSignal` as an optional third argument, and Effect forwards interruption to the same implementation.
+With Effect, use `yield* db.insert(insertEvents, rows)`. Both APIs take a readonly array. The Promise API accepts an `AbortSignal`, or options such as `{ signal, asyncInsert }`, as an optional third argument. Effect takes the same options without `signal` and forwards interruption to the same implementation.
 
 ### Row shape
 
@@ -109,3 +110,42 @@ After a schema change you can also call `insertEvents.invalidate(client)` to loo
 
 > [!WARNING]
 > Clickbox never retries a write. After a batch is dispatched, a cancellation, server error or lost acknowledgement can leave some or all rows written. Check the target before replaying an uncertain batch.
+
+### Equal batches can be dropped
+
+ClickHouse can treat a batch as a repeat of an earlier one and drop it. The insert succeeds and `insert()` reports no error, but no rows are added.
+
+This happens when a batch has the same rows as a recent one and the table remembers recent inserts. Replicated tables do by default. Plain `MergeTree` tables do only when `non_replicated_deduplication_window` is above zero.
+
+It protects you when you send a batch again by hand, but it also drops batches that are meant to be equal, such as two heartbeats with no timestamp. To keep both, include a column that differs, such as an ID or an exact time. [Async inserts](#async-inserts) are not affected.
+
+## Async inserts
+
+Each plain `insert()` writes at least one part, and many small parts slow ClickHouse down. When rows arrive a few at a time from many processes or serverless functions, let the server group them.
+
+```ts Promise
+await insertEvents.insert(client, rows, { asyncInsert: true });
+```
+
+```ts Effect
+import { ClickHouse } from "clickbox/effect";
+import { Effect } from "effect";
+
+const program = Effect.gen(function* () {
+  const db = yield* ClickHouse;
+  return yield* db.insert(insertEvents, rows, { asyncInsert: true });
+});
+
+await Effect.runPromise(
+  program.pipe(Effect.provide(ClickHouse.layer(client))),
+);
+```
+
+ClickHouse queues the rows and writes them with other queued requests that use the same statement, user and settings. By default it waits up to 200 ms. If you already have a large batch, use a plain `insert()`.
+
+- **Success means the rows were written.** Clickbox always sets `wait_for_async_insert=1`, even if your client or server profile turns it off. Without it, ClickHouse reports success before it has checked or written the rows. Calls therefore take longer, so send them concurrently rather than one after another.
+- **One caller can fail another.** Clickbox still checks your values before sending. If ClickHouse then refuses the grouped write, for example because one row breaks a `CHECK` constraint, every call in that group fails with `DatabaseRejected`. The error may describe a row that another caller sent.
+- **A failure does not mean nothing was written.** The rows can still arrive after a timeout, a cancellation or a lost connection. ClickHouse reports its own wait timeout as `DatabaseRejected`. Clickbox does not send them again.
+- **Equal rows are kept.** Each call carries its own deduplication token, so ClickHouse does not mistake it for a repeat. This also means that sending a call again can store its rows twice.
+
+[Single-row inserts](#insert-one-row) have no such option, because ClickHouse does not queue `INSERT … SELECT`.
