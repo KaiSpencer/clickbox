@@ -1,8 +1,12 @@
 import { definition, hasEnum } from "clickbox/sql";
 
 type Node = Record<string, unknown>;
+interface Parameter {
+  name: string;
+  array: boolean;
+}
 // The Enum parameter that each alias stands for.
-type Scope = ReadonlyMap<string, string>;
+type Scope = ReadonlyMap<string, Parameter>;
 
 const isNode = (value: unknown): value is Node =>
   !!value && typeof value === "object" && !Array.isArray(value);
@@ -12,12 +16,14 @@ const isText = (type: unknown) =>
   typeof type === "string" &&
   type.replace(/\b(?:Array|LowCardinality|Nullable)\(|[)\s]/g, "") === "String";
 
-function enumParameter(node: unknown, scope: Scope): string | undefined {
+function enumParameter(node: unknown, scope: Scope): Parameter | undefined {
   if (!isNode(node)) return;
-  if (node.type === "QueryParameter")
-    return hasEnum(definition(String(node.param_type)))
-      ? String(node.name)
+  if (node.type === "QueryParameter") {
+    const type = definition(String(node.param_type));
+    return hasEnum(type)
+      ? { name: String(node.name), array: type.kind === "Array" }
       : undefined;
+  }
   if (node.type !== "Identifier") return;
   // An Identifier parameter could name any alias.
   if (list(node).length) return scope.values().next().value;
@@ -35,27 +41,32 @@ function areNames(value: unknown): boolean {
 
 function selectScope(select: Node, parent: Scope): Scope {
   const aliased: [string, Node][] = [];
-  function collect(value: unknown) {
+  const hidden = new Set<string>();
+  function collect(value: unknown, lambda: boolean) {
     if (!value || typeof value !== "object") return;
     if (isNode(value)) {
       // The alias of a table does not hide the alias of a value.
       if (value.type === "SelectQuery" || value.type === "TableExpression")
         return;
-      if (typeof value.alias === "string") aliased.push([value.alias, value]);
+      if (typeof value.alias === "string") {
+        aliased.push([value.alias, value]);
+        // An alias inside a lambda only exists there.
+        if (!lambda && value.type !== "Identifier") hidden.add(value.alias);
+      }
+      lambda ||= value.type === "Function" && value.name === "lambda";
     }
-    Object.values(value).forEach(collect);
+    for (const child of Object.values(value)) collect(child, lambda);
   }
-  Object.values(select).forEach(collect);
+  for (const child of Object.values(select)) collect(child, false);
   const scope = new Map(parent);
-  for (const [alias, node] of aliased)
-    if (node.type !== "Identifier") scope.delete(alias);
+  for (const alias of hidden) scope.delete(alias);
   // An alias can refer to one that is declared after it.
   let size;
   do {
     size = scope.size;
     for (const [alias, node] of aliased) {
-      const name = enumParameter(node, scope);
-      if (name) scope.set(alias, name);
+      const parameter = enumParameter(node, scope);
+      if (parameter) scope.set(alias, parameter);
     }
   } while (scope.size > size);
   return scope;
@@ -80,10 +91,10 @@ export function checkEnums(tree: unknown) {
       return;
     }
     if (!isNode(value)) return;
-    const name = enumParameter(value, scope);
-    if (name)
+    const parameter = enumParameter(value, scope);
+    if (parameter)
       throw Error(
-        `Enum parameter ${name} is used where its text could give another result. Use =, !=, column IN {…} or has(column, {…}) with names, or convert it first with toString() or CAST(… AS Array(String))`,
+        `Enum parameter ${parameter.name} is used where its text could give another result. Use =, !=, column IN {…} or has(column, {…}) with names, or convert it first with toString() or CAST(… AS Array(String))`,
       );
     if (value.type === "SelectQuery") {
       const inner = selectScope(value, scope);
@@ -132,11 +143,14 @@ export function checkEnums(tree: unknown) {
       return;
     }
     if (
-      /^(?:equals|notequals|is(?:not)?distinctfrom|is(?:not)?null|(?:not)?empty|length|tostring)$/.test(
+      /^(?:equals|notequals|is(?:not)?distinctfrom|is(?:not)?null|tostring)$/.test(
         fn,
       )
     )
       accepts = isEnum;
+    // ClickHouse has these for text, but not for an Enum.
+    else if (/^(?:(?:not)?empty|length)$/.test(fn))
+      accepts = (arg) => !!enumParameter(arg, scope)?.array;
     else if (/^(?:global)?(?:not)?in$/.test(fn))
       accepts = (arg, i) =>
         i === 1

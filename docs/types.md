@@ -56,7 +56,7 @@ WHERE workspace_id = {workspaceId:UInt64}
 > [!WARNING]
 > Other clients compare an `Enum` parameter with an `Enum` column by number, not by name. If you also run the file elsewhere, give each name the number it has in the column, as in `Enum8('open' = 1, 'closed' = 2)`. Otherwise the query can return the wrong rows without an error.
 
-`action` has the type `"signup" | "purchase"`, and any other value fails with `InvalidParameter` before a request is sent. The column can be an `Enum`, a `String` or a `LowCardinality(String)`. `Nullable(Enum(…))` and `Array(Enum(…))` work too, but not an `Enum` inside a `Tuple` or `Map`.
+`action` has the type `"signup" | "purchase"`, and any other value fails with `InvalidParameter` before a request is sent. The column can be an `Enum`, a `String` or a `LowCardinality(String)`. For a column of another type, such as a `Bool` or a `Date`, ClickHouse reads the name as a value of that type, or fails if it can't. `Nullable(Enum(…))` and `Array(Enum(…))` work too, but not an `Enum` inside a `Tuple` or `Map`.
 
 SQL imports pass the value on as text, so it always matches by name. For example, `{action:Enum('signup', 'purchase')}` becomes `CAST({action:Enum('signup', 'purchase')} AS String)`. The numbers in the declaration have no effect, and a selected parameter is a `String` in the row.
 
@@ -69,7 +69,7 @@ Some SQL would mean something else for text than for an `Enum`. For example, `<`
 | Compare with a column | `column = {p}`, `column != {p}`, `column IN {p}`, `column IN ({p}, 'other')` |
 | Search an array column | `has(column, {p})`, `hasAny(column, {p})`, `hasAll(column, {p})` |
 | Choose what the query does | `{p} = 'name'`, `{p} IN ('name', 'other')`, `CASE {p} WHEN 'name' THEN …` |
-| Skip an empty filter | `{p} IS NULL`, `empty({p})`, `length({p})` |
+| Skip an empty filter | `{p} IS NULL`, and `empty({p})` or `length({p})` for an array parameter |
 | Return the value | `SELECT {p} AS name` in the outer query |
 
 You can name the parameter first, as in `WITH {p:Enum('signup', 'purchase')} AS sort`, and use `sort` in the same places.
@@ -78,7 +78,7 @@ To match a column against an array parameter, use `column IN {p}`. Clickbox refu
 
 For anything else, convert the parameter to text first with `toString({action:Enum('signup', 'purchase')})`. For an array, use `CAST({actions:Array(Enum('signup', 'purchase'))} AS Array(String))`.
 
-A name can't be a whole number, such as `'1'`, because ClickHouse can match it with a number in the column's `Enum`. Use a `String` or integer parameter for those.
+A name can't be a number, such as `'1'` or `'2.5'`, because ClickHouse can match it with a number in the column. Use a `String` or integer parameter for those.
 
 `INSERT` statements don't support `Enum` parameters or columns yet.
 

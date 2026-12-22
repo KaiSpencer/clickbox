@@ -171,8 +171,13 @@ function enumeration(source: string) {
     if (!end) break;
   }
   if (new Set(names).size !== names.length) return;
-  // When an Enum column has no such name, ClickHouse reads '1' as the number.
-  const digits = names.find((name) => /^[+-]?\d+$/.test(name));
+  // When an Enum column has no such name, ClickHouse reads '1' as the number. It
+  // also reads names as numbers to compare them with a number column.
+  const digits = names.find(
+    (name) =>
+      (name.trim() && !Number.isNaN(Number(name))) ||
+      /^\s*[+-]?(?:inf(?:inity)?|nan)\s*$/i.test(name),
+  );
   if (digits !== undefined)
     throw new UnsupportedType(
       "Enum name '" +

@@ -46,11 +46,23 @@ test("an Enum parameter accepts only its names", () => {
 });
 
 test("an Enum name cannot look like a number, which ClickHouse would match by number", () => {
-  for (const name of ["1", "01", "+1", "-1", "300"])
+  for (const name of [
+    "1",
+    "01",
+    "+1",
+    "-1",
+    "300",
+    "1.0",
+    "1e1",
+    ".5",
+    "0x1",
+    "-inf",
+    "NaN",
+  ])
     expect(() => definition(`Array(Enum('a', '${name}'))`), name).toThrow(
       `Enum name '${name}' could match a number`,
     );
-  for (const name of ["", "-", "1.0", "1 ", "1a", "0x1", "--1"])
+  for (const name of ["", "-", "7d", "1a", "--1", "2026-01-01", "info"])
     expect(definition(`Enum('${name}')`).accepts(name), name).toBe(true);
 });
 

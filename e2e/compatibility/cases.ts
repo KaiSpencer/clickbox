@@ -227,6 +227,21 @@ export const cases: Fixture[] = [
         input: {
           status: "sent",
           workspaceId: 7n,
+          previous: "sent",
+          statuses: ["sent"],
+        },
+        embedded: {
+          status: "sent",
+          workspaceId: "7",
+          previous: "sent",
+          statuses: "['sent']",
+        },
+        rows: [],
+      },
+      {
+        input: {
+          status: "sent",
+          workspaceId: 7n,
           previous: null,
           statuses: [],
         },
