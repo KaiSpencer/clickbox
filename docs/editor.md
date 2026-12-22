@@ -66,7 +66,7 @@ The project needs a `tsconfig.json` whose resolved `contentMappers` include `cli
 
 ### VS Code
 
-The Clickbox SQL extension starts the server for you. It is not on the Marketplace yet. Until it is, [build the `.vsix` from the repository](../editors/vscode/README.md#build-from-source) and install it with **Extensions: Install from VSIX…**.
+The Clickbox SQL extension starts the server for you. It is not on the Marketplace yet. Until it is, [build the `.vsix` from the repository](contributing/releasing.md#vs-code-extension) and install it with **Extensions: Install from VSIX…**.
 
 Open your project as a trusted workspace and open a `.sql` file. The extension finds the `clickbox` executable in the workspace's `node_modules`.
 
