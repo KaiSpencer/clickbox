@@ -567,7 +567,31 @@ it.live.each<
     ["id UInt32, n UInt32 CODEC(T64) COMMENT 'n'"],
     ["MODIFY COLUMN n UInt32"],
   ],
-  // Names can be spelled like a clause.
+  // ClickHouse keeps an empty comment from CREATE but not from ALTER.
+  [
+    ["id UInt32", "COMMENT 'old'"],
+    ["id UInt32", "COMMENT ''"],
+    ["MODIFY COMMENT ''"],
+  ],
+  [
+    ["id UInt32", "COMMENT ''"],
+    ["id UInt32", "COMMENT 'a\\nb'"],
+    ["MODIFY COMMENT 'a\\nb'"],
+  ],
+  // Names can be spelled like an operator or a clause.
+  [
+    [
+      "id UInt32, and UInt32, CASE UInt32, n UInt32 DEFAULT and, m UInt32 MATERIALIZED CASE",
+    ],
+    [
+      "id UInt32, and UInt32, CASE UInt32, n UInt32 DEFAULT and CODEC(LZ4), m UInt32 MATERIALIZED CASE COMMENT 'x' CODEC(T64('bit'), LZ4)",
+    ],
+    [
+      "MODIFY COLUMN n CODEC(LZ4)",
+      "MODIFY COLUMN m CODEC(T64('bit'), LZ4)",
+      "COMMENT COLUMN m 'x'",
+    ],
+  ],
   [
     ["id UInt32, codec String, comment String DEFAULT codec"],
     [

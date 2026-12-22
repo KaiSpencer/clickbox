@@ -76,6 +76,42 @@ serverTests("Codec and comment changes", (it) => {
     }),
   );
 
+  // The replacement has the intended definition, but not the original rows.
+  it.effect("a lost reply is not resolved against a replaced table", () =>
+    Effect.gen(function* () {
+      const create = (codec = "", index = "") =>
+        `CREATE TABLE t (id UInt32, n UInt32${codec}${index}) ENGINE = MergeTree ORDER BY id`;
+      const cases = [
+        ["MODIFY COLUMN n CODEC(ZSTD(3))", create(" CODEC(ZSTD(3))")],
+        ["ADD INDEX i n TYPE minmax", create("", ", INDEX i n TYPE minmax")],
+      ] as const;
+      for (const [change, replacement] of cases) {
+        const project = yield* emptyProject;
+        yield* project.addMigration("initial", create());
+        yield* project.exec(["migrate", "apply"]);
+        yield* project.addMigration("change", "ALTER TABLE t " + change);
+        yield* project.exec(["migrate", "apply"]);
+        const [row] = yield* project.rows(
+          `SELECT attempt FROM ${project.journal} WHERE database_name = currentDatabase() AND phase = 'succeeded' AND endsWith(path, '_change/migration.sql')`,
+        );
+        const { attempt } = row as { attempt: string };
+        yield* project.command(
+          `ALTER TABLE ${project.journal} DELETE WHERE attempt = '${attempt}' AND phase = 'succeeded' SETTINGS mutations_sync = 1`,
+        );
+        yield* project.command("RENAME TABLE t TO original");
+        yield* project.command(replacement);
+        yield* project.exec(
+          ["migrate", "resolve", attempt],
+          /Cannot prove the change on the original table/,
+        );
+        yield* project.command("DROP TABLE t SYNC");
+        yield* project.command("RENAME TABLE original TO t");
+        yield* project.exec(["migrate", "resolve", attempt]);
+        expect((yield* project.exec(["migrate", "apply"])).applied).toEqual([]);
+      }
+    }),
+  );
+
   it.effect("plan warns about an order that older servers reject", () =>
     Effect.gen(function* () {
       const project = yield* emptyProject;

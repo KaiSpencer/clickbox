@@ -169,7 +169,7 @@ for (const [change, tail] of [
     "a TTL",
     "ORDER BY (workspace_id, id)\nTTL toDateTime(id) + toIntervalYear(1)",
   ],
-  ["a table comment", "ORDER BY (workspace_id, id)\nCOMMENT 'raw events'"],
+  ["a table comment", "ORDER BY (workspace_id, id)\ncomment 'raw events'"],
 ])
   test("CLI parity: " + change + " on an existing table", async () => {
     const path = "schema/events.sql";

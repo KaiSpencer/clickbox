@@ -55,8 +55,10 @@ function expressionEnd(tokens: readonly EditorToken[], start: number) {
     const previous = tokens[i - 1]!;
     if (!depth && (t.text === "," || t.text === ")")) break;
     if (!depth && i > start) {
+      // An expression cannot start with AND, so that is a column's name.
       const operand = previous.word
-        ? !awaitsOperand.test(previous.text)
+        ? !awaitsOperand.test(previous.text) ||
+          (i === start + 1 && !/^(NOT|CASE|INTERVAL)$/i.test(previous.text))
         : previous.number || /^['"`)\]}]/.test(previous.text);
       if (operand && t.word && afterDefault.has(t.text.toUpperCase())) break;
     }
@@ -167,35 +169,10 @@ function ttlRange(tokens: readonly EditorToken[], after = 0) {
   return start < 0 ? undefined : ([start, tokens.length] as const);
 }
 
-// The codec and the comment of a rendered column, as they are written.
-const codecOf = (tokens: readonly EditorToken[]) => {
-  const start = tokens.findIndex(
-    (t, i) =>
-      t.text === "CODEC" &&
-      tokens[i + 1]?.text === "(" &&
-      startsClause(tokens, i),
-  );
-  if (start < 0) return;
-  let depth = 0;
-  const end = tokens.findIndex(({ text }, i) => {
-    if (i > start && text === "(") depth++;
-    return i > start && text === ")" && !--depth;
-  });
-  return tokens.slice(start, end + 1);
-};
-const commentOf = (tokens: readonly EditorToken[]) => {
-  const start = tokens.findIndex(
-    (t, i) =>
-      t.text === "COMMENT" &&
-      tokens[i + 1]?.text.startsWith("'") &&
-      startsClause(tokens, i),
-  );
-  return start < 0 ? undefined : tokens.slice(start + 1, start + 2);
-};
 // The comment of a rendered table comes last.
 const tableComment = (tokens: readonly EditorToken[]) => {
   const end = tokens.length - Number(tokens.at(-1)?.text === ";");
-  return tokens[end - 2]?.text === "COMMENT" &&
+  return tokens[end - 2]?.text.toUpperCase() === "COMMENT" &&
     tokens[end - 1]!.text.startsWith("'")
     ? end - 2
     : undefined;
@@ -213,8 +190,6 @@ export function clausesOf(sql: string, all: readonly EditorToken[]) {
   const columns = new Map<string, Clause>();
   const indexes = new Map<string, Clause>();
   const ttls = new Map<string, Clause>();
-  const codecs = new Map<string, string>();
-  const comments = new Map<string, string>();
   let depth = 0;
   let start = 0;
   let list = 0;
@@ -231,10 +206,6 @@ export function clausesOf(sql: string, all: readonly EditorToken[]) {
       (index ? indexes : columns).set(key, clause(rest));
       const ttl = !index && ttlRange(rest);
       if (ttl) ttls.set(key, clause(rest.slice(...ttl)));
-      const codec = !index && codecOf(rest);
-      if (codec) codecs.set(key, clause(codec).sql);
-      const comment = !index && commentOf(rest);
-      if (comment) comments.set(key, clause(comment).sql);
     }
     if (end) {
       list = i + 1;
@@ -242,14 +213,10 @@ export function clausesOf(sql: string, all: readonly EditorToken[]) {
     }
   }
   const range = ttlRange(tokens, list);
-  const comment = tableComment(tokens);
   return {
     columns,
     indexes,
     ttls,
-    codecs,
-    comments,
-    comment: comment === undefined ? undefined : tokens[comment + 1]!.text,
     ttl: range && clause(tokens.slice(...range)),
   };
 }
@@ -358,3 +325,10 @@ export function classify(
       !!expiring?.get(step.path),
   };
 }
+
+// These change a table in place. The attempt records which table, so recovery
+// cannot accept a replacement that only has the same definition.
+export const altersInPlace = (kind: string) =>
+  /^(renameTable|modifyColumn|modifyCodec|commentColumn|modifyComment|(add|drop)Index|(modify|remove)(Column)?TTL|(modify|reset)Setting)$/.test(
+    kind,
+  );

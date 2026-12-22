@@ -381,7 +381,7 @@ serverTests("Approval tokens through the CLI", (it) => {
       }),
   );
 
-  it.effect("legacy projects replay a setting change before it runs", () =>
+  it.effect("legacy projects replay a change before it runs", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const dir = yield* fs.makeTempDirectoryScoped();
@@ -406,6 +406,11 @@ serverTests("Approval tokens through the CLI", (it) => {
         "ALTER TABLE t RESET SETTING missing_foo",
       );
       yield* legacy(["migrate", "apply"], /unknown setting missing_foo/);
+      yield* step(
+        "20261201000100_reset",
+        "ALTER TABLE t MODIFY COLUMN id CODEC(NOPE)",
+      );
+      yield* legacy(["migrate", "apply"], /unknown codec NOPE/);
       // No attempt was recorded, so the migration can be corrected.
       yield* step(
         "20261201000100_reset",

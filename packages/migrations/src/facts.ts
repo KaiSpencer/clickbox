@@ -159,6 +159,33 @@ export function declaredSettings(ast: unknown): readonly string[] {
     : [];
 }
 
+const quoteString = (value: string) =>
+  "'" + value.replace(/[\\']/g, "\\$&").replaceAll("\n", "\\n") + "'";
+// The SQL of a comment. ClickHouse treats an empty one as none.
+export const commentOf = (declaration: unknown) => {
+  const value = text(node(node(node(declaration).comment).value).value);
+  return value ? quoteString(value) : undefined;
+};
+// The SQL of a codec, such as CODEC(Delta(4), LZ4).
+export function codecOf(column: unknown) {
+  const write = (value: Node): string => {
+    if (value.type === "Literal") {
+      const literal = node(value.value).value;
+      return typeof literal === "string" &&
+        node(value.value).field_type === "String"
+        ? quoteString(literal)
+        : String(literal);
+    }
+    const parameters = children(value.arguments);
+    return (
+      text(value.name) +
+      (parameters.length ? "(" + parameters.map(write).join(", ") + ")" : "")
+    );
+  };
+  const { codec } = node(column);
+  return codec ? write(node(codec)) : undefined;
+}
+
 // The settings that ALTER TABLE ... MODIFY SETTING and RESET SETTING name.
 export function alteredSettings(ast: unknown) {
   const commands = children(node(ast).command_list);

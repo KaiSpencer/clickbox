@@ -5,7 +5,7 @@ import {
   startAttempt,
 } from "./attempt.ts";
 import { gate } from "./backfill.ts";
-import { classify, type Reviewed } from "./model.ts";
+import { altersInPlace, classify, type Reviewed } from "./model.ts";
 import { olderServer } from "./older-server.ts";
 import { drift } from "./schema.ts";
 import {
@@ -72,7 +72,7 @@ const execute = Effect.fn("Migrator.execute")(function* (
     });
   // Keep the pre-DDL UUID with the durable attempt, even on older journals.
   const identity =
-    live && (step.kind === "renameTable" || step.kind === "modifyColumn")
+    live && altersInPlace(step.kind)
       ? yield* tableIdentity(step.target)
       : undefined;
   const attempt = crypto.randomUUID() + (identity ? ":" + identity : "");

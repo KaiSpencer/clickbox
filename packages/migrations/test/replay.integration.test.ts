@@ -146,6 +146,12 @@ it.live.each<readonly [string, string]>([
   ["s CODEC(Delta, LZ4)", "codec Delta does not support the type"],
   ["f CODEC(T64, LZ4)", "codec T64 does not support the type"],
   ["n CODEC(Delta)", "codec Delta needs another one after it, such as LZ4"],
+  ["n CODEC(ZSTD(99))", "invalid parameters of codec ZSTD"],
+  ["n CODEC(Delta(3), LZ4)", "invalid parameters of codec delta"],
+  ["n CODEC(DoubleDelta(9))", "invalid parameters of codec DoubleDelta"],
+  ["n CODEC(LZ4(3))", "invalid parameters of codec LZ4"],
+  ["n CODEC(T64('x'), LZ4)", "invalid parameters of codec T64"],
+  ["n CODEC(FPC, LZ4)", "codec FPC does not support the type"],
   ["n CODEC(ZSTD(3), LZ4)", "codecs ZSTD(3), LZ4 cannot be combined"],
 ])("a failed replay of %s names the codec", ([change, detail]) =>
   Effect.gen(function* () {
