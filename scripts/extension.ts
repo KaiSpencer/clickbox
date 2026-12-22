@@ -198,7 +198,7 @@ export async function publish(
   }
   throw Error(
     uploaded +
-      ", but the Marketplace has not listed it after 20 minutes. Check " +
+      ", but could not confirm within 20 minutes that the Marketplace lists it. Check " +
       manage +
       ". Do not upload it again.",
   );

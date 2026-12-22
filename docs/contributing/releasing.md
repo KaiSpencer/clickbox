@@ -89,7 +89,7 @@ If the release includes npm packages, [publish them](#staging-and-approval) firs
 | Already on the Marketplace | Nothing. The job passes without publishing. |
 | Could not sign in to the Marketplace | Nothing was published. Check the Trusted Publishing policy below, then rerun this job. |
 | The outcome is unknown | Check the [publisher page](https://marketplace.visualstudio.com/manage/publishers/clickbox). If the version is not there, rerun this job. |
-| Has not listed it after 20 minutes | The upload was accepted. Check the publisher page for a verification error. Do not upload the file again. |
+| Could not confirm within 20 minutes | The upload was accepted. Check the publisher page for a verification error. Do not upload the file again. |
 
 Rerun only the extension job, using the rerun button beside it. **Re-run failed jobs** would also repeat a failed npm staging job, which you must [reconcile](#staging-and-approval) first.
 

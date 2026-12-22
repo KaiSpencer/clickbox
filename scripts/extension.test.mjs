@@ -122,6 +122,9 @@ it("uploads the tested file once and reports what it knows", async ({
   const slow = await attempt(done, [false]);
   expect(slow.outcome).toMatch(/^Uploaded .*Do not upload it again/);
   expect(slow.uploads).toBe(1);
+  expect((await attempt(done, [Error("HTTP 500")])).outcome).toMatch(
+    "could not confirm",
+  );
 
   for (const hash of [undefined, "", "0".repeat(64)]) {
     const refused = await publish(file, hash ?? "", "0.3.0", {
