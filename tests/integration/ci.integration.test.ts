@@ -1057,6 +1057,71 @@ it.live("does not reuse a backfill that ran before its source was filled", () =>
   }).pipe(Effect.provide(NodeServices.layer)),
 );
 
+it.live("checks the SQL of a backfill on the schema it runs on", () =>
+  Effect.gen(function* () {
+    const initial = "20260101000000_initial";
+    const name = "backfills/history/";
+    const files = job("history", "events", initial);
+    const third = "migrations/20260103000000_third/";
+    const view =
+      "CREATE MATERIALIZED VIEW daily TO totals AS SELECT day, count() AS n FROM events GROUP BY day;";
+    const { commit, report } = yield* repository({
+      [first]: events + "\n" + totals,
+    });
+    const insert = files[name + "backfill.sql"]!;
+    for (const [change, reason] of [
+      [{ "backfill.sql": insert.replace("n)", "gone)") }, "totals.gone"],
+      [
+        { "backfill.sql": insert.replace("day, count()", "day") },
+        "selects 1 columns for the 2",
+      ],
+      [
+        { "backfill.sql": insert.replace("count()", "max(gone)") },
+        "backfill.sql is not valid: UNKNOWN_IDENTIFIER",
+      ],
+      [
+        { "verify.sql": "SELECT {from:UInt64} < {to:UInt64} AS passed" },
+        "verify.sql does not return a column named ok",
+      ],
+    ] as const) {
+      yield* commit({
+        ...files,
+        ...Object.fromEntries(
+          Object.entries(change).map(([file, sql]) => [name + file, sql]),
+        ),
+        [third + "requires.json"]: '{"backfill":"history"}',
+        [third + "migration.sql"]: view,
+      });
+      const result = yield* report(1);
+      expect(result.problems).toMatchObject([
+        { details: [expect.stringContaining(reason)] },
+      ]);
+      expect(kinds(result.reviews)).toContainEqual(["backfill", "daily"]);
+    }
+    yield* commit(files);
+    expect((yield* report(0)).problems).toEqual([]);
+
+    // Main ran the job, and then dropped its range column.
+    const gate = '{"backfill":"history"}';
+    const old = yield* repository({
+      [first]: events + "\n" + totals,
+      ...job("history", "events", initial, "size"),
+      "migrations/20260102000000_second/requires.json": gate,
+      [second]: "ALTER TABLE events DROP COLUMN size;",
+    });
+    yield* old.commit({
+      [third + "requires.json"]: gate,
+      [third + "migration.sql"]: "ALTER TABLE events ADD COLUMN b String;",
+    });
+    expect((yield* old.report(1)).problems).toMatchObject([
+      {
+        subject: "20260103000000_third",
+        details: [expect.stringContaining("matching range column")],
+      },
+    ]);
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
 it.live("reviews SQL that Clickbox can analyse and not deploy", () =>
   Effect.gen(function* () {
     const replicated = events.replace(
@@ -1157,6 +1222,19 @@ it.live("reviews SQL that Clickbox can analyse and not deploy", () =>
     yield* bare.git("checkout", "-q", "-b", "only");
     yield* bare.commit({ [first]: events + "\n" + totals });
     expect(yield* bare.report(0)).toMatchObject({ problems: [] });
+    // Main can get its ID later, and the branch another one.
+    yield* bare.git("checkout", "-q", "main");
+    yield* bare.commit({ [first]: events });
+    yield* bare.git("checkout", "-q", "-b", "other");
+    yield* bare.commit({
+      "migrations/.clickbox.json": projectId.replaceAll("1111-", "2222-"),
+    });
+    yield* bare.git("checkout", "-q", "main");
+    yield* bare.commit({ "migrations/.clickbox.json": projectId });
+    yield* bare.git("checkout", "-q", "other");
+    expect((yield* bare.report(1)).problems).toMatchObject([
+      { message: expect.stringContaining("not the one on the base branch") },
+    ]);
     // Legacy files need no ID until the current format joins them.
     const legacy = yield* repository({
       "migrations/20260101000000_initial/001_events.sql": events,

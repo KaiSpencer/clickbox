@@ -374,15 +374,11 @@ const refuseReplaced = (
   return Effect.void;
 };
 
-/**
- * Read a job and check everything about it that needs no server. `tables` is
- * the schema after every step.
- */
+/** Read a job and check everything about it that needs no schema or server. */
 export const checkJob = Effect.fn("Backfill.check")(function* (
   root: string,
   name: string,
   steps: MigrationSteps,
-  tables?: Snapshot,
 ) {
   const job = yield* readJob(root, name);
   const { source, destination, requires } = job.spec;
@@ -417,30 +413,26 @@ export const checkJob = Effect.fn("Backfill.check")(function* (
       );
   }
   if ("ast" in job) {
-    const changed = steps
-      .slice(before.length)
-      .some(
-        (s) =>
-          s.kind !== "insert" &&
-          [s.target, s.kind === "renameTable" ? s.to : s.target].some(
-            (table) => table === source || table === destination,
-          ),
-      );
-    if (tables && !changed) yield* planDefinition(job, tables);
-    // The job runs on tables that a later step changes, so this schema cannot
-    // tell. Any supported partition key shows whether the range is valid.
-    else
-      yield* Effect.try({
-        try: () =>
-          intervals(
-            job.spec,
-            job.spec.strategy === "partition" ? "toYYYYMM" : undefined,
-          ),
-        catch: (e) =>
-          fault(name, e instanceof Error ? e.message : "Invalid range."),
-      });
+    // Any supported partition key shows whether the range is valid.
+    yield* Effect.try({
+      try: () =>
+        intervals(
+          job.spec,
+          job.spec.strategy === "partition" ? "toYYYYMM" : undefined,
+        ),
+      catch: (e) =>
+        fault(name, e instanceof Error ? e.message : "Invalid range."),
+    });
   }
-  return job.spec;
+  return job;
+});
+
+/** Check a job against the schema that it runs on. */
+export const checkPlan = Effect.fn("Backfill.checkPlan")(function* (
+  job: Effect.Success<ReturnType<typeof readJob>>,
+  tables: Snapshot,
+) {
+  if ("ast" in job) yield* planDefinition(job, tables);
 });
 
 const count = (job: Job) =>

@@ -1,8 +1,9 @@
 import { contract, compare, inspect } from "@clickbox/analyzer/impact";
 import type { Contract } from "@clickbox/analyzer/impact";
 import { engineFor, openProject, Projects } from "@clickbox/analyzer/project";
+import { AnalysisEngine } from "@clickbox/core";
 import { adaptLocal } from "@clickbox/migrations/adapt";
-import { checkJob, readJob } from "@clickbox/migrations/backfill";
+import { checkJob, checkPlan, readJob } from "@clickbox/migrations/backfill";
 import type { Snapshot } from "@clickbox/migrations/local";
 import { classify } from "@clickbox/migrations/model";
 import { review } from "@clickbox/migrations/review";
@@ -21,13 +22,21 @@ import {
 } from "@clickbox/migrations/validate";
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
-import { cpSync, existsSync, globSync, mkdirSync, readFileSync } from "node:fs";
+import type * as Result from "effect/Result";
+import {
+  cpSync,
+  existsSync,
+  globSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+} from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { executeCommand } from "../command.ts";
 import { discover, display, InputError, project } from "../discovery.ts";
 import { range } from "../report.ts";
-import { digests, historyFaults, readHistory } from "./history.ts";
+import { digests, historyFaults, isMigration, readHistory } from "./history.ts";
 import type { Finding, Report } from "./report.ts";
 import { checkoutSql, mergeProject } from "./tree.ts";
 
@@ -158,7 +167,6 @@ const usableJob = Effect.fn("CI.job")(function* (
   bases: readonly string[],
   steps: MigrationSteps,
   finished: ReadonlySet<string>,
-  tables: Snapshot | undefined,
 ) {
   if (!(yield* projectId(own)))
     return yield* Effect.fail(new Error("The project has no ID."));
@@ -182,16 +190,87 @@ const usableJob = Effect.fn("CI.job")(function* (
         ),
       );
   }
-  const { source, destination, requires } = yield* checkJob(
-    own,
-    name,
-    steps,
-    tables,
-  );
-  return { name, source, destination, requires };
+  const definition = yield* checkJob(own, name, steps);
+  const { source, destination, requires } = definition.spec;
+  return { name, source, destination, requires, definition };
 });
 
 type Job = Effect.Success<ReturnType<typeof usableJob>>;
+
+// Checks the SQL of a job on empty tables, without running its INSERT.
+const describeJob = Effect.fn("CI.describeJob")(function* (
+  { destination, definition: { sql, verify } }: Job,
+  tables: Snapshot,
+) {
+  const db = yield* AnalysisEngine;
+  const describe = (file: string, query: string) => {
+    const date = /\{\s*from\s*:\s*Date\s*\}/.test(query);
+    return db
+      .rows(
+        "DESCRIBE TABLE (\n" + query.replace(/;\s*$/, "") + "\n)",
+        date
+          ? { from: "2024-01-01", to: "2024-01-02" }
+          : { from: "0", to: "1" },
+      )
+      .pipe(
+        Effect.map((rows) =>
+          rows.map((row) =>
+            row && typeof row === "object" && "name" in row
+              ? String(row.name)
+              : "",
+          ),
+        ),
+        Effect.catch((error) =>
+          error.reason
+            ? Effect.fail(new Error(file + " is not valid: " + error.reason))
+            : // The embedded engine cannot tell.
+              Effect.succeed(undefined),
+        ),
+      );
+  };
+  const insert =
+    /^INSERT\s+INTO\s+[\w`"]+\s*(?:\(([\w\s,`"]+)\)\s*)?(?=(?:SELECT|WITH)\b)/i.exec(
+      sql,
+    );
+  if (insert) {
+    const selected = yield* describe(
+      "backfill.sql",
+      sql.slice(insert[0].length),
+    );
+    const columns = insert[1]
+      ?.split(",")
+      .map((column) => column.replace(/[\s`"]/g, ""));
+    const known = tables.find((t) => t.name === destination)?.columns;
+    const missing = columns?.find(
+      (column) => known && !known.some(([name]) => name === column),
+    );
+    if (missing !== undefined)
+      return yield* Effect.fail(
+        new Error(
+          "backfill.sql writes to " +
+            destination +
+            "." +
+            missing +
+            ", which does not exist.",
+        ),
+      );
+    if (columns && selected && columns.length !== selected.length)
+      return yield* Effect.fail(
+        new Error(
+          "backfill.sql selects " +
+            selected.length +
+            " columns for the " +
+            columns.length +
+            " that it writes.",
+        ),
+      );
+  }
+  const checked = yield* describe("verify.sql", verify);
+  if (checked && !checked.includes("ok"))
+    return yield* Effect.fail(
+      new Error("verify.sql does not return a column named ok."),
+    );
+});
 
 // Whether a job copies every older row into the tables that a view uses, and
 // not into earlier ones with the same names.
@@ -747,11 +826,8 @@ export const collect = Effect.fn("CI.collect")(function* (
       projectId(directory).pipe(Effect.orElseSucceed(() => undefined));
     const own = yield* idOf(directory ?? target.migrations);
     const started = yield* idOf(before!.migrations);
-    // The base branch can have got its first migrations, and with them its ID,
-    // after this branch started.
-    const id =
-      started ??
-      (applied.size === 0 && bases[1] ? yield* idOf(bases[1]) : undefined);
+    // The base branch can have got its ID after this branch started.
+    const id = started ?? (bases[1] ? yield* idOf(bases[1]) : undefined);
     // The first format had no ID, and still deploys without one.
     const needsId = (s: MigrationSteps[number]) =>
       s.path.includes("/migration.sql") || s.path.includes("#");
@@ -823,18 +899,86 @@ export const collect = Effect.fn("CI.collect")(function* (
       externalSteps(reviewed),
       invalid,
     );
-    const usable = (name: string) =>
-      Effect.result(
-        usableJob(
-          name,
-          reviewed,
-          // A branch that cannot be merged yet has the jobs it started with.
-          directory && !merged ? bases.slice(0, 1) : bases.toReversed(),
-          steps,
-          finished,
+    // The schema right before a migration, or after all of them.
+    const states = new Map<
+      string | undefined,
+      { root: string; tables: Snapshot } | undefined
+    >([
+      [
+        undefined,
+        tables && {
+          root: merged ? dirname(merged.directory) : target.root,
           tables,
-        ),
+        },
+      ],
+    ]);
+    const stateBefore = Effect.fn("CI.stateBefore")(function* (gate?: string) {
+      if (gate === undefined || states.has(gate)) return states.get(gate);
+      const root = join(scratch, "before", gate);
+      const migrations = join(root, "migrations");
+      mkdirSync(migrations, { recursive: true });
+      for (const name of readdirSync(reviewed))
+        if (isMigration(name) && name < gate)
+          cpSync(join(reviewed, name), join(migrations, name), {
+            recursive: true,
+            dereference: true,
+          });
+      const external = resolve(reviewed, "../external");
+      if (existsSync(external))
+        cpSync(external, join(root, "external"), {
+          recursive: true,
+          dereference: true,
+        });
+      const side = yield* Effect.result(
+        inspectSide({ ...target, root, migrations }, new Map()),
       );
+      const state =
+        side._tag === "Success"
+          ? { root, tables: side.success.tables }
+          : undefined;
+      states.set(gate, state);
+      return state;
+    });
+    // The first new migration that waits for each job.
+    const firstGate = new Map<string, string>();
+    for (const s of pending)
+      if (s.requires && !firstGate.has(s.requires))
+        firstGate.set(s.requires, migration(s));
+    const check = Effect.fn("CI.check")(function* (
+      name: string,
+      gate: string | undefined,
+    ) {
+      const job = yield* usableJob(
+        name,
+        reviewed,
+        // A branch that cannot be merged yet has the jobs it started with.
+        directory && !merged ? bases.slice(0, 1) : bases.toReversed(),
+        steps,
+        finished,
+      );
+      const ran = finished.has(name);
+      const state =
+        ran && gate === undefined ? undefined : yield* stateBefore(gate);
+      if (!state) return job;
+      yield* checkPlan(job.definition, state.tables);
+      if (!ran && gate === firstGate.get(name))
+        yield* describeJob(job, state.tables).pipe(
+          Effect.provideContext(yield* engineFor(state.root)),
+        );
+      return job;
+    });
+    type Usable = Effect.Success<ReturnType<typeof check>>;
+    const results = new Map<string, Result.Result<Usable, unknown>>();
+    const usable = Effect.fn("CI.usable")(function* (
+      name: string,
+      gate = firstGate.get(name),
+    ) {
+      const key = name + " " + gate;
+      const result =
+        results.get(key) ?? (yield* Effect.result(check(name, gate)));
+      results.set(key, result);
+      return result;
+    });
     const jobs: Job[] = [];
     for (const file of globSync("*/backfill.json", {
       cwd: resolve(reviewed, "../backfills"),
@@ -850,7 +994,7 @@ export const collect = Effect.fn("CI.collect")(function* (
       ),
     );
     for (const [migration, name] of gates) {
-      const gate = yield* usable(name);
+      const gate = yield* usable(name, migration);
       if (gate._tag === "Failure")
         report.problems.push({
           kind: "migration",
