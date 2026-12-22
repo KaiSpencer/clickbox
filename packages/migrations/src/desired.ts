@@ -114,10 +114,9 @@ export const inPlaceChanges = Effect.fn("Schema.inPlaceChanges")(
     const created = result.changes.filter((change) => change.kind === "view");
     return {
       safe: true as const,
-      statements: result.changes.map((change) =>
-      // A migration makes a new view wait for its schedule. Here it runs at
-      // once, as it does when the whole database is created.
-      {
+      statements: result.changes.map((change) => {
+        // A migration makes a new view wait for its schedule. Here it runs at
+        // once, as it does when the whole database is created.
         const last = wanted.findLast((step) => step.target === change.target);
         return change.kind === "view" && last?.kind === "view"
           ? last.sql
