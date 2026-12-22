@@ -22,6 +22,12 @@ Import `.sql` files directly. Clickbox infers parameters and result types withou
 
 [Try typed queries ↗](https://clickbox.dev/playground/?demo=queries) · [Set up typed imports](https://clickbox.dev/docs/imports)
 
+### ClickHouse SQL in VS Code
+
+Get completion, column types on hover, diagnostics, quick fixes and formatting in your `.sql` files. The extension uses the Clickbox CLI installed in your project.
+
+[Install Clickbox SQL ↗](https://marketplace.visualstudio.com/items?itemName=clickbox.clickbox-sql) · [Editor guide](https://clickbox.dev/docs/editor)
+
 ### SQL schemas and migrations
 
 Define your schema in native ClickHouse SQL. Adopt an existing database, generate migrations and preview changes before applying them.
@@ -45,7 +51,7 @@ Run `npx clickbox bench init --github` to scaffold a workload and PR workflow. E
 - [ClickHouse type mappings](https://clickbox.dev/docs/types) that preserve Decimal and DateTime64 precision
 - [Type-safe bulk inserts](https://clickbox.dev/docs/inserts)
 - [Offline query checks with embedded chDB](https://clickbox.dev/docs/checks)
-- [VS Code extension and SQL language server](https://clickbox.dev/docs/editor)
+- [SQL language server for other editors](https://clickbox.dev/docs/editor#other-editors)
 - [Promise and Effect clients](https://clickbox.dev/docs/clients)
 - [A skill for coding agents](https://clickbox.dev/docs/agents), and an account that can plan but not apply
 

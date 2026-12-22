@@ -2,6 +2,8 @@
 
 Check existing ClickHouse queries with Node 24+. Set `CLICKBOX_URL` to a read-only connection, then run `npx --package=clickbox-cli clickbox check --live queries`. Install locally with `npm install -D clickbox-cli` for migration, offline analysis and language server commands. Run `npx clickbox init` for TypeScript. Use `clickbox-cli/register` for Node and `clickbox-cli/plugin` with Rolldown.
 
+For completion, hover and diagnostics in `.sql` files, install [Clickbox SQL](https://marketplace.visualstudio.com/items?itemName=clickbox.clickbox-sql) for VS Code. It uses the CLI installed in your project.
+
 [Clickbox documentation](https://clickbox.dev/docs/)
 
 <!-- server-range -->

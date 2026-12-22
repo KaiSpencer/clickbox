@@ -82,7 +82,7 @@ cd editors/vscode
 npm exec --yes --package=@vscode/vsce@4.1.1 -- vsce package --no-dependencies
 ```
 
-Install the `.vsix` with **Extensions: Install from VSIX…**. Open a Clickbox project and check hover and completion in a `.sql` file. The [smoke test](testing.md#optional-sql-editor-tooling) checks the same features in a separate VS Code profile. Upload this same file to both stores.
+Install the `.vsix` with **Extensions: Install from VSIX…**. Open a Clickbox project and check hover and completion in a `.sql` file. The [smoke test](testing.md#optional-sql-editor-tooling) checks the same features in a separate VS Code profile. Upload this same file to each store you publish to.
 
 ### VS Code Marketplace
 
@@ -90,7 +90,7 @@ Sign in to the [publisher page](https://marketplace.visualstudio.com/manage) and
 
 ### Open VSX
 
-Cursor and other editors install from Open VSX. The first release needs an [Eclipse account](https://accounts.eclipse.org/user/register) with your GitHub username filled in and a signed publisher agreement, which you accept from the [Open VSX profile page](https://open-vsx.org/user-settings/profile). Create an [access token](https://open-vsx.org/user-settings/tokens), then publish from `editors/vscode` in zsh. Skip `create-namespace` after the first release.
+The extension is not on Open VSX yet. Cursor and other editors install from there. The first release needs an [Eclipse account](https://accounts.eclipse.org/user/register) with your GitHub username filled in and a signed publisher agreement, which you accept from the [Open VSX profile page](https://open-vsx.org/user-settings/profile). Create an [access token](https://open-vsx.org/user-settings/tokens), then publish from `editors/vscode` in zsh. Skip `create-namespace` after the first release.
 
 ```sh
 read -s "OVSX_PAT?Open VSX token: " && export OVSX_PAT
