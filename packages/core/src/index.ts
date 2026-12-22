@@ -1,14 +1,19 @@
 export { errorReason, isSchemaReason } from "./reasons.ts";
 import { openEmbedded } from "./embedded.ts";
-import type { ClickHouseClient } from "@clickhouse/client";
+import type { ClickHouseClient, ClickHouseSettings } from "@clickhouse/client";
 import * as Config from "effect/Config";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Redacted from "effect/Redacted";
 
-import { DatabaseError, type DatabaseShape } from "./database.ts";
-export { DatabaseError, type DatabaseShape };
+import {
+  DatabaseError,
+  type DatabaseShape,
+  type FileFormat,
+} from "./database.ts";
+import { sendRows } from "./send-rows.ts";
+export { DatabaseError, type DatabaseShape, type FileFormat };
 // Promise interop lives at the official driver's boundary. Keep SQL and
 // credentials out of the operation names used for tracing.
 function request<A>(
@@ -136,6 +141,14 @@ function adapter(
           clickhouse_settings: { ...settings, async_insert: 0 },
         }),
       ).pipe(Effect.asVoid),
+    insert: (table, values, format) =>
+      request("insert", (abort_signal) =>
+        sendRows(client, table, values, format, abort_signal, {
+          ...settings,
+          wait_end_of_query: 1,
+          async_insert: 0,
+        }),
+      ).pipe(Effect.asVoid),
   };
 }
 
@@ -154,6 +167,57 @@ export function connectionHint(cause: unknown) {
   return undefined;
 }
 
+// Each client closes with its scope.
+const opener = Effect.fn("Database.opener")(function* (
+  quiet: boolean,
+  prepare = (url: string) => url,
+) {
+  const url = yield* Config.Redacted("CLICKBOX_URL");
+  const { connect } = yield* Effect.tryPromise(() => import("./http.ts"));
+  return (timeout?: number) =>
+    Effect.acquireRelease(
+      Effect.try({
+        try: () => connect(prepare(Redacted.value(url)), quiet, timeout),
+        catch: (cause) => new DatabaseError({ operation: "connect", cause }),
+      }),
+      (client) => Effect.promise(() => client.close()),
+    );
+});
+
+// URL parameters override what the client is given. They could turn on driver
+// logs, which quote server errors, or send settings that an account refuses.
+function withoutOverrides(text: string) {
+  if (!URL.canParse(text)) return text;
+  const url = new URL(text);
+  const overrides = [...url.searchParams.keys()].filter((name) =>
+    /^((log_level|compression_response)$|ch_|clickhouse_setting_)/.test(name),
+  );
+  for (const name of overrides) url.searchParams.delete(name);
+  return url.href;
+}
+
+// Runs SELECTs with exactly the given settings, for accounts that refuse the
+// ones that Database always sends. The caller has to keep them read-only.
+export const reader = Effect.gen(function* () {
+  const client = yield* (yield* opener(true, withoutOverrides))();
+  return Effect.fn("Database.read")(function* (
+    query: string,
+    clickhouse_settings: ClickHouseSettings,
+  ) {
+    const response = yield* request("query", (abort_signal) =>
+      client.query({
+        query,
+        abort_signal,
+        clickhouse_settings,
+        // Unlike JSONEachRow, no setting changes the layout of its rows.
+        format: "JSON",
+      }),
+    );
+    const { data } = yield* request("read", () => response.json<unknown>());
+    return data;
+  });
+});
+
 export class Database extends Context.Service<Database, DatabaseShape>()(
   "@clickbox/Database",
 ) {
@@ -171,17 +235,7 @@ export class Database extends Context.Service<Database, DatabaseShape>()(
   ) {
     return Layer.effect(Database)(
       Effect.gen(function* () {
-        const url = yield* Config.Redacted("CLICKBOX_URL");
-        const { connect } = yield* Effect.tryPromise(() => import("./http.ts"));
-        const open = (timeout?: number) =>
-          Effect.acquireRelease(
-            Effect.try({
-              try: () => connect(Redacted.value(url), quiet, timeout),
-              catch: (cause) =>
-                new DatabaseError({ operation: "connect", cause }),
-            }),
-            (client) => Effect.promise(() => client.close()),
-          );
+        const open = yield* opener(quiet);
         // Keep the driver defaults for analysis.
         const client = yield* open(
           joinUseNulls === undefined && work !== "read" ? 3_600_000 : undefined,

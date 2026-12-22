@@ -275,3 +275,40 @@ export default [
     ]);
   }).pipe(Effect.provide(NodeServices.layer)),
 );
+
+it.live(
+  "bench loads data files",
+  () =>
+    Effect.gen(function* () {
+      const { root, write } = yield* history;
+      const columns = "(id UInt64, tenant UInt64) ENGINE=MergeTree ORDER BY id";
+      yield* write("schema/events.sql", "CREATE TABLE events " + columns);
+      yield* write("schema/lines.sql", "CREATE TABLE lines " + columns);
+      yield* write("benchmarks/events.csv", "1,1\n2,1\n3,2\n");
+      yield* write(
+        "benchmarks/lines.jsonl",
+        '{"id":1,"tenant":1}\n{"id":2,"tenant":1}\n',
+      );
+      yield* write("lines.sql", "SELECT id FROM lines");
+      yield* write(
+        "benchmarks/example.bench.ts",
+        `import lines from "../lines.sql"
+ export default [
+ {table:"events",source:"events.csv",rows:1},
+ {table:"lines",source:"lines.jsonl",rows:1},
+ {name:"Lines",query:lines,params:{}}
+ ]`,
+      );
+      const result = yield* capture(
+        process.execPath,
+        [cli, "bench", "--json"],
+        root,
+        { GITHUB_ACTIONS: "false", GITHUB_TOKEN: "" },
+      );
+      expect(result.status, result.stderr).toBe(0);
+      const { loads } = JSON.parse(result.stdout) as Report;
+      expect(loads.map(({ table }) => table)).toEqual(["events", "lines"]);
+      expect(loads[1]!.count).toBe(2);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  60_000,
+);

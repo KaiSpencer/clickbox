@@ -1,0 +1,123 @@
+# Local development
+
+`clickbox dev` runs a local ClickHouse for your project. It creates your tables from `schema/`, loads sample rows from `seed/` and applies schema changes when you save them. The command needs `clickbox-cli` 0.9.0 or later, Docker running on your machine, and [saved table definitions](migrations.md) in `schema/`.
+
+```sh
+npx clickbox dev -- npm run dev
+```
+
+```text
+clickbox: Starting ClickHouse 26.8
+clickbox: Created 3 objects · seeded events (1,000 rows)
+clickbox: Listening on 127.0.0.1:51423. Ctrl+C stops it.
+```
+
+The command after `--` runs with `CLICKBOX_URL` set to the local database. Clickbox passes signals on to it, returns its exit code and stops ClickHouse when it ends. Your application must read `CLICKBOX_URL` itself. Leave out `--` and the command to run only the database.
+
+`clickbox dev` never connects to the database in your own `CLICKBOX_URL`. It only uses a container that it created for this project, on `127.0.0.1` and with a random password.
+
+## Change the schema
+
+Save a file in `schema/` or `external/`, and Clickbox compares it with what the local database has.
+
+| Your change | What happens |
+| --- | --- |
+| Keeps every row, such as a new column, table or view | It is applied at once |
+| Loses or rewrites rows, needs a new table or removes a view, such as a removed column or another `ORDER BY` | Nothing changes. Clickbox says why and waits for you to [reset](#reset-the-database). The same goes for any change that Clickbox cannot plan. |
+| Is not valid | Nothing changes. Clickbox shows the error and waits for the next save. |
+
+After each valid schema change, your queries are checked against the new schema, as with [`clickbox check --source desired`](checks.md#preview-a-schema-change). Saving only a query does not start a check. The [editor](editor.md) and TypeScript do that.
+
+A new materialized view only processes rows that arrive after it, unless it has a `REFRESH` schedule. To fill it from the seed data, reset the database.
+
+`clickbox dev` writes no migrations. When the definitions are ready, run [`npx clickbox migrate generate <name>`](migrations.md#generate-a-migration).
+
+## Add seed data
+
+Put one file per table in `seed/`, next to `schema/`. The file name is the table's name, and Clickbox reports the rows of that table.
+
+| File | Contents |
+| --- | --- |
+| `seed/events.sql` | One `SELECT` that returns the table's columns in order, or one `INSERT` into that table |
+| `seed/events.csv` | Rows without a header |
+| `seed/events.jsonl` or `.ndjson` | One JSON object per line |
+| `seed/events.parquet` | A Parquet file |
+
+Files load in the order of their names. Add a number to change it, as in `01_users.sql` and `02_events.csv`. Rows also pass through your materialized views.
+
+These are the formats that [benchmarks](benchmarks.md#create-sample-data) use, so you can copy your sample data files. A `SELECT` with `{offset:UInt64}` and `{size:UInt64}` generates 1,000 rows in five inserts.
+
+```sql
+SELECT
+  number + 1 AS id,
+  number % 10 AS workspace_id,
+  if(number % 5, 'viewed', 'failed') AS name
+FROM numbers({offset:UInt64}, {size:UInt64})
+```
+
+For another number of rows, write it in the query, as in `FROM numbers(50000)`.
+
+Seed files load only when the database is created: on the first run, for each ClickHouse release, and on a reset. If you add or change one later, reset the database to load it. If a seed file fails while it loads, the database is incomplete. Fix the file and reset.
+
+[`clickbox check`](checks.md) does not treat files in `seed/` as queries.
+
+> [!WARNING]
+> Seed files run as SQL on the local server. Use `clickbox dev` only in projects you trust, and do not commit production data.
+
+## Reset the database
+
+A reset deletes **all** local rows, creates the database again from `schema/` and loads `seed/`.
+
+- In a terminal, without a command after `--`, type `r` and press Enter when Clickbox offers it.
+- With a command, stop it and run `npx clickbox dev --reset`.
+- `--reset-on-change` resets without asking for every valid schema change that Clickbox cannot apply in place. That deletes all rows even for a small change, such as a removed view. A changed seed file alone never causes a reset.
+
+If a change fails, nobody may know which part of it ran. Clickbox then applies nothing more until you reset, even with `--reset-on-change`.
+
+## Keep or remove the data
+
+Local rows stay until you reset or remove the database, except in tables with the `Memory` engine. ClickHouse empties those when it stops, and a later run does not load their seed files again. The address and password stay the same between runs unless another program takes the port.
+
+```sh
+npx clickbox dev list
+npx clickbox dev remove
+```
+
+`list` shows the development databases of all projects on this machine. `remove` lists this project's container and data, asks, and deletes them.
+
+Each checkout has its own database, so two Git worktrees do not share rows. Only one `clickbox dev` can run in a project at a time.
+
+## Use other tools
+
+While `clickbox dev` runs, `clickbox dev url` prints the address of the database.
+
+```sh
+export CLICKBOX_URL="$(npx clickbox dev url)"
+npx clickbox explain queries/events.sql
+```
+
+The address contains the password. Commands in this shell that [read `CLICKBOX_URL`](configuration.md#how-clickbox_url-is-used) now use the local database, so close the shell when you are done.
+
+Do not run `clickbox migrate apply` on this database. It already has the objects from `schema/`, and it has no migration journal.
+
+## Match your production version
+
+The local server runs ClickHouse 26.8 by default. Set another release or an exact version in `clickbox.config.ts`, then restart `clickbox dev`.
+
+```ts
+import { defineConfig } from "clickbox";
+
+export default defineConfig({
+  dev: { version: "26.3" },
+});
+```
+
+Each release keeps its own data.
+
+## Limits
+
+- Projects that have only `migrations/` and no `schema/` are not supported yet.
+- One local server cannot replicate data. A replicated table runs as a plain one, and Clickbox says so.
+- Views run without their `DEFINER` or `SQL SECURITY` clause.
+- ClickHouse Cloud can behave differently from a local server.
+- Changes to `clickbox.config.ts` need a restart.

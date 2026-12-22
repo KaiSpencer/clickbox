@@ -9,6 +9,7 @@ Run `npx clickbox` from the project root and read its text output. `--json` on a
 
 - After editing a query, run `npx clickbox check --offline`. It uses a disposable local database. Without `--offline`, the project's config can point the check at a live one. [Query checks](https://clickbox.dev/docs/checks)
 - To compare query speed, run `npx clickbox bench --compare main`. It needs Docker and uses sample data. [Benchmarks](https://clickbox.dev/docs/benchmarks)
+- The user may be running `npx clickbox dev`, a local ClickHouse that applies saves in `schema/`. Do not pass it `--reset` or `--reset-on-change`, and do not run `clickbox dev remove`, unless the user asks. They delete local rows. [Local development](https://clickbox.dev/docs/dev)
 
 ## Change the schema
 

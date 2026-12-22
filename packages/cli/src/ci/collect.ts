@@ -788,7 +788,12 @@ export const collect = Effect.fn("CI.collect")(function* (
     (yield* attempt(
       "Queries of the base commit",
       Effect.sync(() =>
-        followMoves(queries(before, benchmarks), files, before.gone),
+        followMoves(
+          // Not the empty directory, which has no seed/ or schema/ beside it.
+          queries({ ...before, migrations: before.external }, benchmarks),
+          files,
+          before.gone,
+        ),
       ),
     ));
   const previous =

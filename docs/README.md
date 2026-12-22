@@ -14,12 +14,14 @@ Read these guides on the [documentation site](https://clickbox.dev/docs/), which
 | [Pull request report](ci.md) | What a branch changes, breaks and needs before it deploys |
 | [Editor support](editor.md) | TypeScript navigation and the SQL language server |
 | [Migrations](migrations.md) | Writing, generating and applying migrations |
+| [Local development](dev.md) | A local ClickHouse with your tables, seed data and saved changes |
 | [Existing databases](existing-database.md) | Adopting a database, and tables you do not manage |
 | [Backfills](backfills.md) | Filling materialized views with historical rows |
 | [Schema drift](drift.md) | Finding and fixing changes made outside migrations |
 | [Recovery](recovery.md) | Failed migrations and long-running statements |
 | [Testing](testing.md) | Test materialized views with Promise or Effect |
 | [Benchmarks](benchmarks.md) | Compare query performance between revisions |
+| [Production query costs](insights.md) | Which SQL files cost the most on a running server |
 | [Coding agents](agents.md) | An agent skill, and a database account that can plan but not apply |
 | [CLI reference](cli.md) | Every command, option and exit code |
 | [Configuration](configuration.md) | Environment variables and config files |
@@ -41,5 +43,5 @@ Notes for contributors live in [contributing](contributing).
 | [Project spec](contributing/project-spec.md) | The original product brief |
 | [Migration design](contributing/migration-design.md) | Target design for the migration runner |
 | [Backfill design](contributing/backfill-design.md) | Roadmap and execution boundaries for backfills |
-| [Development server](contributing/dev-server.md) | How `clickbox dev` works while it is being built |
+| [Development server](contributing/dev-server.md) | How `clickbox dev` works, and why |
 | [POC 1](contributing/poc-1.md) | The first milestone plan |

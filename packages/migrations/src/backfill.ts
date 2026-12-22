@@ -1,4 +1,4 @@
-import { insertOutcome, running, startAttempt } from "./attempt.ts";
+import { insertOutcome, running, startAttempt, stoppedBy } from "./attempt.ts";
 import { Database } from "@clickbox/core";
 import { parseSql } from "@clickbox/core/parser";
 import { editorTokens, migrationStatements } from "@clickbox/core/lexer";
@@ -30,6 +30,7 @@ import { plan, rejectedGrant, withoutRejections, type Event } from "./plan.ts";
 
 import {
   decodeSpec,
+  hasSettings,
   loadDefinition,
   planDefinition,
   type Planned,
@@ -179,9 +180,18 @@ export const readJob = Effect.fn("Backfill.read")(function* (
   const ast = yield* parseSql(sql).pipe(
     Effect.mapError(() => fault(name, "Invalid backfill SQL.")),
   );
+  // Older versions accepted SETTINGS in the check, but refused the word anywhere
+  // in the insert. Where only a name has it, the check can't have the clause.
+  const named = /\bSETTINGS\b/i.test(sql);
+  const check = named
+    ? yield* parseSql(verify).pipe(
+        Effect.mapError(() => fault(name, "Invalid verification SQL.")),
+      )
+    : undefined;
   if (
     !validateBounds(ast, source, destination) ||
-    /\bSETTINGS\b/i.test(sql) ||
+    hasSettings(ast) ||
+    hasSettings(check) ||
     !/^SELECT\s/i.test(verify)
   )
     return yield* fault(
@@ -892,14 +902,15 @@ const runAction = Effect.fn("Backfill.action")(function* (
       Effect.tap((grant) =>
         save(String(completed), attempt, grant ? "failed" : "succeeded"),
       ),
-      Effect.mapError(() =>
+      Effect.mapError((error) =>
         fault(
           name,
           "Unknown outcome for batch " +
             completed +
             " (" +
             attempt +
-            "). Automatic retry blocked.",
+            "). Automatic retry blocked." +
+            stoppedBy(error),
         ),
       ),
     );

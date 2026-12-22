@@ -66,6 +66,13 @@ export const guides = [
       "Manage your ClickHouse schema in SQL. Generate, check, review and apply migrations.",
   },
   {
+    id: "dev",
+    title: "Local development",
+    icon: "server",
+    description:
+      "Run a local ClickHouse with your tables and seed data. Schema changes apply when you save them.",
+  },
+  {
     id: "existing-database",
     title: "Existing databases",
     icon: "database",
@@ -107,6 +114,13 @@ export const guides = [
     icon: "gauge",
     description:
       "Compare ClickHouse query speed and memory between Git revisions, locally or on pull requests.",
+  },
+  {
+    id: "insights",
+    title: "Production costs",
+    icon: "gauge",
+    description:
+      "See which of your SQL files cost the most in production, from the ClickHouse query log.",
   },
   {
     id: "agents",

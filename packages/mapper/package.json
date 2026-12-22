@@ -6,7 +6,8 @@
     ".": "./src/index.ts",
     "./plugin": "./src/plugin.ts",
     "./register": "./src/index.ts",
-    "./editor": "./src/editor.ts"
+    "./editor": "./src/editor.ts",
+    "./source-hash": "./src/source-hash.ts"
   },
   "dependencies": {
     "@clickbox/analyzer": "workspace:*",

@@ -17,7 +17,9 @@ For a one-off check without installing, use `npx --package=clickbox-cli clickbox
 | [`clickbox bench`](#bench) | Measure workloads and compare Git revisions |
 | [`clickbox check`](#check) | Validate SQL files against a schema |
 | [`clickbox ci`](#ci) | Report what a branch changes, for pull requests |
+| [`clickbox dev`](#dev) | Run a local ClickHouse with your tables and seed data |
 | [`clickbox explain`](#explain) | Show how much of each table a query would read on your server |
+| [`clickbox insights`](#insights) | Rank SQL files by what they cost in production |
 | [`clickbox migrate`](#migrate) | Create, generate, check, plan and apply migrations |
 | [`clickbox schema`](#schema) | Detect drift and manage external definitions |
 | [`clickbox backfill`](#backfill) | Plan, run and resume backfills |
@@ -154,6 +156,27 @@ Needs `clickbox-cli` 0.9.0 or later.
 
 Never connects to a database. See the [pull request report](ci.md).
 
+## dev
+
+```text Usage
+clickbox dev [--reset] [--reset-on-change] [-- command]
+clickbox dev url | list
+clickbox dev remove [--yes]
+```
+
+Needs `clickbox-cli` 0.9.0 or later, and Docker.
+
+| Command or option | Effect |
+| --- | --- |
+| `-- command` | Run this with `CLICKBOX_URL` set to the local database. Clickbox exits with its exit code. |
+| `--reset` | Delete all local rows, then create the tables and load `seed/` again |
+| `--reset-on-change` | Do that for every valid schema change that Clickbox does not [apply in place](dev.md#change-the-schema). That includes a removed view, but not a changed seed file. |
+| `dev url` | Print the address of the running database, with its password |
+| `dev list` | Show the development databases on this machine |
+| `dev remove` | Delete this project's container and data. `--yes` skips the question. |
+
+Never connects to the database in your own `CLICKBOX_URL`. See [local development](dev.md).
+
 ## explain
 
 ```text Usage
@@ -214,6 +237,34 @@ With `--json`, a failure prints `error` with a [diagnostic code](#diagnostic-cod
 | `reads[].indexes` | Every index step in order, with `type`, `name`, `condition`, `parts` and `granules`. The condition `true` means that the index does not apply. |
 
 If `reads` has an entry without a `table`, it can belong to any table in the query with that projection. Otherwise, a table without an entry has no granules to count: it is empty, it is not a `MergeTree` table, or ClickHouse answers from metadata, as for `count()`.
+
+## insights
+
+```text Usage
+clickbox insights [--since <period>] [--by time|rows|bytes|memory] [--limit <n>]
+                  [-p, --project <directory|tsconfig>] [--json]
+```
+
+Needs `clickbox-cli` 0.9.0 or later. Ranks the project's SQL files by their cost in the query log of the server in `CLICKBOX_URL`. See [production query costs](insights.md) for the options, the access it needs and how to read the result.
+
+| Exit code | Meaning |
+| --- | --- |
+| 0 | The log was read, even if nothing in it matches a file |
+| 2 | Usage, file, access or connection failures |
+
+With `--json`, a failure prints `error` with a [diagnostic code](#diagnostic-codes) and a message. A result has these fields.
+
+| Field | Description |
+| --- | --- |
+| `server` | `host` from `CLICKBOX_URL`, the server's own `name`, `database` and `version` |
+| `since`, `by` | The options used |
+| `limits` | `time`, `memory` and `threads`. Each is true when at most 20 seconds, 1 GB or two threads were allowed, by the command or by the account's own settings. |
+| `queries` | One entry for each file version, highest cost first, with `files`, `hash`, `runs`, `failed`, `totalMs`, `p95Ms`, `readRows`, `readBytes` and `peakMemory` (bytes) |
+| `queries[].files` | Paths of the files with that text. Empty when no file in the working tree has it. |
+| `omitted` | How many versions `--limit` left out |
+| `untagged` | The same totals for all queries without a tag, or null |
+| `unused` | Files without a run in the period |
+| `notes` | Sentences on why the totals can be too low, what to do when nothing matches, and other remarks. The text output ends with the same ones. |
 
 ## migrate
 
