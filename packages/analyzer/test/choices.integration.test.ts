@@ -247,6 +247,66 @@ layer(Database.chdb, { excludeTestServices: true })(
           "SELECT sum(id) OVER (ORDER BY id ROWS BETWEEN if({b:Bool}, 1, 5) FOLLOWING AND {last:UInt64} FOLLOWING) AS n FROM orders",
         ])
           yield* check(sql);
+        // Two samples of one type must not stay equal.
+        for (const [type, difference] of [
+          ["DateTime", "dateDiff('second', {start:DateTime}, {end:DateTime})"],
+          ["UInt64", "{end:UInt64} - {start:UInt64}"],
+        ] as const)
+          yield* check(
+            `SELECT (SELECT intDiv(count(), ${difference}) FROM orders HAVING if({${type}:Bool}, 1, count() > 0)) AS rate`,
+          );
+        // The branch that isn't chosen doesn't excuse a mistake.
+        for (const condition of [
+          "ifNull({archived:Nullable(Bool)}, false)",
+          "coalesce({archived:Nullable(Bool)}, false)",
+          "if({archived:Bool}, true, false)",
+          "toString({archived:Bool}) = 'true'",
+        ])
+          for (const other of [
+            "id > {cursor:UInt64}",
+            "day > toDate({since:String})",
+          ])
+            expect(
+              yield* fails(
+                `SELECT id FROM orders WHERE if(${condition}, day >= toDate('bad'), ${other})`,
+              ),
+            ).toEqual({
+              code: "CB1003",
+              message: "CANNOT_PARSE_DATE when archived is true",
+            });
+        // Neither does a parameter elsewhere in the query.
+        for (const other of [
+          "name = {status:Enum('open','closed')}",
+          "{all:Bool}",
+          "has({names:Array(String)}, name)",
+          "day > {since:Nullable(Date)}",
+        ])
+          expect(
+            yield* fails(
+              `SELECT id FROM orders WHERE if({archived:Bool}, day >= toDate('bad'), 1) AND ${other}`,
+            ),
+          ).toEqual({
+            code: "CB1003",
+            message: "CANNOT_PARSE_DATE when archived is true",
+          });
+        // A wrong sample is still an error.
+        const sorted =
+          "SELECT id FROM orders ORDER BY if({sort:Enum('newest','oldest')} = 'oldest', id, 0)";
+        yield* check(sorted, { sort: "oldest" });
+        expect(yield* fails(sorted, { sort: "newst" })).toMatchObject({
+          message: "UNKNOWN_ELEMENT_OF_ENUM",
+        });
+        expect(
+          yield* fails("SELECT id FROM orders WHERE if({b:Bool}, 1, 0)", {
+            b: "maybe",
+          }),
+        ).toMatchObject({ message: "CANNOT_PARSE_BOOL" });
+        // An Enum can have a name that is also a type.
+        expect(
+          yield* fails(
+            "SELECT if({p:Enum('String','Bool')} = 'String', toDate('bad') = day AND id = {n:UInt64}, 1) AS x FROM orders",
+          ),
+        ).toMatchObject({ message: 'CANNOT_PARSE_DATE when p is "String"' });
         // The combination with the project's own sample is the usual one, also
         // when its name stands for others that the query treats alike.
         for (const page of ["next", "prev"])

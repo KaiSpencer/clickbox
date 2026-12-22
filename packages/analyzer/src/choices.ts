@@ -257,8 +257,31 @@ export function findChoices(
       if (results.includes(undefined)) return;
       return results.includes(null) ? null : !decisive;
     }
+    if (fn === "if" || fn === "multiif") {
+      for (let i = 0; i < list.length - 1; i += 2) {
+        const result = read(list[i]);
+        if (result === undefined || typeof result === "string") return;
+        if (result) return read(list[i + 1]);
+      }
+      return read(list.at(-1));
+    }
+    if (fn === "ifnull" || fn === "coalesce") {
+      for (const item of list) {
+        const result = read(item);
+        if (result !== null) return result;
+      }
+      return null;
+    }
     const left = read(list[0]);
     if (left === undefined) return;
+    if (fn === "tostring") return left === null ? null : String(left);
+    if (/^is(?:not)?distinctfrom$/.test(fn)) {
+      const right = read(list[1]);
+      return right === undefined ||
+        (left !== null && right !== null && typeof left !== typeof right)
+        ? undefined
+        : (left === right) === (fn === "isnotdistinctfrom");
+    }
     if (fn === "isnull") return left === null;
     if (fn === "isnotnull") return left !== null;
     // Other functions, such as ifNull, can replace a NULL.
@@ -352,6 +375,36 @@ export function findChoices(
     return found;
   }
   return { values, reached };
+}
+
+// The choice with the project's samples, or with `false` and the first name.
+// `unread` when a sample is not one of the values.
+export function usualChoice(
+  values: ReadonlyMap<string, (string | null)[]>,
+  params: Fields,
+  samples: Readonly<Fields>,
+) {
+  const choice: Choice = Object.create(null);
+  let unread = false;
+  for (const [name, list] of values) {
+    choice[name] = list[0]!;
+    if (!Object.hasOwn(samples, name)) continue;
+    const type = definition(params[name]!);
+    const sample = samples[name]!;
+    const value =
+      type.kind === "Nullable" && sample === "\\N"
+        ? null
+        : inner(type).kind !== "Bool"
+          ? sample
+          : /^(?:1|t|true|y|yes|on|enabled?)$/i.test(sample)
+            ? "1"
+            : /^(?:0|f|false|n|no|off|disabled?)$/i.test(sample)
+              ? "0"
+              : undefined;
+    if (value !== undefined && list.includes(value)) choice[name] = value;
+    else unread = true;
+  }
+  return { choice, unread };
 }
 
 export const maxChoices = 64;

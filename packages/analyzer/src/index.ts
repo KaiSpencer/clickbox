@@ -8,6 +8,7 @@ import {
   findChoices,
   listChoices,
   maxChoices,
+  usualChoice,
   type Choice,
 } from "./choices.ts";
 import { inspectQuery } from "./query.ts";
@@ -181,6 +182,9 @@ const describeChoices = Effect.fn("Analyzer.choices")(function* (
     const fields = yield* decodeDescription(yield* describe({}));
     return { fields, varies: false };
   }
+  const { choice: expected, unread } = usualChoice(values, params, samples);
+  // The choices below replace these samples, so report a wrong one first.
+  if (unread) yield* describe({});
   const attempt = (choice: Choice) =>
     // Let the editor answer other requests between two of these.
     Effect.yieldNow.pipe(
@@ -203,16 +207,7 @@ const describeChoices = Effect.fn("Analyzer.choices")(function* (
     (name) => !values.has(name) && !Object.hasOwn(samples, name),
   );
   const usual = results.find(({ choice }) =>
-    Object.entries(choice).every(([name, value]) => {
-      const list = values.get(name)!;
-      const sample = Object.hasOwn(samples, name) ? samples[name]! : list[0]!;
-      if (definition(params[name]!).sql.includes("Bool"))
-        return (
-          value ===
-          (/^(?:1|t|true|y|yes|on|enabled?)$/i.test(sample) ? "1" : "0")
-        );
-      return value === (list.includes(sample) ? sample : list[0]);
-    }),
+    Object.entries(choice).every(([name, value]) => value === expected[name]),
   )?.choice;
   // The same mistake for every value is not about the values, unless another
   // sample gets past it for some of them.
@@ -231,14 +226,14 @@ const describeChoices = Effect.fn("Analyzer.choices")(function* (
     const unrelated = !replaced.length;
     if (definite.has(reason) || (unrelated && (same || choice === usual)))
       return { reason };
-    for (const [text, number] of otherSamples) {
+    const names = unrelated ? sampled : replaced;
+    let complete = true;
+    for (const attempted of otherSamples.keys()) {
       const sample: Choice = {};
-      for (const name of unrelated ? sampled : replaced) {
-        const type = definition(params[name]!).sql;
-        if (/^(?:(?:LowCardinality|Nullable)\()*String\)*$/.test(type))
-          sample[name] = text;
-        else if (/^(?:Nullable\()?(?:U?Int|Float|Decimal)/.test(type))
-          sample[name] = number;
+      for (const [i, name] of names.entries()) {
+        const value = otherSample(params[name]!, attempted, i, names.length);
+        if (value === undefined) complete = false;
+        else sample[name] = value;
       }
       if (!Object.keys(sample).length) break;
       const { rows, error } = yield* attempt({ ...sample, ...choice });
@@ -248,7 +243,9 @@ const describeChoices = Effect.fn("Analyzer.choices")(function* (
     }
     // Clickbox has always described the usual choice, and needs samples that
     // work for it. The others must not add an error that a sample can cause.
-    return { reason: unrelated || choice === usual ? reason : undefined };
+    return {
+      reason: (unrelated && complete) || choice === usual ? reason : undefined,
+    };
   });
   if (same && (definite.has(same.reason!) || limits.has(same.reason!)))
     return yield* same;
@@ -366,3 +363,36 @@ const otherSamples = [
   ["00000000-0000-0000-0000-000000000000", "5"],
   ["127.0.0.1", "7"],
 ] as const;
+// Give each parameter a value of its own, in both orders, because two equal
+// ones can also fail, as in 1 / (a - b). `undefined` for the types that
+// have no other sample here.
+function otherSample(
+  type: string,
+  attempt: number,
+  index: number,
+  count: number,
+) {
+  const [text, number] = otherSamples[attempt]!;
+  const step = attempt % 2 ? count - 1 - index : index;
+  let parsed = definition(type);
+  while (parsed.kind === "Nullable" || parsed.kind === "LowCardinality")
+    parsed = parsed.children[0]!;
+  if (parsed.kind === "Enum")
+    return parsed.names[(attempt + 1) % parsed.names.length];
+  if (parsed.kind === "Bool") return attempt % 2 ? "0" : "1";
+  const [, array, element] = /^(Array\()?(\w+)/.exec(parsed.sql) ?? [];
+  const wrap = (value: string, quote = "'") =>
+    array ? "[" + quote + value + quote + "]" : value;
+  const day = String(1 + (step % 28)).padStart(2, "0");
+  if (element === "String") return wrap(text);
+  if (/^(?:U?Int|Float|Decimal)/.test(element!))
+    return wrap(String(Number(number) + (step % 32)), "");
+  if (/^Date(?:32)?$/.test(element!)) return wrap("2000-01-" + day);
+  if (/^DateTime(?:64)?$/.test(element!))
+    return wrap("2000-01-" + day + " 00:00:00");
+  if (element === "UUID")
+    return wrap(
+      "00000000-0000-0000-0000-" + String(step + 1).padStart(12, "0"),
+    );
+  return undefined;
+}
