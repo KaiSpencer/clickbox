@@ -111,7 +111,11 @@ After this, `events` is the rebuilt table and `events_old` holds the original ro
 
 **Approval.** The swap always needs `--confirm`. The approval covers both tables, and the statement does not run if either was replaced after the plan.
 
-**What Clickbox checks.** Your migrations must have created or adopted both tables, and neither can use the `Memory` engine. If a managed view reads or writes either one, both need the same columns with the same types and defaults, in the same order, and the same constraints. The sorting key, partition key and engine can differ, unless the view's query uses `FINAL`, `SAMPLE` or a virtual column such as `_partition_id`. Clickbox cannot compare definitions that contain text that is not valid UTF-8, such as `DEFAULT '\xFF'`. In these cases, drop the view first and create it again after the swap, while writes are paused. A table that a view with `REFRESH` replaces cannot be swapped. If your target still has such a view, apply the migration that drops it before you plan the swap, because the approval cannot cover the table until then.
+**What Clickbox checks.** Your migrations must have created or adopted both tables, and neither can use the `Memory` engine. If a managed view reads or writes either one, both need the same columns with the same types and defaults, in the same order, and the same constraints. The sorting key, partition key and engine can differ, unless the view's query uses `FINAL`, `SAMPLE` or a virtual column such as `_partition_id`. Clickbox cannot compare definitions that contain text that is not valid UTF-8, such as `DEFAULT '\xFF'`. In these cases, drop the view first and create it again after the swap, while writes are paused. A table that a view with `REFRESH` replaces cannot be swapped.
+
+**Objects Clickbox does not manage.** `plan` and `apply` stop if any of them uses either table, and name it. Drop it before the swap and create it again afterwards, while writes are paused. You can [adopt](existing-database.md) a supported materialized view instead. Ordinary views, dictionaries and `Buffer`, `Merge` and `Distributed` tables cannot be adopted.
+
+**Two deploys after a refreshing view.** If a view with `REFRESH` but without `APPEND` still replaces one of the tables on your target, you cannot drop the view and swap the table in the same `apply`. Every refresh gives the table a new UUID, so the approval cannot cover it. Deploy the migration that drops the view first. Then add the migration with the swap, and plan again. A new database, where all migrations run at once, does not need this.
 
 **Backfills.** A migration can [wait for a backfill](backfills.md) that fills the new table and then swap it. A later migration cannot wait for the same job, because its tables are no longer the ones it copied between.
 
@@ -284,7 +288,7 @@ Before a statement renames or drops a table, or changes, renames or drops one of
 - materialized views that read from it or write into it, including through a join, subquery, `WITH` or `IN`
 - ordinary views, and `Buffer`, `Merge` and `Distributed` tables, that read it from any database your account can see, including through `merge()`, `cluster()` or `remote()`
 
-It does the same for both tables of `EXCHANGE TABLES`, unless they have the same engine, partition key, sampling key, constraints and columns, including defaults. Engines that merge rows, such as `ReplacingMergeTree`, also need the same sorting key. Then only a view that needs the keys, indexes or projections, for example through `mergeTreeIndex()` or `force_primary_key`, stops the swap. Other objects follow the names and see the same columns.
+It does the same for both tables of `EXCHANGE TABLES`, whether or not they look alike. It also stops if it cannot read the definition of an object, or the table name in it, as with `mergeTreeIndex(currentDatabase(), concat(…))`. See [swapping two tables](#swapping-two-tables).
 
 Adding a column can also break a view, or change what it returns. Clickbox stops if an unmanaged view reads the table and any of these is true:
 

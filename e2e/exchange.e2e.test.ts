@@ -442,109 +442,56 @@ serverTests("EXCHANGE TABLES", (it) => {
     }),
   );
 
-  it.effect("stops for an unmanaged view only if it could notice", () =>
+  it.effect("stops for every unmanaged object that uses either table", () =>
     Effect.gen(function* () {
       const p = yield* project();
-      yield* p.command("CREATE VIEW reader AS SELECT id FROM events");
-      yield* p.addMigration("swap", swap);
-      yield* p.apply(p.url);
-      expect(yield* p.ids("reader")).toEqual([2]);
-
-      const other = yield* project(
-        "CREATE TABLE events_new (id UInt64) ENGINE=MergeTree ORDER BY id",
-      );
-      yield* other.command("CREATE VIEW reader AS SELECT id FROM events_new");
-      yield* other.addMigration("swap", swap);
-      yield* other.exec(["migrate", "plan"], /reader reads events_new/);
-
-      const parts = yield* project(
-        "CREATE TABLE events_new (id UInt32) ENGINE=MergeTree PARTITION BY id ORDER BY id",
-      );
-      yield* parts.command(
-        "CREATE VIEW reader AS SELECT _partition_value FROM events_new",
-      );
-      yield* parts.addMigration("swap", swap);
-      yield* parts.exec(["migrate", "plan"], /reader reads events_new/);
-      yield* parts.command("DROP VIEW reader");
-      yield* parts.exec(["migrate", "plan"]);
-
-      const checked = yield* project(
-        "CREATE TABLE events_new (id UInt32, CONSTRAINT c CHECK id > 0) ENGINE=MergeTree ORDER BY id",
-      );
-      yield* checked.command(
+      const db = p.database;
+      yield* p.command(
         "CREATE TABLE source (id UInt32) ENGINE=MergeTree ORDER BY id",
       );
-      yield* checked.command(
-        "CREATE MATERIALIZED VIEW writer TO events AS SELECT id FROM source",
-      );
-      yield* checked.addMigration("swap", swap);
-      yield* checked.exec(["migrate", "plan"], /writer writes into events/);
-
-      // The two defaults look the same once decoded.
-      const binary = yield* fixture;
-      yield* binary.addMigration(
-        "tables",
-        ["FF", "FE"]
-          .map(
-            (byte, i) =>
-              `CREATE TABLE ${"ab"[i]} (id UInt32, v String DEFAULT '\\x${byte}') ENGINE=MergeTree ORDER BY id`,
-          )
-          .join(";\n"),
-      );
-      yield* binary.exec(["migrate", "apply"]);
-      yield* binary.command("CREATE VIEW reader AS SELECT v FROM a");
-      yield* binary.addMigration("swap", "EXCHANGE TABLES a AND b");
-      yield* binary.exec(["migrate", "plan"], /reader reads a/);
-
-      const column = yield* project(
-        "CREATE TABLE events_new (id UInt32, n UInt8) ENGINE=MergeTree ORDER BY id",
-      );
-      yield* column.command(
-        `CREATE VIEW reader AS SELECT 1 AS id WHERE hasColumnInTable('${column.database}', 'events', 'n')`,
-      );
-      yield* column.addMigration("swap", swap);
-      yield* column.exec(["migrate", "plan"], /reader reads events/);
-
-      const merging = yield* fixture;
-      yield* merging.addMigration(
-        "tables",
-        "CREATE TABLE a (id UInt32, n UInt32) ENGINE=ReplacingMergeTree ORDER BY id;\nCREATE TABLE b (id UInt32, n UInt32) ENGINE=ReplacingMergeTree ORDER BY (n, id)",
-      );
-      yield* merging.exec(["migrate", "apply"]);
-      yield* merging.command("CREATE VIEW reader AS SELECT * FROM a FINAL");
-      yield* merging.addMigration("swap", "EXCHANGE TABLES a AND b");
-      yield* merging.exec(["migrate", "plan"], /reader reads a/);
-
-      const index = yield* project();
-      // With currentDatabase(), these views would also stop tests in parallel.
-      yield* index.command(
-        `CREATE VIEW reader AS SELECT id FROM mergeTreeIndex('${index.database}', events)`,
-      );
-      yield* index.addMigration("swap", swap);
-      yield* index.exec(["migrate", "plan"], /reader depends on the keys/);
-      yield* index.command("DROP VIEW reader");
-      yield* index.command(
-        `CREATE VIEW reader AS SELECT id FROM mergeTreeIndex('${index.database}', concat('ev', 'ents'))`,
-      );
-      yield* index.exec(["migrate", "plan"], /reader/);
-      yield* index.command("DROP VIEW reader");
-      yield* index.command(
-        `CREATE VIEW reader AS WITH 'events' AS t SELECT id FROM mergeTreeIndex('${index.database}', t)`,
-      );
-      yield* index.exec(["migrate", "plan"], /reader/);
-      yield* index.command("DROP VIEW reader");
-      yield* index.command(
-        "CREATE VIEW reader AS SELECT id FROM events WHERE id = 1 SETTINGS force_primary_key = 1",
-      );
-      yield* index.exec(["migrate", "plan"], /reader depends on the keys/);
-      // The setting also reaches the table through another view.
-      yield* index.command("DROP VIEW reader");
-      yield* index.command("CREATE VIEW inner_v AS SELECT id FROM events");
-      yield* index.exec(["migrate", "plan"]);
-      yield* index.command(
-        "CREATE VIEW outer_v AS SELECT id FROM inner_v WHERE id = 1 SETTINGS force_primary_key = 1",
-      );
-      yield* index.exec(["migrate", "plan"], /outer_v depends on the keys/);
+      yield* p.addMigration("swap", swap);
+      // With currentDatabase(), computed names would also stop parallel tests.
+      for (const [sql, reason] of [
+        ["VIEW x AS SELECT id FROM events", /x reads events\. Drop that/],
+        ["VIEW x AS SELECT id FROM events_new", /x reads events_new\. Drop/],
+        [
+          "MATERIALIZED VIEW x TO events AS SELECT id FROM source",
+          /x writes into events\. Drop that/,
+        ],
+        [
+          "MATERIALIZED VIEW x TO source AS SELECT id FROM events",
+          /on events from .*\.x\. Drop that/,
+        ],
+        [
+          `VIEW x AS SELECT id FROM mergeTreeIndex('${db}', concat('ev', 'ents'))`,
+          /x reads events/,
+        ],
+        [
+          `VIEW x AS WITH 'events' AS t SELECT id FROM mergeTreeIndex('${db}', t)`,
+          /x reads events/,
+        ],
+        [
+          `VIEW x AS SELECT 1 AS id WHERE hasColumnInTable('${db}', 'events', 'n')`,
+          /x reads events/,
+        ],
+        [`TABLE x (id UInt32) ENGINE=Merge('${db}', '^ev')`, /x reads events/],
+        [
+          `DICTIONARY x (id UInt64) PRIMARY KEY id SOURCE(CLICKHOUSE(TABLE 'events' DB '${db}')) LAYOUT(FLAT()) LIFETIME(0)`,
+          /on events from .*\.x\./,
+        ],
+        [
+          `DICTIONARY x (id UInt64) PRIMARY KEY id SOURCE(CLICKHOUSE(QUERY 'SELECT id FROM ${db}.events')) LAYOUT(FLAT()) LIFETIME(0)`,
+          /on events from .*\.x\./,
+        ],
+      ] as const) {
+        yield* p.command("CREATE " + sql);
+        yield* p.exec(["migrate", "plan"], reason);
+        yield* p.command(
+          `DROP ${/^(DICTIONARY|TABLE)/.exec(sql)?.[0] ?? "VIEW"} x SYNC`,
+        );
+      }
+      yield* p.apply(p.url);
+      expect(yield* p.ids("events")).toEqual([2]);
     }),
   );
 

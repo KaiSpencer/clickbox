@@ -20,7 +20,7 @@ import {
   expectedFrom,
   differences,
 } from "./schema.ts";
-import { definedViews, exactly, replacedBy } from "./definition.ts";
+import { definedViews, replacedBy } from "./definition.ts";
 import {
   checkReplacingViews,
   checkReplacedTables,
@@ -39,11 +39,8 @@ import {
 import { validateDeployment, viewDefiner } from "./validate.ts";
 import {
   clashes,
-  columnShape,
   declaredColumns,
-  forcesIndex,
   queryReads,
-  storageShape,
   trigger,
   type TableFunction,
 } from "./facts.ts";
@@ -529,9 +526,6 @@ const liveCycles = Effect.fn("Migration.liveCycles")(function* (
 export const liveDependencies = Effect.fn("Migration.dependencies")(function* (
   written: MigrationSteps,
   managed: readonly { name: string; engine: string; sql?: string }[],
-  // The EXCHANGE TABLES statements whose two tables readers can tell apart.
-  // Without this set, treat every pair that way.
-  unlike?: ReadonlySet<string>,
 ) {
   const pending = singleSteps(written);
   yield* checkReplacingViews(pending, managed);
@@ -556,17 +550,19 @@ export const liveDependencies = Effect.fn("Migration.dependencies")(function* (
       ].includes(step.kind)
     )
       targets.set(step.target, step.path);
-    else if (step.kind === "exchangeTables" && unlike?.has(step.path) !== false)
+    else if (step.kind === "exchangeTables")
       for (const name of [step.target, step.to]) targets.set(name, step.path);
-  // mergeTreeIndex and similar functions return the columns of the primary key,
-  // which can differ between any two tables.
-  const swapped = new Map(
+  // Views and proxy tables follow the names, so a swap gives them another table.
+  // Clickbox can adopt only the materialized views among them.
+  const swapped = new Set(
     pending.flatMap((s) =>
-      s.kind === "exchangeTables"
-        ? [s.target, s.to].map((name) => [name, s.path] as const)
-        : [],
+      s.kind === "exchangeTables" ? [s.target, s.to] : [],
     ),
   );
+  const advice = (table: string) =>
+    swapped.has(table)
+      ? ". Drop that object before the swap and create it again afterwards. If it is a materialized view that Clickbox supports, you can adopt it instead."
+      : ". Review and remove dependent objects first.";
   // Some queries fail once a table has another column, or read that column
   // where they meant something else with the same name.
   const added: { table: string; path: string; columns: readonly string[] }[] =
@@ -578,7 +574,7 @@ export const liveDependencies = Effect.fn("Migration.dependencies")(function* (
         path: step.path,
         columns: declaredColumns(yield* parseSql(step.sql)),
       });
-  if (!targets.size && !added.length && !swapped.size) return;
+  if (!targets.size && !added.length) return;
   const views = yield* readable(
     Effect.flatMap(
       db.rows(
@@ -594,9 +590,7 @@ export const liveDependencies = Effect.fn("Migration.dependencies")(function* (
     if (
       parsed._tag === "None" &&
       !targets.size &&
-      ![...swapped.keys(), ...added.map((a) => a.table)].some((table) =>
-        mentions(row.sql, table),
-      )
+      !added.some(({ table }) => mentions(row.sql, table))
     )
       continue;
     if (parsed._tag === "None")
@@ -622,7 +616,6 @@ export const liveDependencies = Effect.fn("Migration.dependencies")(function* (
     ),
   );
   const wide = [...unmanaged];
-  const proxies: typeof unmanaged = [];
   for (const row of readers) {
     const ast = yield* Effect.option(parseSql(row.sql));
     const name = row.db + "." + row.name;
@@ -630,18 +623,23 @@ export const liveDependencies = Effect.fn("Migration.dependencies")(function* (
       if (ast._tag === "Some")
         wide.push({ name, home: row.db, ast: ast.value });
       else
-        for (const { table, path } of [
-          ...added,
-          ...[...swapped].map(([table, path]) => ({ table, path })),
-        ])
+        for (const { table, path } of added)
           if (mentions(row.sql, table))
             return yield* fault(
               path,
               "Cannot inspect " + name + ", which may read " + table + ".",
             );
-    } else if (ast._tag === "Some")
-      proxies.push({ name, home: row.db, ast: ast.value });
-    for (const [target, path] of targets)
+    }
+    for (const [target, path] of targets) {
+      if (ast._tag === "None" && swapped.has(target))
+        return yield* fault(
+          path,
+          "Cannot inspect " +
+            name +
+            ", which may use " +
+            target +
+            advice(target),
+        );
       if (
         ast._tag === "Some"
           ? reads(ast.value, row.db, row.local, target)
@@ -655,44 +653,13 @@ export const liveDependencies = Effect.fn("Migration.dependencies")(function* (
             row.name +
             " reads " +
             target +
-            ". Review and remove dependent objects first.",
+            advice(target),
         );
+    }
   }
   const database = (views[0] ?? readers[0])?.local;
-  // The table, and every object that reads it directly or through another one.
-  const readersOf = (table: string) => {
-    const found = new Set<(typeof wide)[number]>();
-    const names: [string, string][] = [[database!, table]];
-    for (const [db, name] of names)
-      for (const object of [...wide, ...proxies])
-        if (!found.has(object) && reads(object.ast, object.home, db, name)) {
-          found.add(object);
-          names.push([object.home, object.name.slice(object.home.length + 1)]);
-        }
-    return found;
-  };
-  const forcing = wide.some((view) => forcesIndex(view.ast));
-  const reached = new Map(
-    [...swapped.keys()].map((table) => [
-      table,
-      forcing && database ? readersOf(table) : undefined,
-    ]),
-  );
   for (const view of wide) {
     if (!database) break;
-    for (const [table, path] of swapped)
-      if (
-        [...queryReads(view.ast).functions].some(
-          (f) =>
-            /^mergeTree/i.test(f.name) &&
-            functionReads(f, view.home, database, table),
-        ) ||
-        (forcesIndex(view.ast) && reached.get(table)?.has(view))
-      )
-        return yield* fault(
-          path,
-          `Live dependency from ${view.name} depends on the keys, indexes or projections of ${table}. Review and remove dependent objects first.`,
-        );
     for (const { table, path, columns } of added) {
       const reason = additionBreaks(
         view.ast,
@@ -721,20 +688,21 @@ export const liveDependencies = Effect.fn("Migration.dependencies")(function* (
           destinations.get(target) +
           " writes into " +
           target +
-          ".",
+          (swapped.has(target) ? advice(target) : "."),
       );
   }
   const deps = yield* Schema.decodeUnknownEffect(
     Schema.Array(
       Schema.Struct({
         name: Schema.String,
+        db: Schema.String,
         dependency: Schema.String,
         local_db: Schema.Number,
       }),
     ),
   )(
     yield* db.rows(
-      `SELECT name, arrayJoin(arrayDistinct(arrayConcat(arrayZip(dependencies_database,dependencies_table),arrayZip(loading_dependent_database,loading_dependent_table)))) AS dep, dep.2 AS dependency, dep.1=currentDatabase() AS local_db FROM system.tables WHERE database=currentDatabase() AND ${nameFilter(targets.keys())}`,
+      `SELECT name, arrayJoin(arrayDistinct(arrayConcat(arrayZip(dependencies_database,dependencies_table),arrayZip(loading_dependent_database,loading_dependent_table)))) AS dep, dep.1 AS db, dep.2 AS dependency, dep.1=currentDatabase() AS local_db FROM system.tables WHERE database=currentDatabase() AND ${nameFilter(targets.keys())}`,
     ),
   );
   for (const dep of deps)
@@ -743,7 +711,11 @@ export const liveDependencies = Effect.fn("Migration.dependencies")(function* (
         targets.get(dep.name) ?? dep.name,
         "Live dependency on " +
           dep.name +
-          ". Review and remove dependent objects first.",
+          " from " +
+          dep.db +
+          "." +
+          dep.dependency +
+          advice(dep.name),
       );
   // The server records only the table that triggers a view. Joined tables and
   // subqueries appear in its definition alone.
@@ -756,7 +728,7 @@ export const liveDependencies = Effect.fn("Migration.dependencies")(function* (
             view.name +
             " reads " +
             target +
-            ". Review and remove dependent objects first.",
+            advice(target),
         );
 });
 
@@ -1056,29 +1028,12 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
       names.add(step.to);
     }
   }
-  const unlike = new Set<string>();
-  for (const step of pending)
-    if (step.kind === "exchangeTables") {
-      const tables = yield* replay.at(steps.slice(0, steps.indexOf(step)));
-      const [a, b] = yield* Effect.forEach([step.target, step.to], (name) => {
-        const table = tables.find((t) => t.name === name);
-        return exactly(table?.sql ?? "", (ast) =>
-          JSON.stringify([
-            table?.columns,
-            columnShape(ast),
-            storageShape(ast, false),
-          ]),
-        );
-      });
-      if (a !== b) unlike.add(step.path);
-    }
   const proposed = pending.length
     ? yield* expectedFrom(replay, steps, pending)
     : current;
   yield* liveDependencies(
     pending.filter((s) => !reviewed.absent.has(s.path)),
     expected,
-    unlike,
   );
   yield* checkReplacedTables(pending, expected);
   return { ...(yield* approve(expected)), proposed };

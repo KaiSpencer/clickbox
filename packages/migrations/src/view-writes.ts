@@ -232,7 +232,7 @@ export const checkExchange = Effect.fn("Schema.checkExchange")(function* <
         columns: Effect.map(exactly(sql, columnShape), (shape) =>
           JSON.stringify([table?.columns, shape]),
         ),
-        storage: exactly(sql, (ast) => storageShape(ast, true)),
+        storage: exactly(sql, storageShape),
       });
     });
     if (a!.columns !== b!.columns)

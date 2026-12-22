@@ -79,12 +79,11 @@ export const losesBytes = (sql: string) => sql.includes("\uFFFD");
 // Describe a definition for an exact comparison. The parser rounds integers
 // beyond 2^53, so read the statement again with those as strings. The first
 // reading tells a number from a string, and the second has all its digits.
-// Definitions with lost bytes never compare as equal.
+// Check losesBytes first.
 export const exactly = Effect.fn("Definition.exactly")(function* (
   sql: string,
   describe: (ast: unknown) => string,
 ) {
-  if (losesBytes(sql)) return crypto.randomUUID();
   const bytes = Buffer.from(sql);
   let exact = "";
   let end = 0;
