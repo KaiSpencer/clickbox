@@ -27,6 +27,16 @@ export const explain = (error: unknown) =>
       ? error.message
       : String(error);
 
+/** A file that cannot be read counts too, because its removal can fix a save. */
+function version(path: string) {
+  try {
+    const { ino, size, ctimeNs } = statSync(path, { bigint: true });
+    return [ino, size, ctimeNs].join(":");
+  } catch {
+    return "unreadable";
+  }
+}
+
 /**
  * Changes when a definition is saved, added or removed. Looking is more
  * reliable here than file events, which stop when a directory is replaced, as
@@ -40,9 +50,7 @@ export function fingerprint(migrations: string) {
       for (const file of readdirSync(directory, { recursive: true })) {
         if (!String(file).endsWith(".sql")) continue;
         const path = join(directory, String(file));
-        const found = statSync(path, { bigint: true, throwIfNoEntry: false });
-        if (found)
-          files.push([path, found.ino, found.size, found.ctimeNs].join(":"));
+        files.push(path + ":" + version(path));
       }
     } catch {
       // It does not exist, or somebody is replacing it right now.

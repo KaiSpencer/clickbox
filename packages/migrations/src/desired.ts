@@ -2,6 +2,7 @@ import { classifyMigration } from "@clickbox/core/lexer";
 import * as Effect from "effect/Effect";
 import { InvalidMigration } from "./changes.ts";
 import { verifiedChanges } from "./generate.ts";
+import type { classify } from "./model.ts";
 import { openReplay, type Snapshot } from "./schema.ts";
 
 type Definition = { readonly path: string; readonly sql: string };
@@ -24,30 +25,43 @@ const plain = (reason: string) =>
     .replace(/ Create a replacement and verify a backfill\.$/, "");
 
 /**
- * Why a reset is needed. The planner also says what a migration would do to
- * rows that stay and when a new view would run. A reset does neither, so keep
- * only what is lost or rewritten.
+ * Why a reset is needed, or nothing if every row can stay. The planner also
+ * says what a migration would do to rows that stay and when a new view would
+ * run. A reset does neither, so keep only what is lost or rewritten.
  */
 function reasons(
   risks: readonly string[],
-  dropped: readonly string[],
+  changes: readonly Pick<
+    ReturnType<typeof classify>,
+    "kind" | "target" | "sql" | "dataImpact"
+  >[],
   after: Snapshot,
 ) {
-  const causes = [
-    ...risks.filter((risk) =>
-      /will be (lost|deleted|replaced)|: .* deletes |can rewrite stored data/.test(
-        risk,
-      ),
+  const losses = risks.filter((risk) =>
+    /will be (lost|deleted|replaced)|: .* deletes |can rewrite stored data/.test(
+      risk,
     ),
-    ...dropped.map(
-      (name) =>
-        name +
-        (after.some((t) => t.name === name)
+  );
+  const dropped = changes
+    .filter((change) => change.kind === "dropView")
+    .map(
+      ({ target }) =>
+        target +
+        (after.some((t) => t.name === target)
           ? ": the view cannot change in place."
           : ": the view is no longer defined."),
-    ),
-  ];
-  return causes.length ? causes : risks;
+    );
+  // In case the planner did not list it. It does know which table of a view
+  // already has rows, while a single statement does not show that.
+  const others = changes
+    .filter(
+      ({ kind, target, dataImpact }) =>
+        kind !== "view" &&
+        dataImpact !== "none" &&
+        !losses.some((loss) => /^\w+/.exec(loss)?.[0] === target),
+    )
+    .map(({ target, sql }) => target + ": rows can change with " + sql);
+  return [...losses, ...dropped, ...others];
 }
 
 /**
@@ -78,20 +92,11 @@ export const inPlaceChanges = Effect.fn("Schema.inPlaceChanges")(
       },
       (steps, unapplied) => replay.at(steps, unapplied),
     );
-    if (
-      result.destructive ||
-      result.rewrite ||
-      result.changes.some((change) => change.dataImpact !== "none")
-    )
+    const causes = reasons(result.risks, result.changes, to);
+    if (causes.length || result.destructive || result.rewrite)
       return {
         safe: false as const,
-        reasons: reasons(
-          result.risks,
-          result.changes
-            .filter((change) => change.kind === "dropView")
-            .map((change) => change.target),
-          to,
-        ),
+        reasons: causes.length ? causes : ["Rows would be lost or rewritten."],
       };
     const created = result.changes.filter((change) => change.kind === "view");
     return {

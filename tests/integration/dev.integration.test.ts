@@ -173,3 +173,19 @@ it.live(
     }).pipe(Effect.provide(NodeServices.layer)),
   20_000,
 );
+
+it.live(
+  "removing a file that cannot be read applies the rest",
+  () =>
+    Effect.gen(function* () {
+      const { root, save, heard } = yield* session((_, answer) => answer());
+      const fs = yield* FileSystem.FileSystem;
+      const broken = join(root, "schema/extra.sql");
+      yield* fs.symlink(join(root, "missing.sql"), broken);
+      yield* save(table("id UInt64, a String"));
+      yield* heard("Nothing was changed.");
+      yield* fs.remove(broken);
+      yield* heard("ALTER TABLE events ADD COLUMN a String;");
+    }).pipe(Effect.provide(NodeServices.layer)),
+  20_000,
+);

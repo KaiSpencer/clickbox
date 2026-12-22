@@ -57,6 +57,13 @@ it.live("a new view runs as written and says what it misses", () =>
     expect(
       yield* plan([events(), totals], [events(), totals, scheduled]),
     ).toEqual({ safe: true, statements: [scheduled], notes: [] });
+    // The table is new too, so the refresh has no rows to delete.
+    const replacing = counts(undefined, "REFRESH EVERY 1 DAY");
+    expect(yield* plan([events()], [events(), totals, replacing])).toEqual({
+      safe: true,
+      statements: [expect.stringContaining("CREATE TABLE totals"), replacing],
+      notes: [],
+    });
     const changed = yield* plan(
       [events(), totals, counts()],
       [events(), totals, counts("SELECT count() * 2 AS n FROM events")],
