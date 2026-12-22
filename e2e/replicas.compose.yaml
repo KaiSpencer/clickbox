@@ -1,0 +1,56 @@
+# Two replicas for replicas.test.ts, which sets the image. The first one also
+# runs Keeper, so this needs two containers.
+name: clickbox-replicas
+x-server: &server
+  image: ${CLICKBOX_REPLICAS_IMAGE:?Run nub run test:replicas}
+  environment:
+    CLICKHOUSE_PASSWORD: clickbox
+    CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: 1
+  tmpfs: /var/lib/clickhouse
+  # The temporary server that creates the account answers only on localhost.
+  healthcheck:
+    test:
+      [
+        "CMD-SHELL",
+        'clickhouse-client --host $$HOSTNAME --password clickbox --query "SELECT count() FROM system.zookeeper WHERE path = ''/''"',
+      ]
+    interval: 1s
+    timeout: 3s
+    retries: 60
+services:
+  replica1:
+    <<: *server
+    hostname: replica1
+    ports: ["127.0.0.1:${CLICKBOX_E2E_REPLICA1_PORT:-18125}:8123"]
+    configs:
+      - source: cluster
+        target: /etc/clickhouse-server/config.d/cluster.xml
+      - source: keeper
+        target: /etc/clickhouse-server/config.d/keeper.xml
+  replica2:
+    <<: *server
+    hostname: replica2
+    ports: ["127.0.0.1:${CLICKBOX_E2E_REPLICA2_PORT:-18126}:8123"]
+    configs:
+      - source: cluster
+        target: /etc/clickhouse-server/config.d/cluster.xml
+configs:
+  cluster:
+    content: |
+      <clickhouse>
+        <zookeeper><node><host>replica1</host><port>9181</port></node></zookeeper>
+        <macros><shard>1</shard><replica from_env="HOSTNAME"/></macros>
+      </clickhouse>
+  keeper:
+    content: |
+      <clickhouse>
+        <keeper_server>
+          <tcp_port>9181</tcp_port>
+          <server_id>1</server_id>
+          <log_storage_path>/var/lib/clickhouse/coordination/log</log_storage_path>
+          <snapshot_storage_path>/var/lib/clickhouse/coordination/snapshots</snapshot_storage_path>
+          <raft_configuration>
+            <server><id>1</id><hostname>replica1</hostname><port>9234</port></server>
+          </raft_configuration>
+        </keeper_server>
+      </clickhouse>

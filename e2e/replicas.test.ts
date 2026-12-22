@@ -1,0 +1,320 @@
+import { execFile } from "node:child_process";
+import { join } from "node:path";
+import { promisify } from "node:util";
+import { createClient } from "@clickhouse/client";
+import { afterAll, beforeAll, expect } from "vitest";
+import { it } from "@effect/vitest";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import { Effect, FileSystem } from "effect";
+import range from "../compatibility.json" with { type: "json" };
+import { clickbox, clickboxJson, root } from "./fixtures.ts";
+
+// Two servers that share one Keeper. Only `nub run test:replicas` runs this.
+const image =
+  process.env.CLICKBOX_REPLICAS_IMAGE ??
+  "clickhouse/clickhouse-server:" +
+    range.reference +
+    "@" +
+    range.pins[range.reference as keyof typeof range.pins].digest;
+const compose = (...args: string[]) =>
+  promisify(execFile)(
+    "docker",
+    ["compose", "-f", "replicas.compose.yaml", ...args],
+    { cwd: root, env: { ...process.env, CLICKBOX_REPLICAS_IMAGE: image } },
+  );
+const servers = [
+  process.env.CLICKBOX_E2E_REPLICA1_PORT || "18125",
+  process.env.CLICKBOX_E2E_REPLICA2_PORT || "18126",
+].map((port) => "http://default:clickbox@127.0.0.1:" + port);
+
+beforeAll(async () => {
+  await compose("down", "--volumes");
+  await compose("up", "--detach", "--wait");
+});
+afterAll(() => compose("down", "--volumes"));
+
+const send = (server: 0 | 1, query: string) =>
+  Effect.tryPromise(async () => {
+    const client = createClient({ url: servers[server] });
+    try {
+      await client.command({ query });
+    } finally {
+      await client.close();
+    }
+  });
+const count = (server: 0 | 1, table: string) =>
+  Effect.tryPromise(async () => {
+    const client = createClient({ url: servers[server] });
+    try {
+      const result = await client.query({
+        query: "SELECT toUInt32(count()) AS n FROM " + table,
+        format: "JSONEachRow",
+      });
+      return (await result.json<{ n: number }>())[0]!.n;
+    } finally {
+      await client.close();
+    }
+  });
+// Creates the database on one server. Every name has its own path in Keeper.
+const replica = (server: 0 | 1, name: string, shard = 1) =>
+  send(
+    server,
+    `CREATE DATABASE ${name} ENGINE = Replicated('/clickbox/${name}', '${shard}', '{replica}')`,
+  );
+
+const ranges = {
+  version: 2,
+  strategy: "range",
+  range: { column: "id", type: "UInt64", from: 0, to: 2 },
+  batchSize: 1,
+};
+const project = Effect.gen(function* () {
+  const fs = yield* FileSystem.FileSystem;
+  const dir = yield* fs.makeTempDirectoryScoped({ prefix: "clickbox-" });
+  const migrations = join(dir, "migrations");
+  yield* fs.makeDirectory(migrations);
+  yield* fs.writeFileString(
+    join(migrations, ".clickbox.json"),
+    JSON.stringify({ id: crypto.randomUUID() }),
+  );
+  const migration = (name: string, sql: string) =>
+    Effect.gen(function* () {
+      yield* fs.makeDirectory(join(migrations, name));
+      yield* fs.writeFileString(join(migrations, name, "migration.sql"), sql);
+    });
+  yield* migration(
+    "20261201000000_initial",
+    "CREATE TABLE events (id UInt64) ENGINE = MergeTree ORDER BY id;\nCREATE TABLE copies (id UInt64) ENGINE = MergeTree ORDER BY id;\nCREATE TABLE copies_ranges (id UInt64) ENGINE = MergeTree ORDER BY id;\nCREATE TABLE copies_idle_ranges (id UInt64) ENGINE = MergeTree ORDER BY id;\n",
+  );
+  const job = (name: string, version: object) =>
+    Effect.gen(function* () {
+      const to = "version" in version ? "copies_" + name : "copies";
+      const path = join(dir, "backfills", name);
+      yield* fs.makeDirectory(path, { recursive: true });
+      const bounds = "WHERE id >= {from:UInt64} AND id < {to:UInt64}";
+      for (const [file, content] of Object.entries({
+        "backfill.json": JSON.stringify({
+          source: "events",
+          destination: to,
+          ...("version" in version
+            ? version
+            : { from: 0, to: 2, batchSize: 1 }),
+        }),
+        "backfill.sql": `INSERT INTO ${to} (id) SELECT id FROM events ${bounds}`,
+        "verify.sql": `SELECT count() <= 2 AS ok FROM ${to} ${bounds}`,
+      }))
+        yield* fs.writeFileString(join(path, file), content);
+    });
+  return { fs, dir, migrations, migration, job };
+});
+
+const split = /has 2 replicas.*Nothing was changed.*#replicated-databases/;
+
+it.effect("stops writing once a database has a second replica", () =>
+  Effect.gen(function* () {
+    const { migrations, migration, job, dir, fs } = yield* project;
+    const at = (server: 0 | 1, args: string[], failure?: RegExp) =>
+      clickboxJson([...args, migrations], servers[server] + "/app", failure);
+    const text = (server: 0 | 1, args: string[]) =>
+      clickbox([...args, migrations], servers[server] + "/app");
+
+    // One replica splits nothing, so it works and warns.
+    yield* replica(0, "app");
+    const first = yield* text(0, ["migrate", "apply"]);
+    expect(first).toMatchObject({ exitCode: 0 });
+    expect(first.stderr).toMatch(/app: .*has one replica/);
+    yield* send(0, "INSERT INTO app.events VALUES (0), (1)");
+    // Two jobs of each version. One of them has started.
+    for (const [name, version] of [
+      ["copy", {}],
+      ["idle", {}],
+      ["ranges", ranges],
+      ["idle_ranges", ranges],
+    ] as const)
+      yield* job(name, version);
+    for (const name of ["copy", "ranges"])
+      yield* at(0, [
+        "backfill",
+        "run",
+        name,
+        "--ingestion-paused",
+        "--batches",
+        "1",
+      ]);
+
+    yield* replica(1, "app");
+    yield* send(0, "SYSTEM SYNC DATABASE REPLICA app");
+    yield* send(1, "SYSTEM SYNC DATABASE REPLICA app");
+    // The definitions arrive on the second server. The rows do not.
+    expect(yield* count(1, "app.events")).toBe(0);
+
+    // What only reads still works on each replica, and says why they differ.
+    for (const [server, applied] of [
+      [0, 4],
+      [1, 0],
+    ] as const) {
+      const status = yield* text(server, ["migrate", "status"]);
+      expect(status.exitCode).toBe(0);
+      expect(status.stdout).toContain(applied + " applied");
+      expect(status.stderr).toMatch(/app: .*has 2 replicas/);
+    }
+    for (const args of [
+      ["schema", "diff"],
+      ["migrate", "plan"],
+      ["backfill", "status", "copy"],
+      // These have started, so a pause can still reach them.
+      ["backfill", "pause", "copy"],
+      ["backfill", "pause", "ranges"],
+    ]) {
+      const result = yield* text(0, args);
+      expect(result).toMatchObject({ exitCode: 0 });
+      expect(result.stderr).toMatch(/has 2 replicas/);
+    }
+    // Nothing is pending, so there is nothing to refuse.
+    const nothing = yield* text(0, ["migrate", "apply"]);
+    expect(nothing).toMatchObject({ exitCode: 0, stdout: "Up to date\n" });
+    expect(nothing.stderr).toMatch(/has 2 replicas/);
+
+    const history = yield* count(0, "clickbox.migrations");
+    const batches = yield* count(0, "clickbox.backfills");
+    for (const action of ["run", "resume", "reverify"])
+      yield* at(0, ["backfill", action, "copy", "--ingestion-paused"], split);
+    for (const name of ["idle", "idle_ranges"])
+      yield* at(0, ["backfill", "pause", name], split);
+    for (const action of ["push", "restore", "accept"])
+      yield* at(0, ["schema", action, "--confirm", "any"], split);
+    yield* migration(
+      "20261202000000_more",
+      "CREATE TABLE more (id UInt64) ENGINE = MergeTree ORDER BY id;\n",
+    );
+    yield* at(0, ["migrate", "plan"]);
+    yield* at(0, ["migrate", "apply"], split);
+    // Without its history, this server would try to apply everything again.
+    yield* at(1, ["migrate", "apply"], split);
+    expect(yield* count(0, "clickbox.migrations")).toBe(history);
+    expect(yield* count(0, "clickbox.backfills")).toBe(batches);
+    expect(
+      yield* count(0, "system.tables WHERE database = 'app' AND name = 'more'"),
+    ).toBe(0);
+
+    // Adoption of the same tables by another project.
+    const other = join(dir, "other", "migrations");
+    yield* fs.makeDirectory(other, { recursive: true });
+    yield* clickboxJson(["migrate", "adopt", other], servers[0] + "/app");
+    yield* clickboxJson(
+      ["migrate", "adopt", "--apply", other],
+      servers[0] + "/app",
+      split,
+    );
+    expect(yield* count(0, "clickbox.migrations")).toBe(history);
+
+    // Removing the other replica is a way out.
+    yield* send(1, "DROP DATABASE app SYNC");
+    expect((yield* at(0, ["migrate", "apply"])).applied).toHaveLength(1);
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect("refuses a history that is split when the target is not", () =>
+  Effect.gen(function* () {
+    const { migrations, dir, fs } = yield* project;
+    yield* send(0, "CREATE DATABASE local ENGINE = Atomic");
+    yield* replica(0, "ops");
+    // Rows are split between shards too.
+    yield* replica(1, "ops", 2);
+    yield* fs.writeFileString(
+      join(dir, "clickbox.config.ts"),
+      'export default { journal: "ops.migrations" };\n',
+    );
+    const at = (args: string[], failure?: RegExp) =>
+      clickboxJson([...args, migrations], servers[0] + "/local", failure, dir);
+    yield* at(
+      ["migrate", "apply"],
+      /ops: .*in ops\.migrations\..*has 2 replicas.*Nothing was changed/,
+    );
+    expect(
+      yield* count(0, "system.tables WHERE database IN ('local', 'ops')"),
+    ).toBe(0);
+    yield* send(1, "DROP DATABASE ops SYNC");
+    expect((yield* at(["migrate", "apply"])).applied).toHaveLength(4);
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect("checks the backfill history that a migration waits for", () =>
+  Effect.gen(function* () {
+    const { migrations, migration, job, dir, fs } = yield* project;
+    yield* send(0, "CREATE DATABASE gated ENGINE = Atomic");
+    yield* replica(0, "mixed");
+    yield* replica(1, "mixed");
+    // The migration history reaches both servers. The backfills do not.
+    yield* send(
+      0,
+      "CREATE TABLE mixed.migrations (project UUID, database_name String DEFAULT currentDatabase(), path String, digest String, attempt String, phase String, recorded_at DateTime64(3) DEFAULT now64(3), checksum_version UInt8 DEFAULT 1, query_id String ALIAS attempt, duration_ms Nullable(UInt64), table_ids String) ENGINE = ReplicatedMergeTree ORDER BY (project, database_name, path, attempt)",
+    );
+    yield* fs.writeFileString(
+      join(dir, "clickbox.config.ts"),
+      'export default { journal: "mixed.migrations" };\n',
+    );
+    yield* job("copy", {});
+    const apply = (failure?: RegExp) =>
+      clickboxJson(
+        ["migrate", "apply", migrations],
+        servers[0] + "/gated",
+        failure,
+        dir,
+      );
+    // Without a prerequisite, only the migration history matters.
+    expect((yield* apply()).applied).toHaveLength(4);
+    yield* migration(
+      "20261202000000_before",
+      "CREATE TABLE early (id UInt64) ENGINE = MergeTree ORDER BY id;\n",
+    );
+    yield* migration("20261203000000_gated", "DROP TABLE events;\n");
+    yield* fs.writeFileString(
+      join(migrations, "20261203000000_gated", "requires.json"),
+      JSON.stringify({ backfill: "copy" }),
+    );
+    // A plan reads that history too, so it warns about the same table.
+    const plan = yield* clickbox(
+      ["migrate", "plan", migrations],
+      servers[0] + "/gated",
+      dir,
+    );
+    expect(plan).toMatchObject({ exitCode: 0 });
+    expect(plan.stderr).toMatch(
+      /mixed: .*in mixed\.migrations_backfills\..*2 replicas/,
+    );
+    yield* apply(/mixed: .*in mixed\.migrations_backfills\..*2 replicas/);
+    expect(
+      yield* count(
+        0,
+        "system.tables WHERE database = 'gated' AND name = 'early'",
+      ),
+    ).toBe(0);
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect("names the grant that it needs to count replicas", () =>
+  Effect.gen(function* () {
+    const { migrations } = yield* project;
+    yield* replica(0, "hidden");
+    for (const sql of [
+      "CREATE USER deployer IDENTIFIED BY 'clickbox'",
+      "GRANT CREATE TABLE, INSERT, SELECT, SHOW ON hidden.* TO deployer",
+      "GRANT CREATE DATABASE, CREATE TABLE, INSERT, SELECT ON clickbox.* TO deployer",
+    ])
+      yield* send(0, sql);
+    const url = servers[0]!.replace("default", "deployer") + "/hidden";
+    yield* clickboxJson(
+      ["migrate", "apply", migrations],
+      url,
+      /could not count its replicas\. Grant SELECT on system\.database_replicas.*Nothing was changed/,
+    );
+    const status = yield* clickbox(["migrate", "status", migrations], url);
+    expect(status.exitCode).toBe(0);
+    expect(status.stderr).toMatch(/could not count its replicas/);
+    yield* send(0, "GRANT SELECT ON system.database_replicas TO deployer");
+    expect(
+      (yield* clickboxJson(["migrate", "apply", migrations], url)).applied,
+    ).toHaveLength(4);
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
