@@ -26,6 +26,7 @@ import { guard, startGuard } from "./guard.ts";
 import { acquire, lockPath } from "./lock.ts";
 import {
   apply,
+  complete,
   connected,
   database,
   desired,
@@ -94,9 +95,12 @@ const serve = Effect.fn("Dev.serve")(function* (
   );
   yield* say("Starting ClickHouse " + image.release);
   const server = yield* Effect.uninterruptible(
-    startServer(root, image, (id) => {
-      container = id;
-      guarding.owns({ container: id });
+    startServer(root, image, {
+      pipe: guarding.pipe,
+      claim: (id) => {
+        container = id;
+        guarding.owns({ container: id });
+      },
     }),
   );
   if (server.moved)
@@ -115,13 +119,16 @@ const serve = Effect.fn("Dev.serve")(function* (
 
   const result = yield* Effect.gen(function* () {
     yield* ready;
-    yield* verify(server);
+    yield* verify(server, true);
     return yield* apply(server, wanted, reset);
   }).pipe(connected(server), Effect.raceFirst(died));
-  if (result === "outdated")
+  if (result === "outdated" || result === "damaged")
     return yield* Effect.fail(
       Error(
-        "The saved definitions changed since this database was created. Nothing was changed. Run clickbox dev --reset to delete all local rows and create it again.",
+        (result === "outdated"
+          ? "The saved definitions changed since this database was created."
+          : "The database is incomplete, or does not match its history.") +
+          " Nothing was changed. Run clickbox dev --reset to delete all local rows and create it again.",
       ),
     );
   const { length } = wanted.statements;
@@ -153,7 +160,7 @@ const serve = Effect.fn("Dev.serve")(function* (
     (child) =>
       Effect.suspend(() => {
         child.signal("SIGTERM");
-        return child.exited;
+        return Effect.andThen(child.exited, child.cleaned);
       }),
   );
   return yield* Effect.raceFirst(child.exited, died);
@@ -196,6 +203,14 @@ const url = Effect.gen(function* () {
     return yield* Effect.fail(
       Error("No development database is running for " + root + "."),
     );
+  const usable = yield* verify(found, false).pipe(
+    Effect.andThen(complete),
+    connected(found),
+  );
+  if (!usable)
+    return yield* Effect.fail(
+      Error("The development database is not ready. Its objects are missing."),
+    );
   found.url.pathname = "/" + database;
   console.log(found.url.href);
   return 0;
@@ -236,7 +251,7 @@ const discard = Effect.fn("Dev.discard")(function* (yes: boolean) {
     [
       "This deletes the development data of " + root + ":",
       ...containers.map((c) => "  container " + c.name),
-      ...volumes.map((name) => "  volume    " + name),
+      ...volumes.map((v) => "  volume    " + v.name),
     ].join("\n"),
   );
   if (!yes) {
@@ -250,8 +265,7 @@ const discard = Effect.fn("Dev.discard")(function* (yes: boolean) {
       return 1;
     }
   }
-  yield* remove(found);
-  console.log("Removed");
+  yield* remove(root, found, (what) => console.log("Removed " + what));
   return 0;
 }, Effect.scoped);
 

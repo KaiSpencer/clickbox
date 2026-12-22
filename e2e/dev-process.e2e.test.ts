@@ -1,7 +1,8 @@
 import { spawn } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
-import { rm, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { chmod, mkdir, rm, writeFile } from "node:fs/promises";
+import { delimiter, join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { expect, test } from "vitest";
 import {
   createProject,
@@ -85,6 +86,43 @@ test("leaves no process or running container behind", async () => {
   });
 }, 180_000);
 
+test("stops a server that starts after the process was killed", async () => {
+  const project = await createProject();
+  // The Docker client outlives us, and its request arrives late.
+  const bin = join(project.root, "bin");
+  const started = join(project.root, "started");
+  await mkdir(bin);
+  await writeFile(
+    join(bin, "docker"),
+    `#!/bin/sh
+PATH=\${PATH#*:}
+if [ "$1" = start ]; then
+  touch "${started}"
+  sleep 3
+  docker "$@"
+  code=$?
+  touch "${started}.done"
+  exit $code
+fi
+exec docker "$@"
+`,
+  );
+  await chmod(join(bin, "docker"), 0o755);
+  const PATH = bin + delimiter + process.env.PATH;
+  const child = spawn(process.execPath, [cli, "dev"], {
+    cwd: project.root,
+    env: { ...process.env, PATH },
+    stdio: "ignore",
+  });
+  await until("the start", () => existsSync(started));
+  child.kill("SIGKILL");
+  await until("the late start", () => existsSync(started + ".done"));
+  await until("the container", async () => !(await isRunning(project.name)));
+  // It stays stopped.
+  await delay(2000);
+  expect(await isRunning(project.name)).toBe(false);
+}, 180_000);
+
 // Only a terminal sends Ctrl+C to every process in the group at once.
 const terminal = `import os, pty, sys
 pid, fd = pty.fork()
@@ -120,7 +158,9 @@ test("returns the command's exit code after Ctrl+C in a terminal", async () => {
       process.execPath,
       "-e",
       `let count = 0;
-process.on("SIGINT", () => { console.log("interrupts", ++count); setTimeout(() => process.exit(4), 1000); });
+const inner = require("node:child_process").spawn(process.execPath, ["-e", "process.on('SIGINT', () => {}); setInterval(() => {}, 1000)"], { stdio: "ignore" });
+console.log("inner " + inner.pid);
+process.on("SIGINT", () => { console.log("interrupts " + ++count); setTimeout(() => process.exit(4), 1000); });
 setInterval(() => {}, 1000);
 console.log("application is up");`,
     ],
@@ -130,6 +170,8 @@ console.log("application is up");`,
   child.stdout.on("data", (data) => (output += data));
   const code = await new Promise((resolve) => child.once("close", resolve));
   expect(code, output).toBe(4);
+  // Nothing else tells this one to stop.
+  expect(isAlive(Number(/inner (\d+)/.exec(output)![1]))).toBe(false);
   expect(output).toContain("interrupts 1");
   expect(output).not.toContain("interrupts 2");
   expect(output).not.toContain("container stopped");

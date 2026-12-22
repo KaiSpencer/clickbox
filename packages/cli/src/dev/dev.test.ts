@@ -5,6 +5,7 @@ import { fork } from "node:child_process";
 import { join } from "node:path";
 import { test } from "vitest";
 import range from "../../../../compatibility.json" with { type: "json" };
+import { leftovers } from "./child.ts";
 import { containerName, serverImage } from "./container.ts";
 import { acquire, lockPath } from "./lock.ts";
 
@@ -32,6 +33,27 @@ test("the reference release and other pins use their tested digest", () => {
 test("each checkout has its own container", () => {
   expect(containerName("/a")).toMatch(/^clickbox-dev-[0-9a-f]{12}$/);
   expect(containerName("/a")).not.toBe(containerName("/b"));
+});
+
+test("only what the command started is stopped in a shared group", () => {
+  const all = [
+    { pid: 10, parent: 5, group: 10 }, // the script that runs clickbox dev
+    { pid: 11, parent: 10, group: 10 }, // clickbox dev
+    { pid: 12, parent: 10, group: 10 }, // tee
+    { pid: 20, parent: 1, group: 10 }, // a child of the command, now orphaned
+    { pid: 21, parent: 20, group: 10 },
+    { pid: 22, parent: 10, group: 10 }, // started later by the script
+    { pid: 23, parent: 22, group: 10 },
+    { pid: 24, parent: 11, group: 10 }, // ps
+    { pid: 30, parent: 1, group: 30 },
+  ];
+  const group = { id: 10, before: [10, 11, 12] };
+  expect(leftovers(all, 19, group)).toEqual([20, 21]);
+  const command = { pid: 19, parent: 11, group: 10 };
+  const inner = { pid: 25, parent: 19, group: 10 };
+  expect(leftovers([...all, command, inner], 19, group)).toEqual([
+    20, 21, 19, 25,
+  ]);
 });
 
 it.effect("a lock is exclusive until its scope closes", () =>

@@ -1,8 +1,15 @@
 import { writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { join } from "node:path";
+import { it } from "@effect/vitest";
+import * as Effect from "effect/Effect";
 import { expect, test } from "vitest";
-import { labels, serverImage } from "../packages/cli/src/dev/container.ts";
+import {
+  belongings,
+  labels,
+  remove,
+  serverImage,
+} from "../packages/cli/src/dev/container.ts";
 import {
   createProject,
   dev,
@@ -12,6 +19,7 @@ import {
   isRunning,
   requests,
   sql,
+  until,
 } from "./dev-project.ts";
 
 test("keeps data between runs and never uses CLICKBOX_URL", async () => {
@@ -108,6 +116,38 @@ Nothing was removed. Pass --yes to remove it.
   );
 }, 180_000);
 
+const prepare = <A>(run: () => Promise<A>) => Effect.promise(run);
+it.live(
+  "remove spares a volume that took the name after the listing",
+  () =>
+    Effect.gen(function* () {
+      const project = yield* prepare(() => createProject());
+      const volume = project.name + "-" + serverImage().release;
+      const create = (id: string) =>
+        docker(
+          "volume",
+          "create",
+          "--label",
+          labels.project + "=" + project.root,
+          "--label",
+          labels.id + "=" + id,
+          volume,
+        );
+      yield* prepare(() => create("listed"));
+      const listed = yield* belongings(project.root);
+      const removing = remove(project.root, listed, () => {}).pipe(Effect.flip);
+
+      yield* prepare(() => docker("volume", "rm", volume));
+      yield* prepare(() => create("other"));
+      expect(String(yield* removing)).toContain("replaced");
+      yield* prepare(() => docker("volume", "rm", volume));
+      yield* prepare(() => docker("volume", "create", volume));
+      expect(String(yield* removing)).toContain("did not create this");
+      yield* prepare(() => docker("volume", "inspect", volume));
+    }),
+  180_000,
+);
+
 test("refuses a container or volume that it did not create", async () => {
   const { image, release } = serverImage();
   const project = await createProject();
@@ -121,7 +161,7 @@ test("refuses a container or volume that it did not create", async () => {
   expect((await dev(project, "remove", "--yes")).stdout).toContain(
     "Nothing to remove",
   );
-  await docker("rm", project.name);
+  await docker("rm", "-v", project.name);
 
   await docker(
     "volume",
@@ -134,6 +174,30 @@ test("refuses a container or volume that it did not create", async () => {
   expect(data.code).toBe(1);
   expect(data.stderr).toContain("did not create this");
   await expect(docker("inspect", project.name)).rejects.toThrow();
+  await docker("volume", "rm", volume);
+
+  // Our labels, but reachable from the network.
+  await docker(
+    "create",
+    "--name",
+    project.name,
+    "--label",
+    labels.project + "=" + project.root,
+    "--label",
+    labels.image + "=" + image,
+    "-p",
+    "8123",
+    "-v",
+    volume + ":/var/lib/clickhouse",
+    image,
+  );
+  const open = await dev(project, "--", "true");
+  expect(open.code).toBe(1);
+  expect(open.stderr).toContain("only on 127.0.0.1");
+  expect(await isRunning(project.name)).toBe(false);
+  await docker("start", project.name);
+  const address = await dev(project, "url");
+  expect(address).toMatchObject({ code: 1, stdout: "" });
 }, 180_000);
 
 test("writes nothing to a server without its own marker", async () => {
@@ -160,4 +224,61 @@ SELECT count() FROM system.tables WHERE database = 'clickbox_dev'`;
   expect(missing.code).toBe(1);
   expect(missing.stderr).toContain("no Clickbox marker");
   expect(await inside(project.name, contents)).toBe("1\n2\t2\n1");
+
+  // Without the database too, the history still shows that this is not new.
+  await inside(project.name, "DROP DATABASE dev SYNC");
+  const damaged = await dev(project, "--", "true");
+  expect(damaged.code).toBe(1);
+  expect(damaged.stderr).toContain("no Clickbox marker");
+}, 180_000);
+
+test("deletes rows only with --reset", async () => {
+  const project = await createProject();
+  const rows = "SELECT count() FROM dev.events";
+  expect(
+    await dev(project, ...sql("INSERT INTO events VALUES (1)")),
+  ).toMatchObject({ code: 0 });
+  const refused = async () => {
+    const result = await dev(project, "--", "true");
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain("--reset to delete all local rows");
+  };
+
+  const withheld = async () => {
+    await docker("start", project.name);
+    await until("the server", async () => {
+      const { code, stdout, stderr } = await dev(project, "url");
+      expect({ code, stdout }).toEqual({ code: 1, stdout: "" });
+      return stderr.includes("not ready");
+    });
+    await docker("stop", project.name);
+  };
+
+  // As if the last creation was interrupted, but with a row.
+  await inside(
+    project.name,
+    "INSERT INTO clickbox_dev.applied VALUES (3, 'creating', '[]')",
+  );
+  await refused();
+  expect(await inside(project.name, rows)).toBe("1");
+  await withheld();
+
+  await inside(project.name, "TRUNCATE TABLE clickbox_dev.applied SYNC");
+  await refused();
+  expect(await inside(project.name, rows)).toBe("1");
+
+  // An interrupted creation without rows starts again by itself.
+  await inside(
+    project.name,
+    "INSERT INTO clickbox_dev.applied VALUES (1, 'creating', '[]'); TRUNCATE TABLE dev.events SYNC",
+  );
+  const resumed = await dev(project, ...sql("SELECT count() FROM events"));
+  expect(resumed, resumed.stderr).toMatchObject({ code: 0, stdout: "0\n" });
+
+  await inside(project.name, "DROP DATABASE dev SYNC");
+  await refused();
+  await withheld();
+  expect(await dev(project, "--reset", "--", "true")).toMatchObject({
+    code: 0,
+  });
 }, 180_000);

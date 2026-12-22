@@ -46,11 +46,15 @@ export const ready = Effect.gen(function* () {
 );
 
 /**
- * Prove that this is our server before anything writes to it. A new server gets
- * its marker through `docker exec`, never through the address. A server with
- * databases but no marker, or with another marker, is refused.
+ * Prove that this is our server before anything writes to it. A server with
+ * data or a history but no marker, or with another marker, is refused. With
+ * `initialize`, an empty server gets its marker through `docker exec`, never
+ * through the address.
  */
-export const verify = Effect.fn("Dev.verify")(function* (server: Server) {
+export const verify = Effect.fn("Dev.verify")(function* (
+  server: Server,
+  initialize: boolean,
+) {
   const db = yield* Database;
   const refuse = (reason: string) =>
     fault(
@@ -60,7 +64,7 @@ export const verify = Effect.fn("Dev.verify")(function* (server: Server) {
     );
   const [state] = yield* db
     .rows(
-      `SELECT countIf(database = '${meta}' AND name = 'project') AS marked, countIf(database != '${meta}') AS tables FROM system.tables WHERE database NOT IN ('system', 'INFORMATION_SCHEMA', 'information_schema')`,
+      `SELECT countIf(database = '${meta}' AND name = 'project') AS marked, countIf(database != '${meta}' OR total_rows > 0) AS tables FROM system.tables WHERE database NOT IN ('system', 'INFORMATION_SCHEMA', 'information_schema')`,
     )
     .pipe(
       Effect.flatMap(
@@ -76,8 +80,8 @@ export const verify = Effect.fn("Dev.verify")(function* (server: Server) {
     `SELECT name FROM system.databases WHERE name NOT IN ('system', 'INFORMATION_SCHEMA', 'information_schema', 'default', '${meta}') LIMIT 1`,
   );
   if (!Number(state!.marked)) {
-    if (Number(state!.tables) || other)
-      return yield* refuse("It has data but no Clickbox marker.");
+    if (!initialize || Number(state!.tables) || other)
+      return yield* refuse("It has no Clickbox marker.");
     yield* runInside(
       server.id,
       `CREATE DATABASE IF NOT EXISTS ${meta};
@@ -156,10 +160,43 @@ const same = (
 ) =>
   JSON.stringify(a.map((s) => s.sql)) === JSON.stringify(b.map((s) => s.sql));
 
+/** Only the server gives a reason. Without one, nobody knows what it did. */
 const describe = (error: DatabaseError) =>
-  error.cause instanceof Error
+  (error.cause instanceof Error
     ? error.cause.message.split("\n")[0]!
-    : (error.reason ?? "unknown error");
+    : (error.reason ?? "unknown error")) +
+  (error.reason === undefined
+    ? ". ClickHouse may have run this statement, so the database is incomplete. Run clickbox dev --reset to delete all local rows and create it again."
+    : "");
+
+// Counts what holds rows, or might. A view keeps its rows in another table.
+const contents = Effect.gen(function* () {
+  const db = yield* Database;
+  const [found] = yield* db
+    .rows(
+      `SELECT (SELECT count() FROM system.databases WHERE name = '${database}') AS databases, (SELECT count() FROM system.tables WHERE database = '${database}' AND engine NOT IN ('View', 'MaterializedView') AND (total_rows IS NULL OR total_rows > 0)) AS filled`,
+    )
+    .pipe(
+      Effect.flatMap(
+        decode(
+          Schema.Struct({
+            databases: Schema.Union([Schema.Number, Schema.String]),
+            filled: Schema.Union([Schema.Number, Schema.String]),
+          }),
+        ),
+      ),
+    );
+  return {
+    exists: Number(found!.databases) > 0,
+    filled: Number(found!.filled) > 0,
+  };
+});
+
+/** Whether the last creation finished. Until then nobody gets the address. */
+export const complete = Effect.gen(function* () {
+  const state = yield* readState;
+  return state?.phase === "applied" && (yield* contents).exists;
+});
 
 const recreate = Effect.fn("Dev.recreate")(function* (
   server: Server,
@@ -167,21 +204,25 @@ const recreate = Effect.fn("Dev.recreate")(function* (
   position: number,
 ) {
   const db = yield* Database;
+  const run = (path: string, effect: Effect.Effect<void, DatabaseError>) =>
+    effect.pipe(Effect.mapError((error) => fault(path, describe(error))));
   const record = (offset: number, phase: string) =>
-    db.command(
-      `INSERT INTO ${meta}.applied SELECT ${position + offset}, ${text(phase)}, ${text(JSON.stringify(statements))}`,
+    run(
+      "history",
+      db.command(
+        `INSERT INTO ${meta}.applied SELECT ${position + offset}, ${text(phase)}, ${text(JSON.stringify(statements))}`,
+      ),
     );
-  // Until "applied" is stored, nothing has handed out the database address. An
-  // interrupted creation can therefore start again without asking.
   yield* record(1, "creating");
-  yield* db.command(`DROP DATABASE IF EXISTS ${database} SYNC`);
-  yield* db.command(`CREATE DATABASE ${database}`);
+  yield* run(
+    "database",
+    db.command(`DROP DATABASE IF EXISTS ${database} SYNC`),
+  );
+  yield* run("database", db.command(`CREATE DATABASE ${database}`));
   yield* Effect.gen(function* () {
     const target = yield* Database;
     for (const { path, sql } of statements)
-      yield* target
-        .command(sql)
-        .pipe(Effect.mapError((error) => fault(path, describe(error))));
+      yield* run(path, target.command(sql));
   }).pipe(connected(server, database));
   yield* record(2, "applied");
 });
@@ -192,10 +233,18 @@ export const apply = Effect.fn("Dev.apply")(function* (
   reset: boolean,
 ) {
   const state = yield* readState;
-  if (state?.phase === "applied" && !reset)
-    return same(state.statements, wanted.statements)
-      ? ("unchanged" as const)
-      : ("outdated" as const);
+  const { exists, filled } = yield* contents;
+  if (!reset) {
+    if (state?.phase === "applied") {
+      if (!exists) return "damaged" as const;
+      return same(state.statements, wanted.statements)
+        ? ("unchanged" as const)
+        : ("outdated" as const);
+    }
+    // Without a history nobody knows what the database is. After an
+    // interrupted creation it can go, but only if that loses no row.
+    if (state ? filled : exists) return "damaged" as const;
+  }
   yield* recreate(server, wanted, Number(state?.position ?? 0));
-  return state?.phase === "applied" ? ("reset" as const) : ("created" as const);
+  return reset && exists ? ("reset" as const) : ("created" as const);
 });

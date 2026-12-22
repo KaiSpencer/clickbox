@@ -1,8 +1,13 @@
-import { docker, image as reference } from "@clickbox/core/docker";
+import {
+  docker,
+  dockerHolding,
+  image as reference,
+} from "@clickbox/core/docker";
 import { fault } from "@clickbox/migrations/changes";
 import { createHash, randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import { createServer, type AddressInfo } from "node:net";
+import type { Writable } from "node:stream";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import range from "../../../../compatibility.json" with { type: "json" };
@@ -64,7 +69,11 @@ const Container = Schema.Struct({
     ),
   }),
 });
-const Volume = Schema.Struct({ Name: Schema.String, Labels });
+const Volume = Schema.Struct({
+  Name: Schema.String,
+  CreatedAt: Schema.String,
+  Labels,
+});
 type Container = typeof Container.Type;
 type Volume = typeof Volume.Type;
 
@@ -112,6 +121,26 @@ const findContainer = Effect.fn("Dev.findContainer")(function* (root: string) {
   return found ? yield* owned("container", root, found) : undefined;
 });
 
+// Somebody can create the container again with our labels but other ports.
+const loopbackOnly = Effect.fn("Dev.loopbackOnly")(function* (
+  container: Container,
+) {
+  const ports = Object.entries(container.HostConfig.PortBindings ?? {});
+  const [name, bindings] = ports[0] ?? [];
+  if (
+    ports.length !== 1 ||
+    name !== "8123/tcp" ||
+    bindings?.length !== 1 ||
+    bindings[0]!.HostIp !== "127.0.0.1"
+  )
+    return yield* fault(
+      "Docker container " + container.Name.slice(1),
+      "It does not listen only on 127.0.0.1. Nothing was changed. Remove the container with docker rm -f " +
+        container.Name.slice(1) +
+        ". The next clickbox dev creates it again with the same data.",
+    );
+});
+
 const freePort = Effect.callback<string, Error>((resume) => {
   const server = createServer()
     .on("error", (error) => resume(Effect.fail(error)))
@@ -134,6 +163,14 @@ function connection(container: Container) {
   url.password = password;
   return { port, password, url };
 }
+
+const described = (root: string, container: Container, data: Volume) => ({
+  id: container.Id,
+  ...connection(container),
+  /** What the server must say about itself before anything writes to it. */
+  marker: { id: data.Labels?.[labels.id] ?? "", project: root },
+});
+export type Server = ReturnType<typeof described>;
 
 const create = Effect.fn("Dev.create")(function* (
   root: string,
@@ -192,14 +229,22 @@ const portTaken = (error: Error) =>
     error.message,
   );
 
-/** Start this project's server, or create it. `claim` runs before it starts. */
+/** Whoever stops the container if this process is killed. */
+export type Guard = {
+  readonly claim: (container: string) => void;
+  /** Open while a start may still happen. */
+  readonly pipe: Writable;
+};
+
+/** Start this project's server, or create it. */
 export const startServer = Effect.fn("Dev.startServer")(function* (
   root: string,
   { release, image }: { release: string; image: string },
-  claim: (container: string) => void,
+  { claim, pipe }: Guard,
 ) {
   // Look at both names before creating anything.
   const existing = yield* findContainer(root);
+  if (existing) yield* loopbackOnly(existing);
   const volume = volumeName(root, release);
   let [data] = yield* inspect("volume", Volume, [volume]);
   if (!data) {
@@ -240,7 +285,7 @@ export const startServer = Effect.fn("Dev.startServer")(function* (
     password,
   );
   claim(id);
-  const moved = yield* docker("start", id).pipe(
+  const moved = yield* dockerHolding(pipe, "start", id).pipe(
     Effect.as(false),
     Effect.catchIf(portTaken, () => Effect.succeed(true)),
   );
@@ -248,18 +293,13 @@ export const startServer = Effect.fn("Dev.startServer")(function* (
     yield* docker("rm", id);
     id = yield* create(root, image, volume, yield* freePort, password);
     claim(id);
-    yield* docker("start", id);
+    yield* dockerHolding(pipe, "start", id);
   }
   const [container] = yield* inspect("container", Container, [id]);
   if (!container) return yield* Effect.fail(Error("Docker did not keep " + id));
-  return {
-    id,
-    ...connection(container),
-    moved,
-    marker: { id: data.Labels?.[labels.id] ?? "", project: root },
-  };
+  yield* loopbackOnly(container);
+  return { ...described(root, container, data), moved };
 });
-export type Server = Effect.Success<ReturnType<typeof startServer>>;
 
 export const stopServer = (id: string) =>
   docker("stop", id).pipe(
@@ -304,7 +344,14 @@ export const runInside = (id: string, sql: string) =>
 
 export const running = Effect.fn("Dev.running")(function* (root: string) {
   const found = yield* findContainer(root);
-  return found?.State.Running ? connection(found) : undefined;
+  if (!found?.State.Running) return undefined;
+  yield* loopbackOnly(found);
+  const [data] = yield* inspect(
+    "volume",
+    Volume,
+    [mounted(found)].filter((name) => name !== undefined),
+  );
+  return data && described(root, found, yield* owned("volume", root, data));
 });
 
 const split = (output: string) => output.split("\n").filter(Boolean);
@@ -340,6 +387,12 @@ export const list = Effect.gen(function* () {
     );
 });
 
+const identity = ({ Name, CreatedAt, Labels }: Volume) => ({
+  name: Name,
+  id: Labels?.[labels.id],
+  created: CreatedAt,
+});
+
 /** What `dev remove` deletes. The labels must name exactly this project. */
 export const belongings = Effect.fn("Dev.belongings")(function* (root: string) {
   const { containers, volumes } = yield* everything;
@@ -349,13 +402,39 @@ export const belongings = Effect.fn("Dev.belongings")(function* (root: string) {
       .map((c) => ({ id: c.Id, name: c.Name.slice(1) })),
     volumes: volumes
       .filter((v) => v.Labels?.[labels.project] === root)
-      .map((v) => v.Name),
+      .map(identity),
   };
 });
-export const remove = Effect.fn("Dev.remove")(function* ({
-  containers,
-  volumes,
-}: Effect.Success<ReturnType<typeof belongings>>) {
-  for (const { id } of containers) yield* docker("rm", "-f", id);
-  for (const volume of volumes) yield* docker("volume", "rm", volume);
+
+/** Delete exactly these. `done` hears about each one. */
+export const remove = Effect.fn("Dev.remove")(function* (
+  root: string,
+  { containers, volumes }: Effect.Success<ReturnType<typeof belongings>>,
+  done: (what: string) => void,
+) {
+  // Docker deletes a volume by name only, and another one can have taken the
+  // name while the question was open.
+  const current = Effect.fn("Dev.current")(function* (
+    volume: (typeof volumes)[number],
+  ) {
+    const [found] = yield* inspect("volume", Volume, [volume.name]);
+    if (!found) return false;
+    const now = identity(yield* owned("volume", root, found));
+    if (now.id !== volume.id || now.created !== volume.created)
+      return yield* fault(
+        "Docker volume " + volume.name,
+        "Somebody replaced it since it was listed. It was not deleted.",
+      );
+    return true;
+  });
+  for (const volume of volumes) yield* current(volume);
+  for (const { id, name } of containers) {
+    yield* docker("rm", "-f", id);
+    done("container " + name);
+  }
+  for (const volume of volumes)
+    if (yield* current(volume)) {
+      yield* docker("volume", "rm", volume.name);
+      done("volume " + volume.name);
+    }
 });

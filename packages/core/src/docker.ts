@@ -1,30 +1,25 @@
 import { spawn } from "node:child_process";
+import type { Writable } from "node:stream";
 import * as Effect from "effect/Effect";
 import { image } from "../../clickbox/src/testing/docker.ts";
 
 /** The pinned reference server. */
 export { image };
 
-/**
- * Run a Docker command and return what it prints.
- *
- * Docker finishes a command that it has accepted even if we stop waiting, so an
- * interrupt must not make us lose track of the result. For the same reason the
- * client gets its own process group: Ctrl+C in a terminal reaches the whole
- * group and would end it halfway.
- */
-export const docker = (...args: string[]) =>
+const run = (args: readonly string[], held?: Writable) =>
   Effect.uninterruptible(
     Effect.callback<string, Error>((resume) => {
       const child = spawn("docker", args, {
         detached: true,
-        stdio: ["ignore", "pipe", "pipe"],
+        stdio: ["ignore", "pipe", "pipe", ...(held ? [held] : [])],
       });
       const output = { stdout: "", stderr: "" };
-      for (const stream of ["stdout", "stderr"] as const)
-        child[stream].setEncoding("utf8").on("data", (data: string) => {
-          output[stream] += data;
-        });
+      child.stdout!.setEncoding("utf8").on("data", (data: string) => {
+        output.stdout += data;
+      });
+      child.stderr!.setEncoding("utf8").on("data", (data: string) => {
+        output.stderr += data;
+      });
       child.on("error", (error) =>
         resume(Effect.fail(Error("Cannot run docker: " + error.message))),
       );
@@ -39,3 +34,20 @@ export const docker = (...args: string[]) =>
       );
     }),
   );
+
+/**
+ * Run a Docker command and return what it prints.
+ *
+ * Docker finishes a command that it has accepted even if we stop waiting, so an
+ * interrupt must not make us lose track of the result. For the same reason the
+ * client gets its own process group: Ctrl+C in a terminal reaches the whole
+ * group and would end it halfway.
+ */
+export const docker = (...args: string[]) => run(args);
+
+/**
+ * The same, but the client also keeps `held` open. Whoever reads the other end
+ * sees it close only after both this process and the client have ended.
+ */
+export const dockerHolding = (held: Writable, ...args: string[]) =>
+  run(args, held);

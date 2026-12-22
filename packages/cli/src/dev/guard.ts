@@ -31,14 +31,14 @@ export const startGuard = (lock: string) =>
       const owns = (owned: Owned | { done: true }) =>
         void child.stdin.write(JSON.stringify(owned) + "\n");
       owns({ lock });
-      return { owns, stdin: child.stdin };
+      return { owns, pipe: child.stdin };
     }),
-    ({ owns, stdin }) =>
+    ({ owns, pipe }) =>
       Effect.callback<void>((resume) => {
-        if (stdin.destroyed) return resume(Effect.void);
-        stdin.once("close", () => resume(Effect.void));
+        if (pipe.destroyed) return resume(Effect.void);
+        pipe.once("close", () => resume(Effect.void));
         owns({ done: true });
-        stdin.end();
+        pipe.end();
       }),
   );
 
@@ -60,6 +60,11 @@ export const guard = Effect.gen(function* () {
   const owned = yield* abandoned;
   if (owned?.child) yield* terminate(owned.child);
   if (!owned?.container || !owned.lock) return;
-  // Another `clickbox dev` may already use the container again.
-  if (yield* acquire(owned.lock)) yield* docker("stop", owned.container);
+  // Another `clickbox dev` may already use the container again. It normally
+  // stops the container itself, but not if it fails before it gets that far.
+  for (let i = 0; i < 60; i++) {
+    if (yield* acquire(owned.lock))
+      return yield* docker("stop", owned.container);
+    yield* Effect.sleep("1 second");
+  }
 }).pipe(Effect.scoped);
