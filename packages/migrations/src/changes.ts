@@ -205,6 +205,10 @@ export const changes = Effect.fn("Schema.changes")(function* (
     const definition = yield* parseSql(next.sql).pipe(
       Effect.mapError(() => fault(name, "Cannot verify the new definition.")),
     );
+    const { numbers } = columnDeclarations(
+      previous.sql,
+      yield* editorTokens(previous.sql),
+    );
     const firstEdit = edits.length;
     const renamed = new Map<string, string>();
     const keys = keyColumns(ast.storage);
@@ -371,7 +375,13 @@ export const changes = Effect.fn("Schema.changes")(function* (
     const had = indexes(ast, renamed);
     const wants = indexes(definition);
     // An index that goes away can use a column that a later statement changes.
-    const gone = [...had.keys()].filter((k) => had.get(k) !== wants.get(k));
+    const gone = [...had.keys()].filter(
+      (k) =>
+        had.get(k) !== wants.get(k) ||
+        numbers.get(k) !== written.numbers.get(k),
+    );
+    if (gone.some((k) => /[`\\]/.test(k)))
+      return yield* fault(name, "Unsupported index identifier.");
     const kept = new Set([...had.keys()].filter((k) => !gone.includes(k)));
     edits.splice(
       firstEdit,

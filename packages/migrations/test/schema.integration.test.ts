@@ -164,6 +164,10 @@ it.live.each([
     "events: Clickbox cannot change these clauses on an existing table yet: table TTL, SETTINGS (ttl_only_drop_parts), table COMMENT.",
   ],
   [
+    "CREATE TABLE events (id UInt32,country String,INDEX `a\\`b` id TYPE minmax) ENGINE=MergeTree ORDER BY id",
+    "events: Unsupported index identifier.",
+  ],
+  [
     "CREATE TABLE events (id UInt32,country String MATERIALIZED 'x') ENGINE=MergeTree ORDER BY id",
     "events: Clickbox cannot change these clauses on an existing table yet: MATERIALIZED (country).",
   ],
@@ -311,6 +315,25 @@ it.live.each<readonly [string, string, readonly string[], string?]>([
     ],
     "events.n=m",
   ],
+  // Except for a field of the column, where ClickHouse refuses the rename.
+  [
+    "country String, a Tuple(b UInt32), INDEX i a.b TYPE minmax",
+    "country String, m Tuple(b UInt32), INDEX i m.b TYPE minmax",
+    [
+      "DROP INDEX i",
+      "RENAME COLUMN a TO m",
+      "ADD INDEX i m.b TYPE minmax GRANULARITY 1",
+    ],
+    "events.a=m",
+  ],
+  [
+    "country String, INDEX i (id + 9007199254740992) TYPE minmax",
+    "country String, INDEX i (id + 9007199254740993) TYPE minmax",
+    [
+      "DROP INDEX i",
+      "ADD INDEX i (id + 9007199254740993) TYPE minmax GRANULARITY 1",
+    ],
+  ],
 ])("generates index changes from %s to %s", ([old, next, expected, rename]) =>
   Effect.gen(function* () {
     const { fs, root, file } = yield* fixture;
@@ -330,6 +353,19 @@ it.live.each<readonly [string, string, readonly string[], string?]>([
       expected.map((change) => `ALTER TABLE events ${change};`),
     );
     expect((yield* generate(root, "noop", {})).path).toBeNull();
+  }).pipe(Effect.provide(platform)),
+);
+
+it.live.each(["`a\\`b`", "`a\\\\b`"])("refuses to drop the index %s", (name) =>
+  Effect.gen(function* () {
+    const { fs, root, file } = yield* fixture;
+    const table = (index: string) =>
+      `CREATE TABLE events (id UInt32${index}) ENGINE=MergeTree ORDER BY id`;
+    yield* fs.writeFileString(file, table(`, INDEX ${name} id TYPE minmax`));
+    yield* generate(root, "init", {});
+    yield* fs.writeFileString(file, table(""));
+    const failure = yield* Effect.flip(generate(root, "drop", {}));
+    expect(String(failure)).toContain("Unsupported index identifier.");
   }).pipe(Effect.provide(platform)),
 );
 

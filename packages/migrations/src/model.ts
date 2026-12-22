@@ -112,6 +112,8 @@ export function columnDeclarations(
   const bytes = Buffer.from(sql);
   const columns = new Map<string, string>();
   const indexes = new Map<string, string>();
+  // The parser rounds large numbers, so compare these as they are written.
+  const numbers = new Map<string, string>();
   let depth = 0;
   let start = 0;
   for (const [i, t] of tokens.entries()) {
@@ -137,14 +139,20 @@ export function columnDeclarations(
           (quote ? "`" + text + "`" : text);
         from = to;
       }
-      (index ? indexes : columns).set(
-        name.text.replace(/^`([^]*)`$/, "$1"),
-        declared,
-      );
+      const key = name.text.replace(/^`([^]*)`$/, "$1");
+      (index ? indexes : columns).set(key, declared);
+      if (index)
+        numbers.set(
+          key,
+          rest
+            .filter((r) => r.number)
+            .map((r) => r.text)
+            .join(),
+        );
     }
     if (end) break;
   }
-  return { columns, indexes };
+  return { columns, indexes, numbers };
 }
 
 const computedKind = /^(MATERIALIZED|ALIAS|EPHEMERAL)$/i;

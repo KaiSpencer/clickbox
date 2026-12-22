@@ -127,22 +127,21 @@ export function computedFrom(uses: readonly ColumnUse[], column: string) {
   return [...found];
 }
 
-// The definition of each index of a table, with columns renamed.
+// The definition of each index of a table, with columns renamed. ClickHouse
+// does not rename a column in an index that uses a field of it.
 export function indexes(
   ast: unknown,
   renamed: ReadonlyMap<string, string> = new Map(),
 ) {
-  const rename = (name: string) => {
-    for (const [from, to] of renamed)
-      if (names(name, from)) return to + name.slice(from.length);
-    return name;
-  };
   return new Map(
     children(node(node(ast).columns_list).indices).map((index) => [
       text(index.name),
       JSON.stringify(index, (_, value) =>
         node(value).type === "Identifier"
-          ? { type: "Identifier", name: rename(text(value.name)) }
+          ? {
+              type: "Identifier",
+              name: renamed.get(text(value.name)) ?? value.name,
+            }
           : value,
       ),
     ]),

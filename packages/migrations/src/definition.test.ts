@@ -354,6 +354,20 @@ it.effect("compares state versions exactly where a migration names one", () =>
       ] as unknown as MigrationSteps;
       expect(yield* align(make("2, "), make(""), added)).toEqual(make("2, "));
     }
+    // Nor does an index, even if its expression quotes a function.
+    const indexed = [
+      {
+        kind: "create",
+        target: "t",
+        sql: `CREATE TABLE t (id UInt8, ${state("uniq, UInt64")}) ENGINE = Memory`,
+      },
+      {
+        kind: "addIndex",
+        target: "t",
+        sql: "ALTER TABLE t ADD INDEX i `plus`(1, id) TYPE minmax",
+      },
+    ] as unknown as MigrationSteps;
+    expect(yield* align(make("2, "), make(""), indexed)).toEqual(make("2, "));
     // A live definition can also be the expected side.
     expect(yield* align(make(""), make("1, "), [], "second")).toEqual(make(""));
   }),
