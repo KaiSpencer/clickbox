@@ -567,7 +567,13 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
   if (
     !project &&
     !risky.length &&
-    !pending.some((s) => s.kind === "renameColumn")
+    !pending.some(
+      // The live table can have another engine, where a setting deletes rows.
+      (s) =>
+        s.kind === "renameColumn" ||
+        s.kind === "modifySetting" ||
+        s.kind === "resetSetting",
+    )
   ) {
     yield* unmanagedViews(applied, pending);
     // An insert can fail in any view.

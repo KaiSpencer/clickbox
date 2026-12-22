@@ -1,7 +1,9 @@
 import { Database } from "@clickbox/core";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
+import { parseSql } from "@clickbox/core/parser";
 import { settingNames, viewParts } from "./definition.ts";
+import { alteredSettings } from "./facts.ts";
 import { editorTokens } from "./model.ts";
 import type { MigrationSteps } from "./source.ts";
 
@@ -11,6 +13,9 @@ import type { MigrationSteps } from "./source.ts";
 const found = Schema.decodeUnknownEffect(
   Schema.Array(Schema.Struct({ name: Schema.String })),
 );
+
+// No system table lists the settings of a Memory table.
+const memorySetting = /^((min|max)_(rows|bytes)_to_keep|compress)$/;
 
 // The clauses of each column, by the server that reads them differently.
 const columnClauses = Effect.fn("OlderServer.columnClauses")(function* (
@@ -51,6 +56,10 @@ export const olderServer = Effect.fn("OlderServer.warnings")(
           step.path,
           step.kind === "create" ? [...(yield* settingNames(step.sql))] : [],
         );
+      else if (step.kind === "modifySetting" || step.kind === "resetSetting") {
+        const { set, reset } = alteredSettings(yield* parseSql(step.sql));
+        declared.set(step.path, [...set, ...reset]);
+      }
     if (!declared.size) return warnings;
     const db = yield* Database;
     const names = [...new Set([...declared.values()].flat())];
@@ -71,7 +80,7 @@ export const olderServer = Effect.fn("OlderServer.warnings")(
     const beforeOrder = year < 26 || (year === 26 && month < 8);
     for (const step of steps) {
       const unknown = (declared.get(step.path) ?? []).filter(
-        (name) => !known.has(name),
+        (name) => !known.has(name) && !memorySetting.test(name),
       );
       const clauses =
         beforeOrder && (step.kind === "create" || step.kind === "addColumn")

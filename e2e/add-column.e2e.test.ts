@@ -91,4 +91,28 @@ serverTests("Added columns", (it) => {
       );
     }),
   );
+
+  // Unlike MODIFY COLUMN, so the other TTLs of the table need no new approval.
+  it.effect("a new column with a TTL does not apply the table's TTL", () =>
+    Effect.gen(function* () {
+      const project = yield* emptyProject;
+      yield* project.command(
+        "CREATE TABLE t (id UInt32, d Date) ENGINE = MergeTree ORDER BY id TTL d",
+      );
+      yield* project.command("SYSTEM STOP TTL MERGES t");
+      yield* project.command(
+        "INSERT INTO t VALUES (1, '2020-01-01'), (2, '2099-01-01')",
+      );
+      yield* project.command("ALTER TABLE t ADD COLUMN v UInt8 TTL d");
+      expect(
+        yield* project.rows(
+          "SELECT command FROM system.mutations WHERE database = currentDatabase()",
+        ),
+      ).toEqual([]);
+      expect(yield* project.rows("SELECT id FROM t ORDER BY id")).toEqual([
+        { id: 1 },
+        { id: 2 },
+      ]);
+    }),
+  );
 });

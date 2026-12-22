@@ -160,6 +160,28 @@ for (const id of [undefined, ...scenarios.map((s) => s.id)])
     assertParity(result, oracle(files));
   });
 
+for (const [change, tail] of [
+  [
+    "a setting",
+    "ORDER BY (workspace_id, id)\nSETTINGS ttl_only_drop_parts = 1",
+  ],
+  [
+    "a TTL",
+    "ORDER BY (workspace_id, id)\nTTL toDateTime(id) + toIntervalYear(1)",
+  ],
+])
+  test("CLI parity: " + change + " on an existing table", async () => {
+    const path = "schema/events.sql";
+    const files = {
+      ...sample.files,
+      [path]: sample.files[path].replace("ORDER BY (workspace_id, id)", tail),
+    };
+    assert.notEqual(files[path], sample.files[path]);
+    const expected = oracle(files);
+    assert.equal(expected.plan.sql.length, 1);
+    assertParity(await worker.impact({ files }), expected);
+  });
+
 test("CLI parity: a chosen rename", async () => {
   const files = applyScenario(sample.files, "rename-name");
   const rename = ["events.name=display_name"];

@@ -3,7 +3,7 @@ import * as Schema from "effect/Schema";
 import type { DatabaseShape } from "@clickbox/core";
 import { parseSql } from "@clickbox/core/parser";
 import { fault } from "./changes.ts";
-import { names, storedColumns } from "./facts.ts";
+import { alteredSettings, names, storedColumns } from "./facts.ts";
 import { portable } from "./portable.ts";
 import {
   keepSettings,
@@ -99,7 +99,7 @@ export function effective(steps: MigrationSteps) {
 }
 
 // Local replay writes settings that no migration declared. Remove those, and
-// keep the ones a CREATE TABLE names itself.
+// keep the ones that a migration names itself.
 export const replayed = Effect.fn("Schema.replayed")(function* (
   snapshot: Snapshot,
   steps: MigrationSteps,
@@ -108,6 +108,12 @@ export const replayed = Effect.fn("Schema.replayed")(function* (
   for (const step of effective(steps)) {
     if (step.kind === "create")
       declared.set(step.target, yield* settingNames(step.sql));
+    if (step.kind === "modifySetting" || step.kind === "resetSetting") {
+      const { set, reset } = alteredSettings(yield* parseSql(step.sql));
+      const names = new Set([...(declared.get(step.target) ?? []), ...set]);
+      for (const name of reset) names.delete(name);
+      declared.set(step.target, names);
+    }
     if (step.kind === "renameTable") {
       const names = declared.get(step.target);
       declared.delete(step.target);
@@ -295,7 +301,14 @@ const replayFailures: readonly (readonly [RegExp, (name: string) => string])[] =
       /^(?:Unknown (?:expression )?(?:or function )?identifier|Missing columns:|Unknown column)[: ]+[`'"]?([\w.]+)/i,
       (name) => " " + name,
     ],
-    [/^Unknown setting '(\w+)'/, (name) => " (unknown setting " + name + ")"],
+    [
+      /^(?:Unknown setting|Cannot reset setting) '(\w+)'/,
+      (name) => " (unknown setting " + name + ")",
+    ],
+    [
+      /^Setting '(\w+)' is readonly/,
+      (name) => " (" + name + " can only be set when a table is created)",
+    ],
     [/^Unknown codec family: (\w+)/, (name) => " (unknown codec " + name + ")"],
     [
       /^Column\(s\) ([\w.]+(?:, [\w.]+)*) of the AggregatingMergeTree table are neither/,
@@ -304,9 +317,14 @@ const replayFailures: readonly (readonly [RegExp, (name: string) => string])[] =
         name +
         ": AggregatingMergeTree keeps an arbitrary value of a column that is neither in ORDER BY nor an aggregate state. ClickHouse refuses this since 26.8 unless the table sets allow_dimensions_outside_sorting_key = 1, which 26.3 does not know)",
     ],
+    // The message repeats the value, so a value with the same words is not a name.
+    [
+      /^(?:(?!while setting ')[^])*: while setting '(\w+)' to value (?:(?!while setting ')[^])*$/,
+      (name) => " (invalid value of setting " + name + ")",
+    ],
     // ClickHouse ends each message with the name of its error.
     [
-      /\((BAD_ARGUMENTS|BAD_TTL_EXPRESSION|BAD_TYPE_OF_FIELD|DATA_TYPE_CANNOT_BE_USED_IN_KEY|ILLEGAL_PREWHERE|INCORRECT_QUERY|SUPPORT_IS_DISABLED|SUSPICIOUS_TYPE_FOR_LOW_CARDINALITY|UNKNOWN_AGGREGATE_FUNCTION)\)\s*$/,
+      /\((BAD_ARGUMENTS|BAD_TTL_EXPRESSION|BAD_TYPE_OF_FIELD|DATA_TYPE_CANNOT_BE_USED_IN_KEY|ILLEGAL_PREWHERE|INCORRECT_QUERY|SETTING_CONSTRAINT_VIOLATION|SUPPORT_IS_DISABLED|SUSPICIOUS_TYPE_FOR_LOW_CARDINALITY|UNKNOWN_AGGREGATE_FUNCTION)\)\s*$/,
       (name) => " (" + name + ")",
     ],
   ];

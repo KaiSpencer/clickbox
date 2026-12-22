@@ -19,6 +19,7 @@ import {
   storageOf,
   tableTTL,
 } from "./facts.ts";
+import { readSettings } from "./definition.ts";
 import { changedClauses } from "./rejection.ts";
 import type { Snapshot } from "./catalog.ts";
 
@@ -50,7 +51,7 @@ export const unsupportedChange = Effect.fn("Schema.unsupportedChange")(
       reason: changed
         ? "Clickbox cannot change these clauses on an existing table yet: " +
           changed +
-          ". It can add, drop and rename columns, add and drop indexes, change TTLs, change literal defaults and widen integers."
+          ". It can add, drop and rename columns, add and drop indexes, change TTLs and settings, change literal defaults and widen integers."
         : undefined,
     };
   },
@@ -199,6 +200,13 @@ export const changes = Effect.fn("Schema.changes")(function* (
             " → " +
             desired.storage +
             ". Create a replacement and verify a backfill.",
+      );
+    if (unsupported.fixed && old.storage === desired.storage)
+      return yield* fault(
+        name,
+        "rebuild_required: " +
+          unsupported.fixed +
+          " can only be set when a table is created. Create a replacement and verify a backfill.",
       );
     const ast = yield* parseSql(previous.sql).pipe(
       Effect.mapError(() => fault(name, "Cannot verify key dependencies.")),
@@ -436,6 +444,30 @@ export const changes = Effect.fn("Schema.changes")(function* (
           ";",
       );
     }
+    const [hadSettings, wantsSettings] = yield* Effect.all([
+      readSettings(previous.sql),
+      readSettings(next.sql),
+    ]);
+    const set = [...wantsSettings].filter(
+      ([k, { value }]) => hadSettings.get(k)?.value !== value,
+    );
+    const reset = [...hadSettings.keys()].filter((k) => !wantsSettings.has(k));
+    if (reset.length && previous.engine === "Memory")
+      return yield* fault(
+        name,
+        "ClickHouse cannot reset the settings of a Memory table (" +
+          reset.join(", ") +
+          "). Set each one to its default instead.",
+      );
+    if (set.length && previous.engine === "Memory")
+      risks.push(
+        name +
+          ": changing a setting of a Memory table deletes the rows beyond its limits.",
+      );
+    if (reset.length)
+      warnings.push(
+        name + ": resetting a table setting restores the server default.",
+      );
     // Changing one TTL makes ClickHouse apply every TTL of the table at once.
     const alter = "ALTER TABLE " + name + " ";
     const ttls: {
@@ -541,14 +573,30 @@ export const changes = Effect.fn("Schema.changes")(function* (
     const altered = previous.columns
       .filter(([c, type]) => !renamed.has(c) && newCols.get(c) !== type)
       .map(([c]) => c);
+    // Some settings decide what an old TTL deletes.
+    const configured = set.length + reset.length > 0;
     for (const ttl of ttls)
       if (
         ttl.had &&
         (!ttl.wants ||
           sets.length > 1 ||
+          configured ||
+          // ClickHouse cannot rename a column if a TTL uses a field of it.
+          [...ttl.uses].some((used) =>
+            [...renamed.keys()].some((c) => used !== c && names(used, c)),
+          ) ||
           altered.some((c) => [...ttl.uses].some((used) => names(used, c))))
       )
         early.unshift(alter + ttl.from + "REMOVE TTL;");
+    if (set.length)
+      edits.push(
+        alter +
+          "MODIFY SETTING " +
+          set.map(([, { sql }]) => sql).join(", ") +
+          ";",
+      );
+    if (reset.length)
+      edits.push(alter + "RESET SETTING " + reset.join(", ") + ";");
     for (const ttl of sets)
       edits.push(alter + ttl.to + "TTL " + ttl.wants!.sql + ";");
     edits.splice(firstEdit, 0, ...early);

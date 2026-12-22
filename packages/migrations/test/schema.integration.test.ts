@@ -161,7 +161,7 @@ it.live.each([
   ],
   [
     "CREATE TABLE events (id UInt32,country String DEFAULT 'GB') ENGINE=MergeTree ORDER BY id TTL toDate(id) + INTERVAL 1 DAY SETTINGS ttl_only_drop_parts=1 COMMENT 'x'",
-    "events: Clickbox cannot change these clauses on an existing table yet: SETTINGS (ttl_only_drop_parts), table COMMENT.",
+    "events: Clickbox cannot change these clauses on an existing table yet: table COMMENT.",
   ],
   [
     "CREATE TABLE events (id UInt32,country String,INDEX `a\\`b` id TYPE minmax) ENGINE=MergeTree ORDER BY id",
@@ -448,6 +448,29 @@ it.live.each<
     ["d Date, x UInt8 DEFAULT 7 CODEC(ZSTD), y String TTL d + 1", ""],
     ["MODIFY COLUMN x REMOVE TTL", "MODIFY COLUMN y TTL d + 1"],
   ],
+  // An old TTL must not run under the new settings.
+  [
+    ["d Date", "TTL d SETTINGS ttl_only_drop_parts = 1"],
+    ["d Date", "TTL d + INTERVAL 1 YEAR"],
+    [
+      "REMOVE TTL",
+      "RESET SETTING ttl_only_drop_parts",
+      "MODIFY TTL d + toIntervalYear(1)",
+    ],
+  ],
+  // ClickHouse refuses to rename a column if a TTL uses a field of it.
+  [
+    ["d Tuple(day Date), x UInt8 TTL d.day", "TTL d.day"],
+    ["e Tuple(day Date), x UInt8 TTL e.day", "TTL e.day + INTERVAL 1 DAY"],
+    [
+      "REMOVE TTL",
+      "MODIFY COLUMN x REMOVE TTL",
+      "RENAME COLUMN d TO e",
+      "MODIFY COLUMN x TTL e.day",
+      "MODIFY TTL e.day + toIntervalDay(1)",
+    ],
+    "events.d=e",
+  ],
   // A TTL follows a rename by itself.
   [
     ["d Date, x UInt8 TTL d", "TTL d + INTERVAL 1 YEAR"],
@@ -482,6 +505,139 @@ it.live.each<
       expected.map((change) => `ALTER TABLE events ${change};`),
     );
     expect((yield* generate(root, "noop", {})).path).toBeNull();
+  }).pipe(Effect.provide(platform)),
+);
+
+// [old settings, new settings, generated statements]
+it.live.each<readonly [string, string, readonly string[]]>([
+  [
+    "",
+    "SETTINGS ttl_only_drop_parts = 1, merge_with_ttl_timeout = 3600",
+    ["MODIFY SETTING merge_with_ttl_timeout = 3600, ttl_only_drop_parts = 1"],
+  ],
+  [
+    "SETTINGS parts_to_throw_insert = 500, ttl_only_drop_parts = 1, min_rows_for_wide_part = 7",
+    "SETTINGS parts_to_throw_insert = 600, min_rows_for_wide_part = 7",
+    [
+      "MODIFY SETTING parts_to_throw_insert = 600",
+      "RESET SETTING ttl_only_drop_parts",
+    ],
+  ],
+  [
+    "",
+    "SETTINGS default_compression_codec = 'ZSTD(3)', min_age_to_force_merge_seconds = 10",
+    [
+      "MODIFY SETTING default_compression_codec = 'ZSTD(3)', min_age_to_force_merge_seconds = 10",
+    ],
+  ],
+  // These are the values that the embedded engine writes by itself.
+  [
+    "",
+    "SETTINGS default_compression_codec = 'LZ4', auto_statistics_types = ''",
+    [
+      "MODIFY SETTING auto_statistics_types = '', default_compression_codec = 'LZ4'",
+    ],
+  ],
+  [
+    "SETTINGS default_compression_codec = 'LZ4', auto_statistics_types = ''",
+    "",
+    ["RESET SETTING auto_statistics_types, default_compression_codec"],
+  ],
+  ["SETTINGS ttl_only_drop_parts", "SETTINGS ttl_only_drop_parts = true", []],
+  [
+    "SETTINGS ttl_only_drop_parts = 1, parts_to_throw_insert = 500",
+    "SETTINGS parts_to_throw_insert = 500, ttl_only_drop_parts = 1",
+    [],
+  ],
+  [
+    "SETTINGS index_granularity = 8192",
+    "TTL d SETTINGS index_granularity = 8192, ttl_only_drop_parts = 1",
+    ["MODIFY SETTING ttl_only_drop_parts = 1", "MODIFY TTL d"],
+  ],
+])("generates setting changes from %s to %s", ([old, next, expected]) =>
+  Effect.gen(function* () {
+    const { fs, root, file } = yield* fixture;
+    const write = (tail: string) =>
+      fs.writeFileString(
+        file,
+        `CREATE TABLE events (id UInt32, d Date) ENGINE=MergeTree ORDER BY id ${tail}`,
+      );
+    yield* write(old);
+    yield* generate(root, "init", {});
+    yield* write(next);
+    const { sql, changes } = yield* generate(root, "settings", {
+      destructive: true,
+    });
+    expect(sql).toEqual(
+      expected.map((change) => `ALTER TABLE events ${change};`),
+    );
+    for (const change of changes)
+      if (change.kind.endsWith("Setting"))
+        expect(change).toMatchObject({
+          compatibility: "behavioral",
+          dataImpact: "none",
+          approval: false,
+        });
+    expect((yield* generate(root, "noop", {})).path).toBeNull();
+  }).pipe(Effect.provide(platform)),
+);
+
+it.live.each([
+  [
+    "MergeTree ORDER BY id SETTINGS index_granularity = 1024",
+    "events: rebuild_required: SETTINGS (index_granularity) can only be set when a table is created.",
+  ],
+  [
+    "MergeTree ORDER BY id SETTINGS add_minmax_index_for_numeric_columns = 1",
+    "(add_minmax_index_for_numeric_columns can only be set when a table is created)",
+  ],
+  // The embedded engine accepts this, unlike servers.
+  [
+    "MergeTree ORDER BY id SETTINGS enable_block_number_column = 1",
+    "events: rebuild_required: SETTINGS (enable_block_number_column) can only be set when a table is created.",
+  ],
+])("refuses to change a fixed setting in %s", ([engine, reason]) =>
+  Effect.gen(function* () {
+    const { fs, root, file } = yield* fixture;
+    const table = "CREATE TABLE events (id UInt32) ENGINE = ";
+    yield* fs.writeFileString(file, table + "MergeTree ORDER BY id");
+    yield* generate(root, "init", {});
+    yield* fs.writeFileString(file, table + engine);
+    expect(String(yield* Effect.flip(generate(root, "set", {})))).toContain(
+      reason,
+    );
+    expect(yield* load(root)).toHaveLength(1);
+  }).pipe(Effect.provide(platform)),
+);
+
+it.live("limiting a Memory table is destructive, and cannot be reset", () =>
+  Effect.gen(function* () {
+    const { fs, root, file } = yield* fixture;
+    const table = "CREATE TABLE events (id UInt32) ENGINE = Memory";
+    yield* fs.writeFileString(file, table);
+    yield* generate(root, "init", {});
+    yield* fs.writeFileString(file, table + " SETTINGS max_rows_to_keep = 9");
+    expect(String(yield* Effect.flip(generate(root, "limit", {})))).toContain(
+      "events: changing a setting of a Memory table deletes the rows beyond its limits.",
+    );
+    const { changes } = yield* generate(root, "limit", { destructive: true });
+    expect(changes).toMatchObject([
+      { kind: "modifySetting", dataImpact: "destructive", approval: true },
+    ]);
+    // Any other setting applies the limit again.
+    yield* fs.writeFileString(
+      file,
+      table + " SETTINGS max_rows_to_keep = 9, compress = 1",
+    );
+    expect(
+      (yield* generate(root, "compress", { destructive: true })).changes,
+    ).toMatchObject([
+      { kind: "modifySetting", dataImpact: "destructive", approval: true },
+    ]);
+    yield* fs.writeFileString(file, table);
+    expect(String(yield* Effect.flip(generate(root, "reset", {})))).toContain(
+      "ClickHouse cannot reset the settings of a Memory table (compress, max_rows_to_keep).",
+    );
   }).pipe(Effect.provide(platform)),
 );
 
@@ -582,9 +738,9 @@ it.live("sees a quoted setting that repeats an embedded default", () =>
       file,
       sql.replace(";", " SETTINGS `default_compression_codec` = 'LZ4';"),
     );
-    expect(String(yield* Effect.flip(generate(root, "codec", {})))).toContain(
-      "SETTINGS (default_compression_codec)",
-    );
+    expect((yield* generate(root, "codec", {})).sql).toEqual([
+      "ALTER TABLE events MODIFY SETTING default_compression_codec = 'LZ4';",
+    ]);
   }).pipe(Effect.provide(platform)),
 );
 

@@ -1,4 +1,9 @@
-import { createAbsent, serverException, startAttempt } from "./attempt.ts";
+import {
+  createAbsent,
+  settingRefused,
+  serverException,
+  startAttempt,
+} from "./attempt.ts";
 import { gate } from "./backfill.ts";
 import { classify, type Reviewed } from "./model.ts";
 import { olderServer } from "./older-server.ts";
@@ -121,11 +126,13 @@ const execute = Effect.fn("Migrator.execute")(function* (
           "ClickHouse refused DROP TABLE (TABLE_SIZE_EXCEEDS_MAX_DROP_SIZE_LIMIT). Review the size guard and plan again.",
       });
     }
+    const refused = settingRefused(step.kind, error);
     if (
-      live &&
-      (step.kind === "create" || step.kind === "view") &&
-      serverException(error) &&
-      (yield* createAbsent(attempt, step.target))
+      refused ||
+      (live &&
+        (step.kind === "create" || step.kind === "view") &&
+        serverException(error) &&
+        (yield* createAbsent(attempt, step.target)))
     ) {
       yield* record("failed");
       const history = yield* Effect.option(journal.read);
@@ -133,8 +140,10 @@ const execute = Effect.fn("Migrator.execute")(function* (
         path: step.path,
         reason:
           "ClickHouse rejected this statement (" +
-          error.reason +
-          ") and created nothing. " +
+          (error.reason ?? "invalid setting") +
+          ") and " +
+          (refused ? "changed" : "created") +
+          " nothing. " +
           (error.cause instanceof Error
             ? error.cause.message.trim().slice(0, 500) + "\n"
             : "") +
@@ -415,7 +424,9 @@ function makeMigrator(lock: Semaphore.Semaphore) {
                                 ? [
                                     kind === "modifyTTL"
                                       ? "ClickHouse applies the TTL to stored rows at once and deletes those that have expired."
-                                      : "ClickHouse replaces expired values with the column's default.",
+                                      : kind === "modifySetting"
+                                        ? "Changing a setting of a Memory table deletes the rows beyond its limits at once."
+                                        : "ClickHouse replaces expired values with the column's default.",
                                   ]
                                 : []),
                               ...(kind === "removeTTL" ||

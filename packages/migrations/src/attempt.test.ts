@@ -1,7 +1,12 @@
 import { Database, DatabaseError } from "@clickbox/core";
 import { expect, it } from "@effect/vitest";
 import { Effect, Layer } from "effect";
-import { createAbsent, createRejected, serverException } from "./attempt.ts";
+import {
+  createAbsent,
+  createRejected,
+  serverException,
+  settingRefused,
+} from "./attempt.ts";
 
 const failure = (code?: string, type?: string) =>
   new DatabaseError({
@@ -15,6 +20,18 @@ it("tells a server exception from a lost connection", () => {
   expect(serverException(failure("ECONNRESET"))).toBe(false);
   // A gateway answers without a ClickHouse code.
   expect(serverException(failure())).toBe(false);
+});
+
+it.each<readonly [string, string, string, boolean]>([
+  ["modifySetting", "115", "Unknown setting 'a': for storage MergeTree", true],
+  ["modifySetting", "472", "Setting 'a' is readonly for storage 'x'", true],
+  ["modifySetting", "115", "There was an error on [h:9000]: Code: 115", false],
+  ["modifySetting", "ECONNRESET", "Unknown setting 'a'", false],
+  ["modifyTTL", "115", "Unknown setting 'a'", false],
+])("a refused setting in %s with %s %s: %s", (kind, code, message, proven) => {
+  const cause = Object.assign(new Error(message), { code });
+  const error = new DatabaseError({ operation: "command", cause });
+  expect(settingRefused(kind, error)).toBe(proven);
 });
 
 const denied = Symbol();

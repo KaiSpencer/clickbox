@@ -380,4 +380,97 @@ serverTests("Approval tokens through the CLI", (it) => {
         expect(yield* hasLabel(rows)).toBe(false);
       }),
   );
+
+  it.effect("legacy projects replay a setting change before it runs", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const dir = yield* fs.makeTempDirectoryScoped();
+      const migrations = join(dir, "migrations");
+      const { url } = yield* database;
+      const legacy = cliAt(dir, migrations, url);
+      const step = (name: string, sql: string) =>
+        Effect.gen(function* () {
+          yield* fs.makeDirectory(join(migrations, name), { recursive: true });
+          yield* fs.writeFileString(
+            join(migrations, name, "001_step.sql"),
+            sql + ";\n",
+          );
+        });
+      yield* step(
+        "20261201000000_initial",
+        "CREATE TABLE t (id UInt32) ENGINE = MergeTree ORDER BY id",
+      );
+      yield* legacy(["migrate", "apply"]);
+      yield* step(
+        "20261201000100_reset",
+        "ALTER TABLE t RESET SETTING missing_foo",
+      );
+      yield* legacy(["migrate", "apply"], /unknown setting missing_foo/);
+      // No attempt was recorded, so the migration can be corrected.
+      yield* step(
+        "20261201000100_reset",
+        "ALTER TABLE t RESET SETTING ttl_only_drop_parts",
+      );
+      expect((yield* legacy(["migrate", "apply"])).applied).toHaveLength(1);
+    }),
+  );
+
+  it.effect("legacy projects keep the rows of a table they do not manage", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const dir = yield* fs.makeTempDirectoryScoped();
+      const migrations = join(dir, "migrations");
+      const { url, db } = yield* database;
+      const rows = (sql: string) =>
+        Effect.flatMap(Database, (d) => d.rows(sql)).pipe(Effect.provide(db));
+      const command = (sql: string) =>
+        Effect.flatMap(Database, (d) => d.command(sql)).pipe(
+          Effect.provide(db),
+        );
+      const legacy = cliAt(dir, migrations, url);
+      const step = (name: string, sql: string) =>
+        Effect.gen(function* () {
+          yield* fs.makeDirectory(join(migrations, name), { recursive: true });
+          yield* fs.writeFileString(
+            join(migrations, name, "001_step.sql"),
+            sql + ";\n",
+          );
+        });
+      // Changing any setting of this table deletes a row beyond its limit.
+      const memory = Effect.gen(function* () {
+        yield* command("CREATE TABLE t (id UInt32) ENGINE = Memory");
+        for (const id of [1, 2, 3])
+          yield* command(`INSERT INTO t VALUES (${id})`);
+      });
+      const count = rows("SELECT toUInt32(count()) AS n FROM t");
+      const change = "ALTER TABLE t MODIFY SETTING max_rows_to_keep = 2";
+      yield* memory;
+      yield* step("20261201000000_change", change);
+      yield* legacy(["migrate", "apply"], /No table t exists at this point/);
+      expect(yield* count).toEqual([{ n: 3 }]);
+      // The same when the history created a table with another engine.
+      yield* command("DROP TABLE t");
+      yield* fs.remove(join(migrations, "20261201000000_change"), {
+        recursive: true,
+      });
+      yield* step(
+        "20261201000000_initial",
+        "CREATE TABLE t (id UInt32) ENGINE = MergeTree ORDER BY id",
+      );
+      yield* legacy(["migrate", "apply"]);
+      yield* command("DROP TABLE t");
+      yield* memory;
+      yield* step(
+        "20261201000100_change",
+        "ALTER TABLE t MODIFY SETTING ttl_only_drop_parts = 1",
+      );
+      yield* legacy(["migrate", "apply"], /Managed schema drift/);
+      yield* fs.writeFileString(
+        join(migrations, "20261201000100_change", "001_step.sql"),
+        "ALTER TABLE t RESET SETTING ttl_only_drop_parts;\n",
+      );
+      yield* legacy(["migrate", "apply"], /Managed schema drift/);
+      expect(yield* count).toEqual([{ n: 3 }]);
+    }),
+  );
 });

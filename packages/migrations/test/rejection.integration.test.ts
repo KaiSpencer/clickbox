@@ -301,6 +301,34 @@ it.effect.each<readonly [string, string]>([
     "Not supported: COLLATE (x).",
   ],
   [
+    "ALTER TABLE t MODIFY SETTING storage_policy = 'x', DISK = 'y'",
+    "Not supported: SETTINGS (storage_policy, DISK).",
+  ],
+  [
+    "ALTER TABLE t RESET SETTING ttl_only_drop_parts, storage_policy",
+    "Not supported: SETTINGS (storage_policy).",
+  ],
+  [
+    "ALTER TABLE t MODIFY SETTING index_granularity = 1024",
+    "Not supported: SETTINGS that only a new table can have (index_granularity).",
+  ],
+  [
+    "ALTER TABLE t RESET SETTING enable_block_number_column",
+    "Not supported: SETTINGS that only a new table can have (enable_block_number_column).",
+  ],
+  [
+    "ALTER TABLE t MODIFY SETTING ttl_only_drop_parts = DEFAULT",
+    "Not supported: SETTING = DEFAULT instead of RESET SETTING (ttl_only_drop_parts).",
+  ],
+  [
+    "ALTER TABLE t MODIFY SETTING param_x = 1",
+    "Not supported: SETTING param_*.",
+  ],
+  [
+    "ALTER TABLE t MODIFY SETTING disk = disk(type = s3, secret_access_key = 'hunter2')",
+    "A setting whose value is a call, such as disk(...), is not supported.",
+  ],
+  [
     "ALTER TABLE t ADD COLUMN x String SETTINGS (storage_policy = 'x')",
     "Not supported: SETTINGS (storage_policy).",
   ],
@@ -1074,6 +1102,47 @@ it.effect("a rename cannot take over a column of a joined table", () =>
     ]);
     expect(String(yield* Effect.flip(validateReplay(input)))).toContain(
       blocked,
+    );
+  }),
+);
+
+it.effect.each([
+  "CREATE TABLE u (id UInt32) ENGINE = MergeTree ORDER BY id",
+  "CREATE MATERIALIZED VIEW v TO t AS SELECT id FROM s",
+  "ALTER TABLE t ADD COLUMN x UInt8",
+  "ALTER TABLE t MODIFY SETTING ttl_only_drop_parts = 1",
+  "ALTER TABLE t RESET SETTING ttl_only_drop_parts",
+])("refuses INTO OUTFILE after %s", (sql) =>
+  Effect.gen(function* () {
+    const create = "CREATE TABLE t (id UInt32) ENGINE = MergeTree ORDER BY id";
+    const input = yield* steps([create, sql + " INTO OUTFILE 'x'"]);
+    for (const validate of [validateReplay, validateDeployment])
+      expect(String(yield* Effect.flip(validate(input)))).toContain(
+        "Migrations cannot reach outside their database: INTO OUTFILE.",
+      );
+  }),
+);
+
+it.effect.each(["MODIFY SETTING compress = 1", "RESET SETTING compress"])(
+  "refuses %s on a table that no migration created",
+  (change) =>
+    Effect.gen(function* () {
+      const input = yield* steps(["ALTER TABLE t " + change]);
+      for (const validate of [validateReplay, validateDeployment])
+        expect(String(yield* Effect.flip(validate(input)))).toContain(
+          "No table t exists at this point.",
+        );
+    }),
+);
+
+it.effect("names a Memory table whose settings cannot be reset", () =>
+  Effect.gen(function* () {
+    const input = yield* steps([
+      "CREATE TABLE t (id UInt32) ENGINE = Memory SETTINGS max_rows_to_keep = 9",
+      "ALTER TABLE t RESET SETTING max_rows_to_keep",
+    ]);
+    expect(String(yield* Effect.flip(validateReplay(input)))).toContain(
+      "ClickHouse cannot reset the settings of a Memory table.",
     );
   }),
 );

@@ -431,6 +431,39 @@ it.effect("keeps an injected setting that the migration declares", () =>
   }),
 );
 
+it.effect("follows the settings that later statements name", () =>
+  Effect.gen(function* () {
+    const steps = [
+      {
+        kind: "create",
+        target: "a",
+        sql: "CREATE TABLE a (id UInt32) ENGINE = MergeTree ORDER BY id SETTINGS auto_statistics_types = ''",
+      },
+      {
+        kind: "modifySetting",
+        target: "a",
+        sql: "ALTER TABLE a MODIFY SETTING `default_compression_\\x63odec` = 'LZ4'",
+      },
+      { kind: "renameTable", target: "a", to: "t", sql: "" },
+      {
+        kind: "resetSetting",
+        target: "t",
+        sql: "ALTER TABLE t RESET SETTING auto_statistics_types",
+      },
+    ] as unknown as MigrationSteps;
+    const sql = table(` SETTINGS index_granularity = 8192, ${injected}`);
+    const [result] = yield* replayed(
+      [{ name: "t", engine: "MergeTree", sql, columns: [] }],
+      steps,
+    );
+    expect(result!.sql).toBe(
+      table(
+        " SETTINGS index_granularity = 8192, default_compression_codec = 'LZ4'",
+      ),
+    );
+  }),
+);
+
 it.effect("gives an equal object the expected text, and only that one", () =>
   Effect.gen(function* () {
     const make = (version: string, extra = ""): Snapshot => [

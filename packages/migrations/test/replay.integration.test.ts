@@ -78,6 +78,31 @@ it.live.each<readonly [string, string]>([
   }).pipe(Effect.provide(platform)),
 );
 
+it.live.each<readonly [string, string]>([
+  [
+    "merge_with_ttl_timeout = 60, ttl_only_drop_parts = 2",
+    rejected + " (invalid value of setting ttl_only_drop_parts)",
+  ],
+  [
+    "merge_selector_algorithm = 'zz'",
+    rejected + " (invalid value of setting merge_selector_algorithm)",
+  ],
+  // The value is not a name.
+  [
+    "merge_with_ttl_timeout = ': while setting ''SENTINEL'' to value '",
+    rejected + " (invalid value of setting merge_with_ttl_timeout)",
+  ],
+])("a failed replay of %s names the setting", ([setting, detail]) =>
+  Effect.gen(function* () {
+    const steps = yield* parseChanges([
+      "CREATE TABLE t (id UInt32) ENGINE=MergeTree ORDER BY id",
+      "ALTER TABLE t MODIFY SETTING " + setting,
+    ]);
+    const { message } = yield* Effect.flip(reconstruct(steps));
+    expect(message.split("Schema replay failed: ")[1]).toBe(detail);
+  }).pipe(Effect.provide(platform)),
+);
+
 it.live("an empty history needs no engine, and an equal one no replay", () =>
   Effect.gen(function* () {
     const steps = (yield* parseChanges(statements)).slice(0, 2);

@@ -12,8 +12,25 @@ it.effect("reads the storage clause of a table named engine", () =>
     expect(describe(tokens)).toEqual({
       computed: new Set(),
       defaults: new Map([["n", "7"]]),
-      storage,
+      storage: "ENGINE = MergeTree ORDER BY id",
     });
+  }),
+);
+
+it.effect.each([
+  ["TTL d", ""],
+  ["TTL d;", ""],
+  ["TTL d SETTINGS a = 1, b = 'x';", ""],
+  ["SETTINGS a = 1 COMMENT 'c';", " COMMENT 'c'"],
+  ["TTL d SETTINGS a COMMENT 'c'", " COMMENT 'c'"],
+])("leaves what can change in place out of the storage: %s", ([tail, kept]) =>
+  Effect.gen(function* () {
+    const tokens = yield* editorTokens(
+      "CREATE TABLE t (`id` UInt32) ENGINE = MergeTree ORDER BY id " + tail,
+    );
+    expect(describe(tokens).storage).toBe(
+      "ENGINE = MergeTree ORDER BY id" + kept,
+    );
   }),
 );
 

@@ -159,6 +159,21 @@ export function declaredSettings(ast: unknown): readonly string[] {
     : [];
 }
 
+// The settings that ALTER TABLE ... MODIFY SETTING and RESET SETTING name.
+export function alteredSettings(ast: unknown) {
+  const commands = children(node(ast).command_list);
+  const changes = commands.flatMap((command) => {
+    const list = node(command.settings_changes).changes;
+    return Array.isArray(list) ? list.map(node) : [];
+  });
+  return {
+    set: changes.map((change) => text(change.name)),
+    reset: commands
+      .flatMap((command) => children(command.settings_resets))
+      .map((setting) => text(setting.name)),
+  };
+}
+
 // The columns that ALTER TABLE ... ADD COLUMN declares.
 export const declaredColumns = (value: unknown): readonly string[] =>
   declarations(value).map((column) => text(column.name));
@@ -754,6 +769,7 @@ export function outside(value: unknown): string | undefined {
   const current = node(value);
   const type = text(current.type);
   const name = text(current.name);
+  if (current.out_file) return "INTO OUTFILE";
   for (const key of ["table_function", "as_table_function"])
     if (current[key]) return "table function " + text(node(current[key]).name);
   for (const key of ["database", "table_database", "as_database"])
