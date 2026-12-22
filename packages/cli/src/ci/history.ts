@@ -67,7 +67,15 @@ export function historyFaults(
     .sort()
     .at(-1);
   for (const [migration, digest] of after) {
-    if (before.has(migration)) continue;
+    // A repair of an unreadable migration counts as new, unless the base
+    // branch still waits for one.
+    if (
+      before.has(migration) &&
+      (before.get(migration) !== undefined ||
+        digest === undefined ||
+        (now.has(migration) && now.get(migration) === undefined))
+    )
+      continue;
     const twin = [...now.keys()].find(
       (other) =>
         other !== migration &&

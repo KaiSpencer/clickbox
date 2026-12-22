@@ -55,6 +55,14 @@ test("finds migrations that a deployed database refuses", () => {
   expect(historyFaults(broken, steps("1_a=other"), broken)).toMatchObject([
     { migration: "1_a" },
   ]);
+  // Two repairs of it conflict, unless they are the same.
+  const repaired = steps("1_a", "2_b=x");
+  expect(historyFaults(broken, repaired, broken)).toEqual([]);
+  expect(historyFaults(broken, repaired, repaired)).toEqual([]);
+  expect(historyFaults(broken, broken, repaired)).toEqual([]);
+  expect(historyFaults(broken, steps("1_a", "2_b=y"), repaired)).toMatchObject([
+    { migration: "2_b", message: expect.stringContaining("different") },
+  ]);
 });
 
 const report = (over: Partial<Report> = {}): Report => ({

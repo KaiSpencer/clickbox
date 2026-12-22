@@ -80,12 +80,16 @@ const mapper = (options: object, rest: object = {}) =>
     contentMappers: [{ package: "clickbox-cli", options }],
     ...rest,
   });
-const job = (name: string, source: string) => ({
+const job = (
+  name: string,
+  source: string,
+  requires = "20260102000000_change",
+) => ({
   [`backfills/${name}/backfill.json`]: JSON.stringify({
     version: 2,
     source,
     destination: "totals",
-    requires: "20260102000000_change",
+    requires,
     range: { column: "id", type: "UInt64", from: 0, to: 10 },
     strategy: "range",
     batchSize: 5,
@@ -145,6 +149,7 @@ CREATE MATERIALIZED VIEW fresh TO later AS SELECT id FROM copies;`,
       "backfills/broken/backfill.json":
         '{"source":"events","destination":"totals"}',
       ...job("elsewhere", "later"),
+      ...job("blocked", "events", "20260102000000_missing"),
     });
     const fixed = yield* report(1, "--fail-on", "backfill");
     expect(fixed.problems).toEqual([]);
@@ -167,17 +172,21 @@ it.live("separates problems that the base commit already has", () =>
       [first]: events,
       "queries/old.sql": "SELECT missing FROM events",
       "queries/fixed.sql": "SELECT missing FROM events",
+      "queries/worse.sql": "SELECT missing FROM events",
     });
     yield* commit({
       "queries/fixed.sql": "SELECT id FROM events",
       "queries/new.sql": "SELECT\n  )",
+      "queries/worse.sql": "SELECT )",
     });
     const { problems } = yield* report(1);
     expect(problems).toMatchObject([
       { subject: "queries/new.sql", details: [expect.stringMatching(/^2:3 /)] },
       { subject: "queries/old.sql", existing: true },
+      { subject: "queries/worse.sql" },
     ]);
     expect(problems[0]).not.toHaveProperty("existing");
+    expect(problems[2]).not.toHaveProperty("existing");
     const text = (yield* run(["--base", "main"])).stdout;
     expect(text.indexOf("queries/new.sql")).toBeLessThan(
       text.indexOf("Already broken before this change"),
@@ -383,13 +392,16 @@ it.live("notices removed, moved and conflicting migrations", () =>
       ["history", "20260101000000_initial"],
     ]);
     expect(kinds(edited.reviews)).toEqual([["contract", "queries/read.sql"]]);
-    // Older projects have no ID to recognize.
+    // Older projects have no ID to recognize. The new place is not empty.
     yield* git("checkout", "-q", "main");
     yield* git("rm", "-q", "migrations/.clickbox.json");
-    yield* commit({});
+    yield* commit({ "db/changes/README.md": "Changes" });
     yield* git("checkout", "-q", "-b", "legacy");
-    yield* fs.makeDirectory(join(project, "db"), { recursive: true });
-    yield* git("mv", "migrations", "db/changes");
+    yield* git(
+      "mv",
+      "migrations/20260101000000_initial",
+      "db/changes/20260101000000_initial",
+    );
     yield* git("mv", "schema", "db/schema");
     yield* commit(moved);
     expect(yield* report(0)).toMatchObject({ problems: [], schema: [] });
@@ -451,7 +463,11 @@ ${copy("renamed", "archived")}
 ${copy("empty", "events")}
 CREATE TABLE seeded (id UInt32) ENGINE = MergeTree ORDER BY id;
 INSERT INTO seeded VALUES (1);
-${copy("seeds", "seeded")}`,
+${copy("seeds", "seeded")}
+CREATE TABLE raw (id UInt32) ENGINE = MergeTree ORDER BY id;
+${copy("stage", "raw")}
+INSERT INTO raw VALUES (1);
+${copy("final", "stage_rows")}`,
       "queries/read.sql": "SELECT id FROM events",
       "queries/note.sql": "SELECT note FROM archived",
     });
@@ -460,6 +476,8 @@ ${copy("seeds", "seeded")}`,
     expect(kinds(result.reviews.filter((r) => r.kind === "backfill"))).toEqual([
       ["backfill", "renamed"],
       ["backfill", "seeds"],
+      // The view before it already passed a row on.
+      ["backfill", "final"],
     ]);
   }).pipe(Effect.provide(NodeServices.layer)),
 );
@@ -484,6 +502,32 @@ it.live("checks the history when the base commit has unreadable SQL", () =>
     ]);
     expect(kinds(result.reviews)).toEqual([["data-loss", "events"]]);
     expect(result.unchecked).toMatchObject([{ failed: false }]);
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.live("accepts a repair of unreadable SQL and runs no Git hooks", () =>
+  Effect.gen(function* () {
+    const bad = "migrations/20260102000000_bad/migration.sql";
+    const { commit, report, git, write, fs, project } = yield* repository({
+      [first]: events,
+      [bad]: "ALTER TABLE (",
+    });
+    yield* commit({ [bad]: "ALTER TABLE events ADD COLUMN early String;" });
+    yield* write({
+      ".git/test-hooks/post-index-change": "#!/bin/sh\ntouch hook-ran\n",
+    });
+    yield* fs.chmod(join(project, ".git/test-hooks/post-index-change"), 0o755);
+    yield* git("config", "core.hooksPath", ".git/test-hooks");
+    expect((yield* report(0)).problems).toEqual([]);
+    expect(yield* fs.exists(join(project, "hook-ran"))).toBe(false);
+
+    // Main repaired it in another way.
+    yield* git("checkout", "-q", "main");
+    yield* commit({ [bad]: "ALTER TABLE events ADD COLUMN other String;" });
+    yield* git("checkout", "-q", "feature");
+    expect(kinds((yield* report(1)).problems)).toEqual([
+      ["history", "20260102000000_bad"],
+    ]);
   }).pipe(Effect.provide(NodeServices.layer)),
 );
 

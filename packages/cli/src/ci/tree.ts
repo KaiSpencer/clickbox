@@ -30,12 +30,19 @@ export function checkoutSql(
     return name;
   };
   const env = { GIT_INDEX_FILE: join(directory, "index") };
+  // Even a temporary index runs the hooks and the file monitor of a repository.
+  const git = (args: string[], input?: string) =>
+    execGit(
+      repo,
+      ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", ...args],
+      { env, input },
+    );
   const files = join(directory, "files");
   mkdirSync(files, { recursive: true });
-  execGit(repo, ["read-tree", commit], { env });
+  git(["read-tree", commit]);
   // Each file by its path, with the hash of its content.
   const blobs = new Map(
-    execGit(repo, ["ls-files", "-s", "-z"], { env })
+    git(["ls-files", "-s", "-z"])
       .split("\0")
       .filter(Boolean)
       .map((entry) => {
@@ -47,7 +54,7 @@ export function checkoutSql(
   const idOf = (history: string) => {
     const name = history + "/.clickbox.json";
     return blobs.has(name)
-      ? projectId(execGit(repo, ["show", commit + ":" + name]))
+      ? projectId(git(["show", commit + ":" + name]))
       : undefined;
   };
 
@@ -66,16 +73,25 @@ export function checkoutSql(
         .filter((history) => idOf(history) === id);
       if (same.length) return same.includes(current) ? current : same[0]!;
     }
-    if (names.some((name) => name.startsWith(current + "/"))) return current;
+    // The new place can already hold other files.
+    if (
+      names.some(
+        (name) =>
+          name.startsWith(current + "/") &&
+          isMigration(name.slice(current.length + 1).split("/")[0]!),
+      )
+    )
+      return current;
     const own = globSync("*/*.sql", { cwd: migrations }).filter((file) =>
       isMigration(dirname(file)),
     );
     if (!own.length) return current;
     const directories = new Set(own.map((file) => dirname(file)));
     const contents = new Set(
-      execGit(repo, ["hash-object", "--stdin-paths"], {
-        input: own.map((file) => join(migrations, file)).join("\n"),
-      }).split("\n"),
+      git(
+        ["hash-object", "--stdin-paths"],
+        own.map((file) => join(migrations, file)).join("\n"),
+      ).split("\n"),
     );
     const moved = names.find((name) => {
       const directory = name.split("/").at(-2) ?? "";
@@ -100,10 +116,9 @@ export function checkoutSql(
   const wanted = names.filter(
     (name) => name.endsWith(".sql") || name.startsWith(history + "/"),
   );
-  execGit(
-    repo,
+  git(
     ["checkout-index", "-q", "-z", "--stdin", "--prefix=" + files + "/"],
-    { env, input: wanted.join("\0") },
+    wanted.join("\0"),
   );
   return {
     at: (file: string) => join(files, inside(file)),
