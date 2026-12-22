@@ -195,13 +195,8 @@ const constraints = (table: unknown) =>
   children(node(node(table).columns_list).constraints);
 // What a query that names only columns, or a view that writes, can depend on in
 // a CREATE TABLE, apart from the names and types of the columns.
-// The parsed statement rounds large integers, so compare their digits too.
-export const columnShape = (table: unknown, sql: string) =>
-  JSON.stringify([
-    defaults(table),
-    constraints(table),
-    sql.slice(sql.indexOf("(")).match(/\d{16,}/g),
-  ]);
+export const columnShape = (table: unknown) =>
+  JSON.stringify([defaults(table), constraints(table)]);
 // What a query can depend on in the storage of a table. Only the engines that
 // merge rows by the sorting key let every query notice it.
 export function storageShape(table: unknown, keys: boolean) {

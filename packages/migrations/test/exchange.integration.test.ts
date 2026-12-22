@@ -287,3 +287,17 @@ it.live("does not generate a revert of a swap", () =>
     ).toContain("Cannot revert EXCHANGE TABLES automatically");
   }).pipe(Effect.scoped, Effect.provide(platform)),
 );
+
+it.live("a large number outside the columns does not count as a default", () =>
+  checked([
+    table("events", "id UInt64, n UInt64 DEFAULT 9007199254740993"),
+    table(
+      "events_new",
+      "id UInt64, n UInt64 DEFAULT 9007199254740993",
+      "ORDER BY cityHash64(id, 1234567890123456)",
+    ),
+    totals,
+    "CREATE MATERIALIZED VIEW mv TO totals AS SELECT toUInt32(id) AS id, n FROM events",
+    swap,
+  ]).pipe(Effect.provide(platform)),
+);

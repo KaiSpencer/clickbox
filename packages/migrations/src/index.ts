@@ -112,11 +112,14 @@ const execute = Effect.fn("Migrator.execute")(function* (
   const released =
     step.kind === "dropView" ? live?.replaced.get(step.target) : undefined;
   let settled: string | undefined;
+  let created: string | undefined;
   const record = (phase: Event["phase"]) =>
     Effect.gen(function* () {
+      if (phase === "succeeded" && live && step.kind === "create")
+        created = yield* createdIdentity(step.target);
       yield* journal.append({
-        ...(phase === "succeeded" && live?.track && step.kind === "create"
-          ? { table_ids: yield* createdIdentity(step.target) }
+        ...(live?.track && created
+          ? { table_ids: tableIds([{ name: step.target, uuid: created }]) }
           : {}),
         ...(phase === "succeeded" &&
         live?.track &&
@@ -270,6 +273,8 @@ const execute = Effect.fn("Migrator.execute")(function* (
       (cause) => new ExecutionUncertain({ path: step.path, attempt, cause }),
     ),
   );
+  // Nobody approved it, but a later statement must still find this one.
+  if (created) live?.identities.set(step.target, created);
   if (step.kind === "view" && step.replaces) {
     live?.replaced.set(step.target, step.destination);
     live?.identities.delete(step.destination);

@@ -20,7 +20,7 @@ import {
   expectedFrom,
   differences,
 } from "./schema.ts";
-import { definedViews, replacedBy } from "./definition.ts";
+import { definedViews, parseExact, replacedBy } from "./definition.ts";
 import {
   checkReplacingViews,
   checkReplacedTables,
@@ -114,7 +114,7 @@ export const createdIdentity = Effect.fn("Migration.createdIdentity")(
         name,
         "Cannot read the newly created table identity.",
       );
-    return tableIds([{ name, uuid }]);
+    return uuid;
   },
 );
 export const tableIdentity = Effect.fn("Migration.tableIdentity")(function* (
@@ -276,6 +276,8 @@ function functionReads(
       ? home === database && matches(text(args[0]), table)
       : merges(args, database, table);
   if (!/^(remote|cluster|loop$|mergeTree)/i.test(name)) return false;
+  // Any expression can give the table of these, such as concat('ev', 'ents').
+  if (/^mergeTree/i.test(name) && text(args[1]) === undefined) return true;
   // These start with an address or a cluster name.
   const rest = /^(remote|cluster)/i.test(name) ? args.slice(1) : args;
   return rest.some(
@@ -1018,10 +1020,10 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
       const tables = yield* replay.at(steps.slice(0, steps.indexOf(step)));
       const [a, b] = yield* Effect.forEach([step.target, step.to], (name) => {
         const table = tables.find((t) => t.name === name);
-        return Effect.map(parseSql(table?.sql ?? ""), (ast) =>
+        return Effect.map(parseExact(table?.sql ?? ""), (ast) =>
           JSON.stringify([
             table?.columns,
-            columnShape(ast, table?.sql ?? ""),
+            columnShape(ast),
             storageShape(ast, false),
           ]),
         );
@@ -1274,7 +1276,14 @@ export const resolveAttempt = Effect.fn("Migration.resolve")(function* (
   yield* journal.append({
     ...resolved,
     ...(id && (step.kind === "create" || replaced)
-      ? { table_ids: yield* createdIdentity(replaced || step.target) }
+      ? {
+          table_ids: tableIds([
+            {
+              name: replaced || step.target,
+              uuid: yield* createdIdentity(replaced || step.target),
+            },
+          ]),
+        }
       : {}),
     ...(id && step.kind === "exchangeTables"
       ? {

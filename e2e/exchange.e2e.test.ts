@@ -385,12 +385,19 @@ serverTests("EXCHANGE TABLES", (it) => {
       }),
   );
 
-  it.effect("refuses a table replaced after approval", () =>
+  it.effect.each([
+    ["approval", "events_new", ""],
+    [
+      "an earlier statement created it",
+      "fresh",
+      "CREATE TABLE fresh (id UInt32) ENGINE=MergeTree ORDER BY id;\n",
+    ],
+  ])("refuses a table replaced after %s", ([, name, create]) =>
     Effect.gen(function* () {
       const p = yield* project();
       yield* p.addMigration(
         "swap",
-        "ALTER TABLE events ADD COLUMN x UInt8;\n" + swap,
+        `${create}ALTER TABLE events ADD COLUMN x UInt8;\nEXCHANGE TABLES events AND ${name}`,
       );
       let release = () => {};
       const gate = new Promise<void>((done) => (release = done));
@@ -411,11 +418,11 @@ serverTests("EXCHANGE TABLES", (it) => {
         ],
       });
       const run = yield* Effect.forkChild(
-        p.apply(faulty.url, /events_new was replaced after approval/),
+        p.apply(faulty.url, new RegExp(name + " was replaced after approval")),
       );
       yield* Effect.promise(() => waiting);
-      yield* p.command("CREATE TABLE other AS events_new");
-      yield* p.command("EXCHANGE TABLES events_new AND other");
+      yield* p.command(`CREATE TABLE other AS ${name}`);
+      yield* p.command(`EXCHANGE TABLES ${name} AND other`);
       release();
       yield* Fiber.join(run);
       expect(faulty.sent(EXCHANGE)).toEqual([]);
@@ -476,6 +483,11 @@ serverTests("EXCHANGE TABLES", (it) => {
       );
       yield* index.addMigration("swap", swap);
       yield* index.exec(["migrate", "plan"], /reader depends on the keys/);
+      yield* index.command("DROP VIEW reader");
+      yield* index.command(
+        "CREATE VIEW reader AS SELECT id FROM mergeTreeIndex(currentDatabase(), concat('ev', 'ents'))",
+      );
+      yield* index.exec(["migrate", "plan"], /reader/);
       yield* index.command("DROP VIEW reader");
       yield* index.command(
         "CREATE VIEW reader AS SELECT id FROM events WHERE id = 1 SETTINGS force_primary_key = 1",
