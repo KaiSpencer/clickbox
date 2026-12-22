@@ -59,25 +59,34 @@ it.live("keeps values of queries out of changed types", () =>
         "2 absent → UInt32",
       ],
       ["SELECT true", "1 absent → Bool"],
+      [
+        "SELECT untuple(CAST((1, 2), concat('Tuple(', 'private Int8, b Int8)'))) AS t",
+        "1 absent → Int8",
+      ],
+      ["SELECT day AS `total`, * FROM events", "total absent → Date"],
     ] as const) {
       yield* pr.write({ [read]: sql });
       const text = (yield* pr.run(0)).writes[0]!;
       expect(text).toContain("column " + column);
       expect(text).not.toMatch(/private|concat|1234567|true/);
     }
-    // Types and syntax errors can hold values too.
+    // So can types, and ClickHouse can compute their text.
     for (const [sql, type] of [
-      ["1 AS Enum8('private' = 1)", "Enum8(…)"],
-      ["'{}' AS JSON(SKIP `a'b`, SKIP REGEXP 'private')", "JSON(…)"],
+      ["CAST(1 AS Enum8('private' = 1))", "Enum8(…)"],
+      ["CAST('{}' AS JSON(SKIP `a'b`, SKIP REGEXP 'private'))", "JSON(…)"],
+      ["CAST('{}', concat('JSON(SKIP ', 'private', ')'))", "JSON(…)"],
+      ["toFixedString('x', toUInt32('912345'))", "FixedString(…)"],
+      ["CAST(tuple(1) AS Tuple(private Int8))", "Tuple(…)"],
       [
-        "now() AS DateTime('Europe/Paris')",
-        "DateTime('Europe/Paris') (string)",
+        "CAST(1 AS Nullable(Decimal(9, 2)))",
+        "Nullable(Decimal(9, 2)) (string | null)",
       ],
+      ["toDateTime(day, 'Europe/Paris')", "DateTime('Europe/Paris') (string)"],
     ]) {
-      yield* pr.write({ [read]: `SELECT CAST(${sql}) AS value FROM events` });
+      yield* pr.write({ [read]: `SELECT ${sql} AS value FROM events` });
       const text = (yield* pr.run(0)).writes[0]!;
       expect(text).toContain("column value absent → " + type + "`");
-      expect(text).not.toContain("private");
+      expect(text).not.toMatch(/private|912345/);
     }
     yield* pr.write({
       [read]:

@@ -139,12 +139,24 @@ const only = (
   other: ReadonlyMap<string, Contract>,
 ) => new Map([...contracts].filter(([file]) => other.has(file)));
 
-// The report can be public, so it holds no values from queries. Types can have
-// them, as in Enum8('a' = 1), and always quoted. Only a time zone is shown.
-const describeType = ({ sql, ts }: { sql: string; ts: string }) =>
-  /['"`]/.test(sql.replace(/DateTime(64)?\((\d, )?'[\w/+-]+'\)/g, ""))
-    ? /^\w*/.exec(sql)![0] + "(…)"
-    : sql + " (" + ts + ")";
+// The report can be public, so it holds no values from queries. ClickHouse puts
+// them in types, as in Enum8('a' = 1), and can compute the text of a type. Show
+// one only if all of it is known. Decimals and times keep their arguments.
+const knownType =
+  /^(U?Int(8|16|32|64|128|256)|B?Float(16|32|64)|Decimal|Bool|String|UUID|IPv[46]|Date(32)?|DateTime(64)?|Interval[A-Z][a-z]+|Nothing|Nullable|LowCardinality|Array|Map|Tuple)$/;
+const describeType = ({ sql, ts }: { sql: string; ts: string }) => {
+  const words = sql
+    .replace(/\bDecimal\(\d+, \d+\)/g, "Decimal")
+    .replace(
+      /\b(DateTime(?:64)?)\((\d|'[\w/+-]+'|\d, '[\w/+-]+')\)/g,
+      (_, name: string) => name,
+    )
+    .split(/[(),\s]+/)
+    .filter(Boolean);
+  return words.every((word) => knownType.test(word))
+    ? sql + " (" + ts + ")"
+    : words[0] + "(…)";
+};
 
 const describeError = (sql: string, error: NonNullable<Contract["error"]>) => {
   const at = error.span && range(sql, error.span).start;
@@ -163,8 +175,23 @@ const describeError = (sql: string, error: NonNullable<Contract["error"]>) => {
   return (at ? at.line + ":" + at.column + " " : "") + text;
 };
 
-const plainName = /^[\p{L}_][\p{L}\p{N}_]*(\.[\p{L}_][\p{L}\p{N}_]*)*$/u;
-function fieldChanges(before: Contract, after: Contract) {
+// The identifiers in a query. Its strings, numbers and comments are not names.
+const namesIn = (sql: string) =>
+  editorTokens(sql).pipe(
+    Effect.map((tokens) =>
+      tokens.flatMap(({ text }) =>
+        /^[\p{L}_][\p{L}\p{N}_]*$/u.test(text)
+          ? text
+          : (/^([`"])(.*)\1$/s.exec(text)?.[2] ?? []),
+      ),
+    ),
+  );
+
+function fieldChanges(
+  before: Contract,
+  after: Contract,
+  names: ReadonlySet<string>,
+) {
   const lines: string[] = [];
   for (const [key, label] of [
     ["params", "parameter"],
@@ -187,13 +214,14 @@ function fieldChanges(before: Contract, after: Contract) {
       const b = right.find((f) => f.name === name);
       if (a?.sql === b?.sql) continue;
       const type = (f: typeof a) => (f ? describeType(f) : "absent");
-      // Without an alias, ClickHouse names a column after its SQL. Only plain
-      // names cannot hold values from it. Others are numbered.
+      // Without an alias, ClickHouse names a column after its SQL, and some
+      // functions take names from a string. Number the ones that are not known.
       const at = (b ? right.indexOf(b) : left.indexOf(a!)) + 1;
-      const shown =
-        plainName.test(name) && !/(^|\.)(null|true|false|inf|nan)$/i.test(name)
-          ? name
-          : at;
+      const known =
+        key === "params" ||
+        (!/(^|\.)(null|true|false|inf|nan)$/i.test(name) &&
+          (names.has(name) || name.split(".").every((n) => names.has(n))));
+      const shown = known ? name : at;
       lines.push(label + " " + shown + " " + type(a) + " → " + type(b));
     }
   }
@@ -874,12 +902,23 @@ export const collect = Effect.fn("CI.collect")(function* (
         (file) => !files.has(file),
       ).length;
     }
+    const columns = [...previous.tables, ...after.tables].flatMap((t) =>
+      t.columns.map(([name]) => name),
+    );
     for (const c of changed)
       report.reviews.push({
         kind: "contract",
         subject: c.file,
         message: "has different types. Check the code that calls it.",
-        details: fieldChanges(c.before, c.after),
+        details: fieldChanges(
+          c.before,
+          c.after,
+          new Set([
+            ...columns,
+            ...(yield* namesIn(oldFiles!.get(c.file)!)),
+            ...(yield* namesIn(files!.get(c.file)!)),
+          ]),
+        ),
       });
     for (const view of impact.views) {
       const review = view.after?.review.filter(
