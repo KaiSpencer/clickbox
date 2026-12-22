@@ -125,7 +125,7 @@ it.live("a write without an answer is reported and not repeated", () =>
     };
     const failure = yield* apply(
       target,
-      { statements: [], notes: [] },
+      { statements: [], notes: [], tables: [] },
       "keep",
       () => true,
     ).pipe(connected(target), Effect.flip);

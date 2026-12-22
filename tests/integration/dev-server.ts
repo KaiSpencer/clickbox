@@ -20,6 +20,8 @@ export const devServer = Effect.fn(function* (
   ];
   const reads: { count: number; on?: (count: number) => void } = { count: 0 };
   const writes: string[] = [];
+  const loads: string[] = [];
+  let failing: string | undefined;
   const marker = { id: "ours", project };
   const server = createServer(async (request, response) => {
     const body = await text(request);
@@ -30,12 +32,24 @@ export const devServer = Effect.fn(function* (
       reads.on?.(reads.count);
     }
     const row = (value: unknown) => response.end(JSON.stringify(value) + "\n");
+    if (sql.includes("toString(count())")) return row({ rows: "3" });
     if (sql.includes("countIf")) return row({ marked: 1, tables: 1 });
     if (sql.includes("clickbox_dev.project")) return row(marker);
     if (sql.includes("FROM clickbox_dev.applied")) return row(history.at(-1));
     if (sql.startsWith("SELECT")) return row({ name: "it" });
     writes.push(sql.trim().split(" ").slice(0, 2).join(" "));
-    if (sql.startsWith("INSERT")) history.push(JSON.parse(body));
+    if (sql.startsWith("INSERT INTO clickbox_dev"))
+      history.push(JSON.parse(body));
+    else if (sql.startsWith("INSERT")) {
+      const batch = ["offset", "size"].map((name) =>
+        url.searchParams.get("param_" + name),
+      );
+      loads.push([sql.trim(), ...batch].filter(Boolean).join(" "));
+      if (failing && sql.includes("INTO " + failing)) {
+        response.statusCode = 500;
+        return response.end("Code: 27. DB::Exception: No. (CANNOT_PARSE)");
+      }
+    }
     if (sql.startsWith("ALTER"))
       onAlter(
         () => request.socket.destroy(),
@@ -55,6 +69,10 @@ export const devServer = Effect.fn(function* (
   return {
     writes,
     history,
+    /** Every INSERT of the application's rows. */
+    loads,
+    /** From now on an INSERT into this table fails. */
+    fail: (table: string) => void (failing = table),
     /** `on` runs before the answer to each SELECT, with its number. */
     reads,
     /** From now on this is another project's server on the same port. */

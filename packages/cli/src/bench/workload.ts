@@ -4,6 +4,7 @@ import { existsSync, globSync, readFileSync } from "node:fs";
 import { registerHooks } from "node:module";
 import { basename, dirname, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { fixtureFile, type Fixture } from "../fixtures.ts";
 import { execGit, revision } from "../git.ts";
 
 export type Trial = {
@@ -13,29 +14,6 @@ export type Trial = {
   results?: "equal" | "ignore" | "report";
   params: Record<string, unknown>;
 };
-type Fixture = {
-  table: string;
-  source: string;
-  rows: number;
-  format?: "CSV" | "JSONEachRow" | "Parquet";
-};
-function fixtureFile(table: string, file: string, rows: number): Fixture {
-  const formats = new Map([
-    ["csv", "CSV"],
-    ["jsonl", "JSONEachRow"],
-    ["ndjson", "JSONEachRow"],
-    ["parquet", "Parquet"],
-  ] as const);
-  const format = Array.from(formats).find(([ext]) =>
-    file.endsWith("." + ext),
-  )?.[1];
-  return {
-    table,
-    rows,
-    format,
-    source: format ? file : readFileSync(file, "utf8"),
-  };
-}
 export type Workload = { tests: Trial[]; fixtures: Fixture[] };
 export const workload = Effect.fn("Bench.workload")(function* (
   directory: string,

@@ -1,4 +1,5 @@
 import { AnalysisEngine, Database, type DatabaseError } from "@clickbox/core";
+import { withFile } from "@clickbox/core/data-file";
 import { adaptLocal } from "@clickbox/migrations/adapt";
 import { fault } from "@clickbox/migrations/changes";
 import { inPlaceChanges } from "@clickbox/migrations/desired";
@@ -11,6 +12,7 @@ import * as Fiber from "effect/Fiber";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import { runInside, type Server } from "./container.ts";
+import type { Seed } from "./seeds.ts";
 
 export const database = "dev";
 const meta = "clickbox_dev";
@@ -148,7 +150,8 @@ export const desired = Effect.fn("Dev.desired")(function* (migrations: string) {
     }
     statements.push({ path: step.path, sql });
   }
-  return { statements, notes };
+  const tables = steps.filter((s) => s.kind === "create").map((s) => s.target);
+  return { statements, notes, tables };
 });
 export type Desired = Effect.Success<ReturnType<typeof desired>>;
 
@@ -267,7 +270,7 @@ const stopped = Effect.sync(() =>
   ),
 );
 
-/** From its first history entry until its last, a change is incomplete. */
+/** Whether the history says that the database is incomplete. */
 type Progress = { begun: boolean };
 const begin = (
   progress: Progress,
@@ -278,6 +281,19 @@ const begin = (
     return run("history", creating);
   });
 
+/** Reads what to load. This runs only if the database is created. */
+export type Seeds = Effect.Effect<readonly Seed[], Error>;
+
+/** The size of a table. Some engines, such as Kafka, cannot tell. */
+const counted = (table: string) =>
+  Effect.gen(function* () {
+    const [found] = yield* (yield* Database)
+      .rows("SELECT toString(count()) AS rows FROM `" + table + "`")
+      .pipe(Effect.flatMap(decode(Schema.Struct({ rows: Schema.String }))));
+    const rows = Number(found!.rows);
+    return `${table} (${rows.toLocaleString("en-US")} ${rows === 1 ? "row" : "rows"})`;
+  }).pipe(Effect.catch(() => Effect.succeed(table)));
+
 const recreate = Effect.fn("Dev.recreate")(
   function* (
     progress: Progress,
@@ -286,11 +302,14 @@ const recreate = Effect.fn("Dev.recreate")(
     position: number,
     reset: boolean,
     current: () => boolean,
+    seeds: Seeds,
     /** What the database holds, if it is complete. */
     whole?: Statements,
   ) {
     const { statements } = wanted;
     const db = yield* Database;
+    // Whatever is wrong with these files must show before anything is deleted.
+    const loads = yield* seeds;
     yield* verify(server, false);
     if (!current()) return false;
     const creating = entry(db, statements, position + 1, "creating");
@@ -320,13 +339,35 @@ const recreate = Effect.fn("Dev.recreate")(
       const target = yield* Database;
       for (const { path, sql } of statements)
         yield* write(server, path, target.command(sql));
+      for (const { path, table, inserts } of loads)
+        for (const insert of inserts)
+          yield* write(
+            server,
+            path,
+            "file" in insert
+              ? withFile(insert.file, (values) =>
+                  target.insert!(table, values, insert.format),
+                )
+              : target.command(
+                  insert.sql,
+                  undefined,
+                  insert.batch && {
+                    offset: String(insert.batch.offset),
+                    size: String(insert.batch.size),
+                  },
+                ),
+          );
     }).pipe(connected(server, database));
     yield* write(
       server,
       "history",
       entry(db, statements, position + 2, "applied"),
     );
-    return true;
+    progress.begun = false;
+    return yield* Effect.forEach(
+      [...new Set(loads.map((load) => load.table))],
+      counted,
+    ).pipe(connected(server, database));
   },
   (effect, progress) =>
     Effect.onInterrupt(effect, () => (progress.begun ? stopped : Effect.void)),
@@ -406,7 +447,12 @@ export type Outcome =
   /** The files changed in the meantime, so the database is as it was. */
   | { readonly is: "superseded" }
   | { readonly is: "damaged" }
-  | { readonly is: "created" | "reset"; readonly reasons: readonly string[] }
+  | {
+      readonly is: "created" | "reset";
+      readonly reasons: readonly string[];
+      /** Every table with seed files, and its number of rows. */
+      readonly seeded: readonly string[];
+    }
   | { readonly is: "risky"; readonly reasons: readonly string[] }
   | {
       readonly is: "altered";
@@ -421,6 +467,7 @@ export const apply = Effect.fn("Dev.apply")(function* (
   mode: Mode,
   /** Whether the files still say this. Reading and planning take time. */
   current: () => boolean,
+  seeds: Seeds = Effect.succeed([]),
 ) {
   const reset = mode === "reset";
   const progress: Progress = { begun: false };
@@ -440,8 +487,9 @@ export const apply = Effect.fn("Dev.apply")(function* (
       if (!current()) return outcome({ is: "superseded" });
       if (!plan.safe && mode === "keep")
         return outcome({ is: "risky", reasons: plan.reasons });
-      const done = plan.safe
-        ? yield* alter(
+      if (plan.safe)
+        return outcome(
+          (yield* alter(
             progress,
             server,
             wanted,
@@ -449,21 +497,24 @@ export const apply = Effect.fn("Dev.apply")(function* (
             plan.statements,
             current,
             whole,
-          )
-        : yield* recreate(
-            progress,
-            server,
-            wanted,
-            position,
-            true,
-            current,
-            whole,
-          );
-      if (!done) return outcome({ is: "superseded" });
+          ))
+            ? { is: "altered", ...plan }
+            : { is: "superseded" },
+        );
+      const seeded = yield* recreate(
+        progress,
+        server,
+        wanted,
+        position,
+        true,
+        current,
+        seeds,
+        whole,
+      );
       return outcome(
-        plan.safe
-          ? { is: "altered", ...plan }
-          : { is: "reset", reasons: plan.reasons },
+        seeded
+          ? { is: "reset", reasons: plan.reasons, seeded }
+          : { is: "superseded" },
       );
     }
     // The outcome of an unfinished creation is unknown, so do not repeat it.
@@ -471,17 +522,19 @@ export const apply = Effect.fn("Dev.apply")(function* (
     // may know the address from an earlier run. Only a reset deletes it.
     if (state || present) return outcome({ is: "damaged" });
   }
-  if (
-    !(yield* recreate(
-      progress,
-      server,
-      wanted,
-      position,
-      reset,
-      current,
-      whole,
-    ))
-  )
-    return outcome({ is: "superseded" });
-  return outcome({ is: reset && present ? "reset" : "created", reasons: [] });
+  const seeded = yield* recreate(
+    progress,
+    server,
+    wanted,
+    position,
+    reset,
+    current,
+    seeds,
+    whole,
+  );
+  return outcome(
+    seeded
+      ? { is: reset && present ? "reset" : "created", reasons: [], seeded }
+      : { is: "superseded" },
+  );
 });
