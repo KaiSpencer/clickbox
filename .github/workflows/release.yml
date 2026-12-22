@@ -15,6 +15,7 @@ on:
       package:
         description: Both npm packages, or one package to resume a partial release
         type: choice
+        default: all
         options: [all, clickbox, "clickbox-cli", "clickbox-sql"]
 permissions:
   contents: read
@@ -52,7 +53,7 @@ jobs:
         run: |
           if [[ "$PACKAGE" == clickbox-sql ]]; then
             EXTENSION=true
-          elif [[ -n "$PACKAGE" ]]; then
+          elif [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
             NPM=true
           fi
           if [[ "$NPM" == true ]]; then

@@ -52,7 +52,7 @@ Merging a version-only bump into main starts **Stage npm release**. If only the 
 
 The repository defaults to read-only workflow permissions. GitHub’s setting allowing Actions to create and approve PRs must be enabled for the built-in token. Only the version job requests contents and PR write access. It creates or updates a PR and never approves or merges it. Only the staging job and the [extension's publish job](#publish-the-extension) request OIDC. Both npm packages trust `KaiSpencer/clickbox`, workflow `release.yml`, environment `npm-stage`, for staging only. Keep the environment restricted to `main` without required reviewers. No npm token is needed.
 
-For manual recovery dispatch **Stage npm release** from main with the exact version in both manifests. Select one package to resume a partial batch. For a transient failure, rerun only failed jobs on the original run to reuse the tested artifacts.
+For manual recovery dispatch **Stage npm release** from main with the exact version in both manifests. Select one package to resume a partial batch. For a transient failure before staging, rerun only the failed jobs on the original run to reuse the tested artifacts. If the staging job itself failed, check what it staged as described below before you rerun it.
 
 For an interrupted batch, use `npm stage list`, `npm stage view` and `npm stage download` with a maintainer session. Compare downloaded hashes with the original inventory. Select each missing package individually on the same reviewed commit. Stop if the rebuilt inventory differs. A staged version is already occupied. Never reject a stage automatically.
 
@@ -95,7 +95,7 @@ Rerun only the extension job, using the rerun button beside it. **Re-run failed 
 
 The job never uploads twice by itself. On a rerun, it first checks the Marketplace, and `vsce` refuses a version that is already uploaded, even if it is still being verified.
 
-GitHub cancels a job that waits more than 30 days for approval, and a run can be rerun only within 30 days. After that, dispatch **Stage npm release** from main with package `clickbox-sql` and the version in `editors/vscode/package.json`. This builds and tests a new file from the latest main, so check first that main has no unreleased extension changes. Reject or cancel an older run that still waits for approval, because only one publish job runs at a time.
+GitHub cancels a job that waits more than 30 days for approval, and a run can be rerun only within 30 days. After that, dispatch **Stage npm release** from main with package `clickbox-sql` and the version in `editors/vscode/package.json`. This builds and tests a new file from the latest main, so check first that main has no unreleased extension changes. Reject or cancel an older run that still waits for approval, because only one publish job runs at a time. If several runs queue behind it, GitHub cancels all but the newest. Rerun the publish job of a cancelled run if you still need its version.
 
 ### One-time setup
 

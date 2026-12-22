@@ -185,8 +185,10 @@ export async function publish(
       );
   }
   console.log(uploaded + ". Waiting for the Marketplace to verify it.");
-  // Verifying 0.1.0 took eight minutes.
-  for (let i = 0; i < 80; i++) {
+  // Verifying 0.1.0 took eight minutes. Slow requests count towards the limit,
+  // so that this reports before the job times out.
+  const end = Date.now() + 20 * 60_000;
+  for (let i = 0; i < 80 && Date.now() < end; i++) {
     try {
       if (await listed(version)) return;
     } catch (error) {
