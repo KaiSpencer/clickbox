@@ -201,7 +201,7 @@ it.live("reports filters that no index can help", () =>
       ],
       [
         "WITH t AS (SELECT a.id, b.id AS other FROM prefixed a JOIN names b ON a.name = b.name) SELECT id FROM t WHERE other = 7",
-        [["names", "id"]],
+        [["names", "other"]],
       ],
       // A projection that helps real rows is not worth it for one row.
       ["SELECT id FROM projected WHERE x = 0", []],
