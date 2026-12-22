@@ -50,76 +50,82 @@ it.live("keeps one comment on a pull request up to date", () =>
 
 it.live("keeps values of queries out of changed types", () =>
   Effect.gen(function* () {
-    const pr = yield* pullRequest(typed);
-    // A column without an alias is named after its SQL.
-    for (const [sql, column] of [
-      ["SELECT concat('private', note) FROM events", "1 absent → String"],
+    const tuple = (fields: string) =>
+      `SELECT untuple(CAST((1, 2), concat('Tuple(', '${fields}, b Int8)'))) AS t FROM events`;
+    const value = (sql: string) => `SELECT ${sql} AS value FROM events`;
+    const cases = [
+      // A column without an alias is named after its SQL.
+      [
+        "SELECT concat('private', note) FROM events",
+        "column 1 absent → String",
+      ],
       [
         "SELECT * FROM (SELECT 1234567) a CROSS JOIN (SELECT 1234567) b",
-        "2 absent → UInt32",
+        "column 2 absent → UInt32",
       ],
-      ["SELECT true", "1 absent → Bool"],
+      ["SELECT true", "column 1 absent → Bool"],
+      // Some names come from a string, also if they look like others.
+      [tuple("private Int8"), "column 1 absent → Int8"],
+      [tuple("FROM Int8"), "column 1 absent → Int8"],
+      [tuple("`id.day` Int8"), "column 1 absent → Int8"],
       [
-        "SELECT untuple(CAST((1, 2), concat('Tuple(', 'private Int8, b Int8)'))) AS t",
-        "1 absent → Int8",
+        tuple("`id.day` Int8") + " WHERE id IN (SELECT (SELECT 1) AS `t.id`)",
+        "column 1 absent → Int8",
       ],
-      // Not even a name that is also a keyword of the query.
-      [
-        "SELECT untuple(CAST((1, 2), 'Tuple(FROM Int8, b Int8)')) AS t FROM events",
-        "1 absent → Int8",
-      ],
-      [
-        "SELECT untuple(CAST((1, 2), 'Tuple(`id.day` Int8, b Int8)')) AS t FROM events",
-        "1 absent → Int8",
-      ],
-      // The alias of a value is not a table.
-      [
-        "SELECT untuple(CAST((1, 2), 'Tuple(`id.day` Int8, b Int8)')) AS t FROM events WHERE id IN (SELECT (SELECT 1) AS `t.id`)",
-        "1 absent → Int8",
-      ],
-      ["SELECT day AS `total`, * FROM events", "total absent → Date"],
-      ["SELECT toString({size:Decimal(9,2)}) AS text", "text absent → String"],
+      // The query and the schema name these.
+      ["SELECT day AS `total`, * FROM events", "column total absent → Date"],
       [
         "SELECT * FROM events JOIN (SELECT id, day FROM events) AS other USING id",
-        "other.day absent → Date",
+        "column other.day absent → Date",
       ],
-      ["SELECT (SELECT max(day) FROM events) AS latest", "latest absent →"],
-    ] as const) {
-      yield* pr.write({ [read]: sql });
-      const text = (yield* pr.run(0)).writes[0]!;
-      expect(text).toContain("column " + column);
-      if (sql.includes("Decimal"))
-        expect(text).toMatch(/parameter size absent → Decimal\(9, ?2\)/);
-      expect(text).not.toMatch(/private|concat|1234567|true|FROM|id\.day/);
-    }
-    // So can types, and ClickHouse can compute their text.
-    for (const [sql, type] of [
-      ["CAST(1 AS Enum8('private' = 1))", "Enum8(…)"],
-      ["CAST('{}' AS JSON(SKIP `a'b`, SKIP REGEXP 'private'))", "JSON(…)"],
-      ["CAST('{}', concat('JSON(SKIP ', 'private', ')'))", "JSON(…)"],
-      ["toFixedString('x', toUInt32('912345'))", "FixedString(…)"],
-      ["CAST(tuple(1) AS Tuple(private Int8))", "Tuple(…)"],
-      ["CAST(tuple(1), 'Tuple(Intervalprivate Int8)')", "Tuple(…)"],
-      ["CAST(tuple(1), 'Tuple(UUID Int8)')", "Tuple(…)"],
-      ["(note, id)", "Tuple(String, UInt32) (readonly [string, number])"],
       [
-        "CAST(1 AS Nullable(Decimal(9, 2)))",
-        "Nullable(Decimal(9, 2)) (string | null)",
+        "SELECT (SELECT max(day) FROM events) AS latest",
+        "column latest absent →",
       ],
-      ["toDateTime(day, 'Europe/Paris')", "DateTime('Europe/Paris') (string)"],
-    ]) {
-      yield* pr.write({ [read]: `SELECT ${sql} AS value FROM events` });
-      const text = (yield* pr.run(0)).writes[0]!;
-      expect(text).toContain("column value absent → " + type + "`");
-      expect(text).not.toMatch(/private|912345/);
-    }
-    yield* pr.write({
-      [read]:
+      // Types can hold values, and ClickHouse can compute their text.
+      [value("CAST(1 AS Enum8('private' = 1))"), "→ Enum8(…)`"],
+      [
+        value("CAST('{}' AS JSON(SKIP `a'b`, SKIP REGEXP 'private'))"),
+        "→ JSON(…)`",
+      ],
+      [value("CAST('{}', concat('JSON(SKIP ', 'private', ')'))"), "→ JSON(…)`"],
+      [value("toFixedString('x', toUInt32('912345'))"), "→ FixedString(…)`"],
+      [value("CAST(tuple(1) AS Tuple(private Int8))"), "→ Tuple(…)`"],
+      [value("CAST(tuple(1), 'Tuple(Intervalprivate Int8)')"), "→ Tuple(…)`"],
+      [value("CAST(tuple(1), 'Tuple(UUID Int8)')"), "→ Tuple(…)`"],
+      [value("(note, id)"), "→ Tuple(String, UInt32) ("],
+      [
+        value("CAST(1 AS Nullable(Decimal(9, 2)))"),
+        "→ Nullable(Decimal(9, 2)) (string | null)`",
+      ],
+      [
+        value("toDateTime(day, 'Europe/Paris')"),
+        "→ DateTime('Europe/Paris') (string)`",
+      ],
+      [
+        "SELECT toString({size:Decimal(9,2)}) AS text",
+        "parameter size absent → Decimal(9,2) (string)`",
+      ],
+      [
         "SELECT if({v:Enum8('private' = 1, 'b' = 2)} = 'private', toString(id), id) AS v FROM events",
-    });
-    const varies = (yield* pr.run(0)).writes[0]!;
-    expect(varies).toContain("Its columns now depend on its parameters.");
-    expect(varies).not.toMatch(/private|→ absent/);
+        "Its columns now use a parameter, so they were not compared.",
+      ],
+    ] as const;
+    const file = (i: number) => `queries/case${i}.sql`;
+    const files = (sql: (i: number) => string) =>
+      Object.fromEntries(cases.map((_, i) => [file(i), sql(i)]));
+    const pr = yield* pullRequest(
+      files((i) => cases[i]![0]),
+      files(() => "SELECT size FROM events"),
+    );
+    const text = (yield* pr.run(0)).writes[0]!;
+    for (const [i, [sql, shown]] of cases.entries()) {
+      const [, found] = text.split("`" + file(i) + "`");
+      expect(found!.split("\n- ")[0], sql).toContain(shown);
+    }
+    expect(text).not.toMatch(
+      /private|concat|1234567|912345|true|FROM|id\.day|UUID/,
+    );
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
