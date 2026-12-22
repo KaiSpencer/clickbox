@@ -320,7 +320,6 @@ export function viewClauses(ast: unknown, local: (name: string) => boolean) {
   const query = node(ast);
   if (query.database) found.add("database qualifier", text(query.database));
   if (query.is_populate) found.add("POPULATE");
-  if (query.is_create_empty) found.add("EMPTY");
   const security = node(query.sql_security);
   if (security.security_type === "INVOKER") found.add("SQL SECURITY INVOKER");
   const definer = node(security.definer);

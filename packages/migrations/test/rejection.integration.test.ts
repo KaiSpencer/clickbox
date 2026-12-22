@@ -189,23 +189,40 @@ it.effect.each<readonly [string, string]>([
   ],
   [
     view("SELECT x FROM s SETTINGS max_threads = 1"),
-    "Not supported: SETTINGS.",
+    "Not supported: SETTINGS (max_threads).",
   ],
   [
     "INSERT INTO t SELECT 1",
     "INSERT needs an unqualified table and literal VALUES rows.",
   ],
   [
-    view("SELECT upper(x) AS x FROM s WHERE n > 0"),
-    "Not supported: function (upper), operator >.",
+    view(
+      "SELECT x FROM s JOIN (SELECT dictGet('d', 'a', x) AS x FROM r) USING x",
+    ),
+    "Migrations cannot reach outside their database: function dictGet.",
   ],
   [
-    view("WITH a AS (SELECT x FROM r) SELECT x FROM s JOIN a ON s.x = a.x"),
-    "Not supported: JOIN, WITH (a), operator =.",
+    view(
+      "WITH (SELECT max(x) FROM url('http://a/')) AS m SELECT x + m AS x FROM s",
+    ),
+    "Not supported: table function (url).",
+  ],
+  [
+    view("SELECT x FROM s WHERE x IN remote('h', d, t)"),
+    "Migrations cannot reach outside their database: function remote after IN.",
+  ],
+  [
+    view("SELECT x FROM s WHERE x IN other.r"),
+    "Migrations cannot reach outside their database: qualified name other.r after IN.",
+  ],
+  [view("SELECT COLUMNS('x') FROM s"), "Not supported: COLUMNS."],
+  [
+    view("SELECT x FROM (SELECT 1 AS x)"),
+    "A view needs a table as its first source.",
   ],
   [
     view("SELECT x FROM (SELECT x FROM s) UNION ALL SELECT x FROM db.r"),
-    "Not supported: UNION, subquery, database qualifier (db).",
+    "Not supported: UNION, database qualifier (db).",
   ],
   // Function arguments can hold credentials too.
   [
@@ -373,6 +390,96 @@ it.effect("a projection of every column prevents renames, not drops", () =>
   }),
 );
 
+const sources = [
+  "CREATE TABLE e (id UInt32, k UInt32, v UInt64, extra String) ENGINE=MergeTree ORDER BY id",
+  "CREATE TABLE u (id UInt32, w UInt64, extra String) ENGINE=MergeTree ORDER BY id",
+  "CREATE TABLE ids (id UInt32) ENGINE=MergeTree ORDER BY id",
+  "CREATE TABLE d (id UInt32, total UInt64, spare String) ENGINE=MergeTree ORDER BY id",
+];
+const to = (query: string) => "CREATE MATERIALIZED VIEW v TO d AS " + query;
+const joined = to(
+  "WITH recent AS (SELECT id, sum(v) AS s FROM e WHERE k > 1 GROUP BY id) SELECT recent.id AS id, s + u.w AS total FROM recent LEFT JOIN u ON u.id = recent.id WHERE recent.id IN (SELECT id FROM ids)",
+);
+const blocked =
+  "Dependent materialized view v must be removed or replaced first.";
+it.effect.each<readonly [string, string, string | undefined]>([
+  ["a column read inside WITH", "ALTER TABLE e DROP COLUMN k", blocked],
+  [
+    "a renamed column inside WITH",
+    "ALTER TABLE e RENAME COLUMN v TO n",
+    blocked,
+  ],
+  [
+    "a widened column",
+    "ALTER TABLE u MODIFY COLUMN w UInt64 DEFAULT 1",
+    blocked,
+  ],
+  ["a joined column", "ALTER TABLE u DROP COLUMN w", blocked],
+  ["a joined table", "DROP TABLE u", blocked],
+  ["a table after IN", "RENAME TABLE ids TO keys", blocked],
+  ["the destination", "DROP TABLE d", blocked],
+  ["a written column", "ALTER TABLE d RENAME COLUMN total TO sum", blocked],
+  [
+    "a name the query already uses",
+    "ALTER TABLE u ADD COLUMN s String",
+    blocked,
+  ],
+  [
+    "an unused column of the source",
+    "ALTER TABLE e DROP COLUMN extra",
+    undefined,
+  ],
+  ["an unused joined column", "ALTER TABLE u DROP COLUMN extra", undefined],
+  [
+    "an unwritten destination column",
+    "ALTER TABLE d DROP COLUMN spare",
+    undefined,
+  ],
+  ["a new unrelated column", "ALTER TABLE e ADD COLUMN note String", undefined],
+])("a view with WITH, JOIN and IN guards %s", ([, change, reason]) =>
+  Effect.gen(function* () {
+    const input = yield* steps([...sources, joined, change]);
+    const result = yield* Effect.result(validateReplay(input));
+    expect(
+      result._tag === "Failure" ? String(result.failure) : undefined,
+    ).toEqual(reason && expect.stringContaining(reason));
+    // Removing the view first always allows the change.
+    yield* validateReplay(
+      yield* steps([...sources, joined, "DROP VIEW v", change]),
+    );
+  }),
+);
+
+it.effect.each<readonly [string, string, string]>([
+  [
+    to("SELECT id, w AS total FROM u"),
+    "CREATE MATERIALIZED VIEW IF NOT EXISTS v TO d AS SELECT id, v AS total FROM e",
+    "v already exists at this point.",
+  ],
+  [
+    to("SELECT id, w AS total FROM u"),
+    "CREATE MATERIALIZED VIEW x TO d AS SELECT id, total FROM v",
+    "Name a table instead of the materialized view v.",
+  ],
+])("refuses an ambiguous view after %s", ([first, second, reason]) =>
+  Effect.gen(function* () {
+    const error = yield* Effect.flip(
+      validateReplay(yield* steps([...sources, first, second])),
+    );
+    expect(error.message).toBe("5: Unsupported embedded replay. " + reason);
+  }),
+);
+
+it.effect("reads the names of a view with IF NOT EXISTS", () =>
+  Effect.gen(function* () {
+    expect(
+      yield* classifyMigration(
+        "CREATE MATERIALIZED VIEW IF NOT EXISTS v TO d AS SELECT id FROM e",
+      ),
+    ).toEqual({ kind: "view", target: "v", destination: "d" });
+  }),
+);
+
 const expected =
   "Expected CREATE TABLE, ALTER TABLE ADD COLUMN, CREATE MATERIALIZED VIEW ... TO or literal INSERT";
 it.effect.each<readonly [string, string]>([
@@ -420,8 +527,12 @@ it.effect.each<readonly [string, string]>([
   ],
   ["CREATE VIEW v AS SELECT 1", "CREATE VIEW is not supported. " + expected],
   [
-    "CREATE MATERIALIZED VIEW IF NOT EXISTS v TO t AS SELECT x FROM s",
-    "CREATE MATERIALIZED VIEW IF NOT EXISTS is not supported",
+    "CREATE MATERIALIZED VIEW IF NOT EXISTS v REFRESH EVERY 1 HOUR TO t AS SELECT x FROM s",
+    "REFRESH is not supported on a view",
+  ],
+  [
+    "CREATE MATERIALIZED VIEW IF NOT EXISTS db.v TO t AS SELECT x FROM s",
+    "Database qualifiers are not supported on CREATE MATERIALIZED VIEW",
   ],
   [
     "CREATE MATERIALIZED VIEW v REFRESH EVERY 1 HOUR TO t AS SELECT x FROM s",

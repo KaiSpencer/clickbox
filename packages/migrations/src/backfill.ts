@@ -15,6 +15,7 @@ import {
   drift,
   type Snapshot,
 } from "./schema.ts";
+import { viewParts } from "./definition.ts";
 import { activeTables, describe, literalText } from "./model.ts";
 import { projectId, load, type MigrationSteps } from "./source.ts";
 import {
@@ -692,15 +693,9 @@ export const scaffoldJob = Effect.fn("Backfill.create")(function* (
   const info = views.get(definition.path)!;
   const { source, destination } = info;
   const snapshot = yield* reconstruct(history, undefined, root);
-  const tokens = yield* editorTokens(definition.sql);
-  const select = tokens.findIndex(
-    (t) => t.word && t.text.toUpperCase() === "SELECT",
-  );
-  const projection = tokens
-    .slice(select)
-    .filter((t) => t.text !== ";")
-    .map((t) => t.text)
-    .join(" ");
+  // The whole query, because WITH can give the key another meaning.
+  const whole = (yield* viewParts(definition.sql))?.select ?? "";
+  const projection = (yield* editorTokens(whole)).map((t) => t.text).join(" ");
   const match =
     /^SELECT (\w+) , count \( \) AS (\w+) FROM (\w+) GROUP BY (\w+)$/i.exec(
       projection,

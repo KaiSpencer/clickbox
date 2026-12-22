@@ -237,7 +237,8 @@ function withoutParentheses(tokens: readonly EditorToken[]) {
     const single =
       i === at + 2 &&
       /^[\w`"']/.test(tokens[at + 1]!.text) &&
-      (starts || /^[-+*/%=<>!|:]+$/.test(previous?.text ?? ""));
+      (starts ||
+        /^([-+*/%=<>!|:]+|AND|OR|NOT|I?LIKE)$/i.test(previous?.text ?? ""));
     if (single || (starts && stops)) redundant.add(at).add(i);
   }
   return tokens.filter((_, i) => !redundant.has(i));
@@ -308,7 +309,7 @@ export const viewParts = Effect.fn("Definition.viewParts")(function* (
   const select = tokens[as + 1];
   if (as < 0 || !select) return undefined;
   if (tokens.at(-1)!.text === ";") tokens.pop();
-  // Servers write the comment of a view after its query.
+  // The comment of a view can also follow its query.
   const comment =
     upper(tokens.at(-2)) === "COMMENT" && tokens.at(-1)!.text.startsWith("'");
   return {
