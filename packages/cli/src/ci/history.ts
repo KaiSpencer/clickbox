@@ -68,7 +68,8 @@ export function historyFaults(
     .at(-1);
   for (const [migration, digest] of after) {
     // A repair of an unreadable migration counts as new, unless the base
-    // branch still waits for one.
+    // branch still waits for one. Until then nothing deploys from there, so
+    // its later migrations do not make the repair too late.
     if (
       before.has(migration) &&
       (before.get(migration) !== undefined ||

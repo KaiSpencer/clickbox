@@ -619,6 +619,26 @@ it.live("compares queries outside the project and queries that moved", () =>
   }).pipe(Effect.provide(NodeServices.layer)),
 );
 
+it.live("remembers rows that main inserted after a backfill", () =>
+  Effect.gen(function* () {
+    const gate = '{"backfill":"history"}';
+    const { commit, report } = yield* repository({
+      [first]: events + "\n" + totals,
+      ...job("history", "events", "20260101000000_initial"),
+      "migrations/20260102000000_second/requires.json": gate,
+      [second]: "INSERT INTO events VALUES (1, '2026-01-01', 1, 'a');",
+    });
+    yield* commit({
+      "migrations/20260103000000_view/requires.json": gate,
+      "migrations/20260103000000_view/migration.sql":
+        "CREATE MATERIALIZED VIEW daily TO totals AS SELECT day, count() AS n FROM events GROUP BY day;",
+    });
+    const result = yield* report(1, "--fail-on", "backfill");
+    expect(result.problems).toEqual([]);
+    expect(kinds(result.reviews)).toEqual([["backfill", "daily"]]);
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
 it.live("follows a query to a directory that only the branch selects", () =>
   Effect.gen(function* () {
     const select = (directory: string) => ({
@@ -632,11 +652,13 @@ it.live("follows a query to a directory that only the branch selects", () =>
     yield* git("mv", "queries", "src");
     yield* commit({
       ...select("src"),
+      // Only one of them can be the old query.
+      "src/copy.sql": "SELECT size FROM events",
       [second]: "ALTER TABLE events MODIFY COLUMN size UInt64;",
     });
     const result = yield* report(1, "--fail-on", "contract");
-    expect(kinds(result.reviews)).toContainEqual(["contract", "src/read.sql"]);
-    expect(result.queries).toMatchObject({ added: 0, removed: 0, changed: 1 });
+    expect(result.reviews.filter((r) => r.kind === "contract")).toHaveLength(1);
+    expect(result.queries).toMatchObject({ added: 1, removed: 0, changed: 1 });
   }).pipe(Effect.provide(NodeServices.layer)),
 );
 
@@ -727,7 +749,9 @@ ${view("archiver", "archive", "SELECT day, n FROM totals")}`,
       [next + "requires.json"]: '{"backfill":"history"}',
       [next + "migration.sql"]: view("fresh", "totals", count),
     });
-    yield* old.report(1, "--fail-on", "backfill");
+    const waits = yield* old.report(1, "--fail-on", "backfill");
+    expect(waits.problems).toEqual([]);
+    expect(kinds(waits.reviews)).toEqual([["backfill", "fresh"]]);
     // Deploying the second of these refuses the replaced destination.
     yield* old.commit({
       [second]: `CREATE MATERIALIZED VIEW hourly REFRESH EVERY 1 HOUR TO totals AS ${count};`,

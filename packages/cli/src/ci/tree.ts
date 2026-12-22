@@ -127,14 +127,12 @@ export function checkoutSql(
     migrations: join(files, history),
     /** The content of the SQL files that the checkout no longer has. */
     gone: () =>
-      new Set(
-        names
-          .filter(
-            (name) => name.endsWith(".sql") && !existsSync(join(repo, name)),
-          )
-          .map((name) => join(files, name))
-          .filter((file) => existsSync(file))
-          .map((file) => readFileSync(file, "utf8")),
-      ),
+      names
+        .filter(
+          (name) => name.endsWith(".sql") && !existsSync(join(repo, name)),
+        )
+        .map((name) => join(files, name))
+        .filter((file) => existsSync(file))
+        .map((file) => readFileSync(file, "utf8")),
   };
 }

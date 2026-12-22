@@ -46,7 +46,7 @@ It compares your working tree with the commit where the branch started, so later
 | View | A materialized view writes types that differ from its destination, or could not be checked | 0 |
 | Deployment | A backfill job to run, or anything else that `migrate plan` warns about | 0 |
 
-Findings with exit code 0 only inform. Choose the ones that should fail the run:
+A statement that does several things is listed once, under the most serious kind. Findings with exit code 0 only inform. Choose the ones that should fail the run:
 
 ```sh
 npx clickbox ci --fail-on data-loss,rewrite

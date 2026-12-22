@@ -54,18 +54,27 @@ function followMoves(
   after: ReadonlyMap<string, string>,
   // Every SQL file that the branch removed. The configuration of the branch
   // does not always select the place that a query came from.
-  gone: ReadonlySet<string>,
+  gone: readonly string[],
 ) {
   const added = [...after].filter(([file]) => !before.has(file));
+  const left = [...gone];
+  // Each removed file can have moved to one place.
+  const take = (sql: string) => {
+    const at = left.indexOf(sql);
+    if (at >= 0) left.splice(at, 1);
+    return at >= 0;
+  };
   const moved = new Map(
     [...before].map(([file, sql]) => {
       const at = after.has(file)
         ? -1
         : added.findIndex(([, text]) => text === sql);
-      return [at < 0 ? file : added.splice(at, 1)[0]![0], sql];
+      if (at < 0) return [file, sql];
+      take(sql);
+      return [added.splice(at, 1)[0]![0], sql];
     }),
   );
-  for (const [file, sql] of added) if (gone.has(sql)) moved.set(file, sql);
+  for (const [file, sql] of added) if (take(sql)) moved.set(file, sql);
   return moved;
 }
 
@@ -193,7 +202,9 @@ const summarize = ([first, ...rest]: readonly (readonly [string, string])[]) =>
   first!.join(": ") + (rest.length ? " and " + rest.length + " more" : "");
 
 // The tables that can hold rows before each pending statement runs, and those
-// that get rows while it does or from a job it waits for. `tables` already reflects the applied ones, which only tell which views exist.
+// that get rows while it does or from a job it waits for. `tables` already
+// reflects the applied statements. They only tell which views exist and which
+// tables got rows after a job.
 function withRows(
   tables: Iterable<string>,
   steps: MigrationSteps,
@@ -205,16 +216,18 @@ function withRows(
   const filled = new Set(tables);
   const active = new Map<string, ViewEdges>();
   // Views pass inserted rows on, also to other views.
+  let live = false;
   const fill = (table: string, seen: Set<string>) => {
     if (seen.has(table)) return;
     seen.add(table);
-    filled.add(table);
+    if (live) filled.add(table);
     for (const view of active.values())
       if (!view.refresh && view.source === table) fill(view.destination, seen);
   };
   return new Map(
     steps.map((step) => {
       const arrived = new Set<string>();
+      live = pending.has(step);
       const job = finished.get(step);
       if (job && filled.has(job.source)) fill(job.destination, arrived);
       const before = new Set(filled);
@@ -225,8 +238,7 @@ function withRows(
         if (view.refresh && pending.has(step)) fill(view.destination, arrived);
       }
       if (step.kind === "dropView") active.delete(step.target);
-      if (step.kind === "insert" && pending.has(step))
-        fill(step.target, arrived);
+      if (step.kind === "insert") fill(step.target, arrived);
       if (
         (step.kind === "create" || step.kind === "dropTable") &&
         pending.has(step)
