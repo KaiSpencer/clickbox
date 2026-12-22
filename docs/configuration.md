@@ -23,6 +23,7 @@ The variable means different things to different tools, so that a development sh
 | --- | --- |
 | `clickbox bench` | Ignores the URL and starts a local Docker container |
 | `clickbox check` | Uses it only for live analysis: `--live`, `--source live`, `--compare live` or a mapper `source` of `live`. Offline is the default. |
+| `clickbox explain` | Requires it, and plans the query on that server without running it |
 | `clickbox migrate`, `schema`, `backfill` | Commands that read or write the target require it. `migrate check`, `create` and `generate` work offline. |
 | Mapper and language server | Use live analysis when the variable is set and no `source` option is configured |
 
