@@ -61,7 +61,12 @@ export const portable = Effect.fn("Adopt.portable")(function* (
       ? tokens[i - 1]!.text.toUpperCase()
       : "";
     if (refreshes && i === dependsOn) depends = true;
-    else if (/^(SETTINGS|APPEND|TO)$/.test(word) && tokens[i - 1]?.text !== ".")
+    // A view or its database can have these names too.
+    else if (
+      /^(SETTINGS|APPEND|TO)$/.test(word) &&
+      !/^(ON|,|\.)$/i.test(tokens[i - 1]!.text) &&
+      tokens[i + 1]?.text !== "."
+    )
       depends = false;
     if (word === "FROM") lists.add(depth);
     else if (afterTables.has(word) && tokens[i - 1]?.text !== ".")

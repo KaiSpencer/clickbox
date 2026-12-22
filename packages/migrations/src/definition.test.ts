@@ -2,8 +2,11 @@ import { Effect } from "effect";
 import { expect, it } from "@effect/vitest";
 import type { DatabaseShape } from "@clickbox/core";
 import { align, alignLive, replayed, type Snapshot } from "./catalog.ts";
+import { parseSql } from "@clickbox/core/parser";
 import {
+  emptyView,
   keepSettings,
+  misreadView,
   namesStateVersion,
   sameDefinition,
   sameType,
@@ -515,6 +518,26 @@ it.effect.each([
           `CREATE MATERIALIZED VIEW v ${refresh}${clauses} AS SELECT id AS to FROM s`,
         ),
       ).toBeUndefined();
+  }),
+);
+
+// A user can have the name of a clause, and a default can contain commas.
+it.effect.each([
+  ["DEFINER = empty SQL SECURITY DEFINER", false, "empty"],
+  ["DEFINER empty", false, "empty"],
+  ["DEFINER as EMPTY", true, "as"],
+  ["DEFINER sql SQL SECURITY DEFINER EMPTY", true, "sql"],
+  ["SQL SECURITY DEFINER DEFINER definer", false, "definer"],
+  ["(id UInt32 DEFAULT [1, 2, 3][1]) EMPTY", true, undefined],
+  ["(m Array(UInt8) DEFAULT [length([1, 2]), 3], n UInt8)", false, undefined],
+  ["DEFINER = CURRENT_USER EMPTY", true, undefined],
+  ["COMMENT 'EMPTY DEFINER = a'", false, undefined],
+] as const)("reads %s as the parser does", ([clauses, empty, definer]) =>
+  Effect.gen(function* () {
+    const sql = `CREATE MATERIALIZED VIEW v REFRESH EVERY 1 DAY APPEND TO x ${clauses} AS SELECT id FROM s`;
+    expect(yield* viewParts(sql)).toMatchObject({ empty, definer });
+    expect(yield* misreadView(sql, yield* parseSql(sql))).toBe(false);
+    expect(yield* emptyView(sql)).toMatch(/ EMPTY AS SELECT id FROM s$/);
   }),
 );
 

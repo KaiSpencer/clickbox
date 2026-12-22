@@ -3,7 +3,7 @@ import { parseSql } from "@clickbox/core/parser";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { InvalidMigration } from "./changes.ts";
-import { localView } from "./definition.ts";
+import { localView, misreadView } from "./definition.ts";
 import { viewClauses } from "./rejection.ts";
 import type { MigrationSteps } from "./source.ts";
 
@@ -32,7 +32,11 @@ export const adaptLocal = Effect.fn("Replay.adapt")(function* (
     if (step.kind === "view") {
       // This removes clauses. Keep the ones that validation has to refuse.
       const accepted = yield* parseSql(step.sql).pipe(
-        Effect.map((ast) => !viewClauses(ast, () => true)),
+        Effect.flatMap((ast) =>
+          viewClauses(ast, () => true)
+            ? Effect.succeed(false)
+            : Effect.map(misreadView(step.sql, ast), (reason) => !reason),
+        ),
         Effect.orElseSucceed(() => false),
       );
       local.push(

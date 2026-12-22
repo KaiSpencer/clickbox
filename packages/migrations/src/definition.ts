@@ -319,13 +319,13 @@ export const sameDefinition = Effect.fn("Definition.same")(function* (
   );
 });
 
+// A name with an escape in it stays as it is written, and misreadView refuses it.
+const userName = (user: string) =>
+  /^(["`])([^"`\\]+)\1$/.exec(user)?.[2] ?? user;
 // ClickHouse writes backticks, and only around a name that needs them. A quoted
 // CURRENT_USER is a name, and without quotes it is not.
-const plainUser = (user: string) => {
-  const name = /^(["`])([^"`\\]+)\1$/.exec(user)?.[2];
-  if (name === undefined) return user;
-  return /^(?!CURRENT_USER$)[a-z_]\w*$/i.test(name) ? name : "`" + name + "`";
-};
+const writtenUser = (name: string) =>
+  /^(?!CURRENT_USER$)[a-z_]\w*$/i.test(name) ? name : "`" + name + "`";
 
 // CREATE MATERIALIZED VIEW [IF NOT EXISTS] name [REFRESH …] TO target (columns) …
 // AS SELECT …
@@ -349,8 +349,8 @@ export const viewParts = Effect.fn("Definition.viewParts")(function* (
     let name = open + 1;
     for (; end < tokens.length; end++) {
       const text = tokens[end]!.text;
-      if (text === "(") depth++;
-      if (text === ")") depth--;
+      if (/^[([{]$/.test(text)) depth++;
+      if (/^[)\]}]$/.test(text)) depth--;
       if (!depth || (depth === 1 && text === ",")) {
         const [first, type] = [tokens[name], tokens[name + 1]];
         if (!first || !type || end <= name + 1) return undefined;
@@ -364,29 +364,40 @@ export const viewParts = Effect.fn("Definition.viewParts")(function* (
     }
     end++;
   }
-  const as = tokens.findIndex(
-    (t, i) => i >= end && upper(t) === "AS" && tokens[i - 1]?.text !== "=",
-  );
+  // Read one clause after the other, because a user can have the name of one.
+  let as = end;
+  let user: string | undefined;
+  let type = "";
+  let empty = false;
+  const security: (readonly [number, number])[] = [];
+  while (as < tokens.length && upper(tokens[as]) !== "AS") {
+    const start = as;
+    const word = upper(tokens[as]);
+    if (word === "DEFINER") {
+      as += tokens[as + 1]?.text === "=" ? 2 : 1;
+      user = tokens[as]?.text;
+      as += tokens[as + 1]?.text === "@" ? 3 : 1;
+    } else if (word === "SQL" && upper(tokens[as + 1]) === "SECURITY") {
+      type = upper(tokens[as + 2]);
+      as += 3;
+    } else {
+      if (word === "EMPTY") empty = true;
+      as++;
+      continue;
+    }
+    security.push([start, as]);
+  }
   const select = tokens[as + 1];
-  if (as < 0 || !select) return undefined;
+  if (!select) return undefined;
   if (tokens.at(-1)!.text === ";") tokens.pop();
   // The comment of a view can also follow its query.
   const comment =
     upper(tokens.at(-2)) === "COMMENT" && tokens.at(-1)!.text.startsWith("'");
   const clauses = tokens.slice(end, as);
-  // DEFINER = user and SQL SECURITY type, in any order.
-  const starts = clauses.flatMap((t, i) =>
-    (upper(t) === "DEFINER" && clauses[i + 1]?.text === "=") ||
-    (upper(t) === "SQL" && upper(clauses[i + 1]) === "SECURITY")
-      ? [i]
-      : [],
-  );
-  const user = starts
-    .filter((i) => upper(clauses[i]) === "DEFINER")
-    .map((i) => clauses[i + 2]!.text)[0];
-  const type = starts
-    .filter((i) => upper(clauses[i]) === "SQL")
-    .map((i) => upper(clauses[i + 2]))[0];
+  const definer =
+    user === undefined || /^CURRENT_USER$/i.test(user)
+      ? undefined
+      : userName(user);
   return {
     destination: tokens[to + 1]!.text,
     columns,
@@ -398,19 +409,18 @@ export const viewParts = Effect.fn("Definition.viewParts")(function* (
     // Where these are in the text, in bytes.
     refreshAt: [tokens[4]!.begin, tokens[to - 1]!.end] as const,
     asAt: tokens[as]!.begin,
-    empty: clauses.some(
-      (t, i) => upper(t) === "EMPTY" && clauses[i - 1]?.text !== "=",
-    ),
+    empty,
     // As ClickHouse writes it, if the statement decides who runs the query.
     // CURRENT_USER leaves that to the session.
     security:
       type === "NONE"
         ? "SQL SECURITY NONE"
-        : user && !/^CURRENT_USER$/i.test(user)
-          ? "DEFINER = " + plainUser(user) + " SQL SECURITY DEFINER"
+        : definer !== undefined
+          ? "DEFINER = " + writtenUser(definer) + " SQL SECURITY DEFINER"
           : undefined,
-    securityAt: starts.map(
-      (i) => [clauses[i]!.begin, tokens[end + i + 3]!.begin] as const,
+    definer,
+    securityAt: security.map(
+      ([from, to]) => [tokens[from]!.begin, tokens[to]!.begin] as const,
     ),
     clausesAt: tokens[end]!.begin,
     commentAfterQuery: comment,
@@ -429,6 +439,34 @@ export const viewParts = Effect.fn("Definition.viewParts")(function* (
       tokens.at(comment ? -3 : -1)!.end,
     ),
   };
+});
+// viewParts finds the clauses by their words. If the parser finds others, a
+// change based on them could run the query at once or as another user.
+export const misreadView = Effect.fn("Definition.misreadView")(function* (
+  sql: string,
+  ast: unknown,
+) {
+  const parts = yield* viewParts(sql);
+  const parsed = ast as {
+    readonly refresh_strategy?: unknown;
+    readonly is_create_empty?: unknown;
+    readonly sql_security?: {
+      readonly security_type?: unknown;
+      readonly definer?: { readonly username?: { readonly name?: unknown } };
+    };
+  };
+  const { security_type: type, definer } = parsed.sql_security ?? {};
+  const user = definer?.username?.name;
+  const same = parts
+    ? parts.definer === user &&
+      (parts.security === "SQL SECURITY NONE") === (type === "NONE") &&
+      parts.empty === !!parsed.is_create_empty &&
+      !!parts.refresh === !!parsed.refresh_strategy
+    : // Without these nothing depends on the parts.
+      !parsed.refresh_strategy && user === undefined && type !== "NONE";
+  return same
+    ? false
+    : "Cannot read the clauses of this view. Write its DEFINER without escapes, and only names and types in its column list.";
 });
 const splice = (
   sql: string,

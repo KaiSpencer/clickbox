@@ -369,6 +369,21 @@ it.live.each<readonly [string, string, string]>([
     "REFRESH EVERY 1 DAY APPEND TO x",
     "DEFINER = `a-b` SQL SECURITY DEFINER ",
   ],
+  [
+    "REFRESH EVERY 1 DAY APPEND TO x DEFINER other SQL SECURITY DEFINER EMPTY",
+    "REFRESH EVERY 1 DAY APPEND TO x",
+    "DEFINER = other SQL SECURITY DEFINER ",
+  ],
+  [
+    "REFRESH EVERY 1 DAY APPEND TO x DEFINER as EMPTY",
+    "REFRESH EVERY 1 DAY APPEND TO x",
+    "DEFINER = as SQL SECURITY DEFINER ",
+  ],
+  [
+    "REFRESH EVERY 1 DAY APPEND TO x DEFINER definer SQL SECURITY DEFINER",
+    "REFRESH EVERY 1 DAY APPEND TO x",
+    "DEFINER = definer SQL SECURITY DEFINER ",
+  ],
   // This is a user, not the type.
   [
     "REFRESH EVERY 1 DAY APPEND TO x DEFINER = none SQL SECURITY DEFINER EMPTY",
@@ -418,6 +433,8 @@ it.live.each<readonly [string, string]>([
   ["DEFINER = a@h SQL SECURITY DEFINER", ""],
   ["DEFINER = 'a@h' SQL SECURITY NONE", ""],
   ["DEFINER = a DEFINER = 'b@h'", ""],
+  ['DEFINER = "a\\x2db" SQL SECURITY DEFINER', "without escapes"],
+  ['DEFINER = "a""b" SQL SECURITY DEFINER', "without escapes"],
 ])("the offline check refuses %s", ([clause, reason]) =>
   Effect.gen(function* () {
     for (const head of ["TO x", "REFRESH EVERY 1 DAY APPEND TO x"]) {

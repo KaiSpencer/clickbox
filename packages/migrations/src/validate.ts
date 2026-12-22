@@ -1,7 +1,7 @@
 import { waitSettings, type EditorToken } from "@clickbox/core/lexer";
 import { parseSql, SqlSyntaxError } from "@clickbox/core/parser";
 import * as Effect from "effect/Effect";
-import { definedViews } from "./definition.ts";
+import { definedViews, misreadView } from "./definition.ts";
 import * as Schema from "effect/Schema";
 import { InvalidMigration } from "./changes.ts";
 import type { Reviewed } from "./model.ts";
@@ -927,6 +927,8 @@ const validate = Effect.fn("Migration.validate")(function* (
       const refused = refusedView(ast);
       if (refused || !writingView(ast) || ast.table !== step.target)
         return refused;
+      const misread = yield* misreadView(step.sql, ast);
+      if (misread) return misread;
       const reads = queryReads(ast.select);
       const source = trigger(ast.select);
       const destination = ast.targets.targets[0].table_name;

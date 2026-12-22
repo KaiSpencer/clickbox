@@ -50,6 +50,16 @@ it.effect.each([
     `CREATE TABLE events (\`id\` UInt32, \`n\` UInt64) ENGINE = SummingMergeTree${tail};`,
     "SummingMergeTree",
   ],
+  ...["settings", "append", "to"].map(
+    (name) =>
+      [
+        "scheduled view after one called " + name + " and no",
+        `CREATE MATERIALIZED VIEW default.v REFRESH EVERY 1 DAY DEPENDS ON default.${name}, ${name}.b, default.c APPEND TO default.t (\`id\` UInt32) AS SELECT id FROM default.s`,
+        "MaterializedView",
+        `CREATE MATERIALIZED VIEW v REFRESH EVERY 1 DAY DEPENDS ON ${name}, ${name}.b, c APPEND TO t (\`id\` UInt32) AS SELECT id FROM s;`,
+        "MaterializedView",
+      ] as const,
+  ),
   [
     "scheduled view and no",
     "CREATE MATERIALIZED VIEW default.v REFRESH EVERY 1 DAY DEPENDS ON default.a, other.b, default.c SETTINGS refresh_retries = 3 APPEND TO default.t (`id` UInt32) AS SELECT s.id FROM default.s INNER JOIN default.r AS depends ON default.id = s.id",
