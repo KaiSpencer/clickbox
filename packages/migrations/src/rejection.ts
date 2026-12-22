@@ -383,24 +383,38 @@ export function viewClauses(ast: unknown, local: (name: string) => boolean) {
   // default.s.id names a column of s in another database. a.s.id can also be a
   // field of column s, if a is a table or an alias.
   const tables = new Set<string>();
-  const known = new Set<string>();
-  const qualified: (readonly unknown[])[] = [];
-  const collect = (value: unknown, star = false) => {
+  const qualified: (readonly [string, string])[] = [];
+  const collect = (
+    value: unknown,
+    visible: readonly string[],
+    star = false,
+  ) => {
     if (!value || typeof value !== "object") return;
-    const { type, name, alias, name_parts, ...rest } = node(value);
+    const { type, name, name_parts } = node(value);
     if (type === "TableIdentifier") tables.add(text(name));
-    for (const item of [type === "TableIdentifier" && name, alias])
-      if (item) known.add(text(item));
-    if (type === "WithElement") known.add(text(name));
-    if (type === "Identifier" && Array.isArray(name_parts))
-      if (name_parts.length > (star ? 1 : 2)) qualified.push(name_parts);
-    for (const child of Array.isArray(value) ? value : Object.values(rest))
-      collect(child, type === "QualifiedAsterisk");
+    if (type === "SelectQuery")
+      visible = children(node(value).tables).reduce((names, item) => {
+        const from = node(item.table_expression);
+        const table = node(from.database_and_table_name);
+        const subquery = node(from.subquery);
+        return [
+          ...names,
+          text(table.name),
+          text(table.alias),
+          text(subquery.alias),
+        ];
+      }, visible);
+    if (type === "Identifier" && Array.isArray(name_parts)) {
+      const [first, second] = name_parts.map(text);
+      if (name_parts.length > (star ? 1 : 2) && !visible.includes(first!))
+        qualified.push([first!, second!]);
+    }
+    for (const child of Object.values(value))
+      collect(child, visible, type === "QualifiedAsterisk");
   };
-  collect(query.select);
+  collect(query.select, []);
   for (const [database, table] of qualified)
-    if (!known.has(text(database)) && tables.has(text(table)))
-      found.add("database qualifier", text(database));
+    if (tables.has(table)) found.add("database qualifier", database);
   return String(found);
 }
 

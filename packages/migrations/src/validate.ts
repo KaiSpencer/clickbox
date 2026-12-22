@@ -559,9 +559,11 @@ const validate = Effect.fn("Migration.validate")(function* (
       if (nested)
         return "Name a table instead of the materialized view " + nested + ".";
       const stored = new Set(
-        storedUses(ast.select, source).filter(
-          (use) => !use.startsWith("_") || !has(source, use),
-        ),
+        storedUses(
+          ast.select,
+          source,
+          (table, column) => !!tables.get(table)?.columns.has(column),
+        ).filter((use) => !use.startsWith("_") || !has(source, use)),
       );
       if (stored.size)
         return (
@@ -569,7 +571,10 @@ const validate = Effect.fn("Migration.validate")(function* (
           [...stored].join(", ") +
           " on its source table " +
           source +
-          ", because it reads the inserted rows instead of the stored table."
+          ", because it reads the inserted rows instead of the stored table." +
+          ([...stored].some((use) => use.startsWith("_"))
+            ? " To read a virtual column of another table, write the table name before it."
+            : "")
         );
       const outputs = ast.select.list_of_selects.children[0].select.children;
       const writes = outputs.map(

@@ -314,6 +314,7 @@ it.effect.each<readonly [string, string]>([
     "SELECT db.s.x AS x FROM s",
     "SELECT x FROM s WHERE db.s.x > 0",
     "SELECT db.s.* FROM s",
+    "SELECT db.s.x AS x FROM s WHERE x IN (SELECT y AS db FROM r AS db)",
   ].map(
     (query) =>
       [view(query), "Not supported: database qualifier (db)."] as const,
@@ -691,18 +692,26 @@ it.effect.each<readonly [string, string | undefined]>([
   ["EXISTS (SELECT 1 FROM ids WHERE ids.id = s._part_offset)", "_part_offset"],
   ["id IN (SELECT 1 FROM (SELECT 1 AS a) WHERE _part != '')", "_part"],
   ["lower(_part AS _part) != ''", "_part"],
+  // A Memory table has no _part, so the name belongs to the outer query.
+  ["EXISTS (SELECT 1 FROM memory WHERE _part != '')", "_part"],
   // These read another table.
-  [lookup + "ids FINAL SAMPLE 1 PREWHERE id > 0 WHERE _part = '')", undefined],
+  [
+    lookup + "ids FINAL SAMPLE 1 PREWHERE id > 0 WHERE ids._part = '')",
+    undefined,
+  ],
+  [lookup + "declared WHERE _table = '')", undefined],
   [
     "id IN (WITH u AS (SELECT id FROM ids) SELECT id FROM u PREWHERE id > 0)",
     undefined,
   ],
-  [lookup + "ids AS a WHERE a._part = '' AND _table = '')", undefined],
+  [lookup + "ids AS a WHERE a._part = '')", undefined],
 ])("a view reads its own source with %s", ([condition, refused]) =>
   Effect.gen(function* () {
     const input = yield* steps([
       "CREATE TABLE u (id UInt32, _row_exists UInt8) ENGINE=MergeTree ORDER BY id",
       sources[2]!,
+      "CREATE TABLE memory (id UInt32) ENGINE=Memory",
+      "CREATE TABLE declared (id UInt32, _table String) ENGINE=MergeTree ORDER BY id",
       "CREATE TABLE d (id UInt32) ENGINE=MergeTree ORDER BY id",
       "CREATE MATERIALIZED VIEW v TO d AS SELECT id FROM u AS s WHERE " +
         condition,
@@ -771,6 +780,18 @@ it.effect("a rename cannot take over a column of a joined table", () =>
     ]);
     expect(String(yield* Effect.flip(validateReplay(input)))).toContain(
       blocked,
+    );
+  }),
+);
+
+it.effect("a view can read a field of a column named like a table", () =>
+  Effect.gen(function* () {
+    yield* validateReplay(
+      yield* steps([
+        ...sources,
+        "CREATE TABLE n (id UInt32, u Tuple(id UInt32)) ENGINE=MergeTree ORDER BY id",
+        to("SELECT a.id AS id FROM n AS a JOIN u ON u.id = a.u.id"),
+      ]),
     );
   }),
 );

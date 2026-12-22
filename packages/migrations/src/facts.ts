@@ -511,7 +511,11 @@ const columnNames = (value: unknown, nested: boolean): readonly Node[] => {
 // What a view uses on its source table, anywhere in the query, that needs a
 // stored table. ClickHouse puts the inserted rows in place of that table, so
 // it can create such a view and then refuse every insert.
-export function storedUses(query: unknown, source: string): readonly string[] {
+export function storedUses(
+  query: unknown,
+  source: string,
+  declares: (table: string, column: string) => boolean,
+): readonly string[] {
   const found: string[] = [];
   // The names that a column of the source table can be qualified with.
   const owners = new Set([source]);
@@ -537,25 +541,31 @@ export function storedUses(query: unknown, source: string): readonly string[] {
       walk(element, inner);
       inner = within({ with: { children: [element] } }, inner);
     }
-    let other = false;
+    const others: string[] = [];
     let own = false;
     for (const item of children(current.tables)) {
       const from = node(item.table_expression);
       const { name, alias } = node(from.database_and_table_name);
       if (!name || inner.has(text(name))) continue;
       if (name !== source) {
-        other = true;
+        others.push(text(name));
         continue;
       }
       own = true;
       if (alias) owners.add(text(alias));
       found.push(...storedClauses(current, from));
     }
-    // Another stored table has the same virtual columns, and comes first.
-    if (own || !other)
-      for (const column of columnNames(current, false))
-        if (parts(column).length < 2 && virtualColumn.test(text(column.name)))
-          found.push(text(column.name));
+    // Without a qualifier, the name can belong to a query further out. Only a
+    // declared column of another table here is certain to come first.
+    for (const column of columnNames(current, false)) {
+      const name = text(column.name);
+      if (
+        parts(column).length < 2 &&
+        virtualColumn.test(name) &&
+        (own || !others.some((table) => declares(table, name)))
+      )
+        found.push(name);
+    }
     walk(Object.values(rest), inner);
   };
   walk(query, none);
