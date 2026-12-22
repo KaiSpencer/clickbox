@@ -153,7 +153,7 @@ On ClickHouse 25.11 and later, a query that fails part way through a result reje
 
 ## Find a file's queries in the query log
 
-Clickbox gives every request from a SQL import its own query ID, so you can find a file's queries in `system.query_log`. There is nothing to set up.
+Clickbox gives every request from a SQL import its own query ID, so you can find a file's queries in `system.query_log`. There is nothing to set up in Clickbox. To search the log you need `SELECT` on `system.query_log`, and query logging must be on, which is the ClickHouse default.
 
 ```text
 clickbox-3f9a1c0b7d2e4a68-7c2ee3ae-8a6e-46d8-9c6d-7919054efd3f
