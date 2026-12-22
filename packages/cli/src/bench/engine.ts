@@ -56,7 +56,7 @@ export const run = (
             const result =
               "file" in load
                 ? yield* insert(db, table, load.file, load.format)
-                : yield* cmd(db, load.sql, batch);
+                : yield* cmd(db, load.sql, batch, load.settings);
             const elapsed = performance.now() - start;
             if (!batch) loaded = Number(result.summary?.written_rows ?? 0);
             // The first batch of several only warms up.

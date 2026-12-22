@@ -2,6 +2,7 @@ import { fault } from "@clickbox/migrations/changes";
 import { lstatSync, readdirSync, statSync } from "node:fs";
 import { dirname, extname, join } from "node:path";
 import * as Effect from "effect/Effect";
+import { database } from "./schema.ts";
 import { extensions, fixtureFile, inserts, type Insert } from "../fixtures.ts";
 
 /** What a SELECT with `{offset}` and `{size}` generates. */
@@ -69,13 +70,20 @@ export const readSeeds = Effect.fn("Dev.seeds")(function* (
       },
       catch: () => fault(shown, "Clickbox cannot read this file."),
     });
-    seeds.push({
-      path: shown,
-      table,
-      inserts: yield* inserts(seed).pipe(
-        Effect.mapError(() => fault(shown, "Clickbox cannot read this SQL.")),
-      ),
-    });
+    const requests = yield* inserts(seed).pipe(
+      Effect.mapError(() => fault(shown, "Clickbox cannot read this SQL.")),
+    );
+    for (const insert of requests)
+      if (
+        "sql" in insert &&
+        insert.target &&
+        ![table, database + "." + table].includes(insert.target)
+      )
+        return yield* fault(
+          shown,
+          `This INSERT is into ${insert.target}, but the file is named after ${table}. Give the file the name of the table that it fills.`,
+        );
+    seeds.push({ path: shown, table, inserts: requests });
   }
   return seeds;
 });

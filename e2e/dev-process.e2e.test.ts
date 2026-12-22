@@ -1,4 +1,3 @@
-import { spawn } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -17,6 +16,7 @@ import {
   sql,
   start,
   until,
+  spawn,
 } from "./dev-project.ts";
 import { lockPath } from "../packages/cli/src/dev/lock.ts";
 import { cli } from "./fixtures.ts";

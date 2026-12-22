@@ -1,8 +1,13 @@
-import { execFile, spawn } from "node:child_process";
+import {
+  execFile,
+  spawn as spawnProcess,
+  type ChildProcess,
+} from "node:child_process";
 import {
   chmod,
   mkdir,
   mkdtemp,
+  readdir,
   realpath,
   rm,
   writeFile,
@@ -31,8 +36,54 @@ let productionUrl = "";
 /** Requests that reached the server in CLICKBOX_URL. */
 export let requests = 0;
 const roots: string[] = [];
+const children = new Set<ChildProcess>();
+/** Like the one from Node, but a test that fails leaves nothing running. */
+export const spawn = ((...args: Parameters<typeof spawnProcess>) => {
+  const child = spawnProcess(...args);
+  children.add(child);
+  return child;
+}) as typeof spawnProcess;
+
+async function stop(child: ChildProcess) {
+  if (child.exitCode !== null || child.signalCode !== null) return;
+  const exit = new Promise((resolve) => child.once("exit", resolve));
+  // A session that ends by itself can no longer create a container.
+  child.kill("SIGTERM");
+  const late = setTimeout(() => child.kill("SIGKILL"), 20_000);
+  await exit;
+  clearTimeout(late);
+}
+async function removeProject(root: string) {
+  const name = containerName(root);
+  await docker("rm", "-f", name).catch(() => {});
+  const volumes = await docker(
+    "volume",
+    "ls",
+    "-q",
+    "--filter",
+    "name=" + name,
+  );
+  for (const volume of volumes.split("\n").filter(Boolean))
+    await docker("volume", "rm", "-f", volume);
+  await rm(root, { recursive: true, force: true });
+  for (const suffix of ["", "-journal"])
+    await rm(lockPath(root) + suffix, { force: true });
+}
+// A run that was killed removes nothing, so the next one does it. The name of
+// each project holds the process that made it.
+const prefix = "clickbox-dev-";
+async function removeAbandoned() {
+  const directory = await realpath(tmpdir());
+  for (const name of await readdir(directory)) {
+    const [, pid] = /^clickbox-dev-(\d+)-/.exec(name) ?? [];
+    // Another run can remove the same project at the same time.
+    if (pid && !isAlive(Number(pid)))
+      await removeProject(join(directory, name)).catch(() => {});
+  }
+}
 
 beforeAll(async () => {
+  await removeAbandoned();
   production = createServer((_, response) => {
     requests++;
     response.end("1\n");
@@ -45,28 +96,19 @@ beforeAll(async () => {
 });
 afterAll(async () => {
   production.close();
-  for (const root of roots) {
-    const name = containerName(root);
-    await docker("rm", "-f", name).catch(() => {});
-    const volumes = await docker(
-      "volume",
-      "ls",
-      "-q",
-      "--filter",
-      "name=" + name,
-    );
-    for (const volume of volumes.split("\n").filter(Boolean))
-      await docker("volume", "rm", volume);
-    await rm(root, { recursive: true, force: true });
-    for (const suffix of ["", "-journal"])
-      await rm(lockPath(root) + suffix, { force: true });
-  }
+  await Promise.all(Array.from(children, stop));
+  // One that fails must not keep the others.
+  const removed = await Promise.allSettled(roots.map(removeProject));
+  for (const result of removed)
+    if (result.status === "rejected") throw result.reason;
 });
 
 export async function createProject(
   schema: Record<string, string> = { events },
 ) {
-  const root = await realpath(await mkdtemp(join(tmpdir(), "clickbox-dev-")));
+  const root = await realpath(
+    await mkdtemp(join(tmpdir(), prefix + process.pid + "-")),
+  );
   roots.push(root);
   await mkdir(join(root, "schema"));
   for (const [name, sql] of Object.entries(schema))

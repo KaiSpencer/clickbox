@@ -626,12 +626,17 @@ it.live(
     Effect.gen(function* () {
       const old = [{ path: "events.sql", sql: table("id UInt64") }];
       const wanted = { statements: old, notes: [], tables: ["events"] };
-      for (const [name, reason] of [
+      for (const [name, reason, source = "SELECT 1"] of [
         ["event.sql", "There is no table event in schema/."],
         ["events.json", "Expected <table>.sql"],
         ["events", "Expected <table>.sql"],
+        [
+          "events.sql",
+          "This INSERT is into users, but the file is named after events.",
+          "INSERT INTO users VALUES (1)",
+        ],
       ] as const) {
-        const { seeds } = yield* seeded({ [name]: "SELECT 1" });
+        const { seeds } = yield* seeded({ [name]: source });
         const { server, writes } = yield* devServer("/project", old, () => {});
         const failure = yield* apply(
           server,

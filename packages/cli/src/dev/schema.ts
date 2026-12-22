@@ -348,7 +348,10 @@ const recreate = Effect.fn("Dev.recreate")(
               ? withFile(insert.file, (values) =>
                   target.insert!(table, values, insert.format),
                 )
-              : target.command(
+              : (insert.settings
+                  ? target.withSettings!(insert.settings)
+                  : target
+                ).command(
                   insert.sql,
                   undefined,
                   insert.batch && {

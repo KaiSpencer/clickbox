@@ -41,9 +41,56 @@ it.effect("runs a whole INSERT as it is, even after comments", () =>
       "# One\nINSERT/**/ INTO events VALUES (1)",
       "INSERT INTO events FORMAT TSV\nfrom {offset:UInt64}, {size:UInt64}",
     ])
-      expect(yield* from(source)).toEqual([{ sql: source }]);
+      expect(yield* from(source)).toMatchObject([{ sql: source }]);
     // A regular expression could take for ever here.
     const many = "/**/".repeat(200) + "SELECT 1";
     expect(yield* from(many)).toEqual([{ sql: "INSERT INTO events " + many }]);
+  }),
+);
+
+it.effect("reads the table that an INSERT names, if that is plain", () =>
+  Effect.gen(function* () {
+    for (const [source, target] of [
+      ["INSERT INTO events VALUES (1)", "events"],
+      ["insert into table `events` (id, `a)`) values (1)", "events"],
+      ['INSERT INTO "dev".events SELECT 1', "dev.events"],
+      ["INSERT events FORMAT CSV\n1", "events"],
+      ["INSERT INTO events (SELECT 1)", "events"],
+      ["INSERT INTO events (* EXCEPT(b)) SETTINGS a = 1 SELECT 1", "events"],
+      ["INSERT INTO table VALUES (1)", undefined],
+      ["INSERT INTO FUNCTION file('a.csv') SELECT 1", undefined],
+      ["INSERT INTO TABLE FUNCTION null('a Int8') VALUES (1)", undefined],
+      ["INSERT INTO {t:Identifier} VALUES (1)", undefined],
+      ["INSERT INTO `a\\`b` VALUES (1)", undefined],
+      ["INSERT INTO", undefined],
+    ] as const) {
+      const [insert] = yield* from(source);
+      expect(insert && "sql" in insert && insert.target, source).toBe(target);
+    }
+  }),
+);
+
+it.effect("looks for no header in the rows of an INSERT", () =>
+  Effect.gen(function* () {
+    const settings = Effect.fn(function* (source: string) {
+      const [insert] = yield* from(source);
+      return insert && "sql" in insert ? insert.settings : undefined;
+    });
+    for (const source of [
+      "INSERT INTO events FORMAT CSV\nv\nhello",
+      "INSERT INTO events (v) SETTINGS async_insert = 0 FORMAT TSV\nv\n'",
+    ])
+      expect(yield* settings(source), source).toMatchObject({
+        input_format_csv_detect_header: "0",
+        input_format_tsv_detect_header: "0",
+      });
+    // These can read files with headers.
+    for (const source of [
+      "INSERT INTO events SELECT v FROM file('a.csv') FORMAT CSV",
+      "INSERT INTO events WITH 1 AS a SELECT v FROM url('http://a', CSV)",
+      "INSERT INTO events VALUES (1)",
+      "SELECT v FROM file('a.csv')",
+    ])
+      expect(yield* settings(source), source).toBe(undefined);
   }),
 );

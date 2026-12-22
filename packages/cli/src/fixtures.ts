@@ -39,9 +39,63 @@ export type Insert =
   | { readonly file: string; readonly format: FileFormat }
   | {
       readonly sql: string;
+      /** Settings for this request only. */
+      readonly settings?: Record<string, string>;
+      /** The table that a whole INSERT names, if that is plain to see. */
+      readonly target?: string;
       /** Only for a query that Clickbox splits. */
       readonly batch?: { readonly offset: number; readonly size: number };
     };
+
+// Otherwise a first row of text can count as a header and get lost.
+const everyRow = {
+  input_format_csv_detect_header: "0",
+  input_format_tsv_detect_header: "0",
+  input_format_custom_detect_header: "0",
+};
+const upper = (token?: string) => token?.toUpperCase() ?? "";
+
+/** What an INSERT says before its rows or its query. */
+function insertHead(tokens: readonly string[]) {
+  let i = upper(tokens[1]) === "INTO" ? 2 : 1;
+  if (upper(tokens[i]) === "TABLE") i++;
+  const names: string[] = [];
+  for (;;) {
+    const [, quoted, plain] =
+      /^(?:[`"]([^`"\\]+)[`"]|([a-zA-Z_]\w*))$/.exec(tokens[i] ?? "") ?? [];
+    const name = quoted ?? plain;
+    // Without a name that is easy to read, say nothing about this INSERT.
+    if (!name) return {};
+    names.push(name);
+    if (tokens[++i] !== ".") break;
+    i++;
+  }
+  // The columns, unless this is a query.
+  if (tokens[i] === "(" && !/^(SELECT|WITH|\()$/i.test(tokens[i + 1] ?? "")) {
+    let depth = 0;
+    do {
+      if (tokens[i] === "(") depth++;
+      if (tokens[i] === ")") depth--;
+    } while (++i < tokens.length && depth);
+  }
+  const next = upper(tokens[i]);
+  // Otherwise a word such as FUNCTION was not the name.
+  if (!["VALUES", "FORMAT", "SETTINGS", "SELECT", "WITH", "("].includes(next))
+    return {};
+  if (next === "SETTINGS")
+    while (
+      i < tokens.length &&
+      !["VALUES", "FORMAT", "SELECT", "WITH", "("].includes(upper(tokens[i]))
+    )
+      i++;
+  return {
+    target: names.join("."),
+    // A query can read files of its own, and those may have headers.
+    settings: upper(tokens[i]) === "FORMAT" ? everyRow : undefined,
+  };
+}
+
+const once = (insert: Insert): Insert[] => [insert];
 
 /** The requests that load a fixture, in order. */
 export const inserts = Effect.fn("Fixture.inserts")(function* ({
@@ -50,17 +104,17 @@ export const inserts = Effect.fn("Fixture.inserts")(function* ({
   format,
   rows,
 }: Fixture) {
-  if (format) return [{ file: source, format }] satisfies Insert[];
+  if (format) return once({ file: source, format });
   // Comments and strings can contain anything, so look only at real tokens.
   const tokens = (yield* editorTokens(source)).map((token) => token.text);
   // Rows can follow an INSERT as they are, and those are not SQL.
   if (tokens[0]?.toUpperCase() === "INSERT")
-    return [{ sql: source }] satisfies Insert[];
+    return once({ sql: source, ...insertHead(tokens) });
   const sql = "INSERT INTO " + table + " " + source;
   const sized = tokens.some(
     (_, i) => tokens.slice(i, i + 5).join("") === "{size:UInt64}",
   );
-  if (!sized) return [{ sql }] satisfies Insert[];
+  if (!sized) return once({ sql });
   const batch = Math.ceil(rows / 5);
   const split: Insert[] = [];
   for (let offset = 0; offset < rows; offset += batch)
