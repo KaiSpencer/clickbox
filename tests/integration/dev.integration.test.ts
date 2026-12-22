@@ -12,12 +12,15 @@ const table = (columns: string) =>
 const totals =
   "CREATE TABLE totals (n UInt64) ENGINE = MergeTree ORDER BY n;\n";
 
+const users =
+  "CREATE TABLE users (id UInt64) ENGINE = MergeTree ORDER BY id;\n";
+
 /** A session in a temporary project whose database has `events (id)`. */
 const session = Effect.fn(function* (
   onAlter: (drop: () => void, answer: () => void) => void,
   onRead: (path: string) => Effect.Effect<void> = () => Effect.void,
-  /** Another table in its own file. */
-  other = "",
+  /** Tables in a second file. */
+  others: readonly string[] = [],
 ) {
   const fs = yield* FileSystem.FileSystem;
   const root = yield* fs.makeTempDirectoryScoped();
@@ -26,10 +29,11 @@ const session = Effect.fn(function* (
   const save = (text: string) =>
     fs.writeFileString(join(root, "schema/events.sql"), text);
   yield* save(table("id UInt64"));
-  if (other) yield* fs.writeFileString(join(root, "schema/totals.sql"), other);
+  if (others.length)
+    yield* fs.writeFileString(join(root, "schema/others.sql"), others.join(""));
   const applied = [
     { path: "events.sql", sql: table("id UInt64") },
-    ...(other ? [{ path: "totals.sql", sql: other }] : []),
+    ...others.map((sql) => ({ path: "others.sql", sql })),
   ];
   const { server, writes, replace } = yield* devServer(root, applied, onAlter);
 
@@ -318,7 +322,7 @@ it.live(
       const { root, save, writes, said, heard } = yield* session(
         (_, answer) => answer(),
         (path) => (path.endsWith("/events.sql") ? move : Effect.void),
-        totals,
+        [totals, users],
       );
       let moved = false;
       // Runs once, right after the loop has read the first file.
@@ -327,7 +331,7 @@ it.live(
         moved = true;
         return save(table("id UInt64, a String") + totals).pipe(
           Effect.andThen(
-            fs.writeFileString(join(root, "schema/totals.sql"), "-- moved\n"),
+            fs.writeFileString(join(root, "schema/others.sql"), users),
           ),
           Effect.orDie,
         );
