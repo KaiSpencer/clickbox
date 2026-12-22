@@ -2,6 +2,7 @@ import { Readable } from "node:stream";
 import { expect, test, vi } from "vitest";
 import { ClickHouseError, type ClickHouseClient } from "@clickhouse/client";
 import { insert } from "./index.ts";
+import type { Value } from "./sql.ts";
 
 function fixture(type = "UInt64") {
   const query = vi.fn(async () => ({
@@ -144,6 +145,51 @@ test("writes the same nested value that passed validation", async () => {
   await insert("t", ["id"]).insert(client, [{ id }]);
   expect(reads).toBe(1);
   expect(bodies[0]!.subarray(-2)).toEqual(Buffer.from([1, 1]));
+});
+
+test("copies nested containers without copying their strings", async () => {
+  const { client, bodies } = fixture("Array(Tuple(a String, b String))");
+  class Pair {
+    a = "1";
+    b = "2";
+  }
+  const shared = new Pair();
+  const clone = vi.spyOn(globalThis, "structuredClone");
+  try {
+    await insert("t", ["id"]).insert(client, [
+      { id: [shared, shared] as unknown as Value },
+    ]);
+    // Its native copies of large strings can exhaust memory.
+    expect(clone).not.toHaveBeenCalled();
+  } finally {
+    clone.mockRestore();
+  }
+  expect(bodies[0]!.subarray(-9).toString("latin1")).toBe(
+    "\x02\x011\x012\x011\x012",
+  );
+});
+
+test("rejects nested values that are not plain data", async () => {
+  const { client, exec } = fixture("Array(Array(String))");
+  const cycle: unknown[] = [];
+  cycle.push(cycle);
+  const hole: unknown[] = [];
+  hole.length = 2;
+  for (const id of [
+    cycle,
+    [hole],
+    [new Proxy([], {})],
+    new Proxy([], {}),
+    [() => {}],
+    [Symbol()],
+    [new Date()],
+    [new Uint8Array(1)],
+    new Map(),
+  ])
+    await expect(
+      insert("t", ["id"]).insert(client, [{ id: id as Value }]),
+    ).rejects.toMatchObject({ _tag: "InvalidParameter" });
+  expect(exec).not.toHaveBeenCalled();
 });
 
 test("a late rejection cannot evict a newer preparation", async () => {

@@ -6,6 +6,7 @@ Write rows with the same typed imports you use for reads. Clickbox checks the co
 | --- | --- | --- |
 | [Single-row insert](#insert-one-row) | One row built from typed parameters | `execute()` |
 | [Bulk insert](#bulk-inserts) | A batch of rows in one binary request | `insert()` |
+| [Batching writer](#batch-rows-in-your-process) | Many small events in one long-running process | `writer()` |
 | [Async insert](#async-inserts) | A few rows at a time from many processes | `insert()` with `asyncInsert` |
 
 ## Insert one row
@@ -117,7 +118,102 @@ ClickHouse can treat a batch as a repeat of an earlier one and drop it. The inse
 
 This happens when a batch has the same rows as a recent one and the table remembers recent inserts. Replicated tables do by default. Plain `MergeTree` tables do only when `non_replicated_deduplication_window` is above zero.
 
-It protects you when you send a batch again by hand, but it also drops batches that are meant to be equal, such as two heartbeats with no timestamp. To keep both, include a column that differs, such as an ID or an exact time. [Async inserts](#async-inserts) are not affected.
+It protects you when you send a batch again by hand, but it also drops batches that are meant to be equal, such as two heartbeats with no timestamp. To keep both, include a column that differs, such as an ID or an exact time. The [batching writer](#batch-rows-in-your-process) and [async inserts](#async-inserts) are not affected.
+
+## Batch rows in your process
+
+A writer collects rows from many calls and sends them as one insert. Use it in a long-running process, such as an API server, that handles many small events.
+
+```ts
+import insertEvents from "./commands/insert-events.sql";
+
+const writer = insertEvents.writer(client, {
+  onBatchFailed({ outcome, rows, cause }) {
+    console.error(outcome, rows.length, cause);
+  },
+});
+
+await writer.add({ id: 8n, workspace_id: 42n, name: "opened" });
+await writer.write({ id: 9n, workspace_id: 42n, name: "clicked" });
+await writer.close();
+```
+
+The writer has no Effect version yet. Create one writer per table and share it. Each method takes an optional `AbortSignal` as its last argument.
+
+| Method | Resolves when |
+| --- | --- |
+| `add(rows)` | The rows are checked and buffered. **They are not in ClickHouse yet.** |
+| `write(rows)` | ClickHouse has confirmed the batch that holds the rows |
+| `flush()` | Every batch with rows from earlier calls has been sent and has finished |
+| `close()` | The same as `flush()`. The writer refuses new rows from then on |
+
+`add` and `write` take one row or an array. Do not call `write` in a loop that waits for each row, because every call then waits for its own batch. Use `add`, or start the `write` calls together.
+
+Calls made just after `flush` can join a batch it is waiting for, so callers that flush at the same time share a request. An `add` or `write` that fails before its rows join a batch reports that itself. `flush` and `close` do not repeat it.
+
+`await using writer = …` closes the writer at the end of the block.
+
+### When a batch is sent
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `maxRows` | 10,000 | Send once the batch holds this many rows. The most you can set is 1,000,000. |
+| `maxBytes` | 8 MiB | Send once the encoded rows reach this size |
+| `maxWaitMs` | 1,000 | Send this long after the first row of the batch |
+| `maxConcurrentFlushes` | 2 | Batches to send at the same time |
+| `maxBufferedBytes` | 64 MiB | Encoded rows to hold in all unfinished batches |
+
+- The rows of one call always stay in one batch, even if that makes it larger than `maxRows` or `maxBytes`.
+- With more than one batch in flight, a later batch can be stored first. If order matters, set `maxConcurrentFlushes` to 1 and await each `add`.
+- When the buffer is full, `add` and `write` wait for space. Await them, or rows pile up in memory while they wait. A single call larger than the whole buffer fails with `InvalidParameter`. The limit covers encoded rows. The rows you pass in, and a temporary copy of the arrays and objects in a nested value while it is encoded, use memory on top.
+
+### When something fails
+
+**A bad value fails only its own call.** Clickbox checks rows before they join a batch. If one is invalid, `add` or `write` fails with `InvalidParameter` and none of that call's rows are sent.
+
+**A failed request fails the whole batch.** If ClickHouse rejects the batch, for example because one row breaks a `CHECK` constraint, every row in it is affected. The writer never sends the batch again, and later rows go into new batches. It reports the failure in three places:
+
+- `onBatchFailed` receives one `BatchFailed` error per batch. It is required because `add` has already returned by then.
+- Each `write` call with rows in the batch rejects with the same error.
+- `flush` and `close` reject with `FlushFailed` if any batch they wait for fails. That includes a batch that failed earlier if its `onBatchFailed` call is still running, but not batches with only later rows. `failures` lists each `BatchFailed`.
+
+| `BatchFailed` property | Meaning |
+| --- | --- |
+| `outcome` | `not-sent` if no request was made. `uncertain` if one was: **some or all rows may be stored**, even when ClickHouse returned an error |
+| `rows` | The rows in the batch |
+| `cause` | The [error](clients.md#errors) from the request, or the reason for the abort |
+| `token` | The `insert_deduplication_token` that was sent |
+
+Check the table before you send `uncertain` rows again.
+
+`rows` is read back from the data that was encoded, so changes you make to your objects after `add` resolves do not appear in it. The values are the ones that were sent, so `Float32` numbers are rounded and text can be normalised, such as a `Decimal(9, 2)` value of `1.5` becoming `1.50`.
+
+If `onBatchFailed` throws or rejects, Node prints a warning and the writer keeps working. The `write`, `flush` and `close` calls still get their errors.
+
+`flush` and `close` wait for the callback to finish, and a failed batch counts towards `maxBufferedBytes` until then. A callback that never finishes can therefore block the writer. Do not await the writer's own methods inside it, because they may be waiting for the callback.
+
+### Shutting down
+
+Rows in the buffer are lost if the process stops before they are sent. A script that simply reaches its end waits for them. `process.exit()`, a crash or a signal does not, so close the writer in your own handler.
+
+```ts
+import insertEvents from "./commands/insert-events.sql";
+
+const writer = insertEvents.writer(client, { onBatchFailed: console.error });
+
+process.once("SIGTERM", async () => {
+  await writer.close(AbortSignal.timeout(10_000)).catch(console.error);
+  process.exit();
+});
+```
+
+If the signal passed to `close` aborts, batches that were never sent fail as `not-sent` and running requests are cancelled as `uncertain`. `close` then stops waiting for `onBatchFailed`, so take the failed rows from its `FlushFailed` error if you want to save them. An `add` or `write` call that is still waiting to join a batch rejects with the reason for the abort instead, and its rows are not in that error.
+
+If you abort `add` or `write` while it waits for space, its rows are dropped. Once `write` has rows in a batch, aborting it only stops the wait, and the batch is still sent. Aborting `flush` also only stops the wait.
+
+### Serverless functions
+
+A platform can freeze your function between requests, and timers stop with it. Use `write`, or call `flush` before you return a response. If each request has only a few rows, an [async insert](#async-inserts) groups them better.
 
 ## Async inserts
 

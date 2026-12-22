@@ -1,5 +1,6 @@
 import * as binary from "@clickhouse/rowbinary/writer";
 import { setImmediate } from "node:timers/promises";
+import { types } from "node:util";
 import { definition, type Definition, type Fields, type Value } from "./sql.ts";
 import { InvalidParameter, UnsupportedType } from "./errors.ts";
 import { invalidValue } from "./bindings.ts";
@@ -87,24 +88,80 @@ function writer(type: Definition): binary.Writer<Value> {
   }
 }
 
+// Copy the arrays and objects of a value, so that getters cannot change it
+// between the check and the write.
+// structuredClone also copies every string, into memory outside the heap that
+// is slow to be reused. Many large rows at once could then exhaust it.
+function snapshot(value: unknown, seen = new Map<object, unknown>()): unknown {
+  if (value === null || typeof value !== "object") {
+    if (typeof value === "function" || typeof value === "symbol")
+      throw new TypeError("Expected plain data");
+    return value;
+  }
+  // A value can hold the same object several times, or itself.
+  if (seen.has(value)) return seen.get(value);
+  if (!types.isProxy(value) && Array.isArray(value)) {
+    const copy: unknown[] = [];
+    seen.set(value, copy);
+    const { length } = value;
+    for (let i = 0; i < length; i++) {
+      // No type accepts a hole. Keep the first one and skip the rest.
+      if (!Object.hasOwn(value, i)) {
+        copy.length = length;
+        break;
+      }
+      copy.push(snapshot(value[i], seen));
+    }
+    return copy;
+  }
+  if (
+    types.isProxy(value) ||
+    Object.prototype.toString.call(value) !== "[object Object]"
+  )
+    return structuredClone(value);
+  const copy = {};
+  seen.set(value, copy);
+  for (const key of Object.keys(value))
+    // Assigning to __proto__ would not create a property.
+    Object.defineProperty(copy, key, {
+      value: snapshot((value as Record<string, unknown>)[key], seen),
+      enumerable: true,
+    });
+  return copy;
+}
+
 export function encoder(fields: Fields) {
   const columns = Object.entries(fields).map(([name, sql]) => {
     const type = definition(sql);
     return { name, sql, type, write: writer(type) };
   });
-  const header = Array.from(
-    binary.writeRows((s) => {
-      binary.writeUVarint(s, columns.length);
-      for (const c of columns) binary.writeString(s, c.name);
-      for (const c of columns) binary.writeString(s, c.sql);
-    })([null], 1024),
+  const header = Buffer.concat(
+    Array.from(
+      binary.writeRows((s) => {
+        binary.writeUVarint(s, columns.length);
+        for (const c of columns) binary.writeString(s, c.name);
+        for (const c of columns) binary.writeString(s, c.sql);
+      })([null], 1024),
+    ),
   );
-  return async (
+  // Returns the rows without the header, so several calls can share one body.
+  const encode = async (
     rows: readonly Record<string, Value>[],
-    signal?: AbortSignal,
+    signal?: Pick<AbortSignal, "throwIfAborted">,
+    maxBytes = Infinity,
   ) => {
-    const chunks = header.slice();
-    const encode = binary.writeRows<number>((s, i) => {
+    const chunks: Buffer[] = [];
+    let bytes = 0;
+    let latest = -1;
+    const tooLarge = () =>
+      new InvalidParameter(
+        "These rows take more than maxBufferedBytes (" + maxBytes + ")",
+      );
+    const write = binary.writeRows<number>((s, i) => {
+      // The driver writes a row again, in a buffer twice the size, when it did
+      // not fit. Stop once the smaller buffer was already past the limit.
+      if (i === latest && s.buf.length / 2 >= maxBytes) throw tooLarge();
+      latest = i;
       const row = rows[i];
       if (
         !Object.hasOwn(rows, i) ||
@@ -122,7 +179,7 @@ export function encoder(fields: Fields) {
         // to the unchecked binary writers. Snapshot only container values.
         if (value !== null && typeof value === "object") {
           try {
-            value = structuredClone(value);
+            value = snapshot(value) as Value;
           } catch {
             throw new InvalidParameter(
               "Expected plain data for rows[" + i + "]." + name,
@@ -134,8 +191,11 @@ export function encoder(fields: Fields) {
         write(s, value);
       }
     });
-    for (const chunk of encode(rows.keys(), 64 * 1024)) {
+    for (const chunk of write(rows.keys(), 64 * 1024)) {
       chunks.push(chunk);
+      bytes += chunk.length;
+      // Stop here rather than hold rows that can never be sent.
+      if (bytes > maxBytes) throw tooLarge();
       if (signal && chunks.length % 16 === 0) {
         await setImmediate();
         signal.throwIfAborted();
@@ -143,4 +203,6 @@ export function encoder(fields: Fields) {
     }
     return chunks;
   };
+  return { header, encode };
 }
+export type RowEncoder = ReturnType<typeof encoder>;
