@@ -24,6 +24,7 @@ jobs:
     outputs:
       kind: ${{ steps.diff.outputs.kind }}
       site: ${{ steps.diff.outputs.site }}
+      editor: ${{ steps.diff.outputs.editor }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -59,6 +60,7 @@ jobs:
       - if: needs.changes.outputs.kind == 'notes'
         run: nub run version:packages
       - run: nub run check:packages
+      - run: nub run package:extension
 
   # Linux x64 libchdb exceeds the 512 MiB per-file limit in Nub 0.11.4.
   checks:
@@ -178,6 +180,24 @@ jobs:
       - *setup
       - *install
       - run: nub run test:replicas
+
+  # The same steps as the release workflow, which only runs on main.
+  # scripts/release-diff.mjs lists what they depend on.
+  extension:
+    needs: changes
+    if: needs.changes.outputs.editor == 'true' && needs.changes.outputs.kind == 'full'
+    name: VS Code extension
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    steps:
+      - *checkout
+      - *setup
+      - *install
+      - run: nub run pack:packages
+      - run: nub run package:extension
+      - run: node scripts/extension.ts hash
+      - run: sh editors/vscode/test/linux-deps.sh
+      - run: xvfb-run -a node editors/vscode/test/release.mts editors/vscode/*.vsix "$PWD"/dist/packages/clickbox-cli-*.tgz
 
   # The docs site and playground. scripts/release-diff.mjs lists what they read.
   site:
