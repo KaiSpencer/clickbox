@@ -29,32 +29,32 @@ export function take(migrations: string): Files {
     const directory = join(dirname(migrations), name);
     let names: string[];
     try {
-      names = readdirSync(directory, { recursive: true })
-        .map(String)
-        .filter(
-          (file) => file.endsWith(".sql") || basename(file) === "requires.json",
-        )
-        .sort();
+      names = readdirSync(directory, { recursive: true }).map(String).sort();
     } catch {
       // Only a directory that is really missing means that it defines nothing.
       if (lstatSync(directory, { throwIfNoEntry: false }))
         contents.set(directory, undefined);
       continue;
     }
-    directories.set(directory, names);
-    for (const file of names) {
-      const path = join(directory, file);
+    const definitions: string[] = [];
+    for (const name of names) {
+      const path = join(directory, name);
+      const wanted =
+        name.endsWith(".sql") || basename(name) === "requires.json";
+      if (wanted) definitions.push(name);
       try {
+        // Node leaves out what is in a directory that it cannot enter or whose
+        // link is broken, so every entry must at least be known.
+        const file = statSync(path).isFile();
         // Reading a named pipe would block the whole process.
-        contents.set(
-          path,
-          statSync(path).isFile() ? readFileSync(path, "utf8") : undefined,
-        );
+        if (wanted)
+          contents.set(path, file ? readFileSync(path, "utf8") : undefined);
       } catch {
         // Its removal can fix a save, so it is part of the copy.
         contents.set(path, undefined);
       }
     }
+    directories.set(directory, definitions);
   }
   const key = JSON.stringify([
     [...directories.keys()],

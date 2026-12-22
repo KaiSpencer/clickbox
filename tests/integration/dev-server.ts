@@ -73,7 +73,6 @@ export const devServer = Effect.fn(function* (
 export const files = {
   write: (path: string, text: string) => writeFileSync(path, text),
   remove: (path: string) => rmSync(path),
-  /** Whether anyone may read this directory. */
-  readable: (path: string, yes: boolean) => chmodSync(path, yes ? 0o755 : 0),
+  mode: (path: string, mode: number) => chmodSync(path, mode),
   pipe: (path: string) => void execFileSync("mkfifo", [path]),
 };

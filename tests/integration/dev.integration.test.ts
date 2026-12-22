@@ -358,22 +358,32 @@ it.live(
       );
       const fs = yield* FileSystem.FileSystem;
       const external = join(root, "external");
-      yield* fs.makeDirectory(external);
-      yield* Effect.acquireRelease(
-        Effect.sync(() => files.readable(external, false)),
-        () => Effect.sync(() => files.readable(external, true)),
+      yield* fs.makeDirectory(join(external, "shared"), { recursive: true });
+      yield* Effect.addFinalizer(() =>
+        Effect.sync(() => files.mode(external, 0o755)),
       );
-      yield* save(table("id UInt64, a String"));
-      yield* heard("external: Clickbox cannot read this.");
-      files.readable(external, true);
-      yield* heard("ADD COLUMN a String");
+      // Closed, and one that shows names but lets nobody in.
+      for (const [mode, column] of [
+        [0, "a String"],
+        [0o444, "a String, c String"],
+      ] as const) {
+        files.mode(external, mode);
+        yield* save(table("id UInt64, " + column));
+        yield* heard("Clickbox cannot read this.");
+        files.mode(external, 0o755);
+        yield* heard("ADD COLUMN " + column.split(", ").at(-1)!);
+      }
+      const link = join(external, "linked");
+      yield* fs.symlink(join(root, "gone"), link);
+      yield* heard("linked: Clickbox cannot read this.");
+      yield* fs.remove(link);
 
       // Reading this would wait for ever.
       const pipe = join(root, "schema/pipe.sql");
       files.pipe(pipe);
       yield* heard("pipe.sql: Clickbox cannot read this.");
       yield* fs.remove(pipe);
-      yield* save(table("id UInt64, a String, b String"));
+      yield* save(table("id UInt64, a String, c String, b String"));
       yield* heard("ADD COLUMN b String");
       expect(writes).not.toContain("DROP DATABASE");
     }).pipe(Effect.provide(NodeServices.layer)),
