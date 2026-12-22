@@ -72,7 +72,7 @@ it.effect("reports missing history for incremental views only", () =>
     );
     expect(refreshed.at(-1)?.backfill).toBeUndefined();
     expect(refreshed.at(-1)?.warnings).toEqual([
-      expect.stringContaining("as soon as it creates the view"),
+      "ClickHouse runs this query as soon as it creates the view, and adds the rows to its table. Write EMPTY before AS to wait for the schedule.",
     ]);
   }),
 );
