@@ -217,6 +217,13 @@ export type BulkContract = Assert<
 >;
 declare const batch: readonly EventRow[];
 insertEvents.insert(client, batch);
+insertEvents.insert(client, batch, AbortSignal.timeout(1_000));
+insertEvents.insert(client, batch, {
+  asyncInsert: true,
+  signal: AbortSignal.timeout(1_000),
+});
+// @ts-expect-error Unknown option
+insertEvents.insert(client, batch, { async: true });
 // @ts-expect-error Each listed column is required
 insertEvents.insert(client, [{ id: 1n, name: "sent" }]);
 // @ts-expect-error Wrong integer representation
