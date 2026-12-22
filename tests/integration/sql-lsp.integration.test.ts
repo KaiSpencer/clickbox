@@ -276,6 +276,15 @@ it.live(
       expect(
         yield* hover("SELECT id FROM events WHERE workspace_id = {x|:UInt64}"),
       ).toContain("bigint");
+      const status = "SELECT id FROM events WHERE name = {x:Enum('a', 'b')}";
+      expect(yield* hover(status.replace("{x", "{x|"))).toContain('"a" | "b"');
+      expect(yield* actions(status.replace("Enum", "En|um"))).toEqual([]);
+      yield* actions(
+        "SELECT id FROM events WHERE workspace_id = {x:En|um('a', 'b')}",
+      );
+      expect(reports.get(version)?.[0]?.message).toContain(
+        "workspace_id is UInt64",
+      );
       for (const [sql, line] of [
         ["SELECT na|me FROM events", 3],
         ["SELECT id FROM ev|ents", 0],

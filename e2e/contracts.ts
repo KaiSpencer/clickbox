@@ -140,6 +140,29 @@ export type Summary = Assert<
   >
 >;
 
+import byStatus, {
+  type Row as StatusRow,
+  type Params as StatusParams,
+} from "./queries/by_status.sql";
+export type EnumContract = Assert<
+  Contract<
+    typeof byStatus,
+    StatusParams,
+    StatusRow,
+    {
+      workspaceId: bigint;
+      status: "sent" | "failed" | "delivered";
+      previous: "failed" | "sent" | null;
+      statuses: ReadonlyArray<"failed" | "sent">;
+    },
+    { id: bigint; name: string; wanted: string }
+  >
+>;
+const rest = { previous: null, statuses: [], workspaceId: 7n } as const;
+byStatus.run(client, { ...rest, status: "sent" });
+// @ts-expect-error only the listed names are allowed
+byStatus.run(client, { ...rest, status: "queued" });
+
 import insertEvent, {
   type Params as InsertParams,
 } from "./commands/insert-event.sql";
