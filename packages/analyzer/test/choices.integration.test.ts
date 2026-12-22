@@ -123,6 +123,10 @@ layer(Database.chdb, { excludeTestServices: true })(
             "UNKNOWN_AGGREGATE_FUNCTION when b is true",
           ],
           [
+            "SELECT id FROM orders WHERE if({b:Bool}, id IN (SELECT id, day FROM orders), 1)",
+            "NUMBER_OF_COLUMNS_DOESNT_MATCH when b is true",
+          ],
+          [
             "SELECT if({b:Bool}, base64Decode('!'), 'a') AS x",
             "INCORRECT_DATA when b is true",
           ],
@@ -173,36 +177,50 @@ layer(Database.chdb, { excludeTestServices: true })(
     it.effect("never reports a query that is correct for real values", () =>
       Effect.gen(function* () {
         const { check, fails } = yield* setup;
-        for (const branch of [
-          "id = {x:String}",
-          "amount = {x:String}",
-          "day = {x:String}",
-          "at >= {x:String}",
-          "ref = {x:String}",
-          "ip = {x:String}",
-          "toDate({x:String}) = day",
-          "id = {x:String}::UInt64",
-          "dateTrunc({x:String}, day) = day",
-          "toStartOfInterval(at, INTERVAL 1 DAY, {x:String}) = at",
-          "JSONExtract(name, 'a', {x:String}) = 1",
-          "match(name, {x:String})",
-          "CAST(1, concat('UInt', {x:String})) = 1",
-          "CAST(1, concat('UInt', {n:UInt8})) = 1",
-          "notEmpty(JSONExtract(name, concat('Array(', {x:String}, ')')))",
-          "has(sizes, 1) AND id = {x:String} AND toStartOfInterval(at, INTERVAL 1 DAY, {y:String}) = at",
-          "intDiv(id, {n:UInt8}) = 1",
-          "sizes[{n:UInt8}] = 1",
-          "substring(name, {n:UInt8}) = 'a'",
-          "id IN {ids:Array(UInt64)}",
-          "(SELECT id FROM orders WHERE id = {n:UInt8}) = 1",
-          "id > splitByChar(':', {x:String})[2]",
-          "id > JSONExtractString({x:String}, 'min_id')",
-          "id > {m:Map(String, String)}['min_id']",
-          "note IS NULL",
-        ])
+        for (const [branch, first] of [
+          ["id = {x:String}", true],
+          ["amount = {x:String}", true],
+          ["day = {x:String}", true],
+          ["at >= {x:String}", true],
+          ["ref = {x:String}", true],
+          ["ip = {x:String}", true],
+          ["toDate({x:String}) = day", true],
+          ["id = {x:String}::UInt64", true],
+          ["dateTrunc({x:String}, day) = day", false],
+          ["toStartOfInterval(at, INTERVAL 1 DAY, {x:String}) = at", true],
+          ["JSONExtract(name, 'a', {x:String}) = 1", true],
+          ["match(name, {x:String})", true],
+          ["CAST(1, concat('UInt', {x:String})) = 1", true],
+          ["CAST(1, concat('UInt', {n:UInt8})) = 1", true],
+          [
+            "notEmpty(JSONExtract(name, concat('Array(', {x:String}, ')')))",
+            true,
+          ],
+          [
+            "has(sizes, 1) AND id = {x:String} AND toStartOfInterval(at, INTERVAL 1 DAY, {y:String}) = at",
+            false,
+          ],
+          ["intDiv(id, {n:UInt8}) = 1", true],
+          ["sizes[{n:UInt8}] = 1", true],
+          ["substring(name, {n:UInt8}) = 'a'", true],
+          ["id IN {ids:Array(UInt64)}", true],
+          ["(SELECT id FROM orders WHERE id = {n:UInt8}) = 1", true],
+          ["id > splitByChar(':', {x:String})[2]", false],
+          ["id > JSONExtractString({x:String}, 'min_id')", false],
+          ["id > {m:Map(String, String)}['min_id']", false],
+          ["note IS NULL", true],
+          ["day >= toDate(concat(toString({year:UInt16}), '-01-01'))", false],
+          [
+            "toStartOfInterval(at, INTERVAL dateDiff('second', {from:DateTime}, {to:DateTime}) SECOND) = at",
+            false,
+          ],
+        ] as const)
           for (const sql of [
             `SELECT id FROM orders WHERE if({on:Bool}, ${branch}, 1)`,
-            `SELECT id FROM orders WHERE if({off:Bool}, 1, ${branch})`,
+            // The value that analysis uses first is as safe as the others.
+            ...(first
+              ? [`SELECT id FROM orders WHERE if({off:Bool}, 1, ${branch})`]
+              : []),
             `SELECT id FROM orders WHERE CASE WHEN {on:Bool} THEN ${branch} ELSE 1 END`,
             `WITH {on:Bool} AS yes, ${branch} AS found SELECT id FROM orders WHERE yes ? found : 1`,
           ]) {

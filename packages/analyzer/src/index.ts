@@ -218,12 +218,12 @@ const describeChoices = Effect.fn("Analyzer.choices")(function* (
   // Find a mistake that the samples can't have caused. Other samples can get
   // past the first error, to another one or to a result.
   const mistake = Effect.fn(function* (choice: Choice, reason: string) {
-    if (limits.has(reason)) return { reason: undefined };
     const reachedNames = reached(choice);
-    const used = sampled.filter((name) => reachedNames.has(name));
-    if (!used.length || !(isValueReason(reason) || sampleReasons.has(reason)))
+    if (
+      !sampled.some((name) => reachedNames.has(name)) ||
+      !(isValueReason(reason) || sampleReasons.has(reason))
+    )
       return { reason };
-    let same = true;
     for (const [text, number] of otherSamples) {
       const sample: Choice = {};
       for (const name of sampled) {
@@ -239,17 +239,17 @@ const describeChoices = Effect.fn("Analyzer.choices")(function* (
       const other = error.reason!;
       if (!isValueReason(other) && !sampleReasons.has(other))
         return { reason: other };
-      same &&= other === reason;
     }
-    // Text, lists and maps can need content that no sample has. The numbers
-    // above are enough to rule out a number.
-    const open = used.some((name) =>
-      /String|Array|Map|Tuple/.test(definition(params[name]!).sql),
-    );
-    return { reason: same && !open ? reason : undefined };
+    // Clickbox has always described the first choice, and needs samples that
+    // work for it. The others must not add an error that a sample can cause.
+    return { reason: choice === first?.choice ? reason : undefined };
   });
   for (const result of results) {
     if (!result.error) continue;
+    if (limits.has(result.error.reason!)) {
+      if (result === first) return yield* result.error;
+      continue;
+    }
     const { reason, rows } = yield* mistake(
       result.choice,
       result.error.reason!,

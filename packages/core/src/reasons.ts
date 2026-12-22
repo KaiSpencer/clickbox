@@ -2,6 +2,9 @@
 // native chDB and the browser engine so both report the same diagnostics.
 const schemaErrors = new Map<number, string>([
   [16, "NO_SUCH_COLUMN_IN_TABLE"],
+  [20, "NUMBER_OF_COLUMNS_DOESNT_MATCH"],
+  [34, "TOO_MANY_ARGUMENTS_FOR_FUNCTION"],
+  [35, "TOO_FEW_ARGUMENTS_FOR_FUNCTION"],
   [42, "NUMBER_OF_ARGUMENTS_DOESNT_MATCH"],
   [44, "ILLEGAL_COLUMN"],
   [46, "UNKNOWN_FUNCTION"],
@@ -12,13 +15,22 @@ const schemaErrors = new Map<number, string>([
   [50, "UNKNOWN_TYPE"],
   [53, "TYPE_MISMATCH"],
   [57, "TABLE_ALREADY_EXISTS"],
+  [59, "ILLEGAL_TYPE_OF_COLUMN_FOR_FILTER"],
   [60, "UNKNOWN_TABLE"],
   [63, "UNKNOWN_AGGREGATE_FUNCTION"],
   [62, "SYNTAX_ERROR"],
   [81, "UNKNOWN_DATABASE"],
+  [80, "INCORRECT_QUERY"],
+  [133, "AGGREGATE_FUNCTION_DOESNT_ALLOW_PARAMETERS"],
+  [134, "PARAMETERS_TO_AGGREGATE_FUNCTIONS_MUST_BE_LITERALS"],
   [179, "MULTIPLE_EXPRESSIONS_FOR_ALIAS"],
   [184, "ILLEGAL_AGGREGATION"],
+  [206, "ALIAS_REQUIRED"],
+  [207, "AMBIGUOUS_IDENTIFIER"],
   [215, "NOT_AN_AGGREGATE"],
+  [258, "UNION_ALL_RESULT_STRUCTURES_MISMATCH"],
+  [352, "AMBIGUOUS_COLUMN_NAME"],
+  [403, "INVALID_JOIN_ON_EXPRESSION"],
 ] as const);
 // Failures that a sample value or the analysis limits can cause in a query that
 // is correct for other values.
@@ -31,6 +43,7 @@ const valueErrors = new Map<number, string>([
   [36, "BAD_ARGUMENTS"],
   [38, "CANNOT_PARSE_DATE"],
   [41, "CANNOT_PARSE_DATETIME"],
+  [48, "NOT_IMPLEMENTED"],
   [69, "ARGUMENT_OUT_OF_BOUND"],
   [70, "CANNOT_CONVERT_TYPE"],
   [72, "CANNOT_PARSE_NUMBER"],
