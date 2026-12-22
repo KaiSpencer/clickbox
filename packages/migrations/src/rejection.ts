@@ -380,6 +380,27 @@ export function viewClauses(ast: unknown, local: (name: string) => boolean) {
     for (const child of Object.values(value)) walk(child);
   };
   walk(ast);
+  // default.s.id names a column of s in another database. a.s.id can also be a
+  // field of column s, if a is a table or an alias.
+  const tables = new Set<string>();
+  const known = new Set<string>();
+  const qualified: (readonly unknown[])[] = [];
+  const collect = (value: unknown, star = false) => {
+    if (!value || typeof value !== "object") return;
+    const { type, name, alias, name_parts, ...rest } = node(value);
+    if (type === "TableIdentifier") tables.add(text(name));
+    for (const item of [type === "TableIdentifier" && name, alias])
+      if (item) known.add(text(item));
+    if (type === "WithElement") known.add(text(name));
+    if (type === "Identifier" && Array.isArray(name_parts))
+      if (name_parts.length > (star ? 1 : 2)) qualified.push(name_parts);
+    for (const child of Array.isArray(value) ? value : Object.values(rest))
+      collect(child, type === "QualifiedAsterisk");
+  };
+  collect(query.select);
+  for (const [database, table] of qualified)
+    if (!known.has(text(database)) && tables.has(text(table)))
+      found.add("database qualifier", text(database));
   return String(found);
 }
 

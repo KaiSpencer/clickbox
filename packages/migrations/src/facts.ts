@@ -499,62 +499,73 @@ const storedClauses = (select: Node, from: Node) => [
 // describe_include_virtual_columns. _partition_value needs a PARTITION BY.
 const virtualColumn =
   /^_(block_number|block_offset|database|disk_name|distance|part|part_data_version|part_granule_offset|part_index|part_offset|part_starting_offset|part_uuid|partition_id|partition_value|row_exists|sample_factor|table)$/;
-// The columns that a query names itself, without those of its subqueries.
-const ownIdentifiers = (value: unknown): readonly Node[] => {
-  if (Array.isArray(value)) return value.flatMap(ownIdentifiers);
+// The columns that a query names, with or without those of its subqueries.
+const columnNames = (value: unknown, nested: boolean): readonly Node[] => {
+  if (Array.isArray(value)) return value.flatMap((v) => columnNames(v, nested));
   const current = node(value);
-  if (current.type === "Subquery") return [];
+  if (current.type === "Subquery" && !nested) return [];
   return current.type === "Identifier"
     ? [current]
-    : Object.values(current).flatMap(ownIdentifiers);
+    : Object.values(current).flatMap((v) => columnNames(v, nested));
 };
 // What a view uses on its source table, anywhere in the query, that needs a
 // stored table. ClickHouse puts the inserted rows in place of that table, so
 // it can create such a view and then refuse every insert.
-export function storedUses(
-  query: unknown,
-  source: string,
-  scope: Scope = none,
-): readonly string[] {
-  if (Array.isArray(query))
-    return query.flatMap((item) => storedUses(item, source, scope));
-  const current = node(query);
-  if (current.type === "SelectWithUnionQuery") {
-    const [first, ...rest] = children(current.list_of_selects);
-    const shared = first ? within(first, scope) : scope;
-    return [
-      ...storedUses(first, source, scope),
-      ...storedUses(rest, source, shared),
-    ];
-  }
-  if (current.type !== "SelectQuery")
-    return Object.values(current).flatMap((v) => storedUses(v, source, scope));
-  const { with: elements, ...rest } = current;
+export function storedUses(query: unknown, source: string): readonly string[] {
   const found: string[] = [];
-  let inner = scope;
-  for (const element of children(elements)) {
-    found.push(...storedUses(element, source, inner));
-    inner = within({ with: { children: [element] } }, inner);
-  }
-  const named = aliases(current);
-  for (const item of inner.has(source) ? [] : children(current.tables)) {
-    const from = node(item.table_expression);
-    const table = node(from.database_and_table_name);
-    if (table.name !== source) continue;
-    found.push(...storedClauses(current, from));
-    for (const column of ownIdentifiers(current)) {
-      const path = parts(column);
-      const name = path.at(-1) ?? text(column.name);
-      const owner = path.at(-2);
-      if (
-        virtualColumn.test(name) &&
-        !named.includes(name) &&
-        (!owner || owner === source || owner === table.alias)
-      )
-        found.push(name);
+  // The names that a column of the source table can be qualified with.
+  const owners = new Set([source]);
+  const walk = (value: unknown, scope: Scope): void => {
+    if (Array.isArray(value)) {
+      for (const item of value) walk(item, scope);
+      return;
     }
+    const current = node(value);
+    if (current.type === "SelectWithUnionQuery") {
+      const [first, ...rest] = children(current.list_of_selects);
+      walk(first, scope);
+      walk(rest, first ? within(first, scope) : scope);
+      return;
+    }
+    if (current.type !== "SelectQuery") {
+      walk(Object.values(current), scope);
+      return;
+    }
+    const { with: elements, ...rest } = current;
+    let inner = scope;
+    for (const element of children(elements)) {
+      walk(element, inner);
+      inner = within({ with: { children: [element] } }, inner);
+    }
+    let other = false;
+    let own = false;
+    for (const item of children(current.tables)) {
+      const from = node(item.table_expression);
+      const { name, alias } = node(from.database_and_table_name);
+      if (!name || inner.has(text(name))) continue;
+      if (name !== source) {
+        other = true;
+        continue;
+      }
+      own = true;
+      if (alias) owners.add(text(alias));
+      found.push(...storedClauses(current, from));
+    }
+    // Another stored table has the same virtual columns, and comes first.
+    if (own || !other)
+      for (const column of columnNames(current, false))
+        if (parts(column).length < 2 && virtualColumn.test(text(column.name)))
+          found.push(text(column.name));
+    walk(Object.values(rest), inner);
+  };
+  walk(query, none);
+  // A subquery can also name a column of the query around it.
+  for (const column of columnNames(query, true)) {
+    const [owner, name] = parts(column).slice(-2);
+    if (name && owner && owners.has(owner) && virtualColumn.test(name))
+      found.push(name);
   }
-  return [...found, ...storedUses(Object.values(rest), source, inner)];
+  return found;
 }
 
 // A nested column a.b can also be read through a.

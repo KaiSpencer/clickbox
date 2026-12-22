@@ -310,6 +310,14 @@ it.effect.each<readonly [string, string]>([
     "Migrations cannot reach outside their database: qualified name other.r after IN.",
   ],
   [view("SELECT COLUMNS('x') FROM s"), "Not supported: COLUMNS."],
+  ...[
+    "SELECT db.s.x AS x FROM s",
+    "SELECT x FROM s WHERE db.s.x > 0",
+    "SELECT db.s.* FROM s",
+  ].map(
+    (query) =>
+      [view(query), "Not supported: database qualifier (db)."] as const,
+  ),
   [
     view("SELECT x FROM (SELECT 1 AS x)"),
     "A view needs a table as its first source.",
@@ -679,20 +687,25 @@ it.effect.each<readonly [string, string | undefined]>([
     "id IN (WITH u AS (SELECT id FROM u PREWHERE id > 0) SELECT id FROM u)",
     "PREWHERE",
   ],
-  // These read another table, or an alias.
+  ["s._part != '' AND id IN (SELECT 1 AS _part)", "_part"],
+  ["EXISTS (SELECT 1 FROM ids WHERE ids.id = s._part_offset)", "_part_offset"],
+  ["id IN (SELECT 1 FROM (SELECT 1 AS a) WHERE _part != '')", "_part"],
+  ["lower(_part AS _part) != ''", "_part"],
+  // These read another table.
   [lookup + "ids FINAL SAMPLE 1 PREWHERE id > 0 WHERE _part = '')", undefined],
   [
     "id IN (WITH u AS (SELECT id FROM ids) SELECT id FROM u PREWHERE id > 0)",
     undefined,
   ],
-  [lookup + "u WHERE (id AS _part) > 0 AND _part > 1)", undefined],
+  [lookup + "ids AS a WHERE a._part = '' AND _table = '')", undefined],
 ])("a view reads its own source with %s", ([condition, refused]) =>
   Effect.gen(function* () {
     const input = yield* steps([
       "CREATE TABLE u (id UInt32, _row_exists UInt8) ENGINE=MergeTree ORDER BY id",
       sources[2]!,
       "CREATE TABLE d (id UInt32) ENGINE=MergeTree ORDER BY id",
-      "CREATE MATERIALIZED VIEW v TO d AS SELECT id FROM u WHERE " + condition,
+      "CREATE MATERIALIZED VIEW v TO d AS SELECT id FROM u AS s WHERE " +
+        condition,
     ]);
     const result = yield* Effect.result(validateReplay(input));
     expect(
