@@ -91,10 +91,10 @@ export const serverException = (error: {
 // or read-only one proves that nothing ran. The error of another replica has the
 // same code but another message, and this one may have changed.
 export const settingRefused = (
-  kind: string,
+  kinds: readonly string[],
   error: Parameters<typeof serverException>[0],
 ) =>
-  kind === "modifySetting" &&
+  kinds.includes("modifySetting") &&
   error.cause instanceof Error &&
   "code" in error.cause &&
   ["115", "472"].includes(String(error.cause.code)) &&

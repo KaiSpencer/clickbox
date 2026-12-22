@@ -274,10 +274,6 @@ it.effect.each<readonly [string, string]>([
     "MATERIALIZED for n is out of range for UInt8.",
   ],
   [
-    "ALTER TABLE t ADD COLUMN x String, DROP COLUMN y",
-    "Not supported: several ALTER actions in one statement.",
-  ],
-  [
     "ALTER TABLE t ADD COLUMN x UInt8 DEFAULT 1 PRIMARY KEY",
     "Not supported: PRIMARY KEY (x).",
   ],
@@ -604,9 +600,10 @@ it.effect.each<readonly [readonly string[], string | undefined]>([
   [["ADD INDEX IF NOT EXISTS a n TYPE minmax", "DROP COLUMN n"], undefined],
   [["DROP INDEX b"], "No index u.b exists at this point."],
   [["DROP INDEX IF EXISTS b"], undefined],
+  [["ADD INDEX b n TYPE minmax, DROP INDEX a"], undefined],
   [
-    ["ADD INDEX b n TYPE minmax, DROP INDEX a"],
-    "Not supported: several ALTER actions in one statement.",
+    ["ADD INDEX b n TYPE minmax, DROP INDEX a", "DROP INDEX a"],
+    "No index u.a exists at this point.",
   ],
   [
     ["ADD INDEX b file('x') TYPE minmax"],
@@ -687,8 +684,8 @@ it.effect.each<readonly [string, string | undefined]>([
     "Not supported: STATISTICS (n).",
   ],
   [
-    "MODIFY COLUMN n CODEC(LZ4), MODIFY COLUMN d CODEC(LZ4)",
-    "Not supported: several ALTER actions in one statement.",
+    "MODIFY COLUMN n CODEC(LZ4), MODIFY COLUMN n COMMENT 'x'",
+    "One ALTER TABLE cannot change n twice.",
   ],
   [
     "COMMENT COLUMN n 'x' INTO OUTFILE 'y'",
@@ -1383,8 +1380,25 @@ it.effect.each<readonly [string, string]>([
     "COMMENT COLUMN supports one unquoted column without options",
   ],
   [
-    "ALTER TABLE t DROP COLUMN IF EXISTS s, DROP COLUMN n",
+    "ALTER TABLE t DROP COLUMN IF EXISTS s CASCADE",
     "DROP COLUMN supports one unquoted column, and only IF EXISTS as an option",
+  ],
+  // Each action of a statement is checked like one of its own.
+  [
+    "ALTER TABLE t ADD COLUMN n UInt8, DELETE WHERE id = 1",
+    "ALTER TABLE DELETE is not supported",
+  ],
+  [
+    "ALTER TABLE t ON CLUSTER c ADD COLUMN n UInt8, DROP COLUMN s",
+    "ON CLUSTER is not supported",
+  ],
+  [
+    "ALTER TABLE db.t ADD COLUMN n UInt8, DROP COLUMN s",
+    "Database qualifiers are not supported on ALTER TABLE",
+  ],
+  [
+    "ALTER TABLE t ADD COLUMN n UInt8, DROP COLUMN s SETTINGS max_threads = 1",
+    "in SETTINGS, not max_threads",
   ],
   [
     "DROP TABLE t SYNC",
@@ -1679,5 +1693,88 @@ it.effect.each<string>([
       yield* validateReplay([created!, step!]);
       yield* validateDeployment([created!, step!]);
     }
+  }),
+);
+
+// Several actions in one ALTER TABLE.
+const together = (actions: string) =>
+  steps([
+    table(
+      ", a UInt8, b UInt8 DEFAULT 1, s String, d DateTime, INDEX i b TYPE minmax",
+    ),
+    "ALTER TABLE t " + actions,
+  ]);
+it.effect.each<readonly [string, readonly string[], object]>([
+  [
+    "ADD COLUMN x UInt8 DEFAULT 1 COMMENT 'a, DROP COLUMN b', ADD COLUMN y UInt8 DEFAULT x AFTER x",
+    ["addColumn", "addColumn"],
+    { compatibility: "additive", dataImpact: "none", approval: false },
+  ],
+  [
+    "ADD COLUMN x Tuple(a UInt8, b UInt8) /* , */, DROP INDEX i, DROP COLUMN b SETTINGS alter_sync = 2, mutations_sync = 2;",
+    ["addColumn", "dropIndex", "dropColumn"],
+    { compatibility: "breaking", dataImpact: "destructive", approval: true },
+  ],
+  [
+    "comment column s 'x', modify column a codec(ZSTD), modify setting merge_with_ttl_timeout = 1, merge_max_block_size = 2",
+    ["commentColumn", "modifyCodec", "modifySetting"],
+    { compatibility: "behavioral", approval: false },
+  ],
+  [
+    "RENAME COLUMN a TO x, ADD COLUMN y UInt8 DEFAULT x, ADD INDEX j x TYPE minmax",
+    ["renameColumn", "addColumn", "addIndex"],
+    { compatibility: "breaking", dataImpact: "none", approval: false },
+  ],
+  [
+    "MODIFY COLUMN b UInt8 DEFAULT 2, ADD COLUMN x UInt8",
+    ["modifyColumn", "addColumn"],
+    { approval: true },
+  ],
+])("reads every action of %s", ([actions, kinds, expected]) =>
+  Effect.gen(function* () {
+    const all = yield* together(actions);
+    const reviewed = yield* validateReplay(all);
+    yield* validateDeployment(all);
+    const result = classify(all[1]!, reviewed);
+    expect(result).toMatchObject({ kind: "alter", target: "t", ...expected });
+    expect(result.actions!.map((a) => a.kind)).toEqual(kinds);
+  }),
+);
+it.effect.each<readonly [string, string]>([
+  ["ADD COLUMN x UInt8, COMMENT COLUMN x 'x'", "cannot change x twice"],
+  ["RENAME COLUMN a TO x, ADD COLUMN a UInt8", "cannot change a twice"],
+  ["DROP COLUMN a, ADD COLUMN a String", "cannot change a twice"],
+  ["ADD COLUMN `x.a` Array(UInt8), ADD COLUMN `x` UInt8", "change x twice"],
+  ["DROP INDEX i, ADD INDEX i a TYPE minmax", "cannot change INDEX i twice"],
+  ["ADD COLUMN x UInt8, MODIFY TTL d", "A TTL change must be in"],
+  ["MODIFY COLUMN s REMOVE TTL, DROP COLUMN a", "A TTL change must be in"],
+  ["ADD COLUMN x UInt8 TTL d, ADD COLUMN y UInt8", "new column with a TTL"],
+  ["ADD COLUMN x UInt8, MODIFY COLUMN a UInt16", "A type change must be in"],
+  ["MODIFY COLUMN a UInt16, ADD COLUMN x UInt8", "A type change must be in"],
+  ["DROP COLUMN IF EXISTS x, DROP COLUMN a", "no column t.x to drop"],
+  ["ADD COLUMN x UInt8, MODIFY QUERY SELECT 1", "MODIFY QUERY must be in"],
+  ["DROP COLUMN a, DROP COLUMN b", "is used by INDEX i"],
+  ["DROP COLUMN a, DROP COLUMN id", "sorting key"],
+  ["(ADD COLUMN x UInt8), (DROP COLUMN a)", "is not supported"],
+  // A settings change takes the rest of the statement.
+  [
+    "MODIFY SETTING merge_with_ttl_timeout = 1, ADD COLUMN x UInt8",
+    "Syntax error",
+  ],
+])("refuses to combine %s", ([actions, reason]) =>
+  Effect.gen(function* () {
+    const checked = Effect.flatMap(together(actions), validateReplay);
+    expect(String(yield* Effect.flip(checked))).toContain(reason);
+  }),
+);
+it.effect("refuses a combined setting change of a Memory table", () =>
+  Effect.gen(function* () {
+    const all = yield* steps([
+      table("", "ENGINE=Memory"),
+      "ALTER TABLE t ADD COLUMN x UInt8, MODIFY SETTING compress = 1",
+    ]);
+    expect(String(yield* Effect.flip(validateReplay(all)))).toContain(
+      "A setting change of a Memory table must be in",
+    );
   }),
 );

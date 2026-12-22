@@ -392,8 +392,10 @@ export const sameViewQuery = Effect.fn("Definition.sameViewQuery")(function* (
 // Each view as its last CREATE or MODIFY QUERY defines it. ClickHouse keeps the
 // name and the TO table, and infers the columns from the new query. A view that
 // no earlier step creates stays as it is.
-export const definedViews = Effect.fn("Definition.definedViews")(function* (
-  steps: MigrationSteps,
+export const definedViews = Effect.fn("Definition.definedViews")(function* <
+  S extends MigrationSteps[number],
+>(
+  steps: S[],
   // The TO table of each view that exists before the first step.
   existing: ReadonlyMap<string, string> = new Map(),
 ) {

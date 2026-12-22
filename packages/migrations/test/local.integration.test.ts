@@ -164,7 +164,7 @@ it.effect.each([
 it.effect.each([
   "DROP TABLE t SYNC",
   "RENAME TABLE t TO u, v TO w",
-  "ALTER TABLE t MODIFY COLUMN v UInt32, DROP COLUMN id",
+  "ALTER TABLE t DROP COLUMN v, DELETE WHERE id = 1",
   "DROP TABLE db.t",
 ])("rejects unsupported DDL %s", (sql) =>
   Effect.gen(function* () {

@@ -16,7 +16,12 @@ import {
   differences,
 } from "./schema.ts";
 import { definedViews } from "./definition.ts";
-import { altersInPlace, classify, type Reviewed } from "./model.ts";
+import {
+  altersInPlace,
+  classify,
+  type Reviewed,
+  singleSteps,
+} from "./model.ts";
 import { validateDeployment, viewDefiner } from "./validate.ts";
 import {
   clashes,
@@ -523,9 +528,10 @@ const liveCycles = Effect.fn("Migration.liveCycles")(function* (
 });
 
 export const liveDependencies = Effect.fn("Migration.dependencies")(function* (
-  pending: MigrationSteps,
+  written: MigrationSteps,
   managed: readonly { name: string; engine: string }[],
 ) {
+  const pending = singleSteps(written);
   yield* liveCycles(pending, managed);
   const db = yield* Database;
   // ClickHouse tracks MV source edges but omits explicit TO destinations.
