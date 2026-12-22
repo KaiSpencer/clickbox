@@ -6,7 +6,7 @@ import { createHash } from "node:crypto";
 import { join, resolve } from "node:path";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
-import { definedViews } from "./definition.ts";
+import { definedViews, localView } from "./definition.ts";
 import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -132,12 +132,27 @@ const checkReplay = Effect.fn("Schema.checkReplay")(function* (
   yield* checkOwnership(external, steps);
   return yield* validateReplay([...external, ...steps]);
 });
-const replayStep = (step: MigrationSteps[number]) =>
-  Effect.flatMap(Database, (db) => db.command(step.sql)).pipe(
-    Effect.mapError((e) =>
-      fault(step.path, "Schema replay failed: " + replayReason(e)),
-    ),
-  );
+const replayStep = Effect.fn("Schema.replayStep")(function* (
+  step: MigrationSteps[number],
+) {
+  const db = yield* Database;
+  // A replay must not run on a schedule. STOP VIEWS stops only existing views.
+  const statements =
+    step.kind === "view"
+      ? [
+          yield* localView(step.sql),
+          ...(step.refresh ? ["SYSTEM STOP VIEWS"] : []),
+        ]
+      : [step.sql];
+  for (const sql of statements)
+    yield* db
+      .command(sql)
+      .pipe(
+        Effect.mapError((e) =>
+          fault(step.path, "Schema replay failed: " + replayReason(e)),
+        ),
+      );
+});
 
 // A snapshot is reused only for the same DDL, contracts and engine version.
 const snapshotCache = Effect.fn("Schema.snapshotCache")(function* (
@@ -236,6 +251,7 @@ export const openReplay = Effect.fn("Schema.openReplay")(function* (
     unapplied: MigrationSteps = [],
   ) {
     const edges = yield* checkReplay(external, steps);
+    if (created.length && edges.unmet) return yield* edges.unmet;
     const paths = new Set(created.map((s) => s.path));
     const defined = yield* definedViews(steps);
     const views = defined.filter((s) => s.kind === "view" && paths.has(s.path));

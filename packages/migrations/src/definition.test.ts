@@ -2,8 +2,11 @@ import { Effect } from "effect";
 import { expect, it } from "@effect/vitest";
 import type { DatabaseShape } from "@clickbox/core";
 import { align, alignLive, replayed, type Snapshot } from "./catalog.ts";
+import { parseSql } from "@clickbox/core/parser";
 import {
+  emptyView,
   keepSettings,
+  misreadView,
   namesStateVersion,
   sameDefinition,
   sameType,
@@ -500,6 +503,53 @@ const source = (list = "") =>
       sql: `CREATE MATERIALIZED VIEW v TO d ${list} AS SELECT sum(n) AS s FROM e`,
     },
   ] as unknown as MigrationSteps;
+
+it.effect.each([
+  "ENGINE = MergeTree ORDER BY to + 1",
+  "(`x` UInt8, to UInt8) ENGINE = MergeTree ORDER BY x",
+  "ENGINE = MergeTree PARTITION BY to ORDER BY tuple()",
+  "DEFINER = to SQL SECURITY DEFINER",
+  "EMPTY",
+])("finds no TO table in a view with %s", (clauses) =>
+  Effect.gen(function* () {
+    for (const refresh of ["", "REFRESH EVERY 1 DAY APPEND "])
+      expect(
+        yield* viewParts(
+          `CREATE MATERIALIZED VIEW v ${refresh}${clauses} AS SELECT id AS to FROM s`,
+        ),
+      ).toBeUndefined();
+  }),
+);
+
+// A user can have the name of a clause, and a default can contain commas.
+it.effect.each([
+  ["DEFINER = empty SQL SECURITY DEFINER", false, "empty"],
+  ["DEFINER empty", false, "empty"],
+  ["DEFINER as EMPTY", true, "as"],
+  ["DEFINER sql SQL SECURITY DEFINER EMPTY", true, "sql"],
+  ["SQL SECURITY DEFINER DEFINER definer", false, "definer"],
+  ["(id UInt32 DEFAULT [1, 2, 3][1]) EMPTY", true, undefined],
+  ["(m Array(UInt8) DEFAULT [length([1, 2]), 3], n UInt8)", false, undefined],
+  ["DEFINER = CURRENT_USER EMPTY", true, undefined],
+  ["COMMENT 'EMPTY DEFINER = a'", false, undefined],
+] as const)("reads %s as the parser does", ([clauses, empty, definer]) =>
+  Effect.gen(function* () {
+    const sql = `CREATE MATERIALIZED VIEW v REFRESH EVERY 1 DAY APPEND TO x ${clauses} AS SELECT id FROM s`;
+    expect(yield* viewParts(sql)).toMatchObject({ empty, definer });
+    expect(yield* misreadView(sql, yield* parseSql(sql))).toBe(false);
+    expect(yield* emptyView(sql)).toMatch(/ EMPTY AS SELECT id FROM s$/);
+  }),
+);
+
+it.effect("finds the TO table after views with the names of clauses", () =>
+  Effect.gen(function* () {
+    expect(
+      yield* viewParts(
+        "CREATE MATERIALIZED VIEW empty REFRESH EVERY 1 DAY DEPENDS ON engine, to, sql APPEND TO definer AS SELECT id AS to FROM s",
+      ),
+    ).toMatchObject({ destination: "definer" });
+  }),
+);
 
 it.effect("reads the column list and query of a view", () =>
   Effect.gen(function* () {

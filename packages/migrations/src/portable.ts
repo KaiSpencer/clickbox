@@ -1,4 +1,4 @@
-import { editorTokens } from "@clickbox/core/lexer";
+import { editorTokens, viewTarget } from "@clickbox/core/lexer";
 import * as Effect from "effect/Effect";
 
 // ClickHouse Cloud stores every MergeTree table as SharedMergeTree with these
@@ -35,6 +35,17 @@ export const portable = Effect.fn("Adopt.portable")(function* (
   );
   // The first token of the current column in CREATE TABLE.
   let column = 0;
+  // The views after DEPENDS ON, which come before the TO of a view with REFRESH.
+  const dependsOn = tokens.findIndex(
+    (t, i) =>
+      t.word &&
+      t.text.toUpperCase() === "ON" &&
+      tokens[i - 1]?.text.toUpperCase() === "DEPENDS",
+  );
+  const refreshes =
+    tokens[2]?.text.toUpperCase() === "VIEW" &&
+    dependsOn < viewTarget(tokens, 4);
+  let depends = false;
   // Parenthesis depths whose FROM list is still open.
   const lists = new Set<number>();
   for (const [i, t] of tokens.entries()) {
@@ -49,6 +60,14 @@ export const portable = Effect.fn("Adopt.portable")(function* (
     const previous = tokens[i - 1]?.word
       ? tokens[i - 1]!.text.toUpperCase()
       : "";
+    if (refreshes && i === dependsOn) depends = true;
+    // A view or its database can have these names too.
+    else if (
+      /^(SETTINGS|APPEND|TO)$/.test(word) &&
+      !/^(ON|,|\.)$/i.test(tokens[i - 1]!.text) &&
+      tokens[i + 1]?.text !== "."
+    )
+      depends = false;
     if (word === "FROM") lists.add(depth);
     else if (afterTables.has(word) && tokens[i - 1]?.text !== ".")
       lists.delete(depth);
@@ -116,7 +135,8 @@ export const portable = Effect.fn("Adopt.portable")(function* (
       !set &&
       !["TABLE", "VIEW", "TO", "FROM"].includes(word) &&
       !(word === "JOIN" && previous !== "ARRAY") &&
-      !(t.text === "," && lists.has(depth))
+      !(t.text === "," && lists.has(depth)) &&
+      !(depends && (i === dependsOn || t.text === ","))
     )
       continue;
     const qualifier = tokens[i + 1],

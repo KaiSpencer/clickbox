@@ -2,6 +2,7 @@ import { Database } from "@clickbox/core";
 import { parseSql } from "@clickbox/core/parser";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Schema from "effect/Schema";
 import { resolve } from "node:path";
 import {
   align,
@@ -18,7 +19,7 @@ import {
   expectedFrom,
   type Snapshot,
 } from "./schema.ts";
-import { keepSettings, readSettings } from "./definition.ts";
+import { keepSettings, readSettings, viewParts } from "./definition.ts";
 import { declarations } from "./facts.ts";
 import { placement } from "./rejection.ts";
 import { load, projectId, createMigration } from "./source.ts";
@@ -35,7 +36,18 @@ import {
   nameFaults,
   type Options,
 } from "./generate.ts";
-import { editorTokens } from "./model.ts";
+
+// Whether a view writes to a table of its own choice. Any other view stores its
+// rows in an inner table.
+const namesTarget = Schema.is(
+  Schema.Struct({
+    targets: Schema.Struct({
+      targets: Schema.Tuple([
+        Schema.Struct({ table_name: Schema.NonEmptyString }),
+      ]),
+    }),
+  }),
+);
 
 // Local replay cannot run some live settings, such as a storage policy or one
 // from a newer server. Take those that the recorded definition lacks out of the
@@ -213,7 +225,7 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
       source,
       source.filter(
         (s) =>
-          (s.kind === "view" || s.kind === "modifyQuery") &&
+          /^(view|modifyQuery|modifyRefresh)$/.test(s.kind) &&
           desired.find((t) => t.name === s.target)?.sql !==
             actual.find((t) => t.name === s.target)?.sql,
       ),
@@ -249,11 +261,14 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
       .map((t) => t.name),
   );
   // Dropping a view with its own inner table would also drop its data.
-  // Check the TO clause without interpreting the live SELECT.
+  // The parser can be older than the server, so the clauses must agree too.
   for (const view of current) {
     if (!replaced.has(view.name)) continue;
-    const tokens = yield* editorTokens(view.sql);
-    if (!tokens[4]?.word || tokens[4].text.toUpperCase() !== "TO")
+    const parsed = yield* Effect.option(parseSql(view.sql));
+    if (
+      !(yield* viewParts(view.sql)) ||
+      (parsed._tag === "Some" && !namesTarget(parsed.value))
+    )
       return yield* fault(
         view.name,
         "Refusing to replace a materialized view without an explicit TO table.",

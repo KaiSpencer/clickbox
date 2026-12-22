@@ -116,6 +116,7 @@ export const verifiedChanges = Effect.fn("Schema.verifyChanges")(function* (
           "Replaying the candidate produced different column names, order or types.",
         );
       const reviewed = yield* named(validateReplay(replay));
+      if (reviewed.unmet) return yield* named(Effect.fail(reviewed.unmet));
       return {
         ...result,
         changes: parsed.map((s) => ({

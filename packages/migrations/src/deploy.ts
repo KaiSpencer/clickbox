@@ -493,6 +493,11 @@ const liveCycles = Effect.fn("Migration.liveCycles")(function* (
         });
     }
     if (step.kind !== "view") continue;
+    // An insert does not run a view with REFRESH.
+    if (step.refresh) {
+      own.delete(step.target);
+      continue;
+    }
     const ast: { select?: unknown } = yield* parseSql(step.sql);
     const source = trigger(ast.select);
     if (!source) continue;

@@ -183,6 +183,18 @@ for (const [change, tail] of [
     assertParity(await worker.impact({ files }), expected);
   });
 
+test("a view with REFRESH is refused before it reaches the engine", async () => {
+  const files = {
+    ...sample.files,
+    "schema/scheduled.sql":
+      "CREATE MATERIALIZED VIEW scheduled REFRESH EVERY 1 DAY APPEND TO events AS SELECT * FROM events",
+  };
+  const { error, diagnostics } = await worker.impact({ files });
+  assert.match(error, /The playground cannot run a view with REFRESH/);
+  assert.equal(diagnostics[0].file, "schema/scheduled.sql");
+  assert.ok((await worker.impact({ files: sample.files })).plan);
+});
+
 test("CLI parity: a codec and a comment on an existing column", async () => {
   const path = "schema/events.sql";
   const files = {

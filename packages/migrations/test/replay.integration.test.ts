@@ -3,9 +3,10 @@ import { platform } from "@clickbox/core/platform";
 import { Effect, FileSystem, Tracer } from "effect";
 import { join } from "node:path";
 import { parseChanges as parse } from "../src/generate.ts";
-import { openReplay, reconstruct } from "../src/schema.ts";
+import { align, differences, openReplay, reconstruct } from "../src/schema.ts";
 import { AnalysisEngine } from "@clickbox/core";
 import { localAnalysis } from "../src/local.ts";
+import { validateDeployment } from "../src/validate.ts";
 
 // Every embedded engine opens exactly one of these spans.
 const sessions = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
@@ -194,6 +195,337 @@ it.live.each<readonly [string, readonly string[], string]>([
         ),
       ),
     ).toContain(reason);
+  }).pipe(Effect.provide(platform)),
+);
+
+const chained = (name: string, after = "") =>
+  `CREATE MATERIALIZED VIEW ${name} REFRESH EVERY 1 SECOND ${after && `DEPENDS ON ${after} `}APPEND TO x AS SELECT id FROM s`;
+it.live.each<readonly [string, readonly string[], string | undefined]>([
+  ["views in any order", [chained("a", "b"), chained("b")], undefined],
+  [
+    "a missing view",
+    [chained("a", "gone")],
+    "View a would never refresh, because it depends on gone.",
+  ],
+  [
+    "a table",
+    [chained("a", "s")],
+    "View a would never refresh, because it depends on s.",
+  ],
+  [
+    "a view that goes away",
+    [chained("a", "b"), chained("b"), "DROP VIEW b"],
+    "View a would never refresh, because it depends on b.",
+  ],
+  [
+    "a view that both let go",
+    [
+      chained("a", "b"),
+      chained("b"),
+      "DROP VIEW b",
+      "ALTER TABLE a MODIFY REFRESH EVERY 1 DAY APPEND",
+    ],
+    undefined,
+  ],
+  [
+    "a loop",
+    [chained("a", "b"), chained("b", "c"), chained("c", "a")],
+    "DEPENDS ON leads back to it.",
+  ],
+  [
+    "a type that the TO table cannot take",
+    [chained("a").replace("SELECT id", "SELECT [id] AS id")],
+    "in x. Every refresh would fail.",
+  ],
+  [
+    "a new query with a column that the TO table does not have",
+    [chained("a"), "ALTER TABLE a MODIFY QUERY SELECT id, 1 AS typo FROM s"],
+    "the TO table has no column typo",
+  ],
+])("both replays check the schedule of %s", ([, changes, reason]) =>
+  Effect.gen(function* () {
+    const steps = yield* parseChanges([
+      ...["s", "x"].map(
+        (t) => `CREATE TABLE ${t} (id UInt32) ENGINE=MergeTree ORDER BY id`,
+      ),
+      ...changes,
+    ]);
+    const checks = [
+      Effect.flatMap(openReplay(), (r) => r.checked(steps)).pipe(
+        Effect.scoped,
+        Effect.exit,
+      ),
+      AnalysisEngine.pipe(
+        Effect.provide(localAnalysis(steps, undefined, true)),
+        Effect.exit,
+      ),
+    ];
+    for (const check of checks) {
+      const exit = yield* check;
+      const failure = exit._tag === "Failure" ? String(exit.cause) : undefined;
+      expect(failure).toEqual(reason && expect.stringContaining(reason));
+    }
+  }).pipe(Effect.provide(platform)),
+);
+
+it.live.each<readonly [string, string, boolean]>([
+  ["DEFINER = deployer SQL SECURITY DEFINER ", "", true],
+  [
+    "DEFINER = a SQL SECURITY DEFINER ",
+    "DEFINER = a SQL SECURITY DEFINER ",
+    true,
+  ],
+  [
+    "DEFINER = b SQL SECURITY DEFINER ",
+    "DEFINER = a SQL SECURITY DEFINER ",
+    false,
+  ],
+  // ClickHouse shows quotes only where a name needs them.
+  [
+    "DEFINER = a SQL SECURITY DEFINER ",
+    "DEFINER = `a` SQL SECURITY DEFINER ",
+    true,
+  ],
+  [
+    "DEFINER = `table` SQL SECURITY DEFINER ",
+    "DEFINER = `table` SQL SECURITY DEFINER ",
+    true,
+  ],
+  [
+    "DEFINER = `a-b` SQL SECURITY DEFINER ",
+    "DEFINER = `a-b` SQL SECURITY DEFINER ",
+    true,
+  ],
+  [
+    "DEFINER = `a-c` SQL SECURITY DEFINER ",
+    "DEFINER = `a-b` SQL SECURITY DEFINER ",
+    false,
+  ],
+  ["SQL SECURITY NONE ", "DEFINER = none SQL SECURITY DEFINER ", false],
+  // ClickHouse accepts and shows a user with NONE, which makes no difference.
+  ["DEFINER = a SQL SECURITY NONE ", "DEFINER = a SQL SECURITY NONE ", true],
+  ["DEFINER = a SQL SECURITY NONE ", "SQL SECURITY NONE ", true],
+  ["DEFINER = a SQL SECURITY NONE ", "", false],
+  // Both leave it to the session.
+  [
+    "DEFINER = deployer SQL SECURITY DEFINER ",
+    "DEFINER = CURRENT_USER SQL SECURITY DEFINER ",
+    true,
+  ],
+  ["SQL SECURITY NONE ", "", false],
+  ["DEFINER = deployer SQL SECURITY DEFINER ", "SQL SECURITY NONE ", false],
+])("compares a live view with %s and a declared %s", ([live, declared, same]) =>
+  Effect.gen(function* () {
+    const sql = (security: string) =>
+      `CREATE MATERIALIZED VIEW a REFRESH EVERY 1 DAY APPEND TO x (\`id\` UInt32) ${security}AS SELECT id FROM s;`;
+    const steps = yield* parseChanges([
+      sql(declared).replace("AS SELECT", "EMPTY AS SELECT").slice(0, -1),
+    ]);
+    const table = { name: "a", engine: "MaterializedView", columns: [] };
+    const expected = [
+      {
+        ...table,
+        sql: sql(
+          /CURRENT_USER/.test(declared)
+            ? ""
+            : declared
+                .replace(/`(\w+)`/, "$1")
+                .replace(/.*(?=SQL SECURITY NONE)/, ""),
+        ),
+      },
+    ];
+    const actual = yield* align(
+      expected,
+      [{ ...table, sql: sql(live) }],
+      steps,
+    );
+    expect(differences(expected, actual)).toHaveLength(same ? 0 : 1);
+  }).pipe(Effect.provide(platform)),
+);
+
+it.live.each<readonly [string, string, string]>([
+  [
+    "TO x DEFINER = other SQL SECURITY DEFINER",
+    "TO x",
+    "DEFINER = other SQL SECURITY DEFINER ",
+  ],
+  ["TO x SQL SECURITY NONE", "TO x", "SQL SECURITY NONE "],
+  [
+    "TO x DEFINER = `other` SQL SECURITY DEFINER",
+    "TO x",
+    "DEFINER = other SQL SECURITY DEFINER ",
+  ],
+  [
+    "TO x (id UInt32,) DEFINER = other SQL SECURITY DEFINER",
+    "TO x",
+    "DEFINER = other SQL SECURITY DEFINER ",
+  ],
+  [
+    "TO x DEFINER = `current_user` SQL SECURITY DEFINER",
+    "TO x",
+    "DEFINER = `current_user` SQL SECURITY DEFINER ",
+  ],
+  [
+    'TO x DEFINER = "current_user" SQL SECURITY DEFINER',
+    "TO x",
+    "DEFINER = `current_user` SQL SECURITY DEFINER ",
+  ],
+  [
+    'REFRESH EVERY 1 DAY APPEND TO x DEFINER = "a-b" SQL SECURITY DEFINER EMPTY',
+    "REFRESH EVERY 1 DAY APPEND TO x",
+    "DEFINER = `a-b` SQL SECURITY DEFINER ",
+  ],
+  [
+    "REFRESH EVERY 1 DAY APPEND TO x DEFINER other SQL SECURITY DEFINER EMPTY",
+    "REFRESH EVERY 1 DAY APPEND TO x",
+    "DEFINER = other SQL SECURITY DEFINER ",
+  ],
+  [
+    "REFRESH EVERY 1 DAY APPEND TO x DEFINER as EMPTY",
+    "REFRESH EVERY 1 DAY APPEND TO x",
+    "DEFINER = as SQL SECURITY DEFINER ",
+  ],
+  [
+    "REFRESH EVERY 1 DAY APPEND TO x DEFINER definer SQL SECURITY DEFINER",
+    "REFRESH EVERY 1 DAY APPEND TO x",
+    "DEFINER = definer SQL SECURITY DEFINER ",
+  ],
+  // This is a user, not the type.
+  [
+    "REFRESH EVERY 1 DAY APPEND TO x DEFINER = none SQL SECURITY DEFINER EMPTY",
+    "REFRESH EVERY 1 DAY APPEND TO x",
+    "DEFINER = none SQL SECURITY DEFINER ",
+  ],
+  [
+    "REFRESH EVERY 1 DAY APPEND TO x SQL SECURITY DEFINER DEFINER = as EMPTY",
+    "REFRESH EVERY 1 DAY APPEND TO x",
+    "DEFINER = as SQL SECURITY DEFINER ",
+  ],
+  [
+    "REFRESH EVERY 1 DAY APPEND TO x SQL SECURITY NONE",
+    "REFRESH EVERY 1 DAY APPEND TO x",
+    "SQL SECURITY NONE ",
+  ],
+  [
+    "REFRESH EVERY 1 DAY APPEND TO x DEFINER = CURRENT_USER SQL SECURITY DEFINER",
+    "REFRESH EVERY 1 DAY APPEND TO x",
+    "",
+  ],
+])(
+  "both replays accept a user they do not have in %s",
+  ([written, head, clause]) =>
+    Effect.gen(function* () {
+      const steps = yield* parseChanges([
+        ...["s", "x"].map(
+          (t) => `CREATE TABLE ${t} (id UInt32) ENGINE=MergeTree ORDER BY id`,
+        ),
+        `CREATE MATERIALIZED VIEW to ${written} AS SELECT id FROM s`,
+      ]);
+      yield* AnalysisEngine.pipe(
+        Effect.provide(localAnalysis(steps, undefined, true)),
+      );
+      const view = (yield* reconstruct(steps)).find((t) => t.name === "to");
+      expect(view!.sql).toBe(
+        `CREATE MATERIALIZED VIEW to ${head} (\`id\` UInt32) ${clause}AS SELECT id FROM s;`,
+      );
+    }).pipe(Effect.provide(platform)),
+);
+
+it.live.each<readonly [string, string]>([
+  ["DEFINER = a SQL SECURITY INVOKER", "SQL SECURITY INVOKER"],
+  ["SQL SECURITY INVOKER", "SQL SECURITY INVOKER"],
+  ["DEFINER = 'a' SQL SECURITY DEFINER", "quoted DEFINER"],
+  ["DEFINER = 'a@h' SQL SECURITY DEFINER", "DEFINER with a host"],
+  ["DEFINER = a@h SQL SECURITY DEFINER", ""],
+  ["DEFINER = 'a@h' SQL SECURITY NONE", ""],
+  ["DEFINER = a DEFINER = 'b@h'", ""],
+])("the offline check refuses %s", ([clause, reason]) =>
+  Effect.gen(function* () {
+    for (const head of ["TO x", "REFRESH EVERY 1 DAY APPEND TO x"]) {
+      const exit = yield* parseChanges([
+        ...["s", "x"].map(
+          (t) => `CREATE TABLE ${t} (id UInt32) ENGINE=MergeTree ORDER BY id`,
+        ),
+        `CREATE MATERIALIZED VIEW v ${head} ${clause} AS SELECT id FROM s`,
+      ]).pipe(
+        Effect.flatMap((steps) =>
+          AnalysisEngine.pipe(
+            Effect.provide(localAnalysis(steps, undefined, true)),
+          ),
+        ),
+        Effect.exit,
+      );
+      expect(exit._tag === "Failure" ? String(exit.cause) : "accepted").toMatch(
+        new RegExp("InvalidMigration.*" + reason, "s"),
+      );
+    }
+  }).pipe(Effect.provide(platform)),
+);
+
+// Migrations that earlier versions applied must still pass.
+it.live.each<readonly [string, boolean]>([
+  ["(id UInt32,) DEFINER = default SQL SECURITY DEFINER", true],
+  ["(id UInt32,)", true],
+  ["(id) DEFINER = default SQL SECURITY DEFINER", false],
+  ['DEFINER = "a\\x2db" SQL SECURITY DEFINER', false],
+  ['DEFINER = "a""b" SQL SECURITY DEFINER', false],
+])(
+  "validation takes %s with a schedule only if it can read it",
+  ([clauses, reads]) =>
+    Effect.gen(function* () {
+      const check = (refresh: string) =>
+        parseChanges([
+          ...["s", "x"].map(
+            (t) => `CREATE TABLE ${t} (id UInt32) ENGINE=MergeTree ORDER BY id`,
+          ),
+          `CREATE MATERIALIZED VIEW v ${refresh}TO x ${clauses} AS SELECT id FROM s`,
+        ]).pipe(Effect.flatMap(validateDeployment), Effect.exit);
+      expect((yield* check(""))._tag).toBe("Success");
+      const scheduled = yield* check("REFRESH EVERY 1 DAY APPEND ");
+      if (reads) expect(scheduled._tag).toBe("Success");
+      else expect(String(scheduled)).toContain("Cannot read the clauses");
+    }).pipe(Effect.provide(platform)),
+);
+
+it.live("a table can take the name of a view that refreshed", () =>
+  Effect.gen(function* () {
+    const [table] = yield* reconstruct(
+      yield* parseChanges([
+        "CREATE TABLE s (id UInt32) ENGINE=MergeTree ORDER BY id",
+        "CREATE TABLE x (id UInt32) ENGINE=MergeTree ORDER BY id",
+        chained("a"),
+        "DROP VIEW a",
+        "CREATE TABLE a (id UInt32) ENGINE=MergeTree ORDER BY id",
+      ]),
+    );
+    expect(table!.sql).not.toContain("auto_statistics_types");
+  }).pipe(Effect.provide(platform)),
+);
+
+it.live("a replay runs no view on its schedule", () =>
+  Effect.gen(function* () {
+    const steps = yield* parseChanges([
+      "CREATE TABLE s (id UInt32) ENGINE=MergeTree ORDER BY id",
+      "CREATE TABLE x (id UInt32) ENGINE=MergeTree ORDER BY id",
+      "INSERT INTO s VALUES (1)",
+      chained("a"),
+      "ALTER TABLE a MODIFY REFRESH EVERY 1 SECOND SETTINGS refresh_retries = 0 APPEND",
+      // Later statements can take long.
+      "CREATE TABLE z (n UInt64) ENGINE=MergeTree ORDER BY n",
+      "ALTER TABLE z ADD COLUMN m UInt64",
+    ]);
+    yield* Effect.gen(function* () {
+      const engine = yield* AnalysisEngine;
+      yield* Effect.sleep("2500 millis");
+      expect(yield* engine.rows("SELECT count() AS n FROM x", {})).toEqual([
+        { n: 0 },
+      ]);
+    }).pipe(Effect.provide(localAnalysis(steps)));
+    const [view] = yield* reconstruct(steps);
+    // Neither the user of the replay nor EMPTY is a part of the definition.
+    expect(view!.sql).toBe(
+      "CREATE MATERIALIZED VIEW a REFRESH EVERY 1 SECOND SETTINGS refresh_retries = 0 APPEND TO x (`id` UInt32) AS SELECT id FROM s;",
+    );
   }).pipe(Effect.provide(platform)),
 );
 

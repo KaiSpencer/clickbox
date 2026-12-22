@@ -20,6 +20,7 @@ import {
   sameViewQuery,
   settingNames,
   viewParts,
+  withSecurity,
   withoutInjected,
   type Rendering,
 } from "./definition.ts";
@@ -113,6 +114,7 @@ export const replayed = Effect.fn("Schema.replayed")(function* (
   steps: MigrationSteps,
 ) {
   const declared = new Map<string, ReadonlySet<string>>();
+  const security = yield* declaredSecurity(steps);
   for (const step of effective(steps)) {
     if (step.kind === "create")
       declared.set(step.target, yield* settingNames(step.sql));
@@ -129,10 +131,27 @@ export const replayed = Effect.fn("Schema.replayed")(function* (
     }
   }
   return yield* Effect.forEach(snapshot, (t) =>
-    withoutInjected(t.sql, declared.get(t.name)).pipe(
-      Effect.map((sql) => ({ ...t, sql })),
-    ),
+    (security.has(t.name)
+      ? withSecurity(t.sql, security.get(t.name)!)
+      : withoutInjected(t.sql, declared.get(t.name))
+    ).pipe(Effect.map((sql) => ({ ...t, sql }))),
   );
+});
+// The security clause of each view that declares one, which a local replay
+// leaves out. ClickHouse also records who creates a view with REFRESH. Without a
+// declaration that is no part of its definition, so the clause is empty.
+const declaredSecurity = Effect.fn("Schema.declaredSecurity")(function* (
+  steps: MigrationSteps,
+) {
+  const clauses = new Map<string, string>();
+  for (const step of steps) {
+    if (step.kind === "view" || step.kind === "dropView")
+      clauses.delete(step.target);
+    if (step.kind !== "view") continue;
+    const declared = (yield* viewParts(step.sql))?.security;
+    if (declared || step.refresh) clauses.set(step.target, declared ?? "");
+  }
+  return clauses;
 });
 
 // Follows the columns of each table. ADD COLUMN IF NOT EXISTS changes nothing
@@ -200,8 +219,21 @@ export const align = Effect.fn("Schema.align")(function* (
   replayed: Rendering["replayed"] = "first",
 ) {
   const declared = yield* declaredVersions(steps);
-  return yield* Effect.forEach(actual, (table) =>
+  const security = yield* declaredSecurity(steps);
+  return yield* Effect.forEach(actual, (found) =>
     Effect.gen(function* () {
+      const declares = security.get(found.name);
+      const live =
+        declares === undefined
+          ? undefined
+          : (yield* viewParts(found.sql))?.security;
+      // Someone chose NONE. Any other user is only who created the view, unless
+      // the migration declares one. Then both sides need the same quotes.
+      const shown = declares === "" && live !== "SQL SECURITY NONE" ? "" : live;
+      const table =
+        shown === undefined
+          ? found
+          : { ...found, sql: yield* withSecurity(found.sql, shown) };
       const rendering: Rendering = {
         replayed,
         versions: declared.has(table.name) ? "declared" : "inferred",

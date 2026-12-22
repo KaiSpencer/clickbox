@@ -3,6 +3,8 @@ import { parseSql } from "@clickbox/core/parser";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { InvalidMigration } from "./changes.ts";
+import { localView, misreadView } from "./definition.ts";
+import { viewClauses } from "./rejection.ts";
 import type { MigrationSteps } from "./source.ts";
 
 const replicated = Schema.is(
@@ -27,6 +29,21 @@ export const adaptLocal = Effect.fn("Replay.adapt")(function* (
   const adaptations: string[] = [];
   const local: MigrationSteps = [];
   for (const step of steps) {
+    if (step.kind === "view") {
+      // This removes clauses. Keep the ones that validation has to refuse.
+      const accepted = yield* parseSql(step.sql).pipe(
+        Effect.flatMap((ast) =>
+          viewClauses(ast, () => true)
+            ? Effect.succeed(false)
+            : Effect.map(misreadView(step.sql, ast), (reason) => !reason),
+        ),
+        Effect.orElseSucceed(() => false),
+      );
+      local.push(
+        accepted ? { ...step, sql: yield* localView(step.sql) } : step,
+      );
+      continue;
+    }
     if (
       step.kind !== "create" ||
       !/Replicated(?:Replacing)?MergeTree/.test(step.sql)

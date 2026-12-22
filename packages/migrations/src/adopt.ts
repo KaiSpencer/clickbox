@@ -243,6 +243,12 @@ const verifyDefinitions = Effect.fn("Adopt.verifyDefinitions")(function* (
             "Include dependency --table " + dep + " or exclude this view.",
           );
   }
+  const { unmet } = views;
+  if (unmet)
+    return yield* reject(
+      steps.find((s) => s.path === unmet.path)?.target ?? "adopt",
+      unmet.reason + " Include that view with --table or exclude this one.",
+    );
   if (steps.length !== objects.length)
     return yield* reject("adopt", "Incomplete schema export.");
 });

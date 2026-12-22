@@ -1,9 +1,10 @@
 import { waitSettings, type EditorToken } from "@clickbox/core/lexer";
 import { parseSql, SqlSyntaxError } from "@clickbox/core/parser";
 import * as Effect from "effect/Effect";
-import { definedViews } from "./definition.ts";
+import { definedViews, misreadView } from "./definition.ts";
 import * as Schema from "effect/Schema";
 import { InvalidMigration } from "./changes.ts";
+import type { Reviewed } from "./model.ts";
 import type { MigrationSteps } from "./source.ts";
 import {
   defaultExpressions,
@@ -206,17 +207,27 @@ const outputs = Schema.Struct({
     ),
   }),
 });
-// The shape of an incremental view. viewClauses then refuses, by name,
+// The shape of a view that writes to a table. viewClauses then refuses, by name,
 // anything inside it that has not been reviewed.
-const incrementalView = Schema.is(
+const writingView = Schema.is(
   Schema.Struct({
     type: Schema.Literal("CreateQuery"),
     database: Schema.Literal(""),
     table: Schema.String,
     is_materialized_view: Schema.Literal(true),
     is_populate: Schema.Literal(false),
-    is_create_empty: Schema.Literal(false),
-    refresh_strategy: Schema.optional(Schema.Never),
+    is_create_empty: Schema.Boolean,
+    refresh_strategy: Schema.optional(
+      Schema.Struct({
+        type: Schema.Literal("RefreshStrategy"),
+        append: Schema.Literal(true),
+        dependencies: Schema.optional(
+          Schema.Struct({
+            children: Schema.Array(Schema.Struct({ name: Schema.String })),
+          }),
+        ),
+      }),
+    ),
     sql_security: Schema.optional(
       Schema.Struct({
         type: Schema.Literal("SQLSecurity"),
@@ -251,7 +262,7 @@ const incrementalView = Schema.is(
 );
 
 export const viewDefiner = (ast: unknown) =>
-  incrementalView(ast) ? ast.sql_security?.definer?.username.name : undefined;
+  writingView(ast) ? ast.sql_security?.definer?.username.name : undefined;
 
 const refusedTable = (ast: unknown) => unsupported(createClauses(ast, engines));
 const refusedAlter = (ast: unknown) => unsupported(alterClauses(ast));
@@ -270,8 +281,9 @@ const dependentView = (path: string, view: string) =>
   });
 
 export type ViewEdges = {
-  // The table whose inserts run the view.
+  // The table whose inserts run the view. With REFRESH, only a schedule does.
   source: string;
+  refresh?: true;
   // Every table the query reads, including the source.
   sources: readonly string[];
   // Names after IN, which may be tables or columns.
@@ -282,6 +294,38 @@ export type ViewEdges = {
   // drop it, so checkViewWrites decides when this is an error.
   broken?: string;
 };
+export type ValidatedViews = Map<string, ViewEdges> &
+  Reviewed & {
+    // Why a view that is left at the end would never refresh. ClickHouse accepts
+    // it, and the steps can be a part of a history that a later one repairs.
+    unmet?: InvalidMigration | undefined;
+  };
+function unmetSchedule(
+  schedules: ReadonlyMap<
+    string,
+    { readonly path: string; readonly dependsOn: readonly string[] }
+  >,
+  removed: ReadonlyMap<string, string>,
+) {
+  for (const [name, { path, dependsOn }] of schedules) {
+    const waits = new Set(dependsOn);
+    for (const dependency of waits) {
+      const other = schedules.get(dependency);
+      if (dependency === name)
+        return new InvalidMigration({
+          path,
+          reason: `View ${name} would never refresh, because DEPENDS ON leads back to it.`,
+        });
+      if (!other && dependsOn.includes(dependency))
+        return new InvalidMigration({
+          path: removed.get(dependency) ?? path,
+          reason: `View ${name} would never refresh, because it depends on ${dependency}. DEPENDS ON must name a view with REFRESH that these migrations manage.`,
+        });
+      for (const next of other?.dependsOn ?? []) waits.add(next);
+    }
+  }
+  return undefined;
+}
 // kind is MATERIALIZED, ALIAS or EPHEMERAL.
 type ColumnState = { type: string; value?: string; kind?: string };
 // The state of each declared column, or why ClickHouse would store another
@@ -398,8 +442,11 @@ const refusedTogether = Effect.fn("Migration.refusedTogether")(function* (
   for (const action of singleSteps([step])) {
     if (action.kind.endsWith("TTL"))
       return "A TTL change must be in a statement of its own.";
-    if (action.kind === "modifyQuery")
-      return "MODIFY QUERY must be in a statement of its own.";
+    if (action.kind === "modifyQuery" || action.kind === "modifyRefresh")
+      return (
+        (action.kind === "modifyQuery" ? "MODIFY QUERY" : "MODIFY REFRESH") +
+        " must be in a statement of its own."
+      );
     for (const name of yield* changedNames(action)) {
       if (seen.some((other) => names(other, name) || names(name, other)))
         return (
@@ -423,12 +470,20 @@ const validate = Effect.fn("Migration.validate")(function* (
   let checked: string | undefined;
   const rewrites = new Set<string>();
   const expiring = new Map<string, boolean>();
+  const refreshing = new Map<string, boolean>();
   const absent = new Set<string>();
-  const views = Object.assign(new Map<string, ViewEdges>(), {
+  const views: ValidatedViews = Object.assign(new Map<string, ViewEdges>(), {
     rewrites,
     expiring,
+    refreshing,
     absent,
   });
+  // The active views with REFRESH, and the views that each one waits for.
+  const schedules = new Map<
+    string,
+    { path: string; dependsOn: readonly string[] }
+  >();
+  const removed = new Map<string, string>();
   const activeViews = new Map<string, ViewFacts & Wildcard>();
   const tables = new Map<
     string,
@@ -456,9 +511,10 @@ const validate = Effect.fn("Migration.validate")(function* (
       : "Unsupported deployment SQL. ";
   const defined = yield* definedViews(steps);
   for (const [i, original] of steps.entries()) {
-    // MODIFY QUERY gives a view that exists another definition.
+    // These give a view that exists another definition.
     const step = defined[i]!;
-    const alters = original.kind === "modifyQuery";
+    const alters =
+      original.kind === "modifyQuery" || original.kind === "modifyRefresh";
     if (!localName(step.target))
       return yield* new InvalidMigration({
         path: step.path,
@@ -489,14 +545,20 @@ const validate = Effect.fn("Migration.validate")(function* (
       }
       if (step.kind === "modifyQuery")
         return "No materialized view " + step.target + " exists at this point.";
+      if (step.kind === "modifyRefresh")
+        return "No view " + step.target + " with REFRESH exists at this point.";
       const ast = yield* parseSql(step.sql);
       external = outside(ast);
       const table = tables.get(step.target);
       if (step.kind === "dropView") {
         if (step.ifExists && tables.has(step.target))
           return step.target + " is a table. Use DROP TABLE.";
-        if (!activeViews.delete(step.target) && step.ifExists)
+        if (!activeViews.delete(step.target) && step.ifExists) {
           absent.add(step.path);
+          return true;
+        }
+        if (schedules.delete(step.target)) refreshing.set(step.path, false);
+        removed.set(step.target, step.path);
         return true;
       }
       // ClickHouse would drop the view.
@@ -863,8 +925,10 @@ const validate = Effect.fn("Migration.validate")(function* (
         return true;
       }
       const refused = refusedView(ast);
-      if (refused || !incrementalView(ast) || ast.table !== step.target)
+      if (refused || !writingView(ast) || ast.table !== step.target)
         return refused;
+      const misread = yield* misreadView(step.sql, ast);
+      if (misread) return misread;
       const reads = queryReads(ast.select);
       const source = trigger(ast.select);
       const destination = ast.targets.targets[0].table_name;
@@ -891,12 +955,22 @@ const validate = Effect.fn("Migration.validate")(function* (
           member +
           ")."
         );
+      const refresh = ast.refresh_strategy;
+      if (refresh) {
+        refreshing.set(step.path, !alters && !ast.is_create_empty);
+        schedules.set(step.target, {
+          path: step.path,
+          dependsOn: (refresh.dependencies?.children ?? []).map((d) => d.name),
+        });
+      }
       const stored = new Set(
-        storedUses(
-          ast.select,
-          source,
-          (table, column) => !!tables.get(table)?.columns.has(column),
-        ).filter((use) => !use.startsWith("_") || !has(source, use)),
+        refresh
+          ? []
+          : storedUses(
+              ast.select,
+              source,
+              (table, column) => !!tables.get(table)?.columns.has(column),
+            ).filter((use) => !use.startsWith("_") || !has(source, use)),
       );
       let broken: string | undefined;
       if (stored.size)
@@ -949,6 +1023,7 @@ const validate = Effect.fn("Migration.validate")(function* (
       });
       views.set(step.path, {
         source,
+        ...(refresh && { refresh: true as const }),
         sources: [...reads.tables],
         members: [...reads.members],
         destination: step.destination,
@@ -982,6 +1057,7 @@ const validate = Effect.fn("Migration.validate")(function* (
               : "Use a local Memory or MergeTree table, supported column DDL, incremental materialized view with TO, or literal INSERT VALUES.")),
       });
   }
+  views.unmet = unmetSchedule(schedules, removed);
   return views;
 });
 export const validateReplay = (steps: MigrationSteps) =>

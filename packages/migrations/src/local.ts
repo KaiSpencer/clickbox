@@ -44,6 +44,7 @@ export const localAnalysis = (
       // Validate before acquiring native resources or executing any statements.
       const { local } = yield* adaptLocal(steps);
       const edges = yield* validateReplay(local);
+      if (checkViews && edges.unmet) return yield* edges.unmet;
       const defined = yield* definedViews(local);
       return Layer.effect(AnalysisEngine)(
         Effect.gen(function* () {
@@ -61,7 +62,14 @@ export const localAnalysis = (
                 Effect.fail(replayFailure(error)),
               ),
             );
-          for (const [i, { kind, path }] of batches.entries())
+          for (const [i, step] of batches.entries()) {
+            const { kind, path } = step;
+            if (kind === "view" && step.refresh) {
+              // Views must not run on their schedule here. This stops only
+              // existing ones.
+              yield* applyUntil(i + 1);
+              yield* db.command("SYSTEM STOP VIEWS");
+            }
             if (kind === "modifyQuery" && checked.has(path)) {
               yield* applyUntil(i);
               yield* checkNewQuery(
@@ -70,6 +78,7 @@ export const localAnalysis = (
                 applyUntil(i + 1),
               );
             }
+          }
           yield* applyUntil(batches.length);
           if (checkViews) yield* checkViewWrites(local, edges);
           return yield* restrictAnalysis(db, joinUseNulls);

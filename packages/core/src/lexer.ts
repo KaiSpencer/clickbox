@@ -35,6 +35,24 @@ export const migrationStatements = Effect.fn("SQL.migrationStatements")(
   },
 );
 
+// The TO of a view with REFRESH, which comes before every other clause. A view
+// without it stores its own rows, and their columns, a user or a view can have
+// the name of a clause. A query can also contain TO, in WITH FILL.
+export function viewTarget(
+  tokens: readonly { readonly text: string }[],
+  from: number,
+) {
+  const i = tokens.findIndex(
+    ({ text }, i) =>
+      i >= from &&
+      /^(TO|AS|\(|ENGINE|ORDER|PARTITION|PRIMARY|SAMPLE|TTL|DEFINER|SQL|EMPTY|COMMENT)$/i.test(
+        text,
+      ) &&
+      !/^(ON|,|\.)$/i.test(tokens[i - 1]!.text),
+  );
+  return tokens[i]?.text.toUpperCase() === "TO" ? i : -1;
+}
+
 // Where the SETTINGS after an ALTER TABLE start, if it has any. Column settings
 // are in parentheses, and are not these.
 export function waitSettings(
@@ -140,10 +158,11 @@ const classifyStatement = Effect.fn("SQL.classifyStatement")(function* (
   if (tokens.at(-1)?.type === TokenType.Semicolon) tokens.pop();
   if (tokens.some((t) => isError(t.type) || t.type === TokenType.Semicolon))
     return yield* Effect.fail("Expected one complete SQL statement");
-  // The settings of MODIFY QUERY belong to the query.
+  // The settings of MODIFY QUERY belong to the query, and those of MODIFY
+  // REFRESH to the schedule.
   const settings =
     tokens[3]?.text.toUpperCase() === "MODIFY" &&
-    tokens[4]?.text.toUpperCase() === "QUERY"
+    /^(QUERY|REFRESH)$/i.test(tokens[4]?.text ?? "")
       ? undefined
       : waitSettings(
           tokens.map((t) => ({
@@ -169,10 +188,27 @@ const classifyStatement = Effect.fn("SQL.classifyStatement")(function* (
   // which are in parentheses.
   const addsColumn =
     words[0] === "ALTER" && words[3] === "ADD" && words[4] === "COLUMN";
+  // Validation reviews the settings of a schedule by name.
+  const changesRefresh =
+    words[0] === "ALTER" &&
+    words[1] === "TABLE" &&
+    words[3] === "MODIFY" &&
+    words[4] === "REFRESH";
+  if (
+    changesRefresh &&
+    words.includes("APPEND") &&
+    words.includes("SETTINGS", words.lastIndexOf("APPEND"))
+  )
+    return yield* Effect.fail(
+      "MODIFY REFRESH supports no SETTINGS after APPEND. Write the settings of the schedule before it",
+    );
   if (
     words[0] !== "CREATE" &&
     words.some(
-      (word, i) => word === "SETTINGS" && !(addsColumn && names[i + 1] === "("),
+      (word, i) =>
+        word === "SETTINGS" &&
+        !(addsColumn && names[i + 1] === "(") &&
+        !changesRefresh,
     )
   )
     return yield* Effect.fail(refusedSettings(words, names));
@@ -234,6 +270,8 @@ const classifyStatement = Effect.fn("SQL.classifyStatement")(function* (
     tokens.length > 5
   )
     return { kind: "modifyQuery", target: names[2]! } as const;
+  if (changesRefresh && validName(2) && tokens.length > 5)
+    return { kind: "modifyRefresh", target: names[2]! } as const;
   if (words[0] === "ALTER" && words[1] === "TABLE" && words[4] === "TTL") {
     const target = names[2]!;
     if (words[3] === "MODIFY") return { kind: "modifyTTL", target } as const;
@@ -342,11 +380,14 @@ const classifyStatement = Effect.fn("SQL.classifyStatement")(function* (
     words[2] === "VIEW"
   ) {
     const name = words.slice(3, 6).join(" ") === "IF NOT EXISTS" ? 6 : 3;
-    if (words[name + 1] === "TO")
+    const refresh = words[name + 1] === "REFRESH";
+    const to = refresh ? viewTarget(tokens, name + 2) : name + 1;
+    if (words[to] === "TO")
       return {
         kind: "view",
         target: names[name] ?? "",
-        destination: names[name + 2] ?? "",
+        destination: names[to + 1] ?? "",
+        ...(refresh ? { refresh } : {}),
       } as const;
   }
   return yield* Effect.fail(refusedStatement(words, names));
@@ -396,7 +437,8 @@ function refusedStatement(words: readonly string[], names: readonly string[]) {
     const next = words[3] === "IF" ? 7 : 4;
     if (names[next] === ".")
       return "Database qualifiers are not supported on CREATE MATERIALIZED VIEW";
-    if (words[next] === "REFRESH") return "REFRESH is not supported on a view";
+    if (words[next] === "REFRESH")
+      return "A view with REFRESH needs an explicit TO table after its schedule";
     return "CREATE MATERIALIZED VIEW needs an explicit TO table straight after its name";
   }
   if (verb === "CREATE" && object === "OR")

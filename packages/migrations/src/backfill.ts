@@ -691,6 +691,11 @@ export const scaffoldJob = Effect.fn("Backfill.create")(function* (
   );
   if (definition?.kind !== "view")
     return yield* fault(view, "Expected a managed incremental view.");
+  if (definition.refresh)
+    return yield* fault(
+      view,
+      "A view with REFRESH reads its tables on a schedule, so it has no missing rows to fill. Expected a managed incremental view.",
+    );
   const views = yield* validateDeployment(history);
   const info = views.get(definition.path)!;
   const { source, destination } = info;

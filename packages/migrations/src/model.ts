@@ -359,6 +359,9 @@ export type Reviewed = {
   // Statements that can delete what is stored, because they set a TTL or a
   // setting of a Memory table, and whether the table can have older rows.
   expiring: ReadonlyMap<string, boolean>;
+  // Statements on views with REFRESH, and whether the statement also runs the
+  // query at once.
+  refreshing: ReadonlyMap<string, boolean>;
   // DROP … IF EXISTS of something that the migrations before it do not have.
   absent: ReadonlySet<string>;
 };
@@ -395,7 +398,7 @@ export function classify(
 }
 function classifySingle(
   step: SingleStep,
-  { rewrites, expiring, absent }: Partial<Reviewed>,
+  { rewrites, expiring, refreshing, absent }: Partial<Reviewed>,
 ) {
   const rewrite = !!rewrites?.has(step.path);
   const { kind, target, sql } = step;
@@ -413,6 +416,7 @@ function classifySingle(
     kind === "modifySetting" ||
     kind === "resetSetting" ||
     kind === "modifyQuery" ||
+    kind === "modifyRefresh" ||
     (kind === "modifyColumn" && !rewrite);
   const breaking =
     destructive ||
@@ -436,7 +440,9 @@ function classifySingle(
       destructive ||
       (drops && kind === "dropView") ||
       kind === "modifyQuery" ||
+      kind === "modifyRefresh" ||
       kind === "renameTable" ||
+      !!refreshing?.get(step.path) ||
       kind === "modifyColumn" ||
       // This deletes values that are older than it allows.
       !!expiring?.get(step.path),
@@ -446,6 +452,6 @@ function classifySingle(
 // These change a table or view in place. The attempt records which one, so recovery
 // cannot accept a replacement that only has the same definition.
 export const altersInPlace = (kind: string) =>
-  /^(alter|renameTable|modifyColumn|modifyCodec|commentColumn|modifyComment|modifyQuery|(add|drop)Index|(modify|remove)(Column)?TTL|(modify|reset)Setting)$/.test(
+  /^(alter|renameTable|modifyColumn|modifyCodec|commentColumn|modifyComment|modifyQuery|modifyRefresh|(add|drop)Index|(modify|remove)(Column)?TTL|(modify|reset)Setting)$/.test(
     kind,
   );
