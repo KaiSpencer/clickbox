@@ -12,6 +12,7 @@ The central contract is that a developer can type check native SQL without a ser
 | `nub run test:site` | Site components, browser engine and CLI parity | None external |
 | `nub run test:site:browser` | Desktop and mobile playground scenarios | Built site and Playwright Chromium |
 | `nub run test:e2e` | Cross-engine parity and public workflows through the official HTTP client | Disposable ClickHouse Server |
+| `nub run test:release` | Upgrade from the latest npm release to the packed CLI | Disposable ClickHouse Server and the npm registry |
 | `nub run test:upgrade` | Upgrade minimum to reference under a live project | Docker with Compose |
 | `nub run check` | All five checks below | npm or a warm cache |
 | `nub run check:types` | Workspace TypeScript types | None |
@@ -169,9 +170,24 @@ Run `nub run test:packaging` for the isolated installation test alone. Local `nu
 
 The harness installs both release tarballs produced by `nub run pack:packages` with scripts disabled and without dependency overrides. Separate Promise and Effect projects type check and execute SQL through the loader and Rolldown. Each runs again in an isolated production install. The standalone CLI checks local migrations and a live database without requiring a mapper. Set `CLICKBOX_ARTIFACTS` to an absolute directory containing the inventory and tarballs to reuse verified artifacts.
 
-The [release upgrade test](../../e2e/release-upgrade.ts) installs the latest published version from the npm registry. With that version it applies migrations, adopts a second database, pauses one backfill and verifies another. The packed CLI must then continue the same state, and the published CLI must still read it without repeating work. Older versions need no run of their own: each release is tested against the one before it, and the journal layout tests cover the journals that earlier releases created. It needs the npm registry.
-
 Run `nub run check:packages` for a database-free installation smoke test. It covers setup, the LSP, native replay and missing native dependencies. See [releasing](releasing.md) for the staged publication process.
+
+## Saved state
+
+An upgrade is safe if the new version can continue from what an older one left behind: journal rows in ClickHouse, and migrations and an adopted baseline in the project. The [saved state test](../../e2e/saved-state.e2e.test.ts) loads examples of that from [e2e/upgrade/saved](../../e2e/upgrade/saved), each written by a real build. The current CLI must read the same history, repeat nothing, apply a new migration and finish the paused backfills. It needs no old release and no npm access.
+
+There is one example for each format, not for each release. `01.json` covers 0.1.0 to 0.5.0, and `02.json` covers 0.6.0 onwards. A second test fails if this build writes anything the newest example does not have. If you meant to change the format, check that the older examples still pass, then save a new one:
+
+```sh
+nub run build:tools
+cd e2e && node upgrade/capture.ts 03.json
+```
+
+Never edit or replace an example that a release has written. Users still have that state.
+
+The examples do not cover failed or uncertain attempts, or running an older CLI after an upgrade.
+
+`nub run test:release` does the same with real packages: it installs the latest release from npm, lets it write the state, and continues with the packed CLI. The [release workflow](releasing.md) runs it before staging. Pull requests do not, because the result depends on what npm serves that day.
 
 ## Compatibility suite
 

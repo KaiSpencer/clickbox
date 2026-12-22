@@ -1,0 +1,319 @@
+{
+  "writtenBy": "0.1.0",
+  "ranged": false,
+  "files": {
+    "adopted/clickbox.config.ts": "export default { journal: \"{journal}\" };\n",
+    "adopted/migrations/.clickbox.json": "{\n  \"id\": \"f3afe3e4-6e43-485a-8e63-960d8c27c3c4\"\n}\n",
+    "adopted/migrations/20261222104539_adopt/migration.sql": "CREATE TABLE daily (`id` UInt64, `n` UInt64) ENGINE = MergeTree ORDER BY id SETTINGS index_granularity = 8192;\n\nCREATE TABLE orders (`id` UInt64, `total` UInt32) ENGINE = MergeTree ORDER BY id SETTINGS index_granularity = 8192;\n\nCREATE MATERIALIZED VIEW daily_mv TO daily (`id` UInt64, `n` UInt64) AS SELECT id, count() AS n FROM orders GROUP BY id;\n",
+    "adopted/schema/daily.sql": "CREATE TABLE daily (`id` UInt64, `n` UInt64) ENGINE = MergeTree ORDER BY id SETTINGS index_granularity = 8192;\n",
+    "adopted/schema/daily_mv.sql": "CREATE MATERIALIZED VIEW daily_mv TO daily (`id` UInt64, `n` UInt64) AS SELECT id, count() AS n FROM orders GROUP BY id;\n",
+    "adopted/schema/orders.sql": "CREATE TABLE orders (`id` UInt64, `total` UInt32) ENGINE = MergeTree ORDER BY id SETTINGS index_granularity = 8192;\n",
+    "app/backfills/finished/backfill.json": "{\"source\":\"events\",\"destination\":\"mirror\",\"requires\":\"20260101000002_copies\",\"from\":1,\"to\":7,\"batchSize\":3}",
+    "app/backfills/finished/backfill.sql": "INSERT INTO mirror SELECT id FROM events WHERE id >= {from:UInt64} AND id < {to:UInt64}\n",
+    "app/backfills/finished/verify.sql": "SELECT NOT EXISTS (SELECT id FROM events WHERE id >= {from:UInt64} AND id < {to:UInt64} EXCEPT ALL SELECT id FROM mirror WHERE id >= {from:UInt64} AND id < {to:UInt64}) AND NOT EXISTS (SELECT id FROM mirror WHERE id >= {from:UInt64} AND id < {to:UInt64} EXCEPT ALL SELECT id FROM events WHERE id >= {from:UInt64} AND id < {to:UInt64}) AS ok\n",
+    "app/backfills/paused/backfill.json": "{\"source\":\"events\",\"destination\":\"copies\",\"requires\":\"20260101000002_copies\",\"from\":1,\"to\":7,\"batchSize\":2}",
+    "app/backfills/paused/backfill.sql": "INSERT INTO copies SELECT id FROM events WHERE id >= {from:UInt64} AND id < {to:UInt64}\n",
+    "app/backfills/paused/verify.sql": "SELECT NOT EXISTS (SELECT id FROM events WHERE id >= {from:UInt64} AND id < {to:UInt64} EXCEPT ALL SELECT id FROM copies WHERE id >= {from:UInt64} AND id < {to:UInt64}) AND NOT EXISTS (SELECT id FROM copies WHERE id >= {from:UInt64} AND id < {to:UInt64} EXCEPT ALL SELECT id FROM events WHERE id >= {from:UInt64} AND id < {to:UInt64}) AS ok\n",
+    "app/clickbox.config.ts": "export default { journal: \"{journal}\" };\n",
+    "app/migrations/.clickbox.json": "{\"id\":\"614c97ba-eb72-49e6-8b17-523d80af5e83\"}",
+    "app/migrations/20260101000000_events/migration.sql": "CREATE TABLE events (id UInt32) ENGINE = MergeTree ORDER BY id;\n",
+    "app/migrations/20260101000001_seed/migration.sql": "INSERT INTO events VALUES (1), (2), (3), (4), (5), (6);\n",
+    "app/migrations/20260101000002_copies/migration.sql": "CREATE TABLE copies (id UInt32) ENGINE = MergeTree ORDER BY id;\nCREATE TABLE mirror (id UInt32) ENGINE = MergeTree ORDER BY id;\nCREATE TABLE ranged (id UInt32) ENGINE = MergeTree ORDER BY id;\n",
+    "app/schema/copies.sql": "CREATE TABLE copies (id UInt32) ENGINE = MergeTree ORDER BY id\n",
+    "app/schema/events.sql": "CREATE TABLE events (id UInt32) ENGINE = MergeTree ORDER BY id\n",
+    "app/schema/mirror.sql": "CREATE TABLE mirror (id UInt32) ENGINE = MergeTree ORDER BY id\n",
+    "app/schema/ranged.sql": "CREATE TABLE ranged (id UInt32) ENGINE = MergeTree ORDER BY id\n"
+  },
+  "objects": [
+    {
+      "name": "{journal}",
+      "create": "CREATE TABLE {journal}\n(\n    `project` UUID,\n    `database_name` String DEFAULT currentDatabase(),\n    `path` String,\n    `digest` String,\n    `attempt` String,\n    `phase` String,\n    `recorded_at` DateTime64(3) DEFAULT now64(3),\n    `checksum_version` UInt8 DEFAULT 1,\n    `query_id` String ALIAS attempt,\n    `duration_ms` Nullable(UInt64)\n)\nENGINE = MergeTree\nORDER BY (project, database_name, path, attempt)\nSETTINGS index_granularity = 8192",
+      "rows": [
+        {
+          "project": "614c97ba-eb72-49e6-8b17-523d80af5e83",
+          "database_name": "{app}",
+          "path": "20260101000000_events/migration.sql",
+          "digest": "d93aef3326f215ff37ba2417834529d9da0dd7e0be15db4dd6ef5bba6a8840b0",
+          "attempt": "f781083f-e09b-45ae-ad6a-f3c05222c06b",
+          "phase": "started",
+          "recorded_at": "2026-12-22 10:45:38.698",
+          "checksum_version": 1,
+          "duration_ms": null
+        },
+        {
+          "project": "614c97ba-eb72-49e6-8b17-523d80af5e83",
+          "database_name": "{app}",
+          "path": "20260101000000_events/migration.sql",
+          "digest": "d93aef3326f215ff37ba2417834529d9da0dd7e0be15db4dd6ef5bba6a8840b0",
+          "attempt": "f781083f-e09b-45ae-ad6a-f3c05222c06b",
+          "phase": "succeeded",
+          "recorded_at": "2026-12-22 10:45:38.715",
+          "checksum_version": 1,
+          "duration_ms": 13
+        },
+        {
+          "project": "614c97ba-eb72-49e6-8b17-523d80af5e83",
+          "database_name": "{app}",
+          "path": "20260101000001_seed/migration.sql",
+          "digest": "34cc199dc797ddb18261b5fa8d4aeceb5400f2d67990a6770bd79f8d790a7fbe",
+          "attempt": "787d06a1-1c80-46f7-8088-94a546731bd2",
+          "phase": "started",
+          "recorded_at": "2026-12-22 10:45:38.720",
+          "checksum_version": 1,
+          "duration_ms": null
+        },
+        {
+          "project": "614c97ba-eb72-49e6-8b17-523d80af5e83",
+          "database_name": "{app}",
+          "path": "20260101000001_seed/migration.sql",
+          "digest": "34cc199dc797ddb18261b5fa8d4aeceb5400f2d67990a6770bd79f8d790a7fbe",
+          "attempt": "787d06a1-1c80-46f7-8088-94a546731bd2",
+          "phase": "succeeded",
+          "recorded_at": "2026-12-22 10:45:38.734",
+          "checksum_version": 1,
+          "duration_ms": 10
+        },
+        {
+          "project": "614c97ba-eb72-49e6-8b17-523d80af5e83",
+          "database_name": "{app}",
+          "path": "20260101000002_copies/migration.sql#00000001",
+          "digest": "748cb15f2f3490a2911beb0514c5ad1d37a78063d44f4e4fc558f544373f4847",
+          "attempt": "3f9afd4a-5a7b-454a-993a-4dd9a6ad7c71",
+          "phase": "started",
+          "recorded_at": "2026-12-22 10:45:38.740",
+          "checksum_version": 1,
+          "duration_ms": null
+        },
+        {
+          "project": "614c97ba-eb72-49e6-8b17-523d80af5e83",
+          "database_name": "{app}",
+          "path": "20260101000002_copies/migration.sql#00000001",
+          "digest": "748cb15f2f3490a2911beb0514c5ad1d37a78063d44f4e4fc558f544373f4847",
+          "attempt": "3f9afd4a-5a7b-454a-993a-4dd9a6ad7c71",
+          "phase": "succeeded",
+          "recorded_at": "2026-12-22 10:45:38.755",
+          "checksum_version": 1,
+          "duration_ms": 12
+        },
+        {
+          "project": "614c97ba-eb72-49e6-8b17-523d80af5e83",
+          "database_name": "{app}",
+          "path": "20260101000002_copies/migration.sql#00000002",
+          "digest": "748cb15f2f3490a2911beb0514c5ad1d37a78063d44f4e4fc558f544373f4847",
+          "attempt": "d55872df-7b32-4c8a-9e24-2b57ba8a46bc",
+          "phase": "started",
+          "recorded_at": "2026-12-22 10:45:38.758",
+          "checksum_version": 1,
+          "duration_ms": null
+        },
+        {
+          "project": "614c97ba-eb72-49e6-8b17-523d80af5e83",
+          "database_name": "{app}",
+          "path": "20260101000002_copies/migration.sql#00000002",
+          "digest": "748cb15f2f3490a2911beb0514c5ad1d37a78063d44f4e4fc558f544373f4847",
+          "attempt": "d55872df-7b32-4c8a-9e24-2b57ba8a46bc",
+          "phase": "succeeded",
+          "recorded_at": "2026-12-22 10:45:38.774",
+          "checksum_version": 1,
+          "duration_ms": 10
+        },
+        {
+          "project": "614c97ba-eb72-49e6-8b17-523d80af5e83",
+          "database_name": "{app}",
+          "path": "20260101000002_copies/migration.sql#00000003",
+          "digest": "748cb15f2f3490a2911beb0514c5ad1d37a78063d44f4e4fc558f544373f4847",
+          "attempt": "6c907908-b23e-42df-bb88-7467d39cfbc7",
+          "phase": "started",
+          "recorded_at": "2026-12-22 10:45:38.779",
+          "checksum_version": 1,
+          "duration_ms": null
+        },
+        {
+          "project": "614c97ba-eb72-49e6-8b17-523d80af5e83",
+          "database_name": "{app}",
+          "path": "20260101000002_copies/migration.sql#00000003",
+          "digest": "748cb15f2f3490a2911beb0514c5ad1d37a78063d44f4e4fc558f544373f4847",
+          "attempt": "6c907908-b23e-42df-bb88-7467d39cfbc7",
+          "phase": "succeeded",
+          "recorded_at": "2026-12-22 10:45:38.794",
+          "checksum_version": 1,
+          "duration_ms": 11
+        },
+        {
+          "project": "f3afe3e4-6e43-485a-8e63-960d8c27c3c4",
+          "database_name": "{adopted}",
+          "path": "20261222104539_adopt",
+          "digest": "972fc6cc381a2a9808b8a0074d4182dae1d6e0ade6cb74b38657af3ee3ce527c",
+          "attempt": "c583abcc-b02f-4bc1-a25a-c736e48ab327",
+          "phase": "adopted",
+          "recorded_at": "2026-12-22 10:45:39.832",
+          "checksum_version": 1,
+          "duration_ms": null
+        }
+      ]
+    },
+    {
+      "name": "{journal}_backfills",
+      "create": "CREATE TABLE {journal}_backfills\n(\n    `project` UUID,\n    `database_name` String DEFAULT currentDatabase(),\n    `path` String,\n    `digest` String,\n    `attempt` String,\n    `phase` String,\n    `recorded_at` DateTime64(3) DEFAULT now64(3),\n    `checksum_version` UInt8 DEFAULT 1,\n    `query_id` String ALIAS attempt,\n    `duration_ms` Nullable(UInt64)\n)\nENGINE = MergeTree\nORDER BY (project, database_name, path, attempt)\nSETTINGS index_granularity = 8192",
+      "rows": [
+        {
+          "project": "614c97ba-eb72-49e6-8b17-523d80af5e83",
+          "database_name": "{app}",
+          "path": "finished/0",
+          "digest": "2aa8b2718ea3bfa06660ec7944fc7a9ba63d58aabb4be2dbfd424f1d2292f61d:4d4ef3ef0f1f666eb4c5377b3ed8a2b875e49d45164e19ca2d36d501fb6ccb3c:e9eb391052e0bca792a894bd23b577d6eaf29059e9925f41f60e4c3457541d41",
+          "attempt": "0947f131-0bef-4799-a1a1-dabbf310e2c7",
+          "phase": "started",
+          "recorded_at": "2026-12-22 10:45:39.389",
+          "checksum_version": 1,
+          "duration_ms": null
+        },
+        {
+          "project": "614c97ba-eb72-49e6-8b17-523d80af5e83",
+          "database_name": "{app}",
+          "path": "finished/0",
+          "digest": "2aa8b2718ea3bfa06660ec7944fc7a9ba63d58aabb4be2dbfd424f1d2292f61d:4d4ef3ef0f1f666eb4c5377b3ed8a2b875e49d45164e19ca2d36d501fb6ccb3c:e9eb391052e0bca792a894bd23b577d6eaf29059e9925f41f60e4c3457541d41",
+          "attempt": "0947f131-0bef-4799-a1a1-dabbf310e2c7",
+          "phase": "succeeded",
+          "recorded_at": "2026-12-22 10:45:39.399",
+          "checksum_version": 1,
+          "duration_ms": null
+        },
+        {
+          "project": "614c97ba-eb72-49e6-8b17-523d80af5e83",
+          "database_name": "{app}",
+          "path": "finished/1",
+          "digest": "2aa8b2718ea3bfa06660ec7944fc7a9ba63d58aabb4be2dbfd424f1d2292f61d:4d4ef3ef0f1f666eb4c5377b3ed8a2b875e49d45164e19ca2d36d501fb6ccb3c:e9eb391052e0bca792a894bd23b577d6eaf29059e9925f41f60e4c3457541d41",
+          "attempt": "31a2970d-e102-41c3-83db-9ead7515184c",
+          "phase": "started",
+          "recorded_at": "2026-12-22 10:45:39.409",
+          "checksum_version": 1,
+          "duration_ms": null
+        },
+        {
+          "project": "614c97ba-eb72-49e6-8b17-523d80af5e83",
+          "database_name": "{app}",
+          "path": "finished/1",
+          "digest": "2aa8b2718ea3bfa06660ec7944fc7a9ba63d58aabb4be2dbfd424f1d2292f61d:4d4ef3ef0f1f666eb4c5377b3ed8a2b875e49d45164e19ca2d36d501fb6ccb3c:e9eb391052e0bca792a894bd23b577d6eaf29059e9925f41f60e4c3457541d41",
+          "attempt": "31a2970d-e102-41c3-83db-9ead7515184c",
+          "phase": "succeeded",
+          "recorded_at": "2026-12-22 10:45:39.418",
+          "checksum_version": 1,
+          "duration_ms": null
+        },
+        {
+          "project": "614c97ba-eb72-49e6-8b17-523d80af5e83",
+          "database_name": "{app}",
+          "path": "finished/verified",
+          "digest": "2aa8b2718ea3bfa06660ec7944fc7a9ba63d58aabb4be2dbfd424f1d2292f61d:4d4ef3ef0f1f666eb4c5377b3ed8a2b875e49d45164e19ca2d36d501fb6ccb3c:e9eb391052e0bca792a894bd23b577d6eaf29059e9925f41f60e4c3457541d41",
+          "attempt": "a2708ec4-5685-4d86-993f-9629ff2a4527",
+          "phase": "verified",
+          "recorded_at": "2026-12-22 10:45:39.432",
+          "checksum_version": 1,
+          "duration_ms": null
+        },
+        {
+          "project": "614c97ba-eb72-49e6-8b17-523d80af5e83",
+          "database_name": "{app}",
+          "path": "paused/0",
+          "digest": "d677cf0da8ce4f327ffe381448001bf8461c5a81aa832509f2ad7f35c9aaca2c:d616e77663c895d5779bb9fe4dcbfde473351eebf3cc26f3d2e1dfb519e0fce7:aac081bfa5d41580c23332568a14c9f96a9fe3a70139b42303f309b5fd6d0520",
+          "attempt": "3084e62a-0c10-42b9-a870-89a3b0206860",
+          "phase": "started",
+          "recorded_at": "2026-12-22 10:45:39.089",
+          "checksum_version": 1,
+          "duration_ms": null
+        },
+        {
+          "project": "614c97ba-eb72-49e6-8b17-523d80af5e83",
+          "database_name": "{app}",
+          "path": "paused/0",
+          "digest": "d677cf0da8ce4f327ffe381448001bf8461c5a81aa832509f2ad7f35c9aaca2c:d616e77663c895d5779bb9fe4dcbfde473351eebf3cc26f3d2e1dfb519e0fce7:aac081bfa5d41580c23332568a14c9f96a9fe3a70139b42303f309b5fd6d0520",
+          "attempt": "3084e62a-0c10-42b9-a870-89a3b0206860",
+          "phase": "succeeded",
+          "recorded_at": "2026-12-22 10:45:39.100",
+          "checksum_version": 1,
+          "duration_ms": null
+        }
+      ]
+    },
+    {
+      "name": "{app}.copies",
+      "create": "CREATE TABLE {app}.copies UUID '27f73bf9-411c-4041-9faf-eba5b734d1b3'\n(\n    `id` UInt32\n)\nENGINE = MergeTree\nORDER BY id\nSETTINGS index_granularity = 8192",
+      "rows": [
+        {
+          "id": 1
+        },
+        {
+          "id": 2
+        }
+      ]
+    },
+    {
+      "name": "{app}.events",
+      "create": "CREATE TABLE {app}.events UUID '4955dae1-8651-490d-a2d6-9b56f81ac7e3'\n(\n    `id` UInt32\n)\nENGINE = MergeTree\nORDER BY id\nSETTINGS index_granularity = 8192",
+      "rows": [
+        {
+          "id": 1
+        },
+        {
+          "id": 2
+        },
+        {
+          "id": 3
+        },
+        {
+          "id": 4
+        },
+        {
+          "id": 5
+        },
+        {
+          "id": 6
+        }
+      ]
+    },
+    {
+      "name": "{app}.mirror",
+      "create": "CREATE TABLE {app}.mirror UUID '456a7537-aaec-406e-8fd9-efa024d37fec'\n(\n    `id` UInt32\n)\nENGINE = MergeTree\nORDER BY id\nSETTINGS index_granularity = 8192",
+      "rows": [
+        {
+          "id": 1
+        },
+        {
+          "id": 2
+        },
+        {
+          "id": 3
+        },
+        {
+          "id": 4
+        },
+        {
+          "id": 5
+        },
+        {
+          "id": 6
+        }
+      ]
+    },
+    {
+      "name": "{app}.ranged",
+      "create": "CREATE TABLE {app}.ranged UUID 'f0087bd1-4145-4a0d-a803-8571429826d8'\n(\n    `id` UInt32\n)\nENGINE = MergeTree\nORDER BY id\nSETTINGS index_granularity = 8192",
+      "rows": []
+    },
+    {
+      "name": "{adopted}.daily",
+      "create": "CREATE TABLE {adopted}.daily UUID '53c8b635-bc22-46ba-9de4-3bc885d7ada9'\n(\n    `id` UInt64,\n    `n` UInt64\n)\nENGINE = MergeTree\nORDER BY id\nSETTINGS index_granularity = 8192",
+      "rows": []
+    },
+    {
+      "name": "{adopted}.orders",
+      "create": "CREATE TABLE {adopted}.orders UUID '69c3be0b-e8a4-4d70-849e-33023d6be2b0'\n(\n    `id` UInt64,\n    `total` UInt32\n)\nENGINE = MergeTree\nORDER BY id\nSETTINGS index_granularity = 8192",
+      "rows": []
+    },
+    {
+      "name": "{adopted}.daily_mv",
+      "create": "CREATE MATERIALIZED VIEW {adopted}.daily_mv UUID '9beb271a-2232-439a-bea9-b1d348b31e14' TO {adopted}.daily\n(\n    `id` UInt64,\n    `n` UInt64\n)\nAS SELECT\n    id,\n    count() AS n\nFROM {adopted}.orders\nGROUP BY id",
+      "rows": []
+    }
+  ]
+}
