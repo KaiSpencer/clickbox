@@ -288,6 +288,44 @@ test("names both files when two branches use one name differently", () => {
   ).toEqual(["queries/b.sql"]);
 });
 
+test("keeps apart what several unmerged branches moved to one name", () => {
+  const { dir, git, write, commit } = repository();
+  write("queries/a.sql", sql("one"));
+  write("queries/c.sql", "SELECT 'something else entirely'\n");
+  commit();
+  for (const name of ["a", "c"]) {
+    git("checkout", "-q", "-b", "from-" + name, "main");
+    git("mv", `queries/${name}.sql`, "queries/b.sql");
+    commit();
+    write("queries/b.sql", `SELECT 'edited ${name}'\n`);
+    commit();
+  }
+  git("checkout", "-q", "main");
+  const { versions } = read(dir);
+  for (const name of ["a", "c"])
+    expect(
+      versions.get(sourceHash(`SELECT 'edited ${name}'\n`))?.files,
+    ).toEqual(["queries/a.sql", "queries/c.sql"]);
+});
+
+test("follows ten thousand moves, and stops at its deadline", () => {
+  const time = 1;
+  const blob = "b".repeat(40);
+  const chain = Array.from({ length: 10_000 }, (_, i) => ({
+    time,
+    blob,
+    from: `${9999 - i}.sql`,
+    path: `${10_000 - i}.sql`,
+  }));
+  const isFirst = (path: string) => path === "0.sql";
+  const { elsewhere } = currentNames([], chain.slice(-500), isFirst);
+  expect(new Set(elsewhere.flat())).toEqual(new Set(["0.sql"]));
+  const start = performance.now();
+  const late = currentNames([], chain, isFirst, start + 200);
+  expect(performance.now() - start).toBeLessThan(2000);
+  expect(late.elsewhere.length).toBeLessThan(chain.length);
+});
+
 test("follows a file on a branch that still has its old name", () => {
   const time = 1;
   const blob = "b".repeat(40);

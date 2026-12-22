@@ -83,7 +83,8 @@ const run = Effect.fn("Insights.run")(function* (args: string[]) {
   // The connection worked, so the URL is valid. Leave out its credentials.
   const { host } = new URL(url);
   const current = new Set([...files.values()].flat());
-  let file = path && display(target.root, resolve(path));
+  const file = path && display(target.root, resolve(path));
+  let only = file === undefined ? undefined : [file];
   // Other files can have had the text of a current one, so Git is needed even
   // when every tag matches the working tree.
   const past =
@@ -103,15 +104,15 @@ const run = Effect.fn("Insights.run")(function* (args: string[]) {
             ? `. Its history can be incomplete, because ${past.missing}.`
             : ", now or in its Git history."),
       );
-    // A file that moved has one new name.
-    if (names.size === 1) [file] = names;
+    // The files that had this name have others now.
+    only = [...names].sort();
   }
-  const insights = summarize(log, files, { ...values, host, file }, past);
+  const insights = summarize(log, files, { ...values, host, only }, past);
   const message = warning(log.server.version);
   if (message) console.error("Clickbox: " + message);
   if (json) return JSON.stringify(insights);
   const tagged = log.usage.reduce((ms, u) => ms + (u.hash ? u.totalMs : 0), 0);
-  return text(insights, { tagged, now: log.server.now, file });
+  return text(insights, { tagged, now: log.server.now, only });
 });
 
 function failure(error: unknown) {

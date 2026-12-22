@@ -100,41 +100,64 @@ function follow(changes: Change[]) {
   return { names, moved };
 }
 
-/** Names the file of each change, first on this branch and then on others. */
+/**
+ * Names the files of each change, on this branch and on others. Stops at the
+ * deadline, and then names only the newest changes.
+ */
 export function currentNames(
   here: Change[],
   elsewhere: Change[],
   exists: (path: string) => boolean,
+  deadline = Infinity,
 ) {
   const { names, moved } = follow(here);
   // A branch can still use the old name after another branch moved the file.
-  const last = (name: string) => {
+  const latest = new Map<string, string>();
+  const last = (path: string) => {
     const seen = new Set<string>();
+    let name = path;
     while (moved.has(name) && !seen.has(name)) {
+      const known = latest.get(name);
+      if (known !== undefined) {
+        name = known;
+        break;
+      }
       seen.add(name);
       name = moved.get(name)!;
       if (exists(name)) break;
     }
+    for (const one of seen) latest.set(one, name);
     return name;
   };
-  const origins = new Map<string, string>();
+  // Several branches can give the same name to different files.
+  const origins = new Map<string, Set<string>>();
   for (const { from, path } of elsewhere)
-    if (from !== undefined) origins.set(path, from);
+    if (from !== undefined)
+      origins.set(path, (origins.get(path) ?? new Set()).add(from));
+  // A move that was never merged is still the file that this branch has. When
+  // the names are used for other files too, it can be any of them.
+  const candidates = (path: string, name: string) => {
+    const all = new Set([path, name]);
+    const known = new Set<string>();
+    for (const one of all) {
+      for (const from of origins.get(one) ?? []) all.add(from);
+      for (const now of [one, last(one)]) if (exists(now)) known.add(now);
+    }
+    return known.size ? [...known] : [last(name)];
+  };
+  const resolved = new Map<string, string[]>();
+  const others: string[][] = [];
+  for (const [i, name] of follow(elsewhere).names.entries()) {
+    if (performance.now() > deadline) break;
+    const { path } = elsewhere[i]!;
+    const key = path + "\0" + name;
+    const files = resolved.get(key) ?? candidates(path, name);
+    resolved.set(key, files);
+    others.push(files);
+  }
   return {
     here: names.map((name) => [exists(name) ? name : last(name)]),
-    // A move that was never merged is still the file that this branch has. When
-    // this branch uses the same names for other files, it can be any of them.
-    elsewhere: follow(elsewhere).names.map((name, i) => {
-      const all = new Set([elsewhere[i]!.path, name]);
-      for (const one of all) {
-        const from = origins.get(one);
-        if (from !== undefined) all.add(from);
-      }
-      const known = new Set(
-        [...all].flatMap((one) => [one, last(one)]).filter(exists),
-      );
-      return known.size ? [...known] : [last(name)];
-    }),
+    elsewhere: others,
   };
 }
 
@@ -266,9 +289,15 @@ export function history(
     const elsewhere = here.late
       ? { changes: [], late: true }
       : readLog(root, logs, ["--all", "--not", "HEAD"]);
-    const current = currentNames(here.changes, elsewhere.changes, exists);
+    const current = currentNames(
+      here.changes,
+      elsewhere.changes,
+      exists,
+      deadline - forVersions / 2,
+    );
+    const unnamed = current.elsewhere.length < elsewhere.changes.length;
     const named = (list: Change[], files: string[][]) =>
-      list.map((change, i) => ({ ...change, files: files[i]! }));
+      files.map((names, i) => ({ ...list[i]!, files: names }));
     const changes = merge(
       named(here.changes, current.here),
       named(elsewhere.changes, current.elsewhere),
@@ -292,7 +321,7 @@ export function history(
     const { hashes, late } = wanted.length
       ? readBlobs(root, deadline, wanted)
       : { hashes: new Map<string, string>(), late: false };
-    if (elsewhere.late || late)
+    if (elsewhere.late || unnamed || late)
       missing.push("reading all of the Git history takes too long");
     else if (hashes.size < wanted.length)
       missing.push("this clone does not have the text of every version");

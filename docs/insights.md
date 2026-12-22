@@ -61,7 +61,7 @@ Time per run vs previous 7d: +38% (new version 3 days ago)
 Read from one server, ch-1 (ClickHouse 26.8.68.13). Each server keeps its own log, so queries that ran on others are not included.
 ```
 
-**First seen** is the version's first run in the days that the command read, which can be later than its first run ever. A file's old name works too, and so does the name of a deleted file.
+**First seen** is the version's first run in the days that the command read, which can be later than its first run ever. A file's old name works too, and so does the name of a deleted file. If several files had that name, you see all of them.
 
 ## Options
 

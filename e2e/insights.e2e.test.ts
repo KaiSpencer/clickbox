@@ -453,6 +453,21 @@ serverTests("clickbox insights", (it) => {
           "more time, memory or rows than allowed",
         );
 
+        // Two files had this name, and both have another one now.
+        for (const [to, sql] of [
+          ["left", "SELECT id AS left_id FROM people\n"],
+          ["right", "SELECT 'a different query' AS b\n"],
+        ] as const) {
+          yield* p.file("queries/once.sql", sql);
+          git("add", "-A");
+          git("commit", "-q", "-m", "x");
+          git("mv", "queries/once.sql", `queries/${to}.sql`);
+          git("commit", "-q", "-m", "x");
+        }
+        expect(p.start(["queries/once.sql"], url).stdout).toContain(
+          "No runs logged for queries/left.sql or queries/right.sql.",
+        );
+
         // Without any query left, the deleted ones can still be named.
         yield* p.fs.remove(join(p.dir, "queries"), { recursive: true });
         const [gone] = read("queries/people.sql").queries;

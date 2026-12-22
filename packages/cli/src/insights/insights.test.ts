@@ -469,21 +469,21 @@ test("shows every version of one file", () => {
   const result = summarize(
     log(rows),
     files,
-    { ...options, limit: 1, file: "a.sql" },
+    { ...options, limit: 1, only: ["a.sql"] },
     past,
   );
   expect(result.queries.map((q) => q.files)).toEqual([["a.sql"]]);
   expect(result.omitted).toBe(0);
-  const output = text(result, { tagged: 0, now, file: "a.sql" });
+  const output = text(result, { tagged: 0, now, only: ["a.sql"] });
   expect(output).toMatch(/^a \(current\) +2027-/m);
   expect(output).toMatch(/^old +20/m);
   expect(output).toContain("Failed: 1 before running, 2 while running.");
   expect(output).toMatch(/^Time per run vs previous 7d: .*new version 3 days/m);
   expect(
-    text(summarize(log(rows), files, { ...options, file: "c.sql" }, past), {
+    text(summarize(log(rows), files, { ...options, only: ["c.sql"] }, past), {
       tagged: 0,
       now,
-      file: "c.sql",
+      only: ["c.sql"],
     }),
   ).toContain("No runs logged for c.sql.");
 });

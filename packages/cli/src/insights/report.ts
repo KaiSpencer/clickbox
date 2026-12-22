@@ -157,13 +157,13 @@ export function summarize(
     seconds: number;
     by: Order;
     limit: number;
-    /** Show only the queries of this file. */
-    file?: string;
+    /** Show only the queries of these files. */
+    only?: string[] | undefined;
   },
   past?: History,
 ): Insights {
   const { server, limits, usage } = log;
-  const { host, since, seconds, by, limit, file } = options;
+  const { host, since, seconds, by, limit, only } = options;
   const order = orders[by];
   const start = server.now - seconds;
   const compared =
@@ -221,8 +221,10 @@ export function summarize(
         (a.versions[0]!.hash < b.versions[0]!.hash ? -1 : 1),
     );
   const mine =
-    file === undefined ? all : all.filter((q) => q.files.includes(file));
-  const shown = file === undefined ? mine.slice(0, limit) : mine;
+    only === undefined
+      ? all
+      : all.filter((q) => q.files.some((name) => only.includes(name)));
+  const shown = only === undefined ? mine.slice(0, limit) : mine;
   const other = usage.find((u) => !u.hash && u.runs > 0);
 
   const notes: string[] = [];
@@ -280,7 +282,7 @@ export function summarize(
       `This account does not accept all of Clickbox's limits. The log was read without a limit of ours on: ${missing.join(", ")}.`,
     );
   const unknown = all.filter((q) => !q.files.length).length;
-  if (unknown && file === undefined)
+  if (unknown && only === undefined)
     notes.push(
       `${plural(unknown, "query matches", "queries match")} no version of a file here. ` +
         (past?.missing
@@ -406,19 +408,23 @@ function trend(q: Query, now: number) {
 
 export function text(
   insights: Insights,
-  { tagged, now, file }: { tagged: number; now: number; file?: string },
+  {
+    tagged,
+    now,
+    only,
+  }: { tagged: number; now: number; only?: string[] | undefined },
 ): string {
   const { server, since, by, queries, omitted, untagged, unused } = insights;
   const lines = [
     `${server.host}, database ${server.database}, last ${since}` +
-      (file === undefined ? `, by ${labels[by]}` : ""),
+      (only === undefined ? `, by ${labels[by]}` : ""),
     "",
   ];
   const per =
     by === "memory" ? "peak" : `${labels[by].replace("total ", "")} per run`;
   const against = `${per[0]!.toUpperCase()}${per.slice(1)} vs previous ${since}`;
-  if (file !== undefined) {
-    if (!queries.length) lines.push(`No runs logged for ${file}.`);
+  if (only !== undefined) {
+    if (!queries.length) lines.push(`No runs logged for ${only.join(" or ")}.`);
     for (const q of queries) {
       if (lines.at(-1)) lines.push("");
       lines.push(name(q));
