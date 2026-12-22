@@ -51,7 +51,11 @@ const rows = await listActivity.run(client, {
 ClickHouse puts the values in before it plans the query, so a filter with a value can use the sorting key, partitions and skipping indexes, as a fixed condition can. A filter without one is always true and excludes no rows.
 
 > [!WARNING]
-> Don't write the filter with `coalesce`, `ifNull` or `if`. With `coalesce` or `ifNull`, ClickHouse can't use the sorting key for that column, and may read many more rows. `if` has the same problem on `LowCardinality` columns. For example, avoid `user_id = coalesce({userId:Nullable(UInt64)}, user_id)`.
+> Other ways to write the filter can stop ClickHouse using the sorting key for that column, so it may read many more rows. Avoid these:
+>
+> - `user_id = coalesce({userId:Nullable(UInt64)}, user_id)`
+> - `ifNull(user_id = {userId:Nullable(UInt64)}, 1)`
+> - `if({tag:Nullable(String)} IS NULL, 1, tag = {tag:Nullable(String)})`, when `tag` is a `LowCardinality` column
 
 Pass every parameter, even when it is `null`. A missing one is a type error, and fails with `InvalidParameter` at runtime, so a forgotten filter can't silently return more rows.
 

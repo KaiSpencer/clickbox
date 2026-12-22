@@ -30,6 +30,8 @@ type Index = {
   Keys?: string[];
   "Initial Granules": number;
   "Selected Granules": number;
+  "Initial Parts": number;
+  "Selected Parts": number;
 };
 const setup = Effect.gen(function* () {
   const target = yield* database;
@@ -84,17 +86,19 @@ const setup = Effect.gen(function* () {
 });
 
 // What ClickHouse skipped granules with: sorting key columns, skipping indexes
-// by name, and "month" for whole partitions.
+// by name, and "month" for whole partitions. Other stages, such as Statistics,
+// also skip data and must not count as one of these.
 const skipping = (plan: readonly Index[]) =>
   plan
     .filter((i) => i["Selected Granules"] < i["Initial Granules"])
-    .flatMap((i) =>
-      i.Type === "Skip"
-        ? [i.Name]
-        : i.Type === "PrimaryKey"
-          ? i.Keys
-          : ["month"],
-    );
+    .flatMap((i) => {
+      if (i.Type === "Skip") return [i.Name];
+      if (i.Type === "PrimaryKey") return i.Keys;
+      return /^(Min-?Max|Partition)$/i.test(i.Type) &&
+        i["Selected Parts"] < i["Initial Parts"]
+        ? ["month"]
+        : [];
+    });
 
 const none = { workspaceId: 3n, userId: null, from: null, actions: [] };
 const fixed =
