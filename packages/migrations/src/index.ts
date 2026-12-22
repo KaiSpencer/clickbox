@@ -44,6 +44,7 @@ import {
   load,
   type MigrationSteps,
 } from "./source.ts";
+import { adviseReplicas, checkReplicas } from "./replicas.ts";
 import { MigrationJournal } from "./journal.ts";
 
 export class ExecutionUncertain extends Schema.TaggedError<ExecutionUncertain>()(
@@ -288,10 +289,12 @@ const checkBaseline = Effect.fn("Migrator.checkBaseline")(function* (
 });
 
 // Replay the exact snapshot that was validated and fingerprinted by the mapper.
+// The caller knows which steps ran. The journal cannot tell, because it orders
+// them by path, and a desired schema has its tables before its views.
 export const applySteps = Effect.fn("Migrator.applySteps")(function* (
   steps: MigrationSteps,
 ) {
-  return yield* executePending(yield* pendingSteps(steps));
+  return yield* executePending(steps);
 });
 const applyLive = Effect.fn("Migrator.applyLive")(function* (
   root: string,
@@ -302,6 +305,11 @@ const applyLive = Effect.fn("Migrator.applyLive")(function* (
 ) {
   const history = yield* (yield* MigrationJournal).read;
   const pending = yield* Effect.fromResult(plan(steps, history));
+  yield* (pending.length ? checkReplicas : adviseReplicas)({
+    project: !!id,
+    // A prerequisite is read from the history of the backfills.
+    jobs: pending.some((step) => step.requires),
+  });
   yield* checkBaseline(pending);
   const approved = yield* preflight(
     root,
