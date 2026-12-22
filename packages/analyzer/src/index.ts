@@ -166,7 +166,7 @@ const analyzeParsed = Effect.fn("Analyzer.analyze")(function* (
 // Describe the query once for each combination of the values that decide a
 // branch, and name the values that cause a mistake.
 const describeChoices = Effect.fn("Analyzer.choices")(function* (
-  { values, reached, shapes }: ReturnType<typeof findChoices>,
+  { values, reached, shapes, types }: ReturnType<typeof findChoices>,
   params: Fields,
   samples: Readonly<Fields>,
   describe: (choice: Choice) => Effect.Effect<unknown[], DatabaseError>,
@@ -222,9 +222,10 @@ const describeChoices = Effect.fn("Analyzer.choices")(function* (
       ? first.error
       : undefined;
   const shaped = sampled.some((name) => shapes.has(name));
-  // The name of a missing field has a dot, as in `event.status`.
+  // The name of a missing field has a dot, as in `event.status`. The HTTP client
+  // leaves out the start of the message.
   const plainName =
-    /^[^`]*DB::Exception: Unknown expression (?:or function )?identifier `[^`.]+`/;
+    /^(?:[^`]*DB::Exception: )?Unknown expression (?:or function )?identifier `[^`.]+`/;
   const isDefinite = ({ reason, cause }: DatabaseError) =>
     definite.has(reason!) &&
     (!shaped ||
@@ -294,12 +295,13 @@ const describeChoices = Effect.fn("Analyzer.choices")(function* (
       schema: true,
     });
   const decoded = [];
+  const typed = sampled.some((name) => types.has(name));
   let unsupported = false;
   for (const { choice, rows } of [...results, ...retried]) {
     if (!rows) continue;
     const result = yield* Effect.result(decodeDescription(rows));
     // A sample can name a type that has no fields or that Clickbox can't read.
-    if (result._tag === "Failure" && shaped && choice !== usual)
+    if (result._tag === "Failure" && typed && choice !== usual)
       unsupported = true;
     else decoded.push({ choice, result });
   }

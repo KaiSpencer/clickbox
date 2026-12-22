@@ -166,6 +166,11 @@ serverTests("Sorting", (it) => {
           "SELECT user_id FROM activity WHERE if({all:Nullable(Bool)} IS NULL, nope, 1)",
           "UNKNOWN_IDENTIFIER when all is null",
         ],
+        // Read from the message, which the HTTP client shortens.
+        [
+          "WITH JSONExtract(action, {key:String}, 'Tuple(status String)') AS event SELECT user_id FROM activity WHERE event.status = 'failed' AND if({b:Bool}, nope, 1)",
+          "UNKNOWN_IDENTIFIER when b is true",
+        ],
       ] as const)
         expect(yield* fails(sql)).toEqual({ code: "CB1003", message });
       // Sample text that is not a number, a date or a time zone.

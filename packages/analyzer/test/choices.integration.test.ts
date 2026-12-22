@@ -20,14 +20,33 @@ layer(Database.chdb, { excludeTestServices: true })(
         ) ENGINE = MergeTree ORDER BY id`,
       );
       const calls: Record<string, string | null>[] = [];
-      const check = (sql: string, samples: Record<string, string> = {}) => {
+      const check = (
+        sql: string,
+        samples: Record<string, string> = {},
+        shorten = false,
+      ) => {
         calls.length = 0;
         return analyze(sql).pipe(
           Effect.provideService(AnalysisEngine, {
             samples,
             rows: (query, bindings, http) => {
               calls.push(bindings);
-              return db.rows(query, bindings, http);
+              const rows = db.rows(query, bindings, http);
+              // As the HTTP client does.
+              return shorten
+                ? rows.pipe(
+                    Effect.mapError(
+                      ({ operation, reason, cause }) =>
+                        new DatabaseError({
+                          operation,
+                          reason,
+                          cause: Error(
+                            String(cause).replace(/^.*Exception: /s, ""),
+                          ),
+                        }),
+                    ),
+                  )
+                : rows;
             },
           }),
         );
@@ -317,6 +336,26 @@ layer(Database.chdb, { excludeTestServices: true })(
           yield* check(
             `WITH ${event} AS event SELECT id FROM orders WHERE if({b:Bool}, event.status = 'failed', 1)`,
           );
+        const keyed =
+          "WITH JSONExtract(name, {key:String}, 'Tuple(status String)') AS event ";
+        for (const shorten of [false, true])
+          expect(
+            yield* check(
+              keyed +
+                "SELECT id FROM orders WHERE event.status = 'failed' AND if({b:Bool}, nope, 1)",
+              {},
+              shorten,
+            ).pipe(Effect.flip, Effect.map(diagnostic)),
+          ).toMatchObject({ message: "UNKNOWN_IDENTIFIER when b is true" });
+        // A key doesn't decide the type of another value.
+        expect(
+          yield* fails(
+            keyed +
+              "SELECT JSONExtract(name, if({details:Bool}, 'JSON(a UInt64)', 'String')) AS data FROM orders WHERE event.status = 'failed'",
+          ),
+        ).toMatchObject({
+          message: expect.stringContaining("when details is true"),
+        });
         // A name without a dot is not a field.
         expect(
           yield* fails(

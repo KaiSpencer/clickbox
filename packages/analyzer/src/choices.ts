@@ -227,9 +227,8 @@ export function findChoices(
     values.set(name, type.kind === "Nullable" ? [...list, null] : list);
   }
 
-  // The parameters that supply a type, or the names in one, and so decide which
-  // fields exist.
-  const shapes = new Set<string>();
+  // The parameters that supply a type, or the names in one.
+  const types = new Set<string>();
   for (const call of calls) {
     const list = args(call);
     const fn = String(call.name).toLowerCase();
@@ -247,9 +246,11 @@ export function findChoices(
     )
       type = list[1];
     else if (fn === "nested") type = list[0];
-    walk(type, none, (name) => shapes.add(name));
+    walk(type, none, (name) => types.add(name));
   }
-  // In `event.status`, anything that `event` is calculated from can decide.
+  // Those that decide which fields exist. In `event.status`, that is anything
+  // that `event` is calculated from.
+  const shapes = new Set(types);
   for (const root of roots)
     for (const target of named.get(root) ?? [])
       if (target.type === "Function")
@@ -431,7 +432,7 @@ export function findChoices(
     visit(tree, false);
     return found;
   }
-  return { values, reached, shapes };
+  return { values, reached, shapes, types };
 }
 
 // The choice with the project's samples, or with `false` and the first name.
