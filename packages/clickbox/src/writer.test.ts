@@ -691,7 +691,8 @@ test("an aborted write keeps nothing from its caller", async () => {
   }
   await vi.waitFor(() => {
     collect();
-    expect(contexts.filter((c) => c.deref()).length).toBeLessThanOrEqual(1);
+    // The first call started the batch's timer, and the engine may hold the last.
+    expect(contexts.filter((c) => c.deref()).length).toBeLessThanOrEqual(2);
   });
   const close = writer.close();
   await sent(1);
