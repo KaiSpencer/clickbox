@@ -32,6 +32,7 @@ serverTests("Query IDs", (it) => {
         const bulk = file(
           "INSERT INTO t (id) FORMAT RowBinaryWithNamesAndTypes",
         );
+        const queued = file(bulk.compiled);
         yield* Effect.promise(async () => {
           await admin.command({
             query: `ALTER USER ${reader.name} SETTINGS readonly=1`,
@@ -41,6 +42,12 @@ serverTests("Query IDs", (it) => {
           });
           await command(write, { id: "UInt64" }).execute(client, { id: 1n });
           await insert("t", ["id"], bulk).insert(client, [{ id: 2n }]);
+          const grouped = insert("t", ["id"], queued);
+          await Promise.all(
+            [3n, 4n].map((id) =>
+              grouped.insert(client, [{ id }], { asyncInsert: true }),
+            ),
+          );
           // SQL imports always send joinUseNulls. ClickHouse rejects the ID of
           // a running query, so concurrent calls need different ones.
           const q = query(read, { id: "UInt64" }, { joinUseNulls: false });
@@ -53,6 +60,7 @@ serverTests("Query IDs", (it) => {
             [read, reader.name, 5],
             [write, undefined, 1],
             [bulk, undefined, 1],
+            [queued, undefined, 2],
           ] as const) {
             const log = await admin.query({
               query: `SELECT toUInt32(uniqExact(query_id)) AS n, any(user) AS user
