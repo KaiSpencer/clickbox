@@ -1,0 +1,120 @@
+import { DatabaseError } from "@clickbox/core";
+import { sourceHash } from "@clickbox/mapper/source-hash";
+import * as Cause from "effect/Cause";
+import * as Effect from "effect/Effect";
+import { readFileSync } from "node:fs";
+import { parseArgs } from "node:util";
+import { config } from "../config.ts";
+import {
+  discover,
+  display,
+  InputError,
+  NoQueries,
+  project,
+} from "../discovery.ts";
+import { warning } from "../server-version.ts";
+import { LogError, readLog } from "./log.ts";
+import { isOrder, period, summarize, text } from "./report.ts";
+
+const usage =
+  "Usage: clickbox insights [--since <period>] [--by time|rows|bytes|memory] [--limit <n>] [-p, --project <directory|tsconfig>] [--json]\n\nRanks the project's SQL files by what they cost on the server in CLICKBOX_URL, from its query log. A period is a number of hours or days, such as 12h or 7d. Changes nothing on the server.";
+
+function options(args: string[]) {
+  let values;
+  try {
+    ({ values } = parseArgs({
+      args,
+      options: {
+        project: { type: "string", short: "p" },
+        since: { type: "string", default: "7d" },
+        by: { type: "string", default: "time" },
+        limit: { type: "string", default: "20" },
+        json: { type: "boolean" },
+        help: { type: "boolean", short: "h" },
+      },
+    }));
+  } catch {
+    throw new InputError(usage);
+  }
+  const { since, by, limit } = values;
+  const seconds = period(since);
+  if (seconds === undefined)
+    throw new InputError(
+      "Expected --since as hours or days, such as 12h or 7d, up to 366d",
+    );
+  if (!isOrder(by))
+    throw new InputError("Expected --by time, rows, bytes or memory");
+  if (!/^[1-9]\d{0,3}$/.test(limit))
+    throw new InputError("Expected --limit from 1 to 9999");
+  return { ...values, by, seconds, limit: Number(limit) };
+}
+
+const run = Effect.fn("Insights.run")(function* (args: string[]) {
+  const { help, json, ...values } = options(args);
+  if (help) return usage;
+  const url = process.env.CLICKBOX_URL;
+  if (!url)
+    throw new InputError("Set CLICKBOX_URL to the server to read the log of");
+  const target = project(values.project);
+  const settings = yield* config(target.root).pipe(
+    Effect.mapError(() => new InputError("Invalid clickbox.config.ts")),
+  );
+  if (settings.migrations) target.migrations = settings.migrations;
+  // Files with the same text share a hash.
+  const files = new Map<string, string[]>();
+  for (const file of discover(target, [], settings.benchmarks?.directory)) {
+    const hash = sourceHash(readFileSync(file, "utf8"));
+    files.set(hash, [...(files.get(hash) ?? []), display(target.root, file)]);
+  }
+  const log = yield* readLog(values.seconds);
+  // The connection worked, so the URL is valid. Leave out its credentials.
+  const { host } = new URL(url);
+  const insights = summarize(log, files, { ...values, host });
+  const message = warning(log.server.version);
+  if (message) console.error("Clickbox: " + message);
+  if (json) return JSON.stringify(insights);
+  const tagged = log.usage.reduce((ms, u) => ms + (u.hash ? u.totalMs : 0), 0);
+  return text(insights, { tagged });
+});
+
+function failure(error: unknown) {
+  if (error instanceof NoQueries)
+    return {
+      code: "CB3001",
+      message:
+        "Found no SQL files in this project. Run the command in your application's directory, or name its tsconfig.json with --project.",
+    };
+  if (error instanceof InputError)
+    return { code: "CB3001", message: error.message };
+  return {
+    code: "CB3002",
+    message:
+      error instanceof LogError
+        ? error.message
+        : error instanceof DatabaseError && error.operation === "connect"
+          ? // Never name unknown parameters. A password with an unescaped & in
+            // it ends up as one.
+            "Cannot use CLICKBOX_URL. Check its format and parameters, and that special characters in the password are escaped."
+          : "Could not read the query log.",
+  };
+}
+
+export const insights = (args: string[]) =>
+  Effect.suspend(() => run(args)).pipe(
+    Effect.scoped,
+    Effect.map((output) => {
+      console.log(output);
+      return 0;
+    }),
+    Effect.catchCause((cause) => {
+      if (Cause.hasInterruptsOnly(cause)) return Effect.failCause(cause);
+      return Effect.sync(() => {
+        const error = failure(Cause.squash(cause));
+        // Usage errors are reported in the requested form too.
+        if (args.includes("--json"))
+          console.log(JSON.stringify({ version: 1, error }));
+        else console.error("error " + error.code + " " + error.message);
+        return 2;
+      });
+    }),
+  );
