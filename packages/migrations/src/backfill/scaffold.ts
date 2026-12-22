@@ -821,12 +821,22 @@ export function render(
       ...right,
     ]);
   // Two sets of the same size are equal if adding one to the other does not
-  // make it larger.
+  // make it larger. A large uniq state holds only every 2nd, 4th, ... value and
+  // multiplies its size, so states of different sets can give one result. The
+  // length of a state shows how many values it holds. With the same length and
+  // result, the states are equal. Their bytes can have another order.
   const sets = values.filter(isSet);
+  const approximate = sets.some((v) => v.fn === "uniq");
+  const size = (state: string) => `length(hex(${state}))`;
   const same = [
     ") AND NOT EXISTS (",
     block("  ", [
       `-- Groups in which ${list(sets.map((v) => quote(v.name)))} holds other values than ${source}`,
+      ...(approximate
+        ? [
+            "-- A large uniq state holds a sample. Its length shows how many values that is",
+          ]
+        : []),
       "SELECT " + groups,
       "FROM (",
       block("  ", [
@@ -838,11 +848,15 @@ export function render(
       "GROUP BY " + groups,
       "HAVING " +
         sets
-          .map(
-            (v) =>
-              `${call(v.fn + "Merge", v.name)} != max(finalizeAggregation(${quote(v.name)}))`,
-          )
-          .join(" OR "),
+          .flatMap((v) => [
+            `${call(v.fn + "Merge", v.name)} != max(finalizeAggregation(${quote(v.name)}))`,
+            ...(v.fn === "uniq"
+              ? [
+                  `groupUniqArray(${size(quote(v.name))}) != [${size(call("uniqMergeState", v.name))}]`,
+                ]
+              : []),
+          ])
+          .join("\n  OR "),
     ]),
   ];
   return {

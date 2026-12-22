@@ -132,7 +132,7 @@ How `verify.sql` compares a state depends on the function.
 
 - **`count`, `sum`, `min`, `max` and `avg`** are compared by their stored bytes. This finds rows that were added twice, which an average alone would hide.
 - **`uniqExact`** is compared by its values. The check fails if any value is missing or extra.
-- **`uniq`** is compared in the same way, but it is approximate. Above about 65,000 different values in a group it keeps only a sample of them, so the check can miss a small difference. Even in small groups, two different values can look the same to it, although this is rare. It does prove that both sides return the same estimate. Use `uniqExact` if you need every value checked.
+- **`uniq`** is approximate. Above 65,536 different values in a group it keeps only a sample of them, and two different values can rarely look the same to it. The check proves that both sides hold the same state, so they return the same estimate now and after later inserts. It can't see a missing value that `uniq` itself ignores. Use `uniqExact` if you need every value checked.
 
 The check compares what the table returns after merging. It accepts a duplicated row that changes nothing, because your results are still correct. This is always so for `min`, `max`, `uniq` and `uniqExact`. It also applies to a sum of zero and to an average of only `NULL` values. Add `count()` to the view if you want every duplicate to be found. Without a count, `verify.sql` has a comment that says so.
 

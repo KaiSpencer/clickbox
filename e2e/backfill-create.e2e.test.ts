@@ -525,6 +525,64 @@ serverTests("Generated backfills", (it) => {
     }),
   );
 
+  // Above 65,536 values, uniq keeps a sample. A set with missing values can then
+  // have the same estimate, and another one after the next insert.
+  it.effect("finds missing values behind an equal uniq estimate", () =>
+    Effect.gen(function* () {
+      const { exec, file, command, rows } = yield* fixture;
+      yield* file(
+        "schema/visits.sql",
+        `CREATE TABLE visits (id UInt32, user UInt64, guest Nullable(UInt64)) ENGINE = MergeTree ORDER BY id;
+         CREATE TABLE plain (id UInt32, u AggregateFunction(uniq, UInt64)) ENGINE = AggregatingMergeTree ORDER BY id;
+         CREATE MATERIALIZED VIEW plain_mv TO plain AS SELECT id, uniqState(user) AS u FROM visits GROUP BY id;
+         CREATE TABLE nulls (id UInt32, u AggregateFunction(uniq, Nullable(UInt64))) ENGINE = AggregatingMergeTree ORDER BY id;
+         CREATE MATERIALIZED VIEW nulls_mv TO nulls AS SELECT id, uniqState(guest) AS u FROM visits GROUP BY id;`,
+      );
+      yield* exec(["migrate", "generate", "visits"]);
+      yield* exec(["migrate", "apply"]);
+      const visits = (count: number) =>
+        `SELECT 1 AS id, 1000000 + number AS user, user AS guest FROM numbers(${count})`;
+      yield* command("INSERT INTO visits " + visits(65700));
+      const estimate = (query: string) =>
+        Effect.map(rows(query), ([row]) => (row as { n: number }).n);
+      const full = yield* estimate(
+        "SELECT toUInt32(uniq(user)) AS n FROM visits",
+      );
+      expect(full).toBeLessThan(65537);
+      for (const [name, column] of [
+        ["plain", "user"],
+        ["nulls", "guest"],
+      ] as const) {
+        const { verify } = yield* exec(
+          `backfill create ${name} --view ${name}_mv --from 1 --to 9 --batch-size 8`.split(
+            " ",
+          ),
+        );
+        const ok = rows(
+          verify
+            .replaceAll("{from:UInt64}", "1")
+            .replaceAll("{to:UInt64}", "9"),
+        );
+        // The view filled the table in several parts, in another order.
+        expect(yield* ok, name).toEqual([{ ok: 1 }]);
+        yield* command(`TRUNCATE TABLE ${name}`);
+        yield* command(
+          `INSERT INTO ${name} SELECT id, uniqState(${name === "plain" ? "user" : "toNullable(guest)"}) FROM (${visits(full)}) GROUP BY id`,
+        );
+        expect(
+          yield* estimate(`SELECT toUInt32(uniqMerge(u)) AS n FROM ${name}`),
+          name,
+        ).toBe(full);
+        expect(yield* ok, name).toEqual([{ ok: 0 }]);
+        yield* command(`TRUNCATE TABLE ${name}`);
+        yield* command(
+          `INSERT INTO ${name} SELECT id, uniqState(${column}) FROM visits GROUP BY id, user % 7`,
+        );
+        expect(yield* ok, name).toEqual([{ ok: 1 }]);
+      }
+    }),
+  );
+
   it.effect("fills a single count in an AggregatingMergeTree", () =>
     Effect.gen(function* () {
       const { exec, file, command, rows } = yield* fixture;

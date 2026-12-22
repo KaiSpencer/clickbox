@@ -581,6 +581,7 @@ describe("AggregatingMergeTree", () => {
           GROUP BY day
         ) AND NOT EXISTS (
           -- Groups in which users holds other values than events
+          -- A large uniq state holds a sample. Its length shows how many values that is
           SELECT day
           FROM (
             SELECT day, uniqState(user) AS users
@@ -595,6 +596,7 @@ describe("AggregatingMergeTree", () => {
           )
           GROUP BY day
           HAVING uniqMerge(users) != max(finalizeAggregation(users))
+            OR groupUniqArray(length(hex(users))) != [length(hex(uniqMergeState(users)))]
         ) AS ok"
       `);
     }),
