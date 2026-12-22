@@ -9,7 +9,7 @@ Hand-written and generated migrations follow the same admission rules. Both the 
 - **New tables.** `CREATE TABLE` with a column list, on `MergeTree`, `ReplacingMergeTree`, `SummingMergeTree`, `AggregatingMergeTree`, `CollapsingMergeTree`, `VersionedCollapsingMergeTree` or `Memory`. See [table clauses](#table-clauses).
 - **Changes to existing tables.** Column additions, drops and renames, index additions and drops, TTL, setting, codec and comment changes, new queries and schedules for materialized views, literal defaults and integer widening. A literal default can also replace a default that is an expression, or the default can be removed. An added column can use everything that a column in a new table can, except `COLLATE` and `PRIMARY KEY`. See [added columns](#added-columns), [drops with `IF EXISTS`](#drops-with-if-exists), [several changes in one statement](#several-changes-in-one-statement), [waiting for a change](#waiting-for-a-change), [indexes](#indexes), [TTLs](#ttls), [settings](#settings), [codecs and comments](#codecs-and-comments), [view queries](#changing-a-view) and [schedules](#views-with-a-schedule). A changed default must be a quoted string for `String`, or an in-range decimal integer for the signed and unsigned 8, 16, 32 and 64-bit types. Clickbox cannot yet change the expression of a computed column, or the projections and constraints of an existing table. `migrate generate` names the clause it cannot change.
 - **Integer widening.** Same signedness only, on ordinary non-key MergeTree columns. Keep the default unchanged while widening and change it separately. Use a replacement column and a verified backfill for other conversions.
-- **Views.** Incremental materialized views, and views with `REFRESH`, all with an explicit `TO` destination. Without `APPEND`, a view with `REFRESH` can so far only be used in hand-written migrations. See [view queries](#view-queries), [views with a schedule](#views-with-a-schedule) and [views that replace their table](#views-that-replace-their-table). Adoption keeps `DEFINER` and `SQL SECURITY` exactly as rendered. Review the saved identity and its privileges on each target. Deployment checks named accounts in `system.users` before sending DDL. A hand-written `CURRENT_USER` binds to the deploying account.
+- **Views.** Incremental materialized views, and views with `REFRESH`, all with an explicit `TO` destination. See [view queries](#view-queries), [views with a schedule](#views-with-a-schedule) and [views that replace their table](#views-that-replace-their-table). Adoption keeps `DEFINER` and `SQL SECURITY` exactly as rendered. Review the saved identity and its privileges on each target. Deployment checks named accounts in `system.users` before sending DDL. A hand-written `CURRENT_USER` binds to the deploying account.
 - **Data.** `INSERT … VALUES` with literal rows, for seed data.
 - **Replication.** Offline replay adapts supported `ReplicatedMergeTree` and `ReplicatedReplacingMergeTree` definitions for chDB, which tests the logical SQL only. Deployment rejects replicated engines and distributed DDL. [ClickHouse Cloud](#clickhouse-cloud) is supported because it manages replication for you.
 
@@ -222,11 +222,11 @@ SELECT toDate(at) AS day, count() AS events FROM events GROUP BY day;
 
 Everything in [views with a schedule](#views-with-a-schedule) applies, with these differences.
 
-**Where it works.** Write these migrations by hand. `migrate generate`, `migrate adopt`, `schema accept`, `schema restore` and `schema push` cannot create or change such a view yet. The target database must use the `Atomic` engine, so ClickHouse Cloud is not supported. The `TO` table must exist and use an engine of the MergeTree family.
+**Where it works.** `migrate adopt`, `schema accept`, `schema restore` and `schema push` cannot create or change such a view, or its table, yet. The target database must use the `Atomic` engine, so ClickHouse Cloud is not supported. The `TO` table must exist and use an engine of the MergeTree family.
 
 **Approval.** `EMPTY` keeps the rows only until the first refresh, so creating the view is destructive and `migrate apply` needs `--confirm`. It does not if the same migration creates the table and nothing writes to it before the view.
 
-**Changing the table.** ClickHouse builds a new table for each refresh and then swaps it in. A change made to the old table during a refresh is lost without an error. While the view exists, Clickbox refuses every `ALTER`, `INSERT`, `DROP` and `RENAME` on its table. Drop the view, change the table and create the view again in one migration:
+**Changing the table.** ClickHouse builds a new table for each refresh and then swaps it in. A change made to the old table during a refresh is lost without an error. While the view exists, Clickbox refuses every `ALTER`, `INSERT`, `DROP` and `RENAME` on its table. Drop the view, change the table and create the view again in one migration. `migrate generate` writes all three statements when the table changes:
 
 ```sql
 DROP VIEW daily_totals;
@@ -237,7 +237,7 @@ TO totals EMPTY AS
 SELECT toDate(at) AS day, count() AS events, uniq(user_id) AS users FROM events GROUP BY day;
 ```
 
-`DROP VIEW` stops a refresh that is running, and the table keeps the rows of the last one that finished. You can change the query and the schedule in place with `MODIFY QUERY` and `MODIFY REFRESH`. Adding or removing `APPEND` needs `DROP VIEW` and `CREATE`.
+`DROP VIEW` stops a refresh that is running, and the table keeps the rows of the last one that finished. The query and the schedule can change in place with `MODIFY QUERY` and `MODIFY REFRESH`. `migrate generate` does this without `--preserve-history`, because the next refresh replaces the old results. Adding or removing `APPEND` needs `DROP VIEW` and `CREATE`. `migrate generate` needs `--allow-destructive` whenever it creates such a view on a table that already exists.
 
 **Other views.** No other view can write to the table, because the next refresh would delete its rows. An incremental view cannot use the table as its source, because refreshed rows do not run incremental views. A view with `REFRESH` can read it. A [backfill](backfills.md) cannot read from or write to the table.
 

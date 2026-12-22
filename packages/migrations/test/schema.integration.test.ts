@@ -1257,3 +1257,200 @@ it.live("a warm DDL snapshot cannot hide an invalid seed", () =>
     expect(failure).toMatchObject({ path: "seed.sql" });
   }).pipe(Effect.provide(platform)),
 );
+
+const plain = (name: string, columns = "id UInt32") =>
+  `CREATE TABLE ${name} (${columns}) ENGINE=MergeTree ORDER BY id`;
+const scheduled = (to = "t", query = "id FROM s", every = "1 DAY") =>
+  `CREATE MATERIALIZED VIEW v REFRESH EVERY ${every} TO ${to} AS SELECT ${query}`;
+const dropped = "DROP VIEW v;";
+// Matches without the columns that ClickHouse writes.
+const createdView = (to: string, query = "") =>
+  expect.stringMatching(
+    new RegExp(
+      `^CREATE MATERIALIZED VIEW v REFRESH EVERY 1 DAY TO ${to}\\b[^]* EMPTY AS SELECT[^]*${query}`,
+    ),
+  );
+const deletes = "each refresh deletes all rows in";
+it.live.each<{
+  name: string;
+  before?: string[];
+  after: string[];
+  options?: Parameters<typeof generate>[2];
+  sql: unknown[];
+  risk?: string;
+  // Refused without this option.
+  needs?: "destructive" | "preserve" | "dropView";
+}>([
+  {
+    name: "created with its table",
+    before: [plain("s")],
+    after: [plain("s"), plain("t"), scheduled()],
+    sql: [expect.stringContaining("CREATE TABLE t"), createdView("t")],
+    risk: "Remove EMPTY to also run it at once.",
+  },
+  {
+    name: "created on an existing table",
+    before: [plain("s"), plain("t")],
+    after: [plain("s"), plain("t"), scheduled()],
+    options: { destructive: true },
+    needs: "destructive",
+    sql: [createdView("t")],
+    risk: deletes + " t",
+  },
+  {
+    name: "with a new query and schedule",
+    after: [
+      plain("s"),
+      plain("t"),
+      scheduled("t", "id + 1 AS id FROM s", "2 DAY"),
+    ],
+    sql: [
+      "ALTER TABLE v MODIFY REFRESH EVERY 2 DAY;",
+      expect.stringMatching(/^ALTER TABLE v MODIFY QUERY SELECT/),
+    ],
+    risk: "the next refresh replaces the rows using the new query",
+  },
+  {
+    name: "unchanged beside a change to its table",
+    after: [plain("s"), plain("t", "id UInt32, n UInt8"), scheduled()],
+    options: { destructive: true },
+    needs: "destructive",
+    sql: [dropped, "ALTER TABLE t ADD COLUMN n UInt8;", createdView("t")],
+    risk: "dropped and created again",
+  },
+  {
+    name: "with a new query beside a change to its table",
+    after: [
+      plain("s"),
+      plain("t", "id UInt32, n UInt8"),
+      scheduled("t", "id, toUInt8(5) AS n FROM s"),
+    ],
+    options: { destructive: true },
+    sql: [
+      dropped,
+      "ALTER TABLE t ADD COLUMN n UInt8;",
+      createdView("t", "AS n"),
+    ],
+  },
+  {
+    name: "beside a change to the table that it reads",
+    after: [plain("s", "id UInt32, n UInt8"), plain("t"), scheduled()],
+    sql: ["ALTER TABLE s ADD COLUMN n UInt8;"],
+  },
+  {
+    name: "with another table",
+    after: [plain("s"), plain("t"), plain("u"), scheduled("u")],
+    options: { destructive: true },
+    sql: [dropped, expect.stringContaining("CREATE TABLE u"), createdView("u")],
+  },
+  {
+    name: "with a renamed table",
+    after: [plain("s"), plain("u"), scheduled("u")],
+    options: { destructive: true, renameTable: ["t=u"] },
+    sql: [dropped, "RENAME TABLE t TO u;", createdView("u")],
+    risk: deletes + " u",
+  },
+  {
+    name: "with APPEND added",
+    after: [
+      plain("s"),
+      plain("t"),
+      scheduled("APPEND TO t").replace("TO APPEND", "APPEND"),
+    ],
+    options: { destructive: true, preserve: true },
+    needs: "preserve",
+    sql: [dropped, expect.stringContaining("APPEND TO t")],
+    risk: "Existing rows remain",
+  },
+  {
+    name: "with APPEND removed",
+    before: [
+      plain("s"),
+      plain("t"),
+      scheduled("APPEND TO t").replace("TO APPEND", "APPEND"),
+    ],
+    after: [plain("s"), plain("t"), scheduled()],
+    options: { destructive: true },
+    needs: "destructive",
+    sql: [dropped, createdView("t")],
+    risk: deletes + " t",
+  },
+  {
+    name: "in place of an incremental view",
+    before: [
+      plain("s"),
+      plain("t"),
+      "CREATE MATERIALIZED VIEW v TO t AS SELECT id FROM s",
+    ],
+    after: [plain("s"), plain("t"), scheduled()],
+    options: { destructive: true },
+    sql: [dropped, createdView("t")],
+    risk: deletes + " t",
+  },
+  {
+    name: "that becomes incremental",
+    after: [
+      plain("s"),
+      plain("t"),
+      "CREATE MATERIALIZED VIEW v TO t AS SELECT id FROM s",
+    ],
+    options: { destructive: true, preserve: true },
+    needs: "preserve",
+    sql: [dropped, expect.stringMatching(/^CREATE MATERIALIZED VIEW v TO t\b/)],
+    risk: "requires paused ingestion",
+  },
+  {
+    name: "removed with its table",
+    after: [plain("s")],
+    options: { destructive: true, dropView: ["v"], dropTable: ["t"] },
+    needs: "dropView",
+    sql: [dropped, "DROP TABLE t;"],
+    risk: "keeps the rows of the last refresh",
+  },
+])("generates a view that replaces its table $name", (scenario) =>
+  Effect.gen(function* () {
+    const { root, fs, file } = yield* fixture;
+    const { before, after, options = {}, sql, risk, needs } = scenario;
+    const write = (next: readonly string[]) =>
+      fs.writeFileString(file, next.join(";\n"));
+    yield* write(before ?? [plain("s"), plain("t"), scheduled()]);
+    yield* generate(root, "initial", {});
+    yield* write(after);
+    if (needs)
+      yield* Effect.flip(
+        generate(root, "refused", { ...options, [needs]: undefined }),
+      );
+    const result = yield* generate(root, "change", options);
+    expect(result.sql).toEqual(sql);
+    expect(result.destructive).toBe(!!options.destructive);
+    if (risk) expect(result.risks.join("\n")).toContain(risk);
+    expect((yield* generate(root, "noop", {})).path).toBeNull();
+  }).pipe(Effect.provide(platform)),
+);
+
+it.live("reverts changes to a view that replaces its table", () =>
+  Effect.gen(function* () {
+    const { root, fs, file } = yield* fixture;
+    const initial = [plain("s"), plain("t"), scheduled()];
+    yield* fs.writeFileString(file, initial.join(";\n"));
+    yield* generate(root, "initial", {});
+    yield* fs.writeFileString(
+      file,
+      [
+        plain("s"),
+        plain("t", "id UInt32, n UInt8"),
+        scheduled("t", "id, toUInt8(5) AS n FROM s"),
+      ].join(";\n"),
+    );
+    const { path } = yield* generate(root, "change", { destructive: true });
+    const name = path!.split("/").findLast((part) => part.endsWith("_change"))!;
+    const { sql } = yield* generate(root, name, { destructive: true }, true);
+    expect(sql).toEqual([
+      dropped,
+      "ALTER TABLE t DROP COLUMN n;",
+      createdView("t"),
+    ]);
+    yield* fs.writeFileString(file, initial.join(";\n"));
+    expect((yield* generate(root, "noop", {})).path).toBeNull();
+  }).pipe(Effect.provide(platform)),
+);

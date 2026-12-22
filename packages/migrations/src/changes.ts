@@ -70,6 +70,8 @@ export type Options = {
   // Where MODIFY QUERY goes among the changes to tables, or whether to drop and
   // create the view instead.
   views?: "last" | "first" | "replace";
+  // Whether views with REFRESH and without APPEND can change.
+  replacing?: boolean;
   preview?: boolean;
   chooseRename?: (
     column: string,
@@ -79,7 +81,7 @@ export type Options = {
 const replacingView = (name: string) =>
   fault(
     name,
-    "Clickbox cannot generate changes to a view with REFRESH and without APPEND yet. Write the migration by hand. If the view was changed on the server, undo that there.",
+    "This command cannot change a view with REFRESH and without APPEND, or its table, yet. Write a migration for a new change. Undo a change that was made on the server there.",
   );
 const identifier = /^[a-z_]\w*$/i;
 // Unquoted, these names would read as a clause of ADD COLUMN.
@@ -87,6 +89,8 @@ const clauseName =
   /^(AFTER|ALIAS|ASYNC|CODEC|COLLATE|COMMENT|CONSTRAINT|DEFAULT|EPHEMERAL|FIRST|IF|INDEX|MATERIALIZED|NOT|NULL|PRIMARY|PROJECTION|SETTINGS|STATISTICS|TTL)$/i;
 const quoted = (name: string) =>
   identifier.test(name) && !clauseName.test(name) ? name : "`" + name + "`";
+
+const unquoted = (name: string) => name.replace(/^`(.*)`$/, "$1");
 
 export const changes = Effect.fn("Schema.changes")(function* (
   before: Snapshot,
@@ -105,6 +109,17 @@ export const changes = Effect.fn("Schema.changes")(function* (
   const deletions = new Set(options.dropTable);
   const requeried = new Set<string>();
   const retired = new Set(options.dropView);
+  // A refresh can undo a change to the table that it replaces, so its view goes
+  // before the change and comes back after it.
+  const recreated = new Set<string>();
+  for (const { name, engine, sql } of before) {
+    const parts = engine === "MaterializedView" && (yield* viewParts(sql));
+    if (!parts || !parts.replaces) continue;
+    const table = unquoted(parts.destination);
+    const former = before.find((t) => t.name === table);
+    if (former?.sql !== after.find((t) => t.name === table)?.sql)
+      recreated.add(name);
+  }
   let rewrite = false;
   if (
     deletions.size !== (options.dropTable?.length ?? 0) ||
@@ -132,14 +147,15 @@ export const changes = Effect.fn("Schema.changes")(function* (
   }
   for (const previous of before) {
     const next = after.find((t) => t.name === previous.name);
-    if (next?.sql === previous.sql) continue;
+    if (next?.sql === previous.sql && !recreated.has(previous.name)) continue;
     const name = previous.name;
     if (!identifier.test(name))
       return yield* fault(name, "Unsupported identifier.");
     if (previous.engine === "MaterializedView") {
       const from = yield* viewParts(previous.sql);
       const to = next && (yield* viewParts(next.sql));
-      if (from?.replaces || to?.replaces) return yield* replacingView(name);
+      if ((from?.replaces || to?.replaces) && !options.replacing)
+        return yield* replacingView(name);
       const sameHead =
         !!from && !!to && from.head.join(" ") === to.head.join(" ");
       const reschedules =
@@ -148,13 +164,22 @@ export const changes = Effect.fn("Schema.changes")(function* (
       const inPlace =
         sameHead &&
         options.views !== "replace" &&
+        !recreated.has(name) &&
         !from.refresh === !to.refresh &&
+        // ClickHouse cannot change APPEND in place.
+        from.replaces === to.replaces &&
         // MODIFY QUERY infers the columns. If only they differ, one side
         // declares them, and that is a change to the view itself.
         (requeries ||
           (reschedules &&
             JSON.stringify(from.columns) === JSON.stringify(to.columns)));
-      if (next && !options.preserve && !(inPlace && !requeries))
+      // The next refresh leaves no results of the old query.
+      if (
+        next &&
+        !to?.replaces &&
+        !options.preserve &&
+        !(inPlace && !requeries)
+      )
         return yield* fault(
           name,
           "View transformation changed. Review historical results and use --preserve-history or create a side-by-side view.",
@@ -179,22 +204,30 @@ export const changes = Effect.fn("Schema.changes")(function* (
         queries.push("ALTER TABLE " + name + " MODIFY QUERY " + query + ";");
         warnings.push(
           name +
-            (to.refresh
-              ? ": the next refresh uses the new query. Existing results remain unchanged."
-              : ": only rows inserted later use the new query. Existing results remain unchanged."),
+            (to.replaces
+              ? ": the next refresh replaces the rows using the new query."
+              : to.refresh
+                ? ": the next refresh uses the new query. Existing results remain unchanged."
+                : ": only rows inserted later use the new query. Existing results remain unchanged."),
         );
         continue;
       }
       drops.push("DROP VIEW " + name + ";");
       risks.push(
         name +
-          (from?.refresh && next
-            ? ": the view is dropped and created again. Existing results remain unchanged."
-            : next
+          (to?.replaces
+            ? ": the view is dropped and created again."
+            : next && !(from?.refresh && to?.refresh)
               ? ": view replacement requires paused ingestion. Existing results remain unchanged."
-              : from?.refresh
-                ? ": the view stops adding rows to its table. Existing results remain unchanged."
-                : ": new source rows will no longer reach the destination. Existing results remain unchanged."),
+              : from?.replaces && next
+                ? ": the view is dropped and created again. Existing rows remain, and later ones are added to them."
+                : from?.replaces
+                  ? ": the table keeps the rows of the last refresh."
+                  : from?.refresh && next
+                    ? ": the view is dropped and created again. Existing results remain unchanged."
+                    : from?.refresh
+                      ? ": the view stops adding rows to its table. Existing results remain unchanged."
+                      : ": new source rows will no longer reach the destination. Existing results remain unchanged."),
       );
       continue;
     }
@@ -694,15 +727,26 @@ export const changes = Effect.fn("Schema.changes")(function* (
   }
   for (const t of after) {
     const previous = before.find((o) => o.name === t.name);
-    if (t.engine === "MaterializedView" && previous?.sql !== t.sql) {
+    if (
+      t.engine === "MaterializedView" &&
+      (previous?.sql !== t.sql || recreated.has(t.name))
+    ) {
       if (requeried.has(t.name)) continue;
-      if ((yield* viewParts(t.sql))?.replaces)
-        return yield* replacingView(t.name);
+      const parts = yield* viewParts(t.sql);
+      if (parts?.replaces) {
+        if (!options.replacing) return yield* replacingView(t.name);
+        const table = unquoted(parts.destination);
+        // A table that this migration creates has no rows to lose.
+        if (before.some((o) => o.name === table) || destinations.has(table))
+          risks.push(
+            `${t.name}: each refresh deletes all rows in ${table} and replaces them with the result of its query.`,
+          );
+      }
       const sql = yield* emptyView(t.sql);
       if (sql !== t.sql)
         warnings.push(
           t.name +
-            ": the view first adds rows at its next scheduled time. Remove EMPTY to also run it at once.",
+            ": the view first runs at its next scheduled time. Remove EMPTY to also run it at once.",
         );
       views.push(sql);
     } else if (!previous && !destinations.has(t.name)) edits.push(t.sql);
