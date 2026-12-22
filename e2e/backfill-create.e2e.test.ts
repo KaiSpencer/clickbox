@@ -494,6 +494,32 @@ serverTests("Generated backfills", (it) => {
         );
         yield* fix("throw");
         expect((yield* act("resume")).state).toBe("verified");
+
+        // Both formats name the limit that stopped a batch. A low one would also
+        // stop the queries of Clickbox itself.
+        yield* p.command(
+          `ALTER USER ${user.name} SETTINGS max_rows_to_group_by = 10000`,
+        );
+        yield* p.command(
+          "INSERT INTO events SELECT number FROM numbers(50000)",
+        );
+        yield* p.command("TRUNCATE TABLE counts");
+        for (const [name, format] of [
+          ["first", ""],
+          ["second", " --strategy range"],
+        ] as const) {
+          yield* p.exec(
+            `backfill create ${name} --view counts_mv --from 0 --to 50000 --batch-size 50000${format}`.split(
+              " ",
+            ),
+          );
+          yield* clickboxJson(
+            ["backfill", "run", name, "--ingestion-paused", p.migrations],
+            user.url,
+            /Unknown outcome.*TOO_MANY_ROWS, because of the setting max_rows_to_group_by\./,
+            p.cwd,
+          );
+        }
       }),
   );
 
@@ -587,16 +613,36 @@ serverTests("Generated backfills", (it) => {
             " ",
           ),
         );
-        // The first release already supported this one, so its files stay.
-        if (name === "simple") {
-          expect(spec).not.toHaveProperty("version");
-          expect(verify).toBe(
-            "SELECT NOT EXISTS (SELECT id, count() AS n FROM events WHERE id >= {from:UInt64} AND id < {to:UInt64} GROUP BY id EXCEPT ALL SELECT id, n FROM simple WHERE id >= {from:UInt64} AND id < {to:UInt64}) AND NOT EXISTS (SELECT id, n FROM simple WHERE id >= {from:UInt64} AND id < {to:UInt64} EXCEPT ALL SELECT id, count() AS n FROM events WHERE id >= {from:UInt64} AND id < {to:UInt64} GROUP BY id) AS ok",
-          );
-        }
+        expect(spec).toHaveProperty("version", 2);
         expect(
           (yield* exec(["backfill", "run", name, "--ingestion-paused"])).state,
         ).toBe("verified");
+        // A correct copy in two parts, before ClickHouse merges them.
+        yield* command(`SYSTEM STOP MERGES ${name}`);
+        const ok = rows(
+          verify
+            .replaceAll("{from:UInt64}", "1")
+            .replaceAll("{to:UInt64}", "9"),
+        );
+        const fn = name === "stored" ? "countState" : "count";
+        for (const [rest, expected] of [
+          ["", 0],
+          ["SELECT 1 AS id UNION ALL SELECT 2", 1],
+          ["SELECT 2 AS id", 0],
+        ] as const) {
+          if (!rest) {
+            yield* command(`TRUNCATE TABLE ${name}`);
+            yield* command(`INSERT INTO ${name} SELECT 1 AS id, ${fn}()`);
+          } else
+            yield* command(
+              `INSERT INTO ${name} SELECT id, ${fn}() FROM (${rest}) GROUP BY id`,
+            );
+          expect(yield* ok, `${name} ${rest}`).toEqual([{ ok: expected }]);
+        }
+        yield* command(`TRUNCATE TABLE ${name}`);
+        yield* command(
+          `INSERT INTO ${name} SELECT id, ${fn}() FROM events GROUP BY id`,
+        );
       }
       expect(
         yield* rows(

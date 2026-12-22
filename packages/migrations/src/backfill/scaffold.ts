@@ -714,9 +714,20 @@ export const checkDestination = Effect.fn("Backfill.checkDestination")(
         return yield* refuse(
           `${name} is ${kind} in ${destination.name}, so a backfill cannot fill it.`,
         );
-    if (destination.engine === "Memory") return;
     if (!storage(table))
       return yield* refuse(`Cannot read ${destination.name}.`);
+    if (destination.engine === "Memory") {
+      const limit = table.storage.settings?.changes.find(
+        (s) =>
+          /^max_(rows|bytes)_to_keep$/.test(s.name) &&
+          Number(s.value.value) !== 0,
+      );
+      if (limit)
+        return yield* refuse(
+          `${destination.name} has the setting ${limit.name}, so ClickHouse deletes older rows and the final check fails. Remove that setting or use a MergeTree table.`,
+        );
+      return;
+    }
     if (
       table.columns_list.columns.children.some((c) => c.ttl !== undefined) ||
       table.storage.ttl_table?.children.some((t) => t.mode === "GROUP_BY")
@@ -923,8 +934,8 @@ export function render(
       ") AND NOT EXISTS (",
       ...(merges && !summing && values.every((v) => v.fn !== "count")
         ? [
-            "  -- Duplicated rows that leave the merged result unchanged are not detected.",
-            "  -- Add count() to the view to detect every duplicated row.",
+            "  -- Missing or duplicated rows that leave the merged result unchanged are not detected.",
+            "  -- Add count() to the view to compare the number of source rows too.",
           ]
         : []),
       except(
@@ -1060,7 +1071,8 @@ export const scaffoldJob = Effect.fn("Backfill.create")(function* (
     first?.fn === "count" &&
     !first.star &&
     !first.state &&
-    (unversioned || target.engine !== "AggregatingMergeTree") &&
+    // This check compares rows, and a group there can have several until merges.
+    target.engine !== "AggregatingMergeTree" &&
     (yield* plainAlias(first.name)) &&
     range.name === key &&
     target.columns.length === 2 &&

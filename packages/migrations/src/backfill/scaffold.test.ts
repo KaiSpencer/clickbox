@@ -192,6 +192,12 @@ describe("checkDestination", () => {
     [{ ...columns, extra: "Int64" }, "Memory", /extra must have type Nullable/],
     [{ ...columns, day: "DateTime" }, "Memory", /key day has type DateTime/],
     [{ ...columns, more: "String" }, "Memory", /exactly the columns/],
+    [columns, "Memory SETTINGS max_rows_to_keep = 100", /max_rows_to_keep/],
+    [
+      columns,
+      "Memory SETTINGS min_bytes_to_keep = 1, max_bytes_to_keep = 100",
+      /max_bytes_to_keep.*use a MergeTree table/,
+    ],
     [columns, "ReplacingMergeTree ORDER BY day", /uses ReplacingMergeTree/],
     [columns, "SummingMergeTree ORDER BY day", /Add the key country/],
     [

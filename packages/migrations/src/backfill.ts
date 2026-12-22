@@ -1,4 +1,4 @@
-import { insertOutcome, running, startAttempt } from "./attempt.ts";
+import { insertOutcome, running, startAttempt, stoppedBy } from "./attempt.ts";
 import { Database } from "@clickbox/core";
 import { parseSql } from "@clickbox/core/parser";
 import { editorTokens, migrationStatements } from "@clickbox/core/lexer";
@@ -30,6 +30,7 @@ import { plan, rejectedGrant, withoutRejections, type Event } from "./plan.ts";
 
 import {
   decodeSpec,
+  hasSettings,
   loadDefinition,
   planDefinition,
   type Planned,
@@ -181,7 +182,7 @@ export const readJob = Effect.fn("Backfill.read")(function* (
   );
   if (
     !validateBounds(ast, source, destination) ||
-    /\bSETTINGS\b/i.test(sql) ||
+    hasSettings(ast) ||
     !/^SELECT\s/i.test(verify)
   )
     return yield* fault(
@@ -836,14 +837,15 @@ const runAction = Effect.fn("Backfill.action")(function* (
       Effect.tap((grant) =>
         save(String(completed), attempt, grant ? "failed" : "succeeded"),
       ),
-      Effect.mapError(() =>
+      Effect.mapError((error) =>
         fault(
           name,
           "Unknown outcome for batch " +
             completed +
             " (" +
             attempt +
-            "). Automatic retry blocked.",
+            "). Automatic retry blocked." +
+            stoppedBy(error),
         ),
       ),
     );
