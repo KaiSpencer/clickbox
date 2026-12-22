@@ -28,6 +28,10 @@ const source: Table = {
     ["ratio", "Float64"],
     ["label", "String"],
     ["place", "Point"],
+    ["sum(amount)", "String"],
+    ["pair", "Tuple(account UInt32, `Float64 x` LowCardinality(String))"],
+    ["rates", "Tuple(low UInt32, high Float64)"],
+    ["tags", "Array(LowCardinality(String))"],
     ["kind", "Enum8('Float' = 1, 'it\\'s JSON' = 2)"],
     ["roll", "UInt32"],
   ],
@@ -133,6 +137,10 @@ describe("readView", () => {
     ["day, day AS d, count() AS n FROM events GROUP BY day", /every GROUP BY/],
     ["day FROM events GROUP BY day", /at least one aggregate/],
     ["day AS label, count() AS n FROM events GROUP BY day", /ambiguous/],
+    [
+      "day, `sum(amount)`, sum(amount) AS n FROM events GROUP BY day, `sum(amount)`",
+      /looks like a function call/,
+    ],
   ] as const)("refuses SELECT %s", ([query, message]) =>
     Effect.gen(function* () {
       expect(yield* reason(read("SELECT " + query))).toMatch(message);
@@ -205,6 +213,7 @@ describe("checkDestination", () => {
     ["sum(ratio)", "Float64", /has type Float64/],
     ["max(ratio)", "Float64", /has type Float64/],
     ["max(place)", "Point", /has type Point/],
+    ["max(rates)", "Tuple(low UInt32, high Float64)", /has type Tuple/],
     ["sum(label)", "String", /Only integers and decimals/],
     ["sum(roll)", "UInt64", /roll is an ALIAS column/],
   ] as const)("refuses %s", ([value, type, message]) =>
@@ -329,6 +338,19 @@ describe("AggregatingMergeTree", () => {
         message,
       );
     }),
+  );
+  it.effect("accepts states of nested types", () =>
+    check(
+      "SELECT day, uniqExactState(tags) AS t, uniqExactState(pair) AS p FROM events GROUP BY day",
+      destination(
+        {
+          day: "Date",
+          t: "AggregateFunction(uniqExact, Array(String))",
+          p: "AggregateFunction(uniqExact, Tuple(account UInt32, `Float64 x` String))",
+        },
+        engine,
+      ),
+    ),
   );
   it.effect("refuses states in other engines and states of floats", () =>
     Effect.gen(function* () {

@@ -115,8 +115,12 @@ const exact =
   /^(U?Int(8|16|32|64|128|256)|Decimal|Bool|String|FixedString|UUID|IPv[46]|Date(32)?|DateTime(64)?|Enum(8|16)|Nullable|LowCardinality|Array|Tuple)$/;
 // The declared type of a state, without what does not change its content: a
 // version in front, LowCardinality, and an argument of count.
+const plainDeep = (type: string): string => {
+  const next = type.replace(/LowCardinality\(((?:[^()]|\([^()]*\))*)\)/, "$1");
+  return next === type ? type : plainDeep(next);
+};
 const stateType = (type: string) =>
-  type
+  plainDeep(type)
     .replace(/^(AggregateFunction\()\d+, /, "$1")
     .replace(/^(AggregateFunction\(count), (?!.*Nullable).*\)$/s, "$1)")
     .replace(
@@ -126,7 +130,11 @@ const stateType = (type: string) =>
 const inexact = (type: string) =>
   // An enum can have a label called Float.
   !(
-    type.replace(/'(?:[^'\\]|\\.|'')*'/g, "").match(/[A-Za-z_]\w*/g) ?? []
+    type
+      .replace(/'(?:[^'\\]|\\.|'')*'/g, "")
+      // The field names of a tuple.
+      .replace(/([(,] ?)(`[^`]*`|\w+) (?=[A-Z])/g, "$1")
+      .match(/[A-Za-z_]\w*/g) ?? []
   ).every((word) => exact.test(word));
 // Every unsigned key fits into a wider one.
 const width = (type: string) => Number(unsigned.exec(type)?.[1] ?? NaN);
@@ -229,6 +237,13 @@ export const readView = Effect.fn("Backfill.readView")(function* (
     values.push({ name: alias, fn, state, column: arg.name });
     written.push(item.name + "(" + ticks(arg.name) + ") AS " + ticks(alias));
   }
+  // The check selects sum(v) without a name, which would clash with a column
+  // that is called sum(v).
+  const call = [...keys, ...values]
+    .flatMap((o) => [o.name, o.column ?? ""])
+    .find((n) => n.includes("("));
+  if (call !== undefined)
+    return yield* refuse(`The name ${call} looks like a function call.`);
   const groups = query.group_by.children.map((g) => g.name);
   // Without every key, two groups write rows that look the same.
   const grouped = groups.map(
@@ -450,7 +465,7 @@ export const checkDestination = Effect.fn("Backfill.checkDestination")(
           `${name} is an aggregate state, and ${destination.name} uses ${destination.engine}. Only AggregatingMergeTree is supported for states.`,
         );
       const result = state
-        ? `AggregateFunction(${fn}${type && ", " + bare(type)})`
+        ? `AggregateFunction(${fn}${type && ", " + plainDeep(type)})`
         : fn === "count"
           ? "UInt64"
           : fn === "sum"

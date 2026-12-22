@@ -287,6 +287,15 @@ serverTests("Generated backfills", (it) => {
             `INSERT INTO ${name} SELECT * FROM ${name}_good WHERE id = 2`,
           );
           expect(yield* ok(name), `${name} missing`).toBe(false);
+          // The average of 3 and 5 is the same twice, but its state is not.
+          if (name === "avg_state") {
+            yield* command(`INSERT INTO ${name} SELECT * FROM ${name}_good`);
+            expect(yield* ok(name), "avg_state duplicated").toBe(false);
+            yield* command(`TRUNCATE TABLE ${name}`);
+            yield* command(
+              `INSERT INTO ${name} SELECT * FROM ${name}_good WHERE id = 2`,
+            );
+          }
           // Group 1 with the result of group 2.
           yield* command(
             `INSERT INTO ${name} SELECT 1, r FROM ${name}_good WHERE id = 2`,

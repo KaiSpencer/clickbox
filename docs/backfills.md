@@ -96,6 +96,7 @@ Batches are split by the key that is a date, a time or an unsigned integer. If s
 
 Some views are refused because the result could be wrong or could not be checked.
 
+- **Sums and averages of anything but integers and decimals.** This includes `avgState` of a `DateTime`.
 - **Float columns, and types that contain floats, such as `Point`.** The order of the rows changes a float sum, so a correct copy can look wrong. Use a `Decimal`, or write the job yourself with a tolerance that suits your data.
 - **A destination type that differs from the result.** ClickHouse can shorten a large sum to fit a smaller type without an error. The message names the type to use.
 - **Columns whose value can change between reads.** ClickHouse computes an `ALIAS` column on every read. It does the same for a `DEFAULT` or `MATERIALIZED` column in rows that are older than the column. Clickbox accepts them if the expression uses only constants, other columns, operators and common functions such as `toDate`. It refuses `rand()`, `now()` and dictionary lookups. A column that was in the original `CREATE TABLE`, such as `ts DateTime DEFAULT now()`, is stored with every row and always works. For a table that you pulled from a server, Clickbox can't see whether a column was added earlier.
