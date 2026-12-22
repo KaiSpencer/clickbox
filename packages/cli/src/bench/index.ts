@@ -6,7 +6,7 @@ import { resolve, dirname } from "node:path";
 import { writeFileSync, existsSync } from "node:fs";
 import { config } from "../config.ts";
 import { project, discover } from "../discovery.ts";
-import { snapshot, workload } from "./workload.ts";
+import { pullRequestBase, snapshot, workload } from "./workload.ts";
 import { run } from "./engine.ts";
 import { summary, markdown } from "./report.ts";
 import { notify, pullRequest, jobSummary } from "./github.ts";
@@ -43,8 +43,11 @@ export const benchmark = (args: string[]) =>
     if (positionals.length > 1 || (!creating && v.github))
       throw Error("Expected bench init [--github] or bench [query.sql]");
     const pr = creating ? undefined : pullRequest();
-    const ref = v.compare ?? pr?.base.sha;
-    if (v.compare === "" || v.head === "" || (v.head && !ref))
+    if (
+      v.compare === "" ||
+      v.head === "" ||
+      (v.head && v.compare === undefined && !pr)
+    )
       throw Error("Expected --compare <base> [--head <candidate>]");
     const skip =
       !!v.head ||
@@ -75,6 +78,7 @@ export const benchmark = (args: string[]) =>
           discover(target, [], options.directory),
           !!v.github,
         );
+      const ref = v.compare ?? (pr && pullRequestBase(target.root, pr, v.head));
       const file = positionals[0] ? resolve(positionals[0]) : undefined;
       const work = yield* workload(dir, file, v.fixture, v.params);
       const head = snapshot(target.root, directory, work.tests, v.head);
@@ -99,7 +103,7 @@ export const benchmark = (args: string[]) =>
         writeFileSync(v.html, yield* render(r, items));
       }
       const message = markdown(r, items);
-      jobSummary(v.head || v.compare ? undefined : pr, message);
+      jobSummary(v.head || v.compare ? undefined : pr, message, ref);
       if (v.json)
         console.log(
           JSON.stringify({
@@ -113,7 +117,7 @@ export const benchmark = (args: string[]) =>
           }),
         );
       else console.log(message);
-      yield* notify(pr, message, skip);
+      yield* notify(pr, message, skip, ref);
       if (
         ((v["fail-on-regression"] || options.failOnRegression) &&
           items.some((x) => x.regression)) ||

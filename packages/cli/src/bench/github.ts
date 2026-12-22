@@ -26,7 +26,7 @@ export function owned(comments: Comment[]) {
       c.body?.startsWith(marker + "\n"),
   );
 }
-export function body(pr: PR, message: string) {
+export function body(pr: PR, message: string, base?: string) {
   const env = process.env;
   const link =
     "https://github.com/" +
@@ -37,7 +37,7 @@ export function body(pr: PR, message: string) {
     marker,
     "## Clickbox Bench",
     "",
-    `\`${pr.base.ref.replace(/[^a-zA-Z0-9_./-]/g, "")}@${pr.base.sha.slice(0, 8)}\` → \`${pr.head.sha.slice(0, 8)}\` · [Workflow & artifacts](${link})`,
+    `\`${pr.base.ref.replace(/[^a-zA-Z0-9_./-]/g, "")}${base ? "@" + base.slice(0, 8) : ""}\` → \`${pr.head.sha.slice(0, 8)}\` · [Workflow & artifacts](${link})`,
     "",
     message,
   ].join("\n");
@@ -46,6 +46,7 @@ export const publish = Effect.fn("Bench.publish")(function* (
   pr: PR | undefined,
   message: string,
   skip: boolean,
+  base?: string,
   request: typeof githubRequest = githubRequest,
 ) {
   if (
@@ -74,11 +75,16 @@ export const publish = Effect.fn("Bench.publish")(function* (
   yield* request(
     existing ? "/issues/comments/" + existing.id : issue,
     existing ? "PATCH" : "POST",
-    body(pr, message),
+    body(pr, message, base),
   );
 });
-export const notify = (pr: PR | undefined, message: string, skip: boolean) =>
-  publish(pr, message, skip).pipe(
+export const notify = (
+  pr: PR | undefined,
+  message: string,
+  skip: boolean,
+  base?: string,
+) =>
+  publish(pr, message, skip, base).pipe(
     Effect.catch(() =>
       Effect.sync(() =>
         console.error(
@@ -87,10 +93,10 @@ export const notify = (pr: PR | undefined, message: string, skip: boolean) =>
       ),
     ),
   );
-export function jobSummary(pr: PR | undefined, message: string) {
+export function jobSummary(pr: PR | undefined, message: string, base?: string) {
   if (process.env.GITHUB_ACTIONS === "true" && process.env.GITHUB_STEP_SUMMARY)
     appendFileSync(
       process.env.GITHUB_STEP_SUMMARY,
-      (pr ? body(pr, message) : message) + "\n",
+      (pr ? body(pr, message, base) : message) + "\n",
     );
 }
