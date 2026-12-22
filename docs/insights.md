@@ -14,7 +14,7 @@ queries/daily_report.sql       168       2  14m 21s   9.8 s  41.2B  612.4 GiB   
 queries/events.sql          91,204       0   9m 7s    14 ms   747M   21.9 GiB     18.4 MiB
 queries/search.sql           2,310      11   3m 2s   240 ms   5.1B   96.7 GiB      212 MiB
 
-Not from a SQL import: 1,872 queries, 23% of the query time in this database.
+Untagged: 1,872 queries, 23% of the query time in this database.
 No runs logged for 4 files of this project.
 
 Read from one server, ch-1 (ClickHouse 26.8.68.13). Each server keeps its own log, so queries that ran on others are not included.
@@ -55,7 +55,7 @@ It needs no access to your tables. `CLICKBOX_URL` must name the database that yo
 - **Total** is the time ClickHouse spent on all runs together, and **p95** is the time that 95% of runs stayed under. Neither includes the network or your application.
 - **Failed** counts runs that ended in an error, including those that ClickHouse refused to start. They are part of **Runs** and the totals.
 - **`unknown version`** is a query from a file that is not in your working tree. Every edit to a file makes a new version, so this is often the deployed one. Check out the deployed commit to see its name.
-- **Not from a SQL import** covers everything else in the same database: other applications, dashboards, migrations and queries without a tag.
+- **Untagged** covers everything else in the same database: other applications, dashboards, migrations, queries without a SQL import, and SQL imports built before 0.8.0.
 - Files with the same text share one line.
 
 The totals can be lower than what your application really did. The command says so when it can tell:
@@ -68,7 +68,7 @@ New queries reach the log within a few seconds.
 
 ## Load on the server
 
-The command sends two small `SELECT` statements. The one that reads the log is limited to 20 seconds, two threads and 1 GB of memory, and reads only the days in the period.
+The command sends one `SELECT`, limited to 20 seconds, two threads and 1 GB of memory. It reads only the days in the period. ClickHouse settings and `log_level` in the `CLICKBOX_URL` parameters are ignored.
 
 An account with `readonly=1` cannot accept limits, so ClickHouse applies only that account's own. The command still works and tells you. Use `readonly=2` or a [settings profile](https://clickhouse.com/docs/operations/settings/settings-profiles) to keep the limits.
 

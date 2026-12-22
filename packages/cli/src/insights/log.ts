@@ -104,31 +104,48 @@ function explainFailure(cause: unknown, limited: boolean) {
     : "Could not connect to ClickHouse.";
 }
 
-const describeServer = `SELECT hostName() AS name, currentDatabase() AS database,
-  version() AS version, toUInt32(now()) AS now,
+const usageTypes = [
+  "hash String",
+  "runs Float64",
+  "failed Float64",
+  "totalMs Float64",
+  "p95Ms Float64",
+  "readRows Float64",
+  "readBytes Float64",
+  "peakMemory Float64",
+  "first UInt32",
+].join(", ");
+
+// One statement, because a load balancer can send two to different servers.
+// Floats, because servers differ in whether JSON quotes 64-bit integers.
+// event_date is the partition and sorting key, so older days are not read.
+const statement = (period: number) => `SELECT
+  hostName() AS name, currentDatabase() AS database, version() AS version,
+  toUInt32(now()) AS now,
   toUInt8(getSetting('log_queries')) AS logQueries,
   toFloat64(getSetting('log_queries_probability')) AS logProbability,
   toFloat64(getSetting('log_queries_min_query_duration_ms')) AS logMinMs,
-  toString(getSetting('log_queries_min_type')) AS logMinType`;
-
-// Floats, because servers differ in whether JSON quotes 64-bit integers.
-// event_date is the partition and sorting key, so older days are not read.
-const usageSince = (period: number) => `SELECT
-  extract(query_id, '^clickbox-([0-9a-f]{16})-') AS hash,
-  toFloat64(count()) AS runs,
-  toFloat64(countIf(type != 'QueryFinish')) AS failed,
-  toFloat64(sum(query_duration_ms)) AS totalMs,
-  toFloat64(quantileTDigest(0.95)(query_duration_ms)) AS p95Ms,
-  toFloat64(sum(read_rows)) AS readRows,
-  toFloat64(sum(read_bytes)) AS readBytes,
-  toFloat64(max(memory_usage)) AS peakMemory,
-  toUInt32(min(event_time)) AS first
-FROM system.query_log
-WHERE event_date >= toDate(now() - INTERVAL ${period} SECOND)
-  AND event_time >= now() - INTERVAL ${period} SECOND
-  AND type != 'QueryStart' AND is_initial_query
-  AND current_database = currentDatabase()
-GROUP BY hash`;
+  toString(getSetting('log_queries_min_type')) AS logMinType,
+  toJSONString(CAST(groupArray(usage), 'Array(Tuple(${usageTypes}))')) AS usages
+FROM (
+  SELECT tuple(
+    extract(query_id, '^clickbox-([0-9a-f]{16})-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$') AS hash,
+    count(),
+    countIf(type != 'QueryFinish'),
+    sum(query_duration_ms),
+    quantileTDigest(0.95)(query_duration_ms),
+    sum(read_rows),
+    sum(read_bytes),
+    max(memory_usage),
+    min(event_time)
+  ) AS usage
+  FROM system.query_log
+  WHERE event_date >= toDate(now() - INTERVAL ${period} SECOND)
+    AND event_time >= now() - INTERVAL ${period} SECOND
+    AND type != 'QueryStart' AND is_initial_query
+    AND current_database = currentDatabase()
+  GROUP BY hash
+)`;
 
 export const readLog = Effect.fn("Insights.readLog")(function* (
   period: number,
@@ -138,14 +155,15 @@ export const readLog = Effect.fn("Insights.readLog")(function* (
   const query = Effect.gen(function* () {
     for (const settings of attempts) {
       limited = "max_execution_time" in settings;
-      const answer = yield* Effect.result(read(describeServer, settings));
+      const answer = yield* Effect.result(read(statement(period), settings));
       if (answer._tag === "Failure") {
         if (limited && refusesSettings(answer.failure.cause)) continue;
         return yield* Effect.fail(answer.failure);
       }
-      const [server] = answer.success as Server[];
-      const usage = (yield* read(usageSince(period), settings)) as Usage[];
-      return { server: server!, limited, usage } satisfies Log;
+      const [row] = answer.success as [Server & { usages: string }];
+      const { usages, ...server } = row;
+      const usage = JSON.parse(usages) as Usage[];
+      return { server, limited, usage } satisfies Log;
     }
     return yield* Effect.die(new Error("No settings left to try"));
   });

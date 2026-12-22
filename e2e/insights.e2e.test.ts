@@ -10,6 +10,7 @@ import {
   baseUrl,
   connect,
   createUsers,
+  database,
   emptyProject,
   role,
   serverTests,
@@ -43,6 +44,7 @@ const project = Effect.gen(function* () {
   return {
     ...base,
     admin,
+    app,
     start,
     flush: Effect.promise(() =>
       admin.command({ query: "SYSTEM FLUSH LOGS query_log" }),
@@ -78,6 +80,15 @@ serverTests("clickbox insights", (it) => {
         yield* p.use("queries/small.sql", small, 5);
         yield* p.use("queries/big.sql", big, 2);
         yield* p.file("queries/unused.sql", "SELECT 1 AS one\n");
+        // Close to the tag, but not one that Clickbox made.
+        const id = crypto.randomUUID();
+        for (const suffix of ["", "-", "-dashboard", `-${id}-2`])
+          yield* Effect.promise(() =>
+            p.app.query({
+              query: "SELECT 1",
+              query_id: `clickbox-${sourceHash(small)}${suffix || id}`,
+            }),
+          );
         yield* p.flush;
         const { url, name, password } = yield* p.account;
 
@@ -140,7 +151,12 @@ serverTests("clickbox insights", (it) => {
               query: `ALTER USER ${name} SETTINGS readonly=${readonly}`,
             }),
           );
-          const { status, stdout, stderr } = p.start(["--json"], url);
+          const { status, stdout, stderr } = p.start(
+            ["--json"],
+            // Neither may reach the server or turn on driver logs.
+            url +
+              "?ch_max_threads=4&clickhouse_setting_max_threads=4&log_level=TRACE",
+          );
           expect(status, stdout + stderr).toBe(0);
           const found = JSON.parse(stdout);
           expect(found.queries).toMatchObject([
@@ -197,6 +213,13 @@ serverTests("clickbox insights", (it) => {
       expect(status).toBe(0);
       expect(stdout).toMatch(/None of the \d+ queries logged/);
       expect(stdout).toContain("0.8.0 or later");
+
+      // A database that nothing has used.
+      const { url } = yield* database;
+      const empty = p.start([], url);
+      expect(empty.status).toBe(0);
+      expect(empty.stdout).toContain("The log has no queries");
+      expect(empty.stdout).toContain("Read from one server, ");
     }),
   );
 
@@ -226,6 +249,13 @@ serverTests("clickbox insights", (it) => {
           [
             change((u) => u.searchParams.set("unknown_option", wrong)),
             "Cannot use CLICKBOX_URL",
+          ],
+          [
+            change((u) => {
+              u.password = wrong;
+              u.searchParams.set("log_level", "ERROR");
+            }),
+            "refused the credentials in CLICKBOX_URL",
           ],
           [`not a url ${password}`, "Cannot use CLICKBOX_URL"],
         ] as const)

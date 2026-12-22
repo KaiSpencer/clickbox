@@ -84,7 +84,7 @@ test("shows shares of the whole period, not only of the listed queries", () => {
   const output = text(summarize(read, files, { ...options, limit: 1 }), {
     tagged: 75,
   });
-  expect(output).toContain("10 queries, 25% of the query time");
+  expect(output).toContain("Untagged: 10 queries, 25% of the query time");
   expect(output).toContain("1 more query. Use --limit");
   expect(output).toContain("No runs logged for 1 file of this project.");
   expect(output).toContain("Read from one server, ch-1");

@@ -200,7 +200,7 @@ export function text(insights: Insights, totals: { tagged: number }): string {
     lines.push("");
     if (untagged)
       lines.push(
-        `Not from a SQL import: ${plural(untagged.runs, "query", "queries")}, ${percent(untagged.totalMs, all)} of the query time in this database.`,
+        `Untagged: ${plural(untagged.runs, "query", "queries")}, ${percent(untagged.totalMs, all)} of the query time in this database.`,
       );
     if (unused.length)
       lines.push(
