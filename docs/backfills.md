@@ -76,7 +76,7 @@ The view must read one table and contain only `SELECT`, `FROM` and `GROUP BY`. C
 | --- | --- |
 | Keys | One or more columns of the source table. One of them must be an unsigned integer of up to 64 bits, a `Date`, or a `DateTime` in UTC or without a time zone. |
 | Aggregates | `count()`, and `sum`, `min` or `max` of one column. For `AggregatingMergeTree`, also the [states](#aggregate-states) of these, of `avg` and `uniqExact`. |
-| Destination | `MergeTree`, `SummingMergeTree`, `AggregatingMergeTree` or `Memory`, with exactly the columns that the view returns. A `Memory` table can't have `max_rows_to_keep` or `max_bytes_to_keep` |
+| Destination | `MergeTree`, `SummingMergeTree`, `AggregatingMergeTree` or `Memory`, with exactly the columns that the view returns. A `Memory` table must have `max_rows_to_keep` and `max_bytes_to_keep` at 0, the default |
 
 This view has two keys and two aggregates.
 
