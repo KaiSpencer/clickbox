@@ -39,8 +39,11 @@ const number = (value: number) => value.toLocaleString("en-US");
 const plural = (n: number, one: string, many = one + "s") =>
   number(n) + " " + (n === 1 ? one : many);
 const percent = (part: number, whole: number) => {
+  // Rounded first, because 0.29 * 100 is just under 29.
   const value = whole ? (part / whole) * 100 : 0;
-  return value > 0 && value < 1 ? "under 1%" : Math.floor(value) + "%";
+  return value > 0 && value < 1
+    ? "under 1%"
+    : Math.floor(Number(value.toFixed(6))) + "%";
 };
 
 const cost = (u: Usage): Cost => ({

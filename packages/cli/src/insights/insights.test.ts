@@ -120,6 +120,9 @@ test("says when the totals can be too low", () => {
   expect(notes({ logProbability: 0.1 })).toEqual([
     expect.stringContaining("about 10%"),
   ]);
+  expect(notes({ logProbability: 0.29 })).toEqual([
+    expect.stringContaining("about 29%"),
+  ]);
   expect(notes({ logMinMs: 500 })).toEqual([
     expect.stringContaining("at least 500 ms"),
   ]);
