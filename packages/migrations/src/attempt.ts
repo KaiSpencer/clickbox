@@ -111,7 +111,7 @@ const absence = Schema.is(
     }),
   ]),
 );
-const granted = Schema.is(
+export const granted = Schema.is(
   Schema.Tuple([Schema.Struct({ result: Schema.Literal(1) })]),
 );
 // Proves that a CREATE which ended in a server exception left nothing behind.

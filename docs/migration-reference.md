@@ -57,7 +57,7 @@ Adding a column with a TTL needs [approval](migrations.md#confirm-destructive-ch
 
 `DROP TABLE`, `DROP VIEW` and `ALTER TABLE … DROP COLUMN` accept `IF EXISTS`. If your migrations created the object, the statement is checked and approved like any other drop.
 
-If they did not, there is nothing to drop. `migrate plan` says so, no approval is needed, and Clickbox records the statement without sending it to the server. This lets a migration start with `DROP TABLE IF EXISTS events` before it creates `events`. If the server has a table, view or column of that name that no migration created, Clickbox stops and leaves it alone.
+If they did not, there is nothing to drop. `migrate plan` says so, no approval is needed, and Clickbox records the statement without sending it to the server. This lets a migration start with `DROP TABLE IF EXISTS events` before it creates `events`. If the server has a table, view or column of that name that no migration created, Clickbox stops and leaves it alone. To see it, the deploying account needs `SHOW TABLES` on that name, or `SHOW COLUMNS` for a column.
 
 ClickHouse also drops a materialized view with `DROP TABLE`. Clickbox refuses that. Use `DROP VIEW`.
 

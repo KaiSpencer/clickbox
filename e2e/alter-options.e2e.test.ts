@@ -1,6 +1,7 @@
 import { Effect } from "effect";
 import { expect } from "@effect/vitest";
-import { emptyProject, serverTests } from "./server.ts";
+import { clickboxJson } from "./fixtures.ts";
+import { createUsers, emptyProject, role, serverTests } from "./server.ts";
 
 const table =
   "CREATE TABLE t (id UInt32, a UInt32, b String) ENGINE = MergeTree ORDER BY id";
@@ -52,6 +53,51 @@ serverTests("IF EXISTS and SETTINGS", (it) => {
           );
         expect(yield* project.rows("SELECT id FROM mine")).toEqual([{ id: 1 }]);
       }),
+  );
+
+  it.effect.skipIf(!createUsers)(
+    "an object that the account cannot see is not taken for absent",
+    () =>
+      Effect.gen(function* () {
+        const project = yield* emptyProject;
+        yield* project.addMigration("initial", table);
+        yield* project.exec(["migrate", "apply"]);
+        yield* project.command("CREATE TABLE mine (id UInt32) ENGINE = Memory");
+        yield* project.addMigration("drop", "DROP TABLE IF EXISTS mine");
+        const [row] = yield* project.rows("SELECT currentDatabase() AS name");
+        const { name } = row as { name: string };
+        const user = yield* role(project.url, [
+          `ALL ON ${name}.t`,
+          `ALL ON ${project.journal}`,
+          `ALL ON ${project.backfills}`,
+        ]);
+        for (const command of ["plan", "apply"])
+          yield* clickboxJson(
+            ["migrate", command, project.migrations],
+            user.url,
+            /Missing grant SHOW TABLES ON mine/,
+            project.cwd,
+          );
+      }),
+  );
+
+  it.effect("a migration that dropped nothing can be reverted", () =>
+    Effect.gen(function* () {
+      const project = yield* emptyProject;
+      yield* project.addMigration("initial", table);
+      const migration = yield* project.addMigration(
+        "column",
+        "DROP TABLE IF EXISTS obsolete;\nALTER TABLE t ADD COLUMN c UInt8",
+      );
+      const { sql } = yield* project.exec([
+        "migrate",
+        "revert",
+        migration,
+        "--allow-destructive",
+        "--preview",
+      ]);
+      expect(sql).toEqual(["ALTER TABLE t DROP COLUMN c;"]);
+    }),
   );
 
   it.effect("dropping something that exists still needs approval", () =>

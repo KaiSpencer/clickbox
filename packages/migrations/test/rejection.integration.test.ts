@@ -1500,6 +1500,14 @@ it.effect.each<readonly [readonly string[], true | "absent" | string]>([
   [["ALTER TABLE t DROP COLUMN IF EXISTS nested"], true],
   [
     [
+      "ALTER TABLE t ADD COLUMN `n.x` Array(UInt8)",
+      "ALTER TABLE t DROP COLUMN n",
+      "ALTER TABLE t DROP COLUMN IF EXISTS n",
+    ],
+    "absent",
+  ],
+  [
+    [
       "ALTER TABLE t DROP COLUMN s",
       "ALTER TABLE t DROP COLUMN IF EXISTS s SETTINGS alter_sync = 2",
     ],

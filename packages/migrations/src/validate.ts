@@ -737,7 +737,13 @@ const validate = Effect.fn("Migration.validate")(function* (
           }));
         } else
           table.uses = table.uses.filter((use) => use.owner !== step.column);
-        table.columns.delete(step.column);
+        for (const name of table.columns.keys())
+          if (
+            step.kind === "dropColumn"
+              ? names(name, step.column)
+              : name === step.column
+          )
+            table.columns.delete(name);
         return true;
       }
       const refused = refusedView(ast);

@@ -1,4 +1,4 @@
-import { createRejected, insertOutcome } from "./attempt.ts";
+import { createRejected, granted, insertOutcome } from "./attempt.ts";
 import { editorTokens } from "@clickbox/core/lexer";
 import { parseSql } from "@clickbox/core/parser";
 import * as Schema from "effect/Schema";
@@ -47,11 +47,28 @@ export const tableUuid = Effect.fn("Migration.tableUuid")(function* (
     ? row.uuid
     : undefined;
 });
+// Without this grant an existing table or column looks absent.
+const canSeeDrop = Effect.fn("Migration.canSeeDrop")(function* (
+  step: MigrationSteps[number],
+) {
+  const db = yield* Database;
+  const grant =
+    (step.kind === "dropColumn" ? "SHOW COLUMNS" : "SHOW TABLES") +
+    " ON " +
+    step.target;
+  if (!granted(yield* db.rows("CHECK GRANT " + grant)))
+    return yield* fault(
+      step.path,
+      "Cannot check that there is nothing to drop. This statement did not run. Missing grant " +
+        grant,
+    );
+});
 // DROP … IF EXISTS of something that no earlier migration has is never sent, so
 // it cannot remove what someone else created. Refuse it if there is one.
 export const provenAbsent = Effect.fn("Migration.provenAbsent")(function* (
   step: MigrationSteps[number],
 ) {
+  yield* canSeeDrop(step);
   const db = yield* Database;
   const column = step.kind === "dropColumn" ? step.column : undefined;
   const found = yield* db.rows(
@@ -825,6 +842,7 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
     (yield* liveNames).filter((name) => !names.has(name)),
   );
   for (const step of pending) {
+    if (reviewed.absent.has(step.path)) yield* canSeeDrop(step);
     if (step.kind === "create" || step.kind === "view") {
       if (unmanaged.has(step.target))
         return yield* occupied(step.path, step.target);
