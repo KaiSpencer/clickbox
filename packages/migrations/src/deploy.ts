@@ -11,7 +11,6 @@ import {
   fault,
   hash,
   inspectAgainst,
-  inspectSchema,
   openReplay,
   expectedFrom,
   differences,
@@ -172,6 +171,30 @@ const viewRows = Schema.decodeUnknownEffect(
     }),
   ),
 );
+// The server gives an empty definition for a moment while another session
+// creates or drops the object. Some versions always do without the privilege to
+// read it. Never take an object like that for one without dependencies.
+const readable = Effect.fn("Migration.readable")(function* <
+  A extends {
+    readonly db: string;
+    readonly name: string;
+    readonly sql: string;
+  },
+  E,
+  R,
+>(read: Effect.Effect<readonly A[], E, R>) {
+  for (let attempt = 0; ; attempt++) {
+    const rows = yield* read;
+    const hidden = rows.find((row) => !row.sql);
+    if (!hidden) return rows;
+    if (attempt === 5)
+      return yield* fault(
+        hidden.db + "." + hidden.name,
+        "Cannot read the definition of this object, which may depend on the tables that change. Another session may be creating or dropping it. If not, grant SHOW on it to this account.",
+      );
+    yield* Effect.sleep(200);
+  }
+});
 const proxy = Schema.is(
   Schema.Struct({
     storage: Schema.Struct({
@@ -372,13 +395,16 @@ const liveCycles = Effect.fn("Migration.liveCycles")(function* (
   const db = yield* Database;
   // The server records the table that runs each incremental view. It does not
   // list joined tables or refreshable views there.
-  const live = yield* liveViews(
-    yield* db.rows(
-      `SELECT v.database AS db, currentDatabase() AS local, v.name AS name, toString(v.uuid) AS uuid, v.create_table_query AS sql, groupArray((e.database, e.name)) AS sources
+  const live = yield* readable(
+    Effect.flatMap(
+      db.rows(
+        `SELECT v.database AS db, currentDatabase() AS local, v.name AS name, toString(v.uuid) AS uuid, v.create_table_query AS sql, groupArray((e.database, e.name)) AS sources
       FROM system.tables AS v INNER JOIN (
         SELECT database, name, arrayJoin(arrayZip(dependencies_database, dependencies_table)) AS view FROM system.tables WHERE notEmpty(dependencies_table)
       ) AS e ON e.view.1 = v.database AND e.view.2 = v.name
       WHERE v.engine = 'MaterializedView' GROUP BY ALL`,
+      ),
+      liveViews,
     ),
   );
   const names = new Set(
@@ -496,9 +522,12 @@ export const liveDependencies = Effect.fn("Migration.dependencies")(function* (
         columns: declaredColumns(yield* parseSql(step.sql)),
       });
   if (!targets.size && !added.length) return;
-  const views = yield* viewRows(
-    yield* db.rows(
-      "SELECT database AS db,currentDatabase() AS local,name,engine,create_table_query AS sql FROM system.tables WHERE engine='MaterializedView'",
+  const views = yield* readable(
+    Effect.flatMap(
+      db.rows(
+        "SELECT database AS db,currentDatabase() AS local,name,engine,create_table_query AS sql FROM system.tables WHERE engine='MaterializedView'",
+      ),
+      viewRows,
     ),
   );
   for (const row of views) {
@@ -525,9 +554,12 @@ export const liveDependencies = Effect.fn("Migration.dependencies")(function* (
       )
         destinations.set(dest.table_name, row.db + "." + row.name);
   }
-  const readers = yield* viewRows(
-    yield* db.rows(
-      "SELECT database AS db,currentDatabase() AS local,name,engine,create_table_query AS sql FROM system.tables WHERE engine IN ('View','Buffer','Distributed','Merge') AND database NOT IN ('system','INFORMATION_SCHEMA','information_schema')",
+  const readers = yield* readable(
+    Effect.flatMap(
+      db.rows(
+        "SELECT database AS db,currentDatabase() AS local,name,engine,create_table_query AS sql FROM system.tables WHERE engine IN ('View','Buffer','Distributed','Merge') AND database NOT IN ('system','INFORMATION_SCHEMA','information_schema')",
+      ),
+      viewRows,
     ),
   );
   const wide = [...unmanaged];
@@ -646,6 +678,20 @@ export const deploymentIdentity = Effect.fn("Migration.deploymentIdentity")(
   },
 );
 
+// Every name in use. Another session can be creating or dropping an object, and
+// its definition is then empty, so do not read definitions here.
+const liveNames = Effect.gen(function* () {
+  const db = yield* Database;
+  const rows = yield* Schema.decodeUnknownEffect(
+    Schema.Array(Schema.Struct({ name: Schema.String })),
+  )(
+    yield* db.rows(
+      "SELECT name FROM system.tables WHERE database = currentDatabase() AND is_temporary = 0 AND name != '_clickbox_migrations' AND NOT (database = 'clickbox' AND name IN ('migrations','backfills'))",
+    ),
+  );
+  return rows.map((row) => row.name);
+});
+
 const occupied = (path: string, name: string) =>
   fault(
     path,
@@ -669,7 +715,7 @@ const unmanagedViews = Effect.fn("Migration.unmanagedViews")(function* (
       managed.add(step.to);
     }
   }
-  const live = new Set((yield* inspectSchema()).map((t) => t.name));
+  const live = new Set(yield* liveNames);
   for (const step of pending) {
     if (step.kind === "view" && live.has(step.target))
       if (!managed.has(step.target))
@@ -756,9 +802,7 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
   // Compare ownership against the initial live snapshot. A pending DROP VIEW
   // removes the name from the simulated state before its replacement CREATE.
   const unmanaged = new Set(
-    (yield* inspectSchema())
-      .map((t) => t.name)
-      .filter((name) => !names.has(name)),
+    (yield* liveNames).filter((name) => !names.has(name)),
   );
   for (const step of pending) {
     if (step.kind === "create" || step.kind === "view") {
