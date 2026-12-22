@@ -603,10 +603,13 @@ export const rebase = Effect.fn("Migration.rebase")(function* (
         directory(earlier) +
         ".",
     );
-  const unfinished = yield* unfinishedJobs(root, id);
+  // This is only a reminder, so it must not stop a rebase. null means unknown.
+  const unfinished = yield* unfinishedJobs(root, id).pipe(
+    Effect.orElseSucceed(() => null),
+  );
   const notes = {
     ...(jobs.length && { jobs }),
-    ...(unfinished.length && { unfinished }),
+    ...(unfinished?.length !== 0 && { unfinished }),
   };
   const replay = yield* openReplay(root);
   if (

@@ -566,6 +566,11 @@ const execute = Effect.fn("CLI.execute")(function* (
             job +
             "/backfill.json to the new directory name.",
         ),
+        ...(data.unfinished === null
+          ? [
+              "Could not read the backfill history. Finish every backfill that has started before you apply this migration. If the migration changes a table of a backfill, it can no longer resume.",
+            ]
+          : []),
         ...(data.unfinished ?? []).map(
           (job) =>
             "Finish backfill " +

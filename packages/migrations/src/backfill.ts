@@ -35,7 +35,7 @@ import {
   planDefinition,
   type Planned,
 } from "./backfill/planner.ts";
-import { reduceBatches } from "./backfill/progress.ts";
+import { reduceBatches, unfinished } from "./backfill/progress.ts";
 import { executeBatches, type Options } from "./backfill/executor.ts";
 import { predicate, type Spec } from "./backfill/ranges.ts";
 export {
@@ -406,25 +406,13 @@ export const jobsRequiring = Effect.fn("Backfill.requiring")(function* (
   );
 });
 
-// Jobs that have written something and were never verified. A schema change to
-// their tables would strand them.
+// Started jobs whose files still exist. A job without files cannot resume.
 export const unfinishedJobs = Effect.fn("Backfill.unfinished")(function* (
   root: string,
   id: string,
 ) {
   const fs = yield* FileSystem.FileSystem;
-  const events = withoutRejections(yield* jobJournal(id).read);
-  const verified = new Set(
-    events.filter((e) => e.phase === "verified").map((e) => e.path),
-  );
-  const names = new Set(
-    events.flatMap((e) => (e.path.includes("/") ? e.path.split("/")[0]! : [])),
-  );
-  // A job whose files are gone cannot resume anyway.
-  const started = [...names].filter(
-    (name) => !verified.has(name + "/verified"),
-  );
-  return yield* Effect.filter(started.sort(), (name) =>
+  return yield* Effect.filter(unfinished(yield* jobJournal(id).read), (name) =>
     fs.exists(resolve(root, "..", "backfills", name, "backfill.json")),
   );
 });

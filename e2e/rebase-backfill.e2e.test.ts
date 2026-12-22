@@ -391,7 +391,7 @@ serverTests("Rebase and backfills", (it) => {
     yield* p.exec(
       ["migrate", "rebase", name],
       new RegExp(
-        `It waits for backfill copy\\. .* after ${last}, .* Nothing was changed\\. Finish every backfill that has started before you apply anything\\. See https://clickbox.dev/docs/recovery#move-a-migration-that-waits-for-a-backfill`,
+        `It waits for backfill copy\\. .* could run that backfill after ${last}, .* Nothing was changed\\. Finish every backfill that has started before you apply anything\\. See https://clickbox.dev/docs/recovery#move-a-migration-that-waits-for-a-backfill`,
       ),
     );
     expect(yield* p.fs.exists(join(p.migrations, name))).toBe(true);
@@ -580,6 +580,17 @@ serverTests("Rebase and backfills", (it) => {
       expect(started.text).toContain(
         "Finish backfill copy before you apply this migration.",
       );
+      // A history that cannot be verified does not stop a rebase.
+      yield* p.command(`RENAME TABLE ${p.backfills} TO ${p.backfills}_kept`);
+      yield* p.command(
+        `CREATE VIEW ${p.backfills} AS SELECT * FROM ${p.backfills}_kept`,
+      );
+      const unknown = yield* preview;
+      expect(unknown.data.unfinished).toBeNull();
+      expect(unknown.data.confirmation).toBe(started.data.confirmation);
+      expect(unknown.text).toContain("Could not read the backfill history.");
+      yield* p.command(`DROP VIEW ${p.backfills}`);
+      yield* p.command(`RENAME TABLE ${p.backfills}_kept TO ${p.backfills}`);
 
       yield* moveAside;
       yield* p.copies();
