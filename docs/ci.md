@@ -92,6 +92,8 @@ Run your TypeScript check as well. It finds the code that still uses an old colu
 
 The report treats every migration on the base branch as deployed. It does not know what a database has actually run, how large its tables are, or whether someone changed it by hand. Review [`clickbox migrate plan`](migrations.md#create-your-first-migration) against the target before you deploy.
 
+It is an early report, not a guarantee. In uncommon setups it can pass a branch that the server refuses, or fail one that would deploy. `migrate plan`, `migrate apply` and `backfill` check again against the database.
+
 Some answers about a [backfill job](backfills.md) are only in the database:
 
 - The report cannot tell whether a job that is already on the base branch has run. If your branch changes its tables or adds rows so that this matters, the job is listed as not checked. Run `npx clickbox backfill status <job>` against the target.
