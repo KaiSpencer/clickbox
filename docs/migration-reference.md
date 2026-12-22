@@ -85,7 +85,7 @@ ALTER TABLE events MODIFY SETTING ttl_only_drop_parts = 1, merge_with_ttl_timeou
 ALTER TABLE events RESET SETTING ttl_only_drop_parts;
 ```
 
-Changing a setting does not rewrite stored rows and needs no approval. A setting that you remove from `schema/` is reset, so the table uses the server's default again. If a migration changes both the settings and a TTL, `migrate generate` removes the old TTL first, because settings such as `ttl_only_drop_parts` decide what it deletes.
+Changing a setting of a `MergeTree` table does not rewrite stored rows and needs no approval. A migration must have created the table. A setting that you remove from `schema/` is reset, so the table uses the server's default again. If a migration changes both the settings and a TTL, `migrate generate` removes the old TTL first, because settings such as `ttl_only_drop_parts` decide what it deletes.
 
 Some settings can only be set when a table is created, such as `index_granularity` and `enable_block_number_column`. Clickbox names them and refuses the change. It also refuses the settings listed under [table clauses](#table-clauses), and `= DEFAULT`, which ClickHouse ignores here. Use `RESET SETTING` instead.
 

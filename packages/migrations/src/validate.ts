@@ -514,12 +514,14 @@ const validate = Effect.fn("Migration.validate")(function* (
         const refused = refusedAlter(ast);
         if (refused || !alterSettings(ast) || ast.table !== step.target)
           return refused;
-        if (step.kind === "resetSetting" && table?.engine === "Memory")
+        // Whether this deletes rows depends on the engine.
+        if (!table) return "No table " + step.target + " exists at this point.";
+        if (step.kind === "resetSetting" && table.engine === "Memory")
           return "ClickHouse cannot reset the settings of a Memory table. Set each one to its default instead.";
         // Changing any setting of a Memory table applies its limits again, and
         // deletes the rows beyond them.
-        if (table?.engine === "Memory")
-          expiring.set(step.path, table?.created !== migration(step.path));
+        if (table.engine === "Memory")
+          expiring.set(step.path, table.created !== migration(step.path));
         return true;
       }
       if (step.kind !== "view") {

@@ -1123,6 +1123,18 @@ it.effect.each([
   }),
 );
 
+it.effect.each(["MODIFY SETTING compress = 1", "RESET SETTING compress"])(
+  "refuses %s on a table that no migration created",
+  (change) =>
+    Effect.gen(function* () {
+      const input = yield* steps(["ALTER TABLE t " + change]);
+      for (const validate of [validateReplay, validateDeployment])
+        expect(String(yield* Effect.flip(validate(input)))).toContain(
+          "No table t exists at this point.",
+        );
+    }),
+);
+
 it.effect("names a Memory table whose settings cannot be reset", () =>
   Effect.gen(function* () {
     const input = yield* steps([
