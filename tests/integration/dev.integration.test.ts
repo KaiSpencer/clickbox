@@ -2,25 +2,21 @@ import { expect, it } from "@effect/vitest";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { Effect, Fiber, FileSystem, Schedule } from "effect";
 import { join } from "node:path";
-import { fingerprint, follow } from "../../packages/cli/src/dev/loop.ts";
-import { apply, connected } from "../../packages/cli/src/dev/schema.ts";
-import { devServer } from "./dev-server.ts";
+import { settled, take, using } from "../../packages/cli/src/dev/files.ts";
+import { follow } from "../../packages/cli/src/dev/loop.ts";
+import {
+  apply,
+  connected,
+  desired,
+} from "../../packages/cli/src/dev/schema.ts";
+import { devServer, files } from "./dev-server.ts";
 
 const table = (columns: string) =>
   `CREATE TABLE events (${columns}) ENGINE = MergeTree ORDER BY id;\n`;
 
-const totals =
-  "CREATE TABLE totals (n UInt64) ENGINE = MergeTree ORDER BY n;\n";
-
-const users =
-  "CREATE TABLE users (id UInt64) ENGINE = MergeTree ORDER BY id;\n";
-
 /** A session in a temporary project whose database has `events (id)`. */
 const session = Effect.fn(function* (
   onAlter: (drop: () => void, answer: () => void) => void,
-  onRead: (path: string) => Effect.Effect<void> = () => Effect.void,
-  /** Tables in a second file. */
-  others: readonly string[] = [],
 ) {
   const fs = yield* FileSystem.FileSystem;
   const root = yield* fs.makeTempDirectoryScoped();
@@ -29,13 +25,12 @@ const session = Effect.fn(function* (
   const save = (text: string) =>
     fs.writeFileString(join(root, "schema/events.sql"), text);
   yield* save(table("id UInt64"));
-  if (others.length)
-    yield* fs.writeFileString(join(root, "schema/others.sql"), others.join(""));
-  const applied = [
-    { path: "events.sql", sql: table("id UInt64") },
-    ...others.map((sql) => ({ path: "others.sql", sql })),
-  ];
-  const { server, writes, replace } = yield* devServer(root, applied, onAlter);
+  const applied = [{ path: "events.sql", sql: table("id UInt64") }];
+  const { server, writes, replace, reads } = yield* devServer(
+    root,
+    applied,
+    onAlter,
+  );
 
   const said: string[] = [];
   const { error } = console;
@@ -57,7 +52,7 @@ const session = Effect.fn(function* (
   const fiber = yield* follow({
     server,
     migrations,
-    seen: fingerprint(migrations),
+    files: take(migrations),
     applied: { statements: applied, notes: [] },
     damaged: false,
     notes: new Set(),
@@ -72,19 +67,13 @@ const session = Effect.fn(function* (
       open: () => true,
     },
     usable: Effect.void,
-  }).pipe(
-    Effect.provideService(FileSystem.FileSystem, {
-      ...fs,
-      readFileString: (path, encoding) =>
-        fs.readFileString(path, encoding).pipe(Effect.tap(() => onRead(path))),
-    }),
-    Effect.forkScoped,
-  );
+  }).pipe(Effect.forkScoped);
   return {
     root,
     save,
     writes,
     replace,
+    reads,
     said,
     keys,
     fiber,
@@ -281,66 +270,166 @@ it.live(
 );
 
 it.live(
-  "a round that read or planned with older files writes nothing",
+  "an edit undone at any moment before the drop keeps every row",
   () =>
     Effect.gen(function* () {
-      const fs = yield* FileSystem.FileSystem;
-      const root = yield* fs.makeTempDirectoryScoped();
-      const definitions = [
-        table("id UInt64"),
+      const [old, risky] = [
         table("id UInt64, a String"),
-      ].map((sql) => ({
-        statements: [{ path: "events.sql", sql }],
-        notes: [],
-      }));
-      for (const mode of ["reset", "resetRisky", "keep"] as const) {
-        const { server, writes } = yield* devServer(
-          root,
-          definitions[1]!.statements,
-          () => {},
-        );
-        const outcome = yield* apply(
-          server,
-          definitions[0]!,
-          mode,
-          () => false,
-        ).pipe(connected(server));
-        expect(outcome.is).toBe("superseded");
-        // It only makes sure that the history table exists.
-        expect(writes).toEqual(mode === "reset" ? ["CREATE TABLE"] : []);
+        table("id UInt64"),
+      ].map((sql) => [{ path: "events.sql", sql }]);
+      for (const mode of ["reset", "resetRisky"] as const) {
+        let kept = 0;
+        // Undo it during each request in turn, until one is after the drop.
+        for (let at = 1; ; at++) {
+          const { server, writes, history, reads } = yield* devServer(
+            "/project",
+            old!,
+            (_, answer) => answer(),
+          );
+          let current = true;
+          let dropped = false;
+          reads.on = (count) => {
+            if (count !== at) return;
+            current = false;
+            dropped = writes.includes("DROP DATABASE");
+          };
+          const outcome = yield* apply(
+            server,
+            { statements: risky!, notes: [] },
+            mode,
+            () => current,
+          ).pipe(connected(server));
+          if (dropped) break;
+          kept++;
+          expect(outcome.is).toBe("superseded");
+          expect(writes).not.toContain("DROP DATABASE");
+          expect(history.at(-1)).toMatchObject({
+            phase: "applied",
+            statements: JSON.stringify(old),
+          });
+        }
+        expect(kept).toBeGreaterThan(8);
       }
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  30_000,
+);
+
+it.live(
+  "a dropped round is read again, even if the files change back",
+  () =>
+    Effect.gen(function* () {
+      const { root, save, reads, heard } = yield* session((_, answer) =>
+        answer(),
+      );
+      const other = join(root, "schema/other.sql");
+      yield* save(table("id UInt64, a String"));
+      // There at the last look before the write, and gone before the next one.
+      reads.on = (count) => {
+        if (count !== 9) return;
+        files.write(other, "SELECT 1;\n");
+        setTimeout(() => files.remove(other), 100);
+      };
+      yield* heard("ALTER TABLE events ADD COLUMN a String;");
+      // Nine for the round that was dropped, and more than that for this one.
+      expect(reads.count).toBeGreaterThan(18);
     }).pipe(Effect.provide(NodeServices.layer)),
   20_000,
 );
 
 it.live(
-  "a table that moves between files during a read is not deleted",
+  "queries are checked against the round that was applied",
+  () =>
+    Effect.gen(function* () {
+      let next = () => {};
+      const { root, save, said, heard } = yield* session((_, answer) => {
+        next();
+        answer();
+      });
+      const fs = yield* FileSystem.FileSystem;
+      yield* fs.makeDirectory(join(root, "queries"));
+      yield* fs.writeFileString(
+        join(root, "queries/b.sql"),
+        "SELECT b FROM events\n",
+      );
+      const cwd = process.cwd();
+      yield* Effect.acquireRelease(
+        Effect.sync(() => process.chdir(root)),
+        () => Effect.sync(() => process.chdir(cwd)),
+      );
+      next = () => {
+        files.write(
+          join(root, "schema/events.sql"),
+          table("id UInt64, a String, b String"),
+        );
+        next = () => {};
+      };
+      yield* save(table("id UInt64, a String"));
+      yield* heard("ADD COLUMN a String");
+      yield* heard("queries/b.sql");
+      yield* heard("ADD COLUMN b String");
+      yield* heard("Checked 1 query against schema/ · no errors");
+      expect(said.join("\n")).not.toContain("queries/b.sql");
+    }).pipe(Effect.provide(NodeServices.layer)),
+  20_000,
+);
+
+it.live(
+  "a round reads one version of all files",
   () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
-      let move = Effect.void;
-      const { root, save, writes, said, heard } = yield* session(
-        (_, answer) => answer(),
-        (path) => (path.endsWith("/events.sql") ? move : Effect.void),
-        [totals, users],
+      const root = yield* fs.makeTempDirectoryScoped();
+      const migrations = join(root, "migrations");
+      const totals =
+        "CREATE TABLE totals (n UInt64) ENGINE = MergeTree ORDER BY n;\n";
+      const nested = join(root, "schema/generated");
+      yield* fs.makeDirectory(nested, { recursive: true });
+      yield* fs.writeFileString(
+        join(root, "schema/events.sql"),
+        table("id UInt64"),
       );
-      let moved = false;
-      // Runs once, right after the loop has read the first file.
-      move = Effect.suspend(() => {
-        if (moved) return Effect.void;
-        moved = true;
-        return save(table("id UInt64, a String") + totals).pipe(
-          Effect.andThen(
-            fs.writeFileString(join(root, "schema/others.sql"), users),
-          ),
-          Effect.orDie,
-        );
-      });
-      yield* save(table("id UInt64, a String"));
-      yield* heard("Applied 1 change:");
-      expect(moved).toBe(true);
-      expect(writes).toEqual([...changing, "INSERT INTO"]);
-      expect(said.join("\n")).not.toContain("Deleted");
+      yield* fs.writeFileString(join(nested, "totals.sql"), totals);
+      const copy = yield* settled(migrations);
+
+      // A generator moves its directory away and writes other files.
+      yield* fs.rename(nested, join(root, "aside"));
+      yield* fs.makeDirectory(join(root, "external"));
+      yield* fs.writeFileString(
+        join(root, "external/users.sql"),
+        table("id UInt64").replace("events", "users"),
+      );
+      const { statements } = yield* desired(migrations).pipe(using(copy));
+      expect(statements.map((s) => s.sql.trim())).toEqual([
+        table("id UInt64").trim(),
+        totals.trim(),
+      ]);
+      expect(take(migrations).key).not.toBe(copy.key);
+      yield* fs.remove(join(root, "external"), { recursive: true });
+      yield* fs.rename(join(root, "aside"), nested);
+      expect(take(migrations).key).toBe(copy.key);
     }).pipe(Effect.provide(NodeServices.layer)),
+  20_000,
+);
+
+it.live(
+  "a reset writes nothing at all to another server",
+  () =>
+    Effect.gen(function* () {
+      const statements = [{ path: "events.sql", sql: table("id UInt64") }];
+      const { server, writes, replace } = yield* devServer(
+        "/project",
+        statements,
+        () => {},
+      );
+      replace();
+      const failure = yield* apply(
+        server,
+        { statements, notes: [] },
+        "reset",
+        () => true,
+      ).pipe(connected(server), Effect.flip);
+      expect(String(failure)).toContain("Nothing was changed");
+      expect(writes).toEqual([]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   20_000,
 );

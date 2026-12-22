@@ -1,9 +1,8 @@
-import { readdirSync, statSync } from "node:fs";
-import { dirname, join } from "node:path";
 import { DatabaseError } from "@clickbox/core";
 import * as Effect from "effect/Effect";
 import { checkSaved } from "../check.ts";
 import type { Server } from "./container.ts";
+import { interval, take, using, type Files } from "./files.ts";
 import {
   apply,
   connected,
@@ -26,39 +25,6 @@ export const explain = (error: unknown) =>
     : error instanceof Error
       ? error.message
       : String(error);
-
-/** A file that cannot be read counts too, because its removal can fix a save. */
-function version(path: string) {
-  try {
-    const { ino, size, ctimeNs } = statSync(path, { bigint: true });
-    return [ino, size, ctimeNs].join(":");
-  } catch {
-    return "unreadable";
-  }
-}
-
-/**
- * Changes when a definition is saved, added or removed. Looking is more
- * reliable here than file events, which stop when a directory is replaced, as
- * a Git checkout does, and need every directory to exist first.
- */
-export function fingerprint(migrations: string) {
-  const files: string[] = [];
-  for (const name of ["schema", "external"]) {
-    const directory = join(dirname(migrations), name);
-    try {
-      for (const file of readdirSync(directory, { recursive: true })) {
-        if (!String(file).endsWith(".sql")) continue;
-        const path = join(directory, String(file));
-        files.push(path + ":" + version(path));
-      }
-    } catch {
-      // It does not exist, or somebody is replacing it right now.
-      files.push(directory);
-    }
-  }
-  return files.sort().join("\n");
-}
 
 /** Requests from the terminal to delete all local rows. */
 export type Keys = {
@@ -116,31 +82,14 @@ export const forget = (keys: Keys | undefined) =>
       )
     : Effect.void;
 
-const interval = "250 millis";
-
-/**
- * Read the definitions once they have stopped changing. Several files are not
- * read at one moment, so a read during a save can mix two versions. A table
- * that moved between two files would then look deleted.
- */
-export const settled = Effect.fn("Dev.settled")(function* (migrations: string) {
-  for (;;) {
-    const seen = fingerprint(migrations);
-    yield* Effect.sleep(interval);
-    if (fingerprint(migrations) !== seen) continue;
-    const wanted = yield* Effect.result(desired(migrations));
-    if (fingerprint(migrations) === seen)
-      return { seen, wanted: yield* Effect.fromResult(wanted) };
-  }
-});
-
 /**
  * Wait for `r`, or for saved files that have stopped changing. A save comes
  * first, because what it needs can change the user's mind.
  */
 const next = Effect.fn("Dev.next")(function* (
   migrations: string,
-  seen: string,
+  /** Nothing if the files must be read again in any case. */
+  seen: Files | undefined,
   reset: () => boolean,
   /** Runs as soon as any file is different, even if it changes back. */
   changed: () => void,
@@ -148,15 +97,15 @@ const next = Effect.fn("Dev.next")(function* (
   let previous = seen;
   for (;;) {
     yield* Effect.sleep(interval);
-    const current = fingerprint(migrations);
-    if (current !== seen) changed();
+    const files = take(migrations);
+    const same = files.key === seen?.key;
+    if (!same) changed();
     if (reset()) {
-      if (current === seen) return { reset: true, seen };
+      if (same) return { reset: true, files };
       yield* say("The files have changed since, so r was not used.");
     }
-    if (current !== seen && current === previous)
-      return { reset: false, seen: current };
-    previous = current;
+    if (!same && files.key === previous?.key) return { reset: false, files };
+    previous = files;
   }
 });
 
@@ -214,13 +163,12 @@ export const pause = Effect.fn("Dev.pause")(function* (
 });
 
 const checkQueries = Effect.fn("Dev.checkQueries")(function* (
-  migrations: string,
+  files: Files,
   notes: Set<string>,
 ) {
-  const seen = fingerprint(migrations);
-  const result = yield* Effect.result(checkSaved(migrations));
-  // The next round reads the newer files and checks the queries again.
-  if (fingerprint(migrations) !== seen) return;
+  const result = yield* Effect.result(
+    checkSaved(files.migrations, using(files)),
+  );
   if (result._tag === "Failure") {
     // The configuration does not change with a save, so say this once.
     const note = "Queries are not checked. " + explain(result.failure);
@@ -243,8 +191,8 @@ const checkQueries = Effect.fn("Dev.checkQueries")(function* (
 export const follow = Effect.fn("Dev.follow")(function* (session: {
   readonly server: Server;
   readonly migrations: string;
-  /** The files as they were before `applied` was read. */
-  readonly seen: string;
+  /** The files that `applied` was read from. */
+  readonly files: Files;
   /** The definitions in the database, unless it is waiting for a reset. */
   readonly applied: Desired | undefined;
   readonly damaged: boolean;
@@ -256,7 +204,8 @@ export const follow = Effect.fn("Dev.follow")(function* (session: {
   readonly usable: Effect.Effect<void>;
 }) {
   const { server, migrations, notes, keys } = session;
-  let { seen, applied, damaged } = session;
+  let { applied, damaged } = session;
+  let seen: Files | undefined = session.files;
   let hinted = false;
   // A reset must answer an offer, and nothing may have changed since. So an `r`
   // from any other moment only leads to a question.
@@ -267,24 +216,13 @@ export const follow = Effect.fn("Dev.follow")(function* (session: {
     yield* say(reason);
     offered = true;
   });
-  const current = () => fingerprint(migrations) === seen;
-  // The next round handles the newer files.
-  const skip = (reset: boolean) =>
-    reset
-      ? say("The files have changed since, so r was not used.")
-      : Effect.void;
-  const save = Effect.fn("Dev.save")(function* (reset: boolean) {
+  const save = Effect.fn("Dev.save")(function* (files: Files, reset: boolean) {
     const before = applied;
     // Until this save succeeds, even an undone edit deserves an answer.
     applied = undefined;
     offered = false;
     valid = false;
-    const read = yield* Effect.result(desired(migrations));
-    if (!current()) {
-      applied = before;
-      return yield* skip(reset);
-    }
-    const wanted = yield* Effect.fromResult(read);
+    const wanted = yield* desired(migrations).pipe(using(files));
     valid = true;
     for (const note of wanted.notes)
       if (!notes.has(note)) {
@@ -305,14 +243,18 @@ export const follow = Effect.fn("Dev.follow")(function* (session: {
           server,
           wanted,
           reset ? "reset" : session.resetRisky ? "resetRisky" : "keep",
-          current,
+          () => take(migrations).key === files.key,
         ),
       ),
       connected(server),
     );
     if (outcome.is === "superseded") {
       applied = before;
-      return yield* skip(reset);
+      valid = false;
+      // Look again even if the files change back before the next round.
+      seen = undefined;
+      if (reset) yield* say("The files have changed since, so r was not used.");
+      return;
     }
     damaged = outcome.is === "damaged";
     if (outcome.is === "damaged" || outcome.is === "risky") {
@@ -331,20 +273,20 @@ export const follow = Effect.fn("Dev.follow")(function* (session: {
     }
   });
   for (;;) {
-    const event = yield* next(
+    const event: { reset: boolean; files: Files } = yield* next(
       migrations,
       seen,
       () => keys?.take() ?? false,
       () => void (offered = false),
     );
-    seen = event.seen;
+    seen = event.files;
     if (event.reset && !offered) {
       yield* offer(
         "This deletes all local rows and creates the database again. To confirm, type r and press Enter.",
       );
       continue;
     }
-    yield* save(event.reset).pipe(
+    yield* save(event.files, event.reset).pipe(
       Effect.catch((error) => {
         if (!(error instanceof Unfinished))
           return say(
@@ -355,6 +297,6 @@ export const follow = Effect.fn("Dev.follow")(function* (session: {
       }),
     );
     // Whatever happened to the database, the queries depend only on the files.
-    if (valid && current()) yield* checkQueries(migrations, notes);
+    if (valid) yield* checkQueries(event.files, notes);
   }
 });

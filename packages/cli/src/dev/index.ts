@@ -22,11 +22,11 @@ import {
   stopped,
   stopServer,
 } from "./container.ts";
+import { settled, take, using } from "./files.ts";
 import { guard, startGuard } from "./guard.ts";
 import { acquire, lockPath } from "./lock.ts";
 import {
   explain,
-  fingerprint,
   follow,
   forget,
   objects,
@@ -34,7 +34,6 @@ import {
   report,
   resetRequests,
   say,
-  settled,
 } from "./loop.ts";
 import {
   apply,
@@ -101,10 +100,9 @@ const serve = Effect.fn("Dev.serve")(function* (
 ) {
   const { migrations, root, dev } = yield* settings();
   yield* locked(root);
-  // Take this first, so that no later save goes unnoticed.
-  let seen = fingerprint(migrations);
   // Check the definitions before anything starts.
-  let wanted = yield* desired(migrations);
+  let files = yield* settled(migrations);
+  let wanted = yield* desired(migrations).pipe(using(files));
   const notes = new Set(wanted.notes);
   for (const note of notes) yield* say(note);
   const image = serverImage(dev?.version);
@@ -157,18 +155,16 @@ const serve = Effect.fn("Dev.serve")(function* (
     yield* ready;
     yield* verify(server, true);
     for (;;) {
-      // Starting can take minutes, and an old version must not delete rows.
-      const outcome =
-        fingerprint(migrations) === seen
-          ? yield* apply(
-              server,
-              wanted,
-              resets.now ? "reset" : resets.onChange ? "resetRisky" : "keep",
-              () => fingerprint(migrations) === seen,
-            )
-          : undefined;
-      if (outcome && outcome.is !== "superseded") return outcome;
-      ({ seen, wanted } = yield* settled(migrations));
+      const outcome = yield* apply(
+        server,
+        wanted,
+        resets.now ? "reset" : resets.onChange ? "resetRisky" : "keep",
+        // Starting can take minutes, and an old version must not delete rows.
+        () => take(migrations).key === files.key,
+      );
+      if (outcome.is !== "superseded") return outcome;
+      files = yield* settled(migrations);
+      wanted = yield* desired(migrations).pipe(using(files));
       for (const note of wanted.notes)
         if (!notes.has(note)) {
           notes.add(note);
@@ -210,7 +206,7 @@ const serve = Effect.fn("Dev.serve")(function* (
   const following = follow({
     server,
     migrations,
-    seen,
+    files,
     applied: waiting ? undefined : wanted,
     damaged: outcome.is === "damaged",
     notes,

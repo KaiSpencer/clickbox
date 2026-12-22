@@ -165,6 +165,7 @@ const readState = Effect.gen(function* () {
     .pipe(Effect.flatMap(decode(Row)));
   return last;
 });
+type Statements = readonly (typeof Statement.Type)[];
 /** Whether one server would run the same statements. */
 export const same = (
   a: readonly (typeof Statement.Type)[],
@@ -229,11 +230,7 @@ export const complete = Effect.gen(function* () {
  * One write among several. The server can stop at any moment and another one
  * can take its port, so look again before each.
  */
-const write = (
-  server: Server,
-  path: string,
-  effect: Effect.Effect<void, DatabaseError>,
-) =>
+const identified = (server: Server, path: string) =>
   verify(server, false).pipe(
     Effect.mapError(
       () =>
@@ -243,13 +240,17 @@ const write = (
             "This was not run, because the server did not identify itself.",
         }),
     ),
-    Effect.andThen(run(path, effect)),
   );
+const write = (
+  server: Server,
+  path: string,
+  effect: Effect.Effect<void, DatabaseError>,
+) => Effect.andThen(identified(server, path), run(path, effect));
 
 const recorder = (
   server: Server,
   db: Database["Service"],
-  { statements }: Desired,
+  statements: Statements,
   position: number,
 ) => {
   return (offset: number, phase: "creating" | "applied") =>
@@ -278,25 +279,36 @@ const recreate = Effect.fn("Dev.recreate")(
     wanted: Desired,
     position: number,
     reset: boolean,
+    current: () => boolean,
+    /** What the database holds, if it is complete. */
+    whole?: Statements,
   ) {
     const { statements } = wanted;
     const db = yield* Database;
     yield* verify(server, false);
-    const record = recorder(server, db, wanted, position);
-    yield* record(1, "creating");
-    if (reset)
-      yield* write(
-        server,
+    if (!current()) return false;
+    if (reset) yield* run("history", db.command(history));
+    yield* recorder(server, db, statements, position)(1, "creating");
+    if (reset) {
+      // The last moment to notice that the user has changed their mind.
+      yield* identified(server, "database");
+      if (whole && !current()) {
+        yield* recorder(server, db, whole, position)(2, "applied");
+        return false;
+      }
+      yield* run(
         "database",
         db.command(`DROP DATABASE IF EXISTS ${database} SYNC`),
       );
+    }
     yield* write(server, "database", db.command(`CREATE DATABASE ${database}`));
     yield* Effect.gen(function* () {
       const target = yield* Database;
       for (const { path, sql } of statements)
         yield* write(server, path, target.command(sql));
     }).pipe(connected(server, database));
-    yield* record(2, "applied");
+    yield* recorder(server, db, statements, position)(2, "applied");
+    return true;
   },
   Effect.onInterrupt(() => stopped),
 );
@@ -329,9 +341,11 @@ const alter = Effect.fn("Dev.alter")(function* (
   wanted: Desired,
   position: number,
   statements: readonly string[],
+  current: () => boolean,
 ) {
   yield* verify(server, false);
-  const record = recorder(server, yield* Database, wanted, position);
+  if (!current()) return false;
+  const record = recorder(server, yield* Database, wanted.statements, position);
   if (statements.length) {
     yield* record(1, "creating");
     yield* Effect.gen(function* () {
@@ -341,6 +355,7 @@ const alter = Effect.fn("Dev.alter")(function* (
     }).pipe(connected(server, database));
   }
   yield* record(2, "applied");
+  return true;
 }, finishing);
 
 /** `reset` deletes all rows. `resetRisky` does so only for a risky change. */
@@ -368,32 +383,36 @@ export const apply = Effect.fn("Dev.apply")(function* (
 ) {
   const reset = mode === "reset";
   const outcome = (value: Outcome) => value;
-  if (reset) yield* run("history", (yield* Database).command(history));
-  else if (!(yield* hasHistory)) return outcome({ is: "damaged" });
-  const state = yield* readState;
+  const known = yield* hasHistory;
+  if (!known && !reset) return outcome({ is: "damaged" });
+  const state = known ? yield* readState : undefined;
   const present = yield* exists;
   const position = Number(state?.position ?? 0);
+  const whole =
+    state?.phase === "applied" && present ? state.statements : undefined;
   if (!reset) {
-    if (state?.phase === "applied" && present) {
-      if (same(state.statements, wanted.statements))
-        return outcome({ is: "unchanged" });
-      const plan = yield* inPlaceChanges(state.statements, wanted.statements);
+    if (whole) {
+      if (same(whole, wanted.statements)) return outcome({ is: "unchanged" });
+      const plan = yield* inPlaceChanges(whole, wanted.statements);
       if (!current()) return outcome({ is: "superseded" });
-      if (plan.safe) {
-        yield* alter(server, wanted, position, plan.statements);
-        return outcome({ is: "altered", ...plan });
-      }
-      if (mode === "keep")
+      if (!plan.safe && mode === "keep")
         return outcome({ is: "risky", reasons: plan.reasons });
-      yield* recreate(server, wanted, position, true);
-      return outcome({ is: "reset", reasons: plan.reasons });
+      const done = plan.safe
+        ? yield* alter(server, wanted, position, plan.statements, current)
+        : yield* recreate(server, wanted, position, true, current, whole);
+      if (!done) return outcome({ is: "superseded" });
+      return outcome(
+        plan.safe
+          ? { is: "altered", ...plan }
+          : { is: "reset", reasons: plan.reasons },
+      );
     }
     // The outcome of an unfinished creation is unknown, so do not repeat it.
     // Even an empty database can get rows at any moment, because an application
     // may know the address from an earlier run. Only a reset deletes it.
     if (state || present) return outcome({ is: "damaged" });
   }
-  if (!current()) return outcome({ is: "superseded" });
-  yield* recreate(server, wanted, position, reset);
+  if (!(yield* recreate(server, wanted, position, reset, current, whole)))
+    return outcome({ is: "superseded" });
   return outcome({ is: reset && present ? "reset" : "created", reasons: [] });
 });

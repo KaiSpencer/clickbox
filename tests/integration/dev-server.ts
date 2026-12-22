@@ -1,4 +1,5 @@
 import { once } from "node:events";
+import { rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { text } from "node:stream/consumers";
@@ -13,15 +14,20 @@ export const devServer = Effect.fn(function* (
   statements: readonly { path: string; sql: string }[],
   onAlter: (drop: () => void, answer: () => void) => void,
 ) {
-  const history: unknown[] = [
+  const history: { position: number; phase: string; statements: string }[] = [
     { position: 2, phase: "applied", statements: JSON.stringify(statements) },
   ];
+  const reads: { count: number; on?: (count: number) => void } = { count: 0 };
   const writes: string[] = [];
   const marker = { id: "ours", project };
   const server = createServer(async (request, response) => {
     const body = await text(request);
     const url = new URL(request.url!, "http://a");
     const sql = (url.searchParams.get("query") ?? "") + body;
+    if (sql.startsWith("SELECT")) {
+      reads.count++;
+      reads.on?.(reads.count);
+    }
     const row = (value: unknown) => response.end(JSON.stringify(value) + "\n");
     if (sql.includes("countIf")) return row({ marked: 1, tables: 1 });
     if (sql.includes("clickbox_dev.project")) return row(marker);
@@ -47,6 +53,9 @@ export const devServer = Effect.fn(function* (
   const { port } = server.address() as AddressInfo;
   return {
     writes,
+    history,
+    /** `on` runs before the answer to each SELECT, with its number. */
+    reads,
     /** From now on this is another project's server on the same port. */
     replace: () => void (marker.id = "theirs"),
     server: {
@@ -58,3 +67,9 @@ export const devServer = Effect.fn(function* (
     },
   };
 });
+
+/** Change a file at once, from inside a callback. */
+export const files = {
+  write: (path: string, text: string) => writeFileSync(path, text),
+  remove: (path: string) => rmSync(path),
+};
