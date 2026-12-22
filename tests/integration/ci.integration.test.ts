@@ -619,6 +619,27 @@ it.live("compares queries outside the project and queries that moved", () =>
   }).pipe(Effect.provide(NodeServices.layer)),
 );
 
+it.live("follows a query to a directory that only the branch selects", () =>
+  Effect.gen(function* () {
+    const select = (directory: string) => ({
+      "tsconfig.json": mapper({}, { include: [directory + "/**/*.sql"] }),
+    });
+    const { commit, report, git } = yield* repository({
+      [first]: events,
+      "queries/read.sql": "SELECT size FROM events",
+      ...select("queries"),
+    });
+    yield* git("mv", "queries", "src");
+    yield* commit({
+      ...select("src"),
+      [second]: "ALTER TABLE events MODIFY COLUMN size UInt64;",
+    });
+    const result = yield* report(1, "--fail-on", "contract");
+    expect(kinds(result.reviews)).toContainEqual(["contract", "src/read.sql"]);
+    expect(result.queries).toMatchObject({ added: 0, removed: 0, changed: 1 });
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
 it.live("expects rows in a newly described external table", () =>
   Effect.gen(function* () {
     const { commit, report } = yield* repository();
@@ -700,6 +721,26 @@ ${view("archiver", "archive", "SELECT day, n FROM totals")}`,
     yield* old.report(0, "--fail-on", "backfill");
     yield* old.commit({ [second]: replace });
     yield* old.report(1, "--fail-on", "backfill");
+    // Waiting for it now does not make it run again.
+    yield* old.commit({
+      [second]: "INSERT INTO events VALUES (1, '2026-01-01', 1, 'a');",
+      [next + "requires.json"]: '{"backfill":"history"}',
+      [next + "migration.sql"]: view("fresh", "totals", count),
+    });
+    yield* old.report(1, "--fail-on", "backfill");
+    // Deploying the second of these refuses the replaced destination.
+    yield* old.commit({
+      [second]: `CREATE MATERIALIZED VIEW hourly REFRESH EVERY 1 HOUR TO totals AS ${count};`,
+      "migrations/20260102000000_second/requires.json":
+        '{"backfill":"history"}',
+      [next + "migration.sql"]: "ALTER TABLE events ADD COLUMN more UInt32;",
+    });
+    expect((yield* old.report(1)).problems).toContainEqual(
+      expect.objectContaining({
+        kind: "migration",
+        details: [expect.stringContaining("replaces totals")],
+      }),
+    );
   }).pipe(Effect.provide(NodeServices.layer)),
 );
 

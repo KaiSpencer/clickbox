@@ -52,9 +52,12 @@ function queries(target: Target, benchmarks?: string) {
 function followMoves(
   before: ReadonlyMap<string, string>,
   after: ReadonlyMap<string, string>,
+  // Every SQL file that the branch removed. The configuration of the branch
+  // does not always select the place that a query came from.
+  gone: ReadonlySet<string>,
 ) {
   const added = [...after].filter(([file]) => !before.has(file));
-  return new Map(
+  const moved = new Map(
     [...before].map(([file, sql]) => {
       const at = after.has(file)
         ? -1
@@ -62,6 +65,8 @@ function followMoves(
       return [at < 0 ? file : added.splice(at, 1)[0]![0], sql];
     }),
   );
+  for (const [file, sql] of added) if (gone.has(sql)) moved.set(file, sql);
+  return moved;
 }
 
 // Everything the schema of one commit says about its queries.
@@ -294,7 +299,7 @@ export const collect = Effect.fn("CI.collect")(function* (
   const before = yield* attempt(
     "Comparison with the base commit",
     Effect.sync(() => {
-      const { at, migrations } = checkoutSql(
+      const { at, migrations, gone } = checkoutSql(
         target.root,
         target.migrations,
         base,
@@ -308,6 +313,7 @@ export const collect = Effect.fn("CI.collect")(function* (
         // The first migration of a project starts from an empty database.
         migrations: defined(migrations) ? migrations : empty(),
         existed: defined(migrations),
+        gone: gone(),
         // Later configuration can name files that did not exist yet.
         patterns: target.patterns && {
           ...target.patterns,
@@ -386,7 +392,9 @@ export const collect = Effect.fn("CI.collect")(function* (
     files &&
     (yield* attempt(
       "Queries of the base commit",
-      Effect.sync(() => followMoves(queries(before, benchmarks), files)),
+      Effect.sync(() =>
+        followMoves(queries(before, benchmarks), files, before.gone),
+      ),
     ));
   const previous =
     before &&
@@ -580,14 +588,16 @@ export const collect = Effect.fn("CI.collect")(function* (
     // the base branch can have finished before any new migration.
     const finishes = (name: string) => {
       const gate = steps.findIndex((s) => s.requires === name);
-      if (gate >= 0) return gate;
+      const latest = gate < 0 ? steps.length : gate;
       const file = resolve(
         before!.migrations,
         "../backfills",
         name,
         "backfill.sql",
       );
-      return existsSync(file) ? steps.indexOf(pending[0]!) : steps.length;
+      return existsSync(file)
+        ? Math.min(steps.indexOf(pending[0]!), latest)
+        : latest;
     };
     for (const step of views ? pending : []) {
       const change = classify(step, views);
