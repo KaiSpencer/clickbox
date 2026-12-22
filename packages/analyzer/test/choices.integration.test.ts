@@ -83,6 +83,34 @@ layer(Database.chdb, { excludeTestServices: true })(
             "NOT_AN_AGGREGATE when a is true",
           ],
           [
+            "SELECT CASE WHEN NOT {b:Bool} THEN 1 WHEN nope THEN 2 ELSE 3 END AS x",
+            "UNKNOWN_IDENTIFIER when b is true",
+          ],
+          [
+            "WITH x -> if(x, nope, 0) AS f SELECT f({b:Bool}) AS y",
+            "UNKNOWN_IDENTIFIER when b is true",
+          ],
+          [
+            "WITH {p:Enum('a', 'b', 'c')} AS k SELECT if(k = 'a', 1, tupleElement(CAST((1, 2), 'Tuple(a UInt8, b UInt8)'), toString(k))) AS x",
+            'BAD_ARGUMENTS when p is "c"',
+          ],
+          [
+            "SELECT toDate(if({b:Bool}, 'bad', '2025-01-01')) AS x",
+            "CANNOT_PARSE_DATE when b is true",
+          ],
+          [
+            "SELECT if({b:Bool}, today(), toDate('x')) AS x",
+            "CANNOT_PARSE_DATE when b is false",
+          ],
+          [
+            "SELECT 1 AS x WHERE if({b:Bool}, 1 + [1], {s:String} = 'ok')",
+            "ILLEGAL_TYPE_OF_ARGUMENT when b is true",
+          ],
+          [
+            "SELECT id FROM orders WHERE if({a:Bool}, id = {n:String} AND nope, 1)",
+            "UNKNOWN_IDENTIFIER when a is true",
+          ],
+          [
             "SELECT id FROM orders WHERE if({a:Bool}, nofunction(id), 1)",
             "UNKNOWN_FUNCTION when a is true",
           ],
@@ -112,7 +140,7 @@ layer(Database.chdb, { excludeTestServices: true })(
 
     it.effect("never reports a query that is correct for real values", () =>
       Effect.gen(function* () {
-        const { calls, check, fails } = yield* setup;
+        const { check, fails } = yield* setup;
         for (const branch of [
           "id = {x:String}",
           "amount = {x:String}",
@@ -126,6 +154,8 @@ layer(Database.chdb, { excludeTestServices: true })(
           "toStartOfInterval(at, INTERVAL 1 DAY, {x:String}) = at",
           "JSONExtract(name, 'a', {x:String}) = 1",
           "match(name, {x:String})",
+          "CAST(1, concat('UInt', {x:String})) = 1",
+          "has(sizes, 1) AND id = {x:String} AND toStartOfInterval(at, INTERVAL 1 DAY, {y:String}) = at",
           "intDiv(id, {n:UInt8}) = 1",
           "sizes[{n:UInt8}] = 1",
           "substring(name, {n:UInt8}) = 'a'",
@@ -135,13 +165,13 @@ layer(Database.chdb, { excludeTestServices: true })(
         ])
           for (const sql of [
             `SELECT id FROM orders WHERE if({on:Bool}, ${branch}, 1)`,
+            `SELECT id FROM orders WHERE if({off:Bool}, 1, ${branch})`,
             `SELECT id FROM orders WHERE CASE WHEN {on:Bool} THEN ${branch} ELSE 1 END`,
             `WITH {on:Bool} AS yes, ${branch} AS found SELECT id FROM orders WHERE yes ? found : 1`,
           ]) {
             const result = yield* check(sql);
             expect(result, sql).toMatchObject({ row: { id: "UInt64" } });
             expect(result, sql).toMatchObject({ dynamic: undefined });
-            expect(calls.length, sql).toBe(2);
           }
         // With a sample that should work, the failure is a real one.
         const text =
@@ -176,7 +206,6 @@ layer(Database.chdb, { excludeTestServices: true })(
         const p = "{p:Enum('a', 'b', 'c', 'd')}";
         for (const sql of [
           `SELECT id FROM orders WHERE {p:Bool} OR id = 1`,
-          `${from}id * if({p:Bool}, -1, 1)`,
           `SELECT id FROM orders WHERE name = ${p}`,
           // ClickHouse checks every branch of this form.
           `${from}CASE ${p} WHEN 'a' THEN id ELSE 0 END`,
@@ -202,7 +231,15 @@ layer(Database.chdb, { excludeTestServices: true })(
         expect(
           yield* seen(`${from}if({p:Nullable(Enum('a', 'b'))} = 'a', id, 0)`),
         ).toEqual(["a", "b", null]);
-        // A sample does not hide the other values.
+        expect(
+          yield* seen(
+            `WITH ${p} AS s SELECT s ${from.slice(9)}if(s = 'c', id, 0)`,
+          ),
+        ).toEqual(["a", "b", "c", "d"]);
+        // A sample does not add a value or hide the others.
+        expect(
+          yield* seen(`${from}if({p:Bool}, id, 0)`, { p: "TRUE" }),
+        ).toEqual(["0", "1"]);
         expect(yield* seen(`${from}if(${p} = 'c', id, 0)`, { p: "c" })).toEqual(
           ["a", "c"],
         );

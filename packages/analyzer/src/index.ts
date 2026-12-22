@@ -171,7 +171,7 @@ const analyzeParsed = Effect.fn("Analyzer.analyze")(function* (
 // Describe the query once for each combination of the values that decide a
 // branch, and name the values that cause a mistake.
 const describeChoices = Effect.fn("Analyzer.choices")(function* (
-  { values, inBranches }: ReturnType<typeof findChoices>,
+  values: ReturnType<typeof findChoices>,
   params: Fields,
   samples: Readonly<Fields>,
   describe: (choice: Choice) => Effect.Effect<unknown[], DatabaseError>,
@@ -183,70 +183,72 @@ const describeChoices = Effect.fn("Analyzer.choices")(function* (
         `Too many combinations to check: the values of ${[...values.keys()].join(", ")} choose branches of if, multiIf or CASE in ${count} ways, and the limit is ${maxChoices}. ` +
         "Use fewer of these parameters or names in one query",
     });
-  const choices = listChoices(values);
-  const usual: Choice = Object.fromEntries(
-    [...values].map(([name, list]) => [
-      name,
-      Object.hasOwn(samples, name) ? samples[name]! : list[0]!,
-    ]),
-  );
-  const first = yield* Effect.result(describe(usual));
-  // Nothing else to try, or a failure that has nothing to do with the schema.
-  if (
-    first._tag === "Failure" &&
-    (count === 1 || !isSchemaReason(first.failure.reason ?? ""))
-  )
-    return yield* first.failure;
-  const others = yield* Effect.forEach(
-    choices.filter((choice) =>
-      Object.keys(choice).some((name) => choice[name] !== usual[name]),
-    ),
-    (choice) =>
-      // Let the editor answer other requests between two of these.
-      Effect.yieldNow.pipe(
-        Effect.andThen(describe(choice)),
-        Effect.map((rows) => ({ choice, rows, reason: undefined })),
-        Effect.catch((error) =>
-          error.reason &&
-          (isSchemaReason(error.reason) || isValueReason(error.reason))
-            ? Effect.succeed({ choice, rows: undefined, reason: error.reason })
-            : Effect.fail(error),
-        ),
+  if (count === 1) return { rows: yield* describe({}), varies: false };
+  const attempt = (choice: Choice) =>
+    // Let the editor answer other requests between two of these.
+    Effect.yieldNow.pipe(
+      Effect.andThen(describe(choice)),
+      Effect.map((rows) => ({ choice, rows, error: undefined })),
+      Effect.catch((error) =>
+        error.reason &&
+        (isSchemaReason(error.reason) || isValueReason(error.reason))
+          ? Effect.succeed({ choice, rows: undefined, error })
+          : Effect.fail(error),
       ),
-    { concurrency: 8 },
-  );
-  const mistake = (choice: Choice, reason: string) =>
-    new InvalidQuery({
-      cause: reason + " when " + describeChoice(choice, params),
-      schema: true,
-    });
-  if (first._tag === "Failure")
-    // The same mistake for every value is not about the values.
-    return yield* others.some((other) => other.rows)
-      ? mistake(usual, first.failure.reason!)
-      : first.failure;
+    );
+  const results = yield* Effect.forEach(listChoices(values), attempt, {
+    concurrency: 8,
+  });
+  const described = results.flatMap(({ rows }) => (rows ? [rows] : []));
+  const [first] = results;
+  // The same mistake for every value is not about the values.
+  if (
+    first?.error &&
+    results.every(({ error }) => error?.reason === first.error.reason)
+  )
+    return yield* first.error;
 
   // A sample stands in for the real value of every other parameter, so it can
-  // fail in a branch that is correct. '' is not a number, a date or a time zone.
+  // fail in a branch that is correct. '' is not a number, a type or a time zone.
   const sampled = Object.keys(params).filter(
     (name) => !values.has(name) && !Object.hasOwn(samples, name),
   );
-  const textInBranch = sampled.some(
-    (name) => inBranches.has(name) && /\bString\b/.test(params[name]!),
+  const texts = sampled.filter((name) =>
+    /^(?:(?:LowCardinality|Nullable)\()*String\)*$/.test(
+      definition(params[name]!).sql,
+    ),
   );
-  const excused = (reason: string) =>
-    isValueReason(reason)
-      ? sampled.length > 0 || limits.has(reason)
-      : textInBranch && textReasons.has(reason);
-  for (const { choice, reason } of others)
-    if (reason && !excused(reason)) return yield* mistake(choice, reason);
-  const rows = first.success;
+  // Find the mistake that no text would avoid.
+  const mistake = Effect.fn(function* (choice: Choice, reason: string) {
+    if (isValueReason(reason))
+      return sampled.length || limits.has(reason) ? undefined : reason;
+    if (!texts.length || !textReasons.has(reason)) return reason;
+    let same = true;
+    for (const text of otherTexts) {
+      const sample = Object.fromEntries(texts.map((name) => [name, text]));
+      const { error } = yield* attempt({ ...sample, ...choice });
+      const other = error?.reason;
+      if (!other || isValueReason(other)) return;
+      if (!textReasons.has(other)) return other;
+      same &&= other === reason;
+    }
+    // Two parameters can need different texts, and then the reason changes.
+    return same ? reason : undefined;
+  });
+  for (const { choice, error } of results) {
+    const reason = error && (yield* mistake(choice, error.reason!));
+    if (reason)
+      return yield* new InvalidQuery({
+        cause: reason + " when " + describeChoice(choice, params),
+        schema: true,
+      });
+  }
+  const [rows] = described;
+  if (!rows) return yield* first!.error!;
   const shape = JSON.stringify(rows);
   return {
     rows,
-    varies: others.some(
-      (other) => other.rows && JSON.stringify(other.rows) !== shape,
-    ),
+    varies: described.some((other) => JSON.stringify(other) !== shape),
   };
 });
 const limits = new Set([
@@ -259,6 +261,9 @@ const limits = new Set([
 // ClickHouse also uses these when it can't read text as the type it needs.
 const textReasons = new Set([
   "ILLEGAL_TYPE_OF_ARGUMENT",
+  "NO_COMMON_TYPE",
   "SYNTAX_ERROR",
   "TYPE_MISMATCH",
+  "UNKNOWN_TYPE",
 ]);
+const otherTexts = ["0", "64", "2000-01-01", "UTC", "String", "UInt8"];

@@ -296,6 +296,7 @@ test.each([
   "SELECT id FROM events WHERE P IN 'c'",
   "SELECT id FROM events WHERE P NOT IN ('a', 'c')",
   "SELECT id FROM events WHERE P IN ['a', 'c']",
+  "SELECT id FROM events WHERE P IN ('c', {s:String})",
   "SELECT id FROM events WHERE has(L, 'c')",
   "SELECT id FROM events WHERE hasAny(L, ['a', 'c'])",
   "SELECT id FROM events WHERE L = ['c']",
@@ -314,6 +315,7 @@ test("allows other names where the parameter is not compared with them", () => {
     "SELECT CASE P WHEN 'a' THEN 'c' ELSE 'd' END AS x FROM events",
     "SELECT id FROM events WHERE hasAny(names, [P, 'c'])",
     "SELECT id FROM events WHERE toString(P) = 'c'",
+    "WITH P AS v SELECT id FROM events WHERE {c:Identifier} = 'c' AND v = 'a'",
   ])
     expect(() => enums(sql), sql).not.toThrow();
 });
@@ -322,6 +324,7 @@ test("keeps the row type when WITH names a parameter that the row does not use",
   const from = "WITH {p:String} AS a, lower(a) AS b ";
   for (const sql of [
     "SELECT a FROM events",
+    "SELECT tupleElement(t, ifNull((SELECT 2 WHERE b = ''), 1)) AS x FROM events",
     "SELECT id, b AS x FROM events",
     "SELECT id, tupleElement(t, a) AS x FROM events",
     "SELECT x FROM events WHERE (concat(b, 'x') AS x) = ''",
@@ -336,12 +339,27 @@ test("keeps the row type when WITH names a parameter that the row does not use",
     "SELECT * FROM events WHERE name = b",
     "SELECT id, 'a' AS x FROM events WHERE name = b",
     "SELECT id FROM (SELECT id FROM events WHERE name = b)",
+    "SELECT q.id FROM (SELECT id FROM events WHERE name = b) AS q",
+    "SELECT * FROM (SELECT id FROM events WHERE name = b) AS q",
     "SELECT id FROM events UNION ALL SELECT id FROM events WHERE name = a",
   ])
     expect(inspect(from + sql), sql).not.toHaveProperty("dynamic");
   expect(
     inspect(
       "WITH x -> tupleElement(x, {p:String}) AS f SELECT f(t) AS x FROM events",
+    ),
+  ).toHaveProperty("dynamic", true);
+  expect(
+    inspect(
+      "WITH {i:UInt8} AS `x.y` SELECT tupleElement(t, `x.y` + 1) AS x FROM events",
+    ),
+  ).toHaveProperty("dynamic", true);
+  const cte = "WITH {k:Bool} AS k, c AS (SELECT 2 AS v WHERE k) ";
+  expect(inspect(cte + "SELECT c.v FROM c")).not.toHaveProperty("dynamic");
+  expect(
+    inspect(
+      cte +
+        "SELECT tupleElement(t, ifNull((SELECT v FROM c), 1)) AS x FROM events",
     ),
   ).toHaveProperty("dynamic", true);
   expect(

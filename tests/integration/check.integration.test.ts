@@ -233,8 +233,6 @@ it.live("reports the parameter values that break a query", () =>
           code: "CB1003",
           message: "UNKNOWN_IDENTIFIER when all is false",
         },
-        // The first value that analysis uses fails on the sample text.
-        { file: "queries/c.sql", code: "CB1003" },
         { file: "queries/d.sql", code: "CB1002" },
       ],
     });

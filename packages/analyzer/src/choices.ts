@@ -36,38 +36,56 @@ export function literalNames(node: unknown): string[] | undefined {
 export function findChoices(tree: unknown, params: Fields) {
   // By name only. Scopes can hide some of these, and those only add checks.
   const named = new Map<string, Node[]>();
-  const decisions: { conditions: unknown[]; branches: unknown[] }[] = [];
+  const conditions: unknown[] = [];
+  // A name that is only declared, as in WITH {p} AS name.
+  const declared = new Set<unknown>();
+  const calls: Node[] = [];
   function collect(value: unknown) {
     if (!value || typeof value !== "object") return;
     if (isNode(value)) {
       const name = value.type === "WithElement" ? value.name : value.alias;
       if (typeof name === "string")
         named.set(name, [...(named.get(name) ?? []), value]);
+      if (value.type === "SelectQuery" && isNode(value.with))
+        for (const item of value.with.children as unknown[])
+          if (isNode(item) && item.type === "QueryParameter")
+            declared.add(item);
       if (value.type === "Function") {
-        const fn = String(value.name).toLowerCase();
-        if (fn === "if" || fn === "multiif") {
-          const list = args(value);
-          const decides = (i: number) => i % 2 === 0 && i < list.length - 1;
-          decisions.push({
-            conditions: list.filter((_, i) => decides(i)),
-            branches: list.filter((_, i) => !decides(i)),
-          });
-        }
+        calls.push(value);
+        const list = args(value);
+        if (/^(?:if|multiif)$/i.test(String(value.name)))
+          conditions.push(
+            ...list.filter((_, i) => i % 2 === 0 && i < list.length - 1),
+          );
       }
     }
     Object.values(value).forEach(collect);
   }
   collect(tree);
+  // The arguments of a lambda that WITH names stand for what a call passes.
+  for (const call of calls)
+    for (const target of named.get(String(call.name)) ?? []) {
+      if (target.type !== "Function" || target.name !== "lambda") continue;
+      const [names] = args(target);
+      for (const [i, name] of (isNode(names) ? args(names) : []).entries()) {
+        const value = args(call)[i];
+        if (isNode(name) && isNode(value))
+          named.set(String(name.name), [
+            ...(named.get(String(name.name)) ?? []),
+            value,
+          ]);
+      }
+    }
 
   // Follow aliases and CTEs. `names` are the literals that the node is compared
   // with, when it is compared with nothing else.
   function walk(
-    roots: unknown[],
+    root: unknown,
     found: (parameter: string, names?: string[]) => void,
   ) {
     const seen = new Set<Node>();
     function visit(value: unknown, names?: string[]) {
-      if (!value || typeof value !== "object") return;
+      if (!value || typeof value !== "object" || declared.has(value)) return;
       if (Array.isArray(value)) {
         for (const item of value) visit(item);
         return;
@@ -92,7 +110,9 @@ export function findChoices(tree: unknown, params: Fields) {
               if (target !== node && !seen.has(target)) {
                 // The same alias can be compared with other names later.
                 seen.add(target);
-                visit(target, names);
+                if (target.type === "QueryParameter")
+                  found(String(target.name), names);
+                else visit(target, names);
                 seen.delete(target);
               }
             } else if (!seen.has(target)) {
@@ -115,39 +135,29 @@ export function findChoices(tree: unknown, params: Fields) {
       }
       for (const child of Object.values(node)) visit(child);
     }
-    for (const root of roots) visit(root);
+    visit(root);
   }
 
-  // Names that each parameter is compared with. `undefined` means any of them
-  // could matter.
-  const deciding = new Map<string, Set<string> | undefined>();
-  const branches: unknown[] = [];
-  for (const decision of decisions) {
-    // Constants have no mistakes to find.
-    if (
-      decision.branches.every(
-        (branch) =>
-          isNode(branch) &&
-          (branch.type === "Literal" || branch.type === "QueryParameter"),
-      )
-    )
-      continue;
-    branches.push(...decision.branches);
-    walk(decision.conditions, (name, names) => {
-      const kind = inner(definition(params[name]!)).kind;
-      if (kind !== "Enum" && kind !== "Bool") return;
-      const known = deciding.has(name) ? deciding.get(name) : new Set<string>();
-      deciding.set(
-        name,
-        known && names ? new Set([...known, ...names]) : undefined,
-      );
-    });
-  }
-  const inBranches = new Set<string>();
-  if (deciding.size) walk(branches, (name) => inBranches.add(name));
+  const deciding = new Set<string>();
+  walk(conditions, (name) => {
+    const { kind } = inner(definition(params[name]!));
+    if (kind === "Enum" || kind === "Bool") deciding.add(name);
+  });
+  // The names that each parameter is compared with anywhere in the query.
+  // `undefined` means that any of them could matter.
+  const used = new Map<string, Set<string> | undefined>();
+  const anyName = Object.values(params).includes("Identifier");
+  walk(tree, (name, names) => {
+    const known = used.has(name) ? used.get(name) : new Set<string>();
+    used.set(
+      name,
+      known && names && !anyName ? new Set([...known, ...names]) : undefined,
+    );
+  });
 
   const values = new Map<string, (string | null)[]>();
-  for (const [name, compared] of deciding) {
+  for (const name of deciding) {
+    const compared = used.get(name);
     const type = definition(params[name]!);
     const { kind, names } = inner(type);
     // The names that nothing is compared with all behave alike, so keep one.
@@ -160,14 +170,13 @@ export function findChoices(tree: unknown, params: Fields) {
           );
     values.set(name, type.kind === "Nullable" ? [...list, null] : list);
   }
-  return { values, inBranches };
+  return values;
 }
 
 export const maxChoices = 64;
 export const countChoices = (values: ReadonlyMap<string, unknown[]>) =>
   [...values.values()].reduce((total, list) => total * list.length, 1);
 
-// The first one has the values that analysis uses by default.
 export function listChoices(
   values: ReadonlyMap<string, (string | null)[]>,
 ): Choice[] {
@@ -188,7 +197,7 @@ export const describeChoice = (choice: Choice, params: Fields) =>
         value === null
           ? "null"
           : inner(definition(params[name]!)).kind === "Bool"
-            ? String(value === "1" || value === "true")
+            ? String(value === "1")
             : JSON.stringify(value);
       return name + " is " + text;
     })

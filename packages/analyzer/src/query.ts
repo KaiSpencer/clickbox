@@ -165,20 +165,27 @@ export function inspectQuery(
 // the row type less exact.
 function namedParameters(tree: unknown) {
   const names = new Set<string>();
+  // CTEs that a name changes. Their columns are ordinary values, but a scalar
+  // subquery can read them.
+  const tables = new Set<string>();
   const aliased: [string, unknown][] = [];
-  function uses(value: unknown, direct = false): boolean {
+  const ctes: [string, unknown][] = [];
+  function uses(value: unknown, direct = false, deep = true): boolean {
     if (!value || typeof value !== "object" || kind(value) === "Literal")
       return false;
     if (kind(value) === "QueryParameter") return direct;
-    // inspectRead checks the select list of a subquery itself.
-    if (kind(value) === "SelectQuery") return false;
+    // inspectRead checks the select list of a subquery itself. A name can also
+    // decide its value from WHERE.
+    if (kind(value) === "SelectQuery" && (direct || !deep)) return false;
+    if (kind(value) === "TableIdentifier")
+      return deep && tables.has(String((value as { name?: unknown }).name));
     // A name can be an identifier, a function or the argument of APPLY.
     return Object.entries(value).some(([key, child]) =>
       typeof child === "string"
         ? key !== "alias" &&
           key !== "type" &&
-          child.split(".").some((part) => names.has(part))
-        : uses(child, direct),
+          (names.has(child) || child.split(".").some((part) => names.has(part)))
+        : uses(child, direct, deep),
     );
   }
   function collect(value: unknown, inWith: boolean) {
@@ -188,16 +195,28 @@ function namedParameters(tree: unknown) {
       if (inWith && uses(value, true)) names.add(alias);
       aliased.push([alias, value]);
     }
+    if (kind(value) === "WithElement")
+      ctes.push([String((value as { name?: unknown }).name), value]);
+    // The alias of a table is not a value.
+    if (kind(value) === "TableExpression") {
+      const { subquery, table_function } = value as Record<string, unknown>;
+      for (const source of [subquery, table_function])
+        if (source && typeof source === "object")
+          Object.values(source).forEach((child) => collect(child, false));
+      return;
+    }
     for (const [key, child] of Object.entries(value))
       collect(child, kind(value) === "SelectQuery" ? key === "with" : inWith);
   }
   collect(tree, false);
   let size;
   do {
-    size = names.size;
+    size = names.size + tables.size;
     for (const [alias, value] of aliased) if (uses(value)) names.add(alias);
-  } while (names.size > size);
-  return (value: unknown) => names.size > 0 && uses(value);
+    for (const [cte, value] of ctes) if (uses(value)) tables.add(cte);
+  } while (names.size + tables.size > size);
+  return (value: unknown, deep = true) =>
+    names.size > 0 && uses(value, false, deep);
 }
 
 // Walk every subtree, including window definitions, CTEs and UNION branches.
@@ -283,7 +302,7 @@ export function inspectRead(
         list?.children?.some((column) =>
           /Asterisk|Columns/.test(String(kind(column))),
         ) &&
-        usesNamed(item.tables)
+        usesNamed(item.tables, false)
       )
         dynamic = true;
       for (const column of list?.children ?? []) {

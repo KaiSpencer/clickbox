@@ -105,7 +105,7 @@ Only the `if` that matches the choice sorts the rows. The others have the same v
 ClickHouse puts the choice in before it plans the query, so it can use the sorting key. Put the order that you use most in the last line. If the table is sorted by `(workspace_id, occurred_at)`, `newest` then reads as few rows as a plain `ORDER BY occurred_at DESC`. `oldest` follows the key too, but reads further ahead because other lines come after it.
 
 > [!WARNING]
-> Keep `defaultValueOfArgumentType(…)`. With `NULL` in its place, or a `CASE` without an `ELSE`, the query returns the same rows, but that line can't use the sorting key. ClickHouse then reads and sorts every row that matches the filter.
+> Keep `defaultValueOfArgumentType(…)`. With `NULL` in its place, or a `CASE` without an `ELSE`, the query returns the same rows, but that line can't use the sorting key. When it is the chosen one, ClickHouse reads and sorts every row that matches the filter.
 
 Give the alias a name that no column has. Here `sort_by` would hide a column called `sort_by`.
 
@@ -139,7 +139,7 @@ queries/sort-activity.sql error CB1003 UNKNOWN_IDENTIFIER when sort is "oldest"
 - **Up to 64 combinations.** The number of values for each parameter is multiplied, so six `Bool` parameters that decide branches reach the limit. Names that the query treats alike count once. Above the limit, Clickbox reports an error and checks nothing. Use fewer of these parameters in the query, or split it.
 - **Misspelled names.** Comparing an `Enum` parameter with a name that it doesn't list, such as `sort_by = 'newst'`, is an error.
 - **Other types aren't checked this way.** A branch that depends on a `String`, a number or an array is described with one sample value, so a mistake in the other branch can go unnoticed.
-- **Values aren't mistakes.** A branch can fail only because a sample value doesn't fit, such as `toDate({day:String})` with empty text. Clickbox doesn't report these. If a text parameter in a branch could be the cause of a type error, it doesn't report that either. Add a realistic value to [`CLICKBOX_SAMPLES`](#parameters-and-settings) to have such a branch checked fully.
+- **Values aren't mistakes.** A branch can fail only because a sample value doesn't fit, such as `toDate({day:String})` with empty text. If the query has other parameters, Clickbox can't tell whether a sample is the cause, so it doesn't report an error about a value. For an error about a type, it tries other text first, such as a number, a date and a time zone. Add realistic values for the other parameters to [`CLICKBOX_SAMPLES`](#parameters-and-settings) to have errors about values reported too.
 
 ## What analysis does not prove
 

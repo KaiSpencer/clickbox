@@ -130,8 +130,13 @@ function unionScope(union: Node, parent: Scope): Scope {
 function checkNames(parameter: Parameter | undefined, compared: unknown[]) {
   if (!parameter) return;
   const { name, names } = parameter;
+  const literals = (value: unknown): string[] =>
+    literalNames(value) ??
+    (isNode(value) && /^(?:array|tuple)$/i.test(String(value.name))
+      ? list(value.arguments).flatMap(literals)
+      : []);
   const unknown = compared
-    .flatMap((value) => literalNames(value) ?? [])
+    .flatMap(literals)
     .find((literal) => !names.includes(literal));
   if (unknown !== undefined)
     throw Error(
@@ -246,7 +251,9 @@ export function checkEnums(tree: unknown) {
             ? args.filter((_, j) => j % 2 === 1 && j < args.length - 1)
             : [args[1 - i]];
         if (fn !== "casewithexpression" || i === 0)
-          checkNames(enumParameter(arg, scope), compared);
+          // An Identifier parameter may name a column instead.
+          if (!isNode(arg) || !list(arg).length)
+            checkNames(enumParameter(arg, scope), compared);
       }
     for (const [i, arg] of args.entries())
       if (!accepts(arg, i)) visit(arg, scope, false);
