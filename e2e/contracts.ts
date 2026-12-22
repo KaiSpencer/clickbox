@@ -201,6 +201,18 @@ insertEvents.insert(client, batch, {
 });
 // @ts-expect-error Unknown option
 insertEvents.insert(client, batch, { async: true });
+const eventWriter = insertEvents.writer(client, {
+  onBatchFailed: ({ rows }) => {
+    const failed: readonly EventRow[] = rows;
+    void failed;
+  },
+});
+void eventWriter.add(batch);
+void eventWriter.write({ id: 1n, workspace_id: 1n, name: "sent" });
+// @ts-expect-error Wrong integer representation
+void eventWriter.add({ id: 1, workspace_id: 1n, name: "sent" });
+// @ts-expect-error Failures must be handled
+insertEvents.writer(client, {});
 // @ts-expect-error Each listed column is required
 insertEvents.insert(client, [{ id: 1n, name: "sent" }]);
 // @ts-expect-error Wrong integer representation

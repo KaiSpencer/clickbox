@@ -19,15 +19,18 @@ export class MalformedResponse extends Error {
  */
 export class BatchFailed<R = unknown> extends Error {
   readonly _tag = "BatchFailed";
+  /**
+   * `not-sent` when no request was made. `uncertain` once one was, even if
+   * ClickHouse returned an error, because some rows can still be stored.
+   */
+  readonly outcome: "not-sent" | "uncertain";
+  readonly rows: readonly R[];
+  /** The insert_deduplication_token of the request, if one was made. */
+  readonly token: string | undefined;
   constructor(
-    /**
-     * `not-sent` when no request was made. `uncertain` once one was, even if
-     * ClickHouse returned an error, because some rows can still be stored.
-     */
-    readonly outcome: "not-sent" | "uncertain",
-    readonly rows: readonly R[],
-    /** The insert_deduplication_token of the request, if one was made. */
-    readonly token: string | undefined,
+    outcome: "not-sent" | "uncertain",
+    rows: readonly R[],
+    token: string | undefined,
     cause: unknown,
   ) {
     super(
@@ -36,15 +39,18 @@ export class BatchFailed<R = unknown> extends Error {
         : "The batch failed, and some or all of its rows may be stored",
       { cause },
     );
+    this.outcome = outcome;
+    this.rows = rows;
+    this.token = token;
   }
 }
 /** Batches that failed while flush() or close() waited for them. */
 export class FlushFailed<R = unknown> extends Error {
   readonly _tag = "FlushFailed";
-  constructor(readonly failures: readonly BatchFailed<R>[]) {
-    super(failures.length + " insert batches failed", {
-      cause: failures[0],
-    });
+  readonly failures: readonly BatchFailed<R>[];
+  constructor(failures: readonly BatchFailed<R>[]) {
+    super("Failed insert batches: " + failures.length, { cause: failures[0] });
+    this.failures = failures;
   }
 }
 export class WriterClosed extends Error {
