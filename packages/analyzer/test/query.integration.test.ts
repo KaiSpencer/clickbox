@@ -268,6 +268,8 @@ test.each([
   "SELECT id FROM events WHERE name IN P AND name IN (P, 'c', NULL) AND name NOT IN L AND name IN [P]",
   "SELECT id FROM events WHERE P IN ('a', 'c') AND P NOT IN 'a' AND P IN ['a'] AND P IN L",
   "SELECT id FROM events WHERE name IN (P, {other:String}) AND P IN {names:Array(String)}",
+  "SELECT id AS length, id AS cast FROM events WHERE length(L) > 0 AND name = P",
+  "WITH a -> a + 1 AS next SELECT next(id) AS n FROM events WHERE name = P",
   "SELECT id, has(L, 'a') AS a, has(L, P) AS b FROM events",
   "SELECT id FROM events WHERE has(names, P) AND hasAny(names, L) AND hasAll(names, [P, 'c'])",
   "SELECT id FROM events WHERE empty(L) OR notEmpty(L) OR length(L) > 1 OR P IS NULL OR P IS NOT NULL",
@@ -327,9 +329,6 @@ test.each([
   "SELECT length(P) AS n FROM events",
   "SELECT id FROM events WHERE P IN (1, {n:UInt8})",
   "WITH P AS x SELECT (WITH y -> y + 1 AS x SELECT x < 'b' AND x(1) = 2) AS n",
-  "WITH (a, b) -> a < b AS equals SELECT P = 'b' AS r",
-  "WITH (a, b) -> a < b AS f, f AS equals SELECT P = 'b' AS r",
-  "WITH a -> 1 AS toString SELECT toString(P) AS r",
   "WITH P AS x SELECT empty(x) AS n FROM events",
   "WITH P AS x SELECT 1 AS n WHERE (SELECT x < 'b' WHERE arrayExists(y -> (y = 1 AS x), [1]))",
   "WITH P AS x SELECT 1 AS n WHERE (SELECT x < 'b' FROM numbers(1) AS x)",
@@ -349,6 +348,20 @@ test.each([
 ])("refuses an Enum parameter that could change meaning as text: %s", (sql) => {
   expect(() => enums(sql)).toThrow(/^Enum parameter [pl] is used where /);
 });
+
+test.each([
+  "WITH (a, b) -> a < b AS equals SELECT P = 'b' AS r",
+  "WITH (a, b) -> a < b AS f, f AS equals SELECT P = 'b' AS r",
+  "WITH a -> 1 AS toString SELECT toString(P) AS r",
+  "WITH (a, b) -> 'b' AS CAST SELECT id FROM events WHERE name = P",
+  "WITH a -> a < 'b' AS array SELECT id FROM events WHERE id IN [P]",
+  "WITH (a, b) -> a < b AS tuple SELECT id FROM events WHERE id IN (P, 'b')",
+])(
+  "refuses a lambda that replaces a function Enum parameters need: %s",
+  (sql) => {
+    expect(() => enums(sql)).toThrow(/^Rename the lambda /);
+  },
+);
 
 it.effect("refuses writes to an Enum column", () =>
   Effect.gen(function* () {

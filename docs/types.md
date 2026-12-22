@@ -74,7 +74,7 @@ Some SQL would mean something else for text than for an `Enum`. For example, `<`
 
 You can name the parameter first, as in `WITH {p:Enum('signup', 'purchase')} AS sort`, and use `sort` in the same places.
 
-To match a column against an array parameter, use `column IN {p}`. Clickbox refuses `has({p}, column)` and `CASE column WHEN {p}`, because ClickHouse can miss matching rows in an `Enum` column.
+To match a column against an array parameter, use `column IN {p}`. Clickbox refuses `has({p}, column)` and `CASE column WHEN {p}`, because ClickHouse can miss matching rows in an `Enum` column. For the same reason, use `hasAny(array, [{p}])` instead of `has()` if the array is a constant `Enum` array in the query and not a stored column.
 
 For anything else, convert the parameter to text first with `toString({action:Enum('signup', 'purchase')})`. For an array, use `CAST({actions:Array(Enum('signup', 'purchase'))} AS Array(String))`.
 

@@ -43,17 +43,36 @@ function areNames(value: unknown): boolean {
 const isLambda = (node: Node) =>
   node.type === "Function" && node.name === "lambda";
 
-// WITH (a, b) -> a < b AS equals also changes what = does.
-function ownFunctions(tree: unknown, names = new Set<string>()) {
-  if (!tree || typeof tree !== "object") return names;
-  if (
-    isNode(tree) &&
-    typeof tree.alias === "string" &&
-    (isLambda(tree) || tree.type === "Identifier")
-  )
-    names.add(tree.alias.toLowerCase());
-  for (const child of Object.values(tree)) ownFunctions(child, names);
-  return names;
+// The functions that the rules below, and the CAST that Clickbox adds, rely on.
+const trusted =
+  /^(?:array|cast|casewithexpression|equals|notequals|is(?:not)?distinctfrom|is(?:not)?null|(?:not)?empty|length|tostring|(?:global)?(?:not)?in|has(?:any|all)?|tuple)$/i;
+
+// WITH (a, b) -> a < b AS equals changes what = does.
+function checkLambdaNames(tree: unknown) {
+  const aliased: [string, Node][] = [];
+  function collect(value: unknown) {
+    if (!value || typeof value !== "object") return;
+    if (isNode(value) && typeof value.alias === "string")
+      aliased.push([value.alias, value]);
+    Object.values(value).forEach(collect);
+  }
+  collect(tree);
+  const lambdas = new Set<string>();
+  let size;
+  do {
+    size = lambdas.size;
+    for (const [alias, node] of aliased)
+      if (
+        isLambda(node) ||
+        (node.type === "Identifier" && lambdas.has(String(node.name)))
+      )
+        lambdas.add(alias);
+  } while (lambdas.size > size);
+  for (const name of lambdas)
+    if (trusted.test(name))
+      throw Error(
+        `Rename the lambda ${name}. It replaces a function that Enum parameters need`,
+      );
 }
 
 function selectScope(select: Node, parent: Scope): Scope {
@@ -104,7 +123,7 @@ function unionScope(union: Node, parent: Scope): Scope {
 // letters for text. Accept only the forms below, where the other values are
 // names or ClickHouse fails on them, and refuse the rest.
 export function checkEnums(tree: unknown) {
-  const own = ownFunctions(tree);
+  checkLambdaNames(tree);
   function visit(value: unknown, scope: Scope, outer: boolean): void {
     if (Array.isArray(value)) {
       for (const item of value) visit(item, scope, outer);
@@ -162,8 +181,7 @@ export function checkEnums(tree: unknown) {
       visit(args[1], inner, false);
       return;
     }
-    if (own.has(fn)) accepts = () => false;
-    else if (
+    if (
       /^(?:equals|notequals|is(?:not)?distinctfrom|is(?:not)?null|tostring)$/.test(
         fn,
       )
