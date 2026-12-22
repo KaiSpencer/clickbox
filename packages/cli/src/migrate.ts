@@ -415,10 +415,11 @@ const execute = Effect.fn("CLI.execute")(function* (
   // A command that writes makes the same check itself, and can refuse.
   const advise = Effect.gen(function* () {
     const id = yield* projectId(root);
-    // A plan also reads the history of the backfills that migrations wait for.
+    // These also read the history of the backfills that migrations wait for.
     const jobs =
       job ||
-      (action === "plan" && (yield* load(root)).some((step) => step.requires));
+      ((action === "plan" || action === "rebase") &&
+        (yield* load(root)).some((step) => step.requires));
     yield* adviseReplicas({ project: !!id, jobs });
   }).pipe(
     Effect.provide(Database.connection(true, undefined, "read")),
