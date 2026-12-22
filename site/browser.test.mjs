@@ -1,5 +1,5 @@
 import { cases } from "../e2e/compatibility/cases.ts";
-import { globSync, readFileSync } from "node:fs";
+import { globSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import assert from "node:assert/strict";
@@ -812,6 +812,44 @@ test(
       } finally {
         await context.close();
       }
+    }
+  },
+);
+
+test(
+  "the client example is there before its script and does not move",
+  { skip },
+  async () => {
+    const context = await newContext({
+      viewport: { width: 1280, height: 900 },
+    });
+    try {
+      const script = readdirSync(site + "dist/hosted/assets").find((file) =>
+        /^home-.*\.js$/.test(file),
+      );
+      const release = hold(context, "/assets/" + script);
+      const page = await context.newPage();
+      await page.goto(base);
+      const panel = page.locator("#client");
+      const state = async () => ({
+        html: await panel.innerHTML(),
+        box: await panel.boundingBox(),
+      });
+      const before = await state();
+      assert.match(await panel.innerText(), /loadEvents/);
+      assert.equal(
+        await panel.evaluate((el) => el.querySelector("span").onclick),
+        null,
+      );
+      release();
+      // The script adds these handlers when it takes over.
+      await page.waitForFunction(
+        () => document.querySelector("#client span").onclick,
+      );
+      assert.equal((await state()).html, before.html);
+      assert.equal((await state()).box.height, before.box.height);
+    } finally {
+      await context.close();
     }
   },
 );
