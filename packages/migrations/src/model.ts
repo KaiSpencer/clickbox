@@ -130,11 +130,25 @@ export type Clause = { readonly sql: string; readonly numbers: string };
 // After these, a word is a name even if it is spelled like a clause.
 const beforeName =
   /^(BY|KEY|WHERE|SET|DEFAULT|MATERIALIZED|ALIAS|AND|OR|NOT|IN|LIKE|ILIKE|BETWEEN|IS|AS|DIV|MOD|GLOBAL|REGEXP|CASE|WHEN|THEN|ELSE|INTERVAL)$/;
-const startsClause = (previous: EditorToken | undefined) =>
-  !!previous &&
-  (previous.word
-    ? !beforeName.test(previous.text)
-    : previous.number || /^['"`)\]}]/.test(previous.text));
+// These can follow another such word. The others then are names themselves.
+const prefix = /^(NOT|CASE|INTERVAL)$/;
+const negated = /^(IN|LIKE|ILIKE|BETWEEN)$/;
+function startsClause(tokens: readonly EditorToken[], i: number): boolean {
+  const previous = tokens[i - 1];
+  if (!previous) return false;
+  if (!previous.word)
+    return previous.number || /^['"`)\]}]/.test(previous.text);
+  if (!beforeName.test(previous.text)) return true;
+  if (prefix.test(previous.text)) return false;
+  const before = tokens[i - 2];
+  if (before?.text === "NOT" && negated.test(previous.text)) return false;
+  // In ORDER BY KEY TTL d, KEY is a column.
+  return (
+    !!before?.word &&
+    beforeName.test(before.text) &&
+    !startsClause(tokens, i - 1)
+  );
+}
 // Where the TTL of a rendered table or column starts and ends. ClickHouse
 // writes its clauses in capitals.
 function ttlRange(tokens: readonly EditorToken[], after = 0) {
@@ -142,7 +156,7 @@ function ttlRange(tokens: readonly EditorToken[], after = 0) {
   let start = -1;
   for (const [i, { text, word }] of tokens.entries()) {
     if (")]}".includes(text)) depth--;
-    if (i >= after && !depth && word && startsClause(tokens[i - 1])) {
+    if (i >= after && !depth && word && startsClause(tokens, i)) {
       if (text === "TTL" && start < 0) start = i + 1;
       else if (start >= 0 && i > start && /^(SETTINGS|COMMENT)$/.test(text))
         return [start, i] as const;

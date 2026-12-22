@@ -485,18 +485,58 @@ it.live.each<
   }).pipe(Effect.provide(platform)),
 );
 
-it.live("adds a TTL to a table whose key is spelled like a clause", () =>
+it.live.each<readonly [string, string, string]>([
+  [
+    "x UInt8 TTL d, z UInt8 TTL d",
+    "TTL d DELETE WHERE x = 0 AND z = 1",
+    "events.x: Cannot change several TTLs at once, because the table TTL uses this column.",
+  ],
+  [
+    "x UInt8 TTL d, z UInt8 TTL d + x",
+    "",
+    "events.x: Cannot change several TTLs at once, because the TTL of z uses this column.",
+  ],
+  [
+    "x UInt8 TTL d, z UInt8 DEFAULT x TTL d",
+    "",
+    "events.x: Cannot change several TTLs at once, because the DEFAULT of z uses this column.",
+  ],
+])("refuses TTLs that affect each other in %s %s", ([columns, ttl, reason]) =>
   Effect.gen(function* () {
     const { fs, root, file } = yield* fixture;
-    const table =
-      "CREATE TABLE events (TTL UInt32, d Date) ENGINE=MergeTree ORDER BY TTL";
-    yield* fs.writeFileString(file, table);
+    const table = (list: string) =>
+      `CREATE TABLE events (id UInt32, d Date, ${list}) ENGINE=MergeTree ORDER BY id ${ttl}`;
+    yield* fs.writeFileString(
+      file,
+      table(columns.replace(/ TTL d( \+ x)?/g, "")),
+    );
     yield* generate(root, "init", {});
-    yield* fs.writeFileString(file, table + " TTL d");
-    expect((yield* generate(root, "ttl", { destructive: true })).sql).toEqual([
-      "ALTER TABLE events MODIFY TTL d;",
-    ]);
+    yield* fs.writeFileString(file, table(columns));
+    const failure = yield* Effect.flip(
+      generate(root, "ttl", { destructive: true }),
+    );
+    expect(String(failure)).toContain(reason);
+    // One at a time, the user can review each step.
+    yield* fs.writeFileString(file, table(columns.replace(" TTL d", "")));
+    expect(
+      (yield* generate(root, "one", { destructive: true })).sql,
+    ).toHaveLength(1);
   }).pipe(Effect.provide(platform)),
+);
+
+it.live.each(["TTL", "KEY", "SET", "`WHERE`"])(
+  "adds a TTL to a table whose key is named %s",
+  (key) =>
+    Effect.gen(function* () {
+      const { fs, root, file } = yield* fixture;
+      const table = `CREATE TABLE events (${key} UInt32, d Date) ENGINE=MergeTree ORDER BY ${key}`;
+      yield* fs.writeFileString(file, table);
+      yield* generate(root, "init", {});
+      yield* fs.writeFileString(file, table + " TTL d");
+      expect((yield* generate(root, "ttl", { destructive: true })).sql).toEqual(
+        ["ALTER TABLE events MODIFY TTL d;"],
+      );
+    }).pipe(Effect.provide(platform)),
 );
 
 it.live("a new TTL needs --allow-destructive, and removing it does not", () =>

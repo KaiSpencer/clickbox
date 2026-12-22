@@ -444,6 +444,7 @@ export const changes = Effect.fn("Schema.changes")(function* (
       to: string;
       had: boolean;
       wants: Clause | undefined;
+      column?: string;
       uses: ReadonlySet<string>;
     }[] = [];
     const compare = (
@@ -482,6 +483,7 @@ export const changes = Effect.fn("Schema.changes")(function* (
           from: "MODIFY COLUMN " + from + " ",
           to: "MODIFY COLUMN " + c + " ",
           wants: written.ttls.get(c),
+          column: c,
         },
         { ast: was.ttl, clause: former.ttls.get(from) },
         column.ttl,
@@ -513,6 +515,29 @@ export const changes = Effect.fn("Schema.changes")(function* (
     // delete what the new one keeps. It must also go before a change to a
     // column that it uses.
     const sets = ttls.filter((ttl) => ttl.wants);
+    // Each statement expires values, and the next one would already see them.
+    // Together they could then expire more than the new definition does.
+    const resets = sets.flatMap(({ column }) => column ?? []);
+    if (sets.length > 1)
+      for (const c of resets) {
+        const reader = uses.find(
+          ({ clause, owner, columns }) =>
+            owner !== c &&
+            (clause === tableTTL ||
+              clause === "TTL" ||
+              resets.includes(owner ?? "")) &&
+            [...columns].some((used) => names(used, c)),
+        );
+        if (reader)
+          return yield* fault(
+            name + "." + c,
+            "Cannot change several TTLs at once, because " +
+              (reader.owner
+                ? "the " + reader.clause + " of " + reader.owner
+                : reader.clause) +
+              " uses this column. One TTL could expire values that make another one delete too much. Change one TTL in each migration and review what expires.",
+          );
+      }
     const altered = previous.columns
       .filter(([c, type]) => !renamed.has(c) && newCols.get(c) !== type)
       .map(([c]) => c);
