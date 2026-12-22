@@ -1,0 +1,8 @@
+{
+  "name": "clickbox-release-test",
+  "version": "0.0.1",
+  "publisher": "clickbox",
+  "engines": {
+    "vscode": "^1.90.0"
+  }
+}

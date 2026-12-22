@@ -19,7 +19,13 @@ import { InvalidMigration, load } from "@clickbox/migrations/source";
 import { platform, processResult } from "@clickbox/core/platform";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
-import { discover, display, InputError, project } from "./discovery.ts";
+import {
+  discover,
+  display,
+  InputError,
+  NoQueries,
+  project,
+} from "./discovery.ts";
 import { connectionMessage, Report } from "./report.ts";
 
 const usage =
@@ -198,6 +204,63 @@ const run = Effect.fn("Check.run")(function* (
   if (before) report.assess(compare(base, before, candidate));
 });
 
+const analyze = <E>(
+  checking: Effect.Effect<
+    void,
+    E,
+    Effect.Services<ReturnType<typeof run>> | FileSystem.FileSystem
+  >,
+  report: Report,
+) =>
+  checking.pipe(
+    Effect.provide(Layer.merge(platform, Projects.layer)),
+    Effect.catchCause(() =>
+      Effect.sync(() =>
+        report.add({
+          code: "CB3002",
+          message: "SQL analysis failed unexpectedly",
+        }),
+      ),
+    ),
+  );
+
+/**
+ * Check this project's queries against the schema/ beside this migrations
+ * directory. Nothing if it has none.
+ */
+export const checkSaved = Effect.fn("Check.saved")(function* (
+  migrations: string,
+  /** Decides which version of the definitions this reads. */
+  using: <A, E, R>(
+    effect: Effect.Effect<A, E, R>,
+  ) => Effect.Effect<A, E | Error, R | FileSystem.FileSystem>,
+) {
+  const target = yield* Effect.try({
+    try: () => ({ ...project(), migrations }),
+    catch: (error) => error as Error,
+  });
+  const settings = yield* loadConfig(target.root);
+  const found = yield* Effect.try({
+    try: () => {
+      try {
+        const directory = settings.benchmarks?.directory;
+        return { target, files: discover(target, [], directory) };
+      } catch (error) {
+        if (error instanceof NoQueries) return undefined;
+        throw error;
+      }
+    },
+    catch: (error) => error as Error,
+  });
+  if (!found) return undefined;
+  const report = new Report();
+  yield* analyze(
+    using(run(found.target, found.files, "desired", report)),
+    report,
+  );
+  return report;
+});
+
 export const check = (args: string[]) =>
   Effect.gen(function* () {
     const report = new Report();
@@ -263,17 +326,7 @@ export const check = (args: string[]) =>
         settings.benchmarks?.directory,
       );
       if (mode === "live" || base === "live") yield* checkServer;
-      yield* run(target, files, mode, report, base).pipe(
-        Effect.provide(Layer.merge(platform, Projects.layer)),
-        Effect.catchCause(() =>
-          Effect.sync(() =>
-            report.add({
-              code: "CB3002",
-              message: "SQL analysis failed unexpectedly",
-            }),
-          ),
-        ),
-      );
+      yield* analyze(run(target, files, mode, report, base), report);
     } catch (error) {
       report.add({
         code: "CB3001",

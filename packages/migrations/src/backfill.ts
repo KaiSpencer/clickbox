@@ -36,6 +36,7 @@ import {
 } from "./backfill/planner.ts";
 import { reduceBatches, unfinished } from "./backfill/progress.ts";
 import { executeBatches, type Options } from "./backfill/executor.ts";
+import { intervals } from "./backfill/ranges.ts";
 export {
   loadDefinition,
   planDefinition,
@@ -372,6 +373,72 @@ const refuseReplaced = (
       );
   return Effect.void;
 };
+
+/** Read a job and check everything about it that needs no schema or server. */
+export const checkJob = Effect.fn("Backfill.check")(function* (
+  root: string,
+  name: string,
+  steps: MigrationSteps,
+) {
+  const job = yield* readJob(root, name);
+  const { source, destination, requires } = job.spec;
+  // The job runs before the first migration that waits for it.
+  const gated = steps.findIndex((s) => s.requires === name);
+  const waiting = steps[gated]?.path.split("/")[0];
+  const before = waiting
+    ? steps.filter((s) => s.path.split("/")[0]! < waiting)
+    : steps;
+  if (requires && !before.some((s) => s.path.startsWith(requires + "/")))
+    return yield* fault(name, "Missing or cyclic prerequisite " + requires);
+  for (const table of [source, destination])
+    if (!activeTables(before).has(table))
+      return yield* fault(table, "Backfills require managed tables.");
+  yield* refuseReplaced(name, job.spec, replacedBy(before));
+  // Deploying checks this again at every statement that waits for the job.
+  for (const [i, step] of steps.entries()) {
+    if (step.requires !== name) continue;
+    yield* refuseReplaced(step.path, job.spec, replacedBy(steps.slice(0, i)));
+    const lost = steps.slice(gated, i).find(
+      (s) =>
+        // Creating a table that is already there changes nothing.
+        (s.kind === "dropTable" &&
+          (s.target === source || s.target === destination)) ||
+        (s.kind === "renameTable" &&
+          [s.target, s.to].some((t) => t === source || t === destination)),
+    );
+    if (lost)
+      return yield* fault(
+        step.path,
+        `It waits for ${name}, but ${lost.path} removes or replaces a table of that job first. Move it to a later migration that does not wait.`,
+      );
+  }
+  if ("ast" in job) {
+    // Any supported partition key shows whether the range is valid.
+    yield* Effect.try({
+      try: () =>
+        intervals(
+          job.spec,
+          job.spec.strategy === "partition" ? "toYYYYMM" : undefined,
+        ),
+      catch: (e) =>
+        fault(name, e instanceof Error ? e.message : "Invalid range."),
+    });
+  }
+  return job;
+});
+
+/**
+ * Check a job against the schema that it runs on. A verified job is refused
+ * when the revision that this returns changes.
+ */
+export const checkPlan = Effect.fn("Backfill.checkPlan")(function* (
+  job: Effect.Success<ReturnType<typeof readJob>>,
+  tables: Snapshot,
+) {
+  return "ast" in job
+    ? (yield* planDefinition(job, tables)).revision
+    : job.revision;
+});
 
 // The migration that a job requires. A draft that cannot be read must not block
 // work that has nothing to do with it.

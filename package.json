@@ -36,8 +36,9 @@
     "build:packages": "nub run build:tools && node scripts/packages.ts build",
     "pack:packages": "nub run build:tools && node scripts/packages.ts pack",
     "check:packages": "nub run pack:packages && node scripts/smoke.ts",
+    "package:extension": "cd editors/vscode && nub run package",
     "changeset": "changeset",
-    "version:packages": "changeset version && oxfmt --write packages/clickbox/package.json packages/clickbox/CHANGELOG.md packages/cli/package.json packages/cli/CHANGELOG.md",
+    "version:packages": "changeset version && node scripts/extension.ts changelog && oxfmt --write packages/clickbox/package.json packages/clickbox/CHANGELOG.md packages/cli/package.json packages/cli/CHANGELOG.md editors/vscode/package.json editors/vscode/CHANGELOG.md",
     "dev:site": "cd site && nub run dev",
     "build:site": "cd site && nub run build",
     "test:site": "cd site && nub run test",
@@ -69,6 +70,7 @@
   },
   "allowScripts": {
     "chdb": false,
+    "@vscode/vsce-sign": false,
     "@clickhouse/wasm-parser@https://codeload.github.com/ClickHouse/clickhouse-parser/tar.gz/f2d427c8ae285cf1607827f0c6a9bfc8333efdb9": true,
     "esbuild": true
   }

@@ -60,7 +60,7 @@ test("keeps data between runs and never uses CLICKBOX_URL", async () => {
   // A changed definition alone deletes nothing.
   await writeFile(
     join(project.root, "schema/events.sql"),
-    events.replace("id UInt64", "id UInt64, name String") + ";\n",
+    events.replace("ORDER BY id", "ORDER BY tuple()") + ";\n",
   );
   const outdated = await dev(project, ...sql("SELECT 1"));
   expect(outdated).toMatchObject({ code: 1, stdout: "" });
@@ -72,9 +72,11 @@ test("keeps data between runs and never uses CLICKBOX_URL", async () => {
   const reset = await dev(
     project,
     "--reset",
-    ...sql("SELECT count(), countIf(name != '') FROM events"),
+    ...sql(
+      "SELECT count(), (SELECT sorting_key FROM system.tables WHERE name = 'events' AND database = 'dev') = '' FROM events",
+    ),
   );
-  expect(reset, reset.stderr).toMatchObject({ code: 0, stdout: "0\t0\n" });
+  expect(reset, reset.stderr).toMatchObject({ code: 0, stdout: "0\t1\n" });
   expect(reset.stderr).toContain("Deleted all local rows");
   expect(requests).toBe(0);
 }, 180_000);
@@ -199,6 +201,24 @@ test("refuses a container or volume that it did not create", async () => {
   const data = await dev(project, "--", "true");
   expect(data.code).toBe(1);
   expect(data.stderr).toContain("did not create this");
+  await expect(docker("inspect", project.name)).rejects.toThrow();
+  await docker("volume", "rm", volume);
+
+  // Every label but the ID, which only clickbox dev writes.
+  await docker(
+    "volume",
+    "create",
+    "--label",
+    labels.project + "=" + project.root,
+    "--label",
+    labels.release + "=" + release,
+    volume,
+  );
+  const unnamed = await dev(project, "--", "true");
+  expect(unnamed.code).toBe(1);
+  expect(unnamed.stderr).toContain("no clickbox.dev.id label");
+  expect(unnamed.stderr).toContain("Nothing was changed");
+  // No container ever used it, so it is still empty.
   await expect(docker("inspect", project.name)).rejects.toThrow();
   await docker("volume", "rm", volume);
 
