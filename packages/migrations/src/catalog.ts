@@ -76,7 +76,8 @@ export const readSchema = Effect.fn("Schema.read")(function* (
     result.push({
       name: row.name,
       engine,
-      sql: yield* keepSettings(sql),
+      // ClickHouse keeps an empty comment from CREATE but not from ALTER.
+      sql: (yield* keepSettings(sql)).replace(/ COMMENT ''(;?)$/, "$1"),
       columns: row.columns,
     });
   }
@@ -326,12 +327,16 @@ const replayFailures: readonly (readonly [RegExp, (name: string) => string])[] =
       (name) => " (codec " + name + " is not enabled by default)",
     ],
     [
-      /^Codec (\w+) is not applicable/,
+      /^Codec '?(\w+)'? is not applicable/,
       (name) => " (codec " + name + " does not support the type of the column)",
     ],
     [
       /^(\w+) codec is not supported for/,
       (name) => " (codec " + name + " does not support the type of the column)",
+    ],
+    [
+      /^(?:(?:Argument|Delta) value for (?=\w+ codec can be)|Compression codec (?=\w+ cannot have arguments)|Wrong modification for |(?=\w+ codec (?:can't|argument|must)))(\w+)/,
+      (name) => " (invalid parameters of codec " + name + ")",
     ],
     [
       /^Compression codec (\w+)[^.]* does not compress anything/,

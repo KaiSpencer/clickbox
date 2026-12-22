@@ -10,7 +10,9 @@ import {
   widening,
 } from "./model.ts";
 import {
+  codecOf,
   columnUses,
+  commentOf,
   comparable,
   declarations,
   indexes,
@@ -509,12 +511,14 @@ export const changes = Effect.fn("Schema.changes")(function* (
     };
     const formerNames = new Map([...renamed].map(([from, to]) => [to, from]));
     // Neither of these rewrites or deletes anything.
-    for (const [c] of next.columns) {
+    for (const column of declarations(definition)) {
+      const c = String(column.name);
       const from = formerNames.get(c) ?? c;
-      if (!oldCols.has(from)) continue;
-      const [codec, comment] = [written.codecs.get(c), written.comments.get(c)];
-      const recodes = former.codecs.get(from) !== codec;
-      const recomments = former.comments.get(from) !== comment;
+      const was = declarations(ast).find((old) => old.name === from);
+      if (!was) continue;
+      const [codec, comment] = [codecOf(column), commentOf(column)];
+      const recodes = codecOf(was) !== codec;
+      const recomments = commentOf(was) !== comment;
       if (!recodes && !recomments) continue;
       if (!identifier.test(c))
         return yield* fault(name + "." + c, "Unsupported column identifier.");
@@ -532,8 +536,9 @@ export const changes = Effect.fn("Schema.changes")(function* (
           alter + "COMMENT COLUMN " + c + " " + (comment ?? "''") + ";",
         );
     }
-    if (former.comment !== written.comment)
-      edits.push(alter + "MODIFY COMMENT " + (written.comment ?? "''") + ";");
+    const comment = commentOf(definition);
+    if (commentOf(ast) !== comment)
+      edits.push(alter + "MODIFY COMMENT " + (comment ?? "''") + ";");
     for (const column of declarations(definition)) {
       const c = String(column.name);
       const from = formerNames.get(c) ?? c;
