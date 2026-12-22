@@ -34,12 +34,33 @@ const row = {
 | Decimal(P, S), Decimal32/64/128/256(S) | `string` | Plain decimal text with at most S fractional digits. Results always have S digits after the point when S is positive. |
 | Nullable(T) | `T \| null` | Required property. Missing and undefined values fail validation. |
 | LowCardinality(T) | `T` | String or Nullable(String) |
+| Enum('a', 'b'), Enum8, Enum16 | `"a" \| "b"` | [Parameters only](#enum-parameters). Results are `string`. |
 | Array(T) | `ReadonlyArray<T>` | Dense arrays, including empty and nested arrays |
 | Tuple(A, B) | `readonly [A, B]` | Exact positional arity |
 | Tuple(x A, y B) | `{ readonly x: A; readonly y: B }` | All fields named, unique simple identifiers, exact keys |
 | Map(K, V) | `ReadonlyArray<readonly [K, V]>` | Ordered entries with duplicates. Keys can be String, UUID or a supported integer. |
 
 Use `as const` for tuple literals stored in variables. Map values are arrays of entries because a JavaScript `Map` would discard repeated keys. The [example query](../e2e/queries/types.sql) and its [expected values](../e2e/compatibility/types.ts) show the parameter syntax for every type.
+
+## Enum parameters
+
+Declare a parameter as an `Enum` to accept only the names you list.
+
+```sql
+SELECT user_id, occurred_at
+FROM activity
+WHERE workspace_id = {workspaceId:UInt64}
+  AND action = {action:Enum('signup', 'purchase')}
+```
+
+`action` has the type `"signup" | "purchase"`, and any other value fails with `InvalidParameter` before a request is sent. The column can be an `Enum`, a `String` or a `LowCardinality(String)`. `Nullable(Enum(…))` and `Array(Enum(…))` work too.
+
+SQL imports pass the value on as text, so it always matches by name. For example, `{action:Enum('signup', 'purchase')}` becomes `CAST({action:Enum('signup', 'purchase')} AS String)`.
+
+> [!WARNING]
+> Other clients compare an `Enum` parameter with an `Enum` column by number, not by name. If you also run the file elsewhere, give each name the number it has in the column, as in `Enum8('open' = 1, 'closed' = 2)`. Otherwise the query can return the wrong rows without an error.
+
+`INSERT` statements don't support `Enum` parameters or columns yet.
 
 ## Precision and time zones
 

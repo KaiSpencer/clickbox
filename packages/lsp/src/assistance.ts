@@ -3,7 +3,13 @@ import {
   projection,
   type EditorToken,
 } from "@clickbox/core/lexer";
-import { definition, supported, typeOf, type Fields } from "clickbox/sql";
+import {
+  definition,
+  resultType,
+  supported,
+  typeOf,
+  type Fields,
+} from "clickbox/sql";
 import * as Effect from "effect/Effect";
 import { TextDocument } from "vscode-languageserver-textdocument";
 import {
@@ -63,7 +69,7 @@ export function resultInfo(
   const hints: InlayHint[] = [];
   const lines: string[] = [];
   for (const [key, type] of Object.entries(row)) {
-    const ts = typeOf(type);
+    const ts = resultType(type);
     lines.push(
       "  " +
         (/^[a-z_]\w*$/i.test(key) ? key : JSON.stringify(key)) +
@@ -202,11 +208,13 @@ export const warnings = Effect.fn("SQL.warnings")(function* (
           outer.push(type.kind);
           type = type.children[0]!;
         }
-        return { outer, inner: type.sql };
+        // Text and an Enum compare by name.
+        const text = type.kind === "Enum" || type.kind === "String";
+        return { outer, inner: type.sql, text };
       };
       const target = wrappers(expected),
         input = wrappers(actual);
-      if (target.inner === input.inner) continue;
+      if (target.inner === input.inner || (target.text && input.text)) continue;
       replacement = input.outer.reduceRight(
         (inner, wrapper) => wrapper + "(" + inner + ")",
         target.inner,

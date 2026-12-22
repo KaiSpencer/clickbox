@@ -35,6 +35,8 @@ function schemaFor(type: Definition, output: boolean): Schema.Schema<unknown> {
     case "Dynamic":
     case "Opaque":
       return Schema.Unknown;
+    case "Enum":
+      return output ? Schema.String : Schema.Literals(type.names);
     case "Nullable":
       return Schema.NullOr(first);
     case "LowCardinality":

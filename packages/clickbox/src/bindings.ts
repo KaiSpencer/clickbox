@@ -65,7 +65,7 @@ export function httpSample(type: Definition): unknown {
     case "LowCardinality":
       return httpSample(type.children[0]!);
     default:
-      return type.ts === "string" ? type.sample : 0;
+      return type.ts === "string" || type.kind === "Enum" ? type.sample : 0;
   }
 }
 

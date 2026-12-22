@@ -13,6 +13,7 @@ import {
   definition,
   validNames,
   wireType,
+  queryType,
   type Fields,
   type Value,
 } from "./sql.ts";
@@ -65,7 +66,7 @@ function statementText(statement: Statement, fields: Fields) {
   if (typeof statement !== "string") return statement.compiled;
   for (const [key, name] of Object.entries(fields)) {
     const type = definition(name);
-    if (wireType(type) !== type.sql)
+    if (wireType(type) !== queryType(type))
       throw new UnsupportedType(
         "Parameter " +
           key +

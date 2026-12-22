@@ -13,6 +13,48 @@ test("integer parameters must be exact and in range", () => {
   expect(definition("UInt32").accepts(1.1)).toBe(false);
 });
 
+test("an Enum parameter accepts only its names", () => {
+  const status = definition("Enum('open','it\\'s', 'a''b', 'x\\\\y', '')");
+  expect(status.ts).toBe(`"open" | "it's" | "a'b" | "x\\\\y" | ""`);
+  for (const value of ["open", "it's", "a'b", "x\\y", ""])
+    expect(status.accepts(value), value).toBe(true);
+  for (const value of ["Open", "closed", 1, null, undefined, ["open"]])
+    expect(status.accepts(value)).toBe(false);
+  expect(definition("Enum8( 'a'=-1 ,'b' = 2)").sql).toBe(
+    "Enum8('a' = -1, 'b' = 2)",
+  );
+  expect(typeOf("Nullable(Enum16('a', 'b'))")).toBe('"a" | "b" | null');
+  expect(typeOf("Array(Enum('a', 'b'))")).toBe('ReadonlyArray<"a" | "b">');
+  // Results keep their wider type, because the column can gain names.
+  expect(resultType("Nullable(Enum8('a' = 1))")).toBe("string | null");
+  for (const type of [
+    "Enum",
+    "Enum()",
+    "Enum('a',)",
+    "Enum('a' 'b')",
+    "Enum('a', 'a')",
+    "Enum('a' = 1.5)",
+    "Enum('a' = 1, b)",
+    "Enum('\\x41')",
+    "Enum32('a')",
+    "LowCardinality(Enum('a'))",
+  ])
+    expect(() => definition(type), type).toThrow("Unsupported ClickHouse type");
+});
+
+test("a raw query cannot bind an Enum, which needs compiled SQL", async () => {
+  const params = { status: "Enum('open', 'closed')" };
+  expect(() => query("SELECT {status:Enum('open', 'closed')}", params)).toThrow(
+    "requires compiled SQL",
+  );
+  const compiled = query({ compiled: "SELECT 1" }, params);
+  const exec = vi.fn();
+  await expect(
+    compiled.run({ exec } as unknown as ClickHouseClient, { status: "opne" }),
+  ).rejects.toMatchObject({ _tag: "InvalidParameter" });
+  expect(exec).not.toHaveBeenCalled();
+});
+
 const header = Buffer.from("\x01\x02id\x06UInt64");
 const row = Buffer.alloc(8, 0xff);
 const data = Buffer.concat([header, row]);
@@ -299,7 +341,6 @@ test("checks a supplied result contract before even an empty stream yields", asy
 
 test.each([
   ["Nullable(IPv4)", "string | null"],
-  ["Nullable(Enum8('ok' = 1))", "string | null"],
   ["Array(UInt128)", "ReadonlyArray<bigint>"],
   ["Map(String, Int128)", "ReadonlyArray<readonly [string, bigint]>"],
   ["LowCardinality(FixedString(16))", "Uint8Array"],

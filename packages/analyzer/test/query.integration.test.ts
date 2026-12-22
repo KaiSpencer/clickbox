@@ -201,6 +201,8 @@ test.each([
   "events (id) SELECT {id:UInt64} SETTINGS max_threads=1",
   "events (id) VALUES ({id:UInt64})",
   "events (id) SELECT {id:UInt128}",
+  "events (id) SELECT {id:Enum('a')}",
+  "events (id) SELECT {id:Array(Nullable(Enum8('a' = 1)))}",
   "events (id) SELECT ({id:UInt64},{id:UInt64})",
   "events (id) SELECT {id:UInt64}; DELETE FROM events",
   "events (id) SELECT id FROM events",
@@ -231,6 +233,47 @@ test("compares parameter declarations structurally and compiles only real parame
     inspect("SELECT {v:DateTime('Europe/London')} AS stamp FROM events").text,
   ).toContain("CAST({v:DateTime('UTC')} AS DateTime('Europe/London'))");
 });
+
+test("sends an Enum parameter as its name, because Enums compare by number", () => {
+  const result = inspect(
+    "SELECT id FROM events WHERE name = {a:Enum('x', 'it\\'s')} OR name IN {b:Array(Enum8('x'=1))} OR name = {c:Nullable(Enum('x'))} OR (name,id) = {d:Tuple(n Enum('}'), i DateTime)}",
+  );
+  expect(result.params).toEqual({
+    a: "Enum('x', 'it\\'s')",
+    b: "Array(Enum8('x'=1))",
+    c: "Nullable(Enum('x'))",
+    d: "Tuple(n Enum('}'), i DateTime)",
+  });
+  expect(result.text).toBe(
+    "SELECT id FROM events WHERE name = CAST({a:Enum('x', 'it\\'s')} AS String) OR name IN CAST({b:Array(Enum8('x' = 1))} AS Array(String)) OR name = CAST({c:Nullable(Enum('x'))} AS Nullable(String)) OR (name,id) = CAST({d:Tuple(n Enum('}'), i DateTime('UTC'))} AS Tuple(n String, i DateTime))",
+  );
+  expect(() =>
+    inspect(
+      "SELECT id FROM events WHERE name = {a:Enum('x')} OR name = {a:Enum('y')}",
+    ),
+  ).toThrow("Conflicting parameter");
+});
+
+it.effect("refuses writes to an Enum column", () =>
+  Effect.gen(function* () {
+    for (const type of ["Enum8('a' = 1)", "Array(Enum16('a' = 1))"])
+      for (const tail of [
+        "SELECT {c:String}",
+        "FORMAT RowBinaryWithNamesAndTypes",
+      ]) {
+        const error = yield* analyze("INSERT INTO t (c) " + tail).pipe(
+          Effect.provideService(AnalysisEngine, {
+            rows: () => Effect.succeed([{ name: "c", type, default_type: "" }]),
+          }),
+          Effect.flip,
+        );
+        expect(error).toMatchObject({
+          _tag: "InvalidQuery",
+          cause: "Unsupported INSERT type for t.c: " + type,
+        });
+      }
+  }),
+);
 
 test("collects parameters in bounded reports", () => {
   expect(

@@ -140,6 +140,30 @@ export type Summary = Assert<
   >
 >;
 
+import byAction, {
+  type Row as ActionRow,
+  type Params as ActionParams,
+} from "./queries/by_action.sql";
+type Action = "signup" | "purchase";
+export type EnumContract = Assert<
+  Contract<
+    typeof byAction,
+    ActionParams,
+    ActionRow,
+    {
+      workspaceId: bigint;
+      action: Action;
+      previous: Action | null;
+      actions: ReadonlyArray<Action>;
+    },
+    { user_id: bigint; action: string }
+  >
+>;
+const actions = { previous: null, actions: [], workspaceId: 7n } as const;
+byAction.run(client, { ...actions, action: "signup" });
+// @ts-expect-error only the listed names are allowed
+byAction.run(client, { ...actions, action: "refund" });
+
 import insertEvent, {
   type Params as InsertParams,
 } from "./commands/insert-event.sql";
