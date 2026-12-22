@@ -304,22 +304,56 @@ const isDirected = Schema.is(
 );
 const undirected = (node: unknown) =>
   isDirected(node) ? node.children[0] : node;
-const isLiteral = Schema.is(Schema.Struct({ type: Schema.Literal("Literal") }));
+const isLiteral = Schema.is(
+  Schema.Struct({
+    type: Schema.Literal("Literal"),
+    value: Schema.Struct({
+      field_type: Schema.optional(Schema.String),
+      value: Schema.optional(Schema.Unknown),
+    }),
+  }),
+);
 
 // Functions that give the same result for the same arguments. Anything else,
 // such as rand, now or a dictionary lookup, may not. Neither does
 // assumeNotNull, which shows what a NULL hides.
 const steady =
-  /^(plus|minus|multiply|divide|intDiv|modulo|negate|equals|notEquals|less|greater|lessOrEquals|greaterOrEquals|and|or|not|if|multiIf|ifNull|coalesce|nullIf|CAST|array|tuple|concat|lower|upper|length|substring|trim|abs|floor|ceil|round|least|greatest|cityHash64|sipHash64|xxHash64|dateTrunc|date_trunc|to(U?Int(8|16|32|64|128|256)|String|Date(32)?|DateTime(64)?|Decimal(32|64|128|256)|YYYYMM(DD)?|Year|Month|DayOfMonth|DayOfWeek|DayOfYear|ISOWeek|ISOYear|Week|YearWeek|UnixTimestamp|Hour|Minute|StartOf(Year|ISOYear|Quarter|Month|Week|Day|Hour|Minute|Interval)|Monday|Interval\w+))$/i;
-// Whether an expression always gives the same value for the same columns.
-const repeats = (node: unknown, column: (name: string) => boolean): boolean =>
-  isLiteral(node) ||
-  (isDirected(node) && repeats(undirected(node), column)) ||
-  (isIdentifier(node)
-    ? column(node.name)
-    : isCall(node) &&
-      steady.test(node.name) &&
-      (node.arguments.children ?? []).every((n) => repeats(n, column)));
+  /^(plus|minus|multiply|divide|intDiv|modulo|negate|equals|notEquals|less|greater|lessOrEquals|greaterOrEquals|and|or|not|if|multiIf|ifNull|coalesce|nullIf|CAST|array|tuple|concat|lower|upper|length|substring|trim|abs|floor|ceil|round|least|greatest|cityHash64|sipHash64|xxHash64|dateTrunc|date_trunc|to(U?Int(8|16|32|64|128|256)|String|Date(32)?|DateTime(64)?|Decimal(32|64|128|256)|YYYYMM(DD)?|Year|Quarter|Month|DayOfMonth|DayOfWeek|DayOfYear|ISOWeek|ISOYear|Week|YearWeek|UnixTimestamp|Hour|Minute|StartOf(Year|ISOYear|Quarter|Month|Week|Day|Hour|Minute|Interval)|Monday|Interval\w+))$/i;
+// Whether an expression can be text. The literal 2025-01-01 is a complete date.
+type TypeOf = (column: string) => string | undefined;
+const isText = (node: unknown, typeOf: TypeOf): boolean => {
+  if (isLiteral(node))
+    return (
+      typeof node.value.value === "string" &&
+      node.value.field_type === "String" &&
+      !/^\d{4}-\d\d-\d\d/.test(node.value.value)
+    );
+  if (isIdentifier(node))
+    return /String|JSON|Dynamic|Variant/.test(typeOf(node.name) ?? "");
+  if (!isCall(node)) return true;
+  const args = node.arguments.children ?? [];
+  if (/^(if|multiIf|ifNull|coalesce|nullIf|least|greatest)$/i.test(node.name))
+    return args.some((a) => isText(a, typeOf));
+  return /^(toString|concat|lower|upper|substring|trim|CAST)$/i.test(node.name);
+};
+// Whether an expression always gives the same value for the same columns. Each
+// column that it may use has a type.
+const repeats = (node: unknown, typeOf: TypeOf): boolean => {
+  if (isLiteral(node)) return true;
+  if (isDirected(node)) return repeats(undirected(node), typeOf);
+  if (isIdentifier(node)) return typeOf(node.name) !== undefined;
+  if (!isCall(node) || !steady.test(node.name)) return false;
+  const args = node.arguments.children ?? [];
+  // Text without a year gets one from today's date.
+  const [value, target] = args;
+  const dates =
+    /^to(Date(32)?|DateTime(64)?|UnixTimestamp)$/i.test(node.name) ||
+    (/^CAST$/i.test(node.name) &&
+      !(isLiteral(target) && !/Date/i.test(String(target.value.value))));
+  return (
+    !(dates && isText(value, typeOf)) && args.every((n) => repeats(n, typeOf))
+  );
+};
 
 // The columns that every part of a table stores since its CREATE TABLE. A column
 // that was added later is missing from older parts, so ClickHouse computes it.
@@ -400,9 +434,9 @@ export const originalColumns = Effect.fn("Backfill.originalColumns")(function* (
 // ClickHouse computes an ALIAS on every read. It does the same for a DEFAULT or
 // MATERIALIZED column in rows that are older than the column. One like rand()
 // can then give the check another value than the insert, and hide a wrong row.
-export const checkSource = Effect.fn("Backfill.checkSource")(function* (
+export const checkStored = Effect.fn("Backfill.checkStored")(function* (
   view: string,
-  { keys, values }: ViewShape,
+  names: readonly string[],
   source: Snapshot[number],
   original: ReadonlySet<string>,
 ) {
@@ -415,17 +449,20 @@ export const checkSource = Effect.fn("Backfill.checkSource")(function* (
   const columns = new Map(
     table.columns_list.columns.children.map((c) => [c.name, c]),
   );
+  const types = new Map(source.columns.map(([name, type]) => [name, type]));
   const fixed = (name: string): boolean => {
     const column = columns.get(name);
     if (!column?.default_specifier) return true;
     if (column.default_specifier !== "ALIAS" && original.has(name)) return true;
     return (
       column.default_specifier !== "EPHEMERAL" &&
-      repeats(column.default_expression, (n) => columns.has(n) && fixed(n))
+      repeats(column.default_expression, (n) =>
+        columns.has(n) && fixed(n) ? types.get(n) : undefined,
+      )
     );
   };
-  for (const { column } of [...keys, ...values])
-    if (column !== undefined && !fixed(column))
+  for (const column of names)
+    if (!fixed(column))
       return yield* refuse(
         columns.get(column)!.default_specifier === "ALIAS"
           ? `${column} is an ALIAS column of ${source.name}. ClickHouse computes it on every read, and its expression may give another value each time.`
@@ -525,7 +562,8 @@ export const checkDestination = Effect.fn("Backfill.checkDestination")(
         );
     // Until rows merge, a group can have several. A TTL that treats them
     // differently can turn the right total into a wrong one.
-    const key = (name: string) => keys.some((k) => k.name === name);
+    const key = (name: string) =>
+      keys.some((k) => k.name === name) ? to.get(name) : undefined;
     const expiry = (ttl_table?.children ?? [])
       .flatMap((t) => [t.ttl_expr, t.where_expr])
       .filter((e) => e !== undefined);
@@ -778,11 +816,18 @@ export const scaffoldJob = Effect.fn("Backfill.create")(function* (
       ? first.name
       : undefined;
   yield* checkDestination(view, shape, table, target);
-  yield* checkSource(
+  const outputs = [...shape.keys, ...shape.values];
+  yield* checkStored(
     view,
-    shape,
+    outputs.flatMap((o) => o.column ?? []),
     table,
     yield* originalColumns(history, source),
+  );
+  yield* checkStored(
+    view,
+    outputs.map((o) => o.name),
+    target,
+    yield* originalColumns(history, destination),
   );
   const numeric = unsigned.test(columnType);
   const requires = definition.path.split("/")[0]!;

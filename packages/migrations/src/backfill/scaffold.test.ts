@@ -6,7 +6,7 @@ import type { Snapshot } from "../catalog.ts";
 import { load } from "../source.ts";
 import {
   checkDestination,
-  checkSource,
+  checkStored,
   originalColumns,
   quoter,
   readView,
@@ -52,7 +52,12 @@ const read = (query: string) => readView("daily_mv", query, source);
 const check = (query: string, target: Table) =>
   Effect.gen(function* () {
     const shape = yield* read(query);
-    yield* checkSource("daily_mv", shape, source, new Set());
+    yield* checkStored(
+      "daily_mv",
+      [...shape.keys, ...shape.values].flatMap((o) => o.column ?? []),
+      source,
+      new Set(),
+    );
     yield* checkDestination("daily_mv", shape, source, target);
     return shape;
   });
@@ -143,6 +148,7 @@ describe("checkDestination", () => {
     "SummingMergeTree ORDER BY (day, country)",
     "SummingMergeTree ORDER BY (day, country) TTL day + INTERVAL 1 YEAR",
     "SummingMergeTree ORDER BY (day DESC, country) SETTINGS allow_experimental_reverse_key = 1",
+    "SummingMergeTree PARTITION BY (toYear(day), toQuarter(day)) ORDER BY (day, country) TTL if(country = 'de', toDate('2100-01-01'), day + INTERVAL 1 YEAR)",
     "SummingMergeTree PARTITION BY toStartOfInterval(day, INTERVAL 1 MONTH) ORDER BY (day, country, cityHash64(country) % 8)",
     "SummingMergeTree ORDER BY (day, country) TTL day + INTERVAL 1 YEAR SETTINGS ttl_only_drop_parts = 0",
     "SummingMergeTree ORDER BY (day, country) TTL toDateTime(day) + toIntervalMonth(3) DELETE WHERE country != 'de'",
@@ -205,6 +211,11 @@ describe("checkDestination", () => {
       columns,
       "SummingMergeTree ORDER BY (day, country) TTL day + INTERVAL 1 YEAR SETTINGS ttl_only_drop_parts = 1",
       /Turn that setting off/,
+    ],
+    [
+      { ...columns, extra: "Nullable(Int64)", total: "Int64" },
+      "SummingMergeTree((total, extra)) PARTITION BY toYear(toDateTime(country)) ORDER BY (day, country)",
+      /keep rows of one group apart/,
     ],
     [
       columns,
@@ -336,7 +347,7 @@ describe("checkDestination", () => {
   );
 });
 
-describe("checkSource", () => {
+describe("checkStored", () => {
   const computed = {
     ...source,
     columns: [
@@ -348,27 +359,26 @@ describe("checkSource", () => {
       "stamp",
       "dict",
       "deep",
+      "label",
+      "parsed",
+      "cast_",
+      "number",
     ].map((name): [string, string] => [
       name,
-      name === "day" ? "Date" : "UInt32",
+      name === "day" ? "Date" : name === "label" ? "String" : "UInt32",
     ]),
     sql: `CREATE TABLE events (day Date, fixed UInt32 DEFAULT 7,
       sum_ UInt32 ALIAS toUInt32(fixed) + 1, chain UInt32 MATERIALIZED sum_ * 2,
       noisy UInt32 DEFAULT rand(), stamp UInt32 ALIAS CURRENT_TIMESTAMP,
-      dict UInt32 DEFAULT dictGet('d', 'v', 1), deep UInt32 ALIAS noisy + 1)
+      dict UInt32 DEFAULT dictGet('d', 'v', 1), deep UInt32 ALIAS noisy + 1,
+      label String, parsed UInt32 ALIAS toYear(toDateTime(label)),
+      cast_ UInt32 ALIAS toYear(CAST(lower(label), 'DateTime')),
+      number UInt32 ALIAS CAST(label, 'UInt32') + toYear(toDate('2025-01-01')))
       ENGINE = MergeTree ORDER BY day`,
   };
   const use = (column: string, original: string[] = []) =>
-    checkSource(
-      "daily_mv",
-      {
-        keys: [{ name: "day", column: "day" }],
-        values: [{ name: "v", fn: "sum", column }],
-      },
-      computed,
-      new Set(original),
-    );
-  it.effect.each(["fixed", "sum_", "chain"])("accepts %s", (column) =>
+    checkStored("daily_mv", [column], computed, new Set(original));
+  it.effect.each(["fixed", "sum_", "chain", "number"])("accepts %s", (column) =>
     use(column),
   );
   it.effect("accepts any default that every row stores", () =>
@@ -379,6 +389,8 @@ describe("checkSource", () => {
     ["dict", /was added to events or redefined/],
     ["stamp", /ALIAS column/],
     ["deep", /ALIAS column/],
+    ["parsed", /ALIAS column/],
+    ["cast_", /ALIAS column/],
   ] as const)("refuses %s", ([column, message]) =>
     Effect.gen(function* () {
       expect(yield* reason(use(column))).toMatch(message);
