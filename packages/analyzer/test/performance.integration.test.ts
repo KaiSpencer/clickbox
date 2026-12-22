@@ -178,6 +178,31 @@ it.live("reports filters that no index can help", () =>
         "SELECT id FROM prefixed WHERE id = 7 OR (name = coalesce({n:Nullable(String)}, name) AND name != 'internal')",
         [],
       ],
+      // The outer id is the first one, which is in the key of prefixed.
+      [
+        "WITH t AS (SELECT a.id, b.id FROM prefixed a JOIN names b ON a.name = b.name) SELECT id FROM t WHERE id = 7",
+        [],
+      ],
+      [
+        "WITH t AS (SELECT a.*, b.id FROM prefixed a JOIN names b ON a.name = b.name) SELECT id FROM t WHERE id = 7",
+        [],
+      ],
+      [
+        "WITH t AS (SELECT a.id AS id, b.id FROM prefixed a JOIN names b ON a.name = b.name) SELECT id FROM t WHERE id = 7",
+        [],
+      ],
+      [
+        "WITH t AS (SELECT * REPLACE (a.id AS id), b.id FROM prefixed a JOIN names b ON a.name = b.name) SELECT id FROM t WHERE id = 7",
+        [],
+      ],
+      [
+        "SELECT toString(a.id AS name) AS text FROM totals a JOIN names b ON a.id = b.id WHERE name = 7",
+        [],
+      ],
+      [
+        "WITH t AS (SELECT a.id, b.id AS other FROM prefixed a JOIN names b ON a.name = b.name) SELECT id FROM t WHERE other = 7",
+        [["names", "id"]],
+      ],
       // A projection that helps real rows is not worth it for one row.
       ["SELECT id FROM projected WHERE x = 0", []],
       ["SELECT id FROM projected WHERE x <= {x:UInt64}", []],

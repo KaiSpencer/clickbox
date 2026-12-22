@@ -65,7 +65,8 @@ const single = Schema.Struct({
   }),
 });
 const isSingle = Schema.is(single);
-type Field = { column?: Column; definition?: Span };
+// `uncertain` means that ClickHouse may resolve the name to something else.
+type Field = { column?: Column; definition?: Span; uncertain?: boolean };
 type Fields = Map<string, Field>;
 // Keep the qualifier namespace separate. Ambiguous bare names are omitted.
 function unqualified(sources: Map<string, Fields>) {
@@ -93,6 +94,14 @@ function references(value: unknown, marker: string): boolean {
       return value.name.split(".").includes(marker);
   }
   return Object.values(value).some((child) => references(child, marker));
+}
+function aliases(value: unknown, found = new Set<string>()) {
+  if (!value || typeof value !== "object") return found;
+  if ("type" in value && value.type === "Subquery") return found;
+  if ("alias" in value && typeof value.alias === "string")
+    found.add(value.alias);
+  for (const child of Object.values(value)) aliases(child, found);
+  return found;
 }
 function scopeAt(
   tree: unknown,
@@ -135,11 +144,21 @@ function scopeAt(
     if ([...sources.values()].some((fields) => !fields.size)) return output;
     const bare = unqualified(sources);
     const visible = new Map(bare);
+    // An alias inside an expression hides a column too.
+    const named = aliases(query);
+    for (const [key, field] of bare)
+      if (named.has(key)) visible.set(key, { ...field, uncertain: true });
+    const emit = (key: string, field: Field) =>
+      output.set(key, output.has(key) ? { ...field, uncertain: true } : field);
+    let unlisted = false;
     for (const item of query.select.children) {
       if (item.type === "Asterisk") {
-        for (const [key, field] of bare) output.set(key, field);
+        for (const [key, field] of bare) emit(key, field);
+        if ("transformers" in item) unlisted = true;
         continue;
       }
+      // Other wildcards, such as `a.*`, can add any name.
+      if (/Asterisk|Matcher/.test(item.type)) unlisted = true;
       const key = item.name_parts?.at(-1) ?? item.name;
       if (key === marker) continue;
       const source = item.name_parts ? sources.get(item.name_parts[0]!) : bare;
@@ -148,12 +167,16 @@ function scopeAt(
       if (item.alias) {
         const alias = {
           column: field?.column,
+          uncertain: field?.uncertain,
           definition: declarations.get(item.alias),
         };
         visible.set(item.alias, alias);
-        output.set(item.alias, alias);
-      } else if (field && key) output.set(key, field);
+        emit(item.alias, alias);
+      } else if (field && key) emit(key, field);
     }
+    if (unlisted)
+      for (const [key, field] of output)
+        output.set(key, { ...field, uncertain: true });
     // A nested visit may already have claimed the marker.
     if (!scope && references(query, marker)) {
       const fields = qualifier ? sources.get(qualifier) : visible;

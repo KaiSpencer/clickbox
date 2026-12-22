@@ -167,7 +167,9 @@ export const filteredTables = Effect.fn("Performance.filters")(function* (
       Effect.orElseSucceed(() => undefined),
     );
     if (scope?.kind !== "column") continue;
-    const table = scope.fields.get(scope.word)?.column?.table;
+    const field = scope.fields.get(scope.word);
+    if (field?.uncertain) continue;
+    const table = field?.column?.table;
     if (table !== undefined && !found.has(table)) found.set(table, scope.span);
   }
   return found;
