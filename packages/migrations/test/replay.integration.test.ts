@@ -279,6 +279,12 @@ it.live.each<readonly [string, string, boolean]>([
     "DEFINER = a SQL SECURITY DEFINER ",
     false,
   ],
+  // Both leave it to the session.
+  [
+    "DEFINER = deployer SQL SECURITY DEFINER ",
+    "DEFINER = CURRENT_USER SQL SECURITY DEFINER ",
+    true,
+  ],
   ["SQL SECURITY NONE ", "", false],
   ["DEFINER = deployer SQL SECURITY DEFINER ", "SQL SECURITY NONE ", false],
 ])("compares a live view with %s and a declared %s", ([live, declared, same]) =>
@@ -289,13 +295,72 @@ it.live.each<readonly [string, string, boolean]>([
       sql(declared).replace("AS SELECT", "EMPTY AS SELECT").slice(0, -1),
     ]);
     const table = { name: "a", engine: "MaterializedView", columns: [] };
-    const expected = [{ ...table, sql: sql(declared) }];
+    const expected = [
+      { ...table, sql: sql(/CURRENT_USER/.test(declared) ? "" : declared) },
+    ];
     const actual = yield* align(
       expected,
       [{ ...table, sql: sql(live) }],
       steps,
     );
     expect(differences(expected, actual)).toHaveLength(same ? 0 : 1);
+  }).pipe(Effect.provide(platform)),
+);
+
+it.live.each<readonly [string, string, string]>([
+  [
+    "TO x DEFINER = other SQL SECURITY DEFINER",
+    "TO x",
+    "DEFINER = other SQL SECURITY DEFINER ",
+  ],
+  ["TO x SQL SECURITY NONE", "TO x", "SQL SECURITY NONE "],
+  [
+    "REFRESH EVERY 1 DAY APPEND TO x SQL SECURITY DEFINER DEFINER = as EMPTY",
+    "REFRESH EVERY 1 DAY APPEND TO x",
+    "DEFINER = as SQL SECURITY DEFINER ",
+  ],
+  [
+    "REFRESH EVERY 1 DAY APPEND TO x SQL SECURITY NONE",
+    "REFRESH EVERY 1 DAY APPEND TO x",
+    "SQL SECURITY NONE ",
+  ],
+  [
+    "REFRESH EVERY 1 DAY APPEND TO x DEFINER = CURRENT_USER SQL SECURITY DEFINER",
+    "REFRESH EVERY 1 DAY APPEND TO x",
+    "",
+  ],
+])(
+  "both replays accept a user they do not have in %s",
+  ([written, head, clause]) =>
+    Effect.gen(function* () {
+      const steps = yield* parseChanges([
+        ...["s", "x"].map(
+          (t) => `CREATE TABLE ${t} (id UInt32) ENGINE=MergeTree ORDER BY id`,
+        ),
+        `CREATE MATERIALIZED VIEW to ${written} AS SELECT id FROM s`,
+      ]);
+      yield* AnalysisEngine.pipe(
+        Effect.provide(localAnalysis(steps, undefined, true)),
+      );
+      const view = (yield* reconstruct(steps)).find((t) => t.name === "to");
+      expect(view!.sql).toBe(
+        `CREATE MATERIALIZED VIEW to ${head} (\`id\` UInt32) ${clause}AS SELECT id FROM s;`,
+      );
+    }).pipe(Effect.provide(platform)),
+);
+
+it.live("a table can take the name of a view that refreshed", () =>
+  Effect.gen(function* () {
+    const [table] = yield* reconstruct(
+      yield* parseChanges([
+        "CREATE TABLE s (id UInt32) ENGINE=MergeTree ORDER BY id",
+        "CREATE TABLE x (id UInt32) ENGINE=MergeTree ORDER BY id",
+        chained("a"),
+        "DROP VIEW a",
+        "CREATE TABLE a (id UInt32) ENGINE=MergeTree ORDER BY id",
+      ]),
+    );
+    expect(table!.sql).not.toContain("auto_statistics_types");
   }).pipe(Effect.provide(platform)),
 );
 
@@ -307,6 +372,9 @@ it.live("a replay runs no view on its schedule", () =>
       "INSERT INTO s VALUES (1)",
       chained("a"),
       "ALTER TABLE a MODIFY REFRESH EVERY 1 SECOND SETTINGS refresh_retries = 0 APPEND",
+      // Later statements can take long.
+      "CREATE TABLE z (n UInt64) ENGINE=MergeTree ORDER BY n",
+      "ALTER TABLE z ADD COLUMN m UInt64",
     ]);
     yield* Effect.gen(function* () {
       const engine = yield* AnalysisEngine;

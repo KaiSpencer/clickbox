@@ -14,7 +14,7 @@ import {
   sameViewQuery,
   settingNames,
   viewParts,
-  withoutCreator,
+  withSecurity,
   withoutInjected,
   type Rendering,
 } from "./definition.ts";
@@ -108,7 +108,7 @@ export const replayed = Effect.fn("Schema.replayed")(function* (
   steps: MigrationSteps,
 ) {
   const declared = new Map<string, ReadonlySet<string>>();
-  const anonymous = yield* anonymousViews(steps);
+  const security = yield* declaredSecurity(steps);
   for (const step of effective(steps)) {
     if (step.kind === "create")
       declared.set(step.target, yield* settingNames(step.sql));
@@ -125,23 +125,27 @@ export const replayed = Effect.fn("Schema.replayed")(function* (
     }
   }
   return yield* Effect.forEach(snapshot, (t) =>
-    (anonymous.has(t.name)
-      ? withoutCreator(t.sql)
+    (security.has(t.name)
+      ? withSecurity(t.sql, security.get(t.name)!)
       : withoutInjected(t.sql, declared.get(t.name))
     ).pipe(Effect.map((sql) => ({ ...t, sql }))),
   );
 });
-// The views with REFRESH that leave it to ClickHouse which user runs them.
-const anonymousViews = Effect.fn("Schema.anonymousViews")(function* (
+// The security clause of each view that declares one, which a local replay
+// leaves out. ClickHouse also records who creates a view with REFRESH. Without a
+// declaration that is no part of its definition, so the clause is empty.
+const declaredSecurity = Effect.fn("Schema.declaredSecurity")(function* (
   steps: MigrationSteps,
 ) {
-  const names = new Set<string>();
-  for (const step of steps)
-    if (step.kind === "view")
-      if (step.refresh && !(yield* viewParts(step.sql))?.security)
-        names.add(step.target);
-      else names.delete(step.target);
-  return names;
+  const clauses = new Map<string, string>();
+  for (const step of steps) {
+    if (step.kind === "view" || step.kind === "dropView")
+      clauses.delete(step.target);
+    if (step.kind !== "view") continue;
+    const declared = (yield* viewParts(step.sql))?.security;
+    if (declared || step.refresh) clauses.set(step.target, declared ?? "");
+  }
+  return clauses;
 });
 
 // Follows the columns of each table. ADD COLUMN IF NOT EXISTS changes nothing
@@ -204,12 +208,15 @@ export const align = Effect.fn("Schema.align")(function* (
   replayed: Rendering["replayed"] = "first",
 ) {
   const declared = yield* declaredVersions(steps);
-  const anonymous = yield* anonymousViews(steps);
+  const security = yield* declaredSecurity(steps);
   return yield* Effect.forEach(actual, (found) =>
     Effect.gen(function* () {
-      const table = anonymous.has(found.name)
-        ? { ...found, sql: yield* withoutCreator(found.sql) }
-        : found;
+      const table =
+        security.get(found.name) === "" &&
+        // Someone chose this one.
+        (yield* viewParts(found.sql))?.security !== "SQL SECURITY NONE"
+          ? { ...found, sql: yield* withSecurity(found.sql, "") }
+          : found;
       const rendering: Rendering = {
         replayed,
         versions: declared.has(table.name) ? "declared" : "inferred",

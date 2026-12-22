@@ -1,4 +1,4 @@
-import { editorTokens } from "@clickbox/core/lexer";
+import { editorTokens, viewTarget } from "@clickbox/core/lexer";
 import * as Effect from "effect/Effect";
 
 // ClickHouse Cloud stores every MergeTree table as SharedMergeTree with these
@@ -44,12 +44,7 @@ export const portable = Effect.fn("Adopt.portable")(function* (
   );
   const refreshes =
     tokens[2]?.text.toUpperCase() === "VIEW" &&
-    tokens
-      .slice(3, dependsOn)
-      .some((t) => t.word && t.text.toUpperCase() === "REFRESH") &&
-    !tokens
-      .slice(3, dependsOn)
-      .some((t) => t.word && /^(TO|AS)$/i.test(t.text));
+    dependsOn < viewTarget(tokens, 4);
   let depends = false;
   // Parenthesis depths whose FROM list is still open.
   const lists = new Set<number>();

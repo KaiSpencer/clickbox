@@ -58,6 +58,13 @@ it.effect.each([
     "MaterializedView",
   ],
   [
+    "view named to and no",
+    "CREATE MATERIALIZED VIEW default.to REFRESH EVERY 1 DAY DEPENDS ON default.as APPEND TO default.t (`id` UInt32) AS SELECT id FROM default.s",
+    "MaterializedView",
+    "CREATE MATERIALIZED VIEW to REFRESH EVERY 1 DAY DEPENDS ON as APPEND TO t (`id` UInt32) AS SELECT id FROM s;",
+    "MaterializedView",
+  ],
+  [
     "a backtick-quoted database",
     `CREATE TABLE \`my-db\`.events (\`id\` UInt32) ENGINE = SharedMergeTree(${keeper})${tail}`,
     "SharedMergeTree",

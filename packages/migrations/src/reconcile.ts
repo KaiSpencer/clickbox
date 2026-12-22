@@ -18,7 +18,7 @@ import {
   expectedFrom,
   type Snapshot,
 } from "./schema.ts";
-import { keepSettings, readSettings } from "./definition.ts";
+import { keepSettings, readSettings, viewParts } from "./definition.ts";
 import { declarations } from "./facts.ts";
 import { placement } from "./rejection.ts";
 import { load, projectId, createMigration } from "./source.ts";
@@ -35,7 +35,6 @@ import {
   nameFaults,
   type Options,
 } from "./generate.ts";
-import { editorTokens } from "./model.ts";
 
 // Local replay cannot run some live settings, such as a storage policy or one
 // from a newer server. Take those that the recorded definition lacks out of the
@@ -252,8 +251,7 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
   // Check the TO clause without interpreting the live SELECT.
   for (const view of current) {
     if (!replaced.has(view.name)) continue;
-    const tokens = yield* editorTokens(view.sql);
-    if (!tokens[4]?.word || tokens[4].text.toUpperCase() !== "TO")
+    if (!(yield* viewParts(view.sql)))
       return yield* fault(
         view.name,
         "Refusing to replace a materialized view without an explicit TO table.",

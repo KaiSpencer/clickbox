@@ -35,6 +35,21 @@ export const migrationStatements = Effect.fn("SQL.migrationStatements")(
   },
 );
 
+// The TO of a view with REFRESH. A user, a view or a table can have the name of
+// a clause, and a query can also contain TO, in WITH FILL.
+export function viewTarget(
+  tokens: readonly { readonly text: string }[],
+  from: number,
+) {
+  const i = tokens.findIndex(
+    ({ text }, i) =>
+      i >= from &&
+      /^(TO|AS)$/i.test(text) &&
+      !/^(ON|,|\.)$/i.test(tokens[i - 1]!.text),
+  );
+  return tokens[i]?.text.toUpperCase() === "TO" ? i : -1;
+}
+
 // Use ClickHouse's lexer for statement boundaries, including heredocs and
 // nested comments. Preserve the original bytes for checksums and execution.
 export const classifyMigration = Effect.fn("SQL.classifyMigration")(function* (
@@ -230,10 +245,7 @@ export const classifyMigration = Effect.fn("SQL.classifyMigration")(function* (
   ) {
     const name = words.slice(3, 6).join(" ") === "IF NOT EXISTS" ? 6 : 3;
     const refresh = words[name + 1] === "REFRESH";
-    // A query can also contain TO, in WITH FILL.
-    const to = refresh
-      ? words.slice(0, words.indexOf("AS")).indexOf("TO")
-      : name + 1;
+    const to = refresh ? viewTarget(tokens, name + 2) : name + 1;
     if (words[to] === "TO")
       return {
         kind: "view",

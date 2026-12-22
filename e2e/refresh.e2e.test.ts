@@ -159,6 +159,42 @@ serverTests("Views that append on a schedule", (it) => {
     }),
   );
 
+  it.effect("restores a schedule, and accepts none that cannot run", () =>
+    Effect.gen(function* () {
+      const project = yield* emptyProject;
+      yield* project.addMigration(
+        "initial",
+        [
+          ...tables,
+          view("EVERY 1 YEAR").replace(" AS SELECT", " EMPTY AS SELECT"),
+        ].join(";\n"),
+      );
+      yield* project.exec(["migrate", "apply"]);
+      yield* project.command(
+        "ALTER TABLE v MODIFY REFRESH EVERY 1 YEAR DEPENDS ON gone APPEND",
+      );
+      yield* project.exec(
+        ["schema", "accept"],
+        /View v would never refresh, because it depends on gone/,
+      );
+      const flags = ["--preserve-history", "--allow-destructive"];
+      const { confirmation, sql } = yield* project.exec([
+        "schema",
+        "restore",
+        ...flags,
+      ]);
+      expect(sql.at(-1)).toContain("REFRESH EVERY 1 YEAR APPEND TO t");
+      yield* project.exec([
+        "schema",
+        "restore",
+        ...flags,
+        "--confirm",
+        confirmation,
+      ]);
+      expect((yield* project.exec(["schema", "diff"])).changes).toEqual([]);
+    }),
+  );
+
   it.effect("adopts a view that ClickHouse already has", () =>
     Effect.gen(function* () {
       const project = yield* emptyProject;

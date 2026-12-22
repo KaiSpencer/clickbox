@@ -1,4 +1,8 @@
-import { editorTokens, type EditorToken } from "@clickbox/core/lexer";
+import {
+  editorTokens,
+  viewTarget,
+  type EditorToken,
+} from "@clickbox/core/lexer";
 import { parseSql } from "@clickbox/core/parser";
 import * as Effect from "effect/Effect";
 import { declaredSettings } from "./facts.ts";
@@ -326,15 +330,7 @@ export const viewParts = Effect.fn("Definition.viewParts")(function* (
   if (["CREATE", "MATERIALIZED", "VIEW"].some((w, i) => upper(tokens[i]) !== w))
     return undefined;
   const refreshes = upper(tokens[4]) === "REFRESH";
-  // A query can also contain TO, in WITH FILL.
-  const to = refreshes
-    ? tokens
-        .slice(
-          0,
-          tokens.findIndex((t) => upper(t) === "AS"),
-        )
-        .findIndex((t) => upper(t) === "TO")
-    : 4;
+  const to = refreshes ? viewTarget(tokens, 5) : 4;
   if (upper(tokens[to]) !== "TO") return undefined;
   const bytes = Buffer.from(sql);
   const open = to + 2;
@@ -360,7 +356,9 @@ export const viewParts = Effect.fn("Definition.viewParts")(function* (
     }
     end++;
   }
-  const as = tokens.findIndex((t, i) => i >= end && upper(t) === "AS");
+  const as = tokens.findIndex(
+    (t, i) => i >= end && upper(t) === "AS" && tokens[i - 1]?.text !== "=",
+  );
   const select = tokens[as + 1];
   if (as < 0 || !select) return undefined;
   if (tokens.at(-1)!.text === ";") tokens.pop();
@@ -368,10 +366,17 @@ export const viewParts = Effect.fn("Definition.viewParts")(function* (
   const comment =
     upper(tokens.at(-2)) === "COMMENT" && tokens.at(-1)!.text.startsWith("'");
   const clauses = tokens.slice(end, as);
-  const definer = clauses.findIndex(
-    (t, i) => upper(t) === "DEFINER" && clauses[i + 1]?.text === "=",
+  // DEFINER = user and SQL SECURITY type, in any order.
+  const starts = clauses.flatMap((t, i) =>
+    (upper(t) === "DEFINER" && clauses[i + 1]?.text === "=") ||
+    (upper(t) === "SQL" && upper(clauses[i + 1]) === "SECURITY")
+      ? [i]
+      : [],
   );
-  const user = clauses.slice(definer, definer + 6);
+  const user = starts
+    .filter((i) => upper(clauses[i]) === "DEFINER")
+    .map((i) => clauses[i + 2]!.text)[0];
+  const none = starts.some((i) => upper(clauses[i + 2]) === "NONE");
   return {
     destination: tokens[to + 1]!.text,
     columns,
@@ -383,17 +388,20 @@ export const viewParts = Effect.fn("Definition.viewParts")(function* (
     // Where these are in the text, in bytes.
     refreshAt: [tokens[4]!.begin, tokens[to - 1]!.end] as const,
     asAt: tokens[as]!.begin,
-    empty: clauses.some((t) => upper(t) === "EMPTY"),
-    // Whether the statement decides which user runs the query.
-    security: definer >= 0 || clauses.some((t) => upper(t) === "NONE"),
-    // DEFINER = user SQL SECURITY DEFINER, as ClickHouse writes it.
-    definerAt:
-      definer >= 0 &&
-      ["DEFINER", "", "", "SQL", "SECURITY", "DEFINER"].every(
-        (w, i) => !w || upper(user[i]) === w,
-      )
-        ? ([user[0]!.begin, tokens[end + definer + 6]!.begin] as const)
+    empty: clauses.some(
+      (t, i) => upper(t) === "EMPTY" && clauses[i - 1]?.text !== "=",
+    ),
+    // As ClickHouse writes it, if the statement decides who runs the query.
+    // CURRENT_USER leaves that to the session.
+    security: none
+      ? "SQL SECURITY NONE"
+      : user && !/^CURRENT_USER$/i.test(user)
+        ? "DEFINER = " + user + " SQL SECURITY DEFINER"
         : undefined,
+    securityAt: starts.map(
+      (i) => [clauses[i]!.begin, tokens[end + i + 3]!.begin] as const,
+    ),
+    clausesAt: tokens[end]!.begin,
     commentAfterQuery: comment,
     // Everything except the schedule, the column list and the query.
     head: words([
@@ -429,15 +437,27 @@ export const emptyView = Effect.fn("Definition.emptyView")(function* (
     ? sql
     : splice(sql, [parts.asAt, parts.asAt], "EMPTY ");
 });
-// ClickHouse records who creates a view with REFRESH. That is another user in a
-// local replay, so it is no part of a definition that does not name one.
-export const withoutCreator = Effect.fn("Definition.withoutCreator")(function* (
+// Puts another security clause, or none, in the place of the one there.
+export const withSecurity = Effect.fn("Definition.withSecurity")(function* (
   sql: string,
+  security: string,
 ) {
   const parts = yield* viewParts(sql);
-  return parts?.refresh && parts.definerAt
-    ? splice(sql, parts.definerAt, "")
-    : sql;
+  if (!parts) return sql;
+  const at = parts.securityAt[0]?.[0] ?? parts.clausesAt;
+  const rest = parts.securityAt.reduceRight(
+    (text, span) => splice(text, span, ""),
+    sql,
+  );
+  return security ? splice(rest, [at, at], security + " ") : rest;
+});
+// A view for a local replay. That has no other users, and it must not run the
+// view when it creates it.
+export const localView = Effect.fn("Definition.localView")(function* (
+  sql: string,
+) {
+  const fixed = (yield* viewParts(sql))?.security;
+  return yield* emptyView(fixed ? yield* withSecurity(sql, "") : sql);
 });
 type ViewQuery = { readonly rest: readonly string[]; readonly select: string };
 export const sameViewQuery = Effect.fn("Definition.sameViewQuery")(function* (

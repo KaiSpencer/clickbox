@@ -6,7 +6,7 @@ import { createHash } from "node:crypto";
 import { join, resolve } from "node:path";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
-import { definedViews, emptyView } from "./definition.ts";
+import { definedViews, localView } from "./definition.ts";
 import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -136,11 +136,14 @@ const replayStep = Effect.fn("Schema.replayStep")(function* (
   step: MigrationSteps[number],
 ) {
   const db = yield* Database;
-  const refreshes = step.kind === "view" && step.refresh;
   // A replay must not run on a schedule. STOP VIEWS stops only existing views.
-  const statements = refreshes
-    ? [yield* emptyView(step.sql), "SYSTEM STOP VIEWS"]
-    : [step.sql];
+  const statements =
+    step.kind === "view"
+      ? [
+          yield* localView(step.sql),
+          ...(step.refresh ? ["SYSTEM STOP VIEWS"] : []),
+        ]
+      : [step.sql];
   for (const sql of statements)
     yield* db
       .command(sql)
