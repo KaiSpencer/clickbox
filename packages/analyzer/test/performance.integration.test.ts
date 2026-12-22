@@ -227,6 +227,31 @@ it.live("reports filters that no index can help", () =>
         "SELECT t.amount FROM (SELECT id FROM names) p JOIN totals t ON t.id = p.id WHERE t.amount = 7",
         [["totals", "amount"]],
       ],
+      [
+        "WITH w(bucket, label) AS (SELECT id, name FROM prefixed) SELECT bucket AS found FROM w JOIN totals b ON w.bucket = b.amount WHERE found = 7",
+        [],
+      ],
+      [
+        "SELECT a.id AS amount, amount AS found FROM prefixed a JOIN totals b ON a.id = b.id WHERE found = 7",
+        [],
+      ],
+      [
+        "SELECT b.amount AS found FROM prefixed a JOIN totals b ON a.id = b.id WHERE b.amount = 7",
+        [["totals", "amount"]],
+      ],
+      // In a join, only a qualified name is sure to be the table's column.
+      [
+        "SELECT a.id FROM prefixed a JOIN totals b ON a.id = b.id WHERE amount = 7",
+        [],
+      ],
+      [
+        "SELECT amount AS amount FROM logs WHERE amount = 7",
+        [["logs", "amount"]],
+      ],
+      [
+        "SELECT id FROM prefixed WHERE (id = 7 AND name = 'x') = ({mode:String} = 'include')",
+        [],
+      ],
       // A projection that helps real rows is not worth it for one row.
       ["SELECT id FROM projected WHERE x = 0", []],
       ["SELECT id FROM projected WHERE x <= {x:UInt64}", []],

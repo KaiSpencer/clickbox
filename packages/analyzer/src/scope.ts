@@ -99,14 +99,6 @@ function references(value: unknown, marker: string): boolean {
   }
   return Object.values(value).some((child) => references(child, marker));
 }
-function aliases(value: unknown, found = new Set<string>()) {
-  if (!value || typeof value !== "object") return found;
-  if ("type" in value && value.type === "Subquery") return found;
-  if ("alias" in value && typeof value.alias === "string")
-    found.add(value.alias);
-  for (const child of Object.values(value)) aliases(child, found);
-  return found;
-}
 function scopeAt(
   tree: unknown,
   marker: string,
@@ -128,13 +120,7 @@ function scopeAt(
       // `t(id, name)` renames the columns.
       ctes.set(item.name, "aliases" in item ? doubted(fields) : fields);
     }
-    // The columns listed here for a CTE or subquery can be incomplete, so a
-    // bare name in a join may belong to it.
     const joined = query.tables.children.length > 1;
-    const derived = query.tables.children.some(
-      ({ table_expression: { database_and_table_name: table } }) =>
-        !table || ctes.has(table.name),
-    );
     const sources = new Map<string, Fields>();
     for (const { table_expression: source } of query.tables.children) {
       const table = source.database_and_table_name;
@@ -158,11 +144,6 @@ function scopeAt(
     if ([...sources.values()].some((fields) => !fields.size)) return output;
     const bare = unqualified(sources);
     const visible = new Map(bare);
-    // An alias inside an expression hides a column too.
-    const named = aliases(query);
-    for (const [key, field] of bare)
-      if (named.has(key) || (joined && derived))
-        visible.set(key, { ...field, uncertain: true });
     for (const item of query.select.children) {
       if (item.type === "Asterisk") {
         for (const [key, field] of bare) output.set(key, field);
@@ -185,7 +166,12 @@ function scopeAt(
     }
     // A nested visit may already have claimed the marker.
     if (!scope && references(query, marker)) {
-      const fields = qualifier ? sources.get(qualifier) : visible;
+      // In a join, an alias or an unlisted CTE column can hide a bare name.
+      const fields = qualifier
+        ? sources.get(qualifier)
+        : joined
+          ? doubted(visible)
+          : visible;
       if (fields) scope = { kind: "column", fields };
     }
     // Two columns of a join can end up with one name, in more ways than are

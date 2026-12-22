@@ -44,6 +44,13 @@ const branches = /^(?:or|xor|not|if|multiIf|caseWithExpression)$/i;
 const membership = /^(?:global)?(?:not)?(?:null)?in(?:ignoreset)?$/i;
 const limits = new Set(["limit_length", "limit_offset", "limit_by_length"]);
 
+const condition = (value: unknown) =>
+  isNode(value) &&
+  value.type === "Function" &&
+  /^(?:and|or|xor|not|if|multiIf|caseWithExpression|(?:not)?equals|(?:less|greater)(?:OrEquals)?|(?:not)?i?like|startsWith|(?:global)?(?:not)?in)$/i.test(
+    String(value.name),
+  );
+
 // Every value of these behaves like one of the samples.
 const plainPattern = (value: unknown): boolean =>
   isNode(value) &&
@@ -117,6 +124,9 @@ export function settled(tree: unknown): boolean {
       });
       if (replaced && !compared) valid = false;
       add(uses, found, (arg) => accepts(value, arg));
+      // `(id = 7) = ({mode} = 'include')` is a condition in disguise.
+      if (uses.parameter && comparisons.has(name) && args.some(condition))
+        valid = false;
       if (
         uses.parameter &&
         (branches.test(name) || (name === "and" && within(parent)))
