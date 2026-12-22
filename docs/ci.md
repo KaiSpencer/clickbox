@@ -35,7 +35,7 @@ It compares your working tree with the commit where the branch started, so later
 
 | Finding | Meaning | Exit code |
 | --- | --- | --- |
-| Invalid migrations | [`migrate check`](migrations.md#generate-a-migration) fails, `schema/` and the migrations disagree, or Clickbox cannot deploy a new migration | 1 |
+| Invalid migrations | [`migrate check`](migrations.md#generate-a-migration) fails, `schema/` and the migrations disagree, or Clickbox cannot deploy a new migration, for example because an `_adopt` baseline defines a table that earlier migrations already manage | 1 |
 | Edited or removed migration | The project ID was changed, removed, added to deployed migrations or differs from the one now on the base branch, or the migration is already on the base branch, so a database that ran it refuses to deploy. Moving the whole migrations directory is fine. | 1 |
 | Missing backfill job | A new migration [waits for a backfill](backfills.md) that does not exist or cannot run, for example because its SQL uses a missing column or a migration already inserts into its destination | 1 |
 | Backfill order | A migration on the base branch waited for a backfill job that your branch removes, or changes so that it cannot run there. A new database could never run that migration. | 1 |
@@ -45,7 +45,7 @@ It compares your working tree with the commit where the branch started, so later
 | Backfill | A new materialized view reads a table that already has rows, and they do not reach its destination. Commit a [backfill job](backfills.md) that can run for the same source and destination, and it becomes a deployment note to run that job. A job that a migration on the base branch waits for has finished and does not count. Changing or replacing a view that keeps its source and destination is a deployment note. | 0 |
 | Changed types | A query returns or accepts different types | 0 |
 | View | A materialized view writes types that differ from its destination, or could not be checked | 0 |
-| Deployment | A backfill job to run, or anything else that `migrate plan` warns about | 0 |
+| Deployment | A backfill job to run, a migration that takes over the name of a table in `external/`, or anything else that `migrate plan` warns about | 0 |
 
 A statement that does several things is listed once, under the most serious kind. Findings with exit code 0 only inform. Choose the ones that should fail the run:
 

@@ -1031,6 +1031,60 @@ export const collect = Effect.fn("CI.collect")(function* (
       invalid,
     );
     type Step = MigrationSteps[number];
+    // What a database has before it deploys this branch. Deploying refuses to
+    // create anything over it, even if an earlier statement moves it away.
+    const managed = new Set<string>();
+    for (const step of steps) {
+      if (pending.includes(step)) continue;
+      if (step.kind === "create" || step.kind === "view")
+        managed.add(step.target);
+      if (
+        step.kind === "dropTable" ||
+        step.kind === "dropView" ||
+        step.kind === "renameTable"
+      )
+        managed.delete(step.target);
+      if (step.kind === "renameTable") managed.add(step.to);
+    }
+    const baseline =
+      adoption._tag === "Success" ? new Set(adoption.success) : new Set();
+    // Without migrations, migrate adopt records the tables that are there.
+    const adopting = managed.size === 0;
+    const theirs = yield* Effect.result(externalSteps(bases.at(-1)!));
+    const foreign = new Set(
+      theirs._tag === "Success" ? theirs.success.map((s) => s.target) : [],
+    );
+    for (const step of pending) {
+      if (baseline.has(step) && managed.has(step.target)) {
+        report.problems.push({
+          kind: "migration",
+          subject: migration(step),
+          message:
+            "adopts " +
+            step.target +
+            ", which earlier migrations already manage. Deploying refuses this. Remove it from this migration.",
+        });
+        continue;
+      }
+      const name =
+        step.kind === "create" || step.kind === "view"
+          ? step.target
+          : step.kind === "renameTable"
+            ? step.to
+            : undefined;
+      if (
+        name &&
+        foreign.has(name) &&
+        !managed.has(name) &&
+        !(adopting && baseline.has(step))
+      )
+        report.reviews.push({
+          kind: "deploy",
+          subject: name,
+          message:
+            "is a table in external/ on the base branch, which something else manages. Deploying is refused if it exists.",
+        });
+    }
     // The schema right before a statement, or after all of them.
     const states = new Map<
       Step | undefined,

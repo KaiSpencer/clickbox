@@ -1595,6 +1595,58 @@ it.live("checks a changed job at every migration that waited for it", () =>
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
+it.live("does not let a migration take over existing tables", () =>
+  Effect.gen(function* () {
+    const adopt = "migrations/20260102000000_adopt/migration.sql";
+    const create = events.replace("TABLE", "TABLE IF NOT EXISTS");
+    const { commit, report } = yield* repository({ [first]: events });
+    // Deploying looks at the names before it runs the first statement.
+    const attempts: Record<string, string>[] = [
+      { [adopt]: create },
+      {
+        [adopt]: create,
+        "migrations/20260101500000_move/migration.sql":
+          "RENAME TABLE events TO archive;",
+      },
+    ];
+    for (const files of attempts) {
+      yield* commit(files);
+      expect((yield* report(1)).problems).toContainEqual(
+        expect.objectContaining({
+          subject: "20260102000000_adopt",
+          message: expect.stringContaining("adopts events"),
+        }),
+      );
+    }
+
+    const external = "external/upstream.sql";
+    const upstream = events.replace("events", "upstream");
+    const note = expect.objectContaining({
+      kind: "deploy",
+      subject: "upstream",
+      message: expect.stringContaining("Deploying is refused if it exists"),
+    });
+    for (const sql of [upstream, "RENAME TABLE events TO upstream;"]) {
+      const owned = yield* repository({
+        [first]: events,
+        [external]: upstream,
+      });
+      yield* owned.fs.remove(join(owned.project, external));
+      yield* owned.commit({ [second]: sql });
+      const result = yield* owned.report(0);
+      expect(result.problems).toEqual([]);
+      expect(result.reviews).toContainEqual(note);
+    }
+    // The first adoption records tables that exist.
+    const start = yield* repository({ [external]: upstream });
+    yield* start.fs.remove(join(start.project, external));
+    yield* start.commit({ [adopt]: upstream });
+    const adopted = yield* start.report(0);
+    expect(adopted.problems).toEqual([]);
+    expect(adopted.reviews).toEqual([]);
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
 it.live("refuses a backfill whose destination already gets rows", () =>
   Effect.gen(function* () {
     const { commit, report } = yield* repository({
