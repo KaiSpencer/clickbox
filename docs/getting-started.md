@@ -50,7 +50,7 @@ Fix the spelling before you continue.
 
 ### Check against your own database
 
-Already have a database? You don't need a migration. Set its URL and check your queries against the live schema. Clickbox reads the column names and types. It never runs your query.
+Already have a database? You don't need a migration. Set its URL and check your queries against the live schema. Clickbox reads the column names and types without running your query, except for any [scalar subquery](native-sql.md#what-describing-a-query-reads) in it.
 
 ```sh
 export CLICKBOX_URL='http://user:password@localhost:8123/my_database'
