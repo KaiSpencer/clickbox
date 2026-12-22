@@ -345,7 +345,7 @@ const record = Effect.fn("Adopt.record")(function* (root: string) {
           "Target already has migration history. Use migrate status.",
         );
     } else {
-      yield* checkReplicas(true);
+      yield* checkReplicas({ project: true });
       yield* journal.prepare;
       yield* journal.append({
         path: dir,

@@ -473,7 +473,7 @@ export const runJob = Effect.fn("Backfill.run")(function* (
   if (!id) return yield* fault(name, "A project UUID is required.");
   // pause and resolve only add what is needed to settle an earlier run.
   if (["run", "resume", "reverify"].includes(action))
-    yield* checkReplicas(true);
+    yield* checkReplicas({ project: true, jobs: true });
   const db = yield* Database;
   const journal = jobJournal(id);
   const steps = yield* load(root);

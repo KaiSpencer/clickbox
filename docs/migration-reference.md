@@ -304,18 +304,21 @@ A database with the `Replicated` engine copies table definitions to all of its r
 
 It refuses `migrate apply` with pending migrations, the first `migrate adopt --apply`, `schema push`, `restore` and `accept` with `--confirm`, and `backfill run`, `resume` and `reverify`. Other commands still work and print a warning. That includes `migrate resolve`, `backfill pause` and `backfill resolve`, which help you settle work that already started. If Clickbox cannot tell whether the server is ClickHouse Cloud, it only warns.
 
-If only the journal is in a `Replicated` database, Clickbox warns and continues. Always connect to the same server, or keep the journal in an `Atomic` database.
+The same rules apply if only the [journal](configuration.md#project-configuration) is in a `Replicated` database, because its rows are the migration history. Keep the journal in an `Atomic` database.
+
+Each replica has its own history, so connect to the server that ran the work before you use `migrate resolve`, `backfill resolve` or `backfill pause`. A pause on another replica does not reach the running job.
 
 ### If you already use one
 
-Earlier versions accepted these databases, so your rows and history may be split. Nothing needs to be deleted to find out.
+Earlier versions accepted these databases, so your rows and history may be split. First find out what each replica holds, then move everything to a database on one server.
 
-1. Pause writes. Connect to each replica directly, not through a load balancer, and run `migrate status` and `SELECT count() FROM` each table. The counts show what each replica holds.
-2. Create a database with `ENGINE = Atomic` on one server, and point `CLICKBOX_URL` at it. Your migrations have no history there, so `migrate apply` creates every table again, including rows from `INSERT` statements in your migrations.
-3. Copy the rows from every replica, for example with `INSERT INTO new_db.events SELECT * FROM remote('replica2', old_db.events, 'user', 'password')`. If you wrote the same rows to several replicas, copy them once. Leave out rows that your migrations inserted. A materialized view runs for the rows that you copy into its source table, so do not also copy the rows of the table it writes to.
-4. Compare the counts, then move your application. Keep the old database until you have checked the new one.
+1. Pause writes, and stop views with a schedule with `SYSTEM STOP VIEWS` on each server. [Back up](https://clickhouse.com/docs/operations/backup) the database on every replica, because each can hold rows that the others lack.
+2. Connect to each replica directly, not through a load balancer. Run `migrate status` and count the rows of each table.
+3. Create a database with `ENGINE = Atomic` on one server, and point `CLICKBOX_URL` at it. If your journal is in a `Replicated` database too, set `journal` to a table in an `Atomic` database. Run `migrate apply`. The new database has no history, so this creates every table again. If a migration waits for a backfill, run that backfill while the tables are still empty, then apply again.
+4. Copy the tables one at a time. Start with those that no materialized view writes to, and copy a view's `TO` table after the tables that the view reads. For each one, run `TRUNCATE TABLE` in the new database, then copy the rows from every replica, for example with `INSERT INTO new_db.events SELECT * FROM remote('replica2', old_db.events, 'user', 'password')`. Truncating first removes rows that your migrations inserted, and rows that views produced from the rows you copied. The old `TO` table can hold results of earlier views and backfills, which cannot be computed again. If the same rows were written to several replicas, copy them once.
+5. Compare the rows of every table with the replicas, including the tables that views write to. Then move your application.
 
-If you only need one server, you can instead copy the missing rows to one replica. Use the replica whose `migrate status` shows your full history. Then connect to each other server directly and run `DROP DATABASE`, which deletes the rows on that server. Clickbox accepts the database once one replica is left.
+Keep the old database and the backups until you have checked the new one. Clickbox never removes them.
 
 ## What the journal records
 

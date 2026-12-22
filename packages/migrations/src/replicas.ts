@@ -3,7 +3,7 @@ import * as Console from "effect/Console";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { fault } from "./changes.ts";
-import { JournalName } from "./journal.ts";
+import { backfillTable, JournalName } from "./journal.ts";
 
 // A Replicated database copies table definitions to every replica, but not the
 // rows of a table without a Replicated engine. Clickbox deploys no Replicated
@@ -12,6 +12,17 @@ const guide =
   "See https://clickbox.dev/docs/migration-reference#replicated-databases";
 const alternative =
   "Use a database with the Atomic engine on one server instead.";
+
+const unchecked = <A, E, R>(advice: Effect.Effect<A, E, R>) =>
+  advice.pipe(
+    Effect.timeout("3 seconds"),
+    Effect.catch(() =>
+      Console.error(
+        "Clickbox: Could not check whether the database is replicated, so its rows and history may differ between replicas. Check SELECT on system.databases. " +
+          guide,
+      ),
+    ),
+  );
 
 const databases = Schema.decodeUnknownEffect(
   Schema.Array(
@@ -61,7 +72,14 @@ const countReplicas = Effect.fn("Replicas.count")(function* (name: string) {
   return Math.max(...counts) || undefined;
 });
 
-const inspect = Effect.fn("Replicas.inspect")(function* (project: boolean) {
+const tables = Schema.decodeUnknownEffect(
+  Schema.Array(Schema.Struct({ name: Schema.String })),
+);
+type Scope = { readonly project: boolean; readonly jobs?: boolean };
+const inspect = Effect.fn("Replicas.inspect")(function* ({
+  project,
+  jobs,
+}: Scope) {
   const db = yield* Database;
   const journal = yield* JournalName;
   // Without a project ID, the journal is in the target database.
@@ -72,69 +90,65 @@ const inspect = Effect.fn("Replicas.inspect")(function* (project: boolean) {
       { home },
     ),
   );
-  const target = found.find((row) => row.target);
-  const database = target ?? found[0];
-  if (!database) return undefined;
+  if (!found.length) return undefined;
   const cloud = yield* isCloud;
   if (cloud) return undefined;
-  const { name } = database;
-  const replicas = yield* countReplicas(name);
-  if (!target) {
-    if (replicas === 1) return undefined;
-    // Someone may have created the journal with a Replicated engine.
-    const replicated = yield* db
-      .rows(
-        "SELECT 1 FROM system.tables WHERE database={db:String} AND name={table:String} AND engine LIKE 'Replicated%'",
-        { db: name, table: journal.split(".")[1]! },
-      )
-      .pipe(Effect.orElseSucceed(() => []));
-    return replicated.length
-      ? undefined
-      : {
-          name,
-          refuse: false,
-          message: `The database of ${journal} uses the Replicated engine, which does not copy the rows of this journal to other replicas. Always connect to the same server, or keep the journal in a database with the Atomic engine.`,
-        };
-  }
-  const split =
-    "The Replicated engine of this database does not copy the rows of plain tables to other replicas, and Clickbox does not support Replicated table engines yet.";
-  if (replicas === 1)
-    return {
-      name,
-      refuse: false,
-      message: `${split} It has one replica, so nothing is split. Do not add another one.`,
-    };
   const uncertain =
     cloud === undefined
       ? " Clickbox could not tell whether this is ClickHouse Cloud, where this is safe."
       : "";
-  return replicas === undefined
-    ? {
-        name,
-        refuse: cloud === false,
-        message: `${split} Clickbox could not count its replicas. Grant SELECT on system.clusters or system.database_replicas and check that the server can reach Keeper.${uncertain}`,
-      }
-    : {
-        name,
-        refuse: cloud === false,
-        message: `${split} It has ${replicas} replicas, so each can hold different rows and a different migration history. Inspect every replica before you rely on either.${uncertain}`,
-      };
+  const results = [];
+  for (const { name, target } of found) {
+    let split =
+      "The Replicated engine of this database does not copy the rows of plain tables to other replicas, and Clickbox does not support Replicated table engines yet.";
+    if (!target) {
+      // Someone may have created these tables with a Replicated engine.
+      const names = [journal, ...(jobs ? [backfillTable(journal)] : [])];
+      const replicated = new Set(
+        (yield* tables(
+          yield* db.rows(
+            "SELECT concat(database,'.',name) AS name FROM system.tables WHERE database={db:String} AND engine LIKE 'Replicated%'",
+            { db: name },
+          ),
+        )).map((row) => row.name),
+      );
+      const plain = names.filter((table) => !replicated.has(table));
+      if (!plain.length) continue;
+      split = `This database holds the Clickbox history in ${plain.join(" and ")}. Its Replicated engine does not copy those rows to other replicas.`;
+    }
+    const replicas = yield* countReplicas(name);
+    results.push({
+      name,
+      // Without a count, one more grant is a smaller cost than split rows.
+      refuse: cloud === false && replicas !== 1,
+      message:
+        split +
+        (replicas === 1
+          ? " It has one replica, so nothing is split. Do not add another one."
+          : replicas === undefined
+            ? " Clickbox could not count its replicas. Grant SELECT on system.clusters or system.database_replicas and check that the server can reach Keeper." +
+              uncertain
+            : ` It has ${replicas} replicas, so each can hold different rows and a different migration history. Inspect every replica before you rely on either.` +
+              uncertain),
+    });
+  }
+  return results.find((result) => result.refuse) ?? results[0];
 });
 
 const warn = (name: string, message: string) =>
   Console.error("Clickbox: " + name + ": " + message + " " + guide);
 
 // Call this before the first write of a command that creates tables, inserts
-// rows or adds to the history.
+// rows or adds to the history. Set jobs if it writes to the backfill journal.
 export const checkReplicas = Effect.fn("Replicas.check")(function* (
-  project: boolean,
+  scope: Scope,
 ) {
-  const found = yield* inspect(project).pipe(
+  const found = yield* inspect(scope).pipe(
     Effect.mapError((error) =>
       error instanceof DatabaseError && error.reason === "ACCESS_DENIED"
         ? fault(
             "system.databases",
-            "Cannot check whether the target database is replicated. Nothing was changed. Grant SELECT on system.databases.",
+            "Cannot check whether the target database is replicated. Nothing was changed. Grant SELECT on system.databases and system.tables.",
           )
         : error,
     ),
@@ -148,11 +162,12 @@ export const checkReplicas = Effect.fn("Replicas.check")(function* (
   yield* warn(found.name, found.message);
 });
 
-// For commands that do not need the check to be safe.
+// For commands that do not need the check to be safe. Say so if it fails, but
+// do not fail the command.
 export const adviseReplicas = Effect.fn("Replicas.advise")(function* (
-  project: boolean,
+  scope: Scope,
 ) {
-  const found = yield* inspect(project);
+  const found = yield* inspect(scope);
   if (found)
     yield* warn(
       found.name,
@@ -161,4 +176,4 @@ export const adviseReplicas = Effect.fn("Replicas.advise")(function* (
           ? " Commands that change this database are refused. " + alternative
           : ""),
     );
-});
+}, unchecked);

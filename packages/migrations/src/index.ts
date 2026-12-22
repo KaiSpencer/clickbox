@@ -44,7 +44,7 @@ import {
   load,
   type MigrationSteps,
 } from "./source.ts";
-import { checkReplicas } from "./replicas.ts";
+import { adviseReplicas, checkReplicas } from "./replicas.ts";
 import { MigrationJournal } from "./journal.ts";
 
 export class ExecutionUncertain extends Schema.TaggedError<ExecutionUncertain>()(
@@ -303,7 +303,7 @@ const applyLive = Effect.fn("Migrator.applyLive")(function* (
 ) {
   const history = yield* (yield* MigrationJournal).read;
   const pending = yield* Effect.fromResult(plan(steps, history));
-  if (pending.length) yield* checkReplicas(!!id);
+  yield* (pending.length ? checkReplicas : adviseReplicas)({ project: !!id });
   yield* checkBaseline(pending);
   const approved = yield* preflight(
     root,

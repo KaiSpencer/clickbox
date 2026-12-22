@@ -414,9 +414,9 @@ const execute = Effect.fn("CLI.execute")(function* (
     (/^schema-(accept|restore|push)$/.test(action) && !!values.confirm);
   // A command that writes makes the same check itself, and can refuse.
   const advise = projectId(root).pipe(
-    Effect.flatMap((id) => adviseReplicas(!!id)),
+    Effect.flatMap((id) => adviseReplicas({ project: !!id, jobs: job })),
     Effect.provide(Database.connection(true, undefined, "read")),
-    Effect.timeout("3 seconds"),
+    // The command itself reports a bad connection or project file.
     Effect.ignore,
   );
   const check = yield* Effect.forkScoped(

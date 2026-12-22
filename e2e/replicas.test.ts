@@ -143,7 +143,9 @@ it.effect("stops writing once a database has a second replica", () =>
       expect(result.stderr).toMatch(/has 2 replicas/);
     }
     // Nothing is pending, so there is nothing to refuse.
-    expect((yield* at(0, ["migrate", "apply"])).applied).toEqual([]);
+    const nothing = yield* text(0, ["migrate", "apply"]);
+    expect(nothing).toMatchObject({ exitCode: 0, stdout: "Up to date\n" });
+    expect(nothing.stderr).toMatch(/has 2 replicas/);
 
     const history = yield* count(0, "clickbox.migrations");
     const batches = yield* count(0, "clickbox.backfills");
@@ -179,6 +181,30 @@ it.effect("stops writing once a database has a second replica", () =>
     // Removing the other replica is a way out.
     yield* send(1, "DROP DATABASE app SYNC");
     expect((yield* at(0, ["migrate", "apply"])).applied).toHaveLength(1);
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect("refuses a history that is split when the target is not", () =>
+  Effect.gen(function* () {
+    const { migrations, dir, fs } = yield* project;
+    yield* send(0, "CREATE DATABASE local ENGINE = Atomic");
+    yield* replica(0, "ops");
+    yield* replica(1, "ops");
+    yield* fs.writeFileString(
+      join(dir, "clickbox.config.ts"),
+      'export default { journal: "ops.migrations" };\n',
+    );
+    const at = (args: string[], failure?: RegExp) =>
+      clickboxJson([...args, migrations], servers[0] + "/local", failure, dir);
+    yield* at(
+      ["migrate", "apply"],
+      /ops: .*in ops\.migrations\..*has 2 replicas.*Nothing was changed/,
+    );
+    expect(
+      yield* count(0, "system.tables WHERE database IN ('local', 'ops')"),
+    ).toBe(0);
+    yield* send(1, "DROP DATABASE ops SYNC");
+    expect((yield* at(["migrate", "apply"])).applied).toHaveLength(2);
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 

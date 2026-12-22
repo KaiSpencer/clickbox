@@ -16,13 +16,19 @@ const server = {
   replicas: [{ n: 2 }] as Answer,
   journal: [] as Answer,
 };
-const connect = (answers: Partial<typeof server>) => {
+type Answers = Partial<typeof server> & {
+  // Replicas by database, instead of the same number for each.
+  readonly by?: Readonly<Record<string, number>>;
+};
+const connect = (answers: Answers) => {
   const all = { ...server, ...answers };
   const unused = () => Effect.die("Unexpected write");
   return Layer.merge(
     Layer.succeed(JournalName)("ops.migrations"),
     Layer.succeed(Database)({
-      rows: (sql: string) => {
+      rows: (sql: string, bindings?: Record<string, string>) => {
+        const by = answers.by?.[bindings?.name ?? ""];
+        if (by) return Effect.succeed([{ n: by }]);
         const answer = sql.includes("system.databases")
           ? all.databases
           : sql.includes("system.table_engines")
@@ -49,14 +55,15 @@ const connect = (answers: Partial<typeof server>) => {
 };
 // The refusal, the warning or neither.
 const outcome = (
-  answers: Partial<typeof server>,
+  answers: Answers,
   run: typeof checkReplicas | typeof adviseReplicas = checkReplicas,
+  jobs = false,
 ) =>
   Effect.gen(function* () {
     const lines: string[] = [];
     const console = yield* Console.Console;
     const result = yield* Effect.result(
-      run(true).pipe(
+      run({ project: true, jobs }).pipe(
         Effect.provide(connect(answers)),
         Effect.provideService(Console.Console, {
           ...console,
@@ -71,7 +78,7 @@ const outcome = (
         : "silent";
   });
 
-it.effect.each<readonly [string, RegExp, Partial<typeof server>]>([
+it.effect.each<readonly [string, RegExp, Answers]>([
   ["a database that is not replicated", /^silent/, { databases: [] }],
   ["two replicas", /^refused .*2 replicas/, {}],
   [
@@ -110,17 +117,17 @@ it.effect.each<readonly [string, RegExp, Partial<typeof server>]>([
   ],
   [
     "only the journal replicated",
-    /^warned .*ops\.migrations/,
+    /^refused ops: .*ops\.migrations/,
     { databases: [journal] },
   ],
   [
     "only the journal, with a Replicated table",
     /^silent/,
-    { databases: [journal], journal: [{ 1: 1 }] },
+    { databases: [journal], journal: [{ name: "ops.migrations" }] },
   ],
   [
     "only the journal, with one replica",
-    /^silent/,
+    /^warned .*ops: .*one replica/,
     { databases: [journal], clusters: [{ n: 1 }], replicas: [{ n: 1 }] },
   ],
 ])("%s", ([, expected, answers]) =>
@@ -133,6 +140,51 @@ it.effect("a command that only reads warns and is never refused", () =>
   Effect.gen(function* () {
     expect(yield* outcome({}, adviseReplicas)).toMatch(
       /^warned .*2 replicas.*are refused/,
+    );
+  }),
+);
+
+it.effect("a journal with more replicas than the target is refused", () =>
+  Effect.gen(function* () {
+    const databases = [target, journal];
+    expect(yield* outcome({ databases, by: { app: 1, ops: 2 } })).toMatch(
+      /^refused ops: .*2 replicas/,
+    );
+    expect(yield* outcome({ databases, by: { app: 2, ops: 1 } })).toMatch(
+      /^refused app: .*2 replicas/,
+    );
+  }),
+);
+
+it.effect("a Replicated migration journal does not cover the backfills", () =>
+  Effect.gen(function* () {
+    const answers = {
+      databases: [journal],
+      journal: [{ name: "ops.migrations" }],
+    };
+    expect(yield* outcome(answers, checkReplicas, true)).toMatch(
+      /^refused ops: .*in ops\.migrations_backfills\./,
+    );
+    expect(
+      yield* outcome(
+        {
+          ...answers,
+          journal: [
+            { name: "ops.migrations" },
+            { name: "ops.migrations_backfills" },
+          ],
+        },
+        checkReplicas,
+        true,
+      ),
+    ).toBe("silent");
+  }),
+);
+
+it.effect("a command that only reads says when the check failed", () =>
+  Effect.gen(function* () {
+    expect(yield* outcome({ databases: denied }, adviseReplicas)).toMatch(
+      /^warned .*Could not check whether the database is replicated/,
     );
   }),
 );
