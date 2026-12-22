@@ -21,7 +21,7 @@ QUALIFY row_number() OVER (ORDER BY max(created_at) DESC) <= 10
 
 Joins, windows, CTEs, unions and parametric aggregates are all described by the engine. Writes are deliberately narrower. See [inserts](inserts.md) for the two supported forms.
 
-Clickbox rejects direct calls to user-defined functions, selected sensitive built-ins, dynamic table names and external table functions. Local generators such as `numbers` are allowed.
+Clickbox rejects user-defined functions and selected sensitive built-ins, whether called directly or by name, as in `* APPLY(sleep)` and `arrayMap(sleep, xs)`. A column can share a name with one of these functions, but not as the first of several arguments to a function like `arrayMap`. It also rejects dynamic table names and external table functions. Local generators such as `numbers` are allowed.
 
 ## Optional filters
 
@@ -166,7 +166,7 @@ Restart your editor tooling after changing either variable.
 
 `SELECT {col:Identifier} FROM events` needs a representative column name as its sample. The parameter is a `string` and the result is `Record<string, unknown>`, because the selected column decides the row type.
 
-Authorize the column before you pass it in. Any column in scope that the account can read may be selected.
+Authorize the column before you pass it in. Any column in scope that the account can read may be selected. The parameter cannot name a function, as in `arrayMap({f:Identifier}, xs)`.
 
 A computed projection that depends on a parameter can also have a variable name or type, so its rows are `Record<string, unknown>` too. This includes a projection that uses a name `WITH` gives to a parameter. Using that name only in `WHERE` or `ORDER BY` keeps the exact row type. For a precise name, alias it, as in `{id:UInt64} AS id`. To describe a query at runtime with specific samples, call `describe(client, query, undefined, samples)`, or `db.describe(query, samples)` with Effect.
 
