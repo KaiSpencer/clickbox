@@ -1,4 +1,4 @@
-export { errorReason, isSchemaReason, isValueReason } from "./reasons.ts";
+export { errorReason, isSchemaReason } from "./reasons.ts";
 import { openEmbedded } from "./embedded.ts";
 import type { ClickHouseClient } from "@clickhouse/client";
 import * as Config from "effect/Config";
@@ -25,7 +25,7 @@ function request<A>(
           cause instanceof Error &&
           "type" in cause &&
           typeof cause.type === "string" &&
-          /^[A-Z_]{2,80}$/.test(cause.type)
+          /^[A-Z][A-Z\d_]{1,79}$/.test(cause.type)
             ? cause.type
             : undefined,
       }),

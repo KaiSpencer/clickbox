@@ -238,6 +238,15 @@ layer(Database.chdb, { excludeTestServices: true })(
           "WITH {x:String} AS ref, id = ref AS found SELECT id FROM orders WHERE if({b:Bool}, found, 1)",
         ])
           yield* check(sql);
+        yield* check(
+          "SELECT day, count() AS n FROM orders GROUP BY day ORDER BY day WITH FILL STEP if({custom:Bool}, {days:UInt32}, 1)",
+        );
+        // The combination with the project's own sample is the usual one.
+        for (const firstPage of ["1", "true", "TRUE"])
+          yield* check(
+            "SELECT id FROM orders WHERE if({firstPage:Bool}, 1, id > toUInt64(splitByChar(':', {cursor:String})[2]))",
+            { firstPage },
+          );
         // With a sample that should work, the failure is a real one.
         const text =
           "SELECT id FROM orders WHERE if({on:Bool}, id = {x:String}, 1)";

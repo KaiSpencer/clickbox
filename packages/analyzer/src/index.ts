@@ -1,10 +1,5 @@
 import { parseSql, SqlSyntaxError } from "@clickbox/core/parser";
-import {
-  AnalysisEngine,
-  DatabaseError,
-  isSchemaReason,
-  isValueReason,
-} from "@clickbox/core";
+import { AnalysisEngine, DatabaseError, isSchemaReason } from "@clickbox/core";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import {
@@ -192,8 +187,7 @@ const describeChoices = Effect.fn("Analyzer.choices")(function* (
       Effect.andThen(describe(choice)),
       Effect.map((rows) => ({ choice, rows, error: undefined })),
       Effect.catch((error) =>
-        error.reason &&
-        (isSchemaReason(error.reason) || isValueReason(error.reason))
+        error.reason && !unavailable.has(error.reason)
           ? Effect.succeed({ choice, rows: undefined, error })
           : Effect.fail(error),
       ),
@@ -214,6 +208,16 @@ const describeChoices = Effect.fn("Analyzer.choices")(function* (
   const sampled = Object.keys(params).filter(
     (name) => !values.has(name) && !Object.hasOwn(samples, name),
   );
+  const usual = results.find(({ choice }) =>
+    Object.entries(choice).every(([name, value]) => {
+      if (!Object.hasOwn(samples, name)) return value === values.get(name)![0];
+      const sample = samples[name]!;
+      return definition(params[name]!).sql.includes("Bool")
+        ? value ===
+            (/^(?:1|t|true|y|yes|on|enabled?)$/i.test(sample) ? "1" : "0")
+        : value === sample;
+    }),
+  )?.choice;
   const retried: { choice: Choice; rows: unknown[] }[] = [];
   // Find a mistake that the samples can't have caused. Other samples can get
   // past the first error, to another one or to a result.
@@ -221,7 +225,7 @@ const describeChoices = Effect.fn("Analyzer.choices")(function* (
     const reachedNames = reached(choice);
     if (
       !sampled.some((name) => reachedNames.has(name)) ||
-      !(isValueReason(reason) || sampleReasons.has(reason))
+      !dependsOnSample(reason)
     )
       return { reason };
     for (const [text, number] of otherSamples) {
@@ -237,17 +241,16 @@ const describeChoices = Effect.fn("Analyzer.choices")(function* (
       const { rows, error } = yield* attempt({ ...sample, ...choice });
       if (rows) return { reason: undefined, rows };
       const other = error.reason!;
-      if (!isValueReason(other) && !sampleReasons.has(other))
-        return { reason: other };
+      if (!dependsOnSample(other)) return { reason: other };
     }
-    // Clickbox has always described the first choice, and needs samples that
+    // Clickbox has always described the usual choice, and needs samples that
     // work for it. The others must not add an error that a sample can cause.
-    return { reason: choice === first?.choice ? reason : undefined };
+    return { reason: choice === usual ? reason : undefined };
   });
   for (const result of results) {
     if (!result.error) continue;
     if (limits.has(result.error.reason!)) {
-      if (result === first) return yield* result.error;
+      if (result.choice === usual) return yield* result.error;
       continue;
     }
     const { reason, rows } = yield* mistake(
@@ -268,8 +271,8 @@ const describeChoices = Effect.fn("Analyzer.choices")(function* (
         choice,
         result: yield* Effect.result(decodeDescription(rows)),
       });
-  const [usual] = decoded;
-  if (!usual) return yield* first!.error!;
+  const [described] = decoded;
+  if (!described) return yield* first!.error!;
   const failed = decoded.find(({ result }) => result._tag === "Failure");
   if (failed?.result._tag === "Failure") {
     const { message } = failed.result.failure;
@@ -282,7 +285,7 @@ const describeChoices = Effect.fn("Analyzer.choices")(function* (
           cause: message + " when " + describeChoice(failed.choice, params),
         });
   }
-  const fields = yield* Effect.fromResult(usual.result);
+  const fields = yield* Effect.fromResult(described.result);
   const shape = JSON.stringify(fields);
   return {
     fields,
@@ -310,6 +313,27 @@ const sampleReasons = new Set([
   "TYPE_MISMATCH",
   "UNKNOWN_AGGREGATE_FUNCTION",
   "UNKNOWN_TYPE",
+]);
+const dependsOnSample = (reason: string) =>
+  !isSchemaReason(reason) || sampleReasons.has(reason);
+// The check itself could not run.
+const unavailable = new Set([
+  "ABORTED",
+  "ACCESS_DENIED",
+  "ALL_CONNECTION_TRIES_FAILED",
+  "AUTHENTICATION_FAILED",
+  "CANNOT_SCHEDULE_TASK",
+  "KEEPER_EXCEPTION",
+  "NETWORK_ERROR",
+  "NOT_ENOUGH_SPACE",
+  "QUERY_WAS_CANCELLED",
+  "QUOTA_EXCEEDED",
+  "READONLY",
+  "REQUIRED_PASSWORD",
+  "SERVER_OVERLOADED",
+  "SOCKET_TIMEOUT",
+  "TOO_MANY_SIMULTANEOUS_QUERIES",
+  "UNKNOWN_SETTING",
 ]);
 const otherSamples = [
   ["0", "1"],

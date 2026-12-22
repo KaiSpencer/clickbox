@@ -1,6 +1,9 @@
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import * as Effect from "effect/Effect";
 import { expect, test } from "vitest";
 import { connect, patient } from "./http.ts";
-import { connectionHint } from "./index.ts";
+import { connectionHint, Database } from "./index.ts";
 
 const hint = (url: string) => {
   try {
@@ -41,4 +44,30 @@ test("keeps driver defaults unless a statement may run for a long time", () => {
       http_headers_progress_interval_ms: "10000",
     },
   });
+});
+
+test("keeps ClickHouse error names that contain digits", async () => {
+  const server = createServer((_, response) => {
+    response.statusCode = 400;
+    response.end(
+      "Code: 675. DB::Exception: Cannot parse IPv4. (CANNOT_PARSE_IPV4) (version 26.8.1.1 (official build))",
+    );
+  });
+  await new Promise<void>((resolve) =>
+    server.listen(0, "127.0.0.1", () => resolve()),
+  );
+  const { port } = server.address() as AddressInfo;
+  const client = connect("http://127.0.0.1:" + port, true);
+  try {
+    const error = await Effect.runPromise(
+      Database.use((db) => db.rows("SELECT 1")).pipe(
+        Effect.flip,
+        Effect.provide(Database.borrow(client)),
+      ),
+    );
+    expect(error.reason).toBe("CANNOT_PARSE_IPV4");
+  } finally {
+    await client.close();
+    await new Promise((resolve) => server.close(resolve));
+  }
 });

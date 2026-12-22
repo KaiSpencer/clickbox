@@ -32,8 +32,7 @@ const schemaErrors = new Map<number, string>([
   [352, "AMBIGUOUS_COLUMN_NAME"],
   [403, "INVALID_JOIN_ON_EXPRESSION"],
 ] as const);
-// Failures that a sample value or the analysis limits can cause in a query that
-// is correct for other values.
+// Names for common failures that depend on a value or on the analysis limits.
 const valueErrors = new Map<number, string>([
   [6, "CANNOT_PARSE_TEXT"],
   [26, "CANNOT_PARSE_QUOTED_STRING"],
@@ -67,14 +66,16 @@ const valueErrors = new Map<number, string>([
   [427, "CANNOT_COMPILE_REGEXP"],
   [441, "CANNOT_PARSE_DOMAIN_VALUE_FROM_STRING"],
   [467, "CANNOT_PARSE_BOOL"],
+  [475, "INVALID_WITH_FILL_EXPRESSION"],
   [675, "CANNOT_PARSE_IPV4"],
   [676, "CANNOT_PARSE_IPV6"],
   [691, "UNKNOWN_ELEMENT_OF_ENUM"],
 ]);
 export const schemaReason = (code: number) => schemaErrors.get(code);
+// Names every failure that ClickHouse reports. `code` is NaN for others.
 export const errorReason = (code: number) =>
-  schemaErrors.get(code) ?? valueErrors.get(code);
-export const isValueReason = (reason: string) =>
-  Array.from(valueErrors.values()).includes(reason);
+  schemaErrors.get(code) ??
+  valueErrors.get(code) ??
+  (Number.isInteger(code) ? "CLICKHOUSE_ERROR_" + code : undefined);
 export const isSchemaReason = (reason: string) =>
   Array.from(schemaErrors.values()).some((name) => name === reason);
