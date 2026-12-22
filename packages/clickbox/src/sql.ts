@@ -423,6 +423,8 @@ function parse(source: string, output = false): Definition {
           children.push(read(depth + 1));
         } while (take(","));
         expect(")");
+        // Its fields could be read or ordered one by one, by number.
+        if (!output && children.some(hasEnum)) fail();
         if (
           names.length &&
           (!validNames(names) || names.length !== children.length)
@@ -443,10 +445,7 @@ function parse(source: string, output = false): Definition {
             "(" +
             children
               .map((c) =>
-                // The type of an Enum, nullable or not, starts with a name.
-                /^(?:string|")/.test(c.ts)
-                  ? "'" + c.sample.replaceAll("'", "''") + "'"
-                  : c.sample,
+                c.ts.startsWith("string") ? "'" + c.sample + "'" : c.sample,
               )
               .join(",") +
             ")",
@@ -481,12 +480,13 @@ function parse(source: string, output = false): Definition {
         const value = read(depth + 1);
         expect(")");
         if (
-          !(
+          (!output && hasEnum(value)) ||
+          (!(
             output &&
             (key.sql === "LowCardinality(String)" ||
               /^(IPv[46]|U?Int(128|256)|FixedString|Enum)$/.test(key.kind))
           ) &&
-          !/^(String|UUID|U?Int(8|16|32|64))$/.test(key.kind)
+            !/^(String|UUID|U?Int(8|16|32|64))$/.test(key.kind))
         )
           fail();
         return {
@@ -564,17 +564,7 @@ export function hasEnum(type: Definition): boolean {
 export function queryType(type: Definition): string {
   if (type.kind === "Enum") return "String";
   if (!hasEnum(type)) return type.sql;
-  return (
-    type.kind +
-    "(" +
-    type.children
-      .map(
-        (child, i) =>
-          (type.names[i] ? type.names[i] + " " : "") + queryType(child),
-      )
-      .join(", ") +
-    ")"
-  );
+  return type.kind + "(" + queryType(type.children[0]!) + ")";
 }
 // Output codecs are independent of parameter validation. Never send an
 // unknown wire type through as opaque bytes: the reader must know its width.

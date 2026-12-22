@@ -6,7 +6,7 @@ import { analyze } from "../src/index.ts";
 layer(Database.chdb, { excludeTestServices: true })(
   "offline Enum parameters",
   (it) => {
-    it.effect("describes nested names that need quotes and escapes", () =>
+    it.effect("describes names that need quotes and escapes", () =>
       Effect.gen(function* () {
         const db = yield* Database;
         for (const name of ["open", "it\\'s", "a\\\\b", "a\\nb", ""])
@@ -14,8 +14,7 @@ layer(Database.chdb, { excludeTestServices: true })(
             ["E", "String"],
             ["Nullable(E)", "Nullable(String)"],
             ["Array(E)", "Array(String)"],
-            ["Tuple(E, UInt8)", "Tuple(String, UInt8)"],
-            ["Tuple(Nullable(E), UInt8)", "Tuple(Nullable(String), UInt8)"],
+            ["Array(Nullable(E))", "Array(Nullable(String))"],
           ] as const) {
             const declared = type.replace("E", `Enum('${name}', 'other')`);
             const result = yield* analyze(`SELECT {p:${declared}} AS p`).pipe(

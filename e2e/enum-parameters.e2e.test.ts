@@ -83,12 +83,6 @@ serverTests("Enum parameters", (it) => {
           s: quoted,
         }),
       ).toEqual([100n, quoted]);
-      expect(
-        yield* total(
-          "(status, id) = {s:Tuple(Enum('it\\'s \\\\ 🪿', 'open'), UInt64)}",
-          { s: [quoted, 250n] },
-        ),
-      ).toEqual([1n, quoted]);
     }),
   );
 
@@ -183,18 +177,18 @@ serverTests("Enum parameters", (it) => {
     Effect.gen(function* () {
       const { client, load } = yield* setup;
       const sql =
-        "SELECT id, {t:Tuple(Enum('it\\'s', 'b'), UInt8)} AS t FROM tickets WHERE status = {s:Enum('open', 'closed')}";
+        "SELECT id, {t:Array(Enum('it\\'s', 'b'))} AS t FROM tickets WHERE status = {s:Enum('open', 'closed')}";
       const loaded = yield* load(sql);
       expect(yield* Effect.promise(() => describe(client, loaded))).toEqual({
         id: "UInt64",
-        t: "Tuple(String, UInt8)",
+        t: "Array(String)",
       });
       const { Params } = yield* Effect.flatMap(ClickHouse, (db) =>
         db.describe(loaded),
       ).pipe(Effect.provide(ClickHouse.layer(client)));
       const accepts = Schema.is(Params);
-      expect(accepts({ s: "open", t: ["b", 1] })).toBe(true);
-      expect(accepts({ s: "gone", t: ["b", 1] })).toBe(false);
+      expect(accepts({ s: "open", t: ["b"] })).toBe(true);
+      expect(accepts({ s: "gone", t: ["b"] })).toBe(false);
       // Clickbox leaves the numbers for ClickHouse to check.
       yield* Effect.flip(
         load("SELECT id FROM tickets WHERE status = {s:Enum('a', 'b' = 1)}"),

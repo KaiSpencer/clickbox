@@ -56,23 +56,27 @@ WHERE workspace_id = {workspaceId:UInt64}
 > [!WARNING]
 > Other clients compare an `Enum` parameter with an `Enum` column by number, not by name. If you also run the file elsewhere, give each name the number it has in the column, as in `Enum8('open' = 1, 'closed' = 2)`. Otherwise the query can return the wrong rows without an error.
 
-`action` has the type `"signup" | "purchase"`, and any other value fails with `InvalidParameter` before a request is sent. The column can be an `Enum`, a `String` or a `LowCardinality(String)`. `Nullable(Enum(…))` and `Array(Enum(…))` work too.
+`action` has the type `"signup" | "purchase"`, and any other value fails with `InvalidParameter` before a request is sent. The column can be an `Enum`, a `String` or a `LowCardinality(String)`. `Nullable(Enum(…))` and `Array(Enum(…))` work too, but not an `Enum` inside a `Tuple` or `Map`.
 
 SQL imports pass the value on as text, so it always matches by name. For example, `{action:Enum('signup', 'purchase')}` becomes `CAST({action:Enum('signup', 'purchase')} AS String)`. The numbers in the declaration have no effect, and a selected parameter is a `String` in the row.
 
 If you list a name that an `Enum` column doesn't have, ClickHouse either treats it as a value that no row has, or fails with `Unknown element`. Which one you get depends on the ClickHouse version, the operator and the column.
 
-Some SQL would mean something else for text than for an `Enum`. For example, `<` compares an `Enum` by number, and `CAST(… AS Int8)` returns the number. Clickbox reports an error for these, so you can use an `Enum` parameter only in:
+Some SQL would mean something else for text than for an `Enum`. For example, `<` compares an `Enum` by number, and `CAST(… AS Int8)` returns the number. Clickbox accepts these forms and reports an error for anything else.
 
-- `=`, `!=`, `IN` and `NOT IN`
-- `has(column, {parameter})`, `hasAny()` and `hasAll()` for an array column
-- `IS NULL`, `IS NOT NULL`, `empty()`, `notEmpty()` and `length()`
-- `CASE {parameter} WHEN 'name' THEN …`
-- the columns of the outer `SELECT`
+| Use | Forms |
+|---|---|
+| Compare with a column | `column = {p}`, `column != {p}`, `column IN {p}`, `column IN ({p}, 'other')` |
+| Search an array column | `has(column, {p})`, `hasAny(column, {p})`, `hasAll(column, {p})` |
+| Choose what the query does | `{p} = 'name'`, `{p} IN ('name', 'other')`, `CASE {p} WHEN 'name' THEN …` |
+| Skip an empty filter | `{p} IS NULL`, `empty({p})`, `length({p})` |
+| Return the value | `SELECT {p} AS name` in the outer query |
 
-To match a column against an array parameter, use `column IN {parameter}`. Clickbox refuses `has({parameter}, column)` and `CASE column WHEN {parameter}`, because ClickHouse can miss matching rows in an `Enum` column.
+You can name the parameter first, as in `WITH {p:Enum('signup', 'purchase')} AS sort`, and use `sort` in the same places.
 
-For anything else, convert it to text first with `toString({action:Enum('signup', 'purchase')})`. For an array, use `CAST({actions:Array(Enum('signup', 'purchase'))} AS Array(String))`.
+To match a column against an array parameter, use `column IN {p}`. Clickbox refuses `has({p}, column)` and `CASE column WHEN {p}`, because ClickHouse can miss matching rows in an `Enum` column.
+
+For anything else, convert the parameter to text first with `toString({action:Enum('signup', 'purchase')})`. For an array, use `CAST({actions:Array(Enum('signup', 'purchase'))} AS Array(String))`.
 
 A name can't be a whole number, such as `'1'`, because ClickHouse can match it with a number in the column's `Enum`. Use a `String` or integer parameter for those.
 

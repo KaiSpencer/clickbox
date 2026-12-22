@@ -236,16 +236,15 @@ test("compares parameter declarations structurally and compiles only real parame
 
 test("sends an Enum parameter as its name, because Enums compare by number", () => {
   const result = inspect(
-    "SELECT id FROM events WHERE name = {a:Enum('x', 'it\\'s')} OR name IN {b:Array(Enum8('x'=1))} OR name = {c:Nullable(Enum('x'))} OR (name,id) = {d:Tuple(n Enum('}'), i DateTime)}",
+    "SELECT id FROM events WHERE name = {a:Enum('x', 'it\\'s')} OR name IN {b:Array(Enum8('x'=1))} OR name = {c:Nullable(Enum('}'))}",
   );
   expect(result.params).toEqual({
     a: "Enum('x', 'it\\'s')",
     b: "Array(Enum8('x'=1))",
-    c: "Nullable(Enum('x'))",
-    d: "Tuple(n Enum('}'), i DateTime)",
+    c: "Nullable(Enum('}'))",
   });
   expect(result.text).toBe(
-    "SELECT id FROM events WHERE name = CAST({a:Enum('x', 'it\\'s')} AS String) OR name IN CAST({b:Array(Enum8('x' = 1))} AS Array(String)) OR name = CAST({c:Nullable(Enum('x'))} AS Nullable(String)) OR (name,id) = CAST({d:Tuple(n Enum('}'), i DateTime('UTC'))} AS Tuple(n String, i DateTime))",
+    "SELECT id FROM events WHERE name = CAST({a:Enum('x', 'it\\'s')} AS String) OR name IN CAST({b:Array(Enum8('x' = 1))} AS Array(String)) OR name = CAST({c:Nullable(Enum('}'))} AS Nullable(String))",
   );
   expect(() =>
     inspect(
@@ -263,17 +262,23 @@ const enums = (sql: string) =>
   );
 
 test.each([
-  "SELECT P AS p, L AS l, [P] AS list FROM events",
+  "SELECT P AS p, L AS l FROM events",
   "SELECT id, P AS p FROM events UNION ALL SELECT id, P AS p FROM events",
-  "SELECT id FROM events WHERE name = P AND P != name AND name <=> P",
-  "SELECT id FROM events WHERE name IN (P, 'c') AND name NOT IN L AND (name, id) IN ((P, 1))",
-  "SELECT id FROM events WHERE has(names, P) AND hasAny(names, L) AND hasAll(names, [P])",
+  "SELECT id FROM events WHERE name = P AND P != name AND name <=> P AND names = L",
+  "SELECT id FROM events WHERE name IN P AND name IN (P, 'c', NULL) AND name NOT IN L AND name IN [P]",
+  "SELECT id FROM events WHERE P IN ('a', 'c') AND P NOT IN 'a' AND P IN ['a'] AND P IN L",
+  "SELECT id FROM events WHERE has(names, P) AND hasAny(names, L) AND hasAll(names, [P, 'c'])",
   "SELECT id FROM events WHERE empty(L) OR length(L) > 1 OR P IS NULL OR P IS NOT NULL",
-  "SELECT CASE P WHEN 'a' THEN id ELSE 0 END AS x FROM events",
+  "SELECT CASE P WHEN 'a' THEN id WHEN 'b' THEN 2 ELSE 0 END AS x FROM events",
   "SELECT id FROM events WHERE toString(P) < 'b' OR CAST(L AS Array(String)) < ['b'] OR P::LowCardinality(String) < 'b'",
   "WITH P AS sort SELECT id, sort FROM events ORDER BY if(sort = 'a', id, 0), sort",
+  "WITH P AS sort SELECT id, row_number() OVER (ORDER BY if(sort = 'a', id, 0)) AS n FROM events",
   "WITH recent AS (SELECT id FROM events WHERE name = P) SELECT id FROM recent",
-  "SELECT P AS p, count() AS n FROM events GROUP BY p, P",
+  "SELECT a.id FROM events AS a JOIN events AS b ON a.id = b.id AND b.name = P",
+  // The same name in another scope is something else.
+  "SELECT P AS x, arrayMap(x -> x + 1, [1, 2]) AS a FROM events",
+  "SELECT P AS x FROM (SELECT id + 1 AS x FROM events WHERE x < 5)",
+  "SELECT P AS x FROM events UNION ALL SELECT max(x) AS y FROM other",
 ])("accepts an Enum parameter where only its name matters: %s", (sql) => {
   expect(() => enums(sql)).not.toThrow();
 });
@@ -289,24 +294,43 @@ test.each([
   "SELECT id FROM events ORDER BY if(id = 1, P, 'a')",
   "SELECT id FROM events ORDER BY coalesce(P, name)",
   "SELECT max(P) AS m FROM events",
-  "SELECT CASE id WHEN 1 THEN P ELSE 'c' END AS x FROM events",
-  "SELECT CASE id WHEN 1 THEN 'c' ELSE P END AS x FROM events",
+  // ClickHouse 26.8 can miss rows for these.
   "SELECT id FROM events WHERE has(L, name)",
   "SELECT id FROM events WHERE has([P, 'c'], name)",
   "SELECT CASE name WHEN P THEN 1 ELSE 0 END AS x FROM events",
-  "SELECT id FROM events WHERE has(arrayMap(x -> P, ids), name)",
+  "SELECT CASE id WHEN 1 THEN P ELSE 'c' END AS x FROM events",
+  "SELECT CASE id WHEN 1 THEN 'c' ELSE P END AS x FROM events",
+  // An Enum matches a number, and its name does not.
+  "SELECT id FROM events WHERE P IN (1, 2)",
+  "SELECT id FROM events WHERE P IN ('a', 2)",
+  "SELECT id FROM events WHERE P IN 1",
+  "SELECT id FROM events WHERE P IN (SELECT 1)",
+  "SELECT id FROM events WHERE P IN allowed",
+  "SELECT CASE P WHEN 1 THEN 1 ELSE 0 END AS x FROM events",
+  "SELECT id FROM events WHERE (P, 1) IN ((1, 1))",
+  // Text changes the type, and so the order, of the whole array.
+  "SELECT name FROM events ORDER BY [name, P]",
+  "SELECT row_number() OVER (ORDER BY [name, P]) AS n FROM events",
+  "SELECT [name, P] AS pair FROM events ORDER BY pair",
+  "SELECT hasAny(names, [name, P]) AS x FROM events",
+  "SELECT hasAny(names, ['c', P] AS pair) AS x FROM events ORDER BY arraySort(pair)",
   "SELECT id FROM events WHERE (P, 1) < (name, id)",
+  "SELECT id FROM events WHERE has(arrayMap(x -> P, ids), name)",
   "WITH P AS sort SELECT CAST(sort AS Int8) AS n FROM events",
-  "WITH [P, 'c'] AS names SELECT id FROM events WHERE has(names, name)",
-  "SELECT (P, 1) AS pair, tupleElement(pair, 1) < 'b' AS x FROM events",
   "WITH P AS a, a AS b SELECT CAST(b AS Int8) AS n FROM events",
+  "WITH b AS a, P AS b SELECT CAST(a AS Int8) AS n FROM events",
+  "WITH P AS x SELECT arrayMap(y -> x < 'b', [1]) AS a FROM events",
+  "WITH P AS x SELECT (SELECT x < 'b') AS a FROM events",
+  "WITH P AS x SELECT id FROM events WHERE {name:Identifier} < 'a'",
   "SELECT P AS p, p < 'a' AS x FROM events",
   "SELECT max(p) AS m FROM (SELECT P AS p FROM events)",
   "WITH q AS (SELECT P AS p FROM events) SELECT max(p) AS m FROM q",
   "SELECT (SELECT P) AS x FROM events",
   "SELECT id FROM events WHERE id IN (SELECT P)",
-])("refuses an Enum parameter that would change meaning as text: %s", (sql) => {
-  expect(() => enums(sql)).toThrow(/^Enum parameter [pl] can only be /);
+  "SELECT id FROM events ARRAY JOIN L AS l",
+  "SELECT P AS p, count() AS n FROM events GROUP BY p WITH ROLLUP",
+])("refuses an Enum parameter that could change meaning as text: %s", (sql) => {
+  expect(() => enums(sql)).toThrow(/^Enum parameter [pl] is used where /);
 });
 
 it.effect("refuses writes to an Enum column", () =>

@@ -38,6 +38,9 @@ test("an Enum parameter accepts only its names", () => {
     "Enum('\\x41')",
     "Enum32('a')",
     "LowCardinality(Enum('a'))",
+    "Tuple(Enum('a'), UInt8)",
+    "Array(Tuple(state Nullable(Enum('a')), n UInt8))",
+    "Map(String, Enum('a'))",
   ])
     expect(() => definition(type), type).toThrow("Unsupported ClickHouse type");
 });
@@ -52,7 +55,7 @@ test("an Enum name cannot look like a number, which ClickHouse would match by nu
 });
 
 test("a command cannot bind an Enum, even when compiled", () => {
-  for (const type of ["Enum('a')", "Tuple(Nullable(Enum8('a' = 1)), UInt8)"])
+  for (const type of ["Enum('a')", "Array(Nullable(Enum8('a' = 1)))"])
     expect(() => command({ compiled: "SELECT 1" }, { p: type })).toThrow(
       "Parameter p cannot be an Enum in an INSERT",
     );
