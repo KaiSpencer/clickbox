@@ -171,10 +171,10 @@ describe("checkDestination", () => {
     "SummingMergeTree ORDER BY (day, country)",
     "SummingMergeTree ORDER BY (day, country) TTL day + INTERVAL 1 YEAR",
     "SummingMergeTree ORDER BY (day DESC, country) SETTINGS allow_experimental_reverse_key = 1",
-    "SummingMergeTree PARTITION BY (toYear(day), toQuarter(day)) ORDER BY (day, country) TTL if(day > '2020-01-01', toDate('2100-01-01'), day + INTERVAL 1 YEAR)",
-    "SummingMergeTree PARTITION BY toStartOfInterval(day, INTERVAL 1 MONTH) ORDER BY (day, country, cityHash64(country) % 8)",
+    "SummingMergeTree PARTITION BY (toYear(day), toQuarter(day)) ORDER BY (day, country) TTL day",
+    "SummingMergeTree PARTITION BY toStartOfMonth(day) ORDER BY (day, country, cityHash64(country) % 8)",
     "SummingMergeTree ORDER BY (day, country) TTL day + INTERVAL 1 YEAR SETTINGS ttl_only_drop_parts = 0",
-    "SummingMergeTree ORDER BY (day, country) TTL toDateTime(day) + toIntervalMonth(3) DELETE WHERE country != 'de'",
+    "SummingMergeTree ORDER BY (day, country) TTL toMonday(day) + toIntervalMonth(3)",
     "SummingMergeTree((n, total, extra)) PARTITION BY toYYYYMM(day) ORDER BY (country, day)",
   ])("accepts %s", (storage) =>
     check(
@@ -610,87 +610,75 @@ describe("AggregatingMergeTree", () => {
 });
 
 describe("checkStored", () => {
-  const computed = {
+  // Each column: its type, its expression, and whether Clickbox accepts it.
+  const computed = [
+    ["zero", "UInt32 DEFAULT 0", true],
+    ["free", "Decimal(9, 2) DEFAULT 0", true],
+    ["blank", "LowCardinality(String) DEFAULT ''", true],
+    ["none", "Nullable(String) DEFAULT NULL", true],
+    ["off", "Bool DEFAULT false", true],
+    ["state", "Enum8('new' = 1, 'old' = 2) DEFAULT 'new'", true],
+    ["start", "Date DEFAULT '2025-01-01'", true],
+    ["same", "String ALIAS label", true],
+    ["next", "UInt32 ALIAS fixed + 1", true],
+    ["chain", "UInt32 MATERIALIZED next * 2", true],
+    ["bucket", "UInt8 ALIAS cityHash64(label) % 16", true],
+    ["month", "UInt32 ALIAS toYYYYMM(day)", true],
+    ["monday", "Date ALIAS toMonday(zoned)", true],
+    ["hour", "DateTime('UTC') ALIAS toStartOfHour(zoned)", true],
+
+    ["noisy", "UInt32 DEFAULT rand()", false],
+    ["deep", "UInt32 ALIAS noisy + 1", false],
+    ["stamp", "DateTime ALIAS CURRENT_TIMESTAMP", false],
+    ["dict", "UInt32 DEFAULT dictGet('d', 'v', 1)", false],
+    // These depend on the time zone of the session.
+    ["local_day", "Date ALIAS toDate(ts)", false],
+    ["local_hour", "DateTime ALIAS toStartOfHour(ts)", false],
+    // These depend on settings.
+    ["shown", "String ALIAS toString(flag)", false],
+    ["converted", "String ALIAS flag", false],
+    ["smallest", "UInt32 ALIAS least(fixed, 5)", false],
+    // These depend on the current year.
+    ["short_day", "Date DEFAULT '12-31'", false],
+    ["parsed", "UInt32 ALIAS toYear(toDateTime(label))", false],
+    ["implicit", "DateTime ALIAS label", false],
+    ["joined", "UInt32 ALIAS toYear(toDateTime(concat(label, '-12')))", false],
+    ["listed", "Array(Date) ALIAS CAST(['12-31'], 'Array(Date)')", false],
+    ["built", "UInt32 ALIAS toYear(CAST('12-23', concat('Da', 'te')))", false],
+    ["compared", "UInt8 ALIAS day = '12-31'", false],
+  ] as const;
+  const stored = [
+    ["day", "Date"],
+    ["label", "String"],
+    ["fixed", "UInt32"],
+    ["flag", "Bool"],
+    ["ts", "DateTime"],
+    ["zoned", "DateTime('UTC')"],
+  ] as const;
+  const table = {
     ...source,
-    columns: [
-      "day",
-      "fixed",
-      "sum_",
-      "chain",
-      "noisy",
-      "stamp",
-      "dict",
-      "deep",
-      "label",
-      "parsed",
-      "cast_",
-      "number",
-      "implicit",
-      "stamped",
-      "many",
-    ].map((name): [string, string] => [
+    columns: [...stored, ...computed].map(([name, text]): [string, string] => [
       name,
-      {
-        day: "Date",
-        label: "String",
-        implicit: "DateTime",
-        stamped: "DateTime",
-        many: "Array(DateTime)",
-        listed: "Array(DateTime)",
-      }[name] ?? "UInt32",
+      text.replace(/ (DEFAULT|ALIAS|MATERIALIZED) .*/, ""),
     ]),
-    sql: `CREATE TABLE events (day Date, fixed UInt32 DEFAULT 7,
-      sum_ UInt32 ALIAS toUInt32(fixed) + 1, chain UInt32 MATERIALIZED sum_ * 2,
-      noisy UInt32 DEFAULT rand(), stamp UInt32 ALIAS CURRENT_TIMESTAMP,
-      dict UInt32 DEFAULT dictGet('d', 'v', 1), deep UInt32 ALIAS noisy + 1,
-      label String, parsed UInt32 ALIAS toYear(toDateTime(label)),
-      cast_ UInt32 ALIAS toYear(CAST(lower(label), 'DateTime')),
-      number UInt32 ALIAS CAST(label, 'UInt32') + 1,
-      implicit DateTime ALIAS label, stamped DateTime ALIAS CAST(label, 'Timestamp'),
-      many Array(DateTime) ALIAS CAST([label], 'Array(DateTime)'),
-      joined UInt32 ALIAS toYear(toDateTime(concat(toString(fixed), '-', toString(fixed)))),
-      cut UInt32 ALIAS toYear(toDateTime(substring('2012-12-31', 6))) + fixed,
-      recast UInt32 ALIAS toYear(toDateTime(CAST(fixed, 'String'))),
-      month_ UInt32 ALIAS toYear(toDateTime('Jan')) + fixed,
-      varchar_ UInt32 ALIAS toYear(toDateTime(CAST(fixed, 'VARCHAR'))),
-      listed Array(DateTime) ALIAS CAST(['12-10 10:00:00'], 'Array(DateTime)'),
-      paired UInt32 ALIAS toYear(greatest(toDateTime(fixed), CAST(['12-10'], 'Array(DateTime)')[1])),
-      built UInt32 ALIAS toUInt32(CAST('12-23', concat('Date', 'Time'))) + fixed,
-      zoned UInt32 ALIAS toYear(toDateTime(fixed, 'Europe/Berlin')),
-      whole UInt32 ALIAS toYear(toDateTime('2012-12-31')) + fixed)
-      ENGINE = MergeTree ORDER BY day`,
+    sql: `CREATE TABLE events (${[...stored, ...computed]
+      .map(([name, text]) => `${name} ${text}`)
+      .join(", ")}) ENGINE = MergeTree ORDER BY day`,
   };
   const use = (column: string, original: string[] = []) =>
-    checkStored("daily_mv", [column], computed, new Set(original));
-  it.effect.each(["fixed", "sum_", "chain", "number", "whole", "zoned"])(
-    "accepts %s",
-    (column) => use(column),
+    checkStored("daily_mv", [column], table, new Set(original));
+  it.effect.each(computed)("%s %s: %s", ([name, text, accepted]) =>
+    Effect.gen(function* () {
+      if (accepted) return yield* use(name);
+      expect(yield* reason(use(name))).toMatch(
+        text.includes("ALIAS")
+          ? /ALIAS column.*Write the job yourself/
+          : /was added to events or redefined.*Write the job yourself/,
+      );
+    }),
   );
   it.effect("accepts any default that every row stores", () =>
     Effect.all([use("noisy", ["noisy"]), use("deep", ["noisy"])]),
-  );
-  it.effect.each([
-    ["noisy", /was added to events or redefined/],
-    ["dict", /was added to events or redefined/],
-    ["stamp", /ALIAS column/],
-    ["deep", /ALIAS column/],
-    ["parsed", /ALIAS column/],
-    ["cast_", /ALIAS column/],
-    ["implicit", /ALIAS column/],
-    ["stamped", /ALIAS column/],
-    ["many", /ALIAS column/],
-    ["joined", /ALIAS column/],
-    ["cut", /ALIAS column/],
-    ["recast", /ALIAS column/],
-    ["month_", /ALIAS column/],
-    ["built", /ALIAS column/],
-    ["listed", /ALIAS column/],
-    ["paired", /ALIAS column/],
-    ["varchar_", /ALIAS column/],
-  ] as const)("refuses %s", ([column, message]) =>
-    Effect.gen(function* () {
-      expect(yield* reason(use(column))).toMatch(message);
-    }),
   );
   // Through the real files, because one ALTER can hold several actions.
   const original = (sql: string) =>

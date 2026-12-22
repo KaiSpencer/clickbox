@@ -23,6 +23,7 @@ import { UnsupportedType, MalformedResponse, isQueryError } from "./errors.ts";
 export * from "./errors.ts";
 
 export * from "./insert.ts";
+export type { Writer, WriterOptions } from "./writer.ts";
 async function* responseBytes(
   source: AsyncIterable<Buffer>,
   signal?: AbortSignal,
@@ -241,6 +242,11 @@ export interface ClickBoxConfig {
       memory?: `${number}%`;
       rowsRead?: `${number}%`;
     };
+  };
+  /** The local server that `clickbox dev` runs. */
+  readonly dev?: {
+    /** A ClickHouse release such as "26.3", or an exact version. */
+    version?: string;
   };
   readonly migrations?: string;
   readonly journal?: `${string}.${string}`;
