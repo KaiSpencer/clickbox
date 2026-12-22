@@ -13,6 +13,7 @@ import { plainDeep, stateType } from "../state-type.ts";
 import { validateDeployment } from "../validate.ts";
 import { decodeSpec, loadDefinition, planDefinition } from "./planner.ts";
 import { predicate, type Spec } from "./ranges.ts";
+import { definitionsOf } from "./checked.ts";
 
 const identifier = Schema.Struct({
   type: Schema.Literal("Identifier"),
@@ -1155,16 +1156,17 @@ export const scaffoldJob = Effect.fn("Backfill.create")(function* (
       yield* loadDefinition(name, spec, sql, verify),
       snapshot,
     );
+  const checked = definitionsOf({ source, destination }, view, snapshot);
   const fs = yield* FileSystem.FileSystem;
   const dir = resolve(root, "..", "backfills", name);
   if (yield* fs.exists(dir)) return yield* fault(name, "Job already exists.");
   yield* fs.makeDirectory(resolve(dir, ".."), { recursive: true });
   yield* fs.makeDirectory(dir);
   for (const [file, value] of [
-    ["backfill.json", JSON.stringify(spec, null, 2)],
+    ["backfill.json", JSON.stringify({ ...spec, checked }, null, 2)],
     ["backfill.sql", sql],
     ["verify.sql", verify],
   ] as const)
     yield* fs.writeFileString(resolve(dir, file), value + "\n", { flag: "wx" });
-  return { dir, sql, verify, spec };
+  return { dir, sql, verify, spec, comparesDefinitions: !!checked };
 });
