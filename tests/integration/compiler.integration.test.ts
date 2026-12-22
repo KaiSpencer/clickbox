@@ -22,7 +22,7 @@ it.live("Rolldown builds an isolated Promise bundle without credentials", () =>
     const fs = yield* FileSystem.FileSystem;
     const bundle = yield* fs.readFileString(path);
     const sql = yield* fs.readFileString("e2e/queries/get_events.sql");
-    expect(bundle).toContain(hash(sql));
+    expect(bundle).toContain(hash(sql.replaceAll("\r\n", "\n")));
   }).pipe(Effect.provide(NodeServices.layer)),
 );
 

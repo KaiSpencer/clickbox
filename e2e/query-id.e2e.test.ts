@@ -1,5 +1,4 @@
 import { command, insert, query } from "clickbox";
-import { sourceHash } from "@clickbox/analyzer/query";
 import { Effect } from "effect";
 import { expect } from "@effect/vitest";
 import {
@@ -21,11 +20,11 @@ serverTests("Query IDs", (it) => {
         const name = new URL(url).pathname.slice(1);
         const reader = yield* role(url, ["SELECT ON " + name + ".*"]);
         const limited = yield* connect(reader.url);
-        // Unique text, because every run on this server shares its query log.
-        const file = (sql: string) => {
-          const text = "-- " + crypto.randomUUID() + "\n" + sql;
-          return { compiled: text, source: sourceHash(text) };
-        };
+        // Unique, because every run on this server shares its query log.
+        const file = (compiled: string) => ({
+          compiled,
+          source: crypto.randomUUID().replaceAll("-", "").slice(0, 16),
+        });
         const read = file(
           "SELECT id, sleep(0.2) AS s FROM t WHERE id={id:UInt64}",
         );

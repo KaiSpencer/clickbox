@@ -1,10 +1,7 @@
 import { readFileSync } from "node:fs";
 import { Parser } from "@clickbox/core/wasm";
-import {
-  inspectQuery,
-  joinProfile,
-  sourceHash,
-} from "@clickbox/analyzer/query";
+import { inspectQuery, joinProfile } from "@clickbox/analyzer/query";
+import { sourceHash } from "./source-hash.ts";
 
 await Parser.init();
 
