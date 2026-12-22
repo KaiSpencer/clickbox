@@ -217,7 +217,8 @@ export function keyUse(plan: unknown): Map<string, KeyUse> {
     if (isRead(value)) {
       const table = value.Description.slice(value.Description.indexOf(".") + 1);
       const indexes = value.Indexes ?? [];
-      const plain = new Set(["Min-Max", "Partition", "PrimaryKey"]);
+      // 26.3 spells the first one MinMax.
+      const plain = new Set(["Min-Max", "MinMax", "Partition", "PrimaryKey"]);
       const helped =
         // Reading in key order lets LIMIT stop early.
         (value["Read Type"] ?? "Default") !== "Default" ||
