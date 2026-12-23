@@ -51,17 +51,18 @@ export type Insert =
       readonly batch?: { readonly offset: number; readonly size: number };
     };
 
+// Every format that can look for a header. Those with names always have one.
+const detects = {
+  csv: /^csv$/i,
+  tsv: /^((tsv|tabseparated)(raw)?|raw)$/i,
+  custom: /^customseparated(ignorespaces)?$/i,
+};
 // Otherwise a first row of text can count as a header and get lost. A query can
 // also read data in other formats, which may have headers, so change only this
-// format. The formats with names always have a header.
+// format.
 const everyRow = (format: string) => {
-  const kind = /^(csv|tsv|tabseparated|raw|customseparated)(?!.*names)/i
-    .exec(format)?.[1]
-    ?.toLowerCase();
-  if (!kind) return undefined;
-  const setting =
-    kind === "csv" ? "csv" : kind === "customseparated" ? "custom" : "tsv";
-  return { [`input_format_${setting}_detect_header`]: "0" };
+  const found = Object.entries(detects).find(([, name]) => name.test(format));
+  return found && { [`input_format_${found[0]}_detect_header`]: "0" };
 };
 
 const once = (insert: Insert): Insert[] => [insert];
