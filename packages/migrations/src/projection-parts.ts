@@ -215,8 +215,9 @@ export const awaitParts = Effect.fn("ProjectionParts.await")(function* (
 
 const size = Schema.Struct({ stored: count, bytes: Schema.String });
 /**
- * The most that each pending MATERIALIZE PROJECTION reads. Only for a table that
- * keeps its name and rows in this run, because the server shows no other size.
+ * What the table of each pending MATERIALIZE PROJECTION holds before this run.
+ * Only for a table that keeps its name, and only if nothing in the run can fill
+ * tables, because that says little about what the statement will read.
  */
 export const readsStored = Effect.fn("ProjectionParts.reads")(function* (
   pending: MigrationSteps,
@@ -224,11 +225,17 @@ export const readsStored = Effect.fn("ProjectionParts.reads")(function* (
   const db = yield* Database;
   const notes = new Map<string, string>();
   const steps = singleSteps(pending);
+  // Rows reach other tables through views, and a migration can wait for a backfill.
+  if (
+    pending.some((step) => step.requires) ||
+    steps.some((s) => /^(insert|view|modifyQuery|modifyRefresh)$/.test(s.kind))
+  )
+    return notes;
   const moved = new Set(
     steps.flatMap((step) =>
       step.kind === "renameTable" || step.kind === "exchangeTables"
         ? [step.target, step.to]
-        : /^(create|dropTable|insert)$/.test(step.kind)
+        : /^(create|dropTable)$/.test(step.kind)
           ? [step.target]
           : [],
     ),
@@ -245,7 +252,7 @@ export const readsStored = Effect.fn("ProjectionParts.reads")(function* (
     const [{ stored, bytes }] = found.value;
     notes.set(
       path,
-      `${target} now has ${stored.toLocaleString("en-US")} rows, ${bytes} compressed. It reads at most that.`,
+      `Before this run, ${target} has ${stored.toLocaleString("en-US")} rows, ${bytes} compressed.`,
     );
   }
   return notes;

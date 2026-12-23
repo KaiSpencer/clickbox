@@ -97,6 +97,18 @@ it.effect.each<readonly [string[], RegExp]>([
     /MATERIALIZE PROJECTION must be in a statement of its own/,
   ],
   [[T, ADD, BUILD + " IN PARTITION 1"], /IN PARTITION/],
+  // An older migration can have both, but building it could give wrong results.
+  [
+    [
+      table(
+        "ReplacingMergeTree",
+        ", PROJECTION p (SELECT n ORDER BY n)",
+        "deduplicate_merge_projection_mode = 'ignore'",
+      ),
+      BUILD,
+    ],
+    /can keep rows that a merge removes.*'rebuild' first/,
+  ],
   ...[
     "mutations_sync = 2",
     "alter_sync = 2",
@@ -592,8 +604,15 @@ it.effect("gives up on a mutation that it cannot find", () =>
 
 it.effect("gives the size of a table only if this run leaves it in place", () =>
   Effect.gen(function* () {
-    const sizes = Effect.fnUntraced(function* (sql: string[], ran: number) {
-      const steps = yield* read(sql);
+    const sizes = Effect.fnUntraced(function* (
+      sql: string[],
+      ran: number,
+      requires?: string,
+    ) {
+      const steps = (yield* read(sql)).map((step) => ({
+        ...step,
+        ...(requires && { requires }),
+      }));
       const notes = yield* readsStored(steps.slice(ran)).pipe(
         Effect.provideService(Database, {
           ...server(() => []),
@@ -605,8 +624,7 @@ it.effect("gives the size of a table only if this run leaves it in place", () =>
       );
       return [...notes.values()].join();
     });
-    const size =
-      "t now has 1,000 rows, 9 GiB in t compressed. It reads at most that.";
+    const size = "Before this run, t has 1,000 rows, 9 GiB in t compressed.";
     expect(yield* sizes([T, ADD, BUILD], 1)).toBe(size);
     expect(yield* sizes([T, U, ADD, BUILD, ADD_U], 1)).toBe(size);
     for (const sql of [
@@ -617,8 +635,12 @@ it.effect("gives the size of a table only if this run leaves it in place", () =>
       ["EXCHANGE TABLES u AND t", ADD, BUILD],
       ["RENAME TABLE t TO v", T, ADD, BUILD],
       ["RENAME TABLE v TO t", ADD, BUILD],
+      // Views carry these rows on, so any table can get them.
+      ["INSERT INTO u VALUES (1, 1)", ADD, BUILD],
+      ["CREATE MATERIALIZED VIEW w TO u AS SELECT id, n FROM v", ADD, BUILD],
     ])
       expect(yield* sizes(sql, 0)).toBe("");
+    expect(yield* sizes([ADD, BUILD], 0, "job")).toBe("");
   }),
 );
 

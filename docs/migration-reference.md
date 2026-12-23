@@ -186,11 +186,11 @@ To build the projection for the stored rows, write this statement in a migration
 ALTER TABLE events MATERIALIZE PROJECTION by_user;
 ```
 
-It changes no rows, but it can read the whole table and take hours, so it always needs [approval](migrations.md#confirm-destructive-changes). It also needs free disk space for the projection, and for up to twice its size while ClickHouse builds it. `migrate plan` shows how many rows the table has and how large it is, unless the same run creates, renames, swaps or fills the table.
+It changes no rows, but it can read the whole table and take hours, so it always needs [approval](migrations.md#confirm-destructive-changes). It also needs free disk space for the projection, and for up to twice its size while ClickHouse builds it. `migrate plan` shows how many rows the table has before the run, and how large it is. It leaves this out if the same run creates, renames or swaps the table, inserts rows, creates or changes a materialized view, or waits for a backfill.
 
 `migrate apply` waits until ClickHouse has finished. **On a replicated table, that means finished on the replica that Clickbox is connected to.** The others can still be working. See [projections of stored rows](recovery.md#projections-of-stored-rows) for how to check them, and for what happens if the connection drops, or if the statement fails or is stopped.
 
-Clickbox checks the name of the projection, because ClickHouse accepts a wrong one and does nothing. `IN PARTITION` is not supported. The account needs `SELECT` on `system.mutations` and `system.projections`. `migrate revert` cannot undo the statement, because it changes no definition. To delete what it built, run `ALTER TABLE events CLEAR PROJECTION by_user` yourself.
+Clickbox checks the name of the projection, because ClickHouse accepts a wrong one and does nothing. `IN PARTITION` is not supported, and neither is a table with `deduplicate_merge_projection_mode = 'ignore'`, because queries could then return wrong results. The account needs `SELECT` on `system.mutations` and `system.projections`. `migrate revert` cannot undo the statement, because it changes no definition. To delete what it built, run `ALTER TABLE events CLEAR PROJECTION by_user` yourself.
 
 **`DELETE FROM`.** By default, ClickHouse refuses `DELETE FROM` on a table with a projection. So adding the first projection to an existing table needs [approval](migrations.md#confirm-destructive-changes). To keep `DELETE FROM` working, set `lightweight_mutation_projection_mode` before you add the projection. Then no approval is needed:
 

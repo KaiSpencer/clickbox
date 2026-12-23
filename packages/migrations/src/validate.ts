@@ -1027,7 +1027,10 @@ const validate = Effect.fn("Migration.validate")(function* (
           return true;
         }
         const covers = `The projection covers only rows that are inserted from now on. To build it for the others too, run ALTER TABLE ${target} MATERIALIZE PROJECTION ${quotedName(name)} afterwards, also in a migration. It reads the whole table.`;
+        const mode = table.modes.get(mergeMode) ?? "throw";
+        const choose = `Set it to 'rebuild' first: ALTER TABLE ${target} MODIFY SETTING ${mergeMode} = 'rebuild'. With 'drop', merges remove the projection from the parts that they write.`;
         if (step.kind === "materializeProjection") {
+          if (mode === "ignore") return `${wrongProjections} ${choose}`;
           // The statement that added it need not say what to do next.
           const added = table.uncovered?.get(name);
           if (added && migration(added.path) === migration(step.path))
@@ -1052,8 +1055,6 @@ const validate = Effect.fn("Migration.validate")(function* (
         const anchor = command.projection?.name;
         if (anchor !== undefined && !present.includes(anchor))
           return missing(anchor);
-        const mode = table.modes.get(mergeMode) ?? "throw";
-        const choose = `Set it to 'rebuild' first: ALTER TABLE ${target} MODIFY SETTING ${mergeMode} = 'rebuild'. With 'drop', merges remove the projection from the parts that they write.`;
         if (mode === "ignore") return `${wrongProjections} ${choose}`;
         if (table.engine !== "MergeTree" && mode === "throw")
           return `ClickHouse refuses projections on a ${table.engine} table while ${mergeMode} is 'throw', which is the default. ${choose}`;

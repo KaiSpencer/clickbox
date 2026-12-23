@@ -95,7 +95,7 @@ serverTests("Projections of stored rows", (suite) => {
         const plan = yield* p.run(["migrate", "plan"]);
         expect(plan.confirmation).toBeTruthy();
         expect(plan.statements[0].warning).toMatch(
-          /free disk space.*t now has 1,000 rows, [\d.]+ KiB compressed\. It reads at most that/,
+          /free disk space.*Before this run, t has 1,000 rows, [\d.]+ KiB compressed/,
         );
         expect((yield* p.apply()).ok).toBe(true);
         expect(yield* p.covered).toBe(true);
