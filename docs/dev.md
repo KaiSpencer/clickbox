@@ -45,10 +45,12 @@ A reset loses the rows that your application wrote. Put rows that should survive
 
 | Your change | What happens |
 | --- | --- |
-| New statements at the end that only add something, such as a column, a table, a materialized view or rows, in a new migration or in the one you are writing | They run at once, as written. An `INSERT` runs once. The same goes for a new query in a materialized view, and for dropping an index or a projection. |
-| A new statement at the end that creates, replaces or drops an ordinary view, drops a table, column or materialized view, renames, swaps or rewrites something, or changes the type or default of a column or a table setting | Nothing changes, and Clickbox offers a reset. This holds even if the tables would look the same afterwards. |
+| New statements at the end that only add something, such as a column, a table, a materialized view or rows, in a new migration or in the one you are writing | They run at once, as written. An `INSERT` runs once. The same goes for a new query in a materialized view, and for dropping an index or a projection. Some engines need a reset for a column or a projection, as described below. |
+| A new statement at the end that creates, replaces or drops an ordinary view, drops a table, column or materialized view, renames, swaps or rewrites something, or changes the type or default of a column, a `TTL` or a table setting | Nothing changes, and Clickbox offers a reset. This holds even if the tables would look the same afterwards. |
 | A statement that already ran is edited, removed or moved, or a new one comes before it | Nothing changes. Clickbox names the file and the statement and offers a reset. To keep your rows, undo the edit and add the change as a new statement at the end. |
 | Only comments, spaces or line breaks change | Nothing happens. |
+
+A new column runs in place only in a `MergeTree` or `ReplacingMergeTree` table, and a projection only in a `MergeTree` table. Any other engine needs a reset, and so does a table whose `TTL` has a `GROUP BY`, because its merges could change rows that you already have. For example, a `SummingMergeTree` table deletes a row if all its numbers are 0. If you add a first number column, every older row has a 0 there and disappears at the next merge.
 
 A new default needs a reset because ClickHouse does not store the default of a new column in rows that it already has. They would return the new value until a merge stores one.
 

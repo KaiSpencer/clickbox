@@ -264,23 +264,29 @@ export const inPlaceChanges = Effect.fn("Schema.inPlaceChanges")(
 type Kind = SingleStep["kind"];
 /**
  * Whether every row stays in place and keeps returning the same values, now and
- * after a merge, as long as the impact on the data is none. The design notes for
- * `clickbox dev` have the answer for each kind. Decide this for every new kind: one that is not here does
- * not compile, and would need a reset. A setting needs one, because it can
- * change what an engine does with rows. An INSERT only adds rows. What the
- * engine does with them later is the rule of that table.
+ * after a merge, as long as the impact on the data is none. Where that depends
+ * on the engine, this lists the engines for which it is certain. The design
+ * notes for `clickbox dev` have the answer for each kind. Decide this for every
+ * new kind: one that is not here does not compile, and would need a reset. A
+ * setting needs one, because it can change what an engine does with rows. An
+ * INSERT only adds rows. What the engine does with them later is the rule of
+ * that table.
  */
-const keepsRows: Readonly<Record<Kind, boolean>> = {
+const keepsRows: Readonly<Record<Kind, boolean | readonly string[]>> = {
   create: true,
   view: true,
   insert: true,
-  addColumn: true,
+  // These keep or remove a row as a whole. Others combine the columns of several
+  // rows, so SummingMergeTree deletes a row whose only number is a new 0.
+  addColumn: ["MergeTree", "ReplacingMergeTree"],
   addIndex: true,
-  addProjection: true,
-  materializeProjection: true,
-  clearProjection: true,
+  // ClickHouse does not merge parts with different projections, so an engine that
+  // removes or combines rows when it merges would keep them.
+  addProjection: ["MergeTree"],
+  materializeProjection: ["MergeTree"],
+  clearProjection: ["MergeTree"],
   dropIndex: true,
-  dropProjection: true,
+  dropProjection: ["MergeTree"],
   // A row from before the column has no value for it, only the default that
   // applies when it is read, until a merge stores that. So another default
   // changes some rows, and only merges decide which.
@@ -290,8 +296,9 @@ const keepsRows: Readonly<Record<Kind, boolean>> = {
   modifyComment: true,
   modifyQuery: true,
   modifyRefresh: true,
-  removeTTL: true,
-  removeColumnTTL: true,
+  // The next merge would have deleted what has expired, and now keeps it.
+  removeTTL: false,
+  removeColumnTTL: false,
   modifyTTL: false,
   modifyColumnTTL: false,
   modifySetting: false,
@@ -310,9 +317,12 @@ type Reviewed = Effect.Success<ReturnType<typeof validateReplay>>;
 const riskyKind = (step: MigrationSteps[number], reviewed: Reviewed) => {
   const { actions, ...whole } = classify(step, reviewed);
   if (!actions && reviewed.absent.has(step.path)) return undefined;
-  return (actions ?? [whole]).find(
-    ({ kind, dataImpact }) => !keepsRows[kind as Kind] || dataImpact !== "none",
-  )?.kind;
+  const engine = reviewed.engines.get(step.path) ?? "";
+  return (actions ?? [whole]).find(({ kind, dataImpact }) => {
+    const keeps = keepsRows[kind as Kind];
+    const safe = typeof keeps === "object" ? keeps.includes(engine) : keeps;
+    return !safe || dataImpact !== "none";
+  })?.kind;
 };
 /** A file with several statements numbers them after a #. */
 const file = (path: string) => path.split("#")[0]!.replace("../", "");
@@ -330,7 +340,9 @@ const why = (path: string, kind: string, sql: string) =>
           ? "can change which rows the table keeps"
           : kind === "modifyColumn"
             ? "can change the values in local rows"
-            : "can delete, move or rewrite local rows"
+            : /^(add|materialize|clear)|^remove|^dropProjection/.test(kind)
+              ? "can change what local rows return after a merge"
+              : "can delete, move or rewrite local rows"
   }: ${firstLine(sql)}`;
 
 /** Equal for two statements that differ only in comments, space or a `;`. */

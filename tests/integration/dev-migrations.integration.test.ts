@@ -17,6 +17,7 @@ import {
 import { follow, report } from "../../packages/cli/src/dev/loop.ts";
 import { seedKey } from "../../packages/cli/src/dev/seeds.ts";
 import type { SingleStep } from "../../packages/migrations/src/model.ts";
+import { engines } from "../../packages/migrations/src/validate.ts";
 import { devServer } from "./dev-server.ts";
 
 const events =
@@ -223,22 +224,27 @@ it.live(
   20_000,
 );
 
-// One statement of every kind, so a new kind must be decided here too.
-const kinds: Record<SingleStep["kind"], [sql: string, keepsRows: boolean]> = {
+// One statement of every kind, so a new kind must be decided here too. It keeps
+// all rows on every engine, on none, or on these.
+type Keeps = boolean | string[];
+const kinds: Record<SingleStep["kind"], [sql: string, keepsRows: Keeps]> = {
   create: ["CREATE TABLE n (id UInt64) ENGINE = Memory", true],
   view: [view.replace(" v ", " n "), true],
   ordinaryView: ["CREATE OR REPLACE VIEW o AS SELECT 2 AS x", false],
   insert: [insert, true],
-  addColumn: [add, true],
+  addColumn: [add, ["MergeTree", "ReplacingMergeTree"]],
   addIndex: ["ALTER TABLE events ADD INDEX j id TYPE minmax", true],
   addProjection: [
     "ALTER TABLE events ADD PROJECTION q (SELECT a, count() GROUP BY a)",
-    true,
+    ["MergeTree"],
   ],
-  materializeProjection: ["ALTER TABLE events MATERIALIZE PROJECTION p", true],
-  clearProjection: ["ALTER TABLE events CLEAR PROJECTION p", true],
+  materializeProjection: [
+    "ALTER TABLE events MATERIALIZE PROJECTION p",
+    ["MergeTree"],
+  ],
+  clearProjection: ["ALTER TABLE events CLEAR PROJECTION p", ["MergeTree"]],
   dropIndex: ["ALTER TABLE events DROP INDEX i", true],
-  dropProjection: ["ALTER TABLE events DROP PROJECTION p", true],
+  dropProjection: ["ALTER TABLE events DROP PROJECTION p", ["MergeTree"]],
   modifyColumn: [
     "ALTER TABLE events MODIFY COLUMN a String DEFAULT 'x'",
     false,
@@ -251,8 +257,8 @@ const kinds: Record<SingleStep["kind"], [sql: string, keepsRows: boolean]> = {
     true,
   ],
   modifyRefresh: ["ALTER TABLE r MODIFY REFRESH EVERY 2 HOUR APPEND", true],
-  removeTTL: ["ALTER TABLE events REMOVE TTL", true],
-  removeColumnTTL: ["ALTER TABLE events MODIFY COLUMN t REMOVE TTL", true],
+  removeTTL: ["ALTER TABLE events REMOVE TTL", false],
+  removeColumnTTL: ["ALTER TABLE events MODIFY COLUMN t REMOVE TTL", false],
   modifyTTL: ["ALTER TABLE events MODIFY TTL at + INTERVAL 1 DAY", false],
   modifyColumnTTL: [
     "ALTER TABLE events MODIFY COLUMN t TTL at + INTERVAL 1 DAY",
@@ -270,14 +276,30 @@ const kinds: Record<SingleStep["kind"], [sql: string, keepsRows: boolean]> = {
   dropColumn: ["ALTER TABLE events DROP COLUMN z", false],
   dropView: ["DROP VIEW v", false],
 };
-it.live(
-  "every kind of new statement is known to keep all rows, or needs a reset",
-  () =>
+// Memory tables cannot have an index, a projection or a TTL.
+const mergeTrees = [
+  "MergeTree",
+  "ReplacingMergeTree(version)",
+  "SummingMergeTree",
+  "SummingMergeTree(version)",
+  "AggregatingMergeTree",
+  "CollapsingMergeTree(sign)",
+  "VersionedCollapsingMergeTree(sign, version)",
+];
+it("the next test covers every engine", () => {
+  expect(new Set(mergeTrees.map((e) => e.split("(")[0]))).toEqual(
+    new Set(engines.filter((e) => e !== "Memory")),
+  );
+});
+it.live.each(mergeTrees)(
+  "every kind of new statement is known to keep all rows of a %s table, or needs a reset",
+  (engine) =>
     Effect.gen(function* () {
       const before = [
         `CREATE TABLE events (id UInt64, a String, z String, at DateTime, t String TTL at + INTERVAL 9 DAY,
-          INDEX i id TYPE minmax, PROJECTION p (SELECT id ORDER BY a))
-          ENGINE = MergeTree ORDER BY id TTL at + INTERVAL 9 DAY SETTINGS max_parts_in_total = 8`,
+          sign Int8, version UInt8, INDEX i id TYPE minmax, PROJECTION p (SELECT id ORDER BY a))
+          ENGINE = ${engine} ORDER BY id TTL at + INTERVAL 9 DAY
+          SETTINGS max_parts_in_total = 8, deduplicate_merge_projection_mode = 'rebuild'`,
         totals,
         view,
         totals.replace("totals", "others"),
@@ -286,19 +308,17 @@ it.live(
         totals.replace("totals", "spare"),
         totals.replace("totals", "spare2"),
       ];
-      const results = yield* Effect.forEach(
-        Object.entries(kinds),
-        ([kind, [sql, safe]]) =>
-          changes(before, [...before, sql]).pipe(
-            Effect.map((result) => ({ kind, sql, safe, result })),
-          ),
-      );
-      for (const { kind, sql, safe, result } of results)
-        expect(result, kind).toMatchObject(
+      for (const [kind, [sql, keeps]] of Object.entries(kinds)) {
+        const safe =
+          typeof keeps === "object"
+            ? keeps.includes(engine.split("(")[0]!)
+            : keeps;
+        expect(yield* changes(before, [...before, sql]), kind).toMatchObject(
           safe
             ? { safe, statements: [sql] }
             : { safe, reasons: [expect.stringContaining(": this ")] },
         );
+      }
       for (const sql of ["CREATE VIEW n AS SELECT 1 AS x", "DROP VIEW o"])
         expect(yield* changes(before, [...before, sql]), sql).toMatchObject({
           safe: false,
@@ -312,7 +332,63 @@ it.live(
         safe: true,
       });
     }).pipe(Effect.provide(NodeServices.layer)),
-  30_000,
+  60_000,
+);
+
+it.live("a new column needs a reset unless merges keep rows whole", () =>
+  Effect.gen(function* () {
+    const summing = events.replace("MergeTree", "SummingMergeTree");
+    const reasons = [
+      expect.stringMatching(
+        /ADD COLUMN can change what local rows return after a merge: ALTER/,
+      ),
+    ];
+    for (const [name, before, fresh] of [
+      ["Summing", [summing], [add]],
+      ["with another action", [summing], [add + ", COMMENT COLUMN a 'x'"]],
+      [
+        "a TTL that combines rows",
+        [
+          "CREATE TABLE events (id UInt64, a String, at DateTime) ENGINE = MergeTree ORDER BY id TTL at + INTERVAL 1 DAY GROUP BY id",
+        ],
+        [add],
+      ],
+      [
+        "a TTL that combines rows, added later",
+        [
+          "CREATE TABLE events (id UInt64, a String, at DateTime) ENGINE = MergeTree ORDER BY id",
+          "ALTER TABLE events MODIFY TTL at + INTERVAL 1 DAY GROUP BY id SET a = max(a)",
+        ],
+        [add],
+      ],
+      ["Memory", [events.replace(/MergeTree.*/, "Memory")], [add]],
+      ["a table from the same statements", [], [summing, add]],
+      [
+        "renamed before",
+        [summing.replace("events", "old"), "RENAME TABLE old TO events"],
+        [add],
+      ],
+      [
+        "swapped before",
+        [
+          events,
+          summing.replace("events", "other"),
+          "EXCHANGE TABLES events AND other",
+        ],
+        [add],
+      ],
+    ] as const)
+      expect(
+        yield* changes([...before], [...before, ...fresh]),
+        name,
+      ).toMatchObject({ safe: false, reasons });
+    // Also where the column exists. There are no exceptions.
+    const maybe = add.replace("COLUMN", "COLUMN IF NOT EXISTS");
+    const wide = summing.replace("a String", "a String, b String");
+    expect(yield* changes([wide], [wide, maybe])).toMatchObject({
+      safe: false,
+    });
+  }).pipe(Effect.provide(NodeServices.layer)),
 );
 
 it.live(

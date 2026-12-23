@@ -14,7 +14,8 @@ const events =
   "CREATE TABLE events (id UInt64, name String) ENGINE = MergeTree ORDER BY id";
 const rows = "SELECT id, name FROM events ORDER BY id";
 
-test("a project with only migrations", async () => {
+/** A project without schema/, and how to write a file in it. */
+async function onlyMigrations() {
   const project = await createProject({});
   await rm(join(project.root, "schema"), { recursive: true });
   const write = async (name: string, text: string) => {
@@ -22,11 +23,16 @@ test("a project with only migrations", async () => {
     await mkdir(dirname(file), { recursive: true });
     await writeFile(file, text);
   };
-  // A table that only this database has.
-  const mine = "CREATE TABLE mine (id UInt64) ENGINE = MergeTree ORDER BY id";
-  const first = "migrations/20260101000000_events/migration.sql";
-  const second = "migrations/20260102000000_totals/migration.sql";
-  const third = "migrations/20260103000000_drop/migration.sql";
+  return { project, write };
+}
+// A table that only this database has.
+const mine = "CREATE TABLE mine (id UInt64) ENGINE = MergeTree ORDER BY id";
+const first = "migrations/20260101000000_events/migration.sql";
+const second = "migrations/20260102000000_totals/migration.sql";
+const third = "migrations/20260103000000_third/migration.sql";
+
+test("new statements in a project with only migrations", async () => {
+  const { project, write } = await onlyMigrations();
   await write(first, "-- events\n" + events + ";\n");
   await write("seed/events.csv", '1,"seeded"\n');
   await write("queries/names.sql", "SELECT name FROM events\n");
@@ -83,14 +89,13 @@ INSERT INTO events VALUES (3, 'later');
   expect(refused.stderr).toContain("DROP COLUMN name");
   expect(refused.stderr).toContain("clickbox migrate plan");
   await rm(join(project.root, dirname(third)), { recursive: true });
-  const all = "1\tseeded\n2\tknown\n3\tlater\n";
   const kept = await dev(
     project,
     ...sql(rows, "SELECT id FROM totals ORDER BY id", "SELECT id FROM mine"),
   );
   expect(kept, kept.stderr).toMatchObject({
     code: 0,
-    stdout: all + "3\n7\n",
+    stdout: "1\tseeded\n2\tknown\n3\tlater\n" + "3\n7\n",
   });
 
   // The user made this table, so a migration must not take it over.
@@ -99,7 +104,23 @@ INSERT INTO events VALUES (3, 'later');
   const taken = await dev(project, ...sql(rows));
   expect(taken).toMatchObject({ code: 1, stdout: "" });
   expect(taken.stderr).toContain("mine: this already exists here");
-  await rm(join(project.root, dirname(fourth)), { recursive: true });
+  expect(requests).toBe(0);
+}, 180_000);
+
+test("an edit or a switch to schema/ needs a reset", async () => {
+  const { project, write } = await onlyMigrations();
+  await write(first, events + ";\nINSERT INTO events VALUES (2, 'known');\n");
+  await write(
+    second,
+    `CREATE TABLE totals (id UInt64) ENGINE = MergeTree ORDER BY id;
+CREATE MATERIALIZED VIEW copies TO totals AS SELECT id FROM events;
+INSERT INTO events VALUES (3, 'later');
+`,
+  );
+  await write("seed/events.csv", '1,"seeded"\n');
+  const all = "1\tseeded\n2\tknown\n3\tlater\n";
+  const created = await dev(project, ...sql(rows));
+  expect(created, created.stderr).toMatchObject({ code: 0, stdout: all });
 
   // schema/ cannot take over without a reset.
   await write("schema/events.sql", events + ";\n");
@@ -142,30 +163,62 @@ INSERT INTO events VALUES (3, 'later');
     code: 0,
     stdout: all + "1\n3\n",
   });
+  expect(requests).toBe(0);
+}, 180_000);
+
+test("a merge must not change rows after a new column", async () => {
+  const { project, write } = await onlyMigrations();
+  await write(first, events + ";\n");
+  // Every value of this table is a key or a text, so merges keep all rows.
+  await write(
+    second,
+    "CREATE TABLE names (id UInt64, name String) ENGINE = SummingMergeTree ORDER BY id;\nINSERT INTO names VALUES (1, 'a'), (2, 'b');\n",
+  );
+  await write("seed/events.csv", '1,"seeded"\n2,"seeded"\n');
+  const names = "SELECT id, name FROM names ORDER BY id";
+  const created = await dev(project, ...sql(names));
+  expect(created, created.stderr).toMatchObject({
+    code: 0,
+    stdout: "1\ta\n2\tb\n",
+  });
+  // In place, both rows would have 0 hits, and the next merge would delete them.
+  await write(third, "ALTER TABLE names ADD COLUMN hits UInt64;\n");
+  const refused = await dev(project, ...sql(names));
+  expect(refused).toMatchObject({ code: 1, stdout: "" });
+  expect(refused.stderr).toContain(
+    "this ADD COLUMN can change what local rows return after a merge",
+  );
+  await rm(join(project.root, dirname(third)), { recursive: true });
+  const merged = await dev(
+    project,
+    ...sql("OPTIMIZE TABLE names FINAL", names),
+  );
+  expect(merged, merged.stderr).toMatchObject({
+    code: 0,
+    stdout: "1\ta\n2\tb\n",
+  });
 
   // Rows from before a column read its default, until a merge stores that. So
   // another default would change some of them.
   const x = "SELECT x FROM events ORDER BY id";
-  const added = "migrations/20260105000000_x/migration.sql";
-  await write(added, "ALTER TABLE events ADD COLUMN x UInt8 DEFAULT 1;\n");
-  await write("seed/events.csv", '1,"seeded",1\n');
+  await write(third, "ALTER TABLE events ADD COLUMN x UInt8 DEFAULT 1;\n");
   const read = await dev(project, ...sql(x));
-  expect(read, read.stderr).toMatchObject({ code: 0, stdout: "1\n1\n1\n" });
-  const fifth = "migrations/20260106000000_default/migration.sql";
+  expect(read, read.stderr).toMatchObject({ code: 0, stdout: "1\n1\n" });
+  const fourth = "migrations/20260104000000_default/migration.sql";
   for (const to of ["x UInt8 DEFAULT 2", "x REMOVE DEFAULT"]) {
-    await write(fifth, `ALTER TABLE events MODIFY COLUMN ${to};\n`);
+    await write(fourth, `ALTER TABLE events MODIFY COLUMN ${to};\n`);
     const changed = await dev(project, ...sql(x));
     expect(changed).toMatchObject({ code: 1, stdout: "" });
     expect(changed.stderr).toContain("can change the values in local rows");
   }
-  await rm(join(project.root, dirname(fifth)), { recursive: true });
+  await rm(join(project.root, dirname(fourth)), { recursive: true });
   const same = await dev(project, ...sql(x));
-  expect(same, same.stderr).toMatchObject({ code: 0, stdout: "1\n1\n1\n" });
+  expect(same, same.stderr).toMatchObject({ code: 0, stdout: "1\n1\n" });
 
   // An index that the user made is not taken for a new one.
   const index = "ALTER TABLE events ADD INDEX i id TYPE minmax";
   await dev(project, ...sql(index));
-  await write(fifth, index.replace(" i ", " IF NOT EXISTS i ") + ";\n");
+  await write(fourth, index.replace(" i ", " IF NOT EXISTS i ") + ";\n");
   const own = await dev(project, ...sql(x));
   expect(own).toMatchObject({ code: 1, stdout: "" });
   expect(own.stderr).toContain("index events.i: this already exists here");
@@ -173,13 +226,7 @@ INSERT INTO events VALUES (3, 'later');
 }, 180_000);
 
 test("views and projections at the end, and a rebuild only from the start", async () => {
-  const project = await createProject({});
-  await rm(join(project.root, "schema"), { recursive: true });
-  const write = async (name: string, text: string) => {
-    const file = join(project.root, name);
-    await mkdir(dirname(file), { recursive: true });
-    await writeFile(file, text);
-  };
+  const { project, write } = await onlyMigrations();
   const migration = (day: number, text: string) =>
     write(`migrations/2026010${day}000000_m${day}/migration.sql`, text);
   await migration(1, events + ";\nINSERT INTO events VALUES (1, 'early');\n");

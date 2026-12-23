@@ -459,6 +459,9 @@ function unmetSchedule(
 }
 // kind is MATERIALIZED, ALIAS or EPHEMERAL.
 type ColumnState = { type: string; value?: string; kind?: string };
+const groupsRows = (storage: object) =>
+  "ttl_table" in storage &&
+  JSON.stringify(storage.ttl_table ?? null).includes('"mode":"GROUP_BY"');
 const partitionOnly = (storage: object) => ({
   partition_by: "partition_by" in storage ? storage.partition_by : undefined,
 });
@@ -678,6 +681,7 @@ const validate = Effect.fn("Migration.validate")(function* (
   const refreshing = new Map<string, boolean>();
   const replacing = new Map<string, Replacing>();
   const absent = new Set<string>();
+  const engineOf = new Map<string, string>();
   const ordinary = new Map<string, { reads?: Reads; replaces: boolean }>();
   const unseen = new Map<string, Set<string>>();
   const undeletable = new Map<string, boolean>();
@@ -700,6 +704,7 @@ const validate = Effect.fn("Migration.validate")(function* (
     unseen,
     absent,
     undeletable,
+    engines: engineOf,
     notes,
     idle,
   });
@@ -734,6 +739,8 @@ const validate = Effect.fn("Migration.validate")(function* (
     string,
     {
       engine: string;
+      // Whether its TTL combines rows.
+      groups: boolean;
       keys: Set<string>;
       partition: ReadonlySet<string>;
       columns: Map<string, ColumnState>;
@@ -854,6 +861,7 @@ const validate = Effect.fn("Migration.validate")(function* (
       const ast = yield* parseSql(step.sql);
       external = outside(ast);
       const table = tables.get(step.target);
+      if (table && !table.groups) engineOf.set(step.path, table.engine);
       if (step.kind === "dropView") {
         if (step.ifExists && tables.has(step.target))
           return step.target + " is a table. Use DROP TABLE.";
@@ -930,6 +938,7 @@ const validate = Effect.fn("Migration.validate")(function* (
           note(step.path, wrongProjections);
         tables.set(step.target, {
           engine: ast.storage.engine.name,
+          groups: groupsRows(ast.storage),
           keys: keyColumns(ast.storage),
           partition: keyColumns(partitionOnly(ast.storage)),
           columns,
@@ -1139,6 +1148,8 @@ const validate = Effect.fn("Migration.validate")(function* (
           );
         if (step.kind === "modifyTTL" || step.kind === "modifyColumnTTL")
           expiring.set(step.path, table?.created !== migration(step.path));
+        if (table && owner === undefined)
+          table.groups = groupsRows({ ttl_table: command.ttl });
         if (table)
           table.uses = [
             ...table.uses.filter((use) =>

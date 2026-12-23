@@ -55,18 +55,21 @@ For `schema/` as well, nothing runs if the database already has a table, view, c
 
 ### Which new statements run
 
-The question for each kind is: can it change what a stored row returns, now or after a merge?
+The question for each kind is: can it change what a stored row returns, now or after a merge? A merge does different things in each engine, so the list allows a kind either for all engines or only for the ones it names. Any other engine needs a reset, also one that Clickbox does not know yet, and also for a table that is still empty. A table whose `TTL` has a `GROUP BY` combines rows when it merges, so it counts as another engine.
 
-| Statement | Answer |
+| Statement | Can it change stored rows? |
 | --- | --- |
 | `CREATE TABLE`, `CREATE MATERIALIZED VIEW` | No. A refreshable view that replaces the rows of a table that can have some counts as destructive, so it needs a reset. |
 | `INSERT` | It adds rows. The engine can then replace or sum older ones, which is the rule of that table. |
-| `ADD COLUMN` | No, only the new column is new in them. Its default is computed when a row is read, until a merge stores it. |
+| `ADD COLUMN` | No for `MergeTree` and `ReplacingMergeTree`, which keep or remove a row as a whole and never look at the new column. Its default is computed when a row is read, until a merge stores it. **Yes for every other engine.** `SummingMergeTree` deletes a row whose only number is the new 0, and adds up a default as if it had been inserted. `AggregatingMergeTree` and `CoalescingMergeTree` combine columns too. `Memory` has no merges, but no exception either. |
 | `MODIFY COLUMN` with a type or default, or `REMOVE DEFAULT` | **Yes.** Rows without a stored value return the new default, and only merges decide which rows those are. So every one needs a reset, also where no row could change. `schema/` applies a new default and prints a note about it. |
 | `MODIFY COLUMN … CODEC` | No. The next merge writes the values again, but without loss. Replay refuses the codecs that lose precision, `SZ3` and `Quantized`, because ClickHouse does not enable them by default. |
 | `COMMENT COLUMN`, `MODIFY COMMENT` | No |
-| `ADD`, `MATERIALIZE`, `CLEAR` and `DROP PROJECTION`, `ADD` and `DROP INDEX` | No. They only hold copies or summaries of rows. Files that are left from an older one of that name could give wrong results, so Clickbox looks for them first. |
-| `REMOVE TTL`, for a table or a column | No. What has expired stays from then on. |
+| `ADD` and `DROP INDEX` | No. An index only holds summaries of rows, and merges ignore it. Files that are left from an older one of that name could give wrong results, so Clickbox looks for them first. |
+| `ADD`, `MATERIALIZE`, `CLEAR` and `DROP PROJECTION` | No for `MergeTree`, where a projection only holds copies of rows. Clickbox looks for old files here too. **Yes for every other engine.** ClickHouse does not merge parts with different projections, so an old version of a row stays next to the new one. |
+| `REMOVE TTL`, for a table or a column | **Yes.** The next merge would have deleted what has expired, and now keeps it. Which rows are already gone depends on earlier merges. |
+| `MODIFY TTL`, for a table or a column | **Yes.** The next merge can delete rows or values. |
+| `MODIFY SETTING`, `RESET SETTING` | **Yes.** Some settings decide what a merge or an insert does with rows. |
 | `MODIFY QUERY`, `MODIFY REFRESH` | No, except in the table that a view replaces on every refresh. Those rows are only the last result of the view, so Clickbox says it and goes on. |
 | Everything else | Yes, or the name can belong to something of the user, as for an ordinary view. |
 
