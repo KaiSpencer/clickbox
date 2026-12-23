@@ -178,21 +178,22 @@ export const checkKeptViews = Effect.fn("Schema.checkKeptViews")(function* (
   const texts = new Map<string, Set<string>>();
   const warn = (path: string, text: string) =>
     texts.set(path, new Set([...(texts.get(path) ?? []), text]));
-  // A run also stops at a rebuild whose table has rows by then. That is certain
-  // only if it has some now or if a statement before the copy
-  // can bring some.
-  const rebuilds = rebuildsIn(steps).filter((r) => pending.includes(r.swap));
-  const copies = new Set(
-    rebuilds.map((r) =>
-      pending.indexOf(pending.includes(r.copy) ? r.copy : r.swap),
-    ),
+  // A run also stops at a rebuild whose table has rows by then. That is likely
+  // only if it has some now or if a statement before the copy can bring some.
+  // An insert can do that through a view.
+  const copies = new Map(
+    rebuildsIn(steps)
+      .filter((r) => pending.includes(r.swap))
+      .map((r) => [
+        pending.indexOf(pending.includes(r.copy) ? r.copy : r.swap),
+        r.table,
+      ]),
   );
-  const fills = pending.findIndex(
-    (step) =>
-      (step.kind === "insert" && !step.copy) ||
-      ((step.kind === "renameTable" || step.kind === "exchangeTables") &&
-        !rebuilds.some((r) => r.swap === step || r.rename === step)),
-  );
+  const fills = (step: MigrationSteps[number], table: string | undefined) =>
+    step.kind === "insert"
+      ? !step.copy
+      : (step.kind === "renameTable" || step.kind === "exchangeTables") &&
+        (step.to === table || step.target === table);
   for (const [i, next] of pending.entries()) {
     if (!copies.has(i) && !waits(pending, i)) continue;
     const before = steps.slice(0, applied + i);
@@ -200,7 +201,11 @@ export const checkKeptViews = Effect.fn("Schema.checkKeptViews")(function* (
     if (!kept.size) continue;
     const expected = i ? yield* replay.at(before) : current;
     stops.set(i, { kept, expected });
-    if (!waits(pending, i) && i !== copy && !(fills >= 0 && fills < i))
+    if (
+      !waits(pending, i) &&
+      i !== copy &&
+      !pending.slice(0, i).some((step) => fills(step, copies.get(i)))
+    )
       continue;
     yield* checkUntil(
       { kept, steps: before, pending: pending.slice(0, i), next },

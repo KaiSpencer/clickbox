@@ -1558,6 +1558,7 @@ serverTests("ordinary views", (it) => {
           ["has rows", "now"],
           ["gets rows in the same run", "seed"],
           ["gets rows after the plan", "late"],
+          ["is the old one of another rebuild", "rebuild"],
         ]
       : [],
   )(
@@ -1574,11 +1575,22 @@ serverTests("ordinary views", (it) => {
           `GRANT SHOW ROW POLICIES ON *.* TO ${new URL(url).username}`,
         );
         const at = p.at(url);
+        const first = rows === "rebuild" ? "first" : "copies";
+        const rebuild = (table: string, old: string) =>
+          p.addMigration(
+            "rebuild",
+            [
+              `CREATE TABLE ${table}_new (id UInt32) ENGINE=MergeTree ORDER BY tuple()`,
+              `INSERT INTO ${table}_new (id) SELECT id FROM ${table}`,
+              `EXCHANGE TABLES ${table} AND ${table}_new`,
+              `RENAME TABLE ${table}_new TO ${old}`,
+            ].join(";\n"),
+          );
         yield* p.addMigration(
           "base",
           [
             dates.table,
-            "CREATE TABLE copies (id UInt32) ENGINE=MergeTree ORDER BY id",
+            `CREATE TABLE ${first} (id UInt32) ENGINE=MergeTree ORDER BY id`,
             "CREATE " + dates.v,
             "CREATE " + dates.a,
           ].join(";\n"),
@@ -1586,18 +1598,17 @@ serverTests("ordinary views", (it) => {
         yield* at(["migrate", "apply"]);
         const insert = p.command("INSERT INTO copies VALUES (1)");
         if (rows === "now") yield* insert;
+        // Its copy is there, and its old table gets the name.
+        if (rows === "rebuild") {
+          yield* p.command("INSERT INTO first VALUES (1)");
+          yield* rebuild("first", "copies");
+          yield* at(["migrate", "apply"], /rebuild run first/);
+          yield* at(["rebuild", "run", "first", "--ingestion-paused"]);
+        }
         const change = yield* p.addMigration("change", dates.change);
         if (rows === "seed")
           yield* p.addMigration("seed", "INSERT INTO copies (id) VALUES (1)");
-        yield* p.addMigration(
-          "rebuild",
-          [
-            "CREATE TABLE copies_new (id UInt32) ENGINE=MergeTree ORDER BY tuple()",
-            "INSERT INTO copies_new (id) SELECT id FROM copies",
-            "EXCHANGE TABLES copies AND copies_new",
-            "RENAME TABLE copies_new TO copies_old",
-          ].join(";\n"),
-        );
+        yield* rebuild("copies", "copies_old");
         yield* p.addMigration("later", "CREATE OR REPLACE " + dates.a);
         // An empty table needs no copy, so there may be no stop.
         yield* at(
