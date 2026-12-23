@@ -34,18 +34,18 @@ A new materialized view only processes rows that arrive after it, unless it has 
 
 ## Add seed data
 
-Put one file per table in `seed/`, next to `schema/`. The file name is the table's name, and Clickbox reports the rows of that table.
+Put one file per table in `seed/`, next to `schema/`. The file name is the table's name.
 
 | File | Contents |
 | --- | --- |
-| `seed/events.sql` | One `SELECT` that returns the table's columns in order, or one `INSERT` into that table |
+| `seed/events.sql` | One `SELECT` that returns the table's columns in order, or one `INSERT` into that table. An `INSERT` into another table is refused before anything is deleted. |
 | `seed/events.csv` | Rows without a header |
 | `seed/events.jsonl` or `.ndjson` | One JSON object per line |
 | `seed/events.parquet` | A Parquet file |
 
 Files load in the order of their names. Add a number to change it, as in `01_users.sql` and `02_events.csv`. Rows also pass through your materialized views.
 
-These are the formats that [benchmarks](benchmarks.md#create-sample-data) use, so you can copy your sample data files. A `SELECT` with `{offset:UInt64}` and `{size:UInt64}` generates 1,000 rows in five inserts.
+These are the formats that [benchmarks](benchmarks.md#create-sample-data) use, so you can copy your sample data files. A `SELECT` with `{offset:UInt64}` and `{size:UInt64}` generates 1,000 rows in five inserts. Use both: with `{size:UInt64}` alone, every insert repeats the same rows.
 
 ```sql
 SELECT

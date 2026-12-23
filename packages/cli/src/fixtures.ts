@@ -1,6 +1,7 @@
 import type { FileFormat } from "@clickbox/core";
 import { readText } from "@clickbox/core/data-file";
 import { editorTokens } from "@clickbox/core/lexer";
+import { readInsert } from "@clickbox/core/parser";
 import * as Effect from "effect/Effect";
 
 /** Rows for one table: a data file, or SQL that generates them. */
@@ -39,9 +40,32 @@ export type Insert =
   | { readonly file: string; readonly format: FileFormat }
   | {
       readonly sql: string;
+      /** Settings for this request only. */
+      readonly settings?: Record<string, string>;
+      /**
+       * The table that a whole INSERT names, after its database if it has one.
+       * Nothing for a function or a parameter.
+       */
+      readonly target?: readonly string[];
       /** Only for a query that Clickbox splits. */
       readonly batch?: { readonly offset: number; readonly size: number };
     };
+
+// Every format that can look for a header. Those with names always have one.
+const detects = {
+  csv: /^csv$/i,
+  tsv: /^((tsv|tabseparated)(raw)?|raw)$/i,
+  custom: /^customseparated(ignorespaces)?$/i,
+};
+// Otherwise a first row of text can count as a header and get lost. A query can
+// also read data in other formats, which may have headers, so change only this
+// format.
+const everyRow = (format: string) => {
+  const found = Object.entries(detects).find(([, name]) => name.test(format));
+  return found && { [`input_format_${found[0]}_detect_header`]: "0" };
+};
+
+const once = (insert: Insert): Insert[] => [insert];
 
 /** The requests that load a fixture, in order. */
 export const inserts = Effect.fn("Fixture.inserts")(function* ({
@@ -50,22 +74,34 @@ export const inserts = Effect.fn("Fixture.inserts")(function* ({
   format,
   rows,
 }: Fixture) {
-  if (format) return [{ file: source, format }] satisfies Insert[];
+  if (format) return once({ file: source, format });
   // Comments and strings can contain anything, so look only at real tokens.
-  const tokens = (yield* editorTokens(source)).map((token) => token.text);
-  // Rows can follow an INSERT as they are, and those are not SQL.
-  if (tokens[0]?.toUpperCase() === "INSERT")
-    return [{ sql: source }] satisfies Insert[];
-  const sql = "INSERT INTO " + table + " " + source;
-  const sized = tokens.some(
-    (_, i) => tokens.slice(i, i + 5).join("") === "{size:UInt64}",
+  const texts = (sql: string) =>
+    editorTokens(sql).pipe(Effect.map((all) => all.map((token) => token.text)));
+  const tokens = yield* texts(source);
+  const read = yield* readInsert(source);
+  const whole = read.insert || tokens[0]?.toUpperCase() === "INSERT";
+  const sql = whole ? source : "INSERT INTO " + table + " " + source;
+  // Rows can follow either one, for a query that reads them with input(). Any
+  // other query can read files of its own, and those may have headers.
+  const {
+    target,
+    beforeRows,
+    format: inline,
+  } = whole ? read : yield* readInsert(sql);
+  const settings = inline === undefined ? undefined : everyRow(inline);
+  if (whole) return once({ sql, settings, target });
+  const query = beforeRows === undefined ? tokens : yield* texts(beforeRows);
+  const sized = query.some(
+    (_, i) => query.slice(i, i + 5).join("") === "{size:UInt64}",
   );
-  if (!sized) return [{ sql }] satisfies Insert[];
+  if (!sized) return once({ sql, settings });
   const batch = Math.ceil(rows / 5);
   const split: Insert[] = [];
   for (let offset = 0; offset < rows; offset += batch)
     split.push({
       sql,
+      settings,
       batch: { offset, size: Math.min(batch, rows - offset) },
     });
   return split;
