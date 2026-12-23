@@ -1,5 +1,5 @@
 import { join } from "node:path";
-import { Effect } from "effect";
+import { Effect, FileSystem } from "effect";
 import { expect } from "@effect/vitest";
 import { clickboxJson, run } from "./fixtures.ts";
 
@@ -297,7 +297,7 @@ serverTests("ordinary views", (it) => {
       )!.queryId!;
       yield* p.exec(
         ["migrate", "resolve", attempt],
-        /still the view from before this statement.* Do not run the statement yourself until/,
+        /still the view from before this statement, and Clickbox cannot prove that ClickHouse refused it.* Do not run the statement yourself until/,
       );
       yield* p.exec(["migrate", "apply"], /Unknown outcome/);
       expect(yield* p.phases(path)).toEqual(["started", "unknown"]);
@@ -551,13 +551,21 @@ serverTests("ordinary views", (it) => {
   );
 
   // Nothing can be checked between the last look and the statement.
-  it.effect("reports a view that IF NOT EXISTS kept", () =>
+  it.effect.each([
+    ["", false],
+    [" in a legacy project", true],
+  ] as const)("reports a view that IF NOT EXISTS kept%s", ([, legacy]) =>
     Effect.gen(function* () {
-      const p = yield* project;
-      yield* p.addMigration(
-        "view",
-        "CREATE VIEW IF NOT EXISTS v AS SELECT 1 AS x",
-      );
+      const p = yield* legacy ? emptyProject : project;
+      const sql = "CREATE VIEW IF NOT EXISTS v AS SELECT 1 AS x";
+      const fs = yield* FileSystem.FileSystem;
+      const dir = yield* fs.makeTempDirectoryScoped();
+      const migrations = legacy ? join(dir, "migrations") : p.migrations;
+      if (legacy) {
+        const step = join(migrations, "20261201000000_view");
+        yield* fs.makeDirectory(step, { recursive: true });
+        yield* fs.writeFileString(join(step, "001_view.sql"), sql + ";\n");
+      } else yield* p.addMigration("view", sql);
       const arrived = Promise.withResolvers<void>();
       const gate = Promise.withResolvers<void>();
       const slow = yield* proxy(p.url, {
@@ -574,9 +582,16 @@ serverTests("ordinary views", (it) => {
           },
         ],
       });
+      const cli = (args: string[], failure: RegExp) =>
+        clickboxJson(
+          [...args, migrations],
+          slow.url,
+          failure,
+          legacy ? dir : p.cwd,
+        );
       yield* Effect.all(
         [
-          p.apply(slow.url, /Target verification failed after apply/),
+          cli(["migrate", "apply"], /Target verification failed after apply/),
           Effect.gen(function* () {
             yield* Effect.promise(() => arrived.promise);
             yield* p.command("CREATE VIEW v AS SELECT 2 AS x");
@@ -586,7 +601,7 @@ serverTests("ordinary views", (it) => {
         { concurrency: 2 },
       );
       expect(yield* p.rows("SELECT x FROM v")).toEqual([{ x: 2 }]);
-      yield* p.exec(["schema", "diff"], /"name":"v","change":"changed"/);
+      yield* cli(["schema", "diff"], /"name":"v","change":"changed"/);
     }),
   );
 

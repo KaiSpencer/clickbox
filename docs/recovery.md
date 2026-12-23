@@ -55,7 +55,7 @@ If the migration stops between `EXCHANGE TABLES events AND events_new` and `RENA
 
 Clickbox never sends `CREATE OR REPLACE VIEW` again after an unknown outcome, because the statement deletes whatever has that name when it arrives. Each attempt records the UUID of the view that it replaces, and every replacement gives the view a new one. Run `npx clickbox migrate resolve <attempt-id>`.
 
-- **The view is new and has the definition from the migration.** Clickbox records the statement. Run `migrate plan` and `migrate apply` for the rest of the migration.
+- **The view is new and has the definition from the migration.** Clickbox records the statement. Run `migrate plan` and `migrate apply` for the rest of the migration. If you or somebody else ran the same statement after the attempt, first rule out that the first request can still arrive, as described below. Clickbox cannot tell the two apart, and a late request would delete a table that a later migration creates under this name.
 - **It is still the old view, and `system.query_log` shows that ClickHouse refused the statement.** Clickbox records the rejection. Correct the cause and apply again. On ClickHouse Cloud and in `Replicated` databases, one replica cannot prove this, so the attempt stays blocked.
 - **It is still the old view, and there is no such record.** The attempt stays blocked, because the request could still arrive. See below.
 - **The name now has another view or a table.** The attempt stays blocked. Find out who created it before you continue. Do not run the statement over a table, because that deletes its rows.

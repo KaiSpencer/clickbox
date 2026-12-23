@@ -522,7 +522,10 @@ const applyLive = Effect.fn("Migrator.applyLive")(function* (
       });
   }
   completed.push(...(yield* executePending(pending.slice(start), live)));
-  if (pending.length && (id || sensitive)) {
+  // IF NOT EXISTS keeps a view that somebody created after the last check, and
+  // nothing else would report it.
+  const views = pending.some((step) => step.kind === "ordinaryView");
+  if (pending.length && (id || sensitive || views)) {
     // Compare the target as it is now with the schema validated before the
     // first statement. The inputs of that schema were read once.
     const result = yield* drift(

@@ -1792,7 +1792,7 @@ export const resolveAttempt = Effect.fn("Migration.resolve")(function* (
   if (old && present === old)
     return yield* fault(
       path,
-      `${step.target} is still the view from before this statement, but ClickHouse has no record that it refused it, so the request may still arrive and would then delete whatever has this name. Do not run the statement yourself until you have ruled that out. The recovery guide says how. No history was recorded.`,
+      `${step.target} is still the view from before this statement, and Clickbox cannot prove that ClickHouse refused it, so the request may still arrive and would then delete whatever has this name. Do not run the statement yourself until you have ruled that out. The recovery guide says how. No history was recorded.`,
     );
   const replay = yield* openReplay(root);
   const before = yield* replay.at(steps.slice(0, index));
