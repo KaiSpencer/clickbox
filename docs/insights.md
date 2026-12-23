@@ -155,7 +155,7 @@ Keep these limits in mind:
 - **Your sample data decides the result.** An index depends on how the values are spread over the sorting key, and on which value the benchmark asks for. The output names the sample files and the values. On the server, the same index can do better or worse. For other values, a key or an index that the table has can already do the work, so give your benchmark typical ones.
 - **Half of the table** is a threshold that Clickbox chose, not one from ClickHouse, and a table with fewer than ten granules (81,920 rows, unless you set `index_granularity`) never gets a suggestion.
 - The size of the table is from today and the runs are from the whole period. For a table that grows fast, the share comes out too low.
-- If the keys, indexes, projections, `index_granularity` or the types of the filtered columns of the table on the server differ from your project, Clickbox does not try anything.
+- If the keys, indexes, projections, `index_granularity`, columns or column types of the table on the server differ from your project, Clickbox does not try anything.
 - Other queries, inserts and storage can get worse, and a query whose result depends on the order of the rows can return different ones. The trial shows this for all your benchmarks, not only those of this file. Insert speed varies between runs, so treat small differences with care.
 
 ## Read every server of a cluster

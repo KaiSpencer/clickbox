@@ -207,11 +207,12 @@ export const layout = Effect.fn("Suggest.layout")(function* (ddl: string) {
 export const difference = Effect.fn("Suggest.difference")(function* (
   one: string,
   two: string,
-  filtered: readonly string[] = [],
 ) {
   const [a, b] = yield* Effect.all([layout(one), layout(two)]);
   const part = a.parts.find(([, part], i) => part !== b.parts[i]![1])?.[0];
-  const column = filtered.find((c) => a.columns.get(c) !== b.columns.get(c));
+  const column = [...a.columns.keys(), ...b.columns.keys()].find(
+    (c) => a.columns.get(c) !== b.columns.get(c),
+  );
   return part ?? (column && `${column} column`);
 });
 
@@ -448,18 +449,16 @@ export const suggest = Effect.fn("Insights.suggest")(function* ({
       "unknown",
       `Your project has no MergeTree table ${name}, so there is nothing to try an index on.`,
     );
-  const { names, served } = yield* layout(ddl);
-  const possible = candidates(tree, columns, served);
-  const differs = yield* difference(
-    ddl,
-    info.ddl,
-    possible.map((c) => c.column),
-  ).pipe(Effect.catch(() => Effect.succeed("definition")));
+  const differs = yield* difference(ddl, info.ddl).pipe(
+    Effect.catch(() => Effect.succeed("definition")),
+  );
   if (differs)
     return answer(
       "unknown",
       `The ${differs} of ${name} on the server ${differs.endsWith("s") ? "differ" : "differs"} from your project, so a trial would say nothing about the server. Deploy your migrations, or run \`npx clickbox schema diff ${migrations}\`.`,
     );
+  const { names, served } = yield* layout(ddl);
+  const possible = candidates(tree, columns, served);
   if (!possible.length)
     return answer(
       "unknown",
@@ -526,10 +525,12 @@ export const suggest = Effect.fn("Insights.suggest")(function* ({
     }
     return { results, failed };
   }).pipe(orElse(undefined));
+  const all = (definitions: string[]) =>
+    definitions.map((d) => `\`${d}\``).join(", ");
   if (!tried || tried.results?.length === 0)
     return answer(
       "unknown",
-      `The trial did not finish. It needs Docker and benchmarks that work. Run \`npx clickbox bench${inProject}\` to see why.`,
+      `The trial${tried?.failed ? " of " + all(tried.failed) : ""} did not finish. It needs Docker and benchmarks that work. Run \`npx clickbox bench${inProject}\` to see why.`,
     );
   if ("missing" in tried)
     return answer(
@@ -569,7 +570,7 @@ export const suggest = Effect.fn("Insights.suggest")(function* ({
   if (!r.helps && !r.changed && failed.length)
     return answer(
       "unknown",
-      `The trial of ${failed.map((x) => `\`${x}\``).join(", ")} did not finish, and no other index made this query read clearly fewer rows without making it slower.`,
+      `The trial of ${all(failed)} did not finish, and no other index made this query read clearly fewer rows without making it slower.`,
       shown,
     );
   if (!r.helps)
@@ -577,7 +578,7 @@ export const suggest = Effect.fn("Insights.suggest")(function* ({
       r.changed ? "unknown" : "none",
       r.changed
         ? "The query returned different rows with the index than without it, so its times do not compare. Check whether its result depends on the order of the rows."
-        : `Clickbox tried ${results.map((x) => `\`${x.definition}\``).join(", ")}. On your sample data, none made this query read clearly fewer rows without making it slower.`,
+        : `Clickbox tried ${all(results.map((x) => x.definition))}. On your sample data, none made this query read clearly fewer rows without making it slower.`,
       shown,
     );
   const label = `${name}_${r.column}_index`.toLowerCase();

@@ -107,7 +107,7 @@ it.effect("compares what decides how much of a table is read", () =>
     expect(
       yield* difference(
         table(index),
-        "CREATE TABLE app.t (`id` UInt64, `more` String, INDEX i id TYPE minmax GRANULARITY 1) ENGINE = ReplicatedMergeTree('/a', '{replica}') ORDER BY id SETTINGS index_granularity = 8192",
+        "CREATE TABLE app.t (`id` UInt64, INDEX i id TYPE minmax GRANULARITY 1) ENGINE = ReplicatedMergeTree('/a', '{replica}') ORDER BY id SETTINGS index_granularity = 8192",
       ),
     ).toBeUndefined();
     const long = "ORDER BY (id, id)";
@@ -127,18 +127,19 @@ it.effect("compares what decides how much of a table is read", () =>
       ],
     ] as const)
       expect(yield* difference(table(index), other), other).toBe(expected);
-    // Columns that the query does not filter may differ.
     const day = (type: string) => table(`, d ${type}, e String`);
     for (const other of ["Date32", "Date ALIAS toDate(id)"]) {
-      expect(yield* difference(day("Date"), day(other))).toBeUndefined();
-      expect(yield* difference(day("Date"), day(other), ["e", "d"])).toBe(
-        "d column",
-      );
+      expect(yield* difference(day("Date"), day(other))).toBe("d column");
     }
     expect(
-      yield* difference(day("Date"), day("Date DEFAULT today()"), ["d"]),
+      yield* difference(day("Date"), day("Date DEFAULT today()")),
     ).toBeUndefined();
-    expect(yield* difference(day("Date"), table(""), ["d"])).toBe("d column");
+    expect(yield* difference(day("Date"), table(", e String"))).toBe(
+      "d column",
+    );
+    expect(yield* difference(table(", e String"), day("Date"))).toBe(
+      "d column",
+    );
   }),
 );
 
