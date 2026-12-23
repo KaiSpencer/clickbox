@@ -255,13 +255,19 @@ const execute = Effect.fn("Migrator.execute")(function* (
       ),
     );
   }
-  const drops =
-    step.kind === "dropView" && !nothing && live?.ordinary.has(step.path);
   if (
     live &&
-    (step.kind === "ordinaryView" || (step.kind === "dropView" && drops))
+    (step.kind === "ordinaryView" || (step.kind === "dropView" && !nothing))
   )
-    yield* asPlanned(step, drops ? approved : old).pipe(
+    yield* (
+      step.kind === "dropView"
+        ? asPlanned(
+            step,
+            approved,
+            live.ordinary.has(step.path) ? "View" : "MaterializedView",
+          )
+        : asPlanned(step, old)
+    ).pipe(
       Effect.catch((error) =>
         Effect.gen(function* () {
           const recorded = yield* Effect.isSuccess(record("failed"));
