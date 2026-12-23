@@ -1352,8 +1352,7 @@ const restart = Effect.fn("Rebuild.restart")(function* (
       yield* send(r.create.sql, "create", `create ${r.fresh}`);
     // Ours if it is empty and has the definition from the migration. Nothing
     // else may differ either.
-    const created = yield* tableUuid(r.fresh);
-    const { changes } = yield* drift(applied, root, [], events);
+    const { changes, identities } = yield* drift(applied, root, [], events);
     // In this order: a restart that has replaced the table since then has either
     // changed its UUID by now or records a revision that is not lower.
     const revision =
@@ -1364,7 +1363,7 @@ const restart = Effect.fn("Rebuild.restart")(function* (
     const uuid = yield* emptyIdentity(r.fresh);
     if (
       !uuid ||
-      uuid !== created ||
+      uuid !== identities.get(r.fresh) ||
       changes.some((c) => c.name !== r.fresh || c.change !== "replaced")
     )
       return yield* fault(

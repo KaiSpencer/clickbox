@@ -1681,26 +1681,27 @@ serverTests("Rebuild", (it) => {
     }),
   );
   const EMPTY = /total_rows=0/;
-  it.effect.each<[string, string, string, RegExp[]]>([
+  const DEFINITION = /create_table_query AS sql, cols/;
+  it.effect.each<[string, string, string, RegExp]>([
     [
       "with rows that gets the name",
       "PARTITION BY day ORDER BY (v, id)",
       "1",
-      [CREATE],
+      EMPTY,
     ],
     [
       "with another definition that gets the name",
       "ORDER BY id",
       "0",
-      [CREATE],
+      DEFINITION,
     ],
     [
       "that gets the name after its definition was compared",
       "ORDER BY id",
       "0",
-      [CREATE, EMPTY],
+      EMPTY,
     ],
-  ])("does not record a table %s during apply", ([, keys, rows, first]) =>
+  ])("does not record a table %s during apply", ([, keys, rows, at]) =>
     Effect.gen(function* () {
       const p = yield* project();
       yield* p.command(
@@ -1710,11 +1711,7 @@ serverTests("Rebuild", (it) => {
         `INSERT INTO other SELECT 9, '2026-01-01', 'x' FROM numbers(${rows})`,
       );
       const exchange = p.command("EXCHANGE TABLES events_new AND other");
-      const net = yield* before(
-        p.url,
-        ...first.map((match) => [match, Effect.void] as const),
-        [EMPTY, exchange],
-      );
+      const net = yield* before(p.url, [CREATE, Effect.void], [at, exchange]);
       yield* p.apply(net.url, /Unknown outcome/);
       const attempt = net.sent(CREATE)[0]!.queryId!;
       const refused =
@@ -1723,11 +1720,7 @@ serverTests("Rebuild", (it) => {
       yield* p.rebuild("restart", [], /Unknown outcome/);
       yield* exchange;
       // The same during resolve.
-      const again = yield* before(
-        p.url,
-        ...first.slice(1).map((match) => [match, Effect.void] as const),
-        [EMPTY, exchange],
-      );
+      const again = yield* before(p.url, [at, exchange]);
       yield* p.at(again.url)(["migrate", "resolve", attempt], refused);
       yield* exchange;
       yield* p.cmd(["migrate", "resolve", attempt]);

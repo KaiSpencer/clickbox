@@ -224,7 +224,7 @@ export const emptyIdentity = Effect.fn("Migration.emptyIdentity")(function* (
   );
   return found?.uuid;
 });
-// The same after the CREATE of a rebuild, if the table also has the definition
+// The same after the CREATE of a rebuild, if this table also has the definition
 // from the migration. Without a UUID, it can be another table.
 export const ownIdentity = Effect.fn("Migration.ownIdentity")(function* (
   root: string,
@@ -233,14 +233,15 @@ export const ownIdentity = Effect.fn("Migration.ownIdentity")(function* (
 ) {
   const index = steps.findIndex((s) => s.path === path);
   const name = steps[index]!.target;
+  const { expected, actual, identities } = yield* drift(
+    steps.slice(0, index + 1),
+    root,
+  );
   const uuid = yield* emptyIdentity(name);
-  if (!uuid) return undefined;
-  const { expected, actual } = yield* drift(steps.slice(0, index + 1), root);
   const only = (tables: readonly (typeof actual)[number][]) =>
     tables.filter((t) => t.name === name);
   return !differences(only(expected), only(actual)).length &&
-    // Still the table that was compared.
-    (yield* emptyIdentity(name)) === uuid
+    identities.get(name) === uuid
     ? uuid
     : undefined;
 });
@@ -1899,7 +1900,7 @@ export const resolveAttempt = Effect.fn("Migration.resolve")(function* (
       path,
       `${step.target} is still the view from before this statement, and Clickbox cannot prove that ClickHouse refused it, so the request may still arrive and would then delete whatever has this name. Do not run the statement yourself until you have ruled that out. The recovery guide says how. No history was recorded.`,
     );
-  const compared = fresh ? yield* emptyIdentity(step.target) : undefined;
+  const compared = new Map<string, string>();
   const replay = yield* openReplay(root);
   const before = yield* replay.at(steps.slice(0, index));
   const after = yield* replay.at(steps.slice(0, index + 1));
@@ -1912,7 +1913,7 @@ export const resolveAttempt = Effect.fn("Migration.resolve")(function* (
       !differences(before, after).length) ||
     differences(
       after,
-      yield* inspectAgainst(after, steps.slice(0, index + 1), names),
+      yield* inspectAgainst(after, steps.slice(0, index + 1), names, compared),
     ).length ||
     // The definition must belong to a view with another UUID.
     (old &&
@@ -1949,10 +1950,10 @@ export const resolveAttempt = Effect.fn("Migration.resolve")(function* (
     replacedBy(steps.slice(0, index)).get(step.target);
   if (replaced) yield* dropEnded(attempt, path);
   const kept = replaced || step.target;
+  const empty = fresh ? yield* emptyIdentity(kept) : undefined;
   const uuid = fresh
-    ? // Still the table that was compared.
-      (yield* emptyIdentity(kept)) === compared
-      ? compared
+    ? empty === compared.get(kept)
+      ? empty
       : undefined
     : id && (step.kind === "create" || replaced)
       ? yield* createdIdentity(kept)

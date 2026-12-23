@@ -12,7 +12,7 @@ import {
 import { fault, readsOf } from "./changes.ts";
 import { definedViews, ordinaryParts, sameViewQuery } from "./definition.ts";
 import { declarations, hasScalarSubquery } from "./facts.ts";
-import { batchKey, waits } from "./model.ts";
+import { batchKey, rebuildsIn, waits } from "./model.ts";
 import { inspectSchema, type Replay } from "./schema.ts";
 import type { MigrationSteps } from "./source.ts";
 import { quoteIdentifier, quoteString } from "./view-writes.ts";
@@ -178,13 +178,30 @@ export const checkKeptViews = Effect.fn("Schema.checkKeptViews")(function* (
   const texts = new Map<string, Set<string>>();
   const warn = (path: string, text: string) =>
     texts.set(path, new Set([...(texts.get(path) ?? []), text]));
+  // A run also stops at a rebuild whose table has rows by then. That is certain
+  // only if it has some now or if a statement before the copy
+  // can bring some.
+  const rebuilds = rebuildsIn(steps).filter((r) => pending.includes(r.swap));
+  const copies = new Set(
+    rebuilds.map((r) =>
+      pending.indexOf(pending.includes(r.copy) ? r.copy : r.swap),
+    ),
+  );
+  const fills = pending.findIndex(
+    (step) =>
+      (step.kind === "insert" && !step.copy) ||
+      ((step.kind === "renameTable" || step.kind === "exchangeTables") &&
+        !rebuilds.some((r) => r.swap === step || r.rename === step)),
+  );
   for (const [i, next] of pending.entries()) {
-    if (i !== copy && !waits(pending, i)) continue;
+    if (!copies.has(i) && !waits(pending, i)) continue;
     const before = steps.slice(0, applied + i);
     const kept = yield* keptReaders(before, retyped);
     if (!kept.size) continue;
     const expected = i ? yield* replay.at(before) : current;
     stops.set(i, { kept, expected });
+    if (!waits(pending, i) && i !== copy && !(fills >= 0 && fills < i))
+      continue;
     yield* checkUntil(
       { kept, steps: before, pending: pending.slice(0, i), next },
       current,

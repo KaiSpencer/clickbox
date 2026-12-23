@@ -1552,11 +1552,20 @@ serverTests("ordinary views", (it) => {
       }),
   );
 
-  it.effect.skipIf(!createUsers)(
-    "looks at the views before a run stops at the copy of a rebuild",
-    () =>
+  it.effect.each<[string, string]>(
+    createUsers
+      ? [
+          ["has rows", "now"],
+          ["gets rows in the same run", "seed"],
+          ["gets rows after the plan", "late"],
+        ]
+      : [],
+  )(
+    "looks at the views before a run stops at a rebuild whose table %s",
+    ([, rows]) =>
       Effect.gen(function* () {
         const p = yield* project;
+        const context = yield* Effect.context<never>();
         const url = yield* extended(p);
         yield* p.command(
           `GRANT SELECT, INSERT, CREATE TABLE ON clickbox.* TO ${new URL(url).username}`,
@@ -1575,8 +1584,11 @@ serverTests("ordinary views", (it) => {
           ].join(";\n"),
         );
         yield* at(["migrate", "apply"]);
-        yield* p.command("INSERT INTO copies VALUES (1)");
+        const insert = p.command("INSERT INTO copies VALUES (1)");
+        if (rows === "now") yield* insert;
         const change = yield* p.addMigration("change", dates.change);
+        if (rows === "seed")
+          yield* p.addMigration("seed", "INSERT INTO copies (id) VALUES (1)");
         yield* p.addMigration(
           "rebuild",
           [
@@ -1587,9 +1599,12 @@ serverTests("ordinary views", (it) => {
           ].join(";\n"),
         );
         yield* p.addMigration("later", "CREATE OR REPLACE " + dates.a);
+        // An empty table needs no copy, so there may be no stop.
         yield* at(
           ["migrate", "plan"],
-          /change.*: View a reads what .* Date32.* Do that before \d+_rebuild, which waits for a copy/,
+          rows === "late"
+            ? undefined
+            : /change.*: View a reads what .* Date32.* Do that before \d+_rebuild, which waits for a copy/,
         );
         // The target cannot judge this one before.
         yield* p.fs.writeFileString(
@@ -1597,7 +1612,20 @@ serverTests("ordinary views", (it) => {
           final("ts"),
         );
         const { confirmation } = yield* at(["migrate", "plan"]);
-        yield* at(
+        const net = yield* proxy(url, {
+          rules: [
+            {
+              match: /^\s*CREATE TABLE copies_new/,
+              fault: {
+                holdRequest: () =>
+                  Effect.runPromiseWith(context)(
+                    rows === "late" ? Effect.orDie(insert) : Effect.void,
+                  ),
+              },
+            },
+          ],
+        });
+        yield* p.at(net.url)(
           ["migrate", "apply", "--confirm", confirmation],
           /rebuild run copies.*\\nDo not read view a until a migration replaces it. It has x as Date, .* Date32/,
         );

@@ -570,5 +570,7 @@ export const drift = Effect.fn("Schema.drift")(function* (
     actual,
     replacements,
     changes: [...differences(expected, actual), ...replacements],
+    // The UUIDs of the tables that were compared.
+    identities: live,
   };
 });

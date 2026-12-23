@@ -425,18 +425,12 @@ const execute = Effect.fn("Migrator.execute")(function* (
     created = yield* (
       identified ? live.own(step.path) : createdIdentity(step.target)
     ).pipe(uncertain);
-  if (identified && !created)
-    return yield* new ExecutionUncertain({
-      path: step.path,
-      attempt,
-      cause: `${step.target} is not empty or not as the migration defines it, so it can be another table.`,
-    });
   // `migrate resolve` can have ended this attempt, and then another command can
   // have replaced the table before its UUID was read above. While the attempt is
   // open, nothing else runs.
   if (
     live?.track &&
-    (created || settled) &&
+    (identified || created || settled) &&
     (yield* journal.read.pipe(uncertain)).some(
       (e) => e.attempt === attempt && e.phase === "verified",
     )
@@ -445,6 +439,12 @@ const execute = Effect.fn("Migrator.execute")(function* (
       path: step.path,
       reason:
         "This statement ran, and migrate resolve recorded it before this command did. Nothing more was run. Check migrate status, then run migrate apply again.",
+    });
+  if (identified && !created)
+    return yield* new ExecutionUncertain({
+      path: step.path,
+      attempt,
+      cause: `${step.target} is not empty or not as the migration defines it, so it can be another table.`,
     });
   yield* record("succeeded").pipe(uncertain);
   // Nobody approved it, but a later statement must still find this one.
@@ -584,6 +584,24 @@ const applyLive = Effect.fn("Migrator.applyLive")(function* (
     unfinished: (step: MigrationSteps[number]) =>
       checkUnfinished(root, id, [step], missingJobs).pipe(
         Effect.andThen(checkCopied(id, steps, step)),
+        // The rows can have come after the plan. Then this is where the run stops.
+        Effect.catchTag("InvalidMigration", (error) =>
+          Effect.gen(function* () {
+            const swap = pending.indexOf(step);
+            const stop =
+              approved.views?.stops.get(swap - 1) ??
+              approved.views?.stops.get(swap);
+            const outdated = stop
+              ? yield* outdatedUntilLater(stop.kept, stop.expected).pipe(
+                  Effect.orElseSucceed(() => ""),
+                )
+              : "";
+            return yield* new InvalidMigration({
+              path: error.path,
+              reason: error.reason + outdated,
+            });
+          }),
+        ),
         Effect.provideService(FileSystem.FileSystem, fs),
       ),
     fresh: new Set(rebuildsIn(steps).map((r) => r.create.path)),
