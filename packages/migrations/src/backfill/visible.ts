@@ -17,35 +17,67 @@ const stateOf = (destination: string, next: Next) =>
 
 // Nodes that use a name and never give it to something else.
 const uses = ["Identifier", "Function", "TableIdentifier", "QueryParameter"];
+// The parts of a query that can't leave out rows. A second filter, such as
+// PREWHERE, HAVING, SAMPLE or the ON of a join, can skip other rows than the
+// range does, and the comparison would not see that.
+const parts: Record<string, readonly string[]> = {
+  SelectQuery: [
+    "with",
+    "distinct",
+    "select",
+    "tables",
+    "group_by",
+    "group_by_all",
+    "order_by",
+  ],
+  TablesInSelectQueryElement: ["table_expression", "array_join"],
+  TableExpression: [
+    "database_and_table_name",
+    "table_function",
+    "subquery",
+    "final",
+  ],
+};
 /**
- * Whether the filter of a job surely reads the column of the source with this
- * name. An alias, a REPLACE or a list of column aliases can give the name to
- * another value, as can the prefix of an APPLY, and `WITH source AS (SELECT …)`
- * can replace the source itself.
- * The rules for that depend on settings and on the version. So any of them stops
- * the job, wherever it is, as does anything else with that name that is not
- * known here. Not even `source.key AS key` is sure, because a column can have a
- * dot in its name.
+ * Whether the rows of a job surely depend only on its range, and the range on
+ * the column of the source with this name. An alias, a REPLACE, the prefix of
+ * an APPLY or a list of column aliases can give the name to another value, and
+ * `WITH source AS (SELECT …)` can replace the source itself. The rules for that
+ * depend on settings and on the version. So any of them stops the job, wherever
+ * it is, as does anything else with that name that is not known here. Not even
+ * `source.key AS key` is sure, because a column can have a dot in its name.
  */
 export const readsColumn = (ast: unknown, key: string): boolean => {
-  if (!ast || typeof ast !== "object") return true;
-  if (Array.isArray(ast)) return ast.every((n) => readsColumn(n, key));
-  const { type, name, alias } = ast as Record<string, unknown>;
-  return (
-    type !== "WithElement" &&
-    type !== "ColumnsApplyTransformer" &&
-    !("column_aliases" in ast) &&
-    (alias !== key || (type === "Identifier" && name === key)) &&
-    (name !== key || uses.includes(String(type))) &&
-    Object.values(ast).every((n) => readsColumn(n, key))
-  );
+  // The planner has already compared the one WHERE that a job must have.
+  let ranges = 0;
+  const sure = (node: unknown): boolean => {
+    if (!node || typeof node !== "object") return true;
+    if (Array.isArray(node)) return node.every(sure);
+    const { type, name, alias } = node as Record<string, unknown>;
+    const known = parts[String(type)];
+    if ("where" in node) ranges++;
+    return (
+      type !== "WithElement" &&
+      type !== "ColumnsApplyTransformer" &&
+      !("column_aliases" in node) &&
+      !("parametrised_alias" in node) &&
+      (!known ||
+        Object.keys(node).every((k) =>
+          ["type", "where", ...known].includes(k),
+        )) &&
+      (alias !== key || (type === "Identifier" && name === key)) &&
+      (name !== key || uses.includes(String(type))) &&
+      Object.values(node).every(sure)
+    );
+  };
+  return sure(ast) && ranges === 1;
 };
 
 type Rows = {
   readonly source: string;
   readonly destination: string;
   readonly column: string;
-  // Whether the WHERE of the job surely reads it.
+  // Whether the rows of the job surely depend only on its range.
   readonly certain: boolean;
   readonly where: (column: string) => string;
   readonly bounds: Record<string, string>;
@@ -104,7 +136,7 @@ export const checkFindsAll = Effect.fn("Backfill.checkFindsAll")(function* (
   if (!certain)
     return yield* fault(
       name,
-      `${state} The WHERE of this job reads ${column}, but Clickbox can't be sure which column that is, because of an alias or a WITH in the query. See https://clickbox.dev/docs/backfills#queries-that-clickbox-cant-check. ` +
+      `${state} The WHERE of this job reads ${column}, but something else in its query can change which rows that finds. See https://clickbox.dev/docs/backfills#queries-that-clickbox-cant-check. ` +
         (copied
           ? `Compare ${destination} with ${source} yourself, as described in https://clickbox.dev/docs/backfills#check-a-job-from-version-080-or-earlier. To have Clickbox check it, change the query in a new job with a new destination table.`
           : "Change the query, in a new job if you already tried to run this one."),

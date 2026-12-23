@@ -583,6 +583,10 @@ serverTests("Rows that ClickHouse skips", (it) => {
                   " WHERE $1 AND sleepEachRow(0.0005) = 0) = ",
                 );
                 expect(slow).not.toBe(sql);
+                // Only shared storage needs it, so no answer here shows it.
+                expect(sql).toMatch(
+                  /enable_shared_storage_snapshot_in_query = 1/,
+                );
                 return slow;
               },
             },
@@ -607,6 +611,7 @@ serverTests("Rows that ClickHouse skips", (it) => {
     ["an expression AS k", month("real"), "real + 0 AS k"],
     ["REPLACE", month("real"), "* EXCEPT (real, id) REPLACE (real AS k)"],
     ["an alias in a subquery", month("k"), nested],
+    ["a second filter", month("k"), "k FROM visits PREWHERE k >= 1735689600"],
     ["a dot in a name", month("`visits.k`"), "visits.k AS k"],
     [
       "WITH instead of the source",
@@ -679,7 +684,7 @@ serverTests("Rows that ClickHouse skips", (it) => {
           }),
         );
         const write = Effect.fn(function* (select: string) {
-          const query = `${select.startsWith("WITH") ? "" : "SELECT "}${select} FROM visits ${where}`;
+          const query = `${select.startsWith("WITH") ? "" : "SELECT "}${select}${select.includes("PREWHERE") ? "" : " FROM visits"} ${where}`;
           yield* f.file(dir + "backfill.sql", "INSERT INTO copied " + query);
           yield* f.file(
             dir + "verify.sql",
@@ -703,7 +708,7 @@ serverTests("Rows that ClickHouse skips", (it) => {
         yield* fill("America/New_York");
         if (label.startsWith("unsure")) {
           yield* run(
-            /Nothing was copied\. The WHERE of this job reads k, but Clickbox can't be sure which column that is/,
+            /Nothing was copied\. The WHERE of this job reads k, but something else in its query can change which rows that finds/,
           );
           expect(yield* copied).toBe(0);
           // A job that an older version started copies no further batch.
@@ -717,7 +722,7 @@ serverTests("Rows that ClickHouse skips", (it) => {
           );
           yield* cli(
             "resume",
-            /copied already has rows of this job.*can't be sure which column/,
+            /copied already has rows of this job.*something else in its query/,
             "--ingestion-paused",
           );
           expect(yield* cli("status")).toMatchObject({ completed: 1 });

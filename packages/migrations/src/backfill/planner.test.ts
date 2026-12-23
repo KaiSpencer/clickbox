@@ -163,7 +163,7 @@ it("names the limit that stopped a batch", () => {
   expect(stopped(undefined, "socket hang up")).toBe("");
 });
 
-it.effect("knows when the filter of a job surely reads its column", () =>
+it.effect("knows when the rows of a job surely depend only on its range", () =>
   Effect.gen(function* () {
     const filter = "WHERE k >= {from:UInt64} AND k < {to:UInt64}";
     for (const [query, certain] of [
@@ -177,6 +177,14 @@ it.effect("knows when the filter of a job surely reads its column", () =>
       ["WITH s(k) AS (SELECT other FROM s) SELECT k FROM s", false],
       ["WITH s AS (SELECT * FROM o) SELECT k FROM s", false],
       ["SELECT COLUMNS('^x$') APPLY(toUInt64, 'k') FROM s", false],
+      ["SELECT real AS {name:Identifier} FROM s", false],
+      ["SELECT DISTINCT k FROM s FINAL", true],
+      ["SELECT k, tag FROM s ARRAY JOIN tags AS tag", true],
+      // A second filter can skip other rows than the range.
+      ["SELECT k FROM s PREWHERE paid", false],
+      ["SELECT k FROM s SAMPLE 1/2", false],
+      ["SELECT k, x IN (SELECT x FROM s WHERE x > 1) AS o FROM s", false],
+      ["SELECT k, x IN (SELECT x FROM s JOIN o ON x > y) AS z FROM s", false],
       ["SELECT k FROM s AS s(k)", false],
       ["SELECT k FROM s AS s(other, k)", false],
       ["SELECT k AS day, max(k) AS last FROM s", true],
@@ -198,6 +206,22 @@ it.effect("knows when the filter of a job surely reads its column", () =>
       const ast = yield* parseSql(`INSERT INTO d ${query} ${filter}`);
       expect([query, readsColumn(ast, "k")]).toEqual([query, certain]);
     }
+    for (const [clause, certain] of [
+      ["GROUP BY k", true],
+      ["GROUP BY ALL", true],
+      ["ORDER BY k", true],
+      ["GROUP BY k HAVING k > 1", false],
+      ["QUALIFY k > 1", false],
+      ["LIMIT 1", false],
+      ["LIMIT 1 BY k", false],
+    ] as const)
+      expect([
+        clause,
+        readsColumn(
+          yield* parseSql(`INSERT INTO d SELECT k FROM s ${filter} ${clause}`),
+          "k",
+        ),
+      ]).toEqual([clause, certain]);
     // Names that functions, parameters and tables have too.
     for (const key of ["count", "from", "s"])
       expect(

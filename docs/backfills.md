@@ -298,7 +298,7 @@ The error says which of these applies:
 
 ### Queries that Clickbox can't check
 
-For this comparison, Clickbox must be sure which column the `WHERE` of the job reads. It stops if something in the query could change that. Jobs from `backfill create` never do this. In a job that you wrote yourself, these stop if the source is `events` and the range column is `id`:
+For this comparison, Clickbox must be sure that only the range decides which rows the job reads. It stops if something else in the query could change that. Jobs from `backfill create` never do this. In a job that you wrote yourself, these stop if the source is `events` and the range column is `id`:
 
 | In `backfill.sql` | Example | Instead |
 | --- | --- | --- |
@@ -307,11 +307,14 @@ For this comparison, Clickbox must be sure which column the `WHERE` of the job r
 | `REPLACE` | `SELECT * REPLACE (user_id AS id)` | List the columns |
 | The same in a subquery | `id IN (SELECT user_id AS id FROM users)` | Use another alias, or none |
 | A name in `WITH`, or of a table | `WITH 5 AS id` or `FROM events AS id` | Use another name |
+| An alias from a parameter | `SELECT user_id AS {name:Identifier}` | Write the name |
+| A second filter, also in a subquery: `PREWHERE`, `HAVING`, `QUALIFY`, `SAMPLE`, `LIMIT` or `JOIN` | `PREWHERE paid = 1` | Copy the rows that you need into another table, and use that as the source. Or filter when you query the destination. |
+| A `WHERE` in a subquery | `id IN (SELECT id FROM users WHERE …)` | The same |
 | Any `WITH` that names a query | `WITH u AS (SELECT …)` | Write it as a subquery |
 | `APPLY` | `SELECT COLUMNS('x') APPLY(toString)` | List the columns |
 | A list of column names for a table | `FROM events AS e(id, name)` | Leave out the list |
 
-`SELECT id`, `SELECT id AS id`, `SELECT *`, `SELECT id AS event_id` and `WITH 5 AS n` are fine. A job that an older version started stops too, before its next batch.
+`SELECT id`, `SELECT id AS id`, `SELECT *`, `SELECT id AS event_id`, `WITH 5 AS n`, `DISTINCT`, `FINAL`, `ARRAY JOIN`, `GROUP BY` and `ORDER BY` are fine. A job that an older version started stops too, before its next batch.
 
 If SQL reads the name of the range column as a value, such as `null` or `true`, put it in backticks. Otherwise the job is refused.
 
@@ -381,12 +384,12 @@ SETTINGS
   group_by_overflow_mode = 'throw', sort_overflow_mode = 'throw',
   result_overflow_mode = 'throw', set_overflow_mode = 'throw',
   join_overflow_mode = 'throw', transfer_overflow_mode = 'throw',
-  distinct_overflow_mode = 'throw'
+  distinct_overflow_mode = 'throw', select_sequential_consistency = 1
 ```
 
 The settings make sure that a limit of your profile causes an error instead of a wrong answer.
 
-No rows means that nothing is missing. **Change it so that it counts what your view counts.** If the view has conditions, in a `WHERE` for example, add them to both `countIf` of the source. For a `sum`, use `sumIf(amount, …)` for `expected` only, and keep `countIf` for the row counts. They find a group that is missing although its sum is 0. A `SummingMergeTree` removes such groups itself, so there they are no mistake. If the view has more keys, add them next to `ts`.
+No rows means that nothing is missing. **Change it so that it counts what your view counts.** If the view has conditions, in a `WHERE` for example, add them to both `countIf` of the source. For a `sum` of a column that is not `Nullable`, use `sumIf(amount, …)` for `expected` only, and keep `countIf` for the row counts. They find a group that is missing although its sum is 0. A `SummingMergeTree` removes such groups itself, so there they are no mistake. If the view has more keys, add them next to `ts`. This query can't check anything else, such as the sum of a `Nullable` column, `min` or `uniqState`. For those, [fill a new destination](#fill-a-new-destination) and compare the two tables.
 
 The result only counts if both tables still hold what the job copied. Rows that expired, were deleted or were replaced in one of the tables since then also show up as differences. So do rows that reached the source but not the view.
 
@@ -398,7 +401,7 @@ If the rows of the source were stored under another time zone, a backfill can re
 
 1. Add a table for the copy to your schema, such as `events_copy`. Use a plain `MergeTree`, and give it only the columns that the query of the job reads, without `MATERIALIZED`, `ALIAS` or `TTL`.
 2. Pause writes to the source, wait for running inserts, and keep writes paused until the new job is `verified`.
-3. Copy all rows, without a `WHERE`. If this fails or its connection drops, drop the copy and begin again with an empty one.
+3. Copy all rows, without a `WHERE`. If this fails or its connection drops, some of its rows can still arrive later. Then never use this table, or another one with its name. Begin again with a table under a new name.
 
    ```sql
    INSERT INTO events_copy (ts, id)
@@ -414,7 +417,7 @@ If the rows of the source were stored under another time zone, a backfill can re
      group_by_overflow_mode = 'throw', sort_overflow_mode = 'throw',
      result_overflow_mode = 'throw', set_overflow_mode = 'throw',
      join_overflow_mode = 'throw', transfer_overflow_mode = 'throw',
-     distinct_overflow_mode = 'throw'
+     distinct_overflow_mode = 'throw', select_sequential_consistency = 1
    ```
 
 4. Check the copy. Go on only if this returns `ok = 1`:
@@ -434,7 +437,7 @@ If the rows of the source were stored under another time zone, a backfill can re
      group_by_overflow_mode = 'throw', sort_overflow_mode = 'throw',
      result_overflow_mode = 'throw', set_overflow_mode = 'throw',
      join_overflow_mode = 'throw', transfer_overflow_mode = 'throw',
-     distinct_overflow_mode = 'throw'
+     distinct_overflow_mode = 'throw', select_sequential_consistency = 1
    ```
 
 5. Copy the folder of the stopped job, such as `backfills/events_mv/`, to a new name. In its three files, replace the source with `events_copy`, and remove `checked` from `backfill.json`. If the stopped job has already copied rows, also use a [new destination](#fill-a-new-destination). Then run the new job.
@@ -453,7 +456,7 @@ This works for every view and engine. It leaves the old destination as it is, so
 
 A migration that waits for a stopped job stays blocked, so let it wait for the new job.
 
-Rows that expired or were deleted in the source won't be in the new destination. Neither will rows that something other than the view wrote to the old one. So keep the old tables and their views until you are sure that you don't need them. Until then you can drop the new ones at any time and begin again.
+Rows that expired or were deleted in the source won't be in the new destination. Neither will rows that something other than the view wrote to the old one. So keep the old tables and their views until you are sure that you don't need them. Until then you can drop the new ones at any time and begin again under other names.
 
 ### Insert the missing rows
 
@@ -462,7 +465,7 @@ For simple counts there is a shorter way, which adds only the difference between
 **Use it only if all of this is true.** Otherwise [fill a new destination](#fill-a-new-destination).
 
 - **The view only counts:** `SELECT <keys>, count() FROM events GROUP BY <keys>`, with columns of the source as keys and nothing else. If it leaves out rows, for example with `WHERE`, `PREWHERE` or a join, this statement would add them. A job that you wrote yourself must have the same query, plus its range. A difference of `min`, `max`, or a state such as `avgState` can't be computed. With a `sum`, a missing group whose sum is 0 would not be found.
-- **The destination is a `MergeTree` or `SummingMergeTree` table,** or an `AggregatingMergeTree` whose column is a `SimpleAggregateFunction(sum, …)`. Their replicated and shared forms count too. In a `ReplacingMergeTree`, for example, the new row could replace the old one instead of adding to it.
+- **The destination is a `MergeTree` or `SummingMergeTree` table,** or an `AggregatingMergeTree` whose column is a `SimpleAggregateFunction(sum, …)`. Don't use it for replicated or shared tables, which includes every table in ClickHouse Cloud: a replica that is behind can report rows as missing that are already there. In a `ReplacingMergeTree`, for example, the new row could replace the old one instead of adding to it.
 - **Queries of the destination add up the rows of a group,** as they already have to for the view.
 - **No materialized view reads the destination.** If one fails during the insert, its table misses rows and the comparison doesn't show it. This query must return `[]`:
 
@@ -508,7 +511,7 @@ For simple counts there is a shorter way, which adds only the difference between
      group_by_overflow_mode = 'throw', sort_overflow_mode = 'throw',
      result_overflow_mode = 'throw', set_overflow_mode = 'throw',
      join_overflow_mode = 'throw', transfer_overflow_mode = 'throw',
-     distinct_overflow_mode = 'throw'
+     distinct_overflow_mode = 'throw', select_sequential_consistency = 1
    ```
 
 4. Run the comparison again. Resume writes once it returns no rows.
