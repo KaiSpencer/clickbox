@@ -17,7 +17,7 @@ import {
   waits,
 } from "./model.ts";
 import { checkCopied, checkLateWrites, waitingRebuild } from "./rebuild.ts";
-import { additions, notReady, waiting } from "./leftovers.ts";
+import { additions, notReady, reused, waiting } from "./leftovers.ts";
 import { olderServer } from "./older-server.ts";
 import { replacedBy } from "./definition.ts";
 import { drift, tableIds } from "./schema.ts";
@@ -41,6 +41,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as Layer from "effect/Layer";
 import * as Semaphore from "effect/Semaphore";
+import * as Console from "effect/Console";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import {
@@ -81,6 +82,8 @@ type Live = {
   absent: ReadonlySet<string>;
   // The names that each statement adds.
   added: Effect.Success<ReturnType<typeof additions>>;
+  // The statements that ran before this run.
+  earlier: ReadonlySet<string>;
   // Statements on ordinary views.
   ordinary: Reviewed["ordinary"];
   // Attempts in the journal at plan time, and those of this process.
@@ -214,6 +217,16 @@ const execute = Effect.fn("Migrator.execute")(function* (
   const sender =
     live && !nothing ? yield* waiting(step) : { db, refused: undefined };
   if (sender.refused !== undefined) return yield* unsent(sender.refused);
+  if (live) {
+    // Before it is sent, so that a lost reply cannot hide this.
+    const notes = yield* reused(
+      new Map([[step.path, live.added.get(step.path) ?? []]]),
+      [step],
+      (path) => live.earlier.has(path),
+    );
+    for (const note of notes.values())
+      yield* Console.error("Clickbox: " + note);
+  }
   const attempt = [crypto.randomUUID(), identity, other, old]
     .filter(Boolean)
     .join(":");
@@ -602,7 +615,10 @@ const applyLive = Effect.fn("Migrator.applyLive")(function* (
     replaced: replacedBy(steps.slice(0, steps.length - pending.length)),
     rewrites: reviewed.rewrites,
     absent: reviewed.absent,
-    added: yield* additions(steps, reviewed.absent),
+    added: yield* additions(steps, reviewed.absent, reviewed.idle),
+    earlier: new Set(
+      steps.slice(0, steps.length - pending.length).map((step) => step.path),
+    ),
     ordinary: reviewed.ordinary,
     attempts: new Set(history.map((e) => e.attempt)),
     unfinished: (step: MigrationSteps[number]) =>
@@ -801,7 +817,17 @@ function makeMigrator(lock: Semaphore.Semaphore) {
             approved?.views?.warnings ?? new Map<string, string>();
           const applied = steps.length - pending.length;
           const older = preview
-            ? yield* olderServer(pending)
+            ? yield* olderServer(
+                pending.filter((s) => !views.absent.has(s.path)),
+              )
+            : new Map<string, string>();
+          const waiting = new Set(pending.map((s) => s.path));
+          const old = preview
+            ? yield* reused(
+                yield* additions(steps, views.absent, views.idle),
+                pending,
+                (path) => !waiting.has(path),
+              )
             : new Map<string, string>();
           return {
             ...(blocked
@@ -828,7 +854,12 @@ function makeMigrator(lock: Semaphore.Semaphore) {
                 path,
                 kind,
                 warning:
-                  [...warnings, older.get(path), viewWarnings.get(path)]
+                  [
+                    ...warnings,
+                    old.get(path),
+                    older.get(path),
+                    viewWarnings.get(path),
+                  ]
                     .filter(Boolean)
                     .join(" ") || undefined,
                 target,

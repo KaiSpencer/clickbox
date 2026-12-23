@@ -77,10 +77,15 @@ export const tableUuid = Effect.fn("Migration.tableUuid")(function* (
     ? row.uuid
     : undefined;
 });
+// Other statements that are never sent only name projections. The comparison
+// with the recorded schema covers those.
+const dropsObject = ({ kind }: MigrationSteps[number]) =>
+  kind === "dropTable" || kind === "dropView" || kind === "dropColumn";
 // Without this grant an existing table or column looks absent.
 const canSeeDrop = Effect.fn("Migration.canSeeDrop")(function* (
   step: MigrationSteps[number],
 ) {
+  if (!dropsObject(step)) return;
   const db = yield* Database;
   const grant =
     (step.kind === "dropColumn" ? "SHOW COLUMNS" : "SHOW TABLES") +
@@ -98,6 +103,7 @@ const canSeeDrop = Effect.fn("Migration.canSeeDrop")(function* (
 export const provenAbsent = Effect.fn("Migration.provenAbsent")(function* (
   step: MigrationSteps[number],
 ) {
+  if (!dropsObject(step)) return;
   yield* canSeeDrop(step);
   const db = yield* Database;
   const column = step.kind === "dropColumn" ? step.column : undefined;
@@ -1768,7 +1774,7 @@ export const resolveAttempt = Effect.fn("Migration.resolve")(function* (
   const path = result.failure.path;
   const index = steps.findIndex((s) => s.path === path);
   const step = steps[index]!;
-  const { rewrites, absent } = yield* validateDeployment(steps);
+  const { rewrites, absent, idle } = yield* validateDeployment(steps);
   // `migrate apply` never sends the copy of a rebuild either.
   const copied = step.kind === "insert" && !!step.copy;
   if (absent.has(path) || copied) {
@@ -1936,7 +1942,7 @@ export const resolveAttempt = Effect.fn("Migration.resolve")(function* (
         " No history was recorded.",
     );
   // The definition changes first, and the files go later.
-  const uncleaned = yield* notCleaned(step);
+  const uncleaned = yield* notCleaned(step, idle);
   if (uncleaned)
     return yield* fault(path, uncleaned + " No history was recorded.");
   if (
