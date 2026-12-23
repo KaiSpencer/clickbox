@@ -376,12 +376,9 @@ export const outdatedColumns = Effect.fn("Schema.outdatedColumns")(function* (
 });
 // DESCRIBE prints a Tuple with named fields over several lines, and definitions
 // have it in one. A setting would change that, but not every account may set it.
+// A line break in a name or a value is escaped, so this finds none of those.
 const oneLine = (type: string) =>
-  type.replace(
-    /('(?:[^'\\]|\\[^])*'|`(?:[^`\\]|\\[^])*`)|([(,])\n */g,
-    (_, quoted?: string, before?: string) =>
-      quoted ?? (before === "," ? ", " : "("),
-  );
+  type.replace(/([(,])\n */g, (_, before) => (before === "," ? ", " : "("));
 const unreadable = (name: string) =>
   fault(
     name,

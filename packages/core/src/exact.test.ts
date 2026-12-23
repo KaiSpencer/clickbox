@@ -7,6 +7,7 @@ import {
   bytesOf,
   DefinitionName,
   DefinitionText,
+  exactType,
   hasBytes,
   looksLike,
   markedName,
@@ -101,3 +102,21 @@ test("is how every query reads a definition", () => {
   });
   expect(uses.length).toBeGreaterThan(6);
 });
+
+it.effect.each<readonly [string, string, string | undefined]>([
+  [
+    "LowCardinality(Enum8('\uFFFD' = 1))",
+    "Enum8('\\xFF' = 1)",
+    "LowCardinality(Enum8('\\xFF' = 1))",
+  ],
+  ["Enum8('\uFFFD' = 1)", "Enum8('\\xFF' = 2)", undefined],
+  ["Enum8('\uFFFD' = 1)", "Enum8('a' = 1)", undefined],
+  ["Enum8('\uFFFD' = 1)", "Enum16('\\xFF' = 1)", undefined],
+])("reads %s from the exact text %s as %s", ([shown, exact, expected]) =>
+  Effect.gen(function* () {
+    const db = {
+      rows: () => Effect.succeed([{ type: `Array(Array(${exact}))` }]),
+    };
+    expect(yield* exactType(db, "SELECT 1", "c", shown)).toBe(expected);
+  }),
+);

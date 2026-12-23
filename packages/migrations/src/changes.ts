@@ -45,6 +45,10 @@ export class InvalidMigration extends Schema.TaggedError<InvalidMigration>()(
   "InvalidMigration",
   { path: Schema.String, reason: Schema.String },
 ) {
+  // A name in a definition can have bytes that no text can hold.
+  constructor(fields: { path: string; reason: string }) {
+    super({ path: unmarked(fields.path), reason: unmarked(fields.reason) });
+  }
   get file() {
     return this.path.replace(/#\d+$/, "");
   }
@@ -54,7 +58,7 @@ export class InvalidMigration extends Schema.TaggedError<InvalidMigration>()(
 }
 
 export const fault = (path: string, reason: string) =>
-  new InvalidMigration({ path: unmarked(path), reason: unmarked(reason) });
+  new InvalidMigration({ path, reason });
 // Names what generation cannot change yet in an existing table, or nothing if
 // the definitions cannot be read.
 export const unsupportedChange = Effect.fn("Schema.unsupportedChange")(

@@ -845,17 +845,14 @@ export const migrate = Effect.fn("CLI.command")(function* (args: string[]) {
     ),
   );
   if (result._tag === "Failure") {
-    const error = unmarked(diagnostic(result.failure));
+    const error = diagnostic(result.failure);
     if (json)
       yield* Console.log(
         JSON.stringify({
           error,
           ...(result.failure instanceof InvalidMigration &&
           result.failure.reason.startsWith("rebuild_required:")
-            ? {
-                code: "rebuild_required",
-                target: unmarked(result.failure.path),
-              }
+            ? { code: "rebuild_required", target: result.failure.path }
             : {}),
         }),
       );

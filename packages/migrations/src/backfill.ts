@@ -7,7 +7,7 @@ import {
   stoppedBy,
 } from "./attempt.ts";
 import { Database } from "@clickbox/core";
-import { parseExact } from "@clickbox/core/exact";
+import { parseSql } from "@clickbox/core/parser";
 import { editorTokens, migrationStatements } from "@clickbox/core/lexer";
 import { resolve } from "node:path";
 import { checkReplicas } from "./replicas.ts";
@@ -197,14 +197,14 @@ export const readJob = Effect.fn("Backfill.read")(function* (
         "Use one statement with {from:UInt64} and {to:UInt64} bounds in each file.",
       );
   }
-  const ast = yield* parseExact(sql).pipe(
+  const ast = yield* parseSql(sql).pipe(
     Effect.mapError(() => fault(name, "Invalid backfill SQL.")),
   );
   // Older versions accepted SETTINGS in the check, but refused the word anywhere
   // in the insert. Where only a name has it, the check can't have the clause.
   const named = /\bSETTINGS\b/i.test(sql);
   const check = named
-    ? yield* parseExact(verify).pipe(
+    ? yield* parseSql(verify).pipe(
         Effect.mapError(() => fault(name, "Invalid verification SQL.")),
       )
     : undefined;

@@ -308,6 +308,28 @@ it.live("adds and drops projections whose names have such bytes", () =>
     );
     yield* Effect.flatMap(load(root), reconstruct);
     yield* fs.remove(dirname(same), { recursive: true });
+    // Only the last of these names is there at the end.
+    const add = (name: string) =>
+      `ALTER TABLE p ADD PROJECTION IF NOT EXISTS \`${name}\` (SELECT id ORDER BY id);`;
+    const drop = (name: string) => `ALTER TABLE p DROP PROJECTION \`${name}\`;`;
+    for (const [last, message] of [
+      [add("r\\xFE"), undefined],
+      [add("r\\xFF"), "Projection p.r\\xFF already exists"],
+      [drop("s\\xFF"), "p.s\\xFF"],
+    ] as const) {
+      const path = yield* createMigration(
+        root,
+        "sequence",
+        [add("r\\xFF"), drop("r\\xFF"), add("r\\xFE"), last].join("\n"),
+      );
+      const result = yield* Effect.match(
+        Effect.flatMap(load(root), reconstruct),
+        { onFailure: String, onSuccess: () => undefined },
+      );
+      if (message) expect(result).toContain(message);
+      else expect(result).toBeUndefined();
+      yield* fs.remove(dirname(path), { recursive: true });
+    }
     yield* save(", PROJECTION `p\\xFF` (SELECT id ORDER BY id)");
     expect((yield* generate(root, "dropped", {})).sql).toEqual([
       "ALTER TABLE p DROP PROJECTION `q\\xFE`;",

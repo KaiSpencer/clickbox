@@ -1,3 +1,4 @@
+import { clickbox } from "./fixtures.ts";
 import { Effect, Schema } from "effect";
 import { expect } from "@effect/vitest";
 import { Database, type DatabaseShape } from "@clickbox/core";
@@ -388,7 +389,8 @@ serverTests("Definitions with bytes that are not UTF-8", (it) => {
 
   it.effect("are shown as \\xFF in messages", () =>
     Effect.gen(function* () {
-      const { exec, file, addMigration, command } = yield* emptyProject;
+      const { exec, file, addMigration, command, migrations, url, cwd } =
+        yield* emptyProject;
       const save = (columns: string) =>
         file(
           "schema/events.sql",
@@ -409,6 +411,8 @@ serverTests("Definitions with bytes that are not UTF-8", (it) => {
       expect(plan).toContain("MATERIALIZE PROJECTION `p\\\\xFF`");
       expect(plan).toContain("CLEAR PROJECTION `p\\\\xFF`");
       expect(plan).not.toMatch(/\\udc|[\uDC80-\uDCFF]/i);
+      const text = yield* clickbox(["migrate", "plan", migrations], url, cwd);
+      expect(text.stdout).toContain("CLEAR PROJECTION `p\\xFF`");
     }),
   );
 
