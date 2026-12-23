@@ -13,7 +13,7 @@ const children = (value: unknown): readonly Node[] => {
 };
 const parts = (value: Node) =>
   Array.isArray(value.name_parts) ? value.name_parts.map(String) : [];
-const membership = /^(global)?(not)?(null)?in(ignoreset)?$/i;
+export const membership = /^(global)?(not)?(null)?in(ignoreset)?$/i;
 
 function identifiers(value: unknown, found = new Set<string>()) {
   if (!value || typeof value !== "object") return found;

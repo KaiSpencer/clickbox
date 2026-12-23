@@ -38,9 +38,9 @@ import {
 } from "./model.ts";
 import { validateDeployment, viewDefiner } from "./validate.ts";
 import {
-  aliases,
   clashes,
   declaredColumns,
+  membership,
   queryReads,
   trigger,
   type TableFunction,
@@ -351,23 +351,42 @@ export function additionBreaks(
     ? "needs " + table + " to keep its number of columns"
     : undefined;
 }
-const withElement = Schema.is(
-  Schema.Struct({ type: Schema.Literal("WithElement"), name: Schema.String }),
-);
-// The names of the queries in WITH.
-const withNames = (value: unknown): readonly string[] =>
-  value && typeof value === "object"
-    ? [
-        ...(withElement(value) ? [value.name] : []),
-        ...Object.values(value).flatMap(withNames),
-      ]
-    : [];
 const identifierNode = Schema.is(
   Schema.Struct({
     type: Schema.Literals(["Identifier", "TableIdentifier"]),
     name: Schema.String,
   }),
 );
+const isSelect = Schema.is(
+  Schema.Struct({ type: Schema.Literal("SelectQuery") }),
+);
+const aliased = Schema.is(Schema.Struct({ alias: Schema.String }));
+// Whether a query calls something by a name, leaving out the queries in it.
+const calls = (value: unknown, name: string): boolean =>
+  !!value &&
+  typeof value === "object" &&
+  !isSelect(value) &&
+  ((aliased(value) && value.alias === name) ||
+    (identifierNode(value) &&
+      value.type === "TableIdentifier" &&
+      value.name.split(".").at(-1) === name) ||
+    Object.values(value).some((item) => calls(item, name)));
+// Whether IN db.t can only mean a table. It is a column if the query, or one
+// around it, calls something db. A tuple of that name is not noticed.
+const inTable = (value: unknown, database: string, table: string): boolean => {
+  if (!value || typeof value !== "object") return false;
+  if (
+    isSelect(value) &&
+    Object.values(value).some((item) => calls(item, database))
+  )
+    return false;
+  if (isFunction(value) && membership.test(value.name)) {
+    const right = tableFunction(value) && value.arguments?.children?.[1];
+    if (identifierNode(right) && right.name === database + "." + table)
+      return true;
+  }
+  return Object.values(value).some((item) => inTable(item, database, table));
+};
 // ClickHouse records no edge for a view, Buffer, Distributed or Merge table.
 // Read the sources from each definition, by name in the object's database.
 export const reads = (
@@ -384,19 +403,13 @@ function readsTable(
 ): Use {
   const name = database + "." + table;
   const read = queryReads(ast);
-  const called = new Set([
-    ...aliases(ast),
-    ...withNames(ast),
-    ...[...read.tables].map((n) => n.split(".").at(-1)),
-  ]);
   const used = either([
     ...[...read.tables].map((n) => qualified(n, home) === name),
-    // A name after IN can also be a column, and db.t is one if something in the
-    // query is called db. A tuple of that name is not noticed.
-    ...[...read.members].map((n) =>
-      n === name && !called.has(database)
-        ? true
-        : qualified(n, home) === name && "unclear",
+    // A name after IN can also be a column.
+    ...[...read.members].map(
+      (n) =>
+        qualified(n, home) === name &&
+        (inTable(ast, database, table) || "unclear"),
     ),
     ...[...read.functions].map((f) => functionReads(f, home, database, table)),
   ]);

@@ -928,6 +928,18 @@ it.live.each<readonly [string, string, string | undefined, string?]>([
     "MergeTree",
   ],
   [
+    "a dictionary whose WHERE has the table and the same name in another query",
+    "CREATE DICTIONARY other.o (id UInt64) PRIMARY KEY id SOURCE(CLICKHOUSE(TABLE 'x' DB 'other' WHERE 'id IN app.t AND id IN (SELECT id FROM other.y AS app)')) LAYOUT(FLAT()) LIFETIME(0)",
+    "other.o uses t",
+    "Dictionary",
+  ],
+  [
+    "a dictionary whose query has a column of an outer alias after IN",
+    "CREATE DICTIONARY other.o (id UInt64) PRIMARY KEY id SOURCE(CLICKHOUSE(QUERY 'SELECT id FROM other.x AS app WHERE (SELECT max(id IN app.t) FROM other.y)')) LAYOUT(FLAT()) LIFETIME(0)",
+    "Cannot tell whether",
+    "Dictionary",
+  ],
+  [
     // The database is the default one of a user, so only a swap stops.
     "a dictionary with a plain name in its query",
     "CREATE DICTIONARY other.o (id UInt64) PRIMARY KEY id SOURCE(CLICKHOUSE(QUERY 'SELECT id FROM t')) LAYOUT(FLAT()) LIFETIME(0)",
