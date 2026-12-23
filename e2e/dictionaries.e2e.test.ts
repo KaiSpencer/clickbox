@@ -389,9 +389,8 @@ serverTests("Dictionaries", (it) => {
       yield* p.clean;
       yield* p.command("DROP DICTIONARY d");
       yield* p.command(comment("E8"));
-      const { changes } = yield* p.run(["schema", "diff"]);
-      expect(changes).toHaveLength(1);
-      expect(JSON.stringify(changes)).toMatch(/xE9.*xE8/);
+      // It fails if there is drift.
+      yield* p.run(["schema", "diff"], /"name":"d".*xE9.*xE8/s);
     }),
   );
 
