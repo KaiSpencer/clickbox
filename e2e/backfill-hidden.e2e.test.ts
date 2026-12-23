@@ -17,7 +17,7 @@ const counted = Effect.fn(function* (options: {
   yield* f.file(
     "schema/visits.sql",
     `CREATE TABLE visits (ts ${options.type}, id UInt32) ENGINE = MergeTree ${options.storage};
-     CREATE TABLE visit_counts (ts ${options.type}, n UInt64) ENGINE = SummingMergeTree ORDER BY ts;
+     CREATE TABLE visit_counts (ts ${options.type}, n UInt64) ENGINE = MergeTree ORDER BY ts;
      CREATE MATERIALIZED VIEW visits_mv TO visit_counts AS SELECT ts, count() AS n FROM visits GROUP BY ts;`,
   );
   yield* f.exec(["migrate", "generate", "visits"]);
