@@ -395,6 +395,8 @@ export const clearedLater = Effect.fn("Leftovers.clearedLater")(function* (
     for (let j = i + 1; j < steps.length; j++) {
       const next = steps[j]!;
       if (waits(steps, j) || (next.kind === "insert" && next.copy)) break;
+      // Another table can take the name, and ClickHouse can refuse the drop.
+      if (next.kind === "dropTable" && next.target === table) break;
       if (next.kind === "renameTable" || next.kind === "exchangeTables") {
         if (next.target === table) table = next.to;
         else if (next.kind === "exchangeTables" && next.to === table)

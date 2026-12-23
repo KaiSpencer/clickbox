@@ -512,6 +512,12 @@ it.effect.each<
     true,
   ],
   [
+    "for a table that takes the name of a dropped one",
+    [ADD, ADD_U, "DROP TABLE t", "RENAME TABLE u TO t", CLEAR],
+    false,
+  ],
+  ["before the table is dropped", [ADD, CLEAR, "DROP TABLE t"], true],
+  [
     "before an ADD that changes nothing",
     [
       ADD,
