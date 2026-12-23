@@ -1324,9 +1324,21 @@ serverTests("ordinary views", (it) => {
           const url = setting ? yield* extended(p) : p.url;
           yield* p.addMigration(
             "base",
-            [dates.table, "CREATE " + v, "CREATE " + dates.a].join(";\n"),
+            [
+              dates.table,
+              "CREATE " + v,
+              // Only the latest definition counts, and it declares no columns.
+              "CREATE VIEW a (x Date) AS SELECT toDate(ts) AS x FROM v",
+              "CREATE OR REPLACE " + dates.a,
+            ].join(";\n"),
           );
-          yield* p.at(url)(["migrate", "apply"]);
+          const base = yield* p.at(url)(["migrate", "plan"]);
+          yield* p.at(url)([
+            "migrate",
+            "apply",
+            "--confirm",
+            base.confirmation,
+          ]);
           yield* p.addMigration("change", final(columns));
           const plan = yield* p.at(url)(["migrate", "plan"]);
           expect(plan.statements.at(-1).warning).toMatch(undecided);
@@ -1459,6 +1471,28 @@ serverTests("ordinary views", (it) => {
         yield* p.exec(apply, failure);
         expect((yield* p.exec(["migrate", "status"])).pending).toBe(1);
       }
+    }),
+  );
+
+  it.effect("still sees columns in another order as drift", () =>
+    Effect.gen(function* () {
+      const p = yield* project;
+      const a = "VIEW a AS SELECT x, y FROM v";
+      yield* p.addMigration(
+        "base",
+        [
+          "CREATE TABLE t (x UInt32, y String) ENGINE=MergeTree ORDER BY x",
+          "CREATE VIEW v AS SELECT x, y FROM t",
+          "CREATE " + a,
+          "CREATE OR REPLACE VIEW v AS SELECT x, y FROM t WHERE x > 0",
+        ].join(";\n"),
+      );
+      yield* p.apply();
+      yield* p.command(
+        "CREATE OR REPLACE VIEW a (y String, x UInt8) AS SELECT x, y FROM v",
+      );
+      yield* p.addMigration("next", "CREATE OR REPLACE " + a);
+      yield* p.exec(["migrate", "plan"], /a: Managed schema drift/);
     }),
   );
 

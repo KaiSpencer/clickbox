@@ -251,8 +251,15 @@ const outdatedNow = Effect.fn("Schema.outdatedNow")(function* (
     const view = proposed.find((t) => t.name === name);
     const wanted = view && (yield* ordinaryParts(view.sql));
     const live = yield* ordinaryParts(sql);
-    // Only describe SQL that was replayed. Another query is drift.
-    if (!wanted || !live || !(yield* sameViewQuery(wanted, live, exact)))
+    // Only describe SQL that was replayed. Another query is drift, and so are
+    // other columns.
+    if (
+      !wanted ||
+      !live ||
+      !(yield* sameViewQuery(wanted, live, exact)) ||
+      columns.length !== view.columns.length ||
+      columns.some(([column], i) => column !== view.columns[i]![0])
+    )
       continue;
     const now = yield* returnedColumns(db, wanted.select).pipe(
       Effect.orElseSucceed(() => []),
@@ -282,13 +289,13 @@ export const awaitsRepair = Effect.fn("Schema.awaitsRepair")(function* (
   drifted: ReadonlySet<string>,
 ) {
   const kept = yield* keptReaders(applied, retyped);
-  for (const step of yield* definedViews(applied))
-    // Declared types are the same everywhere, so this is drift.
-    if (
-      step.kind === "ordinaryView" &&
-      (yield* ordinaryParts(step.sql))?.columns.length
-    )
-      kept.delete(step.target);
+  const latest = new Map(
+    (yield* definedViews(applied)).map((step) => [step.target, step.sql]),
+  );
+  // Declared types are the same everywhere, so this is drift.
+  for (const name of kept.keys())
+    if ((yield* ordinaryParts(latest.get(name)!))?.columns.length)
+      kept.delete(name);
   for (const name of kept.keys()) if (!drifted.has(name)) kept.delete(name);
   const outdated = yield* outdatedNow(kept, current);
   const [next] = pending;
