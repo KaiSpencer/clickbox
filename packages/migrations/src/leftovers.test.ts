@@ -1,7 +1,8 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { Database } from "@clickbox/core";
 import { expect, it } from "@effect/vitest";
-import { Effect, Layer } from "effect";
+import { Effect, Fiber, Layer } from "effect";
+import { TestClock } from "effect/testing";
 import { parseChanges } from "./generate.ts";
 import { additions, notReady } from "./leftovers.ts";
 
@@ -111,11 +112,16 @@ const inserting = (inserts: number, known = true) => {
     Effect.provide(db),
   );
 };
-it.live("finds index files while inserts change the sizes", () =>
+it.effect("finds index files while inserts change the sizes", () =>
   Effect.gen(function* () {
-    expect(yield* inserting(3)).toMatch(/Run OPTIMIZE TABLE t FINAL/);
+    const check = Effect.fnUntraced(function* (inserts: number, known = true) {
+      const fiber = yield* Effect.forkChild(inserting(inserts, known));
+      yield* TestClock.adjust("1 minute");
+      return yield* Fiber.join(fiber);
+    });
+    expect(yield* check(3)).toMatch(/Run OPTIMIZE TABLE t FINAL/);
     for (const known of [true, false])
-      expect(yield* inserting(Infinity, known)).toMatch(
+      expect(yield* check(Infinity, known)).toMatch(
         /changed during every check/,
       );
   }),
