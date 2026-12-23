@@ -83,15 +83,16 @@ const code = (text: string) =>
   "`" + limit(text.replace(/[`\s]+/g, " ").trim()) + "`";
 // Our own sentences, which can contain names from the branch. GitHub turns
 // addresses, commits and references such as ABC-12 into links even without
-// markup, so names and paths become code.
+// markup, so names and paths become code. So does a word with a character that
+// can be markup, such as the * of SELECT *.
 const prose = (text: string) =>
   text
-    .replace(/[^\p{L}\p{N} .,:;'()/→_-]/gu, " ")
+    .replace(/[`\s\p{C}]+/gu, " ")
     .trim()
-    .split(/ +/)
+    .split(" ")
     .map((word) => {
       const name = word.replace(/[.,:;)]+$/, "");
-      return /[.:/_]|\d.*\D|\D.*\d|^[\da-f]{7,}$/i.test(name)
+      return /[^\p{L}\p{N},;'()→=-]|\d.*\D|\D.*\d|^[\da-f]{7,}$/iu.test(name)
         ? code(name) + word.slice(name.length)
         : word;
     })
