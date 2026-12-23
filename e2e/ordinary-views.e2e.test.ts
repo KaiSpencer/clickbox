@@ -501,6 +501,95 @@ serverTests("ordinary views", (it) => {
       }),
   );
 
+  it.effect("clears a refused view where absence cannot be proved", () =>
+    Effect.gen(function* () {
+      const p = yield* project;
+      const sql = "CREATE VIEW v AS SELECT 1 AS x";
+      const path = (yield* p.addMigration("view", sql)) + "/migration.sql";
+      const arrived = Promise.withResolvers<void>();
+      const gate = Promise.withResolvers<void>();
+      const slow = yield* proxy(p.url, {
+        rules: [
+          {
+            match: /^CREATE VIEW/,
+            once: true,
+            fault: {
+              holdRequest: () => {
+                arrived.resolve();
+                return gate.promise;
+              },
+            },
+          },
+        ],
+      });
+      yield* Effect.all(
+        [
+          p.apply(slow.url, /Unknown outcome/),
+          Effect.gen(function* () {
+            yield* Effect.promise(() => arrived.promise);
+            yield* p.command(sql);
+            gate.resolve();
+          }),
+        ],
+        { concurrency: 2 },
+      );
+      const attempt = slow.sent(/^CREATE VIEW/)[0]!.queryId!;
+      yield* p.command("SYSTEM FLUSH LOGS");
+      yield* p.exec(["migrate", "resolve", attempt], /did not create v/);
+      // As on ClickHouse Cloud, where nothing else could clear the attempt.
+      const cloud = yield* proxy(p.url, {
+        rules: [
+          {
+            match: /^SELECT engine FROM system\.databases/,
+            fault: { status: 200, body: '{"engine":"Shared"}\n' },
+          },
+        ],
+      });
+      yield* p.at(cloud.url)(["migrate", "resolve", attempt]);
+      expect(yield* p.phases(path)).toEqual(["started", "unknown", "verified"]);
+    }),
+  );
+
+  // Nothing can be checked between the last look and the statement.
+  it.effect("reports a view that IF NOT EXISTS kept", () =>
+    Effect.gen(function* () {
+      const p = yield* project;
+      yield* p.addMigration(
+        "view",
+        "CREATE VIEW IF NOT EXISTS v AS SELECT 1 AS x",
+      );
+      const arrived = Promise.withResolvers<void>();
+      const gate = Promise.withResolvers<void>();
+      const slow = yield* proxy(p.url, {
+        rules: [
+          {
+            match: /^CREATE VIEW IF NOT EXISTS/,
+            once: true,
+            fault: {
+              holdRequest: () => {
+                arrived.resolve();
+                return gate.promise;
+              },
+            },
+          },
+        ],
+      });
+      yield* Effect.all(
+        [
+          p.apply(slow.url, /Target verification failed after apply/),
+          Effect.gen(function* () {
+            yield* Effect.promise(() => arrived.promise);
+            yield* p.command("CREATE VIEW v AS SELECT 2 AS x");
+            gate.resolve();
+          }),
+        ],
+        { concurrency: 2 },
+      );
+      expect(yield* p.rows("SELECT x FROM v")).toEqual([{ x: 2 }]);
+      yield* p.exec(["schema", "diff"], /"name":"v","change":"changed"/);
+    }),
+  );
+
   it.effect.skipIf(!createUsers)(
     "does not take a view that a row policy hides for absent",
     () =>

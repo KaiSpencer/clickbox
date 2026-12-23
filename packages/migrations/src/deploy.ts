@@ -125,6 +125,17 @@ const tableExists = Effect.fn("Migration.tableExists")(function* (
   )(yield* db.rows("EXISTS TABLE " + name));
   return result === 1;
 });
+// On other engines DDL runs across replicas. createAbsent has the same rule.
+const provesAbsence = Effect.gen(function* () {
+  const rows = yield* (yield* Database).rows(
+    "SELECT engine FROM system.databases WHERE name=currentDatabase()",
+  );
+  return Schema.is(
+    Schema.Tuple([
+      Schema.Struct({ engine: Schema.Literals(["Atomic", "Ordinary"]) }),
+    ]),
+  )(rows);
+});
 // Whether a refused CREATE VIEW left nothing behind.
 export const nothingCreated = (
   step: MigrationSteps[number],
@@ -1756,15 +1767,17 @@ export const resolveAttempt = Effect.fn("Migration.resolve")(function* (
       pinned: pinned(events, step.digest),
     };
   }
-  // Someone else can have created the same view.
+  // Someone else can have created the same view. Where absence cannot be proved,
+  // nothing else could clear the attempt, so an equal view counts there.
   if (
     step.kind === "ordinaryView" &&
     !old &&
+    (yield* provesAbsence) &&
     (yield* createLogged(attempt, step.sql))
   )
     return yield* fault(
       path,
-      `ClickHouse refused this statement, so it did not create ${step.target}. The attempt can be cleared once ${step.target} is absent, which cannot be proved on ClickHouse Cloud or a Replicated database. Find out who created it before you rename or drop it, then resolve again. No history was recorded.`,
+      `ClickHouse refused this statement, so it did not create ${step.target}. The attempt can be cleared once ${step.target} is absent. Find out who created it before you rename or drop it, then resolve again. No history was recorded.`,
     );
   const present = old ? yield* tableUuid(step.target) : undefined;
   if (old && present === old)
