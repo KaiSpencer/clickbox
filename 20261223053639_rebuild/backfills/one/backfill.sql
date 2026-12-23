@@ -1,1 +1,0 @@
-INSERT INTO one_ids SELECT id FROM events WHERE id >= {from:UInt64} AND id < {to:UInt64}

@@ -9,7 +9,7 @@ import { createUsers, fixture, role, serverTests } from "./server.ts";
 
 // A copy that is wrong, or that writes after the swap, loses or repeats rows. So
 // every case compares both tables, and how often each insert was sent.
-const COPY = /^INSERT INTO events_new /;
+const COPY = /^\s*INSERT INTO events_new /;
 const DROP = /^DROP TABLE events_new/;
 const CREATE = /^\s*CREATE TABLE events_new/;
 const CLOSED = /"path":"rebuild:[^"]*\/closed"/;
@@ -229,6 +229,23 @@ serverTests("Rebuild", (it) => {
         expect(seen.sent(COPY)).toHaveLength(0);
         expect(yield* p.cmd(["schema", "diff"])).toMatchObject({ changes: [] });
       }),
+  );
+
+  it.effect("pauses a run between two batches", () =>
+    Effect.gen(function* () {
+      const p = yield* created();
+      const slow = yield* hold(p.url, (sql) => COPY.test(sql));
+      const run = start(p, slow.url, ["rebuild", "run", "events", ...paused]);
+      yield* slow.waiting;
+      yield* p.rebuild("pause");
+      slow.release();
+      expect(yield* Effect.promise(() => run)).toContain(
+        "paused · 1/2 batches",
+      );
+      expect(slow.sent(COPY)).toHaveLength(1);
+      yield* p.rebuild("resume", paused);
+      yield* p.finish();
+    }),
   );
 
   it.effect("stops the swap when rows arrive while apply runs", () =>
@@ -775,6 +792,40 @@ serverTests("Rebuild", (it) => {
       expect(yield* p.count("events")).toBe(4);
     }),
   );
+  it.effect("stops a restart when a swap is recorded but not yet sent", () =>
+    Effect.gen(function* () {
+      const p = yield* created();
+      yield* p.rebuild("run", paused);
+      const { confirmation } = yield* p.rebuild("restart");
+      const slow = yield* hold(p.url, (sql) => CLOSED.test(sql));
+      const restart = start(p, slow.url, [
+        "rebuild",
+        "restart",
+        "events",
+        "--confirm",
+        confirmation,
+      ]);
+      yield* slow.waiting;
+      // The table still has its old UUID, so only the journal shows this swap.
+      const swap = yield* hold(p.url, (sql) => /^\s*EXCHANGE/.test(sql));
+      const { confirmation: approval } = yield* p.cmd(["migrate", "plan"]);
+      const apply = start(p, swap.url, [
+        "migrate",
+        "apply",
+        "--confirm",
+        approval,
+      ]);
+      yield* swap.waiting;
+      slow.release();
+      expect(yield* Effect.promise(() => restart)).toContain(
+        "Unknown outcome for attempt",
+      );
+      expect(slow.sent(DROP)).toHaveLength(0);
+      swap.release();
+      yield* Effect.promise(() => apply);
+      expect(yield* p.count("events")).toBe(4);
+    }),
+  );
   it.effect("does not drop a table that somebody else put there", () =>
     Effect.gen(function* () {
       const p = yield* created();
@@ -875,6 +926,34 @@ serverTests("Rebuild", (it) => {
       );
     }),
   );
+  it.effect.each<readonly [string, number, RegExp]>([
+    ["a batch", 1, /Batch 0 is not the same in both tables/],
+    ["the whole table", 3, /The tables do not have the same rows/],
+  ])("compares the values of %s, not only the rows", ([, nth, message]) =>
+    Effect.gen(function* () {
+      const p = yield* created();
+      let checks = 0;
+      const slow = yield* hold(
+        p.url,
+        (sql) => /reinterpretAsUInt128/.test(sql) && ++checks === nth,
+      );
+      const run = start(p, slow.url, ["rebuild", "run", "events", ...paused]);
+      yield* slow.waiting;
+      // As many rows as before, with other values.
+      yield* p.command(
+        "INSERT INTO events_new SELECT id + 100, day, v FROM events_new",
+      );
+      yield* p.command(
+        "ALTER TABLE events_new DELETE WHERE id < 100 SETTINGS mutations_sync = 1",
+      );
+      slow.release();
+      expect(yield* Effect.promise(() => run)).toMatch(message);
+      yield* p.apply(p.url, /./);
+      yield* p.restart();
+      yield* p.finish();
+    }),
+  );
+
   it.effect("does not send its first insert after a migration has run", () =>
     Effect.gen(function* () {
       const p = yield* created();

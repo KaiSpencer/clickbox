@@ -1,1 +1,0 @@
-SELECT (SELECT count() FROM two_ids WHERE id >= {from:UInt64} AND id < {to:UInt64}) = (SELECT count() FROM events WHERE id >= {from:UInt64} AND id < {to:UInt64}) AS ok
