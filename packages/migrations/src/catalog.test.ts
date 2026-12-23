@@ -2,6 +2,7 @@ import { expect, it } from "@effect/vitest";
 import { DatabaseError } from "@clickbox/core";
 import { Effect } from "effect";
 import { returnedColumns } from "./catalog.ts";
+import { fault } from "./changes.ts";
 
 // DESCRIBE shows both names as "v\uFFFD". The key is what a query for the exact
 // type of a column asks for.
@@ -42,3 +43,10 @@ it.effect("takes a type only from the column that it fits", () =>
     expect(yield* read({})).toEqual([]);
   }),
 );
+
+it("shows a byte in an error as an escape", () => {
+  expect(fault("t.a\udcff", "Not b\udcfe.")).toMatchObject({
+    path: "t.a\\xFF",
+    reason: "Not b\\xFE.",
+  });
+});
