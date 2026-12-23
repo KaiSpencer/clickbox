@@ -266,23 +266,32 @@ serverTests("Projections of stored rows", (suite) => {
           "INSERT INTO t SELECT number, 1, randomPrintableASCII(1000) FROM numbers(1000)",
         );
         yield* p.addMigration(
+          "column",
+          "ALTER TABLE t ADD COLUMN c String DEFAULT s",
+        );
+        yield* p.exec(["migrate", "apply"]);
+        yield* p.addMigration(
           "parts",
           [
             ADD,
             BUILD,
             "ALTER TABLE t ADD PROJECTION q (SELECT * ORDER BY s)",
             BUILD.replace("N p", "N q"),
+            // No row stores this column, so it comes from another one.
+            "ALTER TABLE t ADD PROJECTION r (SELECT c ORDER BY c)",
+            BUILD.replace("N p", "N r"),
           ].join(";\n"),
         );
         const { statements } = yield* p.exec(["migrate", "plan"]);
-        const read = [1, 3].map(
+        const read = [1, 3, 5].map(
           (i) =>
-            /about 1,000 rows, ([\d.]+ \w+) compressed/.exec(
+            /about 1,000 rows, (.*?) compressed/.exec(
               statements[i].warning,
             )![1]!,
         );
         expect(read[0]).toMatch(/ B$/);
-        expect(read[1]).toMatch(/ KiB$/);
+        expect(read[1]).toMatch(/^[\d.]+ KiB$/);
+        expect(read[2]).toBe("up to " + read[1]);
       }),
     );
 

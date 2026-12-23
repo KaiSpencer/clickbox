@@ -624,44 +624,34 @@ it.effect("asks for the size of the table that has the rows now", () =>
           ...server(() => []),
           rows: (_, parameters) =>
             Effect.sync(() => {
-              asked.push([
-                parameters?.table,
-                parameters?.all,
-                parameters?.star,
-              ]);
+              asked.push([parameters?.table, parameters?.all]);
               return [];
             }),
         }),
       );
       return asked;
     });
-    const star = ADD.replace("SELECT n", "SELECT *");
-    expect(yield* sizes([T, ADD, BUILD], 2)).toEqual([["t", "0", "0"]]);
+    expect(yield* sizes([T, ADD, BUILD], 2)).toEqual([["t", "0"]]);
     expect(yield* sizes([T, ADD, ADD.replace("N p", "N q"), BUILD], 2)).toEqual(
-      [["t", "0", "0"]],
+      [["t", "0"]],
     );
     // Parts can still have an earlier projection with this name.
-    expect(yield* sizes([T, ADD, BUILD], 1)).toEqual([["t", "1", "0"]]);
-    expect(yield* sizes([T, star, BUILD], 2)).toEqual([["t", "0", "1"]]);
-    expect(yield* sizes([T, U, ADD_U, SWAP, BUILD], 2)).toEqual([
-      ["u", "1", "0"],
-    ]);
+    expect(yield* sizes([T, ADD, BUILD], 1)).toEqual([["t", "1"]]);
+    expect(yield* sizes([T, U, ADD_U, SWAP, BUILD], 2)).toEqual([["u", "1"]]);
     expect(yield* sizes([T, ADD, BUILD], 0)).toEqual([]);
     const again = T.replace("TABLE t", "TABLE IF NOT EXISTS t");
-    expect(yield* sizes([T, again, ADD, BUILD], 1)).toEqual([["t", "1", "0"]]);
+    expect(yield* sizes([T, again, ADD, BUILD], 1)).toEqual([["t", "1"]]);
     // The new table takes over the name of the one that has the rows.
     const away = ["RENAME TABLE t TO v", T];
     const [addV, buildV] = [ADD, BUILD].map((s) => s.replace("E t", "E v"));
-    expect(yield* sizes([T, ...away, addV!, buildV!], 1)).toEqual([
-      ["t", "1", "0"],
-    ]);
+    expect(yield* sizes([T, ...away, addV!, buildV!], 1)).toEqual([["t", "1"]]);
     expect(yield* sizes([T, ...away, ADD, BUILD], 1)).toEqual([]);
     expect(yield* sizes([T, U, SWAP, ADD, BUILD, SWAP, ADD, BUILD], 1)).toEqual(
-      [["t", "1", "0"]],
+      [["t", "1"]],
     );
     const nothing = ADD.replace("p (", "IF NOT EXISTS p (");
     for (const sql of [nothing, nothing + ", ADD COLUMN c UInt8"])
-      expect(yield* sizes([T, ADD, sql, BUILD], 2)).toEqual([["t", "0", "0"]]);
+      expect(yield* sizes([T, ADD, sql, BUILD], 2)).toEqual([["t", "0"]]);
   }),
 );
 
@@ -679,5 +669,48 @@ it.effect("refuses a projection that somebody dropped by hand", () =>
     expect((yield* before(0)).refused).toMatch(
       /has no projection p on this server/,
     );
+  }),
+);
+
+it.effect.each<readonly [string, string[], number, RegExp]>([
+  ["its columns", [T, ADD, BUILD], 0, / rows, 1\.00 KiB compressed/],
+  [
+    "every column",
+    [T, ADD.replace("SELECT n", "SELECT *"), BUILD],
+    0,
+    / rows, 9\.00 GiB compressed/,
+  ],
+  // Some rows have no stored value, so it can come from another column.
+  ["a missing column", [T, ADD, BUILD], 1, / rows, up to 9\.00 GiB/],
+  [
+    "a column renamed in this run",
+    [
+      T,
+      "ALTER TABLE t RENAME COLUMN n TO m",
+      ADD.replace("SELECT n ORDER BY n", "SELECT m ORDER BY m"),
+      BUILD,
+    ],
+    0,
+    / rows, up to 9\.00 GiB/,
+  ],
+])("gives the size of %s", ([, sql, missing, expected]) =>
+  Effect.gen(function* () {
+    const steps = yield* read(sql);
+    const reviewed = yield* validateDeployment(steps);
+    const notes = yield* readsStored(steps, steps.slice(1), reviewed).pipe(
+      Effect.provideService(
+        Database,
+        server(() => [
+          {
+            parts: "1",
+            stored: "1000",
+            missing,
+            size: "1.00 KiB",
+            total: "9.00 GiB",
+          },
+        ]),
+      ),
+    );
+    expect([...notes.values()].join()).toMatch(expected);
   }),
 );

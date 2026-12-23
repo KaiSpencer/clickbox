@@ -213,10 +213,14 @@ export const awaitParts = Effect.fn("ProjectionParts.await")(function* (
   return { is: "unknown" } as const;
 });
 
+const needs = (column: string) =>
+  `arrayExists(c -> c=${column} OR startsWith(c,concat(${column},'.')),JSONExtract({columns:String},'Array(String)'))`;
 const cost = Schema.Struct({
   parts: count,
   stored: count,
+  missing: count,
   size: Schema.String,
+  total: Schema.String,
 });
 /** How much each pending MATERIALIZE PROJECTION reads on this server. */
 export const readsStored = Effect.fn("ProjectionParts.reads")(function* (
@@ -231,6 +235,9 @@ export const readsStored = Effect.fn("ProjectionParts.reads")(function* (
   const now = (name: string) => (current.has(name) ? current.get(name) : name);
   // Parts can have a projection that this run replaces.
   const replaced = new Set<string>();
+  // Tables whose columns this run changes, so the server cannot tell what the
+  // projection will read.
+  const changed = new Set<string>();
   const db = yield* Database;
   const waiting = new Set(pending.map((step) => step.path));
   // All steps, because CREATE TABLE IF NOT EXISTS can name an older table.
@@ -243,6 +250,7 @@ export const readsStored = Effect.fn("ProjectionParts.reads")(function* (
     if (step.kind === "exchangeTables")
       current.set(target, now(step.to)).set(step.to, table);
     if (table === undefined) continue;
+    if (/^(add|rename|modify)Column$/.test(step.kind)) changed.add(table);
     if (step.kind === "addProjection" || step.kind === "clearProjection") {
       const name = yield* nameIn(step.sql);
       if (!idle.has(idleKey(path, name))) replaced.add(idleKey(table, name));
@@ -255,29 +263,39 @@ export const readsStored = Effect.fn("ProjectionParts.reads")(function* (
         `WITH (SELECT groupArray(name) FROM system.parts WHERE ${here} AND active AND ({all:UInt8} OR NOT has(projections,{name:String}))) AS todo
         SELECT toString(length(todo)) AS parts,
           (SELECT toString(sum(rows)) FROM system.parts WHERE ${here} AND active AND has(todo,name)) AS stored,
-          formatReadableSize(sum(column_data_compressed_bytes)) AS size
-        FROM system.parts_columns WHERE ${here} AND active AND has(todo,name) AND ({star:UInt8} OR arrayExists(c -> c=column OR startsWith(c,concat(column,'.')),JSONExtract({columns:String},'Array(String)')))`,
+          (SELECT toString(count()) FROM system.columns WHERE ${here} AND ${needs("name")} AND name NOT IN (
+            SELECT column FROM system.parts_columns WHERE ${here} AND active AND has(todo,name) GROUP BY column HAVING uniqExact(name)=length(todo))) AS missing,
+          formatReadableSize(sumIf(column_data_compressed_bytes,${needs("column")})) AS size,
+          formatReadableSize(sum(column_data_compressed_bytes)) AS total
+        FROM system.parts_columns WHERE ${here} AND active AND has(todo,name)`,
         {
           table,
           name,
           all: replaced.has(idleKey(table, name)) ? "1" : "0",
-          star: columns ? "0" : "1",
           columns: JSON.stringify(columns ?? []),
         },
       )
       .pipe(Effect.flatMap(one(cost)), Effect.option);
+    if (found._tag === "None") {
+      notes.set(
+        path,
+        `Could not read the size of ${table}. Grant SELECT on system.columns, system.parts and system.parts_columns to see how much this reads.`,
+      );
+      continue;
+    }
+    const [{ parts, stored, missing, size, total }] = found.value;
+    // A column that some part does not store can be computed from any other.
+    const unsure = !!columns && (changed.has(table) || missing > 0);
+    const bytes = columns && !unsure ? size : total;
     notes.set(
       path,
-      found._tag === "None"
-        ? `Could not read the size of ${table}. Grant SELECT on system.parts and system.parts_columns to see how much this reads.`
-        : found.value[0].parts
-          ? `On this server it reads about ${found.value[0].stored.toLocaleString("en-US")} rows${
-              // Small parts do not tell the size of a column.
-              found.value[0].size.startsWith("0.00")
-                ? ""
-                : `, ${found.value[0].size} compressed`
-            }.`
-          : "On this server there is nothing to build yet.",
+      parts
+        ? `On this server it reads about ${stored.toLocaleString("en-US")} rows` +
+            // Small parts do not tell the size of a column.
+            (bytes.startsWith("0.00")
+              ? "."
+              : `, ${unsure ? "up to " : ""}${bytes} compressed.`)
+        : "On this server there is nothing to build yet.",
     );
   }
   return notes;

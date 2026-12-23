@@ -98,7 +98,9 @@ ALTER TABLE events DROP COLUMN payload SETTINGS alter_sync = 2, mutations_sync =
 
 With `1` ClickHouse waits for the server that runs the statement, and with `2` for all replicas. Clickbox refuses `0`, because ClickHouse would then answer before the change is finished, and it refuses every other setting here.
 
-If the account has `alter_sync = 0`, Clickbox sends `alter_sync = 1` with every `DROP COLUMN`, `RENAME COLUMN`, `DROP INDEX`, `DROP PROJECTION` and `CLEAR PROJECTION` that does not set it. It always sends `MATERIALIZE PROJECTION` with `mutations_sync = 1`, unless the statement sets it. If the account may not change the setting, Clickbox stops before it sends the statement. Allow the account to set `alter_sync` to 1, or set 1 in its settings profile.
+If the account has `alter_sync = 0`, Clickbox sends `alter_sync = 1` with every `DROP COLUMN`, `RENAME COLUMN`, `DROP INDEX`, `DROP PROJECTION` and `CLEAR PROJECTION` that does not set it. If the account may not change the setting, Clickbox stops before it sends the statement. Allow the account to set `alter_sync` to 1, or set 1 in its settings profile.
+
+Clickbox always sends `MATERIALIZE PROJECTION` with `mutations_sync = 1`, unless the statement sets it. If the account may not change that setting, ClickHouse refuses the statement and changes nothing.
 
 ### Using a dropped name again
 
@@ -184,7 +186,7 @@ To build the projection for the stored rows, write this statement in a migration
 ALTER TABLE events MATERIALIZE PROJECTION by_user;
 ```
 
-It changes no rows, but it can take hours on a large table, so it always needs [approval](migrations.md#confirm-destructive-changes). `migrate plan` says how many rows it reads and, except for small tables, how much compressed data. It also needs free disk space for the projection, and for up to twice its size while ClickHouse builds it. `migrate apply` waits until ClickHouse has finished. See [projections of stored rows](recovery.md#projections-of-stored-rows) for what happens if the connection drops, or if the statement fails or is stopped.
+It changes no rows, but it can take hours on a large table, so it always needs [approval](migrations.md#confirm-destructive-changes). `migrate plan` says how many rows it reads and, except for small tables, how much compressed data. If the same run also changes columns of the table, or if some rows do not store a column that the projection reads, it gives the size of all columns as an upper limit. It also needs free disk space for the projection, and for up to twice its size while ClickHouse builds it. `migrate apply` waits until ClickHouse has finished. See [projections of stored rows](recovery.md#projections-of-stored-rows) for what happens if the connection drops, or if the statement fails or is stopped.
 
 `ALTER TABLE events CLEAR PROJECTION by_user` deletes the stored data of a projection and keeps its definition. It needs no approval, but queries may be slower until the projection is built again. Use it to remove [old files](recovery.md#old-files-of-a-projection) of a projection with the same name. Write it before `MATERIALIZE PROJECTION`, because it also deletes what that statement built. `migrate plan` warns if it comes after it.
 
