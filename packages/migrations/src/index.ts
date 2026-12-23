@@ -9,6 +9,7 @@ import {
 import { checkUnfinished, gate, jobsWithoutFiles, safely } from "./backfill.ts";
 import {
   altersInPlace,
+  changesParts,
   exchange,
   classify,
   rebuildsIn,
@@ -17,7 +18,19 @@ import {
   waits,
 } from "./model.ts";
 import { checkCopied, checkLateWrites, waitingRebuild } from "./rebuild.ts";
-import { additions, notReady, reused, waiting } from "./leftovers.ts";
+import {
+  additions,
+  clearedLater,
+  notReady,
+  reused,
+  waiting,
+} from "./leftovers.ts";
+import {
+  awaitParts,
+  keepsFailing,
+  mutationsBefore,
+  readsStored,
+} from "./projection-parts.ts";
 import { olderServer } from "./older-server.ts";
 import { replacedBy } from "./definition.ts";
 import { drift, tableIds } from "./schema.ts";
@@ -82,6 +95,8 @@ type Live = {
   absent: ReadonlySet<string>;
   // The names that each statement adds.
   added: Effect.Success<ReturnType<typeof additions>>;
+  // The projections that a later statement of this run clears.
+  cleared: Effect.Success<ReturnType<typeof clearedLater>>;
   // The statements that ran before this run.
   earlier: ReadonlySet<string>;
   // Statements on ordinary views.
@@ -223,11 +238,16 @@ const execute = Effect.fn("Migrator.execute")(function* (
       new Map([[step.path, live.added.get(step.path) ?? []]]),
       [step],
       (path) => live.earlier.has(path),
+      live.cleared,
     );
     for (const note of notes.values())
       yield* Console.error("Clickbox: " + note);
   }
-  const attempt = [crypto.randomUUID(), identity, other, old]
+  const parts = !!live && !nothing && changesParts(step.kind);
+  const before = parts ? yield* mutationsBefore(step) : undefined;
+  if (before?.refused !== undefined) return yield* unsent(before.refused);
+  // The table comes last, because that is how `migrate resolve` finds it.
+  const attempt = [crypto.randomUUID(), before?.mark, identity, other, old]
     .filter(Boolean)
     .join(":");
   const start = performance.now();
@@ -340,10 +360,49 @@ const execute = Effect.fn("Migrator.execute")(function* (
           step.sql,
           attempt,
           undefined,
-          step.kind === "modifyColumn",
+          step.kind === "modifyColumn" || changesParts(step.kind),
         ),
   );
-  if (result._tag === "Failure") {
+  // ClickHouse waits for the mutation, so a good answer means that it is done.
+  // After any other one, only the mutation shows it.
+  const state =
+    parts &&
+    result._tag === "Failure" &&
+    rejectedGrant(result.failure, step.target, false) === undefined
+      ? yield* awaitParts(step, attempt, !!serverException(result.failure))
+      : undefined;
+  if (result._tag === "Failure" && state?.is === "stopped") {
+    yield* record("failed");
+    const history = yield* Effect.option(journal.read);
+    const { reason, cause } = result.failure;
+    return yield* new InvalidMigration({
+      path: step.path,
+      reason:
+        "ClickHouse did not finish this statement" +
+        (reason ? ` (${reason})` : "") +
+        ". No rows changed, and it is safe to send it again. " +
+        (cause instanceof Error
+          ? cause.message.trim().slice(0, 500) + "\n"
+          : "") +
+        correction(
+          history._tag === "Some"
+            ? pinned(history.value, step.digest)
+            : undefined,
+        ) +
+        " if it was not stopped on purpose, then run migrate apply again.",
+    });
+  }
+  if (result._tag === "Failure" && state && state.is !== "done") {
+    if (state.is === "failed")
+      yield* Console.error("Clickbox: " + keepsFailing(step, state));
+    yield* record("unknown").pipe(Effect.ignore);
+    return yield* new ExecutionUncertain({
+      path: step.path,
+      attempt,
+      cause: result.failure,
+    });
+  }
+  if (result._tag === "Failure" && !state) {
     const error = result.failure;
     // A server exception alone does not rule out a partially executed write.
     const grant =
@@ -616,6 +675,7 @@ const applyLive = Effect.fn("Migrator.applyLive")(function* (
     rewrites: reviewed.rewrites,
     absent: reviewed.absent,
     added: yield* additions(steps, reviewed.absent, reviewed.idle),
+    cleared: yield* clearedLater(pending, reviewed.absent, reviewed.idle),
     earlier: new Set(
       steps.slice(0, steps.length - pending.length).map((step) => step.path),
     ),
@@ -827,7 +887,11 @@ function makeMigrator(lock: Semaphore.Semaphore) {
                 yield* additions(steps, views.absent, views.idle),
                 pending,
                 (path) => !waiting.has(path),
+                yield* clearedLater(pending, views.absent, views.idle),
               )
+            : new Map<string, string>();
+          const reads = preview
+            ? yield* readsStored(pending)
             : new Map<string, string>();
           return {
             ...(blocked
@@ -856,6 +920,7 @@ function makeMigrator(lock: Semaphore.Semaphore) {
                 warning:
                   [
                     ...warnings,
+                    reads.get(path),
                     old.get(path),
                     older.get(path),
                     viewWarnings.get(path),

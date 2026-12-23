@@ -223,6 +223,8 @@ const kinds: Record<SingleStep["kind"], [sql: string, keepsRows: boolean]> = {
     "ALTER TABLE events ADD PROJECTION q (SELECT a, count() GROUP BY a)",
     true,
   ],
+  materializeProjection: ["ALTER TABLE events MATERIALIZE PROJECTION p", true],
+  clearProjection: ["ALTER TABLE events CLEAR PROJECTION p", true],
   dropIndex: ["ALTER TABLE events DROP INDEX i", true],
   dropProjection: ["ALTER TABLE events DROP PROJECTION p", true],
   modifyColumn: ["ALTER TABLE events MODIFY COLUMN a String DEFAULT 'x'", true],
@@ -385,23 +387,6 @@ it.live(
       ).toMatchObject({ safe: true, statements: [] });
     }).pipe(Effect.provide(NodeServices.layer)),
   20_000,
-);
-
-it.live("a new statement can have bytes that are not UTF-8", () =>
-  Effect.gen(function* () {
-    const byte = (hex: string) =>
-      events.replace("a String", `a String DEFAULT '\\x${hex}'`);
-    expect(yield* changes([byte("FF")], [byte("FE")])).toMatchObject({
-      safe: false,
-      reasons: [expect.stringContaining("was edited")],
-    });
-    // It runs as written, so nothing is compared.
-    const column = "ALTER TABLE events ADD COLUMN b String DEFAULT '\\xFF'";
-    expect(yield* changes([events], [events, column])).toMatchObject({
-      safe: true,
-      statements: [column],
-    });
-  }).pipe(Effect.provide(NodeServices.layer)),
 );
 
 const project = Effect.fn(function* (files: Record<string, string>) {

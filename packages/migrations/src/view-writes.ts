@@ -1,3 +1,9 @@
+import {
+  DefinitionName,
+  DefinitionText,
+  definitionText,
+  unmarked,
+} from "@clickbox/core/exact";
 import { Database, DatabaseError } from "@clickbox/core";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
@@ -10,17 +16,12 @@ import {
   readsStorage,
   storageShape,
 } from "./facts.ts";
-import {
-  appendingView,
-  definedViews,
-  exactly,
-  losesBytes,
-} from "./definition.ts";
+import { appendingView, definedViews, exactly } from "./definition.ts";
 import type { MigrationSteps } from "./source.ts";
 import { batchKey, type Reviewed } from "./model.ts";
 import type { ViewEdges } from "./validate.ts";
 
-const queries = Schema.Array(Schema.Struct({ query: Schema.String }));
+const queries = Schema.Array(Schema.Struct({ query: DefinitionText }));
 const tables = Schema.Array(Schema.Struct({ name: Schema.String }));
 const columns = Schema.Array(
   Schema.Struct({
@@ -30,8 +31,18 @@ const columns = Schema.Array(
   }),
 );
 
+const exactColumns = Schema.decodeUnknownEffect(
+  Schema.Array(
+    Schema.Struct({
+      text: Schema.String,
+      name: DefinitionName,
+      type: DefinitionText,
+    }),
+  ),
+);
+
 export const quoteIdentifier = (name: string) =>
-  "`" + name.replace(/[\\`]/g, "\\$&") + "`";
+  "`" + unmarked(name.replace(/[\\`]/g, "\\$&")) + "`";
 
 export const quoteString = (value: string) =>
   "'" + value.replace(/[\\']/g, "\\$&") + "'";
@@ -55,7 +66,7 @@ export const checkViewWrites = Effect.fn("Schema.checkViewWrites")(function* (
   for (const [name, step] of views) {
     const [view] = yield* db
       .rows(
-        "SELECT as_select AS query FROM system.tables WHERE database = currentDatabase() AND engine = 'MaterializedView' AND name = {name:String}",
+        `SELECT ${definitionText("as_select")} AS query FROM system.tables WHERE database = currentDatabase() AND engine = 'MaterializedView' AND name = {name:String}`,
         { name },
       )
       .pipe(Effect.flatMap(Schema.decodeUnknownEffect(queries)));
@@ -74,8 +85,22 @@ export const checkViewWrites = Effect.fn("Schema.checkViewWrites")(function* (
     const stored = new Map(
       (yield* describe(destination))
         .filter((c) => !/^(MATERIALIZED|ALIAS)$/.test(c.default_type))
-        .map((c) => [c.name, c.type]),
+        .map((c) => [c.name, { name: c.name, type: c.type }]),
     );
+    // DESCRIBE does not show bytes that are not UTF-8, so names can look equal.
+    const seen = new Set<string>();
+    const alike = new Set<string>();
+    if ([...stored.values()].some((c) => (c.name + c.type).includes("\uFFFD")))
+      for (const { text, ...column } of yield* exactColumns(
+        yield* db.rows(
+          `SELECT c.name AS text, ${definitionText("c.name")} AS name, ${definitionText("c.type")} AS type FROM system.columns AS c WHERE database = currentDatabase() AND table = {name:String}`,
+          { name: step.destination },
+        ),
+      )) {
+        if (seen.has(text)) alike.add(text);
+        seen.add(text);
+        if (stored.has(text)) stored.set(text, column);
+      }
     // SELECT * can return more columns than the destination has, once the source
     // gets a new one. ClickHouse ignores the others.
     const outputs = (yield* describe(source).pipe(
@@ -89,8 +114,18 @@ export const checkViewWrites = Effect.fn("Schema.checkViewWrites")(function* (
       ),
     )).filter((c) => stored.has(c.name));
     if (!outputs.length) continue;
+    const lossy = outputs.flatMap((c) =>
+      c.name.includes("\uFFFD") ? [c.name] : [],
+    );
+    if (new Set(lossy).size < lossy.length || lossy.some((c) => alike.has(c)))
+      return yield* fault(
+        step.path,
+        `Cannot check what view ${name} writes, because the names of several columns differ only in bytes that are not UTF-8. Rename them.`,
+      );
     const writes = (list: typeof outputs, from = source) => {
-      const names = list.map((c) => quoteIdentifier(c.name)).join(", ");
+      const names = list
+        .map((c) => quoteIdentifier(stored.get(c.name)!.name))
+        .join(", ");
       return db
         .command(
           `INSERT INTO ${destination} (${names}) SELECT ${names} FROM ${from} LIMIT 0`,
@@ -102,9 +137,10 @@ export const checkViewWrites = Effect.fn("Schema.checkViewWrites")(function* (
     // the table cannot take rows of its own types, one of those views is at fault.
     // null() gives no rows of these types. The destination cannot be read
     // instead, because it does not store an EPHEMERAL column.
-    const same = outputs.map(
-      (c) => quoteIdentifier(c.name) + " " + stored.get(c.name),
-    );
+    const same = outputs.map((c) => {
+      const column = stored.get(c.name)!;
+      return quoteIdentifier(column.name) + " " + column.type;
+    });
     if (!(yield* writes(outputs, `null(${quoteString(same.join(", "))})`))) {
       unwritable ??= fault(
         step.path,
@@ -116,7 +152,7 @@ export const checkViewWrites = Effect.fn("Schema.checkViewWrites")(function* (
       if (!(yield* writes([output])))
         return yield* fault(
           step.path,
-          `View ${name} returns ${output.name} as ${output.type}, which ClickHouse cannot convert to ${stored.get(output.name)} in ${step.destination}. ${fails}`,
+          `View ${name} returns ${output.name} as ${output.type}, which ClickHouse cannot convert to ${stored.get(output.name)!.type} in ${step.destination}. ${fails}`,
         );
     return yield* fault(
       step.path,
@@ -144,14 +180,14 @@ type Ordinary = Pick<Reviewed, "ordinary">;
 const listed = Schema.Array(
   Schema.Struct({
     name: Schema.String,
-    columns: Schema.Array(Schema.String),
+    columns: Schema.Array(DefinitionName),
   }),
 );
 const viewColumns = Effect.gen(function* () {
   const db = yield* Database;
   const rows = yield* db
     .rows(
-      `SELECT t.name AS name, arrayMap(c -> c.2, arraySort(groupArray((c.position, c.name)))) AS columns
+      `SELECT t.name AS name, arrayMap(c -> c.2, arraySort(groupArray((c.position, ${definitionText("c.name")})))) AS columns
       FROM system.tables AS t INNER JOIN system.columns AS c ON c.database = t.database AND c.table = t.name
       WHERE t.database = currentDatabase() AND t.engine = 'View' GROUP BY t.name`,
     )
@@ -206,8 +242,8 @@ const checkSources = Effect.fn("Schema.checkSources")(function* (
 const frozenViews = Schema.Array(
   Schema.Struct({
     name: Schema.String,
-    query: Schema.String,
-    columns: Schema.Array(Schema.Tuple([Schema.String, Schema.String])),
+    query: DefinitionText,
+    columns: Schema.Array(Schema.Tuple([DefinitionName, DefinitionText])),
   }),
 );
 // ClickHouse gives a view its columns and types once, when it creates the view.
@@ -223,14 +259,18 @@ export const checkOrdinaryViews = Effect.fn("Schema.checkOrdinaryViews")(
     const db = yield* Database;
     const views = yield* db
       .rows(
-        `SELECT t.name AS name, any(t.as_select) AS query, arrayMap(c -> (c.2, c.3), arraySort(groupArray((c.position, c.name, c.type)))) AS columns
+        `SELECT t.name AS name, any(${definitionText("t.as_select")}) AS query, arrayMap(c -> (c.2, c.3), arraySort(groupArray((c.position, ${definitionText("c.name")}, ${definitionText("c.type")})))) AS columns
         FROM system.tables AS t INNER JOIN system.columns AS c ON c.database = t.database AND c.table = t.name
         WHERE t.database = currentDatabase() AND t.engine = 'View' GROUP BY t.name ORDER BY t.name`,
       )
       .pipe(Effect.flatMap(Schema.decodeUnknownEffect(frozenViews)));
     for (const { name, query, columns: kept } of views) {
       const now = new Map(
-        yield* returnedColumns(db, query).pipe(
+        yield* returnedColumns(
+          db,
+          query,
+          kept.map(([column]) => column),
+        ).pipe(
           Effect.mapError((error) =>
             error instanceof DatabaseError
               ? fault(
@@ -356,12 +396,6 @@ export const checkExchange = Effect.fn("Schema.checkExchange")(function* <
   });
   if (using.length) {
     const live = yield* readSchema(yield* Database, new Set(swapped));
-    const unclear = live.find((t) => losesBytes(t.sql));
-    if (unclear)
-      return yield* fault(
-        step.path,
-        `View ${using[0]!.target} uses one of these tables, and the definition of ${unclear.name} has text that is not valid UTF-8, so Clickbox cannot compare them. Drop the view first and create it again after the swap.`,
-      );
     const [a, b] = yield* Effect.forEach(swapped, (name) => {
       const table = live.find((t) => t.name === name);
       const sql = table?.sql ?? "";

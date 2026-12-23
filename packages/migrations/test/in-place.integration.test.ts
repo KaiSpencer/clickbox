@@ -46,6 +46,23 @@ it.live("applies what keeps every row", () =>
   }),
 );
 
+it.live("applies changed bytes that are not UTF-8", () =>
+  Effect.gen(function* () {
+    const byte = (hex: string) =>
+      events(`id UInt64, name String DEFAULT '\\x${hex}'`);
+    expect(yield* plan([byte("FF")], [byte("FE")])).toMatchObject({
+      safe: true,
+      statements: [
+        "ALTER TABLE events MODIFY COLUMN name String DEFAULT '\\xFE';\n",
+      ],
+    });
+    expect(yield* plan([byte("FF")], [byte("FF")])).toMatchObject({
+      safe: true,
+      statements: [],
+    });
+  }),
+);
+
 it.live("a new view runs as written and says what it misses", () =>
   Effect.gen(function* () {
     expect(
@@ -101,30 +118,6 @@ it.live("a new view runs as written and says what it misses", () =>
       safe: true,
       statements: [expect.stringContaining("MODIFY QUERY")],
       notes: [expect.stringContaining("Existing results remain unchanged")],
-    });
-  }),
-);
-
-it.live("refuses a changed definition with bytes that are not UTF-8", () =>
-  Effect.gen(function* () {
-    // ClickHouse returns both as the same character.
-    const byte = (hex: string) =>
-      events(`id UInt64, name String DEFAULT '\\x${hex}'`);
-    for (const [before, after] of [
-      [byte("FF"), byte("FE")],
-      // The planned statement would have another byte.
-      [events(), byte("FF")],
-    ] as const)
-      expect(yield* plan([before], [after])).toEqual({
-        safe: false,
-        reasons: [
-          "events: Clickbox cannot compare its definition, because it has bytes that are not UTF-8.",
-        ],
-      });
-    // Other tables can still change.
-    expect(yield* plan([byte("FF")], [byte("FF"), totals])).toMatchObject({
-      safe: true,
-      statements: [expect.stringContaining("CREATE TABLE totals")],
     });
   }),
 );

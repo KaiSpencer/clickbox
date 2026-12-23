@@ -1,6 +1,6 @@
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
-import { parseSql } from "@clickbox/core/parser";
+import { parseExact, unmarked } from "@clickbox/core/exact";
 import {
   clausesOf,
   written as quoteNames,
@@ -45,6 +45,10 @@ export class InvalidMigration extends Schema.TaggedError<InvalidMigration>()(
   "InvalidMigration",
   { path: Schema.String, reason: Schema.String },
 ) {
+  // A name in a definition can have bytes that no text can hold.
+  constructor(fields: { path: string; reason: string }) {
+    super({ path: unmarked(fields.path), reason: unmarked(fields.reason) });
+  }
   get file() {
     return this.path.replace(/#\d+$/, "");
   }
@@ -60,8 +64,8 @@ export const fault = (path: string, reason: string) =>
 export const unsupportedChange = Effect.fn("Schema.unsupportedChange")(
   function* (before: string, after: string) {
     const [from, to] = yield* Effect.all([
-      parseSql(before),
-      parseSql(after),
+      parseExact(before),
+      parseExact(after),
     ]).pipe(Effect.orElseSucceed(() => [undefined, undefined]));
     const { fixed, changed } = changedClauses(from, to);
     return {
@@ -103,7 +107,9 @@ const identifier = /^[a-z_]\w*$/i;
 const clauseName =
   /^(AFTER|ALIAS|ASYNC|CODEC|COLLATE|COMMENT|CONSTRAINT|DEFAULT|EPHEMERAL|FIRST|IF|INDEX|MATERIALIZED|NOT|NULL|PRIMARY|PROJECTION|SETTINGS|STATISTICS|TTL)$/i;
 const quoted = (name: string) =>
-  identifier.test(name) && !clauseName.test(name) ? name : "`" + name + "`";
+  identifier.test(name) && !clauseName.test(name)
+    ? name
+    : "`" + unmarked(name) + "`";
 
 const kindOf = (engine: string) =>
   engine === "View"
@@ -124,7 +130,7 @@ const inTheWay = (reads: Reads, { table, column, to, adds }: Touched) =>
   (to !== undefined && renameBreaksView(readsOnly(reads), table, to));
 
 export const readsOf = (view: Pick<Snapshot[number], "name" | "sql">) =>
-  parseSql(view.sql).pipe(
+  parseExact(view.sql).pipe(
     Effect.map((ast) => queryReads((ast as { select?: unknown }).select)),
     Effect.mapError(() => fault(view.name, "Cannot read this view.")),
   );
@@ -479,14 +485,14 @@ export const changes = Effect.fn("Schema.changes")(function* (
           unsupported.fixed +
           " can only be set when a table is created. Create a replacement and verify a backfill.",
       );
-    const ast = yield* parseSql(previous.sql).pipe(
+    const ast = yield* parseExact(previous.sql).pipe(
       Effect.mapError(() => fault(name, "Cannot verify key dependencies.")),
     );
     if (typeof ast !== "object" || !("storage" in ast))
       return yield* fault(name, "Cannot verify table engine.");
     const written = clausesOf(next.sql, yield* editorTokens(next.sql));
     const former = clausesOf(previous.sql, yield* editorTokens(previous.sql));
-    const definition = yield* parseSql(next.sql).pipe(
+    const definition = yield* parseExact(next.sql).pipe(
       Effect.mapError(() => fault(name, "Cannot verify the new definition.")),
     );
     const formerUses = columnUses(ast);
@@ -502,8 +508,8 @@ export const changes = Effect.fn("Schema.changes")(function* (
     const added = new Map(next.columns.filter(([c]) => !oldCols.has(c)));
     for (const [c, type] of previous.columns) {
       const dest = newCols.get(c),
-        was = old.defaults.get(c),
-        value = desired.defaults.get(c);
+        was = old.defaults.get(unmarked(c)),
+        value = desired.defaults.get(unmarked(c));
       if (
         [...keys].some((key) => names(key, c)) &&
         (type !== dest || was !== value)
@@ -645,7 +651,7 @@ export const changes = Effect.fn("Schema.changes")(function* (
       const anchor = next.columns.slice(0, index).findLast(present)?.[0];
       const last = !next.columns.slice(index + 1).some(present);
       touched.push({ table: name, column: c, adds: true });
-      const declared = written.columns.get(c);
+      const declared = written.columns.get(unmarked(c));
       if (!declared || [c, anchor ?? ""].some((n) => /[`\\]/.test(n)))
         return yield* fault(name, "Unsupported column identifier.");
       const clauses = declarations(definition).find(
@@ -685,7 +691,8 @@ export const changes = Effect.fn("Schema.changes")(function* (
     const gone = [...had.keys()].filter(
       (k) =>
         had.get(k) !== wants.get(k) ||
-        former.indexes.get(k)?.numbers !== written.indexes.get(k)?.numbers,
+        former.indexes.get(unmarked(k))?.numbers !==
+          written.indexes.get(unmarked(k))?.numbers,
     );
     if (gone.some((k) => /[`\\]/.test(k)))
       return yield* fault(name, "Unsupported index identifier.");
@@ -702,7 +709,7 @@ export const changes = Effect.fn("Schema.changes")(function* (
     const order = [...wants.keys()];
     for (const [i, k] of order.entries()) {
       if (kept.has(k)) continue;
-      const declared = written.indexes.get(k);
+      const declared = written.indexes.get(unmarked(k));
       const anchor = order[i - 1];
       if (!declared || [k, anchor ?? ""].some((n) => /[`\\]/.test(n)))
         return yield* fault(name, "Unsupported index identifier.");
@@ -731,8 +738,8 @@ export const changes = Effect.fn("Schema.changes")(function* (
       formerOrder.filter(
         (k) =>
           hadProjections.get(k) !== wantsProjections.get(k) ||
-          former.projections.get(k)?.numbers !==
-            written.projections.get(k)?.numbers ||
+          former.projections.get(unmarked(k))?.numbers !==
+            written.projections.get(unmarked(k))?.numbers ||
           (renamed.size > 0 &&
             formerUses.some(
               (use) => use.clause === projectionClause(k) && use.star,
@@ -763,7 +770,7 @@ export const changes = Effect.fn("Schema.changes")(function* (
     const projectionOrder = [...wantsProjections.keys()];
     for (const [i, k] of projectionOrder.entries()) {
       if (keptProjections.has(k)) continue;
-      const declared = written.projections.get(k);
+      const declared = written.projections.get(unmarked(k));
       const anchor = projectionOrder[i - 1];
       if (!declared || [k, anchor ?? ""].some((n) => /[`\\]/.test(n)))
         return yield* fault(name, "Unsupported projection identifier.");

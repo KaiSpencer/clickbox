@@ -9,6 +9,7 @@ import {
   Database,
   DatabaseError,
 } from "@clickbox/core";
+import { readable, unmarked } from "@clickbox/core/exact";
 import { platform, question } from "@clickbox/core/platform";
 import {
   correction,
@@ -331,16 +332,7 @@ const execute = Effect.fn("CLI.execute")(function* (
     );
     return {
       data,
-      text:
-        "Created " +
-        data.dir +
-        (data.comparesDefinitions
-          ? ""
-          : "\nThe view or a table contains bytes that are not UTF-8. Clickbox cannot store its exact definition in the job, so run will not notice if it changes. Create the job again after such a change.") +
-        "\n" +
-        data.sql +
-        "\n" +
-        data.verify,
+      text: "Created " + data.dir + "\n" + data.sql + "\n" + data.verify,
     };
   }
   if ((action === "generate" || action === "revert") && name) {
@@ -616,6 +608,10 @@ const execute = Effect.fn("CLI.execute")(function* (
           ? "This plan does not compare the view and its tables with the definitions that the job was created for. run and resume do, before they copy rows."
           : 'This job has no "checked" definitions, so run cannot tell whether the view or its tables changed after the job was created.',
       );
+    if ("readsAll" in data && data.readsAll)
+      lines.push(
+        `run reads ${data.readsAll} of the whole table twice, before the first batch and before the final check, to make sure that ClickHouse finds every row of the range.`,
+      );
     if ("sql" in data && "verify" in data)
       lines.push(String(data.sql), String(data.verify));
     return { data, text: lines.join("\n") };
@@ -740,15 +736,17 @@ const execute = Effect.fn("CLI.execute")(function* (
     );
     return {
       data,
-      text: data.rejected
-        ? "ClickHouse rejected " +
-          data.path +
-          " and " +
-          (data.swap ? "changed" : "created") +
-          " nothing. " +
-          correction(data.pinned) +
-          ", then run clickbox migrate apply."
-        : "Verified " + data.path,
+      text: data.stopped
+        ? `ClickHouse did not finish ${data.path}, because it failed or somebody stopped it. No rows changed. Correct the cause if there is one, then run clickbox migrate apply to send it again.`
+        : data.rejected
+          ? "ClickHouse rejected " +
+            data.path +
+            " and " +
+            (data.swap ? "changed" : "created") +
+            " nothing. " +
+            correction(data.pinned) +
+            ", then run clickbox migrate apply."
+          : "Verified " + data.path,
     };
   }
   if (action === "adopt") {
@@ -865,7 +863,9 @@ export const migrate = Effect.fn("CLI.command")(function* (args: string[]) {
     return 1;
   }
   yield* Console.log(
-    json ? JSON.stringify(result.success.data) : result.success.text,
+    json
+      ? JSON.stringify(result.success.data, readable)
+      : unmarked(result.success.text),
   );
   return "exitCode" in result.success ? (result.success.exitCode ?? 0) : 0;
 });

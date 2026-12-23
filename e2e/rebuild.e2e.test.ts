@@ -2,6 +2,7 @@ import { cp, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { Effect, Option, Schedule } from "effect";
 import { expect } from "@effect/vitest";
+import { reload } from "./backfill-jobs.ts";
 import { clickboxJson } from "./fixtures.ts";
 import { hold, start, STARTED } from "./hold.ts";
 import { proxy, type Rule } from "./proxy.ts";
@@ -191,6 +192,22 @@ const LOOK = /apply_deleted_mask = 0/;
 const JOURNAL_LOOK = /_backfills\) AS visible/;
 
 serverTests("Rebuild", (it) => {
+  it.effect("copies a table whose definition is not UTF-8", () =>
+    Effect.gen(function* () {
+      const columns = "id UInt32, e Enum8('\\xFF' = 1, '\\xFE' = 2), v String";
+      const engine = "ENGINE=MergeTree PARTITION BY";
+      const p = yield* created({
+        table: `CREATE TABLE events (${columns}) ${engine} v = '\\xFF' ORDER BY id`,
+        rows: "INSERT INTO events SELECT number, number % 2 + 1, if(number < 3, '\\xFF', '\\xFE') FROM numbers(4)",
+        // The new table finds the old partitions with their key.
+        sql: rebuildSql(
+          `(${columns}) ${engine} (v = '\\xFF', id % 2) ORDER BY (v, id)`,
+          "id, e, v",
+        ),
+      });
+      yield* p.finish();
+    }),
+  );
   it.effect("goes through every step and keeps stored values", () =>
     Effect.gen(function* () {
       const p = yield* project({
@@ -674,6 +691,72 @@ serverTests("Rebuild", (it) => {
       }
     }),
   );
+  // The table was written while the server ran in New York, and now runs in UTC.
+  const zoned = Effect.fn(function* (
+    storage: string,
+    rows: number,
+    index = "",
+  ) {
+    const columns = "id UInt32, ts DateTime";
+    const p = yield* project({
+      table: `CREATE TABLE events (${columns}${index}) ENGINE=MergeTree ${storage}`,
+      rows: "",
+      sql: rebuildSql(`(${columns}) ENGINE=MergeTree ORDER BY id`, "id, ts"),
+    });
+    yield* reload(p.url, "events", "America/New_York");
+    // One part, so that no merge computes the days again.
+    yield* p.command(
+      `INSERT INTO events SELECT number, toDateTime('2025-01-01 00:00:00', 'UTC') + number % 14400 FROM numbers(${rows})
+       SETTINGS max_block_size = ${rows}, max_insert_block_size = ${rows}, min_insert_block_size_rows = ${rows}, min_insert_block_size_bytes = 0, max_threads = 1`,
+    );
+    yield* reload(p.url, "events", "UTC");
+    yield* p.cmd(["migrate", "apply"], /1 statements applied/);
+    return p;
+  });
+
+  // More rows than one batch holds, so that the batches filter by ts.
+  it.effect("copies rows that an index has under an older day", () =>
+    Effect.gen(function* () {
+      const rows = 10_000_001;
+      const p = yield* zoned(
+        "ORDER BY ts",
+        rows,
+        ", INDEX x toDate(ts) TYPE minmax GRANULARITY 1",
+      );
+      expect(yield* p.rebuild("run", paused)).toMatchObject({
+        state: "verified",
+        total: 2,
+      });
+      expect(yield* p.count("events_new")).toBe(rows);
+    }),
+  );
+
+  // The final check reads both tables without a filter, and nothing that was
+  // stored or remembered earlier answers it.
+  it.effect("compares all rows whatever ClickHouse remembers", () =>
+    Effect.gen(function* () {
+      const p = yield* zoned("ORDER BY toDate(ts)", 1000);
+      const server = yield* proxy(p.url);
+      yield* p.rebuild("run", paused, undefined, server.url);
+      const final = server.sent(/sipHash128/).at(-1)!;
+      expect(final.sql.match(/ WHERE 1\)/g)).toHaveLength(2);
+      for (const { params } of server.sent(
+        /sipHash128|^INSERT INTO events_new/,
+      ))
+        for (const setting of [
+          "use_query_condition_cache",
+          "optimize_use_projections",
+          // No effect yet: a rebuild accepts only plain MergeTree tables.
+          "final",
+          "ignore_cold_parts_seconds",
+          "parallel_replicas_count",
+          "optimize_using_constraints",
+        ])
+          expect(params.get(setting)).toBe("0");
+      expect(yield* p.count("events_new")).toBe(1000);
+    }),
+  );
+
   it.effect("keeps the values of a default that older rows do not store", () =>
     Effect.gen(function* () {
       const p = yield* project({
@@ -1696,7 +1779,7 @@ serverTests("Rebuild", (it) => {
     Effect.gen(function* () {
       const p = yield* created();
       const net = yield* faulty(p.url, {
-        match: /^SELECT name, type, default_kind AS kind/,
+        match: /default_kind AS kind/,
         fault: {
           status: 200,
           body: ["id UInt32", "day Date"]
@@ -1713,7 +1796,7 @@ serverTests("Rebuild", (it) => {
     }),
   );
   const EMPTY = /total_rows=0/;
-  const DEFINITION = /create_table_query AS sql, cols/;
+  const DEFINITION = / AS sql, cols AS columns/;
   it.effect.each<[string, string, string, RegExp]>([
     [
       "with rows that gets the name",

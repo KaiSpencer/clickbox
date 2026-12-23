@@ -2,7 +2,7 @@ import { classifyMigration, editorTokens } from "@clickbox/core/lexer";
 import { parseSql } from "@clickbox/core/parser";
 import * as Effect from "effect/Effect";
 import { InvalidMigration } from "./changes.ts";
-import { declaredViews, losesBytes, replacedIn, splice } from "./definition.ts";
+import { declaredViews, replacedIn, splice } from "./definition.ts";
 import { isView } from "./catalog.ts";
 import { declaredColumns, names, storedColumns } from "./facts.ts";
 import { verifiedChanges } from "./generate.ts";
@@ -82,33 +82,6 @@ function reasons(
   return [...losses, ...dropped, ...others];
 }
 
-const notText = (name: string) =>
-  name +
-  ": Clickbox cannot compare its definition, because it has bytes that are not UTF-8.";
-
-/**
- * Tables and views whose statements changed and whose definition has bytes that
- * ClickHouse does not return as they are. A plan could miss a change to them or
- * write other bytes.
- */
-const unreadable = Effect.fn("Schema.unreadable")(function* (
-  before: MigrationSteps,
-  after: MigrationSteps,
-  tables: Snapshot,
-) {
-  const found = new Set<string>();
-  for (const { name, sql } of tables) {
-    if (!losesBytes(sql)) continue;
-    const written = (steps: MigrationSteps) =>
-      Effect.forEach(
-        steps.filter((step) => step.target === name),
-        (step) => signature(step.sql),
-      ).pipe(Effect.map((list) => list.join()));
-    if ((yield* written(before)) !== (yield* written(after))) found.add(name);
-  }
-  return [...found];
-});
-
 type Planned = readonly Pick<
   ReturnType<typeof classify>,
   "kind" | "target" | "sql" | "actions"
@@ -181,9 +154,6 @@ export const inPlaceChanges = Effect.fn("Schema.inPlaceChanges")(
     const replay = yield* openReplay();
     const from = yield* replay.at(history);
     const to = yield* replay.at(wanted);
-    const unclear = yield* unreadable(history, wanted, [...from, ...to]);
-    if (unclear.length)
-      return { safe: false as const, reasons: unclear.map(notText) };
     const gone = from.filter((t) => !to.some((next) => next.name === t.name));
     const result = yield* verifiedChanges(
       history,
@@ -282,6 +252,8 @@ const keepsRows: Readonly<Record<Kind, boolean>> = {
   addColumn: true,
   addIndex: true,
   addProjection: true,
+  materializeProjection: true,
+  clearProjection: true,
   dropIndex: true,
   dropProjection: true,
   modifyColumn: true,

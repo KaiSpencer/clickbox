@@ -368,17 +368,19 @@ it.live.each<readonly [string, string, string]>([
     String.raw`v String DEFAULT '\xFE'`,
   ],
   ["enums", String.raw`v Enum8('\xFF' = 1)`, String.raw`v Enum8('\xFE' = 1)`],
-])("a view stops the swap of %s that are not UTF-8", ([, a, b]) =>
+])("a view stops the swap of %s that differ only in such a byte", ([, a, b]) =>
   Effect.gen(function* () {
-    const tables = [
+    const pair = (other: string) => [
       table("events", "id UInt32, " + a),
-      table("events_new", "id UInt32, " + b),
+      table("events_new", "id UInt32, " + other),
     ];
+    const tables = pair(b);
     const raw = table("raw", "id UInt32");
     const mv = "CREATE MATERIALIZED VIEW mv TO events AS SELECT id FROM raw";
     expect(
       String(yield* Effect.flip(checked([...tables, raw, mv, swap]))),
-    ).toContain("not valid UTF-8");
+    ).toContain("both need the same columns");
     yield* checked([...tables, swap]);
+    yield* checked([...pair(a), raw, mv, swap]);
   }).pipe(Effect.provide(platform)),
 );

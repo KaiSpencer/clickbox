@@ -39,7 +39,11 @@ function lazyPage(
         Stream.unwrap(
           Effect.gen(function* () {
             const router = yield* Router.Router;
+            // Moving the page drops the focus, which may be inside it already.
+            const focused = document.activeElement;
             node.replaceChildren(root);
+            if (focused instanceof HTMLElement && root.contains(focused))
+              focused.focus({ preventScroll: true });
             yield* editorScope(root);
             const dismiss = () =>
               root.dispatchEvent(new Event("dismiss-hints"));

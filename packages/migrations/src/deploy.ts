@@ -1,3 +1,4 @@
+import { DefinitionText, definitionText } from "@clickbox/core/exact";
 import {
   createLogged,
   createRejected,
@@ -33,11 +34,13 @@ import {
 } from "./live-views.ts";
 import {
   altersInPlace,
+  changesParts,
   classify,
   rebuildsIn,
   type Reviewed,
   singleSteps,
 } from "./model.ts";
+import { keepsFailing, partsState } from "./projection-parts.ts";
 import { validateDeployment, viewDefiner } from "./validate.ts";
 import {
   clashes,
@@ -77,7 +80,7 @@ export const tableUuid = Effect.fn("Migration.tableUuid")(function* (
     ? row.uuid
     : undefined;
 });
-// Other statements that are never sent only name projections. The comparison
+// Other statements that are never sent only name indexes and projections. The comparison
 // with the recorded schema covers those.
 const dropsObject = ({ kind }: MigrationSteps[number]) =>
   kind === "dropTable" || kind === "dropView" || kind === "dropColumn";
@@ -642,7 +645,7 @@ const liveViews = Schema.decodeUnknownEffect(
       local: Schema.String,
       name: Schema.String,
       uuid: Schema.String,
-      sql: Schema.String,
+      sql: DefinitionText,
       // The tables whose inserts run the view.
       sources: Schema.Array(Schema.Tuple([Schema.String, Schema.String])),
     }),
@@ -693,7 +696,7 @@ const liveCycles = Effect.fn("Migration.liveCycles")(function* (
   const live = yield* readable(
     Effect.flatMap(
       db.rows(
-        `SELECT v.database AS db, currentDatabase() AS local, v.name AS name, toString(v.uuid) AS uuid, v.create_table_query AS sql, groupArray((e.database, e.name)) AS sources
+        `SELECT v.database AS db, currentDatabase() AS local, v.name AS name, toString(v.uuid) AS uuid, ${definitionText("v.create_table_query")} AS sql, groupArray((e.database, e.name)) AS sources
       FROM system.tables AS v INNER JOIN (
         SELECT database, name, arrayJoin(arrayZip(dependencies_database, dependencies_table)) AS view FROM system.tables WHERE notEmpty(dependencies_table)
       ) AS e ON e.view.1 = v.database AND e.view.2 = v.name
@@ -1002,7 +1005,7 @@ const usesTable = Effect.fnUntraced(function* (
       to.table_name === table && (to.table_database || row.db) === row.local,
   );
 });
-const definitions = `SELECT database AS db,currentDatabase() AS local,name,engine,create_table_query AS sql FROM system.tables WHERE NOT is_temporary AND database NOT IN ('system','INFORMATION_SCHEMA','information_schema') AND NOT (match(engine, ${sqlPattern(separate)}) AND NOT match(create_table_query, ${sqlPattern(expressions)}))`;
+const definitions = `SELECT database AS db,currentDatabase() AS local,name,engine,${definitionText("create_table_query")} AS sql FROM system.tables WHERE NOT is_temporary AND database NOT IN ('system','INFORMATION_SCHEMA','information_schema') AND NOT (match(engine, ${sqlPattern(separate)}) AND NOT match(create_table_query, ${sqlPattern(expressions)}))`;
 // Everything that uses a table follows its name, so a swap gives it another
 // table. Clickbox checks that only for the views that it manages.
 const checkSwaps = Effect.fn("Migration.checkSwaps")(function* (
@@ -1123,7 +1126,7 @@ export const liveDependencies = Effect.fn("Migration.dependencies")(function* (
   const views = yield* readable(
     Effect.flatMap(
       db.rows(
-        "SELECT database AS db,currentDatabase() AS local,name,engine,create_table_query AS sql FROM system.tables WHERE engine='MaterializedView'",
+        `SELECT database AS db,currentDatabase() AS local,name,engine,${definitionText("create_table_query")} AS sql FROM system.tables WHERE engine='MaterializedView'`,
       ),
       viewRows,
     ),
@@ -1155,7 +1158,7 @@ export const liveDependencies = Effect.fn("Migration.dependencies")(function* (
   const readers = yield* readable(
     Effect.flatMap(
       db.rows(
-        "SELECT database AS db,currentDatabase() AS local,name,engine,create_table_query AS sql FROM system.tables WHERE engine IN ('View','Buffer','Distributed','Merge') AND database NOT IN ('system','INFORMATION_SCHEMA','information_schema')",
+        `SELECT database AS db,currentDatabase() AS local,name,engine,${definitionText("create_table_query")} AS sql FROM system.tables WHERE engine IN ('View','Buffer','Distributed','Merge') AND database NOT IN ('system','INFORMATION_SCHEMA','information_schema')`,
       ),
       viewRows,
     ),
@@ -1507,10 +1510,10 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
       ),
     );
     const live = yield* Schema.decodeUnknownEffect(
-      Schema.Array(Schema.Struct({ name: Schema.String, sql: Schema.String })),
+      Schema.Array(Schema.Struct({ name: Schema.String, sql: DefinitionText })),
     )(
       yield* (yield* Database).rows(
-        `SELECT name, create_table_query AS sql FROM system.tables WHERE database = currentDatabase() AND ${nameFilter(names)} ORDER BY name`,
+        `SELECT name, ${definitionText("create_table_query")} AS sql FROM system.tables WHERE database = currentDatabase() AND ${nameFilter(names)} ORDER BY name`,
       ),
     );
     return {
@@ -1862,6 +1865,39 @@ export const resolveAttempt = Effect.fn("Migration.resolve")(function* (
         " to finish, then inspect system.mutations before resolving.",
     );
   yield* Effect.fromResult(plan(steps, [...events, resolved]));
+  if (changesParts(step.kind)) {
+    const state = yield* partsState(step, attempt).pipe(
+      Effect.mapError((error) =>
+        fault(
+          path,
+          `Cannot read the mutations of ${step.target}. Grant SELECT on system.mutations. ${error.message} No history was recorded.`,
+        ),
+      ),
+    );
+    if (state.is === "running")
+      return yield* fault(
+        path,
+        `ClickHouse is still working on this statement${state.left ? `, with ${state.left} parts left` : ""}. Resolve it again when system.mutations shows it as done. No history was recorded.`,
+      );
+    if (state.is === "failed")
+      return yield* fault(
+        path,
+        keepsFailing(step, state) + " No history was recorded.",
+      );
+    if (state.is === "unknown")
+      return yield* fault(
+        path,
+        "The server has no record of this statement. If it can no longer arrive, run it yourself once, with SETTINGS alter_sync = 1, mutations_sync = 1, and resolve again. It is safe to run twice. No history was recorded.",
+      );
+    if (state.is === "done") {
+      yield* journal.append(resolved);
+      return { path, attempt };
+    }
+    const stopped = { ...event, phase: "failed" } as const;
+    yield* Effect.fromResult(plan(steps, [...events, stopped]));
+    yield* journal.append(stopped);
+    return { path, attempt, rejected: true, stopped: true };
+  }
   if (step.kind === "insert") {
     yield* insertOutcome(attempt, step.target);
     yield* journal.append(resolved);

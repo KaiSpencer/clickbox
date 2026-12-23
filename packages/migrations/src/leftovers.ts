@@ -1,6 +1,6 @@
 import { Database, type DatabaseShape } from "@clickbox/core";
 import { editorTokens, waitSettings } from "@clickbox/core/lexer";
-import { parseSql } from "@clickbox/core/parser";
+import { bytesOf, parseExact } from "@clickbox/core/exact";
 import * as Console from "effect/Console";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
@@ -14,6 +14,7 @@ import {
   type Reviewed,
   singleSteps,
   type SingleStep,
+  waits,
 } from "./model.ts";
 import type { MigrationSteps } from "./source.ts";
 
@@ -52,7 +53,7 @@ const alter = Schema.decodeUnknownEffect(
 );
 // As ClickHouse reads it, because a quoted name can contain escapes.
 const nameIn = Effect.fn("Leftovers.nameIn")(function* (sql: string) {
-  const { command_list } = yield* alter(yield* parseSql(sql));
+  const { command_list } = yield* alter(yield* parseExact(sql));
   const [command] = command_list.children;
   return "col_decl" in command
     ? command.col_decl.name
@@ -150,7 +151,7 @@ const undefinedColumns = `FROM system.parts_columns WHERE ${here} AND active AND
 
 const columnFiles = `SELECT
   (SELECT toUInt32(count()) ${undefinedColumns}
-    AND (column={name:String} OR startsWith(column,concat({name:String},'.')))) AS files,
+    AND (column=unhex({hex:String}) OR startsWith(column,concat(unhex({hex:String}),'.')))) AS files,
   ${visibleParts}, ${activeParts},
   (SELECT toUInt32(count()) FROM system.mutations WHERE ${here} AND NOT is_done AND match(command,{pattern:String})) AS running`;
 // ClickHouse does not say which index the files of a part belong to. The parts
@@ -167,7 +168,7 @@ const indexSizes = {
 const bytes = Schema.Struct({ bytes: Schema.String });
 // After a restart, ClickHouse lists only the defined projections of a part. The
 // files of another one stay, and nothing but CHECK TABLE finds them.
-const projectionFiles = `SELECT toUInt32(countIf(has(projections,{name:String}))) AS files, toUInt32(count()) AS visible, ${activeParts},
+const projectionFiles = `SELECT toUInt32(countIf(has(projections,unhex({hex:String})))) AS files, toUInt32(count()) AS visible, ${activeParts},
   (SELECT toUInt32(count()) FROM system.mutations WHERE ${here} AND NOT is_done AND position(command,'DROP PROJECTION ')>0) AS running
   FROM system.parts WHERE ${here} AND active`;
 
@@ -322,14 +323,15 @@ export const leftover = Effect.fn("Leftovers.leftover")(function* (
       `This account does not see the table. Grant SHOW TABLES on ${table}.`,
     );
   const quoted = '[`"]?' + literal(name) + '[`"]?';
+  const hex = bytesOf(name).toString("hex");
   const pattern = `(DROP COLUMN (IF EXISTS )?${quoted}([ ),]|$)|RENAME COLUMN (IF EXISTS )?${quoted} TO )`;
   const state = yield* Effect.result(
     consistent(
       kind === "index"
         ? indexState(table)
         : kind === "projection"
-          ? namedState(projectionFiles, { table, name })
-          : namedState(columnFiles, { table, name, pattern }),
+          ? namedState(projectionFiles, { table, hex })
+          : namedState(columnFiles, { table, hex, pattern }),
     ),
   );
   if (state._tag === "Failure") {
@@ -374,6 +376,48 @@ export const notReady = Effect.fn("Leftovers.notReady")(function* (
 });
 
 /**
+ * The projections whose old files a later statement of the same run deletes, by
+ * the statement that adds them and their name. A run can stop before a migration
+ * that waits for a backfill and at the copy of a rebuild. The projection is then
+ * in use for as long as that takes, so nothing after it counts.
+ */
+export const clearedLater = Effect.fn("Leftovers.clearedLater")(function* (
+  pending: MigrationSteps,
+  absent: ReadonlySet<string>,
+  idle: Reviewed["idle"],
+) {
+  const cleared = new Set<string>();
+  const steps = singleSteps(pending);
+  for (const [i, step] of steps.entries()) {
+    if (step.kind !== "addProjection" || absent.has(step.path)) continue;
+    const name = yield* nameIn(step.sql);
+    let table = step.target;
+    let clear = false;
+    for (let j = i + 1; j < steps.length; j++) {
+      const next = steps[j]!;
+      if (waits(steps, j) || (next.kind === "insert" && next.copy)) break;
+      // Another table can take the name, and ClickHouse can refuse the drop.
+      if (next.kind === "dropTable" && next.target === table) break;
+      if (next.kind === "renameTable" || next.kind === "exchangeTables") {
+        if (next.target === table) table = next.to;
+        else if (next.kind === "exchangeTables" && next.to === table)
+          table = next.target;
+        continue;
+      }
+      if (
+        next.target === table &&
+        (next.kind === "addProjection" || next.kind === "clearProjection") &&
+        (yield* nameIn(next.sql)) === name &&
+        !idle.has(idleKey(next.path, name))
+      )
+        clear = next.kind === "clearProjection";
+    }
+    if (clear) cleared.add(idleKey(step.path, name));
+  }
+  return cleared;
+});
+
+/**
  * What to say about projections whose name was dropped before this run. Files of
  * a stopped cleanup are no longer found after a restart, and an old partition
  * brings its own. The new projection reads them after the next restart.
@@ -384,6 +428,8 @@ export const reused = Effect.fn("Leftovers.reused")(function* (
   steps: MigrationSteps,
   // Whether a statement ran before this run.
   applied: (path: string) => boolean,
+  // Names whose old files a later statement of this run deletes.
+  cleared: Reviewed["idle"] = new Set(),
 ) {
   const notes = new Map<string, string>();
   // The name that each table has now.
@@ -402,28 +448,35 @@ export const reused = Effect.fn("Leftovers.reused")(function* (
   });
   if (!found.length) return notes;
   const db = yield* Database;
+  // Only tables with one copy. Nothing here shows what other replicas hold.
   const rows = yield* db
     .rows(
-      "SELECT name FROM system.tables WHERE database=currentDatabase() AND total_rows=0",
+      "SELECT name, toUInt8(ifNull(total_rows,1)=0) AS empty FROM system.tables WHERE database=currentDatabase() AND match(engine,'^(Replacing|Summing|Aggregating|Collapsing|VersionedCollapsing)?MergeTree$')",
     )
     .pipe(
       Effect.flatMap(
         Schema.decodeUnknownEffect(
-          Schema.Array(Schema.Struct({ name: Schema.String })),
+          Schema.Array(
+            Schema.Struct({ name: Schema.String, empty: Schema.Number }),
+          ),
         ),
       ),
       // A note too many is better than none.
       Effect.orElseSucceed(() => []),
     );
-  const empty = new Set(rows.map((row) => row.name));
+  const single = new Map(rows.map((row) => [row.name, row.empty]));
   for (const { path, target, table, names } of found) {
-    if (empty.has(table)) continue;
+    if (single.get(table)) continue;
+    const left = names.filter(
+      (name) => !single.has(table) || !cleared.has(idleKey(path, name)),
+    );
+    if (!left.length) continue;
     notes.set(
       path,
-      names
+      left
         .map(
           (name) =>
-            `${target} had a projection ${name} before. If its cleanup was ever stopped, or an old partition is attached, the new one can give wrong results after a restart of the server. To rule that out, run ALTER TABLE ${target} CLEAR PROJECTION ${quotedName(name)} after this statement. See https://clickbox.dev/docs/recovery#old-files-of-a-projection.`,
+            `${target} had a projection ${name} before. If its cleanup was ever stopped, or an old partition is attached, the new one can give wrong results after a restart of the server. To rule that out, run ALTER TABLE ${target} CLEAR PROJECTION ${quotedName(name)} after this statement, in the same migration if it is not applied yet. See https://clickbox.dev/docs/recovery#old-files-of-a-projection.`,
         )
         .join(" "),
     );
@@ -450,7 +503,8 @@ export const notCleaned = Effect.fn("Leftovers.notCleaned")(function* (
 /**
  * The connection to send this statement with. With alter_sync = 0 the server
  * answers before it has deleted the files, so ask it to wait. Any other value
- * already waits, and one in the statement wins.
+ * already waits, and one in the statement wins. CLEAR PROJECTION always waits
+ * for one server, because Clickbox follows its mutation there.
  */
 export const waiting = Effect.fn("Leftovers.waiting")(function* (
   step: MigrationSteps[number],
@@ -460,7 +514,9 @@ export const waiting = Effect.fn("Leftovers.waiting")(function* (
   const refused = (reason: string) => ({ db: undefined, refused: reason });
   if (
     !singleSteps([step]).some((s) =>
-      /^(dropColumn|renameColumn|dropIndex|dropProjection)$/.test(s.kind),
+      /^(dropColumn|renameColumn|dropIndex|dropProjection|clearProjection)$/.test(
+        s.kind,
+      ),
     )
   )
     return ready(db);
@@ -474,13 +530,17 @@ export const waiting = Effect.fn("Leftovers.waiting")(function* (
   const [{ value }] = yield* one(Schema.Struct({ value: Schema.String }))(
     yield* db.rows("SELECT toString(getSetting('alter_sync')) AS value"),
   );
-  if (value !== "0") return ready(db);
-  const waits = db.withSettings?.({ alter_sync: "1" });
+  if (value === "1" || (value !== "0" && step.kind !== "clearProjection"))
+    return ready(db);
+  const patient = db.withSettings?.({ alter_sync: "1" });
   const why =
-    "This account has alter_sync = 0, so ClickHouse would answer before it has deleted the old files. ";
-  if (!waits) return refused(why + "This connection cannot change it.");
-  const allowed = yield* Effect.result(waits.rows("SELECT 1"));
-  if (allowed._tag === "Success") return ready(waits);
+    `This account has alter_sync = ${value}, so ClickHouse would ` +
+    (value === "0"
+      ? "answer before it has deleted the old files. "
+      : "wait for all replicas, and Clickbox can follow only this one. ");
+  if (!patient) return refused(why + "This connection cannot change it.");
+  const allowed = yield* Effect.result(patient.rows("SELECT 1"));
+  if (allowed._tag === "Success") return ready(patient);
   if (!serverException(allowed.failure)) return yield* allowed.failure;
   return refused(
     why +

@@ -149,5 +149,4 @@ Each release keeps its own data.
 - One local server cannot replicate data. A replicated table runs as a plain one, and Clickbox says so.
 - Views run without their `DEFINER` or `SQL SECURITY` clause.
 - ClickHouse Cloud can behave differently from a local server.
-- A default or another literal can have bytes that are not UTF-8, such as `'\xFF'`. ClickHouse does not return them as they are, so Clickbox cannot compare such a definition. It offers a reset when one changes, or when it is new in `schema/`.
 - Changes to `clickbox.config.ts` need a restart.

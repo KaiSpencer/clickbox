@@ -2,7 +2,7 @@ import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import type { DatabaseShape } from "@clickbox/core";
 import { parseSql } from "@clickbox/core/parser";
-import { fault } from "./changes.ts";
+import { fault, InvalidMigration } from "./changes.ts";
 import { exchange, singleSteps } from "./model.ts";
 import {
   alteredSettings,
@@ -10,6 +10,14 @@ import {
   names,
   storedColumns,
 } from "./facts.ts";
+import {
+  DefinitionName,
+  DefinitionText,
+  definitionText,
+  exactType,
+  looksLike,
+  unmarked,
+} from "@clickbox/core/exact";
 import { portable } from "./portable.ts";
 import {
   keepSettings,
@@ -44,6 +52,8 @@ const rowsSchema = Schema.Array(
     ...table.fields,
     database: Schema.String,
     uuid: Schema.optional(Schema.String),
+    sql: DefinitionText,
+    columns: Schema.Array(Schema.Tuple([DefinitionName, DefinitionText])),
   }),
 );
 export const readSchema = Effect.fn("Schema.read")(function* (
@@ -54,10 +64,10 @@ export const readSchema = Effect.fn("Schema.read")(function* (
 ) {
   const rows = yield* Schema.decodeUnknownEffect(rowsSchema)(
     yield* db.rows(
-      `SELECT database, name, engine, create_table_query AS sql, cols AS columns, toString(uuid) AS uuid
+      `SELECT database, name, engine, ${definitionText("create_table_query")} AS sql, cols AS columns, toString(uuid) AS uuid
     FROM system.tables
     ANY LEFT JOIN (
-      SELECT table AS name, groupArray((column_name, column_type)) AS cols
+      SELECT table AS name, groupArray((${definitionText("column_name")}, ${definitionText("column_type")})) AS cols
       FROM (
         SELECT table, name AS column_name, type AS column_type
         FROM system.columns
@@ -318,8 +328,15 @@ export const alignLive = Effect.fn("Schema.alignLive")(function* (
         wanted.columns.some((c, i) => c.name !== live.columns[i]!.name)
       )
         return view;
-      const inferred = yield* returnedColumns(db, live.select).pipe(
-        Effect.orElseSucceed(() => []),
+      const inferred = yield* returnedColumns(
+        db,
+        live.select,
+        live.columns.map((c) => c.name),
+      ).pipe(
+        Effect.catchIf(
+          (error) => !(error instanceof InvalidMigration),
+          () => Effect.succeed([]),
+        ),
       );
       const ordinary = view.engine === "View";
       if (!ordinary && inferred.length !== live.columns.length) return view;
@@ -350,25 +367,93 @@ export const outdatedColumns = Effect.fn("Schema.outdatedColumns")(function* (
   if (!view?.columns.length) return undefined;
   return yield* outdatedColumn(
     view.columns.map((c) => [c.name, c.type]),
-    yield* returnedColumns(db, view.select),
+    yield* returnedColumns(
+      db,
+      view.select,
+      view.columns.map((c) => c.name),
+    ),
   );
 });
+// DESCRIBE prints a Tuple with named fields over several lines, and definitions
+// have it in one. A setting would change that, but not every account may set it.
+// A line break in a name or a value is escaped, so this finds none of those.
+const oneLine = (type: string) =>
+  type.replace(/([(,])\n */g, (_, before) => (before === "," ? ", " : "("));
+const unreadable = (name: string) =>
+  fault(
+    name,
+    `Cannot read the type of ${name}, because its name or its type contains the character \uFFFD or bytes that are not UTF-8.`,
+  );
 // The columns that a view with this query gets on the target. It runs nothing.
 // The WITH items stand in for objects. CREATE VIEW lets nested queries see the
-// WITH clause, also if the user or the query has switched that off.
+// WITH clause, also if the user or the query has switched that off. DESCRIBE does
+// not show bytes that are not UTF-8, so give the names that the view has, and
+// ask for the type of each one that looks like a returned column.
 export const returnedColumns = Effect.fn("Schema.returnedColumns")(function* (
   db: Pick<DatabaseShape, "rows">,
   select: string,
+  names: readonly string[],
   standIns: readonly string[] = [],
 ) {
   const items = standIns.length ? `WITH ${standIns.join(", ")} ` : "";
   const query = yield* withGlobalWith(select);
+  const source = `${items}SELECT * FROM (${query}\n) SETTINGS enable_global_with_statement = 1`;
   const rows = yield* db
-    .rows(
-      `DESCRIBE TABLE (${items}SELECT * FROM (${query}\n) SETTINGS enable_global_with_statement = 1)`,
-    )
+    .rows(`DESCRIBE TABLE (${source})`)
     .pipe(Effect.flatMap(Schema.decodeUnknownEffect(described)));
-  return rows.map((c) => [c.name, c.type] as const);
+  const returned: (readonly [string, string])[] = [];
+  for (const row of rows) {
+    const { name } = row;
+    const type = oneLine(row.type);
+    if (!(name + type).includes("\uFFFD")) {
+      returned.push([name, type]);
+      continue;
+    }
+    const similar = names.filter((known) => looksLike(known, name));
+    // Text shows a name without such bytes as it is.
+    const alike = similar.some((known) => unmarked(known) !== known)
+      ? similar
+      : similar.filter((known) => known === name);
+    // The view does not have this column, so its name and type do not matter.
+    if (!alike.length) returned.push([name, type]);
+    const fitting: (readonly [string, string])[] = [];
+    const others: string[] = [];
+    for (const known of alike) {
+      if (returned.some(([other]) => other === known)) continue;
+      const quoted = "`" + unmarked(known.replace(/[\\`]/g, "\\$&")) + "`";
+      const found = yield* exactType(db, source, quoted, type).pipe(
+        Effect.catch((error) =>
+          "reason" in error && error.reason === "UNKNOWN_IDENTIFIER"
+            ? Effect.succeed(null)
+            : unreadable(name),
+        ),
+      );
+      if (found === null) continue;
+      // Another returned column can have a name that looks the same.
+      if (found === undefined) {
+        others.push(known);
+        continue;
+      }
+      fitting.push([known, found]);
+    }
+    const [first] = fitting;
+    if (first) {
+      // The text of the names cannot tell which of these types is whose.
+      if (
+        fitting.length > 1 &&
+        rows.some((r) => looksLike(r.name, name) && oneLine(r.type) !== type)
+      )
+        return yield* unreadable(name);
+      returned.push(first);
+      continue;
+    }
+    if (!others.length) continue;
+    // Without such a character, DESCRIBE shows the exact type.
+    if (others.length > 1 || type.includes("\uFFFD"))
+      return yield* unreadable(name);
+    returned.push([others[0]!, type]);
+  }
+  return returned;
 });
 // Compares the columns that a view keeps with those that its query returns.
 export const outdatedColumn = Effect.fn("Schema.outdatedColumn")(function* (

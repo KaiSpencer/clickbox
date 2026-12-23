@@ -1,11 +1,13 @@
 import { Effect } from "effect";
 import { expect, it } from "@effect/vitest";
+import { parseExact } from "@clickbox/core/exact";
 import { editorTokens } from "@clickbox/core/lexer";
 import { parseSql } from "@clickbox/core/parser";
 import { reads } from "./deploy.ts";
 import {
   breaksView,
   columnUses,
+  commentOf,
   declaredColumns,
   hasScalarSubquery,
   keyColumns,
@@ -496,6 +498,34 @@ it.effect("tells the parameters of a lambda from columns", () =>
       ["c", ["a", "y"]],
       ["d", ["x"]],
     ]);
+  }),
+);
+
+it.effect("keeps bytes that are not UTF-8 apart in the parser's tree", () =>
+  Effect.gen(function* () {
+    for (const text of [
+      "\\xFF",
+      "\\xFE",
+      "é\\x80\\\\\\xC3",
+      "\\\\xFF",
+      "\uFFFD",
+      // The characters that can stand for a byte while parsing.
+      "\uE080\uE0FF",
+      "\uE080\\xFF\uE1FF\u{10FFFF}",
+      "\uE000\uE001\\xFF\\xFE\\xFF",
+      // One from every block of 256.
+      "\\xFF" +
+        Array.from({ length: 0x1020 }, (_, i) =>
+          String.fromCodePoint(0xe000 + i * 256),
+        ).join(""),
+    ])
+      expect(
+        commentOf(
+          yield* parseExact(
+            `CREATE TABLE t (id UInt8) ENGINE = Memory COMMENT '${text}'`,
+          ),
+        ),
+      ).toBe(`'${text}'`);
   }),
 );
 

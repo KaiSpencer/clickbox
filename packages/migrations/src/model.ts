@@ -31,8 +31,13 @@ export type SingleStep = Exclude<Written, { kind: "alter" }>;
 export const singleSteps = (steps: MigrationSteps): SingleStep[] =>
   steps.flatMap((step): SingleStep[] => {
     if (step.kind !== "alter") return [step];
-    const { actions, path, digest } = step;
-    return actions.map((action) => ({ ...action, path, digest }));
+    const { actions, path, digest, requires } = step;
+    return actions.map((action) => ({
+      ...action,
+      path,
+      digest,
+      ...(requires && { requires }),
+    }));
   });
 
 // Statements with the same key are applied together. A generated migration has
@@ -486,7 +491,7 @@ export type Reviewed = {
   // Views that select * and so do not show the columns that a statement adds.
   unseen: ReadonlyMap<string, ReadonlySet<string>>;
   // Statements that are never sent: DROP … IF EXISTS of something that the
-  // migrations before it do not have, and projection actions that change nothing.
+  // migrations before it do not have, and index or projection actions that change nothing.
   absent: ReadonlySet<string>;
   // Statements that give a table its first projection, so that DELETE FROM
   // fails, and whether something can already depend on it.
@@ -563,6 +568,7 @@ function classifySingle(
     requery ||
     kind === "dropIndex" ||
     kind === "dropProjection" ||
+    kind === "clearProjection" ||
     !!undeletable?.get(step.path) ||
     kind === "removeTTL" ||
     kind === "removeColumnTTL" ||
@@ -600,15 +606,21 @@ function classifySingle(
       kind === "exchangeTables" ||
       !!refreshing?.get(step.path) ||
       kind === "modifyColumn" ||
+      // It can read the whole table and fill the disk.
+      (drops && kind === "materializeProjection") ||
       !!undeletable?.get(step.path) ||
       // This deletes values that are older than it allows.
       !!expiring?.get(step.path),
   };
 }
 
+// These change the files of a projection and no definition.
+export const changesParts = (kind: string) =>
+  /^(materialize|clear)Projection$/.test(kind);
+
 // These change a table or view in place. The attempt records which one, so recovery
 // cannot accept a replacement that only has the same definition.
 export const altersInPlace = (kind: string) =>
-  /^(alter|renameTable|exchangeTables|modifyColumn|modifyCodec|commentColumn|modifyComment|modifyQuery|modifyRefresh|(add|drop)(Index|Projection)|(modify|remove)(Column)?TTL|(modify|reset)Setting)$/.test(
+  /^(alter|renameTable|exchangeTables|modifyColumn|modifyCodec|commentColumn|modifyComment|modifyQuery|modifyRefresh|(add|drop)(Index|Projection)|(materialize|clear)Projection|(modify|remove)(Column)?TTL|(modify|reset)Setting)$/.test(
     kind,
   );

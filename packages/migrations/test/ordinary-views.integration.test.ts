@@ -387,7 +387,73 @@ const pair = "CREATE VIEW v AS SELECT 1 AS a, 2 AS b";
 const reversed = "CREATE OR REPLACE VIEW v AS SELECT 2 AS b, 1 AS a";
 const union =
   "CREATE VIEW w AS SELECT 0 AS a, 0 AS b UNION ALL SELECT * FROM v";
+// DESCRIBE prints these over several lines.
+const named =
+  "Tuple(a UInt8, b Tuple(c Array(Tuple(d UInt8, e String)), `x,\\n  (y` LowCardinality(String)))";
 it.live.each<readonly [string, readonly (readonly string[])[], true | string]>([
+  [
+    "a tuple with named fields",
+    [
+      [
+        `CREATE TABLE n (id UInt8, t ${named}, m Map(String, ${named})) ENGINE=MergeTree ORDER BY id`,
+        "CREATE VIEW v AS SELECT * FROM n",
+        `CREATE VIEW w (t ${named}) AS SELECT t FROM v`,
+      ],
+      ["ALTER TABLE n ADD COLUMN z UInt8"],
+    ],
+    true,
+  ],
+  [
+    "another type in such a tuple",
+    [
+      [
+        `CREATE TABLE n (id UInt8, t ${named}) ENGINE=MergeTree ORDER BY id`,
+        `CREATE VIEW v (t ${named.replace("d UInt8", "d UInt16")}) AS SELECT t FROM n`,
+      ],
+    ],
+    "View v has t as",
+  ],
+  ...["a\uFFFD", "a\\xFF"].map(
+    (name) =>
+      [
+        `a LowCardinality that an aggregate state wraps, in ${name}`,
+        [
+          [
+            `CREATE TABLE n (id UInt8, \`${name}\` SimpleAggregateFunction(anyLast, LowCardinality(String))) ENGINE=AggregatingMergeTree ORDER BY id`,
+            `CREATE VIEW v AS SELECT id, \`${name}\` FROM n`,
+            `CREATE VIEW w (\`${name}\` SimpleAggregateFunction(anyLast, LowCardinality(String))) AS SELECT \`${name}\` FROM n`,
+          ],
+          ["ALTER TABLE n ADD COLUMN z UInt8"],
+        ],
+        true,
+      ] as const,
+  ),
+  // Only LowCardinality differs, and text shows one name for both.
+  ...["a\\xFE", "a\uFFFD"].flatMap((other) =>
+    ["LowCardinality(String)", "String"].map(
+      (type) =>
+        [
+          `two such names, ${other} and one declared as ${type}`,
+          [
+            [
+              `CREATE TABLE n (id UInt8, \`a\\xFF\` LowCardinality(String), \`${other}\` String) ENGINE=MergeTree ORDER BY id`,
+              `CREATE VIEW v (\`a\\xFF\` ${type}, \`${other}\` ${type === "String" ? "LowCardinality(String)" : "String"}) AS SELECT \`${other}\`, \`a\\xFF\` FROM n`,
+            ],
+          ],
+          "Cannot read the type of a",
+        ] as const,
+    ),
+  ),
+  [
+    "two such names with one type",
+    [
+      [
+        "CREATE TABLE n (id UInt8, `a\\xFF` String, `a\\xFE` String) ENGINE=MergeTree ORDER BY id",
+        "CREATE VIEW v (`a\\xFF` String, `a\\xFE` String) AS SELECT `a\\xFF`, `a\\xFE` FROM n",
+      ],
+    ],
+    true,
+  ],
   ["the view alone", [[v]], true],
   [
     "a wider column",
