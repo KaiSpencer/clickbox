@@ -849,11 +849,11 @@ serverTests("EXCHANGE TABLES", (it) => {
         ],
         [
           `VIEW x AS SELECT id FROM mergeTreeIndex('${db}', concat('ev', 'ents'))`,
-          uses,
+          unclear,
         ],
         [
           `VIEW x AS WITH 'events' AS t SELECT id FROM mergeTreeIndex('${db}', t)`,
-          uses,
+          unclear,
         ],
         [
           `VIEW x AS SELECT 1 AS id WHERE hasColumnInTable('${db}', 'events', 'n')`,

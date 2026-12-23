@@ -671,36 +671,330 @@ it.live.each<readonly [string, string, string | undefined, string?]>([
     "Cannot tell whether",
     "Dictionary",
   ],
-])("a swap and %s", ([, sql, reason, engine = "MergeTree"]) =>
+  [
+    "a dictionary of another database without a database",
+    "CREATE DICTIONARY other.o (id UInt64) PRIMARY KEY id SOURCE(CLICKHOUSE(TABLE 't')) LAYOUT(FLAT()) LIFETIME(0)",
+    undefined,
+    "Dictionary",
+  ],
+  [
+    "a dictionary whose query has a condition",
+    "CREATE DICTIONARY other.o (id UInt64) PRIMARY KEY id SOURCE(CLICKHOUSE(QUERY 'SELECT id FROM other.x WHERE {condition}')) LAYOUT(FLAT()) LIFETIME(0)",
+    "Cannot tell whether",
+    "Dictionary",
+  ],
+  [
+    "a window view of the table",
+    "CREATE WINDOW VIEW other.o (c UInt64) ENGINE = Memory AS SELECT count(id) AS c FROM app.t GROUP BY tumble(ts, toIntervalDay('1')) AS w",
+    "other.o uses t",
+    "WindowView",
+  ],
+  [
+    "a window view that writes to the quoted table",
+    "CREATE WINDOW VIEW other.o TO `app`.`t` (c UInt64) AS SELECT count(id) AS c FROM other.x GROUP BY tumble(ts, toIntervalDay('1')) AS w",
+    "other.o uses t",
+    "WindowView",
+  ],
+  [
+    "a window view with the name of the table in a text and a column",
+    "CREATE WINDOW VIEW other.o (c UInt64) ENGINE = Memory AS SELECT countIf(NOT app.t = 'FROM app.t') AS c FROM other.x GROUP BY tumble(ts, toIntervalDay('1')) AS w",
+    "Cannot tell whether",
+    "WindowView",
+  ],
+  [
+    "a window view of a table with the same name elsewhere",
+    "CREATE WINDOW VIEW other.o (c UInt64) ENGINE = Memory AS SELECT count(id) AS c FROM other.t GROUP BY tumble(ts, toIntervalDay('1')) AS w",
+    "Cannot tell whether",
+    "WindowView",
+  ],
+  [
+    "a table from mergeTreeIndex with a computed name",
+    "CREATE TABLE other.o AS mergeTreeIndex('app', concat('sou', 'rce'))",
+    "Cannot tell whether",
+    "Proxy",
+  ],
+  [
+    "a default that looks for a computed table",
+    "CREATE TABLE other.o (id UInt32, y UInt8 DEFAULT hasColumnInTable('app', concat('sou', 'rce'), 'id')) ENGINE = MergeTree ORDER BY id",
+    "Cannot tell whether",
+  ],
+  [
+    "a default that asks another server",
+    "CREATE TABLE other.o (id UInt32, y UInt8 DEFAULT hasColumnInTable('db2', 'app', 't', 'id')) ENGINE = MergeTree ORDER BY id",
+    "Cannot tell whether",
+  ],
+  [
+    // It can also be a column. The server lists it if it is the table.
+    "a constraint of the same database with a plain name after IN",
+    "CREATE TABLE app.o (id UInt32, CONSTRAINT k CHECK id IN t) ENGINE = MergeTree ORDER BY id",
+    "Cannot tell whether app.o",
+  ],
+  [
+    "a table of this server through remote",
+    "CREATE TABLE other.o AS remote('localhost:9000', 'app', 't')",
+    "other.o uses t",
+    "Proxy",
+  ],
+  [
+    "a table of another server",
+    "CREATE TABLE other.o AS remote('db2:9000', 'app', 't')",
+    "Cannot tell whether",
+    "Proxy",
+  ],
+  [
+    "a pattern for tables of another server",
+    "CREATE TABLE other.o AS remote('db2', merge('app', '^t$'))",
+    "Cannot tell whether",
+    "Proxy",
+  ],
+  [
+    "a query on another server",
+    "CREATE TABLE other.o AS remote('db2', view(SELECT id FROM app.t))",
+    "Cannot tell whether",
+    "Proxy",
+  ],
+  [
+    "a table of a cluster",
+    "CREATE TABLE other.o AS cluster('c', 'app', 't')",
+    "Cannot tell whether",
+    "Proxy",
+  ],
+  [
+    "a dictionary with a pattern that JavaScript reads differently",
+    "CREATE DICTIONARY other.o (id UInt64) PRIMARY KEY id SOURCE(CLICKHOUSE(QUERY 'SELECT id FROM merge(\\'app\\', \\'^logs[[:digit:]]$\\')')) LAYOUT(FLAT()) LIFETIME(0)",
+    "Cannot tell whether",
+    "Dictionary",
+  ],
+  [
+    "a dictionary with an unknown function next to a certain use",
+    "CREATE DICTIONARY other.o (id UInt64) PRIMARY KEY id SOURCE(CLICKHOUSE(QUERY 'SELECT id FROM merge(\\'app\\', \\'^t$\\')' INVALIDATE_QUERY 'SELECT count() FROM newFunction(1)')) LAYOUT(FLAT()) LIFETIME(0)",
+    "other.o uses t",
+    "Dictionary",
+  ],
+  [
+    "a dictionary that reads another server",
+    "CREATE DICTIONARY other.o (id UInt64) PRIMARY KEY id SOURCE(CLICKHOUSE(HOST 'db2' TABLE 't' DB 'app')) LAYOUT(FLAT()) LIFETIME(0)",
+    "Cannot tell whether",
+    "Dictionary",
+  ],
+  [
+    "a dictionary that names this server",
+    "CREATE DICTIONARY other.o (id UInt64) PRIMARY KEY id SOURCE(CLICKHOUSE(HOST 'localhost' PORT 9000 TABLE 't' DB 'app')) LAYOUT(FLAT()) LIFETIME(0)",
+    "other.o uses t",
+    "Dictionary",
+  ],
+  [
+    "a dictionary that reads another port",
+    "CREATE DICTIONARY other.o (id UInt64) PRIMARY KEY id SOURCE(CLICKHOUSE(HOST 'localhost' PORT 9001 TABLE 't' DB 'app')) LAYOUT(FLAT()) LIFETIME(0)",
+    "Cannot tell whether",
+    "Dictionary",
+  ],
+  [
+    "a table of a cluster with the name of this server",
+    "CREATE TABLE other.o AS cluster('localhost', 'app', 't')",
+    "Cannot tell whether",
+    "Proxy",
+  ],
+  [
+    "a user and password that look like the table",
+    "CREATE TABLE other.o AS remote('localhost', 'other', 'x', 'app', 't')",
+    "Cannot tell whether",
+    "Proxy",
+  ],
+  [
+    "a dictionary whose WHERE has the table after IN",
+    "CREATE DICTIONARY other.o (id UInt64) PRIMARY KEY id SOURCE(CLICKHOUSE(TABLE 'x' DB 'other' WHERE 'id IN app.t')) LAYOUT(FLAT()) LIFETIME(0)",
+    "other.o uses t",
+    "Dictionary",
+  ],
+  [
+    "a dictionary whose WHERE has a column after IN",
+    "CREATE DICTIONARY other.o (id UInt64) PRIMARY KEY id SOURCE(CLICKHOUSE(TABLE 'app' DB 'other' WHERE 'id IN app.t')) LAYOUT(FLAT()) LIFETIME(0)",
+    "Cannot tell whether",
+    "Dictionary",
+  ],
+  [
+    "a dictionary whose query has a column of an alias after IN",
+    "CREATE DICTIONARY other.o (id UInt64) PRIMARY KEY id SOURCE(CLICKHOUSE(QUERY 'SELECT id FROM other.x AS app WHERE id IN app.t')) LAYOUT(FLAT()) LIFETIME(0)",
+    "Cannot tell whether",
+    "Dictionary",
+  ],
+  [
+    "a dictionary whose query has a column of a table after IN",
+    "CREATE DICTIONARY other.o (id UInt64) PRIMARY KEY id SOURCE(CLICKHOUSE(QUERY 'SELECT id FROM other.app WHERE id IN app.t')) LAYOUT(FLAT()) LIFETIME(0)",
+    "Cannot tell whether",
+    "Dictionary",
+  ],
+  [
+    "a window view with an ARRAY JOIN of a column",
+    "CREATE WINDOW VIEW other.o (c UInt64) ENGINE = Memory AS SELECT count() AS c FROM other.x AS app ARRAY JOIN app.t AS item, app.t AS other GROUP BY tumble(ts, toIntervalDay('1')) AS w",
+    "Cannot tell whether",
+    "WindowView",
+  ],
+  [
+    "a window view with a column after IN",
+    "CREATE WINDOW VIEW other.o (c UInt64) ENGINE = Memory AS SELECT count() AS c FROM other.x AS app WHERE id IN app.t GROUP BY tumble(ts, toIntervalDay('1')) AS w",
+    "Cannot tell whether",
+    "WindowView",
+  ],
+  [
+    "a window view of two tables",
+    "CREATE WINDOW VIEW other.o (c UInt64) ENGINE = Memory AS SELECT count() AS c FROM other.x AS a, app.t GROUP BY tumble(ts, toIntervalDay('1')) AS w",
+    "other.o uses t",
+    "WindowView",
+  ],
+  [
+    "a window view that joins the table",
+    "CREATE WINDOW VIEW other.o (c UInt64) ENGINE = Memory AS SELECT count() AS c FROM other.x AS a INNER JOIN app.t AS b ON a.id = b.id GROUP BY tumble(ts, toIntervalDay('1')) AS w",
+    "other.o uses t",
+    "WindowView",
+  ],
+  [
+    "a dictionary whose query has a column of WITH after IN",
+    "CREATE DICTIONARY other.o (id UInt64) PRIMARY KEY id SOURCE(CLICKHOUSE(QUERY 'WITH app AS (SELECT id, [1, 2] AS t FROM other.x) SELECT id FROM app WHERE id IN app.t')) LAYOUT(FLAT()) LIFETIME(0)",
+    "Cannot tell whether",
+    "Dictionary",
+  ],
+  [
+    "a dictionary whose WHERE has a column with a dot after IN",
+    "CREATE DICTIONARY other.o (id UInt64) PRIMARY KEY id SOURCE(CLICKHOUSE(TABLE 'x' DB 'other' WHERE 'id IN `app.t`')) LAYOUT(FLAT()) LIFETIME(0)",
+    "Cannot tell whether",
+    "Dictionary",
+  ],
+  [
+    "a dictionary whose query reads a table with a dot in its name",
+    "CREATE DICTIONARY other.o (id UInt64) PRIMARY KEY id SOURCE(CLICKHOUSE(QUERY 'SELECT id FROM `app.t`')) LAYOUT(FLAT()) LIFETIME(0)",
+    "Cannot tell whether",
+    "Dictionary",
+  ],
+  [
+    "a dictionary whose WHERE has the table and a column with a dot",
+    "CREATE DICTIONARY other.o (id UInt64) PRIMARY KEY id SOURCE(CLICKHOUSE(TABLE 'x' DB 'other' WHERE 'id IN (SELECT id FROM app.t) AND length(`app.t`) > 0')) LAYOUT(FLAT()) LIFETIME(0)",
+    "other.o uses t",
+    "Dictionary",
+  ],
+  [
+    "a dictionary whose WHERE has the table and a table of another server",
+    "CREATE DICTIONARY other.o (id UInt64) PRIMARY KEY id SOURCE(CLICKHOUSE(TABLE 'x' DB 'other' WHERE 'id IN (SELECT id FROM app.t) OR id IN (SELECT id FROM remote(\\'db2\\', app.t))')) LAYOUT(FLAT()) LIFETIME(0)",
+    "other.o uses t",
+    "Dictionary",
+  ],
+  [
+    "a window view with the table after a subquery",
+    "CREATE WINDOW VIEW other.o (c UInt64) ENGINE = Memory AS SELECT count() AS c FROM (SELECT id FROM other.x WHERE id > 0) AS a, app.t GROUP BY tumble(ts, toIntervalDay('1')) AS w",
+    "other.o uses t",
+    "WindowView",
+  ],
+  [
+    "a window view with a column after a subquery",
+    "CREATE WINDOW VIEW other.o (c UInt64) ENGINE = Memory AS SELECT (SELECT max(id) FROM other.y), app.t AS c FROM other.x AS app GROUP BY tumble(ts, toIntervalDay('1')) AS w",
+    "Cannot tell whether",
+    "WindowView",
+  ],
+  [
+    "a table from loop",
+    "CREATE TABLE other.o AS loop('app', 't')",
+    "other.o uses t",
+    "Proxy",
+  ],
+  [
+    "a table from mergeTreeIndex",
+    "CREATE TABLE other.o AS mergeTreeIndex('app', 't')",
+    "other.o uses t",
+    "Proxy",
+  ],
+  [
+    "a table from merge",
+    "CREATE TABLE other.o AS merge('app', '^t$')",
+    "other.o uses t",
+    "Proxy",
+  ],
+  [
+    "a table from view",
+    "CREATE TABLE other.o AS view(SELECT id FROM app.t)",
+    "other.o uses t",
+    "Proxy",
+  ],
+  [
+    "a constraint with a subquery",
+    "CREATE TABLE other.o (id UInt32, CONSTRAINT k CHECK id IN (SELECT id FROM app.t)) ENGINE = MergeTree ORDER BY id",
+    "other.o uses t",
+    "MergeTree",
+  ],
+  [
+    "a default that looks for a column",
+    "CREATE TABLE other.o (id UInt32, y UInt8 DEFAULT hasColumnInTable('app', 't', 'id')) ENGINE = MergeTree ORDER BY id",
+    "other.o uses t",
+    "MergeTree",
+  ],
+  [
+    "a dictionary whose WHERE has the table and the same name in another query",
+    "CREATE DICTIONARY other.o (id UInt64) PRIMARY KEY id SOURCE(CLICKHOUSE(TABLE 'x' DB 'other' WHERE 'id IN app.t AND id IN (SELECT id FROM other.y AS app)')) LAYOUT(FLAT()) LIFETIME(0)",
+    "other.o uses t",
+    "Dictionary",
+  ],
+  [
+    "a dictionary whose query has a column of an outer alias after IN",
+    "CREATE DICTIONARY other.o (id UInt64) PRIMARY KEY id SOURCE(CLICKHOUSE(QUERY 'SELECT id FROM other.x AS app WHERE (SELECT max(id IN app.t) FROM other.y)')) LAYOUT(FLAT()) LIFETIME(0)",
+    "Cannot tell whether",
+    "Dictionary",
+  ],
+  [
+    // The database is the default one of a user, so only a swap stops.
+    "a dictionary with a plain name in its query",
+    "CREATE DICTIONARY other.o (id UInt64) PRIMARY KEY id SOURCE(CLICKHOUSE(QUERY 'SELECT id FROM t')) LAYOUT(FLAT()) LIFETIME(0)",
+    "swap: other.o uses t",
+    "Dictionary",
+  ],
+])("a swap, rename or drop and %s", ([, sql, reason, engine = "MergeTree"]) =>
   Effect.gen(function* () {
-    const checked = liveDependencies(
-      [
-        {
-          kind: "exchangeTables",
-          target: "t",
-          to: "u",
-          path: "m",
-          digest: "",
-          sql: "EXCHANGE TABLES t AND u",
-        } as never,
-      ],
-      [],
-    ).pipe(
-      Effect.provide(
-        Layer.succeed(Database)({
-          rows: (query: string) =>
-            Effect.succeed(
-              query.includes("is_temporary")
-                ? [{ ...reader("View", sql), engine }]
-                : [],
-            ),
-          command: () => Effect.die("Unexpected write"),
-          append: () => Effect.die("Unexpected write"),
-        }),
-      ),
-    );
-    if (!reason) return yield* checked;
-    expect(String(yield* Effect.flip(checked))).toContain(reason);
+    const check = (kind: string) =>
+      liveDependencies(
+        [
+          {
+            kind,
+            target: "t",
+            to: "u",
+            path: "m",
+            digest: "",
+            sql: "EXCHANGE TABLES t AND u",
+          } as never,
+        ],
+        [],
+      ).pipe(
+        Effect.provide(
+          Layer.succeed(Database)({
+            rows: (query: string) =>
+              Effect.succeed(
+                query.includes("is_temporary")
+                  ? [
+                      {
+                        ...reader("View", sql),
+                        engine,
+                        db: sql.startsWith("CREATE TABLE app.")
+                          ? "app"
+                          : "other",
+                      },
+                    ]
+                  : [],
+              ),
+            command: () => Effect.die("Unexpected write"),
+            append: () => Effect.die("Unexpected write"),
+          }),
+        ),
+      );
+    if (!reason) yield* check("exchangeTables");
+    else
+      expect(String(yield* Effect.flip(check("exchangeTables")))).toContain(
+        reason.replace("swap: ", ""),
+      );
+    // These stop only for a certain use.
+    for (const kind of ["renameTable", "dropTable"])
+      if (reason !== "other.o uses t") yield* check(kind);
+      else
+        expect(String(yield* Effect.flip(check(kind)))).toContain(
+          "Live dependency from other.o uses t",
+        );
   }),
 );
 
