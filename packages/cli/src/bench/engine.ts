@@ -13,6 +13,13 @@ export function canonical(text: string, ordered = false) {
     names + "\n" + types + "\n" + (ordered ? rows : rows.sort()).join("\n")
   );
 }
+/**
+ * The rows that a batch put into its table. A query can filter some of the rows
+ * asked for, and those written include what a view writes to other tables.
+ */
+export const inserted = (asked: number, written: number) =>
+  // Not every engine reports what it wrote.
+  Math.min(asked, written || asked);
 export type Sample = {
   ms: number;
   rows: number;
@@ -58,10 +65,14 @@ export const run = (
                 ? yield* insert(db, table, load.file, load.format)
                 : yield* cmd(db, load.sql, batch, load.settings);
             const elapsed = performance.now() - start;
-            if (!batch) loaded = Number(result.summary?.written_rows ?? 0);
+            const written = Number(result.summary?.written_rows ?? 0);
+            if (!batch) loaded = written;
             // The first batch of several only warms up.
             if (!batch || i || count === 1)
-              rates[db].push(((batch?.size ?? loaded!) * 1000) / elapsed);
+              rates[db].push(
+                ((batch ? inserted(batch.size, written) : written) * 1000) /
+                  elapsed,
+              );
           }
         }
         loads.push({ table, count: loaded ?? count, ...rates });

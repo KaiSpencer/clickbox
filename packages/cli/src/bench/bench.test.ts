@@ -1,7 +1,7 @@
 import { expect, vi, afterEach } from "vitest";
 import { it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
-import { canonical, type Report } from "./engine.ts";
+import { canonical, inserted, type Report } from "./engine.ts";
 import { markdown, summary, verdict } from "./report.ts";
 import { publish, body } from "./github.ts";
 
@@ -10,6 +10,14 @@ afterEach(() => {
 });
 const sample = { ms: 10, rows: 20000, bytes: 200000, marks: 3, memory: 1000 };
 const base = Array.from({ length: 10 }, () => sample);
+it("counts the rows of a batch that its table received", () => {
+  expect(inserted(1000, 1000)).toBe(1000);
+  // A query that filters, a view that writes as many again, and both.
+  expect(inserted(1000, 250)).toBe(250);
+  expect(inserted(1000, 2000)).toBe(1000);
+  expect(inserted(1000, 500)).toBe(500);
+  expect(inserted(1000, 0)).toBe(1000);
+});
 it("compares raw values and types without losing duplicate or integer precision", () => {
   const value = (rows: string) => canonical('["id"]\n["UInt64"]\n' + rows);
   expect(value("[1]\n[2]")).toBe(value("[2]\n[1]"));
