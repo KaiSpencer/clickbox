@@ -1,4 +1,5 @@
 import { namedFunction } from "@clickbox/core/functions";
+import { unmarked } from "./exact.ts";
 
 // What a statement depends on, read from the parser's tree. Admission decides
 // which SQL is accepted. These facts must hold for anything it accepts.
@@ -171,7 +172,7 @@ const quoteString = (value: string) =>
 // The SQL of a comment. ClickHouse treats an empty one as none.
 export const commentOf = (declaration: unknown) => {
   const value = text(node(node(node(declaration).comment).value).value);
-  return value ? quoteString(value) : undefined;
+  return value ? unmarked(quoteString(value)) : undefined;
 };
 // The settings that ALTER TABLE ... MODIFY SETTING and RESET SETTING name.
 export function alteredSettings(ast: unknown) {

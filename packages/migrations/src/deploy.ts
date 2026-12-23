@@ -868,7 +868,7 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
       Schema.Array(Schema.Struct({ name: Schema.String, sql: Schema.String })),
     )(
       yield* (yield* Database).rows(
-        `SELECT name, create_table_query AS sql FROM system.tables WHERE database = currentDatabase() AND ${nameFilter(names)} ORDER BY name`,
+        `SELECT name, if(isValidUTF8(create_table_query), create_table_query, hex(create_table_query)) AS sql FROM system.tables WHERE database = currentDatabase() AND ${nameFilter(names)} ORDER BY name`,
       ),
     );
     return { ...(yield* approve(live)), proposed: undefined };

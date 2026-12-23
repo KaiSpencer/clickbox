@@ -1,6 +1,7 @@
 import { AnalysisEngine, Database } from "@clickbox/core";
 import { drift, hash, tableIds } from "./schema.ts";
 import { parseChanges } from "./generate.ts";
+import { bytesOf, sqlFrom } from "./exact.ts";
 import { portable } from "./portable.ts";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -31,6 +32,7 @@ const metadata = Schema.decodeUnknownEffect(
       engine: Schema.String,
       uuid: Schema.String,
       create_table_query: Schema.String,
+      sql_bytes: Schema.optional(Schema.String),
     }),
   ),
 );
@@ -65,7 +67,8 @@ const inspect = Effect.fn("Adopt.inspect")(function* (
       return yield* denied;
   }
   const rows = yield* metadata(
-    yield* db.rows(`SELECT database, name, engine, toString(uuid) AS uuid, create_table_query
+    yield* db.rows(`SELECT database, name, engine, toString(uuid) AS uuid, create_table_query,
+      ${bytesOf("create_table_query")} AS sql_bytes
     FROM system.tables WHERE database = currentDatabase()
     AND database NOT IN ('system', 'information_schema', 'INFORMATION_SCHEMA')
     AND NOT (database = 'clickbox' AND name = 'migrations')
@@ -108,7 +111,7 @@ const inspect = Effect.fn("Adopt.inspect")(function* (
       continue;
     }
     const { sql, engine } = yield* portable(
-      row.create_table_query,
+      row.sql_bytes ? sqlFrom(row.sql_bytes) : row.create_table_query,
       row.database,
       row.engine,
     );

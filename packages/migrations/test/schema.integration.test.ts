@@ -66,6 +66,70 @@ it.live.each([
     expect(yield* load(root)).toHaveLength(1);
   }).pipe(Effect.provide(platform)),
 );
+// ClickHouse prints such a byte as it is, and text cannot hold it.
+it.live("generates and compares bytes that are not UTF-8", () =>
+  Effect.gen(function* () {
+    const { root, fs, file } = yield* fixture;
+    const definitions = (byte: string, change: Record<string, string> = {}) => {
+      const at = (place: string) => "\\x" + (change[place] ?? byte);
+      return `CREATE TABLE events (id UInt32, d DateTime, c String DEFAULT '${at("default")}' COMMENT '${at("comment")}', e Enum8('${at("enum")}' = 1), x String TTL d + toIntervalDay(length('${at("ttl")}')), INDEX i (c = '${at("index")}') TYPE minmax GRANULARITY 1, PROJECTION p (SELECT id WHERE c = '${at("projection")}' ORDER BY id)) ENGINE = MergeTree ORDER BY id COMMENT '${at("table")}';
+CREATE TABLE raw (id UInt32, c String) ENGINE = MergeTree ORDER BY id;
+CREATE TABLE totals (id UInt32) ENGINE = MergeTree ORDER BY id;
+CREATE MATERIALIZED VIEW v TO totals AS SELECT id FROM raw WHERE c = '${at("view")}';`;
+    };
+    yield* fs.writeFileString(file, definitions("FF"));
+    const { sql } = yield* generate(root, "first", {});
+    expect(sql.join().match(/\\xFF/g)).toHaveLength(8);
+    expect(sql.join()).not.toContain("\uFFFD");
+    expect((yield* generate(root, "same", {})).sql).toEqual([]);
+    const save = (change: Record<string, string>) =>
+      fs.writeFileString(file, definitions("FF", change));
+    for (const [place, statement] of [
+      ["default", "MODIFY COLUMN c String DEFAULT '\\xFE'"],
+      ["comment", "COMMENT COLUMN c '\\xFE'"],
+      ["ttl", "MODIFY COLUMN x TTL d + toIntervalDay(length('\\xFE'))"],
+      ["index", "ADD INDEX i (c = '\\xFE')"],
+      ["table", "MODIFY COMMENT '\\xFE'"],
+      ["view", "WHERE c = '\\xFE'"],
+    ] as const) {
+      yield* save({ [place]: "FE" });
+      const changed = yield* generate(root, "next", {
+        preview: true,
+        preserve: true,
+      });
+      expect(changed.sql.join("\n"), place).toContain(statement);
+    }
+    // These cannot change in place, but the difference is seen.
+    for (const [place, reason] of [
+      ["enum", "events.e: Type changes"],
+      ["projection", "PROJECTION (p)"],
+    ] as const) {
+      yield* save({ [place]: "FE" });
+      expect(
+        String(yield* Effect.flip(generate(root, "next", {}))),
+        place,
+      ).toContain(reason);
+    }
+    // Version 0.8.0 wrote the wrong character. The next migration corrects it.
+    yield* fs.writeFileString(
+      file,
+      definitions("FF").replaceAll("\\xFF", "\uFFFD"),
+    );
+    yield* fs.remove(root, { recursive: true });
+    expect((yield* generate(root, "old", {})).sql.join()).toContain(
+      "DEFAULT '\uFFFD'",
+    );
+    yield* fs.writeFileString(
+      file,
+      definitions("FF")
+        .replaceAll("\\xFF", "\uFFFD")
+        .replace("\uFFFD", "\\xFF"),
+    );
+    expect((yield* generate(root, "corrected", {})).sql).toEqual([
+      "ALTER TABLE events MODIFY COLUMN c String DEFAULT '\\xFF';",
+    ]);
+  }).pipe(Effect.provide(platform)),
+);
 it.live("refuses duplicate definitions even in a different file", () =>
   Effect.gen(function* () {
     const { schema, fs, sql } = yield* fixture;

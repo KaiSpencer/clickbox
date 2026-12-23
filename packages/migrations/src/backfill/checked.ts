@@ -1,6 +1,6 @@
 import { classifyMigration, migrationStatements } from "@clickbox/core/lexer";
 import * as Effect from "effect/Effect";
-import { definedViews, losesBytes } from "../definition.ts";
+import { definedViews } from "../definition.ts";
 import {
   differences,
   fault,
@@ -18,19 +18,18 @@ type Tables = {
   readonly requires?: string | undefined;
 };
 
-/** The definitions that `create` checked, or nothing if text can't show them. */
+/** The definitions that `create` checked. */
 export function definitionsOf(
   { source, destination }: Tables,
   view: string,
   snapshot: Snapshot,
-): Checked | undefined {
+): Checked {
   const text = (name: string) => snapshot.find((t) => t.name === name)!.sql;
-  const checked = {
+  return {
     source: text(source),
     destination: text(destination),
     view: text(view),
   };
-  return Object.values(checked).some(losesBytes) ? undefined : checked;
 }
 
 // The job files can be edited, so admit the statements like a migration before
@@ -134,8 +133,6 @@ export const compareDefinitions = Effect.fn("Backfill.compareDefinitions")(
         name,
         `Clickbox cannot compare the definitions in backfill.json with the current ones, so it does not know whether they changed. ${reason} ${advice}`,
       );
-    if (Object.values(checked).some(losesBytes))
-      return yield* unclear("They contain bytes that are not UTF-8.");
     const now = (n: string) => expected.find((t) => t.name === n)?.sql;
     // Equal text needs no replay. The engine can print a name without the
     // quotes that admission needs, so don't admit it either.
@@ -182,8 +179,7 @@ export const compareDefinitions = Effect.fn("Backfill.compareDefinitions")(
       changed.length &&
       current.source !== undefined &&
       current.destination !== undefined &&
-      current.view !== undefined &&
-      !Object.values(current).some((sql) => losesBytes(sql!))
+      current.view !== undefined
     ) {
       const [before, after] = yield* replay(name, tables, [
         checked,

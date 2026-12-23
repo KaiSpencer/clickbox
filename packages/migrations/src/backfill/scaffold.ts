@@ -1168,5 +1168,5 @@ export const scaffoldJob = Effect.fn("Backfill.create")(function* (
     ["verify.sql", verify],
   ] as const)
     yield* fs.writeFileString(resolve(dir, file), value + "\n", { flag: "wx" });
-  return { dir, sql, verify, spec, comparesDefinitions: !!checked };
+  return { dir, sql, verify, spec };
 });

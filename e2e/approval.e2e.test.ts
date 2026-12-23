@@ -654,6 +654,14 @@ serverTests("Tokens for plans that need no approval", (it) => {
       yield* command("ALTER TABLE outside ADD COLUMN n UInt8 DEFAULT 1");
       yield* legacy(["migrate", "apply", "--confirm", before], notCurrent);
       expect(yield* rows("SELECT id FROM outside")).toEqual([]);
+      // So does a byte that is not UTF-8, which text cannot show.
+      const value = (byte: string) =>
+        command(`ALTER TABLE outside MODIFY COLUMN n DEFAULT '\\x${byte}'`);
+      yield* command("ALTER TABLE outside MODIFY COLUMN n String");
+      yield* value("FF");
+      const { token: bytes } = yield* legacy(["migrate", "plan"]);
+      yield* value("FE");
+      yield* legacy(["migrate", "apply", "--confirm", bytes], notCurrent);
       const again = yield* legacy(["migrate", "plan"]);
       yield* legacy(["migrate", "apply", "--confirm", again.token]);
       expect(yield* rows("SELECT id FROM outside")).toEqual([{ id: 1 }]);

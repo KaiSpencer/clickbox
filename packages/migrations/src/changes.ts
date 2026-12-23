@@ -1,6 +1,5 @@
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
-import { parseSql } from "@clickbox/core/parser";
 import {
   clausesOf,
   written as quoteNames,
@@ -27,6 +26,7 @@ import {
   replacedIn,
   viewParts,
 } from "./definition.ts";
+import { parseExact } from "./exact.ts";
 import { changedClauses } from "./rejection.ts";
 import type { Snapshot } from "./catalog.ts";
 
@@ -49,8 +49,8 @@ export const fault = (path: string, reason: string) =>
 export const unsupportedChange = Effect.fn("Schema.unsupportedChange")(
   function* (before: string, after: string) {
     const [from, to] = yield* Effect.all([
-      parseSql(before),
-      parseSql(after),
+      parseExact(before),
+      parseExact(after),
     ]).pipe(Effect.orElseSucceed(() => [undefined, undefined]));
     const { fixed, changed } = changedClauses(from, to);
     return {
@@ -286,14 +286,14 @@ export const changes = Effect.fn("Schema.changes")(function* (
           unsupported.fixed +
           " can only be set when a table is created. Create a replacement and verify a backfill.",
       );
-    const ast = yield* parseSql(previous.sql).pipe(
+    const ast = yield* parseExact(previous.sql).pipe(
       Effect.mapError(() => fault(name, "Cannot verify key dependencies.")),
     );
     if (typeof ast !== "object" || !("storage" in ast))
       return yield* fault(name, "Cannot verify table engine.");
     const written = clausesOf(next.sql, yield* editorTokens(next.sql));
     const former = clausesOf(previous.sql, yield* editorTokens(previous.sql));
-    const definition = yield* parseSql(next.sql).pipe(
+    const definition = yield* parseExact(next.sql).pipe(
       Effect.mapError(() => fault(name, "Cannot verify the new definition.")),
     );
     const formerUses = columnUses(ast);

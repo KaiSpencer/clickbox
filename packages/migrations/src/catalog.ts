@@ -10,6 +10,7 @@ import {
   names,
   storedColumns,
 } from "./facts.ts";
+import { bytesOf, sqlFrom } from "./exact.ts";
 import { portable } from "./portable.ts";
 import {
   keepSettings,
@@ -39,6 +40,9 @@ const rowsSchema = Schema.Array(
     ...table.fields,
     database: Schema.String,
     uuid: Schema.optional(Schema.String),
+    // Only for a definition with bytes that are not UTF-8.
+    sql_bytes: Schema.optional(Schema.String),
+    column_bytes: Schema.optional(table.fields.columns),
   }),
 );
 export const readSchema = Effect.fn("Schema.read")(function* (
@@ -49,7 +53,9 @@ export const readSchema = Effect.fn("Schema.read")(function* (
 ) {
   const rows = yield* Schema.decodeUnknownEffect(rowsSchema)(
     yield* db.rows(
-      `SELECT database, name, engine, create_table_query AS sql, cols AS columns, toString(uuid) AS uuid
+      `SELECT database, name, engine, create_table_query AS sql, cols AS columns, toString(uuid) AS uuid,
+      ${bytesOf("create_table_query")} AS sql_bytes,
+      if(sql_bytes = '', [], arrayMap(c -> (hex(c.1), hex(c.2)), cols)) AS column_bytes
     FROM system.tables
     ANY LEFT JOIN (
       SELECT table AS name, groupArray((column_name, column_type)) AS cols
@@ -78,7 +84,11 @@ export const readSchema = Effect.fn("Schema.read")(function* (
         row.name,
         "Missing definition. Verify metadata privileges.",
       );
-    const { sql, engine } = yield* portable(row.sql, row.database, row.engine);
+    const { sql, engine } = yield* portable(
+      row.sql_bytes ? sqlFrom(row.sql_bytes) : row.sql,
+      row.database,
+      row.engine,
+    );
     if (row.uuid && engine !== "MaterializedView")
       identities?.set(row.name, row.uuid);
     result.push({
@@ -86,7 +96,11 @@ export const readSchema = Effect.fn("Schema.read")(function* (
       engine,
       // ClickHouse keeps an empty comment from CREATE but not from ALTER.
       sql: (yield* keepSettings(sql)).replace(/ COMMENT ''(;?)$/, "$1"),
-      columns: row.columns,
+      columns: row.column_bytes?.length
+        ? row.column_bytes.map(
+            ([name, type]) => [sqlFrom(name), sqlFrom(type)] as const,
+          )
+        : row.columns,
     });
   }
   return result;

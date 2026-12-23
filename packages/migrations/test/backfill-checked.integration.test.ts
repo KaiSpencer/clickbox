@@ -241,7 +241,6 @@ it.layer(platform)((it) => {
           },
           /cannot compare/,
         ],
-        [{ source: checked.source + " COMMENT '\uFFFD'" }, /not UTF-8/],
       ] as const) {
         const message = yield* compare(change);
         expect(message, JSON.stringify(change)).toMatch(reason);
@@ -250,12 +249,12 @@ it.layer(platform)((it) => {
         // Refused before the embedded engine saw it.
         expect(message).not.toMatch(/Schema replay failed/);
       }
-      // An unknown byte on the server's side is a difference.
+      // Bytes that are not UTF-8 are compared too.
       expect(
         yield* p.compare(checked, false, (expected) =>
           expected.map((t) =>
             t.name === "events"
-              ? { ...t, sql: t.sql + " COMMENT '\uFFFD'" }
+              ? { ...t, sql: t.sql.replace(/;?$/, " COMMENT '\\xFF'") }
               : t,
           ),
         ),
@@ -316,15 +315,22 @@ it.layer(platform)((it) => {
     }),
   );
 
-  it.effect("leaves the definitions out if they contain other bytes", () =>
+  it.effect("compares definitions with bytes that are not UTF-8", () =>
     Effect.gen(function* () {
       const p = yield* project(
         events.replace("ORDER BY id", "ORDER BY id COMMENT '\\xFF'") +
           totals +
           view,
       );
-      expect(p.created.comparesDefinitions).toBe(false);
-      expect(p.job.checked).toBeUndefined();
+      const { checked } = p.job;
+      expect(checked!.source).toContain("COMMENT '\\xFF'");
+      expect(yield* p.compare()).toBe("totals_mv");
+      expect(
+        yield* p.compare({
+          ...checked!,
+          source: checked!.source.replace("xFF", "xFE"),
+        }),
+      ).toMatch(/^events changed/);
     }),
   );
 });

@@ -306,16 +306,7 @@ const execute = Effect.fn("CLI.execute")(function* (
     );
     return {
       data,
-      text:
-        "Created " +
-        data.dir +
-        (data.comparesDefinitions
-          ? ""
-          : "\nThe view or a table contains bytes that are not UTF-8. Clickbox cannot store its exact definition in the job, so run will not notice if it changes. Create the job again after such a change.") +
-        "\n" +
-        data.sql +
-        "\n" +
-        data.verify,
+      text: "Created " + data.dir + "\n" + data.sql + "\n" + data.verify,
     };
   }
   if ((action === "generate" || action === "revert") && name) {
