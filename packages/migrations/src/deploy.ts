@@ -1816,11 +1816,12 @@ export const resolveAttempt = Effect.fn("Migration.resolve")(function* (
       pinned: pinned(events, step.digest),
     };
   }
-  // Someone else can have created the same view. Where absence cannot be proved,
-  // nothing else could clear the attempt, so an equal view counts there.
+  const fresh = rebuildsIn(steps).some((r) => r.create === step);
+  // Someone else can have created the same view, or the new table of a rebuild,
+  // which restart may drop later. Where absence cannot be proved, nothing else
+  // could clear the attempt, so an equal one counts there.
   if (
-    step.kind === "ordinaryView" &&
-    !old &&
+    ((step.kind === "ordinaryView" && !old) || fresh) &&
     (yield* provesAbsence) &&
     (yield* createLogged(attempt, step.sql))
   )
@@ -1887,8 +1888,21 @@ export const resolveAttempt = Effect.fn("Migration.resolve")(function* (
     id && (step.kind === "create" || replaced)
       ? yield* createdIdentity(kept)
       : undefined;
-  const identified = !!uuid && rebuildsIn(steps).some((r) => r.create === step);
-  if (identified) yield* recordsTables(path);
+  const identified = !!uuid && fresh;
+  if (identified) {
+    yield* recordsTables(path);
+    // Without a record of the refusal, at least no rows may be in the table. One
+    // query, so that this is about the table with this UUID.
+    const empty = yield* (yield* Database).rows(
+      "SELECT 1 FROM system.tables WHERE database=currentDatabase() AND name={name:String} AND toString(uuid)={uuid:String} AND total_rows=0",
+      { name: kept, uuid },
+    );
+    if (!empty.length)
+      return yield* fault(
+        path,
+        `${kept} is not empty, so Clickbox cannot tell whether this migration created it. clickbox rebuild restart could drop it later with its rows. If it is somebody else's table, rename it. If its rows are not needed, empty it. Then resolve again. No history was recorded.`,
+      );
+  }
   // No later statement runs before this one is resolved. So if it still is not,
   // the UUID above is of the table that it left, and not of a newer one.
   const now = plan(steps, yield* journal.read);

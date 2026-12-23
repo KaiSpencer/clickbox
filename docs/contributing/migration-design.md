@@ -209,7 +209,7 @@ A copy with only `failed` attempts sent nothing and does not count as unfinished
 
 A late rename can still move another table away from `t_new`. No rows are lost, and `restart` says how to rename it back.
 
-`t_new` must be created by the rebuild itself. With `IF NOT EXISTS` it could be a table that was there before, and `restart` would drop its rows.
+`t_new` must be created by the rebuild itself. With `IF NOT EXISTS` it could be a table that was there before, and `restart` would drop its rows. After a `CREATE TABLE` with an unknown outcome, `migrate resolve` finds a table with the right definition, which can also be somebody else's. It does not take that table if the query log shows that the server refused the statement, and never one that has rows. Without the log it can take an empty table of somebody else. Rows that arrive there later stop the copy, and `restart` shows them before it asks for approval.
 
 #### Rebuilds and backfills together
 

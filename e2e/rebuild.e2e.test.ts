@@ -1396,6 +1396,48 @@ serverTests("Rebuild", (it) => {
       yield* p.finish();
     }),
   );
+  it.effect.each<[string, boolean, RegExp]>([
+    ["that the server refused", true, /ClickHouse refused this statement/],
+    ["that may not have run", false, /events_new is not empty/],
+  ])(
+    "does not take the table of somebody else after a CREATE %s",
+    ([, sent, message]) =>
+      Effect.gen(function* () {
+        const p = yield* project();
+        yield* p.command(
+          "CREATE TABLE other (id UInt32, day Date, v String) ENGINE=MergeTree PARTITION BY day ORDER BY (v, id)",
+        );
+        if (!sent)
+          yield* p.command("INSERT INTO other VALUES (9, '2026-01-01', 'x')");
+        const net = yield* before(p.url, [
+          CREATE,
+          p.command("RENAME TABLE other TO events_new"),
+        ]);
+        const lost = yield* faulty(p.url, { match: CREATE, fault: "close" });
+        const uuid = yield* p.uuid("other");
+        if (sent) yield* p.apply(net.url, /Unknown outcome/);
+        else {
+          yield* p.apply(lost.url, /Unknown outcome/);
+          yield* p.command("RENAME TABLE other TO events_new");
+        }
+        const [{ attempt }] = (yield* p.rows(
+          `SELECT attempt FROM ${p.journal} WHERE database_name=currentDatabase() AND phase='started' ORDER BY recorded_at DESC LIMIT 1`,
+        )) as [{ attempt: string }];
+        yield* p.command("SYSTEM FLUSH LOGS");
+        yield* p.cmd(["migrate", "resolve", attempt], message);
+        yield* p.rebuild("restart", [], /Unknown outcome/);
+        expect(yield* p.uuid("events_new")).toBe(uuid);
+        // That table can go back to its owner.
+        yield* p.command("RENAME TABLE events_new TO other");
+        if (sent) {
+          yield* p.cmd(["migrate", "resolve", attempt]);
+          yield* p.command("RENAME TABLE other TO archive");
+          yield* p.cmd(["migrate", "apply"], waiting);
+          expect(yield* p.uuid("archive")).toBe(uuid);
+          expect(yield* p.uuid("events_new")).not.toBe(uuid);
+        }
+      }),
+  );
   it.effect.each([
     ["does not take a journal that it cannot see for a new one", "TRUNCATE"],
     ["does not create a table for a new journal that it cannot see", "DROP"],
