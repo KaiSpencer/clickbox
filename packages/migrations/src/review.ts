@@ -1,6 +1,6 @@
 import { type Reviewed, type SingleStep, singleSteps } from "./model.ts";
 import type { MigrationSteps } from "./source.ts";
-import type { ViewEdges } from "./validate.ts";
+import { noDelete, type ViewEdges } from "./validate.ts";
 
 function warning(step: SingleStep, reviewed: Reviewed) {
   const { kind, path } = step;
@@ -8,7 +8,9 @@ function warning(step: SingleStep, reviewed: Reviewed) {
   const ordinary = reviewed.ordinary.get(path);
   const unseen = [...(reviewed.unseen.get(path) ?? [])];
   return reviewed.absent.has(path)
-    ? "Nothing to drop. No earlier migration has this, so Clickbox records the statement without running it."
+    ? kind.endsWith("Projection")
+      ? "Nothing to change, so Clickbox records the statement without running it."
+      : "Nothing to drop. No earlier migration has this, so Clickbox records the statement without running it."
     : ordinary && kind === "dropView"
       ? "Queries that read the view fail until it exists again."
       : replacing === "drop"
@@ -122,6 +124,8 @@ export function review(
   return {
     warnings: [
       ...new Set(singleSteps([step]).map((s) => warning(s, views))),
+      ...(views.notes.get(step.path) ?? []),
+      ...(views.undeletable.has(step.path) ? [noDelete(step.target)] : []),
     ].filter((text) => text !== undefined),
     backfill:
       view && !view.refresh

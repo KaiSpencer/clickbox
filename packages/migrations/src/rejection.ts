@@ -63,6 +63,7 @@ export function alterClauses(ast: unknown) {
       found.add("SETTINGS that only a new table can have", name);
   for (const command of commands) {
     tableSyntax(found, command.index_decl);
+    tableSyntax(found, command.projection_decl);
     tableSyntax(found, command.ttl);
     tableSyntax(found, command.settings_changes);
     // ClickHouse accepts both of these, and then does nothing.
@@ -269,16 +270,12 @@ export function changedClauses(before: unknown, after: unknown) {
       if (key !== "codec" && !same(column[key], other[key]))
         changed.add(clause, name);
   }
-  for (const [key, clause] of [
-    ["constraints", "CONSTRAINT"],
-    ["projections", "PROJECTION"],
-  ] as const) {
-    const [old, next] = [children(left[key]), children(right[key])];
-    for (const item of [...old, ...next]) {
-      const named = (list: readonly Node[]) =>
-        list.find((other) => other.name === item.name);
-      if (!same(named(old), named(next))) changed.add(clause, text(item.name));
-    }
+  const [old, next] = [left, right].map((list) => children(list.constraints));
+  for (const item of [...old!, ...next!]) {
+    const named = (list: readonly Node[]) =>
+      list.find((other) => other.name === item.name);
+    if (!same(named(old!), named(next!)))
+      changed.add("CONSTRAINT", text(item.name));
   }
   const settings = (value: unknown) => {
     const list = node(value).changes;
