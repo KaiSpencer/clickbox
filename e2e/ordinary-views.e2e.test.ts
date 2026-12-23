@@ -1313,6 +1313,34 @@ serverTests("ordinary views", (it) => {
     }),
   );
 
+  it.effect("push keeps a refreshable view that took the name of a view", () =>
+    Effect.gen(function* () {
+      const p = yield* withViews(emptyProject);
+      const copy = (columns: string) =>
+        p.file(
+          "schema/copy.sql",
+          `CREATE TABLE copy (${columns}) ENGINE = MergeTree ORDER BY id;`,
+        );
+      yield* p.ddl("");
+      yield* copy("id UInt32");
+      yield* p.file("schema/v.sql", star + ";");
+      yield* p.exec(["migrate", "generate", "initial"]);
+      yield* p.apply();
+      const live =
+        "CREATE MATERIALIZED VIEW v REFRESH EVERY 1 YEAR TO copy EMPTY AS SELECT id FROM events";
+      yield* p.command("DROP VIEW v");
+      yield* p.command(live);
+      yield* p.file("schema/v.sql", live + ";");
+      expect((yield* p.exec(["schema", "push"])).sql).toEqual([]);
+      // The new column would replace the view, although its definition is right.
+      yield* copy("id UInt32, n UInt8");
+      yield* p.exec(
+        ["schema", "push", "--allow-destructive"],
+        /define a view with this name, but the target has a MaterializedView/,
+      );
+    }),
+  );
+
   const grant = /CHECK GRANT SHOW TABLES ON v/;
   it.effect.each([
     [

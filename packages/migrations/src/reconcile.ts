@@ -394,6 +394,7 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
       ),
     );
   }
+  const taken = new Map<string, string>();
   for (const { name } of differences(expected, actual)) {
     const wanted = expected.find((t) => t.name === name)?.engine;
     const live = actual.find((t) => t.name === name);
@@ -404,13 +405,11 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
       continue;
     // Nothing deletes it: restore and push create the view again.
     if (wanted === "View" && !live) continue;
-    // An earlier push may have made it. Then push has nothing to change.
+    const problem = `Your migrations define a ${wanted === "View" ? "view" : (wanted ?? "missing object")} with this name, but the target has a ${live?.engine ?? "missing object"}. Find out who created it before you change anything. Do not run CREATE OR REPLACE VIEW, because it deletes a table with its rows.`;
+    // An earlier push may have made it. The plan must leave it alone, see below.
     if (push && live && desired.find((t) => t.name === name)?.sql === live.sql)
-      continue;
-    return yield* fault(
-      name,
-      `Your migrations define a ${wanted === "View" ? "view" : (wanted ?? "missing object")} with this name, but the target has a ${live?.engine ?? "missing object"}. Find out who created it before you change anything. Do not run CREATE OR REPLACE VIEW, because it deletes a table with its rows.`,
-    );
+      taken.set(name, problem);
+    else return yield* fault(name, problem);
   }
   // Refuse to create a view that cannot write. Leave existing ones alone.
   if (!accept)
@@ -533,6 +532,9 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
     ),
   );
   const changing = new Set(verified.changes.map((change) => change.target));
+  // A change to another object can replace a view that has the right definition.
+  for (const [name, problem] of taken)
+    if (changing.has(name)) return yield* fault(name, problem);
   for (const { kind, target } of verified.changes) {
     if (kind !== "ordinaryView" || (!accept && !listed.has(target))) continue;
     const view = desired.find((t) => t.name === target)!;
