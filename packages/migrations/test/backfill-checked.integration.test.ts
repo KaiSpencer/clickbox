@@ -298,7 +298,7 @@ it.layer(platform)((it) => {
     }),
   );
 
-  it.effect("asks for another name once the journal knows the job", () =>
+  it.effect("asks to create the job again after a change", () =>
     Effect.gen(function* () {
       const p = yield* project(events + totals + view);
       yield* p.migrate(
