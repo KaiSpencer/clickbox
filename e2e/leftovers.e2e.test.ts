@@ -401,8 +401,15 @@ serverTests("files of dropped columns and indexes", (it) => {
       // The repair in the recovery guide.
       yield* p.command("INSERT INTO t (id, d) VALUES (20000, 1)");
       yield* p.command("SYSTEM STOP MERGES t");
+      const waiting = p.rows(
+        "SELECT command FROM system.mutations WHERE database = currentDatabase() AND table = 't' AND NOT is_done UNION ALL SELECT name FROM system.parts WHERE database = currentDatabase() AND table = 't' AND active AND startsWith(name, 'patch-')",
+      );
+      expect(yield* waiting).toEqual([]);
       yield* p.command("CREATE TABLE t_new AS t");
       yield* p.command("ALTER TABLE t ADD COLUMN a UInt64");
+      yield* p.command("CREATE TABLE t_old AS t");
+      yield* p.command("SYSTEM STOP MERGES t_old");
+      yield* p.command("ALTER TABLE t_old ATTACH PARTITION ALL FROM t");
       yield* p.command(
         "INSERT INTO t_new (id, b, d) SELECT id, b, if(_part IN (SELECT name FROM system.parts_columns WHERE database = currentDatabase() AND table = 't' AND active AND column = 'a'), a, d) FROM t",
       );
@@ -410,8 +417,12 @@ serverTests("files of dropped columns and indexes", (it) => {
       yield* p.command("SYSTEM START MERGES t");
       yield* p.command("ALTER TABLE t DROP COLUMN a");
       yield* p.command("ALTER TABLE t ATTACH PARTITION ALL FROM t_new");
-      yield* p.command("DROP TABLE t_new");
       expect(yield* sum).toEqual([{ n: 49995001 }]);
+      expect(yield* p.rows("SELECT toUInt32(sum(a)) AS n FROM t_old")).toEqual([
+        { n: 49995000 },
+      ]);
+      yield* p.command("DROP TABLE t_new");
+      yield* p.command("DROP TABLE t_old");
       yield* p.apply();
       expect(yield* p.rows("SELECT toUInt32(sum(a)) AS n FROM t")).toEqual([
         { n: 0 },

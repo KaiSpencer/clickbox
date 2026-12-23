@@ -99,15 +99,27 @@ The steps below are only for a table where all of these are true:
 - **No other column is computed from a renamed column,** with `DEFAULT`, `MATERIALIZED` or `ALIAS`. Rows that do not store such a column compute it from the wrong default, and the copy would store the result.
 - **It has no `MATERIALIZED` columns,** because the copy computes them again.
 - **No column is called `_part`,** now or before the rename. The copy uses the `_part` of ClickHouse, which names the part of a row, and a column with that name would replace it.
+- **No `UPDATE` or `DELETE` is waiting.** The copy would not contain its changes. After you have stopped merges and paused writes, this query must return nothing. It lists unfinished mutations and the changes of lightweight updates:
+
+  ```sql
+  SELECT command FROM system.mutations
+  WHERE database = currentDatabase() AND table = 't' AND NOT is_done
+  UNION ALL
+  SELECT name FROM system.parts
+  WHERE database = currentDatabase() AND table = 't' AND active AND startsWith(name, 'patch-');
+  ```
 
 For any other table, keep merges stopped and restore the table from a backup from before the rename, or work out a copy that fits its engine and columns. Do not delete the original until you have compared every column.
 
-Copy the rows. Use an account that sees every row. A row policy hides rows without an error, also when you compare the counts, and the last step would delete them. In this example, `a` was renamed to `d`. If the query above found more renamed columns, add each of them and use the same expression for each in the same copy, because the last step deletes everything that you did not copy:
+Copy the rows. Use an account that sees every row. A row policy hides rows without an error, also when you compare the counts, and the last steps would delete them. In this example, `a` was renamed to `d`. If the query on `system.parts_columns` found more renamed columns, add each of them and use the same expression for each in the same copy. `t_old` keeps the parts as they are now, so that you can start again if something is missing:
 
 ```sql
 SYSTEM STOP MERGES t;
 CREATE TABLE t_new AS t;
 ALTER TABLE t ADD COLUMN a UInt64; -- its type before the rename
+CREATE TABLE t_old AS t;
+SYSTEM STOP MERGES t_old;
+ALTER TABLE t_old ATTACH PARTITION ALL FROM t;
 INSERT INTO t_new (id, d)
 SELECT id, if(_part IN (
   SELECT name FROM system.parts_columns
@@ -124,7 +136,7 @@ ALTER TABLE t DROP COLUMN a; -- and every other column that you added
 ALTER TABLE t ATTACH PARTITION ALL FROM t_new;
 ```
 
-Drop `t_new` when `t` is right, and keep the backup until then.
+Drop `t_new` and `t_old` when `t` is right, and keep the backup until then.
 
 **The name is already in use again.** An older version of Clickbox, or a statement that you ran yourself, can have added the name before the files were gone.
 
