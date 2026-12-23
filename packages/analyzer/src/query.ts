@@ -161,6 +161,20 @@ export function inspectQuery(
   };
 }
 
+/**
+ * Sends only the Enum parameters of a query as text, as an import does. Without
+ * that, ClickHouse compares them by number, which can match other rows. An
+ * import also converts times to UTC, so values that are written for the file
+ * need the other parameters as they are.
+ */
+export function bindEnums(sql: string, tree: unknown) {
+  const { params } = inspectQuery(sql, tree);
+  const enums = Object.entries(params).filter(([, type]) =>
+    hasEnum(definition(type)),
+  );
+  return enums.length ? compileBindings(sql, Object.fromEntries(enums)) : sql;
+}
+
 // Whether a node uses a name that WITH gives to a parameter, or to anything
 // calculated from one. Scopes can hide some of these names, and those only make
 // the row type less exact.

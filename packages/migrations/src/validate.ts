@@ -1,4 +1,5 @@
 import { waitSettings, type EditorToken } from "@clickbox/core/lexer";
+import { hasBytes, parseExact } from "@clickbox/core/exact";
 import { parseSql, SqlSyntaxError } from "@clickbox/core/parser";
 import * as Effect from "effect/Effect";
 import { definedViews, misreadView } from "./definition.ts";
@@ -10,10 +11,12 @@ import {
   defaultExpressions,
   describe,
   editorTokens,
+  exchange,
   type SingleStep,
   singleSteps,
   integer,
   literal,
+  batchKey,
   widening,
 } from "./model.ts";
 import { defaultMisfit, readLiteral } from "./literals.ts";
@@ -21,6 +24,7 @@ import {
   columnsIn,
   declaredColumns,
   breaksView,
+  readsOnly,
   renameBreaksView,
   startsWriting,
   aliases,
@@ -36,11 +40,13 @@ import {
   queryReads,
   trigger,
   type ColumnUse,
+  type Reads,
   type ViewFacts,
 } from "./facts.ts";
 import {
   alterClauses,
   createClauses,
+  ordinaryClauses,
   syntaxError,
   viewClauses,
 } from "./rejection.ts";
@@ -94,8 +100,6 @@ const tableShape = Schema.is(
     }),
   }),
 );
-
-const migration = (path: string) => path.split("/")[0]!;
 
 const actionList = Schema.is(
   Schema.Struct({
@@ -179,6 +183,9 @@ const alterColumn = Schema.is(
     }),
   }),
 );
+// Approval tokens depend on this key. In a generated migration each statement
+// has its own, so a table never counts as new there.
+const migration = (path: string) => path.split("/")[0]!;
 const localName = (name: string) =>
   /^[a-z_]\w*$/i.test(name) && name !== "_clickbox_migrations";
 
@@ -267,12 +274,25 @@ const writingView = Schema.is(
   }),
 );
 
+// The same for a view that stores nothing, and ordinaryClauses.
+const ordinaryView = Schema.is(
+  Schema.Struct({
+    type: Schema.Literal("CreateQuery"),
+    database: Schema.Literal(""),
+    table: Schema.String,
+    is_ordinary_view: Schema.Literal(true),
+    select: Schema.Struct({ type: Schema.Literal("SelectWithUnionQuery") }),
+  }),
+);
+
 export const viewDefiner = (ast: unknown) =>
   writingView(ast) ? ast.sql_security?.definer?.username.name : undefined;
 
 const refusedTable = (ast: unknown) => unsupported(createClauses(ast, engines));
 const refusedAlter = (ast: unknown) => unsupported(alterClauses(ast));
 const refusedView = (ast: unknown) => unsupported(viewClauses(ast, localName));
+const refusedOrdinary = (ast: unknown) =>
+  unsupported(ordinaryClauses(ast, localName));
 // An empty list falls back to the general description of supported SQL.
 const unsupported = (clauses: string) =>
   clauses ? "Not supported: " + clauses + "." : false;
@@ -284,6 +304,12 @@ const dependentView = (path: string, view: string) =>
       "Dependent materialized view " +
       view +
       " must be removed or replaced first. If its new query does not need this, change it before the edit with MODIFY QUERY. Otherwise pause ingestion, remove the view in a separate migration or update its definition with --preserve-history --allow-destructive, then recreate it after the edit.",
+  });
+
+const readingView = (path: string, view: string) =>
+  new InvalidMigration({
+    path,
+    reason: `View ${view} reads this, and would fail or return something else afterwards. Drop the view before this statement and create it again after it, or first replace it with a query that does not need this.`,
   });
 
 const undone = (path: string, view: string, table: string) =>
@@ -361,6 +387,64 @@ function unmetSchedule(
 }
 // kind is MATERIALIZED, ALIAS or EPHEMERAL.
 type ColumnState = { type: string; value?: string; kind?: string };
+const partitionOnly = (storage: object) => ({
+  partition_by: "partition_by" in storage ? storage.partition_by : undefined,
+});
+type Copied = {
+  readonly engine: string;
+  readonly columns: ReadonlyMap<string, ColumnState>;
+  readonly uses: readonly ColumnUse[];
+  readonly partition: ReadonlySet<string>;
+};
+// Why the rows of a table cannot be copied into the one that replaces it.
+function refusedCopy(
+  { columns, computed }: { columns: readonly string[]; computed: boolean },
+  from: Copied,
+  to: Copied,
+) {
+  if ([from, to].some((t) => t.engine !== "MergeTree"))
+    return "A rebuild supports only two MergeTree tables for now.";
+  if (
+    [from, to].some((t) =>
+      t.uses.some((u) => u.clause === tableTTL || u.clause === "TTL"),
+    )
+  )
+    return "A rebuild does not support a TTL for now.";
+  // ClickHouse stores its fields as columns of their own, which are not known
+  // here, so nothing could tell whether the copy has all of them.
+  const nested = [...from.columns, ...to.columns].find(
+    ([, { type }]) => type === "Nested",
+  );
+  if (nested)
+    return `A rebuild does not support Nested columns such as ${nested[0]} for now.`;
+  for (const [name, column] of from.columns) {
+    const other = to.columns.get(name);
+    if (
+      !other ||
+      other.kind !== column.kind ||
+      (other.type !== column.type && !widening(column.type, other.type))
+    )
+      return `A rebuild cannot change columns, except to a larger integer type. ${name} is different.`;
+    // The same number of another type can hash to another partition, and the
+    // copy compares the tables by the partitions of the old one.
+    if (other.type !== column.type && from.partition.has(name))
+      return `${name} is in the partition key of the old table, so a rebuild cannot change its type.`;
+  }
+  const added = [...to.columns.keys()].find((name) => !from.columns.has(name));
+  if (added) return `A rebuild cannot add a column. ${added} is new.`;
+  const stored = [...from.columns].filter(
+    ([, { kind }]) => kind !== "ALIAS" && kind !== "EPHEMERAL",
+  );
+  const named = new Set(columns);
+  const missing = stored.find(([name]) => !named.has(name))?.[0];
+  if (missing || named.size !== stored.length)
+    return `The copy must name every stored column${missing ? `, and ${missing} is missing` : ""}.`;
+  if (computed !== stored.some(([, { kind }]) => kind === "MATERIALIZED"))
+    return computed
+      ? "Leave out insert_allow_materialized_columns, because no column is MATERIALIZED."
+      : "Write SETTINGS insert_allow_materialized_columns = 1 before SELECT, so that the copy keeps the stored values of MATERIALIZED columns.";
+  return undefined;
+}
 // The state of each declared column, or why ClickHouse would store another
 // default than the one written.
 function declaredState(
@@ -506,11 +590,15 @@ const validate = Effect.fn("Migration.validate")(function* (
   const refreshing = new Map<string, boolean>();
   const replacing = new Map<string, Replacing>();
   const absent = new Set<string>();
+  const ordinary = new Map<string, { reads?: Reads; replaces: boolean }>();
+  const unseen = new Map<string, Set<string>>();
   const views: ValidatedViews = Object.assign(new Map<string, ViewEdges>(), {
     rewrites,
     expiring,
     refreshing,
     replacing,
+    ordinary,
+    unseen,
     absent,
   });
   // What each active view writes to, and the table whose inserts run it.
@@ -526,11 +614,26 @@ const validate = Effect.fn("Migration.validate")(function* (
   >();
   const removed = new Map<string, string>();
   const activeViews = new Map<string, ViewFacts & Wildcard>();
+  // The ordinary views that exist, with what their queries read.
+  const ordinaryViews = new Map<string, Reads>();
+  // Views with SELECT * keep the columns that they were created with.
+  const missColumns = (path: string, source: string) => {
+    const names = [...ordinaryViews]
+      .filter(([, reads]) => reads.star && reads.tables.has(source))
+      .map(([name]) => name);
+    if (names.length) unseen.set(path, new Set(names));
+  };
+  // A view that is dropped or replaced later in the migration misses nothing.
+  const refreshed = (path: string, name: string) => {
+    for (const [earlier, names] of unseen)
+      if (batchKey(earlier) === batchKey(path)) names.delete(name);
+  };
   const tables = new Map<
     string,
     {
       engine: string;
       keys: Set<string>;
+      partition: ReadonlySet<string>;
       columns: Map<string, ColumnState>;
       uses: readonly ColumnUse[];
       // The migration that certainly created it, so any rows are from there.
@@ -576,6 +679,23 @@ const validate = Effect.fn("Migration.validate")(function* (
         if (!tables.has(step.target))
           return "No table " + step.target + " exists at this point.";
       }
+      const named = "to" in step ? [step.target, step.to] : [step.target];
+      const view = named.find((name) => !!name && ordinaryViews.has(name));
+      if (
+        view &&
+        step.kind !== "ordinaryView" &&
+        step.kind !== "dropView" &&
+        // The name of a column.
+        (step.kind !== "renameColumn" || view === step.target)
+      )
+        return step.kind === "view" || step.kind === "create"
+          ? view + " already exists at this point."
+          : step.kind === "insert"
+            ? view + " is a view. Insert into the table that it reads."
+            : step.kind === "dropTable"
+              ? view + " is a view. Use DROP VIEW."
+              : view +
+                " is a view. Use CREATE OR REPLACE VIEW, or DROP VIEW and CREATE VIEW.";
       // A refresh copies the definition when it starts, and swaps in a table with
       // only its own rows when it ends.
       if (
@@ -583,12 +703,27 @@ const validate = Effect.fn("Migration.validate")(function* (
         step.kind !== "view" &&
         step.kind !== "dropView"
       ) {
-        const view = replacer(step.target);
-        if (view) return yield* undone(step.path, view, step.target);
+        for (const name of step.kind === "exchangeTables"
+          ? [step.target, step.to]
+          : [step.target]) {
+          const view = replacer(name);
+          if (view) return yield* undone(step.path, view, name);
+        }
       }
       if (step.kind === "insert") {
         const table = tables.get(step.target);
         if (table) table.written = true;
+        if (step.copy) {
+          const from = tables.get(step.copy.from);
+          if (!from)
+            return "No table " + step.copy.from + " exists at this point.";
+          if (!table)
+            return "No table " + step.target + " exists at this point.";
+          // restart drops this table, so it can never be one that was there.
+          if (table.created !== migration(step.path))
+            return `The rebuild must create ${step.target} itself. Leave out IF NOT EXISTS.`;
+          return refusedCopy(step.copy, from, table) ?? true;
+        }
         return (
           step.literalSeed ||
           "INSERT needs an unqualified table and literal VALUES rows."
@@ -609,6 +744,11 @@ const validate = Effect.fn("Migration.validate")(function* (
       if (step.kind === "dropView") {
         if (step.ifExists && tables.has(step.target))
           return step.target + " is a table. Use DROP TABLE.";
+        if (ordinaryViews.delete(step.target)) {
+          ordinary.set(step.path, { replaces: false });
+          refreshed(step.path, step.target);
+          return true;
+        }
         if (!activeViews.delete(step.target) && step.ifExists) {
           absent.add(step.path);
           return true;
@@ -674,6 +814,7 @@ const validate = Effect.fn("Migration.validate")(function* (
         tables.set(step.target, {
           engine: ast.storage.engine.name,
           keys: keyColumns(ast.storage),
+          partition: keyColumns(partitionOnly(ast.storage)),
           columns,
           uses: columnUses(ast),
           ...(!ast.if_not_exists && { created: migration(step.path) }),
@@ -709,6 +850,11 @@ const validate = Effect.fn("Migration.validate")(function* (
               startsWriting(view, step.target, column, has, returned)
             )
               return yield* dependentView(step.path, name);
+        for (const [name, reads] of ordinaryViews)
+          for (const column of types.keys())
+            if (breaksView(readsOnly(reads), step.target, column, true))
+              return yield* readingView(step.path, name);
+        missColumns(step.path, step.target);
         for (const [name, type] of types) table?.columns.set(name, type);
         if (whole && command.col_decl.ttl)
           return separate("A new column with a TTL");
@@ -829,6 +975,71 @@ const validate = Effect.fn("Migration.validate")(function* (
           );
         return true;
       }
+      // Views follow the names, so the replay checks them against the tables that
+      // they get.
+      if (step.kind === "exchangeTables") {
+        if (!localName(step.to)) return "Expected a local table name.";
+        if (step.target === step.to) return "Name two different tables.";
+        for (const name of [step.target, step.to]) {
+          const table = tables.get(name);
+          if (!table) return "No table " + name + " exists at this point.";
+          // Recovery can need a restart, which empties a Memory table.
+          if (table.engine === "Memory")
+            return (
+              "EXCHANGE TABLES needs two MergeTree tables. " +
+              name +
+              " uses Memory."
+            );
+        }
+        exchange(tables, step.target, step.to);
+        return true;
+      }
+      if (step.kind === "ordinaryView") {
+        const refused = refusedOrdinary(ast);
+        if (refused || !ordinaryView(ast) || ast.table !== step.target)
+          return refused;
+        const { target } = step;
+        // ClickHouse would replace either one and delete what it holds.
+        if (table || activeViews.has(target))
+          return step.replace
+            ? target +
+                (table
+                  ? " is a table, and CREATE OR REPLACE VIEW would delete its rows. Use another name."
+                  : " is a materialized view, and CREATE OR REPLACE VIEW would delete it. Use DROP VIEW first.")
+            : target + " already exists at this point.";
+        const replaces = ordinaryViews.has(target);
+        if (replaces && !step.replace)
+          return target + " already exists at this point.";
+        const reads = queryReads(ast.select);
+        const [member] = reads.memberTables;
+        if (member !== undefined && !external)
+          return (
+            "Not supported: table, column or alias after IN (" +
+            member +
+            "). Use a subquery, such as IN (SELECT id FROM " +
+            member +
+            "), or has() for an array."
+          );
+        const nested = [...reads.tables].find((t) => activeViews.has(t));
+        if (nested)
+          return (
+            "Name a table instead of the materialized view " + nested + "."
+          );
+        ordinaryViews.delete(target);
+        refreshed(step.path, target);
+        // Also after DROP VIEW, if a view still reads it.
+        missColumns(step.path, target);
+        ordinaryViews.set(target, reads);
+        ordinary.set(step.path, {
+          reads: hasBytes(step.sql)
+            ? queryReads(
+                ((yield* parseExact(step.sql)) as { select?: unknown }).select,
+              )
+            : reads,
+          replaces,
+        });
+        return true;
+      }
       if (step.kind !== "view") {
         for (const [name, v] of activeViews)
           if (
@@ -843,6 +1054,16 @@ const validate = Effect.fn("Migration.validate")(function* (
               renameBreaksView(v, step.target, step.to))
           )
             return yield* dependentView(step.path, name);
+        // A new default reads the same through a view. The replay finds a type
+        // that a view does not have yet, because another statement can replace it.
+        if (step.kind !== "modifyColumn")
+          for (const [name, reads] of ordinaryViews)
+            if (
+              breaksView(readsOnly(reads), step.target, step.column) ||
+              (step.kind === "renameColumn" &&
+                renameBreaksView(readsOnly(reads), step.target, step.to))
+            )
+              return yield* readingView(step.path, name);
         if (step.kind === "dropTable" || step.kind === "renameTable") {
           if (!table)
             return "No table " + step.target + " exists at this point.";
@@ -1008,6 +1229,17 @@ const validate = Effect.fn("Migration.validate")(function* (
       );
       if (nested)
         return "Name a table instead of the materialized view " + nested + ".";
+      const plain = [...reads.tables, ...reads.members, destination].find((t) =>
+        ordinaryViews.has(t),
+      );
+      if (plain)
+        return `A materialized view cannot use the view ${plain}. Name the tables that it reads.`;
+      // It can take the name of a view that was dropped.
+      const reader = [...ordinaryViews].find(([, r]) =>
+        r.tables.has(step.target),
+      );
+      if (reader)
+        return `View ${reader[0]} reads ${step.target}, and cannot read a materialized view. Drop ${reader[0]} first, or replace it with a query that reads ${destination}.`;
       // ClickHouse stores IN b as IN (db.b). If a table or an alias has the
       // name of the database, that is column b instead.
       const [member] = reads.members;

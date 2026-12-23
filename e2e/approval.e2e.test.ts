@@ -391,13 +391,10 @@ serverTests("Approval tokens through the CLI", (it) => {
       const migrations = join(dir, "migrations");
       const { url } = yield* database;
       const legacy = cliAt(dir, migrations, url);
-      const step = (name: string, sql: string) =>
+      const step = (name: string, sql: string, file = "001_step.sql") =>
         Effect.gen(function* () {
           yield* fs.makeDirectory(join(migrations, name), { recursive: true });
-          yield* fs.writeFileString(
-            join(migrations, name, "001_step.sql"),
-            sql + ";\n",
-          );
+          yield* fs.writeFileString(join(migrations, name, file), sql + ";\n");
         });
       yield* step(
         "20261201000000_initial",
@@ -420,6 +417,29 @@ serverTests("Approval tokens through the CLI", (it) => {
         "ALTER TABLE t RESET SETTING ttl_only_drop_parts",
       );
       expect((yield* legacy(["migrate", "apply"])).applied).toHaveLength(1);
+      // The pattern matches no column until the next migration.
+      yield* step(
+        "20261201000200_view",
+        "CREATE VIEW v AS SELECT count() AS n, COLUMNS('^extra') FROM t",
+      );
+      yield* legacy(["migrate", "apply"]);
+      const extra = "ALTER TABLE t ADD COLUMN extra UInt8";
+      yield* step("20261201000300_extra", extra);
+      for (const command of ["plan", "apply"])
+        yield* legacy(
+          ["migrate", command],
+          /View v cannot be read after this migration/,
+        );
+      yield* step(
+        "20261201000300_extra",
+        "CREATE OR REPLACE VIEW v AS SELECT count() AS n FROM t",
+        "002_view.sql",
+      );
+      const { confirmation } = yield* legacy(["migrate", "plan"]);
+      expect(
+        (yield* legacy(["migrate", "apply", "--confirm", confirmation]))
+          .applied,
+      ).toHaveLength(2);
     }),
   );
 

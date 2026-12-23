@@ -8,6 +8,7 @@ import {
   fit,
   merge,
   readLog,
+  readTable,
   type Log,
   type Previous,
   type Server,
@@ -59,6 +60,7 @@ const log = (rows: Usage[], values: Partial<Server> = {}): Log => ({
   settingsHidden: false,
   compared: true,
   abandoned: false,
+  serverId: "ch-1 1",
   limits: { time: true, memory: true, threads: true },
   usage: rows,
 });
@@ -751,6 +753,71 @@ it.live.each([
   }),
 );
 
+it.live("reads a table only from the server whose log it read", () =>
+  Effect.gen(function* () {
+    let requests = 0;
+    let hidden = false;
+    let denied = false;
+    const server = yield* Effect.acquireRelease(
+      Effect.callback<ReturnType<typeof createServer>>((resume) => {
+        // As a load balancer in front of three servers.
+        const http = createServer((_, response) => {
+          if (denied) {
+            response.statusCode = 500;
+            response.setHeader("X-ClickHouse-Exception-Code", "497");
+            return response.end("Code: 497. DB::Exception: No. (DENIED)");
+          }
+          const id = "ch-" + ((requests++ % 3) + 1);
+          response.end(
+            JSON.stringify({
+              data: [
+                {
+                  server: id,
+                  engine: "MergeTree",
+                  rows: "5",
+                  ddl: hidden ? "" : "On " + id,
+                },
+              ],
+            }),
+          );
+        });
+        http.listen(0, "127.0.0.1", () => resume(Effect.succeed(http)));
+      }),
+      (http) =>
+        Effect.sync(() => {
+          http.closeAllConnections();
+          http.close();
+        }),
+    );
+    const { port } = server.address() as AddressInfo;
+    const from = (id: string) =>
+      readTable("t", id).pipe(
+        Effect.provide(
+          ConfigProvider.layer(
+            ConfigProvider.fromUnknown({
+              CLICKBOX_URL: `http://127.0.0.1:${port}/app`,
+            }),
+          ),
+        ),
+      );
+    expect(yield* from("ch-3")).toEqual({
+      engine: "MergeTree",
+      rows: 5,
+      ddl: "On ch-3",
+    });
+    requests = 0;
+    expect(yield* from("ch-9")).toBe("another server");
+    expect(requests).toBe(5);
+    // Without SHOW COLUMNS on ClickHouse 26.12.
+    hidden = true;
+    expect(yield* from("ch-1")).toBeUndefined();
+    denied = true;
+    expect((yield* Effect.flip(from("ch-1"))).message).toContain(
+      "GRANT SELECT ON system.tables TO <account>",
+    );
+  }),
+);
+
 test("marks the version that the named file has now", () => {
   // a.sql had "b" before, which b.sql has now.
   const moved: History = {
@@ -1010,6 +1077,19 @@ test("lists untagged queries", () => {
   const empty = text(none, { tagged: 1000, now, listUntagged: true });
   expect(empty).toContain("No untagged queries logged for this database.");
   expect(empty).not.toContain("a.sql");
+  // There is no higher limit to use.
+  const all = text(
+    {
+      ...found,
+      untagged: {
+        ...found.untagged!,
+        queries: Array(9999).fill(found.untagged!.queries![0]),
+      },
+    },
+    { tagged: 0, now },
+  );
+  expect(all).toContain("1 more query.");
+  expect(all).not.toContain("Use --limit");
   // Nothing extra without the option.
   expect(
     summarize(log([usage("")]), files, options).untagged,

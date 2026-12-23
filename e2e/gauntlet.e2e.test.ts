@@ -55,7 +55,8 @@ serverTests("Gauntlet", (it) => {
           expect(deaf.sent(ddl).length, last.sql).toBeGreaterThan(before);
           expect(last.outcome).toBe("lost");
           // Only the query log proves how DROP VIEW ended.
-          if (/DROP VIEW/.test(last.sql)) yield* command("SYSTEM FLUSH LOGS");
+          if (/DROP VIEW/.test(last.sql))
+            yield* command("SYSTEM FLUSH LOGS query_log");
           yield* lossy("migrate", "resolve", last.queryId!);
         }
         // Clickbox sent each statement once and never repeated one.

@@ -6,7 +6,12 @@ import { parseSql } from "@clickbox/core/parser";
 import { dirname, join } from "node:path";
 import { generate } from "../src/generate.ts";
 import { validateBounds } from "../src/backfill.ts";
-import { reconstruct, reconstructChecked, definitions } from "../src/schema.ts";
+import {
+  definitions,
+  openReplay,
+  reconstruct,
+  reconstructChecked,
+} from "../src/schema.ts";
 import { createMigration, load } from "../src/source.ts";
 
 const fixture = Effect.gen(function* () {
@@ -196,6 +201,74 @@ it.live("tells column names with such bytes apart", () =>
     expect(String(yield* Effect.flip(generate(root, "both", {})))).toContain(
       "differ only in bytes that are not UTF-8",
     );
+  }).pipe(Effect.provide(platform)),
+);
+it.live("keeps such bytes in ordinary views", () =>
+  Effect.gen(function* () {
+    const { root, fs, file } = yield* fixture;
+    const type = (byte: string) => `Enum8('\\x${byte}' = 1)`;
+    const tables = `CREATE TABLE s (id UInt8, \`a\\xFF\` String, e ${type("FF")}) ENGINE = MergeTree ORDER BY id;`;
+    const views = (byte: string) => [
+      `CREATE VIEW v AS SELECT \`a\\xFF\`, '\\x${byte}' AS \`b\\xFF\`, 'x' AS \`b\\xFE\` FROM s;`,
+      // It reads the columns of v by their order.
+      "CREATE VIEW w AS SELECT '' AS x, '' AS y, '' AS z UNION ALL SELECT * FROM v;",
+      "CREATE VIEW u AS SELECT e FROM s;",
+    ];
+    const save = (...sql: string[]) =>
+      fs.writeFileString(file, tables + sql.join(""));
+    yield* save(...views("FF"));
+    const { sql } = yield* generate(root, "first", {});
+    expect(sql.join()).toContain("'\\xFF' AS `b\\xFF`");
+    expect(sql.join()).not.toContain("\uFFFD");
+    expect((yield* generate(root, "same", {})).sql).toEqual([]);
+    yield* save(...views("FE"));
+    const next = yield* generate(root, "next", {});
+    expect(next.sql).toHaveLength(1);
+    expect(next.sql[0]).toMatch(/^CREATE OR REPLACE VIEW v .*'\\xFE' AS/);
+
+    const checked = Effect.gen(function* () {
+      const replay = yield* openReplay();
+      yield* replay.checked(yield* load(root));
+    }).pipe(Effect.scoped);
+    const refused = (sql: string) =>
+      Effect.gen(function* () {
+        const path = yield* createMigration(root, "refused", sql);
+        const error = yield* Effect.match(checked, {
+          onFailure: String,
+          onSuccess: () => "accepted",
+        });
+        yield* fs.remove(dirname(path), { recursive: true });
+        return error;
+      });
+    // Text shows the same types and names here.
+    expect(
+      yield* refused(`CREATE VIEW x (e ${type("FE")}) AS SELECT e FROM s;`),
+    ).toContain("View x has e as Enum8('\\xFE' = 1), but its query returns");
+    expect(
+      yield* refused(
+        "CREATE OR REPLACE VIEW v AS SELECT `a\\xFF`, 'x' AS `b\\xFE`, '' AS `b\\xFF` FROM s;",
+      ),
+    ).toContain("another order of columns");
+    // A new column of q takes the place of a name that the query of r gives.
+    const q = (column = "") =>
+      "CREATE VIEW q AS SELECT `a\\xFF`" + column + " FROM s;";
+    const r =
+      "CREATE VIEW r AS SELECT `a\\xFF`, 'z' AS `n\\xFF` FROM q WHERE `n\\xFF` = 'z';";
+    const wider = q(", 'n' AS `n\\xFF`");
+    yield* save(...views("FE"), q(), r);
+    yield* generate(root, "alias", {});
+    expect(
+      yield* refused(wider.replace("CREATE", "CREATE OR REPLACE")),
+    ).toContain("View r reads q");
+    yield* save(...views("FE"), wider, r);
+    const both = yield* generate(root, "wider", {});
+    expect(both.sql.join("\n")).toContain("CREATE OR REPLACE VIEW r");
+    yield* createMigration(
+      root,
+      "declared",
+      `CREATE VIEW x (e ${type("FF")}, \`a\\xFF\` String) AS SELECT e, \`a\\xFF\` FROM s;`,
+    );
+    yield* checked;
   }).pipe(Effect.provide(platform)),
 );
 it.live("refuses duplicate definitions even in a different file", () =>

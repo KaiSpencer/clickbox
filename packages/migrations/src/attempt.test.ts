@@ -4,6 +4,8 @@ import { Effect, Layer } from "effect";
 import {
   createAbsent,
   createRejected,
+  exchangeAbsent,
+  exchangeRejected,
   serverException,
   settingRefused,
 } from "./attempt.ts";
@@ -84,6 +86,24 @@ it.effect.each<readonly [string, boolean, Answers]>([
     expect(yield* createAbsent("a", "t")).toBe(proven);
     expect(yield* createRejected("a", "t", "CREATE")).toBe(proven);
   }).pipe(Effect.provide(server(answers))),
+);
+
+const unswapped = { engine: "Atomic", active: 0, a: "1", b: "2" };
+it.effect.each<readonly [string, boolean, Answers["state"]]>([
+  ["both tables keep their UUIDs", true, unswapped],
+  ["the tables are swapped", false, { ...unswapped, a: "2", b: "1" }],
+  ["the first table is another one", false, { ...unswapped, a: "3" }],
+  ["the second table is another one", false, { ...unswapped, b: "3" }],
+  ["the query still runs", false, { ...unswapped, active: 1 }],
+  ["DDL is replicated", false, { ...unswapped, engine: "Replicated" }],
+  ["Cloud replicas share DDL", false, { ...unswapped, engine: "Shared" }],
+  ["system tables are not readable", false, denied],
+])("a swap exception when %s proves absence: %s", ([, proven, state]) =>
+  Effect.gen(function* () {
+    const step = { target: "t", to: "u", sql: "EXCHANGE" };
+    expect(yield* exchangeAbsent("a", step, ["1", "2"])).toBe(proven);
+    expect(yield* exchangeRejected("a", step, ["1", "2"])).toBe(proven);
+  }).pipe(Effect.provide(server({ state }))),
 );
 
 it.effect.each<readonly [string, Answers["log"]]>([

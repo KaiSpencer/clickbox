@@ -1,5 +1,6 @@
 import { editorTokens, type EditorToken } from "@clickbox/core/lexer";
 import { storageSettings } from "./definition.ts";
+import type { Reads } from "./facts.ts";
 import type { MigrationSteps } from "./source.ts";
 
 // A DEFAULT that is the same for every row.
@@ -33,6 +34,83 @@ export const singleSteps = (steps: MigrationSteps): SingleStep[] =>
     const { actions, path, digest } = step;
     return actions.map((action) => ({ ...action, path, digest }));
   });
+
+// Statements with the same key are applied together. A generated migration has
+// no directory yet, only a number for each statement.
+export const batchKey = (path: string) =>
+  path.split("/")[0]!.replace(/#\d+$/, "");
+
+// Apply can stop before the first statement of a migration that waits for a
+// backfill.
+export const waits = (
+  pending: readonly { requires?: string | undefined; digest?: unknown }[],
+  i: number,
+) =>
+  !!pending[i]!.requires &&
+  (i === 0 || pending[i - 1]!.digest !== pending[i]!.digest);
+
+// What is known by table name, after EXCHANGE TABLES a AND b.
+export function exchange<A>(known: Map<string, A>, a: string, b: string) {
+  const values = [known.get(b), known.get(a)];
+  for (const [i, name] of [a, b].entries()) {
+    known.delete(name);
+    if (values[i] !== undefined) known.set(name, values[i]);
+  }
+}
+
+// A migration that gives a table another layout: it creates a second table,
+// copies the rows, swaps the names and renames the old table. Clickbox runs the
+// copy as a job of its own, so the four statements must be alone in the
+// migration. See docs/contributing/migration-design.md.
+export const migrationOf = (path: string) => path.split("/")[0]!;
+export function rebuildsIn(steps: MigrationSteps) {
+  return steps.flatMap((copy) => {
+    if (copy.kind !== "insert" || !copy.copy) return [];
+    const migration = migrationOf(copy.path);
+    const [create, second, swap, rename, ...rest] = steps.filter(
+      (s) => migrationOf(s.path) === migration,
+    );
+    const table = copy.copy.from;
+    const fresh = copy.target;
+    return create?.kind === "create" &&
+      create.target === fresh &&
+      second === copy &&
+      swap?.kind === "exchangeTables" &&
+      swap.target === table &&
+      swap.to === fresh &&
+      rename?.kind === "renameTable" &&
+      rename.target === fresh &&
+      !rest.length &&
+      !copy.requires
+      ? [
+          {
+            migration,
+            table,
+            fresh,
+            old: rename.to,
+            create,
+            copy,
+            swap,
+            rename,
+          },
+        ]
+      : [];
+  });
+}
+export type Rebuild = ReturnType<typeof rebuildsIn>[number];
+
+// The job of a copy, in the journal of the backfills. The names of backfills
+// have no colon. The UUID is that of the new table, so a copy that starts again
+// with another table is another job.
+export const rebuildJob = (migration: string, uuid: string) =>
+  `rebuild:${migration}:${uuid}`;
+export const rebuildOf = (job: string) => /^rebuild:([^:]+):/.exec(job)?.[1];
+// Of a job, or of the path of one of its rows.
+export const jobKind = (job: string) => (rebuildOf(job) ? "copy" : "backfill");
+export const jobLabel = (job: string) => {
+  const migration = rebuildOf(job);
+  return migration ? "The copy of rebuild " + migration : "Backfill " + job;
+};
 
 export function activeTables(steps: MigrationSteps) {
   const names = new Set<string>();
@@ -369,6 +447,13 @@ export type Reviewed = {
   refreshing: ReadonlyMap<string, boolean>;
   // Statements on views whose refresh replaces the TO table, and what they do.
   replacing: ReadonlyMap<string, Replacing>;
+  // Statements on ordinary views, with what a new one reads.
+  ordinary: ReadonlyMap<
+    string,
+    { readonly reads?: Reads; readonly replaces: boolean }
+  >;
+  // Views that select * and so do not show the columns that a statement adds.
+  unseen: ReadonlyMap<string, ReadonlySet<string>>;
   // DROP … IF EXISTS of something that the migrations before it do not have.
   absent: ReadonlySet<string>;
 };
@@ -405,12 +490,22 @@ export function classify(
 }
 function classifySingle(
   step: SingleStep,
-  { rewrites, expiring, refreshing, replacing, absent }: Partial<Reviewed>,
+  {
+    rewrites,
+    expiring,
+    refreshing,
+    replacing,
+    ordinary,
+    absent,
+  }: Partial<Reviewed>,
 ) {
   const rewrite = !!rewrites?.has(step.path);
   const { kind, target, sql } = step;
   const drops = !absent?.has(step.path);
   const created = replacing?.get(step.path);
+  const requery =
+    step.kind === "ordinaryView" &&
+    (ordinary?.get(step.path)?.replaces ?? !!step.replace);
   const destructive =
     (drops && (kind === "dropTable" || kind === "dropColumn")) ||
     // ClickHouse deletes what has expired as soon as the TTL changes.
@@ -420,6 +515,7 @@ function classifySingle(
     // EMPTY only delays this until the first refresh.
     (created?.does === "create" && created.deletes);
   const behavioral =
+    requery ||
     kind === "dropIndex" ||
     kind === "removeTTL" ||
     kind === "removeColumnTTL" ||
@@ -432,6 +528,7 @@ function classifySingle(
     destructive ||
     rewrite ||
     kind === "renameTable" ||
+    kind === "exchangeTables" ||
     kind === "renameColumn" ||
     (drops && kind === "dropView");
   return {
@@ -449,9 +546,11 @@ function classifySingle(
     approval:
       destructive ||
       (drops && kind === "dropView") ||
+      requery ||
       kind === "modifyQuery" ||
       kind === "modifyRefresh" ||
       kind === "renameTable" ||
+      kind === "exchangeTables" ||
       !!refreshing?.get(step.path) ||
       kind === "modifyColumn" ||
       // This deletes values that are older than it allows.
@@ -462,6 +561,6 @@ function classifySingle(
 // These change a table or view in place. The attempt records which one, so recovery
 // cannot accept a replacement that only has the same definition.
 export const altersInPlace = (kind: string) =>
-  /^(alter|renameTable|modifyColumn|modifyCodec|commentColumn|modifyComment|modifyQuery|modifyRefresh|(add|drop)Index|(modify|remove)(Column)?TTL|(modify|reset)Setting)$/.test(
+  /^(alter|renameTable|exchangeTables|modifyColumn|modifyCodec|commentColumn|modifyComment|modifyQuery|modifyRefresh|(add|drop)Index|(modify|remove)(Column)?TTL|(modify|reset)Setting)$/.test(
     kind,
   );

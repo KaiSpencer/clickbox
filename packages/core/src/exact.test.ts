@@ -1,8 +1,18 @@
-import { Schema } from "effect";
+import { it } from "@effect/vitest";
+import { Effect, Schema } from "effect";
 import { globSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { expect, test } from "vitest";
-import { DefinitionName, DefinitionText, hasBytes, sqlFrom } from "./exact.ts";
+import {
+  bytesOf,
+  DefinitionName,
+  DefinitionText,
+  hasBytes,
+  looksLike,
+  markedName,
+  parseExact,
+  sqlFrom,
+} from "./exact.ts";
 
 const read = (...parts: readonly (string | readonly number[])[]) =>
   sqlFrom(
@@ -49,6 +59,31 @@ test("takes text as it is unless it was selected as bytes", () => {
   expect(name("\u000061FF")).not.toBe(name("a\\xFF"));
   expect(name("\u000061FF")).not.toBe(name("\u000061FE"));
 });
+
+test("matches names as text shows them", () => {
+  const name = Schema.decodeUnknownSync(DefinitionName);
+  const [ff, fe, two] = ["61FF", "61FE", "61FFFE"].map((hex) =>
+    name("\0" + hex),
+  );
+  expect(markedName("a\\xFF")).toBe(ff);
+  expect(markedName("a\\xff")).toBe(ff);
+  expect(markedName("a\\\\xFF")).toBe("a\\\\xFF");
+  expect(bytesOf("é" + ff!).toString("hex")).toBe("c3a961ff");
+  for (const other of [fe!, two!, "a\uFFFD"])
+    expect(looksLike(ff!, other)).toBe(true);
+  expect(looksLike(ff!, "a")).toBe(false);
+  expect(looksLike(ff!, "b\uFFFD")).toBe(false);
+});
+
+it.effect("reads the bytes of a character in SQL that a user wrote", () =>
+  Effect.gen(function* () {
+    const read = (text: string) =>
+      Effect.map(parseExact(`SELECT '${text}'`), (ast) => JSON.stringify(ast));
+    expect(yield* read("\\xc3\\xa9")).toBe(yield* read("é"));
+    expect(yield* read("\\xff")).toBe(yield* read("\\xFF"));
+    expect(yield* read("\\xFF\\xC3\\xA9")).toBe(yield* read("\\xFFé"));
+  }),
+);
 
 test("is how every query reads a definition", () => {
   const packages = resolve(import.meta.dirname, "../..");

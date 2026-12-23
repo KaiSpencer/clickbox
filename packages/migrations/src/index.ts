@@ -1,24 +1,35 @@
+import { checkAppliedViews, outdatedUntilLater } from "./target-views.ts";
 import {
   createAbsent,
+  exchangeAbsent,
   settingRefused,
   serverException,
   startAttempt,
 } from "./attempt.ts";
-import { gate } from "./backfill.ts";
+import { checkUnfinished, gate, jobsWithoutFiles, safely } from "./backfill.ts";
 import {
   altersInPlace,
+  exchange,
   classify,
+  rebuildsIn,
   type Reviewed,
   singleSteps,
+  waits,
 } from "./model.ts";
+import { checkCopied, checkLateWrites, waitingRebuild } from "./rebuild.ts";
+import { additions, notReady, waiting } from "./leftovers.ts";
 import { olderServer } from "./older-server.ts";
 import { replacedBy } from "./definition.ts";
 import { drift, tableIds } from "./schema.ts";
 import {
   createdIdentity,
+  ownIdentity,
+  viewIdentity,
   awaitRewrite,
   preflight,
   provenAbsent,
+  asPlanned,
+  nothingCreated,
   tableIdentity,
   tableUuid,
 } from "./deploy.ts";
@@ -26,6 +37,8 @@ import { Database } from "@clickbox/core";
 import { review } from "./review.ts";
 import { validateDeployment, type ViewEdges } from "./validate.ts";
 import * as Context from "effect/Context";
+import * as FileSystem from "effect/FileSystem";
+import * as Path from "effect/Path";
 import * as Layer from "effect/Layer";
 import * as Semaphore from "effect/Semaphore";
 import * as Effect from "effect/Effect";
@@ -37,6 +50,7 @@ import {
   plan,
   rejectedGrant,
   UnresolvedAttempt,
+  newAttempts,
 } from "./plan.ts";
 import {
   adoptionSteps,
@@ -46,7 +60,7 @@ import {
   type MigrationSteps,
 } from "./source.ts";
 import { adviseReplicas, checkReplicas } from "./replicas.ts";
-import { MigrationJournal } from "./journal.ts";
+import { ExactJournals, MigrationJournal, recordsTables } from "./journal.ts";
 
 export class ExecutionUncertain extends Schema.TaggedError<ExecutionUncertain>()(
   "ExecutionUncertain",
@@ -65,7 +79,68 @@ type Live = {
   replaced: Map<string, string>;
   rewrites: ReadonlySet<string>;
   absent: ReadonlySet<string>;
+  // The names that each statement adds.
+  added: Effect.Success<ReturnType<typeof additions>>;
+  // Statements on ordinary views.
+  ordinary: Reviewed["ordinary"];
+  // Attempts in the journal at plan time, and those of this process.
+  attempts: Set<string>;
+  // A backfill can start between two statements.
+  unfinished: (
+    step: MigrationSteps[number],
+  ) => Effect.Effect<
+    void,
+    Effect.Error<ReturnType<typeof checkUnfinished | typeof checkCopied>>,
+    Database
+  >;
+  // The statements that create the new table of a rebuild. The journal must
+  // record its UUID.
+  fresh: ReadonlySet<string>;
+  own: (
+    path: string,
+  ) => Effect.Effect<
+    string | undefined,
+    Effect.Error<ReturnType<typeof ownIdentity>>,
+    Database
+  >;
+  // A later statement can fail, and no other run would look again.
+  after: (step: MigrationSteps[number]) => ReturnType<typeof checkLateWrites>;
 };
+
+// Two processes can plan the same swap, and the second one would undo the first.
+// Each writes that it started and only then reads the journal, so whoever wrote
+// later always sees the other. It stops, and it has sent nothing. If both see
+// each other, both stop. Any attempt that this process neither planned from nor
+// made counts, also one that has finished, and one for another statement: a
+// migration can have another name elsewhere.
+const soleAttempt = Effect.fn("Migrator.soleAttempt")(function* (
+  path: string,
+  attempt: string,
+  digest: string,
+  known: ReadonlySet<string>,
+) {
+  const journal = yield* MigrationJournal;
+  const history = yield* Effect.result(journal.read);
+  const current =
+    history._tag === "Success" &&
+    // An answer without this attempt is too old to show the others.
+    history.success.some((e) => e.attempt === attempt);
+  if (current && !newAttempts(history.success, known)) return;
+  const recorded = yield* Effect.isSuccess(
+    journal.append({ path, digest, attempt, phase: "failed" }),
+  );
+  return yield* new InvalidMigration({
+    path,
+    reason:
+      (current
+        ? "Another migrate apply has run statements since this one started. "
+        : "Cannot read the journal to check for another migrate apply. ") +
+      "This one did not send the statement, because a second swap undoes the first. " +
+      (recorded
+        ? "Make sure that no other apply is running, check migrate status, then run migrate apply again if the swap is still pending."
+        : `It could not record that, so attempt ${attempt} stays blocked. See the recovery guide.`),
+  });
+});
 
 const execute = Effect.fn("Migrator.execute")(function* (
   step: MigrationSteps[number],
@@ -79,32 +154,92 @@ const execute = Effect.fn("Migrator.execute")(function* (
   // Such a view deletes the rows of its table.
   const table =
     step.kind === "view" && step.replaces ? step.destination : step.target;
-  const wanted = live?.identities.get(table);
-  if (wanted !== undefined && (yield* tableUuid(table)) !== wanted)
-    return yield* new InvalidMigration({
-      path: step.path,
-      reason:
-        table +
-        " was replaced after approval. This statement did not run. Review migrate plan again.",
-    });
+  const unchanged = Effect.fnUntraced(function* (
+    name: string,
+    uuid: string | undefined,
+  ) {
+    const wanted = live?.identities.get(name);
+    if (wanted !== undefined && uuid !== wanted)
+      return yield* new InvalidMigration({
+        path: step.path,
+        reason:
+          name +
+          " was replaced after approval. This statement did not run. Review migrate plan again.",
+      });
+  });
+  for (const name of step.kind === "exchangeTables"
+    ? [step.target, step.to]
+    : [table])
+    if (live?.identities.has(name))
+      yield* unchanged(name, yield* tableUuid(name));
+  const identified = !!live?.fresh.has(step.path);
+  if (identified) yield* recordsTables(step.path);
   const nothing = live?.absent.has(step.path);
   if (nothing) yield* provenAbsent(step);
+  // `clickbox rebuild run` copies the rows. The check right before the swap
+  // decides whether they are all there.
+  const copied = !!live && step.kind === "insert" && !!step.copy;
   // Keep the pre-DDL UUID with the durable attempt, even on older journals.
   const identity =
     live && altersInPlace(step.kind)
       ? yield* tableIdentity(step.target)
       : undefined;
-  const attempt = crypto.randomUUID() + (identity ? ":" + identity : "");
+  // The two tables of a swap, in the order of their names before it.
+  const other =
+    identity && step.kind === "exchangeTables"
+      ? yield* tableIdentity(step.to)
+      : undefined;
+  // The attempt proves its outcome with these, so they must be the approved
+  // ones even if a table was replaced since the check above.
+  if (identity) yield* unchanged(step.target, identity);
+  if (other && step.kind === "exchangeTables") yield* unchanged(step.to, other);
+  // The view that CREATE OR REPLACE VIEW may replace. Its UUID shows later
+  // whether the statement ran.
+  const old =
+    step.kind === "ordinaryView" && step.replace
+      ? live?.identities.get(step.target)
+      : undefined;
+  const unsent = (reason: string) =>
+    new InvalidMigration({
+      path: step.path,
+      reason: reason + " This statement was not sent.",
+    });
+  if (live) {
+    const reason = yield* notReady(
+      step.target,
+      live.added.get(step.path) ?? [],
+    );
+    if (reason) return yield* unsent(reason);
+  }
+  const sender =
+    live && !nothing ? yield* waiting(step) : { db, refused: undefined };
+  if (sender.refused !== undefined) return yield* unsent(sender.refused);
+  const attempt = [crypto.randomUUID(), identity, other, old]
+    .filter(Boolean)
+    .join(":");
   const start = performance.now();
   // Its UUID is final once the view is gone.
   const released =
     step.kind === "dropView" ? live?.replaced.get(step.target) : undefined;
   let settled: string | undefined;
+  let created: string | undefined;
   const record = (phase: Event["phase"]) =>
-    Effect.gen(function* () {
-      yield* journal.append({
-        ...(phase === "succeeded" && live?.track && step.kind === "create"
-          ? { table_ids: yield* createdIdentity(step.target) }
+    journal.append(
+      {
+        ...(live?.track && created
+          ? { table_ids: tableIds([{ name: step.target, uuid: created }]) }
+          : {}),
+        ...(phase === "succeeded" &&
+        live?.track &&
+        step.kind === "exchangeTables" &&
+        identity &&
+        other
+          ? {
+              table_ids: tableIds([
+                { name: step.target, uuid: other },
+                { name: step.to, uuid: identity },
+              ]),
+            }
           : {}),
         ...(phase === "succeeded" && live?.track && released && settled
           ? { table_ids: tableIds([{ name: released, uuid: settled }]) }
@@ -114,23 +249,95 @@ const execute = Effect.fn("Migrator.execute")(function* (
         attempt,
         phase,
         duration_ms: String(Math.round(performance.now() - start)),
-      });
-    });
+      },
+      identified && phase === "succeeded",
+    );
+  live?.attempts.add(attempt);
   yield* startAttempt(journal, {
     path: step.path,
     digest: step.digest,
     attempt,
   });
+  // Without a live target, no other process can take part.
+  if (step.kind === "exchangeTables" && live) {
+    yield* soleAttempt(step.path, attempt, step.digest, live.attempts);
+    // A backfill can have recorded its first batch since the plan. One
+    // that records it later sees this attempt and stops: see checkMigrations.
+    // From here on `rebuild restart` sees it too, so the tables are final.
+    yield* live.unfinished(step).pipe(
+      Effect.andThen(
+        Effect.gen(function* () {
+          yield* unchanged(step.target, yield* tableUuid(step.target));
+          yield* unchanged(step.to, yield* tableUuid(step.to));
+        }),
+      ),
+      Effect.catch((error) =>
+        Effect.gen(function* () {
+          const recorded = yield* Effect.isSuccess(record("failed"));
+          return yield* new InvalidMigration({
+            path: step.path,
+            reason:
+              ("reason" in error && error._tag === "InvalidMigration"
+                ? error.reason
+                : "Cannot check for a started backfill. " + error.message) +
+              " This statement was not sent." +
+              (recorded
+                ? ""
+                : ` Clickbox could not record that, so attempt ${attempt} stays blocked. See the recovery guide.`),
+          });
+        }),
+      ),
+    );
+  }
+  if (
+    live &&
+    (step.kind === "ordinaryView" || (step.kind === "dropView" && !nothing))
+  )
+    yield* (
+      step.kind === "dropView"
+        ? asPlanned(
+            step,
+            approved,
+            live.ordinary.has(step.path) ? "View" : "MaterializedView",
+          )
+        : asPlanned(step, old)
+    ).pipe(
+      Effect.catch((error) =>
+        Effect.gen(function* () {
+          const recorded = yield* Effect.isSuccess(record("failed"));
+          return yield* new InvalidMigration({
+            path: step.path,
+            reason:
+              ("reason" in error && error._tag === "InvalidMigration"
+                ? error.reason
+                : "Cannot check what already has this name. " + error.message) +
+              " This statement was not sent." +
+              (recorded
+                ? ""
+                : ` Clickbox could not record that, so attempt ${attempt} stays blocked. See the recovery guide.`),
+          });
+        }),
+      ),
+    );
   // A durable started event blocks replay after interruption on the server.
   const result = yield* Effect.result(
-    nothing
+    nothing || copied
       ? Effect.void
-      : db.command(step.sql, attempt, undefined, step.kind === "modifyColumn"),
+      : sender.db.command(
+          step.sql,
+          attempt,
+          undefined,
+          step.kind === "modifyColumn",
+        ),
   );
   if (result._tag === "Failure") {
     const error = result.failure;
     // A server exception alone does not rule out a partially executed write.
-    const grant = rejectedGrant(error, step.target, step.kind === "insert");
+    const grant =
+      rejectedGrant(error, step.target, step.kind === "insert") ??
+      (step.kind === "exchangeTables"
+        ? rejectedGrant(error, step.to, false)
+        : undefined);
     if (grant !== undefined) {
       yield* record("failed");
       return yield* new InvalidMigration({
@@ -154,6 +361,12 @@ const execute = Effect.fn("Migrator.execute")(function* (
           "ClickHouse refused DROP TABLE (TABLE_SIZE_EXCEEDS_MAX_DROP_SIZE_LIMIT). Review the size guard and plan again.",
       });
     }
+    const swapRefused =
+      step.kind === "exchangeTables" &&
+      !!identity &&
+      !!other &&
+      serverException(error) &&
+      (yield* exchangeAbsent(attempt, step, [identity, other]));
     const refused = settingRefused(
       singleSteps([step]).map((s) => s.kind),
       error,
@@ -161,9 +374,11 @@ const execute = Effect.fn("Migrator.execute")(function* (
     if (
       refused ||
       (live &&
-        (step.kind === "create" || step.kind === "view") &&
+        /^(create|view|ordinaryView)$/.test(step.kind) &&
         serverException(error) &&
-        (yield* createAbsent(attempt, step.target)))
+        (yield* createAbsent(attempt, step.target, old)) &&
+        (yield* nothingCreated(step, old))) ||
+      swapRefused
     ) {
       yield* record("failed");
       const history = yield* Effect.option(journal.read);
@@ -173,7 +388,7 @@ const execute = Effect.fn("Migrator.execute")(function* (
           "ClickHouse rejected this statement (" +
           (error.reason ?? "invalid setting") +
           ") and " +
-          (refused ? "changed" : "created") +
+          (refused || swapRefused || old ? "changed" : "created") +
           " nothing. " +
           (error.cause instanceof Error
             ? error.cause.message.trim().slice(0, 500) + "\n"
@@ -202,32 +417,66 @@ const execute = Effect.fn("Migrator.execute")(function* (
       });
     }
   }
+  const moved: [string, string | undefined][] =
+    step.kind === "exchangeTables"
+      ? [
+          [step.target, other],
+          [step.to, identity],
+        ]
+      : [[step.kind === "renameTable" ? step.to : step.target, identity]];
+  for (const [name, expected] of moved)
+    if (
+      expected &&
+      (yield* tableIdentity(name).pipe(
+        Effect.mapError(
+          (cause) =>
+            new ExecutionUncertain({ path: step.path, attempt, cause }),
+        ),
+      )) !== expected
+    )
+      return yield* new ExecutionUncertain({
+        path: step.path,
+        attempt,
+        cause: "DDL changed table identity.",
+      });
+  const uncertain = Effect.mapError(
+    (cause: unknown) =>
+      new ExecutionUncertain({ path: step.path, attempt, cause }),
+  );
+  if (released) settled = yield* tableIdentity(released).pipe(uncertain);
+  if (live && step.kind === "create")
+    created = yield* (
+      identified ? live.own(step.path) : createdIdentity(step.target)
+    ).pipe(uncertain);
+  // `migrate resolve` can have ended this attempt, and then another command can
+  // have replaced the table before its UUID was read above. While the attempt is
+  // open, nothing else runs.
   if (
-    identity &&
-    (yield* tableIdentity(
-      step.kind === "renameTable" ? step.to : step.target,
-    ).pipe(
-      Effect.mapError(
-        (cause) => new ExecutionUncertain({ path: step.path, attempt, cause }),
-      ),
-    )) !== identity
+    live?.track &&
+    (identified || created || settled) &&
+    (yield* journal.read.pipe(uncertain)).some(
+      (e) => e.attempt === attempt && e.phase === "verified",
+    )
   )
+    return yield* new InvalidMigration({
+      path: step.path,
+      reason:
+        "This statement ran, and migrate resolve recorded it before this command did. Nothing more was run. Check migrate status, then run migrate apply again.",
+    });
+  if (identified && !created)
     return yield* new ExecutionUncertain({
       path: step.path,
       attempt,
-      cause: "DDL changed table identity.",
+      cause: `${step.target} is not empty or not as the migration defines it, so it can be another table.`,
     });
-  if (released)
-    settled = yield* tableIdentity(released).pipe(
-      Effect.mapError(
-        (cause) => new ExecutionUncertain({ path: step.path, attempt, cause }),
-      ),
+  yield* record("succeeded").pipe(uncertain);
+  // Nobody approved it, but a later statement must still find this one.
+  if (created) live?.identities.set(step.target, created);
+  if (step.kind === "ordinaryView" && live)
+    live.identities.set(
+      step.target,
+      yield* viewIdentity(step.path, step.target),
     );
-  yield* record("succeeded").pipe(
-    Effect.mapError(
-      (cause) => new ExecutionUncertain({ path: step.path, attempt, cause }),
-    ),
-  );
   if (step.kind === "view" && step.replaces) {
     live?.replaced.set(step.target, step.destination);
     live?.identities.delete(step.destination);
@@ -236,6 +485,8 @@ const execute = Effect.fn("Migrator.execute")(function* (
     live?.replaced.delete(step.target);
     live?.identities.set(released, settled);
   }
+  if (step.kind === "exchangeTables" && live)
+    exchange(live.identities, step.target, step.to);
   if (
     step.kind === "renameTable" ||
     step.kind === "dropTable" ||
@@ -290,14 +541,37 @@ export const applySteps = Effect.fn("Migrator.applySteps")(function* (
 ) {
   return yield* executePending(steps);
 });
+// Settings of a user can cut results short, filter them or take them from a
+// cache, all without an error. Then a swap could miss an open insert, a started
+// job, another table or a late write, so everything around it runs without them.
+const forSwaps = Effect.fnUntraced(function* <A, E, R>(
+  steps: MigrationSteps,
+  operation: (history: readonly Event[]) => Effect.Effect<A, E, R>,
+) {
+  const journal = yield* MigrationJournal;
+  const history = yield* journal.read;
+  const planned = plan(steps, history);
+  const pending = planned._tag === "Success" ? planned.success : [];
+  if (
+    !pending.some((step) => step.kind === "exchangeTables") &&
+    !rebuildsIn(steps).some((r) => pending.includes(r.rename))
+  )
+    // Do not read again. Another answer could show a swap as pending.
+    return yield* operation(history);
+  const safe = yield* safely("migrate");
+  return yield* Effect.flatMap(journal.read, operation).pipe(
+    Effect.provideService(Database, safe),
+    Effect.provideService(ExactJournals, true),
+  );
+});
 const applyLive = Effect.fn("Migrator.applyLive")(function* (
   root: string,
   steps: MigrationSteps,
   reviewed: Reviewed,
+  history: readonly Event[],
   id?: string,
   confirm?: string,
 ) {
-  const history = yield* (yield* MigrationJournal).read;
   const pending = yield* Effect.fromResult(plan(steps, history));
   yield* (pending.length ? checkReplicas : adviseReplicas)({
     project: !!id,
@@ -305,6 +579,9 @@ const applyLive = Effect.fn("Migrator.applyLive")(function* (
     jobs: pending.some((step) => step.requires),
   });
   yield* checkBaseline(pending);
+  const copyStop = yield* waitingRebuild(id, steps, pending, history);
+  const now = pending.slice(0, copyStop?.index);
+  const missingJobs = yield* jobsWithoutFiles(root, id, now);
   const approved = yield* preflight(
     root,
     steps,
@@ -313,15 +590,53 @@ const applyLive = Effect.fn("Migrator.applyLive")(function* (
     id,
     history,
     confirm !== undefined,
+    missingJobs,
+    now,
   );
   const { token, sensitive } = approved;
+  const fs = yield* FileSystem.FileSystem;
+  const paths = yield* Path.Path;
   const live = {
     track: !!id,
     identities: approved.identities,
     replaced: replacedBy(steps.slice(0, steps.length - pending.length)),
     rewrites: reviewed.rewrites,
     absent: reviewed.absent,
+    added: yield* additions(steps, reviewed.absent),
+    ordinary: reviewed.ordinary,
+    attempts: new Set(history.map((e) => e.attempt)),
+    unfinished: (step: MigrationSteps[number]) =>
+      checkUnfinished(root, id, [step], missingJobs).pipe(
+        Effect.andThen(checkCopied(id, steps, step)),
+        // The rows can have come after the plan. Then this is where the run stops.
+        Effect.catchTag("InvalidMigration", (error) =>
+          Effect.gen(function* () {
+            const swap = pending.indexOf(step);
+            const stop =
+              approved.views?.stops.get(swap - 1) ??
+              approved.views?.stops.get(swap);
+            const outdated = stop
+              ? yield* outdatedUntilLater(stop.kept, stop.expected).pipe(
+                  Effect.orElseSucceed(() => ""),
+                )
+              : "";
+            return yield* new InvalidMigration({
+              path: error.path,
+              reason: error.reason + outdated,
+            });
+          }),
+        ),
+        Effect.provideService(FileSystem.FileSystem, fs),
+      ),
+    fresh: new Set(rebuildsIn(steps).map((r) => r.create.path)),
+    own: (path: string) =>
+      ownIdentity(root, steps, path).pipe(
+        Effect.provideService(Path.Path, paths),
+        Effect.provideService(FileSystem.FileSystem, fs),
+      ),
+    after: (step: MigrationSteps[number]) => checkLateWrites(id, steps, step),
   };
+  if (copyStop && !now.length) return yield* new InvalidMigration(copyStop);
   if (token !== confirm)
     return yield* new InvalidMigration({
       path: "apply",
@@ -333,26 +648,47 @@ const applyLive = Effect.fn("Migrator.applyLive")(function* (
     });
   // Check all descriptors before dispatch. Earlier DDL can invalidate a
   // verified job, so refresh its fingerprint at each migration boundary.
-  yield* gate(root, id, steps, pending);
+  yield* gate(root, id, steps, now);
   const completed: string[] = [];
   let start = 0;
-  for (const [i, step] of pending.entries()) {
-    if (!step.requires || (i && pending[i - 1]!.digest === step.digest))
-      continue;
-    completed.push(...(yield* executePending(pending.slice(start, i), live)));
+  for (const [i, step] of now.entries()) {
+    if (!waits(now, i)) continue;
+    completed.push(...(yield* executePending(now.slice(start, i), live)));
     start = i;
     const blocker = yield* gate(root, id, steps, [step]);
-    if (blocker)
+    if (blocker) {
+      const stop = approved.views?.stops.get(i);
+      const outdated = stop
+        ? yield* outdatedUntilLater(stop.kept, stop.expected)
+        : "";
       return yield* new InvalidMigration({
         path: blocker.path,
         reason:
           completed.length +
           " statements applied. Waiting for verified backfill. " +
-          (blocker.reason ?? "Run clickbox backfill plan " + blocker.job),
+          (blocker.reason ?? "Run clickbox backfill plan " + blocker.job) +
+          outdated,
       });
+    }
   }
-  completed.push(...(yield* executePending(pending.slice(start), live)));
-  if (pending.length && (id || sensitive)) {
+  completed.push(...(yield* executePending(now.slice(start), live)));
+  if (copyStop) {
+    const stop = approved.views?.stops.get(now.length);
+    return yield* new InvalidMigration({
+      path: copyStop.path,
+      reason:
+        `${completed.length} statements applied. ${copyStop.reason}` +
+        (stop ? yield* outdatedUntilLater(stop.kept, stop.expected) : ""),
+    });
+  }
+  // IF NOT EXISTS keeps a view that somebody created after the last check, and
+  // nothing else would report it.
+  const views = pending.some((step) => step.kind === "ordinaryView");
+  // An earlier run can have stopped right before this check.
+  if (
+    approved.views?.kept.size ||
+    (pending.length && (id || sensitive || views))
+  ) {
     // Compare the target as it is now with the schema validated before the
     // first statement. The inputs of that schema were read once.
     const result = yield* drift(
@@ -362,6 +698,9 @@ const applyLive = Effect.fn("Migrator.applyLive")(function* (
       history,
       approved.proposed,
     );
+    // It can also be drift, but this says how to fix it.
+    if (approved.views && approved.proposed)
+      yield* checkAppliedViews(approved.views.kept, approved.proposed.expected);
     if (result.changes.length)
       return yield* new InvalidMigration({
         path: "apply",
@@ -377,9 +716,14 @@ const executePending = Effect.fn("Migrator.executePending")(function* (
   const journal = yield* MigrationJournal;
   if (!pending.length) return [];
   yield* journal.prepare;
-  return yield* Effect.forEach(pending, (step) => execute(step, live), {
-    concurrency: 1,
-  });
+  return yield* Effect.forEach(
+    pending,
+    (step) =>
+      execute(step, live).pipe(
+        Effect.tap(() => live?.after(step) ?? Effect.void),
+      ),
+    { concurrency: 1 },
+  );
 });
 
 function makeMigrator(lock: Semaphore.Semaphore) {
@@ -417,9 +761,8 @@ function makeMigrator(lock: Semaphore.Semaphore) {
     );
   return {
     report: (root: string, preview = false) =>
-      run(root, (steps, views, id) =>
-        Effect.gen(function* () {
-          const history = yield* (yield* MigrationJournal).read;
+      run(root, (steps, views, id) => {
+        const report = Effect.fnUntraced(function* (history: readonly Event[]) {
           const result = plan(steps, history);
           const blocked =
             !preview &&
@@ -434,9 +777,28 @@ function makeMigrator(lock: Semaphore.Semaphore) {
             history.filter((e) => e.phase === "failed").map((e) => e.path),
           );
           if (preview) yield* checkBaseline(pending);
-          const approved = preview
-            ? yield* preflight(root, steps, pending, views, id, history, true)
+          const copyStop = preview
+            ? yield* waitingRebuild(id, steps, pending, history)
             : undefined;
+          const now = pending.slice(0, copyStop?.index);
+          const missingJobs = preview
+            ? yield* jobsWithoutFiles(root, id, now)
+            : [];
+          const approved = preview
+            ? yield* preflight(
+                root,
+                steps,
+                pending,
+                views,
+                id,
+                history,
+                true,
+                missingJobs,
+                now,
+              )
+            : undefined;
+          const viewWarnings =
+            approved?.views?.warnings ?? new Map<string, string>();
           const applied = steps.length - pending.length;
           const older = preview
             ? yield* olderServer(pending)
@@ -450,9 +812,15 @@ function makeMigrator(lock: Semaphore.Semaphore) {
             confirmation: approved?.sensitive ? approved.token : undefined,
             token: approved?.token,
             blocker: preview
-              ? yield* gate(root, id, steps, pending)
+              ? ((yield* gate(root, id, steps, now)) ??
+                (copyStop && {
+                  path: copyStop.path,
+                  rebuild: copyStop.table,
+                  reason: copyStop.reason,
+                }))
               : undefined,
             pending: pending.length,
+            jobsWithoutFiles: missingJobs.length ? missingJobs : undefined,
             changes: pending.map((s) => classify(s, views)),
             statements: steps.map(({ path, kind, target, sql }, i) => {
               const { warnings, backfill } = review(steps[i]!, views);
@@ -460,8 +828,9 @@ function makeMigrator(lock: Semaphore.Semaphore) {
                 path,
                 kind,
                 warning:
-                  [...warnings, older.get(path)].filter(Boolean).join(" ") ||
-                  undefined,
+                  [...warnings, older.get(path), viewWarnings.get(path)]
+                    .filter(Boolean)
+                    .join(" ") || undefined,
                 target,
                 sql,
                 state:
@@ -478,12 +847,20 @@ function makeMigrator(lock: Semaphore.Semaphore) {
               };
             }),
           };
-        }),
-      ),
+        });
+        return preview
+          ? forSwaps(steps, report)
+          : Effect.flatMap(
+              Effect.flatMap(MigrationJournal, (journal) => journal.read),
+              report,
+            );
+      }),
     inspect: (root: string) => run(root, pendingSteps),
     apply: (root: string, confirm?: string) =>
       run(root, (steps, views, id) =>
-        applyLive(root, steps, views, id, confirm),
+        forSwaps(steps, (history) =>
+          applyLive(root, steps, views, history, id, confirm),
+        ),
       ),
   };
 }

@@ -3,6 +3,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import {
   createMigration,
+  externalSteps,
   initialize,
   load,
   readSteps,
@@ -20,6 +21,7 @@ import {
   type Snapshot,
 } from "./schema.ts";
 
+import { declaredViews } from "./definition.ts";
 import { classify, singleSteps } from "./model.ts";
 import { validateReplay } from "./validate.ts";
 import {
@@ -131,6 +133,36 @@ export const verifiedChanges = Effect.fn("Schema.verifyChanges")(function* (
   );
 });
 
+// The file of a view can have any name, so give the view in the reason.
+const namesView = (desired: MigrationSteps) =>
+  Effect.mapError(<E>(error: E) => {
+    if (!(error instanceof InvalidMigration)) return error;
+    const step = desired.find((s) => s.path === error.path);
+    return step?.kind === "ordinaryView" &&
+      // The error can also be about a view in another statement.
+      !/^View \w+ /.test(error.reason)
+      ? fault(error.path, `View ${step.target}: ${error.reason}`)
+      : error;
+  });
+
+// Replay would only say that a table is unknown.
+const checkSources = Effect.fn("Schema.checkSources")(function* (
+  root: string,
+  desired: MigrationSteps,
+) {
+  const known = new Set(
+    [...desired, ...(yield* externalSteps(root))].map((s) => s.target),
+  );
+  const { ordinary } = yield* validateReplay(desired);
+  for (const { path, target } of desired)
+    for (const name of ordinary.get(path)?.reads?.tables ?? [])
+      if (!known.has(name))
+        return yield* fault(
+          target,
+          `The view reads ${name}, which schema/ does not define. Change or remove the view too, or keep ${name}.`,
+        );
+});
+
 export const generate = Effect.fn("Schema.generate")(function* (
   root: string,
   name: string,
@@ -169,15 +201,36 @@ export const generate = Effect.fn("Schema.generate")(function* (
       name,
       "Cannot recover dropped values. Restore data explicitly and create a forward migration.",
     );
+  // Both tables can have new rows since, and equal definitions show no change.
+  if (
+    revert &&
+    history.some(
+      (s) => s.path.startsWith(name + "/") && s.kind === "exchangeTables",
+    )
+  )
+    return yield* fault(
+      name,
+      "Cannot revert EXCHANGE TABLES automatically, because rows written since the swap would be left in the other table. Compare both tables, then write a new migration that swaps them back.",
+    );
   const desired = revert
     ? previous
     : yield* definitions(yield* desiredDirectory(root));
-  const after = yield* reconstructChecked(desired, root);
+  if (!revert) yield* checkSources(root, desired).pipe(namesView(desired));
+  const after = yield* reconstructChecked(desired, root).pipe(
+    namesView(desired),
+  );
   const result = yield* verifiedChanges(
     history,
     before,
     after,
-    options,
+    {
+      ...options,
+      // A view can be older than a column of its table, and its query alone
+      // would not give the columns that it had.
+      declaredViews: revert
+        ? new Set(after.map((t) => t.name))
+        : yield* declaredViews(desired),
+    },
     (steps, unapplied) => reconstruct(steps, root, root, unapplied),
   );
   if (!result.sql.length || options.preview) return { ...result, path: null };
@@ -195,6 +248,8 @@ export const approval = (id: string, steps: MigrationSteps, target: string) =>
 export const checkDesired = Effect.fn("Schema.checkDesired")(function* (
   root: string,
   history: MigrationSteps,
+  // The cache is a file in the project.
+  useCache = true,
 ) {
   const fs = yield* FileSystem.FileSystem;
   const dir = resolve(root, "..", "schema");
@@ -202,8 +257,8 @@ export const checkDesired = Effect.fn("Schema.checkDesired")(function* (
   if (dir === resolve(root) || !(yield* fs.exists(dir))) return false;
   const desired = yield* definitions(dir);
   const delta = differences(
-    yield* reconstructChecked(history, root),
-    yield* reconstruct(desired, root),
+    yield* reconstructChecked(history, root, useCache),
+    yield* reconstruct(desired, useCache ? root : undefined, root),
   );
   if (delta.length)
     return yield* fault(

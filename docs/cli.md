@@ -242,7 +242,7 @@ If `reads` has an entry without a `table`, it can belong to any table in the que
 
 ```text Usage
 clickbox insights [query.sql] [--since <period>] [--by time|rows|bytes|memory]
-                  [--limit <n>] [--cluster <name>] [--untagged]
+                  [--limit <n>] [--cluster <name>] [--untagged] [--suggest]
                   [-p, --project <directory|tsconfig>] [--json]
 ```
 
@@ -276,6 +276,7 @@ With `--json`, a failure prints `error` with a [diagnostic code](#diagnostic-cod
 | `untagged` | The same totals and `p95Ms` for all queries without a tag, or null. With several servers, `p95Ms` is the highest of them. |
 | `untagged.queries` | Only with `--untagged`. One entry for each `hash` (ClickHouse's `normalized_query_hash`, as a string), highest cost first, with `kind` (or null), `tables`, `servers`, `previous`, `change`, `p95Ms` and the same totals. `untagged.omitted` is how many `--limit` left out. See [untagged queries](insights.md#see-what-is-behind-the-untagged-queries). |
 | `unused` | Files without a run in the period |
+| `suggestion` | Only with `--suggest`. `result` is `index`, `none` or `unknown`, and `message` says why. `table` is the table that the query reads, or null if Clickbox could not tell. `index` (for the definition of the table) and `migration` (for a new migration) are null without a suggestion. `trial` has the `benchmarks` with their `params`, `samples`, `inserts`, `storage` and `version`, or null when nothing was tried. See [try an index](insights.md#try-an-index-for-a-query). |
 | `notes` | Sentences on why the totals can be too low, what to do when nothing matches, and other remarks. The text output ends with the same ones. |
 
 ## migrate

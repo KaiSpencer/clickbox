@@ -130,6 +130,8 @@ Generation never guesses when a change could lose data or has more than one mean
 | Change the query of an incremental view | Pass `--preserve-history`. The view changes in place and no insert is missed. Rows already in the destination keep the old transformation. |
 | Change anything else about an incremental view | Pass `--allow-destructive` and `--preserve-history`. Clickbox drops the view and creates it again. Pause writes across the replacement. |
 | Change a table that a view [replaces on a schedule](migration-reference.md#views-that-replace-their-table) | Pass `--allow-destructive`. Clickbox drops the view, changes the table and creates the view again. The new definition fills at the next refresh. |
+| Change an ordinary view, or a table that it reads | No flag. Clickbox also replaces the views that read it, where needed. See [ordinary views](migration-reference.md#ordinary-views). Confirm the deployment. |
+| Remove an ordinary view | Pass `--drop-view active_users`. Confirm the deployment. |
 | Remove an incremental view | Pass `--drop-view country_counts --allow-destructive`. New source rows stop reaching its destination. Rows already there stay. |
 
 Repeat the table and view flags for independent changes. Removing or renaming a file never drops anything by itself: name the table with `--drop-table` or the view with `--drop-view`. At least one desired object must remain. With `--json`, inspect `changes` for compatibility, stored data impact and approval requirements.
@@ -180,12 +182,12 @@ A token covers one plan. If `apply` stops part way, or a migration has to wait f
 
 ## When a table needs rebuilding
 
-Changes to an existing sorting key, primary key, partition key, engine or key column require a rebuild. Clickbox reports the requirement and no flag enables automatic reconstruction. It never starts a copy or swaps tables for you.
+Changes to an existing sorting key, primary key, partition key, engine or key column require a rebuild. Clickbox reports the requirement and no flag enables automatic reconstruction. It never starts a copy or swaps tables unless you write that yourself.
 
 1. Create a side-by-side replacement table. Plan explicit column mappings and conversions.
 2. Pause ingestion or establish a separately verified delta strategy. Copy bounded batches with a [backfill](backfills.md) where it fits.
 3. Verify coverage, counts and value invariants. Review dependent views, queries and writers before cutover.
-4. Cut over as a separate, coordinated step. Keep the original table for recovery.
+4. Cut over in a separate migration with [`EXCHANGE TABLES`](migration-reference.md#swapping-two-tables), while writes are still paused. Keep the original table for recovery.
 5. Clean up only after validation, with a separately approved destructive migration.
 
 ## Project layout

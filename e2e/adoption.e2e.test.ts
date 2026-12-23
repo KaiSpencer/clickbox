@@ -259,8 +259,55 @@ const shapes: readonly Shape[] = [
     name: "a plain view",
     ddl: [tableOf("name String"), "CREATE VIEW names AS SELECT name FROM t"],
     seed: seedT,
+  },
+  {
+    name: "ordinary views that read each other, with a comment and SELECT *",
+    ddl: [
+      tableOf("name String, n UInt8"),
+      "CREATE VIEW z AS SELECT * FROM t WHERE n > 0 COMMENT 'it''s, z'",
+      "CREATE VIEW b AS WITH [1] AS list SELECT id, toString(n) AS text FROM z WHERE id IN list UNION ALL SELECT id, name FROM t",
+      "CREATE VIEW a (id UInt32) AS SELECT id FROM b",
+    ],
+    seed: ["INSERT INTO t VALUES (1, 'a', 2)"],
+  },
+  {
+    name: "a view with a parameter",
+    ddl: [
+      tableOf("name String"),
+      "CREATE VIEW one AS SELECT name FROM t WHERE id = {id:UInt32}",
+    ],
+    seed: seedT,
+    refused: /\bone: .*parameter.* Select only supported objects with --table/,
+  },
+  {
+    name: "a view with SQL SECURITY",
+    ddl: [
+      tableOf("name String"),
+      "CREATE VIEW secure SQL SECURITY INVOKER AS SELECT name FROM t",
+    ],
+    seed: seedT,
     refused:
-      /\bnames \(View\): Unsupported or incomplete definitions\. Select supported objects with --table\./,
+      /\bsecure: .*SECURITY.* Select only supported objects with --table/,
+  },
+  {
+    name: "a view of merge()",
+    ddl: [
+      tableOf("name String"),
+      "CREATE VIEW merged AS SELECT name FROM merge(currentDatabase(), '^t$')",
+    ],
+    seed: seedT,
+    refused: /\bmerged: .*merge.* Select only supported objects with --table/,
+  },
+  {
+    name: "a materialized view that reads an ordinary view",
+    ddl: [
+      tableOf("name String"),
+      "CREATE TABLE copy (name String) ENGINE = MergeTree ORDER BY name",
+      "CREATE VIEW names AS SELECT name FROM t",
+      "CREATE MATERIALIZED VIEW mv TO copy AS SELECT name FROM names",
+    ],
+    seed: seedT,
+    refused: /\bmv: .*names.* Select only supported objects with --table/,
   },
   {
     name: "a dictionary",
@@ -372,6 +419,152 @@ serverTests("Adopting existing databases", (it) => {
           });
         }),
     );
+
+  it.effect(
+    "adopts views that match their tables, or says how to fix them",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const dir = yield* fs.makeTempDirectoryScoped();
+        const { client, url } = yield* database;
+        const { cwd } = yield* ownJournal;
+        const run = project(url, dir, cwd);
+        const send = (sql: string) => command(client, sql);
+        yield* send(
+          "CREATE TABLE t (id UInt32, n UInt8, m UInt8) ENGINE = MergeTree ORDER BY id",
+        );
+        yield* send("CREATE VIEW v AS SELECT * FROM t");
+        yield* send("CREATE VIEW w AS SELECT n FROM v");
+        yield* send("CREATE VIEW other AS SELECT id FROM t");
+        const select = (...names: string[]) => [
+          "migrate",
+          "adopt",
+          ...names.flatMap((name) => ["--table", name]),
+        ];
+        yield* run(select("t", "w"), /w: Include dependency --table v/);
+        yield* run(
+          ["schema", "pull", "--external", "--table", "v"],
+          /v: Select an unmanaged source table/,
+        );
+        // Both views return n as UInt8 from here on.
+        yield* send("ALTER TABLE t MODIFY COLUMN n UInt32");
+        yield* send("ALTER TABLE t ADD COLUMN late UInt8");
+        const fix = [
+          "CREATE OR REPLACE VIEW v AS SELECT * FROM t",
+          "CREATE OR REPLACE VIEW w AS SELECT n FROM v",
+        ];
+        yield* run(
+          ["migrate", "adopt"],
+          [
+            /v, w: ClickHouse keeps the columns .*View v returns n as UInt8, but its query now gives UInt32/,
+            /Run this on the target and adopt again/,
+            ...fix.map((sql) => RegExp(sql.replaceAll("*", "\\*"))),
+          ],
+        );
+        expect(yield* fs.readDirectory(dir)).toEqual([]);
+        // The way to leave them out still works.
+        const partial = yield* fs.makeTempDirectoryScoped();
+        expect(
+          (yield* project(url, partial, cwd)(select("t", "other"))).objects,
+        ).toEqual(["t", "other"]);
+        for (const sql of fix) yield* send(sql);
+        // This view only misses a column, so what it returns is right.
+        yield* send("ALTER TABLE t ADD COLUMN later UInt8");
+        expect((yield* run(["migrate", "adopt"])).objects).toEqual([
+          "t",
+          "other",
+          "v",
+          "w",
+        ]);
+        expect((yield* run(["migrate", "adopt", "--apply"])).recorded).toBe(
+          true,
+        );
+        expect(yield* run(["schema", "diff"])).toEqual({ changes: [] });
+        const file = (name: string) => join(dir, "schema", name + ".sql");
+        const saved = (name: string) => fs.readFileString(file(name));
+        expect(yield* saved("w")).toBe("CREATE VIEW w AS SELECT n FROM v;\n");
+        expect(yield* saved("v")).toMatch(
+          /^CREATE VIEW v \(.*`late` UInt8\) AS/,
+        );
+        expect(
+          (yield* run(["migrate", "generate", "same", "--preview"])).sql,
+        ).toEqual([]);
+        // w follows its table without an edit.
+        yield* fs.writeFileString(
+          file("v"),
+          "CREATE VIEW v AS SELECT * FROM t;",
+        );
+        yield* fs.writeFileString(
+          file("t"),
+          (yield* saved("t")).replace("`n` UInt32", "`n` UInt64"),
+        );
+        expect(
+          (yield* run(["migrate", "generate", "wide", "--allow-rewrite"])).sql,
+        ).toEqual([
+          "ALTER TABLE t MODIFY COLUMN n UInt64;",
+          ...fix.map((sql) => sql + ";"),
+        ]);
+        const { confirmation } = yield* run(["migrate", "plan"]);
+        yield* run(["migrate", "apply", "--confirm", confirmation]);
+        expect(yield* run(["schema", "diff"])).toEqual({ changes: [] });
+      }),
+  );
+
+  it.effect("compares each view with the live columns of the others", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const { client, url } = yield* database;
+      const { cwd } = yield* ownJournal;
+      const adopt = Effect.fn(function* (views: string[], refused?: RegExp) {
+        const dir = yield* fs.makeTempDirectoryScoped();
+        const run = project(url, dir, cwd);
+        for (const view of views)
+          yield* command(client, "CREATE OR REPLACE VIEW " + view);
+        yield* run(["migrate", "adopt"], refused);
+        if (refused) return;
+        expect(
+          (yield* run(["migrate", "generate", "same", "--preview"])).sql,
+        ).toEqual([]);
+      });
+      yield* command(
+        client,
+        "CREATE TABLE t (id UInt32, n UInt8) ENGINE = MergeTree ORDER BY id",
+      );
+      // w reads the columns of v by position, and v lists them in another order.
+      const v = "v (n UInt8, id UInt32) AS SELECT * FROM t";
+      const zeros =
+        "AS SELECT toUInt8(0) AS x, toUInt8(0) AS y UNION ALL SELECT * FROM v";
+      yield* adopt(
+        [v, "w (x UInt32, y UInt8) " + zeros],
+        /w: ClickHouse keeps .*View w returns x as UInt32, but its query now gives UInt8/,
+      );
+      yield* adopt([v, "w " + zeros]);
+      // Without its list, v would return too many columns for w.
+      yield* adopt([
+        "v (id UInt32) AS SELECT * FROM t",
+        "w AS SELECT 1 AS x UNION ALL SELECT * FROM v",
+      ]);
+      // The new v has a column more, so the query of w fails then.
+      yield* adopt(
+        [
+          "v (id UInt8) AS SELECT * FROM t",
+          "w AS SELECT 1 AS x UNION ALL SELECT * FROM v",
+        ],
+        /v: ClickHouse keeps .*View v returns id as UInt8, but its query now gives UInt32\. View w cannot be read after that/,
+      );
+      // A view that fails already is named, whatever comes before it.
+      yield* command(
+        client,
+        "CREATE VIEW x (gone UInt8) AS SELECT gone FROM t",
+      );
+      const fails = /"x: The query of this view fails\. .*gone.*Fix or drop/;
+      yield* adopt(
+        ["v (id UInt8) AS SELECT * FROM t", "w AS SELECT id FROM v"],
+        fails,
+      );
+      yield* adopt(["v AS SELECT * FROM t", "w AS SELECT * FROM v"], fails);
+    }),
+  );
 
   it.effect.skipIf(!createUsers)(
     "requires explicit selection when database visibility is incomplete",

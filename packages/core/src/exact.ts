@@ -68,8 +68,8 @@ export const DefinitionText = selected(escaped);
  */
 export const DefinitionName = selected(marked);
 
-const escapes = /\\(?:x([89A-F][0-9A-F])|[^])/g;
-/** Whether `sqlFrom` wrote a byte that is not UTF-8 in this SQL. */
+const escapes = /\\(?:x([89A-Fa-f][0-9A-Fa-f])|[^])/g;
+/** Whether this SQL writes a byte as `\xFF`, as `sqlFrom` does. */
 export const hasBytes = (sql: string) =>
   [...sql.matchAll(escapes)].some(([, byte]) => byte);
 
@@ -111,15 +111,45 @@ export const parseExact = Effect.fn("SQL.parseExact")(function* (sql: string) {
     ),
   );
   return mapText(tree, (text) =>
-    text.replace(/[^]/gu, (c) => bytes.get(c) ?? c),
+    text
+      .replace(/[^]/gu, (c) => bytes.get(c) ?? c)
+      // SQL that a user wrote can have the bytes of a valid character here.
+      .replace(marks, (found) =>
+        sqlFrom(bytesOf(found).toString("hex"), marked),
+      ),
   ) as typeof tree;
 });
 
+const marks = /[\uDC80-\uDCFF]+/gu;
+/** The bytes of a name from `DefinitionName` or from such a tree. */
+export const bytesOf = (name: string) =>
+  Buffer.concat(
+    [...name].map((c) =>
+      /[\uDC80-\uDCFF]/u.test(c)
+        ? Buffer.of(c.charCodeAt(0) - half)
+        : Buffer.from(c),
+    ),
+  );
 /** Text from such a tree, already escaped for quotes, as SQL. */
 export const unmarked = (text: string) =>
-  text.replace(/[\uDC80-\uDCFF]/gu, (mark) =>
-    escaped(mark.charCodeAt(0) - half),
+  text.replace(marks, (found) => [...bytesOf(found)].map(escaped).join(""));
+/** The other way: a name that is written in SQL, without its quotes. */
+export const markedName = (sql: string) =>
+  sql.replace(escapes, (escape, byte?: string) =>
+    byte ? marked(parseInt(byte, 16)) : escape,
   );
+/**
+ * Whether two names look the same where only text is shown. A server can write
+ * one "\uFFFD" for several bytes.
+ */
+export const looksLike = (a: string, b: string) => {
+  const [one, two] = [a, b].map((name) =>
+    bytesOf(name)
+      .toString()
+      .replace(/\uFFFD+/g, "\uFFFD"),
+  );
+  return one === two;
+};
 
 const typeRow = Schema.decodeUnknownEffect(
   Schema.Tuple([Schema.Struct({ type: DefinitionText })]),

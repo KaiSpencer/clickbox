@@ -2,7 +2,7 @@ import { query } from "clickbox";
 import { expect } from "vitest";
 import { Effect } from "effect";
 import { execFileSync, spawnSync } from "node:child_process";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { sourceHash } from "../packages/mapper/src/source-hash.ts";
 import { columns, untaggedColumns } from "../packages/cli/src/insights/log.ts";
 import { cli } from "./fixtures.ts";
@@ -320,6 +320,413 @@ serverTests("clickbox insights", (it) => {
   );
 
   it.effect.skipIf(!createUsers)(
+    "tries an index on sample data and changes nothing",
+    () =>
+      Effect.gen(function* () {
+        const p = yield* project;
+        const { url, name } = yield* p.account;
+        const admin = (query: string) =>
+          Effect.promise(() => p.admin.command({ query }));
+        const users = (index = "") =>
+          `CREATE TABLE users (id UInt64, created DateTime, userEmail String, state Enum8('open' = 1, 'closed' = 2)${index}) ENGINE = MergeTree ORDER BY id`;
+        // The trials run for real, but their times would vary by chance.
+        yield* p.file(
+          "times.cjs",
+          `const { parse } = JSON;
+JSON.parse = (...args) => {
+  const value = parse(...args);
+  const [, side] = /^trial-\\d+-(\\w+)-/.exec(value?.query_id) ?? [];
+  if (side) value.ms = side === "baseline" ? 100 : 10;
+  return value;
+};
+`,
+        );
+        const options = process.env.NODE_OPTIONS;
+        process.env.NODE_OPTIONS = `${options ?? ""} --require=${join(p.dir, "times.cjs")}`;
+        yield* Effect.addFinalizer(() =>
+          Effect.sync(() => {
+            if (options === undefined) delete process.env.NODE_OPTIONS;
+            else process.env.NODE_OPTIONS = options;
+          }),
+        );
+        const byEmail =
+          "SELECT count() FROM users WHERE userEmail = {email:String}\n";
+        yield* p.file("queries/user.sql", byEmail);
+        yield* p.file("schema/users.sql", users() + ";\n");
+        yield* p.command(users());
+        const events = yield* p.fs.readFileString(
+          join(p.dir, "schema/events.sql"),
+        );
+        yield* p.addMigration("events", events.replace(";", ""));
+        yield* p.addMigration("users", users());
+        yield* p.command(
+          "INSERT INTO users SELECT number, now(), toString(number), 1 FROM numbers(200000)",
+        );
+        const log = (runs: number, rows: number, sql = byEmail) =>
+          admin(
+            `INSERT INTO system.query_log (type, event_date, event_time,
+                query_duration_ms, query_id, current_database,
+                is_initial_query, read_rows)
+              SELECT 'QueryFinish', today(), now() - 60, 50,
+                'clickbox-${sourceHash(sql)}-' || toString(generateUUIDv4(number)),
+                '${p.database}', 1, ${rows} FROM numbers(${runs})`,
+          );
+        const suggest = (...args: string[]) => {
+          const { status, stdout, stderr } = p.start(
+            ["queries/user.sql", "--suggest", "--json", ...args],
+            url,
+          );
+          expect(status, stdout + stderr).toBe(0);
+          return JSON.parse(stdout).suggestion;
+        };
+        const files = p.fs.readDirectory(p.dir, { recursive: true });
+        const untouched = yield* files;
+        yield* log(10, 200_000);
+        expect(suggest()).toMatchObject({
+          result: "unknown",
+          message: expect.stringContaining("ran 10 times in the last 7d"),
+        });
+        yield* log(10, 200_000);
+        expect(suggest().message).toContain(
+          `GRANT SHOW COLUMNS ON ${p.database}.* TO <account>`,
+        );
+        yield* admin(`GRANT SHOW COLUMNS ON ${p.database}.* TO ${name}`);
+        expect(suggest()).toMatchObject({
+          result: "unknown",
+          table: "users",
+          message: expect.stringContaining("No benchmark runs this file"),
+        });
+        expect(yield* files).toEqual(untouched);
+
+        // Benchmarks are code of the project, which needs no database address.
+        yield* p.fs.makeDirectory(join(p.dir, "benchmarks"));
+        yield* p.file(
+          "env.ts",
+          "export const address = process.env.CLICKBOX_URL;\n",
+        );
+        const settings = join(p.dir, "clickbox.config.ts");
+        yield* p.file(
+          "clickbox.config.ts",
+          'import "./env.ts";\n' + (yield* p.fs.readFileString(settings)),
+        );
+        const sample = (rows: number, options = "") =>
+          p.file(
+            "benchmarks/users.bench.ts",
+            `import query from "../queries/user.sql";
+import { address } from "../env.ts";
+if (process.env.CLICKBOX_URL || address) throw new Error("address");
+export default [
+  { table: "users", source: "./users.sql", rows: ${rows} },
+  { name: "User", query${options}, params: {
+    get email() { return process.env.CLICKBOX_URL ?? "u123@example.com"; },
+  } },
+];
+`,
+          );
+        yield* p.file(
+          "benchmarks/users.sql",
+          "SELECT number, toDateTime('2026-01-01', 'UTC') + number, concat('u', toString(cityHash64(number)), '@example.com'), if(number < 100, 'open', 'closed') FROM numbers({offset:UInt64}, {size:UInt64})\n",
+        );
+        yield* sample(1000);
+        expect(suggest()).toMatchObject({
+          result: "unknown",
+          index: null,
+          message: expect.stringContaining("sample data has 1,000 rows"),
+        });
+        yield* sample(500_000, ', results: "ignore"');
+        expect(suggest()).toMatchObject({
+          result: "unknown",
+          message: expect.stringContaining('"User" has `results: "ignore"`'),
+        });
+        yield* sample(500_000);
+        // The migration for the index would have to hold this too.
+        yield* p.file(
+          "schema/users.sql",
+          users().replace("DateTime,", "DateTime DEFAULT now(),") + ";\n",
+        );
+        expect(suggest()).toMatchObject({
+          result: "unknown",
+          message: expect.stringContaining("npx clickbox migrate check migrat"),
+        });
+        yield* p.file("schema/users.sql", users() + ";\n");
+        const definition =
+          "INDEX userEmail_bloom userEmail TYPE bloom_filter GRANULARITY 1";
+        const before = yield* files;
+        const found = suggest();
+        expect(found, found.message).toMatchObject({
+          result: "index",
+          table: "users",
+          index: definition,
+          migration: `ALTER TABLE users ADD ${definition};`,
+          trial: {
+            samples: [
+              { table: "users", file: "benchmarks/users.sql", rows: 500_000 },
+            ],
+            benchmarks: [
+              {
+                name: "User",
+                own: true,
+                params: { email: "u123@example.com" },
+                rows: { before: 500_000 },
+              },
+            ],
+          },
+        });
+        const [{ granules }] = found.trial.benchmarks;
+        expect(granules.selected).toBeLessThan(granules.total / 2);
+        expect(found.message).toContain(
+          "migrate generate users_useremail_index migrations`",
+        );
+        const text = p.start(["queries/user.sql", "--suggest"], url);
+        expect(text.stdout).toMatch(
+          /^User +email = "u123@example\.com" +\d+ → \d+ +500,000 → \d+ +100 ms → 10 ms$/m,
+        );
+        expect(text.stdout).toContain("benchmarks/users.sql (500,000 rows)");
+        expect(text.stderr).not.toContain("address");
+
+        expect(yield* files).toEqual(before);
+
+        // The key already finds the rows for this value.
+        const byId = "SELECT userEmail FROM users WHERE id = {id:UInt64}\n";
+        yield* p.file("queries/id.sql", byId);
+        yield* p.file(
+          "benchmarks/id.bench.ts",
+          `import query from "../queries/id.sql";
+export default [{ name: "Id", query, params: { id: "123456" } }];
+`,
+        );
+        yield* log(20, 200_000, byId);
+        const suggestFor = (file: string) => {
+          const { status, stdout, stderr } = p.start(
+            [file, "--suggest", "--json"],
+            url,
+          );
+          expect(status, stdout + stderr).toBe(0);
+          return JSON.parse(stdout).suggestion;
+        };
+        const served = suggestFor("queries/id.sql");
+        expect(served).toMatchObject({
+          result: "none",
+          message: expect.stringContaining("INDEX id_bloom"),
+        });
+        expect(
+          served.trial.benchmarks.find((b: { own: boolean }) => b.own).rows
+            .before,
+        ).toBeLessThan(10_000);
+        yield* p.fs.remove(join(p.dir, "benchmarks/id.bench.ts"));
+
+        // None of these stops before the trial.
+        const plain = "(id UInt64, name String) ENGINE = MergeTree";
+        for (const [table, ddl, note, more] of [
+          ["nokey", plain + " ORDER BY tuple()", "", ""],
+          [
+            "parts",
+            plain.replace(")", ", INDEX i id TYPE minmax GRANULARITY 1)") +
+              " PARTITION BY id % 2 ORDER BY tuple()",
+            "",
+            "",
+          ],
+          [
+            "silenced",
+            plain + " ORDER BY id",
+            "-- clickbox-ignore sorting-key: small\n",
+            "",
+          ],
+          [
+            "pages",
+            plain + " ORDER BY id",
+            "",
+            " AND id > {a:UInt64} AND id < {b:UInt64} AND id != {c:UInt64} ORDER BY id LIMIT {n:UInt64} OFFSET {o:UInt64}",
+          ],
+        ] as const) {
+          const sql = `${note}SELECT id FROM ${table} WHERE name = {name:String}${more}\n`;
+          yield* p.file(`queries/${table}.sql`, sql);
+          yield* p.file(
+            `schema/${table}.sql`,
+            `CREATE TABLE ${table} ${ddl};\n`,
+          );
+          yield* p.command(`CREATE TABLE ${table} ${ddl}`);
+          yield* p.addMigration(table, `CREATE TABLE ${table} ${ddl}`);
+          yield* p.command(
+            `INSERT INTO ${table} SELECT number, '' FROM numbers(200000)`,
+          );
+          yield* log(20, 200_000, sql);
+          expect(suggestFor(`queries/${table}.sql`).message, table).toContain(
+            "No benchmark runs this file",
+          );
+        }
+        // The application matches an Enum by name, not by number. Nearly all
+        // rows are closed, so an index cannot help.
+        const byState =
+          "SELECT count() FROM users WHERE state = {state:Enum('closed', 'open')}\n";
+        yield* p.file("queries/state.sql", byState);
+        yield* p.file(
+          "benchmarks/state.bench.ts",
+          `import query from "../queries/state.sql";
+export default [{ name: "State", query, params: { state: "closed" } }];
+`,
+        );
+        // 0.29 * 100 is just under 29.
+        yield* log(20, 58_000, byState);
+        const small = p.start(["queries/state.sql", "--suggest"], url);
+        expect(small.stdout).toContain("One run reads 29% of users on average");
+        // Together with these, 64% on average.
+        yield* log(20, 200_000, byState);
+        const state = p.start(
+          ["queries/state.sql", "--suggest", "--json"],
+          url,
+        );
+        expect(state.status, state.stdout + state.stderr).toBe(0);
+        expect(JSON.parse(state.stdout).suggestion).toMatchObject({
+          result: "none",
+          message: expect.stringContaining("INDEX state_bloom"),
+        });
+        yield* p.fs.remove(join(p.dir, "benchmarks/state.bench.ts"));
+
+        // A table without a key, a silenced warning, a value that is read more
+        // than once, and an index whose trial fails.
+        const byAmount =
+          "-- clickbox-ignore sorting-key\nSELECT count() FROM orders WHERE id >= 0 AND amount > {least:Decimal(18, 2)}\n";
+        const orders =
+          "CREATE TABLE orders (id UInt64, amount Decimal(18, 2), day Date, INDEX id_mm id TYPE minmax GRANULARITY 1) ENGINE = MergeTree PARTITION BY id % 2 ORDER BY tuple()";
+        yield* p.file("queries/orders.sql", byAmount);
+        yield* p.file("schema/orders.sql", orders + ";\n");
+        yield* p.command(orders);
+        yield* p.addMigration("orders", orders);
+        yield* p.command(
+          "INSERT INTO orders SELECT number, number, today() FROM numbers(200000)",
+        );
+        yield* p.file(
+          "benchmarks/orders.sql",
+          "SELECT number, number, today() FROM numbers({offset:UInt64}, {size:UInt64}) WHERE throwIf((SELECT count() FROM system.data_skipping_indices WHERE name = 'id_minmax') > 0) = 0\n",
+        );
+        yield* p.file(
+          "benchmarks/orders.bench.ts",
+          `import query from "../queries/orders.sql";
+let least = 499_000;
+export default [
+  { table: "orders", source: "./orders.sql", rows: 500_000 },
+  { name: "Orders", query, params: { get least() { return String(least++); } } },
+];
+`,
+        );
+        yield* log(20, 200_000, byAmount);
+        const unkeyed = p.start(
+          ["queries/orders.sql", "--suggest", "--json"],
+          url,
+        );
+        expect(unkeyed.status, unkeyed.stdout + unkeyed.stderr).toBe(0);
+        // The SQL of the trial that failed is not part of the output.
+        expect(unkeyed.stdout + unkeyed.stderr).not.toContain("throwIf");
+        const { suggestion } = JSON.parse(unkeyed.stdout);
+        expect(suggestion, suggestion.message).toMatchObject({
+          result: "index",
+          index: "INDEX amount_minmax amount TYPE minmax GRANULARITY 1",
+        });
+        const [shown] = suggestion.trial.benchmarks.filter(
+          (b: { own: boolean }) => b.own,
+        );
+        expect(Number(shown.params.least)).toBeLessThan(499_010);
+        // The change would not apply on top of what the server has.
+        yield* p.command("ALTER TABLE orders MODIFY COLUMN day Date32");
+        expect(suggestFor("queries/orders.sql")).toMatchObject({
+          result: "unknown",
+          message: expect.stringContaining("The day column of orders on"),
+        });
+        yield* p.fs.remove(join(p.dir, "benchmarks/orders.bench.ts"));
+
+        // Without schema/, the statement goes into a new migration.
+        // Another schema for the analysis does not change what is compared.
+        yield* p.file("other.sql", users().replace("BY id", "BY userEmail"));
+        process.env.CLICKBOX_SCHEMA = join(p.dir, "other.sql");
+        yield* Effect.addFinalizer(() =>
+          Effect.sync(() => delete process.env.CLICKBOX_SCHEMA),
+        );
+        const schema = join(p.dir, "schema");
+        yield* p.fs.rename(schema, schema + "-off");
+        expect(suggest()).toMatchObject({
+          result: "index",
+          migration: found.migration,
+          message: expect.stringMatching(
+            /migrate create users_useremail_index migrations` and put this in the file it creates\.\n {2}ALTER TABLE users ADD INDEX/,
+          ),
+        });
+        yield* p.fs.rename(schema + "-off", schema);
+
+        // From another directory, the printed command still finds the project.
+        const parent = dirname(p.dir);
+        const at = basename(p.dir);
+        const elsewhere = (...args: string[]) =>
+          spawnSync(process.execPath, [cli, ...args], {
+            cwd: parent,
+            encoding: "utf8",
+            env: { ...process.env, CLICKBOX_URL: url },
+          });
+        delete process.env.CLICKBOX_SCHEMA;
+        const other = elsewhere(
+          "insights",
+          at + "/queries/user.sql",
+          "--suggest",
+          "-p",
+          at,
+        );
+        expect(other.status, other.stdout + other.stderr).toBe(0);
+        const [, command] = /npx clickbox (migrate generate [^`]*)/.exec(
+          other.stdout,
+        )!;
+        yield* p.file("schema/users.sql", users(", " + definition) + ";\n");
+        const generated = elsewhere(...command!.split(" "));
+        expect(generated.status, generated.stdout + generated.stderr).toBe(0);
+        const written = (yield* p.fs.readDirectory(p.migrations)).find((name) =>
+          name.endsWith("_users_useremail_index"),
+        );
+        const change = yield* p.fs.readFileString(
+          join(p.migrations, written!, "migration.sql"),
+        );
+        expect(change.match(/^(?:ALTER|CREATE) .*/gm)).toEqual([
+          expect.stringContaining("ADD INDEX userEmail_bloom"),
+        ]);
+
+        // 200,000 rows are few granules here.
+        yield* p.command("RENAME TABLE users TO kept");
+        yield* p.command(users() + " SETTINGS index_granularity = 32768");
+        yield* p.command("INSERT INTO users SELECT * FROM kept");
+        expect(suggest()).toMatchObject({
+          result: "none",
+          message: expect.stringContaining("fewer than 327,680 (10 granules)"),
+        });
+        yield* p.command("DROP TABLE users");
+        yield* p.command("RENAME TABLE kept TO users");
+
+        // The project is ahead of the server.
+        expect(suggest()).toMatchObject({
+          result: "unknown",
+          message: expect.stringContaining(
+            "The indexes of users on the server",
+          ),
+        });
+        // Both have the index, so another one adds nothing.
+        yield* p.command("ALTER TABLE users ADD " + definition);
+        expect(suggest()).toMatchObject({
+          result: "none",
+          message: expect.stringContaining("INDEX userEmail_bloom_2"),
+        });
+
+        yield* p.flush;
+        const kinds = yield* Effect.promise(async () => {
+          const result = await p.admin.query({
+            query: `SELECT DISTINCT query_kind AS kind, has(tables, '${p.database}.users') AS reads
+              FROM system.query_log WHERE user = '${name}' AND event_date >= today() - 1`,
+            format: "JSONEachRow",
+          });
+          return result.json<{ kind: string; reads: number }>();
+        });
+        expect(kinds).toEqual([{ kind: "Select", reads: 0 }]);
+      }),
+    120_000,
+  );
+
+  it.effect.skipIf(!createUsers)(
     "sends only SELECTs, limited wherever the account allows it",
     () =>
       Effect.gen(function* () {
@@ -328,7 +735,6 @@ serverTests("clickbox insights", (it) => {
         yield* p.flush;
         const { url, name } = yield* p.account;
         const other = yield* p.account;
-        const idle = yield* database;
         for (const [readonly, limited] of [
           [0, true],
           [2, true],
@@ -391,6 +797,8 @@ serverTests("clickbox insights", (it) => {
               { files: ["queries/small.sql"], runs: 1 },
             ]);
             expect(typeof found.untagged.totalMs).toBe("number");
+            // A new one, because the check itself is logged there too.
+            const idle = yield* database;
             const unused = new URL(other.url);
             unused.pathname = "/" + idle.name;
             const empty = p.start([], unused.href);

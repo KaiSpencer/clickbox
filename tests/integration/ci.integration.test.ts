@@ -618,6 +618,279 @@ ${copy("last", "final_rows")}`,
   }).pipe(Effect.provide(NodeServices.layer)),
 );
 
+it.live("follows tables that a migration swaps", () =>
+  Effect.gen(function* () {
+    const daily =
+      "CREATE MATERIALIZED VIEW daily TO totals AS SELECT day, count() AS n FROM events GROUP BY day;";
+    const like = (name: string, sql: string, key: string) =>
+      sql.replace(/TABLE \w+/, "TABLE " + name).replace(/;$/, key + ";");
+    const third = "migrations/20260103000000_swap/";
+    const wait = (name: string) => ({
+      [third + "requires.json"]: JSON.stringify({ backfill: name }),
+    });
+    const copy = {
+      "backfills/copy/backfill.json": JSON.stringify({
+        version: 2,
+        source: "events",
+        destination: "rebuilt",
+        requires: "20260102000000_second",
+        range: { column: "id", type: "UInt64", from: 0, to: 10 },
+        strategy: "range",
+        batchSize: 5,
+      }),
+      "backfills/copy/backfill.sql":
+        "INSERT INTO rebuilt (id, day, size, note) SELECT id, day, size, note FROM events WHERE id >= {from:UInt64} AND id < {to:UInt64}",
+      "backfills/copy/verify.sql":
+        "SELECT count() >= 0 AND {from:UInt64} < {to:UInt64} AS ok FROM rebuilt",
+    };
+    const swap = "EXCHANGE TABLES events AND rebuilt;\n";
+    const recreate =
+      "DROP VIEW daily;\n" + swap + "RENAME TABLE rebuilt TO old;\n" + daily;
+    const rebuilt = like("rebuilt", events, "").replace(
+      "ORDER BY",
+      "PARTITION BY id % 4 ORDER BY",
+    );
+    const other = like("other", totals, "");
+    const intoOther = Object.fromEntries(
+      Object.entries(job("history", "events", "20260102000000_second")).map(
+        ([path, text]) => [path, text.replace("totals", "other")],
+      ),
+    );
+    const missing = [["backfill", "daily"]];
+    // What the base branch has, what the branch adds, the missing backfills and
+    // the problems.
+    const cases: [
+      base: Record<string, string>,
+      branch: Record<string, string>,
+      backfills: string[][],
+      problem?: string,
+    ][] = [
+      // The job copied every row that the view had already passed on.
+      [
+        { [first]: [events, totals, daily].join("\n") },
+        {
+          [second]: rebuilt,
+          ...copy,
+          ...wait("copy"),
+          [third + "migration.sql"]: recreate,
+        },
+        [],
+      ],
+      // Nothing says where the rows of the new table come from.
+      [
+        { [first]: [events, totals, daily].join("\n") },
+        { [second]: rebuilt, [third + "migration.sql"]: recreate },
+        // The new table is empty, so the view misses nothing.
+        [],
+      ],
+      [
+        { [first]: [events, rebuilt, totals, daily].join("\n") },
+        { [third + "migration.sql"]: recreate },
+        missing,
+      ],
+      // The view follows the name, so it never passed on the rows either.
+      [
+        { [first]: [events, rebuilt, totals, daily].join("\n") },
+        { [third + "migration.sql"]: swap + "DROP VIEW daily;\n" + daily },
+        missing,
+      ],
+      [
+        { [first]: [events, totals, daily].join("\n") },
+        {
+          [second]: rebuilt,
+          ...copy,
+          ...wait("copy"),
+          [third + "migration.sql"]: swap + "DROP VIEW daily;\n" + daily,
+        },
+        [],
+      ],
+      // It has passed on the rows that are now under the other name.
+      [
+        { [first]: [events, rebuilt, totals, daily].join("\n") },
+        {
+          [third + "migration.sql"]:
+            swap +
+            "RENAME TABLE rebuilt TO old;\nDROP VIEW daily;\n" +
+            daily.replace("FROM events", "FROM old"),
+        },
+        [],
+      ],
+      // A second swap puts the first table back.
+      [
+        { [first]: [events, rebuilt, totals, daily].join("\n") },
+        {
+          [third + "migration.sql"]: swap + swap + "DROP VIEW daily;\n" + daily,
+        },
+        [],
+      ],
+      // The new view of that name starts over.
+      [
+        { [first]: [events, rebuilt, totals, daily].join("\n") },
+        {
+          [third + "migration.sql"]:
+            swap +
+            "DROP VIEW daily;\n" +
+            daily +
+            "\n" +
+            "DROP VIEW daily;\n" +
+            daily,
+        },
+        missing,
+      ],
+      // The job no longer accounts for every row of the new table.
+      [
+        { [first]: [events, totals, daily].join("\n") },
+        {
+          [second]: rebuilt,
+          ...copy,
+          ...wait("copy"),
+          [third + "migration.sql"]:
+            "INSERT INTO rebuilt VALUES (11, '2026-01-01', 1, '');\n" +
+            recreate,
+        },
+        missing,
+      ],
+      // A new destination has the older rows only if a job copied them.
+      [
+        { [first]: [events, totals, daily].join("\n") },
+        {
+          [second]: other,
+          "backfills/copy/backfill.json": copy["backfills/copy/backfill.json"]
+            .replace("events", "totals")
+            .replace("rebuilt", "other")
+            .replace('"id"', '"n"'),
+          "backfills/copy/backfill.sql":
+            "INSERT INTO other (day, n) SELECT day, n FROM totals WHERE n >= {from:UInt64} AND n < {to:UInt64}",
+          "backfills/copy/verify.sql":
+            "SELECT count() >= 0 AND {from:UInt64} < {to:UInt64} AS ok FROM other",
+          ...wait("copy"),
+          [third + "migration.sql"]:
+            "DROP VIEW daily;\nEXCHANGE TABLES totals AND other;\n" + daily,
+        },
+        [],
+      ],
+      [
+        { [first]: [events, totals, daily].join("\n") },
+        {
+          [second]: other,
+          ...intoOther,
+          ...wait("history"),
+          [third + "migration.sql"]:
+            "DROP VIEW daily;\nEXCHANGE TABLES totals AND other;\n" + daily,
+        },
+        [],
+      ],
+      [
+        { [first]: [events, totals, daily].join("\n") },
+        {
+          [second]: other,
+          [third + "migration.sql"]:
+            "DROP VIEW daily;\nEXCHANGE TABLES totals AND other;\n" + daily,
+        },
+        missing,
+      ],
+      // The job read the table that had the name before.
+      [
+        { [first]: [events, rebuilt, totals].join("\n") },
+        {
+          ...job("history", "events", "20260101000000_initial"),
+          ...wait("history"),
+          [third + "migration.sql"]: swap + daily,
+        },
+        missing,
+      ],
+      // Only the table that now has the other name holds rows.
+      [
+        { [first]: [events, totals].join("\n") },
+        {
+          [second]: rebuilt,
+          [third + "migration.sql"]:
+            swap + daily.replace("FROM events", "FROM rebuilt"),
+        },
+        missing,
+      ],
+      // A job needs an empty destination, whatever its name was.
+      [
+        { [first]: [events, totals, other].join("\n") },
+        {
+          [second]:
+            "INSERT INTO other VALUES ('2026-01-01', 1);\nEXCHANGE TABLES totals AND other;",
+          ...job("history", "events", "20260102000000_second"),
+          ...wait("history"),
+          [third + "migration.sql"]: daily,
+        },
+        missing,
+        "writes to totals before this job can run",
+      ],
+      [
+        { [first]: [events, totals, other].join("\n") },
+        {
+          [second]:
+            "INSERT INTO totals VALUES ('2026-01-01', 1);\nEXCHANGE TABLES totals AND other;",
+          ...job("history", "events", "20260102000000_second"),
+          ...wait("history"),
+          [third + "migration.sql"]: daily,
+        },
+        [],
+      ],
+      // A run from before the swap does not count after it.
+      [
+        {
+          [first]: [events, rebuilt, totals].join("\n"),
+          ...job("history", "events", "20260101000000_initial"),
+        },
+        {
+          [second]: "ALTER TABLE rebuilt DROP COLUMN day;\n" + swap,
+          ...wait("history"),
+          [third + "migration.sql"]: "ALTER TABLE totals ADD COLUMN x UInt8;",
+        },
+        [],
+        "backfill.sql",
+      ],
+      // A later migration cannot wait for a job whose table was swapped.
+      [
+        { [first]: [events, totals].join("\n") },
+        {
+          [second]: rebuilt,
+          ...copy,
+          ...wait("copy"),
+          [third + "migration.sql"]: swap,
+          "migrations/20260104000000_late/requires.json": '{"backfill":"copy"}',
+          "migrations/20260104000000_late/migration.sql":
+            "ALTER TABLE totals ADD COLUMN x UInt8;",
+        },
+        [],
+        "removes or replaces a table of that job first",
+      ],
+    ];
+    const results = yield* Effect.forEach(
+      cases,
+      ([base, branch, , problem]) =>
+        Effect.gen(function* () {
+          const { commit, report } = yield* repository(base);
+          yield* commit(branch);
+          return yield* report(problem ? 1 : 0);
+        }),
+      { concurrency: 3 },
+    );
+    for (const [i, { problems, reviews, unchecked }] of results.entries()) {
+      const [, , backfills, problem] = cases[i]!;
+      const seen = JSON.stringify({ problems, reviews, unchecked }, null, 1);
+      expect(
+        kinds(reviews.filter((r) => r.kind === "backfill")),
+        i + seen,
+      ).toEqual(backfills);
+      expect(problems.length > 0, i + seen).toBe(!!problem);
+      if (problem)
+        expect(JSON.stringify(problems), i + seen).toContain(problem);
+      expect(
+        unchecked.filter((u) => u.failed),
+        i + seen,
+      ).toEqual([]);
+    }
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
 it.live("checks the history when the base commit has unreadable SQL", () =>
   Effect.gen(function* () {
     const { commit, report, fs, project } = yield* repository({

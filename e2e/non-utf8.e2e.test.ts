@@ -208,6 +208,64 @@ serverTests("Definitions with bytes that are not UTF-8", (it) => {
   );
 
   it.effect(
+    "stay in ordinary views",
+    () =>
+      Effect.gen(function* () {
+        const { exec, addMigration, file, rows, command } = yield* emptyProject;
+        const type = "Enum8('\\xFF' = 1)";
+        const source = `CREATE TABLE s (id UInt8, e ${type}, \`a\\xFF\` String) ENGINE = MergeTree ORDER BY id`;
+        const names = "CREATE VIEW names AS SELECT * FROM s";
+        const view = (byte: string) =>
+          `CREATE VIEW v AS SELECT e, \`a\\xFF\`, '\\x${byte}' AS \`b\\xFF\`, 1 AS \`b\\xFE\` FROM s`;
+        // The target has none of these, so it judges the last one by stand-ins.
+        yield* addMigration(
+          "initial",
+          [
+            source,
+            names,
+            view("FF"),
+            `CREATE VIEW declared (e ${type}, \`a\\xFF\` String) AS SELECT e, \`a\\xFF\` FROM names`,
+          ].join(";\n"),
+        );
+        const { warnings } = yield* exec(["migrate", "plan"]);
+        expect(JSON.stringify(warnings ?? [])).not.toContain("cannot tell");
+        yield* exec(["migrate", "apply"]);
+        expect(yield* exec(["schema", "diff"])).toEqual({ changes: [] });
+
+        const value = Effect.map(
+          rows(
+            "SELECT extract(hex(as_select), '27(F.)27') AS byte FROM system.tables WHERE database = currentDatabase() AND name = 'v'",
+          ),
+          (found) => (found as { byte: string }[])[0]!.byte,
+        );
+        const confirmed = Effect.fnUntraced(function* (action: string) {
+          const { confirmation } = yield* exec(["schema", action]);
+          yield* exec(["schema", action, "--confirm", confirmation]);
+          return yield* value;
+        });
+        const change = (byte: string) =>
+          command(view(byte).replace("CREATE", "CREATE OR REPLACE"));
+        yield* change("FE");
+        yield* exec(["schema", "diff"], /"v"/);
+        expect(yield* confirmed("restore")).toBe("FF");
+        yield* change("FD");
+        expect(yield* confirmed("accept")).toBe("FD");
+        expect(yield* exec(["schema", "diff"])).toEqual({ changes: [] });
+        yield* file(
+          "schema/all.sql",
+          [
+            source,
+            names,
+            view("FB"),
+            `CREATE VIEW declared (e ${type}, \`a\\xFF\` String) AS SELECT e, \`a\\xFF\` FROM names`,
+          ].join(";\n"),
+        );
+        expect(yield* confirmed("push")).toBe("FB");
+      }),
+    120_000,
+  );
+
+  it.effect(
     "are adopted and pulled",
     () =>
       Effect.gen(function* () {

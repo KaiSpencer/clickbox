@@ -9,6 +9,7 @@ import {
   columnUses,
   commentOf,
   declaredColumns,
+  hasScalarSubquery,
   keyColumns,
   outside,
   queryReads,
@@ -525,5 +526,23 @@ it.effect("keeps bytes that are not UTF-8 apart in the parser's tree", () =>
           ),
         ),
       ).toBe(`'${text}'`);
+  }),
+);
+
+it.effect.each([
+  ["SELECT x FROM t WHERE x > (SELECT max(x) FROM t)", true],
+  ["WITH (SELECT max(x) FROM t) AS m SELECT m", true],
+  ["WITH c AS (SELECT (SELECT 1) AS x) SELECT x FROM c", true],
+  ["SELECT x FROM (SELECT (SELECT 1) AS x)", true],
+  ["SELECT x IN (SELECT (SELECT 1)) FROM t", true],
+  ["SELECT (SELECT 1) IN (SELECT 2)", true],
+  ["SELECT x FROM t WHERE exists(SELECT 1)", true],
+  [
+    "WITH c AS (SELECT 1 AS x) SELECT x FROM c JOIN (SELECT 1 AS x) AS s USING (x) WHERE x NOT IN (SELECT 2) UNION ALL SELECT 3",
+    false,
+  ],
+] as const)("finds a subquery that gives one value in %s", ([sql, found]) =>
+  Effect.gen(function* () {
+    expect(hasScalarSubquery(yield* parseSql(sql))).toBe(found);
   }),
 );
