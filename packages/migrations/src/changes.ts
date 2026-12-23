@@ -19,6 +19,8 @@ import {
   indexes,
   keyColumns,
   names,
+  projectionClause,
+  projections,
   queryReads,
   readsOnly,
   readsOtherwise,
@@ -67,7 +69,7 @@ export const unsupportedChange = Effect.fn("Schema.unsupportedChange")(
       reason: changed
         ? "Clickbox cannot change these clauses on an existing table yet: " +
           changed +
-          ". It can add, drop and rename columns, add and drop indexes, change TTLs, settings, codecs and comments, change literal defaults and widen integers."
+          ". It can add, drop and rename columns, add and drop indexes and projections, change TTLs, settings, codecs and comments, change literal defaults and widen integers."
         : undefined,
     };
   },
@@ -720,6 +722,64 @@ export const changes = Effect.fn("Schema.changes")(function* (
           ";",
       );
     }
+    // ClickHouse renames no column that a projection uses, and SELECT * uses all
+    // of them. So such a projection has to go first and come back.
+    const hadProjections = projections(ast);
+    const wantsProjections = projections(definition);
+    const goneProjections = [...hadProjections.keys()].filter(
+      (k) =>
+        hadProjections.get(k) !== wantsProjections.get(k) ||
+        former.projections.get(k)?.numbers !==
+          written.projections.get(k)?.numbers ||
+        (renamed.size > 0 &&
+          formerUses.some(
+            (use) => use.clause === projectionClause(k) && use.star,
+          )),
+    );
+    if (goneProjections.some((k) => /[`\\]/.test(k)))
+      return yield* fault(name, "Unsupported projection identifier.");
+    early.push(
+      ...goneProjections.map(
+        (k) => "ALTER TABLE " + name + " DROP PROJECTION " + quoted(k) + ";",
+      ),
+    );
+    for (const k of goneProjections)
+      warnings.push(
+        name + "." + k + ": queries may be slower without the projection.",
+      );
+    // After the settings, which decide whether the table can have one.
+    const newProjections: string[] = [];
+    const keptProjections = new Set(
+      [...hadProjections.keys()].filter((k) => !goneProjections.includes(k)),
+    );
+    const projectionOrder = [...wantsProjections.keys()];
+    for (const [i, k] of projectionOrder.entries()) {
+      if (keptProjections.has(k)) continue;
+      const declared = written.projections.get(k);
+      const anchor = projectionOrder[i - 1];
+      if (!declared || [k, anchor ?? ""].some((n) => /[`\\]/.test(n)))
+        return yield* fault(name, "Unsupported projection identifier.");
+      const last = !projectionOrder
+        .slice(i + 1)
+        .some((other) => keptProjections.has(other));
+      keptProjections.add(k);
+      warnings.push(
+        name +
+          "." +
+          k +
+          ": the projection covers only rows that are inserted from now on.",
+      );
+      newProjections.push(
+        "ALTER TABLE " +
+          name +
+          " ADD PROJECTION " +
+          quoted(k) +
+          " " +
+          declared.sql +
+          (last ? "" : anchor ? " AFTER " + quoted(anchor) : " FIRST") +
+          ";",
+      );
+    }
     const [hadSettings, wantsSettings] = yield* Effect.all([
       readSettings(previous.sql),
       readSettings(next.sql),
@@ -907,6 +967,7 @@ export const changes = Effect.fn("Schema.changes")(function* (
       );
     if (reset.length)
       edits.push(alter + "RESET SETTING " + reset.join(", ") + ";");
+    edits.push(...newProjections);
     for (const ttl of sets)
       edits.push(alter + ttl.to + "TTL " + ttl.wants!.sql + ";");
     edits.splice(firstEdit, 0, ...early);

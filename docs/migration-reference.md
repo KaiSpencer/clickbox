@@ -7,7 +7,7 @@ The SQL that migrations accept, how Clickbox behaves on ClickHouse Cloud, and wh
 Hand-written and generated migrations follow the same admission rules. Both the offline check and deployment validate the whole migration before running anything. A refusal names the clauses that are not supported and the columns that use them, for example `Not supported: SETTINGS (storage_policy), TTL TO VOLUME (cold)`.
 
 - **New tables.** `CREATE TABLE` with a column list, on `MergeTree`, `ReplacingMergeTree`, `SummingMergeTree`, `AggregatingMergeTree`, `CollapsingMergeTree`, `VersionedCollapsingMergeTree` or `Memory`. See [table clauses](#table-clauses).
-- **Changes to existing tables.** Column additions, drops and renames, index additions and drops, TTL, setting, codec and comment changes, new queries and schedules for materialized views, literal defaults and integer widening. A literal default can also replace a default that is an expression, or the default can be removed. An added column can use everything that a column in a new table can, except `COLLATE` and `PRIMARY KEY`. See [added columns](#added-columns), [drops with `IF EXISTS`](#drops-with-if-exists), [several changes in one statement](#several-changes-in-one-statement), [waiting for a change](#waiting-for-a-change), [indexes](#indexes), [TTLs](#ttls), [settings](#settings), [codecs and comments](#codecs-and-comments), [view queries](#changing-a-view) and [schedules](#views-with-a-schedule). A changed default must be a quoted string for `String`, or an in-range decimal integer for the signed and unsigned 8, 16, 32 and 64-bit types. Clickbox cannot yet change the expression of a computed column, or the projections and constraints of an existing table. `migrate generate` names the clause it cannot change.
+- **Changes to existing tables.** Column additions, drops and renames, index and projection additions and drops, TTL, setting, codec and comment changes, new queries and schedules for materialized views, literal defaults and integer widening. A literal default can also replace a default that is an expression, or the default can be removed. An added column can use everything that a column in a new table can, except `COLLATE` and `PRIMARY KEY`. See [added columns](#added-columns), [drops with `IF EXISTS`](#drops-with-if-exists), [several changes in one statement](#several-changes-in-one-statement), [waiting for a change](#waiting-for-a-change), [indexes](#indexes), [projections](#projections), [TTLs](#ttls), [settings](#settings), [codecs and comments](#codecs-and-comments), [view queries](#changing-a-view) and [schedules](#views-with-a-schedule). A changed default must be a quoted string for `String`, or an in-range decimal integer for the signed and unsigned 8, 16, 32 and 64-bit types. Clickbox cannot yet change the expression of a computed column, or the constraints of an existing table. `migrate generate` names the clause it cannot change.
 - **Swapping two tables.** `EXCHANGE TABLES a AND b`, in a hand-written migration. See [swapping two tables](#swapping-two-tables).
 - **Integer widening.** Same signedness only, on ordinary non-key MergeTree columns. Keep the default unchanged while widening and change it separately. Use a replacement column and a verified backfill for other conversions.
 - **Ordinary views.** `CREATE VIEW`, `CREATE OR REPLACE VIEW` and `DROP VIEW`. See [ordinary views](#ordinary-views).
@@ -81,7 +81,7 @@ Put `MODIFY SETTING` or `RESET SETTING` last, because ClickHouse reads the rest 
 - a TTL, or a new column with one, because the order of the changes can decide which rows are deleted
 - a new column type, because converting the stored rows can fail after the table has changed
 - a setting of a `Memory` table, because it can delete rows
-- a second change to the same column or index
+- a second change to the same column, index or projection
 - `DROP COLUMN IF EXISTS` of a column that does not exist
 - `MODIFY QUERY` and `MODIFY REFRESH`
 
@@ -97,11 +97,11 @@ ALTER TABLE events DROP COLUMN payload SETTINGS alter_sync = 2, mutations_sync =
 
 With `1` ClickHouse waits for the server that runs the statement, and with `2` for all replicas. Clickbox refuses `0`, because ClickHouse would then answer before the change is finished, and it refuses every other setting here.
 
-If the account has `alter_sync = 0`, Clickbox sends `alter_sync = 1` with every `DROP COLUMN`, `RENAME COLUMN` and `DROP INDEX` that does not set it. If the account may not change the setting, Clickbox stops before it sends the statement. Allow the account to set `alter_sync` to 1, or set 1 in its settings profile.
+If the account has `alter_sync = 0`, Clickbox sends `alter_sync = 1` with every `DROP COLUMN`, `RENAME COLUMN`, `DROP INDEX` and `DROP PROJECTION` that does not set it. If the account may not change the setting, Clickbox stops before it sends the statement. Allow the account to set `alter_sync` to 1, or set 1 in its settings profile.
 
 ### Using a dropped name again
 
-ClickHouse deletes the files of a dropped column or index in the background. Until they are gone, a new index with the same name can hide rows. If the deletion was stopped, a new column with the same name shows the old values. So before Clickbox adds a column or an index, it checks that the server has no old files that the new one could read, and stops if it finds some. See [a stopped cleanup](recovery.md#a-stopped-cleanup).
+ClickHouse deletes the files of a dropped column, index or projection in the background. Until they are gone, a new index with the same name can hide rows, and a new projection can give wrong results. If the deletion was stopped, a new column with the same name shows the old values. So before Clickbox adds a column, an index or a projection, it checks that the server has no old files that the new one could read, and stops if it finds some. See [a stopped cleanup](recovery.md#a-stopped-cleanup).
 
 For a table with rows, the check reads system tables. Without these grants, Clickbox stops and names what is missing. If no migration used the name before, it only prints a warning, because then there are old files only if someone made a change by hand:
 
@@ -109,8 +109,11 @@ For a table with rows, the check reads system tables. Without these grants, Clic
 | --- | --- |
 | `ADD COLUMN` with a name that was used before, and `migrate resolve` for a drop or a rename | `system.mutations` and `system.parts_columns` |
 | `ADD INDEX` with a name that was used before, and `migrate resolve` for a drop | `system.mutations`, `system.parts` and `system.data_skipping_indices` |
+| `ADD PROJECTION` with a name that was used before, and `migrate resolve` for a drop | `system.mutations` and `system.parts` |
 
-The account must also see all rows of these tables, without a row policy. `schema push` and `schema restore` do not know which names were used before, so they need these grants for every column and index that they add to a table with rows.
+The account must also see all rows of these tables, without a row policy. `schema push` and `schema restore` do not know which names were used before, so they need these grants for every column, index and projection that they add to a table with rows.
+
+After a restart of the server, ClickHouse no longer reports old files of a projection. So if an earlier run dropped a projection and the table has rows, `migrate plan` and `migrate apply` print a note when a migration adds the name again. The previews of `schema push` and `schema restore` print it too, but only for names that a migration dropped. See [old files of a projection](recovery.md#old-files-of-a-projection).
 
 ### Swapping two tables
 
@@ -155,6 +158,33 @@ If the connection drops during the swap, see [recovery](recovery.md#recover-from
 `ALTER TABLE … ADD INDEX`, with `IF NOT EXISTS`, `FIRST` or `AFTER`, and `ALTER TABLE … DROP INDEX`, with `IF EXISTS`, are supported. `migrate generate` replaces an index whose definition changed: it drops the old one and adds the new one. If you rename a column, its indexes follow by themselves.
 
 A new index covers only rows that are inserted or merged later. To index the rows that are already stored, run `ALTER TABLE … MATERIALIZE INDEX` yourself. It reads the whole table, so Clickbox does not accept it in a migration. Dropping an index loses no rows and needs no approval, but queries that relied on it may be slower.
+
+### Projections
+
+`ALTER TABLE … ADD PROJECTION`, with `IF NOT EXISTS`, `FIRST` or `AFTER`, and `ALTER TABLE … DROP PROJECTION`, with `IF EXISTS`, are supported on tables of the `MergeTree` family:
+
+```sql
+ALTER TABLE events ADD PROJECTION by_user (SELECT * ORDER BY user_id);
+```
+
+`migrate generate` replaces a projection whose definition changed: it drops the old one and adds the new one. ClickHouse does not rename a column that a projection uses, so `migrate generate` also drops such a projection before the rename and adds it again afterwards.
+
+**Rows that are already stored.** A new projection covers only rows that are inserted later. A merge does not build it for the others, unless the table sets `materialize_projections_on_merge`. Queries are right either way. To build the projection for the stored rows, run `ALTER TABLE events MATERIALIZE PROJECTION by_user` yourself. It reads the whole table, so Clickbox does not accept it in a migration. Dropping a projection loses no rows and needs no approval, but queries that relied on it may be slower.
+
+**`DELETE FROM`.** By default, ClickHouse refuses `DELETE FROM` on a table with a projection. So adding the first projection to an existing table needs [approval](migrations.md#confirm-destructive-changes). To keep `DELETE FROM` working, set `lightweight_mutation_projection_mode` before you add the projection. Then no approval is needed:
+
+- `'rebuild'` builds the projection again for the parts that the delete changes.
+- `'drop'` removes the projection from those parts.
+
+**Engines that remove or combine rows.** On an engine such as `ReplacingMergeTree`, ClickHouse accepts a projection only if the table sets `deduplicate_merge_projection_mode`. Clickbox reports this offline:
+
+```sql
+ALTER TABLE users MODIFY SETTING deduplicate_merge_projection_mode = 'rebuild';
+```
+
+`'rebuild'` builds the projection again in every merge. `'drop'` leaves it out of the merged part. With `'ignore'`, the projection can keep rows that a merge removed, and queries then return wrong results. So Clickbox refuses `ADD PROJECTION` on a table with `'ignore'`, and `migrate generate` does not write a table that has both. In other statements, `migrate plan` only warns about it, so existing migrations still work.
+
+**Older servers.** ClickHouse 26.3 cannot read `WHERE` in a projection. `migrate plan` warns if the target is too old for it.
 
 ### TTLs
 

@@ -16,6 +16,8 @@ import {
   integer,
   literal,
   batchKey,
+  idleKey,
+  quotedName,
   widening,
 } from "./model.ts";
 import { defaultMisfit, readLiteral } from "./literals.ts";
@@ -27,6 +29,11 @@ import {
   renameBreaksView,
   startsWriting,
   aliases,
+  assignedSettings,
+  alteredSettings,
+  deleteMode,
+  mergeMode,
+  projectionClause,
   computedFrom,
   storedUses,
   type Wildcard,
@@ -122,6 +129,31 @@ const alterIndex = Schema.is(
     }),
   }),
 );
+const alterProjection = Schema.is(
+  Schema.Struct({
+    type: Schema.Literal("AlterQuery"),
+    table: Schema.String,
+    command_list: Schema.Struct({
+      children: Schema.Tuple([
+        Schema.Union([
+          Schema.Struct({
+            command_type: Schema.Literal("ADD_PROJECTION"),
+            if_not_exists: Schema.Boolean,
+            projection_decl: Schema.Struct({ name: Schema.String }),
+            // The name after AFTER.
+            projection: Schema.optional(Schema.Struct({ name: Schema.String })),
+          }),
+          Schema.Struct({
+            command_type: Schema.Literal("DROP_PROJECTION"),
+            clear_projection: Schema.Literal(false),
+            if_exists: Schema.Boolean,
+            projection: Schema.Struct({ name: Schema.String }),
+          }),
+        ]),
+      ]),
+    }),
+  }),
+);
 const alterTTL = Schema.is(
   Schema.Struct({
     type: Schema.Literal("AlterQuery"),
@@ -176,6 +208,15 @@ const alterColumn = Schema.is(
     }),
   }),
 );
+const projectionsOf = (uses: readonly ColumnUse[]) =>
+  uses
+    .filter((use) => use.projection)
+    .map((use) => use.clause.slice(projectionClause("").length));
+const refusesDelete = (modes: ReadonlyMap<string, string>) =>
+  (modes.get(deleteMode) ?? "throw") === "throw";
+export const noDelete = (table: string) =>
+  `DELETE FROM ${table} fails while the table has a projection. To allow it, run ALTER TABLE ${table} MODIFY SETTING ${deleteMode} = 'rebuild', or 'drop' to lose the projection in the parts that it changes.`;
+export const wrongProjections = `With ${mergeMode} = 'ignore', a projection can keep rows that a merge removes from the table, and queries that read it then return wrong results.`;
 // Approval tokens depend on this key. In a generated migration each statement
 // has its own, so a table never counts as new there.
 const migration = (path: string) => path.split("/")[0]!;
@@ -472,6 +513,16 @@ const changedNames = Effect.fn("Migration.changedNames")(function* (
           : command.index.name),
     ];
   }
+  if (alterProjection(ast)) {
+    const [command] = ast.command_list.children;
+    return [
+      projectionClause(
+        command.command_type === "ADD_PROJECTION"
+          ? command.projection_decl.name
+          : command.projection.name,
+      ),
+    ];
+  }
   if (step.kind === "addColumn") return declaredColumns(ast);
   return [
     ...("column" in step && step.column ? [step.column] : []),
@@ -527,6 +578,11 @@ const validate = Effect.fn("Migration.validate")(function* (
   const absent = new Set<string>();
   const ordinary = new Map<string, { reads?: Reads; replaces: boolean }>();
   const unseen = new Map<string, Set<string>>();
+  const undeletable = new Map<string, boolean>();
+  const notes = new Map<string, string[]>();
+  const note = (path: string, text: string) =>
+    notes.set(path, [...(notes.get(path) ?? []), text]);
+  const idle = new Set<string>();
   const views: ValidatedViews = Object.assign(new Map<string, ViewEdges>(), {
     rewrites,
     expiring,
@@ -535,6 +591,9 @@ const validate = Effect.fn("Migration.validate")(function* (
     ordinary,
     unseen,
     absent,
+    undeletable,
+    notes,
+    idle,
   });
   // What each active view writes to, and the table whose inserts run it.
   const edges = new Map<string, WrittenEdge>();
@@ -570,6 +629,8 @@ const validate = Effect.fn("Migration.validate")(function* (
       keys: Set<string>;
       columns: Map<string, ColumnState>;
       uses: readonly ColumnUse[];
+      // The settings that decide what happens to projections.
+      modes: Map<string, string>;
       // The migration that certainly created it, so any rows are from there.
       created?: string;
       // Whether anything in the migrations has written to it.
@@ -734,11 +795,16 @@ const validate = Effect.fn("Migration.validate")(function* (
             ast.if_not_exists ||
             "Table " + step.target + " already exists at this point."
           );
+        const uses = columnUses(ast);
+        const modes = assignedSettings(ast);
+        if (modes.get(mergeMode) === "ignore" && projectionsOf(uses).length)
+          note(step.path, wrongProjections);
         tables.set(step.target, {
           engine: ast.storage.engine.name,
           keys: keyColumns(ast.storage),
           columns,
-          uses: columnUses(ast),
+          uses,
+          modes,
           ...(!ast.if_not_exists && { created: migration(step.path) }),
         });
         return true;
@@ -825,6 +891,62 @@ const validate = Effect.fn("Migration.validate")(function* (
           : table.uses.filter((use) => use.clause !== clause);
         return true;
       }
+      if (step.kind === "addProjection" || step.kind === "dropProjection") {
+        const refused = refusedAlter(ast);
+        if (refused || !alterProjection(ast) || ast.table !== step.target)
+          return refused;
+        const { target } = step;
+        // What ClickHouse accepts depends on the engine and the settings.
+        if (!table) return "No table " + target + " exists at this point.";
+        const [command] = ast.command_list.children;
+        const adds = command.command_type === "ADD_PROJECTION";
+        const { name } = adds ? command.projection_decl : command.projection;
+        const present = projectionsOf(table.uses);
+        const missing = (projection: string) =>
+          `No projection ${target}.${projection} exists at this point.`;
+        if (table.engine === "Memory")
+          return (
+            "A projection needs a MergeTree table. " + target + " uses Memory."
+          );
+        if (present.includes(name) === adds) {
+          if (!(adds ? command.if_not_exists : command.if_exists))
+            return adds
+              ? `Projection ${target}.${name} already exists at this point.`
+              : missing(name);
+          idle.add(idleKey(step.path, name));
+          return true;
+        }
+        if (!adds) {
+          table.uses = table.uses.filter(
+            (use) => use.clause !== projectionClause(name),
+          );
+          return true;
+        }
+        // ClickHouse ignores such a name without an error.
+        const anchor = command.projection?.name;
+        if (anchor !== undefined && !present.includes(anchor))
+          return missing(anchor);
+        const mode = table.modes.get(mergeMode) ?? "throw";
+        const choose = `Set it to 'rebuild' first: ALTER TABLE ${target} MODIFY SETTING ${mergeMode} = 'rebuild'. With 'drop', merges remove the projection from the parts that they write.`;
+        if (mode === "ignore") return `${wrongProjections} ${choose}`;
+        if (table.engine !== "MergeTree" && mode === "throw")
+          return `ClickHouse refuses projections on a ${table.engine} table while ${mergeMode} is 'throw', which is the default. ${choose}`;
+        note(
+          step.path,
+          `The projection covers only rows that are inserted from now on. To build it for the others too, run ALTER TABLE ${target} MATERIALIZE PROJECTION ${quotedName(name)} afterwards. It reads the whole table.`,
+        );
+        if (!present.length && refusesDelete(table.modes))
+          undeletable.set(step.path, table.created !== migration(step.path));
+        table.uses = [
+          ...table.uses,
+          ...columnUses({
+            columns_list: {
+              projections: { children: [command.projection_decl] },
+            },
+          }),
+        ];
+        return true;
+      }
       if (
         step.kind === "modifyTTL" ||
         step.kind === "removeTTL" ||
@@ -874,6 +996,27 @@ const validate = Effect.fn("Migration.validate")(function* (
         // deletes the rows beyond them.
         if (table.engine === "Memory")
           expiring.set(step.path, table.created !== migration(step.path));
+        const before = new Map(table.modes);
+        for (const name of alteredSettings(ast).reset) table.modes.delete(name);
+        for (const [name, value] of assignedSettings(ast))
+          table.modes.set(name, value);
+        // It can follow ADD PROJECTION in the same statement.
+        if (!refusesDelete(table.modes)) undeletable.delete(step.path);
+        if (!projectionsOf(table.uses).length) return true;
+        // Migrations with these could be applied before Clickbox knew
+        // projections, so they still can.
+        const [was, mode] = [before, table.modes].map(
+          (modes) => modes.get(mergeMode) ?? "throw",
+        );
+        if (was !== mode && mode === "ignore")
+          note(step.path, wrongProjections);
+        if (was !== mode && mode === "throw" && table.engine !== "MergeTree")
+          note(
+            step.path,
+            `ClickHouse cannot create a ${table.engine} table that has a projection while ${mergeMode} is 'throw', so this definition cannot be used for a new table. Drop the projections first, or use 'rebuild'.`,
+          );
+        if (!refusesDelete(before) && refusesDelete(table.modes))
+          note(step.path, noDelete(step.target));
         return true;
       }
       if (

@@ -13,6 +13,8 @@ import {
 const table = (rest: string) =>
   `CREATE TABLE t (id UInt64, a UInt64, b UInt64${rest}) ENGINE=MergeTree ORDER BY id SETTINGS index_granularity=100`;
 const index = (column: string) => `INDEX x ${column} TYPE minmax GRANULARITY 1`;
+const projection = (column: string) =>
+  `PROJECTION p (SELECT id, a, b ORDER BY ${column})`;
 const DROP = /^ALTER TABLE t DROP INDEX x/;
 
 // The rows with b = 5 are in every granule, and those with a = 5 in one.
@@ -57,6 +59,28 @@ const project = Effect.fnUntraced(function* (rest: string) {
     found: Effect.map(
       p.rows("SELECT toUInt32(count()) AS n FROM t WHERE b = 5"),
       (rows) => (rows as { n: number }[])[0]!.n,
+    ),
+    // Apply what is pending, and give what it printed.
+    applied: (url = p.url) =>
+      Effect.gen(function* () {
+        const { confirmation } = yield* at(p.url)(["migrate", "plan"]);
+        const result = yield* clickbox(
+          [
+            "migrate",
+            "apply",
+            ...(confirmation ? ["--confirm", confirmation] : []),
+            p.migrations,
+          ],
+          url,
+          p.cwd,
+        );
+        expect(result.exitCode).toBeFalsy();
+        return result;
+      }),
+    // What a restart of the server does to a table.
+    reload: Effect.andThen(
+      p.command("DETACH TABLE t SYNC"),
+      p.command("ATTACH TABLE t"),
     ),
     // Run this statement, and stop its cleanup.
     interrupted: (sql: string) =>
@@ -440,6 +464,211 @@ serverTests("files of dropped columns and indexes", (it) => {
         { n: 0 },
       ]);
       yield* p.clean;
+    }),
+  );
+
+  it.effect("waits for a dropped projection before it adds one again", () =>
+    Effect.gen(function* () {
+      const p = yield* project(", " + projection("a"));
+      yield* p.addMigration(
+        "replace",
+        `ALTER TABLE t DROP PROJECTION p;\nALTER TABLE t ADD ${projection("b")}`,
+      );
+      const state = yield* p.held;
+      const { stderr } = yield* p.applied(sync(p.url));
+      expect(state.released).toBe(true);
+      // This run dropped it and waited, so there is nothing to say.
+      expect(stderr).not.toContain("CLEAR PROJECTION");
+      expect(yield* p.found).toBe(B);
+      yield* p.clean;
+    }),
+  );
+
+  it.effect("refuses a projection name whose cleanup was stopped", () =>
+    Effect.gen(function* () {
+      const p = yield* project(", " + projection("a"));
+      yield* p.addMigration("drop", "ALTER TABLE t DROP PROJECTION p");
+      yield* p.apply();
+      yield* p.command(`ALTER TABLE t ADD ${projection("a")}`);
+      yield* p.command(
+        "ALTER TABLE t MATERIALIZE PROJECTION p SETTINGS mutations_sync=1",
+      );
+      yield* p.interrupted("ALTER TABLE t DROP PROJECTION p");
+      yield* p.addMigration("add", `ALTER TABLE t ADD ${projection("b")}`);
+      yield* p.apply(
+        p.url,
+        /files of an earlier projection p.*OPTIMIZE TABLE t FINAL.*was not sent/s,
+      );
+      yield* p.command(REPAIR);
+      yield* p.apply();
+      yield* p.reload;
+      expect(yield* p.found).toBe(B);
+      yield* p.clean;
+    }),
+  );
+
+  for (const repaired of ["at once", "later"] as const)
+    it.effect(`repairs a projection that reads old files ${repaired}`, () =>
+      Effect.gen(function* () {
+        const p = yield* project(", " + projection("a"));
+        yield* p.addMigration("drop", "ALTER TABLE t DROP PROJECTION p");
+        yield* p.apply();
+        yield* p.command(`ALTER TABLE t ADD ${projection("a")}`);
+        yield* p.command(
+          "ALTER TABLE t MATERIALIZE PROJECTION p SETTINGS mutations_sync=1",
+        );
+        yield* p.interrupted("ALTER TABLE t DROP PROJECTION p");
+        // Now ClickHouse no longer lists the files.
+        yield* p.reload;
+        yield* p.addMigration("add", `ALTER TABLE t ADD ${projection("b")}`);
+        const note =
+          /t had a projection p before\..*ALTER TABLE t CLEAR PROJECTION p after this statement.*recovery#old-files-of-a-projection/;
+        const { statements } = yield* p.at(p.url)(["migrate", "plan"]);
+        expect(statements[0].warning).toMatch(note);
+        expect((yield* p.applied()).stderr).toMatch(note);
+        expect(yield* p.found).toBe(B);
+        const repair = Effect.gen(function* () {
+          for (const action of ["CLEAR", "MATERIALIZE"]) {
+            yield* p.command(
+              `ALTER TABLE t ${action} PROJECTION p SETTINGS mutations_sync=1`,
+            );
+            expect(yield* p.found).toBe(B);
+          }
+        });
+        if (repaired === "at once") yield* repair;
+        yield* p.reload;
+        if (repaired === "later") {
+          expect(yield* p.found).toBeLessThan(B);
+          yield* repair;
+          yield* p.reload;
+        }
+        expect(yield* p.found).toBe(B);
+        expect(
+          yield* p.rows(
+            "SELECT DISTINCT projections FROM system.parts WHERE database=currentDatabase() AND table='t' AND active",
+          ),
+        ).toEqual([{ projections: ["p"] }]);
+        yield* p.clean;
+      }),
+    );
+
+  it.effect("says nothing about old files of an empty table", () =>
+    Effect.gen(function* () {
+      const p = yield* project(", " + projection("b"));
+      yield* p.addMigration("drop", "ALTER TABLE t DROP PROJECTION p");
+      yield* p.apply();
+      yield* p.command("TRUNCATE TABLE t");
+      yield* p.addMigration("add", `ALTER TABLE t ADD ${projection("b")}`);
+      const { statements } = yield* p.at(p.url)(["migrate", "plan"]);
+      expect(statements[0].warning).not.toContain("CLEAR PROJECTION");
+      expect((yield* p.applied()).stderr).not.toContain("CLEAR PROJECTION");
+    }),
+  );
+
+  it.effect("push and restore name a projection that was dropped before", () =>
+    Effect.gen(function* () {
+      const p = yield* project(", " + projection("b"));
+      yield* p.fs.remove(p.dir + "/schema/events.sql");
+      yield* p.addMigration("drop", "ALTER TABLE t DROP PROJECTION p");
+      yield* p.apply();
+      yield* p.file("schema/t.sql", table(", " + projection("b")));
+      const { risks } = yield* p.at(p.url)(["schema", "push"]);
+      expect(risks.join()).toMatch(/t had a projection p before/);
+    }),
+  );
+
+  // The guide names both of these, because nothing before ATTACH shows them.
+  it.effect("an attached partition brings old files, which CLEAR removes", () =>
+    Effect.gen(function* () {
+      const p = yield* emptyProject;
+      yield* p.command(
+        `CREATE TABLE t (id UInt64, a UInt64, b UInt64, ${index("a")}, ${projection("a")}) ENGINE=MergeTree ORDER BY id PARTITION BY id % 2 SETTINGS index_granularity=100`,
+      );
+      yield* p.command(
+        "INSERT INTO t SELECT number, number, number % 7 FROM numbers(10000)",
+      );
+      for (const change of [
+        "DETACH PARTITION 0",
+        "DROP INDEX x",
+        "DROP PROJECTION p",
+        `ADD ${index("b")}`,
+        `ADD ${projection("b")}`,
+        "ATTACH PARTITION 0",
+      ])
+        yield* p.command("ALTER TABLE t " + change);
+      const found = (setting: string) =>
+        Effect.map(
+          p.rows(
+            `SELECT toUInt32(count()) AS n FROM t WHERE b = 5 SETTINGS ${setting} = 0`,
+          ),
+          (rows) => (rows as { n: number }[])[0]!.n,
+        );
+      const others = ["optimize_use_projections", "use_skip_indexes"];
+      for (const other of others) expect(yield* found(other)).toBeLessThan(B);
+      for (const change of [
+        "CLEAR INDEX x",
+        "MATERIALIZE INDEX x",
+        "CLEAR PROJECTION p",
+        "MATERIALIZE PROJECTION p",
+      ])
+        yield* p.command(`ALTER TABLE t ${change} SETTINGS mutations_sync=1`);
+      for (const other of others) expect(yield* found(other)).toBe(B);
+    }),
+  );
+
+  // A wrong size would refuse every ADD INDEX.
+  it.effect("finds no old files in a table that never had any", () =>
+    Effect.gen(function* () {
+      const p = yield* emptyProject;
+      yield* p.fs.remove(p.dir + "/schema/events.sql");
+      const types = [
+        "minmax",
+        "set(100)",
+        "bloom_filter",
+        "tokenbf_v1(256, 2, 0)",
+        "ngrambf_v1(3, 256, 2, 0)",
+        "text(tokenizer = splitByNonAlpha)",
+      ];
+      const names = ["compact", "wide"];
+      yield* p.addMigration(
+        "create",
+        names
+          .map(
+            (name) =>
+              `CREATE TABLE ${name} (id UInt64, n UInt64, s String, ${types.map((type, i) => `INDEX i${i} s TYPE ${type}`).join(", ")}, INDEX m n TYPE minmax, PROJECTION q (SELECT n, count() GROUP BY n)) ENGINE=MergeTree ORDER BY id SETTINGS index_granularity=100, add_minmax_index_for_numeric_columns=1, lightweight_mutation_projection_mode='rebuild'${name === "wide" ? ", min_bytes_for_wide_part=0" : ", min_bytes_for_wide_part=1000000000, min_rows_for_wide_part=1000000000"}`,
+          )
+          .join(";\n"),
+      );
+      yield* p.exec(["migrate", "apply"]);
+      for (const name of names) {
+        const insert = `INSERT INTO ${name} SELECT number, number, toString(number) FROM numbers(1000)`;
+        yield* p.command(insert);
+        yield* p.command(`DELETE FROM ${name} WHERE id = 1`);
+        yield* p.command(insert);
+      }
+      yield* p.addMigration(
+        "add",
+        names
+          .flatMap((name) => [
+            `ALTER TABLE ${name} ADD INDEX late s TYPE bloom_filter`,
+            `ALTER TABLE ${name} ADD PROJECTION late (SELECT s ORDER BY s)`,
+          ])
+          .join(";\n"),
+      );
+      yield* p.exec(["migrate", "apply"]);
+      for (const name of names) {
+        yield* p.command(
+          `ALTER TABLE ${name} MATERIALIZE INDEX late SETTINGS mutations_sync=1`,
+        );
+        yield* p.command(`OPTIMIZE TABLE ${name} FINAL`);
+      }
+      yield* p.addMigration(
+        "more",
+        names
+          .map((name) => `ALTER TABLE ${name} ADD INDEX more s TYPE minmax`)
+          .join(";\n"),
+      );
+      yield* p.exec(["migrate", "apply"]);
     }),
   );
 

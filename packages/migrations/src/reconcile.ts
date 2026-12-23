@@ -30,7 +30,13 @@ import {
   withoutColumns,
 } from "./definition.ts";
 import { serverException } from "./attempt.ts";
-import { additions, notReady, unrecorded, waiting } from "./leftovers.ts";
+import {
+  additions,
+  notReady,
+  reused,
+  unrecorded,
+  waiting,
+} from "./leftovers.ts";
 import { isView, outdatedColumns } from "./catalog.ts";
 import { changedViews, readsOf, affectedReaders } from "./changes.ts";
 import { declarations } from "./facts.ts";
@@ -45,6 +51,7 @@ import {
   type MigrationSteps,
 } from "./source.ts";
 import { MigrationJournal, targetIdentity } from "./journal.ts";
+import { validateReplay } from "./validate.ts";
 import { jobRequires, jobsRequiring, unfinishedJobs } from "./backfill.ts";
 import { plan } from "./plan.ts";
 import { checkReplicas } from "./replicas.ts";
@@ -704,6 +711,20 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
   ]).slice(0, 20);
   if (confirm && confirm !== token)
     return yield* fault(action, "Stale approval. Preview again.");
+  // After the token, because a table can get rows in between.
+  if (!accept && verified.sql.length) {
+    const parsed = yield* Effect.scoped(parseChanges(verified.sql));
+    const targets = new Map(parsed.map((s) => [s.path, s.target]));
+    const history = new Set(steps.map((s) => s.path));
+    const { absent, idle } = yield* validateReplay(steps);
+    result.risks.push(
+      ...(yield* reused(
+        yield* additions([...steps, ...parsed], absent, idle),
+        targets,
+        (path) => history.has(path),
+      )).values(),
+    );
+  }
   if (!confirm || !result.sql.length)
     return { ...result, confirmation: result.sql.length ? token : null };
   if (result.destructive && !options.destructive)

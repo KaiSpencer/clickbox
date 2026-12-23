@@ -1,0 +1,223 @@
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import { Database } from "@clickbox/core";
+import { expect, it } from "@effect/vitest";
+import { Effect } from "effect";
+import { parseChanges } from "./generate.ts";
+import { additions, reused } from "./leftovers.ts";
+import { classify } from "./model.ts";
+import { olderServer } from "./older-server.ts";
+import { review } from "./review.ts";
+import { validateDeployment } from "./validate.ts";
+
+const table = (engine: string, projections = "", settings = "") =>
+  `CREATE TABLE t (id UInt32, n UInt32${projections}) ENGINE=${engine}${engine === "Memory" ? "" : " ORDER BY id"}${settings && " SETTINGS " + settings}`;
+const T = table("MergeTree");
+const ADD = "ALTER TABLE t ADD PROJECTION p (SELECT n ORDER BY n)";
+const mode = "deduplicate_merge_projection_mode";
+const deletes = "lightweight_mutation_projection_mode";
+
+const read = (sql: string[]) =>
+  parseChanges(sql.map((s) => s + ";")).pipe(
+    // Each statement is a migration of its own.
+    Effect.map((steps) =>
+      steps.map((step, i) => ({ ...step, path: `${i}/migration.sql` })),
+    ),
+    Effect.scoped,
+    Effect.provide(NodeServices.layer),
+  );
+const last = Effect.fnUntraced(function* (sql: string[]) {
+  const steps = yield* read(sql);
+  const reviewed = yield* validateDeployment(steps);
+  const step = steps.at(-1)!;
+  return {
+    warnings: review(step, reviewed).warnings.join(" "),
+    approval: classify(step, reviewed).approval,
+  };
+});
+
+it.effect.each<readonly [string[], RegExp]>([
+  [[ADD], /No table t exists at this point/],
+  [[table("Memory"), ADD], /needs a MergeTree table\. t uses Memory/],
+  [[T, ADD, ADD], /Projection t\.p already exists at this point/],
+  [[T, "ALTER TABLE t DROP PROJECTION p"], /No projection t\.p exists/],
+  // ClickHouse would accept this and ignore the position.
+  [[T, ADD.replace(")", ") AFTER q")], /No projection t\.q exists/],
+  [
+    [table("ReplacingMergeTree"), ADD],
+    /refuses projections on a ReplacingMergeTree table while deduplicate_merge_projection_mode is 'throw'.*= 'rebuild'\. With 'drop'/,
+  ],
+  [
+    [
+      table("SummingMergeTree", "", `${mode} = 'rebuild'`),
+      `ALTER TABLE t RESET SETTING ${mode}`,
+      ADD,
+    ],
+    /refuses projections on a SummingMergeTree table/,
+  ],
+  [
+    [table("MergeTree", "", `${mode} = 'ignore'`), ADD],
+    /can keep rows that a merge removes.*= 'rebuild'/,
+  ],
+  [[T, `${ADD}, DROP PROJECTION p`], /cannot change PROJECTION p twice/],
+  [
+    [T, ADD, "ALTER TABLE t DROP COLUMN n"],
+    /Column t\.n is used by PROJECTION p/,
+  ],
+  [
+    [T, ADD, "ALTER TABLE t RENAME COLUMN n TO m"],
+    /Column t\.n is used by PROJECTION p/,
+  ],
+  // These rewrite parts, so they are not migrations.
+  [[T, ADD, "ALTER TABLE t CLEAR PROJECTION p"], /CLEAR PROJECTION/],
+  [[T, ADD, "ALTER TABLE t MATERIALIZE PROJECTION p"], /MATERIALIZE/],
+])("refuses %s", ([sql, reason]) =>
+  Effect.gen(function* () {
+    const error = yield* Effect.flip(last(sql));
+    expect("reason" in error && error.reason).toMatch(reason);
+  }),
+);
+
+it.effect.each<readonly [string[], boolean, RegExp]>([
+  // Something can already delete rows from this table.
+  [[T, ADD], true, /DELETE FROM t fails.*= 'rebuild', or 'drop'/],
+  [
+    [T, `${ADD}, MODIFY SETTING ${deletes} = 'rebuild'`],
+    false,
+    /^(?!.*DELETE FROM)/,
+  ],
+  [
+    [table("MergeTree", "", `${deletes} = 'drop'`), ADD],
+    false,
+    /^(?!.*DELETE FROM)/,
+  ],
+  // DELETE FROM fails already.
+  [[T, ADD, ADD.replace("N p", "N q")], false, /^(?!.*DELETE FROM)/],
+  [
+    [T, ADD, "ALTER TABLE t DROP PROJECTION p"],
+    false,
+    /slower without the projection/,
+  ],
+  [[T, ADD, ADD.replace("p (", "IF NOT EXISTS p (")], false, /^$/],
+  [
+    [
+      table(
+        "ReplacingMergeTree",
+        ", PROJECTION p (SELECT n ORDER BY n)",
+        `${mode} = 'rebuild'`,
+      ),
+      `ALTER TABLE t MODIFY SETTING ${mode} = 'ignore'`,
+    ],
+    false,
+    /can keep rows that a merge removes/,
+  ],
+  [
+    [
+      table(
+        "MergeTree",
+        ", PROJECTION p (SELECT n ORDER BY n)",
+        `${deletes} = 'drop'`,
+      ),
+      `ALTER TABLE t RESET SETTING ${deletes}`,
+    ],
+    false,
+    /DELETE FROM t fails/,
+  ],
+  [
+    [T, `ALTER TABLE t MODIFY SETTING ${deletes} = 'throw'`],
+    false,
+    /^(?!.*DELETE FROM)/,
+  ],
+])("reviews %s", ([sql, approval, warning]) =>
+  Effect.gen(function* () {
+    const result = yield* last(sql);
+    expect(result.approval).toBe(approval);
+    expect(result.warnings).toMatch(warning);
+  }),
+);
+
+it.effect("a table of the same migration needs no approval", () =>
+  Effect.gen(function* () {
+    const steps = (yield* read([T, ADD])).map((step, i) => ({
+      ...step,
+      path: `1/migration.sql#0000000${i + 1}`,
+    }));
+    const reviewed = yield* validateDeployment(steps);
+    expect(classify(steps[1]!, reviewed).approval).toBe(false);
+    expect(review(steps[1]!, reviewed).warnings.join()).toContain(
+      "DELETE FROM",
+    );
+  }),
+);
+
+const server = (rows: (sql: string) => unknown[]) => ({
+  rows: (sql: string) => Effect.succeed(rows(sql)),
+  command: () => Effect.die("Unexpected write"),
+  append: () => Effect.die("Unexpected write"),
+});
+const DROP = "ALTER TABLE t DROP PROJECTION p";
+it.effect.each<readonly [string, string[], number, boolean, number[]]>([
+  ["the drop ran before", [T, ADD, DROP, ADD], 3, false, [3]],
+  ["this run drops it", [T, ADD, DROP, ADD], 2, false, []],
+  ["this run drops it again", [T, ADD, DROP, ADD, DROP, ADD], 3, false, [3]],
+  ["the table has no rows", [T, ADD, DROP, ADD], 3, true, []],
+  ["another name", [T, ADD, DROP, ADD.replace("N p", "N q")], 3, false, []],
+  [
+    "there was nothing to drop",
+    [T, DROP.replace("N p", "N IF EXISTS p"), ADD],
+    2,
+    false,
+    [],
+  ],
+  [
+    "nothing to add",
+    [T, ADD, DROP, ADD, ADD.replace("p (", "IF NOT EXISTS p (")],
+    4,
+    false,
+    [],
+  ],
+  ["a new table", [T, ADD, DROP, "DROP TABLE t", T, ADD], 5, false, []],
+])("names a projection of an earlier run: %s", ([, sql, ran, empty, noted]) =>
+  Effect.gen(function* () {
+    const steps = yield* read(sql);
+    const { absent, idle } = yield* validateDeployment(steps);
+    const pending = new Map(steps.slice(ran).map((s) => [s.path, s.target]));
+    const notes = yield* reused(
+      yield* additions(steps, absent, idle),
+      pending,
+      (path) => !pending.has(path),
+    ).pipe(
+      Effect.provideService(
+        Database,
+        server(() => (empty ? [{ name: "t" }] : [])),
+      ),
+    );
+    expect([...notes.keys()]).toEqual(noted.map((i) => `${i}/migration.sql`));
+    for (const note of notes.values())
+      expect(note).toContain("ALTER TABLE t CLEAR PROJECTION p after this");
+  }),
+);
+
+it.effect("says that an older server cannot filter a projection", () =>
+  Effect.gen(function* () {
+    const where = "(SELECT n WHERE n > 1 ORDER BY n)";
+    const steps = yield* read([
+      table("MergeTree", `, PROJECTION p ${where}`),
+      `ALTER TABLE t ADD PROJECTION q ${where}`,
+      ADD.replace("N p", "N r"),
+    ]);
+    const at = (version: string) =>
+      Effect.map(
+        olderServer(steps).pipe(
+          Effect.provideService(
+            Database,
+            server((sql) => (sql.includes("version()") ? [{ version }] : [])),
+          ),
+        ),
+        (warnings) => [...warnings.values()].join(),
+      );
+    expect(yield* at("26.8.1")).toBe("");
+    expect((yield* at("26.3.1")).match(/WHERE in a projection/g)).toHaveLength(
+      2,
+    );
+  }),
+);

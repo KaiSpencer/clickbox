@@ -21,9 +21,11 @@ import {
   type Snapshot,
 } from "./schema.ts";
 
+import { parseSql } from "@clickbox/core/parser";
 import { declaredViews } from "./definition.ts";
+import { assignedSettings, mergeMode, projections } from "./facts.ts";
 import { classify, singleSteps } from "./model.ts";
-import { validateReplay } from "./validate.ts";
+import { validateReplay, wrongProjections } from "./validate.ts";
 import {
   changes,
   InvalidMigration,
@@ -219,6 +221,22 @@ export const generate = Effect.fn("Schema.generate")(function* (
   const after = yield* reconstructChecked(desired, root).pipe(
     namesView(desired),
   );
+  // Published migrations may still have this, so nothing else refuses it.
+  if (!revert)
+    for (const table of after) {
+      if (before.some((t) => t.name === table.name && t.sql === table.sql))
+        continue;
+      const ast = yield* parseSql(table.sql).pipe(Effect.option);
+      if (
+        ast._tag === "Some" &&
+        projections(ast.value).size &&
+        assignedSettings(ast.value).get(mergeMode) === "ignore"
+      )
+        return yield* fault(
+          table.name,
+          `${wrongProjections} Use 'rebuild' or 'drop' instead.`,
+        );
+    }
   const result = yield* verifiedChanges(
     history,
     before,

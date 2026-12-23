@@ -1,6 +1,6 @@
 import { type Reviewed, type SingleStep, singleSteps } from "./model.ts";
 import type { MigrationSteps } from "./source.ts";
-import type { ViewEdges } from "./validate.ts";
+import { noDelete, type ViewEdges } from "./validate.ts";
 
 function warning(step: SingleStep, reviewed: Reviewed) {
   const { kind, path } = step;
@@ -54,6 +54,9 @@ function warning(step: SingleStep, reviewed: Reviewed) {
                           ? [
                               "The index covers only new and merged rows. Run MATERIALIZE INDEX to index the others.",
                             ]
+                          : []),
+                        ...(kind === "dropProjection"
+                          ? ["Queries may be slower without the projection."]
                           : []),
                         ...(kind === "modifyCodec"
                           ? ["The codec covers only new and merged rows."]
@@ -122,6 +125,8 @@ export function review(
   return {
     warnings: [
       ...new Set(singleSteps([step]).map((s) => warning(s, views))),
+      ...(views.notes.get(step.path) ?? []),
+      ...(views.undeletable.has(step.path) ? [noDelete(step.target)] : []),
     ].filter((text) => text !== undefined),
     backfill:
       view && !view.refresh
