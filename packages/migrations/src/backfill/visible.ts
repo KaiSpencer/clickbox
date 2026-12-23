@@ -29,30 +29,55 @@ export const columnZone = Effect.fn("Backfill.columnZone")(function* (
   return row.zone;
 });
 
+type Rows = {
+  readonly source: string;
+  readonly destination: string;
+  readonly column: string;
+  // What the filter compares, such as ts or toDate(ts).
+  readonly key: string;
+  readonly where: string;
+  readonly bounds: Record<string, string>;
+};
+export const rowsOf = ({
+  spec: { source, destination, range },
+  full,
+}: Planned): Rows => {
+  const zone = daysOf(range);
+  return {
+    source,
+    destination,
+    column: range.column,
+    key: zone === undefined ? range.column : dayOf(range.column, zone),
+    where: predicate(range),
+    bounds: params(range.type, full),
+  };
+};
+
 // A partition key, a sorting key or an index with toDate(ts) keeps the day from
 // when a row was written. If the time zone changed since, ClickHouse skips rows
-// by the old day, in a batch and in its check. A read without WHERE skips none,
-// so it counts more rows, whatever ClickHouse used to skip them. Both reads must
-// see the same parts, or rows that arrive in between would look skipped.
+// by the old day, in a batch and in its check, also for a filter on ts itself.
+// A read without WHERE skips none, so it counts more rows, whatever ClickHouse
+// used to skip them. Both reads must see the same parts, or rows that arrive in
+// between would look skipped.
 export const checkVisible = Effect.fn("Backfill.checkVisible")(function* (
-  { name, spec: { source, destination, range }, full }: Planned,
+  name: string,
+  { source, destination, column, key, where, bounds }: Rows,
   copied: boolean,
 ) {
-  const zone = daysOf(range);
-  if (zone === undefined) return;
   const db = yield* Database;
-  const where = predicate(range);
   const state = copied ? alreadyCopied(destination) : "Nothing was copied.";
   const same = db
     .rows(
-      `SELECT (SELECT countIf(${where}) FROM ${source} WHERE ${where}) = (SELECT countIf(${where}) FROM ${source}) AS ok${consistent}, enable_shared_storage_snapshot_in_query = 1`,
-      params(range.type, full),
+      `SELECT (SELECT countIf(${where}) FROM ${source} WHERE ${where}) = (SELECT countIf(${where}) FROM ${source}) AS ok${consistent}, enable_shared_storage_snapshot_in_query = 1` +
+        // A profile can refuse every query that uses no index.
+        ", force_primary_key = 0, force_index_by_date = 0",
+      bounds,
     )
     .pipe(
       Effect.mapError((error) =>
         fault(
           name,
-          `${state} Could not read ${source}.${range.column} to check that ClickHouse finds every row by its day.` +
+          `${state} Could not read ${source}.${column} to check that ClickHouse finds every row of the range.` +
             stoppedBy(error),
         ),
       ),
@@ -64,7 +89,7 @@ export const checkVisible = Effect.fn("Backfill.checkVisible")(function* (
   if ((yield* same) || (yield* same)) return;
   return yield* fault(
     name,
-    `${state} ClickHouse skips some rows of ${source} when it filters by ${dayOf(range.column, zone)}, because they were stored under another time zone. ` +
+    `${state} ClickHouse skips some rows of ${source} when it filters by ${key}, because they were stored under another time zone. ` +
       (copied
         ? `Empty ${destination}, copy ${source} into a new table and create a new job for that under another name.`
         : `Copy ${source} into a new table and create the job for that.`),

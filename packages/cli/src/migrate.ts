@@ -554,7 +554,7 @@ const execute = Effect.fn("CLI.execute")(function* (
       );
     if ("readsAll" in data && data.readsAll)
       lines.push(
-        `run reads ${data.readsAll} of the whole table twice, before the first batch and before the final check, to make sure that ClickHouse finds every row by its day.`,
+        `run reads ${data.readsAll} of the whole table twice, before the first batch and before the final check, to make sure that ClickHouse finds every row of the range.`,
       );
     if ("sql" in data && "verify" in data)
       lines.push(String(data.sql), String(data.verify));

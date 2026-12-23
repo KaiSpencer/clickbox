@@ -1,6 +1,7 @@
 import { createClient } from "@clickhouse/client";
 import { Effect } from "effect";
 import { expect } from "@effect/vitest";
+import { comparing, reload } from "./backfill-jobs.ts";
 import { proxy } from "./proxy.ts";
 import { clickboxJson } from "./fixtures.ts";
 import { createUsers, database, fixture, role, serverTests } from "./server.ts";
@@ -58,22 +59,8 @@ const project = Effect.fn(function* (options: {
   };
 });
 
-// Loads a table again in a session with this time zone, which its DateTime
-// columns without one then use. A restarted server does the same with its own.
-const reload = Effect.fn(function* (url: string, table: string, zone: string) {
-  const client = yield* Effect.acquireRelease(
-    Effect.sync(() =>
-      createClient({ url, clickhouse_settings: { session_timezone: zone } }),
-    ),
-    (c) => Effect.promise(() => c.close()),
-  );
-  for (const query of [`DETACH TABLE ${table} SYNC`, `ATTACH TABLE ${table}`])
-    yield* Effect.tryPromise(() => client.command({ query }));
-});
 // The first line of verify.sql, not of the check before the first batch.
 const verifying = /^SELECT NOT EXISTS \(\s+-- Groups/;
-// The comparison with a read of the whole table.
-const comparing = /^SELECT \(SELECT countIf/;
 const asksZone = "timeZoneOf(any(ts))";
 // Another answer to that question, also for no rows.
 const answers = (zone: string) => (sql: string) =>

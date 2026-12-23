@@ -36,6 +36,7 @@ import {
   type Planned,
 } from "./backfill/planner.ts";
 import { reduceBatches, unfinished } from "./backfill/progress.ts";
+import { checkVisible } from "./backfill/visible.ts";
 import { executeBatches, type Options } from "./backfill/executor.ts";
 import { checkViewAfterRun, compareDefinitions } from "./backfill/checked.ts";
 import { checkedDefinitions, intervals } from "./backfill/ranges.ts";
@@ -109,19 +110,23 @@ const boundedInsert = Schema.is(
     }),
   }),
 );
-export const validateBounds = (
+// The column that splits the rows into batches, or nothing if the insert does
+// not have the expected form.
+export const boundedKey = (
   value: unknown,
   source: string,
   destination: string,
 ) => {
-  if (!boundedInsert(value) || value.table.name !== destination) return false;
+  if (!boundedInsert(value) || value.table.name !== destination) return;
   const query = value.select.list_of_selects.children[0];
   const [lower, upper] = query.where.arguments.children;
-  return (
+  const key = lower.arguments.children[0].name;
+  if (
     query.tables.children[0].table_expression.database_and_table_name.name ===
       source &&
-    lower.arguments.children[0].name === upper.arguments.children[0].name
-  );
+    key === upper.arguments.children[0].name
+  )
+    return key;
 };
 export const readJob = Effect.fn("Backfill.read")(function* (
   root: string,
@@ -194,8 +199,9 @@ export const readJob = Effect.fn("Backfill.read")(function* (
         Effect.mapError(() => fault(name, "Invalid verification SQL.")),
       )
     : undefined;
+  const key = boundedKey(ast, source, destination);
   if (
-    !validateBounds(ast, source, destination) ||
+    key === undefined ||
     hasSettings(ast) ||
     hasSettings(check) ||
     !/^SELECT\s/i.test(verify)
@@ -210,6 +216,7 @@ export const readJob = Effect.fn("Backfill.read")(function* (
     sql,
     verify,
     checked,
+    key,
     revision: hash([spec, sql, verify]),
   };
 });
@@ -800,8 +807,13 @@ const runAction = Effect.fn("Backfill.action")(function* (
     return { ...summary, state: "pause requested" };
   }
   if (action === "plan") {
-    const { checked, ...plan } = job;
-    return { ...summary, ...plan, comparesDefinitions: !!checked };
+    const { checked, key, ...plan } = job;
+    return {
+      ...summary,
+      ...plan,
+      comparesDefinitions: !!checked,
+      readsAll: `${source}.${key}`,
+    };
   }
   if (status.state === "blocked") return yield* fault(name, status.reason);
   if (status.state === "verified") return summary;
@@ -855,6 +867,15 @@ const runAction = Effect.fn("Backfill.action")(function* (
       });
     }
   }
+  const rows = {
+    source,
+    destination,
+    column: job.key,
+    key: job.key,
+    where: `${job.key} >= {from:UInt64} AND ${job.key} < {to:UInt64}`,
+    bounds: { from: String(from), to: String(to) },
+  };
+  if (status.completed === 0) yield* checkVisible(name, rows, false);
   const save = (part: string, attempt: string, phase: Event["phase"]) =>
     journal.append({ path: name + "/" + part, attempt, digest, phase });
   let completed = status.completed;
@@ -916,10 +937,8 @@ const runAction = Effect.fn("Backfill.action")(function* (
     completed++;
   }
   if (completed < total) return { ...summary, completed, state: "paused" };
-  const check = yield* db.rows(job.verify, {
-    from: String(from),
-    to: String(to),
-  });
+  yield* checkVisible(name, rows, true);
+  const check = yield* db.rows(job.verify, rows.bounds);
   if (
     check.length !== 1 ||
     !Schema.is(Schema.Struct({ ok: Schema.Literals([1, true]) }))(check[0])

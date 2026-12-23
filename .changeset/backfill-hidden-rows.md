@@ -1,0 +1,18 @@
+---
+"clickbox-cli": patch
+---
+
+Stop a backfill when ClickHouse skips rows of its range. Before, such a job could end as `verified` although rows were missing from the destination.
+
+**When rows can be missing:** the source has an expression such as `toYYYYMM(ts)` or `toDate(ts)` in its partition key, sorting key or a skip index, and the time zone of the server or of the column changed after rows were written. ClickHouse then skips some rows, in the copy and in its check. This affects:
+
+- jobs over a time range of a `DateTime` without a time zone, in 0.6.0 to 0.8.0
+- jobs over a range of integers that the source turns into a time, as in `PARTITION BY toYYYYMM(toDateTime(id))`, in all versions up to 0.8.0
+
+If your time zone never changed, your jobs are not affected.
+
+**Finished jobs:** compare the destination with the source, as described in [Check a job from version 0.8.0 or earlier](https://clickbox.dev/docs/backfills#check-a-job-from-version-080-or-earlier).
+
+**Started jobs** get the new check when you resume them. Their files and history stay valid.
+
+Every job now reads its range column of the whole table twice, before the first batch and before the final check. A limit such as `max_rows_to_read` can stop that, and then the job stops too.

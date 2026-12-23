@@ -13,8 +13,8 @@ import type { MigrationSteps } from "../source.ts";
 import { drift } from "../schema.ts";
 import { fault } from "../changes.ts";
 import { estimate, verified, type Planned } from "./planner.ts";
-import { daysOf, params, type Checked } from "./ranges.ts";
-import { alreadyCopied, checkVisible, columnZone } from "./visible.ts";
+import { params, type Checked } from "./ranges.ts";
+import { alreadyCopied, checkVisible, columnZone, rowsOf } from "./visible.ts";
 import { checkViewAfterRun, compareDefinitions } from "./checked.ts";
 import {
   checkPath,
@@ -234,10 +234,7 @@ export const executeBatches = Effect.fn("Backfill.executeBatches")(function* (
             spec,
             comparesDefinitions: !!context.checked,
             // A run reads this column of the whole table.
-            readsAll:
-              daysOf(spec.range) !== undefined
-                ? `${spec.source}.${spec.range.column}`
-                : undefined,
+            readsAll: `${spec.source}.${spec.range.column}`,
           }
         : {}),
     };
@@ -315,7 +312,7 @@ export const executeBatches = Effect.fn("Backfill.executeBatches")(function* (
   if (unwritten) {
     // The comparison would give a wrong reason in another time zone.
     yield* sameZone;
-    yield* checkVisible(job, false);
+    yield* checkVisible(name, rowsOf(job), false);
     // If this fails, no batch has started. The next run reads the journal.
     if (zone !== undefined && recorded === undefined)
       yield* save(zonePath(zone), "accepted");
@@ -472,7 +469,7 @@ export const executeBatches = Effect.fn("Backfill.executeBatches")(function* (
   // zone. Compare before the final check: as long as the time zone stays, rows
   // that ClickHouse finds now are also found by that check.
   yield* sameZone;
-  yield* checkVisible(job, true);
+  yield* checkVisible(name, rowsOf(job), true);
   if (!verified(yield* db.rows(job.verify, params(spec.range.type, full))))
     return yield* fault(
       name,

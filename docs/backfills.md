@@ -252,7 +252,8 @@ A pause lets running batches finish and starts no new ones. Wait for the `run` c
 | A batch is slow although the source has a projection for its query | Jobs don't use projections, because one can hold days from before the time zone changed. |
 | ClickHouse stopped a batch at a limit, such as `max_rows_to_group_by` | The batch is uncertain, because some rows can already be written. Check the destination for rows of that batch. Then raise the limit, or create another job with smaller batches for an empty destination. |
 | The view or a table changed after `create` | See [If a definition changes](#if-a-definition-changes). |
-| The time zone of the column changed, or ClickHouse skips rows that were stored under another one | See [Days of a `DateTime`](#days-of-a-datetime). |
+| ClickHouse skips rows that were stored under another time zone | See [If the time zone changed](#if-the-time-zone-changed). |
+| The time zone of the column changed during the job | See [Days of a `DateTime`](#days-of-a-datetime). |
 | The job files or tables changed | Restore them. Clickbox won't continue a job whose inputs changed. |
 
 Clickbox never repeats an insert that may have worked, because that could duplicate rows. Instead, `resolve` looks for proof in the server's query log.
@@ -309,6 +310,57 @@ On a new database, all migrations run before a job that none of them waits for. 
 Jobs that you wrote yourself, or created with an older version, have no `checked` and run without this comparison. The same goes for a job whose view or tables contain bytes that aren't UTF-8. `create` tells you when it leaves the field out, and `plan` says when a job has none.
 
 Use the same version of Clickbox everywhere before you commit a new job. Version 0.8.0 and earlier refuse a job with `"version": 2` and `checked` as `Invalid version 2 backfill.json`. They run a job without a version, but ignore the field and compare nothing.
+
+## If the time zone changed
+
+ClickHouse stores the results of expressions in a partition key, a sorting key or a skip index, such as the month in `PARTITION BY toYYYYMM(ts)`. It computes them in the time zone of the column when a row is written. If that time zone changes later, ClickHouse can skip some of these rows, even when a query filters by `ts` itself.
+
+A backfill and its check would then miss the same rows. So `run`, `resume` and `reverify` count the rows of the job with and without the filter, before the first batch and before the final check. If the counts differ, the job stops. Copy the source into a new table, empty the destination if it has rows, and create a new job under another name.
+
+Each count reads the range column of the whole table, which can take a while for a very large table. If a limit such as `max_rows_to_read` stops it, the job stops too.
+
+### Check a job from version 0.8.0 or earlier
+
+These versions did not count the rows, so a job could finish as `verified` although rows are missing. Check it if all of this is true:
+
+- **The time zone may have changed after rows were written:** the one of the server, or the one of the session that created the table.
+- **The job splits its rows by a `DateTime` without a time zone** (versions 0.6.0 to 0.8.0), or by an integer that the source turns into a time, as in `PARTITION BY toYYYYMM(toDateTime(id))` (all versions up to 0.8.0).
+- **The source has such an expression** in its partition key, sorting key or a skip index.
+
+Compare the destination with the source, and read both without a `WHERE`. For a view with `SELECT ts, count() AS n FROM events GROUP BY ts` and a job for January 2025, run this query with your own tables and range:
+
+```sql
+SELECT
+  ts,
+  sum(expected) AS in_source,
+  sum(copied) AS in_destination
+FROM (
+  SELECT
+    ts,
+    countIf(ts >= toDateTime('2025-01-01 00:00:00', 'UTC') AND ts < toDateTime('2025-02-01 00:00:00', 'UTC')) AS expected,
+    0 AS copied
+  FROM events
+  GROUP BY ts
+  UNION ALL
+  SELECT
+    ts,
+    0 AS expected,
+    sumIf(n, ts >= toDateTime('2025-01-01 00:00:00', 'UTC') AND ts < toDateTime('2025-02-01 00:00:00', 'UTC')) AS copied
+  FROM event_counts
+  GROUP BY ts
+)
+GROUP BY ts
+HAVING in_source != in_destination
+ORDER BY ts
+LIMIT 100
+SETTINGS optimize_use_projections = 0, optimize_use_implicit_projections = 0, optimize_aggregation_in_order = 0
+```
+
+No rows means that nothing is missing. For a `sum`, use `sumIf(amount, …)` in place of `countIf(…)`. If the view has more keys, add them next to `ts`.
+
+The result only counts if both tables still hold what the job copied. Rows that expired, were deleted or were replaced in one of the tables since then also show up as differences. So do rows that reached the source but not the view.
+
+**Don't use the row counts of the source for this.** A count with and without `WHERE` can be equal today although the job missed rows, for example after a merge or once the time zone was set back.
 
 ## Write a job yourself
 
