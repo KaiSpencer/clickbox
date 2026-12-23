@@ -87,11 +87,11 @@ WHERE database = currentDatabase() AND table = 't' AND active AND column NOT IN 
 );
 ```
 
-If one of them is the old name of a renamed column, repair the rename first, even if you came here for something else in this table. `OPTIMIZE TABLE` would delete its values.
+For each of them, find out whether it was dropped or renamed, also by hand. `system.query_log` can show that. The stored values of a renamed column are its only copy, and `OPTIMIZE TABLE` deletes them. So repair all renames first, even if you came here for something else in this table.
 
 **A dropped column or index.** Run `OPTIMIZE TABLE t FINAL`. It rewrites the whole table without the old files, so it can take a while and needs free disk space. On engines such as `ReplacingMergeTree` it also merges rows. Then run the Clickbox command again.
 
-**A renamed column.** The stored values are still under the old name, and queries on the new name return defaults. The next merge deletes the values, so do not run `OPTIMIZE TABLE`. Stop merges at once, pause writes, and copy the rows. In this example, `a` was renamed to `d`:
+**A renamed column.** The stored values are still under the old name, and queries on the new name return defaults. The next merge deletes the values, so do not run `OPTIMIZE TABLE`. Stop merges at once, pause writes, and copy the rows. In this example, `a` was renamed to `d`. If the query above found more renamed columns, add each of them and use the same expression for each in the same copy, because the last step deletes everything that you did not copy:
 
 ```sql
 SYSTEM STOP MERGES t;
@@ -104,12 +104,12 @@ SELECT id, if(_part IN (
 ), a, d) FROM t;
 ```
 
-List every column of the table in the `INSERT`. Compare the number of rows and the values of `d` in `t_new` with what you expect, because a merge can already have deleted some. Only then put the rows back. This does not run materialized views again:
+List every column of the table in the `INSERT`. Compare the number of rows and the values of every renamed column in `t_new` with what you expect, because a merge can already have deleted some. Only then put the rows back. This does not run materialized views again:
 
 ```sql
 TRUNCATE TABLE t;
 SYSTEM START MERGES t;
-ALTER TABLE t DROP COLUMN a;
+ALTER TABLE t DROP COLUMN a; -- and every other column that you added
 ALTER TABLE t ATTACH PARTITION ALL FROM t_new;
 ```
 

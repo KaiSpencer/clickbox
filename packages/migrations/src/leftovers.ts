@@ -1,5 +1,6 @@
 import { Database, type DatabaseShape } from "@clickbox/core";
 import { editorTokens, waitSettings } from "@clickbox/core/lexer";
+import * as Console from "effect/Console";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { serverException } from "./attempt.ts";
@@ -15,8 +16,9 @@ import type { MigrationSteps } from "./source.ts";
 type Part = {
   readonly kind: "column" | "index";
   readonly name: string;
-  // How an earlier migration removed the name. Without it, none did.
-  readonly left?: "dropped" | "renamed" | "unrecorded";
+  // Whether an earlier statement may have removed the name. Someone can also
+  // have done that by hand, so this matters only if the check is impossible.
+  readonly known?: boolean;
 };
 
 const unquoted = (name: string) => name.replace(/([`"])(.*?)\1/g, "$2");
@@ -43,14 +45,14 @@ const removedBy = Effect.fn("Leftovers.removedBy")(function* (
   step: SingleStep,
 ) {
   if (step.kind === "dropColumn")
-    return { kind: "column", name: step.column, left: "dropped" } as const;
+    return { kind: "column", name: step.column, known: true } as const;
   if (step.kind === "renameColumn")
-    return { kind: "column", name: step.column, left: "renamed" } as const;
+    return { kind: "column", name: step.column, known: true } as const;
   if (step.kind === "dropIndex")
     return {
       kind: "index",
       name: yield* nameIn(step.sql),
-      left: "dropped",
+      known: true,
     } as const;
   return undefined;
 });
@@ -66,7 +68,7 @@ const overlap = (a: Part, b: Part) =>
     (a.kind === "column" &&
       (a.name.startsWith(b.name + ".") || b.name.startsWith(a.name + "."))));
 
-/** The names that each statement adds, and how an earlier one removed them. */
+/** The names that each statement adds, and whether an earlier one removed them. */
 export const additions = Effect.fn("Leftovers.additions")(function* (
   steps: MigrationSteps,
   // Statements that are never sent, because there is nothing to drop.
@@ -88,11 +90,8 @@ export const additions = Effect.fn("Leftovers.additions")(function* (
     if (removed) gone.set(step.target, [...parts, removed]);
     const part = yield* addedBy(step);
     if (!part) continue;
-    const left = parts.findLast((p) => overlap(p, part))?.left;
-    added.set(step.path, [
-      ...(added.get(step.path) ?? []),
-      { ...part, ...(left && { left }) },
-    ]);
+    const known = parts.some((p) => overlap(p, part));
+    added.set(step.path, [...(added.get(step.path) ?? []), { ...part, known }]);
   }
   return added;
 });
@@ -111,17 +110,17 @@ const columnFiles = `SELECT
 // ClickHouse does not say which index the files of a part belong to. The parts
 // count all of them, and the other table only those of the defined indexes.
 // A restart makes both count only the defined ones, so files that an earlier
-// stopped cleanup left are then no longer found.
+// stopped cleanup did not delete are then no longer found.
 const indexFiles = `SELECT
   toUInt32((SELECT sum(secondary_indices_compressed_bytes) FROM system.parts WHERE ${here} AND active)
     > (SELECT sum(data_compressed_bytes) FROM system.data_skipping_indices WHERE ${here})) AS files,
   (SELECT toUInt32(count()) FROM system.mutations WHERE ${here} AND NOT is_done AND match(command,{pattern:String})) AS running`;
 
 // To rewrite the table also deletes the only copy of the values of a column
-// whose rename was stopped, so name every column that has files by mistake.
+// whose rename was stopped. Nothing on the server tells that from a drop, and
+// history cannot either, because someone can have renamed it by hand.
 const rewriteAdvice = Effect.fn("Leftovers.rewriteAdvice")(function* (
   table: string,
-  part: Part,
 ) {
   const db = yield* Database;
   const columns = yield* Effect.result(
@@ -138,19 +137,14 @@ const rewriteAdvice = Effect.fn("Leftovers.rewriteAdvice")(function* (
         ),
       ),
   );
-  const others =
-    columns._tag === "Success"
-      ? columns.success
-          .map((c) => c.column)
-          .filter((name) => !overlap(part, { kind: "column", name }))
-      : [];
-  if (others.length)
-    return `It also has stored values of ${others.join(", ")}, which it does not define. If a rename of such a column was stopped, they are its only copy, and OPTIMIZE TABLE would delete them. Repair that first, then run OPTIMIZE TABLE ${table} FINAL and try again.`;
+  const optimize = `OPTIMIZE TABLE ${table} FINAL, which rewrites the whole table without the old files, then try again. See "A stopped cleanup" in the recovery guide.`;
+  if (columns._tag === "Success" && !columns.success.length)
+    return `Run ${optimize}`;
   return (
-    (columns._tag === "Failure"
-      ? "Clickbox cannot check whether a rename in this table was stopped too. If one was, repair it first, because the next statement deletes the values of that column. "
-      : "") +
-    `Run OPTIMIZE TABLE ${table} FINAL, which rewrites the whole table without them, then try again.`
+    (columns._tag === "Success"
+      ? `The table has stored values of ${columns.success.map((c) => c.column).join(", ")}, which it does not define. If a rename of such a column was stopped, they are its only copy`
+      : "Clickbox cannot check whether a rename in this table was stopped too. If one was, the files have the only copy of its values") +
+    `, and OPTIMIZE TABLE would delete them, so repair the rename first. Otherwise, run ${optimize}`
   );
 });
 
@@ -163,7 +157,7 @@ export const leftover = Effect.fn("Leftovers.leftover")(function* (
   part: Part,
 ) {
   const db = yield* Database;
-  const { kind, name, left } = part;
+  const { kind, name, known } = part;
   const object = `${kind} ${table}.${name}`;
   const [found] = yield* Schema.decodeUnknownEffect(
     Schema.Array(Schema.Struct({ engine: Schema.String, empty: count })),
@@ -174,10 +168,20 @@ export const leftover = Effect.fn("Leftovers.leftover")(function* (
     ),
   );
   if (found && !found.engine.endsWith("MergeTree")) return undefined;
+  // Clickbox stops if the name was used before. Otherwise it only says so,
+  // because most new names have no old files.
+  const unchecked = Effect.fnUntraced(function* (reason: string) {
+    if (known)
+      return `Cannot check whether ClickHouse has deleted the files of ${object}. ${reason}`;
+    yield* Console.error(
+      `Clickbox: Could not check whether ${table} has files of an earlier ${kind} ${name}. If someone dropped or renamed one by hand and stopped the cleanup, ${kind === "index" ? "the new index can hide rows" : "the new column shows its values"}. ${reason}`,
+    );
+    return undefined;
+  });
   if (!found)
-    return left
-      ? `Cannot check whether ClickHouse has deleted the files of ${object}, because this account does not see the table. Grant SHOW TABLES on ${table}.`
-      : undefined;
+    return yield* unchecked(
+      `This account does not see the table. Grant SHOW TABLES on ${table}.`,
+    );
   const quoted = '[`"]?' + literal(name) + '[`"]?';
   const pattern =
     kind === "index"
@@ -200,32 +204,26 @@ export const leftover = Effect.fn("Leftovers.leftover")(function* (
     const error = state.failure;
     const denied = "reason" in error && error.reason === "ACCESS_DENIED";
     // Without rows there are no files. A new target gets here with all history.
-    if (found.empty || (denied && !left)) return undefined;
-    return (
-      `Cannot check whether ClickHouse has deleted the files of ${object}. ` +
-      (denied
-        ? `Grant SELECT on system.mutations and ${
-            kind === "index"
-              ? "on system.parts and system.data_skipping_indices"
-              : "on system.parts_columns"
-          }.`
-        : error.message)
-    );
+    if (found.empty) return undefined;
+    if (denied)
+      return yield* unchecked(
+        `Grant SELECT on system.mutations and ${
+          kind === "index"
+            ? "on system.parts and system.data_skipping_indices"
+            : "on system.parts_columns"
+        }.`,
+      );
+    return `Cannot check whether ClickHouse has deleted the files of ${object}. ${error.message}`;
   }
   const { files, running } = state.success;
   if (running)
     return `ClickHouse is still deleting the files of ${object}. Until it has finished, ${kind === "index" ? "a new index with this name can hide rows" : "a new column with this name can get the old values"}. Wait until system.mutations has no unfinished mutation for ${table}, then try again. If a mutation fails, latest_fail_reason says why.`;
   if (!files) return undefined;
-  if (kind === "index")
-    return left
-      ? `${table} still has the files of an index that it no longer defines, because their deletion was stopped. A new index can read them and hide rows. ${yield* rewriteAdvice(table, part)} See "A stopped cleanup" in the recovery guide.`
-      : undefined;
   return (
-    `${table} still has the values of an earlier column ${name}, because their deletion or a rename was stopped. A new column with this name would show them. ` +
-    (left === "dropped"
-      ? (yield* rewriteAdvice(table, part)) + " See"
-      : `If the column was renamed, they are its only copy, so do not run OPTIMIZE TABLE. See`) +
-    ` "A stopped cleanup" in the recovery guide.`
+    (kind === "index"
+      ? `${table} still has the files of an index that it no longer defines, because their deletion was stopped or has not finished. A new index can read them and hide rows. `
+      : `${table} still has the values of an earlier column ${name}, because their deletion or a rename was stopped. A new column with this name would show them. `) +
+    (yield* rewriteAdvice(table))
   );
 });
 
@@ -299,7 +297,7 @@ export const waiting = Effect.fn("Leftovers.waiting")(function* (
 export const unrecorded = (parts: readonly Part[] = []) =>
   parts.map((part) => ({
     ...part,
-    left: part.left ?? ("unrecorded" as const),
+    known: true,
   }));
 
 /** Why these statements cannot run on what the database holds now. */
@@ -312,7 +310,7 @@ export const blockedBy = Effect.fn("Leftovers.blockedBy")(function* (
   const reasons: string[] = [];
   for (const { path, target } of steps) {
     // The statement before it waits until the files are gone.
-    const parts = (added.get(path) ?? []).filter((part) => !part.left);
+    const parts = (added.get(path) ?? []).filter((part) => !part.known);
     const reason = yield* notReady(target, unrecorded(parts));
     if (reason) reasons.push(`${target}: ${reason}`);
   }

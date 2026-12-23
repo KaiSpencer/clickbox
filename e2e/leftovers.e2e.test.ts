@@ -1,6 +1,6 @@
 import { Effect } from "effect";
 import { expect } from "@effect/vitest";
-import { clickboxJson } from "./fixtures.ts";
+import { clickbox, clickboxJson } from "./fixtures.ts";
 import { proxy } from "./proxy.ts";
 import {
   connect,
@@ -213,7 +213,10 @@ serverTests("files of dropped columns and indexes", (it) => {
             "KILL MUTATION WHERE database=currentDatabase() AND table='t'",
           );
           yield* p.command("SYSTEM START MERGES t");
-          yield* p.at(p.url)(resolve, /t still has the files of an index/);
+          yield* p.at(p.url)(
+            resolve,
+            /t still has the files of an index.*Run OPTIMIZE TABLE t FINAL/,
+          );
           yield* p.command("OPTIMIZE TABLE t FINAL");
         }
         yield* p.at(p.url)(resolve);
@@ -246,6 +249,23 @@ serverTests("files of dropped columns and indexes", (it) => {
     }),
   );
 
+  it.effect("finds files that no migration left behind", () =>
+    Effect.gen(function* () {
+      const p = yield* project("");
+      yield* p.command(`ALTER TABLE t ADD ${index("a")}`);
+      yield* p.command(
+        "ALTER TABLE t MATERIALIZE INDEX x SETTINGS mutations_sync=1",
+      );
+      yield* p.interrupted("ALTER TABLE t DROP INDEX x");
+      yield* p.addMigration("add", `ALTER TABLE t ADD ${index("b")}`);
+      yield* p.apply(p.url, /files of an index that it no longer defines/);
+      yield* p.command("OPTIMIZE TABLE t FINAL");
+      yield* p.apply();
+      expect(yield* p.found).toBe(B);
+      yield* p.clean;
+    }),
+  );
+
   it.effect("does not advise a rewrite that deletes a renamed column", () =>
     Effect.gen(function* () {
       const p = yield* project(", " + index("b"));
@@ -265,7 +285,10 @@ serverTests("files of dropped columns and indexes", (it) => {
         "again",
         `ALTER TABLE t DROP COLUMN IF EXISTS a;\nALTER TABLE t ADD ${index("b")}`,
       );
-      yield* p.apply(p.url, /stored values of a, which.*Repair that first/s);
+      yield* p.apply(
+        p.url,
+        /stored values of a, which.*repair the rename first/s,
+      );
     }),
   );
 
@@ -308,7 +331,7 @@ serverTests("files of dropped columns and indexes", (it) => {
       );
       yield* p.apply(
         p.url,
-        /values of an earlier column c.*OPTIMIZE TABLE t FINAL/s,
+        /values of an earlier column c.*stored values of c,.*repair the rename first.*OPTIMIZE TABLE t FINAL/s,
       );
       yield* p.command("OPTIMIZE TABLE t FINAL");
       yield* p.apply();
@@ -329,7 +352,10 @@ serverTests("files of dropped columns and indexes", (it) => {
       const sum = p.rows("SELECT toUInt32(sum(d)) AS n FROM t");
       expect(yield* sum).toEqual([{ n: 0 }]);
       yield* p.addMigration("add", "ALTER TABLE t ADD COLUMN a UInt64");
-      yield* p.apply(p.url, /do not run OPTIMIZE TABLE/);
+      yield* p.apply(
+        p.url,
+        /stored values of a,.*only copy.*repair the rename first/s,
+      );
       // The repair in the recovery guide.
       yield* p.command("INSERT INTO t (id, d) VALUES (20000, 1)");
       yield* p.command("SYSTEM STOP MERGES t");
@@ -362,7 +388,16 @@ serverTests("files of dropped columns and indexes", (it) => {
           "change",
           "ALTER TABLE t DROP COLUMN c;\nALTER TABLE t ADD COLUMN e UInt64",
         );
-        yield* p.apply(url);
+        const { confirmation } = yield* p.at(p.url)(["migrate", "plan"]);
+        const { exitCode, stderr } = yield* clickbox(
+          ["migrate", "apply", "--confirm", confirmation, p.migrations],
+          url,
+          p.cwd,
+        );
+        expect(exitCode).toBeFalsy();
+        expect(stderr).toMatch(
+          /Could not check whether t has files of an earlier column e.*Grant SELECT on system\.mutations/,
+        );
         yield* p.addMigration("again", "ALTER TABLE t ADD COLUMN c UInt64");
         yield* p.apply(
           url,

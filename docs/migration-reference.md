@@ -101,9 +101,9 @@ If the account has `alter_sync = 0`, Clickbox sends `alter_sync = 1` with every 
 
 ### Using a dropped name again
 
-ClickHouse deletes the files of a dropped column or index in the background. Until they are gone, a new index with the same name can hide rows. If the deletion was stopped, a new column with the same name shows the old values. So before Clickbox adds a name that was dropped or renamed earlier, it checks that the server has none of the old files, and stops if it finds some. See [a stopped cleanup](recovery.md#a-stopped-cleanup).
+ClickHouse deletes the files of a dropped column or index in the background. Until they are gone, a new index with the same name can hide rows. If the deletion was stopped, a new column with the same name shows the old values. So before Clickbox adds a column or an index, it checks that the server has no old files that the new one could read, and stops if it finds some. See [a stopped cleanup](recovery.md#a-stopped-cleanup).
 
-For a table with rows, the check reads system tables. Without these grants, Clickbox stops and names what is missing:
+For a table with rows, the check reads system tables. Without these grants, Clickbox stops and names what is missing. If no migration used the name before, it only prints a warning, because then there are old files only if someone made a change by hand:
 
 | Statement | Grant `SELECT` on |
 | --- | --- |
