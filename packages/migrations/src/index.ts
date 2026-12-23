@@ -18,7 +18,13 @@ import {
   waits,
 } from "./model.ts";
 import { checkCopied, checkLateWrites, waitingRebuild } from "./rebuild.ts";
-import { additions, notReady, reused, waiting } from "./leftovers.ts";
+import {
+  additions,
+  clearedLater,
+  notReady,
+  reused,
+  waiting,
+} from "./leftovers.ts";
 import {
   awaitParts,
   keepsFailing,
@@ -89,6 +95,8 @@ type Live = {
   absent: ReadonlySet<string>;
   // The names that each statement adds.
   added: Effect.Success<ReturnType<typeof additions>>;
+  // The projections that a later statement of this run clears.
+  cleared: Effect.Success<ReturnType<typeof clearedLater>>;
   // The statements that ran before this run.
   earlier: ReadonlySet<string>;
   // Statements on ordinary views.
@@ -230,6 +238,7 @@ const execute = Effect.fn("Migrator.execute")(function* (
       new Map([[step.path, live.added.get(step.path) ?? []]]),
       [step],
       (path) => live.earlier.has(path),
+      live.cleared,
     );
     for (const note of notes.values())
       yield* Console.error("Clickbox: " + note);
@@ -351,7 +360,7 @@ const execute = Effect.fn("Migrator.execute")(function* (
           step.sql,
           attempt,
           undefined,
-          step.kind === "modifyColumn" || step.kind === "materializeProjection",
+          step.kind === "modifyColumn" || changesParts(step.kind),
         ),
   );
   // ClickHouse waits for the mutation, so a good answer means that it is done.
@@ -666,6 +675,7 @@ const applyLive = Effect.fn("Migrator.applyLive")(function* (
     rewrites: reviewed.rewrites,
     absent: reviewed.absent,
     added: yield* additions(steps, reviewed.absent, reviewed.idle),
+    cleared: yield* clearedLater(pending, reviewed.absent, reviewed.idle),
     earlier: new Set(
       steps.slice(0, steps.length - pending.length).map((step) => step.path),
     ),
@@ -877,6 +887,7 @@ function makeMigrator(lock: Semaphore.Semaphore) {
                 yield* additions(steps, views.absent, views.idle),
                 pending,
                 (path) => !waiting.has(path),
+                yield* clearedLater(pending, views.absent, views.idle),
               )
             : new Map<string, string>();
           const reads = preview

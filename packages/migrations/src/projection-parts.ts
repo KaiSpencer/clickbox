@@ -12,17 +12,21 @@ import { terminal } from "./attempt.ts";
 import { singleSteps } from "./model.ts";
 import type { MigrationSteps } from "./source.ts";
 
-// MATERIALIZE PROJECTION changes no definition, so nothing but the mutation
-// shows whether it has finished. Clickbox always waits for one server only, so
+// MATERIALIZE and CLEAR PROJECTION change no definition, so nothing but the
+// mutation shows whether one has finished. Clickbox always waits for one server only, so
 // the mutation on that server is the proof.
 type Step = MigrationSteps[number];
 
-const materialize = Schema.is(
+const alter = Schema.is(
   Schema.Struct({
     command_list: Schema.Struct({
       children: Schema.Tuple([
         Schema.Struct({
-          command_type: Schema.Literal("MATERIALIZE_PROJECTION"),
+          command_type: Schema.Literals([
+            "MATERIALIZE_PROJECTION",
+            "DROP_PROJECTION",
+          ]),
+          clear_projection: Schema.Boolean,
           projection: Schema.Struct({ name: Schema.String }),
           // Clickbox never sends this, and it leaves the other partitions out.
           partition: Schema.optional(Schema.Undefined),
@@ -31,12 +35,15 @@ const materialize = Schema.is(
     }),
   }),
 );
-// The projection that a statement builds. Parsed, because each server version
-// writes names and IF EXISTS in its own way.
-const built = Effect.fn("ProjectionParts.built")(function* (sql: string) {
+// What a statement does, and to which projection. Parsed, because each server
+// version writes names and IF EXISTS in its own way.
+const read = Effect.fn("ProjectionParts.read")(function* (sql: string) {
   const ast = yield* Effect.option(parseExact(sql));
-  return ast._tag === "Some" && materialize(ast.value)
-    ? ast.value.command_list.children[0].projection.name
+  if (ast._tag === "None" || !alter(ast.value)) return undefined;
+  const [command] = ast.value.command_list.children;
+  const clears = command.clear_projection;
+  return clears || command.command_type === "MATERIALIZE_PROJECTION"
+    ? { clears, name: command.projection.name }
     : undefined;
 });
 
@@ -55,7 +62,7 @@ export const mutationsBefore = Effect.fn("ProjectionParts.before")(function* (
   step: Step,
 ) {
   const db = yield* Database;
-  const name = (yield* built(step.sql)) ?? "";
+  const name = (yield* read(step.sql))?.name ?? "";
   const found = yield* db
     .rows(
       `SELECT
@@ -122,9 +129,9 @@ export const partsState = Effect.fn("ProjectionParts.state")(function* (
     .split(":")
     .find((part) => /^m\d+$/.test(part))
     ?.slice(1);
-  const name = yield* built(step.sql);
+  const wanted = yield* read(step.sql);
   const state = (state: PartsState) => state;
-  if (last === undefined || name === undefined) return state({ is: "unknown" });
+  if (last === undefined || !wanted) return state({ is: "unknown" });
   // The log goes first. Whatever it says has ended, the mutations below then
   // show in full.
   const logged = yield* terminal(attempt, step.sql);
@@ -149,8 +156,11 @@ export const partsState = Effect.fn("ProjectionParts.state")(function* (
   const own: (typeof rows)[number][] = [];
   for (const row of rows) {
     if (BigInt(row.n) <= BigInt(last)) continue;
-    const command = row.command.replace(/^\(([^]*)\)$/, "$1");
-    if ((yield* built("ALTER TABLE t " + command)) === name) own.push(row);
+    const command = yield* read(
+      "ALTER TABLE t " + row.command.replace(/^\(([^]*)\)$/, "$1"),
+    );
+    if (command?.name === wanted.name && command.clears === wanted.clears)
+      own.push(row);
   }
   // On ClickHouse Cloud, a killed mutation stays in the list.
   if (own.some((row) => row.done && !row.killed)) return state({ is: "done" });
@@ -215,7 +225,7 @@ export const awaitParts = Effect.fn("ProjectionParts.await")(function* (
     if (idle === 4) break;
     if (!said)
       yield* Console.error(
-        `Clickbox: The answer ended before MATERIALIZE PROJECTION on ${step.target} had finished. Waiting for the server to finish it.`,
+        `Clickbox: The answer ended before ${step.kind === "clearProjection" ? "CLEAR" : "MATERIALIZE"} PROJECTION on ${step.target} had finished. Waiting for the server to finish it.`,
       );
     said = true;
     yield* Effect.sleep(interval);

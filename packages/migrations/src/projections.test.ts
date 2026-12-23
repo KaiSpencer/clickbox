@@ -3,7 +3,8 @@ import { Database } from "@clickbox/core";
 import { expect, it } from "@effect/vitest";
 import { Effect } from "effect";
 import { parseChanges } from "./generate.ts";
-import { additions, notCleaned, reused } from "./leftovers.ts";
+import { unmarked } from "@clickbox/core/exact";
+import { additions, clearedLater, notCleaned, reused } from "./leftovers.ts";
 import { classify } from "./model.ts";
 import { olderServer } from "./older-server.ts";
 import {
@@ -21,7 +22,12 @@ const table = (engine: string, projections = "", settings = "") =>
 const T = table("MergeTree");
 const ADD = "ALTER TABLE t ADD PROJECTION p (SELECT n ORDER BY n)";
 const DROP = "ALTER TABLE t DROP PROJECTION p";
+const CLEAR = "ALTER TABLE t CLEAR PROJECTION p";
 const BUILD = "ALTER TABLE t MATERIALIZE PROJECTION p";
+// These look the same as text.
+const [X, Y] = ["`p\\xFF`", "`p\uFFFD`"].map(
+  (name) => (sql: string) => sql.replace(/PROJECTION p/, "PROJECTION " + name),
+) as [(sql: string) => string, (sql: string) => string];
 const NOTHING =
   /^Nothing to change, so Clickbox records the statement without running it\.$/;
 const ADD_Q = "ADD PROJECTION q (SELECT id ORDER BY id)";
@@ -88,15 +94,26 @@ it.effect.each<readonly [string[], RegExp]>([
     [T, ADD.replace("(SELECT n", "(SELECT dictGet('d', 'v', id), n")],
     /dictGet/,
   ],
-  // It deletes stored data, and Clickbox does not follow it yet.
-  [[T, ADD, "ALTER TABLE t CLEAR PROJECTION p"], /CLEAR PROJECTION/],
-  // ClickHouse would accept a wrong name and do nothing.
-  [[T, ADD, BUILD.replace("N p", "N q")], /No projection t\.q exists/],
-  [
-    [T, ADD, BUILD + ", ADD COLUMN c UInt8"],
-    /MATERIALIZE PROJECTION must be in a statement of its own/,
-  ],
-  [[T, ADD, BUILD + " IN PARTITION 1"], /IN PARTITION/],
+  ...["CLEAR", "MATERIALIZE"].flatMap((action): [string[], RegExp][] => {
+    const sql = `ALTER TABLE t ${action} PROJECTION p`;
+    return [
+      // ClickHouse would accept a wrong name and do nothing.
+      [[T, ADD, sql.replace("N p", "N q")], /No projection t\.q exists/],
+      [
+        [T, ADD, sql + ", ADD COLUMN c UInt8"],
+        new RegExp(action + " PROJECTION must be in a statement of its own"),
+      ],
+      [[T, ADD, sql + " IN PARTITION 1"], /IN PARTITION/],
+      ...[
+        "mutations_sync = 2",
+        "alter_sync = 2",
+        "alter_sync=1, mutations_sync=2",
+      ].map((set): [string[], RegExp] => [
+        [T, ADD, `${sql} SETTINGS ${set}`],
+        /cannot wait for all replicas\. Leave SETTINGS out, or use 1/,
+      ]),
+    ];
+  }),
   // An older migration can have both, but building it could give wrong results.
   [
     [
@@ -109,14 +126,6 @@ it.effect.each<readonly [string[], RegExp]>([
     ],
     /can keep rows that a merge removes.*'rebuild' first/,
   ],
-  ...[
-    "mutations_sync = 2",
-    "alter_sync = 2",
-    "alter_sync=1, mutations_sync=2",
-  ].map((set): [string[], RegExp] => [
-    [T, ADD, `${BUILD} SETTINGS ${set}`],
-    /cannot wait for all replicas\. Use SETTINGS mutations_sync = 1/,
-  ]),
 ])("refuses %s", ([sql, reason]) =>
   Effect.gen(function* () {
     const error = yield* Effect.flip(last(sql));
@@ -163,6 +172,23 @@ it.effect.each<readonly [string[], boolean, RegExp]>([
   [[T, ADD, BUILD], true, /can take hours.*free disk space/],
   [[T, ADD, BUILD + " SETTINGS mutations_sync = 1"], true, /can take hours/],
   [[T, BUILD.replace("N p", "N IF EXISTS p")], false, NOTHING],
+  [[T, CLEAR.replace("N p", "N IF EXISTS p")], false, NOTHING],
+  [[T, ADD, CLEAR], false, /slower until it is built again\.$/],
+  [
+    [T, ADD, BUILD, CLEAR],
+    false,
+    /throws away what MATERIALIZE PROJECTION in 2\/migration\.sql built.*Run MATERIALIZE PROJECTION again/,
+  ],
+  [[T, ADD, CLEAR, BUILD], true, /^(?!.*throws)/],
+  [[T, X(ADD), Y(ADD), X(BUILD), Y(CLEAR)], false, /^(?!.*throws)/],
+  [[T, X(ADD), Y(ADD), X(BUILD), X(CLEAR)], false, /throws away/],
+  // The table takes its projections along.
+  [
+    [T, ADD, BUILD, "RENAME TABLE t TO u", CLEAR.replace("E t", "E u")],
+    false,
+    /throws away/,
+  ],
+  [[T, ADD, BUILD, DROP, ADD, CLEAR], false, /^(?!.*throws)/],
   // The order of the actions makes no difference.
   ...[
     `ALTER TABLE t DROP PROJECTION p, ${ADD_Q}`,
@@ -370,7 +396,7 @@ it.effect.each<readonly [string, string[], number, boolean, number[]]>([
     ).pipe(
       Effect.provideService(
         Database,
-        server(() => (empty ? [{ name: "t" }] : [])),
+        server(() => (empty ? [{ name: "t", empty: 1 }] : [])),
       ),
     );
     expect([...notes.keys()]).toEqual(noted.map((i) => `${i}/migration.sql`));
@@ -470,6 +496,200 @@ it.effect("says how to build a projection only if nothing here does", () =>
     const apart = yield* read([T, ADD, BUILD]);
     const reviewed = yield* validateDeployment(apart);
     expect(review(apart[1]!, reviewed).warnings.join()).toMatch(covers);
+    expect((yield* notes([T, ADD, CLEAR]))[1]).toMatch(covers);
+    expect((yield* notes([T, ADD, BUILD, CLEAR]))[3]).toMatch(
+      /Write CLEAR PROJECTION before it/,
+    );
+  }),
+);
+
+const COPY = "INSERT INTO u SELECT * FROM t";
+it.effect.each<
+  readonly [string, string[], boolean, (readonly [number, object])?]
+>([
+  ["right after it", [ADD, CLEAR], true],
+  ["after it is built", [ADD, BUILD, CLEAR, BUILD], true],
+  ["before the last ADD", [ADD, CLEAR, DROP, ADD], false],
+  ["after the last ADD", [ADD, DROP, ADD, CLEAR], true],
+  [
+    "another projection",
+    [ADD, ADD.replace("N p", "N q"), CLEAR.replace("N p", "N q")],
+    false,
+  ],
+  ["another table", [ADD, ADD_U, CLEAR.replace("E t", "E u")], false],
+  ["after a swap", [ADD, SWAP, CLEAR.replace("E t", "E u")], true],
+  [
+    "after a swap that names it second",
+    [ADD, "EXCHANGE TABLES u AND t", CLEAR.replace("E t", "E u")],
+    true,
+  ],
+  [
+    "for a table that takes the name of a dropped one",
+    [ADD, ADD_U, "DROP TABLE t", "RENAME TABLE u TO t", CLEAR],
+    false,
+  ],
+  ["before the table is dropped", [ADD, CLEAR, "DROP TABLE t"], true],
+  [
+    "before an ADD that changes nothing",
+    [
+      ADD,
+      CLEAR,
+      ADD.replace("p (", "IF NOT EXISTS p (") + ", ADD COLUMN c Int8",
+    ],
+    true,
+  ],
+  ["the other table of a swap", [ADD, SWAP, ADD, CLEAR], false],
+  [
+    "after a rename",
+    [ADD, "RENAME TABLE t TO v", CLEAR.replace("E t", "E v")],
+    true,
+  ],
+  [
+    "after a backfill",
+    [ADD, CLEAR],
+    false,
+    [3, { requires: "job", digest: "x" }],
+  ],
+  [
+    "after a backfill that several actions wait for",
+    [ADD, "ALTER TABLE t ADD COLUMN x UInt8, ADD COLUMN y UInt8", CLEAR],
+    false,
+    [3, { requires: "job", digest: "x" }],
+  ],
+  ["both after a backfill", [ADD, CLEAR], true, [2, { requires: "job" }]],
+  [
+    "after a copy",
+    [ADD, COPY, CLEAR],
+    false,
+    [3, { copy: "t", kind: "insert" }],
+  ],
+])("a CLEAR of the same run settles the note: %s", ([, sql, settled, change]) =>
+  Effect.gen(function* () {
+    const plain = yield* read(
+      [T, U, ...sql].map((s) => (s === COPY ? ADD_U : s)),
+    );
+    const steps = together(plain, 2);
+    const { absent, idle } = yield* validateDeployment(steps);
+    if (change) {
+      Object.assign(steps[change[0]]!, change[1]);
+      if (change[0] === 2)
+        for (const step of steps.slice(2)) Object.assign(step, change[1]);
+    }
+    const cleared = yield* clearedLater(steps.slice(2), absent, idle);
+    expect(cleared.has(steps[2]!.path + " p")).toBe(settled);
+  }),
+);
+
+it.effect("a CLEAR settles no note for a name that only looks the same", () =>
+  Effect.gen(function* () {
+    const steps = together(
+      yield* read([
+        T,
+        X(ADD),
+        Y(ADD),
+        X(DROP),
+        Y(DROP),
+        X(ADD),
+        Y(ADD),
+        Y(CLEAR),
+      ]),
+      5,
+    );
+    const { absent, idle } = yield* validateDeployment(steps);
+    const pending = steps.slice(5);
+    const cleared = yield* clearedLater(pending, absent, idle);
+    expect(cleared.size).toBe(1);
+    const notes = yield* reused(
+      yield* additions(steps, absent, idle),
+      pending,
+      (path) => !pending.some((step) => step.path === path),
+      cleared,
+    ).pipe(
+      Effect.provideService(
+        Database,
+        server(() => [{ name: "t", empty: 0 }]),
+      ),
+    );
+    expect([...notes.values()].map((note) => unmarked(note))).toEqual([
+      expect.stringContaining("CLEAR PROJECTION `p\\xFF`"),
+    ]);
+  }),
+);
+
+// CLEAR waits for one server only, and others can still have old files.
+it.effect.each<readonly [string, object[], boolean, number]>([
+  ["a table with one copy", [{ name: "t", empty: 0 }], true, 0],
+  ["one without a CLEAR", [{ name: "t", empty: 0 }], false, 1],
+  ["an empty one", [{ name: "t", empty: 1 }], false, 0],
+  // The query leaves out replicated tables, whether they are empty or not.
+  ["one that is replicated or hidden", [], true, 1],
+])("settles the note for %s", ([, tables, clears, count]) =>
+  Effect.gen(function* () {
+    const steps = together(
+      yield* read([T, ADD, DROP, ADD, clears ? CLEAR : BUILD]),
+      3,
+    );
+    const { absent, idle } = yield* validateDeployment(steps);
+    const pending = steps.slice(3);
+    const notes = yield* reused(
+      yield* additions(steps, absent, idle),
+      pending,
+      (path) => !pending.some((step) => step.path === path),
+      yield* clearedLater(pending, absent, idle),
+    ).pipe(
+      Effect.provideService(
+        Database,
+        server(() => tables),
+      ),
+    );
+    expect(notes.size).toBe(count);
+  }),
+);
+
+it.effect("says that CLEAR can change how queries behave", () =>
+  Effect.gen(function* () {
+    const step = (yield* read([T, ADD, CLEAR]))[2]!;
+    expect(classify(step)).toMatchObject({
+      compatibility: "behavioral",
+      dataImpact: "none",
+      approval: false,
+    });
+  }),
+);
+
+it.effect("tells a finished CLEAR from a finished MATERIALIZE", () =>
+  Effect.gen(function* () {
+    const step = (yield* read([T, ADD, CLEAR]))[2]!;
+    const state = (command: string, of = step) =>
+      partsState(of, "a:m7:b").pipe(
+        Effect.map((found) => found.is),
+        Effect.provideService(
+          Database,
+          server((sql) =>
+            sql.includes("FROM system.mutations")
+              ? [
+                  {
+                    n: "8",
+                    id: "mutation_8.txt",
+                    command,
+                    done: 1,
+                    killed: 0,
+                    left: 0,
+                    reason: "",
+                  },
+                ]
+              : [],
+          ),
+        ),
+      );
+    expect(yield* state("(CLEAR PROJECTION p)")).toBe("done");
+    expect(yield* state("(MATERIALIZE PROJECTION p)")).toBe("unknown");
+    expect(yield* state("(DROP PROJECTION p)")).toBe("unknown");
+    // The server prints the byte itself, so it is read as hex.
+    const exact = (yield* read([T, X(ADD), X(CLEAR)]))[2]!;
+    const hex = Buffer.from("(CLEAR PROJECTION `p\xff`)", "latin1");
+    expect(yield* state("\0" + hex.toString("hex"), exact)).toBe("done");
+    expect(yield* state(Y("(CLEAR PROJECTION p)"), exact)).toBe("unknown");
   }),
 );
 
@@ -505,6 +725,13 @@ it.effect.each<readonly [string, Row[], string | undefined, boolean, object]>([
   [
     "another action",
     [{ n: "8", command: "(CLEAR PROJECTION p)", done: 1 }],
+    undefined,
+    false,
+    { is: "unknown" },
+  ],
+  [
+    "a DROP",
+    [{ n: "8", command: "(DROP PROJECTION p)", done: 1 }],
     undefined,
     false,
     { is: "unknown" },
