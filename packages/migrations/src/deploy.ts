@@ -150,10 +150,12 @@ export const nothingCreated = (
 // CREATE OR REPLACE VIEW deletes whatever has the name, even a table with its
 // rows, IF NOT EXISTS keeps it, and DROP VIEW also deletes a materialized view
 // with its rows. Call this right before the statement, with the UUID of the view
-// that it may replace or drop, or none if nothing may have the name.
+// that it may replace or drop, or none if nothing may have the name. A drop can
+// also be of a materialized view.
 export const asPlanned = Effect.fn("Migration.asPlanned")(function* (
   step: Extract<MigrationSteps[number], { kind: "ordinaryView" | "dropView" }>,
   expected: string | undefined,
+  engine: "View" | "MaterializedView" = "View",
 ) {
   const db = yield* Database;
   const { target } = step;
@@ -176,7 +178,7 @@ export const asPlanned = Effect.fn("Migration.asPlanned")(function* (
   if (
     none
       ? found.length || (yield* tableExists(target))
-      : found[0]?.engine !== "View" ||
+      : found[0]?.engine !== engine ||
         (expected !== undefined && found[0].uuid !== expected)
   )
     return yield* fault(
@@ -1857,8 +1859,8 @@ export const resolveAttempt = Effect.fn("Migration.resolve")(function* (
         " No history was recorded.",
     );
   if (
-    step.kind === "dropView" &&
-    before.some((t) => t.name === step.target && t.engine === "View") &&
+    (step.kind === "dropView" || step.kind === "dropTable") &&
+    before.some((t) => t.name === step.target) &&
     (yield* tableExists(step.target))
   )
     return yield* fault(
