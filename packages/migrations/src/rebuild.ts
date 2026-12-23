@@ -724,12 +724,13 @@ export const waitingRebuild = Effect.fn("Rebuild.waiting")(function* (
     );
     const views = state.source!.views;
     // Nobody should pause writes only to learn this.
-    const first = [
-      unsettledRows(r, content),
-      withoutRejections(state.records).length
-        ? undefined
-        : (yield* otherJobs(root, r, history))?.reason,
-    ].filter(Boolean);
+    // Once the copy has sent something, they are paused already.
+    const first = withoutRejections(state.records).length
+      ? []
+      : [
+          unsettledRows(r, content),
+          (yield* otherJobs(root, r, history))?.reason,
+        ].filter(Boolean);
     return {
       ...at,
       table: r.table,
