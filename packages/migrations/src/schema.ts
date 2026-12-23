@@ -15,6 +15,7 @@ import * as Scope from "effect/Scope";
 import { externalSteps, readSteps, type MigrationSteps } from "./source.ts";
 import { validateReplay } from "./validate.ts";
 import { exchange } from "./model.ts";
+import { creationOrder } from "./order.ts";
 import {
   checkExchange,
   checkNewQuery,
@@ -107,9 +108,11 @@ export const definitions = Effect.fn("Schema.definitions")(function* (
       return yield* fault(s.path, "Duplicate definition for " + s.target);
     seen.add(s.target);
   }
-  return steps.sort(
-    (a, b) => Number(a.kind === "view") - Number(b.kind === "view"),
-  );
+  return yield* creationOrder(steps, (s) => ({
+    name: s.target,
+    sql: s.sql,
+    kind: s.kind === "view" ? "materialized view" : "table",
+  }));
 });
 
 // Contracts are never written by migrations. Validate the whole history

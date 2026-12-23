@@ -27,6 +27,7 @@ import {
   replacedIn,
   viewParts,
 } from "./definition.ts";
+import { creationOrder, ordered } from "./order.ts";
 import { changedClauses } from "./rejection.ts";
 import type { Snapshot } from "./catalog.ts";
 
@@ -717,7 +718,7 @@ export const changes = Effect.fn("Schema.changes")(function* (
       edits.push(alter + ttl.to + "TTL " + ttl.wants!.sql + ";");
     edits.splice(firstEdit, 0, ...early);
   }
-  for (const t of after) {
+  for (const t of yield* creationOrder(after, ordered)) {
     const previous = before.find((o) => o.name === t.name);
     if (
       t.engine === "MaterializedView" &&

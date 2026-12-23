@@ -51,6 +51,8 @@ Keep four inputs separate. Generate compares the desired schema with all committ
 
 Cache reconstructed states locally under ignored `.clickbox/`. Invalidate from the first changed migration and include external definitions, configuration, engine version and adapter version in cache identity. A cold replay must give the same answer. Never run operational backfills or arbitrary data writes during schema reconstruction.
 
+Generate, adopt, reconcile and the desired schema create objects in one order, from `order.ts`: tables, then ordinary views, each after the views that it reads, then materialized views. Plans and approval tokens hash the SQL in that order, and adoption compares a saved baseline with it. Never move objects that Clickbox already accepts, not even a refreshable view behind the one in its `DEPENDS ON`.
+
 Within a command, one chDB session replays the history once and continues when the expected schema only gains statements, so approval, preflight and the final check compare the live target with one expectation. The cache holds only that expected schema. Anything read from the target (definitions, identities, journal, mutations and grants) is read again at every step and never kept.
 
 Preserve original engine arguments, cluster clauses and settings for comparison and deployment. A separate embedded adapter may map supported replicated engines to local equivalents or substitute fixture sources. Allow typed engine overrides that inherit columns and expressions. Report adaptations and unverified behavior. If the original semantics cannot be reconstructed, require an explicitly isolated compatible server for verification or block the affected diff. Never derive production changes solely from adapted DDL.
