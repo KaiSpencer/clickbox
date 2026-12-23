@@ -94,6 +94,28 @@ const additions = (from: Snapshot, to: Snapshot) =>
   });
 
 /**
+ * The columns that these statements modify, with the type that the plan expects
+ * them to have. With another type, the same statement could rewrite values.
+ */
+const modified = (
+  statements: readonly Pick<
+    ReturnType<typeof classify>,
+    "kind" | "target" | "column" | "actions"
+  >[],
+  from: Snapshot,
+) =>
+  statements
+    .flatMap((statement) => statement.actions ?? [statement])
+    .flatMap(({ kind, target, column }) => {
+      const type =
+        kind === "modifyColumn" &&
+        from
+          .find((table) => table.name === target)
+          ?.columns.find(([name]) => name === column)?.[1];
+      return column && type ? [{ table: target, column, type }] : [];
+    });
+
+/**
  * How a disposable database gets from one set of definitions to another without
  * losing or rewriting a row, or why it cannot. The definitions must be what one
  * server runs. Nothing here may reach a deployment.
@@ -148,6 +170,7 @@ export const inPlaceChanges = Effect.fn("Schema.inPlaceChanges")(
     return {
       safe: true as const,
       adds: additions(from, to),
+      modifies: modified(result.changes, from),
       statements,
       notes: [
         // Its table holds only the result of the view, and any refresh replaces
@@ -231,54 +254,75 @@ const renames = (step: MigrationSteps[number]) =>
   /^(renameTable|exchange)/.test(step.kind);
 
 /**
- * The statements whose effect on rows a comparison of schemas does not show. For
- * an INSERT, that includes the views that its rows pass through at that point.
+ * A table counts as empty in the migration that creates it, but an INSERT or a
+ * view can fill it there. What follows for such a table then counts as a later
+ * migration, so that its effect on those rows shows.
+ */
+const placed = (
+  steps: MigrationSteps,
+  place: (step: MigrationSteps[number], i: number) => string,
+  /** The statements before this one are known to have run. */
+  start = 0,
+) => {
+  const filled = new Set<string>();
+  let anywhere = false;
+  return steps.map((step, i) => {
+    if (i < start) return { ...step, path: place(step, i) };
+    const table = step.kind === "view" ? step.destination : step.target;
+    const later = anywhere || filled.has(table);
+    if (step.kind === "insert" || step.kind === "view") filled.add(table);
+    // Those rows have another name now.
+    if (renames(step) && filled.size) anywhere = true;
+    return { ...step, path: later ? `later${i}/${i}` : place(step, i) };
+  });
+};
+
+/** Messages name the file, and not the place from above. */
+const review = (steps: MigrationSteps, places: MigrationSteps) =>
+  validateReplay(places).pipe(
+    Effect.mapError((error) => {
+      if (!(error instanceof InvalidMigration)) return error;
+      const at = places.findIndex((step) => step.path === error.path);
+      const { path } = steps[at] ?? error;
+      return new InvalidMigration({ path, reason: error.reason });
+    }),
+  );
+
+/**
+ * The statements whose effect on rows a comparison of schemas does not show.
+ * That effect depends on all definitions at that point: a default fills a column
+ * that an INSERT leaves out, and a view passes its rows on. To follow the rows
+ * would need every rule of ClickHouse, so this takes the whole schema.
  */
 const movesRows = Effect.fn("Schema.movesRows")(function* (
   steps: MigrationSteps,
 ) {
-  const reviewed = yield* validateReplay(steps);
+  const places = placed(steps, (step) => step.path);
+  const reviewed = yield* review(steps, places);
   const defined = yield* definedViews([...steps]);
-  type Edges = NonNullable<ReturnType<typeof reviewed.get>>;
-  const active = new Map<string, { edges: Edges; key: string }>();
-  // After a rename, the names in a view can mean another table.
-  let anywhere = false;
-  const route = (table: string) => {
-    const reached = new Set([table]);
-    const passed = new Set<string>();
-    for (let size = -1; size !== passed.size;) {
-      size = passed.size;
-      for (const [name, { edges, key }] of active) {
-        const reads = edges.refresh ? edges.sources : [edges.source];
-        if (!anywhere && !reads.some((source) => reached.has(source))) continue;
-        passed.add(name + " " + key);
-        reached.add(edges.destination);
-      }
-    }
-    return [...passed].sort();
-  };
-  const found: { path: string; sql: string; key: string; route: string[] }[] =
-    [];
+  const replay = yield* openReplay();
+  // Replay leaves out the schedule of a view.
+  const views = new Map<string, string>();
+  const found: { path: string; sql: string; key: string; on: string }[] = [];
   for (const [i, step] of steps.entries()) {
     const { path, sql } = step;
-    const edges = reviewed.get(path);
-    if (edges)
-      active.set(step.target, {
-        edges,
-        key: yield* signature(defined[i]!.sql),
+    if (step.kind === "insert" || !keepsRows(places[i]!, reviewed))
+      found.push({
+        path,
+        sql,
+        key: yield* signature(sql),
+        on: JSON.stringify([
+          yield* replay.at(steps.slice(0, i)),
+          [...views].sort(([a], [b]) => (a < b ? -1 : 1)),
+        ]),
       });
-    if (step.kind === "dropView") active.delete(step.target);
-    if (renames(step) && active.size) anywhere = true;
-    if (keepsRows(step, reviewed) && step.kind !== "insert") continue;
-    found.push({
-      path,
-      sql,
-      key: yield* signature(sql),
-      route: step.kind === "insert" ? route(step.target) : [],
-    });
+    if (/^(view|modifyQuery|modifyRefresh)$/.test(step.kind))
+      views.set(step.target, yield* signature(defined[i]!.sql));
+    if (step.kind === "dropView") views.delete(step.target);
   }
   return found;
-});
+  // Only one replay can be open at a time.
+}, Effect.scoped);
 
 /**
  * How a disposable database that was built from one list of migration statements
@@ -303,7 +347,7 @@ export const migrationChanges = Effect.fn("Schema.migrationChanges")(
       const next = yield* movesRows(steps);
       const keys = (list: typeof old) => list.map((step) => step.key);
       const effects = (list: typeof old) =>
-        JSON.stringify(list.map(({ key, route }) => [key, route]));
+        JSON.stringify(list.map(({ key, on }) => [key, on]));
       if (effects(old) === effects(next))
         return yield* inPlaceChanges(before, after);
       const only = (list: typeof old, other: typeof old, what: string) => {
@@ -326,31 +370,19 @@ export const migrationChanges = Effect.fn("Schema.migrationChanges")(
         reasons: causes.length
           ? causes
           : [
-              "Statements that add, move or remove rows are in another order, or their rows pass through other views.",
+              "Statements that add, move or remove rows are in another order, or the tables and views before one of them have changed.",
             ],
       };
     }
-    // A table counts as empty in the migration that creates it. Here every table
-    // from before can have rows by now, and so can a new one that an INSERT or a
-    // view writes to. What follows for such a table counts as a later migration.
-    const filled = new Set<string>();
-    const placed = steps.map((step, i) => {
-      if (i < done.length) return { ...step, path: "before/" + i };
-      const table = step.kind === "view" ? step.destination : step.target;
-      const place = filled.has(table) ? "later" + i : "new";
-      if (step.kind === "insert" || step.kind === "view") filled.add(table);
-      return { ...step, path: place + "/" + i };
-    });
-    const reviewed = yield* validateReplay(placed).pipe(
-      Effect.mapError((error) => {
-        if (!(error instanceof InvalidMigration)) return error;
-        const at = placed.findIndex((step) => step.path === error.path);
-        const { path } = steps[at] ?? error;
-        return new InvalidMigration({ path, reason: error.reason });
-      }),
+    // Every table from before can have rows by now.
+    const places = placed(
+      steps,
+      (_, i) => (i < done.length ? "before/" : "new/") + i,
+      done.length,
     );
+    const reviewed = yield* review(steps, places);
     const fresh = steps
-      .map((step, i) => ({ ...step, at: placed[i]!.path }))
+      .map((step, i) => ({ ...step, at: places[i]!.path }))
       .slice(done.length);
     const risky = fresh.filter(
       (step) =>
@@ -369,7 +401,8 @@ export const migrationChanges = Effect.fn("Schema.migrationChanges")(
     // can be in any table.
     const earlier = yield* parsed(ran);
     const anywhere =
-      earlier.some((step) => step.kind !== "insert") || steps.some(renames);
+      earlier.some((step) => step.kind !== "insert") ||
+      steps.some((step) => step.kind === "view" || renames(step));
     const again = fresh.filter(
       (step) =>
         step.kind === "insert" &&
@@ -385,6 +418,7 @@ export const migrationChanges = Effect.fn("Schema.migrationChanges")(
         ),
       };
     const replay = yield* openReplay();
+    const from = yield* replay.at(steps.slice(0, done.length));
     // The migrations never made what this drops, but the user may have.
     const needless = (step: (typeof fresh)[number]) =>
       reviewed.absent.has(step.at);
@@ -404,9 +438,10 @@ export const migrationChanges = Effect.fn("Schema.migrationChanges")(
     });
     return {
       safe: true as const,
-      adds: additions(
-        yield* replay.at(steps.slice(0, done.length)),
-        yield* replay.at(steps),
+      adds: additions(from, yield* replay.at(steps)),
+      modifies: modified(
+        fresh.map((step) => classify(step)),
+        from,
       ),
       statements: fresh
         .filter((step) => !needless(step))

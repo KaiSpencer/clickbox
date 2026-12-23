@@ -243,28 +243,47 @@ const rowsFrom = Effect.fn("Dev.rowsFrom")(function* (statements: Statements) {
     .map((s) => ({ ...s, path: earlier + s.path }));
 });
 
-const Column = Schema.Struct({ table: Schema.String, name: Schema.String });
+const Column = Schema.Struct({
+  table: Schema.String,
+  name: Schema.String,
+  type: Schema.String,
+});
+type Planned = { readonly table: string; readonly column?: string };
 /**
- * What a plan would create although the database has it. Only the user can have
- * made that, and IF NOT EXISTS would silently take it for the planned one.
+ * What the user changed in the database so that this plan could do something
+ * else than planned. IF NOT EXISTS would silently take a column of theirs for
+ * the planned one, and a new default would also change another type back.
  */
-const taken = Effect.fn("Dev.taken")(function* (
-  adds: readonly { readonly table: string; readonly column?: string }[],
+const conflicts = Effect.fn("Dev.conflicts")(function* (
+  adds: readonly Planned[],
+  modifies: readonly (Planned & { readonly type: string })[],
 ) {
-  if (!adds.length) return [];
+  if (!adds.length && !modifies.length) return [];
   const found = yield* (yield* Database)
     .rows(
-      `SELECT table, name FROM system.columns WHERE database = '${database}'`,
+      `SELECT table, name, type FROM system.columns WHERE database = '${database}'`,
     )
     .pipe(Effect.flatMap(decode(Column)));
-  return adds.flatMap(({ table, column }) =>
-    found.some((c) => c.table === table && (!column || c.name === column))
-      ? [
-          (column ? table + "." + column : table) +
-            ": this already exists here, but these definitions did not create it. To keep all other rows, remove or rename it yourself and restart clickbox dev.",
-        ]
-      : [],
-  );
+  const has = ({ table, column }: Planned) =>
+    found.find((c) => c.table === table && (!column || c.name === column));
+  return [
+    ...adds.flatMap((add) =>
+      has(add)
+        ? [
+            (add.column ? add.table + "." + add.column : add.table) +
+              ": this already exists here, but these definitions did not create it. To keep all other rows, remove or rename it yourself and restart clickbox dev.",
+          ]
+        : [],
+    ),
+    ...modifies.flatMap((change) => {
+      const type = has(change)?.type;
+      return type === change.type
+        ? []
+        : [
+            `${change.table}.${change.column}: this ${type ? "has the type " + type : "does not exist"} here, but the definitions made it ${change.type}. To keep all rows, change it back yourself and restart clickbox dev.`,
+          ];
+    }),
+  ];
 });
 
 /** A write failed, so the database matches no definitions. Never repeat it. */
@@ -582,9 +601,11 @@ export const apply = Effect.fn("Dev.apply")(function* (
       const planned = yield* wanted.source === "migrations"
         ? migrationChanges(base, wanted.statements, whole.filter(isEarlier))
         : inPlaceChanges(base, wanted.statements);
-      const conflicts = planned.safe ? yield* taken(planned.adds) : [];
-      const plan = conflicts.length
-        ? { safe: false as const, reasons: conflicts }
+      const changed = planned.safe
+        ? yield* conflicts(planned.adds, planned.modifies)
+        : [];
+      const plan = changed.length
+        ? { safe: false as const, reasons: changed }
         : planned;
       if (!current()) return outcome({ is: "superseded" });
       if (!plan.safe && mode === "keep")

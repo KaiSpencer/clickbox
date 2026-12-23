@@ -21,7 +21,7 @@ export const devServer = Effect.fn(function* (
   const reads: { count: number; on?: (count: number) => void } = { count: 0 };
   const writes: string[] = [];
   const loads: string[] = [];
-  const columns: { table: string; name: string }[] = [];
+  const columns: { table: string; name: string; type: string }[] = [];
   let failing: string | undefined;
   const marker = { id: "ours", project };
   const server = createServer(async (request, response) => {

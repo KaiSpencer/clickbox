@@ -189,6 +189,8 @@ it.live(
       const rename = "ALTER TABLE events RENAME COLUMN a TO c";
       const away = "ALTER TABLE v MODIFY QUERY SELECT id FROM other";
       const more = totals.replace("totals", "more");
+      const direct = "INSERT INTO v (id) VALUES (7)";
+      const standard = "ALTER TABLE events MODIFY COLUMN a String DEFAULT 'x'";
       // One of two equal statements is gone.
       expect(
         yield* changes([events, insert, insert], [events, insert]),
@@ -200,43 +202,16 @@ it.live(
         ["squashed beside an insert", [events, add, insert], [both, insert], 0],
         ["column added", [events, totals], [both, totals], 1],
         [
-          "view that no later insert reaches",
-          [events, other, insert.replace("events", "other")],
-          [events, other, totals, view, insert.replace("events", "other")],
+          "view after the inserts",
+          [events, other, insert],
+          [events, other, insert, totals, view],
           2,
         ],
         [
-          "view on a table that a later view fills",
-          [
-            events,
-            totals,
-            other,
-            insert.replace("events", "other"),
-            view.replace("VIEW v", "VIEW w").replace("events", "other"),
-          ],
-          [
-            events,
-            totals,
-            other,
-            more,
-            "CREATE MATERIALIZED VIEW x TO more AS SELECT id FROM totals",
-            insert.replace("events", "other"),
-            view.replace("VIEW v", "VIEW w").replace("events", "other"),
-          ],
-          2,
-        ],
-        [
-          "the same after a column was renamed",
-          [events, rename, other, insert.replace("events", "other")],
-          [
-            events,
-            rename,
-            other,
-            totals,
-            view,
-            insert.replace("events", "other"),
-          ],
-          2,
+          "statement after a rename",
+          [events, rename, totals],
+          [events, rename, totals.replace("id UInt64", "id UInt64, n UInt8")],
+          1,
         ],
       ] as const) {
         const result = yield* changes([...before], [...after]);
@@ -262,6 +237,33 @@ it.live(
           "insert before the view reads another table",
           [events, totals, other, view, away, insert],
           [events, totals, other, view, insert, away],
+        ],
+        [
+          "view before an insert into another table",
+          [events, other, insert.replace("events", "other")],
+          [events, other, totals, view, insert.replace("events", "other")],
+        ],
+        [
+          "an insert into a view that writes to another table",
+          [events, totals, more, view, direct, "DROP VIEW v"],
+          [
+            events,
+            totals,
+            more,
+            view.replace("TO totals", "TO more"),
+            direct,
+            "DROP VIEW v",
+          ],
+        ],
+        [
+          "default changed before an insert",
+          [events, "INSERT INTO events (id) VALUES (1)", standard],
+          [events, standard, "INSERT INTO events (id) VALUES (1)"],
+        ],
+        [
+          "column added before an insert",
+          [events, "INSERT INTO events (id) VALUES (1)"],
+          [both, "INSERT INTO events (id) VALUES (1)"],
         ],
         [
           "view behind a view before an insert",
@@ -309,6 +311,26 @@ it.live(
         expect(result.safe, name).toBe(false);
         expect("reasons" in result && result.reasons, name).not.toEqual([]);
       }
+      // A limit for a moment deletes rows that the same migration inserted.
+      const limit = (rows: number) =>
+        `ALTER TABLE m MODIFY SETTING max_rows_to_keep = ${rows}`;
+      const migration = (...statements: string[]) =>
+        [
+          "CREATE TABLE m (id UInt64) ENGINE = Memory SETTINGS max_rows_to_keep = 0",
+          "INSERT INTO m VALUES (1)",
+          "INSERT INTO m VALUES (2)",
+          ...statements,
+        ].map((sql, i) => ({ path: "2026_m/migration.sql#" + i, sql }));
+      expect(
+        yield* migrationChanges(migration(limit(0)), [
+          ...migration(limit(1), limit(0)),
+        ]),
+      ).toMatchObject({
+        safe: false,
+        reasons: [
+          expect.stringMatching(/^2026_m\/migration.sql: .*to_keep = 1$/),
+        ],
+      });
     }).pipe(Effect.provide(NodeServices.layer)),
   30_000,
 );
@@ -560,6 +582,12 @@ it.live(
           [events, totals, view],
           [events, totals, view, direct],
         ],
+        // A new view could bring the same rows back.
+        [
+          [events, totals, "INSERT INTO totals VALUES (1)"],
+          [events, totals],
+          [events, totals, view, insert],
+        ],
       ] as const) {
         const { server, loads } = yield* devServer(
           "/project",
@@ -602,9 +630,9 @@ it.live(
         (_, answer) => answer(),
       );
       columns.push(
-        { table: "events", name: "id" },
-        { table: "events", name: "x" },
-        { table: "mine", name: "id" },
+        { table: "events", name: "id", type: "UInt64" },
+        { table: "events", name: "x", type: "UInt16" },
+        { table: "mine", name: "id", type: "UInt64" },
       );
       const mine = totals.replace("TABLE totals", "TABLE IF NOT EXISTS mine");
       const start = (source: "schema" | "migrations", ...after: string[]) =>
@@ -633,6 +661,52 @@ it.live(
       expect(
         yield* start("migrations", events, column, narrow, mine),
       ).toMatchObject({ is: "altered" });
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  20_000,
+);
+
+it.live(
+  "a new default never changes a type that the user gave a column",
+  () =>
+    Effect.gen(function* () {
+      const table = events.replace("a String", "a UInt8");
+      const standard = "ALTER TABLE events MODIFY COLUMN a UInt8 DEFAULT 2";
+      const { server, writes, columns } = yield* devServer(
+        "/project",
+        steps(table),
+        (_, answer) => answer(),
+      );
+      const start = (source: "schema" | "migrations", ...after: string[]) =>
+        apply(
+          server,
+          { statements: steps(...after), notes: [], tables: [], source },
+          "keep",
+          () => true,
+        ).pipe(connected(server));
+      const edited = table.replace("a UInt8", "a UInt8 DEFAULT 2");
+      const a = { table: "events", name: "a", type: "UInt16" };
+      columns.push({ table: "events", name: "id", type: "UInt64" }, a);
+      for (const outcome of [
+        yield* start("migrations", table, standard),
+        yield* start("schema", edited),
+      ])
+        expect(outcome).toMatchObject({
+          is: "risky",
+          reasons: [
+            expect.stringMatching(
+              /^events\.a: this has the type UInt16 here, .* made it UInt8/,
+            ),
+          ],
+        });
+      expect(writes).toEqual([]);
+      // Another change does not touch that column.
+      expect(yield* start("migrations", table, add)).toMatchObject({
+        is: "altered",
+      });
+      a.type = "UInt8";
+      expect(yield* start("migrations", table, add, standard)).toMatchObject({
+        is: "altered",
+      });
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   20_000,
 );

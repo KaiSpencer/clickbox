@@ -126,5 +126,30 @@ INSERT INTO events VALUES (3, 'later');
     code: 0,
     stdout: all + "1\n3\n",
   });
+
+  // A new default must not change a type that the user gave the column.
+  const type = "SELECT toTypeName(name) FROM events LIMIT 1";
+  const modify = (to: string) => "ALTER TABLE events MODIFY COLUMN name " + to;
+  await dev(project, ...sql(modify("LowCardinality(String)")));
+  const fifth = "migrations/20260105000000_default/migration.sql";
+  const standard = modify("String DEFAULT 'none'") + ";\n";
+  await write(fifth, standard);
+  const typed = await dev(project, ...sql(type));
+  expect(typed).toMatchObject({ code: 1, stdout: "" });
+  expect(typed.stderr).toContain(
+    "events.name: this has the type LowCardinality(String) here",
+  );
+  // Once the type is back, the default is applied.
+  await rm(join(project.root, dirname(fifth)), { recursive: true });
+  await dev(project, ...sql(modify("String")));
+  await write(fifth, standard);
+  const applied = await dev(
+    project,
+    ...sql(type, "SELECT count() FROM events"),
+  );
+  expect(applied, applied.stderr).toMatchObject({
+    code: 0,
+    stdout: "String\n3\n",
+  });
   expect(requests).toBe(0);
 }, 180_000);
