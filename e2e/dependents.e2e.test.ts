@@ -83,6 +83,14 @@ serverTests("dependents of a renamed or dropped table", (it) => {
         for (const change of changes) yield* plan(change, uses);
         yield* remove(sql);
       }
+      // The server lists this one itself.
+      const listed = dictionary(
+        `QUERY 'SELECT id FROM ${db}.events WHERE {condition}'`,
+      );
+      expect(yield* create(listed)).toBe(true);
+      for (const change of changes)
+        yield* plan(change, /Live dependency on events\. Review/);
+      yield* remove(listed);
       // What a version cannot create, as in the test for swaps.
       expect(
         impossible.filter(

@@ -985,6 +985,14 @@ serverTests("EXCHANGE TABLES", (it) => {
             ),
         ),
       ).toEqual([]);
+      const { username, password } = new URL(p.url);
+      yield* p.command(
+        "CREATE " +
+          // The server reads it to create the table below.
+          source(
+            `TABLE 'source' DB '${db}' USER '${username}' PASSWORD '${password}'`,
+          ).replace(" x ", " lookup "),
+      );
       // None of these can use the tables.
       for (const sql of [
         "VIEW x AS SELECT id FROM source",
@@ -996,6 +1004,8 @@ serverTests("EXCHANGE TABLES", (it) => {
         `TABLE x ENGINE=Alias(${db}.source)`,
         "TABLE x ENGINE=Alias(currentDatabase(), 'x.events')",
         source(`TABLE 'source' DB '${db}'`),
+        source(`QUERY 'SELECT id FROM ${db}.source WHERE {condition}'`),
+        `TABLE x (id UInt64) ENGINE=Dictionary('${db}.lookup')`,
         "DICTIONARY x (id UInt64) PRIMARY KEY id SOURCE(HTTP(URL 'http://127.0.0.1/events' FORMAT 'TSV')) LAYOUT(FLAT()) LIFETIME(0)",
         "TABLE x (id UInt32) ENGINE=URL('http://127.0.0.1/events', 'TSV')",
       ]) {
@@ -1512,6 +1522,31 @@ serverTests("EXCHANGE TABLES", (it) => {
         expect(yield* Effect.promise(() => slowOutput)).toContain("verified");
         expect(yield* p.ids(p.table)).toEqual([1, 2, 3]);
         expect(yield* p.status).toBe("verified");
+      }),
+  );
+
+  it.effect.each(versions)(
+    "accepts two runs that check and finish a job at once: %s",
+    ([, version]) =>
+      Effect.gen(function* () {
+        const p = yield* jobOf(version);
+        // Version 2 also checks each batch. This is the last one.
+        const last = version === 1 ? /\/verified"/ : /\/v2\/check\/1"/;
+        const slow = yield* hold(p.url, (sql) => last.test(sql));
+        const output = start(p, slow.url, p.args);
+        yield* slow.waiting;
+        expect((yield* p.exec(p.args)).state).toBe("verified");
+        slow.release();
+        expect(yield* Effect.promise(() => output)).toContain("verified");
+        const rows = yield* p.rows(
+          `SELECT path, count() AS n FROM ${p.journal}_backfills WHERE database_name = currentDatabase() AND phase = 'verified' GROUP BY path HAVING n > 1 ORDER BY path`,
+        );
+        expect(rows).toHaveLength(version);
+        expect(yield* p.ids(p.table)).toEqual([1, 2, 3]);
+        expect(yield* p.status).toBe("verified");
+        yield* p.addMigration("swap", p.exchange);
+        yield* p.apply(p.url);
+        expect(yield* p.ids(p.original)).toEqual([1, 2, 3]);
       }),
   );
 

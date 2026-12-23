@@ -484,6 +484,7 @@ it.live.each<
   }),
 );
 
+const older = ["MaterializedView", "View", "Buffer", "Distributed", "Merge"];
 // One table of another database that stores its own rows.
 it.live.each<readonly [string, string, string | undefined, string?]>([
   [
@@ -614,7 +615,7 @@ it.live.each<readonly [string, string, string | undefined, string?]>([
   [
     "a materialized view that writes to it",
     "CREATE MATERIALIZED VIEW other.o TO app.t (id UInt32) AS SELECT id FROM other.x",
-    "other.o uses t",
+    "swap: other.o uses t",
     "MaterializedView",
   ],
   [
@@ -680,6 +681,24 @@ it.live.each<readonly [string, string, string | undefined, string?]>([
   [
     "a dictionary whose query has a condition",
     "CREATE DICTIONARY other.o (id UInt64) PRIMARY KEY id SOURCE(CLICKHOUSE(QUERY 'SELECT id FROM other.x WHERE {condition}')) LAYOUT(FLAT()) LIFETIME(0)",
+    undefined,
+    "Dictionary",
+  ],
+  [
+    "a dictionary whose query has a condition and reads the table",
+    "CREATE DICTIONARY other.o (id UInt64) PRIMARY KEY id SOURCE(CLICKHOUSE(QUERY 'SELECT id FROM app.t WHERE {condition}')) LAYOUT(FLAT()) LIFETIME(0)",
+    "other.o uses t",
+    "Dictionary",
+  ],
+  [
+    "a table that reads a dictionary",
+    "CREATE TABLE other.o (id UInt64) ENGINE = Dictionary('other.t')",
+    undefined,
+    "Dictionary",
+  ],
+  [
+    "a dictionary without a source",
+    "CREATE DICTIONARY other.o (id UInt64) PRIMARY KEY id LAYOUT(FLAT()) LIFETIME(0)",
     "Cannot tell whether",
     "Dictionary",
   ],
@@ -966,7 +985,9 @@ it.live.each<readonly [string, string, string | undefined, string?]>([
           Layer.succeed(Database)({
             rows: (query: string) =>
               Effect.succeed(
-                query.includes("is_temporary")
+                query.includes("is_temporary") &&
+                  // Older checks find these for a rename or drop.
+                  !(query.includes("engine NOT IN") && older.includes(engine))
                   ? [
                       {
                         ...reader("View", sql),

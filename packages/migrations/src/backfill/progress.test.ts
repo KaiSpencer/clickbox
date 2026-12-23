@@ -38,7 +38,12 @@ test("retains out-of-order checks and distinguishes writes from verification", (
 test("rejects conflicting evidence, extra paths and premature gates", () => {
   for (const row of [
     check,
+    { ...check, attempt: "c2", digest: "other" },
+    { ...check, attempt: "a" },
+    { ...check, attempt: "c2", phase: "started" as const },
     done,
+    { ...done, attempt: "b" },
+    { ...start, attempt: "b" },
     { ...start, path: "0" },
     { ...check, attempt: "final", path: "verified" },
     { ...start, digest: "other" },
@@ -64,6 +69,11 @@ test("requires a matching full-range check for each new schema and blocks change
     phase: "verified",
   });
   expect(replay("job:id:new").state).toBe("verified");
+  // Two runs can verify the job again at the same time.
+  rows.push({ ...rows.at(-1)!, attempt: "next2" });
+  expect(replay("job:id:new").state).toBe("verified");
+  rows.push(rows.at(-1)!);
+  expect(replay("job:id:new").state).toBe("blocked");
 });
 test("reports ETA only for visible work, using actual parallelism and complete estimates", () => {
   const details: Detail[] = [
@@ -155,7 +165,25 @@ test("does not call a job finished while its journal shows another run", () => {
     // The verified row of another run arrives first.
     expect(finished([...batch(0), other("started"), verified])).toBe(false);
     expect(finished([...batch(1), verified])).toBe(false);
-    expect(finished([...done, { ...verified, attempt: "end2" }])).toBe(false);
+    // Two runs can check and finish the job at the same time.
+    const twice = [
+      ...done,
+      { ...verified, attempt: "end2" },
+      ...(check ? [row(check + 1, "c2", "verified")] : []),
+    ];
+    expect(finished(twice)).toBe(true);
+    // An open, repeated or conflicting row still counts.
+    for (const extra of [
+      other("started"),
+      other("succeeded"),
+      { ...verified, attempt: "end3", digest: "job:id:other" },
+      { ...verified, attempt: "end3", phase: "started" as const },
+      verified,
+    ])
+      expect(finished([...twice, extra])).toBe(false);
+    expect(finished([...twice, other("started"), other("succeeded")])).toBe(
+      false,
+    );
     expect(
       finished([
         ...done,

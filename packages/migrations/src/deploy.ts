@@ -732,6 +732,13 @@ const windowTables = (sql: string) =>
     }),
     Effect.orElseSucceed((): string[] => []),
   );
+const dictionaryTable = Schema.is(
+  Schema.Struct({
+    storage: Schema.Struct({
+      engine: Schema.Struct({ name: Schema.Literal("Dictionary") }),
+    }),
+  }),
+);
 // Whether an object uses a table of the current database.
 const usesTable = Effect.fnUntraced(function* (
   row: { db: string; local: string; engine: string; sql: string },
@@ -777,7 +784,8 @@ const usesTable = Effect.fnUntraced(function* (
     return name === table && db === row.local;
   }
   if (row.engine === "Dictionary") {
-    if (!dictionary(ast)) return "unclear";
+    // A table with this engine reads a dictionary, which has its own definition.
+    if (!dictionary(ast)) return dictionaryTable(ast) ? false : "unclear";
     const { name, elements } = ast.dictionary.source;
     if (name.toLowerCase() !== "clickhouse")
       return otherSource.test(name) ? false : "unclear";
@@ -796,7 +804,8 @@ const usesTable = Effect.fnUntraced(function* (
           // A condition can qualify a column with the name of its table.
           key === "where"
             ? `SELECT 1 FROM (SELECT 1) AS \`${values.get("table")?.split(".").at(-1) ?? "t"}\` WHERE (${sql})`
-            : sql,
+            : // The server puts a condition on the keys here.
+              sql.replaceAll("{condition}", "(1 = 1)"),
         ),
       );
       uses.push(
