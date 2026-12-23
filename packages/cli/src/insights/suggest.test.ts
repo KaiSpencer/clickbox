@@ -229,6 +229,7 @@ const samples = (rows: number, ms: number): Sample[] =>
 const file = resolve("queries/a.sql");
 const judged = (values: {
   plan?: string;
+  before?: Sample[];
   after?: Sample[];
   changed?: boolean;
   other?: Sample[];
@@ -240,14 +241,19 @@ const judged = (values: {
     rows: 100_000,
     file: table + ".csv",
   });
-  const one = (name: string, after: Sample[], candidate: string) => ({
+  const one = (
+    name: string,
+    after: Sample[],
+    candidate: string,
+    before = samples(1_000_000, 100),
+  ) => ({
     name,
     added: false,
     results: "report" as const,
     changed: false,
     plans: { baseline: "", candidate },
     sql: { baseline: "", candidate: "" },
-    baseline: samples(1_000_000, 100),
+    baseline: before,
     candidate: after,
   });
   const report: Report = {
@@ -267,6 +273,7 @@ const judged = (values: {
           "Own",
           values.after ?? samples(1000, 10),
           values.plan ?? plan("i"),
+          values.before,
         ),
         changed: values.changed ?? false,
       },
@@ -306,6 +313,35 @@ test("suggests an index only when the plan and the rows agree", () => {
     helps: false,
     changed: true,
   });
+});
+
+test("tells a slower query from times that vary", () => {
+  const base = [3, 4, 9, 3, 12, 5, 7, 3, 6, 4];
+  const helps = (after: number[], before = base) =>
+    judged({
+      before: before.map((ms) => samples(1_000_000, ms)[0]!),
+      after: after.map((ms) => samples(1000, ms)[0]!),
+    }).helps;
+  // The median goes from 4.5 to 8 ms, but only six runs are slower.
+  expect(helps([8, 9, 2, 11, 3, 8, 2, 14, 9, 8].with(8, 5))).toBe(true);
+  // One more, and it counts.
+  expect(helps([8, 9, 2, 11, 3, 8, 2, 14, 9, 8])).toBe(false);
+  // As fast in every run, and slower in most runs with a lower median.
+  expect(helps(base)).toBe(true);
+  expect(helps([4, 5, 4, 4, 4, 6, 4, 4, 7, 4.4])).toBe(true);
+  // Slower in six runs, and as fast in the others.
+  const often = (ms: number, more: number) =>
+    helps(
+      base.map((_, i) => (i < 6 ? more : ms)),
+      base.map(() => ms),
+    );
+  expect(often(100, 200)).toBe(false);
+  expect(often(1000, 1005)).toBe(false);
+  expect(often(1000, 1004)).toBe(true);
+  expect(often(4, 8)).toBe(true);
+  expect(often(4, 9)).toBe(false);
+  // By 10%, far below the threshold of `clickbox bench`.
+  expect(helps(base.map((ms) => ms * 1.1))).toBe(false);
 });
 
 test("shows what got worse next to the gain", () => {
