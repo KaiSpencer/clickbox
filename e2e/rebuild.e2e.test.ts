@@ -807,7 +807,7 @@ serverTests("Rebuild", (it) => {
       });
       yield* p.rebuild("run", paused, /Unknown outcome for batch 0/, net.url);
       yield* p.rebuild("run", paused, /rebuild resolve events/);
-      yield* p.command("SYSTEM FLUSH LOGS");
+      yield* p.command("SYSTEM FLUSH LOGS query_log");
       yield* p.rebuild("resolve");
       yield* p.rebuild("resolve", [], /No insert has an unknown outcome/);
       yield* p.finish();
@@ -834,7 +834,7 @@ serverTests("Rebuild", (it) => {
         /Unknown outcome for batch 0.*TOO_MANY_COLUMNS/,
         url.href,
       );
-      yield* p.command("SYSTEM FLUSH LOGS");
+      yield* p.command("SYSTEM FLUSH LOGS query_log");
       yield* p.rebuild(
         "resolve",
         [],
@@ -864,7 +864,7 @@ serverTests("Rebuild", (it) => {
           })
           .catch(() => {}),
       );
-      yield* p.command("SYSTEM FLUSH LOGS");
+      yield* p.command("SYSTEM FLUSH LOGS query_log");
       yield* p.rebuild("resolve", [], /Cannot prove INSERT outcome/);
     }),
   );
@@ -1198,7 +1198,7 @@ serverTests("Rebuild", (it) => {
       yield* p.rebuild("run", paused, /given up/);
       yield* p.cmd(["migrate", "apply"], /given up/);
       // Another swap must wait too: the closing record alone proves nothing.
-      yield* p.command("SYSTEM FLUSH LOGS");
+      yield* p.command("SYSTEM FLUSH LOGS query_log");
       yield* p.rebuild("resolve");
       yield* p.restart();
       yield* p.finish();
@@ -1423,7 +1423,7 @@ serverTests("Rebuild", (it) => {
         const [{ attempt }] = (yield* p.rows(
           `SELECT attempt FROM ${p.journal} WHERE database_name=currentDatabase() AND phase='started' ORDER BY recorded_at DESC LIMIT 1`,
         )) as [{ attempt: string }];
-        yield* p.command("SYSTEM FLUSH LOGS");
+        yield* p.command("SYSTEM FLUSH LOGS query_log");
         yield* p.cmd(["migrate", "resolve", attempt], message);
         yield* p.rebuild("restart", [], /Unknown outcome/);
         expect(yield* p.uuid("events_new")).toBe(uuid);
