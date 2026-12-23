@@ -11,6 +11,8 @@ export type Fixture = {
   source: string;
   rows: number;
   format?: FileFormat;
+  /** The path of the file that `source` came from. */
+  file?: string;
 };
 const formats = new Map<string, FileFormat>([
   ["csv", "CSV"],
@@ -32,6 +34,7 @@ export function fixtureFile(
     table,
     rows,
     format,
+    file,
     source: format ? file : readText(file),
   };
 }
