@@ -78,7 +78,7 @@ WHERE database = currentDatabase() AND table = 't' AND NOT is_done;
 
 If Clickbox says that ClickHouse is still deleting files, wait until this returns nothing, then run the same command again. Do not use `KILL MUTATION`. It leaves the old files in the table, and nothing deletes them until the parts are rewritten.
 
-If the mutation was stopped, the repair depends on the statement. First look for columns that have stored values but are not defined:
+If the mutation was stopped, the repair depends on the statement. First look for columns that have stored values but are not defined. Use an account without a row policy on the system tables, because a policy can hide such a column without an error:
 
 ```sql
 SELECT DISTINCT column FROM system.parts_columns
@@ -130,7 +130,7 @@ Drop `t_new` when `t` is right.
 - An index: if its cleanup was stopped, or if you do not know, repair it. Run `ALTER TABLE t CLEAR INDEX x`, wait until that mutation is done, and then run `ALTER TABLE t MATERIALIZE INDEX x`. This reads the table but changes no rows. You can compare the result of a query, such as a `count()` with a filter, with and without `SETTINGS use_skip_indexes = 0` while nothing writes to the table. Another result means that the index is wrong. The same result does not prove that it is right, because another value can still be missing. `MATERIALIZE INDEX` alone keeps the old files.
 - A column: rows from before the drop show the old values instead of the default. `ALTER TABLE t CLEAR COLUMN c` sets the column to its default in every row, so it also deletes the values that were written since then. If you need those, copy the rows to a new table instead.
 
-**What Clickbox cannot see.** After a server restart, or after `DETACH TABLE` and `ATTACH TABLE`, ClickHouse no longer reports the files of an index whose cleanup was stopped. Clickbox then adds an index with that name, and the index hides rows. If you stopped the cleanup of an index, run `OPTIMIZE TABLE t FINAL` before you use its name again. Clickbox still finds the files of a column. A row policy on `system.mutations` can hide an unfinished cleanup, so the account that applies migrations needs to see all rows of the system tables. With replicated tables, Clickbox looks only at the replica that it is connected to.
+**What Clickbox cannot see.** After a server restart, or after `DETACH TABLE` and `ATTACH TABLE`, ClickHouse no longer reports the files of an index whose cleanup was stopped. Clickbox then adds an index with that name, and the index hides rows. If you stopped the cleanup of an index, run `OPTIMIZE TABLE t FINAL` before you use its name again. Clickbox still finds the files of a column. Clickbox notices a row policy that hides parts of the table from the account. It cannot notice one on `system.mutations` that hides an unfinished cleanup, or one on `system.parts_columns` that hides a column by its name. So the account that applies migrations needs to see all rows of the system tables. With replicated tables, Clickbox looks only at the replica that it is connected to.
 
 ## Undo or reorder a migration
 

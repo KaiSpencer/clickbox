@@ -125,7 +125,7 @@ it.effect("finds index files while inserts change the sizes", () =>
       yield* TestClock.adjust("1 minute");
       return yield* Fiber.join(fiber);
     });
-    expect(yield* check(3)).toMatch(/Run OPTIMIZE TABLE t FINAL/);
+    expect(yield* check(3)).toMatch(/run OPTIMIZE TABLE t FINAL/);
     for (const known of [true, false])
       expect(yield* check(Infinity, known)).toMatch(
         /changed during every check/,
@@ -182,29 +182,14 @@ it.effect("does not take hidden parts for a finished cleanup", () =>
     );
   }),
 );
-it.effect("advises a plain rewrite only if it sees every column", () =>
+it.effect("always warns about a stopped rename before a rewrite", () =>
   Effect.gen(function* () {
     const index = { bytes: "100" };
-    expect(yield* seeing("index", index)).toContain("Run OPTIMIZE TABLE");
-    // The parts are visible, but not their columns.
-    const hidden = Database.of({
-      rows: (sql: string) =>
-        Effect.succeed([
-          sql.startsWith("SELECT engine")
-            ? { engine: "MergeTree", empty: 0 }
-            : sql.includes("system.parts_columns")
-              ? { columns: [], visible: 0, total: 1 }
-              : sql.includes("system.data_skipping_indices")
-                ? { bytes: "0" }
-                : { running: 0, parts: "1", visible: 1, total: 1, ...index },
-        ]),
-      command: () => Effect.die("Unexpected write"),
-      append: () => Effect.die("Unexpected write"),
-    });
-    expect(
-      yield* notReady("t", [{ kind: "index", name: "x" }]).pipe(
-        Effect.provideService(Database, hidden),
-      ),
-    ).toMatch(/cannot check whether a rename.*repair the rename first/);
+    const warning =
+      /only copy of its values.*repair the rename first.*OPTIMIZE/;
+    expect(yield* seeing("index", index)).toMatch(warning);
+    expect(yield* seeing("index", { ...index, columns: ["a"] })).toMatch(
+      /stored values of a,.*repair the rename first.*OPTIMIZE/,
+    );
   }),
 );

@@ -218,7 +218,7 @@ serverTests("files of dropped columns and indexes", (it) => {
           yield* p.command("SYSTEM START MERGES t");
           yield* p.at(p.url)(
             resolve,
-            /t still has the files of an index.*Run OPTIMIZE TABLE t FINAL/,
+            /t still has the files of an index.*run OPTIMIZE TABLE t FINAL/,
           );
           yield* p.command("OPTIMIZE TABLE t FINAL");
         }

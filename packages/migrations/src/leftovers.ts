@@ -204,7 +204,8 @@ const indexState = Effect.fn("Leftovers.indexState")(function* (table: string) {
 
 // To rewrite the table also deletes the only copy of the values of a column
 // whose rename was stopped. Nothing on the server tells that from a drop, and
-// history cannot either, because someone can have renamed it by hand.
+// history cannot either, because someone can have renamed it by hand. So always
+// say it, even if this account sees no such column.
 const rewriteAdvice = Effect.fn("Leftovers.rewriteAdvice")(function* (
   table: string,
 ) {
@@ -212,32 +213,22 @@ const rewriteAdvice = Effect.fn("Leftovers.rewriteAdvice")(function* (
   const found = yield* Effect.result(
     db
       .rows(
-        `SELECT (SELECT arraySort(groupUniqArray(column)) ${undefinedColumns}) AS columns, ${visibleParts}, ${activeParts}`,
+        `SELECT arraySort(groupUniqArray(column)) AS columns ${undefinedColumns}`,
         { table },
       )
       .pipe(
         Effect.flatMap(
-          one(
-            Schema.Struct({
-              columns: Schema.Array(Schema.String),
-              visible: count,
-              total: count,
-            }),
-          ),
+          one(Schema.Struct({ columns: Schema.Array(Schema.String) })),
         ),
-        Effect.map(([row]) => row),
+        Effect.map(([row]) => row.columns),
       ),
   );
-  const columns = found._tag === "Success" ? found.success.columns : [];
-  const complete =
-    found._tag === "Success" && found.success.visible === found.success.total;
-  const optimize = `OPTIMIZE TABLE ${table} FINAL, which rewrites the whole table without the old files, then try again. See "A stopped cleanup" in the recovery guide.`;
-  if (complete && !columns.length) return `Run ${optimize}`;
+  const columns = found._tag === "Success" ? found.success : [];
   return (
     (columns.length
       ? `The table has stored values of ${columns.join(", ")}, which it does not define. If a rename of such a column was stopped, they are its only copy`
-      : "Clickbox cannot check whether a rename in this table was stopped too. If one was, the files have the only copy of its values") +
-    `, and OPTIMIZE TABLE would delete them, so repair the rename first. Otherwise, run ${optimize}`
+      : "If a rename of a column in this table was stopped too, the files have the only copy of its values") +
+    `, and OPTIMIZE TABLE would delete them, so repair the rename first. Otherwise, run OPTIMIZE TABLE ${table} FINAL, which rewrites the whole table without the old files, then try again. See "A stopped cleanup" in the recovery guide.`
   );
 });
 
