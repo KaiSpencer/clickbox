@@ -107,7 +107,13 @@ export type PartsState =
   | { readonly is: "done" | "unknown" | "stopped" }
   | { readonly is: "running"; readonly left?: number }
   // ClickHouse tries again until somebody kills the mutation.
-  | { readonly is: "failed"; readonly id: string; readonly reason: string };
+  | {
+      readonly is: "failed";
+      readonly id: string;
+      readonly reason: string;
+      // Whether it is an earlier mutation, which holds this one up.
+      readonly other: boolean;
+    };
 
 /** What became of a statement that was sent with this attempt. */
 export const partsState = Effect.fn("ProjectionParts.state")(function* (
@@ -165,7 +171,12 @@ export const partsState = Effect.fn("ProjectionParts.state")(function* (
     );
     return state(
       failing
-        ? { is: "failed", id: failing.id, reason: failing.reason }
+        ? {
+            is: "failed",
+            id: failing.id,
+            reason: failing.reason,
+            other: !own.includes(failing),
+          }
         : { is: "running", left: open.left },
     );
   }
@@ -179,7 +190,10 @@ export const keepsFailing = (
   step: Step,
   state: Extract<PartsState, { is: "failed" }>,
 ) =>
-  `ClickHouse keeps trying a mutation of ${step.target} that fails: ${state.reason.trim().slice(0, 500)}\nCorrect the cause and wait, or run KILL MUTATION WHERE database = currentDatabase() AND table = '${step.target}' AND mutation_id = '${state.id}'. Then run clickbox migrate resolve.`;
+  state.other
+    ? // Killed, an UPDATE or DELETE would stay half done.
+      `This statement waits for an earlier mutation of ${step.target}, ${state.id}, which fails: ${state.reason.trim().slice(0, 500)}\nThat one does not belong to this statement. See its command in system.mutations, and correct the cause. Then run clickbox migrate resolve.`
+    : `ClickHouse keeps trying this statement, and it fails: ${state.reason.trim().slice(0, 500)}\nCorrect the cause and wait, or run KILL MUTATION WHERE database = currentDatabase() AND table = '${step.target}' AND mutation_id = '${state.id}'. Then run clickbox migrate resolve.`;
 
 /**
  * Watch a statement whose answer did not say that it has finished. The server
@@ -219,6 +233,7 @@ const cost = Schema.Struct({
   parts: count,
   stored: count,
   missing: count,
+  compact: count,
   size: Schema.String,
   total: Schema.String,
 });
@@ -265,8 +280,9 @@ export const readsStored = Effect.fn("ProjectionParts.reads")(function* (
           (SELECT toString(sum(rows)) FROM system.parts WHERE ${here} AND active AND has(todo,name)) AS stored,
           (SELECT toString(count()) FROM system.columns WHERE ${here} AND ${needs("name")} AND name NOT IN (
             SELECT column FROM system.parts_columns WHERE ${here} AND active AND has(todo,name) GROUP BY column HAVING uniqExact(name)=length(todo))) AS missing,
-          formatReadableSize(sumIf(column_data_compressed_bytes,${needs("column")})) AS size,
-          formatReadableSize(sum(column_data_compressed_bytes)) AS total
+          (SELECT toString(sumIf(data_compressed_bytes,part_type!='Wide')) FROM system.parts WHERE ${here} AND active AND has(todo,name)) AS compact,
+          formatReadableSize(sumIf(column_data_compressed_bytes,part_type='Wide' AND ${needs("column")})+toUInt64(compact)) AS size,
+          formatReadableSize(sumIf(column_data_compressed_bytes,part_type='Wide')+toUInt64(compact)) AS total
         FROM system.parts_columns WHERE ${here} AND active AND has(todo,name)`,
         {
           table,
@@ -283,18 +299,15 @@ export const readsStored = Effect.fn("ProjectionParts.reads")(function* (
       );
       continue;
     }
-    const [{ parts, stored, missing, size, total }] = found.value;
+    const [{ parts, stored, missing, compact, size, total }] = found.value;
     // A column that some part does not store can be computed from any other.
-    const unsure = !!columns && (changed.has(table) || missing > 0);
-    const bytes = columns && !unsure ? size : total;
+    const unknown = !!columns && (changed.has(table) || missing > 0);
+    // Compact parts do not tell the size of a column, so they count in full.
+    const limit = unknown || (!!columns && compact > 0);
     notes.set(
       path,
       parts
-        ? `On this server it reads about ${stored.toLocaleString("en-US")} rows` +
-            // Small parts do not tell the size of a column.
-            (bytes.startsWith("0.00")
-              ? "."
-              : `, ${unsure ? "up to " : ""}${bytes} compressed.`)
+        ? `On this server it reads about ${stored.toLocaleString("en-US")} rows, ${limit ? "up to " : ""}${columns && !unknown ? size : total} compressed.`
         : "On this server there is nothing to build yet.",
     );
   }

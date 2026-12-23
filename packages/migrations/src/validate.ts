@@ -714,6 +714,8 @@ const validate = Effect.fn("Migration.validate")(function* (
       modes: Map<string, string>;
       // The statements that built projections, by name.
       built?: Map<string, string>;
+      // What the statements that added projections say about older rows, by name.
+      uncovered?: Map<string, { path: string; text: string }>;
       // The migration that certainly created it, so any rows are from there.
       created?: string;
       // Whether anything in the migrations has written to it.
@@ -1023,13 +1025,13 @@ const validate = Effect.fn("Migration.validate")(function* (
         table.built ??= new Map();
         const built = table.built.get(name);
         if (step.kind === "materializeProjection") {
-          // The statement that adds it need not say what to do next.
-          for (const [path, texts] of notes)
-            if (migration(path) === migration(step.path))
-              notes.set(
-                path,
-                texts.filter((text) => text !== covers),
-              );
+          // The statement that added it need not say what to do next.
+          const added = table.uncovered?.get(name);
+          if (added && migration(added.path) === migration(step.path))
+            notes.set(
+              added.path,
+              notes.get(added.path)!.filter((text) => text !== added.text),
+            );
           table.built.set(name, step.path);
           const use = table.uses.find(
             (use) => use.clause === projectionClause(name),
@@ -1072,6 +1074,8 @@ const validate = Effect.fn("Migration.validate")(function* (
         if (table.engine !== "MergeTree" && mode === "throw")
           return `ClickHouse refuses projections on a ${table.engine} table while ${mergeMode} is 'throw', which is the default. ${choose}`;
         note(step.path, covers);
+        table.uncovered ??= new Map();
+        table.uncovered.set(name, { path: step.path, text: covers });
         adding.add(step.path);
         if (bare.get(step.path) && refusesDelete(table.modes))
           undeletable.set(step.path, table.created !== migration(step.path));

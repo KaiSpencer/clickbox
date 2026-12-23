@@ -8,6 +8,7 @@ import { classify } from "./model.ts";
 import { olderServer } from "./older-server.ts";
 import {
   awaitParts,
+  keepsFailing,
   mutationsBefore,
   partsState,
   readsStored,
@@ -255,6 +256,36 @@ it.effect.each<readonly [string, string, string, RegExp]>([
       const reviewed = yield* validateDeployment(steps);
       expect(review(steps[2]!, reviewed).warnings.join(" ")).toMatch(warning);
     }),
+);
+
+it.effect("suggests to kill only the mutation of the statement itself", () =>
+  Effect.gen(function* () {
+    const step = (yield* read([T, ADD, BUILD]))[2]!;
+    const text = (other: boolean) =>
+      keepsFailing(step, { is: "failed", id: "m.txt", reason: "x", other });
+    expect(text(false)).toMatch(/KILL MUTATION WHERE.*'m\.txt'/);
+    expect(text(true)).not.toMatch(/KILL/);
+    expect(text(true)).toMatch(/earlier mutation of t, m\.txt, which fails: x/);
+  }),
+);
+
+it.effect("keeps the note of a projection that a swap took away", () =>
+  Effect.gen(function* () {
+    const steps = together(
+      yield* read([
+        T,
+        U.replace(") ENGINE", ", PROJECTION p (SELECT n ORDER BY n)) ENGINE"),
+        ADD,
+        SWAP,
+        BUILD,
+      ]),
+      1,
+    );
+    const reviewed = yield* validateDeployment(steps);
+    expect(review(steps[2]!, reviewed).warnings.join()).toMatch(
+      /only rows that are inserted from now on/,
+    );
+  }),
 );
 
 it.effect("warns if the second swap brings the first projection", () =>
@@ -562,7 +593,21 @@ it.effect.each<
     ],
     undefined,
     undefined,
-    { is: "failed", id: "mutation_3.txt", reason: "broken" },
+    { is: "failed", id: "mutation_3.txt", reason: "broken", other: true },
+  ],
+  [
+    "failing itself",
+    [
+      {
+        n: "8",
+        command: "(MATERIALIZE PROJECTION p)",
+        done: 0,
+        reason: "broken",
+      },
+    ],
+    undefined,
+    "failed",
+    { is: "failed", id: "mutation_8.txt", other: false },
   ],
   [
     "a later one fails",
@@ -672,8 +717,9 @@ it.effect("refuses a projection that somebody dropped by hand", () =>
   }),
 );
 
-it.effect.each<readonly [string, string[], number, RegExp]>([
+it.effect.each<readonly [string, string[], number, RegExp, number?]>([
   ["its columns", [T, ADD, BUILD], 0, / rows, 1\.00 KiB compressed/],
+  ["its columns and small parts", [T, ADD, BUILD], 0, / rows, up to 1\.00/, 5],
   [
     "every column",
     [T, ADD.replace("SELECT n", "SELECT *"), BUILD],
@@ -693,7 +739,7 @@ it.effect.each<readonly [string, string[], number, RegExp]>([
     0,
     / rows, up to 9\.00 GiB/,
   ],
-])("gives the size of %s", ([, sql, missing, expected]) =>
+])("gives the size of %s", ([, sql, missing, expected, compact = 0]) =>
   Effect.gen(function* () {
     const steps = yield* read(sql);
     const reviewed = yield* validateDeployment(steps);
@@ -705,6 +751,7 @@ it.effect.each<readonly [string, string[], number, RegExp]>([
             parts: "1",
             stored: "1000",
             missing,
+            compact,
             size: "1.00 KiB",
             total: "9.00 GiB",
           },

@@ -97,7 +97,7 @@ serverTests("Projections of stored rows", (suite) => {
         const plan = yield* p.run(["migrate", "plan"]);
         expect(plan.confirmation).toBeTruthy();
         expect(plan.statements[0].warning).toMatch(
-          /free disk space.*reads about 1,000 rows\./,
+          /free disk space.*reads about 1,000 rows, up to [\d.]+ KiB compressed/,
         );
         expect((yield* p.apply()).ok).toBe(true);
         expect(yield* p.covered).toBe(true);
@@ -253,13 +253,30 @@ serverTests("Projections of stored rows", (suite) => {
       }),
     );
 
+    it.effect("does not suggest to kill an update that comes first", () =>
+      Effect.gen(function* () {
+        const p = yield* project();
+        yield* p.command(
+          "ALTER TABLE t UPDATE n = toUInt32(s) WHERE 1 SETTINGS mutations_sync = 0",
+        );
+        yield* p.addMigration("build", BUILD);
+        const { ok, text } = yield* p.apply();
+        expect(ok).toBe(false);
+        expect(text).toMatch(
+          /waits for an earlier mutation of t, .*which fails/,
+        );
+        expect(text).not.toMatch(/KILL MUTATION/);
+        yield* p.resolve(/waits for an earlier mutation/);
+      }),
+    );
+
     it.effect("tells the size of the columns that it reads", () =>
       Effect.gen(function* () {
         const p = yield* emptyProject;
         yield* p.fs.remove(p.dir + "/schema/events.sql");
         yield* p.addMigration(
           "create",
-          T + " SETTINGS min_bytes_for_wide_part = 0",
+          T + " SETTINGS min_bytes_for_wide_part = 100000",
         );
         yield* p.exec(["migrate", "apply"]);
         yield* p.command(
@@ -292,6 +309,13 @@ serverTests("Projections of stored rows", (suite) => {
         expect(read[0]).toMatch(/ B$/);
         expect(read[1]).toMatch(/^[\d.]+ KiB$/);
         expect(read[2]).toBe("up to " + read[1]);
+        // ClickHouse does not tell the size of a column in a small part.
+        yield* p.command("SYSTEM STOP MERGES t");
+        yield* p.command("INSERT INTO t (id, n, s) VALUES (1, 1, 'x')");
+        const mixed = yield* p.exec(["migrate", "plan"]);
+        expect(mixed.statements[1].warning).toMatch(
+          /about 1,001 rows, up to [\d.]+ B compressed/,
+        );
       }),
     );
 
