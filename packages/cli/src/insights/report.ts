@@ -141,7 +141,7 @@ const weakest = (servers: Server[]) => ({
       : 0,
   logStart: Math.max(...servers.map((s) => s.logStart)),
   logQueries: servers.every((s) => s.logQueries),
-  logProbability: Math.min(...servers.map((s) => s.logProbability)),
+  maySample: servers.some((s) => s.maySample),
   logMinMs: Math.max(...servers.map((s) => s.logMinMs)),
   onlyFailed: servers.some((s) => s.logMinType.startsWith("EXCEPTION")),
   mayStopEarly: servers.some((s) => s.mayStopEarly),
@@ -187,7 +187,7 @@ function newer(
 function newVersion(
   { files, versions }: { files: string[]; versions: Usage[] },
   newerIn: (file: string) => ReadonlySet<Usage>,
-  { compared, incomplete, cluster }: Log,
+  { compared, incomplete, settingsHidden, cluster }: Log,
   server: Weakest,
   seconds: number,
   past: History | undefined,
@@ -198,6 +198,7 @@ function newVersion(
     !compared ||
     // Or on a server that is missing.
     incomplete ||
+    settingsHidden ||
     (cluster !== undefined && !server.logQueries) ||
     server.logStart > start ||
     // It can have run earlier on the server with the shortest log.
@@ -205,7 +206,7 @@ function newVersion(
     past?.missing ||
     // Earlier runs can be missing from what was read.
     server.mayStopEarly ||
-    server.logProbability < 1 ||
+    server.maySample ||
     server.logMinMs > 0 ||
     server.onlyFailed
   )
@@ -245,7 +246,7 @@ export function summarize(
   },
   past?: History,
 ): Insights {
-  const { limits, usage, cluster, incomplete } = log;
+  const { limits, usage, cluster, incomplete, settingsHidden } = log;
   const server = weakest(log.servers);
   const { host, since, seconds, by, limit, only } = options;
   const order = orders[by];
@@ -255,13 +256,18 @@ export function summarize(
   const uneven =
     !oneServer &&
     (!server.logQueries ||
-      server.logProbability < 1 ||
+      server.maySample ||
       server.logMinMs > 0 ||
       server.onlyFailed);
+  // The cost of a run is the same in a sample, but it can miss the one run that
+  // needed the most memory.
+  const missesPeak = server.maySample && by === "memory";
   const compared =
     log.compared &&
     !incomplete &&
     !uneven &&
+    !settingsHidden &&
+    !missesPeak &&
     !server.mayStopEarly &&
     server.logStart <= start - seconds;
 
@@ -366,13 +372,18 @@ export function summarize(
     );
 
   // Whatever makes the numbers lower than what the application really did.
-  if (!server.logQueries)
+  // With a sample, it is off for some queries at random, maybe for this one.
+  if (!server.logQueries && !server.maySample)
     notes.push(
       `Query logging is off for this account${oneServer ? "" : " on a server of this cluster"}. If it is off for your application too, its queries are missing here.`,
     );
-  if (server.logProbability < 1)
+  if (server.maySample)
     notes.push(
-      `${logs} about ${percent(server.logProbability, 1)} of this account's queries. If your application has the same setting, the totals are too low.`,
+      `${oneServer ? "The server" : "A server of this cluster"} may log only a sample of this account's queries. If your application has the same setting, the totals are too low.`,
+    );
+  if (settingsHidden)
+    notes.push(
+      "The logging settings of this account on the server that answered hide those on the other servers. If another server logs fewer queries, the totals are too low.",
     );
   if (server.logMinMs > 0)
     notes.push(
@@ -391,7 +402,7 @@ export function summarize(
     notes.push(
       "This account's settings let ClickHouse stop early and return part of the log, so queries can be missing here and the totals can be too low.",
     );
-  if (!compared && (all.length || !log.compared))
+  if (!compared)
     notes.push(
       `There is no comparison with the previous ${since}, because ` +
         (!log.compared
@@ -403,9 +414,11 @@ export function summarize(
             ? "a server can be missing."
             : server.mayStopEarly
               ? "part of the log can be missing."
-              : uneven
-                ? "a server of this cluster does not log every query."
-                : `${oneServer ? "the log" : "the shortest log of these servers"} starts at ${minute(iso(server.logStart))}.`),
+              : uneven || settingsHidden
+                ? "a server of this cluster may not log every query."
+                : missesPeak
+                  ? "a sample can miss the run with the highest peak."
+                  : `${oneServer ? "the log" : "the shortest log of these servers"} starts at ${minute(iso(server.logStart))}.`),
     );
   const missing = Object.entries(limits).flatMap(([name, applied]) =>
     applied ? [] : [name],

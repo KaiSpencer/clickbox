@@ -80,7 +80,7 @@ GRANT READ ON REMOTE TO insights;
 ```
 
 - **One server that does not answer** does not stop the others. The command then reads the log a second time without it, says that a server is missing, and shows no comparison and no new versions. An account with `readonly=1` cannot leave out a server, so it gets an error.
-- **A server with a shorter log** than the period and the one before means no comparison and no new versions either. The same goes for a server where logging is off for this account, or limited to slow or failed queries. A note gives the reason.
+- **A server with a shorter log** than the period and the one before means no comparison and no new versions either. The same goes for a server where logging is off for this account, or limited to a sample or to slow or failed queries. A note gives the reason. The command checks this account's settings on every server. If it cannot, because the account may not reset its own logging settings for this statement, it says so and compares nothing.
 - **Clocks differ**, so two versions that first ran within a minute of each other are not put in order. If only those two ran, there is no new version.
 - **p95** is the highest of the servers, with a `≤` in front.
 - Each server counts once, even if the cluster lists it twice.
@@ -110,7 +110,7 @@ GRANT READ ON REMOTE TO insights;
 The totals can be lower than what your application really did. The command says so when it can tell:
 
 - The server may delete old log entries before the period you asked for.
-- `log_queries_min_query_duration_ms` and similar settings keep queries out of the log. The command sees these settings for its own account only, so your application's account can differ. **It cannot see `log_queries_probability`**, because ClickHouse always reports it as 1. If you use that setting, the totals are too low without a note.
+- `log_queries_probability`, `log_queries_min_query_duration_ms` and similar settings keep queries out of the log. The command sees these settings for its own account only, so your application's account can differ. ClickHouse does not tell how large a sample is, only that there may be one. With a sample, there are no new versions, and no comparison of peak memory. Other comparisons are still fair, because they are about the cost of one run.
 - Each server keeps its own log. On a cluster or a ClickHouse Cloud service with several replicas, you see the one that answered, unless you use [`--cluster`](#read-every-server-of-a-cluster).
 
 New queries reach the log within a few seconds.
@@ -146,7 +146,7 @@ Without Git, or outside a repository, only the current versions have a name. Eve
 
 ## Load on the server
 
-One `SELECT` reads the log of each server, limited to 20 seconds, two threads and 1 GB of memory. It reads only the days in the period and the one before. If that is too much, a second `SELECT` reads the period alone. When the account does not accept a time limit, the first one may still be running then, and a note says so. ClickHouse settings, `log_level` and `compression_response` in the `CLICKBOX_URL` parameters are ignored.
+One `SELECT` reads the log of each server, limited to 20 seconds, two threads and 1 GB of memory. It reads only the days in the period and the one before, and with `--cluster` up to two days more. If that is too much, a second `SELECT` reads the period alone. When the account does not accept a time limit, the first one may still be running then, and a note says so. ClickHouse settings, `log_level` and `compression_response` in the `CLICKBOX_URL` parameters are ignored.
 
 If the account does not accept these limits, ClickHouse refuses the statement before it runs. The command then reads which values the account allows from `system.settings` and tries again with limits that fit. An account with `readonly=1` accepts none, so only its own limits apply. The command tells you which of these limits were missing, and when the account's own limits could have cut the result short. Use `readonly=2` or a [settings profile](https://clickhouse.com/docs/operations/settings/settings-profiles) to keep the limits.
 
