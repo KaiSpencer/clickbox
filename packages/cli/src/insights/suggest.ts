@@ -2,6 +2,7 @@ import { catalog } from "@clickbox/analyzer/catalog";
 import { probeTables } from "@clickbox/analyzer/performance";
 import { bindEnums } from "@clickbox/analyzer/query";
 import { engineFor, openProject, Projects } from "@clickbox/analyzer/project";
+import { parseExact } from "@clickbox/core/exact";
 import { parseSql } from "@clickbox/core/parser";
 import { platform } from "@clickbox/core/platform";
 import { checkDesired } from "@clickbox/migrations/generate";
@@ -159,7 +160,7 @@ export function candidates(
 
 /** What decides which data a query reads. The formatting does not matter. */
 export const layout = Effect.fn("Suggest.layout")(function* (ddl: string) {
-  const { columns_list: list, storage } = (yield* parseSql(ddl)) as {
+  const { columns_list: list, storage } = (yield* parseExact(ddl)) as {
     columns_list?: {
       columns?: unknown;
       indices?: unknown;

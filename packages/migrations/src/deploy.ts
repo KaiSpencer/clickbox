@@ -1,3 +1,4 @@
+import { DefinitionText, definitionText } from "@clickbox/core/exact";
 import {
   createLogged,
   createRejected,
@@ -644,7 +645,7 @@ const liveViews = Schema.decodeUnknownEffect(
       local: Schema.String,
       name: Schema.String,
       uuid: Schema.String,
-      sql: Schema.String,
+      sql: DefinitionText,
       // The tables whose inserts run the view.
       sources: Schema.Array(Schema.Tuple([Schema.String, Schema.String])),
     }),
@@ -695,7 +696,7 @@ const liveCycles = Effect.fn("Migration.liveCycles")(function* (
   const live = yield* readable(
     Effect.flatMap(
       db.rows(
-        `SELECT v.database AS db, currentDatabase() AS local, v.name AS name, toString(v.uuid) AS uuid, v.create_table_query AS sql, groupArray((e.database, e.name)) AS sources
+        `SELECT v.database AS db, currentDatabase() AS local, v.name AS name, toString(v.uuid) AS uuid, ${definitionText("v.create_table_query")} AS sql, groupArray((e.database, e.name)) AS sources
       FROM system.tables AS v INNER JOIN (
         SELECT database, name, arrayJoin(arrayZip(dependencies_database, dependencies_table)) AS view FROM system.tables WHERE notEmpty(dependencies_table)
       ) AS e ON e.view.1 = v.database AND e.view.2 = v.name
@@ -1004,7 +1005,7 @@ const usesTable = Effect.fnUntraced(function* (
       to.table_name === table && (to.table_database || row.db) === row.local,
   );
 });
-const definitions = `SELECT database AS db,currentDatabase() AS local,name,engine,create_table_query AS sql FROM system.tables WHERE NOT is_temporary AND database NOT IN ('system','INFORMATION_SCHEMA','information_schema') AND NOT (match(engine, ${sqlPattern(separate)}) AND NOT match(create_table_query, ${sqlPattern(expressions)}))`;
+const definitions = `SELECT database AS db,currentDatabase() AS local,name,engine,${definitionText("create_table_query")} AS sql FROM system.tables WHERE NOT is_temporary AND database NOT IN ('system','INFORMATION_SCHEMA','information_schema') AND NOT (match(engine, ${sqlPattern(separate)}) AND NOT match(create_table_query, ${sqlPattern(expressions)}))`;
 // Everything that uses a table follows its name, so a swap gives it another
 // table. Clickbox checks that only for the views that it manages.
 const checkSwaps = Effect.fn("Migration.checkSwaps")(function* (
@@ -1125,7 +1126,7 @@ export const liveDependencies = Effect.fn("Migration.dependencies")(function* (
   const views = yield* readable(
     Effect.flatMap(
       db.rows(
-        "SELECT database AS db,currentDatabase() AS local,name,engine,create_table_query AS sql FROM system.tables WHERE engine='MaterializedView'",
+        `SELECT database AS db,currentDatabase() AS local,name,engine,${definitionText("create_table_query")} AS sql FROM system.tables WHERE engine='MaterializedView'`,
       ),
       viewRows,
     ),
@@ -1157,7 +1158,7 @@ export const liveDependencies = Effect.fn("Migration.dependencies")(function* (
   const readers = yield* readable(
     Effect.flatMap(
       db.rows(
-        "SELECT database AS db,currentDatabase() AS local,name,engine,create_table_query AS sql FROM system.tables WHERE engine IN ('View','Buffer','Distributed','Merge') AND database NOT IN ('system','INFORMATION_SCHEMA','information_schema')",
+        `SELECT database AS db,currentDatabase() AS local,name,engine,${definitionText("create_table_query")} AS sql FROM system.tables WHERE engine IN ('View','Buffer','Distributed','Merge') AND database NOT IN ('system','INFORMATION_SCHEMA','information_schema')`,
       ),
       viewRows,
     ),
@@ -1509,10 +1510,10 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
       ),
     );
     const live = yield* Schema.decodeUnknownEffect(
-      Schema.Array(Schema.Struct({ name: Schema.String, sql: Schema.String })),
+      Schema.Array(Schema.Struct({ name: Schema.String, sql: DefinitionText })),
     )(
       yield* (yield* Database).rows(
-        `SELECT name, create_table_query AS sql FROM system.tables WHERE database = currentDatabase() AND ${nameFilter(names)} ORDER BY name`,
+        `SELECT name, ${definitionText("create_table_query")} AS sql FROM system.tables WHERE database = currentDatabase() AND ${nameFilter(names)} ORDER BY name`,
       ),
     );
     return {

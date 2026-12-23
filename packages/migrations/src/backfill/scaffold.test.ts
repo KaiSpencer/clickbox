@@ -72,6 +72,29 @@ const reason = (effect: Effect.Effect<unknown, { reason: string }>) =>
   Effect.map(Effect.flip(effect), (e) => e.reason);
 
 describe("readView", () => {
+  // Names as definitions are read. SQL writes the first one as `t\\xFF`.
+  it.effect("tells days of columns apart whose names look the same", () =>
+    Effect.gen(function* () {
+      const names = ["t\uDCFF", "t\uFFFD"];
+      const twin = {
+        ...source,
+        columns: names.map((n) => [n, "DateTime('UTC')"] as const),
+      };
+      const query = (group: string) =>
+        "SELECT toDate(`t\\xFF`) AS a, toDate(`t\uFFFD`) AS b, count() AS n FROM events GROUP BY toDate(`t\\xFF`), " +
+        group;
+      const { keys } = yield* readView("mv", query("toDate(`t\uFFFD`)"), twin);
+      expect(keys).toEqual([
+        { name: "a", column: names[0], day: true },
+        { name: "b", column: names[1], day: true },
+      ]);
+      const twice = yield* Effect.flip(
+        readView("mv", query("toDate(`t\\xFF`)"), twin),
+      );
+      expect(String(twice)).toContain("every GROUP BY column once");
+    }),
+  );
+
   it.effect("reads days of a time, by alias or by expression", () =>
     Effect.gen(function* () {
       const { keys } = yield* read(
