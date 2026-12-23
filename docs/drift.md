@@ -36,7 +36,7 @@ If a table was renamed outside Clickbox, restore the original name before genera
 
 ## Ordinary views
 
-`schema accept` records a changed view in the new migration, with the columns that it has on the target. It does not touch the view. If the view returns outdated types, fix it on the target first. If someone dropped a view, pass `--drop-view active_users` to accept that.
+`schema accept` records a changed view in the new migration, with the columns that it has on the target. It does not touch the view. If the view returns outdated types, fix it on the target first. `accept` can also refuse a correct view whose types depend on a server setting, such as `enable_extended_results_for_datetime_functions`. Then write a migration that creates the view without a column list. If someone dropped a view, pass `--drop-view active_users` to accept that.
 
 `schema restore` and `schema push` drop a changed view and create it again, together with the managed views that read it. Queries on these views fail in between. They do not use `CREATE OR REPLACE VIEW`, because it would delete a table that has taken the name. If another kind of object has the name, they stop, and you decide what to do with it.
 

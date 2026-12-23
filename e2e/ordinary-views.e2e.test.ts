@@ -1286,6 +1286,33 @@ serverTests("ordinary views", (it) => {
     }),
   );
 
+  it.effect("push keeps a table that took the name of a view earlier", () =>
+    Effect.gen(function* () {
+      const p = yield* withViews(emptyProject);
+      yield* p.ddl("");
+      yield* p.file("schema/v.sql", star + ";");
+      yield* p.exec(["migrate", "generate", "initial"]);
+      yield* p.apply();
+      const live =
+        "CREATE TABLE v (id UInt32, payload String) ENGINE = MergeTree ORDER BY id";
+      yield* p.command("DROP VIEW v");
+      yield* p.command(live);
+      yield* p.command("INSERT INTO v VALUES (42, 'keep')");
+      const push = ["schema", "push", "--allow-destructive"];
+      const refused =
+        /define a view with this name, but the target has a MergeTree/;
+      for (const wanted of [live.replace(", payload String", ""), star]) {
+        yield* p.file("schema/v.sql", wanted + ";");
+        yield* p.exec(push, refused);
+      }
+      yield* p.file("schema/v.sql", live + ";");
+      expect((yield* p.exec(push)).sql).toEqual([]);
+      expect(yield* p.rows("SELECT id, payload FROM v")).toEqual([
+        { id: 42, payload: "keep" },
+      ]);
+    }),
+  );
+
   const grant = /CHECK GRANT SHOW TABLES ON v/;
   it.effect.each([
     [

@@ -394,18 +394,24 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
       ),
     );
   }
-  if (!push)
-    for (const { name } of differences(expected, actual)) {
-      const wanted = expected.find((t) => t.name === name)?.engine;
-      const live = actual.find((t) => t.name === name)?.engine;
-      if (wanted === live || (wanted !== "View" && live !== "View")) continue;
-      // Nothing deletes it: restore creates the view again.
-      if (wanted === "View" && !live) continue;
-      return yield* fault(
-        name,
-        `Your migrations define a ${wanted === "View" ? "view" : (wanted ?? "missing object")} with this name, but the target has a ${live ?? "missing object"}. Find out who created it before you change anything. Do not run CREATE OR REPLACE VIEW, because it deletes a table with its rows.`,
-      );
-    }
+  for (const { name } of differences(expected, actual)) {
+    const wanted = expected.find((t) => t.name === name)?.engine;
+    const live = actual.find((t) => t.name === name);
+    if (
+      wanted === live?.engine ||
+      (wanted !== "View" && live?.engine !== "View")
+    )
+      continue;
+    // Nothing deletes it: restore and push create the view again.
+    if (wanted === "View" && !live) continue;
+    // An earlier push may have made it. Then push has nothing to change.
+    if (push && live && desired.find((t) => t.name === name)?.sql === live.sql)
+      continue;
+    return yield* fault(
+      name,
+      `Your migrations define a ${wanted === "View" ? "view" : (wanted ?? "missing object")} with this name, but the target has a ${live?.engine ?? "missing object"}. Find out who created it before you change anything. Do not run CREATE OR REPLACE VIEW, because it deletes a table with its rows.`,
+    );
+  }
   // Refuse to create a view that cannot write. Leave existing ones alone.
   if (!accept)
     yield* replay.checked(
