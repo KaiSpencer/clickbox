@@ -215,6 +215,13 @@ it.live.each<readonly [string, string[], string[], Options, RegExp]>([
     /View v has a as UInt8, but its query returns UInt32/,
   ],
   [
+    "a view of a column that is gone",
+    [t(), v],
+    [t("id UInt32, b String"), v],
+    { destructive: true },
+    /1\.sql: View v: Schema replay failed/,
+  ],
+  [
     "a table in place of a view",
     [t(), v],
     [t(), t().replace("TABLE t", "TABLE v")],

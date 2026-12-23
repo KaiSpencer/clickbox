@@ -204,7 +204,17 @@ export const generate = Effect.fn("Schema.generate")(function* (
     ? previous
     : yield* definitions(yield* desiredDirectory(root));
   if (!revert) yield* checkSources(root, desired);
-  const after = yield* reconstructChecked(desired, root);
+  const after = yield* reconstructChecked(desired, root).pipe(
+    // The file can have any name.
+    Effect.mapError((error) => {
+      if (!(error instanceof InvalidMigration)) return error;
+      const step = desired.find((s) => s.path === error.path);
+      return step?.kind === "ordinaryView" &&
+        error.reason.startsWith("Schema replay failed")
+        ? fault(error.path, `View ${step.target}: ${error.reason}`)
+        : error;
+    }),
+  );
   const result = yield* verifiedChanges(
     history,
     before,

@@ -552,6 +552,17 @@ serverTests("Adopting existing databases", (it) => {
         ],
         /v: ClickHouse keeps .*View v returns id as UInt8, but its query now gives UInt32\. View w cannot be read after that/,
       );
+      // A view that fails already is named, whatever comes before it.
+      yield* command(
+        client,
+        "CREATE VIEW x (gone UInt8) AS SELECT gone FROM t",
+      );
+      const fails = /"x: The query of this view fails\. .*gone.*Fix or drop/;
+      yield* adopt(
+        ["v (id UInt8) AS SELECT * FROM t", "w AS SELECT id FROM v"],
+        fails,
+      );
+      yield* adopt(["v AS SELECT * FROM t", "w AS SELECT * FROM v"], fails);
     }),
   );
 

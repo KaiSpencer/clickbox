@@ -259,14 +259,22 @@ const desiredViews = Effect.fn("Adopt.desiredViews")(function* (
     const name = step.target;
     const sql = yield* withoutColumns(step.sql.trim());
     const inferred = { ...step, sql };
-    const state = yield* replay.at([...base, inferred]).pipe(
-      // Only the new definition of a view above can break this one.
-      Effect.catchIf(
-        (error) => outdated.length > 0 && error instanceof InvalidMigration,
-        () => Effect.succeed(undefined),
-      ),
-    );
+    const refused = (error: unknown) => error instanceof InvalidMigration;
+    const state = yield* replay
+      .at([...base, inferred])
+      .pipe(Effect.catchIf(refused, () => Effect.succeed(undefined)));
     if (!state) {
+      // Its query can fail already, or only once a view above is replaced.
+      yield* replay.at([...steps.slice(0, steps.indexOf(step)), inferred]).pipe(
+        Effect.mapError((error) =>
+          error instanceof InvalidMigration
+            ? new InvalidMigration({
+                path: name,
+                reason: `The query of this view fails. ${error.reason} Fix or drop the view on the target and adopt again, or select other objects with --table.`,
+              })
+            : error,
+        ),
+      );
       reasons.push(
         `View ${name} cannot be read after that, so change its query too.`,
       );
