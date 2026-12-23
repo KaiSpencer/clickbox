@@ -51,6 +51,7 @@ import { review } from "./review.ts";
 import { validateDeployment, type ViewEdges } from "./validate.ts";
 import * as Context from "effect/Context";
 import * as FileSystem from "effect/FileSystem";
+import { advice, strays } from "./encoding.ts";
 import * as Path from "effect/Path";
 import * as Layer from "effect/Layer";
 import * as Semaphore from "effect/Semaphore";
@@ -890,6 +891,22 @@ function makeMigrator(lock: Semaphore.Semaphore) {
                 yield* clearedLater(pending, views.absent, views.idle),
               )
             : new Map<string, string>();
+          // Reading the file as text has already replaced such a byte.
+          const files = new Map(
+            (preview ? pending : [])
+              .toReversed()
+              .map(({ path }) => [path.split("#")[0]!, path]),
+          );
+          const paths = yield* Path.Path;
+          const encoding = new Map(
+            strays(
+              [...files.keys()].map((file) => paths.join(root, file)),
+              (path) => paths.relative(root, path),
+            ).map((s) => [
+              files.get(s.file)!,
+              `${s.message} It is at line ${s.line}, column ${s.column} of this file. ${advice}`,
+            ]),
+          );
           const reads = preview
             ? yield* readsStored(pending)
             : new Map<string, string>();
@@ -924,6 +941,7 @@ function makeMigrator(lock: Semaphore.Semaphore) {
                     old.get(path),
                     older.get(path),
                     viewWarnings.get(path),
+                    encoding.get(path),
                   ]
                     .filter(Boolean)
                     .join(" ") || undefined,

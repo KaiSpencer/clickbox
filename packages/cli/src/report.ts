@@ -1,6 +1,7 @@
 import { DatabaseError, connectionHint } from "@clickbox/core";
 import type { AnalysisDiagnostic } from "@clickbox/analyzer/diagnostics";
 import type { PerformanceNote } from "@clickbox/analyzer/performance";
+import { advice, type Stray } from "@clickbox/migrations/encoding";
 
 // The driver rejects a bad URL before any request is sent.
 export const connectionMessage = (error: unknown) =>
@@ -51,6 +52,8 @@ export class Report {
       range: ReturnType<typeof range>;
     }
   > | null;
+  /** Present if there are any. They never fail a run either. */
+  warnings?: readonly Stray[];
   note(
     { code, message, table, span }: PerformanceNote,
     file: string,
@@ -106,6 +109,9 @@ export class Report {
         `${file}:${range.start.line}:${range.start.column} note ${code} ${message}`,
       );
     if (this.notes === null) lines.push("Could not work out performance notes");
+    for (const { file, line, column, message } of this.warnings ?? [])
+      lines.push(`${file}:${line}:${column} warning ${message}`);
+    if (this.warnings) lines.push(advice);
     if (this.source)
       lines.unshift(
         this.impact ? this.impact.base + " → " + this.source : this.source,

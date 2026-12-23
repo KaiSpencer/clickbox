@@ -1,3 +1,5 @@
+import { advice, type Stray } from "@clickbox/migrations/encoding";
+
 // Most important first. Reviewers read from the top.
 export const reviewKinds = [
   "data-loss",
@@ -10,7 +12,7 @@ export const reviewKinds = [
 type ReviewKind = (typeof reviewKinds)[number];
 
 export type Finding = {
-  kind: "migration" | "history" | "query" | "file" | ReviewKind;
+  kind: "migration" | "history" | "query" | ReviewKind;
   /** The file, migration or object that this is about. */
   subject: string;
   message: string;
@@ -41,6 +43,8 @@ export type Report = {
   base: string;
   problems: Finding[];
   reviews: Finding[];
+  /** Files that are not UTF-8, if there are any. */
+  warnings?: readonly Stray[];
   /** Objects whose definition changed, or null without a comparison. */
   schema: { name: string; status: string }[] | null;
   queries: { checked: number; added: number; removed: number; changed: number };
@@ -68,6 +72,7 @@ export const status = (report: Report, failOn: readonly string[]) =>
 export const quiet = (report: Report) =>
   !report.problems.length &&
   !report.reviews.length &&
+  !report.warnings &&
   !report.schema?.length &&
   !report.queries.added &&
   !report.queries.removed &&
@@ -133,7 +138,7 @@ export function markdown(
   // The table of benchmarks, or what happens with them.
   measured?: string,
 ) {
-  const { problems, reviews, schema, queries, unchecked } = report;
+  const { problems, reviews, warnings, schema, queries, unchecked } = report;
   const cases = report.benchmarks?.cases ?? [];
   const slower = cases.filter((c) => c.regression).length;
   const different = cases.filter((c) => c.changed).length;
@@ -196,6 +201,24 @@ export function markdown(
           reviewKinds.indexOf(b.kind as ReviewKind),
       ),
     ),
+    ...(warnings
+      ? [
+          "",
+          "**⚠️ Not UTF-8**",
+          "",
+          advice,
+          "",
+          ...warnings
+            .slice(0, shown)
+            .map(
+              ({ file, line, column, message }) =>
+                `- ${code(`${file}:${line}:${column}`)}: ${message}`,
+            ),
+          ...(warnings.length > shown
+            ? ["- and " + (warnings.length - shown) + " more"]
+            : []),
+        ]
+      : []),
     ...(unchecked.length
       ? [
           "",

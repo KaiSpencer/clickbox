@@ -2825,64 +2825,42 @@ ${view("FE")}`,
   }).pipe(Effect.provide(NodeServices.layer)),
 );
 
-it.live("a branch can repair files that are not UTF-8", () =>
+it.live("warns about files of the branch that are not UTF-8", () =>
   Effect.gen(function* () {
-    const { fs, project, git, commit, report, run } = yield* repository();
-    const query = "queries/note.sql";
-    const save = (text: string, encoding: "utf8" | "latin1") =>
-      Effect.all([
-        fs.writeFile(
-          join(project, first),
-          Buffer.from(
-            events.replace("String)", `String DEFAULT '${text}')`) + totals,
-            encoding,
-          ),
-        ),
-        fs.writeFile(
-          join(project, query),
-          Buffer.from("SELECT note FROM events -- " + text, encoding),
-        ),
-      ]);
-    // An earlier version accepted these.
-    yield* save("\xff", "latin1");
-    const base = yield* commit({});
-    yield* git("branch", "-f", "main");
-
-    // Both are named once, and the rest of the branch is still reviewed.
-    yield* commit({ [second]: "DROP TABLE totals;" });
-    const refused = yield* report(1);
-    expect(refused.problems).toEqual([
+    const read = "queries/read.sql";
+    const { fs, project, commit, report, run } = yield* repository(
       {
-        kind: "file",
-        subject: first,
-        message: expect.stringContaining("0xFF at line 1"),
-        details: [expect.stringContaining("already run")],
+        [first]: events,
+        [read]: "SELECT id FROM events",
       },
-      {
-        kind: "file",
-        subject: query,
-        message: expect.stringContaining("0xFF at line 1, column 28"),
-      },
-    ]);
-    expect(kinds(refused.reviews)).toEqual([["data-loss", "totals"]]);
-    // The report shortens long lines.
+      "app",
+    );
+    const bytes = (file: string, text: string) =>
+      fs.writeFile(join(project, file), Buffer.from(text, "latin1"));
+    expect(yield* report(0)).not.toHaveProperty("warnings");
+    yield* bytes(read, "SELECT id FROM events -- \xff");
+    yield* commit({ [second]: "" });
+    yield* bytes(
+      second,
+      "CREATE TABLE t (c String DEFAULT '\xff') ENGINE = Memory",
+    );
+    yield* commit({});
+    const at = [
+      { file: second, line: 1, column: 35 },
+      { file: read, line: 1, column: 26 },
+    ];
+    const found = yield* report(0);
+    expect(found.problems).toEqual([]);
+    expect(found.warnings).toMatchObject(at);
+    expect(found.warnings).toHaveLength(2);
     const { stdout } = yield* run(["--base", "main"]);
-    expect(stdout).toContain("#files-that-are-not-utf-8 instead.`");
-
-    // The text that ran has the checksum that databases recorded.
-    yield* git("reset", "-q", "--hard", base);
-    yield* save("\uFFFD", "utf8");
-    yield* commit({});
-    expect(yield* report(0)).toMatchObject({
-      problems: [],
-      schema: [],
-      unchecked: [],
-    });
-
-    yield* save("\\xFF", "utf8");
-    yield* commit({});
-    expect(kinds((yield* report(1)).problems)).toEqual([
-      ["history", "20260101000000_initial"],
-    ]);
-  }).pipe(Effect.provide(NodeServices.layer)),
+    expect(stdout).toContain("**⚠️ Not UTF-8**");
+    expect(stdout.split(second + ":1:35")).toHaveLength(2);
+    // It is about the branch, whatever the base commit has.
+    const same = yield* run(["--base", "HEAD", "--json"]);
+    expect(same.status).toBe(0);
+    expect(JSON.parse(same.stdout).warnings).toMatchObject(at);
+    yield* commit({ [read]: "SELECT id FROM events" });
+    expect((yield* report(0)).warnings).toMatchObject(at.slice(0, 1));
+  }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
 );

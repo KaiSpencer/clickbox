@@ -20,11 +20,11 @@ import { DatabaseError } from "./database.ts";
 const flags = constants.O_RDONLY | (constants.O_NONBLOCK ?? 0);
 const irregular = () => Error("Not a regular file");
 
-export function readBytes(file: string) {
+export function readText(file: string) {
   const fd = openSync(file, flags);
   try {
     if (!fstatSync(fd).isFile()) throw irregular();
-    return readFileSync(fd);
+    return readFileSync(fd, "utf8");
   } finally {
     closeSync(fd);
   }

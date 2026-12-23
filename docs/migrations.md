@@ -162,6 +162,13 @@ The token is bound to the reviewed SQL and the target. Plan again if either chan
 
 During a confirmed `apply`, each statement first checks that its table is still the one you approved. If a table was replaced after the plan, that statement does not run and `apply` stops. Earlier statements stay applied, so review the target and plan again.
 
+## Files that are not UTF-8
+
+Clickbox reads SQL files as UTF-8. Any byte that is not UTF-8 becomes the character `�`, and ClickHouse then stores that. `clickbox check` and [`clickbox ci`](ci.md) warn about every such file with its first wrong byte, and `migrate plan` warns at a pending migration. The warning never changes the exit code. Other commands do not warn.
+
+- **The file has not run yet:** if you want the byte itself in a string, write it as an escape, such as `'\xFF'`. If the file is text in another encoding, save it as UTF-8.
+- **The migration or backfill has already run:** leave the file as it is, because an edit changes its checksum. If the stored value is wrong, correct it with a new migration. `check` and `ci` keep showing the warning.
+
 ## Apply only the plan you reviewed
 
 Without `--confirm`, `apply` runs every pending migration unless one of them needs approval. A migration merged after your review runs too.
@@ -212,28 +219,6 @@ The journal is a table called `clickbox.migrations` on the target, scoped to you
 > The project ID ties a checkout to its journal. If you lose `.clickbox.json`, restore it from version control. A freshly generated ID starts an unrelated history.
 
 A project with no `.clickbox.json` uses the original layout of numbered single-statement files and a `_clickbox_migrations` journal table in the target database.
-
-## Files that are not UTF-8
-
-Clickbox refuses an SQL file with a byte that is not UTF-8. Reading it as text would turn the byte into the character `�`, and ClickHouse would store that instead. The error names every such file of the project at once, with the position of its first such byte. What to do depends on whether the file has already run.
-
-**A file that has not run**, such as a new migration or a definition in `schema/`:
-
-- If you want the byte itself in a string, write it as an escape, such as `'\xFF'`.
-- If the file is text in another encoding, such as Windows-1252 or UTF-16, save it as UTF-8.
-
-**A migration or a backfill that has already run.** Versions 0.1.0 to 0.9.0 did not refuse these files. They ran the text with `�` and recorded its checksum, so either change above would make Clickbox refuse the file as edited. Save the text that ran instead, once:
-
-```sh
-node -e "for (const f of process.argv.slice(1)) { const b = fs.readFileSync(f); if (buffer.isUtf8(b)) continue; fs.writeFileSync(f, b.toString()) }" "migrations/20260101000000_events/migration.sql" "backfills/counts/backfill.sql"
-```
-
-Put each file that the error names in double quotes, from the directory of your project. In a path with a `"`, `$`, `%` or a backtick, escape it as your shell needs. The checksum stays the same, and a file that is already UTF-8 is not written. Commit the result. `clickbox ci` accepts this change to a migration that is already on the base branch.
-
-> [!WARNING]
-> Do not use the command for a file that has not run. It would write `�` into your database.
-
-The database has `�` too. If that is wrong, write the right value in `schema/` and [generate a migration](#generate-a-migration) that corrects it. Rows that already stored the character stay as they are.
 
 ## Next steps
 

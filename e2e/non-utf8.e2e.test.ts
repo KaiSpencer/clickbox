@@ -186,43 +186,6 @@ serverTests("Definitions with bytes that are not UTF-8", (it) => {
     120_000,
   );
 
-  it.effect("stop every command in a file until it is repaired", () =>
-    Effect.gen(function* () {
-      const { exec, addMigration, migrations, fs } = yield* emptyProject;
-      // Earlier versions ran this text for a file with the byte itself.
-      const files = [];
-      for (const name of ["t", "u"]) {
-        const directory = yield* addMigration(
-          name,
-          `CREATE TABLE ${name} (id UInt8, c String DEFAULT '\uFFFD') ${engine}`,
-        );
-        files.push(join(migrations, directory, "migration.sql"));
-      }
-      yield* exec(["migrate", "apply"]);
-      const applied = yield* exec(["migrate", "status"]);
-      const texts = yield* Effect.forEach(files, (file) =>
-        fs.readFileString(file),
-      );
-      for (const [i, file] of files.entries())
-        yield* fs.writeFile(
-          file,
-          Buffer.from(texts[i]!.replace("\uFFFD", "\xff"), "latin1"),
-        );
-      for (const command of ["status", "plan", "check", "apply"])
-        yield* exec(
-          ["migrate", command],
-          /migrations\/\d+_t\/migration\.sql: The byte 0xFF .* wrong in migrations\/\d+_u\/migration\.sql \(0xFF /,
-        );
-      for (const file of files)
-        yield* fs.writeFileString(
-          file,
-          Buffer.from(yield* fs.readFile(file)).toString("utf8"),
-        );
-      expect(yield* exec(["migrate", "status"])).toEqual(applied);
-      expect(yield* exec(["migrate", "plan"])).toMatchObject({ pending: 0 });
-    }),
-  );
-
   it.effect("differ from a real U+FFFD in the inferred type of a view", () =>
     Effect.gen(function* () {
       const { exec, addMigration, command } = yield* emptyProject;
@@ -649,12 +612,40 @@ serverTests("Definitions with bytes that are not UTF-8", (it) => {
       expect(yield* fs.readFileString(path)).toBe(right);
       yield* exec(["migrate", "apply"]);
       expect(yield* exec(["schema", "diff"])).toEqual({ changes: [] });
-      // As text it could look like the one on the server.
+    }),
+  );
+  it.effect("are only a warning in a file that has not run", () =>
+    Effect.gen(function* () {
+      const { exec, addMigration, migrations, fs } = yield* emptyProject;
+      const directory = yield* addMigration("t", "");
+      const file = join(directory, "migration.sql");
       yield* fs.writeFile(
-        path,
-        Buffer.from(right.replace("\\xFF", "\xff"), "latin1"),
+        join(migrations, file),
+        Buffer.from(
+          `CREATE TABLE t (id UInt8, c String DEFAULT '\xff') ${engine};\nALTER TABLE t ADD COLUMN d UInt8;`,
+          "latin1",
+        ),
       );
-      yield* exec(pull, /external\/outside\.sql: The byte 0xFF/);
+      const plan = yield* exec(["migrate", "plan"]);
+      expect(plan).toMatchObject({
+        pending: 2,
+        statements: [
+          {
+            warning: expect.stringMatching(
+              /The byte 0xFF is not UTF-8.* line 1, column 45 of this file\. If the file has not run yet/,
+            ),
+          },
+          { path: expect.stringContaining(file) },
+        ],
+      });
+      expect(JSON.stringify(plan).match(/0xFF is not/g)).toHaveLength(1);
+      expect(plan).not.toHaveProperty("confirmation");
+      yield* exec(["migrate", "apply"]);
+      // It ran, so nothing can change any more.
+      expect(yield* exec(["migrate", "plan"])).toMatchObject({ pending: 0 });
+      expect(JSON.stringify(yield* exec(["migrate", "status"]))).not.toContain(
+        "UTF-8",
+      );
     }),
   );
 });

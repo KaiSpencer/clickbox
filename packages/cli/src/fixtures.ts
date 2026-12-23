@@ -1,8 +1,7 @@
 import type { FileFormat } from "@clickbox/core";
-import { readBytes } from "@clickbox/core/data-file";
+import { readText } from "@clickbox/core/data-file";
 import { editorTokens } from "@clickbox/core/lexer";
 import { readInsert } from "@clickbox/core/parser";
-import { refusal, stray } from "@clickbox/migrations/encoding";
 import * as Effect from "effect/Effect";
 
 /** Rows for one table: a data file, or SQL that generates them. */
@@ -23,13 +22,6 @@ const formats = new Map<string, FileFormat>([
 ]);
 export const extensions = ["sql", ...formats.keys()];
 
-/** An SQL file that a query or sample data comes from. */
-export function sqlText(name: string, bytes: Buffer) {
-  const refused = refusal([stray(name, bytes)]);
-  if (refused) throw refused;
-  return bytes.toString("utf8");
-}
-
 export function fixtureFile(
   table: string,
   file: string,
@@ -43,7 +35,7 @@ export function fixtureFile(
     rows,
     format,
     file,
-    source: format ? file : sqlText(file, readBytes(file)),
+    source: format ? file : readText(file),
   };
 }
 

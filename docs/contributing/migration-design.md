@@ -38,8 +38,6 @@ A migration is the review unit. A statement is the execution and recovery unit. 
 
 Use SHA-256 over UTF-8 SQL with CRLF normalized to LF. Record the checksum scheme version. Also record a digest of each directory's ordered paths and checksums at first execution. Once started, the directory is immutable, including its remaining files. Fix an applied schema with a new migration.
 
-Reading a file never refuses bytes that are not UTF-8. They become U+FFFD, as in every version before, so that a base commit and the checksums it recorded stay readable. Each command looks for such files itself with `strayFiles`, before it connects or writes. This is a second read. A file that somebody saves with such a byte between the check and the read, or repairs between a read and a later check, is not noticed. That is accepted, because closing it means a check in every reader.
-
 ## Adoption and ownership
 
 1. `npx clickbox migrate adopt` previews selected databases and objects, resolves dependencies and writes native schema files plus a replayable baseline. It makes no target writes. Exclude system objects and ClickBox metadata. Review exported definitions for secrets and environment-specific settings before writing files.

@@ -2,8 +2,7 @@ import { checkServer } from "./server-version.ts";
 import { DatabaseError } from "@clickbox/core";
 import { config as loadConfig } from "./config.ts";
 import * as FileSystem from "effect/FileSystem";
-import { dirname, resolve } from "node:path";
-import { readBytes } from "@clickbox/core/data-file";
+import { resolve } from "node:path";
 import { parseArgs } from "node:util";
 import {
   contract,
@@ -16,7 +15,6 @@ import { diagnostic } from "@clickbox/analyzer/diagnostics";
 import { fileNotes } from "@clickbox/analyzer/notes";
 import { createProber } from "@clickbox/analyzer/prober";
 import { Projects, openProject, engineFor } from "@clickbox/analyzer/project";
-import { refusal, stray, strayFiles } from "@clickbox/migrations/encoding";
 import { InvalidMigration, load } from "@clickbox/migrations/source";
 import { platform, processResult } from "@clickbox/core/platform";
 import * as Effect from "effect/Effect";
@@ -28,6 +26,7 @@ import {
   NoQueries,
   project,
 } from "./discovery.ts";
+import { encodingWarnings } from "./encoding.ts";
 import { connectionMessage, Report } from "./report.ts";
 
 const usage =
@@ -159,23 +158,6 @@ const validate = Effect.fn("Check.validate")(function* (
   return { ...state.success, contracts };
 });
 
-/** The files with definitions that are not UTF-8, for a mode that reads them. */
-function definitionStrays(
-  { root, config, migrations }: ReturnType<typeof project>,
-  mode: "offline" | Source,
-) {
-  if (mode === "live") return [];
-  const snapshot = mode === "offline" && process.env.CLICKBOX_SCHEMA;
-  if (!snapshot) return strayFiles(migrations);
-  const file = resolve(config ? dirname(config) : root, snapshot);
-  try {
-    return [stray(file, readBytes(file))];
-  } catch {
-    // The analysis has reported this.
-    return [];
-  }
-}
-
 const run = Effect.fn("Check.run")(function* (
   target: ReturnType<typeof project>,
   paths: string[],
@@ -186,16 +168,11 @@ const run = Effect.fn("Check.run")(function* (
   const fs = yield* FileSystem.FileSystem;
   const files = new Map<string, string>();
   for (const path of paths) {
-    const source = yield* Effect.result(fs.readFile(path));
+    const source = yield* Effect.result(fs.readFileString(path));
     const file = display(target.root, path);
     if (source._tag === "Failure")
       report.add({ code: "CB3001", message: "Cannot read SQL file" }, file);
-    else {
-      const refused = refusal([stray(file, source.success)]);
-      if (refused)
-        report.add({ code: "CB1001", message: refused.reason }, file);
-      else files.set(file, new TextDecoder().decode(source.success));
-    }
+    else files.set(file, source.success);
   }
   const candidate = yield* validate(target, files, mode, report, base);
   if (!candidate || !base) return;
@@ -343,20 +320,24 @@ export const check = (args: string[]) =>
       if (settings.migrations) target.migrations = settings.migrations;
       const { root, config } = target;
       report.project = config ? display(root, config) : null;
+      const warn = (queries: string[]) => {
+        const found = encodingWarnings(
+          target,
+          queries,
+          settings.benchmarks?.directory,
+        );
+        if (found.length) report.warnings = found;
+      };
+      warn([]);
       failure = "Could not discover SQL files";
       const files = discover(
         target,
         positionals,
         settings.benchmarks?.directory,
       );
+      warn(files);
       if (mode === "live" || base === "live") yield* checkServer;
       yield* analyze(run(target, files, mode, report, base), report);
-      const refused = refusal(definitionStrays(target, mode));
-      if (refused)
-        report.add(
-          { code: "CB2001", message: refused.reason },
-          display(root, resolve(target.migrations, "..", refused.path)),
-        );
     } catch (error) {
       report.add({
         code: "CB3001",

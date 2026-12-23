@@ -119,6 +119,7 @@ With `--json`, stdout contains exactly one versioned report, including on failur
 | `checked` | Completed analyses, including rejected statements |
 | `diagnostics` | Ordered by file. `file` is project-relative. `range`, when present, has `start` and exclusive `end` positions with a one-based `line` and UTF-16 `column`. A diagnostic without a range applies to the whole file. |
 | `notes` | Present with `--performance`. Each note has a `code` (`sorting-key`), `message`, `file`, `table` and `range`. Null when Clickbox could not work out the notes, so an empty list means that it found none. |
+| `warnings` | Present when a file has a byte that is [not UTF-8](migrations.md#files-that-are-not-utf-8). Each has a `file`, `line`, `column` and `message`. They never change the exit code. |
 | `source`, `impact` | Present for `--source` runs and comparisons. `impact` is itself versioned and holds the baseline, candidate, schema differences, per-file contracts, affected views, limitations and a summary. |
 
 ### Diagnostic codes

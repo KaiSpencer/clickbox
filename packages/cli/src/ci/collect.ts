@@ -12,12 +12,6 @@ import {
   readJob,
   swappedBefore,
 } from "@clickbox/migrations/backfill";
-import {
-  advice,
-  stray,
-  strayFiles,
-  type Stray,
-} from "@clickbox/migrations/encoding";
 import type { Snapshot } from "@clickbox/migrations/local";
 import { classify, exchange } from "@clickbox/migrations/model";
 import { review } from "@clickbox/migrations/review";
@@ -50,6 +44,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { executeCommand } from "../command.ts";
 import { discover, display, InputError, project } from "../discovery.ts";
+import { encodingWarnings } from "../encoding.ts";
 import { range } from "../report.ts";
 import { digests, historyFaults, readHistory } from "./history.ts";
 import type { Finding, Report } from "./report.ts";
@@ -57,10 +52,15 @@ import { checkoutSql, mergeProject } from "./tree.ts";
 
 type Target = ReturnType<typeof project>;
 
-function queries(target: Target, benchmarks?: string, strays: Stray[] = []) {
+function queries(
+  target: Target,
+  benchmarks?: string,
+  use?: (paths: string[]) => void,
+) {
   let paths: string[];
   try {
     paths = discover(target, [], benchmarks);
+    use?.(paths);
   } catch (error) {
     // A project can hold a schema and no queries.
     if (error instanceof InputError && error.message.startsWith("No SQL files"))
@@ -68,13 +68,10 @@ function queries(target: Target, benchmarks?: string, strays: Stray[] = []) {
     throw error;
   }
   return new Map(
-    paths.map((path) => {
-      const name = display(target.root, path);
-      const bytes = readFileSync(path);
-      const found = stray(name, bytes);
-      if (found) strays.push(found);
-      return [name, bytes.toString("utf8")];
-    }),
+    paths.map((path) => [
+      display(target.root, path),
+      readFileSync(path, "utf8"),
+    ]),
   );
 }
 
@@ -831,10 +828,6 @@ export const collect = Effect.fn("CI.collect")(function* (
       ),
     );
 
-  const strays: Stray[] = strayFiles(target.migrations).map((s) => ({
-    ...s,
-    file: display(target.root, resolve(target.migrations, "..", s.file)),
-  }));
   if (managed) {
     const { CLICKBOX_URL: _, ...env } = process.env;
     const parent = dirname(target.migrations);
@@ -858,8 +851,7 @@ export const collect = Effect.fn("CI.collect")(function* (
         });
       }),
     );
-    // Otherwise it stops at the same files.
-    if (check?.exitCode && !strays.length)
+    if (check?.exitCode)
       report.problems.push({
         kind: "migration",
         subject: display(target.root, target.migrations),
@@ -870,10 +862,16 @@ export const collect = Effect.fn("CI.collect")(function* (
       });
   }
 
+  // Only in the branch. The base commit cannot change any more.
+  const warn = (paths: string[]) => {
+    const found = encodingWarnings(target, paths, benchmarks);
+    if (found.length) report.warnings = found;
+  };
+  warn([]);
   // A schema can be compared without its queries.
   const files = yield* attempt(
     "Queries",
-    Effect.sync(() => queries(target, benchmarks, strays)),
+    Effect.sync(() => queries(target, benchmarks, warn)),
   );
   const after = yield* attempt(
     "Schema",
@@ -943,7 +941,7 @@ export const collect = Effect.fn("CI.collect")(function* (
   if (after && files) {
     report.queries.checked = after.contracts.size;
     for (const [file, { error }] of after.contracts) {
-      if (!error || strays.some((s) => s.file === file)) continue;
+      if (!error) continue;
       const old = previous?.contracts.get(file)?.error;
       const same =
         old?.message === error.message &&
@@ -1799,20 +1797,5 @@ export const collect = Effect.fn("CI.collect")(function* (
         });
     }
   }
-  if (managed && strays.length)
-    report.unchecked.push({
-      part: "clickbox migrate check",
-      reason: "It needs every SQL file to be UTF-8.",
-      failed: false,
-    });
-  report.problems.unshift(
-    ...strays.map(({ file, at }, i) => ({
-      kind: "file" as const,
-      subject: file,
-      message: "is not UTF-8. The first wrong byte is " + at + ".",
-      // The same for all of them.
-      ...(i ? {} : { details: [advice] }),
-    })),
-  );
   return report;
 });

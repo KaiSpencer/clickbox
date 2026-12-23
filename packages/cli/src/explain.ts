@@ -11,7 +11,6 @@ import {
   type Read,
 } from "@clickbox/analyzer/explain";
 import { joinProfile } from "@clickbox/analyzer/query";
-import { refusal, stray } from "@clickbox/migrations/encoding";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Schema from "effect/Schema";
@@ -165,12 +164,9 @@ export const explain = Effect.fn("Explain.command")(function* (args: string[]) {
         new InputError("Set CLICKBOX_URL to the server to plan the query on"),
       );
     const fs = yield* FileSystem.FileSystem;
-    const bytes = yield* fs
-      .readFile(path)
+    sql = yield* fs
+      .readFileString(path)
       .pipe(Effect.mapError(input("Cannot read SQL file")));
-    const refused = refusal([stray(path, bytes)]);
-    if (refused) return yield* Effect.fail(new InputError(refused.reason));
-    sql = new TextDecoder().decode(bytes);
     return yield* run(sql, values.params);
   }).pipe(Effect.provide(platform), Effect.result);
   if (result._tag === "Failure") {

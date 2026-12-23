@@ -4,7 +4,6 @@ import { loadModule } from "@clickbox/core/platform";
 import { parseArgs } from "node:util";
 import { resolve } from "node:path";
 import { writeFileSync } from "node:fs";
-import { refusal } from "@clickbox/migrations/encoding";
 import { config } from "../config.ts";
 import { project, discover } from "../discovery.ts";
 import { pullRequestBase, revision } from "../git.ts";
@@ -89,8 +88,6 @@ export const benchmark = (args: string[]) =>
       const file = positionals[0] ? resolve(positionals[0]) : undefined;
       const work = yield* workload(dir, file, v.fixture, v.params);
       const head = snapshot(target.root, directory, work.tests, v.head);
-      const refused = refusal(head.strays);
-      if (refused) throw refused;
       const missing = head.queries.findIndex((sql) => sql === undefined);
       if (missing >= 0)
         throw Error(

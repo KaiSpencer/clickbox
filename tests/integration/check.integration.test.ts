@@ -730,54 +730,53 @@ it.live("seed files are not queries", () =>
   }).pipe(Effect.provide(NodeServices.layer)),
 );
 
-it.live("files that are not UTF-8 are errors", () =>
+it.live("warns about files that are not UTF-8, and passes", () =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const root = yield* fixture;
-    const query = Buffer.from("SELECT id\nFROM events -- \xe9", "latin1");
-    yield* fs.writeFile(join(root, "queries/b.sql"), query);
-    yield* fs.makeDirectory(join(root, "external"));
-    yield* fs.writeFile(
-      join(root, "external/x.sql"),
-      Buffer.from("-- \xff", "latin1"),
-    );
-    const place =
-      "queries/b.sql error CB1001 The byte 0xE9 at line 2, column 16";
-    const check = yield* run(root, []);
-    expect(check.status).toBe(1);
-    expect(check.stderr).toContain(place);
-    expect(check.stderr).toContain(
-      "external/x.sql error CB2001 The byte 0xFF at line 1, column 4",
-    );
-    // Before the server is needed.
-    const explain = yield* capture(
-      process.execPath,
-      [cli, "explain", "queries/b.sql"],
-      root,
-      { CLICKBOX_URL: badUrl },
-    );
-    expect(explain.stderr).toContain(place.replace("CB1001", "CB3001"));
-    // Only this file has definitions then.
-    yield* fs.remove(join(root, "queries/b.sql"));
+    const bad = {
+      "db/migrations/20260101000000_example/001_table.sql":
+        "CREATE TABLE events (id UInt64, c String DEFAULT '\xff') ENGINE=Memory",
+      "db/schema/deep/events.sql":
+        "CREATE TABLE events (id UInt64, c String DEFAULT '\xff') ENGINE=Memory",
+      "db/external/other.sql":
+        "-- \xff\nCREATE TABLE other (id UInt64) ENGINE=Memory",
+      "db/backfills/job/backfill.sql": "SELECT 1 -- \xff",
+      "db/seed/events.sql": "SELECT 1, '\xff'",
+      "benchmarks/slow.sql": "SELECT id FROM events -- \xff",
+      "queries/a.sql": "SELECT id FROM events\nWHERE c = '\xff'",
+    };
+    // Clickbox does not read this.
+    const hidden = "db/migrations/20260101000000_example/._001_table.sql";
+    for (const [file, text] of Object.entries({ ...bad, [hidden]: "\xff" })) {
+      yield* fs.makeDirectory(join(root, file, ".."), { recursive: true });
+      yield* fs.writeFile(join(root, file), Buffer.from(text, "latin1"));
+    }
     yield* fs.writeFileString(
-      join(root, "saved.sql"),
-      "CREATE TABLE events (id UInt64) ENGINE=Memory",
+      join(root, "clickbox.config.ts"),
+      'export default { migrations: "db/migrations" };',
     );
-    const saved = () =>
-      capture(process.execPath, [cli, "check", "queries"], root, {
-        CLICKBOX_SCHEMA: "saved.sql",
-        CLICKBOX_URL: badUrl,
-      });
-    expect((yield* saved()).status).toBe(0);
-    yield* fs.writeFile(
-      join(root, "saved.sql"),
-      Buffer.from(
-        "CREATE TABLE events (id UInt64) ENGINE=Memory -- \xff",
-        "latin1",
-      ),
+    const json = yield* run(root, ["--json"]);
+    expect(json.status, json.stdout).toBe(0);
+    const { warnings } = JSON.parse(json.stdout);
+    expect(warnings.map((w: { file: string }) => w.file).sort()).toEqual(
+      Object.keys(bad).sort(),
     );
-    expect((yield* saved()).stderr).toContain(
-      "saved.sql error CB2001 The byte",
-    );
-  }).pipe(Effect.provide(NodeServices.layer)),
+    expect(warnings).toContainEqual({
+      file: "queries/a.sql",
+      line: 2,
+      column: 12,
+      message:
+        "The byte 0xFF is not UTF-8. Clickbox reads it as \uFFFD, and ClickHouse would store that.",
+    });
+    const text = yield* run(root, []);
+    expect(text.status).toBe(0);
+    expect(text.stdout).toContain("queries/a.sql:2:12 warning The byte 0xFF");
+    expect(text.stdout.match(/If the file has not run yet/g)).toHaveLength(1);
+    // An error keeps its exit code, and the warnings are still there.
+    yield* fs.remove(join(root, "queries"), { recursive: true });
+    const none = yield* run(root, ["--json"]);
+    expect(none.status).toBe(2);
+    expect(JSON.parse(none.stdout).warnings).toHaveLength(6);
+  }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
 );

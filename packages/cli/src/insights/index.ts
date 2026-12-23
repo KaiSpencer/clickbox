@@ -2,9 +2,8 @@ import { DatabaseError } from "@clickbox/core";
 import { sourceHash } from "@clickbox/mapper/source-hash";
 import { loadModule } from "@clickbox/core/platform";
 import * as Cause from "effect/Cause";
-import { refusal, stray, strayFiles } from "@clickbox/migrations/encoding";
 import * as Effect from "effect/Effect";
-import { existsSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { config } from "../config.ts";
@@ -101,16 +100,6 @@ const run = Effect.fn("Insights.run")(function* (args: string[]) {
     ),
   );
   if (settings.migrations) target.migrations = settings.migrations;
-  // A trial would run other SQL than what they say.
-  const refused =
-    values.suggest &&
-    refusal([
-      ...strayFiles(target.migrations),
-      path !== undefined && existsSync(path)
-        ? stray(path, readFileSync(path))
-        : undefined,
-    ]);
-  if (refused) throw new InputError(refused.message);
   const benchmarks = settings.benchmarks?.directory;
   // Files with the same text share a hash.
   const files = new Map<string, string[]>();

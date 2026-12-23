@@ -45,6 +45,7 @@ It compares your working tree with the commit where the branch started, so later
 | Backfill | A new materialized view reads a table that already has rows, and they do not reach its destination. Commit a [backfill job](backfills.md) that can run for the same source and destination, and it becomes a deployment note to run that job. A job that a migration on the base branch waits for has finished and does not count. Changing or replacing a view that keeps its source and destination is a deployment note. If you [swap](migration-reference.md#swapping-two-tables) one of its tables while the view is dropped, that is only true if a backfill job copied the rows to the new table. | 0 |
 | Changed types | A query returns or accepts different types, or starts or stops calculating columns from its parameters. Such columns are not compared. | 0 |
 | View | A materialized view writes types that differ from its destination, or could not be checked. Aggregate states [are compared too](checks.md#preview-a-schema-change). | 0 |
+| Not UTF-8 | An SQL file of the project has a byte that is [not UTF-8](migrations.md#files-that-are-not-utf-8) | 0 |
 | Deployment | A backfill job to run, a parallel one that needs `--concurrency 1` because a view reads its destination, a migration that creates, drops or takes the name of a table that was in `external/`, or anything else that `migrate plan` warns about | 0 |
 
 A statement that does several things is listed once, under the most serious kind. Findings with exit code 0 only inform. Choose the ones that should fail the run:
@@ -118,6 +119,7 @@ It needs a migrations directory or saved definitions in `schema/`. Projects that
 | `base` | The commit the branch was compared with |
 | `problems` | Findings that must be fixed, with `kind`, `subject`, `message` and optional `details`. `existing` is true when the base commit has the same broken query. |
 | `reviews` | Findings that only inform, in the same form |
+| `warnings` | Files that are not UTF-8, with `file`, `line`, `column` and `message`. Left out when there are none. |
 | `schema` | Objects whose definition changed, with `status` `added`, `changed` or `removed`. Null when there was nothing to compare with. |
 | `queries` | How many queries were checked, added and removed, and how many changed types |
 | `benchmarks` | The ClickHouse `version`, whether results were `compared` with the base commit, and `cases` with the `status` of each benchmark. `fails` is true when your settings do not allow it. Null when no benchmarks ran. |

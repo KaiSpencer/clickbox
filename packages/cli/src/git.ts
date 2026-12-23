@@ -15,14 +15,6 @@ export const execGit = (
     stdio: [options.input === undefined ? "ignore" : "pipe", "pipe", "pipe"],
   });
 
-/** A file of a commit, which does not have to be text. */
-export const gitFile = (root: string, commit: string, path: string) =>
-  execFileSync("git", ["show", commit + ":" + path], {
-    cwd: root,
-    maxBuffer: 32 * 1024 * 1024,
-    stdio: ["ignore", "pipe", "pipe"],
-  });
-
 export const revision = (root: string, name: string) =>
   execGit(root, [
     "rev-parse",

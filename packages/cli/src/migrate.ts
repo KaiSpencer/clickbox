@@ -23,7 +23,6 @@ import { checkResolved, runRebuild } from "@clickbox/migrations/rebuild";
 import { jobLabel, rebuildsIn } from "@clickbox/migrations/model";
 import { runJob, scaffoldJob } from "@clickbox/migrations/backfill";
 import { checkDesired, generate } from "@clickbox/migrations/generate";
-import { refusal, strayFiles } from "@clickbox/migrations/encoding";
 import { compareLive, resolveAttempt } from "@clickbox/migrations/deploy";
 import { adviseReplicas } from "@clickbox/migrations/replicas";
 import { adopt, pullExternal } from "@clickbox/migrations/adopt";
@@ -312,9 +311,6 @@ const execute = Effect.fn("CLI.execute")(function* (
       catch: () =>
         new Error("Could not resolve migrations. Pass a directory explicitly."),
     }));
-  // Every command reads SQL files, and some send or write something first.
-  const refused = refusal(strayFiles(resolve(root)));
-  if (refused) return yield* refused;
   if (action === "backfill-create" && name) {
     if (!values.from?.trim() || !values.to?.trim())
       return yield* Effect.fail(new Error("Provide --from and --to bounds."));

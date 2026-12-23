@@ -1,8 +1,7 @@
 import { lstatSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { dirname, join, relative, resolve, sep } from "node:path";
-import { readBytes } from "@clickbox/core/data-file";
+import { readText } from "@clickbox/core/data-file";
 import { fault } from "@clickbox/migrations/changes";
-import { refusal, stray, type Stray } from "@clickbox/migrations/encoding";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 
@@ -18,8 +17,6 @@ export type Files = {
   readonly directories: ReadonlyMap<string, readonly string[]>;
   /** By path. Something that exists but cannot be read has no text. */
   readonly contents: ReadonlyMap<string, string | undefined>;
-  /** Those with bytes that the text cannot show. */
-  readonly strays: readonly Stray[];
 };
 
 /** Not being able to tell counts as there, so that nothing looks deleted. */
@@ -38,7 +35,6 @@ function present(path: string) {
 export function take(migrations: string): Files {
   const directories = new Map<string, string[]>();
   const contents = new Map<string, string | undefined>();
-  const strays: Stray[] = [];
   for (const name of ["schema", "external"]) {
     const root = join(dirname(migrations), name);
     const definitions: string[] = [];
@@ -53,13 +49,8 @@ export function take(migrations: string): Files {
         const wanted = entry.endsWith(".sql") || entry === "requires.json";
         if (wanted) definitions.push(relative(root, path));
         try {
-          if (wanted) {
-            const bytes = readBytes(path);
-            contents.set(path, bytes.toString("utf8"));
-            const found = stray(join(name, relative(root, path)), bytes);
-            if (found && entry.endsWith(".sql")) strays.push(found);
-          } else if (statSync(path).isDirectory())
-            walk(path, [...parents, real]);
+          if (wanted) contents.set(path, readText(path));
+          else if (statSync(path).isDirectory()) walk(path, [...parents, real]);
         } catch {
           contents.set(path, undefined);
         }
@@ -76,9 +67,8 @@ export function take(migrations: string): Files {
   const key = JSON.stringify([
     [...directories.keys()],
     [...contents].map(([path, text]) => [path, text ?? null]),
-    strays,
   ]);
-  return { migrations, key, directories, contents, strays };
+  return { migrations, key, directories, contents };
 }
 
 export const interval = "250 millis";
@@ -105,8 +95,6 @@ export const using =
       for (const [path, text] of files.contents)
         if (text === undefined)
           return yield* fault(path, "Clickbox cannot read this.");
-      const refused = refusal(files.strays);
-      if (refused) return yield* refused;
       const disk = yield* FileSystem.FileSystem;
       const known = ["schema", "external"].map((name) =>
         join(dirname(files.migrations), name),
