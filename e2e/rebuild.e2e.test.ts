@@ -771,6 +771,12 @@ serverTests("Rebuild", (it) => {
       expect(
         (yield* p.jobs).filter((j) => j.path.endsWith("/closed")).length,
       ).toBeGreaterThan(0);
+      // The old copy is gone, wherever the first restart left it.
+      expect(
+        yield* p.rows(
+          "SELECT name FROM system.tables WHERE database=currentDatabase() AND name LIKE 'events_new_drop_%'",
+        ),
+      ).toEqual([]);
       yield* p.finish();
     }),
   );
