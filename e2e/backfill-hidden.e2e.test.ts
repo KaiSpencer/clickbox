@@ -358,6 +358,10 @@ serverTests("Rows that ClickHouse skips", (it) => {
       const docs = yield* Effect.promise(() =>
         readFile(new URL("../docs/backfills.md", import.meta.url), "utf8"),
       );
+      const repair = /```sql\n(INSERT INTO event_counts\n[^]*?)```/
+        .exec(docs)![1]!
+        .replace("INTO event_counts", "INTO visit_counts")
+        .replace("FROM events", "FROM visits");
       const published =
         /### Check a job from version 0\.8\.0 or earlier[^]*?```sql\n([^]*?)```/
           .exec(docs)![1]!
@@ -383,11 +387,13 @@ serverTests("Rows that ClickHouse skips", (it) => {
       expect(yield* differences).toEqual([[1000, 0]]);
       yield* reload(f.url, "visits", "America/New_York");
       expect(yield* differences).toEqual([[1000, 0]]);
-      // The same rows, copied without a mistake.
+      // The repair from the docs, while ClickHouse still skips rows.
+      yield* f.command("TRUNCATE TABLE visits");
+      for (const insert of visits) yield* f.command(insert);
+      yield* reload(f.url, "visits", "UTC");
+      expect(yield* counts).toEqual([{ n: 1000 }]);
       yield* f.command("TRUNCATE TABLE visit_counts");
-      yield* f.command(
-        "INSERT INTO visit_counts SELECT ts, count() FROM visits GROUP BY ts",
-      );
+      yield* f.command(repair);
       expect(yield* differences).toEqual([]);
       yield* f.command(
         "INSERT INTO visit_counts SELECT ts, count() FROM visits GROUP BY ts",
@@ -539,7 +545,9 @@ serverTests("Rows that ClickHouse skips", (it) => {
           yield* command(insert.replace("numbers(1000)", "numbers(20000)"));
         yield* command("OPTIMIZE TABLE visits FINAL");
         yield* command("SYSTEM STOP MERGES visits");
-        yield* command(`ALTER TABLE visits DROP ${name} SETTINGS alter_sync = 0`);
+        yield* command(
+          `ALTER TABLE visits DROP ${name} SETTINGS alter_sync = 0`,
+        );
         yield* command(
           "KILL MUTATION WHERE database = currentDatabase() AND table = 'visits'",
         );
@@ -553,7 +561,11 @@ serverTests("Rows that ClickHouse skips", (it) => {
         )) as [{ n: number }];
         expect(found.n).toBeLessThan(20_000);
         if (kind === "index") {
-          yield* job("run", undefined, /Nothing was copied\. ClickHouse skips /);
+          yield* job(
+            "run",
+            undefined,
+            /Nothing was copied\. ClickHouse skips /,
+          );
           expect(yield* copied).toBe(0);
         } else {
           expect((yield* job("run")).state).toBe("verified");
@@ -611,7 +623,10 @@ serverTests("Rows that ClickHouse skips", (it) => {
             batchSize: 500,
           }),
         );
-        yield* f.file("backfills/job/backfill.sql", `INSERT INTO daily ${query}`);
+        yield* f.file(
+          "backfills/job/backfill.sql",
+          `INSERT INTO daily ${query}`,
+        );
         yield* f.file(
           "backfills/job/verify.sql",
           `SELECT NOT EXISTS (${query} EXCEPT ALL ${check}) AND NOT EXISTS (${check} EXCEPT ALL ${query}) AS ok`,
