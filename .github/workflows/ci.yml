@@ -245,3 +245,28 @@ jobs:
         with:
           name: clickbox-bench
           path: bench.html
+
+  # The only check that the "Require CI on main" ruleset names. GitHub counts a
+  # skipped check as passed, so this job also runs after a failure. It does not
+  # run in a cancelled run, where always() would hold up the next one.
+  ci:
+    name: CI
+    if: ${{ !cancelled() }}
+    needs:
+      - changes
+      - metadata
+      - checks
+      - tests
+      - e2e
+      - packages
+      - upgrade
+      - replicas
+      - extension
+      - site
+      - benchmarks
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 2
+    steps:
+      - name: Fail unless every job passed or was not needed
+        if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
+        run: exit 1
