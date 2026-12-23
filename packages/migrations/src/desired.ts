@@ -312,9 +312,9 @@ const review = (steps: MigrationSteps, places: MigrationSteps) =>
  * would need every rule of ClickHouse, so this takes the whole schema.
  *
  * A view with REFRESH also adds rows when it is created, unless it is EMPTY. If
- * it replaces its table, a later refresh does not depend on the first one, so
- * only whether that ran counts. A view that the other list never creates is new
- * and can still run.
+ * it replaces its table, no row depends on it for longer than until the next
+ * refresh. So `first` only says whether it ran, by name and occurrence. A view
+ * that the other list never creates is new and can still run.
  */
 const movesRows = Effect.fn("Schema.movesRows")(function* (
   steps: MigrationSteps,
@@ -324,6 +324,7 @@ const movesRows = Effect.fn("Schema.movesRows")(function* (
   const reviewed = yield* review(steps, places);
   const replay = yield* openReplay();
   const found: { path: string; sql: string; key: string; on: string }[] = [];
+  const first = new Map<string, { path: string; sql: string; runs: boolean }>();
   for (const [i, step] of steps.entries()) {
     const { path, sql } = step;
     const parts =
@@ -331,18 +332,24 @@ const movesRows = Effect.fn("Schema.movesRows")(function* (
       other.some((s) => s.kind === "view" && s.target === step.target)
         ? yield* viewParts(sql)
         : undefined;
-    const runs = parts?.refresh && !parts.empty;
+    const runs = !!parts?.refresh && !parts.empty;
+    if (parts?.replaces) {
+      const times = [...first.keys()].filter((key) =>
+        key.startsWith(step.target + " "),
+      );
+      first.set(step.target + " " + times.length, { path, sql, runs });
+      continue;
+    }
     if (step.kind !== "insert" && !runs && keepsRows(places[i]!, reviewed))
       continue;
-    const replaced = runs && parts.replaces;
     found.push({
       path,
       sql,
-      key: replaced ? step.target : yield* signature(sql),
-      on: replaced ? "" : JSON.stringify(yield* replay.at(steps.slice(0, i))),
+      key: yield* signature(sql),
+      on: JSON.stringify(yield* replay.at(steps.slice(0, i))),
     });
   }
-  return found;
+  return { found, first };
   // Only one replay can be open at a time.
 }, Effect.scoped);
 
@@ -366,8 +373,19 @@ export const migrationChanges = Effect.fn("Schema.migrationChanges")(
     const steps = yield* parsed(after);
     if (!done.every((key, i) => key === all[i])) {
       const base = yield* parsed(before);
-      const old = yield* movesRows(base, steps);
-      const next = yield* movesRows(steps, base);
+      const { found: old, first } = yield* movesRows(base, steps);
+      const { found: next, first: then } = yield* movesRows(steps, base);
+      const refreshed = [...then].filter(
+        ([key, { runs }]) => runs !== (first.get(key)?.runs ?? runs),
+      );
+      if (refreshed.length)
+        return {
+          safe: false as const,
+          reasons: refreshed.map(
+            ([, { path, sql, runs }]) =>
+              `${file(path)}: this view ${runs ? "waited for its schedule here, but now it runs" : "ran here"} as soon as it is created${runs ? "" : ", but now it waits for its schedule"}: ${firstLine(sql)}`,
+          ),
+        };
       const keys = (list: typeof old) => list.map((step) => step.key);
       const effects = (list: typeof old) =>
         JSON.stringify(list.map(({ key, on }) => [key, on]));

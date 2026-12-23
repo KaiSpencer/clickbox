@@ -213,6 +213,9 @@ it.live(
         `CREATE MATERIALIZED VIEW r REFRESH EVERY 1 HOUR APPEND TO totals ${empty}AS SELECT id FROM events`;
       const cases = events.replace("a String", "true UInt8, TRUE UInt8");
       const deduplicated = " SETTINGS non_replicated_deduplication_window = 10";
+      const maybe = totals.replace("TABLE", "TABLE IF NOT EXISTS");
+      const refreshing = (name: string, table: string, empty = "") =>
+        `CREATE MATERIALIZED VIEW ${name} REFRESH EVERY 1 HOUR TO ${table} ${empty}AS SELECT id FROM events`;
       const later =
         "ALTER TABLE r MODIFY QUERY SELECT id + 1 AS id FROM events";
       const direct = "INSERT INTO v (id) VALUES (7)";
@@ -261,6 +264,37 @@ it.live(
             events,
             totals,
             append("EMPTY ").replace("SELECT id", "SELECT id + 1 AS id"),
+          ],
+          0,
+        ],
+        [
+          "query of a waiting view whose table may be older",
+          [events, maybe, refreshing("r", "totals", "EMPTY ")],
+          [
+            events,
+            maybe,
+            refreshing("r", "totals", "EMPTY ").replace(
+              "SELECT id",
+              "SELECT id + 1 AS id",
+            ),
+          ],
+          1,
+        ],
+        [
+          "other order of views that replace their tables",
+          [
+            events,
+            totals,
+            more,
+            refreshing("r", "totals"),
+            refreshing("s", "more"),
+          ],
+          [
+            events,
+            totals,
+            more,
+            refreshing("s", "more"),
+            refreshing("r", "totals"),
           ],
           0,
         ],
@@ -396,6 +430,23 @@ it.live(
           "view that replaces its table and now waits",
           [events, totals, append("").replace("APPEND ", "")],
           [events, totals, append("EMPTY ").replace("APPEND ", "")],
+        ],
+        [
+          "first of two views that replace a table now waits",
+          [
+            events,
+            totals,
+            refreshing("r", "totals"),
+            "DROP VIEW r",
+            refreshing("r", "totals"),
+          ],
+          [
+            events,
+            totals,
+            refreshing("r", "totals", "EMPTY "),
+            "DROP VIEW r",
+            refreshing("r", "totals"),
+          ],
         ],
         [
           "view that ran at once and was created again",
