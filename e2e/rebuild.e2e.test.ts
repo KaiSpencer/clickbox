@@ -292,6 +292,38 @@ serverTests("Rebuild", (it) => {
     "(id UInt64, day Date, v String) ENGINE=MergeTree ORDER BY (id, v)";
   const viewed =
     "CREATE TABLE events (id UInt32, day Date, v String) ENGINE=MergeTree PARTITION BY day ORDER BY id;\nCREATE VIEW ids AS SELECT id FROM events";
+  it.effect("keeps the projections of the new table", () =>
+    Effect.gen(function* () {
+      const kept = "PROJECTION q (SELECT * ORDER BY day)";
+      const again = "PROJECTION p (SELECT id, v ORDER BY v)";
+      const p = yield* project({
+        table: `CREATE TABLE events (id UInt32, day Date, v String, ${kept}, ${again}) ENGINE=MergeTree PARTITION BY day ORDER BY id`,
+        before: "ALTER TABLE events DROP PROJECTION p",
+        sql: rebuildSql(
+          `(id UInt32, day Date, v String, ${kept}) ENGINE=MergeTree PARTITION BY day ORDER BY (v, id)`,
+        ),
+      });
+      yield* p.cmd(["migrate", "apply"], waiting);
+      yield* p.finish();
+      expect(
+        yield* p.rows(
+          "SELECT DISTINCT projections FROM system.parts WHERE database=currentDatabase() AND table='events' AND active",
+        ),
+      ).toEqual([{ projections: ["q"] }]);
+      // The files of the dropped one belong to the old table.
+      yield* p.addMigration(
+        "projections",
+        `ALTER TABLE events ADD ${again};\nALTER TABLE events_old_1 ADD ${again}`,
+      );
+      const { statements } = yield* p.cmd(["migrate", "plan"]);
+      const warnings = statements.map((s: any) => s.warning);
+      expect(warnings[0]).not.toContain("had a projection p before");
+      expect(warnings[1]).toContain("events_old_1 had a projection p before");
+      yield* p.apply();
+      expect(yield* p.cmd(["schema", "diff"])).toMatchObject({ changes: [] });
+    }),
+  );
+
   it.effect("keeps a view that reads the table", () =>
     Effect.gen(function* () {
       const p = yield* created({ table: viewed });

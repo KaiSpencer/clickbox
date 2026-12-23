@@ -7,19 +7,28 @@ import * as Schema from "effect/Schema";
 import { serverException } from "./attempt.ts";
 import { parseChanges } from "./generate.ts";
 import { effective } from "./catalog.ts";
-import { exchange, singleSteps, type SingleStep } from "./model.ts";
+import {
+  exchange,
+  idleKey,
+  quotedName,
+  type Reviewed,
+  singleSteps,
+  type SingleStep,
+} from "./model.ts";
 import type { MigrationSteps } from "./source.ts";
 
 // ClickHouse drops a column or an index at once, but deletes its files from
 // each part later. An index with the same name would then read those files and
-// miss rows. If the cleanup is stopped, a column with the same name shows the
-// old values.
+// miss rows, and so would a projection. If the cleanup is stopped, a column with
+// the same name shows the old values.
 type Part = {
-  readonly kind: "column" | "index";
+  readonly kind: "column" | "index" | "projection";
   readonly name: string;
   // Whether an earlier statement may have removed the name. Someone can also
   // have done that by hand, so this matters only if the check is impossible.
   readonly known?: boolean;
+  // The last statement that removed it.
+  readonly by?: string;
 };
 
 const unquoted = (name: string) => name.replace(/([`"])(.*?)\1/g, "$2");
@@ -33,6 +42,9 @@ const alter = Schema.decodeUnknownEffect(
           Schema.Struct({ col_decl: named }),
           Schema.Struct({ index_decl: named }),
           Schema.Struct({ index: named }),
+          // This one can also name the projection after AFTER.
+          Schema.Struct({ projection_decl: named }),
+          Schema.Struct({ projection: named }),
         ]),
       ]),
     }),
@@ -46,7 +58,11 @@ const nameIn = Effect.fn("Leftovers.nameIn")(function* (sql: string) {
     ? command.col_decl.name
     : "index_decl" in command
       ? command.index_decl.name
-      : command.index.name;
+      : "index" in command
+        ? command.index.name
+        : "projection_decl" in command
+          ? command.projection_decl.name
+          : command.projection.name;
 }, Effect.orDie);
 
 const removedBy = Effect.fn("Leftovers.removedBy")(function* (
@@ -56,19 +72,28 @@ const removedBy = Effect.fn("Leftovers.removedBy")(function* (
     return { kind: "column", name: step.column, known: true } as const;
   if (step.kind === "renameColumn")
     return { kind: "column", name: step.column, known: true } as const;
-  if (step.kind === "dropIndex")
+  if (step.kind === "dropIndex" || step.kind === "dropProjection")
     return {
-      kind: "index",
+      kind: step.kind === "dropIndex" ? "index" : "projection",
       name: yield* nameIn(step.sql),
       known: true,
     } as const;
   return undefined;
 });
 const addedBy = Effect.fn("Leftovers.addedBy")(function* (step: SingleStep) {
-  if (step.kind !== "addColumn" && step.kind !== "addIndex") return undefined;
-  const kind = step.kind === "addColumn" ? "column" : "index";
-  return { kind, name: yield* nameIn(step.sql) } as const;
+  const kind = (
+    {
+      addColumn: "column",
+      addIndex: "index",
+      addProjection: "projection",
+    } as const
+  )[step.kind as string];
+  return kind && { kind, name: yield* nameIn(step.sql) };
 });
+
+// A column or an index can have the name of such a projection.
+const changesNothing = (idle: Reviewed["idle"], path: string, part: Part) =>
+  part.kind === "projection" && idle.has(idleKey(path, part.name));
 
 const overlap = (a: Part, b: Part) =>
   a.kind === b.kind &&
@@ -81,6 +106,7 @@ export const additions = Effect.fn("Leftovers.additions")(function* (
   steps: MigrationSteps,
   // Statements that are never sent, because there is nothing to drop.
   absent: ReadonlySet<string> = new Set(),
+  idle: Reviewed["idle"] = new Set(),
 ) {
   const gone = new Map<string, Part[]>();
   const added = new Map<string, Part[]>();
@@ -95,11 +121,15 @@ export const additions = Effect.fn("Leftovers.additions")(function* (
     if (step.kind === "exchangeTables") exchange(gone, step.target, step.to);
     const parts = gone.get(step.target) ?? [];
     const removed = yield* removedBy(step);
-    if (removed) gone.set(step.target, [...parts, removed]);
+    if (removed && !changesNothing(idle, step.path, removed))
+      gone.set(step.target, [...parts, { ...removed, by: step.path }]);
     const part = yield* addedBy(step);
-    if (!part) continue;
-    const known = parts.some((p) => overlap(p, part));
-    added.set(step.path, [...(added.get(step.path) ?? []), { ...part, known }]);
+    if (!part || changesNothing(idle, step.path, part)) continue;
+    const before = parts.findLast((p) => overlap(p, part));
+    added.set(step.path, [
+      ...(added.get(step.path) ?? []),
+      { ...part, known: !!before, ...(before?.by && { by: before.by }) },
+    ]);
   }
   return added;
 });
@@ -135,6 +165,11 @@ const indexSizes = {
   running: `SELECT toUInt32(count()) AS running FROM system.mutations WHERE ${here} AND NOT is_done AND position(command,'DROP INDEX ')>0`,
 };
 const bytes = Schema.Struct({ bytes: Schema.String });
+// After a restart, ClickHouse lists only the defined projections of a part. The
+// files of another one stay, and nothing but CHECK TABLE finds them.
+const projectionFiles = `SELECT toUInt32(countIf(has(projections,{name:String}))) AS files, toUInt32(count()) AS visible, ${activeParts},
+  (SELECT toUInt32(count()) FROM system.mutations WHERE ${here} AND NOT is_done AND position(command,'DROP PROJECTION ')>0) AS running
+  FROM system.parts WHERE ${here} AND active`;
 
 // The counts and sizes are not read at the same moment, so an insert or a merge
 // can come between. Undefined if no reading was consistent.
@@ -149,10 +184,9 @@ const consistent = Effect.fn("Leftovers.consistent")(function* <A, E, R>(
   return undefined;
 });
 
-const columnState = Effect.fn("Leftovers.columnState")(function* (
-  table: string,
-  name: string,
-  pattern: string,
+const namedState = Effect.fn("Leftovers.namedState")(function* (
+  sql: string,
+  parameters: Record<string, string>,
 ) {
   const db = yield* Database;
   const [row] = yield* one(
@@ -162,7 +196,7 @@ const columnState = Effect.fn("Leftovers.columnState")(function* (
       total: count,
       running: count,
     }),
-  )(yield* db.rows(columnFiles, { table, name, pattern }));
+  )(yield* db.rows(sql, parameters));
   // What it does see is reason enough to stop.
   return row.files || row.running || row.visible === row.total
     ? row
@@ -234,8 +268,27 @@ const rewriteAdvice = Effect.fn("Leftovers.rewriteAdvice")(function* (
   );
 });
 
+// What old files do to a new object, and where to look for them.
+const about = {
+  column: {
+    effect: "column shows its values",
+    early: "column with this name can get the old values",
+    tables: ["system.parts_columns"],
+  },
+  index: {
+    effect: "index can hide rows",
+    early: "index can hide rows",
+    tables: ["system.parts", "system.data_skipping_indices"],
+  },
+  projection: {
+    effect: "projection can give wrong results",
+    early: "projection with this name can give wrong results",
+    tables: ["system.parts"],
+  },
+} as const;
+
 /**
- * Why the files of a removed column or index are a problem, or undefined if
+ * Why the files of a removed column, index or projection are a problem, or undefined if
  * there are none.
  */
 export const leftover = Effect.fn("Leftovers.leftover")(function* (
@@ -260,7 +313,7 @@ export const leftover = Effect.fn("Leftovers.leftover")(function* (
     if (known)
       return `Cannot check whether ClickHouse has deleted the files of ${object}. ${reason}`;
     yield* Console.error(
-      `Clickbox: Could not check whether ${table} has files of an earlier ${kind} ${name}. If someone dropped or renamed one by hand and stopped the cleanup, ${kind === "index" ? "the new index can hide rows" : "the new column shows its values"}. ${reason}`,
+      `Clickbox: Could not check whether ${table} has files of an earlier ${kind} ${name}. If someone dropped or renamed one by hand and stopped the cleanup, the new ${about[kind].effect}. ${reason}`,
     );
     return undefined;
   });
@@ -272,7 +325,11 @@ export const leftover = Effect.fn("Leftovers.leftover")(function* (
   const pattern = `(DROP COLUMN (IF EXISTS )?${quoted}([ ),]|$)|RENAME COLUMN (IF EXISTS )?${quoted} TO )`;
   const state = yield* Effect.result(
     consistent(
-      kind === "index" ? indexState(table) : columnState(table, name, pattern),
+      kind === "index"
+        ? indexState(table)
+        : kind === "projection"
+          ? namedState(projectionFiles, { table, name })
+          : namedState(columnFiles, { table, name, pattern }),
     ),
   );
   if (state._tag === "Failure") {
@@ -282,24 +339,24 @@ export const leftover = Effect.fn("Leftovers.leftover")(function* (
     if (found.empty) return undefined;
     if (denied)
       return yield* unchecked(
-        `Grant SELECT on system.mutations and ${
-          kind === "index"
-            ? "on system.parts and system.data_skipping_indices"
-            : "on system.parts_columns"
-        }.`,
+        `Grant SELECT on system.mutations and ${about[kind].tables
+          .map((name) => "on " + name)
+          .join(" and ")}.`,
       );
     return `Cannot check whether ClickHouse has deleted the files of ${object}. ${error.message}`;
   }
   if (!state.success)
-    return `Cannot check whether ${table} has files of an earlier ${kind}. Either its parts changed during every check, or this account does not see all of them. Try again while there are fewer inserts. If that does not help, check for a row policy on ${kind === "index" ? "system.parts or system.data_skipping_indices" : "system.parts_columns"}.`;
+    return `Cannot check whether ${table} has files of an earlier ${kind}. Either its parts changed during every check, or this account does not see all of them. Try again while there are fewer inserts. If that does not help, check for a row policy on ${about[kind].tables.join(" or ")}.`;
   const { files, running } = state.success;
   if (running)
-    return `ClickHouse is still deleting the files of ${kind === "index" ? `a dropped index of ${table}` : object}. Until it has finished, ${kind === "index" ? "a new index can hide rows" : "a new column with this name can get the old values"}. Wait until system.mutations has no unfinished mutation for ${table}, then try again. If a mutation fails, latest_fail_reason says why.`;
+    return `ClickHouse is still deleting the files of ${kind === "index" ? `a dropped index of ${table}` : object}. Until it has finished, a new ${about[kind].early}. Wait until system.mutations has no unfinished mutation for ${table}, then try again. If a mutation fails, latest_fail_reason says why.`;
   if (!files) return undefined;
   return (
     (kind === "index"
       ? `${table} still has the files of an index that it no longer defines, because their deletion was stopped or has not finished. A new index can read them and hide rows. `
-      : `${table} still has the values of an earlier column ${name}, because their deletion or a rename was stopped. A new column with this name would show them. `) +
+      : kind === "projection"
+        ? `${table} still has the files of an earlier projection ${name}, because their deletion was stopped. A new projection with this name would read them and give wrong results. `
+        : `${table} still has the values of an earlier column ${name}, because their deletion or a rename was stopped. A new column with this name would show them. `) +
     (yield* rewriteAdvice(table))
   );
 });
@@ -316,13 +373,75 @@ export const notReady = Effect.fn("Leftovers.notReady")(function* (
   return undefined;
 });
 
+/**
+ * What to say about projections whose name was dropped before this run. Files of
+ * a stopped cleanup are no longer found after a restart, and an old partition
+ * brings its own. The new projection reads them after the next restart.
+ */
+export const reused = Effect.fn("Leftovers.reused")(function* (
+  added: ReadonlyMap<string, readonly Part[]>,
+  // The statements to look at, none of which has renamed a table yet.
+  steps: MigrationSteps,
+  // Whether a statement ran before this run.
+  applied: (path: string) => boolean,
+) {
+  const notes = new Map<string, string>();
+  // The name that each table has now.
+  const current = new Map<string, string>();
+  const now = (name: string) => current.get(name) ?? name;
+  const found = steps.flatMap((step) => {
+    const { path, target } = step;
+    if (step.kind === "renameTable" || step.kind === "exchangeTables") {
+      const [from, to] = [now(target), now(step.to)];
+      current.set(step.to, from).set(target, to);
+    }
+    const names = (added.get(path) ?? [])
+      .filter((p) => p.kind === "projection" && p.by && applied(p.by))
+      .map((p) => p.name);
+    return names.length ? [{ path, target, table: now(target), names }] : [];
+  });
+  if (!found.length) return notes;
+  const db = yield* Database;
+  const rows = yield* db
+    .rows(
+      "SELECT name FROM system.tables WHERE database=currentDatabase() AND total_rows=0",
+    )
+    .pipe(
+      Effect.flatMap(
+        Schema.decodeUnknownEffect(
+          Schema.Array(Schema.Struct({ name: Schema.String })),
+        ),
+      ),
+      // A note too many is better than none.
+      Effect.orElseSucceed(() => []),
+    );
+  const empty = new Set(rows.map((row) => row.name));
+  for (const { path, target, table, names } of found) {
+    if (empty.has(table)) continue;
+    notes.set(
+      path,
+      names
+        .map(
+          (name) =>
+            `${target} had a projection ${name} before. If its cleanup was ever stopped, or an old partition is attached, the new one can give wrong results after a restart of the server. To rule that out, run ALTER TABLE ${target} CLEAR PROJECTION ${quotedName(name)} after this statement. See https://clickbox.dev/docs/recovery#old-files-of-a-projection.`,
+        )
+        .join(" "),
+    );
+  }
+  return notes;
+});
+
 /** Why the files of what this statement removed are not gone yet. */
 export const notCleaned = Effect.fn("Leftovers.notCleaned")(function* (
   step: MigrationSteps[number],
+  idle: Reviewed["idle"],
 ) {
   for (const single of singleSteps([step])) {
     const part = yield* removedBy(single);
-    const reason = part && (yield* leftover(step.target, part));
+    const reason =
+      part &&
+      !changesNothing(idle, step.path, part) &&
+      (yield* leftover(step.target, part));
     if (reason) return reason;
   }
   return undefined;
@@ -341,7 +460,7 @@ export const waiting = Effect.fn("Leftovers.waiting")(function* (
   const refused = (reason: string) => ({ db: undefined, refused: reason });
   if (
     !singleSteps([step]).some((s) =>
-      /^(dropColumn|renameColumn|dropIndex)$/.test(s.kind),
+      /^(dropColumn|renameColumn|dropIndex|dropProjection)$/.test(s.kind),
     )
   )
     return ready(db);
