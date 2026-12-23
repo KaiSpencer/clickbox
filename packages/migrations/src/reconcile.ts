@@ -31,7 +31,7 @@ import {
 } from "./definition.ts";
 import { serverException } from "./attempt.ts";
 import { isView, outdatedColumns } from "./catalog.ts";
-import { changedViews, readsOf, retypedReaders } from "./changes.ts";
+import { changedViews, readsOf, affectedReaders } from "./changes.ts";
 import { declarations } from "./facts.ts";
 import { creationOrder, ordered } from "./order.ts";
 import { placement } from "./rejection.ts";
@@ -497,7 +497,7 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
   const declared = accept ? new Set<string>() : yield* declaredViews(source);
   // Other targets need these views again, even if their definitions are the same.
   const restated = accept
-    ? yield* retypedReaders(expected, desired)
+    ? yield* affectedReaders(expected, desired)
     : new Set<string>();
   const attempt = (declaredViews: ReadonlySet<string>) =>
     named(

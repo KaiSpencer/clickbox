@@ -155,17 +155,20 @@ export const changedViews = Effect.fn("Schema.changedViews")(function* (
   return changed;
 });
 
-// The ordinary views that read, directly or not, an object with a column that has
-// another type now. Local replay may give them the same types as before, but
-// with other settings a target can give them others.
-export const retypedReaders = Effect.fn("Schema.retypedReaders")(function* (
+// The ordinary views that read, directly or not, something that may give them
+// other types now: a changed view, or a table with a column of another type.
+// Local replay cannot tell which types a view had or gets on a target with other
+// settings, so its types do not count.
+export const affectedReaders = Effect.fn("Schema.affectedReaders")(function* (
   before: Snapshot,
   after: Snapshot,
 ) {
-  const retyped = new Set(
+  const changed = new Set(
     after
-      .filter(({ name, columns }) => {
-        const old = new Map(before.find((t) => t.name === name)?.columns);
+      .filter(({ name, engine, sql, columns }) => {
+        const previous = before.find((t) => t.name === name);
+        if (engine === "View") return previous?.sql !== sql;
+        const old = new Map(previous?.columns);
         return columns.some(([c, type]) => old.has(c) && old.get(c) !== type);
       })
       .map((t) => t.name),
@@ -177,7 +180,7 @@ export const retypedReaders = Effect.fn("Schema.retypedReaders")(function* (
   ))
     if (
       [...(yield* readsOf(view)).tables].some(
-        (name) => retyped.has(name) || readers.has(name),
+        (name) => changed.has(name) || readers.has(name),
       )
     )
       readers.add(view.name);

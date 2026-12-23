@@ -1230,13 +1230,51 @@ serverTests("ordinary views", (it) => {
         yield* at(["schema", "accept", "--confirm", confirmation]);
         expect(yield* p.rows(uuids)).toEqual(before);
         expect(yield* at(["schema", "diff"])).toEqual({ changes: [] });
-        const plan = yield* there(["migrate", "plan"]);
-        yield* there(["migrate", "apply", "--confirm", plan.confirmation]);
+        const follow = Effect.gen(function* () {
+          const plan = yield* there(["migrate", "plan"]);
+          yield* there(["migrate", "apply", "--confirm", plan.confirmation]);
+        });
+        yield* follow;
         const types =
           "SELECT table, type FROM system.columns WHERE database = currentDatabase() AND name = 'x' ORDER BY table";
         expect(yield* other.rows(types)).toEqual([
           { table: "a", type: "Date32" },
           { table: "b", type: "Date32" },
+        ]);
+        // The other way round, local replay sees the same type in v too.
+        const back = [
+          "VIEW v AS SELECT toStartOfMonth(ts) AS ts FROM t",
+          "VIEW a AS SELECT ts AS x FROM v",
+        ];
+        const accept = Effect.gen(function* () {
+          const { confirmation } = yield* at(["schema", "accept"]);
+          yield* at(["schema", "accept", "--confirm", confirmation]);
+          yield* follow;
+        });
+        const reader = "CREATE OR REPLACE VIEW b AS SELECT x FROM a";
+        yield* p.addMigration(
+          "back",
+          [...back.map((sql) => "CREATE OR REPLACE " + sql), reader].join(
+            ";\n",
+          ),
+        );
+        for (const go of [at, there]) {
+          const plan = yield* go(["migrate", "plan"]);
+          yield* go(["migrate", "apply", "--confirm", plan.confirmation]);
+        }
+        expect(yield* other.rows(types)).toEqual([
+          { table: "a", type: "Date32" },
+          { table: "b", type: "Date32" },
+        ]);
+        yield* run(
+          "CREATE OR REPLACE VIEW v AS SELECT toDate(ts) AS ts FROM t",
+        );
+        yield* run("CREATE OR REPLACE " + back[1]);
+        yield* run(reader);
+        yield* accept;
+        expect(yield* other.rows(types)).toEqual([
+          { table: "a", type: "Date" },
+          { table: "b", type: "Date" },
         ]);
       }),
   );
