@@ -119,7 +119,7 @@ npx clickbox insights queries/user.sql --suggest
 ```text
 Suggestion: An index on users.email made this query read fewer rows on your sample data.
 
-To add it, put this line in the columns of users in schema/. Then run `npx clickbox migrate generate users_email_index`.
+To add it, put this line in the columns of users in schema/. Then run `npx clickbox migrate generate users_email_index migrations`.
   INDEX email_bloom email TYPE bloom_filter GRANULARITY 1
 
 Trial, without → with the index:

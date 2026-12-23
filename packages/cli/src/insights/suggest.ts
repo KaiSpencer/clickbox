@@ -178,10 +178,15 @@ export const difference = Effect.fn("Suggest.difference")(function* (
   return a.parts.find(([, part], i) => part !== b.parts[i]![1])?.[0];
 });
 
-/** What an index kept, from the text of `EXPLAIN indexes = 1`. */
-export function granules(plan: string, index: string) {
+/** What a table's index kept, from the text of `EXPLAIN indexes = 1`. */
+export function granules(plan: string, table: string, index: string) {
   const lines = plan.split("\n").map((line) => line.trim());
-  const at = lines.indexOf("Name: " + index);
+  // Another table can have an index with the same name.
+  let read = "";
+  const at = lines.findIndex((line) => {
+    if (line.startsWith("ReadFrom")) read = line;
+    return line === "Name: " + index && read.endsWith(`.${table})`);
+  });
   if (at < 0) return null;
   for (const line of lines.slice(at + 1)) {
     if (line.startsWith("Name: ")) break;
@@ -215,7 +220,7 @@ export function judge(
       name: c.name,
       params: work.tests[i]!.params,
       own: same(work.tests[i]!.file, file),
-      granules: granules(c.plans.candidate, index),
+      granules: granules(c.plans.candidate, table, index),
       rows: change("rows"),
       ms: change("ms"),
       worse: Object.entries(directions[i]!).flatMap(([key, direction]) =>
@@ -297,6 +302,16 @@ export const suggest = Effect.fn("Insights.suggest")(function* ({
     migration: null,
     trial: tried,
   });
+  // Commands can run in another directory than the project's, so name it.
+  const from = (path: string) => {
+    const shown = display(process.cwd(), path);
+    return /^[\w./-]+$/.test(shown) ? shown : JSON.stringify(shown);
+  };
+  const migrations = from(target.migrations);
+  const inProject =
+    target.root === process.cwd()
+      ? ""
+      : ` -p ${from(target.config ?? target.root)}`;
   const started = usage ? usage.runs - usage.refused : 0;
   if (!usage || started < minRuns)
     return answer(
@@ -378,7 +393,7 @@ export const suggest = Effect.fn("Insights.suggest")(function* ({
   if (!local)
     return answer(
       "unknown",
-      "Clickbox could not load your schema or plan the query. Run `npx clickbox check --performance` to see why.",
+      `Clickbox could not load your schema or plan the query. Run \`npx clickbox check --performance${inProject}\` to see why.`,
     );
   const { ddl, columns } = local;
   if (!ddl || !columns)
@@ -392,7 +407,7 @@ export const suggest = Effect.fn("Insights.suggest")(function* ({
   if (differs)
     return answer(
       "unknown",
-      `The ${differs} of ${name} on the server ${differs.endsWith("s") ? "differ" : "differs"} from your project, so a trial would say nothing about the server. Deploy your migrations, or run \`npx clickbox schema diff\`.`,
+      `The ${differs} of ${name} on the server ${differs.endsWith("s") ? "differ" : "differs"} from your project, so a trial would say nothing about the server. Deploy your migrations, or run \`npx clickbox schema diff ${migrations}\`.`,
     );
   if (!local.unused)
     return answer(
@@ -455,7 +470,7 @@ export const suggest = Effect.fn("Insights.suggest")(function* ({
   if (!tried)
     return answer(
       "unknown",
-      "The trial did not finish. It needs Docker and benchmarks that work. Run `npx clickbox bench` to see why.",
+      `The trial did not finish. It needs Docker and benchmarks that work. Run \`npx clickbox bench${inProject}\` to see why.`,
     );
   if ("missing" in tried)
     return answer(
@@ -500,14 +515,14 @@ export const suggest = Effect.fn("Insights.suggest")(function* ({
         : `Clickbox tried ${results.map((x) => `\`${x.definition}\``).join(", ")}. On your sample data, none made this query read clearly fewer rows without making it slower.`,
       shown,
     );
-  const label = `${name}_${r.column}_index`;
+  const label = `${name}_${r.column}_index`.toLowerCase();
   return {
     result: "index",
     message: [
       `An index on ${name}.${r.column} made this query read fewer rows on your sample data.`,
       saved
-        ? `To add it, put this line in the columns of ${name} in ${display(target.root, desired)}/. Then run \`npx clickbox migrate generate ${label}\`.\n  ${r.definition}`
-        : `To add it, run \`npx clickbox migrate create ${label}\` and put this in the new migration.sql.\n  ${r.migration}`,
+        ? `To add it, put this line in the columns of ${name} in ${from(desired)}/. Then run \`npx clickbox migrate generate ${label} ${migrations}\`.\n  ${r.definition}`
+        : `To add it, run \`npx clickbox migrate create ${label} ${migrations}\` and put this in the new migration.sql.\n  ${r.migration}`,
       "The index covers only rows that are inserted or merged after that. Clickbox does not accept MATERIALIZE INDEX in a migration, because it reads the whole table. To index the stored rows too, run it yourself once the migration is applied. It does not change the table's definition, so it causes no drift.",
     ].join("\n\n"),
     table: name,

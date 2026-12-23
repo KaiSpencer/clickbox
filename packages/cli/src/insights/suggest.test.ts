@@ -116,11 +116,12 @@ const plan = (index: string) => `ReadFromMergeTree (candidate.users)
        Name: other
        Granules: 1/4`;
 test("reads what an index kept from the plan", () => {
-  expect(granules(plan("a_bloom"), "a_bloom")).toEqual({
+  expect(granules(plan("a_bloom"), "users", "a_bloom")).toEqual({
     selected: 4,
     total: 120,
   });
-  expect(granules(plan("a_bloom_2"), "a_bloom")).toBeNull();
+  expect(granules(plan("a_bloom_2"), "users", "a_bloom")).toBeNull();
+  expect(granules(plan("a_bloom"), "customers", "a_bloom")).toBeNull();
 });
 
 const samples = (rows: number, ms: number): Sample[] =>

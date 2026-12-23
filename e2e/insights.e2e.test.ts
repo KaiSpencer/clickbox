@@ -2,7 +2,7 @@ import { query } from "clickbox";
 import { expect } from "vitest";
 import { Effect } from "effect";
 import { execFileSync, spawnSync } from "node:child_process";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { sourceHash } from "../packages/mapper/src/source-hash.ts";
 import { columns, untaggedColumns } from "../packages/cli/src/insights/log.ts";
 import { cli } from "./fixtures.ts";
@@ -328,8 +328,9 @@ serverTests("clickbox insights", (it) => {
         const admin = (query: string) =>
           Effect.promise(() => p.admin.command({ query }));
         const users = (index = "") =>
-          `CREATE TABLE users (id UInt64, created DateTime, email String${index}) ENGINE = MergeTree ORDER BY id`;
-        const byEmail = "SELECT id FROM users WHERE email = {email:String}\n";
+          `CREATE TABLE users (id UInt64, created DateTime, userEmail String${index}) ENGINE = MergeTree ORDER BY id`;
+        const byEmail =
+          "SELECT id FROM users WHERE userEmail = {email:String}\n";
         yield* p.file("queries/user.sql", byEmail);
         yield* p.file("schema/users.sql", users() + ";\n");
         yield* p.command(users());
@@ -401,7 +402,7 @@ export default [
         });
         yield* sample(500_000);
         const definition =
-          "INDEX email_bloom email TYPE bloom_filter GRANULARITY 1";
+          "INDEX userEmail_bloom userEmail TYPE bloom_filter GRANULARITY 1";
         const files = p.fs.readDirectory(p.dir, { recursive: true });
         const before = yield* files;
         const found = suggest();
@@ -426,7 +427,9 @@ export default [
         });
         const [{ granules }] = found.trial.benchmarks;
         expect(granules.selected).toBeLessThan(granules.total / 2);
-        expect(found.message).toContain("migrate generate users_email_index");
+        expect(found.message).toContain(
+          "migrate generate users_useremail_index migrations`",
+        );
         const text = p.start(["queries/user.sql", "--suggest"], url);
         expect(text.stdout).toMatch(
           /^User +email = "u123@example\.com" +\d+ → \d+ +500,000 → /m,
@@ -438,7 +441,7 @@ export default [
 
         // Without schema/, the statement goes into a new migration.
         // Another schema for the analysis does not change what is compared.
-        yield* p.file("other.sql", users().replace("BY id", "BY email"));
+        yield* p.file("other.sql", users().replace("BY id", "BY userEmail"));
         process.env.CLICKBOX_SCHEMA = join(p.dir, "other.sql");
         yield* Effect.addFinalizer(() =>
           Effect.sync(() => delete process.env.CLICKBOX_SCHEMA),
@@ -450,12 +453,37 @@ export default [
           result: "index",
           migration: found.migration,
           message: expect.stringMatching(
-            /migrate create users_email_index`[^]*\n {2}ALTER TABLE users ADD INDEX/,
+            /migrate create users_useremail_index migrations`[^]*\n {2}ALTER TABLE users ADD INDEX/,
           ),
         });
         yield* p.fs.rename(schema + "-off", schema);
 
+        // From another directory, the printed command still finds the project.
+        const parent = dirname(p.dir);
+        const at = basename(p.dir);
+        const elsewhere = (...args: string[]) =>
+          spawnSync(process.execPath, [cli, ...args], {
+            cwd: parent,
+            encoding: "utf8",
+            env: { ...process.env, CLICKBOX_URL: url },
+          });
         delete process.env.CLICKBOX_SCHEMA;
+        const other = elsewhere(
+          "insights",
+          at + "/queries/user.sql",
+          "--suggest",
+          "-p",
+          at,
+        );
+        expect(other.status, other.stdout + other.stderr).toBe(0);
+        const [, command] = /npx clickbox (migrate generate [^`]*)/.exec(
+          other.stdout,
+        )!;
+        const generated = elsewhere(...command!.split(" "));
+        expect(generated.status, generated.stdout + generated.stderr).toBe(0);
+        expect(yield* p.fs.readDirectory(p.migrations)).toContainEqual(
+          expect.stringMatching(/_users_useremail_index$/),
+        );
 
         // 200,000 rows are few granules here.
         yield* p.command("RENAME TABLE users TO kept");
