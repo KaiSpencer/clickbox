@@ -106,6 +106,9 @@ export const additions = Effect.fn("Leftovers.additions")(function* (
 ) {
   const gone = new Map<string, Part[]>();
   const added = new Map<string, Part[]>();
+  // A column or an index can have the name of such a projection.
+  const nothing = (path: string, part: Part) =>
+    part.kind === "projection" && idle.has(idleKey(path, part.name));
   for (const step of effective(steps)) {
     if (absent.has(step.path)) continue;
     if (step.kind === "create" || step.kind === "dropTable")
@@ -117,10 +120,10 @@ export const additions = Effect.fn("Leftovers.additions")(function* (
     if (step.kind === "exchangeTables") exchange(gone, step.target, step.to);
     const parts = gone.get(step.target) ?? [];
     const removed = yield* removedBy(step);
-    if (removed && !idle.has(idleKey(step.path, removed.name)))
+    if (removed && !nothing(step.path, removed))
       gone.set(step.target, [...parts, { ...removed, by: step.path }]);
     const part = yield* addedBy(step);
-    if (!part || idle.has(idleKey(step.path, part.name))) continue;
+    if (!part || nothing(step.path, part)) continue;
     const before = parts.findLast((p) => overlap(p, part));
     added.set(step.path, [
       ...(added.get(step.path) ?? []),
@@ -376,17 +379,25 @@ export const notReady = Effect.fn("Leftovers.notReady")(function* (
  */
 export const reused = Effect.fn("Leftovers.reused")(function* (
   added: ReadonlyMap<string, readonly Part[]>,
-  targets: ReadonlyMap<string, string>,
+  // The statements to look at, none of which has renamed a table yet.
+  steps: MigrationSteps,
   // Whether a statement ran before this run.
   applied: (path: string) => boolean,
 ) {
   const notes = new Map<string, string>();
-  const found = [...added].flatMap(([path, parts]) => {
-    const target = targets.get(path);
-    const names = parts
+  // The name that each table has now.
+  const current = new Map<string, string>();
+  const now = (name: string) => current.get(name) ?? name;
+  const found = steps.flatMap((step) => {
+    const { path, target } = step;
+    if (step.kind === "renameTable" || step.kind === "exchangeTables") {
+      const [from, to] = [now(target), now(step.to)];
+      current.set(step.to, from).set(target, to);
+    }
+    const names = (added.get(path) ?? [])
       .filter((p) => p.kind === "projection" && p.by && applied(p.by))
       .map((p) => p.name);
-    return target && names.length ? [{ path, target, names }] : [];
+    return names.length ? [{ path, target, table: now(target), names }] : [];
   });
   if (!found.length) return notes;
   const db = yield* Database;
@@ -398,8 +409,8 @@ export const reused = Effect.fn("Leftovers.reused")(function* (
     ),
   );
   const empty = new Set(rows.map((row) => row.name));
-  for (const { path, target, names } of found) {
-    if (empty.has(target)) continue;
+  for (const { path, target, table, names } of found) {
+    if (empty.has(table)) continue;
     notes.set(
       path,
       names

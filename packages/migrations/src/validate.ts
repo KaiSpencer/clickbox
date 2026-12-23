@@ -583,6 +583,9 @@ const validate = Effect.fn("Migration.validate")(function* (
   const note = (path: string, text: string) =>
     notes.set(path, [...(notes.get(path) ?? []), text]);
   const idle = new Set<string>();
+  // Statements that add a projection, and those that add the first one.
+  const adding = new Set<string>();
+  const first = new Set<string>();
   const views: ValidatedViews = Object.assign(new Map<string, ViewEdges>(), {
     rewrites,
     expiring,
@@ -935,6 +938,8 @@ const validate = Effect.fn("Migration.validate")(function* (
           step.path,
           `The projection covers only rows that are inserted from now on. To build it for the others too, run ALTER TABLE ${target} MATERIALIZE PROJECTION ${quotedName(name)} afterwards. It reads the whole table.`,
         );
+        adding.add(step.path);
+        if (!present.length) first.add(step.path);
         if (!present.length && refusesDelete(table.modes))
           undeletable.set(step.path, table.created !== migration(step.path));
         table.uses = [
@@ -1000,23 +1005,27 @@ const validate = Effect.fn("Migration.validate")(function* (
         for (const name of alteredSettings(ast).reset) table.modes.delete(name);
         for (const [name, value] of assignedSettings(ast))
           table.modes.set(name, value);
-        // It can follow ADD PROJECTION in the same statement.
-        if (!refusesDelete(table.modes)) undeletable.delete(step.path);
         if (!projectionsOf(table.uses).length) return true;
         // Migrations with these could be applied before Clickbox knew
         // projections, so they still can.
         const [was, mode] = [before, table.modes].map(
           (modes) => modes.get(mergeMode) ?? "throw",
         );
-        if (was !== mode && mode === "ignore")
+        if (was !== mode && mode === "ignore") {
+          if (adding.has(step.path))
+            return `${wrongProjections} Use 'rebuild' or 'drop' instead.`;
           note(step.path, wrongProjections);
+        }
         if (was !== mode && mode === "throw" && table.engine !== "MergeTree")
           note(
             step.path,
             `ClickHouse cannot create a ${table.engine} table that has a projection while ${mergeMode} is 'throw', so this definition cannot be used for a new table. Drop the projections first, or use 'rebuild'.`,
           );
-        if (!refusesDelete(before) && refusesDelete(table.modes))
-          note(step.path, noDelete(step.target));
+        // The settings can follow the first projection in the same statement.
+        if (!refusesDelete(table.modes)) undeletable.delete(step.path);
+        else if (first.has(step.path))
+          undeletable.set(step.path, table.created !== migration(step.path));
+        else if (!refusesDelete(before)) note(step.path, noDelete(step.target));
         return true;
       }
       if (

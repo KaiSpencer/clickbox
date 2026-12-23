@@ -446,7 +446,7 @@ const execute = Effect.fn("Migrator.execute")(function* (
     const notes = yield* Effect.option(
       reused(
         new Map([[step.path, live.added.get(step.path) ?? []]]),
-        new Map([[step.path, step.target]]),
+        [step],
         (path) => live.earlier.has(path),
       ),
     );
@@ -703,11 +703,11 @@ function makeMigrator(lock: Semaphore.Semaphore) {
           const older = preview
             ? yield* olderServer(pending)
             : new Map<string, string>();
-          const waiting = new Map(pending.map((s) => [s.path, s.target]));
+          const waiting = new Set(pending.map((s) => s.path));
           const old = preview
             ? yield* reused(
                 yield* additions(steps, views.absent, views.idle),
-                waiting,
+                pending,
                 (path) => !waiting.has(path),
               )
             : new Map<string, string>();

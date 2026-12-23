@@ -714,13 +714,12 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
   // After the token, because a table can get rows in between.
   if (!accept && verified.sql.length) {
     const parsed = yield* Effect.scoped(parseChanges(verified.sql));
-    const targets = new Map(parsed.map((s) => [s.path, s.target]));
     const history = new Set(steps.map((s) => s.path));
     const { absent, idle } = yield* validateReplay(steps);
     result.risks.push(
       ...(yield* reused(
         yield* additions([...steps, ...parsed], absent, idle),
-        targets,
+        parsed,
         (path) => history.has(path),
       )).values(),
     );

@@ -58,6 +58,7 @@ it.effect.each<readonly [string[], RegExp]>([
     [table("MergeTree", "", `${mode} = 'ignore'`), ADD],
     /can keep rows that a merge removes.*= 'rebuild'/,
   ],
+  [[T, `${ADD}, MODIFY SETTING ${mode} = 'ignore'`], /Use 'rebuild' or 'drop'/],
   [[T, `${ADD}, DROP PROJECTION p`], /cannot change PROJECTION p twice/],
   [
     [T, ADD, "ALTER TABLE t DROP COLUMN n"],
@@ -97,6 +98,14 @@ it.effect.each<readonly [string[], boolean, RegExp]>([
     [table("MergeTree", "", `${deletes} = 'drop'`), ADD],
     false,
     /^(?!.*DELETE FROM)/,
+  ],
+  [
+    [
+      table("MergeTree", "", `${deletes} = 'rebuild'`),
+      `${ADD}, RESET SETTING ${deletes}`,
+    ],
+    true,
+    /DELETE FROM t fails/,
   ],
   // DELETE FROM fails already.
   [[T, ADD, ADD.replace("N p", "N q")], false, /^(?!.*DELETE FROM)/],
@@ -163,6 +172,9 @@ const server = (rows: (sql: string) => unknown[]) => ({
   append: () => Effect.die("Unexpected write"),
 });
 const DROP = "ALTER TABLE t DROP PROJECTION p";
+const U = T.replace("TABLE t", "TABLE u");
+const ADD_U = ADD.replace("TABLE t", "TABLE u");
+const SWAP = "EXCHANGE TABLES t AND u";
 it.effect.each<readonly [string, string[], number, boolean, number[]]>([
   ["the drop ran before", [T, ADD, DROP, ADD], 3, false, [3]],
   ["this run drops it", [T, ADD, DROP, ADD], 2, false, []],
@@ -184,15 +196,32 @@ it.effect.each<readonly [string, string[], number, boolean, number[]]>([
     [],
   ],
   ["a new table", [T, ADD, DROP, "DROP TABLE t", T, ADD], 5, false, []],
+  // Only the table that is called t now is empty.
+  ["swapped, now empty", [T, U, ADD, DROP, SWAP, ADD_U], 4, true, []],
+  [
+    "swapped, now with rows",
+    [T, U, ADD_U, DROP.replace("t D", "u D"), SWAP, ADD],
+    4,
+    true,
+    [5],
+  ],
+  [
+    "renamed, now empty",
+    [T, ADD, DROP, "RENAME TABLE t TO u", ADD_U],
+    3,
+    true,
+    [],
+  ],
 ])("names a projection of an earlier run: %s", ([, sql, ran, empty, noted]) =>
   Effect.gen(function* () {
     const steps = yield* read(sql);
     const { absent, idle } = yield* validateDeployment(steps);
-    const pending = new Map(steps.slice(ran).map((s) => [s.path, s.target]));
+    const pending = steps.slice(ran);
+    const waiting = new Set(pending.map((s) => s.path));
     const notes = yield* reused(
       yield* additions(steps, absent, idle),
       pending,
-      (path) => !pending.has(path),
+      (path) => !waiting.has(path),
     ).pipe(
       Effect.provideService(
         Database,
@@ -202,6 +231,22 @@ it.effect.each<readonly [string, string[], number, boolean, number[]]>([
     expect([...notes.keys()]).toEqual(noted.map((i) => `${i}/migration.sql`));
     for (const note of notes.values())
       expect(note).toContain("ALTER TABLE t CLEAR PROJECTION p after this");
+  }),
+);
+
+it.effect("a projection does not hide a column with the same name", () =>
+  Effect.gen(function* () {
+    const steps = yield* read([
+      T,
+      "ALTER TABLE t ADD COLUMN x UInt8",
+      "ALTER TABLE t DROP COLUMN x",
+      "ALTER TABLE t DROP PROJECTION IF EXISTS x, ADD COLUMN x UInt8",
+    ]);
+    const { absent, idle } = yield* validateDeployment(steps);
+    const added = yield* additions(steps, absent, idle);
+    expect(added.get(steps[3]!.path)).toMatchObject([
+      { kind: "column", name: "x", known: true },
+    ]);
   }),
 );
 
