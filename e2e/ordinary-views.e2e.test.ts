@@ -480,10 +480,15 @@ serverTests("ordinary views", (it) => {
   const stored = (name: string) =>
     `CREATE MATERIALIZED VIEW ${name} ENGINE=MergeTree ORDER BY x POPULATE AS SELECT 42 AS x`;
 
-  it.effect("drops only the view that was planned", () =>
+  const sink =
+    "CREATE TABLE sink (id UInt32) ENGINE=MergeTree ORDER BY id;\nCREATE MATERIALIZED VIEW v TO sink AS SELECT id FROM events";
+  it.effect.each([
+    ["ordinary", create],
+    ["materialized", sink],
+  ] as const)("drops only the %s view that was planned", ([, view]) =>
     Effect.gen(function* () {
       const p = yield* project;
-      yield* p.addMigration("view", create);
+      yield* p.addMigration("view", view);
       yield* p.apply();
       const path =
         (yield* p.addMigration("drop", "DROP VIEW v")) + "/migration.sql";
@@ -782,31 +787,42 @@ serverTests("ordinary views", (it) => {
       }),
   );
 
-  it.effect.skipIf(!createUsers)(
-    "does not take a view that a row policy hides for dropped",
-    () =>
-      Effect.gen(function* () {
-        const p = yield* project;
-        yield* p.addMigration("view", create);
-        yield* p.apply();
-        const path =
-          (yield* p.addMigration("drop", "DROP VIEW v")) + "/migration.sql";
-        const drop = /^DROP VIEW/;
-        const faulty = yield* proxy(p.url, {
-          rules: [{ match: drop, fault: "close" }],
-        });
-        yield* p.apply(faulty.url, /Unknown outcome/);
-        const attempt = faulty.requests.find((r) => drop.test(r.sql))!.queryId!;
-        yield* p.at(yield* blind(p))(
-          ["migrate", "resolve", attempt],
-          /v still exists, although system.tables does not list it/,
-        );
-        expect(yield* p.phases(path)).toEqual(["started", "unknown"]);
-        yield* p.command("DROP VIEW v");
-        yield* p.exec(["migrate", "resolve", attempt]);
-        yield* p.clean;
-      }),
-  );
+  if (createUsers)
+    it.effect.each([
+      ["an ordinary view", create, "DROP VIEW v"],
+      ["a materialized view", sink, "DROP VIEW v"],
+      [
+        "a table",
+        "CREATE TABLE v (id UInt32) ENGINE=MergeTree ORDER BY id",
+        "DROP TABLE v",
+      ],
+    ] as const)(
+      "does not take %s that a row policy hides for dropped",
+      ([, first, statement]) =>
+        Effect.gen(function* () {
+          const p = yield* project;
+          yield* p.addMigration("first", first);
+          yield* p.apply();
+          const path =
+            (yield* p.addMigration("drop", statement)) + "/migration.sql";
+          const drop = /^DROP /;
+          const faulty = yield* proxy(p.url, {
+            rules: [{ match: drop, fault: "close" }],
+          });
+          yield* p.apply(faulty.url, /Unknown outcome/);
+          const attempt = faulty.requests.find((r) =>
+            drop.test(r.sql),
+          )!.queryId!;
+          yield* p.at(yield* blind(p))(
+            ["migrate", "resolve", attempt],
+            /v still exists, although system.tables does not list it/,
+          );
+          expect(yield* p.phases(path)).toEqual(["started", "unknown"]);
+          yield* p.command(statement);
+          yield* p.exec(["migrate", "resolve", attempt]);
+          yield* p.clean;
+        }),
+    );
 
   // An external target may not allow databases without table UUIDs.
   if (!process.env.CLICKBOX_E2E_URL)
