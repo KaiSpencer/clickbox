@@ -12,6 +12,7 @@ import {
   sameType,
   settingNames,
   viewParts,
+  withGlobalWith,
   withoutInjected,
 } from "./definition.ts";
 import type { MigrationSteps } from "./source.ts";
@@ -299,6 +300,12 @@ it.effect.each([
 
 it.effect("compares state versions exactly where a migration names one", () =>
   Effect.gen(function* () {
+    const create = (target: string, columns: string) => ({
+      kind: "create",
+      target,
+      sql: `CREATE TABLE ${target} (${columns}) ENGINE = Memory`,
+    });
+    const swap = { kind: "exchangeTables", target: "a", to: "t", sql: "" };
     const make = (version: string): Snapshot => [
       {
         name: "t",
@@ -317,6 +324,29 @@ it.effect("compares state versions exactly where a migration names one", () =>
     ] as unknown as MigrationSteps;
     expect(yield* align(make("2, "), make(""), steps)).toEqual(make(""));
     expect(yield* align(make("2, "), make("2, "), steps)).toEqual(make("2, "));
+    // A swap gives the version to the other name.
+    const versioned = state("2, uniq, UInt64");
+    const plain = state("uniq, UInt64");
+    const follows = (...found: object[]) =>
+      align(make("2, "), make(""), found as unknown as MigrationSteps);
+    expect(
+      yield* follows(create("a", versioned), create("t", plain), swap),
+    ).toEqual(make(""));
+    expect(
+      yield* follows(create("a", plain), create("t", versioned), swap),
+    ).toEqual(make("2, "));
+    // So do the columns that ADD COLUMN IF NOT EXISTS can find in place.
+    const add = {
+      kind: "addColumn",
+      target: "t",
+      sql: `ALTER TABLE t ADD COLUMN IF NOT EXISTS ${versioned}`,
+    };
+    expect(
+      yield* follows(create("a", plain), create("t", "id UInt8"), swap, add),
+    ).toEqual(make("2, "));
+    expect(
+      yield* follows(create("a", "id UInt8"), create("t", plain), swap, add),
+    ).toEqual(make(""));
     // A CREATE that finds its table in place names nothing.
     const skipped = [
       { kind: "create", target: "t", sql: "CREATE TABLE t (id UInt32)" },
@@ -432,6 +462,32 @@ it.effect("keeps an injected setting that the migration declares", () =>
     expect(result!.sql).toBe(
       table(" SETTINGS index_granularity = 8192, auto_statistics_types = ''"),
     );
+  }),
+);
+
+it.effect("follows declared settings through a swap", () =>
+  Effect.gen(function* () {
+    const create = (name: string, tail = "") =>
+      `CREATE TABLE ${name} (id UInt32) ENGINE = MergeTree ORDER BY id${tail}`;
+    const declared = " SETTINGS auto_statistics_types = ''";
+    const steps = [
+      { kind: "create", target: "a", sql: create("a", declared) },
+      { kind: "create", target: "t", sql: create("t") },
+      { kind: "exchangeTables", target: "a", to: "t", sql: "" },
+    ] as unknown as MigrationSteps;
+    const found = yield* replayed(
+      ["a", "t"].map((name) => ({
+        name,
+        engine: "MergeTree",
+        sql: create(name, " SETTINGS " + injected) + ";",
+        columns: [],
+      })),
+      steps,
+    );
+    expect(found.map((t) => t.sql)).toEqual([
+      create("a") + ";",
+      create("t", declared) + ";",
+    ]);
   }),
 );
 
@@ -595,7 +651,11 @@ it.effect.each([
         same ? expected : live,
       );
       expect(queries).toEqual(
-        list || select ? [] : ["DESCRIBE TABLE (SELECT sum(n) AS s FROM e)"],
+        list || select
+          ? []
+          : [
+              "DESCRIBE TABLE (SELECT * FROM (SELECT sum(n) AS s FROM e\n) SETTINGS enable_global_with_statement = 1)",
+            ],
       );
     }),
 );
@@ -637,5 +697,20 @@ it.effect("reads declared settings however their names are written", () =>
     );
     expect(names.has("default_compression_codec")).toBe(true);
     expect(names.has("async_insert")).toBe(true);
+  }),
+);
+
+it.effect.each([
+  [
+    "SELECT x FROM t WHERE enable_global_with_statement = toUInt8(0)",
+    "SELECT x FROM t WHERE enable_global_with_statement = toUInt8(0)",
+  ],
+  [
+    "SELECT 'é' FROM (SELECT 1 SETTINGS max_threads = 2, `enable_global_with_statement` = false) SETTINGS distributed_ddl_task_timeout = -1, enable_global_with_statement = 0, max_threads = 1",
+    "SELECT 'é' FROM (SELECT 1 SETTINGS max_threads = 2, `enable_global_with_statement` = 1) SETTINGS distributed_ddl_task_timeout = -1, enable_global_with_statement = 1, max_threads = 1",
+  ],
+] as const)("only changes the setting in %s", ([query, expected]) =>
+  Effect.gen(function* () {
+    expect(yield* withGlobalWith(query)).toBe(expected);
   }),
 );

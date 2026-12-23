@@ -33,12 +33,20 @@ The runner applies the committed migration SQL, not the files in `schema/`. Afte
 ## Limits
 
 - Full adoption checks database-wide `SHOW TABLES` with `CHECK GRANT`. With narrower permissions, name each intended object using `--table`. Missing or invisible names stop capture.
-- Adoption covers one database and the [supported SQL](migration-reference.md#supported-sql). Select specific objects to leave out unsupported engines and ordinary views.
+- Adoption covers one database and the [supported SQL](migration-reference.md#supported-sql). If it finds an object it cannot adopt, it names the object and the reason. Use `--table` to select the others.
 - For a materialized view, include its destination, and either select its source or [pull it as an external contract](#tables-you-do-not-manage) first.
 - A table that a view [replaces on a schedule](migration-reference.md#views-that-replace-their-table) can only be adopted together with that view, because each refresh gives the table a new identity. This needs a database with the `Atomic` engine. If the view is in another database, use `--table` to select other objects.
 - Full adoption skips the temporary tables that ClickHouse makes for a refresh, named `.tmp.inner_id.<uuid>`, and lists them. A server crash can leave one behind.
 - Database qualifiers are removed, so the target database can have a different name in each environment.
 - Verification compares server-rendered definitions conservatively. A formatting or version difference can need review even when the schemas are equivalent.
+
+## Ordinary views
+
+Adoption includes [ordinary views](migration-reference.md#ordinary-views). If you use `--table`, also select everything that the view reads.
+
+ClickHouse keeps the columns and types that a view had when it was created, so a view can be older than its tables. If a view still returns an old type, or a column that its query no longer returns, adoption stops and prints a `CREATE OR REPLACE VIEW` statement for each such view. Replacing a view changes what its readers get, so review the statements, run them yourself and adopt again. A view that only misses newer columns is adopted as it is.
+
+Some views cannot be managed, such as those with query parameters or `SQL SECURITY`. See [what is not supported](migration-reference.md#ordinary-views).
 
 ## Tables you do not manage
 

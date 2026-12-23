@@ -40,6 +40,7 @@ it.live("applies what keeps every row", () =>
       adds: [],
       modifies: [],
       statements: [],
+      views: [],
       notes: [],
     });
   }),
@@ -54,6 +55,7 @@ it.live("a new view runs as written and says what it misses", () =>
       adds: [{ table: "counts" }],
       modifies: [],
       statements: [counts()],
+      views: [],
       notes: ["counts: only rows inserted from now on reach it."],
     });
     // Generation adds EMPTY here, so that a deployment does not start a query.
@@ -68,6 +70,7 @@ it.live("a new view runs as written and says what it misses", () =>
     ).toMatchObject({
       safe: true,
       statements: [expect.stringContaining("CREATE TABLE totals"), replacing],
+      views: [],
       notes: [],
     });
     expect(
@@ -220,5 +223,39 @@ it.live("refuses what loses or rewrites rows, and says why", () =>
         [events(), totals],
       ),
     ).toContain("deletes all rows in totals");
+  }),
+);
+
+it.live("changes ordinary views in place", () =>
+  Effect.gen(function* () {
+    const view = "CREATE VIEW names AS SELECT name FROM events;";
+    const all = "CREATE VIEW names AS SELECT * FROM events;";
+    const wider = events("id UInt64, name String, city String");
+    const city = "ALTER TABLE events ADD COLUMN city String;";
+    const replaced = (sql: string) =>
+      sql.replace("CREATE", "CREATE OR REPLACE");
+    for (const [before, after, statements] of [
+      [[events()], [events(), view], [view]],
+      [[events(), view], [events(), all], [replaced(all)]],
+      [[events(), view], [wider, view], [city]],
+      [
+        [events(), all],
+        [wider, all],
+        [city, replaced(all)],
+      ],
+      [[events(), view], [events()], ["DROP VIEW names;"]],
+    ] as const)
+      expect(yield* plan([...before], [...after])).toMatchObject({
+        safe: true,
+        statements: statements.map((sql) => expect.stringContaining(sql)),
+        // What to look at in the database first.
+        views: statements.some((sql) => sql.includes("VIEW")) ? ["names"] : [],
+        notes: [],
+      });
+    // The view does not hide that rows are lost.
+    expect(yield* plan([wider, all], [events(), all])).toEqual({
+      safe: false,
+      reasons: ["events.city: stored values will be lost."],
+    });
   }),
 );

@@ -76,6 +76,29 @@ export function storageSettings(tokens: readonly EditorToken[]) {
 // Reading a definition from ClickHouse replaces bytes that are not UTF-8, so
 // '\xFF' and '\xFE' look the same.
 export const losesBytes = (sql: string) => sql.includes("\uFFFD");
+// Describe a definition for an exact comparison. The parser rounds integers
+// beyond 2^53, so read the statement again with those as strings. The first
+// reading tells a number from a string, and the second has all its digits.
+// Check losesBytes first.
+export const exactly = Effect.fn("Definition.exactly")(function* (
+  sql: string,
+  describe: (ast: unknown) => string,
+) {
+  const bytes = Buffer.from(sql);
+  let exact = "";
+  let end = 0;
+  for (const token of yield* editorTokens(sql))
+    if (/^\d\w{15,}$/.test(token.text)) {
+      exact += bytes.toString("utf8", end, token.begin) + `'${token.text}'`;
+      end = token.end;
+    }
+  exact += bytes.toString("utf8", end);
+  return JSON.stringify([
+    describe(yield* parseSql(sql)),
+    describe(yield* parseSql(exact)),
+  ]);
+});
+
 export const settingNames = Effect.fn("Definition.settingNames")(function* (
   sql: string,
 ) {
@@ -330,21 +353,12 @@ const userName = (user: string) =>
 const writtenUser = (name: string) =>
   /^(?!CURRENT_USER$)[a-z_]\w*$/i.test(name) ? name : "`" + name + "`";
 
-// CREATE MATERIALIZED VIEW [IF NOT EXISTS] name [REFRESH …] TO target (columns) …
-// AS SELECT …
-export const viewParts = Effect.fn("Definition.viewParts")(function* (
-  sql: string,
+// The names and types in the parentheses at a token, and the token after them.
+function columnList(
+  tokens: readonly EditorToken[],
+  bytes: Buffer,
+  open: number,
 ) {
-  const tokens = [...(yield* editorTokens(sql))];
-  if (["IF", "NOT", "EXISTS"].every((w, i) => upper(tokens[i + 3]) === w))
-    tokens.splice(3, 3);
-  if (["CREATE", "MATERIALIZED", "VIEW"].some((w, i) => upper(tokens[i]) !== w))
-    return undefined;
-  const refreshes = upper(tokens[4]) === "REFRESH";
-  const to = refreshes ? viewTarget(tokens, 5) : 4;
-  if (upper(tokens[to]) !== "TO") return undefined;
-  const bytes = Buffer.from(sql);
-  const open = to + 2;
   let end = open;
   const columns: { name: string; type: string }[] = [];
   if (tokens[open]?.text === "(") {
@@ -369,6 +383,97 @@ export const viewParts = Effect.fn("Definition.viewParts")(function* (
     }
     end++;
   }
+  return { columns, end };
+}
+
+// CREATE [OR REPLACE] VIEW [IF NOT EXISTS] name (columns) [COMMENT …] AS SELECT …
+export const ordinaryParts = Effect.fn("Definition.ordinaryParts")(function* (
+  sql: string,
+) {
+  const tokens = [...(yield* editorTokens(sql))];
+  const at = (words: string, i: number) =>
+    words.split(" ").every((word, j) => upper(tokens[i + j]) === word);
+  if (at("OR REPLACE", 1)) tokens.splice(1, 2);
+  if (at("IF NOT EXISTS", 2)) tokens.splice(2, 3);
+  if (!at("CREATE VIEW", 0)) return undefined;
+  if (tokens.at(-1)!.text === ";") tokens.pop();
+  const bytes = Buffer.from(sql);
+  const list = columnList(tokens, bytes, 3);
+  if (!list) return undefined;
+  const as = tokens.findIndex((t, i) => i >= list.end && upper(t) === "AS");
+  const select = tokens[as + 1];
+  if (as < 0 || !select) return undefined;
+  // The comment of a view can also follow its query.
+  const commentAfterQuery =
+    upper(tokens.at(-2)) === "COMMENT" && tokens.at(-1)!.text.startsWith("'");
+  return {
+    columns: list.columns,
+    commentAfterQuery,
+    // Everything except the column list.
+    rest: words([...tokens.slice(0, 3), ...tokens.slice(list.end)]),
+    select: bytes.toString(
+      "utf8",
+      select.begin,
+      tokens.at(commentAfterQuery ? -3 : -1)!.end,
+    ),
+  };
+});
+
+// A query without its own values for enable_global_with_statement.
+export const withGlobalWith = Effect.fn("Definition.withGlobalWith")(function* (
+  select: string,
+) {
+  const tokens = yield* editorTokens(select);
+  const values: (readonly [number, number])[] = [];
+  for (const [start, token] of tokens.entries()) {
+    if (upper(token) !== "SETTINGS") continue;
+    // SETTINGS a = 1, b = -1
+    for (let i = start + 1; tokens[i + 1]?.text === "=";) {
+      const signed = /^[-+]$/.test(tokens[i + 2]?.text ?? "");
+      const value = tokens[signed ? i + 3 : i + 2];
+      if (
+        value &&
+        /^[`"]?enable_global_with_statement[`"]?$/.test(tokens[i]!.text)
+      )
+        values.push([tokens[i + 2]!.begin, value.end]);
+      i += signed ? 4 : 3;
+      if (tokens[i]?.text !== ",") break;
+      i++;
+    }
+  }
+  return values.reduceRight((query, at) => splice(query, at, "1"), select);
+});
+
+// The same view, with the columns that ClickHouse infers from its query.
+export const withoutColumns = Effect.fn("Definition.withoutColumns")(function* (
+  sql: string,
+) {
+  const tokens = yield* editorTokens(sql);
+  const bytes = Buffer.from(sql);
+  const open = tokens.findIndex((t) => upper(t) === "VIEW") + 2;
+  const list = columnList(tokens, bytes, open);
+  if (!list?.columns.length) return sql;
+  return splice(sql, [tokens[open]!.begin, tokens[list.end]!.begin], "");
+});
+
+// CREATE MATERIALIZED VIEW [IF NOT EXISTS] name [REFRESH …] TO target (columns) …
+// AS SELECT …
+export const viewParts = Effect.fn("Definition.viewParts")(function* (
+  sql: string,
+) {
+  const tokens = [...(yield* editorTokens(sql))];
+  if (["IF", "NOT", "EXISTS"].every((w, i) => upper(tokens[i + 3]) === w))
+    tokens.splice(3, 3);
+  if (["CREATE", "MATERIALIZED", "VIEW"].some((w, i) => upper(tokens[i]) !== w))
+    return undefined;
+  const refreshes = upper(tokens[4]) === "REFRESH";
+  const to = refreshes ? viewTarget(tokens, 5) : 4;
+  if (upper(tokens[to]) !== "TO") return undefined;
+  const bytes = Buffer.from(sql);
+  const open = to + 2;
+  const list = columnList(tokens, bytes, open);
+  if (!list) return undefined;
+  const { columns, end } = list;
   // Read one clause after the other, because a user can have the name of one.
   let as = end;
   let user: string | undefined;
@@ -552,6 +657,19 @@ export const localView = Effect.fn("Definition.localView")(function* (
 ) {
   const fixed = (yield* viewParts(sql))?.security;
   return yield* emptyView(fixed ? yield* withSecurity(sql, "") : sql);
+});
+// The ordinary views whose last definition lists its columns.
+export const declaredViews = Effect.fn("Definition.declaredViews")(function* (
+  steps: MigrationSteps,
+) {
+  const found = new Set<string>();
+  for (const step of steps) {
+    if (step.kind !== "ordinaryView") continue;
+    if ((yield* ordinaryParts(step.sql))?.columns.length)
+      found.add(step.target);
+    else found.delete(step.target);
+  }
+  return found;
 });
 type ViewQuery = { readonly rest: readonly string[]; readonly select: string };
 export const sameViewQuery = Effect.fn("Definition.sameViewQuery")(function* (

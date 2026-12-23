@@ -2,9 +2,11 @@ import { AnalysisEngine, Database, type DatabaseError } from "@clickbox/core";
 import { withFile } from "@clickbox/core/data-file";
 import { editorTokens } from "@clickbox/core/lexer";
 import { adaptLocal } from "@clickbox/migrations/adapt";
-import { fault } from "@clickbox/migrations/changes";
+import { fault, InvalidMigration } from "@clickbox/migrations/changes";
 import { inPlaceChanges, migrationChanges } from "@clickbox/migrations/desired";
 import { viewParts, withSecurity } from "@clickbox/migrations/definition";
+import { asPlanned, viewIdentity } from "@clickbox/migrations/deploy";
+import { blockedBy, separately, waiting } from "@clickbox/migrations/leftovers";
 import {
   checkOwnership,
   desiredSteps,
@@ -192,7 +194,7 @@ export const desired = Effect.fn("Dev.desired")(function* (
   const tables = [...activeTables(steps)];
   const views = new Set<string>();
   for (const { kind, target } of steps)
-    if (kind === "view") views.add(target);
+    if (kind === "view" || kind === "ordinaryView") views.add(target);
     else if (kind === "dropView") views.delete(target);
   return {
     statements,
@@ -301,6 +303,9 @@ const describe = (error: DatabaseError) =>
   (error.reason === undefined
     ? ". ClickHouse may have run this statement."
     : "");
+
+const because = (error: Error) =>
+  error instanceof InvalidMigration ? error.reason : error.message;
 
 const run = (path: string, effect: Effect.Effect<void, DatabaseError>) =>
   effect.pipe(
@@ -508,13 +513,18 @@ const finishing = <A, E, R>(
     }),
   );
 
-/** Run statements that neither delete nor rewrite rows. */
+/**
+ * Run statements that neither delete nor rewrite rows. Gives a reason if the
+ * first one cannot run after all, and nothing has changed then.
+ */
 const alter = Effect.fn("Dev.alter")(function* (
   progress: Progress,
   server: Server,
   wanted: Desired,
   position: number,
   statements: readonly string[],
+  /** The ordinary views that these statements create, replace or drop. */
+  views: { names: readonly string[]; found: ReadonlyMap<string, Found> },
   current: () => boolean,
   /** What the database holds. */
   whole: Statements,
@@ -522,33 +532,104 @@ const alter = Effect.fn("Dev.alter")(function* (
   const db = yield* Database;
   const applied = entry(db, wanted.statements, position + 2, "applied");
   yield* verify(server, false);
-  if (!current()) return false;
+  if (!current()) return "superseded";
   if (!statements.length) {
     yield* run("history", applied);
-    return true;
+    return "done";
   }
+  const steps = yield* separately(statements);
+  const uuids = new Map(
+    [...views.found].map(([name, { uuid }]) => [name, uuid]),
+  );
   yield* begin(
     progress,
     entry(db, wanted.statements, position + 1, "creating"),
   );
   const done = yield* Effect.gen(function* () {
-    const target = yield* Database;
     for (const [i, sql] of statements.entries()) {
       const path = sql.trim().split("\n")[0]!;
       yield* identified(server, path);
       // To undo an edit that was applied can cost all rows, so look once more.
-      if (i === 0 && !current()) return false;
-      yield* run(path, target.command(sql));
+      if (i === 0 && !current()) return "superseded";
+      const step = steps[i]!;
+      const ordinary =
+        (step.kind === "ordinaryView" || step.kind === "dropView") &&
+        views.names.includes(step.target);
+      const checked = yield* Effect.result(
+        Effect.gen(function* () {
+          // The same check as in a deployment, for what somebody did since then.
+          if (ordinary) yield* asPlanned(step, uuids.get(step.target));
+          const sender = yield* waiting(step);
+          if (sender.refused !== undefined)
+            return yield* fault(path, sender.refused);
+          return sender.db;
+        }),
+      );
+      if (checked._tag === "Failure") {
+        const reason = because(checked.failure);
+        if (i === 0) return { refused: path + ": " + reason };
+        return yield* new Unfinished({ path, reason });
+      }
+      yield* run(path, checked.success.command(sql));
+      if (!ordinary) continue;
+      if (step.kind === "dropView") uuids.delete(step.target);
+      else
+        uuids.set(
+          step.target,
+          yield* viewIdentity(path, step.target).pipe(
+            Effect.mapError(
+              (error) => new Unfinished({ path, reason: because(error) }),
+            ),
+          ),
+        );
     }
-    return true;
+    return "done";
   }).pipe(connected(server, database));
   yield* write(
     server,
     "history",
-    done ? applied : entry(db, whole, position + 2, "applied"),
+    done === "done" ? applied : entry(db, whole, position + 2, "applied"),
   );
   return done;
 }, finishing);
+
+type Found = { readonly engine: string; readonly uuid: string };
+/** What has the names of these ordinary views now. */
+const existing = Effect.fn("Dev.existing")(function* (
+  views: readonly string[],
+) {
+  if (!views.length) return new Map<string, Found>();
+  const rows = yield* (yield* Database)
+    .rows(
+      `SELECT name, engine, toString(uuid) AS uuid FROM system.tables WHERE database = '${database}' AND name IN (${views.map(text).join(", ")}) ORDER BY name`,
+    )
+    .pipe(
+      Effect.flatMap(
+        decode(
+          Schema.Struct({
+            name: Schema.String,
+            engine: Schema.String,
+            uuid: Schema.String,
+          }),
+        ),
+      ),
+    );
+  return new Map<string, Found>(
+    rows.map(({ name, ...found }) => [name, found]),
+  );
+});
+/**
+ * Someone can drop a view by hand and create a table with its name.
+ * CREATE OR REPLACE VIEW would delete that table without an error.
+ */
+const taken = (views: ReadonlyMap<string, Found>, adds: readonly Planned[]) =>
+  [...views].flatMap(([name, { engine }]) =>
+    engine === "View" || adds.some(({ table }) => table === name)
+      ? []
+      : [
+          `${name}: something in the database has this name and is not an ordinary view. The change could delete it with all its rows.`,
+        ],
+  );
 
 /** `reset` deletes all rows. `resetRisky` does so only for a risky change. */
 export type Mode = "keep" | "reset" | "resetRisky";
@@ -563,7 +644,12 @@ export type Outcome =
       /** Every table with seed files, and its number of rows. */
       readonly seeded: readonly string[];
     }
-  | { readonly is: "risky"; readonly reasons: readonly string[] }
+  | {
+      readonly is: "risky";
+      readonly reasons: readonly string[];
+      /** How to keep the rows, if there is another way than a reset. */
+      readonly advice?: string | undefined;
+    }
   | {
       readonly is: "altered";
       readonly statements: readonly string[];
@@ -595,36 +681,59 @@ export const apply = Effect.fn("Dev.apply")(function* (
       const switched = (sourceOf(whole) ?? source) !== source;
       if (!switched && same(whole, wanted.statements))
         return outcome({ is: current() ? "unchanged" : "superseded" });
-      const planned = yield* switched || source === "migrations"
-        ? migrationChanges(
+      const plan = switched
+        ? {
+            safe: false as const,
+            reasons: [
+              source === "schema"
+                ? "The database was created from your migrations, but Clickbox now uses schema/."
+                : "The database was created from schema/, but Clickbox now uses your migrations.",
+            ],
+            advice:
+              source === "schema"
+                ? "To keep them, stop this and remove schema/ again."
+                : "To keep them, stop this and restore schema/.",
+          }
+        : yield* (source === "migrations" ? migrationChanges : inPlaceChanges)(
             whole,
             wanted.statements,
-            switched ? source : undefined,
-          )
-        : inPlaceChanges(whole, wanted.statements);
-      const changed = planned.safe
-        ? yield* conflicts(planned.adds, planned.modifies)
-        : [];
-      const plan = changed.length
-        ? { safe: false as const, reasons: changed }
-        : planned;
+          );
+      const views = plan.safe
+        ? yield* existing(plan.views)
+        : new Map<string, Found>();
+      const reasons = plan.safe
+        ? [
+            ...(yield* conflicts(plan.adds, plan.modifies)),
+            ...taken(views, plan.adds),
+            ...(yield* blockedBy(plan.statements, plan.adds).pipe(
+              connected(server, database),
+            )),
+          ]
+        : plan.reasons;
       if (!current()) return outcome({ is: "superseded" });
-      if (!plan.safe && mode === "keep")
-        return outcome({ is: "risky", reasons: plan.reasons });
-      if (plan.safe)
-        return outcome(
-          (yield* alter(
-            progress,
-            server,
-            wanted,
-            position,
-            plan.statements,
-            current,
-            whole,
-          ))
-            ? { is: "altered", ...plan }
-            : { is: "superseded" },
+      if (reasons.length && mode === "keep")
+        return outcome({
+          is: "risky",
+          reasons,
+          advice: "advice" in plan ? plan.advice : undefined,
+        });
+      if (plan.safe && !reasons.length) {
+        const done = yield* alter(
+          progress,
+          server,
+          wanted,
+          position,
+          plan.statements,
+          { names: plan.views, found: views },
+          current,
+          whole,
         );
+        if (typeof done === "object")
+          return outcome({ is: "risky", reasons: [done.refused] });
+        return outcome(
+          done === "done" ? { is: "altered", ...plan } : { is: "superseded" },
+        );
+      }
       const seeded = yield* recreate(
         progress,
         server,
@@ -636,9 +745,7 @@ export const apply = Effect.fn("Dev.apply")(function* (
         whole,
       );
       return outcome(
-        seeded
-          ? { is: "reset", reasons: plan.reasons, seeded }
-          : { is: "superseded" },
+        seeded ? { is: "reset", reasons, seeded } : { is: "superseded" },
       );
     }
     // The outcome of an unfinished creation is unknown, so do not repeat it.

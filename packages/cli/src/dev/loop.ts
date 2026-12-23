@@ -167,6 +167,23 @@ const remedy = (keys: Keys | undefined) =>
 export const onlyLocal =
   "This is only about your local rows. To see what a migration does to a real database, run clickbox migrate plan.";
 
+/** What a reset costs, and how to do without one. */
+export const consequences = (
+  { advice }: Extract<Outcome, { is: "risky" }>,
+  source: Source | undefined,
+) =>
+  advice
+    ? `A reset creates the database from your ${source === "schema" ? "schema" : "migrations"} and loads seed/ again. Rows that your application wrote are lost. ${advice}`
+    : source === "migrations"
+      ? onlyLocal
+      : undefined;
+
+/** An offer that says nothing new is not made again. */
+export const offerKey = (outcome: Outcome, source: Source) =>
+  outcome.is === "risky" && source === "migrations"
+    ? JSON.stringify(outcome.reasons)
+    : undefined;
+
 /** Say why a database stays as it is, and what the user can do. */
 export const pause = Effect.fn("Dev.pause")(function* (
   outcome: Extract<Outcome, { is: "damaged" | "risky" }>,
@@ -177,7 +194,8 @@ export const pause = Effect.fn("Dev.pause")(function* (
   if (outcome.is === "risky") {
     yield* say("This change needs the database to be created again:");
     yield* list(outcome.reasons);
-    if (source === "migrations") yield* say(onlyLocal);
+    const about = consequences(outcome, source);
+    if (about) yield* say(about);
   } else
     yield* say("The database is incomplete, or does not match its history.");
   yield* say("Nothing was changed. " + remedy(keys));
@@ -228,6 +246,8 @@ export const follow = Effect.fn("Dev.follow")(function* (session: {
   /** The definitions in the database, unless it is waiting for a reset. */
   readonly applied: Desired | undefined;
   readonly damaged: boolean;
+  /** The offer that the user has already seen, from `offerKey`. */
+  readonly asked: string | undefined;
   /** Notes that the user has already seen. */
   readonly notes: Set<string>;
   readonly resetRisky: boolean;
@@ -240,6 +260,8 @@ export const follow = Effect.fn("Dev.follow")(function* (session: {
   let { applied, damaged, seeds } = session;
   let seen: Files | undefined = session.files;
   let hinted = false;
+  /** The open offer. */
+  let asked = session.asked;
   // A reset must answer an offer, and nothing may have changed since. So an `r`
   // from any other moment only leads to a question.
   let offered = applied === undefined;
@@ -253,6 +275,9 @@ export const follow = Effect.fn("Dev.follow")(function* (session: {
     const before = applied;
     // Until this save succeeds, even an undone edit deserves an answer.
     applied = undefined;
+    // After an error, the offer is worth saying again.
+    const last = asked;
+    asked = undefined;
     offered = false;
     valid = false;
     const wanted = yield* desired(migrations, source).pipe(using(files));
@@ -287,6 +312,7 @@ export const follow = Effect.fn("Dev.follow")(function* (session: {
     );
     if (outcome.is === "superseded") {
       applied = before;
+      asked = last;
       valid = false;
       // Look again even if the files change back before the next round.
       seen = undefined;
@@ -295,7 +321,9 @@ export const follow = Effect.fn("Dev.follow")(function* (session: {
     }
     damaged = outcome.is === "damaged";
     if (outcome.is === "damaged" || outcome.is === "risky") {
-      yield* pause(outcome, keys, source);
+      asked = offerKey(outcome, source);
+      if (asked && asked === last) yield* forget(keys);
+      else yield* pause(outcome, keys, source);
       offered = true;
       return;
     }

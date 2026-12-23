@@ -27,11 +27,12 @@ import { guard, startGuard } from "./guard.ts";
 import { acquire, lockPath } from "./lock.ts";
 import { readSeeds, seedKey } from "./seeds.ts";
 import {
+  consequences,
   explain,
   follow,
   forget,
   objects,
-  onlyLocal,
+  offerKey,
   pause,
   report,
   resetRequests,
@@ -191,6 +192,8 @@ const serve = Effect.fn("Dev.serve")(function* (
   );
   yield* forget(keys);
   const waiting = outcome.is === "risky" || outcome.is === "damaged";
+  const about =
+    outcome.is === "risky" ? consequences(outcome, source) : undefined;
   if (waiting && !keys?.open())
     return yield* Effect.fail(
       Error(
@@ -198,7 +201,7 @@ const serve = Effect.fn("Dev.serve")(function* (
           ? "The saved definitions changed since this database was created, and it needs to be created again:\n  " +
             outcome.reasons.join("\n  ") +
             "\n" +
-            (source === "migrations" ? onlyLocal + " " : "")
+            (about ? about + " " : "")
           : "The database is incomplete, or does not match its history. ") +
           "Nothing was changed." +
           again,
@@ -222,6 +225,7 @@ const serve = Effect.fn("Dev.serve")(function* (
     seeds,
     applied: waiting ? undefined : wanted,
     damaged: outcome.is === "damaged",
+    asked: offerKey(outcome, source),
     notes,
     resetRisky: resets.onChange,
     keys,

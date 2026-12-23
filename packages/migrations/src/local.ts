@@ -13,9 +13,14 @@ import { MigrationJournal } from "./journal.ts";
 import { validateReplay } from "./validate.ts";
 import { definedViews } from "./definition.ts";
 import {
+  checkExchange,
   checkNewQuery,
+  checkOrdinaryViews,
   checkViewWrites,
+  recordSources,
+  type SourceColumns,
   uncertainQueries,
+  viewChecks,
 } from "./view-writes.ts";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -49,12 +54,14 @@ export const localAnalysis = (
       return Layer.effect(AnalysisEngine)(
         Effect.gen(function* () {
           const db = yield* Database;
-          const batches = replayBatches(local);
+          const frozen = viewChecks(local, checkViews ? local : []);
+          const batches = replayBatches(local, frozen);
           const checked = new Set(
             checkViews
               ? uncertainQueries(local, external).map((s) => s.path)
               : [],
           );
+          const sources: SourceColumns = new Map();
           let applied = 0;
           const applyUntil = (end: number) =>
             Effect.suspend(() => {
@@ -74,6 +81,18 @@ export const localAnalysis = (
               yield* applyUntil(i + 1);
               yield* db.command("SYSTEM STOP VIEWS");
             }
+            if (kind === "exchangeTables" && checked.has(path)) {
+              yield* applyUntil(i);
+              yield* checkExchange(
+                step,
+                defined.slice(
+                  0,
+                  defined.findIndex((s) => s.path === path),
+                ),
+                edges,
+                applyUntil(i + 1),
+              );
+            }
             if (kind === "modifyQuery" && checked.has(path)) {
               yield* applyUntil(i);
               yield* checkNewQuery(
@@ -81,6 +100,14 @@ export const localAnalysis = (
                 edges,
                 applyUntil(i + 1),
               );
+            }
+            if (checkViews && kind === "ordinaryView") {
+              yield* applyUntil(i + 1);
+              yield* recordSources(step, edges, sources);
+            }
+            if (frozen.has(path)) {
+              yield* applyUntil(i + 1);
+              yield* checkOrdinaryViews(local, path, edges, sources);
             }
           }
           yield* applyUntil(batches.length);

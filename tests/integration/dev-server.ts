@@ -22,6 +22,7 @@ export const devServer = Effect.fn(function* (
   const writes: string[] = [];
   const loads: string[] = [];
   const columns: { table: string; name: string; type: string }[] = [];
+  const objects: { name: string; engine: string; uuid: string }[] = [];
   let failing: string | undefined;
   const marker = { id: "ours", project };
   const server = createServer(async (request, response) => {
@@ -37,12 +38,42 @@ export const devServer = Effect.fn(function* (
     if (sql.includes("countIf")) return row({ marked: 1, tables: 1 });
     if (sql.includes("clickbox_dev.project")) return row(marker);
     if (sql.includes("FROM clickbox_dev.applied")) return row(history.at(-1));
+    if (sql.startsWith("CHECK GRANT")) return row({ result: 1 });
+    if (sql.startsWith("EXISTS TABLE"))
+      return row({ result: Number(objects.some((o) => sql.endsWith(o.name))) });
+    if (sql.includes("toString(uuid) AS uuid")) {
+      const named = ["name", "target"].map((p) =>
+        url.searchParams.get("param_" + p),
+      );
+      return response.end(
+        objects
+          .filter((o) => named.includes(o.name) || sql.includes(`'${o.name}'`))
+          .map((o) => JSON.stringify(o) + "\n")
+          .join(""),
+      );
+    }
+    // A column can be added, because nothing is left of an earlier one.
+    if (sql.startsWith("SELECT engine"))
+      return row({ engine: "MergeTree", empty: 0 });
+    if (sql.includes("system.parts_columns"))
+      return row({ files: 0, visible: 1, total: 1, running: 0 });
+    if (sql.includes("getSetting('alter_sync')")) return row({ value: "1" });
     if (sql.includes("system.columns"))
       return response.end(
         columns.map((c) => JSON.stringify(c) + "\n").join(""),
       );
     if (sql.startsWith("SELECT")) return row({ name: "it" });
     writes.push(sql.trim().split(" ").slice(0, 2).join(" "));
+    const [, change, view] =
+      /^(CREATE|DROP)(?: OR REPLACE)? VIEW (?:IF (?:NOT )?EXISTS )?(\w+)/.exec(
+        sql,
+      ) ?? [];
+    if (view) {
+      const at = objects.findIndex((o) => o.name === view);
+      if (at >= 0) objects.splice(at, 1);
+      if (change === "CREATE")
+        objects.push({ name: view, engine: "View", uuid: "u" + writes.length });
+    }
     if (sql.startsWith("INSERT INTO clickbox_dev"))
       history.push(JSON.parse(body));
     else if (sql.startsWith("INSERT")) {
@@ -78,6 +109,8 @@ export const devServer = Effect.fn(function* (
     loads,
     /** What the database has, for a check of new names. */
     columns,
+    /** What has the name of an ordinary view. */
+    objects,
     /** From now on an INSERT into this table fails. */
     fail: (table: string) => void (failing = table),
     /** `on` runs before the answer to each SELECT, with its number. */

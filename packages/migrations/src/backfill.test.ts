@@ -19,6 +19,11 @@ test("computes progress independently of journal read order", () => {
     completed: 1,
     state: "verified",
   });
+  // Two runs can finish the job at the same time.
+  const again = { ...verified, attempt: "c" };
+  expect(progress([verified, again, done, start], "v1", 1).state).toBe(
+    "verified",
+  );
 });
 test("stops on interrupted, duplicate, missing, stale or conflicting batches", () => {
   for (const events of [
@@ -33,6 +38,7 @@ test("stops on interrupted, duplicate, missing, stale or conflicting batches", (
       { ...done, path: "1" },
     ],
     [start, done, { ...verified, digest: "other" }],
+    [start, done, verified, { ...verified, attempt: "c", digest: "other" }],
   ])
     expect(progress(events, "v1", 1).state).toBe("blocked");
   expect(progress([verified, start, done], "v1", 2).state).toBe("blocked");

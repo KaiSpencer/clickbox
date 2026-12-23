@@ -1,5 +1,14 @@
 import type { History } from "./history.ts";
-import type { Cost, Log, Previous, Server, Usage } from "./log.ts";
+import type { Benchmark, Suggestion } from "./suggest.ts";
+import {
+  type Cost,
+  type Log,
+  mostTables,
+  mostUntagged,
+  type Previous,
+  type Server,
+  type Usage,
+} from "./log.ts";
 
 export const orders = {
   time: (u: Previous) => u.totalMs,
@@ -51,6 +60,16 @@ export type Query = Cost & {
   newVersionSince: string | null;
   versions: Version[];
 };
+export type UntaggedQuery = Cost & {
+  /** The normalized_query_hash, as text because it is above 2^53. */
+  hash: string;
+  kind: string | null;
+  tables: string[];
+  p95Ms: number;
+  servers: number;
+  previous: Previous | null;
+  change: number | null;
+};
 export type Insights = {
   version: 1;
   host: string;
@@ -69,17 +88,27 @@ export type Insights = {
   queries: Query[];
   /** Queries that --limit left out. */
   omitted: number;
-  untagged: (Cost & { p95Ms: number }) | null;
+  /** Null when there were none. */
+  untagged:
+    | (Cost & {
+        p95Ms: number;
+        /** Only with --untagged. */
+        queries?: UntaggedQuery[];
+        omitted?: number;
+      })
+    | null;
   /** Files of this project that the log has no runs for. */
   unused: string[];
   notes: string[];
+  /** Only with --suggest. */
+  suggestion?: Suggestion;
 };
 
 const minRuns = 20;
 const number = (value: number) => value.toLocaleString("en-US");
 const plural = (n: number, one: string, many = one + "s") =>
   number(n) + " " + (n === 1 ? one : many);
-const percent = (part: number, whole: number) => {
+export const percent = (part: number, whole: number) => {
   // Rounded first, because 0.29 * 100 is just under 29.
   const value = whole ? (part / whole) * 100 : 0;
   return value > 0 && value < 1
@@ -141,7 +170,9 @@ const weakest = (servers: Server[]) => ({
       : 0,
   logStart: Math.max(...servers.map((s) => s.logStart)),
   logQueries: servers.every((s) => s.logQueries),
-  logProbability: Math.min(...servers.map((s) => s.logProbability)),
+  // With a sample, it is off for some queries at random, maybe for this one.
+  off: servers.some((s) => !s.logQueries && !s.maySample),
+  maySample: servers.some((s) => s.maySample),
   logMinMs: Math.max(...servers.map((s) => s.logMinMs)),
   onlyFailed: servers.some((s) => s.logMinType.startsWith("EXCEPTION")),
   mayStopEarly: servers.some((s) => s.mayStopEarly),
@@ -187,7 +218,7 @@ function newer(
 function newVersion(
   { files, versions }: { files: string[]; versions: Usage[] },
   newerIn: (file: string) => ReadonlySet<Usage>,
-  { compared, incomplete, cluster }: Log,
+  { compared, incomplete, settingsHidden, cluster }: Log,
   server: Weakest,
   seconds: number,
   past: History | undefined,
@@ -198,6 +229,7 @@ function newVersion(
     !compared ||
     // Or on a server that is missing.
     incomplete ||
+    settingsHidden ||
     (cluster !== undefined && !server.logQueries) ||
     server.logStart > start ||
     // It can have run earlier on the server with the shortest log.
@@ -205,7 +237,7 @@ function newVersion(
     past?.missing ||
     // Earlier runs can be missing from what was read.
     server.mayStopEarly ||
-    server.logProbability < 1 ||
+    server.maySample ||
     server.logMinMs > 0 ||
     server.onlyFailed
   )
@@ -245,7 +277,7 @@ export function summarize(
   },
   past?: History,
 ): Insights {
-  const { limits, usage, cluster, incomplete } = log;
+  const { limits, usage, cluster, incomplete, settingsHidden } = log;
   const server = weakest(log.servers);
   const { host, since, seconds, by, limit, only } = options;
   const order = orders[by];
@@ -255,13 +287,18 @@ export function summarize(
   const uneven =
     !oneServer &&
     (!server.logQueries ||
-      server.logProbability < 1 ||
+      server.maySample ||
       server.logMinMs > 0 ||
       server.onlyFailed);
+  // The cost of a run is the same in a sample, but it can miss the one run that
+  // needed the most memory.
+  const missesPeak = server.maySample && by === "memory";
   const compared =
     log.compared &&
     !incomplete &&
     !uneven &&
+    !settingsHidden &&
+    !missesPeak &&
     !server.mayStopEarly &&
     server.logStart <= start - seconds;
 
@@ -347,6 +384,21 @@ export function summarize(
     : all;
   const shown = only === undefined ? mine.slice(0, limit) : mine;
   const other = usage.find((u) => !u.hash && u.runs > 0);
+  // A server can have left out its part of a query, so the costs of one run do
+  // not compare.
+  const whole = compared && (oneServer || !log.untagged?.cut);
+  const others = log.untagged?.queries
+    .map((u): UntaggedQuery => ({
+      hash: u.hash,
+      kind: u.kind,
+      tables: u.tables,
+      ...cost(u),
+      p95Ms: u.p95Ms,
+      servers: u.servers,
+      previous: whole ? u.previous : null,
+      change: whole ? change(by, u, u.previous) : null,
+    }))
+    .sort((a, b) => order(b) - order(a) || (a.hash < b.hash ? -1 : 1));
 
   const notes: string[] = [];
   const logs = oneServer ? "The server logs" : "A server of this cluster logs";
@@ -366,13 +418,17 @@ export function summarize(
     );
 
   // Whatever makes the numbers lower than what the application really did.
-  if (!server.logQueries)
+  if (server.off)
     notes.push(
       `Query logging is off for this account${oneServer ? "" : " on a server of this cluster"}. If it is off for your application too, its queries are missing here.`,
     );
-  if (server.logProbability < 1)
+  if (server.maySample)
     notes.push(
-      `${logs} about ${percent(server.logProbability, 1)} of this account's queries. If your application has the same setting, the totals are too low.`,
+      `${oneServer ? "The server" : "A server of this cluster"} may log only a sample of this account's queries. If your application has the same setting, the totals are too low.`,
+    );
+  if (settingsHidden)
+    notes.push(
+      "The logging settings of this account on the server that answered hide those on the other servers. If another server logs fewer queries, the totals are too low.",
     );
   if (server.logMinMs > 0)
     notes.push(
@@ -387,11 +443,15 @@ export function summarize(
     notes.push(
       `The ${oneServer ? "log of this server" : "shortest log of these servers"} starts at ${minute(iso(server.logStart))}. Queries that ran before that are missing, so the totals can be too low.`,
     );
+  if (log.untagged?.cut)
+    notes.push(
+      `${oneServer ? "The log has" : "A server of this cluster has"} more than ${number(mostUntagged)} different untagged queries. Only the most expensive ones were read${oneServer ? "" : " from it, so the others can be missing here or have totals that are too low, and they are not compared"}.`,
+    );
   if (server.mayStopEarly)
     notes.push(
       "This account's settings let ClickHouse stop early and return part of the log, so queries can be missing here and the totals can be too low.",
     );
-  if (!compared && (all.length || !log.compared))
+  if (!compared)
     notes.push(
       `There is no comparison with the previous ${since}, because ` +
         (!log.compared
@@ -403,9 +463,11 @@ export function summarize(
             ? "a server can be missing."
             : server.mayStopEarly
               ? "part of the log can be missing."
-              : uneven
-                ? "a server of this cluster does not log every query."
-                : `${oneServer ? "the log" : "the shortest log of these servers"} starts at ${minute(iso(server.logStart))}.`),
+              : uneven || settingsHidden
+                ? "a server of this cluster may not log every query."
+                : missesPeak
+                  ? "a sample can miss the run with the highest peak."
+                  : `${oneServer ? "the log" : "the shortest log of these servers"} starts at ${minute(iso(server.logStart))}.`),
     );
   const missing = Object.entries(limits).flatMap(([name, applied]) =>
     applied ? [] : [name],
@@ -448,7 +510,16 @@ export function summarize(
     compared,
     queries: shown,
     omitted: mine.length - shown.length,
-    untagged: other ? { ...cost(other), p95Ms: other.p95Ms } : null,
+    untagged: other
+      ? {
+          ...cost(other),
+          p95Ms: other.p95Ms,
+          ...(others && {
+            queries: others.slice(0, limit),
+            omitted: Math.max(others.length - limit, 0),
+          }),
+        }
+      : null,
     unused: [...existing].filter((name) => !seen.has(name)).sort(),
     notes,
   };
@@ -497,14 +568,15 @@ const labels = {
   memory: "peak memory",
 } satisfies Record<Order, string>;
 
-function table(lines: string[][]) {
+/** The first columns hold text, and are aligned to the left. */
+function table(lines: string[][], left = 1) {
   const widths = lines[0]!.map((_, i) =>
     Math.max(...lines.map((line) => line[i]!.length)),
   );
   return lines.map((line) =>
     line
       .map((cell, i) =>
-        i ? cell.padStart(widths[i]!) : cell.padEnd(widths[i]!),
+        i < left ? cell.padEnd(widths[i]!) : cell.padStart(widths[i]!),
       )
       .join("  ")
       .trimEnd(),
@@ -532,7 +604,37 @@ const name = (q: Query) => {
   );
 };
 
-function trend(q: Query, by: Order, now: number) {
+export const mostLines = 9999;
+const more = (omitted: number, shown: number) =>
+  plural(omitted, "more query", "more queries") +
+  (shown < mostLines ? ". Use --limit to see more." : ".");
+const shownTables = 3;
+/** Those of this database without its name. */
+function tableNames(tables: string[], database: string) {
+  const names = tables
+    .slice(0, shownTables)
+    .map((table) =>
+      (table.startsWith(database + ".")
+        ? table.slice(database.length + 1)
+        : table
+      ).replace(/\p{C}/gu, "?"),
+    );
+  const more = tables.length - names.length;
+  return (
+    names.join(", ") +
+    (more
+      ? ` and ${tables.length < mostTables ? "" : "at least "}${number(more)} more`
+      : "")
+  );
+}
+
+function trend(
+  q: Pick<Query, keyof Previous | "previous" | "change"> & {
+    newVersionSince?: string | null;
+  },
+  by: Order,
+  now: number,
+) {
   const parts: string[] = [];
   if (q.previous && q.change !== null) {
     const value = Math.round(q.change * 100);
@@ -558,7 +660,14 @@ export function text(
     tagged,
     now,
     only,
-  }: { tagged: number; now: number; only?: string[] | undefined },
+    listUntagged,
+  }: {
+    tagged: number;
+    now: number;
+    only?: string[] | undefined;
+    /** Show the untagged queries, not the files. */
+    listUntagged?: boolean | undefined;
+  },
 ): string {
   const { host, database, since, by, queries, omitted, untagged, unused } =
     insights;
@@ -570,7 +679,39 @@ export function text(
   const per =
     by === "memory" ? "peak" : `${labels[by].replace("total ", "")} per run`;
   const against = `${per[0]!.toUpperCase()}${per.slice(1)} vs previous ${since}`;
-  if (only !== undefined) {
+  if (untagged?.queries) {
+    const trends = untagged.queries.map((q) => trend(q, by, now));
+    const compare = trends.some(Boolean);
+    lines.push(
+      ...table(
+        [
+          [
+            "Untagged query",
+            "Kind",
+            "Tables",
+            ...heads,
+            ...(compare ? [against] : []),
+          ],
+          ...untagged.queries.map((q, i) => [
+            q.hash,
+            q.kind ?? "",
+            tableNames(q.tables, database),
+            ...cells(q, p95(q.p95Ms, q.servers)),
+            ...(compare ? [trends[i]!] : []),
+          ]),
+        ],
+        3,
+      ),
+    );
+    if (untagged.omitted)
+      lines.push(more(untagged.omitted, untagged.queries.length));
+    lines.push(
+      "",
+      `Untagged: ${plural(untagged.runs, "query", "queries")}, ${percent(untagged.totalMs, tagged + untagged.totalMs)} of the query time in this database.`,
+    );
+  } else if (listUntagged) {
+    lines.push("No untagged queries logged for this database.");
+  } else if (only !== undefined) {
     if (!queries.length) lines.push(`No runs logged for ${only.join(" or ")}.`);
     for (const q of queries) {
       if (lines.at(-1)) lines.push("");
@@ -613,10 +754,7 @@ export function text(
         ]),
       ]),
     );
-    if (omitted)
-      lines.push(
-        `${plural(omitted, "more query", "more queries")}. Use --limit to see more.`,
-      );
+    if (omitted) lines.push(more(omitted, queries.length));
     lines.push("");
     if (untagged)
       lines.push(
@@ -632,4 +770,63 @@ export function text(
     );
   if (lines.at(-1)) lines.push("");
   return [...lines, insights.notes.join("\n\n")].join("\n");
+}
+
+/** For JSON, which has no bigint and leaves out what a Map holds. */
+export const parameter = (_: string, value: unknown) =>
+  typeof value === "bigint"
+    ? String(value)
+    : value instanceof Map
+      ? [...value]
+      : value;
+/** Values of a benchmark come from the project, and are shown as they are. */
+const parameters = (values: Record<string, unknown>) =>
+  Object.entries(values)
+    .map(
+      ([name, value]) =>
+        name +
+        " = " +
+        // Without a value, such as undefined, this is not a string.
+        String(JSON.stringify(value, parameter)).replace(/\p{C}/gu, "?"),
+    )
+    .join(", ");
+export function suggestion({ message, trial }: Suggestion) {
+  if (!trial) return "Suggestion: " + message;
+  const arrow = (
+    { before, after }: { before: number; after: number },
+    show: (value: number) => string,
+  ) => show(before) + " → " + show(after);
+  const line = (b: Benchmark) => [
+    b.name.replace(/\p{C}/gu, "?") + (b.own ? "" : " (another query)"),
+    parameters(b.params),
+    b.granules
+      ? arrow({ before: b.granules.total, after: b.granules.selected }, number)
+      : "index not used",
+    arrow(b.rows, number),
+    arrow(b.ms, duration),
+    [...b.worse, ...(b.changed ? ["returns different rows"] : [])].join(", "),
+  ];
+  const worse = trial.benchmarks.some((b) => b.worse.length || b.changed);
+  const { samples, inserts, storage, version } = trial;
+  return [
+    "Suggestion: " + message,
+    [
+      "Trial, without → with the index:",
+      ...table(
+        [
+          ["Benchmark", "Values", "Granules", "Rows read", "Time", "Worse"],
+          ...trial.benchmarks.map(line),
+        ].map((cells) => (worse ? cells : cells.slice(0, -1))),
+        2,
+      ),
+      (inserts
+        ? `Inserts: ${arrow(inserts, (n) => rows(Math.round(n)))} rows a second. `
+        : "") + `Storage: ${arrow(storage, bytes)}.`,
+    ].join("\n"),
+    `This is the result on your sample data and values, on ClickHouse ${version}: ${samples
+      .map((s) => `${s.file} (${number(s.rows)} rows)`)
+      .join(
+        ", ",
+      )}. On the server it can be better or worse, because an index depends on how the values are spread over the table and on which value a query asks for. For other values, a key or an index that the table has can already do the work.`,
+  ].join("\n\n");
 }

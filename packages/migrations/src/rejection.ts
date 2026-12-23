@@ -63,6 +63,7 @@ export function alterClauses(ast: unknown) {
       found.add("SETTINGS that only a new table can have", name);
   for (const command of commands) {
     tableSyntax(found, command.index_decl);
+    tableSyntax(found, command.projection_decl);
     tableSyntax(found, command.ttl);
     tableSyntax(found, command.settings_changes);
     // ClickHouse accepts both of these, and then does nothing.
@@ -269,16 +270,12 @@ export function changedClauses(before: unknown, after: unknown) {
       if (key !== "codec" && !same(column[key], other[key]))
         changed.add(clause, name);
   }
-  for (const [key, clause] of [
-    ["constraints", "CONSTRAINT"],
-    ["projections", "PROJECTION"],
-  ] as const) {
-    const [old, next] = [children(left[key]), children(right[key])];
-    for (const item of [...old, ...next]) {
-      const named = (list: readonly Node[]) =>
-        list.find((other) => other.name === item.name);
-      if (!same(named(old), named(next))) changed.add(clause, text(item.name));
-    }
+  const [old, next] = [left, right].map((list) => children(list.constraints));
+  for (const item of [...old!, ...next!]) {
+    const named = (list: readonly Node[]) =>
+      list.find((other) => other.name === item.name);
+    if (!same(named(old!), named(next!)))
+      changed.add("CONSTRAINT", text(item.name));
   }
   const settings = (value: unknown) => {
     const list = node(value).changes;
@@ -369,6 +366,117 @@ function refreshClauses(found: Clauses, strategy: unknown) {
       found.add("database qualifier", text(name_parts[0]));
 }
 
+// What any view may not contain, among the syntax reviewed for its kind.
+function viewSyntax(
+  found: Clauses,
+  query: unknown,
+  nodes: ReadonlySet<string>,
+  local: (name: string) => boolean,
+) {
+  const walk = (value: unknown) => {
+    if (!value || typeof value !== "object") return;
+    const current = node(value);
+    const type = text(current.type);
+    if (current.table_function) {
+      // Arguments can hold credentials. Name the function only.
+      found.add("table function", text(node(current.table_function).name));
+      return;
+    }
+    if (type === "TableIdentifier") {
+      const parts = current.name_parts;
+      if (Array.isArray(parts) && parts.length > 1)
+        found.add("database qualifier", text(parts[0]));
+      else if (!local(text(current.name)))
+        found.add("table name", text(current.name));
+    } else if (type && type !== "ColumnsTransformerList" && !nodes.has(type)) {
+      const changes = Array.isArray(current.changes) ? current.changes : [];
+      const names = changes.map((change) => text(node(change).name));
+      for (const name of names.length ? names : [""])
+        found.add(syntaxNames[type] ?? "syntax " + type, name);
+      return;
+    }
+    if (current.recursive_with) found.add("WITH RECURSIVE");
+    for (const child of Object.values(value)) walk(child);
+  };
+  walk(query);
+  // default.s.id can name a column of s in a database, or a field of column s
+  // in a table called default. ClickHouse decides by its current database, so
+  // refuse both.
+  const tables = new Set<string>();
+  const qualified: (readonly string[])[] = [];
+  const collect = (value: unknown, star = false) => {
+    if (!value || typeof value !== "object") return;
+    const { type, name, name_parts } = node(value);
+    if (type === "TableIdentifier") tables.add(text(name));
+    if (type === "Identifier" && Array.isArray(name_parts))
+      if (name_parts.length > (star ? 1 : 2))
+        qualified.push(name_parts.map(text));
+    for (const child of Object.values(value))
+      collect(child, type === "QualifiedAsterisk");
+  };
+  collect(node(query).select);
+  for (const [database, table] of qualified)
+    if (tables.has(table!)) found.add("database qualifier", database);
+}
+
+// An ordinary view only runs when someone reads it, so it can use more.
+const ordinaryNodes = new Set([
+  ...viewNodes,
+  "SetQuery",
+  "ColumnsRegexpMatcher",
+  "ColumnsListMatcher",
+  "QualifiedColumnsRegexpMatcher",
+  "QualifiedColumnsListMatcher",
+  "ColumnsExceptTransformer",
+  "ColumnsReplaceTransformer",
+  "ColumnsReplaceTransformerReplacement",
+  "ColumnsApplyTransformer",
+]);
+// These name tables and columns in a string.
+const hiddenFilters = /^additional_(table_filters|result_filter)$/;
+export function ordinaryClauses(
+  ast: unknown,
+  local: (name: string) => boolean,
+) {
+  const found = new Clauses();
+  const query = node(ast);
+  if (query.database) found.add("database qualifier", text(query.database));
+  if (query.has_uuid) found.add("UUID");
+  if (query.sql_security) found.add("DEFINER and SQL SECURITY on a view");
+  if (query.format_ast) found.add("FORMAT");
+  if (query.aliases_list) found.add("column names without types");
+  const { columns, ...others } = node(query.columns_list);
+  for (const [key, value] of Object.entries(others))
+    if (key !== "type" && value) found.add(key + " in a view");
+  for (const column of children(columns)) {
+    if (!column.data_type)
+      found.add("column names without types", text(column.name));
+    for (const [key, value] of Object.entries(column))
+      if (value && !["type", "name", "data_type"].includes(key))
+        found.add("column clauses in a view", text(column.name));
+  }
+  const settings = (value: unknown): void => {
+    if (!value || typeof value !== "object") return;
+    const current = node(value);
+    if (current.type === "QueryParameter")
+      found.add("query parameters", text(current.name));
+    if (current.type === "SetQuery") {
+      const { changes, default_settings, query_parameters } = current;
+      for (const { name } of Array.isArray(changes) ? changes.map(node) : [])
+        if (hiddenFilters.test(text(name))) found.add("SETTINGS", text(name));
+      for (const name of Array.isArray(default_settings)
+        ? default_settings
+        : [])
+        found.add("SETTINGS with DEFAULT", text(name));
+      if (query_parameters) found.add("SETTINGS", "param_*");
+    }
+    for (const child of Object.values(value)) settings(child);
+  };
+  settings(query.select);
+  viewSyntax(found, query, ordinaryNodes, local);
+  return String(found);
+}
+
 export function viewClauses(ast: unknown, local: (name: string) => boolean) {
   const found = new Clauses();
   const { refresh_strategy: refresh, ...query } = node(ast);
@@ -402,54 +510,7 @@ export function viewClauses(ast: unknown, local: (name: string) => boolean) {
   for (const select of selects)
     if (!children(select.tables).length)
       found.add("SELECT without a source table");
-  const walk = (value: unknown) => {
-    if (!value || typeof value !== "object") return;
-    const current = node(value);
-    const type = text(current.type);
-    if (current.table_function) {
-      // Arguments can hold credentials. Name the function only.
-      found.add("table function", text(node(current.table_function).name));
-      return;
-    }
-    if (type === "TableIdentifier") {
-      const parts = current.name_parts;
-      if (Array.isArray(parts) && parts.length > 1)
-        found.add("database qualifier", text(parts[0]));
-      else if (!local(text(current.name)))
-        found.add("table name", text(current.name));
-    } else if (
-      type &&
-      type !== "ColumnsTransformerList" &&
-      !viewNodes.has(type)
-    ) {
-      const changes = Array.isArray(current.changes) ? current.changes : [];
-      const names = changes.map((change) => text(node(change).name));
-      for (const name of names.length ? names : [""])
-        found.add(syntaxNames[type] ?? "syntax " + type, name);
-      return;
-    }
-    if (current.recursive_with) found.add("WITH RECURSIVE");
-    for (const child of Object.values(value)) walk(child);
-  };
-  walk(query);
-  // default.s.id can name a column of s in a database, or a field of column s
-  // in a table called default. ClickHouse decides by its current database, so
-  // refuse both.
-  const tables = new Set<string>();
-  const qualified: (readonly string[])[] = [];
-  const collect = (value: unknown, star = false) => {
-    if (!value || typeof value !== "object") return;
-    const { type, name, name_parts } = node(value);
-    if (type === "TableIdentifier") tables.add(text(name));
-    if (type === "Identifier" && Array.isArray(name_parts))
-      if (name_parts.length > (star ? 1 : 2))
-        qualified.push(name_parts.map(text));
-    for (const child of Object.values(value))
-      collect(child, type === "QualifiedAsterisk");
-  };
-  collect(query.select);
-  for (const [database, table] of qualified)
-    if (tables.has(table!)) found.add("database qualifier", database);
+  viewSyntax(found, query, viewNodes, local);
   return String(found);
 }
 

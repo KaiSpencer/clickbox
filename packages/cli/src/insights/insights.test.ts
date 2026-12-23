@@ -8,9 +8,11 @@ import {
   fit,
   merge,
   readLog,
+  readTable,
   type Log,
   type Previous,
   type Server,
+  type Untagged,
   type Usage,
 } from "./log.ts";
 import type { History } from "./history.ts";
@@ -45,7 +47,7 @@ const server: Server = {
   now,
   logStart: 0,
   logQueries: true,
-  logProbability: 1,
+  maySample: false,
   logMinMs: 0,
   logMinType: "QUERY_START",
   mayStopEarly: false,
@@ -55,8 +57,10 @@ const log = (rows: Usage[], values: Partial<Server> = {}): Log => ({
   cluster: undefined,
   servers: [{ ...server, ...values }],
   incomplete: false,
+  settingsHidden: false,
   compared: true,
   abandoned: false,
+  serverId: "ch-1 1",
   limits: { time: true, memory: true, threads: true },
   usage: rows,
 });
@@ -123,6 +127,16 @@ test("shows shares of the whole period, not only of the listed queries", () => {
   });
   expect(output).toContain("Untagged: 10 queries, 25% of the query time");
   expect(output).toContain("1 more query. Use --limit");
+  // 0.29 * 100 is just under 29.
+  expect(
+    text(
+      summarize(log([usage("", { totalMs: 29 }), usage("a")]), files, options),
+      {
+        tagged: 71,
+        now,
+      },
+    ),
+  ).toContain("29% of the query time");
   expect(output).toContain("No runs logged for 1 file of this project.");
   expect(output).toContain("Read from one server, ch-1");
 });
@@ -147,12 +161,13 @@ test("says when the totals can be too low", () => {
   expect(notes({ logQueries: false })).toEqual([
     expect.stringContaining("Query logging is off"),
   ]);
-  expect(notes({ logProbability: 0.1 })).toEqual([
-    expect.stringContaining("about 10%"),
-  ]);
-  expect(notes({ logProbability: 0.29 })).toEqual([
-    expect.stringContaining("about 29%"),
-  ]);
+  // With a sample, ClickHouse turns logging off for some queries at random.
+  for (const logQueries of [true, false])
+    expect(notes({ maySample: true, logQueries })).toEqual([
+      expect.stringMatching(
+        /^The server may log only a sample of this account's queries\. If your application has the same setting/,
+      ),
+    ]);
   expect(notes({ logMinMs: 500 })).toEqual([
     expect.stringContaining("at least 500 ms"),
   ]);
@@ -194,6 +209,20 @@ test("formats durations", () => {
   expect(
     [240, 9810, 59_999, 60_999, 3_725_000].map((ms) => duration(ms, true)),
   ).toEqual(["240 ms", "9.9 s", "1m 0s", "1m 1s", "1h 3m"]);
+});
+
+test("says why there is no comparison, whatever was logged", () => {
+  for (const rows of [[], [usage("")], [usage("a")]]) {
+    const { compared, notes } = summarize(
+      log(rows, { logStart: now - 1.5 * week }),
+      files,
+      options,
+    );
+    expect(compared).toBe(false);
+    expect(notes.join()).toContain(
+      "no comparison with the previous 7d, because",
+    );
+  }
 });
 
 test("gives the same guidance in JSON as in text", () => {
@@ -377,6 +406,17 @@ test("compares the cost of a run, not the traffic", () => {
   expect(
     change(slower, "time", { servers: [{ ...server, mayStopEarly: true }] }),
   ).toBeNull();
+  // A sample has the same cost for each run, but it can miss the highest peak.
+  const sampled = { servers: [{ ...server, maySample: true }] };
+  expect(change(slower, "time", sampled)).toBeCloseTo(0.38);
+  expect(change(slower, "rows", sampled)).toBeCloseTo(4);
+  expect(change(slower, "memory", sampled)).toBeNull();
+  expect(
+    summarize({ ...log([usage("a", slower)]), ...sampled }, files, {
+      ...options,
+      by: "memory",
+    }).notes.join(),
+  ).toContain("because a sample can miss the run with the highest peak.");
   const show = (values: Partial<Usage>) =>
     text(summarize(log([usage("a", values)]), files, options), {
       tagged: 0,
@@ -537,7 +577,7 @@ test("calls a version new only when the log and Git show it", () => {
   // Earlier runs can be missing from what was read.
   for (const partial of [
     { mayStopEarly: true },
-    { logProbability: 0.5 },
+    { maySample: true },
     { logMinMs: 100 },
     { logMinType: "EXCEPTION_WHILE_PROCESSING" },
   ])
@@ -656,7 +696,7 @@ it.live.each([
               response.end(`Code: ${code}. DB::Exception: No. (REFUSED)`);
             };
             if (params.has("max_threads")) return fail("164");
-            const settings = body.includes("FROM system.settings");
+            const settings = !body.includes("system.query_log");
             if (settings && lines === undefined) return;
             if (!settings) requests.push(body);
             if (!settings && requests.length === 1)
@@ -710,6 +750,71 @@ it.live.each([
     const { notes } = summarize(found, files, options);
     const warned = notes.join("\n").includes("That query may still be running");
     expect(warned).toBe(!refusal);
+  }),
+);
+
+it.live("reads a table only from the server whose log it read", () =>
+  Effect.gen(function* () {
+    let requests = 0;
+    let hidden = false;
+    let denied = false;
+    const server = yield* Effect.acquireRelease(
+      Effect.callback<ReturnType<typeof createServer>>((resume) => {
+        // As a load balancer in front of three servers.
+        const http = createServer((_, response) => {
+          if (denied) {
+            response.statusCode = 500;
+            response.setHeader("X-ClickHouse-Exception-Code", "497");
+            return response.end("Code: 497. DB::Exception: No. (DENIED)");
+          }
+          const id = "ch-" + ((requests++ % 3) + 1);
+          response.end(
+            JSON.stringify({
+              data: [
+                {
+                  server: id,
+                  engine: "MergeTree",
+                  rows: "5",
+                  ddl: hidden ? "" : "On " + id,
+                },
+              ],
+            }),
+          );
+        });
+        http.listen(0, "127.0.0.1", () => resume(Effect.succeed(http)));
+      }),
+      (http) =>
+        Effect.sync(() => {
+          http.closeAllConnections();
+          http.close();
+        }),
+    );
+    const { port } = server.address() as AddressInfo;
+    const from = (id: string) =>
+      readTable("t", id).pipe(
+        Effect.provide(
+          ConfigProvider.layer(
+            ConfigProvider.fromUnknown({
+              CLICKBOX_URL: `http://127.0.0.1:${port}/app`,
+            }),
+          ),
+        ),
+      );
+    expect(yield* from("ch-3")).toEqual({
+      engine: "MergeTree",
+      rows: 5,
+      ddl: "On ch-3",
+    });
+    requests = 0;
+    expect(yield* from("ch-9")).toBe("another server");
+    expect(requests).toBe(5);
+    // Without SHOW COLUMNS on ClickHouse 26.12.
+    hidden = true;
+    expect(yield* from("ch-1")).toBeUndefined();
+    denied = true;
+    expect((yield* Effect.flip(from("ch-1"))).message).toContain(
+      "GRANT SELECT ON system.tables TO <account>",
+    );
   }),
 );
 
@@ -839,26 +944,38 @@ test.each([
   [
     "leaves out quick queries",
     pair({ logMinMs: 100 }),
-    "because a server of this cluster does not log every query",
+    "because a server of this cluster may not log every query",
     "A server of this cluster logs only this account's queries that take at least 100 ms",
+  ],
+  [
+    "may log a sample",
+    pair({ maySample: true }),
+    "because a server of this cluster may not log every query",
+    "A server of this cluster may log only a sample of this account's queries",
   ],
   [
     "logs only failures",
     pair({ logMinType: "EXCEPTION_WHILE_PROCESSING" }),
-    "because a server of this cluster does not log every query",
+    "because a server of this cluster may not log every query",
     "A server of this cluster logs only this account's failed queries",
   ],
   [
     "logs nothing",
     pair({ logQueries: false }),
-    "because a server of this cluster does not log every query",
+    "because a server of this cluster may not log every query",
     "Query logging is off for this account on a server of this cluster",
   ],
   [
     "logs nothing, like the others",
     pair({}, { servers: [1, 2].map(() => ({ ...server, logQueries: false })) }),
-    "because a server of this cluster does not log every query",
+    "because a server of this cluster may not log every query",
     "Query logging is off for this account on a server of this cluster",
+  ],
+  [
+    "can have settings that are hidden",
+    pair({}, { settingsHidden: true }),
+    "because a server of this cluster may not log every query",
+    "hide those on the other servers",
   ],
   [
     "can stop early",
@@ -881,6 +998,102 @@ test.each([
   expect(text(result, { tagged: 0, now })).not.toMatch(
     /new version|vs previous/,
   );
+});
+
+test("still says that logging is off when another server samples", () => {
+  const off = { ...server, logQueries: false };
+  const notes = summarize(
+    pair({}, { servers: [off, { ...server, maySample: true }] }),
+    files,
+    options,
+  ).notes.join("\n");
+  expect(notes).toContain("Query logging is off for this account on a server");
+  expect(notes).toContain("may log only a sample");
+});
+
+test("lists untagged queries", () => {
+  const hash = "18446744073709551615";
+  const query = (values: Partial<Untagged>): Untagged => ({
+    ...usage(hash, { runs: 40, totalMs: 6000, previous: before(40, 4000) }),
+    kind: "Select",
+    tables: ["app.a", "app.b", "crm.c", "numbers()", "url()"],
+    ...values,
+  });
+  const read = (queries: Untagged[], cut = false) =>
+    summarize(
+      {
+        ...log([usage("", { runs: 60, totalMs: 9000 })]),
+        untagged: { queries, cut },
+      },
+      files,
+      { ...options, limit: 2 },
+    );
+  const found = read([
+    query({ hash: "1", totalMs: 1, tables: [], kind: null }),
+    query({ hash: "2", totalMs: 2, tables: ["app.x\ny"] }),
+    query({}),
+  ]);
+  expect(found.untagged).toMatchObject({
+    runs: 60,
+    omitted: 1,
+    queries: [
+      { hash, kind: "Select", runs: 40, previous: { runs: 40 }, change: 0.5 },
+      { hash: "2" },
+    ],
+  });
+  const shown = text(found, { tagged: 1000, now });
+  expect(shown).toMatch(
+    /^18446744073709551615 +Select +a, b, crm\.c and 2 more +40 .* \+50%$/m,
+  );
+  expect(shown).toMatch(/^2 +Select +x\?y +40 /m);
+  expect(shown).toContain("1 more query. Use --limit");
+  expect(shown).toContain("Untagged: 60 queries, 90% of the query time");
+  const many = Array.from({ length: 100 }, (_, i) => "app.t" + i);
+  expect(text(read([query({ tables: many })]), { tagged: 0, now })).toContain(
+    "t0, t1, t2 and at least 97 more",
+  );
+  expect(found.notes.join()).not.toContain("different untagged queries");
+  expect(read([query({})], true).notes.join()).toContain(
+    "more than 10,000 different untagged queries",
+  );
+  // One server knows all runs of the queries that it lists. Several do not.
+  expect(read([query({})], true).untagged?.queries?.[0]?.change).toBe(0.5);
+  const part = summarize(
+    pair(
+      {},
+      {
+        usage: [usage("", { runs: 60 })],
+        untagged: { queries: [query({})], cut: true },
+      },
+    ),
+    files,
+    options,
+  );
+  expect(part.untagged?.queries).toMatchObject([
+    { runs: 40, previous: null, change: null },
+  ]);
+  expect(part.notes.join()).toContain("and they are not compared");
+  const none = summarize(log([usage("a")]), files, options);
+  const empty = text(none, { tagged: 1000, now, listUntagged: true });
+  expect(empty).toContain("No untagged queries logged for this database.");
+  expect(empty).not.toContain("a.sql");
+  // There is no higher limit to use.
+  const all = text(
+    {
+      ...found,
+      untagged: {
+        ...found.untagged!,
+        queries: Array(9999).fill(found.untagged!.queries![0]),
+      },
+    },
+    { tagged: 0, now },
+  );
+  expect(all).toContain("1 more query.");
+  expect(all).not.toContain("Use --limit");
+  // Nothing extra without the option.
+  expect(
+    summarize(log([usage("")]), files, options).untagged,
+  ).not.toHaveProperty("queries");
 });
 
 test("does not let another server's clock hide a gap in a log", () => {

@@ -189,7 +189,7 @@ const run = Effect.fn("Check.run")(function* (
       return;
     }
     for (const step of history.success)
-      if (step.kind === "create" || step.kind === "view")
+      if (/^(create|view|ordinaryView)$/.test(step.kind))
         names.add(step.target);
   }
   const before = yield* validate(

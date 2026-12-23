@@ -63,6 +63,131 @@ Read from one server, ch-1 (ClickHouse 26.8.68.13). Each server keeps its own lo
 
 **First seen** is the version's first run in the days that the command read, which can be later than its first run ever. A file's old name works too, and so does the name of a deleted file. If several files had an old name, you see all of them. The name of a file that exists always means that file, not one that had the name before.
 
+## See what is behind the untagged queries
+
+**Untagged** in the summary covers every query that belongs to no file. `--untagged` lists them, the most expensive first:
+
+```sh
+npx clickbox insights --untagged
+```
+
+```text
+db.example.com:8443, database app, last 7d, by total time
+
+Untagged query        Kind    Tables                               Runs  Failed    Total     p95   Rows      Read  Peak memory  Time per run vs previous 7d
+14119908976535689857  Select  orders, customers and 2 more          336       0  6m 12s   1.9 s  11.8B  88.1 GiB      1.4 GiB                         +22%
+9220443455821164072   Insert  numbers(), crm.contacts             1,508       3  1m 41s   95 ms   3.1M  96.4 MiB     22.7 MiB                         same
+```
+
+This needs three more columns. Without `--untagged`, the command does not read them:
+
+```sql
+GRANT SELECT(query_kind, tables, normalized_query_hash)
+  ON system.query_log TO insights;
+```
+
+- **Untagged query** is a hash that ClickHouse makes of the query without its values, `normalized_query_hash`. It stays the same when only a value changes. Still, one query can have several hashes, for example with `IN (1)` and `IN (1, 2, 3)`, or with `5` and `-5`.
+- **Tables** shows three names, and tables of other databases with the name of their database. The JSON output has up to 100 for each server, always with the database. A name with `()` is a table function. Temporary tables, the inner tables of views and `system.one` are left out.
+- Queries that failed before they ran often have no tables, and some have no kind.
+- The command's own queries are in the list too.
+- Each server returns its 10,000 most expensive queries. A note says when there were more. With `--cluster`, these queries are then not compared with the period before.
+
+The list has no SQL text. To see it, take the hash to an account that may read the `query` and `user` columns:
+
+```sql
+SELECT event_time, user, normalizeQuery(query) AS text
+FROM system.query_log
+WHERE event_date >= today() - 7
+  AND normalized_query_hash = 14119908976535689857
+ORDER BY event_time DESC
+LIMIT 1
+```
+
+> [!WARNING]
+> The result can hold customer data. `normalizeQuery` replaces values with `?`, but not names, such as an alias or a table that is named after a customer. With `query` itself, you see all values.
+
+If you used `--cluster`, the query may have run on another server. Read `clusterAllReplicas('default', system.query_log)` instead, with your cluster's name.
+
+## Try an index for a query
+
+`--suggest` looks for a [skip index](https://clickhouse.com/docs/optimize/skipping-indexes) that would let one file read less:
+
+```sh
+npx clickbox insights queries/user.sql --suggest
+```
+
+```text
+Suggestion: An index on users.email made this query read fewer rows on your sample data.
+
+To add it, put this line in the columns of users in schema/. Then run `npx clickbox migrate generate users_email_index migrations`.
+  INDEX email_bloom email TYPE bloom_filter GRANULARITY 1
+
+Trial, without → with the index:
+Benchmark               Values                              Granules           Rows read          Time
+User                    email = "u123@example.com"           120 → 4  1,000,000 → 36,160  14 ms → 2 ms
+Recent (another query)  from = "2026-01-05 00:00:00"  index not used   800,000 → 800,000   3 ms → 3 ms
+Inserts: 6.1M → 5.4M rows a second. Storage: 28.4 MiB → 29.3 MiB.
+```
+
+Clickbox answers in three steps, and stops as soon as it can tell that an index would not help, or that it cannot judge the query:
+
+1. **The log** has to show at least 20 runs of the file's current version, which read at least half of the table on average.
+2. **The query** has to read one `MergeTree` table and compare a column with a value: with `=`, `IN` or `has()`, or with a range such as `>=`.
+3. **A trial** runs your [benchmarks](benchmarks.md) with and without the index, in a temporary ClickHouse server on your machine. Both sides have the keys, partitions and indexes that your table has already. Clickbox suggests the index only if the query plan shows that it skipped data on top of those, the query returned the same rows, it read clearly fewer rows (the [threshold](benchmarks.md) of `clickbox bench`, 25% by default), and it did not get slower. It counts as slower if its median time went up by 5 ms or more, or by less while at least 7 in 10 runs took longer with the index. Clickbox tries up to three indexes, one at a time.
+
+You need Docker, a benchmark that runs the file and compares its results, and sample data with at least ten granules for the table, which is 81,920 rows unless you set `index_granularity`. The account needs one more grant, `SHOW COLUMNS`. With it, the account sees the definitions and sizes of all tables in the database, but not their rows. A definition can hold comments and default values, so check that they are not private:
+
+```sql
+GRANT SHOW COLUMNS ON app.* TO insights;
+```
+
+> [!WARNING]
+> `--suggest` runs your benchmark files, which are code, so only use it in projects you trust. They do not get `CLICKBOX_URL`.
+
+Clickbox changes nothing. It does not add the index to the server, write a migration, or run your query on the server.
+
+**Add the index with a migration.** An index that you add on the server by hand is [drift](drift.md). With a `schema/` directory, add the line to the table and run `migrate generate`. The directory has to match your migrations first, so that the new one holds only the index. Without one, Clickbox prints the statement for a new migration.
+
+**Stored rows.** A new index covers only rows that are inserted or merged later. Clickbox does not accept `MATERIALIZE INDEX` [in a migration](migration-reference.md#indexes), because it reads the whole table. You can run it yourself once the migration is applied. It does not change the table's definition, so it causes no drift.
+
+Keep these limits in mind:
+
+- **Your sample data decides the result.** An index depends on how the values are spread over the sorting key, and on which value the benchmark asks for. The output names the sample files and the values. On the server, the same index can do better or worse, which you can [check there](#check-the-index-on-your-server). For other values, a key or an index that the table has can already do the work, so give your benchmark typical ones.
+- **Half of the table** is a threshold that Clickbox chose, not one from ClickHouse, and a table with fewer than ten granules (81,920 rows, unless you set `index_granularity`) never gets a suggestion.
+- The size of the table is from today and the runs are from the whole period. For a table that grows fast, the share comes out too low.
+- If the keys, indexes, projections, `index_granularity`, columns or column types of the table on the server differ from your project, Clickbox does not try anything.
+- Other queries, inserts and storage can get worse, and a query whose result depends on the order of the rows can return different ones. The trial shows this for all your benchmarks, not only those of this file. Insert speed varies between runs, so treat small differences with care.
+
+### Check the index on your server
+
+From version 26.8, ClickHouse can estimate what an index would skip in your real data, without adding it. Clickbox does not do this for you, because it reads your table. Run these statements in one `clickhouse-client` session, with your table, your query and typical values:
+
+```sql
+SET max_execution_time = 10, max_rows_to_read = 100000000,
+    max_bytes_to_read = 10000000000, max_threads = 2, readonly = 1;
+
+CREATE HYPOTHETICAL INDEX email_bloom ON users (email)
+TYPE bloom_filter GRANULARITY 1;
+
+EXPLAIN WHATIF
+SELECT count() FROM users WHERE email = 'u123@example.com';
+```
+
+[`CREATE HYPOTHETICAL INDEX`](https://clickhouse.com/docs/reference/statements/hypothetical-index) stores nothing in the table. The index exists only in this session. The account needs `SELECT` and `SHOW COLUMNS` on the table.
+
+> [!WARNING]
+> [`EXPLAIN WHATIF`](https://clickhouse.com/docs/reference/statements/explain#explain-whatif) reads the indexed column, up to all of it. ClickHouse also writes the statement to its query log, with your values.
+
+**Read the answer.** `skip_ratio` is the share of granules that the index would skip, at best. It counts only next to `source: empirical`, which means that ClickHouse measured it. With any other source it can say `100.0%` without a measurement, for example because `max_rows_to_read` is too low. The answer says nothing about time, inserts, storage or other queries.
+
+**Stop it.** If the client disconnects, ClickHouse can go on until the time limit. To stop it earlier, run this in another session of the same account, with the query id that `clickhouse-client` printed when the run started. It needs `SELECT` on `system.processes`, which also lists the ids of running queries:
+
+```sql
+KILL QUERY WHERE query_id = '<query id>' SYNC;
+```
+
+If the run has already ended, ClickHouse returns nothing or `NOTHING_TO_KILL`.
+
 ## Read every server of a cluster
 
 Each server keeps its own query log. Without an option, the command reads the one that answers. With `--cluster` it adds up the logs of all of them, including every replica:
@@ -80,7 +205,7 @@ GRANT READ ON REMOTE TO insights;
 ```
 
 - **One server that does not answer** does not stop the others. The command then reads the log a second time without it, says that a server is missing, and shows no comparison and no new versions. An account with `readonly=1` cannot leave out a server, so it gets an error.
-- **A server with a shorter log** than the period and the one before means no comparison and no new versions either. The same goes for a server where logging is off for this account, or limited to slow or failed queries. A note gives the reason.
+- **A server with a shorter log** than the period and the one before means no comparison and no new versions either. The same goes for a server where logging is off for this account, or limited to a sample or to slow or failed queries. A note gives the reason. The command checks this account's settings on every server. If it cannot, because the account may not reset its own logging settings for this statement, it says so and compares nothing.
 - **Clocks differ**, so two versions that first ran within a minute of each other are not put in order. If only those two ran, there is no new version.
 - **p95** is the highest of the servers, with a `≤` in front.
 - Each server counts once, even if the cluster lists it twice.
@@ -94,6 +219,8 @@ GRANT READ ON REMOTE TO insights;
 | `--by <cost>` | Rank by `time` (total time, the default), `rows` (total rows read), `bytes` (total bytes read) or `memory` (highest peak of one run) |
 | `--limit <n>` | List this many queries. The default is 20. Has no effect when you name a file. |
 | `--cluster <name>` | Read the logs of [every server of a cluster](#read-every-server-of-a-cluster) |
+| `--untagged` | List the [queries that belong to no file](#see-what-is-behind-the-untagged-queries). Cannot be used with a file name. |
+| `--suggest` | [Try an index](#try-an-index-for-a-query) for the file you name. Runs your benchmarks and needs Docker. Cannot be used with `--cluster`. |
 | `-p`, `--project` | Use a specific `tsconfig.json` or the one in a directory |
 | `--json` | Print one [JSON document](cli.md#insights) to stdout |
 
@@ -104,13 +231,13 @@ GRANT READ ON REMOTE TO insights;
 - **Failed** counts runs that ended in an error, including those that ClickHouse refused to start. They are part of **Runs** and the totals.
 - **`(deleted)`** marks a file that is only in your Git history.
 - **`(not in your checkout's history)`** marks a query whose text Clickbox did not find, and shows its version instead of a file name. Pull, or check out the branch that you deploy from. The query can also belong to another project that uses the same database, or to a version that was never committed.
-- **Untagged** covers everything else in the same database: other applications, dashboards, migrations, queries without a SQL import, and SQL imports built before 0.8.0.
+- **Untagged** covers everything else in the same database: other applications, dashboards, migrations, queries without a SQL import, and SQL imports built before 0.8.0. [`--untagged`](#see-what-is-behind-the-untagged-queries) lists them.
 - Files with the same text share one line. So do files that had the same text in the past, for the runs of that version. The command names all of them, because the log does not show which one ran.
 
 The totals can be lower than what your application really did. The command says so when it can tell:
 
 - The server may delete old log entries before the period you asked for.
-- `log_queries_min_query_duration_ms` and similar settings keep queries out of the log. The command sees these settings for its own account only, so your application's account can differ. **It cannot see `log_queries_probability`**, because ClickHouse always reports it as 1. If you use that setting, the totals are too low without a note.
+- `log_queries_probability`, `log_queries_min_query_duration_ms` and similar settings keep queries out of the log. The command sees these settings for its own account only, so your application's account can differ. ClickHouse does not tell how large a sample is, only that there may be one. With a sample, there are no new versions, and no comparison of peak memory. Other comparisons are still fair, because they are about the cost of one run.
 - Each server keeps its own log. On a cluster or a ClickHouse Cloud service with several replicas, you see the one that answered, unless you use [`--cluster`](#read-every-server-of-a-cluster).
 
 New queries reach the log within a few seconds.
@@ -146,10 +273,12 @@ Without Git, or outside a repository, only the current versions have a name. Eve
 
 ## Load on the server
 
-One `SELECT` reads the log of each server, limited to 20 seconds, two threads and 1 GB of memory. It reads only the days in the period and the one before. If that is too much, a second `SELECT` reads the period alone. When the account does not accept a time limit, the first one may still be running then, and a note says so. ClickHouse settings, `log_level` and `compression_response` in the `CLICKBOX_URL` parameters are ignored.
+One `SELECT` reads the log of each server, twice with `--untagged`, limited to 20 seconds, two threads and 1 GB of memory. It reads only the days in the period and the one before, and with `--cluster` up to two days more. If that is too much, a second `SELECT` reads the period alone. When the account does not accept a time limit, the first one may still be running then, and a note says so. ClickHouse settings, `log_level` and `compression_response` in the `CLICKBOX_URL` parameters are ignored.
+
+Small statements before or after it, which read only settings or the definition of a table, or check which columns the account can read, run without limits from the command.
 
 If the account does not accept these limits, ClickHouse refuses the statement before it runs. The command then reads which values the account allows from `system.settings` and tries again with limits that fit. An account with `readonly=1` accepts none, so only its own limits apply. The command tells you which of these limits were missing, and when the account's own limits could have cut the result short. Use `readonly=2` or a [settings profile](https://clickhouse.com/docs/operations/settings/settings-profiles) to keep the limits.
 
 ## Sharing the output
 
-The output has no SQL text, parameter values, account names or passwords. It does name the server's address and host, the database, the cluster and its servers if you use `--cluster`, and your files. File names can come from your Git history, including deleted files. Check them before you paste the output into a ticket or post it publicly.
+The output has no SQL text or parameter values from the log, and no account names or passwords. With `--untagged`, it also names tables, including those of other databases. It always names the server's address and host, the database, the cluster and its servers if you use `--cluster`, and your files. File names can come from your Git history, including deleted files. With `--suggest`, it also has a statement for the index, the names of your benchmarks, their parameter values and the names of your sample files. Those values come from your benchmark files, not from the log, and can be private too. Check all of this before you paste the output into a ticket or post it publicly.
