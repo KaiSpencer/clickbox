@@ -1261,6 +1261,39 @@ serverTests("ordinary views", (it) => {
       }),
   );
 
+  it.effect.skipIf(!createUsers)(
+    "follows a table that takes the name of a dropped view",
+    () =>
+      Effect.gen(function* () {
+        const p = yield* project;
+        const right = yield* p.addMigration(
+          "right",
+          [
+            "CREATE VIEW v AS SELECT toUInt8(1) AS x",
+            "DROP VIEW v",
+            "CREATE TABLE v (x UInt32) ENGINE=MergeTree ORDER BY tuple()",
+            "CREATE VIEW a AS SELECT x FROM v",
+            "CREATE VIEW b AS SELECT x FROM a",
+            "CREATE OR REPLACE VIEW a AS SELECT toUInt32(x) AS x FROM v",
+          ].join(";\n"),
+        );
+        yield* p.exec(["migrate", "plan"]);
+        yield* p.fs.remove(`${p.migrations}/${right}`, { recursive: true });
+        yield* p.addMigration(
+          "change",
+          [
+            "CREATE VIEW v AS SELECT toDateTime64('2020-01-01 00:00:00', 3) AS ts",
+            "DROP VIEW v",
+            "CREATE TABLE v (ts Date) ENGINE=MergeTree ORDER BY tuple()",
+            "CREATE VIEW a AS SELECT ts FROM v",
+            "CREATE VIEW b AS SELECT toStartOfMonth(ts) AS x FROM a",
+            "CREATE OR REPLACE VIEW a AS SELECT toDateTime64(ts, 3) AS ts FROM v",
+          ].join(";\n"),
+        );
+        yield* p.at(yield* extended(p))(["migrate", "plan"], outdated);
+      }),
+  );
+
   it.effect("does not refuse views that are right at every point", () =>
     Effect.gen(function* () {
       const p = yield* project;

@@ -115,7 +115,7 @@ const tablesIn = Effect.fn("Schema.tablesIn")(function* (
   for (const { name, engine, sql, columns } of state) {
     // A view cannot read a materialized view by its name.
     if (isView(engine)) continue;
-    const before = current.find((t) => t.name === name);
+    const before = current.find((t) => t.name === name && !isView(t.engine));
     if (JSON.stringify(before?.columns) === JSON.stringify(columns)) continue;
     const hidden = declarations(yield* parseSql(sql))
       .filter((c) =>
@@ -183,31 +183,38 @@ export const checkKeptViews = Effect.fn("Schema.checkKeptViews")(function* (
     )).map((view) => [view.name, view.columns]),
   );
   const views = new Map<string, Later | undefined>();
+  // A table can take the name of a view that was dropped.
+  const at = Effect.fnUntraced(function* (state: Snapshot) {
+    for (const name of views.keys())
+      if (!state.some((t) => t.name === name && t.engine === "View"))
+        views.delete(name);
+    return new Map([...(yield* tablesIn(state, current)), ...views]);
+  });
   const applied = steps.length - pending.length;
   for (const group of createdViews(pending)) {
     const state =
       group.end === pending.length
         ? proposed
         : yield* replay.at(steps.slice(0, applied + group.end));
-    const tables = yield* tablesIn(state, current);
+    const later = yield* at(state);
     for (const { target: name, sql } of group.views) {
       // The names are the same everywhere, and so are declared types.
       const local = state.find((t) => t.name === name)?.columns ?? [];
       const types = (yield* ordinaryParts(sql))?.columns.length
         ? new Map(local)
-        : new Map(
-            yield* returns({ name, sql }, new Map([...tables, ...views])),
-          );
+        : new Map(yield* returns({ name, sql }, later));
       const columns = local.flatMap(([column]) => {
         const type = types.get(column);
         return type === undefined ? [] : [[column, type] as const];
       });
       const known = columns.length > 0 && columns.length === local.length;
-      views.set(name, known ? { columns, hidden: new Set() } : undefined);
+      const source = known ? { columns, hidden: new Set() } : undefined;
+      views.set(name, source);
+      later.set(name, source);
       frozen.set(name, known ? columns : undefined);
     }
   }
-  const later = new Map([...(yield* tablesIn(proposed, current)), ...views]);
+  const later = yield* at(proposed);
   const paths = new Set(pending.map((step) => step.path));
   const warn = (path: string, text: string) =>
     warnings.set(path, [warnings.get(path), text].filter(Boolean).join(" "));
