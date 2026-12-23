@@ -22,8 +22,9 @@ If three reviews in a row find blocking problems, stop fixing them one by one.
 Simplify the design or split the PR first. Aim for less than about 1,500 changed
 lines. The same reviewer can check fixes. A new reviewer reads the final version.
 
-If the PR changes `packages/` or `e2e/`, start the runs on the minimum and newest
-ClickHouse yourself on the final commit. CI only covers the reference version:
+If the PR changes `packages/`, `e2e/`, `compatibility.json` or `pnpm-lock.yaml`,
+start the runs on the minimum and newest ClickHouse yourself on the final commit.
+CI only covers the reference version:
 `gh workflow run canary.yml --ref <branch> -f version=<version>`.
 
 Before merging, run `node scripts/merge-ready.mjs <number>`. It checks CI, the

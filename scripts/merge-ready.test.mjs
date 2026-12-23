@@ -107,6 +107,11 @@ it.each([
     { checks: [{ ...check("CI"), workflowName: undefined }] },
     "The CI check has not run on this commit",
   ],
+  [
+    "too many server runs",
+    { runs: [...ready.runs, ...Array(98).fill(run("26.4"))] },
+    "GitHub lists only the first 100 server runs",
+  ],
   ["skipped CI", { checks: [check("CI", "SKIPPED")] }, "CI: skipped"],
   [
     "too many checks",

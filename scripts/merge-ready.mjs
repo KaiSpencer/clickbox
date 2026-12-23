@@ -37,7 +37,9 @@ export function problems({ pull, checks, runs, range, files, mainFiles }) {
   const shared = files.filter((file) => mainFiles.includes(file));
   if (shared.length)
     found.push("main has changed files it also changes: " + shared.join(", "));
-  if (files.some((file) => serverPaths.test(file)))
+  if (files.some((file) => serverPaths.test(file))) {
+    if (runs.length >= limit)
+      found.push("GitHub lists only the first " + limit + " server runs");
     for (const version of [range.minimum, range.testedThrough]) {
       // canary.yml puts the version in the title. The run that started last
       // counts, and a rerun has a new start.
@@ -48,6 +50,7 @@ export function problems({ pull, checks, runs, range, files, mainFiles }) {
       if (result !== "success")
         found.push("ClickHouse " + version + ": " + result);
     }
+  }
   return found;
 }
 
