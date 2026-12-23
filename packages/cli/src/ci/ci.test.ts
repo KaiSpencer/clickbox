@@ -180,6 +180,23 @@ test("renders names and messages from the branch as inert text", () => {
   expect(outside.match(/^#/gm)).toHaveLength(1);
 });
 
+test("keeps every character of its own sentences", () => {
+  const text = markdown(
+    report({
+      reviews: [
+        finding({
+          kind: "deploy",
+          message:
+            "A view with SELECT * keeps its columns. Run ALTER TABLE a MODIFY SETTING some_mode = 'rebuild', or `a|b <c>` (a_b).",
+        }),
+      ],
+    }),
+  );
+  expect(text).toContain(
+    "A view with SELECT `*` keeps its columns. Run ALTER TABLE a MODIFY SETTING `some_mode` = 'rebuild', or `a|b` `<c>` `(a_b`).",
+  );
+});
+
 test("limits long reports", () => {
   const text = markdown(
     report({
