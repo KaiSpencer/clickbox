@@ -10,6 +10,7 @@ import { JournalName, backfillTable, MigrationJournal } from "./journal.ts";
 import { atomicOnly } from "./deploy.ts";
 import { checkReplacedTables, replacingViews } from "./live-views.ts";
 import { localAnalysis } from "./local.ts";
+import { creationOrder, ordered } from "./order.ts";
 import { plan } from "./plan.ts";
 import {
   discover,
@@ -142,7 +143,7 @@ const inspect = Effect.fn("Adopt.inspect")(function* (
       "adopt",
       "No visible application tables. Check CLICKBOX_URL and metadata permissions.",
     );
-  return { objects, skipped };
+  return { objects: yield* creationOrder(objects, ordered), skipped };
 });
 
 // Clickbox identifies a table by its UUID, unless it also manages the view that

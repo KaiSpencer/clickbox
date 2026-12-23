@@ -28,6 +28,7 @@ import {
   viewParts,
 } from "./definition.ts";
 import { declarations } from "./facts.ts";
+import { creationOrder, ordered } from "./order.ts";
 import { placement } from "./rejection.ts";
 import { checkReplacedTables, replacingViews } from "./live-views.ts";
 import { load, projectId, createMigration } from "./source.ts";
@@ -299,13 +300,10 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
         "Refusing to replace a materialized view without an explicit TO table.",
       );
   }
-  const live = (accept ? current : normalized)
-    .filter((t) => !replaced.has(t.name))
-    .sort(
-      (a, b) =>
-        Number(a.engine === "MaterializedView") -
-        Number(b.engine === "MaterializedView"),
-    );
+  const live = yield* creationOrder(
+    (accept ? current : normalized).filter((t) => !replaced.has(t.name)),
+    ordered,
+  );
   // Faults in a live definition name the object, not the temporary file.
   const named = nameFaults(
     "live.sql",
