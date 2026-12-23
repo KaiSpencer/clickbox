@@ -99,7 +99,7 @@ test("ranks by the chosen cost and names the files", () => {
     unused: ["c.sql"],
     notes: [
       expect.stringMatching(
-        /^1 query is not in this checkout's history\. Pull, or check out/,
+        /^1 query is not in your checkout's history\. Pull, or check out/,
       ),
       expect.stringMatching(/^Read from one server, ch-1/),
     ],
@@ -356,6 +356,10 @@ test("compares the cost of a run, not the traffic", () => {
   expect(label(901, before(100, 1000))).toMatch(/ same$/);
   expect(label(10_999_996, before(100, 10_000_000))).toMatch(/ same$/);
   expect(label(11_000_000, before(100, 10_000_000))).toMatch(/ \+10%$/);
+  expect(label(3_299_999_999_999, before(100, 3e12))).toMatch(/ same$/);
+  expect(label(3_300_000_000_000, before(100, 3e12))).toMatch(/ \+10%$/);
+  expect(label(2_700_000_000_001, before(100, 3e12))).toMatch(/ same$/);
+  expect(label(2_700_000_000_000, before(100, 3e12))).toMatch(/ -10%$/);
   expect(label(900, before(100, 0))).toMatch(/ was 0$/);
   expect(label(0, before(100, 0))).toMatch(/ same$/);
   expect(label(900, before(19, 1000))).toMatch(/ too few runs$/);
@@ -390,6 +394,41 @@ test("keeps the current numbers when both periods are too much", () => {
     queries: [{ runs: 10, previous: null, versions: [{ previous: null }] }],
   });
   expect(result.notes[0]).toContain("more time, memory or rows than allowed");
+  // Nothing else may rely on the period before. "a" can have run in it.
+  const rows = [
+    usage("old", { runs: 40, first: now - 6.9 * day }),
+    usage("a", { runs: 60, first: now - 3 * day }),
+  ];
+  const show = (compared: boolean, only?: string[]) =>
+    text(
+      summarize({ ...log(rows), compared }, files, { ...options, only }, past),
+      { tagged: 2000, now, only },
+    );
+  expect(show(true)).toContain("(new version 3 days ago)");
+  expect(show(false)).toMatchInlineSnapshot(`
+    "db:8123, database app, last 7d, by total time
+
+    File   Runs  Failed  Total       p95  Rows   Read  Peak memory
+    a.sql   100       0    2 s  ≤ 100 ms   10K  4 KiB        1 KiB
+
+    No runs logged for 3 files of this project.
+
+    There is no comparison with the previous 7d, because reading both periods needed more time, memory or rows than allowed.
+
+    Read from one server, ch-1 (ClickHouse 26.8.1.1). Each server keeps its own log, so queries that ran on others are not included."
+  `);
+  expect(show(false, ["a.sql"])).toMatchInlineSnapshot(`
+    "db:8123, database app, last 7d
+
+    a.sql
+    Version                First seen  Runs  Failed  Total     p95  Rows   Read  Peak memory
+    a (current)  2027-01-12 08:00 UTC    60       0    1 s  100 ms    5K  2 KiB        1 KiB
+    old          2027-01-08 10:24 UTC    40       0    1 s  100 ms    5K  2 KiB        1 KiB
+
+    There is no comparison with the previous 7d, because reading both periods needed more time, memory or rows than allowed.
+
+    Read from one server, ch-1 (ClickHouse 26.8.1.1). Each server keeps its own log, so queries that ran on others are not included."
+  `);
 });
 
 test("calls a version new only when the log and Git show it", () => {
@@ -553,6 +592,15 @@ test("shows every version of one file", () => {
       only: ["c.sql"],
     }),
   ).toContain("No runs logged for c.sql.");
+  // The version that runs can be one that this checkout does not have.
+  const unknown = text(
+    summarize(log([usage("f")]), files, { ...options, only: ["c.sql"] }, past),
+    { tagged: 0, now, only: ["c.sql"] },
+  );
+  expect(unknown).toContain("No runs logged for c.sql.");
+  expect(unknown).toContain(
+    "1 query is not in your checkout's history. Pull, or check out",
+  );
 });
 
 test("says why an older version can be unknown", () => {

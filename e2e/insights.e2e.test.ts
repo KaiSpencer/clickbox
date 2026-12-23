@@ -154,10 +154,10 @@ serverTests("clickbox insights", (it) => {
         yield* p.file("queries/big.sql", big + "-- edited\n");
         const edited = p.start(["--by", "rows"], url);
         expect(edited.stdout).toContain(
-          sourceHash(big) + " (not in this checkout's history)",
+          sourceHash(big) + " (not in your checkout's history)",
         );
         expect(edited.stdout).toContain(
-          "1 query is not in this checkout's history. Pull, or check out",
+          "1 query is not in your checkout's history. Pull, or check out",
         );
       }),
   );

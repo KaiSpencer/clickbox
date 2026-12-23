@@ -103,8 +103,16 @@ function change(by: Order, now: Previous, before: Previous) {
   if (now.runs < minRuns || before.runs < minRuns) return null;
   const each = (u: Previous) => orders[by](u) / (by === "memory" ? 1 : u.runs);
   if (each(before) === 0) return each(now) === 0 ? 0 : null;
-  // Rounded, because 0.9 - 1 is not quite -0.1.
-  return Number((each(now) / each(before) - 1).toFixed(12));
+  return each(now) / each(before) - 1;
+}
+/** Whether the cost changed by less than 10%. Exact, so before any rounding. */
+function same(by: Order, now: Previous, before: Previous) {
+  // Both costs, times the runs of both periods.
+  const scaled = (u: Previous, other: Previous) =>
+    BigInt(orders[by](u)) * BigInt(by === "memory" ? 1 : other.runs);
+  const a = scaled(now, before);
+  const b = scaled(before, now);
+  return a === b || (10n * a < 11n * b && 10n * a > 9n * b);
 }
 
 /**
@@ -149,6 +157,8 @@ function newVersion(
 ) {
   const start = server.now - seconds;
   if (
+    // It can have run in the period before, which was not read.
+    !compared ||
     server.logStart > start ||
     past?.missing ||
     // Earlier runs can be missing from what was read.
@@ -158,10 +168,7 @@ function newVersion(
     server.logMinType.startsWith("EXCEPTION")
   )
     return undefined;
-  const readFrom = Math.max(
-    server.logStart,
-    compared ? start - seconds : start,
-  );
+  const readFrom = Math.max(server.logStart, start - seconds);
   const oldest = versions.reduce(
     (least, u) => Math.min(least, u.first),
     Infinity,
@@ -333,9 +340,10 @@ export function summarize(
       `This account does not accept all of Clickbox's limits. The log was read without a limit of ours on: ${missing.join(", ")}.`,
     );
   const unknown = all.filter((q) => !q.files.length).length;
-  if (unknown && only === undefined)
+  // One of them can be a version of the file that was named.
+  if (unknown)
     notes.push(
-      `${plural(unknown, "query is", "queries are")} not in this checkout's history. Pull, or check out the branch that you deploy from.` +
+      `${plural(unknown, "query is", "queries are")} not in your checkout's history. Pull, or check out the branch that you deploy from.` +
         (past?.missing
           ? ` Older versions can be missing here, because ${past.missing}.`
           : ""),
@@ -437,16 +445,16 @@ const name = (q: Query) => {
   return (
     q.files
       .map((file) => file + (deleted.has(file) ? " (deleted)" : ""))
-      .join(", ") || `${q.versions[0]!.hash} (not in this checkout's history)`
+      .join(", ") || `${q.versions[0]!.hash} (not in your checkout's history)`
   );
 };
 
-function trend(q: Query, now: number) {
+function trend(q: Query, by: Order, now: number) {
   const parts: string[] = [];
-  if (q.change !== null) {
+  if (q.previous && q.change !== null) {
     const value = Math.round(q.change * 100);
     parts.push(
-      Math.abs(q.change) < 0.1
+      same(by, q, q.previous)
         ? "same"
         : (value > 0 ? "+" : "") + number(value) + "%",
     );
@@ -499,11 +507,11 @@ export function text(
         lines.push(
           `Failed: ${number(q.refused)} before running, ${number(q.failed - q.refused)} while running.`,
         );
-      const shown = trend(q, now);
+      const shown = trend(q, by, now);
       if (shown) lines.push(against + ": " + shown);
     }
   } else if (queries.length) {
-    const trends = queries.map((q) => trend(q, now));
+    const trends = queries.map((q) => trend(q, by, now));
     const compare = trends.some(Boolean);
     lines.push(
       ...table([

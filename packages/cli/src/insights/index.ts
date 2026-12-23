@@ -102,7 +102,7 @@ const run = Effect.fn("Insights.run")(function* (args: string[]) {
         `${file} is not a SQL file of this project` +
           (past?.missing
             ? `. Its history can be incomplete, because ${past.missing}.`
-            : ", now or in this checkout's history."),
+            : ", now or in your checkout's history."),
       );
     // The files that had this name have others now.
     only = [...names].sort();
