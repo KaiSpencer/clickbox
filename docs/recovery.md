@@ -20,6 +20,7 @@ Clickbox never retries a statement whose outcome is unknown. Use `npx clickbox m
 | The response to `EXCHANGE TABLES` is lost | The attempt stays blocked | See [recover from a lost table swap](#recover-from-a-lost-table-swap). Do not run the statement again before you check, because a second swap undoes the first. |
 | The response to `CREATE OR REPLACE VIEW` is lost | The attempt stays blocked | See [recover from a lost view replacement](#recover-from-a-lost-view-replacement). |
 | A rejected `CREATE` left an uncertain attempt | The attempt stays blocked | Run `npx clickbox migrate resolve <attempt-id>` with the original files after the query log flushes. It records the rejection when `system.query_log` holds the exception and the object is absent. |
+| The response to `MATERIALIZE PROJECTION` or `CLEAR PROJECTION` is lost | `apply` watches the mutation and continues when it is done | If the attempt stays blocked, see [projections of stored rows](#projections-of-stored-rows). |
 | Other server errors and interrupted writes | The attempt stays blocked | Inspect the target before continuing. |
 
 A DROP refused by the table size guard is recorded as failed. Review the guard and plan again. If the journal loses the acknowledgement for a start record, the same process can mark that attempt failed after reading it back, before dispatching SQL. An interrupted process cannot make that guarantee. An empty query log never authorizes a retry.
@@ -150,22 +151,32 @@ Drop `t_new` and `t_old` when `t` is right, and keep the backup until then.
 
 ### Old files of a projection
 
-If the cleanup of a dropped projection was stopped and you add a projection with the same name, the new one can read the old files. To repair it, run these two statements right after you add it:
+If the cleanup of a dropped projection was stopped and you add a projection with the same name, the new one can read the old files.
+
+**If the migration that adds it is not applied yet,** clear the projection in the same migration, right after you add it:
 
 ```sql
-ALTER TABLE t CLEAR PROJECTION p SETTINGS mutations_sync = 1;
+ALTER TABLE t ADD PROJECTION p (SELECT a ORDER BY a);
+ALTER TABLE t CLEAR PROJECTION p;
+ALTER TABLE t MATERIALIZE PROJECTION p; -- optional
+```
+
+**If it is applied,** run these two statements yourself, or write them in a new migration:
+
+```sql
+ALTER TABLE t CLEAR PROJECTION p SETTINGS alter_sync = 1;
 ALTER TABLE t MATERIALIZE PROJECTION p SETTINGS mutations_sync = 1;
 ```
 
-The first one deletes all files of the projection, old and new. That is the whole repair. The second one builds the projection for the stored rows and reads the whole table. Without it, queries are right but slower. No rows change. This also works when results are already wrong. `MATERIALIZE PROJECTION` alone, or `OPTIMIZE TABLE`, does not repair them.
+`CLEAR PROJECTION` deletes all files of the projection, old and new. That is the whole repair. `MATERIALIZE PROJECTION` builds the projection for the stored rows and reads the whole table. Without it, queries are right but slower. No rows change. This also works when results are already wrong. `MATERIALIZE PROJECTION` alone, or `OPTIMIZE TABLE`, does not repair them.
 
 **Results can be right at first and become wrong only after the next restart of the server,** or after `DETACH TABLE` and `ATTACH TABLE`. So a comparison right after you add the projection proves nothing.
 
-Clickbox finds the old files only until the server restarts, because ClickHouse does not report them after that. So it prints a note when an earlier run dropped a projection and a migration adds the name again. If the cleanup was never stopped and you attached no old partition, there is nothing to do.
+Clickbox finds the old files only until the server restarts, because ClickHouse does not report them after that. So it prints a note when an earlier run dropped a projection and a migration adds the name again. It leaves the note out if the same run clears the projection later and cannot stop in between, at a backfill or at the copy of a rebuild. If the cleanup was never stopped and you attached no old partition, there is nothing to do.
 
 To look first, run `CHECK TABLE t SETTINGS check_query_single_value_result = 0`. It reads the whole table and reports `Found unexpected projection directories` for old files. Run it before you add the projection. When results are already wrong, it finds nothing.
 
-`ATTACH PARTITION` can bring old files too, also long after you added the projection. Clickbox prints no note then, so run the two statements after you attach the partition.
+`ATTACH PARTITION` can bring old files too, also long after you added the projection. Clickbox prints no note then, so clear the projection after you attach the partition. Clearing it earlier does not help.
 
 ## Undo or reorder a migration
 
@@ -207,6 +218,8 @@ Because Clickbox never retries a statement whose response was lost, commands tha
 | Synchronous column modification, such as a type rewrite | 30 minutes, then the CLI [watches the server](#column-type-rewrites) |
 | Other statements from `migrate apply`, a confirmed `schema restore` or `push`, and backfill batches | 1 hour |
 | Commands that only inspect the target or record a decision, such as `migrate status`, `plan`, `resolve`, `schema diff` and every preview | 30 seconds |
+| `MATERIALIZE PROJECTION` | 30 minutes, then the CLI [watches the server](#projections-of-stored-rows) |
+| `CLEAR PROJECTION` | 1 hour, then the CLI [watches the server](#projections-of-stored-rows) |
 | Live query analysis | 30 seconds, with its own server-side limits |
 
 The CLI asks ClickHouse for a progress header every 10 seconds. Statements that move rows through a query, such as a backfill batch, send them, which keeps the socket and most load balancers active. The CLI accepts up to 1 MiB of these headers, which is several hours of progress.
@@ -228,3 +241,19 @@ Connection lost during the rewrite of events.n. Waiting for the server to finish
 When every stored part holds the new type and the table has no unfinished mutation, `apply` records the statement and continues with the rest of the migration. You can leave it running.
 
 The attempt is left with an unknown outcome, as for any other statement, if the rewrite fails, if the statement never reached the server, or if the CLI can no longer reach it. The same applies when you stop the CLI while it waits. The rewrite carries on without it. Once it has finished, run `migrate resolve` with the attempt ID. It records a rewrite on the same evidence: the new type in every stored part, and no outstanding or failed mutations on the table.
+
+### Projections of stored rows
+
+`MATERIALIZE PROJECTION` and `CLEAR PROJECTION` run as a mutation, and change no definition. So Clickbox looks at `system.mutations` to see whether one has finished. Each attempt records the last mutation of the table from before it, so an older one does not count.
+
+If the connection drops, ClickHouse continues, and `apply` checks it every few seconds until it is done. If `apply` cannot reach the server or you stop it, the attempt has an unknown outcome. Clickbox never sends the statement again by itself. Run `npx clickbox migrate resolve <attempt-id>`:
+
+- **The mutation is done.** Clickbox records the statement.
+- **It is still running.** Clickbox records nothing. Try again later.
+- **It fails.** ClickHouse keeps trying, so the attempt stays blocked. The message has the reason, and the `KILL MUTATION` statement that stops it. Correct the cause and wait, or stop the mutation, and resolve again.
+- **It was killed, or ClickHouse refused the statement.** Clickbox records that it did not finish, and the next `migrate apply` sends it again. No rows have changed. This needs the exception in `system.query_log`, which is written a few seconds later. On ClickHouse Cloud, the mutation itself also shows it.
+- **The server has no record of the statement.** The attempt stays blocked. Run the statement yourself once and resolve again. It does no harm if the first request still arrives, because both statements can run twice.
+
+If `apply` itself gets the answer that the mutation was killed, it records that at once, and the statement stays pending.
+
+With replicated tables, Clickbox waits only for the replica that it is connected to. Add `SETTINGS alter_sync = 2` to `CLEAR PROJECTION`, or `SETTINGS mutations_sync = 2` to `MATERIALIZE PROJECTION`, to wait for all of them.

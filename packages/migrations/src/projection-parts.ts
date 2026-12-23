@@ -1,0 +1,281 @@
+import { Database } from "@clickbox/core";
+import { parseSql } from "@clickbox/core/parser";
+import * as Console from "effect/Console";
+import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
+import { terminal } from "./attempt.ts";
+import { effective } from "./catalog.ts";
+import type { Reviewed } from "./model.ts";
+import type { MigrationSteps } from "./source.ts";
+
+// MATERIALIZE PROJECTION and CLEAR PROJECTION change no definition, so nothing
+// but the mutation shows whether one of them has finished.
+type Step = MigrationSteps[number];
+
+const alter = Schema.is(
+  Schema.Struct({
+    command_list: Schema.Struct({
+      children: Schema.Tuple([
+        Schema.Struct({
+          command_type: Schema.String,
+          clear_projection: Schema.Boolean,
+          projection: Schema.Struct({ name: Schema.String }),
+        }),
+      ]),
+    }),
+  }),
+);
+// Parsed, because each server version writes names and IF EXISTS in its own way.
+const read = Effect.fn("ProjectionParts.read")(function* (sql: string) {
+  const ast = yield* parseSql(sql).pipe(Effect.option);
+  if (ast._tag === "None" || !alter(ast.value)) return undefined;
+  const [command] = ast.value.command_list.children;
+  const { name } = command.projection;
+  if (command.command_type === "MATERIALIZE_PROJECTION")
+    return { clears: false, name };
+  return command.clear_projection ? { clears: true, name } : undefined;
+});
+
+const title = (step: Step, name: string) =>
+  `${step.kind === "clearProjection" ? "CLEAR" : "MATERIALIZE"} PROJECTION ${name} of ${step.target}`;
+
+const count = Schema.Union([Schema.Number, Schema.NumberFromString]);
+const one = <S extends Schema.Top>(row: S) =>
+  Schema.decodeUnknownEffect(Schema.Tuple([row]));
+const here = "database=currentDatabase() AND table={table:String}";
+const number = "toUInt64OrZero(extract(mutation_id,'(\\\\d+)'))";
+
+/**
+ * What goes into the attempt before the statement is sent: the number of the
+ * last mutation of the table. Only a later one can come from the statement.
+ */
+export const mutationsBefore = Effect.fn("ProjectionParts.before")(function* (
+  step: Step,
+) {
+  const db = yield* Database;
+  const wanted = yield* read(step.sql);
+  const found = yield* Effect.result(
+    db
+      .rows(
+        `SELECT
+        (SELECT toUInt32(count()) FROM system.projections WHERE ${here} AND name={name:String}) AS present,
+        (SELECT toString(max(${number})) FROM system.mutations WHERE ${here}) AS last`,
+        { table: step.target, name: wanted?.name ?? "" },
+      )
+      .pipe(
+        Effect.flatMap(
+          one(Schema.Struct({ present: count, last: Schema.String })),
+        ),
+      ),
+  );
+  if (found._tag === "Failure")
+    return {
+      refused: `Clickbox reads system.projections and system.mutations to follow this statement, and could not. Grant SELECT on both. ${found.failure.message}`,
+    };
+  const [{ present, last }] = found.success;
+  // ClickHouse accepts such a name, and then does nothing.
+  return present
+    ? { mark: "m" + last }
+    : {
+        refused: `Table ${step.target} has no projection ${wanted?.name} on this server, although the migrations add it. Check clickbox schema diff.`,
+      };
+});
+const markOf = (attempt: string) =>
+  attempt
+    .split(":")
+    .find((part) => /^m\d+$/.test(part))
+    ?.slice(1);
+
+const mutations = Schema.decodeUnknownEffect(
+  Schema.Array(
+    Schema.Struct({
+      n: Schema.String,
+      id: Schema.String,
+      command: Schema.String,
+      done: count,
+      killed: count,
+      left: count,
+      reason: Schema.String,
+    }),
+  ),
+);
+export type PartsState =
+  | { readonly is: "done" | "unknown" | "stopped" }
+  | { readonly is: "running"; readonly left?: number }
+  // ClickHouse tries again until somebody kills the mutation.
+  | { readonly is: "failed"; readonly id: string; readonly reason: string };
+
+/** What became of a statement that was sent with this attempt. */
+export const partsState = Effect.fn("ProjectionParts.state")(function* (
+  step: Step,
+  attempt: string,
+  // What ClickHouse answered, if it did.
+  answer?: "finished" | "failed",
+) {
+  const db = yield* Database;
+  const mark = markOf(attempt);
+  const wanted = yield* read(step.sql);
+  const state = (state: PartsState) => state;
+  if (mark === undefined || !wanted) return state({ is: "unknown" });
+  // The log goes first. Whatever it says has ended, the mutations below then
+  // show in full.
+  const logged = yield* terminal(attempt, step.sql);
+  // The server waits for the mutation, so only a finished one ends without an
+  // exception.
+  if (logged === "finished") return state({ is: "done" });
+  const active = yield* db
+    .rows("SELECT 1 FROM system.processes WHERE query_id={attempt:String}", {
+      attempt,
+    })
+    .pipe(
+      Effect.map((rows) => rows.length > 0),
+      Effect.orElseSucceed(() => false),
+    );
+  const rows = yield* mutations(
+    yield* db.rows(
+      `SELECT toString(${number}) AS n, mutation_id AS id, command, is_done AS done, is_killed AS killed, toString(parts_to_do) AS left, latest_fail_reason AS reason
+      FROM system.mutations WHERE ${here} AND (NOT is_done OR ${number}>{mark:UInt64}) ORDER BY ${number}`,
+      { table: step.target, mark },
+    ),
+  );
+  const own: (typeof rows)[number][] = [];
+  for (const row of rows) {
+    if (BigInt(row.n) <= BigInt(mark)) continue;
+    const command = yield* read(
+      "ALTER TABLE t " + row.command.replace(/^\(([^]*)\)$/, "$1"),
+    );
+    if (command?.name === wanted.name && command.clears === wanted.clears)
+      own.push(row);
+  }
+  // On ClickHouse Cloud, a killed mutation stays in the list.
+  if (own.some((row) => row.done && !row.killed)) return state({ is: "done" });
+  const open = own.findLast((row) => !row.done && !row.killed);
+  if (open) {
+    // They run in order, so an earlier one that fails holds this one up.
+    const failing = rows.find(
+      (row) =>
+        !row.done &&
+        !row.killed &&
+        row.reason &&
+        BigInt(row.n) <= BigInt(open.n),
+    );
+    return state(
+      failing
+        ? { is: "failed", id: failing.id, reason: failing.reason }
+        : { is: "running", left: open.left },
+    );
+  }
+  if (active) return state({ is: "running" });
+  if (answer === "failed" || logged === "failed" || own.length)
+    return state({ is: "stopped" });
+  return state({ is: answer === "finished" ? "done" : "unknown" });
+});
+
+export const keepsFailing = (
+  step: Step,
+  state: Extract<PartsState, { is: "failed" }>,
+) =>
+  `ClickHouse keeps trying a mutation of ${step.target} that fails: ${state.reason.trim().slice(0, 500)}\nCorrect the cause and wait, or run KILL MUTATION WHERE database = currentDatabase() AND table = '${step.target}' AND mutation_id = '${state.id}'. Then run clickbox migrate resolve.`;
+
+/**
+ * Watch a statement whose answer did not say that it has finished. The server
+ * continues without the client.
+ */
+export const awaitParts = Effect.fn("ProjectionParts.await")(function* (
+  step: Step,
+  attempt: string,
+  answer: "finished" | "failed" | undefined,
+  interval = 5000,
+) {
+  const name = (yield* read(step.sql))?.name ?? "";
+  let last: PartsState = { is: "unknown" };
+  let said = false;
+  for (let idle = 0; idle < 4;) {
+    const found = yield* Effect.result(partsState(step, attempt, answer));
+    if (found._tag === "Success") last = found.success;
+    // Three more tries, because the log is written with a delay.
+    idle =
+      found._tag === "Success" && found.success.is === "running" ? 0 : idle + 1;
+    if (found._tag === "Success" && !/^(running|unknown)$/.test(last.is))
+      return last;
+    if (idle === 4) break;
+    if (!said)
+      yield* Console.error(
+        `Clickbox: The answer ended before ${title(step, name)} had finished. Waiting for the server to finish it.`,
+      );
+    said = true;
+    yield* Effect.sleep(interval);
+  }
+  return { is: "unknown" } as const;
+});
+
+const cost = Schema.Struct({
+  parts: count,
+  stored: count,
+  size: Schema.String,
+});
+/** How much each pending MATERIALIZE PROJECTION reads on this server. */
+export const readsStored = Effect.fn("ProjectionParts.reads")(function* (
+  pending: MigrationSteps,
+  { absent, builds }: Pick<Reviewed, "absent" | "builds">,
+) {
+  const notes = new Map<string, string>();
+  // The names that the tables have now, before this run renames any.
+  const current = new Map<string, string>();
+  const now = (name: string) => current.get(name) ?? name;
+  // Tables that this run creates have no stored rows yet.
+  const fresh = new Set<string>();
+  // Parts can have a projection that this run replaces.
+  const replaced = new Set<string>();
+  const db = yield* Database;
+  for (const step of effective(pending)) {
+    const { target, path } = step;
+    const table = now(target);
+    if (step.kind === "create") fresh.add(target);
+    if (step.kind === "renameTable" || step.kind === "exchangeTables") {
+      const to = now(step.to);
+      current.set(step.to, table).set(target, to);
+    }
+    if (step.kind === "addProjection" || step.kind === "clearProjection")
+      replaced.add(table);
+    const build = builds.get(path);
+    if (
+      step.kind !== "materializeProjection" ||
+      !build ||
+      absent.has(path) ||
+      fresh.has(table)
+    )
+      continue;
+    const { name, columns } = build;
+    const found = yield* db
+      .rows(
+        `WITH (SELECT groupArray(name) FROM system.parts WHERE ${here} AND active AND ({all:UInt8} OR NOT has(projections,{name:String}))) AS todo
+        SELECT toString(length(todo)) AS parts,
+          (SELECT toString(sum(rows)) FROM system.parts WHERE ${here} AND active AND has(todo,name)) AS stored,
+          formatReadableSize(sum(column_data_compressed_bytes)) AS size
+        FROM system.parts_columns WHERE ${here} AND active AND has(todo,name) AND ({star:UInt8} OR arrayExists(c -> c=column OR startsWith(c,concat(column,'.')),JSONExtract({columns:String},'Array(String)')))`,
+        {
+          table,
+          name,
+          all: replaced.has(table) ? "1" : "0",
+          star: columns ? "0" : "1",
+          columns: JSON.stringify(columns ?? []),
+        },
+      )
+      .pipe(Effect.flatMap(one(cost)), Effect.option);
+    notes.set(
+      path,
+      found._tag === "None"
+        ? `Could not read the size of ${table}. Grant SELECT on system.parts and system.parts_columns to see how much this reads.`
+        : found.value[0].parts
+          ? `On this server it reads about ${found.value[0].stored.toLocaleString("en-US")} rows${
+              // Small parts do not tell the size of a column.
+              found.value[0].size.startsWith("0.00")
+                ? ""
+                : `, ${found.value[0].size} compressed`
+            }.`
+          : "On this server there is nothing to build yet.",
+    );
+  }
+  return notes;
+});

@@ -14,6 +14,7 @@ import {
   type Reviewed,
   singleSteps,
   type SingleStep,
+  waits,
 } from "./model.ts";
 import type { MigrationSteps } from "./source.ts";
 
@@ -374,6 +375,48 @@ export const notReady = Effect.fn("Leftovers.notReady")(function* (
 });
 
 /**
+ * The projections whose old files a later statement of the same run deletes, by
+ * the statement that adds them and their name. A run can stop before a migration
+ * that waits for a backfill and at the copy of a rebuild. The projection is then
+ * in use for as long as that takes, so nothing after it counts.
+ */
+export const clearedLater = Effect.fn("Leftovers.clearedLater")(function* (
+  pending: MigrationSteps,
+  absent: ReadonlySet<string>,
+  idle: Reviewed["idle"],
+) {
+  const cleared = new Set<string>();
+  const steps = singleSteps(pending);
+  for (const [i, step] of steps.entries()) {
+    if (step.kind !== "addProjection" || absent.has(step.path)) continue;
+    const name = yield* nameIn(step.sql);
+    let table: string | undefined = step.target;
+    let clear = false;
+    for (let j = i + 1; j < steps.length && table !== undefined; j++) {
+      const next = steps[j]!;
+      if (waits(steps, j) || (next.kind === "insert" && next.copy)) break;
+      if (absent.has(next.path)) continue;
+      if (next.kind === "renameTable" || next.kind === "exchangeTables") {
+        if (next.target === table) table = next.to;
+        else if (next.kind === "exchangeTables" && next.to === table)
+          table = next.target;
+        continue;
+      }
+      if (next.target !== table) continue;
+      if (next.kind === "dropTable") table = undefined;
+      if (
+        (next.kind === "addProjection" || next.kind === "clearProjection") &&
+        (yield* nameIn(next.sql)) === name &&
+        !idle.has(idleKey(next.path, name))
+      )
+        clear = next.kind === "clearProjection";
+    }
+    if (clear) cleared.add(idleKey(step.path, name));
+  }
+  return cleared;
+});
+
+/**
  * What to say about projections whose name was dropped before this run. Files of
  * a stopped cleanup are no longer found after a restart, and an old partition
  * brings its own. The new projection reads them after the next restart.
@@ -384,6 +427,8 @@ export const reused = Effect.fn("Leftovers.reused")(function* (
   steps: MigrationSteps,
   // Whether a statement ran before this run.
   applied: (path: string) => boolean,
+  // Names whose old files a later statement of this run deletes.
+  cleared: Reviewed["idle"] = new Set(),
 ) {
   const notes = new Map<string, string>();
   // The name that each table has now.
@@ -396,7 +441,13 @@ export const reused = Effect.fn("Leftovers.reused")(function* (
       current.set(step.to, from).set(target, to);
     }
     const names = (added.get(path) ?? [])
-      .filter((p) => p.kind === "projection" && p.by && applied(p.by))
+      .filter(
+        (p) =>
+          p.kind === "projection" &&
+          p.by &&
+          applied(p.by) &&
+          !cleared.has(idleKey(path, p.name)),
+      )
       .map((p) => p.name);
     return names.length ? [{ path, target, table: now(target), names }] : [];
   });
@@ -423,7 +474,7 @@ export const reused = Effect.fn("Leftovers.reused")(function* (
       names
         .map(
           (name) =>
-            `${target} had a projection ${name} before. If its cleanup was ever stopped, or an old partition is attached, the new one can give wrong results after a restart of the server. To rule that out, run ALTER TABLE ${target} CLEAR PROJECTION ${quotedName(name)} after this statement. See https://clickbox.dev/docs/recovery#old-files-of-a-projection.`,
+            `${target} had a projection ${name} before. If its cleanup was ever stopped, or an old partition is attached, the new one can give wrong results after a restart of the server. To rule that out, run ALTER TABLE ${target} CLEAR PROJECTION ${quotedName(name)} after this statement, in the same migration if it is not applied yet. See https://clickbox.dev/docs/recovery#old-files-of-a-projection.`,
         )
         .join(" "),
     );
@@ -460,7 +511,9 @@ export const waiting = Effect.fn("Leftovers.waiting")(function* (
   const refused = (reason: string) => ({ db: undefined, refused: reason });
   if (
     !singleSteps([step]).some((s) =>
-      /^(dropColumn|renameColumn|dropIndex|dropProjection)$/.test(s.kind),
+      /^(dropColumn|renameColumn|dropIndex|dropProjection|clearProjection)$/.test(
+        s.kind,
+      ),
     )
   )
     return ready(db);
@@ -475,12 +528,12 @@ export const waiting = Effect.fn("Leftovers.waiting")(function* (
     yield* db.rows("SELECT toString(getSetting('alter_sync')) AS value"),
   );
   if (value !== "0") return ready(db);
-  const waits = db.withSettings?.({ alter_sync: "1" });
+  const patient = db.withSettings?.({ alter_sync: "1" });
   const why =
     "This account has alter_sync = 0, so ClickHouse would answer before it has deleted the old files. ";
-  if (!waits) return refused(why + "This connection cannot change it.");
-  const allowed = yield* Effect.result(waits.rows("SELECT 1"));
-  if (allowed._tag === "Success") return ready(waits);
+  if (!patient) return refused(why + "This connection cannot change it.");
+  const allowed = yield* Effect.result(patient.rows("SELECT 1"));
+  if (allowed._tag === "Success") return ready(patient);
   if (!serverException(allowed.failure)) return yield* allowed.failure;
   return refused(
     why +

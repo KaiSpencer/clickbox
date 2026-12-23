@@ -496,6 +496,12 @@ export type Reviewed = {
   // IF [NOT] EXISTS for a projection that makes the action do nothing, by path
   // and name.
   idle: ReadonlySet<string>;
+  // What each MATERIALIZE PROJECTION builds, with the columns that it reads. No
+  // columns means all of them.
+  builds: ReadonlyMap<
+    string,
+    { readonly name: string; readonly columns?: readonly string[] }
+  >;
 };
 // A name for a statement that somebody can copy.
 export const quotedName = (name: string) =>
@@ -563,6 +569,7 @@ function classifySingle(
     requery ||
     kind === "dropIndex" ||
     kind === "dropProjection" ||
+    kind === "clearProjection" ||
     !!undeletable?.get(step.path) ||
     kind === "removeTTL" ||
     kind === "removeColumnTTL" ||
@@ -600,15 +607,21 @@ function classifySingle(
       kind === "exchangeTables" ||
       !!refreshing?.get(step.path) ||
       kind === "modifyColumn" ||
+      // It can read the whole table and fill the disk.
+      (drops && kind === "materializeProjection") ||
       !!undeletable?.get(step.path) ||
       // This deletes values that are older than it allows.
       !!expiring?.get(step.path),
   };
 }
 
+// These rewrite the files of a projection and change no definition.
+export const changesParts = (kind: string) =>
+  /^(materialize|clear)Projection$/.test(kind);
+
 // These change a table or view in place. The attempt records which one, so recovery
 // cannot accept a replacement that only has the same definition.
 export const altersInPlace = (kind: string) =>
-  /^(alter|renameTable|exchangeTables|modifyColumn|modifyCodec|commentColumn|modifyComment|modifyQuery|modifyRefresh|(add|drop)(Index|Projection)|(modify|remove)(Column)?TTL|(modify|reset)Setting)$/.test(
+  /^(alter|renameTable|exchangeTables|modifyColumn|modifyCodec|commentColumn|modifyComment|modifyQuery|modifyRefresh|(add|drop)(Index|Projection)|(materialize|clear)Projection|(modify|remove)(Column)?TTL|(modify|reset)Setting)$/.test(
     kind,
   );
