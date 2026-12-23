@@ -20,7 +20,7 @@ import { LogError, readLog } from "./log.ts";
 import { isOrder, period, summarize, text } from "./report.ts";
 
 const usage =
-  "Usage: clickbox insights [query.sql] [--since <period>] [--by time|rows|bytes|memory] [--limit <n>] [--cluster <name>] [-p, --project <directory|tsconfig>] [--json]\n\nRanks the project's SQL files by what they cost on the server in CLICKBOX_URL, from its query log. Name one file to see each of its versions. Reads one server, or all servers of a cluster with --cluster. A period is a number of hours or days, such as 12h or 7d. Changes nothing on the server.";
+  "Usage: clickbox insights [query.sql] [--since <period>] [--by time|rows|bytes|memory] [--limit <n>] [--cluster <name>] [--untagged] [-p, --project <directory|tsconfig>] [--json]\n\nRanks the project's SQL files by what they cost on the server in CLICKBOX_URL, from its query log. Name one file to see each of its versions. With --untagged, lists the queries that belong to no file instead. Reads one server, or all servers of a cluster with --cluster. A period is a number of hours or days, such as 12h or 7d. Changes nothing on the server.";
 
 function options(args: string[]) {
   let values, positionals;
@@ -34,6 +34,7 @@ function options(args: string[]) {
         by: { type: "string", default: "time" },
         limit: { type: "string", default: "20" },
         cluster: { type: "string" },
+        untagged: { type: "boolean" },
         json: { type: "boolean" },
         help: { type: "boolean", short: "h" },
       },
@@ -42,6 +43,10 @@ function options(args: string[]) {
     throw new InputError(usage);
   }
   if (positionals.length > 1) throw new InputError(usage);
+  if (positionals.length && values.untagged)
+    throw new InputError(
+      "Name a file or use --untagged, not both. Untagged queries belong to no file.",
+    );
   const { since, by, limit } = values;
   const seconds = period(since);
   if (seconds === undefined)
@@ -88,7 +93,11 @@ const run = Effect.fn("Insights.run")(function* (args: string[]) {
     if (same) same.push(display(target.root, file));
     else files.set(hash, [display(target.root, file)]);
   }
-  const log = yield* readLog(values.seconds, values.cluster);
+  const log = yield* readLog(
+    values.seconds,
+    values.cluster,
+    values.untagged ? values.by : undefined,
+  );
   // The connection worked, so the URL is valid. Leave out its credentials.
   const { host } = new URL(url);
   const current = new Set([...files.values()].flat());
