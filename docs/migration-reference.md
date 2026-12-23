@@ -297,11 +297,20 @@ Before a statement renames or drops a table, or changes, renames or drops one of
 - materialized views that read from it or write into it, including through a join, subquery, `WITH` or `IN`
 - ordinary views, and `Buffer`, `Merge` and `Distributed` tables, that read it from any database your account can see except `system`, including through `merge()`, `cluster()` or `remote()`
 
+Before a statement renames or drops a table, it also looks for these objects that use the table:
+
+- `Alias` tables, and tables made from a table function, such as `CREATE TABLE copy AS remote(…)`
+- dictionaries that read it, including through `merge()` or in a `WHERE`
+- window views
+- tables with a TTL, constraint, projection or default that reads it, such as `CHECK id IN (SELECT id FROM events)`
+
+If Clickbox cannot tell whether one of these uses the table, a rename or drop continues. Examples are a computed name, such as `concat('ev', 'ents')`, a `cluster()`, and a `remote()` or dictionary `HOST` other than `localhost` or `127.0.0.1`, which can be another server. Changes to a column do not look for them, except where the server itself lists them as dependents, because most keep working. If one of them uses the column that you rename or drop, change it yourself.
+
 For `EXCHANGE TABLES` it looks at both tables, whether or not they look alike, and at every kind of object. This includes dictionaries, window views, `Alias` tables, tables made from a table function, such as `CREATE TABLE copy AS remote(…)`, and tables with a TTL, constraint, projection or default that reads one of the two, such as `CHECK id IN (SELECT id FROM events)`.
 
 It also stops if it does not know the engine, table function or dictionary source of an object, or cannot read its definition or the table name in it, as with `mergeTreeIndex(currentDatabase(), concat(…))`. One such object in any database that your account can see, except `system`, stops every swap. The exception is a table that only stores rows or reads from another system, such as a `MergeTree` or `Kafka` table: if Clickbox can see its definition but cannot parse it, the swap stops only if the text contains the name of one of the two tables.
 
-A swap does not check these, so review them yourself:
+Renames, drops and swaps do not check these, so review them yourself:
 
 - SQL functions and row policies
 - objects in the `system` database
