@@ -48,6 +48,8 @@ export type Log = {
   servers: Server[];
   /** Whether servers of the cluster can be missing from `servers`. */
   incomplete: false | "did not answer" | "unknown";
+  /** Whether what `servers` says about logging can be wrong for some of them. */
+  settingsHidden: boolean;
   /** False when reading the previous period too went over a limit. */
   compared: boolean;
   /** Reading both periods was given up, and the server may not have stopped. */
@@ -278,6 +280,22 @@ const isSet = (name: string) => `toFloat64(getSetting('${name}')) > 0`;
 const isWithin = (name: string, most: number) =>
   `toFloat64(getSetting('${name}')) > 0 AND toFloat64(getSetting('${name}')) <= ${most}`;
 
+const loggingSettings = [
+  "log_queries",
+  "log_queries_probability",
+  "log_queries_min_query_duration_ms",
+  "log_queries_min_type",
+];
+// Those that the account has set, also when they have their default value.
+const setForLogging = `(SELECT arrayStringConcat(groupArrayIf(name, changed), ' ')
+  FROM system.settings WHERE name IN (${loggingSettings.map((name) => `'${name}'`).join(", ")}))`;
+const logging = `${setting("log_queries")} IN ('1', 'true') ? '1' : '0' AS logQueries,
+  ${setting("log_queries_probability")} AS logProbability,
+  (SELECT ifNull(countIf(changed), 0) = 2 FROM system.settings
+    WHERE name IN ('log_queries', 'log_queries_probability')) ? '1' : '0' AS logSample,
+  toString(toFloat64(getSetting('log_queries_min_query_duration_ms'))) AS logMinMs,
+  ${setting("log_queries_min_type")} AS logMinType`;
+
 /** Adds up what the servers of a cluster logged for the same hash. */
 export function merge(all: Usage[]): Usage[] {
   const merged = new Map<string, Usage>();
@@ -334,12 +352,7 @@ const statement = (period: number, compare: boolean, database?: string) => {
     ? '1' : '0' FROM system.query_log) AS older,
   (SELECT toString(toUnixTimestamp(min(event_time)))
     FROM system.query_log WHERE event_date >= ${day}) AS start,
-  ${setting("log_queries")} IN ('1', 'true') ? '1' : '0' AS logQueries,
-  ${setting("log_queries_probability")} AS logProbability,
-  (SELECT ifNull(countIf(changed), 0) = 2 FROM system.settings
-    WHERE name IN ('log_queries', 'log_queries_probability')) ? '1' : '0' AS logSample,
-  toString(toFloat64(getSetting('log_queries_min_query_duration_ms'))) AS logMinMs,
-  ${setting("log_queries_min_type")} AS logMinType,
+  ${logging},
   (${isSet("max_execution_time")} AND ${setting("timeout_overflow_mode")} != 'throw')
     OR ((${isSet("max_rows_to_read")} OR ${isSet("max_bytes_to_read")})
       AND ${setting("read_overflow_mode")} != 'throw')
@@ -389,13 +402,18 @@ const fields = [
 // also keeps ClickHouse from sending the first servers before another one
 // fails, which would cut the response off without an error code. The subquery
 // keeps settings from making each server put its own row together.
-const onCluster = (cluster: string, view: string) =>
+//
+// ClickHouse sends the settings of this account on the server that answers to
+// the others, where they replace the account's own. The reset prevents that.
+const onCluster = (cluster: string, view: string, reset: string) =>
   `SELECT arrayStringConcat(groupArray(server), '\\n') AS servers,
-  toString(getSetting('skip_unavailable_shards')) IN ('1', 'true') ? '1' : '0' AS skips
+  toString(getSetting('skip_unavailable_shards')) IN ('1', 'true') ? '1' : '0' AS skips,
+  ${identity} AS reader, ifNull(${setForLogging}, '') AS sent
 FROM (SELECT toJSONString(map(
     ${fields.map((name) => `'${name}', ifNull(toString(${name}), '')`).join(",\n    ")}
   )) AS server
-  FROM clusterAllReplicas(${quote(cluster)}, view(${view})))`;
+  FROM clusterAllReplicas(${quote(cluster)}, view(${view})))${reset}`;
+const identity = "concat(hostName(), ' ', toString(serverUUID()))";
 
 // A setting can make lines null instead of empty when nothing is logged.
 type Row = Record<
@@ -415,6 +433,13 @@ type Row = Record<
   /** Only on a cluster. */
   id?: string;
 };
+/** The server that answered before the cluster was read. */
+type Reader = Pick<
+  Row,
+  "logQueries" | "logProbability" | "logSample" | "logMinMs" | "logMinType"
+> & { database: string; reader: string; sent: string | null };
+
+const identify = (row: Row) => row.name + " " + row.id;
 
 export const readLog = Effect.fn("Insights.readLog")(function* (
   period: number,
@@ -423,23 +448,61 @@ export const readLog = Effect.fn("Insights.readLog")(function* (
   const read = yield* reader;
   const all: Settings = cluster === undefined ? wanted : wantedOnCluster;
   let settings = all;
-  const query = Effect.fnUntraced(function* (database?: string) {
+  const query = Effect.fnUntraced(function* (first?: Reader, reset = "") {
+    const database = first?.database;
     let compared = true;
     let abandoned = false;
     let unanswered = false;
     let skips = false;
+    let settingsHidden = false;
     const once = Effect.suspend(() => {
       const sql = statement(period, compared, database);
       if (cluster === undefined)
         return read(sql, settings).pipe(Effect.map((rows) => rows as [Row]));
-      return read(onCluster(cluster, sql), settings).pipe(
+      // A reset is a change of settings, which readonly=1 does not accept.
+      const sent =
+        reset && settings["readonly"]
+          ? { ...settings, readonly: "2" }
+          : settings;
+      return read(onCluster(cluster, sql, reset), sent).pipe(
         Effect.map((rows) => {
-          const [row] = rows as [{ servers: string | null; skips: string }];
+          const [row] = rows as [
+            {
+              servers: string | null;
+              skips: string;
+              reader: string;
+              sent: string;
+            },
+          ];
           skips = row.skips === "1";
-          return (row.servers || "")
+          const servers = (row.servers || "")
             .split("\n")
             .filter(Boolean)
             .map((line) => JSON.parse(line) as Row);
+          // Behind a load balancer, another server can have answered before.
+          settingsHidden =
+            servers.some((server) => identify(server) !== row.reader) &&
+            (row.sent !== "" || (reset !== "" && first!.reader !== row.reader));
+          if (!reset) return servers;
+          const {
+            logQueries,
+            logProbability,
+            logSample,
+            logMinMs,
+            logMinType,
+          } = first!;
+          return servers.map((server) =>
+            identify(server) === first!.reader
+              ? {
+                  ...server,
+                  logQueries,
+                  logProbability,
+                  logSample,
+                  logMinMs,
+                  logMinType,
+                }
+              : server,
+          );
         }),
       );
     });
@@ -476,6 +539,7 @@ export const readLog = Effect.fn("Insights.readLog")(function* (
       ),
       Effect.catchIf(refused, () => {
         settings = {};
+        reset = "";
         return attempt;
       }),
       // This period alone is worth more than no answer.
@@ -491,7 +555,7 @@ export const readLog = Effect.fn("Insights.readLog")(function* (
       );
     // A cluster can list a server twice, under two addresses.
     const rows = [
-      ...new Map(found.map((row) => [row.name + " " + row.id, row])).values(),
+      ...new Map(found.map((row) => [identify(row), row])).values(),
     ];
     const every = (name: "timeLimit" | "memoryLimit" | "threadLimit") =>
       rows.every((row) => row[name] === "1");
@@ -499,6 +563,7 @@ export const readLog = Effect.fn("Insights.readLog")(function* (
       database: database ?? rows[0]!.database!,
       cluster,
       incomplete: unanswered ? "did not answer" : skips ? "unknown" : false,
+      settingsHidden,
       servers: rows.map((row) => ({
         name: row.name,
         version: row.version,
@@ -538,13 +603,27 @@ export const readLog = Effect.fn("Insights.readLog")(function* (
         ),
   );
   if (cluster === undefined) return yield* query().pipe(explained);
-  // The other servers have a current database of their own.
-  const [{ database }] = (yield* read(
-    "SELECT currentDatabase() AS database",
+  // The other servers have a current database and settings of their own.
+  const [first] = (yield* read(
+    `SELECT currentDatabase() AS database, ${identity} AS reader,
+  ${setForLogging} AS sent, ${logging}`,
     {},
   ).pipe(
     // Nothing of the cluster was used yet.
     Effect.mapError((error) => new LogError(explainFailure(error.cause, true))),
-  )) as [{ database: string }];
-  return yield* query(database).pipe(explained);
+  )) as [Reader];
+  const sent = loggingSettings.filter((name) =>
+    (first.sent ?? "").split(" ").includes(name),
+  );
+  const reset = sent.length
+    ? "\nSETTINGS " + sent.map((name) => name + " = DEFAULT").join(", ")
+    : "";
+  // An account can refuse this. Then it must not cost us the limits.
+  const accepted =
+    reset !== "" &&
+    (yield* read("SELECT 1 AS one" + reset, {}).pipe(
+      Effect.as(true),
+      Effect.catch(() => Effect.succeed(false)),
+    ));
+  return yield* query(first, accepted ? reset : "").pipe(explained);
 });

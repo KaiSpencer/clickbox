@@ -436,6 +436,63 @@ it.effect("reads the query logs of a cluster", () =>
     }
     yield* send(1, "ALTER USER insights SETTINGS NONE");
 
+    // Settings on the first server do not hide those of the second one.
+    const shown = Effect.fnUntraced(function* (one: string, two: string) {
+      yield* send(0, "ALTER USER insights SETTINGS " + one);
+      yield* send(1, "ALTER USER insights SETTINGS " + two);
+      const found = yield* json("pair");
+      yield* send(0, "ALTER USER insights SETTINGS NONE");
+      yield* send(1, "ALTER USER insights SETTINGS NONE");
+      expect(found.queries[0].runs).toBe(60);
+      return {
+        compared: found.compared,
+        limits: found.limits.time,
+        notes: found.notes.join("\n"),
+      };
+    });
+    const sample = "may log only a sample";
+    const hidden = "hide those on the other servers";
+    const explicit =
+      "log_queries = 1, log_queries_min_query_duration_ms = 0, log_queries_min_type = 'QUERY_START'";
+    for (const [one, two, note] of [
+      ["log_queries_probability = 1", "log_queries_probability = 0.5", sample],
+      [
+        "log_queries_probability = 1, readonly = 1",
+        "log_queries_probability = 0.5",
+        sample,
+      ],
+      [explicit, "log_queries_min_query_duration_ms = 50", "at least 50 ms"],
+      [explicit, "log_queries = 0", "logging is off"],
+      [
+        explicit,
+        "log_queries_min_type = 'EXCEPTION_WHILE_PROCESSING'",
+        "failed queries",
+      ],
+      // Those of the first server still count for itself.
+      ["log_queries_probability = 0.5", "NONE", sample],
+      ["log_queries = 0", "NONE", "logging is off"],
+      ["log_queries_min_query_duration_ms = 50", "NONE", "at least 50 ms"],
+    ] as const) {
+      const result = yield* shown(one, two);
+      expect(result, one).toMatchObject({
+        compared: false,
+        limits: !one.includes("readonly"),
+      });
+      expect(result.notes, one).toContain(note);
+      expect(result.notes, one).not.toContain(hidden);
+    }
+    expect(yield* shown(explicit, explicit)).toMatchObject({
+      compared: true,
+      limits: true,
+    });
+    // This account cannot reset its setting.
+    const fixed = yield* shown(
+      "log_queries_min_type = 'QUERY_FINISH' CONST",
+      "log_queries_min_type = 'EXCEPTION_WHILE_PROCESSING'",
+    );
+    expect(fixed).toMatchObject({ compared: false, limits: true });
+    expect(fixed.notes).toContain(hidden);
+
     // Accounts that get one row, or part of a result, still get every server.
     for (const settings of [
       "limit = 1",

@@ -187,7 +187,7 @@ function newer(
 function newVersion(
   { files, versions }: { files: string[]; versions: Usage[] },
   newerIn: (file: string) => ReadonlySet<Usage>,
-  { compared, incomplete, cluster }: Log,
+  { compared, incomplete, settingsHidden, cluster }: Log,
   server: Weakest,
   seconds: number,
   past: History | undefined,
@@ -198,6 +198,7 @@ function newVersion(
     !compared ||
     // Or on a server that is missing.
     incomplete ||
+    settingsHidden ||
     (cluster !== undefined && !server.logQueries) ||
     server.logStart > start ||
     // It can have run earlier on the server with the shortest log.
@@ -245,7 +246,7 @@ export function summarize(
   },
   past?: History,
 ): Insights {
-  const { limits, usage, cluster, incomplete } = log;
+  const { limits, usage, cluster, incomplete, settingsHidden } = log;
   const server = weakest(log.servers);
   const { host, since, seconds, by, limit, only } = options;
   const order = orders[by];
@@ -265,6 +266,7 @@ export function summarize(
     log.compared &&
     !incomplete &&
     !uneven &&
+    !settingsHidden &&
     !missesPeak &&
     !server.mayStopEarly &&
     server.logStart <= start - seconds;
@@ -379,6 +381,10 @@ export function summarize(
     notes.push(
       `${oneServer ? "The server" : "A server of this cluster"} may log only a sample of this account's queries. If your application has the same setting, the totals are too low.`,
     );
+  if (settingsHidden)
+    notes.push(
+      "The logging settings of this account on the server that answered hide those on the other servers. If another server logs fewer queries, the totals are too low.",
+    );
   if (server.logMinMs > 0)
     notes.push(
       `${logs} only this account's queries that take at least ${number(server.logMinMs)} ms. If your application has the same setting, the totals are too low.`,
@@ -408,8 +414,8 @@ export function summarize(
             ? "a server can be missing."
             : server.mayStopEarly
               ? "part of the log can be missing."
-              : uneven
-                ? "a server of this cluster does not log every query."
+              : uneven || settingsHidden
+                ? "a server of this cluster may not log every query."
                 : missesPeak
                   ? "a sample can miss the run with the highest peak."
                   : `${oneServer ? "the log" : "the shortest log of these servers"} starts at ${minute(iso(server.logStart))}.`),
