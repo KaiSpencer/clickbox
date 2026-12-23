@@ -1375,6 +1375,48 @@ serverTests("Rebuild", (it) => {
       yield* p.finish();
     }),
   );
+  it.effect("does not take a journal that it cannot see for a new one", () =>
+    Effect.gen(function* () {
+      const p = yield* project();
+      // Another project made the journal, and this one deploys for the first time.
+      yield* p.command("DROP TABLE events SYNC");
+      yield* p.command(`TRUNCATE TABLE ${p.journal}`);
+      const net = yield* faulty(p.url, {
+        match: ({ sql, params }) =>
+          sql.includes("FROM system.columns") &&
+          [...params.values()].includes(p.journal.split(".").at(-1)!),
+        fault: { status: 200, body: "" },
+      });
+      yield* p.apply(net.url, /needs the UUID of the new table/);
+      expect(yield* p.uuid("events_new")).toBeUndefined();
+    }),
+  );
+  it.effect.skipIf(!createUsers)(
+    "does not write to the next copy if it cannot see that its own is closed",
+    () =>
+      Effect.gen(function* () {
+        const p = yield* created();
+        const url = yield* userWith(p, "max_threads = 2");
+        // Hides nothing until there is such a row.
+        yield* p.command(
+          `CREATE ROW POLICY hide ON ${p.backfills} USING NOT endsWith(path, '/closed') TO ${new URL(url).username}`,
+        );
+        let starts = 0;
+        const slow = yield* hold(
+          url,
+          (sql) => STARTED.test(sql) && ++starts === 2,
+        );
+        const run = start(p, slow.url, ["rebuild", "run", "events", ...paused]);
+        yield* slow.waiting;
+        yield* p.restart();
+        yield* p.rebuild("run", paused);
+        slow.release();
+        expect(yield* Effect.promise(() => run)).toContain("not sent");
+        expect(slow.sent(COPY)).toHaveLength(1);
+        yield* p.command(`DROP ROW POLICY hide ON ${p.backfills}`);
+        yield* p.finish();
+      }),
+  );
   it.effect("does not leave out a column that it cannot see", () =>
     Effect.gen(function* () {
       const p = yield* created();

@@ -403,6 +403,13 @@ function refusedCopy(
     )
   )
     return "A rebuild does not support a TTL for now.";
+  // ClickHouse stores its fields as columns of their own, which are not known
+  // here, so nothing could tell whether the copy has all of them.
+  const nested = [...from.columns, ...to.columns].find(
+    ([, { type }]) => type === "Nested",
+  );
+  if (nested)
+    return `A rebuild does not support Nested columns such as ${nested[0]} for now.`;
   for (const [name, column] of from.columns) {
     const other = to.columns.get(name);
     if (
@@ -421,9 +428,7 @@ function refusedCopy(
   const stored = [...from.columns].filter(
     ([, { kind }]) => kind !== "ALIAS" && kind !== "EPHEMERAL",
   );
-  const named = new Set(
-    columns.map((c) => (from.columns.has(c) ? c : c.split(".")[0]!)),
-  );
+  const named = new Set(columns);
   const missing = stored.find(([name]) => !named.has(name))?.[0];
   if (missing || named.size !== stored.length)
     return `The copy must name every stored column${missing ? `, and ${missing} is missing` : ""}.`;

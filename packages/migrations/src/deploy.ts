@@ -1888,7 +1888,7 @@ export const resolveAttempt = Effect.fn("Migration.resolve")(function* (
       ? yield* createdIdentity(kept)
       : undefined;
   if (uuid && rebuildsIn(steps).some((r) => r.create === step))
-    yield* recordsTables(path, true);
+    yield* recordsTables(path);
   // No later statement runs before this one is resolved. So if it still is not,
   // the UUID above is of the table that it left, and not of a newer one.
   const now = plan(steps, yield* journal.read);

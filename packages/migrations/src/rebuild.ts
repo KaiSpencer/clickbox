@@ -27,7 +27,12 @@ import {
   tableIdentity,
   tableUuid,
 } from "./deploy.ts";
-import { jobJournal, MigrationJournal, recordsTables } from "./journal.ts";
+import {
+  ExactJournals,
+  jobJournal,
+  MigrationJournal,
+  recordsTables,
+} from "./journal.ts";
 import {
   jobLabel,
   rebuildJob,
@@ -239,9 +244,7 @@ const split = Effect.fn("Rebuild.split")(function* (
 // neither the copy nor its check would have it.
 const misfit = (r: Rebuild, source: Table, target: Table) => {
   const seen = new Set(source.columns.map((c) => c.name));
-  const hidden = r.copy.copy?.columns.find(
-    (name) => !seen.has(name) && !seen.has(name.split(".")[0]!),
-  );
+  const hidden = r.copy.copy?.columns.find((name) => !seen.has(name));
   if (hidden)
     return `Cannot see column ${hidden} of ${source.name}. Grant SHOW COLUMNS on the table, and check the row policies on system.columns.`;
   const other = new Map(target.columns.map((c) => [c.name, c]));
@@ -585,8 +588,7 @@ export const waitingRebuild = Effect.fn("Rebuild.waiting")(function* (
   const history = yield* jobJournal(id).read;
   for (const r of rebuilds) {
     // Without its UUID, no command could settle or restart the copy.
-    if (pending.includes(r.create))
-      yield* recordsTables(r.create.path, events.length > 0);
+    if (pending.includes(r.create)) yield* recordsTables(r.create.path);
     else {
       const tracked = (yield* recordedIdentities(
         steps.slice(0, steps.length - pending.length),
@@ -1379,5 +1381,6 @@ export const runRebuild = Effect.fn("Rebuild.run")(function* (
   // A journal that is cut short would hide an open insert or swap.
   return yield* rebuildAction(root, table, action, options).pipe(
     Effect.provideService(Database, yield* safely(table)),
+    Effect.provideService(ExactJournals, true),
   );
 });

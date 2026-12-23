@@ -55,7 +55,7 @@ import {
   type MigrationSteps,
 } from "./source.ts";
 import { adviseReplicas, checkReplicas } from "./replicas.ts";
-import { MigrationJournal } from "./journal.ts";
+import { ExactJournals, MigrationJournal } from "./journal.ts";
 
 export class ExecutionUncertain extends Schema.TaggedError<ExecutionUncertain>()(
   "ExecutionUncertain",
@@ -511,6 +511,7 @@ const forSwaps = Effect.fnUntraced(function* <A, E, R>(
   const safe = yield* safely("migrate");
   return yield* Effect.flatMap(journal.read, operation).pipe(
     Effect.provideService(Database, safe),
+    Effect.provideService(ExactJournals, true),
   );
 });
 const applyLive = Effect.fn("Migrator.applyLive")(function* (

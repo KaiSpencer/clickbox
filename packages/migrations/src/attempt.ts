@@ -5,6 +5,7 @@ import * as Schema from "effect/Schema";
 import { fault } from "./changes.ts";
 import {
   backfillTable,
+  checkVisible,
   consistent,
   type jobJournal,
   JournalName,
@@ -71,11 +72,12 @@ export const checkOtherRuns = Effect.fn("Attempt.checkOtherRuns")(function* (
 ) {
   const db = yield* Database;
   const rebuild = rebuildOf(job) !== undefined;
+  const table = backfillTable(yield* JournalName);
   // Only the rows that matter, by the sorting key: this runs for every batch.
   const found = yield* db
     .rows(
       "SELECT path, digest, attempt, phase FROM " +
-        backfillTable(yield* JournalName) +
+        table +
         " WHERE project={id:UUID} AND database_name=currentDatabase() AND path IN ({batch:String},{verified:String},{closed:String})" +
         consistent,
       {
@@ -85,7 +87,13 @@ export const checkOtherRuns = Effect.fn("Attempt.checkOtherRuns")(function* (
         closed: job + "/closed",
       },
     )
-    .pipe(Effect.flatMap(sameJob), Effect.result);
+    .pipe(
+      Effect.flatMap(sameJob),
+      // A row policy that hides only `closed` hid nothing before that row was
+      // there. Then restart can have replaced the table.
+      Effect.tap(() => (rebuild ? checkVisible(table) : Effect.void)),
+      Effect.result,
+    );
   if (
     found._tag === "Failure" ||
     // An answer without this attempt is too old to show the others.

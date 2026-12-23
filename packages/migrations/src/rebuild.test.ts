@@ -1,8 +1,10 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import { Database } from "@clickbox/core";
 import { expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import { unfinished } from "./backfill.ts";
+import { checkVisible, ExactJournals } from "./journal.ts";
 import { rebuildsIn } from "./model.ts";
 import type { Event } from "./plan.ts";
 import { partitionParts, rangeColumn } from "./rebuild.ts";
@@ -46,6 +48,24 @@ it.layer(NodeServices.layer)("rebuild migrations", (it) => {
           old: "events_old",
         },
       ]);
+    }),
+  );
+
+  it.effect("copies columns with a dot in their names", () =>
+    Effect.gen(function* () {
+      const dotted = "d Date, `n.x` Array(String), `n.y` Array(UInt8)";
+      const steps = yield* history(
+        statements(
+          create.replace("d Date", dotted),
+          copy
+            .replace("(id, d", "(id, d, `n.x`, `n.y`")
+            .replace("id, d, m", "id, d, `n.x`, `n.y`, m"),
+          swap,
+          rename,
+        ),
+        events.replace("d Date", dotted),
+      );
+      expect(rebuildsIn(steps)).toHaveLength(1);
     }),
   );
 
@@ -144,6 +164,19 @@ it.layer(NodeServices.layer)("rebuild migrations", (it) => {
       /does not support a TTL/,
     ],
     [
+      "fields that it cannot name",
+      [
+        create.replace("d Date", "d Date, n Nested(x String, y UInt8)"),
+        copy
+          .replace("(id, d", "(id, d, `n.x`")
+          .replace("id, d, m", "id, d, `n.x`, m"),
+        swap,
+        rename,
+      ],
+      /does not support Nested columns such as n/,
+      events.replace("d Date", "d Date, n Nested(x String, y UInt8)"),
+    ],
+    [
       "another engine",
       [create.replace("=MergeTree", "=ReplacingMergeTree"), copy, swap, rename],
       /only two MergeTree tables/,
@@ -155,6 +188,38 @@ it.layer(NodeServices.layer)("rebuild migrations", (it) => {
     }),
   );
 });
+
+it.live("does not take new rows of a journal for a hidden one", () =>
+  Effect.gen(function* () {
+    // One of ten rows is hidden, and one arrives after the first look.
+    let looks = 0;
+    const rows = (_: string, params: Record<string, unknown> = {}) =>
+      Effect.sync(() => {
+        const total = 10 + Math.min(looks++, 1);
+        const visible = total - 1;
+        const result =
+          params.earlier === undefined
+            ? total === visible
+            : visible >= Number(params.earlier);
+        return [{ total: String(total), result: result ? 1 : 0 }];
+      });
+    const look = (exact: boolean) =>
+      checkVisible("clickbox.backfills").pipe(
+        Effect.provideService(ExactJournals, exact),
+        Effect.provideService(Database, {
+          rows,
+          command: () => Effect.void,
+          append: () => Effect.void,
+        }),
+      );
+    yield* look(false);
+    looks = 0;
+    const error = yield* Effect.flip(look(true));
+    expect(String("reason" in error ? error.reason : error)).toMatch(
+      /Cannot verify complete journal visibility/,
+    );
+  }),
+);
 
 it("takes the parts of a partition key", () => {
   expect(partitionParts("(toYYYYMM(ts), id % 2)")).toBe("toYYYYMM(ts), id % 2");
