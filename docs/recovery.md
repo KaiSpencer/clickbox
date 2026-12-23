@@ -93,7 +93,13 @@ For each of them, find out whether it was dropped or renamed, also by hand. `sys
 
 **A renamed column.** The stored values are still under the old name, and queries on the new name return defaults. The next merge deletes the values, so do not run `OPTIMIZE TABLE`. Stop merges at once with `SYSTEM STOP MERGES t`, pause writes and make a backup.
 
-The steps below are only for a table with the `MergeTree` engine and without `MATERIALIZED` columns. Engines such as `ReplacingMergeTree` and `CollapsingMergeTree` can use the order in which rows were inserted to decide which ones stay. A copy does not keep that order, so a later merge could keep an older row, even if every count was right. The copy also computes `MATERIALIZED` columns again. For such a table, keep merges stopped and work out a way to copy it that fits its engine and columns, or restore the table from a backup from before the rename.
+The steps below are only for a table where all of these are true:
+
+- **The engine is `MergeTree`.** Engines such as `ReplacingMergeTree` and `CollapsingMergeTree` can use the order in which rows were inserted to decide which ones stay. A copy does not keep that order, so a later merge could keep an older row.
+- **No other column is computed from a renamed column,** with `DEFAULT`, `MATERIALIZED` or `ALIAS`. Rows that do not store such a column compute it from the wrong default, and the copy would store the result.
+- **It has no `MATERIALIZED` columns,** because the copy computes them again.
+
+For any other table, keep merges stopped and restore the table from a backup from before the rename, or work out a copy that fits its engine and columns. Do not delete the original until you have compared every column.
 
 Copy the rows. Use an account that sees every row. A row policy hides rows without an error, also when you compare the counts, and the last step would delete them. In this example, `a` was renamed to `d`. If the query above found more renamed columns, add each of them and use the same expression for each in the same copy, because the last step deletes everything that you did not copy:
 
@@ -108,7 +114,7 @@ SELECT id, if(_part IN (
 ), a, d) FROM t;
 ```
 
-List every column of the table in the `INSERT`. Compare the number of rows and the values of every renamed column in `t_new` with what you expect, because a merge can already have deleted some. Only then put the rows back. This does not run materialized views again:
+List every column of the table in the `INSERT`. Compare the number of rows and the values of every column in `t_new` with what you expect, because a merge can already have deleted some. Only then put the rows back. This does not run materialized views again:
 
 ```sql
 TRUNCATE TABLE t;
