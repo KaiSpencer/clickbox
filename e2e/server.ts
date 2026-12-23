@@ -43,6 +43,19 @@ export const before268 = (version: string) => {
   return release < series("26.8")!;
 };
 
+// Whether the server has this release or a later one.
+export const since = Effect.fn("Fixture.since")(function* (
+  rows: DatabaseShape["rows"],
+  release: string,
+) {
+  const [row] = (yield* rows("SELECT version() AS version")) as [
+    { version: string },
+  ];
+  const current = series(row.version);
+  if (!current) throw Error("Unknown ClickHouse version " + row.version);
+  return current >= series(release)!;
+});
+
 // Since 26.12 the server reports the missing INSERT privilege at table
 // scope for these writes. Earlier releases include the exact column list.
 export const missingInsert = Effect.fn("Fixture.missingInsert")(function* (
@@ -50,13 +63,8 @@ export const missingInsert = Effect.fn("Fixture.missingInsert")(function* (
   columns: string,
   table: string,
 ) {
-  const [row] = (yield* rows("SELECT version() AS version")) as [
-    { version: string },
-  ];
-  const release = series(row.version);
-  if (!release) throw Error("Unknown ClickHouse version " + row.version);
   return (
-    (release >= series("26.12")! ? "INSERT" : "INSERT(" + columns + ")") +
+    ((yield* since(rows, "26.12")) ? "INSERT" : "INSERT(" + columns + ")") +
     " ON " +
     table
   );

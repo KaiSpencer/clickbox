@@ -627,6 +627,8 @@ const safeSettings: Record<string, string> = {
   apply_patch_parts: "1",
   skip_unavailable_shards: "0",
   use_query_cache: "0",
+  // Remembers which rows a filter found, also after their values changed.
+  use_query_condition_cache: "0",
   // Projections, and grouping by stored order or partition, can use a day that
   // was computed in an older time zone. See "Stored days" in the design notes.
   optimize_use_projections: "0",

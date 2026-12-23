@@ -4,7 +4,14 @@ import { expect } from "@effect/vitest";
 import { comparing, reload } from "./backfill-jobs.ts";
 import { proxy } from "./proxy.ts";
 import { clickboxJson } from "./fixtures.ts";
-import { createUsers, database, fixture, role, serverTests } from "./server.ts";
+import {
+  createUsers,
+  database,
+  fixture,
+  role,
+  serverTests,
+  since,
+} from "./server.ts";
 import { userName } from "./setup.ts";
 
 // Applies tables and a view, and creates a job for the view.
@@ -232,22 +239,27 @@ serverTests("Days of a backfill", (it) => {
   );
 
   // Each table has one row, at 01:00 UTC on 1 January, which was stored while
-  // that was still 31 December. The names say how ClickHouse can use the day.
+  // that was still 31 December. ClickHouse 26.12 skips rows by more partition
+  // keys than earlier versions, and no longer by a set of old days.
   const old = "toDate(ts)";
   const layouts: readonly (readonly [
     storage: string,
-    hidden: boolean,
+    hidden: boolean | "since 26.12" | "before 26.12",
     extra?: string,
   ])[] = [
     [`PARTITION BY ${old} ORDER BY ts`, true],
-    ["PARTITION BY toYYYYMMDD(ts) ORDER BY ts", false],
-    ["PARTITION BY toYYYYMM(ts) ORDER BY ts", false],
+    ["PARTITION BY toYYYYMMDD(ts) ORDER BY ts", "since 26.12"],
+    ["PARTITION BY toYYYYMM(ts) ORDER BY ts", "since 26.12"],
     [`ORDER BY ${old}`, true],
     [`ORDER BY (${old}, ts)`, true],
     ["ORDER BY ts", false],
     ["ORDER BY tuple()", false],
     ["ORDER BY id", true, `INDEX x ${old} TYPE minmax GRANULARITY 1`],
-    ["ORDER BY id", true, `INDEX x ${old} TYPE set(10) GRANULARITY 1`],
+    [
+      "ORDER BY id",
+      "before 26.12",
+      `INDEX x ${old} TYPE set(10) GRANULARITY 1`,
+    ],
     // Jobs don't use projections, so old days in one change nothing.
     [
       "ORDER BY id",
@@ -262,6 +274,11 @@ serverTests("Days of a backfill", (it) => {
     () =>
       Effect.gen(function* () {
         const f = yield* fixture;
+        const recent = yield* since(f.rows, "26.12");
+        const skipped = (hidden: (typeof layouts)[number][1]) =>
+          typeof hidden === "boolean"
+            ? hidden
+            : hidden === (recent ? "since 26.12" : "before 26.12");
         const sources = [
           ...layouts.map((l) => ["DateTime", ...l] as const),
           // Another tool can change the time zone in the type.
@@ -344,13 +361,15 @@ serverTests("Days of a backfill", (it) => {
           { concurrency: 3 },
         );
         expect(results).toEqual(
-          sources.map(([, , hidden]) => (hidden ? "stopped with 0" : 1000)),
+          sources.map(([, , hidden]) =>
+            skipped(hidden) ? "stopped with 0" : 1000,
+          ),
         );
         const journal = (yield* f.rows(
           `SELECT DISTINCT splitByChar('/', path)[1] AS job FROM ${f.backfills}`,
         )) as { job: string }[];
         for (const [i, [, , hidden]] of sources.entries())
-          expect(journal.some((e) => e.job === "j" + i)).toBe(!hidden);
+          expect(journal.some((e) => e.job === "j" + i)).toBe(!skipped(hidden));
         // One side of the check reads all rows. A projection would answer it
         // with one row.
         const client = yield* Effect.acquireRelease(
@@ -477,6 +496,58 @@ serverTests("Days of a backfill", (it) => {
         );
       }),
     );
+
+  // Rows from before a column was added have no value for it. They take a new
+  // default without being written again, and the cache still knows the old one.
+  it.effect("does not take an old answer from the condition cache", () =>
+    Effect.gen(function* () {
+      const f = yield* fixture;
+      yield* f.file(
+        "schema/sales.sql",
+        `CREATE TABLE sales (id UInt32) ENGINE = MergeTree ORDER BY id;
+         CREATE TABLE counts (kind UInt32, n UInt64) ENGINE = MergeTree ORDER BY kind;`,
+      );
+      yield* f.exec(["migrate", "generate", "sales"]);
+      yield* f.exec(["migrate", "apply"]);
+      yield* f.command("INSERT INTO sales SELECT number FROM numbers(1000)");
+      yield* f.addMigration(
+        "kind",
+        "ALTER TABLE sales ADD COLUMN kind UInt32 DEFAULT 1",
+      );
+      yield* f.exec(["migrate", "apply"]);
+      const client = yield* Effect.acquireRelease(
+        Effect.sync(() => createClient({ url: f.url })),
+        (c) => Effect.promise(() => c.close()),
+      );
+      const found = Effect.promise(() =>
+        client
+          .query({
+            query:
+              "SELECT kind, count() AS n FROM sales WHERE kind >= {from:UInt64} AND kind < {to:UInt64} GROUP BY kind",
+            query_params: { from: "5", to: "9" },
+            format: "JSONEachRow",
+          })
+          .then((r) => r.json()),
+      );
+      expect([yield* found, yield* found]).toEqual([[], []]);
+      yield* f.addMigration(
+        "counts",
+        `ALTER TABLE sales MODIFY COLUMN kind UInt32 DEFAULT 6;
+         CREATE MATERIALIZED VIEW counts_mv TO counts AS SELECT kind, count() AS n FROM sales GROUP BY kind`,
+      );
+      const { confirmation } = yield* f.exec(["migrate", "plan"]);
+      yield* f.exec(["migrate", "apply", "--confirm", confirmation]);
+      yield* f.exec(
+        "backfill create job --view counts_mv --from 5 --to 9 --batch-size 4".split(
+          " ",
+        ),
+      );
+      yield* f.exec(["backfill", "run", "job", "--ingestion-paused"]);
+      expect(
+        yield* f.rows("SELECT kind, toUInt32(n) AS n FROM counts"),
+      ).toEqual([{ kind: 6, n: 1000 }]);
+    }),
+  );
 
   it.effect("goes on if rows arrive while it compares", () =>
     Effect.gen(function* () {
