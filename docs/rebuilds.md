@@ -186,7 +186,7 @@ Afterwards, run the `SELECT … EXCEPT ALL SELECT …` on its own. When it retur
 ### What Clickbox can miss
 
 - An insert that ends after the last check goes to the old table without a message.
-- If the process ends between the rename and the check after it, nobody looks for late rows.
+- If the process ends between the rename and the check after it, nobody looks for late rows. Run `rebuild status events` before you resume writes. It looks again.
 - The check for running inserts sees only the queries that your account may see.
 
 This is why the pause is up to you.
@@ -210,7 +210,7 @@ With `CLICKBOX_URL`, it also stops for:
 - a backfill or another rebuild that has started and is not verified
 - a running mutation, or lightweight updates that are not merged yet
 - a migration whose outcome is unknown, or a history that differs from your files
-- an account with another `session_timezone` than the server, if the table has a time without a zone
+- an account with another `session_timezone` than the server
 - missing grants, settings that your account may not change, too little disk space, or a database that is not `Atomic`
 - a `DEFAULT` such as `now()` that older rows do not store
 

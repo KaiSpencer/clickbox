@@ -304,6 +304,28 @@ serverTests("Rebuild create", (it) => {
       );
     }),
   );
+  it.effect("copies a table with a column that is called _partition_id", () =>
+    Effect.gen(function* () {
+      for (const column of [
+        "_partition_id String DEFAULT 'external'",
+        "_partition_id String ALIAS 'external'",
+        "_partition_value UInt8",
+      ]) {
+        const layout = (order: string) =>
+          `CREATE TABLE events (id UInt32, tenant UInt32, day Date, ${column}) ENGINE=MergeTree PARTITION BY toYYYYMM(day) ORDER BY ${order}`;
+        const p = yield* project(layout("id"), {
+          events: layout("(tenant, id)"),
+        });
+        yield* p.cmd(["rebuild", "create", "events"]);
+        yield* p.cmd(["migrate", "apply"], /1 statements applied/);
+        expect(
+          yield* p.cmd(["rebuild", "run", "events", "--ingestion-paused"]),
+        ).toMatchObject({ state: "verified", total: 1 });
+        yield* p.apply;
+        expect(yield* p.count("events")).toBe(30);
+      }
+    }),
+  );
   it.effect("copies tables whose partition key is a tuple", () =>
     Effect.gen(function* () {
       for (const [key, total] of [
@@ -329,13 +351,13 @@ serverTests("Rebuild create", (it) => {
   it.effect("refuses a session with another time zone, before the pause", () =>
     Effect.gen(function* () {
       const p = yield* project(
-        // Only the new table would have partitions that depend on it.
-        "CREATE TABLE events (id UInt64, ts DateTime) ENGINE=MergeTree ORDER BY id",
+        // The table has no time, and only the new one has partitions.
+        "CREATE TABLE events (id UInt64, ts UInt32) ENGINE=MergeTree ORDER BY id",
         {
           events:
-            "CREATE TABLE events (id UInt64, ts DateTime) ENGINE=MergeTree PARTITION BY toYYYYMM(ts) ORDER BY (ts, id)",
+            "CREATE TABLE events (id UInt64, ts UInt32) ENGINE=MergeTree PARTITION BY toYYYYMM(toDateTime(ts)) ORDER BY (ts, id)",
         },
-        "INSERT INTO events SELECT number, toDateTime('2025-01-01 00:00:00', 'UTC') + number FROM numbers(36000)",
+        "INSERT INTO events SELECT number, 1735689600 + number FROM numbers(36000)",
       );
       const user = yield* role(p.url, [
         `ALL ON ${p.database}.*`,
@@ -352,12 +374,15 @@ serverTests("Rebuild create", (it) => {
           failure,
           p.cwd,
         );
-      const zone = /account uses America\/New_York, and the server uses UTC/;
+      const zone =
+        /uses the time zone America\/New_York, and the server uses UTC/;
       yield* cmd(["rebuild", "create", "events"], zone);
       yield* p.cmd(["rebuild", "create", "events"]);
       yield* cmd(["migrate", "apply"], zone);
       yield* p.cmd(["migrate", "apply"], /1 statements applied/);
       yield* cmd(["rebuild", "run", "events", "--ingestion-paused"], zone);
+      // A restart creates the table again.
+      yield* cmd(["rebuild", "restart", "events"], zone);
       yield* p.cmd(["rebuild", "run", "events", "--ingestion-paused"]);
       yield* p.apply;
       expect(yield* p.count("events")).toBe(36000);
@@ -375,10 +400,12 @@ serverTests("Rebuild create", (it) => {
       expect(last).toBe(`Rebuild ${path.split("/").at(-2)} is done.`);
       const status = (failure: RegExp) =>
         p.cmd(["rebuild", "status", "events"], failure);
-      yield* status(/This rebuild is done\. A later .* renamed .* archive\."/);
+      yield* status(
+        /A later .* renamed .* archive\. Clickbox cannot check the old table/,
+      );
       yield* p.addMigration("again", EVENTS);
       yield* p.apply;
-      yield* status(/renamed the table to archive\."/);
+      yield* status(/renamed the table to archive\. Clickbox cannot check/);
     }),
   );
   it.effect("names the old table where a later statement put it", () =>

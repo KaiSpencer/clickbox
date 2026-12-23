@@ -108,6 +108,8 @@ export const inspect = Effect.fn("Rebuild.inspect")(function* (table: string) {
     // Whether it can have rows. This number ignores row policies and counts
     // deleted rows. Without it, assume that it has some.
     empty: found.rows === "0",
+    // Then these names no longer mean what ClickHouse stored.
+    shadowed: columns.some((c) => /^_partition_(id|value)$/.test(c.name)),
     columns: columns.filter(
       (c) => c.kind !== "ALIAS" && c.kind !== "EPHEMERAL",
     ),
@@ -274,7 +276,8 @@ const split = Effect.fn("Rebuild.split")(function* (
 ) {
   const key = source.partitionKey;
   const parts = yield* partitionParts(key);
-  const moved = parts.length > 0 && (yield* movesRows(source, parts));
+  const moved =
+    parts.length > 0 && (source.shadowed || (yield* movesRows(source, parts)));
   if (parts.length && !moved) {
     const id =
       target.partitionKey === key
@@ -570,6 +573,22 @@ export const uncheckedType = (
     : undefined;
 };
 
+// A new table keeps the time zone of the session that creates it until the server
+// restarts. After that, ClickHouse would look for its rows in other partitions, or
+// under other values of the sorting key. An expression such as toDateTime(n) needs
+// no column with a time for this.
+const checkZone = Effect.fn("Rebuild.checkZone")(function* (r: Rebuild) {
+  const [zone] = yield* read(
+    { session: Schema.String, server: Schema.String },
+    "SELECT timezone() AS session, serverTimezone() AS server",
+  );
+  if (zone!.session !== zone!.server)
+    return yield* fault(
+      r.table,
+      `This account uses the time zone ${zone!.session}, and the server uses ${zone!.server}. The new table could store rows in the wrong partitions. Set session_timezone = '' for this account. Nothing was changed.`,
+    );
+});
+
 // Everything about the source that would make the copy wrong, or that would stop
 // it only after a long time.
 export const checkSource = Effect.fn("Rebuild.checkSource")(function* (
@@ -620,26 +639,13 @@ export const checkSource = Effect.fn("Rebuild.checkSource")(function* (
     return yield* refuse(
       `The server does not let this account use the settings of the copy. Allow it to set ${needed}.`,
     );
-  // The new table would keep the time zone of this session until the server
-  // restarts. Then ClickHouse would look for its rows in other partitions, or
-  // under other values of the sorting key.
-  const [zone] = yield* read(
-    { session: Schema.String, server: Schema.String },
-    "SELECT timezone() AS session, serverTimezone() AS server",
-  );
-  if (
-    source.columns.some((c) => unzoned(c.type)) &&
-    zone!.session !== zone!.server
-  )
-    return yield* refuse(
-      `${r.table} has times without a time zone, and a new table would store them for the zone of this account. This account uses ${zone!.session}, and the server uses ${zone!.server}. Set session_timezone = '' for this account.`,
-    );
+  yield* checkZone(r);
   // The copy reads these only when writes are paused.
   yield* db
     .rows("SELECT 1 FROM system.processes, system.asynchronous_inserts LIMIT 0")
     .pipe(Effect.mapError(unreadable("the running and queued inserts")));
   const parts = yield* partitionParts(source.partitionKey);
-  if (parts.length) yield* movesRows(source, parts);
+  if (parts.length && !source.shadowed) yield* movesRows(source, parts);
   // `rebuild run` creates this table and writes to it.
   const jobs = backfillTable(yield* JournalName);
   if (
@@ -879,6 +885,21 @@ export const checkCopied = Effect.fn("Rebuild.checkCopied")(function* (
     );
 });
 
+// Whether the old table changed after it was compared with the new one.
+const hasLateRows = Effect.fn("Rebuild.hasLateRows")(function* (
+  id: string,
+  migration: string,
+  table: string,
+  old: string,
+) {
+  const job = rebuildJob(migration, yield* tableIdentity(table));
+  const [done] = eventsFor(yield* jobJournal(id).read, job).filter(
+    (e) => e.path === "verified",
+  );
+  const { digest, rows } = yield* contentOf(old);
+  return done ? done.digest.split(":")[2] !== digest : rows > 0n;
+});
+
 /** After the last statement of a rebuild: whether a write came too late. */
 export const checkLateWrites = Effect.fn("Rebuild.checkLateWrites")(function* (
   id: string | undefined,
@@ -887,12 +908,7 @@ export const checkLateWrites = Effect.fn("Rebuild.checkLateWrites")(function* (
 ) {
   const r = rebuildsIn(steps).find((r) => r.rename.path === step.path);
   if (!r || !id) return;
-  const job = rebuildJob(r.migration, yield* tableIdentity(r.table));
-  const [done] = eventsFor(yield* jobJournal(id).read, job).filter(
-    (e) => e.path === "verified",
-  );
-  const { digest, rows } = yield* contentOf(r.old);
-  if (done ? done.digest.split(":")[2] === digest : !rows) return;
+  if (!(yield* hasLateRows(id, r.migration, r.table, r.old))) return;
   return yield* fault(
     r.swap.path,
     `The swap is done, but ${r.table} was written to right before it. Those rows are only in ${r.old} and not in ${r.table}. Compare both tables and add what is missing before you resume writes or drop ${r.old}.`,
@@ -963,15 +979,33 @@ const pick = Effect.fn("Rebuild.pick")(function* (
         table,
         "This rebuild is done, but a later statement that moves or drops one of its tables has an unknown outcome. Check clickbox migrate status and settle it with clickbox migrate resolve before you write to the table or drop one.",
       );
+    if (!now.table)
+      return yield* fault(
+        table,
+        "This rebuild is done. A later migration dropped the table.",
+      );
+    // The last apply can have ended before it looked.
+    const late = now.old
+      ? yield* Effect.option(
+          hasLateRows(id, last.migration, now.table, now.old),
+        )
+      : Option.none();
     return yield* fault(
       table,
-      "This rebuild is done. " +
-        (now.table === table
-          ? "Writes are safe again, unless migrate apply or migrate resolve reported rows that are only in the old table."
-          : now.table
-            ? `A later migration renamed the table to ${now.table}.`
-            : "A later migration dropped the table.") +
-        (now.old ? ` The rebuild kept the old rows in ${now.old}.` : ""),
+      [
+        "This rebuild is done.",
+        now.table === table
+          ? ""
+          : `A later migration renamed the table to ${now.table}.`,
+        now.old ? `The rebuild kept the old rows in ${now.old}.` : "",
+        late._tag === "None"
+          ? `Clickbox cannot check ${now.old ?? "the old table"} for rows that came after the copy. Writes are safe only if migrate apply or migrate resolve ended without an error.`
+          : late.value
+            ? `That table has changed since the copy, so rows can be missing from ${now.table}. Unless you have added them already, keep writes paused and compare both tables.`
+            : "Clickbox sees no changes to it since the copy. Writes are safe again.",
+      ]
+        .filter(Boolean)
+        .join(" "),
     );
   }
   const pending = yield* Effect.fromResult(plan(steps, events)).pipe(
@@ -1392,6 +1426,7 @@ const restart = Effect.fn("Rebuild.restart")(function* (
   confirm?: string,
 ) {
   const { r, applied, events, migrations } = picked;
+  yield* checkZone(r);
   const db = yield* Database;
   const journal = jobJournal(id);
   const tracked = yield* trackedTable(picked);

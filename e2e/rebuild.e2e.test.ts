@@ -255,7 +255,7 @@ serverTests("Rebuild", (it) => {
       yield* p.rebuild(
         "status",
         [],
-        /rebuild is done\. Writes are safe again, unless/,
+        /rebuild is done\..*no changes to it since the copy\. Writes are safe again/,
       );
     }),
   );
@@ -356,7 +356,7 @@ serverTests("Rebuild", (it) => {
         fault: "loseResponse",
       });
       yield* p.apply(net.url, /Unknown outcome/);
-      yield* p.rebuild("status", [], /Writes are safe again.*events_old_1/);
+      yield* p.rebuild("status", [], /events_old_1.*Writes are safe again/);
       const attempt = net.sent(/^\s*CREATE VIEW/)[0]!.queryId!;
       yield* p.cmd(["migrate", "resolve", attempt]);
       expect(
@@ -1350,7 +1350,13 @@ serverTests("Rebuild", (it) => {
         late ? /events was written to right before it/ : undefined,
       );
       expect(yield* p.cmd(["migrate", "status"])).toMatchObject({ pending: 0 });
-      yield* p.rebuild("status", [], /This rebuild is done/);
+      yield* p.rebuild(
+        "status",
+        [],
+        late
+          ? /events_old_1.*has changed since the copy.*keep writes paused/
+          : /no changes to it since the copy\. Writes are safe again/,
+      );
     }),
   );
 
