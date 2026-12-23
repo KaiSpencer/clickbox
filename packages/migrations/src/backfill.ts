@@ -876,7 +876,10 @@ const runAction = Effect.fn("Backfill.action")(function* (
     // Only the copy may write here, and rebuild restart drops the table.
     const rebuild = rebuildsIn(steps).find(
       (r) =>
-        pending.includes(r.rename) && [source, destination].includes(r.fresh),
+        // Before that, the name can belong to another table.
+        !pending.includes(r.create) &&
+        pending.includes(r.rename) &&
+        [source, destination].includes(r.fresh),
     );
     if (rebuild)
       return yield* fault(

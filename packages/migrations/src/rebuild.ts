@@ -332,9 +332,11 @@ type State = ReturnType<typeof summarize> & {
 const copyState = Effect.fn("Rebuild.state")(function* (
   r: Rebuild,
   history: readonly Event[],
+  // Until the migration has created it, the name can belong to another table.
+  created = true,
 ) {
   const source = yield* inspect(r.table);
-  const target = yield* inspect(r.fresh);
+  const target = created ? yield* inspect(r.fresh) : undefined;
   const job = target && rebuildJob(r.migration, target.uuid);
   const records = job ? eventsFor(history, job) : [];
   const is = (
@@ -609,7 +611,7 @@ export const waitingRebuild = Effect.fn("Rebuild.waiting")(function* (
           `clickbox rebuild restart ${r.table} did not finish. Run it again.`,
         );
     }
-    const state = yield* copyState(r, history);
+    const state = yield* copyState(r, history, !pending.includes(r.create));
     if (state.state === "empty" || state.state === "verified") continue;
     const path = pending.includes(r.copy) ? r.copy.path : r.swap.path;
     const at = { index: pending.findIndex((s) => s.path === path), path };
@@ -821,10 +823,15 @@ const rebuildAction = Effect.fn("Rebuild.action")(function* (
     reason: now.reason ?? state.reason,
     next,
   });
-  const count = (path: string) => history.filter((e) => e.path === path).length;
-  const pauses = count(job + ".pause");
-  const resumes = count(job + ".resume");
-  const requested = pauses > resumes && state.state !== "verified";
+  const paused = history.filter((e) => e.path === job + ".pause");
+  const pauses = paused.length;
+  // A resume has the ID of the pause that it ends, so two of them at the same
+  // time do not end a later pause as well.
+  const resumed = new Set(
+    history.flatMap((e) => (e.path === job + ".resume" ? [e.attempt] : [])),
+  );
+  const waiting = paused.filter((e) => !resumed.has(e.attempt));
+  const requested = waiting.length > 0 && state.state !== "verified";
   const swap = `Run clickbox migrate plan and migrate apply to swap the tables. ${keepPaused(r)}`;
   if (action === "status") {
     const open = openWrites(state.records);
@@ -910,8 +917,8 @@ const rebuildAction = Effect.fn("Rebuild.action")(function* (
   yield* checkQuiet(r, copy.content);
   yield* journal.prepare;
   if (action === "resume")
-    for (let n = resumes; n < pauses; n++)
-      yield* append(job + ".resume", "pause");
+    for (const { attempt } of waiting)
+      yield* append(job + ".resume", "pause", attempt);
   const db = yield* Database;
   const began = performance.now();
   let completed = state.completed;

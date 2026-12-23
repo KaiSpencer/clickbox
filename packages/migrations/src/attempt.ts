@@ -166,6 +166,14 @@ export const running = Effect.fn("Attempt.running")(function* (
   );
 });
 
+// The ID of an insert, with a part that shows in the query log which statement
+// had it. Anybody can use an ID again.
+const sqlHash = (sql: string) =>
+  createHash("sha256").update(sql).digest("hex").slice(0, 16);
+export const insertAttempt = (sql: string) =>
+  crypto.randomUUID() + ":" + sqlHash(sql);
+
+const loggedSql = "startsWith(lower(hex(SHA256(query))),{hash:String})";
 // A local log can prove a positive result. Absence, access errors, partial
 // execution, duplicate terminal records and replica lag prove nothing.
 export const insertOutcome = Effect.fn("Attempt.insertOutcome")(function* (
@@ -181,9 +189,10 @@ export const insertOutcome = Effect.fn("Attempt.insertOutcome")(function* (
     return yield* fault(attempt, "INSERT is still running.");
   const rows = yield* db
     .rows(
-      `SELECT type, toUInt8(current_database=currentDatabase() AND query_kind='Insert' AND has(tables,concat(currentDatabase(),'.',{target:String}))) AS matches
+      `SELECT type, toUInt8(current_database=currentDatabase() AND query_kind='Insert' AND has(tables,concat(currentDatabase(),'.',{target:String})) AND ${loggedSql}) AS matches
     FROM system.query_log WHERE query_id={attempt:String} AND is_initial_query AND type != 'QueryStart' LIMIT 2`,
-      { attempt, target },
+      // The attempts of ordinary backfills and seeds have no hash.
+      { attempt, target, hash: attempt.split(":")[1] ?? "" },
     )
     .pipe(Effect.mapError(() => uncertain));
   if (
@@ -199,13 +208,6 @@ export const insertOutcome = Effect.fn("Attempt.insertOutcome")(function* (
     return yield* uncertain;
 });
 
-// The ID of an insert, with a part that shows in the query log which statement
-// had it. Anybody can use an ID again.
-const sqlHash = (sql: string) =>
-  createHash("sha256").update(sql).digest("hex").slice(0, 16);
-export const insertAttempt = (sql: string) =>
-  crypto.randomUUID() + ":" + sqlHash(sql);
-
 // Proves that an INSERT has ended with an error. It can have written some rows.
 export const insertFailed = Effect.fn("Attempt.insertFailed")(function* (
   attempt: string,
@@ -214,7 +216,7 @@ export const insertFailed = Effect.fn("Attempt.insertFailed")(function* (
   if (yield* running(attempt)) return false;
   const rows = yield* db
     .rows(
-      `SELECT type, toUInt8(current_database=currentDatabase() AND startsWith(lower(hex(SHA256(query))),{hash:String})) AS matches
+      `SELECT type, toUInt8(current_database=currentDatabase() AND ${loggedSql}) AS matches
     FROM system.query_log WHERE query_id={attempt:String} AND is_initial_query AND type != 'QueryStart' LIMIT 2`,
       { attempt, hash: attempt.split(":")[1] ?? "none" },
     )

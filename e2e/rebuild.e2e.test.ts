@@ -34,6 +34,7 @@ const project = Effect.fn("Rebuild.project")(function* (
     table?: string;
     rows?: string;
     before?: string;
+    between?: string;
     sql?: string;
   } = {},
 ) {
@@ -71,6 +72,7 @@ const project = Effect.fn("Rebuild.project")(function* (
     yield* p.addMigration("before", options.before);
     yield* apply();
   }
+  if (options.between) yield* p.addMigration("between", options.between);
   const rebuilds = yield* p.addMigration(
     "rebuild",
     options.sql ?? rebuildSql(),
@@ -295,6 +297,27 @@ serverTests("Rebuild", (it) => {
         ),
       ).toEqual([{ type: "UInt64", n: 6 }]);
       expect(yield* p.cmd(["schema", "diff"])).toMatchObject({ changes: [] });
+    }),
+  );
+  it.effect("does not end a later pause with two resumes", () =>
+    Effect.gen(function* () {
+      const p = yield* created();
+      yield* p.rebuild("pause");
+      const slow = yield* hold(p.url, (sql) => /\.resume"/.test(sql));
+      const late = start(p, slow.url, [
+        "rebuild",
+        "resume",
+        "events",
+        ...paused,
+      ]);
+      yield* slow.waiting;
+      yield* p.rebuild("resume", [...paused, "--batches", "1"]);
+      yield* p.rebuild("pause");
+      slow.release();
+      expect(yield* Effect.promise(() => late)).toContain("paused");
+      yield* p.rebuild("run", paused, /rebuild resume events/);
+      yield* p.rebuild("resume", paused);
+      yield* p.finish();
     }),
   );
   it.effect("pauses a run between two batches", () =>
@@ -664,7 +687,10 @@ serverTests("Rebuild", (it) => {
     }),
   );
 
-  it.effect("does not take the error of another query for the insert", () =>
+  it.effect.each<readonly [string, string]>([
+    ["the error", "INSERT INTO events_new (nothing) SELECT 1"],
+    ["the success", "INSERT INTO events_new SELECT * FROM events WHERE 0"],
+  ])("does not take %s of another query for the insert", ([, query]) =>
     Effect.gen(function* () {
       const p = yield* created();
       const net = yield* faulty(p.url, { match: COPY, fault: "close" });
@@ -673,7 +699,7 @@ serverTests("Rebuild", (it) => {
       yield* Effect.promise(() =>
         other
           .command({
-            query: "INSERT INTO events_new (nothing) SELECT 1",
+            query,
             query_id: net.requests.find((r) => r.fault)!.queryId!,
           })
           .catch(() => {}),
@@ -724,6 +750,40 @@ serverTests("Rebuild", (it) => {
     return { p, job };
   });
 
+  it.effect("lets a backfill use the name before the rebuild has it", () =>
+    Effect.gen(function* () {
+      const p = yield* project({
+        table:
+          "CREATE TABLE events (id UInt32, day Date, v String) ENGINE=MergeTree PARTITION BY day ORDER BY id;\nCREATE TABLE events_new (id UInt32) ENGINE=MergeTree ORDER BY id",
+        between: "RENAME TABLE events_new TO filled",
+      });
+      const dir = join(p.dir, "backfills", "first");
+      yield* p.fs.makeDirectory(dir, { recursive: true });
+      yield* p.fs.writeFileString(
+        join(dir, "backfill.json"),
+        JSON.stringify({
+          source: "events",
+          destination: "events_new",
+          from: 0,
+          to: 4,
+          batchSize: 4,
+        }),
+      );
+      const range = "WHERE id >= {from:UInt64} AND id < {to:UInt64}";
+      yield* p.fs.writeFileString(
+        join(dir, "backfill.sql"),
+        `INSERT INTO events_new SELECT id FROM events ${range}`,
+      );
+      yield* p.fs.writeFileString(
+        join(dir, "verify.sql"),
+        `SELECT (SELECT count() FROM events_new ${range}) = (SELECT count() FROM events ${range}) AS ok`,
+      );
+      yield* p.cmd(["backfill", "run", "first", ...paused]);
+      yield* p.apply(p.url, waiting);
+      expect(yield* p.count("filled")).toBe(4);
+      yield* p.finish();
+    }),
+  );
   it.effect("lets two jobs finish that were both refused at first", () =>
     Effect.gen(function* () {
       const { p, job } = yield* withJobs;
