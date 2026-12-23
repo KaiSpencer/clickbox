@@ -1,4 +1,3 @@
-import { spawn } from "node:child_process";
 import { cp, mkdir, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { expect, test } from "vitest";
@@ -12,6 +11,7 @@ import {
   start,
   until,
   type Project,
+  spawn,
 } from "./dev-project.ts";
 import { cli } from "./fixtures.ts";
 

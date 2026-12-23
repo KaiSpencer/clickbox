@@ -40,7 +40,7 @@ export default [
 
 ### Create sample data
 
-Write a `SELECT` that returns the table's columns in order. Clickbox splits the rows across five inserts using `offset` and `size`.
+Write a `SELECT` that returns the table's columns in order. Clickbox splits the rows across five inserts using `offset` and `size`. Use both: with `size` alone, every insert repeats the same rows.
 
 ```sql
 SELECT 1, number % 1000,
