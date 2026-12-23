@@ -28,13 +28,14 @@ import { plan } from "./plan.ts";
 import {
   checkSource,
   checkZone,
-  declared,
   describeSize,
   inspect,
   otherJobs,
+  rehearseCopy,
   uncheckedType,
   unsettledRows,
 } from "./rebuild.ts";
+import { declared } from "./rehearsal.ts";
 import { changedClauses } from "./rejection.ts";
 import { checkReplicas } from "./replicas.ts";
 import {
@@ -446,8 +447,10 @@ const checkTarget = Effect.fn("Rebuild.checkTarget")(function* (
     const { content, free } = yield* checkSource(r, source, undefined);
     const unsettled = unsettledRows(r, content);
     if (unsettled) return yield* fault(r.table, unsettled);
+    const { note, later } = yield* rehearseCopy(r, source, content, pending);
     return [
       `${r.table} holds ${describeSize(content)} here. The copy needs about as much free disk space again, and ${describeSize({ bytes: free })} are free.`,
+      ...[note, later].filter((said) => said !== undefined),
       ...(jobs ? [jobs.reason] : []),
     ].join(" ");
   }).pipe(

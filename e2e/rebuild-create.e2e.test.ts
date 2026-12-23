@@ -701,6 +701,173 @@ serverTests("Rebuild create", (it) => {
       yield* refused(/Unknown outcome for attempt/);
     }),
   );
+  // The rows are older than the expression, so ClickHouse has never computed it
+  // for them. The copy would, after writes are paused.
+  const strings = "id UInt32, tenant String, day String";
+  const plain = `CREATE TABLE events (${strings}) ENGINE=MergeTree ORDER BY id`;
+  const BAD =
+    "INSERT INTO events (id, tenant, day) VALUES (1, '7', '2026-01-01'), (2, 'guest', 'unknown')";
+  it.effect.each<[string, string, string, RegExp]>([
+    [
+      "the partition key",
+      "",
+      `(${strings}) ENGINE=MergeTree PARTITION BY toYYYYMM(toDate(day)) ORDER BY id`,
+      /PARTITION BY for every row.*toDate\(day\).*CANNOT_PARSE_DATE/,
+    ],
+    [
+      "the sorting key",
+      "",
+      `(${strings}) ENGINE=MergeTree ORDER BY (toUInt64(tenant), id)`,
+      /ORDER BY for every row.*CANNOT_PARSE_TEXT/,
+    ],
+    [
+      "an index",
+      "ADD INDEX x toUInt64(tenant) TYPE minmax GRANULARITY 1",
+      `(${strings}, INDEX x toUInt64(tenant) TYPE minmax GRANULARITY 1) ENGINE=MergeTree ORDER BY (tenant, id)`,
+      /INDEX x for every row.*CANNOT_PARSE_TEXT/,
+    ],
+    [
+      "a default that older rows do not store",
+      "ADD COLUMN n UInt64 DEFAULT toUInt64(tenant)",
+      `(${strings}, n UInt64 DEFAULT toUInt64(tenant)) ENGINE=MergeTree ORDER BY (tenant, id)`,
+      /cannot read every row of events.*CANNOT_PARSE_TEXT/,
+    ],
+    ...(
+      [
+        ["selects it", "SELECT id, toUInt64(tenant) ORDER BY id"],
+        ["sorts by it", "SELECT id, tenant ORDER BY toUInt64(tenant)"],
+        ["sums it", "SELECT day, sum(toUInt64(tenant)) GROUP BY day"],
+        [
+          "groups by it",
+          "SELECT tenant, count() GROUP BY tenant, toUInt64(tenant)",
+        ],
+      ] as const
+    ).map(([name, query]): [string, string, string, RegExp] => [
+      "a projection that " + name,
+      `ADD PROJECTION x (${query})`,
+      `(${strings}, PROJECTION x (${query})) ENGINE=MergeTree ORDER BY (tenant, id)`,
+      /PROJECTION x for every row.*CANNOT_PARSE_TEXT/,
+    ]),
+  ])(
+    "finds rows before the pause that do not fit %s",
+    ([, alter, to, reason]) =>
+      Effect.gen(function* () {
+        const p = yield* project(
+          plain,
+          { events: "CREATE TABLE events " + to },
+          BAD,
+        );
+        if (alter) {
+          yield* p.addMigration("more", "ALTER TABLE events " + alter);
+          yield* p.apply;
+        }
+        const create = ["rebuild", "create", "events"];
+        const error = yield* Effect.flip(p.cmd(create));
+        expect(String(error)).toMatch(reason);
+        // Nobody expects values of rows in a log.
+        expect(String(error)).not.toMatch(/guest|unknown/);
+        yield* p.command("TRUNCATE TABLE events");
+        yield* p.command(
+          BAD.replace("'guest', 'unknown'", "'8', '2026-01-02'"),
+        );
+        expect((yield* p.cmd([...create, "--preview"])).target).toContain(
+          "holds 2 rows",
+        );
+      }),
+  );
+  it.effect("checks the rows after earlier migrations have changed them", () =>
+    Effect.gen(function* () {
+      const column = "n UInt64 DEFAULT toUInt64(tenant)";
+      const p = yield* project(
+        plain,
+        {
+          events: `CREATE TABLE events (${strings}, ${column}) ENGINE=MergeTree ORDER BY (tenant, id)`,
+        },
+        BAD,
+      );
+      yield* p.addMigration("more", "ALTER TABLE events ADD COLUMN " + column);
+      const later = /Earlier migrations still change events/;
+      expect((yield* p.cmd(["rebuild", "create", "events"])).target).toMatch(
+        later,
+      );
+      yield* p.cmd(
+        ["migrate", "apply"],
+        /Do not pause writes yet\. Earlier migrations still change events/,
+      );
+      yield* p.cmd(
+        ["migrate", "apply"],
+        /cannot read every row of events.*CANNOT_PARSE_TEXT/,
+      );
+    }),
+  );
+  it.effect("checks the rows in apply, and not in plan", () =>
+    Effect.gen(function* () {
+      const p = yield* project(
+        plain,
+        {
+          events: `CREATE TABLE events (${strings}) ENGINE=MergeTree PARTITION BY toYYYYMM(toDate(day)) ORDER BY id`,
+        },
+        "INSERT INTO events VALUES (1, '7', '2026-01-01')",
+      );
+      yield* p.cmd(["rebuild", "create", "events"]);
+      yield* p.command(BAD);
+      expect(yield* p.text(["migrate", "plan"])).toMatch(
+        /migrate apply first checks all of them/,
+      );
+      yield* p.cmd(
+        ["migrate", "apply"],
+        /PARTITION BY for every row.*CANNOT_PARSE_DATE/,
+      );
+      // Nothing waits for a rebuild that cannot work.
+      expect(
+        yield* p.rows(
+          "SELECT name FROM system.tables WHERE database=currentDatabase()",
+        ),
+      ).toEqual([{ name: "events" }]);
+      yield* p.command("DELETE FROM events WHERE id = 2");
+      yield* p.cmd(["migrate", "apply"], /1 statements applied/);
+      yield* p.cmd(["rebuild", "run", "events", "--ingestion-paused"]);
+      yield* p.apply;
+      expect(yield* p.count("events")).toBe(2);
+    }),
+  );
+  // Each batch and a single read stay below these limits. The last check of the
+  // copy reads both tables at once and all partitions of the new one.
+  it.effect(
+    "finds limits before the pause that only the last check exceeds",
+    () =>
+      Effect.gen(function* () {
+        const layout = (key: string) =>
+          `CREATE TABLE events (id UInt64, day Date) ENGINE=MergeTree ${key}`;
+        const p = yield* project(
+          layout("ORDER BY id"),
+          { events: layout("PARTITION BY toYYYYMM(day) ORDER BY id") },
+          "INSERT INTO events SELECT number, toDate('2026-01-01') + number % 60 FROM numbers(1000000)",
+        );
+        for (const [setting, value, reason] of [
+          ["max_rows_to_read", 1_100_000, /did not finish: .*TOO_MANY_ROWS/],
+          ["max_bytes_to_read", 12_000_000, /did not finish: .*TOO_MANY_BYTES/],
+          ["max_partitions_to_read", 1, /The new table gets 3 partitions/],
+        ] as const) {
+          const url = new URL(p.url);
+          url.searchParams.set("clickhouse_setting_" + setting, String(value));
+          yield* run(
+            [
+              process.execPath,
+              cli,
+              "rebuild",
+              "create",
+              "events",
+              p.migrations,
+            ],
+            url.href,
+            reason,
+            p.cwd,
+          );
+        }
+        yield* p.cmd(["rebuild", "create", "events", "--preview"]);
+      }),
+  );
   // The new table has partitions and the old one has none, so only reads of the
   // new one need more than the primary key.
   it.effect("rebuilds with settings that force an index", () =>
@@ -750,7 +917,7 @@ serverTests("Rebuild create", (it) => {
         yield* run(
           [process.execPath, cli, ...create, p.migrations],
           url.href,
-          /reads all of events.*columns to read/,
+          /did not finish: ClickHouse stopped it with TOO_MANY_COLUMNS.*nothing wrong with the rows/,
           p.cwd,
         );
         // The same definition again, which ClickHouse does not compare with the
@@ -761,7 +928,10 @@ serverTests("Rebuild create", (it) => {
           "ALTER TABLE events ADD CONSTRAINT small CHECK (`my id` < 100) AND (tenant != 9)",
         ])
           yield* p.command(sql);
-        yield* p.cmd(create, /break the constraint small/);
+        yield* p.cmd(
+          create,
+          /break CONSTRAINT small.*SELECT \* FROM events WHERE/,
+        );
         yield* p.command("DELETE FROM events WHERE id = 500");
         yield* p.cmd([...create, "--preview"]);
       }),

@@ -9,6 +9,7 @@ import { checkVisible, ExactJournals, jobJournal } from "./journal.ts";
 import { rebuildsIn } from "./model.ts";
 import type { Event } from "./plan.ts";
 import { partitionParts, rangeColumn } from "./rebuild.ts";
+import { computedOnInsert } from "./rehearsal.ts";
 import { load } from "./source.ts";
 import { validateDeployment } from "./validate.ts";
 
@@ -356,3 +357,48 @@ it("the guide sets everything that the copy sets", () => {
     session_timezone: "",
   });
 });
+
+it.effect("finds everything that an insert computes in a definition", () =>
+  Effect.gen(function* () {
+    const found = yield* computedOnInsert(
+      `CREATE TABLE t (
+        \`id\` UInt64, type String, v Array(Float32),
+        INDEX a (lower(type), id) TYPE minmax GRANULARITY 1,
+        INDEX b v TYPE vector_similarity('hnsw', 'L2Distance', 2) GRANULARITY 1,
+        CONSTRAINT c CHECK (id > 0) OR (id = 0),
+        CONSTRAINT d ASSUME id > 0,
+        PROJECTION e (WITH id + 1 AS n SELECT n, type ORDER BY (type, n)),
+        PROJECTION f (SELECT (id, 1).1, count() GROUP BY id),
+        PROJECTION g INDEX lower(type) TYPE basic
+      ) ENGINE = MergeTree PARTITION BY id % 7 PRIMARY KEY id ORDER BY (id, type) SAMPLE BY id SETTINGS index_granularity = 1 COMMENT 'ORDER BY x';`,
+    );
+    const sql = (parts: readonly { what: string; sql: string }[]) =>
+      parts.map((p) => [p.what, p.sql]);
+    expect(sql(found.expressions)).toEqual([
+      ["INDEX a", "(lower(type), id)"],
+      ["INDEX b", "v"],
+      ["PROJECTION g", "lower(type)"],
+      ["PARTITION BY", "id % 7"],
+      ["PRIMARY KEY", "id"],
+      ["ORDER BY", "(id, type)"],
+      ["SAMPLE BY", "id"],
+    ]);
+    expect(sql(found.checks)).toEqual([
+      ["CONSTRAINT c", "(id > 0) OR (id = 0)"],
+    ]);
+    expect(sql(found.projections)).toEqual([
+      [
+        "PROJECTION e",
+        "WITH id + 1 AS n SELECT n, type, tuple((type, n)) FROM {rows}",
+      ],
+      ["PROJECTION f", "SELECT (id, 1).1, count() FROM {rows} GROUP BY id"],
+    ]);
+    expect(found.unknown).toEqual(["INDEX b"]);
+    expect(found.partition).toBe("id % 7");
+    expect([...found.types]).toEqual([
+      ["id", "UInt64"],
+      ["type", "String"],
+      ["v", "Array"],
+    ]);
+  }),
+);

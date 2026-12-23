@@ -78,6 +78,14 @@ If `CLICKBOX_URL` is set, `create` also asks that database for everything that w
 
 Review the file and commit it with the change to `schema/`. Do not add statements to it.
 
+### The check of all rows
+
+`create` and the `migrate apply` that waits for the copy also read every row of the table, and compute what ClickHouse computes when it inserts that row into the new table: the new types, keys, constraints, indexes and projections. So you learn before the pause that, for example, `toDate(day)` fails for some rows, or that a limit such as `max_rows_to_read` is too low for the comparison at the end of the copy. The check writes nothing, writes can continue, and you can stop it at any time.
+
+It reads the table twice. On a test table with 8 million rows it took about 3 seconds each time, and the copy took 19. Expect more if the new keys or projections are costly to compute.
+
+`migrate plan` and `rebuild run` do not repeat it. It cannot foresee everything: the copy can still stop if memory or disk space runs out, the connection is lost, the table gets too many parts, or a row that does not fit arrives after the check. The old table keeps all its rows then. See [if it stops](#if-it-stops).
+
 ## 2. Create the new table
 
 ```sh
@@ -85,7 +93,7 @@ npx clickbox migrate plan
 npx clickbox migrate apply
 ```
 
-If `events` holds rows, `apply` creates an empty `events_new` and stops there with exit code 1. That is expected:
+If `events` holds rows, `apply` [checks all of them](#the-check-of-all-rows), creates an empty `events_new` and stops there with exit code 1. That is expected:
 
 ```text
 1 statements applied. events holds 12,400,000 rows (1.9 GiB, 80.0 GiB free). Pause writes, then run clickbox rebuild run events --ingestion-paused. Keep writes to events paused until clickbox migrate apply has swapped the tables.
@@ -156,6 +164,7 @@ ClickHouse refuses to drop tables above 50 GB by default. See `max_table_size_to
 | "Unknown outcome for batch", because the connection was lost or the command was stopped | Wait until the insert has ended, then run `rebuild resolve events`. It looks in the query log. If the insert succeeded, continue with `rebuild run`. If it failed, run `rebuild restart events`. |
 | "is not the same in both tables" | Something wrote during the copy. Pause it, then run `rebuild restart events`. |
 | A limit such as `max_execution_time` or `max_memory_usage` stopped a statement | Raise the limit that the error names. Then run `rebuild status events`, which says how to go on. |
+| A row does not fit the new table, for example because it arrived after the check | Run `rebuild status events`, which says how to go on. If you need time to correct the row, resume writes. Then run `rebuild restart events` and start again at step 3. |
 | A restart was interrupted | Run `rebuild resolve events`. It asks you to confirm that the restart is not running any more. Then run `rebuild restart events` again. |
 | A backfill has started and is not verified | Finish it first. A swap waits for every backfill of the project. |
 | The connection was lost during the swap or the rename | Keep writes paused and run `migrate resolve <attempt-id>` with the ID from the error. See [recovery](recovery.md#recover-from-a-lost-table-swap). |
@@ -249,8 +258,8 @@ With `CLICKBOX_URL`, it also stops for:
 - an account with another `session_timezone` than the server
 - missing grants, settings that your account may not change, too little disk space, or a database that is not `Atomic`
 - a `DEFAULT` such as `now()` that older rows do not store
-- rows that break a constraint of the table, for example because it was added after them
-- an account that may not read the whole table, for example because of a low `max_rows_to_read`
+- rows that do not fit the new table, such as text that the new key cannot read as a date, or rows that are older than a constraint and break it
+- a limit that stops the [check of all rows](#the-check-of-all-rows)
 
 Incremental views that read the table stay as they are. The copy does not run them, and after the swap they get new rows from the new table. A view with `REFRESH` that adds rows to the table is a writer: stop it with `SYSTEM STOP VIEW` when you pause writes, and start it after the swap.
 

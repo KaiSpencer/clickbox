@@ -651,7 +651,14 @@ const applyLive = Effect.fn("Migrator.applyLive")(function* (
     jobs: pending.some((step) => step.requires),
   });
   yield* checkBaseline(pending);
-  const copyStop = yield* waitingRebuild(root, id, steps, pending, history);
+  const copyStop = yield* waitingRebuild(
+    root,
+    id,
+    steps,
+    pending,
+    history,
+    true,
+  );
   const now = pending.slice(0, copyStop?.index);
   const missingJobs = yield* jobsWithoutFiles(root, id, now);
   const approved = yield* preflight(
@@ -854,7 +861,7 @@ function makeMigrator(lock: Semaphore.Semaphore) {
           );
           if (preview) yield* checkBaseline(pending);
           const copyStop = preview
-            ? yield* waitingRebuild(root, id, steps, pending, history)
+            ? yield* waitingRebuild(root, id, steps, pending, history, false)
             : undefined;
           const now = pending.slice(0, copyStop?.index);
           const missingJobs = preview
