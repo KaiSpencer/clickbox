@@ -856,6 +856,18 @@ it.live.each<readonly [string, string, string | undefined, string?]>([
     "Dictionary",
   ],
   [
+    "a dictionary whose WHERE has a column with a dot after IN",
+    "CREATE DICTIONARY other.o (id UInt64) PRIMARY KEY id SOURCE(CLICKHOUSE(TABLE 'x' DB 'other' WHERE 'id IN `app.t`')) LAYOUT(FLAT()) LIFETIME(0)",
+    "Cannot tell whether",
+    "Dictionary",
+  ],
+  [
+    "a dictionary whose query reads a table with a dot in its name",
+    "CREATE DICTIONARY other.o (id UInt64) PRIMARY KEY id SOURCE(CLICKHOUSE(QUERY 'SELECT id FROM `app.t`')) LAYOUT(FLAT()) LIFETIME(0)",
+    "Cannot tell whether",
+    "Dictionary",
+  ],
+  [
     // The database is the default one of a user, so only a swap stops.
     "a dictionary with a plain name in its query",
     "CREATE DICTIONARY other.o (id UInt64) PRIMARY KEY id SOURCE(CLICKHOUSE(QUERY 'SELECT id FROM t')) LAYOUT(FLAT()) LIFETIME(0)",

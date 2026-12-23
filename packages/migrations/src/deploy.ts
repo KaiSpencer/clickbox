@@ -362,6 +362,19 @@ const withNames = (value: unknown): readonly string[] =>
         ...Object.values(value).flatMap(withNames),
       ]
     : [];
+const identifierNode = Schema.is(
+  Schema.Struct({
+    type: Schema.Literals(["Identifier", "TableIdentifier"]),
+    name: Schema.String,
+  }),
+);
+// Whether a query has `db.t`, quoted as one name. It can be a column or a table
+// with a dot in its name. The parser gives db.t two parts.
+const quotes = (value: unknown, name: string): boolean =>
+  !!value &&
+  typeof value === "object" &&
+  ((identifierNode(value) && value.name === name && !("name_parts" in value)) ||
+    Object.values(value).some((item) => quotes(item, name)));
 // ClickHouse records no edge for a view, Buffer, Distributed or Merge table.
 // Read the sources from each definition, by name in the object's database.
 export const reads = (
@@ -394,6 +407,7 @@ function readsTable(
     ),
     ...[...read.functions].map((f) => functionReads(f, home, database, table)),
   ]);
+  if (used === true && quotes(ast, name)) return "unclear";
   if (used || !proxy(ast)) return used;
   const engine = ast.storage.engine.name;
   const args = ast.storage.engine.arguments.children;
