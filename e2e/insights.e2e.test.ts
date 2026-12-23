@@ -372,11 +372,21 @@ serverTests("clickbox insights", (it) => {
 
         // Benchmarks are code of the project, which needs no database address.
         yield* p.fs.makeDirectory(join(p.dir, "benchmarks"));
+        yield* p.file(
+          "env.ts",
+          "export const address = process.env.CLICKBOX_URL;\n",
+        );
+        const settings = join(p.dir, "clickbox.config.ts");
+        yield* p.file(
+          "clickbox.config.ts",
+          'import "./env.ts";\n' + (yield* p.fs.readFileString(settings)),
+        );
         const sample = (rows: number, options = "") =>
           p.file(
             "benchmarks/users.bench.ts",
             `import query from "../queries/user.sql";
-if (process.env.CLICKBOX_URL) throw new Error("address");
+import { address } from "../env.ts";
+if (process.env.CLICKBOX_URL || address) throw new Error("address");
 export default [
   { table: "users", source: "./users.sql", rows: ${rows} },
   { name: "User", query${options}, params: {

@@ -327,7 +327,9 @@ export const suggest = Effect.fn("Insights.suggest")(function* ({
   // Commands can run in another directory than the project's, so name it.
   const from = (path: string) => {
     const shown = display(process.cwd(), path);
-    return /^[\w./-]+$/.test(shown) ? shown : JSON.stringify(shown);
+    return /^[\w./-]+$/.test(shown)
+      ? shown
+      : "'" + shown.replaceAll("'", "'\\''") + "'";
   };
   const migrations = from(target.migrations);
   const inProject =

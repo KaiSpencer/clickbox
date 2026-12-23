@@ -81,8 +81,16 @@ const run = Effect.fn("Insights.run")(function* (args: string[]) {
   if (!url)
     throw new InputError("Set CLICKBOX_URL to the server to read the log of");
   const target = project(values.project);
+  // Benchmarks can share a module with the config, and must not find the
+  // address in it. It is needed again to read the log.
+  if (values.suggest) delete process.env.CLICKBOX_URL;
   const settings = yield* config(target.root).pipe(
     Effect.mapError(() => new InputError("Invalid clickbox.config.ts")),
+    Effect.ensuring(
+      Effect.sync(() => {
+        process.env.CLICKBOX_URL = url;
+      }),
+    ),
   );
   if (settings.migrations) target.migrations = settings.migrations;
   const benchmarks = settings.benchmarks?.directory;
