@@ -850,6 +850,12 @@ it.live.each<readonly [string, string, string | undefined, string?]>([
     "WindowView",
   ],
   [
+    "a dictionary whose query has a column of WITH after IN",
+    "CREATE DICTIONARY other.o (id UInt64) PRIMARY KEY id SOURCE(CLICKHOUSE(QUERY 'WITH app AS (SELECT id, [1, 2] AS t FROM other.x) SELECT id FROM app WHERE id IN app.t')) LAYOUT(FLAT()) LIFETIME(0)",
+    "Cannot tell whether",
+    "Dictionary",
+  ],
+  [
     // The database is the default one of a user, so only a swap stops.
     "a dictionary with a plain name in its query",
     "CREATE DICTIONARY other.o (id UInt64) PRIMARY KEY id SOURCE(CLICKHOUSE(QUERY 'SELECT id FROM t')) LAYOUT(FLAT()) LIFETIME(0)",

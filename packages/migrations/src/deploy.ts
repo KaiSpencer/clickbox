@@ -351,6 +351,17 @@ export function additionBreaks(
     ? "needs " + table + " to keep its number of columns"
     : undefined;
 }
+const withElement = Schema.is(
+  Schema.Struct({ type: Schema.Literal("WithElement"), name: Schema.String }),
+);
+// The names of the queries in WITH.
+const withNames = (value: unknown): readonly string[] =>
+  value && typeof value === "object"
+    ? [
+        ...(withElement(value) ? [value.name] : []),
+        ...Object.values(value).flatMap(withNames),
+      ]
+    : [];
 // ClickHouse records no edge for a view, Buffer, Distributed or Merge table.
 // Read the sources from each definition, by name in the object's database.
 export const reads = (
@@ -369,6 +380,7 @@ function readsTable(
   const read = queryReads(ast);
   const called = new Set([
     ...aliases(ast),
+    ...withNames(ast),
     ...[...read.tables].map((n) => n.split(".").at(-1)),
   ]);
   const used = either([
@@ -756,7 +768,7 @@ const usesTable = Effect.fnUntraced(function* (
         parseSql(
           // A condition can qualify a column with the name of its table.
           key === "where"
-            ? `SELECT 1 FROM system.one AS \`${values.get("table")?.split(".").at(-1) ?? "t"}\` WHERE (${sql})`
+            ? `SELECT 1 FROM (SELECT 1) AS \`${values.get("table")?.split(".").at(-1) ?? "t"}\` WHERE (${sql})`
             : sql,
         ),
       );
