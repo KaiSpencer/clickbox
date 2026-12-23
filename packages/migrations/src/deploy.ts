@@ -121,11 +121,22 @@ const tableExists = Effect.fn("Migration.tableExists")(function* (
   )(yield* db.rows("EXISTS TABLE " + name));
   return result === 1;
 });
-// CREATE OR REPLACE VIEW deletes whatever has the name, even a table with its
-// rows. Call this right before the statement, with the UUID of the view that it
-// may replace, or none if nothing may have the name.
-export const replaceable = Effect.fn("Migration.replaceable")(function* (
+// Whether a refused CREATE VIEW left nothing behind.
+export const nothingCreated = (
   step: MigrationSteps[number],
+  replaced: string | undefined,
+) =>
+  step.kind !== "ordinaryView" || replaced
+    ? Effect.succeed(true)
+    : tableExists(step.target).pipe(
+        Effect.map((exists) => !exists),
+        Effect.orElseSucceed(() => false),
+      );
+// CREATE OR REPLACE VIEW deletes whatever has the name, even a table with its
+// rows, and IF NOT EXISTS keeps it. Call this right before the statement, with the UUID of the view that it
+// may replace, or none if nothing may have the name.
+export const creatable = Effect.fn("Migration.creatable")(function* (
+  step: Extract<MigrationSteps[number], { kind: "ordinaryView" }>,
   expected: string | undefined,
 ) {
   const db = yield* Database;
@@ -134,7 +145,7 @@ export const replaceable = Effect.fn("Migration.replaceable")(function* (
   if (!granted(yield* db.rows("CHECK GRANT " + grant)))
     return yield* fault(
       step.path,
-      `Cannot check what CREATE OR REPLACE VIEW would delete. Missing grant ${grant}.`,
+      `Cannot check what already has the name ${target}. Missing grant ${grant}.`,
     );
   const found = yield* Schema.decodeUnknownEffect(
     Schema.Array(Schema.Struct({ engine: Schema.String, uuid: Schema.String })),
@@ -151,7 +162,11 @@ export const replaceable = Effect.fn("Migration.replaceable")(function* (
   )
     return yield* fault(
       step.path,
-      `${target} is not the ${expected === undefined ? "new name" : "view"} that was planned, and CREATE OR REPLACE VIEW would delete it. Review migrate plan again.`,
+      (expected === undefined
+        ? target + " exists, but no migration created it"
+        : target + " is not the view that was planned") +
+        (step.replace ? ", and CREATE OR REPLACE VIEW would delete it." : ".") +
+        " Review migrate plan again.",
     );
 });
 export const createdIdentity = Effect.fn("Migration.createdIdentity")(
@@ -1722,7 +1737,11 @@ export const resolveAttempt = Effect.fn("Migration.resolve")(function* (
     step.kind === "ordinaryView";
   // The UUID of the view that CREATE OR REPLACE VIEW was sent to replace.
   const old = step.kind === "ordinaryView" ? attempt.split(":")[1] : undefined;
-  if (created && (yield* createRejected(attempt, step.target, step.sql, old))) {
+  if (
+    created &&
+    (yield* createRejected(attempt, step.target, step.sql, old)) &&
+    (yield* nothingCreated(step, old))
+  ) {
     const rejected = { ...event, phase: "failed" } as const;
     yield* Effect.fromResult(plan(steps, [...events, rejected]));
     yield* journal.append(rejected);

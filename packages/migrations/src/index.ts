@@ -21,7 +21,8 @@ import {
   awaitRewrite,
   preflight,
   provenAbsent,
-  replaceable,
+  creatable,
+  nothingCreated,
   tableIdentity,
   tableUuid,
 } from "./deploy.ts";
@@ -165,8 +166,10 @@ const execute = Effect.fn("Migrator.execute")(function* (
   if (other && step.kind === "exchangeTables") yield* unchanged(step.to, other);
   // The view that CREATE OR REPLACE VIEW may replace. Its UUID shows later
   // whether the statement ran.
-  const replaces = live && step.kind === "ordinaryView" && step.replace;
-  const old = replaces ? live.identities.get(step.target) : undefined;
+  const old =
+    step.kind === "ordinaryView" && step.replace
+      ? live?.identities.get(step.target)
+      : undefined;
   const attempt = [crypto.randomUUID(), identity, other, old]
     .filter(Boolean)
     .join(":");
@@ -236,8 +239,8 @@ const execute = Effect.fn("Migrator.execute")(function* (
       ),
     );
   }
-  if (replaces)
-    yield* replaceable(step, old).pipe(
+  if (live && step.kind === "ordinaryView")
+    yield* creatable(step, old).pipe(
       Effect.catch((error) =>
         Effect.gen(function* () {
           const recorded = yield* Effect.isSuccess(record("failed"));
@@ -246,8 +249,7 @@ const execute = Effect.fn("Migrator.execute")(function* (
             reason:
               ("reason" in error && error._tag === "InvalidMigration"
                 ? error.reason
-                : "Cannot check what this statement would replace. " +
-                  error.message) +
+                : "Cannot check what already has this name. " + error.message) +
               " This statement was not sent." +
               (recorded
                 ? ""
@@ -308,7 +310,8 @@ const execute = Effect.fn("Migrator.execute")(function* (
       (live &&
         /^(create|view|ordinaryView)$/.test(step.kind) &&
         serverException(error) &&
-        (yield* createAbsent(attempt, step.target, old))) ||
+        (yield* createAbsent(attempt, step.target, old)) &&
+        (yield* nothingCreated(step, old))) ||
       swapRefused
     ) {
       yield* record("failed");

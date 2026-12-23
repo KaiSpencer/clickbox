@@ -436,6 +436,57 @@ serverTests("ordinary views", (it) => {
   );
 
   it.effect.skipIf(!createUsers)(
+    "does not take a view that a row policy hides for its own",
+    () =>
+      Effect.gen(function* () {
+        const p = yield* project;
+        yield* p.command("CREATE VIEW v AS SELECT 2 AS x");
+        const hidden = yield* blind(p);
+        const sent = /^CREATE VIEW/;
+        for (const [name, sql] of [
+          ["kept", "CREATE VIEW IF NOT EXISTS v AS SELECT 1 AS x"],
+          ["plain", "CREATE VIEW v AS SELECT 1 AS x"],
+        ] as const) {
+          const dir = yield* p.addMigration(name, sql);
+          const path = dir + "/migration.sql";
+          const seen = yield* proxy(hidden);
+          yield* p.at(seen.url)(
+            ["migrate", "apply"],
+            /v exists, but no migration created it\. Review.* This statement was not sent/,
+          );
+          expect(seen.requests.some((r) => sent.test(r.sql))).toBe(false);
+          expect(yield* p.phases(path)).toEqual(["failed", "started"]);
+          yield* p.fs.remove(`${p.migrations}/${dir}`, { recursive: true });
+        }
+        // It appears after the check, and ClickHouse refuses the statement.
+        const dir = yield* p.addMigration(
+          "late",
+          "CREATE VIEW v AS SELECT 1 AS x",
+        );
+        const late = yield* proxy(hidden, {
+          rules: [
+            {
+              match: /^EXISTS TABLE v/,
+              once: true,
+              fault: { status: 200, body: '{"result":0}\n' },
+            },
+          ],
+        });
+        yield* p.at(late.url)(["migrate", "apply"], /Unknown outcome/);
+        expect(yield* p.phases(dir + "/migration.sql")).toEqual([
+          "started",
+          "unknown",
+        ]);
+        const attempt = late.sent(sent)[0]!.queryId!;
+        yield* p.command("SYSTEM FLUSH LOGS");
+        yield* p.at(hidden)(
+          ["migrate", "resolve", attempt],
+          /Cannot prove the intended change/,
+        );
+      }),
+  );
+
+  it.effect.skipIf(!createUsers)(
     "does not take a view that a row policy hides for dropped",
     () =>
       Effect.gen(function* () {
