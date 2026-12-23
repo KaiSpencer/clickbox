@@ -110,11 +110,18 @@ const one = <S extends Schema.Top>(row: S) =>
 const literal = (text: string) => text.replace(/[\\^$.*+?()[\]{}|]/g, "\\$&");
 const here = "database=currentDatabase() AND table={table:String}";
 
+// A row policy hides rows of a system table without an error. This count comes
+// from the table itself, so it shows whether the account sees every part. An
+// alias called active would replace the column of that name in a filter.
+const activeParts =
+  "(SELECT toUInt32(ifNull(any(active_parts),0)) FROM system.tables WHERE database=currentDatabase() AND name={table:String}) AS total";
+const visibleParts = `(SELECT toUInt32(uniqExact(name)) FROM system.parts_columns WHERE ${here} AND active) AS visible`;
+const undefinedColumns = `FROM system.parts_columns WHERE ${here} AND active AND column NOT IN (SELECT name FROM system.columns WHERE ${here})`;
+
 const columnFiles = `SELECT
-  (SELECT toUInt32(count()) FROM system.parts_columns WHERE ${here} AND active
-    AND (column={name:String} OR startsWith(column,concat({name:String},'.')))
-    AND column NOT IN (SELECT name FROM system.columns WHERE ${here})) AS files,
-  (SELECT toUInt32(count()) FROM system.parts_columns WHERE ${here} AND active) AS visible,
+  (SELECT toUInt32(count()) ${undefinedColumns}
+    AND (column={name:String} OR startsWith(column,concat({name:String},'.')))) AS files,
+  ${visibleParts}, ${activeParts},
   (SELECT toUInt32(count()) FROM system.mutations WHERE ${here} AND NOT is_done AND match(command,{pattern:String})) AS running`;
 // ClickHouse does not say which index the files of a part belong to. The parts
 // count all of them, and the other table only those of the defined indexes.
@@ -123,12 +130,46 @@ const columnFiles = `SELECT
 // ClickHouse writes a name into a command as SQL, with escapes of its own, so
 // wait for every unfinished drop of an index and not only for this name.
 const indexSizes = {
-  all: `SELECT toString(sum(secondary_indices_compressed_bytes)) AS bytes, toUInt32(count()) AS visible, concat(toString(count()),':',toString(sum(cityHash64(name)))) AS parts FROM system.parts WHERE ${here} AND active`,
+  all: `SELECT toString(sum(secondary_indices_compressed_bytes)) AS bytes, toUInt32(count()) AS visible, ${activeParts}, toString(sum(cityHash64(name))) AS parts FROM system.parts WHERE ${here} AND active`,
   defined: `SELECT toString(sum(data_compressed_bytes)) AS bytes FROM system.data_skipping_indices WHERE ${here}`,
   running: `SELECT toUInt32(count()) AS running FROM system.mutations WHERE ${here} AND NOT is_done AND position(command,'DROP INDEX ')>0`,
 };
 const bytes = Schema.Struct({ bytes: Schema.String });
-const indexFiles = Effect.fn("Leftovers.indexFiles")(function* (table: string) {
+
+// The counts and sizes are not read at the same moment, so an insert or a merge
+// can come between. Undefined if no reading was consistent.
+const consistent = Effect.fn("Leftovers.consistent")(function* <A, E, R>(
+  read: Effect.Effect<A | undefined, E, R>,
+) {
+  for (let i = 0; i < 40; i++) {
+    if (i) yield* Effect.sleep("100 millis");
+    const found = yield* read;
+    if (found !== undefined) return found;
+  }
+  return undefined;
+});
+
+const columnState = Effect.fn("Leftovers.columnState")(function* (
+  table: string,
+  name: string,
+  pattern: string,
+) {
+  const db = yield* Database;
+  const [row] = yield* one(
+    Schema.Struct({
+      files: count,
+      visible: count,
+      total: count,
+      running: count,
+    }),
+  )(yield* db.rows(columnFiles, { table, name, pattern }));
+  // What it does see is reason enough to stop.
+  return row.files || row.running || row.visible === row.total
+    ? row
+    : undefined;
+});
+
+const indexState = Effect.fn("Leftovers.indexState")(function* (table: string) {
   const db = yield* Database;
   const parts = Effect.flatMap(
     db.rows(indexSizes.all, { table }),
@@ -136,6 +177,7 @@ const indexFiles = Effect.fn("Leftovers.indexFiles")(function* (table: string) {
       Schema.Struct({
         ...bytes.fields,
         visible: count,
+        total: count,
         parts: Schema.String,
       }),
     ),
@@ -143,24 +185,21 @@ const indexFiles = Effect.fn("Leftovers.indexFiles")(function* (table: string) {
   const [{ running }] = yield* one(Schema.Struct({ running: count }))(
     yield* db.rows(indexSizes.running, { table }),
   );
-  if (running) return { files: 0, visible: 0, running };
-  // An insert or a merge between the two reads changes one size only. So the
-  // comparison counts only if the table had the same parts before and after.
-  for (let i = 0; i < 40; i++) {
-    if (i) yield* Effect.sleep("100 millis");
-    const [before] = yield* parts;
-    const [defined] = yield* one(bytes)(
-      yield* db.rows(indexSizes.defined, { table }),
-    );
-    const [after] = yield* parts;
-    if (before.parts === after.parts && before.bytes === after.bytes)
-      return {
-        files: BigInt(before.bytes) > BigInt(defined.bytes) ? 1 : 0,
-        visible: before.visible,
-        running,
-      };
-  }
-  return undefined;
+  if (running) return { files: 0, running };
+  const [before] = yield* parts;
+  const [defined] = yield* one(bytes)(
+    yield* db.rows(indexSizes.defined, { table }),
+  );
+  const [after] = yield* parts;
+  const extra = BigInt(before.bytes) - BigInt(defined.bytes);
+  return before.visible === before.total &&
+    before.visible === after.visible &&
+    before.parts === after.parts &&
+    before.bytes === after.bytes &&
+    // The defined indexes cannot have more than all of them.
+    extra >= 0n
+    ? { files: extra ? 1 : 0, running }
+    : undefined;
 });
 
 // To rewrite the table also deletes the only copy of the values of a column
@@ -170,26 +209,33 @@ const rewriteAdvice = Effect.fn("Leftovers.rewriteAdvice")(function* (
   table: string,
 ) {
   const db = yield* Database;
-  const columns = yield* Effect.result(
+  const found = yield* Effect.result(
     db
       .rows(
-        `SELECT DISTINCT column FROM system.parts_columns WHERE ${here} AND active AND column NOT IN (SELECT name FROM system.columns WHERE ${here}) ORDER BY column`,
+        `SELECT (SELECT arraySort(groupUniqArray(column)) ${undefinedColumns}) AS columns, ${visibleParts}, ${activeParts}`,
         { table },
       )
       .pipe(
         Effect.flatMap(
-          Schema.decodeUnknownEffect(
-            Schema.Array(Schema.Struct({ column: Schema.String })),
+          one(
+            Schema.Struct({
+              columns: Schema.Array(Schema.String),
+              visible: count,
+              total: count,
+            }),
           ),
         ),
+        Effect.map(([row]) => row),
       ),
   );
+  const columns = found._tag === "Success" ? found.success.columns : [];
+  const complete =
+    found._tag === "Success" && found.success.visible === found.success.total;
   const optimize = `OPTIMIZE TABLE ${table} FINAL, which rewrites the whole table without the old files, then try again. See "A stopped cleanup" in the recovery guide.`;
-  if (columns._tag === "Success" && !columns.success.length)
-    return `Run ${optimize}`;
+  if (complete && !columns.length) return `Run ${optimize}`;
   return (
-    (columns._tag === "Success"
-      ? `The table has stored values of ${columns.success.map((c) => c.column).join(", ")}, which it does not define. If a rename of such a column was stopped, they are its only copy`
+    (columns.length
+      ? `The table has stored values of ${columns.join(", ")}, which it does not define. If a rename of such a column was stopped, they are its only copy`
       : "Clickbox cannot check whether a rename in this table was stopped too. If one was, the files have the only copy of its values") +
     `, and OPTIMIZE TABLE would delete them, so repair the rename first. Otherwise, run ${optimize}`
   );
@@ -232,16 +278,9 @@ export const leftover = Effect.fn("Leftovers.leftover")(function* (
   const quoted = '[`"]?' + literal(name) + '[`"]?';
   const pattern = `(DROP COLUMN (IF EXISTS )?${quoted}([ ),]|$)|RENAME COLUMN (IF EXISTS )?${quoted} TO )`;
   const state = yield* Effect.result(
-    kind === "index"
-      ? indexFiles(table)
-      : db.rows(columnFiles, { table, name, pattern }).pipe(
-          Effect.flatMap(
-            one(
-              Schema.Struct({ files: count, visible: count, running: count }),
-            ),
-          ),
-          Effect.map(([row]) => row),
-        ),
+    consistent(
+      kind === "index" ? indexState(table) : columnState(table, name, pattern),
+    ),
   );
   if (state._tag === "Failure") {
     const error = state.failure;
@@ -259,15 +298,10 @@ export const leftover = Effect.fn("Leftovers.leftover")(function* (
     return `Cannot check whether ClickHouse has deleted the files of ${object}. ${error.message}`;
   }
   if (!state.success)
-    return `Cannot check whether ${table} has files of an earlier index, because its parts changed during every check. Try again while there are fewer inserts.`;
-  const { files, visible, running } = state.success;
+    return `Cannot check whether ${table} has files of an earlier ${kind}. Either its parts changed during every check, or this account does not see all of them. Try again while there are fewer inserts. If that does not help, check for a row policy on ${kind === "index" ? "system.parts or system.data_skipping_indices" : "system.parts_columns"}.`;
+  const { files, running } = state.success;
   if (running)
     return `ClickHouse is still deleting the files of ${kind === "index" ? `a dropped index of ${table}` : object}. Until it has finished, ${kind === "index" ? "a new index can hide rows" : "a new column with this name can get the old values"}. Wait until system.mutations has no unfinished mutation for ${table}, then try again. If a mutation fails, latest_fail_reason says why.`;
-  // A row policy hides rows of a system table without an error.
-  if (!visible && !found.empty)
-    return yield* unchecked(
-      `This account sees no parts of ${table}, although the table has rows. Check for a row policy on ${kind === "index" ? "system.parts" : "system.parts_columns"}.`,
-    );
   if (!files) return undefined;
   return (
     (kind === "index"

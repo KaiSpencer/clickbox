@@ -93,14 +93,20 @@ const inserting = (inserts: number, known = true) => {
   const db = Layer.succeed(Database)({
     rows: (sql: string) =>
       Effect.sync(() => {
-        if (sql.includes("system.tables"))
+        if (sql.startsWith("SELECT engine"))
           return [{ engine: "MergeTree", empty: 0 }];
         if (sql.includes("system.mutations")) return [{ running: 0 }];
-        if (sql.includes("system.parts_columns")) return [];
+        if (sql.includes("system.parts_columns"))
+          return [{ columns: [], visible: parts, total: parts }];
         const size = 1000 + 200 * (parts - 1);
         if (sql.includes("system.parts "))
           return [
-            { bytes: String(size + 100), visible: parts, parts: String(parts) },
+            {
+              bytes: String(size + 100),
+              visible: parts,
+              total: parts,
+              parts: String(parts),
+            },
             inserts-- > 0 && parts++,
           ].slice(0, 1);
         return [{ bytes: String(size) }];
@@ -127,31 +133,78 @@ it.effect("finds index files while inserts change the sizes", () =>
   }),
 );
 
-it.effect.each<readonly ["column" | "index", string]>([
-  ["column", "system.parts_columns"],
-  ["index", "system.parts"],
-])("does not take hidden parts for a finished cleanup: %s", ([kind, table]) =>
+// What an account sees of a table with two parts.
+const seeing = (
+  kind: "column" | "index",
+  row: Record<string, unknown>,
+  defined = "0",
+) =>
   Effect.gen(function* () {
-    const check = (empty: 0 | 1) =>
+    const fiber = yield* Effect.forkChild(
       notReady("t", [{ kind, name: "x", known: true }]).pipe(
         Effect.provideService(Database, {
           rows: (sql: string) =>
             Effect.succeed([
-              sql.includes("FROM system.tables")
-                ? { engine: "MergeTree", empty }
-                : {
-                    files: 0,
-                    visible: 0,
-                    running: 0,
-                    bytes: "0",
-                    parts: "0:0",
-                  },
+              sql.startsWith("SELECT engine")
+                ? { engine: "MergeTree", empty: 0 }
+                : sql.includes("system.data_skipping_indices")
+                  ? { bytes: defined }
+                  : {
+                      files: 0,
+                      running: 0,
+                      bytes: "0",
+                      parts: "1",
+                      columns: [],
+                      visible: 2,
+                      total: 2,
+                      ...row,
+                    },
             ]),
           command: () => Effect.die("Unexpected write"),
           append: () => Effect.die("Unexpected write"),
         }),
-      );
-    expect(yield* check(0)).toContain(`row policy on ${table}.`);
-    expect(yield* check(1)).toBeUndefined();
+      ),
+    );
+    yield* TestClock.adjust("1 minute");
+    return yield* Fiber.join(fiber);
+  });
+it.effect("does not take hidden parts for a finished cleanup", () =>
+  Effect.gen(function* () {
+    for (const kind of ["column", "index"] as const) {
+      expect(yield* seeing(kind, {})).toBeUndefined();
+      for (const visible of [0, 1])
+        expect(yield* seeing(kind, { visible })).toMatch(
+          /does not see all of them.*row policy on system\.parts/,
+        );
+    }
+    expect(yield* seeing("index", { bytes: "100" }, "200")).toMatch(
+      /does not see all of them/,
+    );
+  }),
+);
+it.effect("advises a plain rewrite only if it sees every column", () =>
+  Effect.gen(function* () {
+    const index = { bytes: "100" };
+    expect(yield* seeing("index", index)).toContain("Run OPTIMIZE TABLE");
+    // The parts are visible, but not their columns.
+    const hidden = Database.of({
+      rows: (sql: string) =>
+        Effect.succeed([
+          sql.startsWith("SELECT engine")
+            ? { engine: "MergeTree", empty: 0 }
+            : sql.includes("system.parts_columns")
+              ? { columns: [], visible: 0, total: 1 }
+              : sql.includes("system.data_skipping_indices")
+                ? { bytes: "0" }
+                : { running: 0, parts: "1", visible: 1, total: 1, ...index },
+        ]),
+      command: () => Effect.die("Unexpected write"),
+      append: () => Effect.die("Unexpected write"),
+    });
+    expect(
+      yield* notReady("t", [{ kind: "index", name: "x" }]).pipe(
+        Effect.provideService(Database, hidden),
+      ),
+    ).toMatch(/cannot check whether a rename.*repair the rename first/);
   }),
 );
