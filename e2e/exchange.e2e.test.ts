@@ -49,7 +49,11 @@ const project = Effect.fn("Exchange.project")(function* (
       Effect.gen(function* () {
         const { confirmation } = yield* at(p.url)(["migrate", "plan"]);
         return yield* at(url)(
-          ["migrate", "apply", "--confirm", confirmation],
+          [
+            "migrate",
+            "apply",
+            ...(confirmation ? ["--confirm", confirmation] : []),
+          ],
           failure,
         );
       }),
@@ -111,6 +115,40 @@ const backfill = (p: Effect.Success<ReturnType<typeof project>>) =>
       "SELECT (SELECT count() FROM events_new WHERE id >= {from:UInt64} AND id < {to:UInt64}) = (SELECT count() FROM events WHERE id >= {from:UInt64} AND id < {to:UInt64}) AS ok",
     );
   });
+
+// Holds each request that matches until it is released. The matcher knows
+// whether a start came through before.
+const hold = Effect.fn("Exchange.hold")(function* (
+  url: string,
+  match: (sql: string, started: boolean) => boolean,
+) {
+  let release = () => {};
+  const gate = new Promise<void>((done) => (release = done));
+  let arrived = () => {};
+  const waiting = new Promise<void>((done) => (arrived = done));
+  let started = false;
+  const slow = yield* proxy(url, {
+    rules: [
+      {
+        match: ({ sql }) => {
+          const hit = match(sql, started);
+          started ||= STARTED.test(sql);
+          return hit;
+        },
+        fault: {
+          holdRequest: () => {
+            arrived();
+            return gate;
+          },
+        },
+      },
+    ],
+  });
+  return { ...slow, release, waiting: Effect.promise(() => waiting) };
+});
+const STARTED = /"phase":"started"/;
+const run = "backfill run copy --ingestion-paused".split(" ");
+const resume = "backfill resume copy --ingestion-paused".split(" ");
 
 serverTests("EXCHANGE TABLES", (it) => {
   it.effect("swaps a rebuilt table under its views", () =>
@@ -1016,7 +1054,7 @@ serverTests("EXCHANGE TABLES", (it) => {
       yield* p.addMigration("swap", swap);
       yield* p.exec(
         ["migrate", "plan"],
-        /Backfill copy has started and is not verified, and it uses events/,
+        /Backfill copy has started and is not verified/,
       );
     }),
   );
@@ -1048,116 +1086,35 @@ serverTests("EXCHANGE TABLES", (it) => {
     );
     return { ...p, begin };
   });
-  const moved = /Backfill copy has started.*raw or filled was renamed/;
-  it.effect.each<
-    readonly [
-      string,
-      readonly string[],
-      string,
-      RegExp | undefined,
-      ("waits" | "old")?,
-    ]
-  >([
+  it.effect.each<readonly [string, readonly string[], string, "waits"?]>([
     [
-      "renamed in an earlier migration",
+      "renamed the table",
       ["RENAME TABLE filled TO v2"],
       "EXCHANGE TABLES events AND v2",
-      moved,
     ],
     [
-      "renamed in the same migration",
-      [],
-      "RENAME TABLE filled TO v2;\nEXCHANGE TABLES events AND v2",
-      moved,
-    ],
-    [
-      "renamed twice",
-      ["RENAME TABLE filled TO v2"],
-      "RENAME TABLE v2 TO v3;\nEXCHANGE TABLES events AND v3",
-      moved,
-    ],
-    [
-      "swapped and then renamed",
-      [],
-      "EXCHANGE TABLES filled AND spare;\nRENAME TABLE spare TO v2;\nEXCHANGE TABLES events AND v2",
-      /Backfill copy has started.*it uses filled/,
-    ],
-    [
-      "renamed away and back",
-      ["RENAME TABLE filled TO v2", "RENAME TABLE v2 TO filled"],
-      "EXCHANGE TABLES events AND filled",
-      /Backfill copy has started.*it uses filled/,
-    ],
-    [
-      "renamed, with a new table under its old name",
-      [
-        "RENAME TABLE filled TO v2;\nCREATE TABLE filled (id UInt32) ENGINE=MergeTree ORDER BY id",
-      ],
-      "EXCHANGE TABLES events AND v2",
-      moved,
-    ],
-    [
-      "dropped and created again",
-      [],
-      "DROP TABLE filled;\nCREATE TABLE filled (id UInt32) ENGINE=MergeTree ORDER BY id;\nEXCHANGE TABLES events AND spare",
-      moved,
-    ],
-    [
-      "replaced by a view before a swap of other tables",
-      [],
-      "CREATE MATERIALIZED VIEW mv REFRESH EVERY 1 YEAR TO filled EMPTY AS SELECT id FROM raw;\nEXCHANGE TABLES events AND events_new",
-      moved,
-    ],
-    [
-      "renamed, and a later migration waits for the job",
+      "renamed the table, and a later migration waits for the job",
       ["RENAME TABLE filled TO v2"],
       "EXCHANGE TABLES events AND v2",
-      moved,
       "waits",
     ],
     [
-      "described by a journal that this version cannot read",
+      "changed nothing, and the swap uses other tables",
       [],
       "EXCHANGE TABLES events AND events_new",
-      moved,
-      "old",
-    ],
-    [
-      "renamed away and back, in a swap of other tables",
-      ["RENAME TABLE filled TO v2", "RENAME TABLE v2 TO filled"],
-      "EXCHANGE TABLES events AND events_new",
-      undefined,
-    ],
-    [
-      "renamed after a swap of other tables",
-      [],
-      "EXCHANGE TABLES events AND events_new;\nRENAME TABLE filled TO v2",
-      undefined,
     ],
   ])(
-    "follows a half filled table that was %s",
-    ([, applied, pending, reason, special]) =>
+    "refuses every swap while a job is unfinished: %s",
+    ([, applied, pending, waits]) =>
       Effect.gen(function* () {
         const p = yield* halfFilled();
         yield* p.begin;
-        const apply = Effect.gen(function* () {
-          const { confirmation } = yield* p.exec(["migrate", "plan"]);
-          yield* p.exec([
-            "migrate",
-            "apply",
-            ...(confirmation ? ["--confirm", confirmation] : []),
-          ]);
-        });
         for (const [i, sql] of applied.entries()) {
           yield* p.addMigration("applied" + i, sql);
-          yield* apply;
+          yield* p.apply(p.url);
         }
-        if (special === "old")
-          yield* p.command(
-            `ALTER TABLE ${p.journal}_backfills UPDATE digest = 'x' WHERE 1 SETTINGS mutations_sync = 1`,
-          );
         yield* p.addMigration("swap", pending);
-        if (special === "waits") {
+        if (waits) {
           const dir = yield* p.addMigration(
             "later",
             "CREATE TABLE later (id UInt32) ENGINE=MergeTree ORDER BY id",
@@ -1167,15 +1124,72 @@ serverTests("EXCHANGE TABLES", (it) => {
             '{"backfill":"copy"}',
           );
         }
-        if (!reason) {
-          yield* apply;
-          expect(yield* p.ids("events")).toEqual([2]);
-          return;
-        }
-        yield* p.exec(["migrate", "plan"], reason);
+        yield* p.exec(
+          ["migrate", "plan"],
+          /Backfill copy has started and is not verified\. No swap can run/,
+        );
         yield* p.exec(["migrate", "apply"], /./);
         expect(yield* p.ids("events")).toEqual([1]);
       }),
+  );
+
+  it.effect.each([
+    [
+      "with the view dropped",
+      "DROP VIEW mv_new;\nEXCHANGE TABLES totals AND totals_new;\nDROP TABLE totals_new",
+    ],
+    ["with the view kept", "EXCHANGE TABLES totals AND totals_new"],
+  ] as const)(
+    "refuses a table that a job half filled through a view, %s",
+    ([, pending]) =>
+      Effect.gen(function* () {
+        const p = yield* halfFilled();
+        yield* p.addMigration(
+          "totals",
+          [
+            "CREATE TABLE totals (id UInt32) ENGINE=MergeTree ORDER BY id",
+            "CREATE TABLE totals_new (id UInt32) ENGINE=MergeTree ORDER BY id",
+            "CREATE MATERIALIZED VIEW mv_new TO totals_new AS SELECT id FROM filled",
+          ].join(";\n"),
+        );
+        yield* p.exec(["migrate", "apply"]);
+        yield* p.command("INSERT INTO totals VALUES (1), (2), (3)");
+        yield* p.begin;
+        expect(yield* p.ids("totals_new")).toEqual([1, 2]);
+        yield* p.addMigration("swap", pending);
+        yield* p.exec(
+          ["migrate", "plan"],
+          /Backfill copy has started and is not verified/,
+        );
+        yield* p.exec(["migrate", "apply"], /./);
+        yield* p.exec(resume);
+        yield* p.apply(p.url);
+        expect(yield* p.ids("totals")).toEqual([1, 2, 3]);
+        yield* p.clean;
+      }),
+  );
+
+  it.effect("covers a job without files with the approval", () =>
+    Effect.gen(function* () {
+      const p = yield* halfFilled();
+      const files = join(p.dir, "backfills/copy");
+      yield* p.addMigration("swap", "EXCHANGE TABLES events AND filled");
+      const before = yield* p.exec(["migrate", "plan"]);
+      expect(before.jobsWithoutFiles).toBeUndefined();
+      yield* p.begin;
+      yield* p.fs.rename(files, files + "_elsewhere");
+      const plan = yield* p.exec(["migrate", "plan"]);
+      expect(plan.jobsWithoutFiles).toEqual(["copy"]);
+      expect(
+        yield* Effect.promise(() => start(p, p.url, ["migrate", "plan"])),
+      ).toMatch(/Backfill copy has started and was never verified/);
+      // The approval from before the job does not cover it.
+      const apply = ["migrate", "apply", "--confirm"];
+      yield* p.exec([...apply, before.confirmation], /current approval/);
+      expect(yield* p.ids("events")).toEqual([1]);
+      yield* p.exec([...apply, plan.confirmation]);
+      expect(yield* p.ids("events")).toEqual([1, 2]);
+    }),
   );
 
   it.effect("lets a swap wait for a job that is only partly done", () =>
@@ -1195,51 +1209,238 @@ serverTests("EXCHANGE TABLES", (it) => {
     }),
   );
 
-  // A job cannot start while a statement runs, but it can just before one.
-  it.effect("sees a backfill that starts after apply has checked", () =>
+  // The swap records its start and then looks for jobs. A job records its first
+  // batch and then looks for migrations.
+  it.effect.each([
+    ["with its files", false],
+    ["without its files", true],
+  ] as const)(
+    "stops a swap if a job started just before it, %s",
+    ([, elsewhere]) =>
+      Effect.gen(function* () {
+        const p = yield* halfFilled();
+        const dir = yield* p.addMigration(
+          "swap",
+          "EXCHANGE TABLES events AND filled",
+        );
+        const { confirmation } = yield* p.exec(["migrate", "plan"]);
+        const slow = yield* hold(p.url, (sql) => STARTED.test(sql));
+        const output = start(p, slow.url, [
+          "migrate",
+          "apply",
+          "--confirm",
+          confirmation,
+        ]);
+        yield* slow.waiting;
+        yield* p.begin;
+        const files = join(p.dir, "backfills/copy");
+        if (elsewhere) yield* p.fs.rename(files, files + "_elsewhere");
+        slow.release();
+        const text = yield* Effect.promise(() => output);
+        expect(text).toMatch(
+          elsewhere
+            ? /the approval does not cover it/
+            : /Backfill copy has started and is not verified/,
+        );
+        expect(text).toContain("This statement was not sent");
+        expect(slow.sent(EXCHANGE)).toEqual([]);
+        expect(yield* p.phases(dir + "/migration.sql")).toEqual([
+          "failed",
+          "started",
+        ]);
+        if (elsewhere) yield* p.fs.rename(files + "_elsewhere", files);
+        yield* p.exec(resume);
+        yield* p.apply(p.url);
+        expect(yield* p.ids("events")).toEqual([1, 2, 3]);
+        yield* p.clean;
+      }),
+  );
+
+  const phasesOf = (p: Effect.Success<ReturnType<typeof project>>) =>
+    Effect.map(
+      p.rows(
+        `SELECT phase FROM ${p.journal}_backfills WHERE database_name = currentDatabase() ORDER BY phase`,
+      ),
+      (rows) => (rows as { phase: string }[]).map((r) => r.phase),
+    );
+  it.effect.each([
+    ["one run", 1, 1],
+    ["two runs at once", 2, 1],
+    ["a version 2 job", 1, 2],
+    ["a version 2 job with several workers", 1, 2, 3],
+  ] as const)(
+    "stops a job if a swap ran since it looked: %s",
+    ([, runs, version, workers]) =>
+      Effect.gen(function* () {
+        const p = yield* halfFilled();
+        let args = run;
+        if (version === 2) {
+          yield* p.addMigration(
+            "view",
+            "CREATE TABLE copied (id UInt32, n UInt64) ENGINE=MergeTree ORDER BY id;\nCREATE MATERIALIZED VIEW mv TO copied AS SELECT id, count() AS n FROM raw GROUP BY id",
+          );
+          yield* p.exec(["migrate", "apply"]);
+          const made = yield* p.exec([
+            ..."backfill create fill --view mv --from 0 --to 9 --batch-size 3 --strategy range".split(
+              " ",
+            ),
+            ...(workers ? ["--concurrency", String(workers)] : []),
+          ]);
+          expect(made.spec.version).toBe(2);
+          args = "backfill run fill --ingestion-paused".split(" ");
+        }
+        yield* p.addMigration(
+          "swap",
+          version === 2
+            ? "EXCHANGE TABLES raw AND spare"
+            : "EXCHANGE TABLES events AND filled",
+        );
+        const slow = [];
+        for (let i = 0; i < runs; i++) {
+          const held = yield* hold(p.url, (sql) => STARTED.test(sql));
+          slow.push({ ...held, output: start(p, held.url, args) });
+          yield* held.waiting;
+        }
+        yield* p.apply(p.url);
+        for (const { release, output, sent } of slow) {
+          release();
+          const text = yield* Effect.promise(() => output);
+          expect(text).toMatch(
+            /A migration has run or started since this backfill began.*not sent/,
+          );
+          expect(sent(/^INSERT INTO (filled|copied)/)).toEqual([]);
+        }
+        const phases = yield* phasesOf(p);
+        expect(phases.filter((x) => x !== "failed" && x !== "started")).toEqual(
+          [],
+        );
+        expect(phases.filter((x) => x === "failed")).toHaveLength(
+          phases.length / 2,
+        );
+        expect(yield* p.ids(version === 2 ? "copied" : "events")).toEqual([]);
+      }),
+  );
+
+  it.effect("stops both if a job and a swap see each other", () =>
     Effect.gen(function* () {
       const p = yield* halfFilled();
-      yield* p.addMigration(
-        "swap",
-        "ALTER TABLE spare ADD COLUMN x UInt8;\nEXCHANGE TABLES events AND filled",
-      );
+      yield* p.addMigration("swap", "EXCHANGE TABLES events AND filled");
       const { confirmation } = yield* p.exec(["migrate", "plan"]);
-      let release = () => {};
-      const gate = new Promise<void>((done) => (release = done));
-      let arrived = () => {};
-      const waiting = new Promise<void>((done) => (arrived = done));
-      const slow = yield* proxy(p.url, {
-        rules: [
-          {
-            match: /"phase":"started"/,
-            fault: {
-              holdRequest: () => {
-                arrived();
-                return gate;
-              },
-            },
-            once: true,
-          },
-        ],
-      });
-      const run = start(p, slow.url, [
+      const job = yield* hold(p.url, (sql) => STARTED.test(sql));
+      const jobOutput = start(p, job.url, run);
+      yield* job.waiting;
+      const swapping = yield* hold(
+        p.url,
+        (sql, started) => started && /^EXISTS TABLE .*_backfills/.test(sql),
+      );
+      const swapOutput = start(p, swapping.url, [
         "migrate",
         "apply",
         "--confirm",
         confirmation,
       ]);
-      yield* Effect.promise(() => waiting);
-      yield* p.begin;
-      release();
-      expect(yield* Effect.promise(() => run)).toMatch(
-        /Backfill copy has started and is not verified, and it uses filled/,
-      );
-      expect(slow.sent(EXCHANGE)).toEqual([]);
-      expect(yield* p.ids("events")).toEqual([1]);
-      // Nothing of the swap was recorded, so it can run once the job is done.
-      yield* p.exec("backfill resume copy --ingestion-paused".split(" "));
+      yield* swapping.waiting;
+      job.release();
+      expect(yield* Effect.promise(() => jobOutput)).toContain("not sent");
+      swapping.release();
+      expect(yield* Effect.promise(() => swapOutput)).toContain("not sent");
+      expect(job.sent(/^INSERT INTO filled/)).toEqual([]);
+      expect(swapping.sent(EXCHANGE)).toEqual([]);
+      yield* p.exec(["migrate", "plan"], /Backfill copy has started/);
+      expect((yield* p.exec(run)).state).toBe("verified");
       yield* p.apply(p.url);
       expect(yield* p.ids("events")).toEqual([1, 2, 3]);
+      yield* p.clean;
+    }),
+  );
+
+  it.effect("continues a job after a migration that landed as it began", () =>
+    Effect.gen(function* () {
+      const p = yield* halfFilled();
+      yield* p.addMigration("other", "ALTER TABLE spare ADD COLUMN x UInt8");
+      const job = yield* hold(p.url, (sql) => STARTED.test(sql));
+      const output = start(p, job.url, run);
+      yield* job.waiting;
+      yield* p.apply(p.url);
+      job.release();
+      expect(yield* Effect.promise(() => output)).toContain("not sent");
+      expect((yield* p.exec(run)).state).toBe("verified");
+      expect(yield* p.ids("filled")).toEqual([1, 2, 3]);
+    }),
+  );
+
+  it.effect.each([
+    ["and says so", false],
+    ["and leaves the batch uncertain if it cannot say so", true],
+  ] as const)(
+    "sends no batch if it cannot look for migrations, %s",
+    ([, silent]) =>
+      Effect.gen(function* () {
+        const p = yield* halfFilled();
+        let started = false;
+        const faulty = yield* proxy(p.url, {
+          rules: [
+            {
+              match: ({ sql }) => {
+                const hit = started && sql.startsWith("EXISTS TABLE");
+                started ||= STARTED.test(sql);
+                return hit;
+              },
+              fault: memory,
+            },
+            ...(silent ? [{ match: /"phase":"failed"/, fault: memory }] : []),
+          ],
+        });
+        yield* p.at(faulty.url)(
+          run,
+          silent ? /stays uncertain/ : /Cannot read the migration journal/,
+        );
+        expect(faulty.sent(/^INSERT INTO filled/)).toEqual([]);
+        expect(yield* phasesOf(p)).toEqual(
+          silent ? ["started"] : ["failed", "started"],
+        );
+        if (silent) yield* p.exec(run, /./);
+        else expect((yield* p.exec(run)).state).toBe("verified");
+        expect(yield* p.ids("filled")).toEqual(silent ? [] : [1, 2, 3]);
+      }),
+  );
+
+  it.effect("waits for a job that has not started, verifies it and swaps", () =>
+    Effect.gen(function* () {
+      const p = yield* halfFilled();
+      const dir = yield* p.addMigration(
+        "swap",
+        "EXCHANGE TABLES events AND filled;\nDROP TABLE filled",
+      );
+      yield* p.file(`migrations/${dir}/requires.json`, '{"backfill":"copy"}');
+      yield* p.apply(p.url, /Waiting for verified backfill/);
+      const seen = yield* proxy(p.url);
+      expect((yield* p.at(seen.url)(run)).state).toBe("verified");
+      expect(seen.sent(/^INSERT INTO filled/)).toHaveLength(2);
+      // Running it again does not make it unfinished.
+      expect((yield* p.exec(run)).state).toBe("verified");
+      yield* p.apply(p.url);
+      expect(yield* p.ids("events")).toEqual([1, 2, 3]);
+      yield* p.clean;
+    }),
+  );
+
+  it.effect("swaps after a verified job, also if it needs another check", () =>
+    Effect.gen(function* () {
+      const p = yield* halfFilled();
+      yield* p.exec(run);
+      yield* p.addMigration("column", "ALTER TABLE filled ADD COLUMN x UInt8");
+      yield* p.apply(p.url);
+      expect((yield* p.exec(["backfill", "status", "copy"])).state).toBe(
+        "needs verification",
+      );
+      yield* p.addMigration("swap", "EXCHANGE TABLES events AND events_new");
+      yield* p.apply(p.url);
+      yield* p.exec("backfill reverify copy --ingestion-paused".split(" "));
+      yield* p.addMigration("again", "EXCHANGE TABLES spare AND filled");
+      yield* p.apply(p.url);
+      expect(yield* p.ids("spare")).toEqual([1, 2, 3]);
+      yield* p.clean;
     }),
   );
 

@@ -1060,6 +1060,8 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
   events: readonly Event[] = [],
   // Issue a token even if the plan does not need one, so that it can be pinned.
   pin = false,
+  // Started backfills that this checkout has no files for.
+  missingJobs: readonly string[] = [],
 ) {
   for (const step of pending) {
     if (step.kind !== "view") continue;
@@ -1102,7 +1104,10 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
       )
         identities.set(row.name, row.uuid);
     // A token shown without the warning must never approve a sensitive plan.
-    const reviewedAs = sensitive ? [] : ["not sensitive"];
+    const reviewedAs = [
+      ...(sensitive ? [] : ["not sensitive"]),
+      ...(missingJobs.length ? [{ missingJobs }] : []),
+    ];
     return {
       token: approval(
         project ?? "legacy",

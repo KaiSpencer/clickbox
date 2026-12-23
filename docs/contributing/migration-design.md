@@ -113,6 +113,14 @@ A failed journal write before dispatch means no SQL is sent. A failed journal wr
 
 Only one migrator may run per target. Serialize calls within a runner and require external serialization across processes. Stale-plan detection does not provide a distributed lock. Do not advertise concurrent deployment support.
 
+Two cases are still made safe, because a mistake there loses rows without an error: two processes that apply the same `EXCHANGE TABLES`, and a swap that overlaps a backfill. Each process appends its started event, waits for the acknowledgment and only then reads the other journal. Whichever appends later therefore sees the other. A process that stops records `failed`, which only it can do, because it owns the attempt and has sent nothing. If that write fails, the attempt stays unresolved.
+
+This relies on an acknowledged append being visible to every later read:
+
+- **One server.** The journals are `MergeTree` tables and appends use `async_insert = 0`, so this holds.
+- **Several replicas.** Journal reads set `select_sequential_consistency = 1`. That is enough on ClickHouse Cloud, where swaps are not supported anyway. A `ReplicatedMergeTree` journal needs quorum inserts for the same guarantee, and Clickbox does not use them. There, every process must connect to the same server.
+- **Older versions.** A CLI without these checks does not look for the other side.
+
 ## Design influences and future work
 
 [Drizzle](https://orm.drizzle.team/docs/upgrade-v1) informed the directory layout, [Kysely](https://github.com/kysely-org/kysely/blob/master/src/migration/migrator.ts) the source boundary and ordering checks, and [Reylo](https://reylo.dev/docs/migrate/cli) the separation of reviewable history and deployment. Clickbox owns its planner and execution semantics.

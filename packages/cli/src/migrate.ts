@@ -138,6 +138,10 @@ const live = Effect.fn("CLI.migrate")(function* (
         report.blocker.path +
         (report.blocker.reason ? "\n" + report.blocker.reason : ""),
     );
+  for (const job of report.jobsWithoutFiles ?? [])
+    lines.push(
+      `! Backfill ${job} has started and was never verified, and backfills/${job} is not in this checkout. The swap can put a table in place that it filled only in part, also through a view. Check that neither table holds a part of its rows and that it is not running anywhere. The approval covers this.`,
+    );
   if (report.confirmation)
     lines.push(
       "Sensitive changes. After review, pass --confirm " + report.confirmation,

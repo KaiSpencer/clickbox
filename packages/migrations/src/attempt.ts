@@ -2,8 +2,8 @@ import { Database } from "@clickbox/core";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { fault } from "./changes.ts";
-import type { jobJournal } from "./journal.ts";
-import type { Event } from "./plan.ts";
+import { type jobJournal, MigrationJournal } from "./journal.ts";
+import { type Event, newAttempts } from "./plan.ts";
 
 // Only the caller that still owns dispatch can prove it never sent the SQL.
 // If either reconciliation request fails, leave the attempt unresolved.
@@ -26,6 +26,40 @@ export const startAttempt = Effect.fn("Attempt.start")(function* (
           yield* journal.append({ ...event, phase: "failed" });
       }).pipe(Effect.ignore),
     ),
+  );
+});
+
+// A backfill reads the migrations before it records its first batch, so a swap
+// can start in between and miss it. Both record their start and only then read
+// the journal of the other, so at least one of them sees the other and stops.
+// Call this after the start is recorded and before the insert is sent.
+export const checkMigrations = Effect.fn("Attempt.checkMigrations")(function* (
+  id: string,
+  known: readonly Event[],
+  journal: ReturnType<typeof jobJournal>,
+  event: Omit<Event, "phase">,
+) {
+  const migrations = yield* MigrationJournal.pipe(
+    Effect.provide(MigrationJournal.clickhouse(id)),
+  );
+  const history = yield* Effect.result(migrations.read);
+  if (
+    history._tag === "Success" &&
+    !newAttempts(history.success, new Set(known.map((e) => e.attempt)))
+  )
+    return;
+  const recorded = yield* Effect.isSuccess(
+    journal.append({ ...event, phase: "failed" }),
+  );
+  return yield* fault(
+    event.path,
+    (history._tag === "Success"
+      ? "A migration has run or started since this backfill began. "
+      : "Cannot read the migration journal again. ") +
+      "This batch was not sent. " +
+      (recorded
+        ? "Check migrate status, then run the backfill again."
+        : `Clickbox could not record that, so attempt ${event.attempt} stays uncertain and the job stays blocked.`),
   );
 });
 

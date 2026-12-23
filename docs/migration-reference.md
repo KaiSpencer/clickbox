@@ -113,13 +113,20 @@ After this, `events` is the rebuilt table and `events_old` holds the original ro
 
 **What Clickbox checks.** Your migrations must have created or adopted both tables, and neither can use the `Memory` engine. If a managed view reads or writes either one, both need the same columns with the same types and defaults, in the same order, and the same constraints. The sorting key, partition key and engine can differ, unless the view's query uses `FINAL`, `SAMPLE` or a virtual column such as `_partition_id`. Clickbox cannot compare definitions that contain text that is not valid UTF-8, such as `DEFAULT '\xFF'`. In these cases, drop the view first and create it again after the swap, while writes are paused. A table that a view with `REFRESH` replaces cannot be swapped.
 
-**Objects Clickbox does not manage.** `plan` and `apply` stop if any of them uses either table, or if Clickbox cannot tell, and name it. This covers every database that your account can see. Drop it before the swap and create it again afterwards, while writes are paused. You can [adopt](existing-database.md) a supported materialized view instead. Nothing else can be adopted, such as an ordinary view, a dictionary or a `Buffer`, `Merge`, `Distributed` or `Alias` table. Between the drop and the recreate, the object does not exist, so every query that uses it fails. This includes applications and dashboards that read an ordinary view. Save its definition with `SHOW CREATE` first, and plan for that gap.
+**Objects Clickbox does not manage.** `plan` and `apply` stop if any of them uses either table, or if Clickbox cannot tell, and name it. This covers every database that your account can see, except `system`. Drop it before the swap and create it again afterwards, while writes are paused. You can [adopt](existing-database.md) a supported materialized view instead. Nothing else can be adopted, such as an ordinary view, a dictionary or a `Buffer`, `Merge`, `Distributed` or `Alias` table. Between the drop and the recreate, the object does not exist, so every query that uses it fails. This includes applications and dashboards that read an ordinary view. Save its definition with `SHOW CREATE` first, and plan for that gap.
 
 **Two deploys after a refreshing view.** If a view with `REFRESH` but without `APPEND` still replaces one of the tables on your target, you cannot drop the view and swap the table in the same `apply`. Every refresh gives the table a new UUID, so the approval cannot cover it. Deploy the migration that drops the view first. Then add the migration with the swap, and plan again. A new database, where all migrations run at once, does not need this.
 
 **Two deploys at once.** Run one `migrate apply` at a time. If two start the same swap, at most one sends it, even if the migration has another name in one of them. The other stops, records that it sent nothing and says so. It also stops if another `apply` ran any other statement since it started. If both stop, neither sent it. Run `migrate plan` and `migrate apply` again.
 
-**Backfills.** A migration can [wait for a backfill](backfills.md) that fills the new table and then swap it. `plan` and `apply` refuse a swap while any other backfill of either table has started and is not verified. They also refuse every swap if a table of such a backfill was renamed, replaced or dropped since it started, or will be before the swap, because Clickbox can then no longer tell which table it filled only in part. Undo that change and verify the backfill, or delete its files if you no longer need it. A later migration cannot wait for the same job, because its tables are no longer the ones it copied between.
+**Backfills.** A migration can [wait for a backfill](backfills.md) that fills the new table and then swap it. No swap runs while any other backfill of the project has started and is not verified, whatever tables it uses, because a view can carry its rows to other tables. Finish and verify it first. If you no longer need it and neither swapped table holds a part of its rows, delete `backfills/<job>`. A later migration cannot wait for a job whose tables were swapped after it ran, because they are no longer the ones it copied between.
+
+If an unverified backfill has no files where you run `migrate plan`, for example because you deleted them or it was started from another branch, `plan` names it and the approval covers it. Before you approve, check that neither table holds a part of its rows and that it is not running anywhere. If another such backfill starts later, the token is no longer valid.
+
+A swap and a backfill that start at the same time also look for each other before they change anything. The one that sees the other stops and sends nothing, and sometimes both do. If both stop, run the backfill until it is verified, then plan the swap again. Two cases are not covered:
+
+- an older version of Clickbox, which does not look again, so use the same version everywhere
+- a backfill of a project with another ID that uses the same database
 
 **Where it works.** The database must use the `Atomic` engine, so ClickHouse Cloud is not supported. The deploying account needs `SELECT`, `INSERT`, `CREATE TABLE` and `DROP TABLE` on both names.
 
@@ -288,15 +295,16 @@ Table renames, swaps and column modifications need tables with non-zero UUIDs, w
 Before a statement renames or drops a table, or changes, renames or drops one of its columns, the runner looks for objects that depend on the table and that Clickbox does not manage:
 
 - materialized views that read from it or write into it, including through a join, subquery, `WITH` or `IN`
-- ordinary views, and `Buffer`, `Merge` and `Distributed` tables, that read it from any database your account can see, including through `merge()`, `cluster()` or `remote()`
+- ordinary views, and `Buffer`, `Merge` and `Distributed` tables, that read it from any database your account can see except `system`, including through `merge()`, `cluster()` or `remote()`
 
 For `EXCHANGE TABLES` it looks at both tables, whether or not they look alike, and at every kind of object. This includes dictionaries, window views, `Alias` tables, tables made from a table function, such as `CREATE TABLE copy AS remote(…)`, and tables with a TTL, constraint, projection or default that reads one of the two, such as `CHECK id IN (SELECT id FROM events)`.
 
-It also stops if it does not know the engine, table function or dictionary source of an object, or cannot read its definition or the table name in it, as with `mergeTreeIndex(currentDatabase(), concat(…))`. One such object in any database that your account can see stops every swap. The exception is a table that only stores rows or reads from another system, such as a `MergeTree` or `Kafka` table: if Clickbox can see its definition but cannot parse it, the swap stops only if the text contains the name of one of the two tables.
+It also stops if it does not know the engine, table function or dictionary source of an object, or cannot read its definition or the table name in it, as with `mergeTreeIndex(currentDatabase(), concat(…))`. One such object in any database that your account can see, except `system`, stops every swap. The exception is a table that only stores rows or reads from another system, such as a `MergeTree` or `Kafka` table: if Clickbox can see its definition but cannot parse it, the swap stops only if the text contains the name of one of the two tables.
 
 A swap does not check these, so review them yourself:
 
 - SQL functions and row policies
+- objects in the `system` database
 - dictionaries defined in the server's configuration files
 - tables, table functions and dictionaries that read another system or run a program, such as `URL`, `MySQL`, `PostgreSQL` and `HTTP`, if they point back at the same server
 

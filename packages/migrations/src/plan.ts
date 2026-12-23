@@ -72,6 +72,15 @@ export const withoutRejections = (history: readonly Event[]) =>
     return group;
   });
 
+// Attempts that a process neither planned from nor made, open or finished.
+export const newAttempts = (
+  history: readonly Event[],
+  known: ReadonlySet<string>,
+) =>
+  withoutRejections(history).some(
+    (e) => !known.has(e.attempt) && e.phase !== "identity",
+  );
+
 // One success pins the checksum of every file in the migration.
 export const pinned = (history: readonly Event[], digest: string) =>
   history.some(

@@ -1,7 +1,12 @@
 import { Database } from "@clickbox/core";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
-import { insertOutcome, startAttempt, stoppedBy } from "../attempt.ts";
+import {
+  checkMigrations,
+  insertOutcome,
+  startAttempt,
+  stoppedBy,
+} from "../attempt.ts";
 import {
   consistent,
   JournalName,
@@ -300,6 +305,7 @@ export const executeBatches = Effect.fn("Backfill.executeBatches")(function* (
     return row.n > pauses;
   });
   let stopped = false;
+  let checked = false;
   const started = performance.now();
   const processBatch = Effect.fn("Backfill.processBatch")(function* (
     b: Detail,
@@ -316,11 +322,11 @@ export const executeBatches = Effect.fn("Backfill.executeBatches")(function* (
       b.attempt = attempt;
       b.phase = "inserting";
       const start = performance.now();
-      yield* startAttempt(journal, {
-        path: name + "/" + path,
-        digest,
-        attempt,
-      });
+      const event = { path: name + "/" + path, digest, attempt };
+      yield* startAttempt(journal, event);
+      if (!checked)
+        yield* checkMigrations(id, context.migrationEvents, journal, event);
+      checked = true;
       const grant = yield* db.command(job.sql, attempt, bindings).pipe(
         Effect.as(undefined),
         Effect.catch((error) => {

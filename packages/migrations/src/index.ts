@@ -5,7 +5,7 @@ import {
   serverException,
   startAttempt,
 } from "./attempt.ts";
-import { checkHalfFilled, gate } from "./backfill.ts";
+import { checkUnfinished, gate, jobsWithoutFiles } from "./backfill.ts";
 import {
   altersInPlace,
   exchange,
@@ -40,7 +40,7 @@ import {
   plan,
   rejectedGrant,
   UnresolvedAttempt,
-  withoutRejections,
+  newAttempts,
 } from "./plan.ts";
 import {
   adoptionSteps,
@@ -72,11 +72,11 @@ type Live = {
   // Attempts in the journal at plan time, and those of this process.
   attempts: Set<string>;
   // A backfill can start between two statements.
-  halfFilled: (
+  unfinished: (
     step: MigrationSteps[number],
   ) => Effect.Effect<
     void,
-    Effect.Error<ReturnType<typeof checkHalfFilled>>,
+    Effect.Error<ReturnType<typeof checkUnfinished>>,
     Database
   >;
 };
@@ -99,13 +99,7 @@ const soleAttempt = Effect.fn("Migrator.soleAttempt")(function* (
     history._tag === "Success" &&
     // An answer without this attempt is too old to show the others.
     history.success.some((e) => e.attempt === attempt);
-  if (
-    current &&
-    !withoutRejections(history.success).some(
-      (e) => !known.has(e.attempt) && e.phase !== "identity",
-    )
-  )
-    return;
+  if (current && !newAttempts(history.success, known)) return;
   const recorded = yield* Effect.isSuccess(
     journal.append({ path, digest, attempt, phase: "failed" }),
   );
@@ -147,7 +141,6 @@ const execute = Effect.fn("Migrator.execute")(function* (
           " was replaced after approval. This statement did not run. Review migrate plan again.",
       });
   });
-  if (step.kind === "exchangeTables" && live) yield* live.halfFilled(step);
   for (const name of step.kind === "exchangeTables"
     ? [step.target, step.to]
     : [table])
@@ -215,8 +208,29 @@ const execute = Effect.fn("Migrator.execute")(function* (
     attempt,
   });
   // Without a live target, no other process can take part.
-  if (step.kind === "exchangeTables" && live)
+  if (step.kind === "exchangeTables" && live) {
     yield* soleAttempt(step.path, attempt, step.digest, live.attempts);
+    // A backfill can have recorded its first batch since the plan. One
+    // that records it later sees this attempt and stops: see checkMigrations.
+    yield* live.unfinished(step).pipe(
+      Effect.catch((error) =>
+        Effect.gen(function* () {
+          const recorded = yield* Effect.isSuccess(record("failed"));
+          return yield* new InvalidMigration({
+            path: step.path,
+            reason:
+              ("reason" in error && error._tag === "InvalidMigration"
+                ? error.reason
+                : "Cannot check for a started backfill. " + error.message) +
+              " This statement was not sent." +
+              (recorded
+                ? ""
+                : ` Clickbox could not record that, so attempt ${attempt} stays blocked. See the recovery guide.`),
+          });
+        }),
+      ),
+    );
+  }
   // A durable started event blocks replay after interruption on the server.
   const result = yield* Effect.result(
     nothing
@@ -423,6 +437,7 @@ const applyLive = Effect.fn("Migrator.applyLive")(function* (
     jobs: pending.some((step) => step.requires),
   });
   yield* checkBaseline(pending);
+  const missingJobs = yield* jobsWithoutFiles(root, id, pending);
   const approved = yield* preflight(
     root,
     steps,
@@ -431,6 +446,7 @@ const applyLive = Effect.fn("Migrator.applyLive")(function* (
     id,
     history,
     confirm !== undefined,
+    missingJobs,
   );
   const { token, sensitive } = approved;
   const fs = yield* FileSystem.FileSystem;
@@ -441,8 +457,8 @@ const applyLive = Effect.fn("Migrator.applyLive")(function* (
     rewrites: reviewed.rewrites,
     absent: reviewed.absent,
     attempts: new Set(history.map((e) => e.attempt)),
-    halfFilled: (step: MigrationSteps[number]) =>
-      checkHalfFilled(root, id, [step]).pipe(
+    unfinished: (step: MigrationSteps[number]) =>
+      checkUnfinished(root, id, [step], missingJobs).pipe(
         Effect.provideService(FileSystem.FileSystem, fs),
       ),
   };
@@ -558,8 +574,20 @@ function makeMigrator(lock: Semaphore.Semaphore) {
             history.filter((e) => e.phase === "failed").map((e) => e.path),
           );
           if (preview) yield* checkBaseline(pending);
+          const missingJobs = preview
+            ? yield* jobsWithoutFiles(root, id, pending)
+            : [];
           const approved = preview
-            ? yield* preflight(root, steps, pending, views, id, history, true)
+            ? yield* preflight(
+                root,
+                steps,
+                pending,
+                views,
+                id,
+                history,
+                true,
+                missingJobs,
+              )
             : undefined;
           const applied = steps.length - pending.length;
           const older = preview
@@ -577,6 +605,7 @@ function makeMigrator(lock: Semaphore.Semaphore) {
               ? yield* gate(root, id, steps, pending)
               : undefined,
             pending: pending.length,
+            jobsWithoutFiles: missingJobs.length ? missingJobs : undefined,
             changes: pending.map((s) => classify(s, views)),
             statements: steps.map(({ path, kind, target, sql }, i) => {
               const { warnings, backfill } = review(steps[i]!, views);
