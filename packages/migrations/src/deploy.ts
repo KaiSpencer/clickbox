@@ -1343,6 +1343,8 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
     !project &&
     !sensitive &&
     !pending.some((s) => s.kind === "view" && s.replaces) &&
+    // A new column can break one of these, and only a replay finds that.
+    !steps.some((s) => s.kind === "ordinaryView") &&
     // Everything else needs a replay to find what ClickHouse refuses, and a
     // live table can have another engine, where a setting deletes rows.
     pending.every((s) =>
