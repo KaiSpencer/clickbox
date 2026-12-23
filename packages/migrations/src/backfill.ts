@@ -30,6 +30,7 @@ import {
   jobLabel,
   literalText,
   rebuildOf,
+  rebuildsIn,
 } from "./model.ts";
 import { projectId, load, type MigrationSteps } from "./source.ts";
 import {
@@ -619,11 +620,11 @@ export const jobsWithoutFiles = (
 export const finishRebuild =
   "Check clickbox rebuild status <table>, then finish it with clickbox rebuild run <table>, or give up the copy with clickbox rebuild restart <table>.";
 // Its rows would reach the table while the rebuild copies it, and neither the
-// swap nor the backfill could finish first. A job that has sent something must be
+// swap nor the backfill could finish first. A job with any record must be
 // able to continue, or both would wait for each other.
 const refuseDuringRebuild = (name: string, history: readonly Event[]) => {
   const rebuild = unfinished(history).find(rebuildOf);
-  return rebuild && !withoutRejections(eventsFor(history, name)).length
+  return rebuild && !eventsFor(history, name).length
     ? Effect.fail(
         fault(
           name,
@@ -860,6 +861,16 @@ const runAction = Effect.fn("Backfill.action")(function* (
     if (!activeTables(applied).has(table))
       return yield* fault(table, "Backfills require managed tables.");
   if (["plan", "run", "resume", "reverify"].includes(action)) {
+    // Only the copy may write here, and rebuild restart drops the table.
+    const rebuild = rebuildsIn(steps).find(
+      (r) =>
+        pending.includes(r.rename) && [source, destination].includes(r.fresh),
+    );
+    if (rebuild)
+      return yield* fault(
+        name,
+        `${rebuild.fresh} belongs to rebuild ${rebuild.migration} until its migration is applied, so no backfill can use it.`,
+      );
     yield* refuseReplaced(name, job.spec, replacedBy(applied));
     const views = yield* replacingViews([source, destination]);
     yield* refuseReplaced(

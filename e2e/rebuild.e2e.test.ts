@@ -1,11 +1,11 @@
 import { rename } from "node:fs/promises";
 import { join } from "node:path";
-import { Effect, Option } from "effect";
+import { Effect, Option, Schedule } from "effect";
 import { expect } from "@effect/vitest";
 import { clickboxJson } from "./fixtures.ts";
 import { hold, start, STARTED } from "./hold.ts";
 import { proxy, type Rule } from "./proxy.ts";
-import { createUsers, fixture, role, serverTests } from "./server.ts";
+import { connect, createUsers, fixture, role, serverTests } from "./server.ts";
 
 // A copy that is wrong, or that writes after the swap, loses or repeats rows. So
 // every case compares both tables, and how often each insert was sent.
@@ -102,6 +102,11 @@ const project = Effect.fn("Rebuild.project")(function* (
     count,
     uuid,
     rebuild,
+    // The user says that a restart without an end is not running any more.
+    settle: Effect.gen(function* () {
+      const { confirmation } = yield* rebuild("resolve");
+      yield* rebuild("resolve", ["--confirm", confirmation]);
+    }),
     // Give up the copy, with the approval that the first call asks for.
     restart: (url = p.url, failure?: RegExp) =>
       Effect.gen(function* () {
@@ -659,50 +664,92 @@ serverTests("Rebuild", (it) => {
     }),
   );
 
+  const withJobs = Effect.gen(function* () {
+    const p = yield* project();
+    const job = (name: string, destination = name + "_ids") =>
+      Effect.gen(function* () {
+        const dir = join(p.dir, "backfills", name);
+        yield* p.fs.makeDirectory(dir, { recursive: true });
+        yield* p.fs.writeFileString(
+          join(dir, "backfill.json"),
+          JSON.stringify({
+            source: "events",
+            destination,
+            from: 0,
+            to: 4,
+            batchSize: 2,
+          }),
+        );
+        yield* p.fs.writeFileString(
+          join(dir, "backfill.sql"),
+          `INSERT INTO ${destination} SELECT id FROM events WHERE id >= {from:UInt64} AND id < {to:UInt64}`,
+        );
+        yield* p.fs.writeFileString(
+          join(dir, "verify.sql"),
+          `SELECT (SELECT count() FROM ${destination} WHERE id >= {from:UInt64} AND id < {to:UInt64}) = (SELECT count() FROM events WHERE id >= {from:UInt64} AND id < {to:UInt64}) AS ok`,
+        );
+        return (args: string[] = [], failure?: RegExp, url = p.url) =>
+          p.at(url)(["backfill", "run", name, ...paused, ...args], failure);
+      });
+    // The tables of the jobs come first, in a migration of their own.
+    const rest = join(p.migrations, p.rebuilds);
+    const sql = yield* p.fs.readFileString(join(rest, "migration.sql"));
+    yield* p.fs.remove(rest, { recursive: true });
+    yield* p.addMigration(
+      "ids",
+      "CREATE TABLE one_ids (id UInt32) ENGINE=MergeTree ORDER BY id;\nCREATE TABLE two_ids (id UInt32) ENGINE=MergeTree ORDER BY id",
+    );
+    yield* p.apply();
+    yield* p.addMigration("rebuild", sql.replace(/;\s*$/, ""));
+    yield* p.cmd(["migrate", "apply"], waiting);
+    return { p, job };
+  });
+
+  it.effect("lets two jobs finish that were both refused at first", () =>
+    Effect.gen(function* () {
+      const { p, job } = yield* withJobs;
+      const backfill = yield* job("one");
+      // Without this answer nothing is sent, and both are recorded as failed.
+      const refuse = { match: /path IN \(\{batch/, fault: "close" } as const;
+      const gate = Promise.withResolvers<void>();
+      const arrived = Promise.withResolvers<void>();
+      const slow = yield* faulty(
+        p.url,
+        {
+          match: STARTED,
+          fault: {
+            holdRequest: () => {
+              arrived.resolve();
+              return gate.promise;
+            },
+          },
+        },
+        refuse,
+      );
+      const run = start(p, slow.url, ["rebuild", "run", "events", ...paused]);
+      yield* Effect.promise(() => arrived.promise);
+      const bad = yield* faulty(p.url, refuse);
+      yield* backfill([], /not sent/, bad.url);
+      gate.resolve();
+      expect(yield* Effect.promise(() => run)).toContain("not sent");
+      yield* backfill();
+      yield* p.finish();
+    }),
+  );
   // A swap and a backfill must never wait for each other.
   it.effect(
     "does not start beside an unfinished backfill, or the other way",
     () =>
       Effect.gen(function* () {
-        const p = yield* project();
-        const job = (name: string) =>
-          Effect.gen(function* () {
-            const dir = join(p.dir, "backfills", name);
-            yield* p.fs.makeDirectory(dir, { recursive: true });
-            yield* p.fs.writeFileString(
-              join(dir, "backfill.json"),
-              JSON.stringify({
-                source: "events",
-                destination: name + "_ids",
-                from: 0,
-                to: 4,
-                batchSize: 2,
-              }),
-            );
-            yield* p.fs.writeFileString(
-              join(dir, "backfill.sql"),
-              `INSERT INTO ${name}_ids SELECT id FROM events WHERE id >= {from:UInt64} AND id < {to:UInt64}`,
-            );
-            yield* p.fs.writeFileString(
-              join(dir, "verify.sql"),
-              `SELECT (SELECT count() FROM ${name}_ids WHERE id >= {from:UInt64} AND id < {to:UInt64}) = (SELECT count() FROM events WHERE id >= {from:UInt64} AND id < {to:UInt64}) AS ok`,
-            );
-            return (args: string[] = [], failure?: RegExp) =>
-              p.cmd(["backfill", "run", name, ...paused, ...args], failure);
-          });
+        const { p, job } = yield* withJobs;
+        // Only the copy may write to this table, and restart drops it.
+        const into = yield* job("into", "events_new");
+        yield* into([], /events_new belongs to rebuild/);
+        yield* p.fs.remove(join(p.dir, "backfills", "into"), {
+          recursive: true,
+        });
         const started = yield* job("one");
         const fresh = yield* job("two");
-        // The tables of the jobs come first, in a migration of their own.
-        const rest = join(p.migrations, p.rebuilds);
-        const sql = yield* p.fs.readFileString(join(rest, "migration.sql"));
-        yield* p.fs.remove(rest, { recursive: true });
-        yield* p.addMigration(
-          "ids",
-          "CREATE TABLE one_ids (id UInt32) ENGINE=MergeTree ORDER BY id;\nCREATE TABLE two_ids (id UInt32) ENGINE=MergeTree ORDER BY id",
-        );
-        yield* p.apply();
-        yield* p.addMigration("rebuild", sql.replace(/;\s*$/, ""));
-        yield* p.cmd(["migrate", "apply"], waiting);
         yield* started(["--batches", "1"]);
         // Before it asks anybody to pause writes, and again after that.
         yield* p.rebuild(
@@ -764,6 +811,22 @@ serverTests("Rebuild", (it) => {
       yield* p.restart(net.url, /./);
       expect(net.requests.some((r) => r.fault)).toBe(true);
       expect(yield* p.count("events")).toBe(4);
+      const ends = (yield* p.jobs)
+        .filter((j) => j.path.endsWith("/restart"))
+        .map((j) => j.phase);
+      const lost = [ASIDE, DROP, CREATE].includes(match as RegExp);
+      if (lost) expect(ends).toEqual(["started"]);
+      else expect(ends).not.toEqual(["started"]);
+      if (lost) {
+        // Its last statement can still arrive, so nothing goes on by itself.
+        yield* p.rebuild("restart", [], /nobody recorded its end.*resolve/);
+        yield* p.rebuild(
+          "run",
+          paused,
+          /restart events|nobody recorded its end/,
+        );
+        yield* p.settle;
+      }
       const { state, confirmation } = yield* p.rebuild("restart");
       if (state === "confirm")
         yield* p.rebuild("restart", ["--confirm", confirmation]);
@@ -955,6 +1018,162 @@ serverTests("Rebuild", (it) => {
     }),
   );
 
+  it.effect("lets only one restart work at a time", () =>
+    Effect.gen(function* () {
+      const p = yield* created();
+      yield* p.rebuild("run", [...paused, "--batches", "1"]);
+      const { confirmation } = yield* p.rebuild("restart");
+      const restart = [
+        "rebuild",
+        "restart",
+        "events",
+        "--confirm",
+        confirmation,
+      ];
+      const slow = yield* hold(p.url, (sql) => ASIDE.test(sql));
+      const first = start(p, slow.url, restart);
+      yield* slow.waiting;
+      yield* p.rebuild("restart", ["--confirm", confirmation], /still running/);
+      slow.release();
+      expect(yield* Effect.promise(() => first)).toContain("is empty again");
+      yield* p.finish();
+    }),
+  );
+  it.effect("stops one of two restarts that start together", () =>
+    Effect.gen(function* () {
+      const p = yield* created();
+      yield* p.rebuild("run", [...paused, "--batches", "1"]);
+      const { confirmation } = yield* p.rebuild("restart");
+      const slow = yield* hold(p.url, (sql) => CLOSED.test(sql));
+      const late = start(p, slow.url, [
+        "rebuild",
+        "restart",
+        "events",
+        "--confirm",
+        confirmation,
+      ]);
+      yield* slow.waiting;
+      const other = yield* hold(p.url, (sql) => ASIDE.test(sql));
+      const first = start(p, other.url, [
+        "rebuild",
+        "restart",
+        "events",
+        "--confirm",
+        confirmation,
+      ]);
+      yield* other.waiting;
+      slow.release();
+      expect(yield* Effect.promise(() => late)).toContain("still running");
+      expect(slow.sent(ASIDE)).toHaveLength(0);
+      other.release();
+      expect(yield* Effect.promise(() => first)).toContain("is empty again");
+      yield* p.finish();
+    }),
+  );
+  it.effect("does not swap while the end of a restart is unknown", () =>
+    Effect.gen(function* () {
+      const p = yield* created();
+      const net = yield* faulty(p.url, {
+        match: /\/restart".*"phase":"succeeded"/s,
+        fault: "close",
+      });
+      yield* p.restart(net.url, /./);
+      yield* p.rebuild("run", paused, /nobody recorded its end/);
+      yield* p.cmd(["migrate", "apply"], /nobody recorded its end/);
+      yield* p.settle;
+      yield* p.finish();
+    }),
+  );
+  it.effect("continues by itself after ClickHouse refused a statement", () =>
+    Effect.gen(function* () {
+      const p = yield* created();
+      const { confirmation } = yield* p.rebuild("restart");
+      const slow = yield* hold(p.url, (sql) => CREATE.test(sql));
+      const restart = start(p, slow.url, [
+        "rebuild",
+        "restart",
+        "events",
+        "--confirm",
+        confirmation,
+      ]);
+      yield* slow.waiting;
+      yield* p.command(
+        "CREATE TABLE events_new (id UInt32) ENGINE=MergeTree ORDER BY id",
+      );
+      slow.release();
+      expect(yield* Effect.promise(() => restart)).toContain(
+        "ClickHouse refused to create events_new (TABLE_ALREADY_EXISTS)",
+      );
+      yield* p.command("DROP TABLE events_new SYNC");
+      yield* p.rebuild("restart");
+      yield* p.finish();
+    }),
+  );
+  it.effect("does not settle a restart whose statement still runs", () =>
+    Effect.gen(function* () {
+      const p = yield* created();
+      const net = yield* faulty(p.url, { match: ASIDE, fault: "close" });
+      yield* p.restart(net.url, /still rename events_new/);
+      const id = net.requests.find((r) => r.fault)!.queryId!;
+      // Any running query with this ID stands in for a slow statement.
+      const other = yield* connect(p.url);
+      const running = other
+        .command({
+          query:
+            "SELECT sleepEachRow(1) FROM numbers(60) SETTINGS max_block_size = 1, function_sleep_max_microseconds_per_block = 0",
+          query_id: id,
+        })
+        .catch(() => {});
+      yield* p
+        .rows(`SELECT 1 FROM system.processes WHERE query_id = '${id}'`)
+        .pipe(
+          Effect.repeat({
+            until: (rows) => rows.length > 0,
+            schedule: Schedule.spaced("50 millis"),
+          }),
+          Effect.timeout("10 seconds"),
+        );
+      yield* p.rebuild("resolve", [], /still running/);
+      yield* p.command(`KILL QUERY WHERE query_id = '${id}' SYNC`);
+      yield* Effect.promise(() => running);
+      yield* p.settle;
+      yield* p.restart();
+      yield* p.finish();
+    }),
+  );
+  it.effect("needs a new approval when the table has changed", () =>
+    Effect.gen(function* () {
+      const p = yield* created();
+      const { confirmation } = yield* p.rebuild("restart");
+      yield* p.command("INSERT INTO events_new VALUES (9, '2026-01-01', 'x')");
+      expect(
+        yield* p.rebuild("restart", ["--confirm", confirmation]),
+      ).toMatchObject({
+        state: "confirm",
+        next: expect.stringContaining("which Clickbox did not copy there"),
+      });
+      expect(yield* p.count("events_new")).toBe(1);
+      // Also right before the drop.
+      const { confirmation: second } = yield* p.rebuild("restart");
+      const slow = yield* hold(p.url, (sql) => CLOSED.test(sql));
+      const late = start(p, slow.url, [
+        "rebuild",
+        "restart",
+        "events",
+        "--confirm",
+        second,
+      ]);
+      yield* slow.waiting;
+      yield* p.command("INSERT INTO events_new VALUES (8, '2026-01-01', 'x')");
+      slow.release();
+      expect(yield* Effect.promise(() => late)).toContain(
+        "written to since the approval",
+      );
+      expect(yield* p.count("events_new")).toBe(2);
+      yield* p.restart();
+      yield* p.finish();
+    }),
+  );
   it.effect("does not drop a table that got the name of the copy", () =>
     Effect.gen(function* () {
       const p = yield* created();
@@ -969,6 +1188,8 @@ serverTests("Rebuild", (it) => {
         confirmation,
       ]);
       yield* slow.waiting;
+      // The user is wrong about this.
+      yield* p.settle;
       yield* p.restart();
       yield* p.finish();
       // The name is free again, and now the table that queries use gets it.
@@ -1004,6 +1225,8 @@ serverTests("Rebuild", (it) => {
         confirmation,
       ]);
       yield* slow.waiting;
+      // The user is wrong about this.
+      yield* p.settle;
       yield* p.rebuild("restart");
       yield* p.restart();
       slow.release();
@@ -1031,6 +1254,8 @@ serverTests("Rebuild", (it) => {
         confirmation,
       ]);
       yield* slow.waiting;
+      // The user is wrong about this.
+      yield* p.settle;
       yield* p.restart();
       const fresh = yield* p.uuid("events_new");
       slow.release();
@@ -1066,7 +1291,8 @@ serverTests("Rebuild", (it) => {
         match: CREATE,
         fault: "loseResponse",
       });
-      yield* p.restart(net.url, /Could not confirm/);
+      yield* p.restart(net.url, /Unknown whether ClickHouse will still create/);
+      yield* p.settle;
       yield* p.command("INSERT INTO events_new VALUES (9, '2026-01-01', 'x')");
       yield* p.rebuild(
         "restart",

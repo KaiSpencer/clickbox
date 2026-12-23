@@ -7,6 +7,7 @@ import {
   insertFailed,
   insertOutcome,
   running,
+  serverException,
   startAttempt,
   stoppedBy,
 } from "./attempt.ts";
@@ -291,6 +292,21 @@ const describeCopy = Effect.fn("Rebuild.describe")(function* (
   };
 });
 
+// The restarts of this rebuild that can still send something, or whose
+// statements can still arrive.
+const openRestarts = (r: Rebuild, history: readonly Event[]) =>
+  [
+    ...Map.groupBy(
+      history.filter(
+        (e) => rebuildOf(e.path) === r.migration && e.path.endsWith("/restart"),
+      ),
+      (e) => e.attempt,
+    ).values(),
+  ].flatMap((group) =>
+    group.every((e) => e.phase === "started") ? [group[0]!] : [],
+  );
+const lostRestart = (r: Rebuild) =>
+  `A clickbox rebuild restart is still running, or nobody recorded its end. Its statements can still rename, drop or create ${r.fresh}. If none is running, run clickbox rebuild resolve ${r.table}.`;
 const again = (r: Rebuild) =>
   `Run clickbox rebuild restart ${r.table} to begin again with an empty ${r.fresh}. ${r.table} keeps all its rows.`;
 export const keepPaused = (r: Rebuild) =>
@@ -329,6 +345,8 @@ const copyState = Effect.fn("Rebuild.state")(function* (
     ...(target && { target }),
     ...(job && { job }),
   });
+  if (openRestarts(r, history).length)
+    return is("blocked", 0, 0, lostRestart(r));
   // Migrations create both in a new database, and nothing has rows yet.
   if (!source) return is("empty");
   if (!target) return is(source.empty ? "empty" : "not created");
@@ -730,7 +748,7 @@ const checkOthers = Effect.fn("Rebuild.checkOthers")(function* (
   if (present)
     return yield* fault(
       job,
-      `${jobLabel(present)} has started and is not verified, and the swap would wait for it. Finish it before this copy starts. Check clickbox ${rebuildOf(present) ? "rebuild status for its table" : "backfill status " + present}.`,
+      `${jobLabel(present)} has started and is not verified, and the swap would wait for it. Finish it before this copy starts. Check clickbox ${rebuildOf(present) ? "rebuild status <table>" : "backfill status " + present}.`,
     );
   const token = names.length ? hash([job, names]).slice(0, 20) : undefined;
   if (confirm === token) return;
@@ -766,7 +784,7 @@ const rebuildAction = Effect.fn("Rebuild.action")(function* (
   if (action === "restart")
     return yield* restart(root, id, picked, history, options.confirm);
   if (action === "resolve")
-    return yield* resolve(id, picked, history, options.batch);
+    return yield* resolve(id, picked, history, options.batch, options.confirm);
   const state = yield* copyState(r, history);
   const job = state.job;
   const result = (
@@ -848,7 +866,7 @@ const rebuildAction = Effect.fn("Rebuild.action")(function* (
     return yield* fault(table, "Expected positive --batches.");
   // Only a copy that has sent nothing waits for the others. One that has started
   // must be able to finish, or they would wait for each other.
-  if (!withoutRejections(state.records).length)
+  if (!state.records.length)
     yield* checkOthers(root, job, history, options.confirm);
   const { steps, pending, events } = picked;
   // Whatever would refuse the swap should do so before the copy.
@@ -979,14 +997,58 @@ const trackedTable = Effect.fn("Rebuild.tracked")(function* ({
   return { uuid, source: recorded.get(r.table) };
 });
 
+// Nothing on the server can prove that a statement will not arrive any more, so
+// only the user can say that a restart has ended.
+const settleRestarts = Effect.fn("Rebuild.settleRestarts")(function* (
+  id: string,
+  r: Rebuild,
+  open: readonly Event[],
+  confirm?: string,
+) {
+  const answer = (state: string, next: string, confirmation?: string) => ({
+    table: r.table,
+    state,
+    completed: 0,
+    total: 0,
+    reason: undefined,
+    next,
+    confirmation,
+  });
+  for (const { attempt } of open)
+    if (
+      (yield* read(
+        { query: Schema.String },
+        "SELECT query FROM system.processes WHERE startsWith(query_id,{attempt:String})",
+        { attempt },
+      )).length
+    )
+      return yield* fault(
+        r.fresh,
+        "A statement of that restart is still running. Wait until system.processes no longer shows it.",
+      );
+  const token = hash(["ended", open.map((e) => e.attempt).sort()]).slice(0, 20);
+  if (confirm !== token)
+    return answer(
+      "confirm",
+      `A clickbox rebuild restart began and nobody recorded its end. A statement that arrives late can move or replace ${r.fresh}. Make sure that no such command is running anywhere and that no proxy still holds a request of it. Then pass --confirm ${token}.`,
+      token,
+    );
+  for (const event of open)
+    yield* jobJournal(id).append({ ...event, phase: "failed" });
+  return answer("resolved", `Run clickbox rebuild status ${r.table}.`);
+});
+
 // Settles inserts whose end nobody recorded, with proof from the query log.
 const resolve = Effect.fn("Rebuild.resolve")(function* (
   id: string,
   picked: Picked,
   history: readonly Event[],
   index?: number,
+  confirm?: string,
 ) {
   const { r } = picked;
+  const restarts = openRestarts(r, history);
+  if (restarts.length) return yield* settleRestarts(id, r, restarts, confirm);
   const job = rebuildJob(r.migration, (yield* trackedTable(picked)).uuid);
   const records = eventsFor(history, job);
   const open = openWrites(records);
@@ -1041,24 +1103,6 @@ const setAside = Effect.fn("Rebuild.setAside")(function* (
   );
   return found?.name;
 });
-// Only one rename ever fills this name, and its table was checked after it.
-const dropAside = Effect.fn("Rebuild.dropAside")(function* (name: string) {
-  // SYNC frees the disk space for the next copy.
-  yield* (yield* Database)
-    .command(`DROP TABLE ${name} SYNC`)
-    .pipe(
-      Effect.mapError((error) =>
-        fault(
-          name,
-          `Could not confirm that the table was dropped${error.reason ? ` (${error.reason})` : ""}. ` +
-            (error.reason === "TABLE_SIZE_EXCEEDS_MAX_DROP_SIZE_LIMIT"
-              ? "Review the size guard max_table_size_to_drop, then run this command again."
-              : "Run this command again."),
-        ),
-      ),
-    );
-});
-
 // Gives up a copy and creates an empty table for the next one. Every step can be
 // the last one before a crash, and the next `restart` continues from there. The
 // argument why nothing writes to the new table is in the design notes.
@@ -1076,6 +1120,8 @@ const restart = Effect.fn("Rebuild.restart")(function* (
   const job = rebuildJob(r.migration, tracked.uuid);
   const records = eventsFor(history, job);
   const closed = records.some((e) => e.path === "closed");
+  if (openRestarts(r, history).length)
+    return yield* fault(r.fresh, lostRestart(r));
   const source = yield* tableIdentity(r.table);
   const live = yield* tableUuid(r.fresh);
   // The copy must never be the table that queries use.
@@ -1102,28 +1148,69 @@ const restart = Effect.fn("Rebuild.restart")(function* (
     next,
     confirmation,
   });
-  if (live === tracked.uuid) {
-    const token = hash(["restart", job]).slice(0, 20);
-    if (confirm !== token) {
-      const { rows, bytes } = yield* contentOf(r.fresh);
-      return done(
-        "confirm",
-        `This drops ${r.fresh} with ${number(rows)} rows (${size(bytes)})${records.some((e) => e.path.startsWith("v2/insert/")) || !rows ? "" : ", which Clickbox did not copy there,"} and creates it again. ${r.table} keeps all its rows. To continue, pass --confirm ${token}.`,
-        token,
+  const approved = (yield* contentOf(r.fresh)).digest;
+  const token =
+    live === tracked.uuid
+      ? hash(["restart", job, approved]).slice(0, 20)
+      : undefined;
+  if (token && confirm !== token) {
+    const { rows, bytes } = yield* contentOf(r.fresh);
+    return done(
+      "confirm",
+      `This drops ${r.fresh} with ${number(rows)} rows (${size(bytes)})${records.some((e) => e.path.startsWith("v2/insert/")) || !rows ? "" : ", which Clickbox did not copy there,"} and creates it again. ${r.table} keeps all its rows. To continue, pass --confirm ${token}.`,
+      token,
+    );
+  }
+  const attempt = crypto.randomUUID();
+  const record = (path: string, phase: Event["phase"], id = attempt) =>
+    journal.append({
+      path: job + path,
+      phase,
+      digest: withoutRejections(records)[0]?.digest ?? "",
+      attempt: id,
+    });
+  yield* journal.prepare;
+  // Older versions know this phase. They read it only for this job.
+  if (!closed) yield* record("/closed", "accepted", crypto.randomUUID());
+  // While this row has no end, no other restart, copy or swap of this rebuild
+  // sends anything.
+  yield* record("/restart", "started");
+  let sent = false;
+  // An answer from the server ends a statement. Without one it can still arrive.
+  const send = (sql: string, name: string, what: string) =>
+    Effect.gen(function* () {
+      sent = true;
+      const result = yield* Effect.result(
+        db.command(sql, `${attempt}-${name}`),
       );
-    }
-    yield* journal.prepare;
-    if (!closed)
-      yield* journal.append({
-        path: job + "/closed",
-        // Older versions know this phase. They read it only for this job.
-        phase: "accepted",
-        digest: withoutRejections(records)[0]?.digest ?? "",
-        attempt: crypto.randomUUID(),
-      });
-    // Read both journals only now. A run or a swap that was not there yet reads
-    // the record above, and stops.
+      if (result._tag === "Success" || serverException(result.failure))
+        sent = false;
+      if (result._tag === "Success") return;
+      const { reason } = result.failure;
+      return yield* fault(
+        r.fresh,
+        sent
+          ? `Unknown whether ClickHouse will still ${what}. Nothing else was sent. Run clickbox rebuild resolve ${r.table}.`
+          : `ClickHouse refused to ${what} (${reason}). ` +
+              (reason === "TABLE_SIZE_EXCEEDS_MAX_DROP_SIZE_LIMIT"
+                ? "Review the size guard max_table_size_to_drop"
+                : reason === "ACCESS_DENIED"
+                  ? "RENAME TABLE needs SELECT, INSERT, CREATE TABLE and DROP TABLE for both names. Grant what is missing"
+                  : "Correct the cause") +
+              ", then run this command again.",
+      );
+    });
+  // Only one rename ever fills this name, and its table was checked after it.
+  // SYNC frees the disk space for the next copy.
+  const dropCopy = (name: string) =>
+    send(`DROP TABLE ${name} SYNC`, "drop", `drop ${name}`);
+  const replace = Effect.gen(function* () {
+    // Read everything only now. A run, swap or restart that was not there yet
+    // reads the records above, and stops.
     const now = yield* migrations.read;
+    const log = yield* journal.read;
+    if (openRestarts(r, log).some((e) => e.attempt !== attempt))
+      return yield* fault(r.fresh, lostRestart(r));
     const pending = yield* Effect.fromResult(plan(picked.steps, now));
     if (
       !pending.includes(r.swap) ||
@@ -1133,76 +1220,80 @@ const restart = Effect.fn("Rebuild.restart")(function* (
         r.fresh,
         "Another migrate apply has run statements since this restart began. Nothing was dropped. Check migrate status.",
       );
-    const [open] = openWrites(eventsFor(yield* journal.read, job));
+    const [open] = openWrites(eventsFor(log, job));
     if (open)
       return yield* fault(
         r.fresh,
         `The copy is given up, but nobody recorded the end of an insert into ${r.fresh} (batch ${open.path.split("/")[2]}, ${open.attempt}). Nothing was dropped. Run clickbox rebuild resolve ${r.table}, then this command again.`,
       );
-    if ((yield* tableUuid(r.fresh)) !== tracked.uuid)
+    if (
+      (yield* recordedIdentities(applied, now)).get(r.fresh) !== tracked.uuid ||
+      (yield* tableUuid(r.fresh)) !== live ||
+      (yield* setAside(r, tracked.uuid)) !== aside
+    )
       return yield* fault(
         r.fresh,
         "Another process replaced this table. Nothing was dropped. Run this command again.",
       );
-    // ClickHouse drops by name. If this process stalls here, the name can belong
-    // to a table with live rows by the time the statement arrives. So move the
-    // table to a name that nothing else uses, and drop it only if it is ours.
-    const name = asideName(r) + crypto.randomUUID().slice(0, 8);
-    yield* db
-      .command(`RENAME TABLE ${r.fresh} TO ${name}`)
-      .pipe(
-        Effect.mapError((error) =>
-          fault(
-            r.fresh,
-            `Could not confirm that the table was renamed to ${name}${error.reason ? ` (${error.reason})` : ""}. This needs the grants of RENAME TABLE for both names. Run this command again.`,
-          ),
-        ),
+    if (live === tracked.uuid) {
+      if ((yield* contentOf(r.fresh)).digest !== approved)
+        return yield* fault(
+          r.fresh,
+          "This table was written to since the approval. Nothing was dropped. Run this command again.",
+        );
+      // ClickHouse drops by name. If this process stalls here, the name can
+      // belong to a table with live rows by the time the statement arrives. So
+      // move the table to a name that nothing else uses, and drop it only if it
+      // is ours.
+      const name = asideName(r) + attempt.slice(0, 8);
+      yield* send(
+        `RENAME TABLE ${r.fresh} TO ${name}`,
+        "rename",
+        `rename ${r.fresh} to ${name}`,
       );
-    if ((yield* tableUuid(name)) !== tracked.uuid)
+      if ((yield* tableUuid(name)) !== tracked.uuid)
+        return yield* fault(
+          r.fresh,
+          `Another process replaced this table right before it was renamed. Nothing was dropped. The other table is now called ${name}. Rename it back: RENAME TABLE ${name} TO ${r.fresh}.`,
+        );
+      yield* dropCopy(name);
+    } else if (aside) yield* dropCopy(aside);
+    if (live === undefined || live === tracked.uuid)
+      yield* send(r.create.sql, "create", `create ${r.fresh}`);
+    // Ours if it is empty and has the definition from the migration. Nothing
+    // else may differ either.
+    const { changes } = yield* drift(applied, root, [], events);
+    const created = yield* inspect(r.fresh);
+    // In this order: a restart that has replaced the table since then has either
+    // changed its UUID by now or records a revision that is not lower.
+    const revision =
+      1 +
+      (yield* migrations.read).filter(
+        (e) => e.path === r.create.path && e.phase === "identity",
+      ).length;
+    const uuid = yield* createdIdentity(r.fresh);
+    if (
+      !created?.empty ||
+      changes.some((c) => c.name !== r.fresh || c.change !== "replaced")
+    )
       return yield* fault(
         r.fresh,
-        `Another process replaced this table right before it was renamed. Nothing was dropped. The other table is now called ${name}. Rename it back: RENAME TABLE ${name} TO ${r.fresh}.`,
+        "This table is not empty or not as the migration defines it, so it was not used for the copy. Review schema diff.",
       );
-    yield* dropAside(name);
-  } else if (aside) yield* dropAside(aside);
-  if (live === undefined || live === tracked.uuid)
-    yield* db
-      .command(r.create.sql)
-      .pipe(
-        Effect.mapError(() =>
-          fault(
-            r.fresh,
-            "Could not confirm that the table was created. Run this command again.",
-          ),
-        ),
-      );
-  // Ours if it is empty and has the definition from the migration. Nothing else
-  // may differ either.
-  const { changes } = yield* drift(applied, root, [], events);
-  const created = yield* inspect(r.fresh);
-  // In this order: a restart that has replaced the table since then has either
-  // changed its UUID by now or records a revision that is not lower.
-  const revision =
-    1 +
-    (yield* migrations.read).filter(
-      (e) => e.path === r.create.path && e.phase === "identity",
-    ).length;
-  const uuid = yield* createdIdentity(r.fresh);
-  if (
-    !created?.empty ||
-    changes.some((c) => c.name !== r.fresh || c.change !== "replaced")
-  )
-    return yield* fault(
-      r.fresh,
-      "This table is not empty or not as the migration defines it, so it was not used for the copy. Review schema diff.",
-    );
-  yield* migrations.append({
-    path: r.create.path,
-    digest: r.create.digest,
-    phase: "identity",
-    attempt: revision + ":" + crypto.randomUUID(),
-    table_ids: JSON.stringify([[r.fresh, uuid]]),
+    yield* migrations.append({
+      path: r.create.path,
+      digest: r.create.digest,
+      phase: "identity",
+      attempt: revision + ":" + crypto.randomUUID(),
+      table_ids: JSON.stringify([[r.fresh, uuid]]),
+    });
   });
+  yield* replace.pipe(
+    Effect.tapError(() =>
+      sent ? Effect.void : Effect.ignore(record("/restart", "failed")),
+    ),
+  );
+  yield* record("/restart", "succeeded");
   return done(
     "restarted",
     `${r.fresh} is empty again. Run clickbox rebuild run ${r.table} --ingestion-paused to copy the rows. Writes to ${r.table} can continue until then.`,

@@ -180,15 +180,17 @@ The last part of the digest describes what the old table stores: the highest blo
 
 `clickbox rebuild restart` drops an unfinished copy and creates an empty table for the next one:
 
-1. Append `closed` to the job.
-2. Read the migration journal. Stop if anything ran or started since this command began, or if the swap is not pending.
-3. Read the job. Stop if an insert is open.
-4. Check that `t_new` still has the UUID in the job name and rename it to `t_new_drop_<random>`. Check the UUID again under that name, then drop it.
-5. Create the table again and record its UUID as an `identity` row of the `CREATE TABLE`.
+1. Append `closed` to the job, then `started` for this restart (`<job>/restart`).
+2. Read both journals. Stop if another restart of this rebuild has no end, if a migration ran or started since this command began, if the swap is not pending, or if an insert of the job is open.
+3. Check that `t_new` still has the UUID in the job name and holds what the user approved. Rename it to `t_new_drop_<random>`, check the UUID again under that name, then drop it.
+4. Create the table again and record its UUID as an `identity` row of the `CREATE TABLE`.
+5. Append `succeeded` for this restart. If it stopped earlier and every statement had an answer from the server, append `failed`.
 
-The next copy has another UUID and is another job. `closed` is final, also when the command stops after it. A later `restart` continues from what it finds: the old table, no table, or an empty table with the definition from the migration.
+The next copy has another UUID and is another job. `closed` is final, also when the command stops after it. A later `restart` continues from what it finds: the old table, the renamed one, no table, or an empty table with the definition from the migration.
 
-**No insert of the old copy can write to the new table.** `checkOtherRuns` also looks for `closed`. Take any insert of the old job and compare its `started` row with the read in step 3. If the row was there, the insert was either acknowledged, so it had ended, or it was open, and `restart` stopped before the drop. If the row came later, `closed` was there before it, so the insert was not sent. `rebuild resolve` settles an open insert only with proof from the query log that it has ended. For a closed copy an error is proof enough, and it records `failed`. The table can then have a part of that batch, which does not matter, because nobody uses it again. A copy that is not closed cannot continue after such an error.
+**A restart without an end stops everything.** Its rename, drop or create can still arrive, and nothing on the server can prove that it will not. So no other restart, copy or swap of this rebuild goes on. Two restarts that start together both append `started` before they read, so at least one of them stops. `rebuild resolve` records the end only after the user has confirmed that no such command runs any more. That confirmation can be wrong, which is why the steps above also check UUIDs.
+
+**No insert of the old copy can write to the new table.** `checkOtherRuns` also looks for `closed`. Take any insert of the old job and compare its `started` row with the read in step 2. If the row was there, the insert was either acknowledged, so it had ended, or it was open, and `restart` stopped before the drop. If the row came later, `closed` was there before it, so the insert was not sent. `rebuild resolve` settles an open insert only with proof from the query log that it has ended. For a closed copy an error is proof enough, and it records `failed`. The table can then have a part of that batch, which does not matter, because nobody uses it again. A copy that is not closed cannot continue after such an error.
 
 **No swap can use a table that is being dropped.** The swap of this migration needs a verified copy without a `closed` row. It appends its own `started` row before it reads the job. If it read the job before `closed` was there, its `started` row is older than `closed`, so step 2 sees it and stops. Otherwise it sees `closed` and is not sent.
 
@@ -202,7 +204,9 @@ A late rename can still move another table away from `t_new`. No rows are lost, 
 
 #### Rebuilds and backfills together
 
-`rebuild run` does not start while another job is unfinished, because the swap would wait for it. It looks before it asks the user to pause writes, and again after that. For jobs without files in the checkout, it asks for an approval. A backfill that has sent nothing does not start while a copy is unfinished. Jobs that have started can always continue, or both would wait for each other.
+No backfill can use `t_new` until the migration of the rebuild is applied, because `restart` would drop its rows.
+
+`rebuild run` does not start while another job is unfinished, because the swap would wait for it. It looks before it asks the user to pause writes, and again after that. For jobs without files in the checkout, it asks for an approval. A backfill without any record does not start while a copy is unfinished. Jobs with a record, even of a refused batch, can always continue, or both would wait for each other.
 
 A backfill and a rebuild that start at the same moment can miss each other. That costs only time, because the swap still checks both. There is no further handshake for it.
 

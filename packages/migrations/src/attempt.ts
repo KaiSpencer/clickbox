@@ -103,7 +103,7 @@ export const checkOtherRuns = Effect.fn("Attempt.checkOtherRuns")(function* (
       rebuild
         ? "Another run is or was working on this copy, or clickbox rebuild restart has closed it."
         : "Another run is or was working on this backfill.",
-      `Make sure that no other run is active, then check clickbox ${rebuild ? "rebuild status for the table" : "backfill status " + job}.`,
+      `Make sure that no other run is active, then check clickbox ${rebuild ? "rebuild status <table>" : "backfill status " + job}.`,
     );
 });
 

@@ -261,7 +261,7 @@ const execute = Effect.fn("CLI.execute")(function* (
     "backfill-resume": ["ingestion-paused", "batches", "concurrency"],
     "rebuild-run": ["ingestion-paused", "batches", "confirm"],
     "rebuild-resume": ["ingestion-paused", "batches", "confirm"],
-    "rebuild-resolve": ["batch"],
+    "rebuild-resolve": ["batch", "confirm"],
     "rebuild-restart": ["confirm"],
   };
   for (const flag of Object.keys(values))
