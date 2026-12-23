@@ -329,6 +329,26 @@ serverTests("clickbox insights", (it) => {
           Effect.promise(() => p.admin.command({ query }));
         const users = (index = "") =>
           `CREATE TABLE users (id UInt64, created DateTime, userEmail String, state Enum8('open' = 1, 'closed' = 2)${index}) ENGINE = MergeTree ORDER BY id`;
+        // The trials run for real, but their times would vary by chance.
+        yield* p.file(
+          "times.cjs",
+          `const { parse } = JSON;
+JSON.parse = (...args) => {
+  const value = parse(...args);
+  const [, side] = /^trial-\\d+-(\\w+)-/.exec(value?.query_id) ?? [];
+  if (side) value.ms = side === "baseline" ? 100 : 10;
+  return value;
+};
+`,
+        );
+        const options = process.env.NODE_OPTIONS;
+        process.env.NODE_OPTIONS = `${options ?? ""} --require=${join(p.dir, "times.cjs")}`;
+        yield* Effect.addFinalizer(() =>
+          Effect.sync(() => {
+            if (options === undefined) delete process.env.NODE_OPTIONS;
+            else process.env.NODE_OPTIONS = options;
+          }),
+        );
         const byEmail =
           "SELECT count() FROM users WHERE userEmail = {email:String}\n";
         yield* p.file("queries/user.sql", byEmail);
@@ -433,7 +453,7 @@ export default [
           "INDEX userEmail_bloom userEmail TYPE bloom_filter GRANULARITY 1";
         const before = yield* files;
         const found = suggest();
-        expect(found).toMatchObject({
+        expect(found, found.message).toMatchObject({
           result: "index",
           table: "users",
           index: definition,
@@ -459,7 +479,7 @@ export default [
         );
         const text = p.start(["queries/user.sql", "--suggest"], url);
         expect(text.stdout).toMatch(
-          /^User +email = "u123@example\.com" +\d+ → \d+ +500,000 → /m,
+          /^User +email = "u123@example\.com" +\d+ → \d+ +500,000 → \d+ +100 ms → 10 ms$/m,
         );
         expect(text.stdout).toContain("benchmarks/users.sql (500,000 rows)");
         expect(text.stderr).not.toContain("address");
@@ -599,7 +619,7 @@ export default [
         // The SQL of the trial that failed is not part of the output.
         expect(unkeyed.stdout + unkeyed.stderr).not.toContain("throwIf");
         const { suggestion } = JSON.parse(unkeyed.stdout);
-        expect(suggestion).toMatchObject({
+        expect(suggestion, suggestion.message).toMatchObject({
           result: "index",
           index: "INDEX amount_minmax amount TYPE minmax GRANULARITY 1",
         });
