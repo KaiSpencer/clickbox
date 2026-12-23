@@ -5,7 +5,7 @@ import {
   serverException,
   startAttempt,
 } from "./attempt.ts";
-import { gate } from "./backfill.ts";
+import { checkHalfFilled, gate } from "./backfill.ts";
 import {
   altersInPlace,
   exchange,
@@ -28,6 +28,7 @@ import { Database } from "@clickbox/core";
 import { review } from "./review.ts";
 import { validateDeployment, type ViewEdges } from "./validate.ts";
 import * as Context from "effect/Context";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Semaphore from "effect/Semaphore";
 import * as Effect from "effect/Effect";
@@ -70,6 +71,14 @@ type Live = {
   absent: ReadonlySet<string>;
   // Attempts in the journal at plan time, and those of this process.
   attempts: Set<string>;
+  // A backfill can start between two statements.
+  halfFilled: (
+    step: MigrationSteps[number],
+  ) => Effect.Effect<
+    void,
+    Effect.Error<ReturnType<typeof checkHalfFilled>>,
+    Database
+  >;
 };
 
 // Two processes can plan the same swap, and the second one would undo the first.
@@ -138,6 +147,7 @@ const execute = Effect.fn("Migrator.execute")(function* (
           " was replaced after approval. This statement did not run. Review migrate plan again.",
       });
   });
+  if (step.kind === "exchangeTables" && live) yield* live.halfFilled(step);
   for (const name of step.kind === "exchangeTables"
     ? [step.target, step.to]
     : [table])
@@ -423,6 +433,7 @@ const applyLive = Effect.fn("Migrator.applyLive")(function* (
     confirm !== undefined,
   );
   const { token, sensitive } = approved;
+  const fs = yield* FileSystem.FileSystem;
   const live = {
     track: !!id,
     identities: approved.identities,
@@ -430,6 +441,10 @@ const applyLive = Effect.fn("Migrator.applyLive")(function* (
     rewrites: reviewed.rewrites,
     absent: reviewed.absent,
     attempts: new Set(history.map((e) => e.attempt)),
+    halfFilled: (step: MigrationSteps[number]) =>
+      checkHalfFilled(root, id, [step]).pipe(
+        Effect.provideService(FileSystem.FileSystem, fs),
+      ),
   };
   if (token !== confirm)
     return yield* new InvalidMigration({

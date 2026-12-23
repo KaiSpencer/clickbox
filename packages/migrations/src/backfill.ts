@@ -217,6 +217,19 @@ type Job = Extract<
   Effect.Success<ReturnType<typeof readJob>>,
   { revision: string }
 >;
+// Names the tables of a job as they are now, by UUID. Every record of a job has
+// this as the second part of its digest.
+const tableIdentity = Effect.fn("Backfill.tableIdentity")(function* ({
+  source,
+  destination,
+}: JobTables) {
+  const db = yield* Database;
+  const identities = yield* db.rows(
+    "SELECT name, toString(uuid) AS uuid FROM system.tables WHERE database=currentDatabase() AND name IN ({src:String},{dst:String}) ORDER BY name",
+    { src: source, dst: destination },
+  );
+  return identities.length === 2 ? hash(identities) : undefined;
+});
 const fingerprint = Effect.fn("Backfill.fingerprint")(function* (
   job: Job | Planned,
   projected?: Snapshot,
@@ -228,15 +241,11 @@ const fingerprint = Effect.fn("Backfill.fingerprint")(function* (
     : yield* inspectSchema(names);
   if (objects.length !== 2)
     return yield* fault(job.name, "Missing source or destination.");
-  const db = yield* Database;
-  const identities = yield* db.rows(
-    "SELECT name, toString(uuid) AS uuid FROM system.tables WHERE database=currentDatabase() AND name IN ({src:String},{dst:String}) ORDER BY name",
-    { src: source, dst: destination },
-  );
-  if (identities.length !== 2)
+  const identity = yield* tableIdentity(job.spec);
+  if (!identity)
     return yield* fault(job.name, "Cannot verify table identities.");
   if ("batches" in job)
-    return [job.revision, hash(identities), hash(objects)].join(":");
+    return [job.revision, identity, hash(objects)].join(":");
   // Positional INSERT depends on every destination column. Keep the
   // entire schema for dynamic projections and quoted identifiers too.
   const queries = job.sql + "\n" + job.verify;
@@ -265,7 +274,7 @@ const fingerprint = Effect.fn("Backfill.fingerprint")(function* (
             ),
         },
   );
-  return [job.revision, hash(identities), hash(dependencies)].join(":");
+  return [job.revision, identity, hash(dependencies)].join(":");
 });
 
 export function progress(
@@ -532,28 +541,62 @@ const eventsFor = (events: readonly Event[], name: string) =>
     .filter((e) => e.path.startsWith(name + "/"))
     .map((e) => ({ ...e, path: e.path.slice(name.length + 1) }));
 
-// A swap must not put a table in place that a job has filled only in part. The
-// gate handles a job that a pending migration waits for.
-const checkHalfFilled = Effect.fn("Backfill.halfFilled")(function* (
+const replacesTable = (path: string, job: string, waiting: string) =>
+  fault(
+    path,
+    `EXCHANGE TABLES replaces a table of backfill ${job}, which has already started, and ${waiting} waits for that job. Give ${waiting} a new job that runs after the swap.`,
+  );
+// A swap must not put a table in place that a job has filled only in part, also
+// if the table has another name since. So the names of an unfinished job must
+// still be the tables that it started with, and stay so until the swap. If they
+// are not, nothing tells where its tables are, and no swap is safe.
+export const checkHalfFilled = Effect.fn("Backfill.halfFilled")(function* (
   root: string,
   id: string | undefined,
   pending: MigrationSteps,
 ) {
-  const swaps = pending.flatMap((s) =>
-    s.kind === "exchangeTables" ? [s] : [],
-  );
-  if (!id || !swaps.length) return;
-  const awaited = new Set(pending.map((s) => s.requires));
-  for (const name of yield* unfinishedJobs(root, id)) {
-    if (awaited.has(name)) continue;
+  if (!id || !pending.some((s) => s.kind === "exchangeTables")) return;
+  const jobs = yield* unfinishedJobs(root, id);
+  if (!jobs.length) return;
+  const events = yield* jobJournal(id).read;
+  for (const name of jobs) {
+    // From the first statement that waits for it, the job is verified.
+    const waiting = pending.find((s) => s.requires === name);
+    const before = waiting
+      ? pending.slice(0, pending.indexOf(waiting))
+      : pending;
+    if (!before.some((s) => s.kind === "exchangeTables")) continue;
     const { spec } = yield* readJob(root, name);
-    for (const swap of swaps)
-      for (const table of [swap.target, swap.to])
-        if (table === spec.source || table === spec.destination)
+    const tables = [spec.source, spec.destination];
+    const identity = yield* tableIdentity(spec);
+    let known = eventsFor(events, name).every(
+      (e) => identity !== undefined && e.digest.split(":")[1] === identity,
+    );
+    for (const step of before) {
+      if (step.kind === "exchangeTables") {
+        const used = [step.target, step.to].find((t) => tables.includes(t));
+        if (used && waiting)
+          return yield* replacesTable(step.path, name, waiting.path);
+        if (used)
           return yield* fault(
-            swap.path,
-            `Backfill ${name} has started and is not verified, and it uses ${table}. Finish and verify it before the swap, or delete backfills/${name} if you no longer need it.`,
+            step.path,
+            `Backfill ${name} has started and is not verified, and it uses ${used}. Finish and verify it before the swap, or delete backfills/${name} if you no longer need it.`,
           );
+        if (!known)
+          return yield* fault(
+            step.path,
+            `Backfill ${name} has started and is not verified, and ${tables.join(" or ")} was renamed, replaced or dropped since, or will be before this swap. Clickbox cannot tell whether the swap uses a table that the job has filled only in part. Undo that change and verify the job before the swap, or delete backfills/${name} if you no longer need it.`,
+          );
+      }
+      if (
+        ((step.kind === "renameTable" || step.kind === "dropTable") &&
+          tables.includes(step.target)) ||
+        (step.kind === "view" &&
+          step.replaces &&
+          tables.includes(step.destination))
+      )
+        known = false;
+    }
   }
 });
 
@@ -593,10 +636,7 @@ export const gate = Effect.fn("Backfill.gate")(function* (
     // earlier blocker does not stop the swap, so check this for every job.
     const swap = before.find((s) => swaps(s, job.spec));
     if (swap && records.length)
-      return yield* fault(
-        swap.path,
-        `EXCHANGE TABLES replaces a table of backfill ${job.name}, which has already started, and ${step.path} waits for that job. Give ${step.path} a new job that runs after the swap.`,
-      );
+      return yield* replacesTable(swap.path, job.name, step.path);
     if (blocker) continue;
     if (!records.length) {
       blocker = { path: step.path, job: job.name };

@@ -548,6 +548,46 @@ const alias = Schema.is(
     }),
   }),
 );
+// Table functions that reads() understands, and those that cannot name a table of
+// this server. They make rows, or read files, another system or a dictionary,
+// which has a definition of its own.
+const knownFunction =
+  /^(merge|view|loop|remote(Secure)?|cluster(AllReplicas)?|mergeTree(Index|Projection|TextIndex|CodecBlockCounts|AnalyzeIndexes)|values|SQLStandardValues|null|numbers(_mt)?|zeros(_mt)?|primes|generate_?series|generateRandom|fuzzJSON|fuzzQuery|format|input|dictionary|executable|filesystem|(file|url|s3|hdfs|azureBlobStorage)(Cluster)?|gcs|oss|cosn|(deltaLake|hudi|iceberg|paimon)\w*|hive|mysql|postgresql|mongodb|redis|sqlite|odbc|jdbc|bigquery|ytsaurus|arrowflight)$/i;
+const equality = Schema.is(
+  Schema.Struct({
+    type: Schema.Literal("Function"),
+    name: Schema.Literal("equals"),
+  }),
+);
+const tableFunction = Schema.is(
+  Schema.Struct({
+    name: Schema.String,
+    arguments: Schema.optional(
+      Schema.Struct({
+        children: Schema.optional(Schema.Array(Schema.Unknown)),
+      }),
+    ),
+  }),
+);
+// Whether a definition has a table function whose tables nobody can tell.
+function readsUnknown(value: unknown): boolean {
+  if (!value || typeof value !== "object") return false;
+  return Object.entries(value).some(([key, item]) => {
+    if (
+      (key === "table_function" || key === "as_table_function") &&
+      tableFunction(item)
+    ) {
+      const args = item.arguments?.children ?? [];
+      // A view with parameters looks like v(a = 1). It is checked by itself.
+      const view = args.length > 0 && args.every((a: unknown) => equality(a));
+      if (!knownFunction.test(item.name) && !view) return true;
+    }
+    return readsUnknown(item);
+  });
+}
+// Dictionary sources that read another system.
+const otherSource =
+  /^(cassandra|executable|executable_pool|file|http|jdbc|mongodb|mysql|null|odbc|postgresql|redis|yamlregexptree|ytsaurus)$/i;
 const functionTable = Schema.is(
   Schema.Struct({ as_table_function: Schema.Unknown }),
 );
@@ -579,6 +619,7 @@ const usesTable = Effect.fnUntraced(function* (
   const ast = parsed.value;
   // Also a constraint, TTL, projection or default of a table.
   if (reads(ast, row.db, row.local, table)) return true;
+  if (readsUnknown(ast)) return "unclear";
   if (functionTable(ast))
     return reads(
       { type: "TableExpression", table_function: ast.as_table_function },
@@ -588,15 +629,21 @@ const usesTable = Effect.fnUntraced(function* (
     );
   if (alias(ast)) {
     const args = ast.storage.engine.arguments.children.map(text);
-    const [target, db = row.db] = args.reverse();
-    return (
-      target === undefined || (target === table && (db || row.db) === row.local)
-    );
+    if (!args.length || args.includes(undefined)) return "unclear";
+    // However the server reads the name, no table has a dot in this project.
+    if (args.at(-1)!.split(".").at(-1) !== table) return false;
+    // The server splits a single argument at its dot, and stores Alias(db.t) as
+    // Alias('db.t'). With two, each is a whole name.
+    const names = args.length === 1 ? args[0]!.split(".") : args;
+    if (names.length > 2 || !names.every(Boolean)) return "unclear";
+    const [name, db = row.db] = names.toReversed();
+    return name === table && db === row.local;
   }
   if (row.engine === "Dictionary") {
     if (!dictionary(ast)) return "unclear";
     const { name, elements } = ast.dictionary.source;
-    if (name.toLowerCase() !== "clickhouse") return false;
+    if (name.toLowerCase() !== "clickhouse")
+      return otherSource.test(name) ? false : "unclear";
     const values = new Map(
       elements.children.map((e) => [e.first.toLowerCase(), text(e.second)]),
     );
@@ -604,32 +651,38 @@ const usesTable = Effect.fnUntraced(function* (
     // dictionary has a default one.
     if (values.has("name")) return "unclear";
     const db = values.get("db") || row.local;
-    for (const key of ["where", "invalidate_query"])
-      if (mentions(values.get(key) ?? "", table)) return true;
-    const sql = values.get("query");
-    if (sql) {
-      const query = yield* Effect.option(parseSql(sql));
-      return query._tag === "None"
-        ? "unclear"
-        : reads(query.value, db, row.local, table);
+    const uses = Effect.fnUntraced(function* (sql: string | undefined) {
+      const query = yield* Effect.option(parseSql(sql ?? ""));
+      if (query._tag === "None") return "unclear";
+      if (reads(query.value, db, row.local, table)) return true;
+      return readsUnknown(query.value) ? "unclear" : false;
+    });
+    for (const key of ["where", "invalidate_query"]) {
+      if (!values.has(key)) continue;
+      const sql = values.get(key);
+      const use = yield* uses(
+        key === "where" && sql ? `SELECT 1 WHERE (${sql})` : sql,
+      );
+      if (use) return use;
     }
+    if (values.has("query")) return yield* uses(values.get("query"));
     const source = values.get("table");
     return source === undefined
       ? "unclear"
       : qualified(source, db) === row.local + "." + table;
   }
-  if (
-    ["View", "Buffer", "Distributed", "Merge"].includes(row.engine) ||
-    separateEngine.test(row.engine)
-  )
-    return false;
+  // reads() covers everything that a view reads, and the one table or pattern
+  // that each of the other three names.
+  if (row.engine === "View" || proxy(ast)) return false;
+  // Nothing but an expression, which reads() covers too.
+  if (separateEngine.test(row.engine)) return false;
   if (row.engine !== "MaterializedView" || !destinationView(ast))
     return "unclear";
-  return (ast.targets?.targets ?? []).some(
+  const written = (ast.targets?.targets ?? []).filter((t) => t.kind === "To");
+  if (written.some((to) => !to.table_name)) return "unclear";
+  return written.some(
     (to) =>
-      to.kind === "To" &&
-      to.table_name === table &&
-      (to.table_database || row.db) === row.local,
+      to.table_name === table && (to.table_database || row.db) === row.local,
   );
 });
 // Everything that uses a table follows its name, so a swap gives it another

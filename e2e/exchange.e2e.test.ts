@@ -848,8 +848,25 @@ serverTests("EXCHANGE TABLES", (it) => {
           uses,
         ],
         [`TABLE x (id UInt32) ENGINE=Merge('${db}', '^ev')`, uses],
-        ["TABLE x ENGINE=Alias(events)", uses],
-        [`TABLE x ENGINE=Alias('${db}', 'events')`, uses],
+        // Every spelling that the server accepts.
+        ...[
+          "events",
+          "'events'",
+          '"events"',
+          "`events`",
+          "concat('ev', 'ents')",
+          `${db}.events`,
+          `'${db}.events'`,
+          `\`${db}.events\``,
+          `\`${db}\`.\`events\``,
+          `${db}, events`,
+          `'${db}', 'events'`,
+          `\`${db}\`, "events"`,
+          "currentDatabase(), events",
+        ].map((args): [string, RegExp] => [
+          `TABLE x ENGINE=Alias(${args})`,
+          uses,
+        ]),
         [`TABLE x AS remote('127.0.0.1', '${db}', 'events')`, uses],
         [`TABLE x AS merge('${db}', '^events$')`, uses],
         [`TABLE x AS view(SELECT id FROM ${db}.events)`, uses],
@@ -924,11 +941,14 @@ serverTests("EXCHANGE TABLES", (it) => {
         "TABLE x (events UInt32) ENGINE=Memory",
         `TABLE x (events UInt32, d Date DEFAULT events, CONSTRAINT k CHECK events IN (SELECT id FROM ${db}.source)) ENGINE=MergeTree ORDER BY events TTL d + INTERVAL 1 DAY DELETE WHERE events IN (1, 2)`,
         "TABLE x AS numbers(3)",
+        "TABLE x ENGINE=Alias(source)",
+        `TABLE x ENGINE=Alias(${db}.source)`,
+        "TABLE x ENGINE=Alias(currentDatabase(), 'x.events')",
         source(`TABLE 'source' DB '${db}'`),
         "DICTIONARY x (id UInt64) PRIMARY KEY id SOURCE(HTTP(URL 'http://127.0.0.1/events' FORMAT 'TSV')) LAYOUT(FLAT()) LIFETIME(0)",
         "TABLE x (id UInt32) ENGINE=URL('http://127.0.0.1/events', 'TSV')",
       ]) {
-        yield* p.command("CREATE " + sql);
+        expect(yield* create(sql), impossible.at(-1)).toBe(true);
         yield* p.exec(["migrate", "plan"]);
         yield* drop(sql);
       }
@@ -997,6 +1017,205 @@ serverTests("EXCHANGE TABLES", (it) => {
         ["migrate", "plan"],
         /Backfill copy has started and is not verified, and it uses events/,
       );
+    }),
+  );
+
+  // A job that copied two of the three rows of raw into filled.
+  const halfFilled = Effect.fn("Exchange.halfFilled")(function* () {
+    const p = yield* project(
+      [
+        "CREATE TABLE events_new (id UInt32) ENGINE=MergeTree ORDER BY id",
+        "CREATE TABLE raw (id UInt32) ENGINE=MergeTree ORDER BY id",
+        "CREATE TABLE filled (id UInt32) ENGINE=MergeTree ORDER BY id",
+        "CREATE TABLE spare (id UInt32) ENGINE=MergeTree ORDER BY id",
+      ].join(";\n"),
+    );
+    yield* p.command("INSERT INTO raw VALUES (1), (2), (3)");
+    yield* backfill(p);
+    for (const file of ["backfill.json", "backfill.sql", "verify.sql"]) {
+      const path = "backfills/copy/" + file;
+      const text = yield* p.fs.readFileString(join(p.dir, path));
+      yield* p.file(
+        path,
+        text
+          .replaceAll("events_new", "filled")
+          .replaceAll(/\bevents\b/g, "raw"),
+      );
+    }
+    const begin = p.exec(
+      "backfill run copy --ingestion-paused --batches 1".split(" "),
+    );
+    return { ...p, begin };
+  });
+  const moved = /Backfill copy has started.*raw or filled was renamed/;
+  it.effect.each<
+    readonly [
+      string,
+      readonly string[],
+      string,
+      RegExp | undefined,
+      ("waits" | "old")?,
+    ]
+  >([
+    [
+      "renamed in an earlier migration",
+      ["RENAME TABLE filled TO v2"],
+      "EXCHANGE TABLES events AND v2",
+      moved,
+    ],
+    [
+      "renamed in the same migration",
+      [],
+      "RENAME TABLE filled TO v2;\nEXCHANGE TABLES events AND v2",
+      moved,
+    ],
+    [
+      "renamed twice",
+      ["RENAME TABLE filled TO v2"],
+      "RENAME TABLE v2 TO v3;\nEXCHANGE TABLES events AND v3",
+      moved,
+    ],
+    [
+      "swapped and then renamed",
+      [],
+      "EXCHANGE TABLES filled AND spare;\nRENAME TABLE spare TO v2;\nEXCHANGE TABLES events AND v2",
+      /Backfill copy has started.*it uses filled/,
+    ],
+    [
+      "renamed away and back",
+      ["RENAME TABLE filled TO v2", "RENAME TABLE v2 TO filled"],
+      "EXCHANGE TABLES events AND filled",
+      /Backfill copy has started.*it uses filled/,
+    ],
+    [
+      "renamed, with a new table under its old name",
+      [
+        "RENAME TABLE filled TO v2;\nCREATE TABLE filled (id UInt32) ENGINE=MergeTree ORDER BY id",
+      ],
+      "EXCHANGE TABLES events AND v2",
+      moved,
+    ],
+    [
+      "dropped and created again",
+      [],
+      "DROP TABLE filled;\nCREATE TABLE filled (id UInt32) ENGINE=MergeTree ORDER BY id;\nEXCHANGE TABLES events AND spare",
+      moved,
+    ],
+    [
+      "renamed, and a later migration waits for the job",
+      ["RENAME TABLE filled TO v2"],
+      "EXCHANGE TABLES events AND v2",
+      moved,
+      "waits",
+    ],
+    [
+      "described by a journal that this version cannot read",
+      [],
+      "EXCHANGE TABLES events AND events_new",
+      moved,
+      "old",
+    ],
+    [
+      "renamed away and back, in a swap of other tables",
+      ["RENAME TABLE filled TO v2", "RENAME TABLE v2 TO filled"],
+      "EXCHANGE TABLES events AND events_new",
+      undefined,
+    ],
+    [
+      "renamed after a swap of other tables",
+      [],
+      "EXCHANGE TABLES events AND events_new;\nRENAME TABLE filled TO v2",
+      undefined,
+    ],
+  ])(
+    "follows a half filled table that was %s",
+    ([, applied, pending, reason, special]) =>
+      Effect.gen(function* () {
+        const p = yield* halfFilled();
+        yield* p.begin;
+        const apply = Effect.gen(function* () {
+          const { confirmation } = yield* p.exec(["migrate", "plan"]);
+          yield* p.exec([
+            "migrate",
+            "apply",
+            ...(confirmation ? ["--confirm", confirmation] : []),
+          ]);
+        });
+        for (const [i, sql] of applied.entries()) {
+          yield* p.addMigration("applied" + i, sql);
+          yield* apply;
+        }
+        if (special === "old")
+          yield* p.command(
+            `ALTER TABLE ${p.journal}_backfills UPDATE digest = 'x' WHERE 1 SETTINGS mutations_sync = 1`,
+          );
+        yield* p.addMigration("swap", pending);
+        if (special === "waits") {
+          const dir = yield* p.addMigration(
+            "later",
+            "CREATE TABLE later (id UInt32) ENGINE=MergeTree ORDER BY id",
+          );
+          yield* p.file(
+            `migrations/${dir}/requires.json`,
+            '{"backfill":"copy"}',
+          );
+        }
+        if (!reason) {
+          yield* apply;
+          expect(yield* p.ids("events")).toEqual([2]);
+          return;
+        }
+        yield* p.exec(["migrate", "plan"], reason);
+        yield* p.exec(["migrate", "apply"], /./);
+        expect(yield* p.ids("events")).toEqual([1]);
+      }),
+  );
+
+  // A job cannot start while a statement runs, but it can just before one.
+  it.effect("sees a backfill that starts after apply has checked", () =>
+    Effect.gen(function* () {
+      const p = yield* halfFilled();
+      yield* p.addMigration(
+        "swap",
+        "ALTER TABLE spare ADD COLUMN x UInt8;\nEXCHANGE TABLES events AND filled",
+      );
+      const { confirmation } = yield* p.exec(["migrate", "plan"]);
+      let release = () => {};
+      const gate = new Promise<void>((done) => (release = done));
+      let arrived = () => {};
+      const waiting = new Promise<void>((done) => (arrived = done));
+      const slow = yield* proxy(p.url, {
+        rules: [
+          {
+            match: /"phase":"started"/,
+            fault: {
+              holdRequest: () => {
+                arrived();
+                return gate;
+              },
+            },
+            once: true,
+          },
+        ],
+      });
+      const run = start(p, slow.url, [
+        "migrate",
+        "apply",
+        "--confirm",
+        confirmation,
+      ]);
+      yield* Effect.promise(() => waiting);
+      yield* p.begin;
+      release();
+      expect(yield* Effect.promise(() => run)).toMatch(
+        /Backfill copy has started and is not verified, and it uses filled/,
+      );
+      expect(slow.sent(EXCHANGE)).toEqual([]);
+      expect(yield* p.ids("events")).toEqual([1]);
+      // Nothing of the swap was recorded, so it can run once the job is done.
+      yield* p.exec("backfill resume copy --ingestion-paused".split(" "));
+      yield* p.apply(p.url);
+      expect(yield* p.ids("events")).toEqual([1, 2, 3]);
     }),
   );
 

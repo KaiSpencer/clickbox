@@ -119,7 +119,7 @@ After this, `events` is the rebuilt table and `events_old` holds the original ro
 
 **Two deploys at once.** Run one `migrate apply` at a time. If two start the same swap, at most one sends it, even if the migration has another name in one of them. The other stops, records that it sent nothing and says so. It also stops if another `apply` ran any other statement since it started. If both stop, neither sent it. Run `migrate plan` and `migrate apply` again.
 
-**Backfills.** A migration can [wait for a backfill](backfills.md) that fills the new table and then swap it. `plan` and `apply` refuse a swap while any other backfill of either table has started and is not verified. A later migration cannot wait for the same job, because its tables are no longer the ones it copied between.
+**Backfills.** A migration can [wait for a backfill](backfills.md) that fills the new table and then swap it. `plan` and `apply` refuse a swap while any other backfill of either table has started and is not verified. They also refuse every swap if a table of such a backfill was renamed, replaced or dropped since it started, or will be before the swap, because Clickbox can then no longer tell which table it filled only in part. Undo that change and verify the backfill, or delete its files if you no longer need it. A later migration cannot wait for the same job, because its tables are no longer the ones it copied between.
 
 **Where it works.** The database must use the `Atomic` engine, so ClickHouse Cloud is not supported. The deploying account needs `SELECT`, `INSERT`, `CREATE TABLE` and `DROP TABLE` on both names.
 
@@ -292,13 +292,13 @@ Before a statement renames or drops a table, or changes, renames or drops one of
 
 For `EXCHANGE TABLES` it looks at both tables, whether or not they look alike, and at every kind of object. This includes dictionaries, window views, `Alias` tables, tables made from a table function, such as `CREATE TABLE copy AS remote(…)`, and tables with a TTL, constraint, projection or default that reads one of the two, such as `CHECK id IN (SELECT id FROM events)`.
 
-It also stops if it does not know the engine of an object, or cannot read its definition or the table name in it, as with `mergeTreeIndex(currentDatabase(), concat(…))`. One such object in any database that your account can see stops every swap. The exception is a table that only stores rows or reads from another system, such as a `MergeTree` or `Kafka` table: if Clickbox can see its definition but cannot parse it, the swap stops only if the text contains the name of one of the two tables.
+It also stops if it does not know the engine, table function or dictionary source of an object, or cannot read its definition or the table name in it, as with `mergeTreeIndex(currentDatabase(), concat(…))`. One such object in any database that your account can see stops every swap. The exception is a table that only stores rows or reads from another system, such as a `MergeTree` or `Kafka` table: if Clickbox can see its definition but cannot parse it, the swap stops only if the text contains the name of one of the two tables.
 
 A swap does not check these, so review them yourself:
 
 - SQL functions and row policies
 - dictionaries defined in the server's configuration files
-- `URL`, `MySQL` and `PostgreSQL` tables, and dictionaries with an `HTTP` or `MYSQL` source, that point back at the same server
+- tables, table functions and dictionaries that read another system or run a program, such as `URL`, `MySQL`, `PostgreSQL` and `HTTP`, if they point back at the same server
 
 See [swapping two tables](#swapping-two-tables).
 
