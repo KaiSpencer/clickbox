@@ -879,9 +879,6 @@ serverTests("EXCHANGE TABLES", (it) => {
           uses,
         ],
       ];
-      yield* p.command(
-        "CREATE TABLE timed (id UInt32, ts DateTime) ENGINE=MergeTree ORDER BY id",
-      );
       const drop = (sql: string) =>
         p.command(
           `DROP ${/^(DICTIONARY|TABLE)/.exec(sql)?.[0] ?? "VIEW"} x SYNC`,
