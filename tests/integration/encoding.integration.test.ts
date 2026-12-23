@@ -76,6 +76,8 @@ it.live(
       const run = (args: string[]) =>
         capture(process.execPath, [cli, ...args], project, {
           CLICKBOX_URL: "http://default:secret@127.0.0.1:1",
+          // In CI, bench would look for the base commit of the pull request.
+          GITHUB_ACTIONS: "false",
         });
 
       // A new command has to be added here.
