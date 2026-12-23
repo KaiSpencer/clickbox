@@ -45,7 +45,7 @@ const server: Server = {
   now,
   logStart: 0,
   logQueries: true,
-  logProbability: 1,
+  maySample: false,
   logMinMs: 0,
   logMinType: "QUERY_START",
   mayStopEarly: false,
@@ -123,6 +123,16 @@ test("shows shares of the whole period, not only of the listed queries", () => {
   });
   expect(output).toContain("Untagged: 10 queries, 25% of the query time");
   expect(output).toContain("1 more query. Use --limit");
+  // 0.29 * 100 is just under 29.
+  expect(
+    text(
+      summarize(log([usage("", { totalMs: 29 }), usage("a")]), files, options),
+      {
+        tagged: 71,
+        now,
+      },
+    ),
+  ).toContain("29% of the query time");
   expect(output).toContain("No runs logged for 1 file of this project.");
   expect(output).toContain("Read from one server, ch-1");
 });
@@ -147,12 +157,13 @@ test("says when the totals can be too low", () => {
   expect(notes({ logQueries: false })).toEqual([
     expect.stringContaining("Query logging is off"),
   ]);
-  expect(notes({ logProbability: 0.1 })).toEqual([
-    expect.stringContaining("about 10%"),
-  ]);
-  expect(notes({ logProbability: 0.29 })).toEqual([
-    expect.stringContaining("about 29%"),
-  ]);
+  // With a sample, ClickHouse turns logging off for some queries at random.
+  for (const logQueries of [true, false])
+    expect(notes({ maySample: true, logQueries })).toEqual([
+      expect.stringMatching(
+        /^The server may log only a sample of this account's queries\. If your application has the same setting/,
+      ),
+    ]);
   expect(notes({ logMinMs: 500 })).toEqual([
     expect.stringContaining("at least 500 ms"),
   ]);
@@ -377,6 +388,17 @@ test("compares the cost of a run, not the traffic", () => {
   expect(
     change(slower, "time", { servers: [{ ...server, mayStopEarly: true }] }),
   ).toBeNull();
+  // A sample has the same cost for each run, but it can miss the highest peak.
+  const sampled = { servers: [{ ...server, maySample: true }] };
+  expect(change(slower, "time", sampled)).toBeCloseTo(0.38);
+  expect(change(slower, "rows", sampled)).toBeCloseTo(4);
+  expect(change(slower, "memory", sampled)).toBeNull();
+  expect(
+    summarize({ ...log([usage("a", slower)]), ...sampled }, files, {
+      ...options,
+      by: "memory",
+    }).notes.join(),
+  ).toContain("because a sample can miss the run with the highest peak.");
   const show = (values: Partial<Usage>) =>
     text(summarize(log([usage("a", values)]), files, options), {
       tagged: 0,
@@ -537,7 +559,7 @@ test("calls a version new only when the log and Git show it", () => {
   // Earlier runs can be missing from what was read.
   for (const partial of [
     { mayStopEarly: true },
-    { logProbability: 0.5 },
+    { maySample: true },
     { logMinMs: 100 },
     { logMinType: "EXCEPTION_WHILE_PROCESSING" },
   ])
@@ -656,7 +678,7 @@ it.live.each([
               response.end(`Code: ${code}. DB::Exception: No. (REFUSED)`);
             };
             if (params.has("max_threads")) return fail("164");
-            const settings = body.includes("FROM system.settings");
+            const settings = !body.includes("system.query_log");
             if (settings && lines === undefined) return;
             if (!settings) requests.push(body);
             if (!settings && requests.length === 1)
@@ -841,6 +863,12 @@ test.each([
     pair({ logMinMs: 100 }),
     "because a server of this cluster does not log every query",
     "A server of this cluster logs only this account's queries that take at least 100 ms",
+  ],
+  [
+    "may log a sample",
+    pair({ maySample: true }),
+    "because a server of this cluster does not log every query",
+    "A server of this cluster may log only a sample of this account's queries",
   ],
   [
     "logs only failures",

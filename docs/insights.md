@@ -80,7 +80,7 @@ GRANT READ ON REMOTE TO insights;
 ```
 
 - **One server that does not answer** does not stop the others. The command then reads the log a second time without it, says that a server is missing, and shows no comparison and no new versions. An account with `readonly=1` cannot leave out a server, so it gets an error.
-- **A server with a shorter log** than the period and the one before means no comparison and no new versions either. The same goes for a server where logging is off for this account, or limited to slow or failed queries. A note gives the reason.
+- **A server with a shorter log** than the period and the one before means no comparison and no new versions either. The same goes for a server where logging is off for this account, or limited to a sample or to slow or failed queries. A note gives the reason. The command checks this account's settings on every server. Settings that the account has on the server that answers also count for the others.
 - **Clocks differ**, so two versions that first ran within a minute of each other are not put in order. If only those two ran, there is no new version.
 - **p95** is the highest of the servers, with a `≤` in front.
 - Each server counts once, even if the cluster lists it twice.
@@ -110,7 +110,7 @@ GRANT READ ON REMOTE TO insights;
 The totals can be lower than what your application really did. The command says so when it can tell:
 
 - The server may delete old log entries before the period you asked for.
-- `log_queries_min_query_duration_ms` and similar settings keep queries out of the log. The command sees these settings for its own account only, so your application's account can differ. **It cannot see `log_queries_probability`**, because ClickHouse always reports it as 1. If you use that setting, the totals are too low without a note.
+- `log_queries_probability`, `log_queries_min_query_duration_ms` and similar settings keep queries out of the log. The command sees these settings for its own account only, so your application's account can differ. ClickHouse does not tell how large a sample is, only that there may be one. With a sample, there are no new versions, and no comparison of peak memory. Other comparisons are still fair, because they are about the cost of one run.
 - Each server keeps its own log. On a cluster or a ClickHouse Cloud service with several replicas, you see the one that answered, unless you use [`--cluster`](#read-every-server-of-a-cluster).
 
 New queries reach the log within a few seconds.

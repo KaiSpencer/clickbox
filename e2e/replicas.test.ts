@@ -422,6 +422,20 @@ it.effect("reads the query logs of a cluster", () =>
     expect(filtered.notes.join("\n")).toContain("at least 50 ms");
     yield* send(1, "ALTER USER insights SETTINGS NONE");
 
+    // The second server samples, and only that one.
+    yield* send(
+      1,
+      "ALTER USER insights SETTINGS log_queries_probability = 0.5",
+    );
+    for (let i = 0; i < 3; i++) {
+      const { compared, notes } = yield* json("pair");
+      expect(compared).toBe(false);
+      expect(notes[0]).toContain(
+        "A server of this cluster may log only a sample",
+      );
+    }
+    yield* send(1, "ALTER USER insights SETTINGS NONE");
+
     // Accounts that get one row, or part of a result, still get every server.
     for (const settings of [
       "limit = 1",

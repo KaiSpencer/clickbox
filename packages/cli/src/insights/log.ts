@@ -34,7 +34,8 @@ export type Server = {
   /** The oldest entry of the log, or 0 if it is older than both periods. */
   logStart: number;
   logQueries: boolean;
-  logProbability: number;
+  /** It may log only a sample. ClickHouse does not tell how large that is. */
+  maySample: boolean;
   logMinMs: number;
   logMinType: string;
   /** The account lets ClickHouse return part of a result as if complete. */
@@ -330,6 +331,8 @@ const statement = (period: number, compare: boolean, database?: string) => {
     FROM system.query_log WHERE event_date >= ${day}) AS start,
   ${setting("log_queries")} IN ('1', 'true') ? '1' : '0' AS logQueries,
   ${setting("log_queries_probability")} AS logProbability,
+  (SELECT ifNull(countIf(changed), 0) = 2 FROM system.settings
+    WHERE name IN ('log_queries', 'log_queries_probability')) ? '1' : '0' AS logSample,
   toString(toFloat64(getSetting('log_queries_min_query_duration_ms'))) AS logMinMs,
   ${setting("log_queries_min_type")} AS logMinType,
   (${isSet("max_execution_time")} AND ${setting("timeout_overflow_mode")} != 'throw')
@@ -366,6 +369,7 @@ const fields = [
   "start",
   "logQueries",
   "logProbability",
+  "logSample",
   "logMinMs",
   "logMinType",
   "mayStopEarly",
@@ -390,7 +394,9 @@ FROM (SELECT toJSONString(map(
 
 // A setting can make lines null instead of empty when nothing is logged.
 type Row = Record<
-  | keyof Server
+  | Exclude<keyof Server, "maySample">
+  | "logProbability"
+  | "logSample"
   | "older"
   | "start"
   | "timeLimit"
@@ -494,7 +500,13 @@ export const readLog = Effect.fn("Insights.readLog")(function* (
         now: Number(row.now),
         logStart: row.older === "1" ? 0 : Number(row.start) || Number(row.now),
         logQueries: row.logQueries === "1",
-        logProbability: Number(row.logProbability),
+        // ClickHouse decides whether to log a query before it runs. It then
+        // sets log_queries to the outcome and the probability to 1. An account
+        // that has both set explicitly looks the same.
+        maySample:
+          Number(row.logProbability) < 1
+            ? row.logQueries === "1"
+            : row.logSample === "1",
         logMinMs: Number(row.logMinMs),
         logMinType: row.logMinType,
         mayStopEarly: row.mayStopEarly === "1",

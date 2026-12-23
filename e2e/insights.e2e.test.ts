@@ -412,6 +412,59 @@ serverTests("clickbox insights", (it) => {
         expect(text).toContain("Time per run vs previous 7d");
         expect(text).toMatch(/ \+50% \(new version 3 days ago\)$/m);
 
+        // Each setting that keeps queries out of the log, as the server itself
+        // reports it.
+        const filtered = yield* p.account;
+        const profile = filtered.name + "_profile";
+        const change = (query: string) =>
+          Effect.promise(() => p.admin.command({ query }));
+        yield* Effect.acquireRelease(
+          change(
+            `CREATE SETTINGS PROFILE ${profile} SETTINGS log_queries_probability = 0.5`,
+          ),
+          () => change(`DROP SETTINGS PROFILE ${profile}`),
+        );
+        const sample = "may log only a sample of this account's queries";
+        for (const [settings, note] of [
+          ["NONE", undefined],
+          ["log_queries_probability = 1", undefined],
+          ["log_queries = 1", undefined],
+          ["log_queries_probability = 0.5", sample],
+          ["log_queries_probability = 0.5, readonly = 1", sample],
+          [`PROFILE ${profile}`, sample],
+          ["log_queries_probability = 0", sample],
+          // It cannot tell these from a sample.
+          ["log_queries = 1, log_queries_probability = 1", sample],
+          ["log_queries = 0", "Query logging is off for this account"],
+          [
+            "log_queries = 0, log_queries_probability = 0.5",
+            "Query logging is off for this account",
+          ],
+          ["log_queries_min_query_duration_ms = 50", "take at least 50 ms"],
+          [
+            "log_queries_min_type = 'EXCEPTION_WHILE_PROCESSING'",
+            "logs only this account's failed queries",
+          ],
+        ] as const) {
+          yield* change(`ALTER USER ${filtered.name} SETTINGS ${settings}`);
+          // More than once, because a sample is random.
+          for (let i = 0; i < (note === sample ? 3 : 1); i++) {
+            const { stdout } = p.start(["--json"], filtered.url);
+            const { notes, queries } = JSON.parse(stdout);
+            const about = notes.filter(
+              (text: string) =>
+                /this account('s|\.)/.test(text) && !text.includes("limit"),
+            );
+            expect(about, settings).toEqual(
+              note ? [expect.stringContaining(note)] : [],
+            );
+            expect(queries[0].change, settings).toBeCloseTo(0.5);
+            expect(queries[0].newVersionSince === null, settings).toBe(
+              note !== undefined && !note.startsWith("Query logging"),
+            );
+          }
+        }
+
         // A rollback to a version from before both periods is not new.
         yield* log(first, 24, 50, 100);
         const back = read().queries[0];
