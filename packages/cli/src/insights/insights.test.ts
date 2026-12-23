@@ -207,6 +207,20 @@ test("formats durations", () => {
   ).toEqual(["240 ms", "9.9 s", "1m 0s", "1m 1s", "1h 3m"]);
 });
 
+test("says why there is no comparison, whatever was logged", () => {
+  for (const rows of [[], [usage("")], [usage("a")]]) {
+    const { compared, notes } = summarize(
+      log(rows, { logStart: now - 1.5 * week }),
+      files,
+      options,
+    );
+    expect(compared).toBe(false);
+    expect(notes.join()).toContain(
+      "no comparison with the previous 7d, because",
+    );
+  }
+});
+
 test("gives the same guidance in JSON as in text", () => {
   for (const rows of [[], [usage("")], [usage("a")]]) {
     const result = summarize(log(rows), files, options);

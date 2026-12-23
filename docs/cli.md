@@ -263,7 +263,7 @@ With `--json`, a failure prints `error` with a [diagnostic code](#diagnostic-cod
 | `complete` | False when servers of the cluster can be missing. If so, `notes` says why. |
 | `since`, `by` | The options used |
 | `limits` | `time`, `memory` and `threads`. Each is true when at most 20 seconds, 1 GB or two threads were allowed, by the command or by the account's own settings. |
-| `compared` | Whether the log could be compared with the period before. If not, and there are `queries` to compare, `notes` says why. |
+| `compared` | Whether the log could be compared with the period before. If not, `notes` says why. |
 | `queries` | One entry for each file, highest cost first. All its versions together: `runs`, `failed`, `refused` (the part of `failed` that never started), `totalMs`, `readRows`, `readBytes` and `peakMemory` (bytes). |
 | `queries[].files` | Paths of the files that these versions can belong to. Several when files share or shared a text, and none when the text is unknown. |
 | `queries[].deleted` | The part of `files` that is only in the Git history |
