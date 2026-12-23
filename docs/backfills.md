@@ -291,8 +291,25 @@ A backfill and its check would then miss the same rows. So `run`, `resume` and `
 
 The error says which of these applies:
 
-- **An index holds wrong values,** from a stopped cleanup or from before a new time zone. Rewrite the table as described in [A stopped cleanup](recovery.md#a-stopped-cleanup), which also builds its indexes again. If nothing was copied, run the job again. Otherwise empty the destination and create a new job under another name.
-- **The rows were stored under another time zone,** and the partition key or the sorting key still uses it. Copy the source into a new table with `INSERT INTO … SELECT` and no `WHERE`. Empty the destination if it has rows, and create a new job for the new table under another name. If the source is partitioned by a time, `clickbox rebuild` can't make this copy: its check of a batch looks for the rows under their old partition and stops.
+- **An index holds wrong values,** from a stopped cleanup or from before a new time zone. Rewrite the table as described in [A stopped cleanup](recovery.md#a-stopped-cleanup), which also builds its indexes again. Then run the job again or `resume`. If the final check fails after that, some batches missed rows. [Insert the missing rows](#insert-the-missing-rows) and `resume` again.
+- **The rows were stored under another time zone,** and the partition key or the sorting key still uses it. Copy the source into a new table with `INSERT INTO … SELECT` and no `WHERE`, and create a new job for that table under another name. If the source is partitioned by a time, `clickbox rebuild` can't make this copy: its check of a batch looks for the rows under their old partition and stops.
+
+  If the stopped job has already copied rows, empty the destination first. Other materialized views that read the destination, directly or through another view, have counted those rows too, and would count them twice. Empty their tables as well, or [insert the missing rows](#insert-the-missing-rows) instead of creating a new job. The stopped job then never becomes `verified`, so a migration that waits for it stays blocked.
+
+**If `reverify` stops,** don't empty the destination. The job was verified earlier, so the table can have newer rows. [Compare it with the source](#check-a-job-from-version-080-or-earlier), insert what is missing, and repair the source.
+
+### Queries that Clickbox can't check
+
+For this comparison, Clickbox must know which column the `WHERE` of the job reads. It stops if the query also gives the name of the range column to something else, because ClickHouse may then filter by that. Jobs from `backfill create` never do this. In a job that you wrote yourself, these stop if the range column is `id`:
+
+| In `backfill.sql` | Example |
+| --- | --- |
+| Another column or an expression with that name | `SELECT user_id AS id` or `SELECT id + 1 AS id` |
+| `REPLACE` | `SELECT * REPLACE (user_id AS id)` |
+| The same in a subquery | `SELECT id, id IN (SELECT user_id AS id FROM users)` |
+| A `WITH` clause or a table alias with that name | `WITH 5 AS id` or `FROM events AS id` |
+
+Use another name there. `SELECT id`, `SELECT id AS id`, `SELECT *` and `SELECT id AS event_id` are fine.
 
 ### What the check costs
 
@@ -358,42 +375,59 @@ The result only counts if both tables still hold what the job copied. Rows that 
 
 **Don't use the row counts of the source for this.** A count with and without `WHERE` can be equal today although the job missed rows, for example after a merge or once the time zone was set back.
 
-### Repair the destination of such a job
+### Insert the missing rows
 
-If the query shows missing rows, fill the destination again with the query of the view and without a `WHERE`. This replaces everything in the destination, so first make sure that the source still has every row that the destination was made from. If rows of the source expired or were deleted, don't empty the destination. Insert only what the comparison shows as missing.
+This adds only the difference between the two tables, so the destination keeps everything it has. Views that read the destination missed the same rows and get them now.
 
-1. Pause all writes to the source, and wait for running inserts.
-2. Check whether other materialized views read the destination:
+**Use it only if all of this is true:**
+
+- **The destination is a `MergeTree`, `SummingMergeTree` or `Memory` table,** or an `AggregatingMergeTree` whose column is a `SimpleAggregateFunction(sum, …)`. Its replicated and shared forms count too. In any other engine, such as `ReplacingMergeTree`, the new row could replace the old one instead of adding to it.
+- **The view returns only its keys and `count()` or `sum`.** Queries of the destination must then add up the rows of a group, as they already have to for the view.
+- **You can run it on the same source rows that the job copied.** Rows that expired or were deleted since can't be found again.
+
+For a `sum`, use `sumIf(amount, …)` for `expected` and `HAVING missing != 0`. Amounts can be negative, so step 2 can't tell you then whether something else changed the tables. If the view has several of these, add an `expected` and a `copied` for each.
+
+**For everything else,** don't use this statement. The difference of `min`, `max`, or a state such as `avgState` or `uniqExactState` can't be computed. Create a new table like the destination and a new job that fills it from the source, with a view or a query that writes to the new table. If the source itself still has the old values, copy it first, as described [above](#if-clickhouse-skips-rows). Compare the new table with the destination before you switch your queries to it, and keep the destination until then.
+
+1. Pause writes to the source and the destination, and wait for running inserts.
+2. Run the comparison above. In every row, `in_destination` must be smaller than `in_source`. If it is larger somewhere, the tables differ for another reason, such as rows that expired. Find that out first.
+3. Insert the difference. Name the columns of the destination, because `INSERT` goes by their position, not by their name:
 
    ```sql
-   SELECT dependencies_database, dependencies_table FROM system.tables
-   WHERE database = currentDatabase() AND name = 'event_counts'
-   ```
-
-   Each of them gets every row that you insert again, so its own table would count rows twice. If the lists are not empty, empty the tables of these views together with the destination in step 3. Do that only if all their rows came from the destination. Otherwise repair them by hand.
-3. Empty the destination: `TRUNCATE TABLE event_counts`.
-4. Fill it. Use the `SELECT` of your view:
-
-   ```sql
-   INSERT INTO event_counts
-   SELECT ts, count() AS n
-   FROM events
+   INSERT INTO event_counts (ts, n)
+   SELECT ts, sum(expected) - sum(copied) AS missing
+   FROM (
+     SELECT
+       ts,
+       countIf(ts >= toDateTime('2025-01-01 00:00:00', 'UTC') AND ts < toDateTime('2025-02-01 00:00:00', 'UTC')) AS expected,
+       0 AS copied
+     FROM events
+     GROUP BY ts
+     UNION ALL
+     SELECT
+       ts,
+       0 AS expected,
+       sumIf(n, ts >= toDateTime('2025-01-01 00:00:00', 'UTC') AND ts < toDateTime('2025-02-01 00:00:00', 'UTC')) AS copied
+     FROM event_counts
+     GROUP BY ts
+   )
    GROUP BY ts
+   HAVING missing > 0
    SETTINGS optimize_use_projections = 0, optimize_use_implicit_projections = 0, optimize_aggregation_in_order = 0, use_query_condition_cache = 0, use_skip_indexes = 0
    ```
 
-5. Run the comparison again. Resume writes once it returns no rows.
+4. Run the comparison again. Resume writes once it returns no rows.
 
-**If the insert fails or its connection drops,** it can still be running and add its rows later. Don't empty the table or insert again before it has ended. Look for it on the server that ran it, or on every replica if you don't know which one did:
+**If the insert fails or its connection drops,** it can still be running and add its rows later. Don't insert again before it has ended. Look for it on the server that ran it, or on every replica if you don't know which one did:
 
 ```sql
 SELECT query_id, query FROM system.processes
 WHERE query_kind = 'Insert' AND query LIKE '%event_counts%'
 ```
 
-Wait until this returns nothing, or stop the insert with `KILL QUERY WHERE query_id = '…' SYNC`. Then begin again at step 3.
+Wait until this returns nothing, or stop the insert with `KILL QUERY WHERE query_id = '…' SYNC`. Then begin again at step 2. The comparison takes into account what the first insert wrote.
 
-The job stays `verified`, and you don't need a new one.
+A finished job stays `verified`, and you don't need a new one.
 
 ## Write a job yourself
 

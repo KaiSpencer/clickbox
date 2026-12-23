@@ -50,7 +50,7 @@ import {
   type Planned,
 } from "./backfill/planner.ts";
 import { openWrites, reduceBatches } from "./backfill/progress.ts";
-import { checkFindsAll, filterColumn } from "./backfill/visible.ts";
+import { checkFindsAll, readsColumn } from "./backfill/visible.ts";
 import { executeBatches, type Options } from "./backfill/executor.ts";
 import { checkViewAfterRun, compareDefinitions } from "./backfill/checked.ts";
 import { checkedDefinitions, intervals } from "./backfill/ranges.ts";
@@ -231,7 +231,7 @@ export const readJob = Effect.fn("Backfill.read")(function* (
     verify,
     checked,
     key,
-    column: filterColumn(ast, source, key),
+    certain: readsColumn(ast, source, key),
     revision: hash([spec, sql, verify]),
   };
 });
@@ -1002,12 +1002,12 @@ const runAction = Effect.fn("Backfill.action")(function* (
     return { ...summary, state: "pause requested" };
   }
   if (action === "plan") {
-    const { checked, key, column, ...plan } = job;
+    const { checked, key, certain: _, ...plan } = job;
     return {
       ...summary,
       ...plan,
       comparesDefinitions: !!checked,
-      readsAll: `${source}.${column ?? key}`,
+      readsAll: `${source}.${key}`,
     };
   }
   if (status.state === "blocked") return yield* fault(name, status.reason);
@@ -1064,8 +1064,8 @@ const runAction = Effect.fn("Backfill.action")(function* (
   const rows = {
     source,
     destination,
-    key: job.key,
-    column: job.column,
+    column: job.key,
+    certain: job.certain,
     where: (column: string) =>
       `${column} >= {from:UInt64} AND ${column} < {to:UInt64}`,
     bounds: { from: String(from), to: String(to) },

@@ -3,7 +3,7 @@ import { expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import { stoppedBy } from "../attempt.ts";
-import { filterColumn } from "./visible.ts";
+import { readsColumn } from "./visible.ts";
 import { readJob } from "../backfill.ts";
 import { loadDefinition } from "./planner.ts";
 import type { Spec } from "./ranges.ts";
@@ -163,24 +163,43 @@ it("names the limit that stopped a batch", () => {
   expect(stopped(undefined, "socket hang up")).toBe("");
 });
 
-it.effect("finds the column that the filter of a job reads", () =>
+it.effect("knows when the filter of a job surely reads its column", () =>
   Effect.gen(function* () {
-    const read = (query: string) =>
-      Effect.map(parseSql("INSERT INTO d " + query), (ast) =>
-        filterColumn(ast, "s", "k"),
-      );
-    for (const [query, column] of [
-      ["SELECT k FROM s", "k"],
-      ["SELECT k AS k, s.k AS k FROM s", "k"],
-      ["SELECT other AS k FROM s", "other"],
-      ["SELECT s.other AS k FROM s", "other"],
-      ["SELECT max(other AS k) FROM s", "other"],
-      ["WITH other AS k SELECT 1 FROM s", "other"],
-      ["SELECT other + 1 AS k FROM s", undefined],
-      ["SELECT other AS k, id AS other FROM s", undefined],
-      ["SELECT other AS k, max(id AS k) FROM s", undefined],
-      ["SELECT `a``b` AS k FROM s", undefined],
-    ] as const)
-      expect([query, yield* read(query)]).toEqual([query, column]);
+    const filter = "WHERE k >= {from:UInt64} AND k < {to:UInt64}";
+    for (const [query, certain] of [
+      ["SELECT k FROM s", true],
+      ["SELECT * FROM s", true],
+      ["SELECT k, other AS o, count() AS n FROM s", true],
+      ["SELECT k AS k, s.k AS k FROM s", true],
+      ["SELECT k AS day, max(k) AS last FROM s", true],
+      ["SELECT toDate(k) AS d, arrayMap(k -> k + 1, [1]) AS a FROM s", true],
+      ["WITH 5 AS n SELECT k + n FROM s", true],
+      ["SELECT k, k IN (SELECT k FROM s) AS o FROM s", true],
+      ["SELECT other AS k FROM s", false],
+      ["SELECT s.other AS k FROM s", false],
+      ["SELECT x.k AS k FROM s", false],
+      ["SELECT max(other AS k) FROM s", false],
+      ["SELECT other + 1 AS k FROM s", false],
+      ["WITH other AS k SELECT 1 FROM s", false],
+      ["WITH k AS (SELECT 1) SELECT 1 FROM s", false],
+      ["SELECT * REPLACE (other AS k) FROM s", false],
+      ["SELECT k, k IN (SELECT other AS k FROM s) FROM s", false],
+      ["SELECT (SELECT max(other) FROM s) AS k FROM s", false],
+      ["SELECT k FROM s AS k", false],
+    ] as const) {
+      const ast = yield* parseSql(`INSERT INTO d ${query} ${filter}`);
+      expect([query, readsColumn(ast, "s", "k")]).toEqual([query, certain]);
+    }
+    // Names that functions, parameters and tables have too.
+    for (const key of ["count", "from", "s"])
+      expect(
+        readsColumn(
+          yield* parseSql(
+            `INSERT INTO d SELECT \`${key}\`, count() AS n FROM s WHERE \`${key}\` >= {from:UInt64} GROUP BY \`${key}\``,
+          ),
+          "s",
+          key,
+        ),
+      ).toBe(true);
   }),
 );

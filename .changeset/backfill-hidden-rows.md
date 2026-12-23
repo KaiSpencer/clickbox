@@ -15,9 +15,11 @@ If none of these applies to you, your jobs are not affected.
 
 **How to find out:** compare the destination with the source, as described in [Check a job from version 0.8.0 or earlier](https://clickbox.dev/docs/backfills#check-a-job-from-version-080-or-earlier). Row counts of the source are not enough.
 
-**How to repair:** fill the destination again with the query of the view, as described in [Repair the destination of such a job](https://clickbox.dev/docs/backfills#repair-the-destination-of-such-a-job).
+**How to repair:** insert the difference between the two tables, as described in [Insert the missing rows](https://clickbox.dev/docs/backfills#insert-the-missing-rows). Don't empty the destination, because it can have newer rows.
 
 **What changes:** a job now counts its rows with and without its filter, and stops if ClickHouse skips some. Jobs that have started get this check when you resume them. Their files and history stay valid.
+
+**Some handwritten jobs now stop:** those whose `backfill.sql` gives the name of the range column to something else, as in `SELECT user_id AS id FROM events WHERE id >= …`. This includes jobs that have already started. Clickbox can't be sure then which rows ClickHouse filters. The docs list [these queries](https://clickbox.dev/docs/backfills#queries-that-clickbox-cant-check). Jobs from `backfill create` are not affected.
 
 **Every job now reads its range column in full twice,** before the first batch and before the final check. This includes a job that is already running when you upgrade the CLI, which gets at least the second read. A read limit such as `max_rows_to_read` or `max_execution_time` can stop it, and then the job stops too. The error names the limit and says that nothing wrong was found. Raise the limit and `resume`: finished batches are not copied twice.
 
