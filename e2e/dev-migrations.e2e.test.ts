@@ -286,3 +286,40 @@ RENAME TABLE events_new TO events_old;
   );
   expect(requests).toBe(0);
 }, 180_000);
+
+test("dictionaries are created without their source", async () => {
+  const { project, write } = await onlyMigrations();
+  const dictionary = (name: string, source: string) =>
+    `CREATE DICTIONARY ${name} (id UInt64, name String DEFAULT 'none') PRIMARY KEY id SOURCE(${source}) LAYOUT(HASHED()) LIFETIME(300);\n`;
+  await write(
+    first,
+    `${events};\nINSERT INTO events VALUES (1, 'known');\n` +
+      dictionary("here", "CLICKHOUSE(TABLE 'events')") +
+      // The local server has no such collection.
+      dictionary("elsewhere", "POSTGRESQL(NAME missing TABLE 'users')") +
+      dictionary("gone", "CLICKHOUSE(TABLE 'events')"),
+  );
+  await write(second, "DROP DICTIONARY gone;\n");
+  const created = await dev(
+    project,
+    ...sql(
+      rows,
+      "SELECT dictGet('here', 'name', toUInt64(1)), dictGet('elsewhere', 'name', toUInt64(1))",
+    ),
+  );
+  expect(created, created.stderr).toMatchObject({
+    code: 0,
+    stdout: "1\tknown\nnone\tnone\n",
+  });
+  expect(created.stderr).toContain("Created 3 objects");
+  expect(created.stderr).toContain("here: this dictionary is empty here");
+  expect(created.stderr).toContain("elsewhere: this dictionary is empty here");
+  // Another change still runs in place.
+  await write(third, "ALTER TABLE events ADD COLUMN x UInt8;\n");
+  const altered = await dev(project, ...sql("SELECT * FROM events"));
+  expect(altered, altered.stderr).toMatchObject({
+    code: 0,
+    stdout: "1\tknown\t0\n",
+  });
+  expect(requests).toBe(0);
+}, 180_000);

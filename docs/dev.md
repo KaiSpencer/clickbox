@@ -46,7 +46,7 @@ A reset loses the rows that your application wrote. Put rows that should survive
 | Your change | What happens |
 | --- | --- |
 | New statements at the end that only add something, such as a column, a table, a materialized view or rows, in a new migration or in the one you are writing | They run at once, as written. An `INSERT` runs once. The same goes for a new query in a materialized view, and for dropping an index or a projection. Some engines need a reset for a column or a projection, as described below. |
-| A new statement at the end that creates, replaces or drops an ordinary view, drops a table, column or materialized view, renames, swaps or rewrites something, or changes the type or default of a column, a `TTL` or a table setting | Nothing changes, and Clickbox offers a reset. This holds even if the tables would look the same afterwards. |
+| A new statement at the end that creates, replaces or drops an ordinary view, creates or drops a dictionary, drops a table, column or materialized view, renames, swaps or rewrites something, or changes the type or default of a column, a `TTL` or a table setting | Nothing changes, and Clickbox offers a reset. This holds even if the tables would look the same afterwards. |
 | A statement that already ran is edited, removed or moved, or a new one comes before it | Nothing changes. Clickbox names the file and the statement and offers a reset. To keep your rows, undo the edit and add the change as a new statement at the end. |
 | Only comments, spaces or line breaks change | Nothing happens. |
 
@@ -63,6 +63,8 @@ A project that starts or stops using `schema/` always needs a reset.
 `clickbox dev` never deletes or rewrites local rows by itself, except in a reset. Rows from an `INSERT` in a migration follow the engine of the table, also when they arrive through a materialized view. A `ReplacingMergeTree` can therefore replace an existing local row, as it does for rows from your application.
 
 A reset is only about your local rows, so the migration can still be right. [`migrate plan`](migrations.md) shows what it does to a real database. `clickbox dev` keeps no migration journal and does not know which migrations you have deployed.
+
+A [dictionary](migration-reference.md#dictionaries) is empty in the local database, whatever its source is. `clickbox dev` does not connect to the source, because it can be another server. It says so for each dictionary, and `dictGet` returns the default of the column.
 
 Backfills do not run here. A migration that [waits for a backfill](backfills.md) is applied without it, and Clickbox says so.
 

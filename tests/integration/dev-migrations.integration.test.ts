@@ -275,6 +275,11 @@ const kinds: Record<SingleStep["kind"], [sql: string, keepsRows: Keeps]> = {
   dropTable: ["DROP TABLE spare", false],
   dropColumn: ["ALTER TABLE events DROP COLUMN z", false],
   dropView: ["DROP VIEW v", false],
+  dictionary: [
+    "CREATE DICTIONARY n (id UInt64) PRIMARY KEY id SOURCE(CLICKHOUSE(TABLE 'spare')) LAYOUT(HASHED()) LIFETIME(300)",
+    false,
+  ],
+  dropDictionary: ["DROP DICTIONARY d", false],
 };
 // Memory tables cannot have an index, a projection or a TTL.
 const mergeTrees = [
@@ -307,6 +312,7 @@ it.live.each(mergeTrees)(
         "CREATE VIEW o AS SELECT 1 AS x",
         totals.replace("totals", "spare"),
         totals.replace("totals", "spare2"),
+        "CREATE DICTIONARY d (id UInt64) PRIMARY KEY id SOURCE(CLICKHOUSE(TABLE 'others')) LAYOUT(HASHED()) LIFETIME(300)",
       ];
       for (const [kind, [sql, keeps]] of Object.entries(kinds)) {
         const safe =
@@ -488,6 +494,7 @@ const project = Effect.fn(function* (files: Record<string, string>) {
   return { fs, root, migrations: join(root, "migrations") };
 });
 const first = "migrations/20260101000000_events/migration.sql";
+const second = "migrations/20260102000000_more";
 it.live("views run without any clause on who runs them", () =>
   Effect.gen(function* () {
     for (const clause of [
@@ -512,7 +519,53 @@ it.live("views run without any clause on who runs them", () =>
   }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
 );
 
-const second = "migrations/20260102000000_more";
+it.live("the history keeps the source of a dictionary", () =>
+  Effect.gen(function* () {
+    const create = (name: string) =>
+      `CREATE DICTIONARY ${name} (id UInt64) PRIMARY KEY id SOURCE(POSTGRESQL(NAME users TABLE 'users')) LAYOUT(HASHED()) LIFETIME(300)`;
+    const { migrations } = yield* project({
+      [first]: [events, create("kept"), create("gone")].join(";"),
+      [second + "/migration.sql"]: "DROP DICTIONARY gone",
+    });
+    const wanted = yield* desired(migrations, "migrations").pipe(
+      using(take(migrations, "migrations")),
+    );
+    expect(wanted).toMatchObject({
+      statements: [
+        { sql: events + ";" },
+        { sql: create("kept") + ";" },
+        { sql: create("gone") },
+        { sql: "DROP DICTIONARY gone" },
+      ],
+      objects: 2,
+      tables: ["events"],
+      notes: [
+        "kept: this dictionary is empty here, because clickbox dev does not connect to its source",
+      ],
+    });
+    // Another source would not show in the local database.
+    const [table, kept] = wanted.statements.map((s) => s.sql);
+    expect(
+      yield* changes(
+        [table!, kept!],
+        [table!, kept!.replace("'users'", "'x'")],
+      ),
+    ).toMatchObject({ safe: false });
+    expect(yield* changes([table!, kept!], [table!, kept!, add])).toMatchObject(
+      {
+        safe: true,
+        statements: [add],
+      },
+    );
+    expect(yield* changes([table!], [table!, kept!])).toMatchObject({
+      reasons: [
+        expect.stringContaining(
+          "this CREATE DICTIONARY runs only in a new database",
+        ),
+      ],
+    });
+  }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
 
 it.live(
   "a round reads migrations from its copy, and only these",

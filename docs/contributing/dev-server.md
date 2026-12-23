@@ -71,9 +71,12 @@ The question for each kind is: can it change what a stored row returns, now or a
 | `MODIFY TTL`, for a table or a column | **Yes.** The next merge can delete rows or values. |
 | `MODIFY SETTING`, `RESET SETTING` | **Yes.** Some settings decide what a merge or an insert does with rows. |
 | `MODIFY QUERY`, `MODIFY REFRESH` | No, except in the table that a view replaces on every refresh. Those rows are only the last result of the view, so Clickbox says it and goes on. |
+| `CREATE DICTIONARY`, `DROP DICTIONARY` | No, but both need a reset for now. |
 | Everything else | Yes, or the name can belong to something of the user, as for an ordinary view. |
 
 In a project that uses only migrations, a statement that creates, replaces or drops an ordinary view needs a reset for now. `CREATE OR REPLACE VIEW` also deletes a table that has the name by then, so running it in place needs a check of the kind and UUID right before each one.
+
+A dictionary is created with `SOURCE(NULL())`, so it is empty. Its source can be another server, a named collection that the local server does not have makes `CREATE DICTIONARY` fail, and a `CLICKHOUSE` source without a user cannot log in to a server with a password. The history keeps the statement as written, so an edit of the source is an edit like any other.
 
 If the first statement cannot run after all, such as while files of an old index are left, nothing has changed and a reset is offered. If a later one cannot, the change is unfinished.
 

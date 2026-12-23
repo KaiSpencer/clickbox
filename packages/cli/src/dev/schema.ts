@@ -4,7 +4,11 @@ import { editorTokens } from "@clickbox/core/lexer";
 import { adaptLocal } from "@clickbox/migrations/adapt";
 import { fault, InvalidMigration } from "@clickbox/migrations/changes";
 import { inPlaceChanges, migrationChanges } from "@clickbox/migrations/desired";
-import { viewParts, withSecurity } from "@clickbox/migrations/definition";
+import {
+  emptyDictionary,
+  viewParts,
+  withSecurity,
+} from "@clickbox/migrations/definition";
 import { blockedBy, separately, waiting } from "@clickbox/migrations/leftovers";
 import {
   checkOwnership,
@@ -137,7 +141,7 @@ export type Desired = {
   readonly notes: readonly string[];
   /** The tables that exist in the end. */
   readonly tables: readonly string[];
-  /** Tables and views, if that is not the number of statements. */
+  /** Tables, views and dictionaries, if that is not the number of statements. */
   readonly objects?: number;
   readonly source?: Source;
 };
@@ -164,6 +168,8 @@ export const desired = Effect.fn("Dev.desired")(function* (
   const statements: (typeof Statement.Type)[] = [];
   for (const [i, step] of steps.entries()) {
     let { sql } = local[i]!;
+    // The history keeps the source of a dictionary, so that an edit is noticed.
+    if (step.kind === "dictionary") sql = step.sql;
     // Replay also removes the schedule of a view, which a real server can run.
     if (step.kind === "view") {
       sql = step.sql;
@@ -191,15 +197,22 @@ export const desired = Effect.fn("Dev.desired")(function* (
           " does not run here, so tables can lack rows",
       );
   const tables = [...activeTables(steps)];
-  const views = new Set<string>();
+  // Views and dictionaries.
+  const others = new Set<string>();
   for (const { kind, target } of steps)
-    if (kind === "view" || kind === "ordinaryView") views.add(target);
-    else if (kind === "dropView") views.delete(target);
+    if (/^(view|ordinaryView|dictionary)$/.test(kind)) others.add(target);
+    else if (/^drop(View|Dictionary)$/.test(kind)) others.delete(target);
+  for (const { kind, target } of steps)
+    if (kind === "dictionary" && others.has(target))
+      notes.push(
+        target +
+          ": this dictionary is empty here, because clickbox dev does not connect to its source",
+      );
   return {
     statements,
     notes: [...new Set(notes)],
     tables,
-    objects: tables.length + views.size,
+    objects: tables.length + others.size,
     source,
   } satisfies Desired;
 });
@@ -471,7 +484,12 @@ const recreate = Effect.fn("Dev.recreate")(
     yield* Effect.gen(function* () {
       const target = yield* Database;
       for (const { path, sql } of statements)
-        yield* write(server, path, target.command(sql));
+        yield* write(
+          server,
+          path,
+          // The source of a dictionary can be another server.
+          target.command(yield* emptyDictionary(sql)),
+        );
       for (const { path, table, inserts } of loads)
         for (const insert of inserts)
           yield* write(

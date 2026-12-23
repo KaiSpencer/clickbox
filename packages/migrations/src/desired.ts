@@ -311,6 +311,9 @@ const keepsRows: Readonly<Record<Kind, boolean | readonly string[]>> = {
   dropView: false,
   // It holds no rows, but its name can belong to a table of the user by now.
   ordinaryView: false,
+  // A dictionary holds no rows either. A finer rule can come later.
+  dictionary: false,
+  dropDictionary: false,
 };
 type Reviewed = Effect.Success<ReturnType<typeof validateReplay>>;
 /** The kind of the first action that is not known to leave every row. */
@@ -329,12 +332,15 @@ const file = (path: string) => path.split("#")[0]!.replace("../", "");
 const firstLine = (sql: string) => sql.trim().split("\n")[0]!;
 /** A kind as in SQL: `modifyColumnTTL` is MODIFY COLUMN TTL. */
 const label = (kind: string) =>
-  kind.replace(/([a-z])([A-Z])/g, "$1 $2").toUpperCase();
+  kind
+    .replace(/^d(?=ictionary)/, "createD")
+    .replace(/([a-z])([A-Z])/g, "$1 $2")
+    .toUpperCase();
 const why = (path: string, kind: string, sql: string) =>
   `${file(path)}: this ${label(kind)} ${
     kind === "dropView"
       ? "removes a view"
-      : kind === "ordinaryView"
+      : kind === "ordinaryView" || /dictionary$/i.test(kind)
         ? "runs only in a new database"
         : kind.endsWith("Setting")
           ? "can change which rows the table keeps"
