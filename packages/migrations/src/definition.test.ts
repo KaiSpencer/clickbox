@@ -12,6 +12,7 @@ import {
   sameType,
   settingNames,
   viewParts,
+  withGlobalWith,
   withoutInjected,
 } from "./definition.ts";
 import type { MigrationSteps } from "./source.ts";
@@ -696,5 +697,20 @@ it.effect("reads declared settings however their names are written", () =>
     );
     expect(names.has("default_compression_codec")).toBe(true);
     expect(names.has("async_insert")).toBe(true);
+  }),
+);
+
+it.effect.each([
+  [
+    "SELECT x FROM t WHERE enable_global_with_statement = toUInt8(0)",
+    "SELECT x FROM t WHERE enable_global_with_statement = toUInt8(0)",
+  ],
+  [
+    "SELECT 'é' FROM (SELECT 1 SETTINGS max_threads = 2, `enable_global_with_statement` = false) SETTINGS enable_global_with_statement = 0, max_threads = 1",
+    "SELECT 'é' FROM (SELECT 1 SETTINGS max_threads = 2, `enable_global_with_statement` = 1) SETTINGS enable_global_with_statement = 1, max_threads = 1",
+  ],
+] as const)("only changes the setting in %s", ([query, expected]) =>
+  Effect.gen(function* () {
+    expect(yield* withGlobalWith(query)).toBe(expected);
   }),
 );

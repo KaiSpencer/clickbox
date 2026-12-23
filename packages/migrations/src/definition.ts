@@ -424,14 +424,21 @@ export const withGlobalWith = Effect.fn("Definition.withGlobalWith")(function* (
   select: string,
 ) {
   const tokens = yield* editorTokens(select);
-  let query = select;
-  for (let i = tokens.length - 3; i >= 0; i--)
-    if (
-      /^[`"]?enable_global_with_statement[`"]?$/.test(tokens[i]!.text) &&
-      tokens[i + 1]!.text === "="
-    )
-      query = splice(query, [tokens[i + 2]!.begin, tokens[i + 2]!.end], "1");
-  return query;
+  const values: (readonly [number, number])[] = [];
+  for (const [start, token] of tokens.entries()) {
+    if (upper(token) !== "SETTINGS") continue;
+    // SETTINGS a = 1, b = 2
+    for (let i = start + 1; tokens[i + 1]?.text === "="; i += 4) {
+      const value = tokens[i + 2];
+      if (
+        value &&
+        /^[`"]?enable_global_with_statement[`"]?$/.test(tokens[i]!.text)
+      )
+        values.push([value.begin, value.end]);
+      if (tokens[i + 3]?.text !== ",") break;
+    }
+  }
+  return values.reduceRight((query, at) => splice(query, at, "1"), select);
 });
 
 // The same view, with the columns that ClickHouse infers from its query.

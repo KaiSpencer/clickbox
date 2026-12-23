@@ -1451,6 +1451,32 @@ serverTests("ordinary views", (it) => {
     }),
   );
 
+  it.effect("warns if a value from a subquery can decide a type", () =>
+    Effect.gen(function* () {
+      const p = yield* project;
+      yield* p.addMigration(
+        "base",
+        [
+          "CREATE TABLE t (k UInt32) ENGINE=MergeTree ORDER BY k",
+          "CREATE VIEW v AS SELECT k FROM t WHERE k = 0",
+          "CREATE VIEW a AS SELECT CAST(k, if((SELECT max(k) FROM v) > 0, 'UInt32', 'UInt8')) AS x FROM v",
+        ].join(";\n"),
+      );
+      yield* p.apply();
+      yield* p.command("INSERT INTO t VALUES (0), (100000)");
+      yield* p.addMigration(
+        "change",
+        "CREATE OR REPLACE VIEW v AS SELECT k FROM t WHERE k > 0",
+      );
+      const plan = yield* p.exec(["migrate", "plan"]);
+      expect(plan.statements.at(-1).warning).toMatch(undecided);
+      yield* p.exec(
+        ["migrate", "apply", "--confirm", plan.confirmation],
+        /this view needs another one.* UInt32/,
+      );
+    }),
+  );
+
   it.effect.skipIf(!createUsers)("checks the types that a view declares", () =>
     Effect.gen(function* () {
       const p = yield* project;
