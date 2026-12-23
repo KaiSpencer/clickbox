@@ -6,6 +6,7 @@
     ".": "./src/index.ts",
     "./journal": "./src/journal.ts",
     "./backfill": "./src/backfill.ts",
+    "./rebuild": "./src/rebuild.ts",
     "./reconcile": "./src/reconcile.ts",
     "./generate": "./src/generate.ts",
     "./deploy": "./src/deploy.ts",

@@ -24,7 +24,13 @@ import {
 } from "./schema.ts";
 import { replacedBy } from "./definition.ts";
 import { replacingViews } from "./live-views.ts";
-import { activeTables, describe, literalText } from "./model.ts";
+import {
+  activeTables,
+  describe,
+  jobLabel,
+  literalText,
+  rebuildOf,
+} from "./model.ts";
 import { projectId, load, type MigrationSteps } from "./source.ts";
 import {
   consistent,
@@ -42,7 +48,7 @@ import {
   planDefinition,
   type Planned,
 } from "./backfill/planner.ts";
-import { reduceBatches } from "./backfill/progress.ts";
+import { openWrites, reduceBatches } from "./backfill/progress.ts";
 import { executeBatches, type Options } from "./backfill/executor.ts";
 import { checkViewAfterRun, compareDefinitions } from "./backfill/checked.ts";
 import { checkedDefinitions, intervals } from "./backfill/ranges.ts";
@@ -536,6 +542,10 @@ export function unfinished(events: readonly Event[]) {
       const records = eventsFor(events, name);
       const base = records.filter((e) => !e.path.startsWith("reverified/"));
       const sent = withoutRejections(base);
+      // `rebuild restart` has given up this copy. The record alone does not
+      // show that nothing writes any more.
+      if (rebuildOf(name) && sent.some((e) => e.path === "closed"))
+        return openWrites(sent).length > 0;
       const digest = sent[0]?.digest ?? "";
       const indexes = sent.flatMap(
         (e) => /^(?:v2\/(?:insert|check)\/)?(\d+)$/.exec(e.path)?.[1] ?? [],
@@ -552,13 +562,18 @@ export function unfinished(events: readonly Event[]) {
     })
     .sort();
 }
-const withFiles = Effect.fn("Backfill.withFiles")(function* (
+// The files of a rebuild are its migration.
+export const withFiles = Effect.fn("Backfill.withFiles")(function* (
   root: string,
   names: readonly string[],
 ) {
   const fs = yield* FileSystem.FileSystem;
   return yield* Effect.filter(names, (name) =>
-    fs.exists(resolve(root, "..", "backfills", name, "backfill.json")),
+    fs.exists(
+      rebuildOf(name)
+        ? resolve(root, rebuildOf(name)!)
+        : resolve(root, "..", "backfills", name, "backfill.json"),
+    ),
   );
 });
 // Started jobs whose files still exist. A job without files cannot resume.
@@ -571,7 +586,7 @@ export const unfinishedJobs = Effect.fn("Backfill.unfinished")(function* (
 
 const count = (job: Job) =>
   Math.ceil((job.spec.to - job.spec.from) / job.spec.batchSize);
-const eventsFor = (events: readonly Event[], name: string) =>
+export const eventsFor = (events: readonly Event[], name: string) =>
   events
     .filter((e) => e.path.startsWith(name + "/"))
     .map((e) => ({ ...e, path: e.path.slice(name.length + 1) }));
@@ -601,6 +616,23 @@ export const jobsWithoutFiles = (
   pending: MigrationSteps,
 ) => Effect.map(startedJobs(root, id, pending), (jobs) => jobs.missing);
 
+export const finishRebuild =
+  "Check clickbox rebuild status <table>, then finish it with clickbox rebuild run <table>, or give up the copy with clickbox rebuild restart <table>.";
+// Its rows would reach the table while the rebuild copies it, and neither the
+// swap nor the backfill could finish first. A job that has sent something must be
+// able to continue, or both would wait for each other.
+const refuseDuringRebuild = (name: string, history: readonly Event[]) => {
+  const rebuild = unfinished(history).find(rebuildOf);
+  return rebuild && !withoutRejections(eventsFor(history, name)).length
+    ? Effect.fail(
+        fault(
+          name,
+          `${jobLabel(rebuild)} has started and is not verified, so no backfill can start. ${finishRebuild}`,
+        ),
+      )
+    : Effect.void;
+};
+
 // A swap must not put a table in place that a job has filled only in part. Views
 // can carry its rows to any table, and a table can have another name since. So
 // no swap runs while any job is unfinished, whatever tables it uses.
@@ -626,6 +658,11 @@ export const checkUnfinished = Effect.fn("Backfill.checkUnfinished")(function* (
         return yield* replacesTable(swap.path, name, pending[waiting]!.path);
     }
     const swap = before.find((s) => s.kind === "exchangeTables");
+    if (swap && rebuildOf(name))
+      return yield* fault(
+        swap.path,
+        `${jobLabel(name)} has started and is not verified. No swap can run until it is. ${finishRebuild}`,
+      );
     if (swap)
       return yield* fault(
         swap.path,
@@ -636,7 +673,7 @@ export const checkUnfinished = Effect.fn("Backfill.checkUnfinished")(function* (
   if (approved && unapproved)
     return yield* fault(
       pending.find((s) => s.kind === "exchangeTables")!.path,
-      `Backfill ${unapproved} has started and is not verified, or has overlapping inserts, and the approval does not cover it, because backfills/${unapproved} is not in this checkout. Review migrate plan again.`,
+      `${jobLabel(unapproved)} has started and is not verified, or has overlapping inserts, and the approval does not cover it, because its files are not in this checkout. Review migrate plan again.`,
     );
 });
 
@@ -752,7 +789,7 @@ const safeSettings: Record<string, string> = {
 };
 
 // A connection that uses the safe settings. A server can forbid changing one.
-const safely = Effect.fn("Backfill.safely")(function* (name: string) {
+export const safely = Effect.fn("Backfill.safely")(function* (name: string) {
   const db = yield* Database;
   const safe = db.withSettings?.(safeSettings);
   if (safe && (yield* Effect.option(safe.rows("SELECT 1")))._tag === "Some")
@@ -834,6 +871,8 @@ const runAction = Effect.fn("Backfill.action")(function* (
 
   const history = yield* journal.read;
   const records = eventsFor(history, name);
+  if (action === "run" || action === "resume")
+    yield* refuseDuringRebuild(name, history);
   if (action === "pause" && !records.length)
     yield* checkReplicas({ project: true, jobs: true });
   const pauseKey = name + ".pause";

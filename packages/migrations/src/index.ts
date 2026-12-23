@@ -13,6 +13,7 @@ import {
   type Reviewed,
   singleSteps,
 } from "./model.ts";
+import { checkCopied, checkLateWrites, waitingRebuild } from "./rebuild.ts";
 import { olderServer } from "./older-server.ts";
 import { replacedBy } from "./definition.ts";
 import { drift, tableIds } from "./schema.ts";
@@ -76,9 +77,11 @@ type Live = {
     step: MigrationSteps[number],
   ) => Effect.Effect<
     void,
-    Effect.Error<ReturnType<typeof checkUnfinished>>,
+    Effect.Error<ReturnType<typeof checkUnfinished | typeof checkCopied>>,
     Database
   >;
+  // A later statement can fail, and no other run would look again.
+  after: (step: MigrationSteps[number]) => ReturnType<typeof checkLateWrites>;
 };
 
 // Two processes can plan the same swap, and the second one would undo the first.
@@ -148,6 +151,9 @@ const execute = Effect.fn("Migrator.execute")(function* (
       yield* unchanged(name, yield* tableUuid(name));
   const nothing = live?.absent.has(step.path);
   if (nothing) yield* provenAbsent(step);
+  // `clickbox rebuild run` copies the rows. The check right before the swap
+  // decides whether they are all there.
+  const copied = !!live && step.kind === "insert" && !!step.copy;
   // Keep the pre-DDL UUID with the durable attempt, even on older journals.
   const identity =
     live && altersInPlace(step.kind)
@@ -233,7 +239,7 @@ const execute = Effect.fn("Migrator.execute")(function* (
   }
   // A durable started event blocks replay after interruption on the server.
   const result = yield* Effect.result(
-    nothing
+    nothing || copied
       ? Effect.void
       : db.command(step.sql, attempt, undefined, step.kind === "modifyColumn"),
   );
@@ -437,7 +443,9 @@ const applyLive = Effect.fn("Migrator.applyLive")(function* (
     jobs: pending.some((step) => step.requires),
   });
   yield* checkBaseline(pending);
-  const missingJobs = yield* jobsWithoutFiles(root, id, pending);
+  const waiting = yield* waitingRebuild(id, steps, pending, history);
+  const now = pending.slice(0, waiting?.index);
+  const missingJobs = yield* jobsWithoutFiles(root, id, now);
   const approved = yield* preflight(
     root,
     steps,
@@ -447,6 +455,7 @@ const applyLive = Effect.fn("Migrator.applyLive")(function* (
     history,
     confirm !== undefined,
     missingJobs,
+    now,
   );
   const { token, sensitive } = approved;
   const fs = yield* FileSystem.FileSystem;
@@ -459,9 +468,12 @@ const applyLive = Effect.fn("Migrator.applyLive")(function* (
     attempts: new Set(history.map((e) => e.attempt)),
     unfinished: (step: MigrationSteps[number]) =>
       checkUnfinished(root, id, [step], missingJobs).pipe(
+        Effect.andThen(checkCopied(id, steps, step)),
         Effect.provideService(FileSystem.FileSystem, fs),
       ),
+    after: (step: MigrationSteps[number]) => checkLateWrites(id, steps, step),
   };
+  if (waiting && !now.length) return yield* new InvalidMigration(waiting);
   if (token !== confirm)
     return yield* new InvalidMigration({
       path: "apply",
@@ -473,13 +485,12 @@ const applyLive = Effect.fn("Migrator.applyLive")(function* (
     });
   // Check all descriptors before dispatch. Earlier DDL can invalidate a
   // verified job, so refresh its fingerprint at each migration boundary.
-  yield* gate(root, id, steps, pending);
+  yield* gate(root, id, steps, now);
   const completed: string[] = [];
   let start = 0;
-  for (const [i, step] of pending.entries()) {
-    if (!step.requires || (i && pending[i - 1]!.digest === step.digest))
-      continue;
-    completed.push(...(yield* executePending(pending.slice(start, i), live)));
+  for (const [i, step] of now.entries()) {
+    if (!step.requires || (i && now[i - 1]!.digest === step.digest)) continue;
+    completed.push(...(yield* executePending(now.slice(start, i), live)));
     start = i;
     const blocker = yield* gate(root, id, steps, [step]);
     if (blocker)
@@ -491,7 +502,12 @@ const applyLive = Effect.fn("Migrator.applyLive")(function* (
           (blocker.reason ?? "Run clickbox backfill plan " + blocker.job),
       });
   }
-  completed.push(...(yield* executePending(pending.slice(start), live)));
+  completed.push(...(yield* executePending(now.slice(start), live)));
+  if (waiting)
+    return yield* new InvalidMigration({
+      path: waiting.path,
+      reason: `${completed.length} statements applied. ${waiting.reason}`,
+    });
   if (pending.length && (id || sensitive)) {
     // Compare the target as it is now with the schema validated before the
     // first statement. The inputs of that schema were read once.
@@ -517,9 +533,14 @@ const executePending = Effect.fn("Migrator.executePending")(function* (
   const journal = yield* MigrationJournal;
   if (!pending.length) return [];
   yield* journal.prepare;
-  return yield* Effect.forEach(pending, (step) => execute(step, live), {
-    concurrency: 1,
-  });
+  return yield* Effect.forEach(
+    pending,
+    (step) =>
+      execute(step, live).pipe(
+        Effect.tap(() => live?.after(step) ?? Effect.void),
+      ),
+    { concurrency: 1 },
+  );
 });
 
 function makeMigrator(lock: Semaphore.Semaphore) {
@@ -574,8 +595,12 @@ function makeMigrator(lock: Semaphore.Semaphore) {
             history.filter((e) => e.phase === "failed").map((e) => e.path),
           );
           if (preview) yield* checkBaseline(pending);
+          const waiting = preview
+            ? yield* waitingRebuild(id, steps, pending, history)
+            : undefined;
+          const now = pending.slice(0, waiting?.index);
           const missingJobs = preview
-            ? yield* jobsWithoutFiles(root, id, pending)
+            ? yield* jobsWithoutFiles(root, id, now)
             : [];
           const approved = preview
             ? yield* preflight(
@@ -587,6 +612,7 @@ function makeMigrator(lock: Semaphore.Semaphore) {
                 history,
                 true,
                 missingJobs,
+                now,
               )
             : undefined;
           const applied = steps.length - pending.length;
@@ -602,7 +628,12 @@ function makeMigrator(lock: Semaphore.Semaphore) {
             confirmation: approved?.sensitive ? approved.token : undefined,
             token: approved?.token,
             blocker: preview
-              ? yield* gate(root, id, steps, pending)
+              ? ((yield* gate(root, id, steps, now)) ??
+                (waiting && {
+                  path: waiting.path,
+                  rebuild: waiting.table,
+                  reason: waiting.reason,
+                }))
               : undefined,
             pending: pending.length,
             jobsWithoutFiles: missingJobs.length ? missingJobs : undefined,

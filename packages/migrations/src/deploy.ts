@@ -1249,6 +1249,9 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
   pin = false,
   // Started backfills that this checkout has no files for.
   missingJobs: readonly string[] = [],
+  // The statements that can run now. The others wait for the copy of a rebuild
+  // and get an approval of their own, but whatever refuses them does so here.
+  now: MigrationSteps = pending,
 ) {
   for (const step of pending) {
     if (step.kind !== "view") continue;
@@ -1270,13 +1273,13 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
   }
   const applied = steps.slice(0, steps.length - pending.length);
   yield* atomicOnly(pending);
-  const sensitive = pending.some((s) => classify(s, reviewed).approval);
+  const sensitive = now.some((s) => classify(s, reviewed).approval);
   // Each statement checks its table against the identities approved here.
   const approve = Effect.fnUntraced(function* (
     managed: readonly { name: string }[],
   ) {
     const identities = new Map<string, string>();
-    if (!sensitive && !(pin && pending.length))
+    if (!sensitive && !(pin && now.length))
       return { token: undefined, identities, sensitive };
     const target = yield* deploymentIdentity(
       project,
@@ -1298,7 +1301,7 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
     return {
       token: approval(
         project ?? "legacy",
-        pending,
+        now,
         hash([target, managed, ...reviewedAs]),
       ),
       identities,
@@ -1555,7 +1558,9 @@ export const resolveAttempt = Effect.fn("Migration.resolve")(function* (
   const index = steps.findIndex((s) => s.path === path);
   const step = steps[index]!;
   const { rewrites, absent } = yield* validateDeployment(steps);
-  if (absent.has(path)) {
+  // `migrate apply` never sends the copy of a rebuild either.
+  const copied = step.kind === "insert" && !!step.copy;
+  if (absent.has(path) || copied) {
     // It was never sent, so there is nothing to compare.
     const verified = {
       attempt,
@@ -1563,7 +1568,7 @@ export const resolveAttempt = Effect.fn("Migration.resolve")(function* (
       digest: step.digest,
       phase: "verified",
     } as const;
-    yield* provenAbsent(step);
+    if (!copied) yield* provenAbsent(step);
     yield* Effect.fromResult(plan(steps, [...events, verified]));
     yield* journal.append(verified);
     return { path, attempt };

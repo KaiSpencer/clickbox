@@ -1,0 +1,7 @@
+{
+  "source": "events",
+  "destination": "one_ids",
+  "from": 0,
+  "to": 4,
+  "batchSize": 2
+}

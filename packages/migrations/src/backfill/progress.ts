@@ -19,6 +19,17 @@ export type Detail = Batch & {
 export const writePath = (index: number) => "v2/insert/" + index;
 export const checkPath = (index: number) => "v2/check/" + index;
 
+// The inserts of a job that nobody has recorded the end of.
+export const openWrites = (records: readonly Event[]) =>
+  [
+    ...Map.groupBy(
+      withoutRejections(records).filter((e) => e.path.startsWith("v2/insert/")),
+      (e) => e.attempt,
+    ).values(),
+  ].flatMap((group) =>
+    group.some((e) => e.phase === "succeeded") ? [] : [group[0]!],
+  );
+
 // Journal rows are unordered. Require one unambiguous attempt per interval,
 // even for intervals beyond the first gap. Never repair malformed history.
 export function reduceBatches(

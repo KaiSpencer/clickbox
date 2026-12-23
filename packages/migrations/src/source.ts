@@ -6,6 +6,7 @@ import { createHash } from "node:crypto";
 import { classifyMigration, migrationStatements } from "@clickbox/core/lexer";
 
 import { InvalidMigration } from "./changes.ts";
+import { rebuildsIn } from "./model.ts";
 export { InvalidMigration };
 
 const list = Effect.fn("MigrationSource.list")(function* (
@@ -67,7 +68,7 @@ export const discover = Effect.fn("MigrationSource.discover")(function* (
   return groups;
 });
 
-export const readSteps = Effect.fn("MigrationSource.readSteps")(function* (
+const parseSteps = Effect.fn("MigrationSource.parseSteps")(function* (
   root: string,
   groups: readonly (readonly string[])[],
 ) {
@@ -142,10 +143,29 @@ export const readSteps = Effect.fn("MigrationSource.readSteps")(function* (
   return steps;
 });
 
+export type MigrationSteps = Effect.Success<ReturnType<typeof parseSteps>>;
+export const readSteps = Effect.fn("MigrationSource.readSteps")(function* (
+  root: string,
+  groups: readonly (readonly string[])[],
+) {
+  const steps = yield* parseSteps(root, groups);
+  // Later a history can end in the middle of a migration, so check this here.
+  const rebuilds = new Set<unknown>(rebuildsIn(steps).map((r) => r.copy));
+  const copy = steps.find(
+    (s) => s.kind === "insert" && s.copy && !rebuilds.has(s),
+  );
+  if (copy)
+    return yield* new InvalidMigration({
+      path: copy.path,
+      reason:
+        "Clickbox copies a table only as part of a rebuild. Its migration has exactly these statements: CREATE TABLE t_new, INSERT INTO t_new (…) SELECT … FROM t, EXCHANGE TABLES t AND t_new, RENAME TABLE t_new TO another name. It cannot wait for a backfill.",
+    });
+  return steps;
+});
+
 export const load = Effect.fn("MigrationSource.load")(function* (root: string) {
   return yield* readSteps(root, yield* discover(root));
 });
-export type MigrationSteps = Effect.Success<ReturnType<typeof readSteps>>;
 
 export const projectId = Effect.fn("MigrationSource.projectId")(function* (
   root: string,

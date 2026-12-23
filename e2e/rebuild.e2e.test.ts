@@ -1,0 +1,935 @@
+import { rename } from "node:fs/promises";
+import { join } from "node:path";
+import { Effect } from "effect";
+import { expect } from "@effect/vitest";
+import { clickboxJson } from "./fixtures.ts";
+import { hold, start, STARTED } from "./hold.ts";
+import { proxy, type Rule } from "./proxy.ts";
+import { createUsers, fixture, role, serverTests } from "./server.ts";
+
+// A copy that is wrong, or that writes after the swap, loses or repeats rows. So
+// every case compares both tables, and how often each insert was sent.
+const COPY = /^INSERT INTO events_new /;
+const DROP = /^DROP TABLE events_new/;
+const CREATE = /^\s*CREATE TABLE events_new/;
+const CLOSED = /"path":"rebuild:[^"]*\/closed"/;
+const IDENTITY = /"phase":"identity"/;
+const paused = ["--ingestion-paused"];
+const rebuildSql = (
+  definition = "(id UInt32, day Date, v String) ENGINE=MergeTree PARTITION BY day ORDER BY (v, id)",
+  columns = "id, day, v",
+  computed = "",
+) =>
+  [
+    "CREATE TABLE events_new " + definition,
+    `INSERT INTO events_new (${columns}) ${computed}SELECT ${columns} FROM events`,
+    "EXCHANGE TABLES events AND events_new",
+    "RENAME TABLE events_new TO events_old_1",
+  ].join(";\n");
+
+// events holds four rows in two partitions.
+const project = Effect.fn("Rebuild.project")(function* (
+  options: { table?: string; rows?: string; sql?: string } = {},
+) {
+  const p = yield* fixture;
+  yield* p.addMigration(
+    "days",
+    "DROP TABLE events;\n" +
+      (options.table ??
+        "CREATE TABLE events (id UInt32, day Date, v String) ENGINE=MergeTree PARTITION BY day ORDER BY id"),
+  );
+  const at =
+    (url: string) =>
+    (args: string[], failure?: RegExp): Effect.Effect<any> =>
+      clickboxJson([...args, p.migrations], url, failure, p.cwd) as any;
+  const cmd = at(p.url);
+  const apply = (url = p.url, failure?: RegExp) =>
+    Effect.gen(function* () {
+      const { confirmation } = yield* cmd(["migrate", "plan"]);
+      return yield* at(url)(
+        [
+          "migrate",
+          "apply",
+          ...(confirmation ? ["--confirm", confirmation] : []),
+        ],
+        failure,
+      );
+    });
+  yield* apply();
+  if (options.rows !== "")
+    yield* p.command(
+      options.rows ??
+        "INSERT INTO events SELECT number, toDate('2026-01-01') + number % 2, toString(number) FROM numbers(4)",
+    );
+  const rebuilds = yield* p.addMigration(
+    "rebuild",
+    options.sql ?? rebuildSql(),
+  );
+  const count = (table: string) =>
+    Effect.map(
+      p.rows(`SELECT toUInt32(count()) AS n FROM ${table}`),
+      (rows) => (rows as { n: number }[])[0]!.n,
+    );
+  const uuid = (table: string) =>
+    Effect.map(
+      p.rows(
+        `SELECT toString(uuid) AS u FROM system.tables WHERE database=currentDatabase() AND name='${table}'`,
+      ),
+      (rows) => (rows as { u: string }[])[0]?.u,
+    );
+  const rebuild = (
+    action: string,
+    args: string[] = [],
+    failure?: RegExp,
+    url = p.url,
+  ) => at(url)(["rebuild", action, "events", ...args], failure);
+  return {
+    ...p,
+    rebuilds,
+    at,
+    cmd,
+    apply,
+    count,
+    uuid,
+    rebuild,
+    // Give up the copy, with the approval that the first call asks for.
+    restart: (url = p.url, failure?: RegExp) =>
+      Effect.gen(function* () {
+        const { confirmation } = yield* rebuild("restart");
+        return yield* rebuild(
+          "restart",
+          ["--confirm", confirmation],
+          failure,
+          url,
+        );
+      }),
+    // The rest of a rebuild. No row may be lost or there twice.
+    finish: (rows = 4) =>
+      Effect.gen(function* () {
+        yield* rebuild("run", paused);
+        yield* apply();
+        expect(yield* count("events")).toBe(rows);
+        expect(yield* count("events_old_1")).toBe(rows);
+        expect(
+          yield* p.rows(
+            "SELECT * FROM events EXCEPT SELECT * FROM events_old_1",
+          ),
+        ).toEqual([]);
+        expect(yield* cmd(["migrate", "status"])).toMatchObject({ pending: 0 });
+        expect(yield* cmd(["schema", "diff"])).toMatchObject({ changes: [] });
+      }),
+    jobs: Effect.map(
+      p.rows(
+        `SELECT path, phase FROM ${p.backfills} WHERE database_name=currentDatabase() ORDER BY path, phase`,
+      ),
+      (rows) => rows as { path: string; phase: string }[],
+    ),
+  };
+});
+const waiting =
+  /holds 4 rows .*rebuild run events --ingestion-paused.*Keep writes to events paused/s;
+// apply creates the new table and stops at the copy.
+const created = (options?: Parameters<typeof project>[0]) =>
+  Effect.tap(project(options), (p) =>
+    Effect.gen(function* () {
+      yield* p.cmd(["migrate", "apply"], /1 statements applied/);
+    }),
+  );
+const faulty = (url: string, ...rules: Rule[]) => proxy(url, { rules });
+
+serverTests("Rebuild", (it) => {
+  it.effect("goes through every step and keeps stored values", () =>
+    Effect.gen(function* () {
+      const p = yield* project({
+        table:
+          "CREATE TABLE events (id UInt32, day Date, v String, m DateTime64(6) MATERIALIZED now64(6), a UInt64 ALIAS id + 1) ENGINE=MergeTree PARTITION BY (toYYYYMM(day), day) ORDER BY id;\nCREATE TABLE seen (id UInt32) ENGINE=MergeTree ORDER BY id;\nCREATE MATERIALIZED VIEW mv TO seen AS SELECT id FROM events",
+        rows: "INSERT INTO events (id, day, v) SELECT number, toDate('2026-01-01') + number * 20, toString(number) FROM numbers(4)",
+        sql: rebuildSql(
+          "(id UInt32, day Date, v String, m DateTime64(6) MATERIALIZED now64(6), a UInt64 ALIAS id + 1) ENGINE=MergeTree ORDER BY (v, id)",
+          "id, day, v, m",
+          "SETTINGS insert_allow_materialized_columns = 1 ",
+        ),
+      });
+      const plan = yield* p.cmd(["migrate", "plan"]);
+      expect(plan.confirmation).toBeUndefined();
+      expect(plan.blocker).toMatchObject({
+        path: p.rebuilds + "/migration.sql#00000002",
+        rebuild: "events",
+        reason: expect.stringMatching(/4 rows .* free.*read it: mv/),
+      });
+      yield* p.cmd(["migrate", "apply"], waiting);
+      yield* p.cmd(["migrate", "apply"], waiting);
+      expect(yield* p.count("events_new")).toBe(0);
+      yield* p.rebuild("run", [], /Pause all writes to events/);
+      expect(yield* p.rebuild("status")).toMatchObject({
+        state: "pending",
+        total: 4,
+      });
+      expect(
+        yield* p.rebuild("run", ["--batches", "1", ...paused]),
+      ).toMatchObject({
+        state: "paused",
+        completed: 1,
+        next: expect.stringContaining("Keep writes to events paused"),
+      });
+      yield* p.cmd(["migrate", "apply"], /1 of 4 batches/);
+      expect(yield* p.rebuild("pause")).toMatchObject({
+        state: "pause requested",
+      });
+      yield* p.rebuild("run", paused, /rebuild resume events/);
+      expect(yield* p.rebuild("resume", paused)).toMatchObject({
+        state: "verified",
+        next: expect.stringContaining("Keep writes to events paused"),
+      });
+      expect(yield* p.rebuild("run", paused)).toMatchObject({
+        state: "verified",
+      });
+      const done = yield* p.apply();
+      expect(done.applied).toHaveLength(3);
+      expect(
+        yield* p.rows(
+          "SELECT (SELECT groupArray((id, day, v, m)) FROM (SELECT * , m FROM events ORDER BY id)) = (SELECT groupArray((id, day, v, m)) FROM (SELECT *, m FROM events_old_1 ORDER BY id)) AS same",
+        ),
+      ).toEqual([{ same: 1 }]);
+      // The copy did not run the view, and new rows do.
+      expect(yield* p.count("seen")).toBe(4);
+      yield* p.command(
+        "INSERT INTO events (id, day, v) VALUES (9, '2026-05-01', 'x')",
+      );
+      expect(yield* p.count("seen")).toBe(5);
+      expect(yield* p.cmd(["schema", "diff"])).toMatchObject({ changes: [] });
+      yield* p.cmd(["migrate", "revert", p.rebuilds], /no automatic inverse/);
+      yield* p.rebuild("status", [], /No migration that still has to run/);
+    }),
+  );
+
+  it.effect("changes an integer to a larger type", () =>
+    Effect.gen(function* () {
+      const p = yield* created({
+        sql: rebuildSql(
+          "(id UInt64, day Date, v String) ENGINE=MergeTree ORDER BY (id, v)",
+        ),
+      });
+      yield* p.rebuild("run", paused);
+      yield* p.apply();
+      expect(
+        yield* p.rows(
+          "SELECT toTypeName(id) AS type, toUInt32(sum(id)) AS n FROM events GROUP BY 1",
+        ),
+      ).toEqual([{ type: "UInt64", n: 6 }]);
+    }),
+  );
+  it.effect(
+    "applies at once when there are no rows, and never sends the copy",
+    () =>
+      Effect.gen(function* () {
+        const p = yield* project({ rows: "" });
+        const seen = yield* proxy(p.url);
+        expect((yield* p.apply(seen.url)).applied).toHaveLength(4);
+        expect(seen.sent(COPY)).toHaveLength(0);
+        expect(yield* p.cmd(["schema", "diff"])).toMatchObject({ changes: [] });
+      }),
+  );
+
+  it.effect("stops the swap when rows arrive while apply runs", () =>
+    Effect.gen(function* () {
+      const p = yield* project({ rows: "" });
+      const slow = yield* hold(p.url, (sql) => CREATE.test(sql));
+      const { confirmation } = yield* p.cmd(["migrate", "plan"]);
+      const apply = start(p, slow.url, [
+        "migrate",
+        "apply",
+        "--confirm",
+        confirmation,
+      ]);
+      yield* slow.waiting;
+      yield* p.command("INSERT INTO events VALUES (1, '2026-01-01', 'late')");
+      slow.release();
+      expect(yield* Effect.promise(() => apply)).toMatch(
+        /not copied yet.*not sent/s,
+      );
+      expect(slow.sent(/EXCHANGE TABLES/)).toHaveLength(0);
+      // The copy statement is recorded by now, and the copy still has to run.
+      yield* p.cmd(["migrate", "apply"], /holds 1 rows/);
+      yield* p.finish(1);
+    }),
+  );
+
+  // What each of these leaves behind must stop the swap, and restart repairs it.
+  it.effect.each([
+    ["an insert", "INSERT INTO events VALUES (9, '2026-01-01', 'late')"],
+    [
+      "an update",
+      "ALTER TABLE events UPDATE v = 'x' WHERE id = 1 SETTINGS mutations_sync = 1",
+    ],
+    ["a delete", "DELETE FROM events WHERE id = 1"],
+    ["a dropped partition", "ALTER TABLE events DROP PARTITION '2026-01-01'"],
+  ] as const)("notices %s after the copy was verified", ([, sql]) =>
+    Effect.gen(function* () {
+      const p = yield* created();
+      yield* p.rebuild("run", paused);
+      const { confirmation } = yield* p.cmd(["migrate", "plan"]);
+      yield* p.command(sql);
+      yield* p.cmd(
+        ["migrate", "apply", "--confirm", confirmation],
+        /was written to after the copy started/,
+      );
+      yield* p.rebuild("run", paused, /was written to after the copy started/);
+      yield* p.restart();
+      yield* p.finish(yield* p.count("events"));
+    }),
+  );
+  it.effect("does not mistake a merge for a write", () =>
+    Effect.gen(function* () {
+      const p = yield* created();
+      yield* p.command("INSERT INTO events VALUES (4, '2026-01-01', '4')");
+      yield* p.rebuild("run", [...paused, "--batches", "1"]);
+      yield* p.command("OPTIMIZE TABLE events FINAL");
+      yield* p.finish(5);
+    }),
+  );
+  it.effect("notices rows that somebody writes to the new table", () =>
+    Effect.gen(function* () {
+      const p = yield* created();
+      yield* p.rebuild("run", paused);
+      yield* p.command(
+        "INSERT INTO events_new VALUES (9, '2026-01-01', 'late')",
+      );
+      yield* p.apply(p.url, /another number of rows/);
+      yield* p.restart();
+      // Nothing was recorded for these.
+      yield* p.command(
+        "INSERT INTO events_new VALUES (9, '2026-01-01', 'late')",
+      );
+      yield* p.rebuild("run", paused, /rows that no recorded copy wrote/);
+      yield* p.restart();
+      yield* p.finish();
+    }),
+  );
+  it.effect("reports a write between the last check and the swap", () =>
+    Effect.gen(function* () {
+      const p = yield* created();
+      yield* p.rebuild("run", paused);
+      // What fails later must not hide it.
+      yield* p.addMigration(
+        "later",
+        "CREATE TABLE later (id UInt8) ENGINE=MergeTree ORDER BY id",
+      );
+      const slow = yield* hold(p.url, (sql) => /^\s*EXCHANGE/.test(sql));
+      const { confirmation } = yield* p.cmd(["migrate", "plan"]);
+      const apply = start(p, slow.url, [
+        "migrate",
+        "apply",
+        "--confirm",
+        confirmation,
+      ]);
+      yield* slow.waiting;
+      yield* p.command("INSERT INTO events VALUES (9, '2026-01-01', 'late')");
+      slow.release();
+      expect(yield* Effect.promise(() => apply)).toContain(
+        "The swap is done, but events was written to right before it",
+      );
+      expect(yield* p.count("events")).toBe(4);
+      expect(yield* p.count("events_old_1")).toBe(5);
+    }),
+  );
+
+  it.effect(
+    "splits a table without partitions, and changes its partition key",
+    () =>
+      Effect.gen(function* () {
+        const p = yield* created({
+          table: "CREATE TABLE events (id Int64) ENGINE=MergeTree ORDER BY id",
+          rows: "INSERT INTO events SELECT number - 1000 FROM numbers(21000000)",
+          sql: rebuildSql(
+            "(id Int64) ENGINE=MergeTree PARTITION BY intDiv(id, 100000) ORDER BY id",
+            "id",
+          ),
+        });
+        expect(
+          yield* p.rebuild("run", [...paused, "--batches", "2"]),
+        ).toMatchObject({ completed: 2, total: 3 });
+        yield* p.rebuild("run", paused);
+        yield* p.apply();
+        expect(
+          yield* p.rows(
+            "SELECT toUInt32(count()) AS n, toUInt32(uniqExact(id)) AS u, toInt32(min(id)) AS low FROM events",
+          ),
+        ).toEqual([{ n: 21000000, u: 21000000, low: -1000 }]);
+      }),
+  );
+
+  // Each of these would copy wrong rows, or fail after a long time.
+  it.effect.each<readonly [string, string | undefined, string, RegExp]>([
+    [
+      "a Merge table over both names",
+      undefined,
+      "CREATE TABLE every (id UInt32) ENGINE=Merge(currentDatabase(), '^events')",
+      /every uses events/,
+    ],
+    [
+      "a default that older rows compute on every read",
+      undefined,
+      "",
+      /have no stored r/,
+    ],
+    ["a type that cannot be compared", "JSON", "", /cannot verify yet/],
+  ])("refuses %s", ([what, type, extra, message]) =>
+    Effect.gen(function* () {
+      const later = what.startsWith("a default");
+      const p = yield* project({
+        table: `CREATE TABLE events (id UInt32${type ? ", j " + type : ""}) ENGINE=MergeTree ORDER BY id`,
+        rows: `INSERT INTO events (id) VALUES (1)`,
+        sql: later
+          ? "ALTER TABLE events ADD COLUMN r UInt32 DEFAULT rand()"
+          : rebuildSql(
+              `(id UInt32${type ? ", j " + type : ""}) ENGINE=MergeTree ORDER BY (id, id + 1)`,
+              type ? "id, j" : "id",
+            ),
+      });
+      if (later) {
+        yield* p.apply();
+        yield* p.addMigration(
+          "again",
+          rebuildSql(
+            "(id UInt32, r UInt32 DEFAULT rand()) ENGINE=MergeTree ORDER BY (id, r)",
+            "id, r",
+          ),
+        );
+      }
+      if (extra) yield* p.command(extra);
+      // Before apply creates anything.
+      yield* p.cmd(["migrate", "apply"], message);
+      expect(yield* p.uuid("events_new")).toBeUndefined();
+      if (later) {
+        yield* p.command(
+          "ALTER TABLE events MATERIALIZE COLUMN r SETTINGS mutations_sync = 1",
+        );
+        yield* p.cmd(["migrate", "apply"], /holds 1 rows/);
+        yield* p.finish(1);
+      }
+    }),
+  );
+  it.effect("keeps the values of a default that older rows do not store", () =>
+    Effect.gen(function* () {
+      const p = yield* project({
+        sql: "ALTER TABLE events ADD COLUMN twice UInt32 DEFAULT id * 2",
+      });
+      yield* p.apply();
+      yield* p.addMigration(
+        "again",
+        rebuildSql(
+          "(id UInt32, day Date, v String, twice UInt32 DEFAULT id * 2) ENGINE=MergeTree ORDER BY (v, id)",
+          "id, day, v, twice",
+        ),
+      );
+      yield* p.cmd(["migrate", "apply"], waiting);
+      yield* p.finish();
+    }),
+  );
+  it.effect.skipIf(!createUsers)(
+    "needs to see row policies, and refuses one",
+    () =>
+      Effect.gen(function* () {
+        const p = yield* created();
+        const user = yield* role(p.url, [
+          `SELECT, INSERT, CREATE TABLE, DROP TABLE ON ${p.database}.*`,
+          "SELECT, INSERT, CREATE TABLE, CREATE DATABASE ON clickbox.*",
+          "SELECT ON system.*",
+        ]);
+        const run = (failure: RegExp) =>
+          p.rebuild("run", paused, failure, user.url);
+        yield* p.command(
+          `CREATE ROW POLICY hidden ON ${p.database}.events USING id > 1 TO ${user.name}`,
+        );
+        yield* run(/Cannot see whether events has a row policy/);
+        yield* p.command(
+          `GRANT SHOW ROW POLICIES ON ${p.database}.* TO ${user.name}`,
+        );
+        yield* run(/Row policy hidden/);
+        yield* p.command(`DROP ROW POLICY hidden ON ${p.database}.events`);
+        yield* p.rebuild("run", paused, undefined, user.url);
+      }),
+  );
+  it.effect("waits for a mutation", () =>
+    Effect.gen(function* () {
+      const p = yield* created();
+      yield* p.command("SYSTEM STOP MERGES events");
+      yield* p.command("ALTER TABLE events UPDATE v = 'x' WHERE id = 1");
+      yield* p.rebuild("run", paused, /mutation is still running/);
+      yield* p.command("SYSTEM START MERGES events");
+      yield* p.command(
+        "ALTER TABLE events UPDATE v = 'y' WHERE id = 1 SETTINGS mutations_sync = 1",
+      );
+      yield* p.finish();
+    }),
+  );
+
+  it.effect("asks for the old name of a renamed migration", () =>
+    Effect.gen(function* () {
+      const p = yield* created();
+      yield* p.rebuild("run", [...paused, "--batches", "1"]);
+      const moved = p.rebuilds.replace("rebuild", "layout");
+      yield* Effect.promise(() =>
+        rename(join(p.migrations, p.rebuilds), join(p.migrations, moved)),
+      );
+      yield* p.rebuild(
+        "run",
+        paused,
+        new RegExp(p.rebuilds + ".*Restore it under this name"),
+      );
+      yield* p.cmd(["migrate", "apply"], /History differs/);
+      yield* Effect.promise(() =>
+        rename(join(p.migrations, moved), join(p.migrations, p.rebuilds)),
+      );
+      yield* p.cmd(["migrate", "rebase", p.rebuilds], /./);
+      yield* p.finish();
+    }),
+  );
+
+  it.effect("continues after an insert whose answer was lost", () =>
+    Effect.gen(function* () {
+      const p = yield* created();
+      const net = yield* faulty(p.url, {
+        match: COPY,
+        fault: "loseResponse",
+        once: true,
+      });
+      yield* p.rebuild("run", paused, /Unknown outcome for batch 0/, net.url);
+      yield* p.rebuild("run", paused, /rebuild resolve events/);
+      yield* p.command("SYSTEM FLUSH LOGS");
+      yield* p.rebuild("resolve");
+      yield* p.rebuild("resolve", [], /No insert has an unknown outcome/);
+      yield* p.finish();
+      expect(net.sent(COPY)).toHaveLength(1);
+    }),
+  );
+
+  it.effect("restarts after an insert that failed on the server", () =>
+    Effect.gen(function* () {
+      const names = Array.from({ length: 40 }, (_, i) => "c" + i);
+      const definition = (key: string) =>
+        `(id UInt32, ${names.map((c) => c + " UInt8").join(", ")}) ENGINE=MergeTree ORDER BY ${key}`;
+      const p = yield* created({
+        table: "CREATE TABLE events " + definition("id"),
+        rows: "INSERT INTO events (id) SELECT number FROM numbers(4)",
+        sql: rebuildSql(definition("(c0, id)"), ["id", ...names].join(", ")),
+      });
+      // Only the copy reads this many columns.
+      const url = new URL(p.url);
+      url.searchParams.set("clickhouse_setting_max_columns_to_read", "30");
+      yield* p.rebuild(
+        "run",
+        paused,
+        /Unknown outcome for batch 0.*TOO_MANY_COLUMNS/,
+        url.href,
+      );
+      yield* p.command("SYSTEM FLUSH LOGS");
+      yield* p.rebuild(
+        "resolve",
+        [],
+        /ended with an error.*rebuild restart events/,
+      );
+      yield* p.restart(p.url, /nobody recorded the end/);
+      yield* p.rebuild("resolve");
+      yield* p.restart();
+      yield* p.finish();
+    }),
+  );
+
+  // A swap and a backfill must never wait for each other.
+  it.effect(
+    "does not start beside an unfinished backfill, or the other way",
+    () =>
+      Effect.gen(function* () {
+        const p = yield* project();
+        const job = (name: string) =>
+          Effect.gen(function* () {
+            const dir = join(p.dir, "backfills", name);
+            yield* p.fs.makeDirectory(dir, { recursive: true });
+            yield* p.fs.writeFileString(
+              join(dir, "backfill.json"),
+              JSON.stringify({
+                source: "events",
+                destination: name + "_ids",
+                from: 0,
+                to: 4,
+                batchSize: 2,
+              }),
+            );
+            yield* p.fs.writeFileString(
+              join(dir, "backfill.sql"),
+              `INSERT INTO ${name}_ids SELECT id FROM events WHERE id >= {from:UInt64} AND id < {to:UInt64}`,
+            );
+            yield* p.fs.writeFileString(
+              join(dir, "verify.sql"),
+              `SELECT (SELECT count() FROM ${name}_ids WHERE id >= {from:UInt64} AND id < {to:UInt64}) = (SELECT count() FROM events WHERE id >= {from:UInt64} AND id < {to:UInt64}) AS ok`,
+            );
+            return (args: string[] = [], failure?: RegExp) =>
+              p.cmd(["backfill", "run", name, ...paused, ...args], failure);
+          });
+        const started = yield* job("one");
+        const fresh = yield* job("two");
+        // The tables of the jobs come first, in a migration of their own.
+        const rest = join(p.migrations, p.rebuilds);
+        const sql = yield* p.fs.readFileString(join(rest, "migration.sql"));
+        yield* p.fs.remove(rest, { recursive: true });
+        yield* p.addMigration(
+          "ids",
+          "CREATE TABLE one_ids (id UInt32) ENGINE=MergeTree ORDER BY id;\nCREATE TABLE two_ids (id UInt32) ENGINE=MergeTree ORDER BY id",
+        );
+        yield* p.apply();
+        yield* p.addMigration("rebuild", sql.replace(/;\s*$/, ""));
+        yield* p.cmd(["migrate", "apply"], waiting);
+        yield* started(["--batches", "1"]);
+        // Before it asks anybody to pause writes, and again after that.
+        yield* p.rebuild(
+          "run",
+          [],
+          /Backfill one has started and is not verified/,
+        );
+        yield* p.rebuild(
+          "run",
+          paused,
+          /Backfill one has started and is not verified/,
+        );
+        // Without its files, only an approval can say that it is given up.
+        const files = join(p.dir, "backfills", "one");
+        yield* p.fs.rename(files, files + "_away");
+        const answer = yield* p.at(p.url)(["rebuild", "status", "events"]);
+        expect(answer.state).toBe("pending");
+        const refused = String(yield* Effect.flip(p.rebuild("run", paused)));
+        expect(refused).toMatch(/not in this checkout: one/);
+        const token = /--confirm (\w+)/.exec(refused)![1]!;
+        yield* p.rebuild("run", [...paused, "--confirm", "wrong"], /--confirm/);
+        yield* p.rebuild("run", [
+          ...paused,
+          "--batches",
+          "1",
+          "--confirm",
+          token,
+        ]);
+        yield* p.fs.rename(files + "_away", files);
+        // Both have started, so both can finish. A new job has to wait.
+        yield* fresh(
+          [],
+          /The copy of rebuild \d+_rebuild has started.*rebuild run/,
+        );
+        yield* started();
+        yield* p.finish();
+        yield* p.cmd(["backfill", "status", "one"]);
+      }),
+  );
+
+  // Every step of restart can be the last one. The next one continues.
+  it.effect.each<readonly [string, Rule["match"], Rule["fault"]]>([
+    ["before the closing record", CLOSED, "close"],
+    ["after the closing record", CLOSED, "loseResponse"],
+    ["before the drop", DROP, "close"],
+    ["after the drop", DROP, "loseResponse"],
+    ["before the new table", CREATE, "close"],
+    ["after the new table", CREATE, "loseResponse"],
+    ["before its identity is recorded", IDENTITY, "close"],
+    ["after its identity is recorded", IDENTITY, "loseResponse"],
+  ])("continues a restart that ended %s", ([, match, fault]) =>
+    Effect.gen(function* () {
+      const p = yield* created();
+      yield* p.rebuild("run", [...paused, "--batches", "1"]);
+      const first = yield* p.uuid("events_new");
+      const net = yield* faulty(p.url, { match, fault });
+      yield* p.restart(net.url, /./);
+      expect(net.requests.some((r) => r.fault)).toBe(true);
+      expect(yield* p.count("events")).toBe(4);
+      const { state, confirmation } = yield* p.rebuild("restart");
+      if (state === "confirm")
+        yield* p.rebuild("restart", ["--confirm", confirmation]);
+      expect(yield* p.uuid("events_new")).not.toBe(first);
+      expect(
+        (yield* p.jobs).filter((j) => j.path.endsWith("/closed")).length,
+      ).toBeGreaterThan(0);
+      yield* p.finish();
+    }),
+  );
+
+  it.effect("keeps a copy closed until its open insert is settled", () =>
+    Effect.gen(function* () {
+      const p = yield* created();
+      const net = yield* faulty(p.url, {
+        match: COPY,
+        fault: "loseResponse",
+        once: true,
+      });
+      yield* p.rebuild("run", paused, /Unknown outcome/, net.url);
+      yield* p.restart(
+        p.url,
+        /nobody recorded the end of an insert.*rebuild resolve events/,
+      );
+      yield* p.rebuild("run", paused, /given up/);
+      yield* p.cmd(["migrate", "apply"], /given up/);
+      // Another swap must wait too: the closing record alone proves nothing.
+      yield* p.command("SYSTEM FLUSH LOGS");
+      yield* p.rebuild("resolve");
+      yield* p.restart();
+      yield* p.finish();
+    }),
+  );
+
+  // A run that stops for a while must not write into the next table.
+  it.effect.each([
+    [
+      "before its start is recorded",
+      (sql: string) => STARTED.test(sql) && /rebuild:/.test(sql),
+      true,
+    ],
+    [
+      "between its start and its look at the journal",
+      (sql: string, started: boolean) => started && /path IN/.test(sql),
+      false,
+    ],
+    [
+      "before the insert reaches the server",
+      (sql: string) => COPY.test(sql),
+      false,
+    ],
+  ] as const)(
+    "a run that stops %s does not write after a restart",
+    ([, match, restarts]) =>
+      Effect.gen(function* () {
+        const p = yield* created();
+        const slow = yield* hold(p.url, match);
+        const run = start(p, slow.url, ["rebuild", "run", "events", ...paused]);
+        yield* slow.waiting;
+        yield* p.restart(
+          p.url,
+          restarts ? undefined : /nobody recorded the end/,
+        );
+        slow.release();
+        const output = yield* Effect.promise(() => run);
+        if (restarts) {
+          expect(output).toMatch(/has closed it.*not sent/s);
+          expect(slow.sent(COPY)).toHaveLength(0);
+        }
+        if (!restarts) {
+          const { state, confirmation } = yield* p.rebuild("restart");
+          if (state === "confirm")
+            yield* p.rebuild("restart", ["--confirm", confirmation]);
+        }
+        expect(yield* p.count("events_new")).toBe(0);
+        yield* p.finish();
+      }),
+  );
+
+  it.effect("does not copy a batch twice when two runs start together", () =>
+    Effect.gen(function* () {
+      const p = yield* created();
+      const net = yield* proxy(p.url);
+      const run = ["rebuild", "run", "events", ...paused];
+      yield* Effect.promise(() =>
+        Promise.all([start(p, net.url, run), start(p, net.url, run)]),
+      );
+      yield* p.finish();
+      expect(net.sent(COPY).length).toBeLessThanOrEqual(2);
+    }),
+  );
+
+  it.effect("does not restart after a swap that may have run", () =>
+    Effect.gen(function* () {
+      const p = yield* created();
+      yield* p.rebuild("run", paused);
+      const net = yield* faulty(p.url, {
+        match: /^\s*EXCHANGE/,
+        fault: "loseResponse",
+      });
+      yield* p.apply(net.url, /Unknown outcome/);
+      yield* p.rebuild("restart", [], /Unknown outcome/);
+      const attempt = net.sent(/^\s*EXCHANGE/)[0]!.queryId!;
+      yield* p.cmd(["migrate", "resolve", attempt]);
+      yield* p.rebuild("restart", [], /No migration that still has to run/);
+      yield* p.apply();
+      expect(yield* p.count("events_old_1")).toBe(4);
+      expect(yield* p.count("events")).toBe(4);
+    }),
+  );
+  it.effect("does not drop the table when a swap starts during a restart", () =>
+    Effect.gen(function* () {
+      const p = yield* created();
+      yield* p.rebuild("run", paused);
+      const { confirmation } = yield* p.rebuild("restart");
+      const slow = yield* hold(p.url, (sql) => CLOSED.test(sql));
+      const restart = start(p, slow.url, [
+        "rebuild",
+        "restart",
+        "events",
+        "--confirm",
+        confirmation,
+      ]);
+      yield* slow.waiting;
+      const net = yield* faulty(p.url, {
+        match: /^\s*EXCHANGE/,
+        fault: "loseResponse",
+      });
+      yield* p.apply(net.url, /Unknown outcome/);
+      slow.release();
+      yield* Effect.promise(() => restart);
+      expect(slow.sent(DROP)).toHaveLength(0);
+      expect(yield* p.count("events")).toBe(4);
+    }),
+  );
+  it.effect("does not drop a table that somebody else put there", () =>
+    Effect.gen(function* () {
+      const p = yield* created();
+      yield* p.command("DROP TABLE events_new SYNC");
+      yield* p.command(
+        "CREATE TABLE events_new (id UInt32, day Date, v String) ENGINE=MergeTree PARTITION BY day ORDER BY (v, id)",
+      );
+      yield* p.rebuild("restart", [], /Something other than Clickbox/);
+      expect(yield* p.uuid("events_new")).toBeDefined();
+    }),
+  );
+
+  it.effect("does not drop the new table of another restart", () =>
+    Effect.gen(function* () {
+      const p = yield* created();
+      yield* p.rebuild("run", [...paused, "--batches", "1"]);
+      const { confirmation } = yield* p.rebuild("restart");
+      let closed = false;
+      const slow = yield* hold(p.url, (sql) => {
+        const hit = closed && /_backfills/.test(sql) && /^SELECT/.test(sql);
+        closed ||= CLOSED.test(sql);
+        return hit;
+      });
+      const late = start(p, slow.url, [
+        "rebuild",
+        "restart",
+        "events",
+        "--confirm",
+        confirmation,
+      ]);
+      yield* slow.waiting;
+      yield* p.restart();
+      const fresh = yield* p.uuid("events_new");
+      slow.release();
+      expect(yield* Effect.promise(() => late)).toContain(
+        "Another process replaced this table",
+      );
+      expect(slow.sent(DROP)).toHaveLength(0);
+      expect(yield* p.uuid("events_new")).toBe(fresh);
+      yield* p.finish();
+    }),
+  );
+  it.effect(
+    "does not drop the table that queries use after a swap by hand",
+    () =>
+      Effect.gen(function* () {
+        const p = yield* created();
+        yield* p.rebuild("run", paused);
+        yield* p.command("EXCHANGE TABLES events AND events_new");
+        yield* p.rebuild(
+          "restart",
+          [],
+          /not the table that the migrations recorded/,
+        );
+        yield* p.command("EXCHANGE TABLES events AND events_new");
+        yield* p.apply();
+        expect(yield* p.count("events")).toBe(4);
+      }),
+  );
+  it.effect("does not take over a new table that has rows already", () =>
+    Effect.gen(function* () {
+      const p = yield* created();
+      const net = yield* faulty(p.url, {
+        match: CREATE,
+        fault: "loseResponse",
+      });
+      yield* p.restart(net.url, /Could not confirm/);
+      yield* p.command("INSERT INTO events_new VALUES (9, '2026-01-01', 'x')");
+      yield* p.rebuild(
+        "restart",
+        [],
+        /not empty or not as the migration defines it/,
+      );
+      yield* p.command("TRUNCATE TABLE events_new");
+      yield* p.rebuild("restart");
+      yield* p.finish();
+    }),
+  );
+  it.effect("notices a write in the middle of a run", () =>
+    Effect.gen(function* () {
+      const p = yield* created();
+      const slow = yield* hold(p.url, (sql) =>
+        /FROM events WHERE 1\)/.test(sql),
+      );
+      const run = start(p, slow.url, ["rebuild", "run", "events", ...paused]);
+      yield* slow.waiting;
+      // The rows stay the same, so only the block number shows it.
+      yield* p.command("ALTER TABLE events DROP PARTITION '2026-01-01'");
+      yield* p.command(
+        "INSERT INTO events VALUES (0, '2026-01-01', '0'), (2, '2026-01-01', '2')",
+      );
+      slow.release();
+      expect(yield* Effect.promise(() => run)).toContain(
+        "was written to during the copy",
+      );
+      expect((yield* p.jobs).some((j) => j.path.endsWith("/verified"))).toBe(
+        false,
+      );
+    }),
+  );
+  it.effect("does not send its first insert after a migration has run", () =>
+    Effect.gen(function* () {
+      const p = yield* created();
+      const slow = yield* hold(
+        p.url,
+        (sql) => STARTED.test(sql) && /rebuild:/.test(sql),
+      );
+      const run = start(p, slow.url, ["rebuild", "run", "events", ...paused]);
+      yield* slow.waiting;
+      yield* p.command("TRUNCATE TABLE events");
+      yield* p.apply();
+      slow.release();
+      expect(yield* Effect.promise(() => run)).toContain(
+        "A migration has run or started since",
+      );
+      expect(slow.sent(COPY)).toHaveLength(0);
+    }),
+  );
+  it.effect.each([
+    [
+      "too little free space",
+      /FROM system.disks/,
+      '{"n":"1","free":"10"}\n',
+      /The copy can need .* 10 B are free/,
+    ],
+    [
+      "parts that it cannot see",
+      /FROM system.parts AS p/,
+      "",
+      /Cannot read the parts/,
+    ],
+  ] as const)("refuses %s", ([, match, body, message]) =>
+    Effect.gen(function* () {
+      const p = yield* project();
+      const net = yield* faulty(p.url, { match, fault: { status: 200, body } });
+      yield* p.at(net.url)(["migrate", "apply"], message);
+      expect(yield* p.uuid("events_new")).toBeUndefined();
+    }),
+  );
+  it.effect.skipIf(!createUsers)(
+    "needs the grants of the swap before the copy",
+    () =>
+      Effect.gen(function* () {
+        const p = yield* created();
+        const user = yield* role(p.url, [
+          `SELECT, INSERT, CREATE TABLE, SHOW ROW POLICIES ON ${p.database}.*`,
+          "SELECT, INSERT, CREATE TABLE, CREATE DATABASE ON clickbox.*",
+          "SELECT ON system.*",
+        ]);
+        yield* p.rebuild(
+          "run",
+          paused,
+          /Grant SELECT, INSERT, CREATE TABLE, DROP TABLE on events/,
+          user.url,
+        );
+      }),
+  );
+});

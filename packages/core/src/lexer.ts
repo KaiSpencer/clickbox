@@ -202,7 +202,9 @@ const classifyStatement = Effect.fn("SQL.classifyStatement")(function* (
     return yield* Effect.fail(
       "MODIFY REFRESH supports no SETTINGS after APPEND. Write the settings of the schedule before it",
     );
+  const copy = tableCopy(tokens);
   if (
+    !copy &&
     words[0] !== "CREATE" &&
     words.some(
       (word, i) =>
@@ -363,6 +365,8 @@ const classifyStatement = Effect.fn("SQL.classifyStatement")(function* (
       kind: "insert",
       target: tokens[2]?.text ?? "",
       literalSeed: literalSeed(tokens),
+      // Of a table that a rebuild replaces.
+      ...(copy ? { copy } : {}),
     } as const;
   if (words[0] === "CREATE" && words[1] === "TABLE")
     return {
@@ -538,6 +542,46 @@ function literalSeed(tokens: readonly Token[]) {
     if (count !== width || !take(TokenType.ClosingRoundBracket)) return false;
   } while (take(TokenType.Comma));
   return i === data.length;
+}
+
+// The copy of a rebuild: INSERT INTO t (a, b) SELECT a, b FROM s. The setting is
+// the only one allowed, and MATERIALIZED columns need it.
+function tableCopy(tokens: readonly Token[]) {
+  const text = (i: number) => tokens[i]?.text ?? "";
+  const words = (at: number, sql: string) =>
+    sql.split(" ").every((word, i) => text(at + i).toUpperCase() === word);
+  const list = (start: number) => {
+    const columns: string[] = [];
+    let end = start;
+    do {
+      const { type, text: name = "" } = tokens[end] ?? {};
+      if (type !== TokenType.BareWord && !/^[`"]/.test(name)) return undefined;
+      columns.push(name.replace(/^([`"])([^]*)\1$/, "$2"));
+      end += 2;
+    } while (text(end - 1) === ",");
+    return { columns, end: end - 1 };
+  };
+  if (!words(0, "INSERT INTO") || text(3) !== "(") return undefined;
+  const into = list(4);
+  if (!into || text(into.end) !== ")") return undefined;
+  const computed = words(
+    into.end + 1,
+    "SETTINGS INSERT_ALLOW_MATERIALIZED_COLUMNS = 1",
+  );
+  const select = into.end + 1 + (computed ? 4 : 0);
+  if (!words(select, "SELECT")) return undefined;
+  const from = list(select + 1);
+  const name = /^[a-z_]\w*$/i;
+  if (
+    !from ||
+    !words(from.end, "FROM") ||
+    tokens.length !== from.end + 2 ||
+    !name.test(text(2)) ||
+    !name.test(text(from.end + 1)) ||
+    from.columns.join("\n") !== into.columns.join("\n")
+  )
+    return undefined;
+  return { from: text(from.end + 1), columns: into.columns, computed };
 }
 
 // Preserve UTF-8 byte offsets for TypeScript's content mapper.

@@ -1,0 +1,190 @@
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import { expect, it } from "@effect/vitest";
+import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import { unfinished } from "./backfill.ts";
+import { rebuildsIn } from "./model.ts";
+import type { Event } from "./plan.ts";
+import { partitionParts, rangeColumn } from "./rebuild.ts";
+import { load } from "./source.ts";
+import { validateDeployment } from "./validate.ts";
+
+const history = Effect.fn(function* (migration: string, before = events) {
+  const fs = yield* FileSystem.FileSystem;
+  const root = yield* fs.makeTempDirectoryScoped();
+  for (const [dir, sql] of [
+    ["20260101000000_events", before],
+    ["20260102000000_rebuild", migration],
+  ] as const) {
+    yield* fs.makeDirectory(root + "/" + dir);
+    yield* fs.writeFileString(root + "/" + dir + "/migration.sql", sql);
+  }
+  const steps = yield* load(root);
+  yield* validateDeployment(steps);
+  return steps;
+});
+const events =
+  "CREATE TABLE events (id UInt32, d Date, m UInt32 MATERIALIZED id + 1, a UInt32 ALIAS id) ENGINE=MergeTree PARTITION BY d ORDER BY id";
+const create = events
+  .replace("events", "events_new")
+  .replace("BY id", "BY (d, id)");
+const setting = "SETTINGS insert_allow_materialized_columns = 1 ";
+const copy = `INSERT INTO events_new (id, d, \`m\`) ${setting}SELECT id, d, m FROM events`;
+const swap = "EXCHANGE TABLES events AND events_new";
+const rename = "RENAME TABLE events_new TO events_old";
+const statements = (...sql: string[]) => sql.join(";\n") + ";";
+
+it.layer(NodeServices.layer)("rebuild migrations", (it) => {
+  it.effect("finds the four statements", () =>
+    Effect.gen(function* () {
+      const steps = yield* history(statements(create, copy, swap, rename));
+      expect(rebuildsIn(steps)).toMatchObject([
+        {
+          migration: "20260102000000_rebuild",
+          table: "events",
+          fresh: "events_new",
+          old: "events_old",
+        },
+      ]);
+    }),
+  );
+
+  const exact = /has exactly these statements/;
+  it.effect.each<readonly [string, string[], RegExp, string?]>([
+    ["no swap", [create, copy], exact],
+    ["no rename", [create, copy, swap], exact],
+    [
+      "the names of the swap in the other order",
+      [create, copy, "EXCHANGE TABLES events_new AND events", rename],
+      exact,
+    ],
+    [
+      "something after it",
+      [
+        create,
+        copy,
+        swap,
+        rename,
+        "CREATE TABLE x (id UInt8) ENGINE=MergeTree ORDER BY id",
+      ],
+      exact,
+    ],
+    [
+      "a condition",
+      [create, copy + " WHERE id > 1", swap, rename],
+      /SETTINGS|literal VALUES/,
+    ],
+    [
+      "columns in another order",
+      [create, copy.replace("SELECT id, d", "SELECT d, id"), swap, rename],
+      /SETTINGS|literal VALUES/,
+    ],
+    [
+      "a missing column",
+      [
+        create,
+        "INSERT INTO events_new (id, d) SELECT id, d FROM events",
+        swap,
+        rename,
+      ],
+      /m is missing/,
+    ],
+    [
+      "values that ClickHouse would compute again",
+      [create, copy.replace(setting, ""), swap, rename],
+      /insert_allow_materialized_columns = 1 before SELECT/,
+    ],
+    [
+      "another setting",
+      [create, copy.replace("= 1", "= 0"), swap, rename],
+      /SETTINGS/,
+    ],
+    [
+      "another type",
+      [create.replace("d Date", "d String"), copy, swap, rename],
+      /cannot change columns.*d is different/,
+    ],
+    [
+      "a new column",
+      [create.replace("d Date", "d Date, n UInt8"), copy, swap, rename],
+      /cannot add a column/,
+    ],
+    [
+      "a larger type in the partition key",
+      [create.replace("id UInt32,", "id UInt64,"), copy, swap, rename],
+      /id is in the partition key/,
+      events.replace("BY d", "BY (d, id % 2)"),
+    ],
+    [
+      "a TTL",
+      [create + " TTL d + INTERVAL 1 DAY", copy, swap, rename],
+      /does not support a TTL/,
+    ],
+    [
+      "another engine",
+      [create.replace("=MergeTree", "=ReplacingMergeTree"), copy, swap, rename],
+      /only two MergeTree tables/,
+    ],
+  ])("refuses %s", ([, sql, message, before]) =>
+    Effect.gen(function* () {
+      const error = yield* Effect.flip(history(statements(...sql), before));
+      expect(String("reason" in error ? error.reason : error)).toMatch(message);
+    }),
+  );
+});
+
+it("takes the parts of a partition key", () => {
+  expect(partitionParts("(toYYYYMM(ts), id % 2)")).toBe("toYYYYMM(ts), id % 2");
+  expect(partitionParts("toYYYYMM(ts)")).toBe("toYYYYMM(ts)");
+  expect(partitionParts("(a + b) % (c)")).toBe("(a + b) % (c)");
+});
+it("splits only on a plain first column with a simple type", () => {
+  const range = (sortingKey: string, type: string) =>
+    rangeColumn({
+      sortingKey,
+      columns: [{ name: "a", type, kind: "", value: "" }],
+    })?.bound(7n);
+  expect(range("a, b", "Int64")).toBe("7");
+  expect(range("`a`", "Date")).toBe("toDate(7)");
+  expect(range("a", "DateTime('UTC')")).toBe("toDateTime(7)");
+  for (const [key, type] of [
+    ["a", "DateTime64(3)"],
+    ["a", "String"],
+    ["a", "Nullable(Int64)"],
+    ["a DESC", "Int64"],
+    ["cityHash64(a)", "Int64"],
+    ["", "Int64"],
+  ] as const)
+    expect(range(key, type)).toBeUndefined();
+});
+
+it("counts a closed copy as finished only if no insert is open", () => {
+  const job = "rebuild:20260102000000_rebuild:u";
+  const event = (path: string, phase: Event["phase"], attempt = path) => ({
+    path: job + "/" + path,
+    phase,
+    attempt,
+    digest: "a:b:c",
+  });
+  const closed = event("closed", "accepted");
+  const first = [
+    event("v2/insert/0", "started"),
+    event("v2/insert/0", "succeeded"),
+  ];
+  const open = event("v2/insert/1", "started");
+  expect(unfinished(first)).toEqual([job]);
+  expect(unfinished([closed])).toEqual([]);
+  expect(unfinished([...first, closed])).toEqual([]);
+  expect(unfinished([...first, open, closed])).toEqual([job]);
+  expect(
+    unfinished([...first, open, closed, { ...open, phase: "failed" }]),
+  ).toEqual([]);
+  // Only a rebuild can be closed. For a backfill this row makes no sense.
+  expect(
+    unfinished([
+      { ...first[0]!, path: "copy/v2/insert/0" },
+      { ...first[1]!, path: "copy/v2/insert/0" },
+      { ...closed, path: "copy/closed" },
+    ]),
+  ).toEqual(["copy"]);
+});

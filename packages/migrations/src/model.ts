@@ -43,6 +43,58 @@ export function exchange<A>(known: Map<string, A>, a: string, b: string) {
   }
 }
 
+// A migration that gives a table another layout: it creates a second table,
+// copies the rows, swaps the names and renames the old table. Clickbox runs the
+// copy as a job of its own, so the four statements must be alone in the
+// migration. See docs/contributing/migration-design.md.
+export const migrationOf = (path: string) => path.split("/")[0]!;
+export function rebuildsIn(steps: MigrationSteps) {
+  return steps.flatMap((copy) => {
+    if (copy.kind !== "insert" || !copy.copy) return [];
+    const migration = migrationOf(copy.path);
+    const [create, second, swap, rename, ...rest] = steps.filter(
+      (s) => migrationOf(s.path) === migration,
+    );
+    const table = copy.copy.from;
+    const fresh = copy.target;
+    return create?.kind === "create" &&
+      create.target === fresh &&
+      second === copy &&
+      swap?.kind === "exchangeTables" &&
+      swap.target === table &&
+      swap.to === fresh &&
+      rename?.kind === "renameTable" &&
+      rename.target === fresh &&
+      !rest.length &&
+      !copy.requires
+      ? [
+          {
+            migration,
+            table,
+            fresh,
+            old: rename.to,
+            create,
+            copy,
+            swap,
+            rename,
+          },
+        ]
+      : [];
+  });
+}
+export type Rebuild = ReturnType<typeof rebuildsIn>[number];
+
+// The job of a copy, in the journal of the backfills. The names of backfills
+// have no colon. The UUID is that of the new table, so a copy that starts again
+// with another table is another job.
+export const rebuildJob = (migration: string, uuid: string) =>
+  `rebuild:${migration}:${uuid}`;
+export const rebuildOf = (job: string) => /^rebuild:([^:]+):/.exec(job)?.[1];
+export const jobLabel = (job: string) => {
+  const migration = rebuildOf(job);
+  return migration ? "The copy of rebuild " + migration : "Backfill " + job;
+};
+
 export function activeTables(steps: MigrationSteps) {
   const names = new Set<string>();
   for (const s of steps) {
