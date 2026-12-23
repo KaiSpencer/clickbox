@@ -50,3 +50,40 @@ jobs:
           version-script: nub run version:packages
           create-github-releases: false
           push-git-tags: false
+
+  # GitHub holds back workflows on a PR that a bot opened, so the CI check that
+  # main requires would wait for a click. CI has nothing to run there: the
+  # staging workflow tests the packages after the merge. This only sets the
+  # check if the branch changes nothing but versions, changelogs and notes.
+  check:
+    name: Set the CI check of the version PR
+    needs: version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    permissions:
+      contents: read
+      checks: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          ref: changeset-release/main
+          # The version commit and the commit of main that it was made from.
+          fetch-depth: 2
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: "24"
+          package-manager-cache: false
+      - id: diff
+        run: node scripts/release-diff.mjs "$GITHUB_SHA"
+      - if: steps.diff.outputs.kind == 'version'
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/check-runs" --silent \
+            -f name=CI \
+            -f head_sha="$(git rev-parse HEAD)" \
+            -f status=completed \
+            -f conclusion=success \
+            -f "output[title]=Only versions, changelogs and notes changed" \
+            -f "output[summary]=The staging workflow tests the packages after the merge."
+        env:
+          GH_TOKEN: ${{ github.token }}
