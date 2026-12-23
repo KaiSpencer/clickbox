@@ -80,6 +80,9 @@ it("reports result changes without exposing query text or plans", () => {
   const md = markdown(r, summary(r, {}));
   expect(md).toContain("Results changed");
   expect(md).not.toMatch(/@team|private/);
+  // Outside code, GitHub can turn a name into a link.
+  expect(md.match(/Monthly/g)).toHaveLength(2);
+  expect(md.replace(/`[^`]*`|<code>.*?<\/code>/g, "")).not.toContain("Monthly");
 });
 const pr = {
   number: 8,

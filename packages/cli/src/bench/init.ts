@@ -14,7 +14,7 @@ import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { snapshot } from "./workload.ts";
 
-const workflow = `name: Clickbox Bench
+export const workflow = `name: Clickbox Bench
 on: pull_request
 permissions:
   contents: read
