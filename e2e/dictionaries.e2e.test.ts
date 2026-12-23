@@ -233,8 +233,8 @@ serverTests("Dictionaries", (it) => {
       /other uses d/,
     ],
     [
-      "a name that is only known later",
-      "CREATE VIEW other AS SELECT dictGet(concat('', name), 'name', id) AS x FROM src",
+      "a view with a computed name",
+      "CREATE VIEW other AS SELECT dictGet(concat('', 'd'), 'name', id) AS x FROM src",
       /Cannot tell whether .*other .*uses d/,
     ],
   ] as const)
@@ -290,8 +290,9 @@ serverTests("Dictionaries", (it) => {
           ),
         ),
       ).toContain(marker);
-      yield* p.file("read.sql", "SELECT id FROM src");
-      yield* p.file("d.sql", "SELECT id FROM d");
+      yield* p.fs.makeDirectory(p.dir + "/queries");
+      yield* p.file("queries/read.sql", "SELECT id FROM src");
+      yield* p.file("queries/d.sql", "SELECT id FROM d");
       yield* p.add("next", "ALTER TABLE src ADD COLUMN x UInt8");
       const at = [p.migrations];
       const recorded = /SOURCE\(CLICKHOUSE\(TABLE 'src'\)\)/;
@@ -300,13 +301,13 @@ serverTests("Dictionaries", (it) => {
         [["migrate", "plan", ...at], /Managed schema drift/],
         [["migrate", "apply", ...at], /Managed schema drift/],
         [["migrate", "status", ...at], /pending/],
-        [["explain", "d.sql"], /its engine is Dictionary/],
-        [["explain", "read.sql"], /src/],
-        [["insights"], /./],
-        [["insights", "--untagged"], /./],
-        [["migrate", "adopt", p.dir + "/adopted"], /d \(Dictionary\)/],
+        [["explain", "queries/d.sql"], /its engine is Dictionary/],
+        [["explain", "queries/read.sql"], /src/],
+        [["insights"], /Read from one server/],
+        [["insights", "--untagged"], /Read from one server/],
+        [["migrate", "adopt", p.dir + "/new/migrations"], /d \(Dictionary\)/],
         [
-          ["migrate", "adopt", p.dir + "/adopted", "--table", "d"],
+          ["migrate", "adopt", p.dir + "/new/migrations", "--table", "d"],
           /Dictionary/,
         ],
         [
