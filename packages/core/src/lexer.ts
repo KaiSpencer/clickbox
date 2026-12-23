@@ -133,9 +133,28 @@ const alterActions = Effect.fn("SQL.alterActions")(function* (sql: string) {
   };
 });
 
-export const classifyMigration = Effect.fn("SQL.classifyMigration")(function* (
-  sql: string,
-) {
+export const classifyMigration = (sql: string) =>
+  classifyActions(sql).pipe(
+    // Any part of a refused statement can be the source of a dictionary. This
+    // only replaces the message, because an index can have the name source. A
+    // statement that is accepted here still has to parse, and that error has no
+    // SQL either: see syntaxMessage.
+    Effect.catch((reason) =>
+      Effect.tryPromise(() => tokenize(sql)).pipe(
+        Effect.orElseSucceed(() => []),
+        Effect.flatMap((tokens) => {
+          const read = readTokens(tokens.filter((t) => isSignificant(t.type)));
+          return Effect.fail(
+            hidesSource(read) && !startsDictionary(read)
+              ? "This statement contains the definition of a dictionary, so Clickbox does not show it. End the statement before it with a semicolon, and start the definition with CREATE DICTIONARY."
+              : reason,
+          );
+        }),
+      ),
+    ),
+    Effect.withSpan("SQL.classifyMigration"),
+  );
+const classifyActions = Effect.fnUntraced(function* (sql: string) {
   const several = yield* alterActions(sql);
   if (!several) return yield* classifyStatement(sql);
   const { target, settings } = several;
@@ -443,21 +462,22 @@ const classifyStatement = Effect.fn("SQL.classifyStatement")(function* (
 
 // A comment is not checked, and one in a source is likely to be an old address or
 // password.
-function dictionaryStatement(all: readonly Token[], tokens: readonly Token[]) {
-  const read = tokens.map(({ text, type }) => ({
+const readTokens = (tokens: readonly Token[]) =>
+  tokens.map(({ text, type }) => ({
     text,
     word: type === TokenType.BareWord,
     number: type === TokenType.Number,
   }));
-  const words = read.map((t) => (t.word ? t.text.toUpperCase() : ""));
-  const replaces = words.slice(1, 4).join(" ") === "OR REPLACE DICTIONARY";
-  if (words[0] !== "CREATE" || !(words[1] === "DICTIONARY" || replaces))
-    return hidesSource(read)
-      ? {
-          refused:
-            "This statement contains the definition of a dictionary, so Clickbox does not show it. End the statement before it with a semicolon, and start the definition with CREATE DICTIONARY.",
-        }
-      : undefined;
+const startsDictionary = (read: ReturnType<typeof readTokens>) =>
+  /^CREATE (OR REPLACE )?DICTIONARY\b/i.test(
+    read
+      .slice(0, 4)
+      .map((t) => (t.word ? t.text : "?"))
+      .join(" "),
+  );
+function dictionaryStatement(all: readonly Token[], tokens: readonly Token[]) {
+  const read = readTokens(tokens);
+  if (!startsDictionary(read)) return undefined;
   const found = readDictionary(read);
   if ("refused" in found) return found;
   const [from, to] = found.source;

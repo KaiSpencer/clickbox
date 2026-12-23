@@ -146,6 +146,21 @@ it.effect.each<readonly [string, readonly string[], true | string]>([
     reads("src.n"),
   ],
   [
+    "an index and a projection named source",
+    [
+      "CREATE TABLE t (id UInt64, a UInt8, source String, INDEX source (lower(source)) TYPE bloom_filter GRANULARITY 1) ENGINE=MergeTree ORDER BY id",
+      "ALTER TABLE t DROP INDEX source",
+      "ALTER TABLE t ADD INDEX source (lower(source)) TYPE bloom_filter GRANULARITY 1",
+      "ALTER TABLE t ADD PROJECTION source (SELECT (a), count() GROUP BY a)",
+    ],
+    true,
+  ],
+  [
+    "a missing semicolon",
+    [src + "\n" + d.replace("TABLE 'src'", "PASSWORD 'TOPSECRET'")],
+    "Syntax error at line 2, column 1.",
+  ],
+  [
     "a view that reads it",
     [src, d, "CREATE VIEW v AS SELECT id FROM d"],
     "A view cannot use the dictionary d yet.",
@@ -178,6 +193,7 @@ it.effect.each<readonly [string, readonly string[], true | string]>([
     else {
       expect(result._tag).toBe("Failure");
       expect(String((result as any).failure.message)).toContain(expected);
+      expect(String((result as any).failure)).not.toContain("TOPSECRET");
     }
   }),
 );
@@ -272,6 +288,15 @@ it.layer(platform, { excludeTestServices: true })("replay", (it) => {
       expect(same.risks).toEqual([
         "Clickbox does not generate changes to dictionaries yet, and leaves these from your migrations as they are: d.",
       ]);
+
+      const indexed = src.replace(
+        "e UInt8 EPHEMERAL",
+        "e UInt8 EPHEMERAL, INDEX source (lower(name)) TYPE bloom_filter GRANULARITY 1",
+      );
+      yield* write("schema/src.sql", indexed);
+      expect(
+        (yield* generate(root, "index", { preview: true })).sql.join(),
+      ).toContain("ADD INDEX source");
 
       yield* write(
         "schema/src.sql",

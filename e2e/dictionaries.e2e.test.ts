@@ -98,6 +98,45 @@ const loadable = Effect.fnUntraced(function* (
   return dictionary(`CLICKHOUSE(USER '${user}' TABLE 'src')`);
 });
 
+// Applies while somebody changes the target after the last check of the plan, and
+// after the statement `after` was sent.
+const meanwhile = Effect.fnUntraced(function* (
+  p: Effect.Success<typeof project>,
+  reason: RegExp,
+  changes: readonly string[],
+  after?: RegExp,
+) {
+  const arrived = Promise.withResolvers<void>();
+  const gate = Promise.withResolvers<void>();
+  const hold: Rule = {
+    // The first read before the attempt is recorded.
+    match: (r) =>
+      /FROM system\.tables/.test(r.sql) &&
+      r.params.has("param_target") &&
+      (!after || slow.sent(after).length > 0),
+    once: true,
+    fault: {
+      holdRequest: () => {
+        arrived.resolve();
+        return gate.promise;
+      },
+    },
+  };
+  const slow = yield* proxy(p.url, { rules: [hold] });
+  yield* Effect.all(
+    [
+      p.apply(reason, slow.url),
+      Effect.gen(function* () {
+        yield* Effect.promise(() => arrived.promise);
+        for (const change of changes) yield* p.command(change);
+        gate.resolve();
+      }),
+    ],
+    { concurrency: 2 },
+  );
+  return slow;
+});
+
 serverTests("Dictionaries", (it) => {
   it.effect.runIf(createUsers)("creates, loads and drops one", () =>
     Effect.gen(function* () {
@@ -221,34 +260,96 @@ serverTests("Dictionaries", (it) => {
         yield* p.apply();
       }
       yield* p.add("change", sql);
-      const arrived = Promise.withResolvers<void>();
-      const gate = Promise.withResolvers<void>();
-      const hold: Rule = {
-        // The last read before the attempt is recorded.
-        match: (r) =>
-          /FROM system\.tables/.test(r.sql) && r.params.has("param_target"),
-        once: true,
-        fault: {
-          holdRequest: () => {
-            arrived.resolve();
-            return gate.promise;
-          },
-        },
-      };
-      const slow = yield* proxy(p.url, { rules: [hold] });
-      yield* Effect.all(
-        [
-          p.apply(reason, slow.url),
-          Effect.gen(function* () {
-            yield* Effect.promise(() => arrived.promise);
-            for (const change of changes) yield* p.command(change);
-            gate.resolve();
-          }),
-        ],
-        { concurrency: 2 },
-      );
+      const slow = yield* meanwhile(p, reason, changes);
       expect(slow.sent(CREATE)).toHaveLength(0);
       expect(slow.sent(DROP)).toHaveLength(0);
+    }),
+  );
+
+  it.effect.runIf(createUsers)(
+    "does not drop one that something started to read as a table",
+    () =>
+      Effect.gen(function* () {
+        const p = yield* project;
+        yield* p.add("d", yield* loadable(p));
+        yield* p.apply();
+        yield* p.add("drop", "DROP DICTIONARY d");
+        for (const sql of [
+          "VIEW other AS SELECT name FROM d",
+          "VIEW other AS SELECT s.id AS id FROM src AS s INNER JOIN d ON d.id = s.id",
+          "VIEW other AS SELECT id FROM src WHERE id IN d",
+          "VIEW other AS SELECT id FROM src WHERE id IN (SELECT id FROM d)",
+          "TABLE other (id UInt64) ENGINE=Merge(currentDatabase(), '^d$')",
+          "TABLE other (id UInt64, CONSTRAINT c CHECK id IN (SELECT id FROM d)) ENGINE=MergeTree ORDER BY id",
+        ]) {
+          const slow = yield* meanwhile(p, /Live dependency .*other/, [
+            "CREATE " + sql,
+          ]);
+          expect(slow.sent(DROP), sql).toHaveLength(0);
+          yield* p.command("DROP TABLE other SYNC");
+        }
+        yield* p.apply();
+        yield* p.clean;
+      }),
+  );
+
+  it.effect("does not drop another one than the same run created", () =>
+    Effect.gen(function* () {
+      const p = yield* project;
+      yield* p.add("d", d);
+      const path = yield* p.add("drop", "DROP DICTIONARY d");
+      const slow = yield* meanwhile(
+        p,
+        /d is not the dictionary that was planned/,
+        ["DROP DICTIONARY d", d],
+        CREATE,
+      );
+      expect(slow.sent(CREATE)).toHaveLength(1);
+      expect(slow.sent(DROP)).toHaveLength(0);
+      expect(yield* p.phases(path)).toEqual([]);
+    }),
+  );
+
+  it.effect.runIf(createUsers)(
+    "names a missing grant on a named collection, and can try again",
+    () =>
+      Effect.gen(function* () {
+        const p = yield* project;
+        const path = yield* p.add(
+          "d",
+          dictionary("MYSQL(NAME no_such_collection TABLE 'users')"),
+        );
+        for (let i = 0; i < 2; i++)
+          yield* p.apply(
+            /ACCESS_DENIED.*Missing grant NAMED COLLECTION ON no_such_collection/,
+          );
+        expect(yield* p.phases(path)).toEqual([
+          "failed",
+          "failed",
+          "started",
+          "started",
+        ]);
+        expect(yield* p.rows("EXISTS DICTIONARY d")).toEqual([{ result: 0 }]);
+      }),
+  );
+
+  it.effect("accepts an index and a projection with the name source", () =>
+    Effect.gen(function* () {
+      const p = yield* project;
+      yield* p.add(
+        "t",
+        "CREATE TABLE t (a UInt64, source String, INDEX source (lower(source)) TYPE bloom_filter GRANULARITY 1) ENGINE=MergeTree ORDER BY a",
+      );
+      yield* p.add(
+        "index",
+        "ALTER TABLE src ADD INDEX source (lower(name)) TYPE bloom_filter GRANULARITY 1",
+      );
+      yield* p.add(
+        "projection",
+        "ALTER TABLE t ADD PROJECTION source (SELECT (a), count() GROUP BY a)",
+      );
+      yield* p.apply();
+      yield* p.clean;
     }),
   );
 

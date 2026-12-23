@@ -53,6 +53,20 @@ export function rejectedGrant(
     return cause.message.match(/grant ([\w ().,]+)\./)?.[1] ?? target;
 }
 
+// ClickHouse checks this grant before it creates a dictionary.
+export const rejectedCollection = (error: {
+  readonly reason?: string;
+  readonly cause: unknown;
+}) =>
+  error.reason === "ACCESS_DENIED" &&
+  error.cause instanceof Error &&
+  "code" in error.cause &&
+  String(error.cause.code) === "497"
+    ? /Not enough privileges\. To execute this query, it's necessary to have the grant (NAMED COLLECTION ON [\w-]+)\b/.exec(
+        error.cause.message,
+      )?.[1]
+    : undefined;
+
 // Proven rejections did not execute. Drop only matching started and failed
 // pairs before comparing history. Resolving an attempt adds the proof after an
 // unknown outcome was recorded. The same proof can be there twice, because the

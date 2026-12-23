@@ -432,6 +432,8 @@ LIFETIME(MIN 300 MAX 600);
 | `POSTGRESQL` and `MYSQL`, with a named collection | `NAME`, `DB`, `SCHEMA`, `TABLE`, `WHERE`, `UPDATE_FIELD`, `UPDATE_LAG` |
 | `HTTP`, with a named collection | `NAME`, `FORMAT` |
 
+The account that applies the migration needs a grant for the collection, for example `GRANT NAMED COLLECTION ON crm TO deployer`. Without it, ClickHouse refuses the statement and creates nothing. Clickbox then names the missing grant, and you can apply again.
+
 For example, `SOURCE(POSTGRESQL(NAME crm TABLE 'users'))`. Clickbox cannot recognise a password in a place that is meant for something else, such as a `COMMENT`, the value of `WHERE`, the default of an attribute or an SQL comment outside `SOURCE`. Do not write one there. If a password was in a file that you committed, change the password, because it stays in the Git history.
 
 The database of a target can have a dictionary that Clickbox would refuse, for example one that somebody created with a password. Clickbox shows its name and not its definition, also if the server is set to show passwords.
@@ -455,6 +457,7 @@ To see all of them, your account needs `SHOW TABLES` and `SHOW DICTIONARIES` on 
 - other sources, and the options `HOST`, `PORT`, `USER` with a remote source, `PASSWORD`, `URL`, `HEADERS`, `QUERY` and `INVALIDATE_QUERY`
 - the layouts `CACHE`, `SSD_CACHE`, `DIRECT`, `REGEXP_TREE` and `POLYGON`, also with a `COMPLEX_KEY_` prefix
 - `EXPRESSION` in an attribute, and `SETTINGS`
+- types of several words, such as `DOUBLE PRECISION`. Use the ClickHouse name, such as `Float64`
 - `CREATE OR REPLACE DICTIONARY`, `IF NOT EXISTS`, `RENAME DICTIONARY` and `ON CLUSTER`
 - views, defaults and typed queries that use a dictionary, for example through `dictGet`
 - dictionaries in `schema/`. `migrate generate` leaves the ones from your migrations as they are and says so. `migrate revert` refuses a migration that creates or drops one

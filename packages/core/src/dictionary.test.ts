@@ -195,16 +195,6 @@ it.effect.each<readonly [string, string, RegExp]>([
     /Cannot read the clauses/,
   ],
   ["an unclosed string", inline.replace("'t'", "'t"), /^Invalid SQL token$/],
-  [
-    "a missing semicolon before it",
-    `CREATE TABLE t (id UInt8) ENGINE=Memory\n${inline}`,
-    /contains the definition of a dictionary/,
-  ],
-  [
-    "the wrong keyword",
-    inline.replace("DICTIONARY", "TABLE"),
-    /contains the definition of a dictionary/,
-  ],
   ["ATTACH", inline.replace("CREATE", "ATTACH"), /contains the definition/],
   [
     "quoted keywords",
@@ -233,6 +223,11 @@ it.effect.each<readonly [string, string, RegExp]>([
 it.effect.each<readonly [string, string]>([
   ["quoted keywords", inline.replace("DICTIONARY", '"DICTIONARY"')],
   ["the wrong keyword", inline.replace("DICTIONARY", "DICTIONRY")],
+  ["the keyword of a table", inline.replace("DICTIONARY", "TABLE")],
+  [
+    "a missing semicolon before it",
+    `CREATE TABLE t (id UInt8) ENGINE=Memory\n${inline}`,
+  ],
   ["an unclosed string", inline.replace("'t'", "'t")],
   [
     "comments and the wrong keyword",
@@ -272,6 +267,25 @@ it.effect.each<readonly [string, string]>([
     expect(message).not.toContain(secret);
     const other = yield* Effect.flip(parseSql("SELECT source FROM (events"));
     expect(String(other)).toContain("(events");
+  }),
+);
+
+it.effect.each([
+  [
+    "create",
+    "CREATE TABLE t (id UInt64, source String, INDEX source (lower(source)) TYPE bloom_filter GRANULARITY 1) ENGINE=MergeTree ORDER BY id",
+  ],
+  [
+    "addIndex",
+    "ALTER TABLE t ADD INDEX source (lower(source)) TYPE bloom_filter GRANULARITY 1",
+  ],
+  [
+    "addProjection",
+    "ALTER TABLE t ADD PROJECTION source (SELECT (a), count() GROUP BY a)",
+  ],
+] as const)("accepts %s with something named source", ([kind, sql]) =>
+  Effect.gen(function* () {
+    expect(yield* classify(sql)).toMatchObject([{ kind }]);
   }),
 );
 

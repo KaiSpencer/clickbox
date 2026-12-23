@@ -37,15 +37,14 @@ import { drift, tableIds } from "./schema.ts";
 import {
   createdIdentity,
   ownIdentity,
-  viewIdentity,
   awaitRewrite,
   preflight,
   provenAbsent,
   asPlanned,
-  checkDictionaryUses,
-  dictionariesAfter,
+  checkDictionaryDrop,
+  createdUuid,
+  managedAfter,
   dropWarning,
-  sameDictionaries,
   nothingCreated,
   tableIdentity,
   tableUuid,
@@ -66,6 +65,7 @@ import {
   correction,
   pinned,
   plan,
+  rejectedCollection,
   rejectedGrant,
   UnresolvedAttempt,
   newAttempts,
@@ -103,8 +103,8 @@ type Live = {
   cleared: Effect.Success<ReturnType<typeof clearedLater>>;
   // The statements that ran before this run.
   earlier: ReadonlySet<string>;
-  // The dictionaries from migrations that exist before a statement.
-  dictionaries: (step: MigrationSteps[number]) => ReadonlySet<string>;
+  // What exists from migrations before a statement.
+  managed: (step: MigrationSteps[number]) => ReturnType<typeof managedAfter>;
   // The ones that the approval of a drop covers.
   others: Effect.Success<ReturnType<typeof preflight>>["others"];
   // Statements on ordinary views.
@@ -204,9 +204,7 @@ const execute = Effect.fn("Migrator.execute")(function* (
   if (live && step.kind === "dropDictionary" && !live.absent.has(step.path)) {
     yield* asPlanned(step, approved, "Dictionary");
     // Something can use it since the plan.
-    const own = live.dictionaries(step);
-    yield* checkDictionaryUses(new Map([[step.target, step.path]]), own);
-    yield* sameDictionaries(step.path, own, live.others);
+    yield* checkDictionaryDrop(step, live.managed(step), live.others);
   }
   const identified = !!live?.fresh.has(step.path);
   if (identified) yield* recordsTables(step.path);
@@ -427,7 +425,9 @@ const execute = Effect.fn("Migrator.execute")(function* (
       rejectedGrant(error, step.target, step.kind === "insert") ??
       (step.kind === "exchangeTables"
         ? rejectedGrant(error, step.to, false)
-        : undefined);
+        : step.kind === "dictionary"
+          ? rejectedCollection(error)
+          : undefined);
     if (grant !== undefined) {
       yield* record("failed");
       return yield* new InvalidMigration({
@@ -562,10 +562,14 @@ const execute = Effect.fn("Migrator.execute")(function* (
   yield* record("succeeded").pipe(uncertain);
   // Nobody approved it, but a later statement must still find this one.
   if (created) live?.identities.set(step.target, created);
-  if (step.kind === "ordinaryView" && live)
+  if ((step.kind === "ordinaryView" || step.kind === "dictionary") && live)
     live.identities.set(
       step.target,
-      yield* viewIdentity(step.path, step.target),
+      yield* createdUuid(
+        step.path,
+        step.target,
+        step.kind === "dictionary" ? "Dictionary" : "View",
+      ),
     );
   if (step.kind === "view" && step.replaces) {
     live?.replaced.set(step.target, step.destination);
@@ -698,8 +702,8 @@ const applyLive = Effect.fn("Migrator.applyLive")(function* (
     earlier: new Set(
       steps.slice(0, steps.length - pending.length).map((step) => step.path),
     ),
-    dictionaries: (step: MigrationSteps[number]) =>
-      dictionariesAfter(
+    managed: (step: MigrationSteps[number]) =>
+      managedAfter(
         steps.slice(
           0,
           steps.findIndex((s) => s.path === step.path),
