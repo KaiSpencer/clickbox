@@ -332,11 +332,9 @@ type State = ReturnType<typeof summarize> & {
 const copyState = Effect.fn("Rebuild.state")(function* (
   r: Rebuild,
   history: readonly Event[],
-  // Until the migration has created it, the name can belong to another table.
-  created = true,
 ) {
   const source = yield* inspect(r.table);
-  const target = created ? yield* inspect(r.fresh) : undefined;
+  const target = yield* inspect(r.fresh);
   const job = target && rebuildJob(r.migration, target.uuid);
   const records = job ? eventsFor(history, job) : [];
   const is = (
@@ -611,7 +609,7 @@ export const waitingRebuild = Effect.fn("Rebuild.waiting")(function* (
           `clickbox rebuild restart ${r.table} did not finish. Run it again.`,
         );
     }
-    const state = yield* copyState(r, history, !pending.includes(r.create));
+    const state = yield* copyState(r, history);
     if (state.state === "empty" || state.state === "verified") continue;
     const path = pending.includes(r.copy) ? r.copy.path : r.swap.path;
     const at = { index: pending.findIndex((s) => s.path === path), path };
