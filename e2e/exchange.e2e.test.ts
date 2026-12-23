@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { Effect, Fiber, Schedule } from "effect";
 import { expect } from "@effect/vitest";
 import { cli, clickboxJson } from "./fixtures.ts";
+import { hold, holdAt, start, STARTED } from "./hold.ts";
 import { proxy } from "./proxy.ts";
 import {
   connect,
@@ -75,21 +76,6 @@ const project = Effect.fn("Exchange.project")(function* (
   };
 });
 
-// The CLI in a process of its own. Commands in this one never overlap.
-const start = (
-  p: { cwd: string; migrations: string },
-  url: string,
-  args: readonly string[],
-) => {
-  const child = spawn(process.execPath, [cli, ...args, p.migrations], {
-    cwd: p.cwd,
-    env: { ...process.env, CLICKBOX_URL: url },
-  });
-  let output = "";
-  for (const stream of [child.stdout, child.stderr])
-    stream.on("data", (chunk) => (output += chunk));
-  return new Promise<string>((done) => child.on("close", () => done(output)));
-};
 // A job that copies events into events_new.
 const backfill = (p: Effect.Success<ReturnType<typeof project>>) =>
   Effect.gen(function* () {
@@ -116,49 +102,6 @@ const backfill = (p: Effect.Success<ReturnType<typeof project>>) =>
     );
   });
 
-type At = (sql: string, started: boolean) => boolean;
-// Holds the requests that match, for each matcher until that one is released.
-// A matcher knows whether a start came through before.
-const holdAt = Effect.fn("Exchange.holdAt")(function* (
-  url: string,
-  matchers: readonly At[],
-) {
-  const points = matchers.map(() => {
-    const gate = Promise.withResolvers<void>();
-    const arrived = Promise.withResolvers<void>();
-    return { gate, arrived };
-  });
-  let started = false;
-  const slow = yield* proxy(url, {
-    rules: matchers.map((match, i) => ({
-      match: ({ sql }) => {
-        const hit = match(sql, started);
-        // The rules of one request run in order, and the last one ends it.
-        if (hit || i === matchers.length - 1) started ||= STARTED.test(sql);
-        return hit;
-      },
-      fault: {
-        holdRequest: () => {
-          points[i]!.arrived.resolve();
-          return points[i]!.gate.promise;
-        },
-      },
-    })),
-  });
-  return {
-    ...slow,
-    points: points.map(({ gate, arrived }) => ({
-      release: () => gate.resolve(),
-      waiting: Effect.promise(() => arrived.promise),
-    })),
-  };
-});
-const hold = (url: string, match: At) =>
-  Effect.map(holdAt(url, [match]), ({ points, ...slow }) => ({
-    ...slow,
-    ...points[0]!,
-  }));
-const STARTED = /"phase":"started"/;
 const run = "backfill run copy --ingestion-paused".split(" ");
 const resume = "backfill resume copy --ingestion-paused".split(" ");
 
@@ -687,7 +630,7 @@ serverTests("EXCHANGE TABLES", (it) => {
             denied.command({ query: sent.sql, query_id: sent.queryId! }),
           ),
         );
-        yield* p.command("SYSTEM FLUSH LOGS");
+        yield* p.command("SYSTEM FLUSH LOGS query_log");
         const output = yield* Effect.promise(() =>
           start(p, p.url, ["migrate", "resolve", sent.queryId!]),
         );
@@ -834,6 +777,7 @@ serverTests("EXCHANGE TABLES", (it) => {
       );
       yield* p.addMigration("swap", swap);
       // With currentDatabase(), computed names would also stop parallel tests.
+      // So would any window view. deploy.test.ts covers those.
       const uses = /\.x uses events/;
       const listed = /\.x uses events\. Clickbox/;
       const unclear = /Cannot tell whether .*\.x \(\w+\) uses events/;
@@ -934,14 +878,7 @@ serverTests("EXCHANGE TABLES", (it) => {
           ),
           uses,
         ],
-        [
-          "WINDOW VIEW x ENGINE=Memory AS SELECT count(id) AS c FROM timed GROUP BY tumble(ts, INTERVAL '1' DAY) AS w SETTINGS allow_experimental_window_view = 1, allow_experimental_analyzer = 0",
-          unclear,
-        ],
       ];
-      yield* p.command(
-        "CREATE TABLE timed (id UInt32, ts DateTime) ENGINE=MergeTree ORDER BY id",
-      );
       const drop = (sql: string) =>
         p.command(
           `DROP ${/^(DICTIONARY|TABLE)/.exec(sql)?.[0] ?? "VIEW"} x SYNC`,
@@ -975,12 +912,12 @@ serverTests("EXCHANGE TABLES", (it) => {
         yield* drop(sql);
       }
       // The oldest version cannot parse view() here, nor WHERE in a projection.
-      // The newest has no window views, and refuses the other two functions and
-      // most constraints with a table. Nothing else may be left out.
+      // The newest refuses the other two functions and most constraints with a
+      // table. Nothing else may be left out.
       expect(
         impossible.filter(
           (o) =>
-            !/^(TABLE x AS (view|loop|mergeTreeIndex)\(|WINDOW VIEW|TABLE x \(id UInt32, (PROJECTION p \(SELECT id WHERE|CONSTRAINT k CHECK id (<|IN \w+\.events\))))/.test(
+            !/^(TABLE x AS (view|loop|mergeTreeIndex)\(|TABLE x \(id UInt32, (PROJECTION p \(SELECT id WHERE|CONSTRAINT k CHECK id (<|IN \w+\.events\))))/.test(
               o,
             ),
         ),

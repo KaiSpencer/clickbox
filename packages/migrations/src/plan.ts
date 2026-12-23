@@ -55,18 +55,29 @@ export function rejectedGrant(
 
 // Proven rejections did not execute. Drop only matching started and failed
 // pairs before comparing history. Resolving an attempt adds the proof after an
-// unknown outcome was recorded.
+// unknown outcome was recorded. The same proof can be there twice, because the
+// record of the first command can arrive after `migrate resolve` or a second
+// resolve can run at the same time.
+const ended = (
+  group: readonly Event[],
+  proof: Event["phase"],
+  others: readonly Event["phase"][],
+) => {
+  const count = (phase: Event["phase"]) =>
+    group.filter((e) => e.phase === phase).length;
+  return (
+    count("started") === 1 &&
+    count(proof) > 0 &&
+    others.every((phase) => count(phase) <= 1) &&
+    group.every((e) => ["started", proof, ...others].includes(e.phase))
+  );
+};
 export const withoutRejections = (history: readonly Event[]) =>
   [...Map.groupBy(history, (e) => e.attempt).values()].flatMap((group) => {
     const first = group[0]!;
     if (
       group.every((e) => e.path === first.path && e.digest === first.digest) &&
-      ["failed,started", "failed,started,unknown"].includes(
-        group
-          .map((e) => e.phase)
-          .sort()
-          .join(","),
-      )
+      ended(group, "failed", ["unknown"])
     )
       return [];
     return group;
@@ -170,14 +181,10 @@ export function plan<S extends Step>(
       continue;
     const attempt = events[0]!.attempt;
     if (
-      events.some((e) => e.phase === "verified") &&
       events.every((e) => e.attempt === attempt) &&
-      ["started,verified", "started,unknown,verified"].includes(
-        events
-          .map((e) => e.phase)
-          .sort()
-          .join(","),
-      )
+      // Two proofs that name different tables cannot both be right.
+      new Set(events.flatMap((e) => e.table_ids || [])).size < 2 &&
+      ended(events, "verified", ["unknown", "succeeded"])
     )
       continue;
     if (

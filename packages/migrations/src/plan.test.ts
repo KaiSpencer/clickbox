@@ -110,6 +110,31 @@ test("adoption acknowledges a whole baseline and rejects conflicting evidence", 
   expect(Result.isFailure(plan([], [recorded]))).toBe(true);
 });
 
+test("the record of a command can arrive after migrate resolve", () => {
+  const verified: Event = { ...start, phase: "verified" };
+  const unknown: Event = { ...start, phase: "unknown" };
+  const failed: Event = { ...start, phase: "failed" };
+  for (const events of [
+    [success, verified, start],
+    [success, unknown, verified, start],
+    [verified, verified, start],
+  ])
+    expect(Result.getOrThrow(plan([step, next], events))).toEqual([next]);
+  for (const events of [
+    [failed, failed, start],
+    [failed, unknown, failed, start],
+  ])
+    expect(Result.getOrThrow(plan([step, next], events))).toEqual([step, next]);
+  for (const events of [
+    [start, verified, failed],
+    [start, start, verified],
+    [verified, success],
+    [start, { ...verified, table_ids: "a" }, { ...success, table_ids: "b" }],
+    [start, verified, { ...success, attempt: "b" }],
+  ])
+    expect(Result.isFailure(plan([step], events))).toBe(true);
+});
+
 test("only a complete rejection may be retried and never masks an uncertain attempt", () => {
   const failed: Event = { ...start, phase: "failed" };
   expect(Result.getOrThrow(plan([step, next], [failed, start]))).toEqual([
@@ -122,7 +147,6 @@ test("only a complete rejection may be retried and never masks an uncertain atte
   ]);
   for (const events of [
     [unknown, failed],
-    [start, unknown, failed, failed],
     [start, unknown, failed, success],
     [start, unknown, { ...failed, digest: "other" }],
   ])

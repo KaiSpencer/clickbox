@@ -12,7 +12,7 @@ import {
 import { fault, readsOf } from "./changes.ts";
 import { definedViews, ordinaryParts, sameViewQuery } from "./definition.ts";
 import { declarations, hasScalarSubquery } from "./facts.ts";
-import { batchKey, waits } from "./model.ts";
+import { batchKey, rebuildsIn, waits } from "./model.ts";
 import { inspectSchema, type Replay } from "./schema.ts";
 import type { MigrationSteps } from "./source.ts";
 import { quoteIdentifier, quoteString } from "./view-writes.ts";
@@ -170,19 +170,43 @@ export const checkKeptViews = Effect.fn("Schema.checkKeptViews")(function* (
   proposed: Snapshot,
   replay: Pick<Replay, "at">,
   retyped: ReadonlySet<string>,
+  // How many pending statements run before a rebuild waits for its copy.
+  copy = pending.length,
 ) {
   const applied = steps.length - pending.length;
   const stops = new Map<number, { kept: Kept; expected: Snapshot }>();
   const texts = new Map<string, Set<string>>();
   const warn = (path: string, text: string) =>
     texts.set(path, new Set([...(texts.get(path) ?? []), text]));
+  // A run also stops at a rebuild whose table has rows by then. That is likely
+  // only if it has some now or if a statement before the copy can bring some.
+  // An insert can do that through a view.
+  const copies = new Map(
+    rebuildsIn(steps)
+      .filter((r) => pending.includes(r.swap))
+      .map((r) => [
+        pending.indexOf(pending.includes(r.copy) ? r.copy : r.swap),
+        r.table,
+      ]),
+  );
+  const fills = (step: MigrationSteps[number], table: string | undefined) =>
+    step.kind === "insert"
+      ? !step.copy
+      : (step.kind === "renameTable" || step.kind === "exchangeTables") &&
+        (step.to === table || step.target === table);
   for (const [i, next] of pending.entries()) {
-    if (!waits(pending, i)) continue;
+    if (!copies.has(i) && !waits(pending, i)) continue;
     const before = steps.slice(0, applied + i);
     const kept = yield* keptReaders(before, retyped);
     if (!kept.size) continue;
     const expected = i ? yield* replay.at(before) : current;
     stops.set(i, { kept, expected });
+    if (
+      !waits(pending, i) &&
+      i !== copy &&
+      !pending.slice(0, i).some((step) => fills(step, copies.get(i)))
+    )
+      continue;
     yield* checkUntil(
       { kept, steps: before, pending: pending.slice(0, i), next },
       current,
@@ -205,7 +229,7 @@ const checkUntil = Effect.fn("Schema.checkUntil")(function* (
     readonly kept: Kept;
     readonly steps: MigrationSteps;
     readonly pending: MigrationSteps;
-    // Waits for a backfill, so the run can stop before it.
+    // Waits for a backfill or a copy, so the run can stop before it.
     readonly next?: MigrationSteps[number];
   },
   current: Snapshot,
@@ -267,7 +291,7 @@ const checkUntil = Effect.fn("Schema.checkUntil")(function* (
         path,
         pending.some((step) => step.path === path && step.target === name)
           ? `View ${name} declares other types than its query returns. ${outdated} Remove the column list.`
-          : `View ${name} reads what this statement changes. ${outdated} Replace ${name} after this statement with CREATE OR REPLACE VIEW, without a column list.${next ? ` Do that before ${batchKey(next.path)}, which waits for a backfill.` : ""}`,
+          : `View ${name} reads what this statement changes. ${outdated} Replace ${name} after this statement with CREATE OR REPLACE VIEW, without a column list.${next ? ` Do that before ${batchKey(next.path)}, which waits for a ${next.kind === "insert" && next.copy ? "copy" : "backfill"}.` : ""}`,
       );
     // An earlier run did this. Let the rest of its migration run.
     if (outdated)

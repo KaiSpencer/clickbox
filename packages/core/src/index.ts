@@ -82,6 +82,20 @@ function adapter(
         ...settings,
         ...more,
       }),
+    granted: Effect.fn("Database.granted")(function* (grant: string) {
+      const response = yield* request("query", (abort_signal) =>
+        client.query({
+          query: "CHECK GRANT " + grant,
+          format: "JSONEachRow",
+          abort_signal,
+          clickhouse_settings: settings,
+        }),
+      );
+      const [row] = yield* request("read", () =>
+        response.json<{ result: number }>(),
+      );
+      return row?.result === 1;
+    }),
     rows: Effect.fn("Database.rows")(function* (
       query: string,
       bindings: Record<string, string | null> = {},

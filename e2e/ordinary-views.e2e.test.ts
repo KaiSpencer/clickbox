@@ -602,7 +602,7 @@ serverTests("ordinary views", (it) => {
           "unknown",
         ]);
         const attempt = late.sent(sent)[0]!.queryId!;
-        yield* p.command("SYSTEM FLUSH LOGS");
+        yield* p.command("SYSTEM FLUSH LOGS query_log");
         yield* p.at(hidden)(
           ["migrate", "resolve", attempt],
           /ClickHouse refused this statement, so it did not create v/,
@@ -658,7 +658,7 @@ serverTests("ordinary views", (it) => {
         { concurrency: 2 },
       );
       const attempt = slow.sent(/^CREATE VIEW/)[0]!.queryId!;
-      yield* p.command("SYSTEM FLUSH LOGS");
+      yield* p.command("SYSTEM FLUSH LOGS query_log");
       yield* p.exec(["migrate", "resolve", attempt], /did not create v/);
       // As on ClickHouse Cloud, where nothing else could clear the attempt.
       const cloud = yield* proxy(p.url, {
@@ -1584,6 +1584,101 @@ serverTests("ordinary views", (it) => {
           stopped,
         );
         yield* at(["backfill", "run", "job", "--ingestion-paused"]);
+        const last = yield* at(["migrate", "plan"]);
+        yield* at(["migrate", "apply", "--confirm", last.confirmation]);
+        expect((yield* at(["migrate", "status"])).pending).toBe(0);
+      }),
+  );
+
+  it.effect.each<[string, string]>(
+    createUsers
+      ? [
+          ["has rows", "now"],
+          ["gets rows in the same run", "seed"],
+          ["gets rows after the plan", "late"],
+          ["is the old one of another rebuild", "rebuild"],
+        ]
+      : [],
+  )(
+    "looks at the views before a run stops at a rebuild whose table %s",
+    ([, rows]) =>
+      Effect.gen(function* () {
+        const p = yield* project;
+        const context = yield* Effect.context<never>();
+        const url = yield* extended(p);
+        yield* p.command(
+          `GRANT SELECT, INSERT, CREATE TABLE ON clickbox.* TO ${new URL(url).username}`,
+        );
+        yield* p.command(
+          `GRANT SHOW ROW POLICIES ON ${p.database}.* TO ${new URL(url).username}`,
+        );
+        const at = p.at(url);
+        const first = rows === "rebuild" ? "first" : "copies";
+        const rebuild = (table: string, old: string) =>
+          p.addMigration(
+            "rebuild",
+            [
+              `CREATE TABLE ${table}_new (id UInt32) ENGINE=MergeTree ORDER BY tuple()`,
+              `INSERT INTO ${table}_new (id) SELECT id FROM ${table}`,
+              `EXCHANGE TABLES ${table} AND ${table}_new`,
+              `RENAME TABLE ${table}_new TO ${old}`,
+            ].join(";\n"),
+          );
+        yield* p.addMigration(
+          "base",
+          [
+            dates.table,
+            `CREATE TABLE ${first} (id UInt32) ENGINE=MergeTree ORDER BY id`,
+            "CREATE " + dates.v,
+            "CREATE " + dates.a,
+          ].join(";\n"),
+        );
+        yield* at(["migrate", "apply"]);
+        const insert = p.command("INSERT INTO copies VALUES (1)");
+        if (rows === "now") yield* insert;
+        // Its copy is there, and its old table gets the name.
+        if (rows === "rebuild") {
+          yield* p.command("INSERT INTO first VALUES (1)");
+          yield* rebuild("first", "copies");
+          yield* at(["migrate", "apply"], /rebuild run first/);
+          yield* at(["rebuild", "run", "first", "--ingestion-paused"]);
+        }
+        const change = yield* p.addMigration("change", dates.change);
+        if (rows === "seed")
+          yield* p.addMigration("seed", "INSERT INTO copies (id) VALUES (1)");
+        yield* rebuild("copies", "copies_old");
+        yield* p.addMigration("later", "CREATE OR REPLACE " + dates.a);
+        // An empty table needs no copy, so there may be no stop.
+        yield* at(
+          ["migrate", "plan"],
+          rows === "late"
+            ? undefined
+            : /change.*: View a reads what .* Date32.* Do that before \d+_rebuild, which waits for a copy/,
+        );
+        // The target cannot judge this one before.
+        yield* p.fs.writeFileString(
+          join(p.migrations, change, "migration.sql"),
+          final("ts"),
+        );
+        const { confirmation } = yield* at(["migrate", "plan"]);
+        const net = yield* proxy(url, {
+          rules: [
+            {
+              match: /^\s*CREATE TABLE copies_new/,
+              fault: {
+                holdRequest: () =>
+                  Effect.runPromiseWith(context)(
+                    rows === "late" ? Effect.orDie(insert) : Effect.void,
+                  ),
+              },
+            },
+          ],
+        });
+        yield* p.at(net.url)(
+          ["migrate", "apply", "--confirm", confirmation],
+          /rebuild run copies.*\\nDo not read view a until a migration replaces it. It has x as Date, .* Date32/,
+        );
+        yield* at(["rebuild", "run", "copies", "--ingestion-paused"]);
         const last = yield* at(["migrate", "plan"]);
         yield* at(["migrate", "apply", "--confirm", last.confirmation]);
         expect((yield* at(["migrate", "status"])).pending).toBe(0);

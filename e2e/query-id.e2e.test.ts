@@ -55,7 +55,7 @@ serverTests("Query IDs", (it) => {
             Array.from({ length: 5 }, () => q.run(limited, { id: 1n })),
           );
           expect(results).toEqual(Array(5).fill([{ id: 1n, s: 0 }]));
-          await admin.command({ query: "SYSTEM FLUSH LOGS" });
+          await admin.command({ query: "SYSTEM FLUSH LOGS query_log" });
           for (const [{ sourceHash }, user, count] of [
             [read, reader.name, 5],
             [write, undefined, 1],
