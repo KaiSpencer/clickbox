@@ -330,7 +330,7 @@ serverTests("clickbox insights", (it) => {
         const users = (index = "") =>
           `CREATE TABLE users (id UInt64, created DateTime, userEmail String${index}) ENGINE = MergeTree ORDER BY id`;
         const byEmail =
-          "SELECT id FROM users WHERE userEmail = {email:String}\n";
+          "SELECT count() FROM users WHERE userEmail = {email:String}\n";
         yield* p.file("queries/user.sql", byEmail);
         yield* p.file("schema/users.sql", users() + ";\n");
         yield* p.command(users());

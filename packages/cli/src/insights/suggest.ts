@@ -182,21 +182,22 @@ export const difference = Effect.fn("Suggest.difference")(function* (
 
 /** What a table's index kept, from the text of `EXPLAIN indexes = 1`. */
 export function granules(plan: string, table: string, index: string) {
-  const lines = plan.split("\n").map((line) => line.trim());
+  const kept = { selected: 0, total: 0 };
   // Another table can have an index with the same name.
-  let read = "";
-  const at = lines.findIndex((line) => {
-    if (line.startsWith("ReadFrom")) read = line;
-    return line === "Name: " + index && read.endsWith(`.${table})`);
-  });
-  if (at < 0) return null;
-  for (const line of lines.slice(at + 1)) {
-    if (line.startsWith("Name: ")) break;
+  let read = false;
+  let named = false;
+  for (const text of plan.split("\n")) {
+    // Newer servers draw a tree in front of each step.
+    const line = text.replace(/^[\s│├└─]+/, "");
+    if (line.startsWith("ReadFrom")) read = line.endsWith(`.${table})`);
+    if (/^(?:Name: |ReadFrom)/.test(line)) named = line === "Name: " + index;
     const [, selected, total] = /^Granules: (\d+)\/(\d+)$/.exec(line) ?? [];
-    if (total !== undefined)
-      return { selected: Number(selected), total: Number(total) };
+    if (!read || !named || total === undefined) continue;
+    // A query can read the table more than once.
+    kept.selected += Number(selected);
+    kept.total += Number(total);
   }
-  return null;
+  return kept.total ? kept : null;
 }
 
 const number = (value: number) => value.toLocaleString("en-US");

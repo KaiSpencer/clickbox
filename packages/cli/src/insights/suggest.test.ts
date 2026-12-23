@@ -124,6 +124,46 @@ test("reads what an index kept from the plan", () => {
   expect(granules(plan("a_bloom"), "customers", "a_bloom")).toBeNull();
 });
 
+// As ClickHouse 26.8 prints them. 26.3 only indents.
+const step = (
+  table: string,
+  kept: number,
+  line: string,
+) => `ReadFromMergeTree (candidate.${table})
+${line}     Parts: 1 | Granules: ${kept}
+${line}     Indexes:
+${line}       PrimaryKey
+${line}         Condition: true
+${line}         Granules: 24/24
+${line}       Skip
+${line}         Name: a_bloom
+${line}         Description: bloom_filter GRANULARITY 1
+${line}         Granules: ${kept}/24
+${line}       Ranges: ${kept}`;
+test("reads a plan that is drawn as a tree", () => {
+  const nested = `Aggregating
+│  Keys:
+└──Filter
+   │  Filter column: a = 1
+   └──${step("users", 3, "      ")}`;
+  expect(granules(nested, "users", "a_bloom")).toEqual({
+    selected: 3,
+    total: 24,
+  });
+  const union = `Union
+├──${step("customers", 5, "│")}
+├──${step("users", 3, "│")}
+└──${step("users", 1, " ")}`;
+  expect(granules(union, "users", "a_bloom")).toEqual({
+    selected: 4,
+    total: 48,
+  });
+  expect(granules(union, "customers", "a_bloom")).toEqual({
+    selected: 5,
+    total: 24,
+  });
+});
+
 const samples = (rows: number, ms: number): Sample[] =>
   Array.from({ length: 4 }, () => ({
     ms,
