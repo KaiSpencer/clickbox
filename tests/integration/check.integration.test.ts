@@ -751,5 +751,35 @@ it.live("queries that are not UTF-8 are refused", () =>
     );
     expect(explain.status).toBe(1);
     expect(explain.stderr).toContain("queries/b.sql error " + message);
+
+    // Also in what the queries are compared with.
+    yield* fs.remove(join(root, "queries/b.sql"));
+    yield* fs.makeDirectory(join(root, "schema"));
+    yield* fs.writeFileString(
+      join(root, "schema/events.sql"),
+      "CREATE TABLE events (id UInt64) ENGINE=Memory",
+    );
+    yield* fs.makeDirectory(join(root, "external"));
+    const outside = join(root, "external/x.sql");
+    yield* fs.writeFile(outside, Buffer.of(0xff));
+    const external = yield* run(root, ["--offline"]);
+    expect(external.stderr + external.stdout).toContain(
+      "external/x.sql error CB2001 The byte 0xFF at line 1, column 1",
+    );
+    yield* fs.remove(outside);
+    yield* fs.writeFile(
+      join(root, "migrations/20260101000000_example/001_table.sql"),
+      Buffer.of(0xff),
+    );
+    const compared = yield* run(root, [
+      "--source",
+      "desired",
+      "--compare",
+      "history",
+    ]);
+    expect(compared.status).toBe(2);
+    expect(compared.stderr + compared.stdout).toContain(
+      "001_table.sql): The byte 0xFF at line 1, column 1",
+    );
   }).pipe(Effect.provide(NodeServices.layer)),
 );

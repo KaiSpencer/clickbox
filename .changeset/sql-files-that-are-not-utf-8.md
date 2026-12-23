@@ -2,8 +2,8 @@
 "clickbox-cli": patch
 ---
 
-Refuse SQL files with bytes that are not UTF-8. Before, Clickbox read each of them as the character `�` and ClickHouse stored that, without a warning. The error names the file, the line and the column. Save the file as UTF-8, or write the byte as `\xFF` between quotes.
+Refuse SQL files with bytes that are not UTF-8. Before, Clickbox read them as the character `�` and ClickHouse stored that, without a warning. The error names every such file, with the line and the column. Write the byte as `\xFF` between quotes, or save the file as UTF-8 if it is text in another encoding.
 
 This covers migrations, `schema/`, `external/`, backfills, sample data and the queries that `check`, `explain`, `bench` and `ci` read.
 
-If such a migration or backfill has already run, commands stop until you save the text that ran, which keeps its checksum. [Files that are not UTF-8](https://clickbox.dev/docs/migrations/#files-that-are-not-utf-8) has the command for it.
+**If a migration or backfill with such a byte has already run, you must repair the file once after the upgrade.** Until then, commands that read your migrations stop with this error. [Files that are not UTF-8](https://clickbox.dev/docs/migrations/#files-that-are-not-utf-8) has a command that saves the text that ran, which keeps the checksum. Projects without such files need to do nothing.

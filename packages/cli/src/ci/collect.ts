@@ -1,6 +1,6 @@
 import { contract, compare, inspect } from "@clickbox/analyzer/impact";
 import type { Contract } from "@clickbox/analyzer/impact";
-import { notUtf8 } from "@clickbox/core/data-file";
+import { notUtf8, strayByte } from "@clickbox/core/data-file";
 import { engineFor, openProject, Projects } from "@clickbox/analyzer/project";
 import { inspectRead } from "@clickbox/analyzer/query";
 import { AnalysisEngine } from "@clickbox/core";
@@ -23,6 +23,7 @@ import {
   load,
   type MigrationSteps,
   projectId,
+  strayFiles,
 } from "@clickbox/migrations/source";
 import {
   validateDeployment,
@@ -786,7 +787,7 @@ export const collect = Effect.fn("CI.collect")(function* (
   const before = yield* attempt(
     "Comparison with the base commit",
     Effect.sync(() => {
-      const { at, migrations, gone } = checkoutSql(
+      const { at, migrations, gone, stray } = checkoutSql(
         target.root,
         target.migrations,
         base,
@@ -803,6 +804,7 @@ export const collect = Effect.fn("CI.collect")(function* (
         // Those can exist without migrations.
         external: migrations,
         gone: gone(),
+        stray,
         // Later configuration can name files that did not exist yet.
         patterns: target.patterns && {
           ...target.patterns,
@@ -856,6 +858,20 @@ export const collect = Effect.fn("CI.collect")(function* (
         ],
       });
   }
+
+  // The check stops at the first problem, and does not read every backfill.
+  const [stray, ...others] =
+    (yield* attempt("SQL files", strayFiles(target.migrations))) ?? [];
+  if (
+    stray &&
+    !report.problems.some((p) => p.details?.join().includes(" is not UTF-8."))
+  )
+    report.problems.push({
+      kind: "migration",
+      subject: stray[0],
+      message: "is not valid.",
+      details: [notUtf8([stray, ...others])],
+    });
 
   // A schema can be compared without its queries.
   const files = yield* attempt(
@@ -930,14 +946,14 @@ export const collect = Effect.fn("CI.collect")(function* (
   for (const [file, sql] of files ?? []) {
     // Only such a character can stand for a byte that is not UTF-8.
     if (!sql.includes("\uFFFD")) continue;
-    const reason = notUtf8(readFileSync(resolve(target.root, file)));
-    if (reason)
+    const at = strayByte(readFileSync(resolve(target.root, file)));
+    if (at)
       report.problems.push({
         kind: "query",
         subject: file,
         message: "is not valid.",
-        details: [reason],
-        ...(sql === oldFiles?.get(file) ? { existing: true } : {}),
+        details: [notUtf8([[file, at]])],
+        ...(before?.stray.has(sql) ? { existing: true } : {}),
       });
   }
   if (after && files) {

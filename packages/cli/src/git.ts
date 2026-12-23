@@ -15,6 +15,14 @@ export const execGit = (
     stdio: [options.input === undefined ? "ignore" : "pipe", "pipe", "pipe"],
   });
 
+/** What Git prints, for a file that may not be text. */
+export const gitBytes = (root: string, args: string[]) =>
+  execFileSync("git", args, {
+    cwd: root,
+    maxBuffer: 32 * 1024 * 1024,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+
 export const revision = (root: string, name: string) =>
   execGit(root, [
     "rev-parse",

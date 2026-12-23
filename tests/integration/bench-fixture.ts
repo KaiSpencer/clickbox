@@ -107,5 +107,5 @@ export const history = Effect.gen(function* () {
  {name:"Ignored",query:result,params:{},results:"ignore"}
  ]`,
   );
-  return { root, base, head, write };
+  return { root, base, head, write, commit };
 });

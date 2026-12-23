@@ -33,44 +33,80 @@ it.layer(NodeServices.layer)("SQL files that are not UTF-8", (it) => {
     Effect.gen(function* () {
       const position = "0xFF at line 1, column 46 is not UTF-8";
       const link = "/docs/migrations/#files-that-are-not-utf-8";
-      const root = yield* project({
+      const migration = yield* project({
         [`migrations/${name}/migration.sql`]: table("\xff"),
-        "schema/t.sql": table("\xff"),
-        "external/t.sql": table("\xff"),
       });
-      const migration = yield* reason(load(root));
-      expect(migration).toContain(
-        `${name}/migration.sql: The byte ${position}`,
-      );
-      expect(migration).toContain(link);
-      for (const error of [
-        yield* reason(definitions(join(root, "../schema"))),
-        yield* reason(externalSteps(root)),
-      ]) {
-        expect(error).toContain(`t.sql: The byte ${position}`);
-        // Neither of these is ever run as it is.
+      const error = yield* reason(load(migration));
+      expect(error).toContain(`${name}/migration.sql: The byte ${position}`);
+      expect(error).toContain(link);
+      for (const directory of ["schema", "external"]) {
+        const root = yield* project({ [directory + "/t.sql"]: table("\xff") });
+        const error = yield* reason(
+          directory === "schema"
+            ? definitions(join(root, "../schema"))
+            : externalSteps(root),
+        );
+        expect(error).toContain(
+          (directory === "schema" ? " " : " ../external/") +
+            `t.sql: The byte ${position}`,
+        );
+        // Nothing runs these as they are, so there is nothing to keep.
         expect(error).not.toContain(link);
       }
     }),
   );
 
-  it.effect("keep their checksum when repaired as documented", () =>
+  it.effect("are all named at once", () =>
     Effect.gen(function* () {
-      const file = `migrations/${name}/migration.sql`;
-      // Sequences that are cut off give one character for several bytes.
       const root = yield* project({
-        [file]: table("\xff\xfe \xe2\x82 \xf0\x9f\x8e! \xc3\xa9 \xed\xa0\x80"),
+        [`migrations/${name}/migration.sql`]: table("\xff"),
+        "migrations/20260102000000_u/001_ok.sql": table("a"),
+        "migrations/20260102000000_u/002_bad.sql": Buffer.of(0x0a, 0xe9),
+        "schema/deep/t.sql": Buffer.of(0xfe),
+        "backfills/a/verify.sql": Buffer.of(0x20, 0x80),
+        "backfills/a/backfill.json": Buffer.of(0xff),
+        "elsewhere/t.sql": Buffer.of(0xff),
       });
+      const error = yield* reason(load(root));
+      expect(error).toContain(
+        " in migrations/20260102000000_u/002_bad.sql (0xE9 at line 2, column 1), schema/deep/t.sql (0xFE at line 1, column 1), backfills/a/verify.sql (0x80 at line 1, column 2). ",
+      );
+      expect(error.split(name)).toHaveLength(2);
+      expect(error).not.toMatch(/001_ok|json|elsewhere/);
+    }),
+  );
+
+  it.effect("keep the checksum of 0.8.0 when repaired as documented", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      // The digest is what clickbox-cli 0.8.0 recorded when it applied this.
+      // Sequences that are cut off give one character for several bytes.
+      const bytes = Buffer.from(
+        "efbbbf2d2d20636166e90d0a435245415445205441424c452074202869642055496e7436342c207320537472696e672044454641554c542027fffe20e28220f09f8e2120c3a920eda080272920454e47494e45203d204d6572676554726565204f524445522042592069643b0d0a",
+        "hex",
+      );
+      const digest =
+        "05313357beaf180be19ea792d4c16c4d5984cccfdbbe0f9cad6af6d470642229";
+      const file = `migrations/${name}/migration.sql`;
+      const valid = Buffer.from("\uFEFFSELECT 'é\uFFFD🎲'\r\n\n");
+      const other = 'it\'s "a b" $c/valid.sql';
+      const root = yield* project({ [file]: bytes, [other]: valid });
       const before = yield* readSteps(root, [[name + "/migration.sql"]], true);
-      const [, command] = /```sh\n(node -e .*)\n```/.exec(
+      expect(before).toMatchObject([{ digest }]);
+      const [, script] = /^node -e "(.*?)" "migrations/m.exec(
         readFileSync("docs/migrations.md", "utf8"),
       )!;
-      const [, script] = /^node -e "(.*)" /.exec(command!)!;
-      expect(
-        spawnSync(process.execPath, ["-e", script!, join(root, "..", file)])
-          .status,
-      ).toBe(0);
+      const { status } = spawnSync(process.execPath, [
+        "-e",
+        script!,
+        join(root, "..", file),
+        join(root, "..", other),
+      ]);
+      expect(status).toBe(0);
       expect(yield* load(root)).toEqual(before);
+      expect(Buffer.from(yield* fs.readFile(join(root, "..", other)))).toEqual(
+        valid,
+      );
     }),
   );
 
@@ -115,7 +151,9 @@ it.layer(NodeServices.layer)("SQL files that are not UTF-8", (it) => {
         ),
       );
       const error = yield* reason(readJob(root, "copy"));
-      expect(error).toContain(`copy/${file}: The byte 0xE9 at line 1`);
+      expect(error).toContain(
+        `backfills/copy/${file}: The byte 0xE9 at line 1`,
+      );
       expect(error).toContain("#files-that-are-not-utf-8");
       const fs = yield* FileSystem.FileSystem;
       yield* fs.remove(join(root, "../backfills/copy", file));

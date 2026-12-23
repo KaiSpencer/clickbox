@@ -94,7 +94,7 @@ export const benchmark = (args: string[]) =>
           "Missing query at " + v.head + ": " + work.tests[missing]!.file,
         );
       const base = ref
-        ? snapshot(target.root, directory, work.tests, ref)
+        ? snapshot(target.root, directory, work.tests, ref, true)
         : undefined;
       const r = yield* run(
         work,

@@ -603,10 +603,21 @@ it.live("a round names a byte that is not UTF-8", () =>
     expect(one.message).toContain(
       file + ": The byte 0xFF at line 1, column 4 is not UTF-8.",
     );
-    // Another such byte is another version of the files.
-    const two = yield* read("-- \xfe\n" + table("id UInt64"));
-    expect(two.message).toContain("0xFE at line 1, column 4");
+    // Every edit is another version, also behind the first such byte.
+    const two = yield* read("-- \xffa\n" + table("id UInt64"));
     expect(two.key).not.toBe(one.key);
+    yield* fs.writeFile(join(root, "schema/a.sql"), Buffer.of(0x0a, 0xfe));
+    const both = yield* read("-- \xff");
+    expect(both.message).toContain("schema/a.sql: The byte 0xFE at line 2");
+    expect(both.message).toContain(file + " (0xFF at line 1, column 4)");
+    yield* fs.remove(join(root, "schema/a.sql"));
+
+    // A copy with the character itself needs no file any more.
+    yield* fs.writeFileString(file, "-- \uFFFD\n" + table("id UInt64"));
+    const files = take(migrations);
+    yield* fs.remove(file);
+    const { statements } = yield* desired(migrations).pipe(using(files));
+    expect(statements).toHaveLength(1);
   }).pipe(Effect.provide(NodeServices.layer)),
 );
 
@@ -634,12 +645,14 @@ it.live(
 );
 
 /** A project with these seed files, and the tables it can fill. */
-const seeded = Effect.fn(function* (seeds: Record<string, string>) {
+const seeded = Effect.fn(function* (
+  seeds: Record<string, string | Uint8Array>,
+) {
   const fs = yield* FileSystem.FileSystem;
   const root = yield* fs.makeTempDirectoryScoped();
   yield* fs.makeDirectory(join(root, "seed"));
   for (const [name, text] of Object.entries(seeds))
-    yield* fs.writeFileString(join(root, "seed", name), text);
+    yield* fs.writeFile(join(root, "seed", name), Buffer.from(text));
   return {
     root,
     seeds: readSeeds(join(root, "migrations"), ["events", "users"]),
@@ -671,6 +684,11 @@ it.live(
           "events.sql",
           "This INSERT is into `dev.events`, but",
           "INSERT INTO `dev.events` VALUES (1)",
+        ],
+        [
+          "events.sql",
+          "The byte 0xFF at line 1, column 1 is not UTF-8.",
+          Buffer.of(0xff),
         ],
       ] as const) {
         const { seeds } = yield* seeded({ [name]: source });

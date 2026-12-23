@@ -161,7 +161,7 @@ export const readJob = Effect.fn("Backfill.read")(function* (
       .readFileString(resolve(dir, file))
       .pipe(Effect.mapError(() => fault(name, "Missing " + file)));
   const readQuery = (file: string) =>
-    readSql(resolve(dir, file), name + "/" + file, true).pipe(
+    readSql(resolve(dir, file), "../backfills/" + name + "/" + file, root).pipe(
       Effect.mapError((error) =>
         error._tag === "InvalidMigration"
           ? error

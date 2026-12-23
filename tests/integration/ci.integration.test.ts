@@ -2884,5 +2884,47 @@ it.live("a branch can repair files that are not UTF-8", () =>
     expect(kinds((yield* report(1)).problems)).toEqual([
       ["history", "20260101000000_initial"],
     ]);
+
+    // A migration can be a link to a file with another kind of name.
+    yield* git("checkout", "-q", "-B", "main", base);
+    yield* save("\uFFFD", "utf8");
+    const file = join(project, second);
+    yield* fs.makeDirectory(dirname(file));
+    yield* fs.symlink(".ddl", file);
+    const link = (text: string) =>
+      fs.writeFile(
+        join(dirname(file), ".ddl"),
+        Buffer.from(
+          `ALTER TABLE events ADD COLUMN x String DEFAULT '${text}'`,
+          text === "\xff" ? "latin1" : "utf8",
+        ),
+      );
+    yield* link("\xff");
+    yield* commit({});
+    yield* git("checkout", "-q", "-b", "linked");
+    yield* link("\uFFFD");
+    yield* commit({
+      "queries/read.sql": "SELECT toUInt64(id) AS id FROM events",
+    });
+    const linked = yield* report(1, "--fail-on", "contract");
+    expect(linked).toMatchObject({ problems: [], schema: [] });
+    expect(kinds(linked.reviews)).toEqual([["contract", "queries/read.sql"]]);
+
+    // No migration waits for this one, and the byte is new in the other.
+    const verify = "backfills/copy/verify.sql";
+    yield* commit({ ...job("copy", "events"), [query]: "SELECT 1 -- \uFFFD" });
+    yield* git("branch", "-f", "main");
+    for (const name of [verify, query])
+      yield* fs.writeFile(
+        join(project, name),
+        Buffer.from("SELECT 1 -- \xff", "latin1"),
+      );
+    yield* commit({});
+    const added = yield* report(1);
+    expect(added.problems).toEqual([
+      expect.objectContaining({ kind: "migration", subject: verify }),
+      expect.objectContaining({ kind: "query", subject: query }),
+    ]);
+    expect(added.problems[1]).not.toHaveProperty("existing");
   }).pipe(Effect.provide(NodeServices.layer)),
 );

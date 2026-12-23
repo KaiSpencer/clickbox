@@ -1,4 +1,4 @@
-import { readText } from "@clickbox/core/data-file";
+import { readText, sqlText } from "@clickbox/core/data-file";
 import { importConfig } from "@clickbox/core/platform";
 import * as Effect from "effect/Effect";
 import { existsSync, globSync } from "node:fs";
@@ -6,7 +6,7 @@ import { registerHooks } from "node:module";
 import { basename, dirname, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { fixtureFile, type Fixture } from "../fixtures.ts";
-import { execGit, revision } from "../git.ts";
+import { execGit, gitBytes, revision } from "../git.ts";
 
 export type Trial = {
   name: string;
@@ -123,6 +123,8 @@ export function snapshot(
   directory: string,
   tests: Trial[],
   ref?: string,
+  // An older commit can have a file that is not UTF-8. Read it as it ran.
+  isBase = false,
 ) {
   const git = (...args: string[]) => execGit(root, args);
   const commit = ref ? revision(root, ref) : undefined;
@@ -135,8 +137,11 @@ export function snapshot(
     if (name.startsWith("../")) throw Error("Expected input inside " + repo);
     return name;
   }
-  const read = (file: string) =>
-    commit ? git("show", commit + ":" + path(file)) : readText(file);
+  const read = (file: string) => {
+    if (!commit) return readText(file);
+    const bytes = gitBytes(root, ["show", commit + ":" + path(file)]);
+    return isBase ? bytes.toString("utf8") : sqlText(file, bytes);
+  };
   const files = commit
     ? git(
         "ls-tree",

@@ -22,6 +22,7 @@ import {
   initialize,
   InvalidMigration,
   projectId,
+  readSql,
   readSteps,
 } from "./source.ts";
 import { adviseReplicas, checkReplicas } from "./replicas.ts";
@@ -475,7 +476,7 @@ export const pullExternal = Effect.fn("Schema.pullExternal")(function* (
       return yield* reject(obj.name, "Select an unmanaged source table.");
     const file = path.join(dir, obj.name + ".sql");
     const old = (yield* fs.exists(file))
-      ? yield* fs.readFileString(file)
+      ? yield* readSql(file, "../external/" + obj.name + ".sql", root)
       : undefined;
     snapshots.push({ file, old, sql: obj.sql + "\n" });
   }

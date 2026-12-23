@@ -2,10 +2,10 @@ import { isUtf8 } from "node:buffer";
 import {
   existsSync,
   globSync,
-  lstatSync,
   mkdirSync,
   readdirSync,
   readFileSync,
+  rmSync,
   statSync,
   writeFileSync,
 } from "node:fs";
@@ -144,18 +144,25 @@ export function checkoutSql(
     wanted.join("\0"),
   );
   // The branch can repair a file that is not UTF-8. Databases ran what earlier
-  // versions read in it, so compare with that. A link can lead to other files.
-  for (const file of wanted.map((name) => join(files, name)))
-    if (
-      file.endsWith(".sql") &&
-      lstatSync(file, { throwIfNoEntry: false })?.isFile()
-    ) {
-      const bytes = readFileSync(file);
-      if (!isUtf8(bytes)) writeFileSync(file, bytes.toString("utf8"));
-    }
+  // versions read in it, so compare with that. Only write files of this copy,
+  // because a link can lead anywhere.
+  const stray = new Set<string>();
+  for (const name of wanted) {
+    const file = join(files, name);
+    if (!name.endsWith(".sql") || !existsSync(file) || !statSync(file).isFile())
+      continue;
+    const bytes = readFileSync(file);
+    if (isUtf8(bytes)) continue;
+    const text = bytes.toString("utf8");
+    stray.add(text);
+    rmSync(file);
+    writeFileSync(file, text);
+  }
   return {
     at: (file: string) => join(files, inside(file)),
     migrations: join(files, history),
+    /** The text of the ones that were not UTF-8. */
+    stray,
     /** The SQL files that the checkout no longer has, without sample data. */
     gone: () =>
       names

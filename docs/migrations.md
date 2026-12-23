@@ -215,18 +215,25 @@ A project with no `.clickbox.json` uses the original layout of numbered single-s
 
 ## Files that are not UTF-8
 
-Clickbox refuses an SQL file with a byte that is not UTF-8, and names the file and the position of the first one. Reading it as text would turn the byte into the character `�`, and ClickHouse would store that instead.
+Clickbox refuses an SQL file with a byte that is not UTF-8. Reading it as text would turn the byte into the character `�`, and ClickHouse would store that instead. The error names every such file of the project at once, with the position of its first such byte. What to do depends on whether the file has already run.
 
+**A file that has not run**, such as a new migration or a definition in `schema/`:
+
+- If you want the byte itself in a string, write it as an escape, such as `'\xFF'`.
 - If the file is text in another encoding, such as Windows-1252 or UTF-16, save it as UTF-8.
-- If you want the byte itself in a string, write it as an escape: `'\xFF'`.
 
-Versions 0.1.0 to 0.8.0 did not refuse these files, so a migration or a backfill with such a byte can have run already. Then its checksum is recorded, and either change above would make `migrate apply` refuse it as edited. Save the text that ran instead. It has `�` where those bytes were, and the same checksum:
+**A migration or a backfill that has already run.** Versions 0.1.0 to 0.8.0 did not refuse these files. They ran the text with `�` and recorded its checksum, so either change above would make Clickbox refuse the file as edited. Save the text that ran instead, once:
 
 ```sh
-node -e "for (const f of process.argv.slice(1)) fs.writeFileSync(f, fs.readFileSync(f, 'utf8'))" migrations/20260101000000_events/migration.sql
+node -e "for (const f of process.argv.slice(1)) fs.writeFileSync(f, fs.readFileSync(f, 'utf8'))" "migrations/20260101000000_events/migration.sql" "backfills/counts/backfill.sql"
 ```
 
-Commit the file. `clickbox ci` accepts this change to a migration that is already on the base branch. The database has `�` too. If that is wrong, write the right value in `schema/` and [generate a migration](#generate-a-migration) that corrects it. Rows that already stored the character stay as they are.
+This works in any shell with Node, and for any number of files. The checksum stays the same. A file that is already UTF-8 stays as it is. Commit the result. `clickbox ci` accepts this change to a migration that is already on the base branch.
+
+> [!WARNING]
+> Do not use the command for a file that has not run. It would write `�` into your database.
+
+The database has `�` too. If that is wrong, write the right value in `schema/` and [generate a migration](#generate-a-migration) that corrects it. Rows that already stored the character stay as they are.
 
 ## Next steps
 

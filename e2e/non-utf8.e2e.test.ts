@@ -186,6 +186,43 @@ serverTests("Definitions with bytes that are not UTF-8", (it) => {
     120_000,
   );
 
+  it.effect("stop every command in a file until it is repaired", () =>
+    Effect.gen(function* () {
+      const { exec, addMigration, migrations, fs } = yield* emptyProject;
+      // Earlier versions ran this text for a file with the byte itself.
+      const files = [];
+      for (const name of ["t", "u"]) {
+        const directory = yield* addMigration(
+          name,
+          `CREATE TABLE ${name} (id UInt8, c String DEFAULT '\uFFFD') ${engine}`,
+        );
+        files.push(join(migrations, directory, "migration.sql"));
+      }
+      yield* exec(["migrate", "apply"]);
+      const applied = yield* exec(["migrate", "status"]);
+      const texts = yield* Effect.forEach(files, (file) =>
+        fs.readFileString(file),
+      );
+      for (const [i, file] of files.entries())
+        yield* fs.writeFile(
+          file,
+          Buffer.from(texts[i]!.replace("\uFFFD", "\xff"), "latin1"),
+        );
+      for (const command of ["status", "plan", "check", "apply"])
+        yield* exec(
+          ["migrate", command],
+          /_t\/migration\.sql: The byte 0xFF .* wrong in \d+_u\/migration\.sql \(0xFF /,
+        );
+      for (const file of files)
+        yield* fs.writeFileString(
+          file,
+          Buffer.from(yield* fs.readFile(file)).toString("utf8"),
+        );
+      expect(yield* exec(["migrate", "status"])).toEqual(applied);
+      expect(yield* exec(["migrate", "plan"])).toMatchObject({ pending: [] });
+    }),
+  );
+
   it.effect("differ from a real U+FFFD in the inferred type of a view", () =>
     Effect.gen(function* () {
       const { exec, addMigration, command } = yield* emptyProject;
@@ -612,6 +649,12 @@ serverTests("Definitions with bytes that are not UTF-8", (it) => {
       expect(yield* fs.readFileString(path)).toBe(right);
       yield* exec(["migrate", "apply"]);
       expect(yield* exec(["schema", "diff"])).toEqual({ changes: [] });
+      // As text it could look like the one on the server.
+      yield* fs.writeFile(
+        path,
+        Buffer.from(right.replace("\\xFF", "\xff"), "latin1"),
+      );
+      yield* exec(pull, /external\/outside\.sql: The byte 0xFF/);
     }),
   );
 });

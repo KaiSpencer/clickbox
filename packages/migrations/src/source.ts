@@ -3,34 +3,64 @@ import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import { createHash } from "node:crypto";
-import { notUtf8 } from "@clickbox/core/data-file";
+import { join, relative, resolve, sep } from "node:path";
+import { notUtf8, type Stray, strayByte } from "@clickbox/core/data-file";
 import { classifyMigration, migrationStatements } from "@clickbox/core/lexer";
 
 import { InvalidMigration } from "./changes.ts";
 import { rebuildsIn, singleSteps } from "./model.ts";
 export { InvalidMigration };
 
-// The text that earlier versions ran has the same checksum.
-const ran =
-  " If this SQL has already run, follow https://clickbox.dev/docs/migrations/#files-that-are-not-utf-8 instead.";
+/**
+ * The SQL files of a project that are not UTF-8, so that one round can repair
+ * all of them. `root` is one of its directories, such as migrations/.
+ */
+export const strayFiles = Effect.fn("MigrationSource.strayFiles")(function* (
+  root: string,
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const project = resolve(root, "..");
+  const directories = new Set([
+    resolve(root),
+    ...["schema", "external", "backfills"].map((name) => join(project, name)),
+  ]);
+  const found: Stray[] = [];
+  for (const directory of directories) {
+    if (!(yield* fs.exists(directory))) continue;
+    const names = yield* fs.readDirectory(directory, { recursive: true });
+    for (const name of names.filter((n) => n.endsWith(".sql")).sort()) {
+      const file = join(directory, name);
+      // Something else can have such a name.
+      const bytes = yield* fs.readFile(file).pipe(Effect.option);
+      const at = bytes._tag === "Some" ? strayByte(bytes.value) : undefined;
+      if (at) found.push([relative(project, file).split(sep).join("/"), at]);
+    }
+  }
+  return found;
+});
 
-/** Read a file with SQL, which has to be UTF-8. Errors name it as `path`. */
+/**
+ * Read a file with SQL, which has to be UTF-8. Errors name it as `path`, and
+ * the others in the project that has the directory `root`.
+ */
 export const readSql = Effect.fn("MigrationSource.readSql")(function* (
   file: string,
   path = file,
-  canHaveRun = false,
+  root?: string,
 ) {
   const fs = yield* FileSystem.FileSystem;
-  const sql = yield* fs.readFileString(file);
-  // Any other byte is read as this character, which a file can also have.
-  if (!sql.includes("\uFFFD")) return sql;
-  const reason = notUtf8(yield* fs.readFile(file));
-  if (reason)
-    return yield* new InvalidMigration({
-      path,
-      reason: reason + (canHaveRun ? ran : ""),
-    });
-  return sql;
+  const bytes = yield* fs.readFile(file);
+  const at = strayByte(bytes);
+  if (!at) return new TextDecoder().decode(bytes);
+  const own = root && relative(resolve(root, ".."), file).split(sep).join("/");
+  const others = root ? yield* strayFiles(root) : [];
+  return yield* new InvalidMigration({
+    path,
+    reason: notUtf8([
+      [own ?? path, at],
+      ...others.filter(([name]) => name !== own),
+    ]),
+  });
 });
 
 const list = Effect.fn("MigrationSource.list")(function* (
@@ -104,8 +134,10 @@ const parseSteps = Effect.fn("MigrationSource.parseSteps")(function* (
     const entries = [];
     const contents = [];
     const dir = files[0]?.split("/")[0];
-    const migration = !!dir && /^[0-9]{14}_/.test(dir);
-    const gate = migration ? path.join(root, dir, "requires.json") : undefined;
+    const gate =
+      dir && /^[0-9]{14}_/.test(dir)
+        ? path.join(root, dir, "requires.json")
+        : undefined;
     let requires: string | undefined;
     if (gate && (yield* fs.exists(gate))) {
       const raw = yield* fs.readFileString(gate);
@@ -131,7 +163,7 @@ const parseSteps = Effect.fn("MigrationSource.parseSteps")(function* (
       const file = path.join(root, relative);
       const sql = (yield* anyBytes
         ? fs.readFileString(file)
-        : readSql(file, relative, migration)).replaceAll("\r\n", "\n");
+        : readSql(file, relative, root)).replaceAll("\r\n", "\n");
       contents.push({ path: relative, sql });
       const statements = yield* migrationStatements(sql).pipe(
         Effect.mapError(
@@ -309,10 +341,20 @@ export const externalSteps = Effect.fn("MigrationSource.external")(function* (
     .filter((f) => f.endsWith(".sql"))
     .sort();
   if (!files.length) return result;
-  for (const step of yield* readSteps(dir, [files])) {
+  const steps = yield* readSteps(dir, [files]).pipe(
+    Effect.mapError((error) =>
+      error instanceof InvalidMigration
+        ? new InvalidMigration({
+            path: "../external/" + error.path,
+            reason: error.reason,
+          })
+        : error,
+    ),
+  );
+  for (const step of steps) {
     if (step.kind !== "create")
       return yield* new InvalidMigration({
-        path: step.path,
+        path: "../external/" + step.path,
         reason: "External contracts must be CREATE TABLE definitions.",
       });
     result.push({ ...step, path: "../external/" + step.path });

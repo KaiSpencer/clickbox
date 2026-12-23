@@ -1,6 +1,11 @@
 import { lstatSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { dirname, join, relative, resolve, sep } from "node:path";
-import { NotUtf8, readText } from "@clickbox/core/data-file";
+import {
+  NotUtf8,
+  notUtf8,
+  readText,
+  type Stray,
+} from "@clickbox/core/data-file";
 import { fault } from "@clickbox/migrations/changes";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -17,8 +22,8 @@ export type Files = {
   readonly directories: ReadonlyMap<string, readonly string[]>;
   /** By path. Something that exists but cannot be read has no text. */
   readonly contents: ReadonlyMap<string, string | undefined>;
-  /** Why some of those have no text. */
-  readonly reasons: ReadonlyMap<string, string>;
+  /** The ones of those that are not UTF-8. */
+  readonly stray: ReadonlyMap<string, NotUtf8>;
 };
 
 /** Not being able to tell counts as there, so that nothing looks deleted. */
@@ -37,7 +42,7 @@ function present(path: string) {
 export function take(migrations: string): Files {
   const directories = new Map<string, string[]>();
   const contents = new Map<string, string | undefined>();
-  const reasons = new Map<string, string>();
+  const stray = new Map<string, NotUtf8>();
   for (const name of ["schema", "external"]) {
     const root = join(dirname(migrations), name);
     const definitions: string[] = [];
@@ -56,7 +61,7 @@ export function take(migrations: string): Files {
           else if (statSync(path).isDirectory()) walk(path, [...parents, real]);
         } catch (error) {
           contents.set(path, undefined);
-          if (error instanceof NotUtf8) reasons.set(path, String(error.cause));
+          if (error instanceof NotUtf8) stray.set(path, error);
         }
       }
     };
@@ -71,9 +76,12 @@ export function take(migrations: string): Files {
   const key = JSON.stringify([
     [...directories.keys()],
     [...contents].map(([path, text]) => [path, text ?? null]),
-    [...reasons],
+    [...stray].map(([path, { bytes }]) => [
+      path,
+      Buffer.from(bytes).toString("latin1"),
+    ]),
   ]);
-  return { migrations, key, directories, contents, reasons };
+  return { migrations, key, directories, contents, stray };
 }
 
 export const interval = "250 millis";
@@ -98,11 +106,16 @@ export const using =
   <A, E, R>(effect: Effect.Effect<A, E, R>) =>
     Effect.gen(function* () {
       for (const [path, text] of files.contents)
-        if (text === undefined)
+        if (text === undefined) {
+          const found = [...files.stray].map(([p, { at }]): Stray => [p, at]);
+          const own = found.find(([p]) => p === path);
           return yield* fault(
             path,
-            files.reasons.get(path) ?? "Clickbox cannot read this.",
+            own
+              ? notUtf8([own, ...found.filter((other) => other !== own)])
+              : "Clickbox cannot read this.",
           );
+        }
       const disk = yield* FileSystem.FileSystem;
       const known = ["schema", "external"].map((name) =>
         join(dirname(files.migrations), name),
@@ -123,6 +136,12 @@ export const using =
             return names
               ? Effect.succeed([...names])
               : disk.readDirectory(path, options);
+          },
+          readFile: (path) => {
+            const text = files.contents.get(resolve(path));
+            return text === undefined
+              ? disk.readFile(path)
+              : Effect.succeed(Buffer.from(text));
           },
           readFileString: (path, encoding) => {
             const text = files.contents.get(resolve(path));

@@ -38,7 +38,7 @@ export const prepare = Effect.fn("CI.benchmarks")(function* (
     migrations,
   ]) {
     try {
-      base = snapshot(root, directory, work.tests, commit);
+      base = snapshot(root, directory, work.tests, commit, true);
       break;
     } catch (error) {
       if (!(error instanceof NoSchema)) throw error;

@@ -12,7 +12,7 @@ it.live(
   () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
-      const { root, base, head } = yield* history;
+      const { root, base, head, commit } = yield* history;
       const tests = ["result", "new"].map((name) => ({
         name,
         file: join(root, name + ".sql"),
@@ -48,6 +48,16 @@ it.live(
       expect(yield* fs.readFileString(join(root, "result.sql"))).toBe(
         "INVALID QUERY",
       );
+
+      yield* fs.writeFile(join(root, "result.sql"), Buffer.from([0x31, 0xff]));
+      const stray = yield* commit("Add a byte that is not UTF-8");
+      const refused = "result.sql: The byte 0xFF at line 1, column 2";
+      expect(() => read()).toThrow(refused);
+      expect(() => read(stray)).toThrow(refused);
+      // An earlier version could run it.
+      expect(
+        snapshot(root, join(root, "schema"), tests, stray, true).queries[0],
+      ).toBe("1\uFFFD");
     }).pipe(Effect.provide(NodeServices.layer)),
 );
 

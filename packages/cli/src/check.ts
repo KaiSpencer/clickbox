@@ -87,7 +87,9 @@ const validate = Effect.fn("Check.validate")(function* (
           "Cannot load " +
           mode +
           " baseline" +
-          (error instanceof InvalidMigration ? " (" + error.file + ")" : ""),
+          (error instanceof InvalidMigration
+            ? " (" + error.file + "): " + error.reason
+            : ""),
       });
     else if (error instanceof InvalidMigration)
       report.add(
@@ -189,7 +191,7 @@ const run = Effect.fn("Check.run")(function* (
         code: "CB3002",
         message:
           "Cannot determine managed objects for live comparison" +
-          (error instanceof InvalidMigration ? " in " + error.file : ""),
+          (error instanceof InvalidMigration ? " in " + error.message : ""),
       });
       return;
     }
