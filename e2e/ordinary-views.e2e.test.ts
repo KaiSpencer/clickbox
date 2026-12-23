@@ -605,6 +605,51 @@ serverTests("ordinary views", (it) => {
     }),
   );
 
+  it.effect("keeps a materialized view that IF NOT EXISTS kept", () =>
+    Effect.gen(function* () {
+      const p = yield* project;
+      yield* p.addMigration(
+        "view",
+        "CREATE VIEW IF NOT EXISTS v AS SELECT 1 AS x;\nDROP VIEW v",
+      );
+      const { confirmation } = yield* p.exec(["migrate", "plan"]);
+      const arrived = Promise.withResolvers<void>();
+      const gate = Promise.withResolvers<void>();
+      const slow = yield* proxy(p.url, {
+        rules: [
+          {
+            match: /^CREATE VIEW IF NOT EXISTS/,
+            once: true,
+            fault: {
+              holdRequest: () => {
+                arrived.resolve();
+                return gate.promise;
+              },
+            },
+          },
+        ],
+      });
+      yield* Effect.all(
+        [
+          p.at(slow.url)(
+            ["migrate", "apply", "--confirm", confirmation],
+            /v is not an ordinary view after this statement.* No later statement was sent/,
+          ),
+          Effect.gen(function* () {
+            yield* Effect.promise(() => arrived.promise);
+            yield* p.command(
+              "CREATE MATERIALIZED VIEW v ENGINE=MergeTree ORDER BY x POPULATE AS SELECT 2 AS x",
+            );
+            gate.resolve();
+          }),
+        ],
+        { concurrency: 2 },
+      );
+      expect(slow.sent(/^DROP VIEW/)).toHaveLength(0);
+      expect(yield* p.rows("SELECT x FROM v")).toEqual([{ x: 2 }]);
+    }),
+  );
+
   it.effect.skipIf(!createUsers)(
     "does not take a view that a row policy hides for absent",
     () =>

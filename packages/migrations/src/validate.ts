@@ -15,7 +15,7 @@ import {
   singleSteps,
   integer,
   literal,
-  migration,
+  batchKey,
   widening,
 } from "./model.ts";
 import { defaultMisfit, readLiteral } from "./literals.ts";
@@ -175,6 +175,9 @@ const alterColumn = Schema.is(
     }),
   }),
 );
+// Approval tokens depend on this key. In a generated migration each statement
+// has its own, so a table never counts as new there.
+const migration = (path: string) => path.split("/")[0]!;
 const localName = (name: string) =>
   /^[a-z_]\w*$/i.test(name) && name !== "_clickbox_migrations";
 
@@ -565,7 +568,7 @@ const validate = Effect.fn("Migration.validate")(function* (
   // A view that is dropped or replaced later in the migration misses nothing.
   const refreshed = (path: string, name: string) => {
     for (const [earlier, names] of unseen)
-      if (migration(earlier) === migration(path)) names.delete(name);
+      if (batchKey(earlier) === batchKey(path)) names.delete(name);
   };
   const tables = new Map<
     string,

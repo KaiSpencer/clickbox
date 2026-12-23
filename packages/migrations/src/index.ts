@@ -18,6 +18,7 @@ import { replacedBy } from "./definition.ts";
 import { drift, tableIds } from "./schema.ts";
 import {
   createdIdentity,
+  viewIdentity,
   awaitRewrite,
   preflight,
   provenAbsent,
@@ -387,7 +388,10 @@ const execute = Effect.fn("Migrator.execute")(function* (
   // Nobody approved it, but a later statement must still find this one.
   if (created) live?.identities.set(step.target, created);
   if (step.kind === "ordinaryView" && live)
-    live.identities.set(step.target, yield* createdIdentity(step.target));
+    live.identities.set(
+      step.target,
+      yield* viewIdentity(step.path, step.target),
+    );
   if (step.kind === "view" && step.replaces) {
     live?.replaced.set(step.target, step.destination);
     live?.identities.delete(step.destination);

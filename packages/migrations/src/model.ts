@@ -35,8 +35,9 @@ export const singleSteps = (steps: MigrationSteps): SingleStep[] =>
     return actions.map((action) => ({ ...action, path, digest }));
   });
 
-// The migration that a statement is in. Generated ones have no directory yet.
-export const migration = (path: string) =>
+// Statements with the same key are applied together. A generated migration has
+// no directory yet, only a number for each statement.
+export const batchKey = (path: string) =>
   path.split("/")[0]!.replace(/#\d+$/, "");
 
 // What is known by table name, after EXCHANGE TABLES a AND b.

@@ -12,7 +12,7 @@ import {
   losesBytes,
 } from "./definition.ts";
 import type { MigrationSteps } from "./source.ts";
-import { migration, type Reviewed } from "./model.ts";
+import { batchKey, type Reviewed } from "./model.ts";
 import type { ViewEdges } from "./validate.ts";
 
 const queries = Schema.Array(Schema.Struct({ query: Schema.String }));
@@ -129,7 +129,7 @@ export function viewChecks(steps: MigrationSteps, unapplied: MigrationSteps) {
   if (steps.some((s) => s.kind === "ordinaryView")) {
     const paths = new Set(unapplied.map((s) => s.path));
     for (const { kind, path } of steps)
-      if (paths.has(path) && kind !== "insert") last.set(migration(path), path);
+      if (paths.has(path) && kind !== "insert") last.set(batchKey(path), path);
   }
   return new Set(last.values());
 }

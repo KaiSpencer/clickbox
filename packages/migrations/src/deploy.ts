@@ -148,8 +148,8 @@ export const nothingCreated = (
         Effect.orElseSucceed(() => false),
       );
 // CREATE OR REPLACE VIEW deletes whatever has the name, even a table with its
-// rows, and IF NOT EXISTS keeps it. Call this right before the statement, with the UUID of the view that it
-// may replace, or none if nothing may have the name.
+// rows, and IF NOT EXISTS keeps it. Call this right before the statement, with
+// the UUID of the view that it may replace, or none if nothing may have the name.
 export const creatable = Effect.fn("Migration.creatable")(function* (
   step: Extract<MigrationSteps[number], { kind: "ordinaryView" }>,
   expected: string | undefined,
@@ -195,6 +195,29 @@ export const createdIdentity = Effect.fn("Migration.createdIdentity")(
     return uuid;
   },
 );
+// What CREATE VIEW left under its name. IF NOT EXISTS also succeeds over a table
+// that somebody created after the last check, and later statements would then
+// take that table for the view and could delete it.
+export const viewIdentity = Effect.fn("Migration.viewIdentity")(function* (
+  path: string,
+  name: string,
+) {
+  const db = yield* Database;
+  const [found] = yield* Schema.decodeUnknownEffect(
+    Schema.Array(Schema.Struct({ engine: Schema.String, uuid: Schema.String })),
+  )(
+    yield* db.rows(
+      "SELECT engine, toString(uuid) AS uuid FROM system.tables WHERE database=currentDatabase() AND name={name:String}",
+      { name },
+    ),
+  );
+  if (found?.engine !== "View")
+    return yield* fault(
+      path,
+      `${name} is not an ordinary view after this statement, so somebody else created or replaced it at the same time. No later statement was sent. Inspect schema diff.`,
+    );
+  return found.uuid;
+});
 export const tableIdentity = Effect.fn("Migration.tableIdentity")(function* (
   name: string,
 ) {

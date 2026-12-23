@@ -1096,6 +1096,17 @@ it.effect("replacing the rows of a table is destructive", () =>
       true,
       "none",
     ]);
+    // The token of schema push contains this, so it must stay the same.
+    const generated = (yield* steps([
+      table.replace("TABLE t", "TABLE e"),
+      table,
+      replace,
+    ])).map((step, i) => ({ ...step, path: "migration.sql#0000000" + i }));
+    const reviewed = yield* validateDeployment(generated);
+    expect(classify(generated[2]!, reviewed)).toMatchObject({
+      approval: true,
+      dataImpact: "destructive",
+    });
   }),
 );
 
