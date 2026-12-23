@@ -146,7 +146,7 @@ Without Git, or outside a repository, only the current versions have a name. Eve
 
 ## Load on the server
 
-One `SELECT` reads the log of each server, limited to 20 seconds, two threads and 1 GB of memory. It reads only the days in the period and the one before. If that is too much, a second `SELECT` reads the period alone. When the account does not accept a time limit, the first one may still be running then, and a note says so. ClickHouse settings, `log_level` and `compression_response` in the `CLICKBOX_URL` parameters are ignored.
+One `SELECT` reads the log of each server, limited to 20 seconds, two threads and 1 GB of memory. It reads only the days in the period and the one before, and with `--cluster` up to two days more. If that is too much, a second `SELECT` reads the period alone. When the account does not accept a time limit, the first one may still be running then, and a note says so. ClickHouse settings, `log_level` and `compression_response` in the `CLICKBOX_URL` parameters are ignored.
 
 If the account does not accept these limits, ClickHouse refuses the statement before it runs. The command then reads which values the account allows from `system.settings` and tries again with limits that fit. An account with `readonly=1` accepts none, so only its own limits apply. The command tells you which of these limits were missing, and when the account's own limits could have cut the result short. Use `readonly=2` or a [settings profile](https://clickhouse.com/docs/operations/settings/settings-profiles) to keep the limits.
 
