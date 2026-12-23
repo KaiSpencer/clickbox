@@ -602,7 +602,7 @@ serverTests("ordinary views", (it) => {
           "unknown",
         ]);
         const attempt = late.sent(sent)[0]!.queryId!;
-        yield* p.command("SYSTEM FLUSH LOGS");
+        yield* p.command("SYSTEM FLUSH LOGS query_log");
         yield* p.at(hidden)(
           ["migrate", "resolve", attempt],
           /ClickHouse refused this statement, so it did not create v/,
@@ -658,7 +658,7 @@ serverTests("ordinary views", (it) => {
         { concurrency: 2 },
       );
       const attempt = slow.sent(/^CREATE VIEW/)[0]!.queryId!;
-      yield* p.command("SYSTEM FLUSH LOGS");
+      yield* p.command("SYSTEM FLUSH LOGS query_log");
       yield* p.exec(["migrate", "resolve", attempt], /did not create v/);
       // As on ClickHouse Cloud, where nothing else could clear the attempt.
       const cloud = yield* proxy(p.url, {

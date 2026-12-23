@@ -630,7 +630,7 @@ serverTests("EXCHANGE TABLES", (it) => {
             denied.command({ query: sent.sql, query_id: sent.queryId! }),
           ),
         );
-        yield* p.command("SYSTEM FLUSH LOGS");
+        yield* p.command("SYSTEM FLUSH LOGS query_log");
         const output = yield* Effect.promise(() =>
           start(p, p.url, ["migrate", "resolve", sent.queryId!]),
         );

@@ -204,7 +204,7 @@ serverTests("Rebase and backfills", (it) => {
       expect(yield* p.exec(["backfill", "status", "copy"])).toMatchObject({
         state: "blocked",
       });
-      yield* p.command("SYSTEM FLUSH LOGS");
+      yield* p.command("SYSTEM FLUSH LOGS query_log");
       yield* p.exec(["backfill", "resolve", "copy"]);
       yield* p.resume;
       // The placed migration changes a table of the job.
