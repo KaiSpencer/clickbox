@@ -242,7 +242,7 @@ export const readFilter = Effect.fn("Backfill.readFilter")(function* <E>(
         return yield* fail(
           `The filter uses ${sets[fn]} for ${name}, which is Nullable. The setting transform_null_in changes which rows that finds. Use = and OR, or != and AND.`,
         );
-      const labels = /^Enum/.test(type) ? yield* labelsOf(type) : [];
+      const labels = type.startsWith("Enum") ? yield* labelsOf(type) : [];
       const wrong = values.find((v) => !kind.accepts(v, type, labels));
       if (wrong)
         return yield* fail(

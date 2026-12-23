@@ -104,7 +104,7 @@ serverTests("Backfills of a view with WHERE", (it) => {
         yield* f.command(`CREATE TABLE s (id UInt32, c ${type}) ${storage}`);
         const nullable = how !== "plain";
         const filters = Object.values(kind.operators).flatMap((o) =>
-          !/IN$/.test(o)
+          !o.endsWith("IN")
             ? values.map((v) => `c ${o} ${v}`)
             : nullable
               ? []
@@ -130,7 +130,7 @@ serverTests("Backfills of a view with WHERE", (it) => {
         }
         const all = [...rows, ...(nullable ? ["NULL"] : [])];
         yield* f.command(
-          `INSERT INTO s SELECT * FROM (${all.map((v, i) => `SELECT ${i} AS id, CAST(${/^DateTime/.test(type) || v === "NULL" ? v : `'${v.replace(/^'|'$/g, "")}'`} AS ${type}) AS c`).join(" UNION ALL ")})`,
+          `INSERT INTO s SELECT * FROM (${all.map((v, i) => `SELECT ${i} AS id, CAST(${type.startsWith("DateTime") || v === "NULL" ? v : `'${v.replace(/^'|'$/g, "")}'`} AS ${type}) AS c`).join(" UNION ALL ")})`,
         );
         const found = (yield* f.rows(
           written
