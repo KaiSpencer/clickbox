@@ -1,11 +1,9 @@
 import { catalog } from "@clickbox/analyzer/catalog";
-import { fileNotes } from "@clickbox/analyzer/notes";
-import { performanceQuery, probeTables } from "@clickbox/analyzer/performance";
-import { createProber } from "@clickbox/analyzer/prober";
+import { probeTables } from "@clickbox/analyzer/performance";
 import { bindEnums } from "@clickbox/analyzer/query";
 import { engineFor, openProject, Projects } from "@clickbox/analyzer/project";
 import { parseSql } from "@clickbox/core/parser";
-import { platform, processResult } from "@clickbox/core/platform";
+import { platform } from "@clickbox/core/platform";
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -106,6 +104,7 @@ const inner = (type: string): string => {
 export function candidates(
   tree: unknown,
   types: ReadonlyMap<string, { type: string }>,
+  served: ReadonlySet<string> = new Set(),
 ): Candidate[] {
   const select = [...nodes(tree)].find((n) => n.type === "SelectQuery");
   const conditions = (value: unknown): Node[] =>
@@ -144,11 +143,14 @@ export function candidates(
     };
     found.set(column + " " + candidate.type, candidate);
   }
-  return [...found.values()].slice(0, mostCandidates);
+  // What the keys can serve comes last. The trial shows what an index adds.
+  return [...found.values()]
+    .toSorted((a, b) => +served.has(a.column) - +served.has(b.column))
+    .slice(0, mostCandidates);
 }
 
 /** What decides which data a query reads. The formatting does not matter. */
-const layout = Effect.fn("Suggest.layout")(function* (ddl: string) {
+export const layout = Effect.fn("Suggest.layout")(function* (ddl: string) {
   const { columns_list: list, storage } = (yield* parseSql(ddl)) as {
     columns_list?: { indices?: unknown; projections?: unknown };
     storage?: Record<string, unknown>;
@@ -161,13 +163,15 @@ const layout = Effect.fn("Suggest.layout")(function* (ddl: string) {
     | undefined;
   // The rows of a granule, with the default of ClickHouse.
   const granularity = Number(setting?.value?.value ?? 8192);
-  const none = (part: unknown) => {
-    const { name, arguments: args } = (part ?? {}) as Node;
-    return !part || (name === "tuple" && !args?.children?.length);
-  };
   return {
     granularity,
-    keyed: !none(key) || !none(storage?.["primary_key"]),
+    /** Columns that the keys use, so that they can serve a filter. */
+    served: new Set(
+      [key, storage?.["primary_key"], storage?.["partition_by"]]
+        .flatMap((part) => [...nodes(part)])
+        .filter((n) => n.type === "Identifier")
+        .map((n) => String(n.name)),
+    ),
     names: [...nodes(list?.indices)]
       .filter((n) => n.type === "IndexDeclaration")
       .map((n) => String(n.name)),
@@ -349,12 +353,11 @@ export const suggest = Effect.fn("Insights.suggest")(function* ({
     Effect.catch(() => Effect.succeed(undefined)),
   );
   table = onlyTable(tree) ?? null;
-  const unsupported = () =>
-    answer(
+  if (table === null)
+    return answer(
       "unknown",
-      "Clickbox can only judge a query that reads one table and filters its columns, without a join, a subquery, FINAL or a condition that a parameter can switch off.",
+      "Clickbox can only judge a query that reads one table, without a join, a subquery or FINAL.",
     );
-  if (table === null) return unsupported();
   const name = table;
 
   const info = yield* describe(name);
@@ -390,13 +393,6 @@ export const suggest = Effect.fn("Insights.suggest")(function* ({
       `One run reads ${percent(usage.readRows / started, info.rows)} of ${name} on average. Clickbox only looks for an index from ${minShare * 100}%.`,
     );
 
-  // A silenced warning does not matter to somebody who asks for an index.
-  const asked = sql.replace(/clickbox-ignore(?=\s+sorting-key)/g, "");
-  const query = yield* performanceQuery(asked).pipe(
-    Effect.catch(() => Effect.succeed(undefined)),
-  );
-  if (!query) return unsupported();
-
   // The same choice as `clickbox bench`.
   const desired = resolve(dirname(target.migrations), "schema");
   const saved = existsSync(desired);
@@ -411,15 +407,9 @@ export const suggest = Effect.fn("Insights.suggest")(function* ({
     );
     const engine = yield* engineFor(target.root);
     return yield* Effect.gen(function* () {
-      const notes = yield* Effect.acquireUseRelease(
-        Effect.sync(() => createProber()),
-        (prober) => fileNotes(new Map([[file, asked]]), mode, prober),
-        (prober) => Effect.ignore(processResult(() => prober.close())),
-      );
       return {
         ddl: (yield* probeTables).find((t) => t.name === name)?.ddl,
         columns: (yield* catalog).get(name),
-        unused: notes.get(file)?.some((note) => note.table === name) ?? false,
       };
     }).pipe(Effect.provideContext(engine));
   }).pipe(
@@ -429,7 +419,7 @@ export const suggest = Effect.fn("Insights.suggest")(function* ({
   if (!local)
     return answer(
       "unknown",
-      `Clickbox could not load your schema or plan the query. Run \`npx clickbox check --performance${inProject}\` to see why.`,
+      `Clickbox could not load your schema. Run \`npx clickbox check${inProject}\` to see why.`,
     );
   const { ddl, columns } = local;
   if (!ddl || !columns)
@@ -445,15 +435,8 @@ export const suggest = Effect.fn("Insights.suggest")(function* ({
       "unknown",
       `The ${differs} of ${name} on the server ${differs.endsWith("s") ? "differ" : "differs"} from your project, so a trial would say nothing about the server. Deploy your migrations, or run \`npx clickbox schema diff ${migrations}\`.`,
     );
-  const { names, keyed } = yield* layout(ddl);
-  // The plan reader only has notes about keys. Without one, the trial shows
-  // what a new index adds to the partitions and indexes that exist.
-  if (!local.unused && keyed)
-    return answer(
-      "unknown",
-      `For some values, a key or an index of ${name} may already help this query, so Clickbox does not look for another one.`,
-    );
-  const possible = candidates(tree, columns);
+  const { names, served } = yield* layout(ddl);
+  const possible = candidates(tree, columns, served);
   if (!possible.length)
     return answer(
       "unknown",

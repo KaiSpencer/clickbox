@@ -827,6 +827,6 @@ export function suggestion({ message, trial }: Suggestion) {
       .map((s) => `${s.file} (${number(s.rows)} rows)`)
       .join(
         ", ",
-      )}. On the server it can be better or worse, because an index depends on how the values are spread over the table and on which value a query asks for.`,
+      )}. On the server it can be better or worse, because an index depends on how the values are spread over the table and on which value a query asks for. For other values, a key or an index that the table has can already do the work.`,
   ].join("\n\n");
 }

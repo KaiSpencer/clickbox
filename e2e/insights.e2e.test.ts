@@ -449,6 +449,75 @@ export default [
 
         expect(yield* files).toEqual(before);
 
+        // The key already finds the rows for this value.
+        const byId = "SELECT userEmail FROM users WHERE id = {id:UInt64}\n";
+        yield* p.file("queries/id.sql", byId);
+        yield* p.file(
+          "benchmarks/id.bench.ts",
+          `import query from "../queries/id.sql";
+export default [{ name: "Id", query, params: { id: "123456" } }];
+`,
+        );
+        yield* log(20, 200_000, byId);
+        const suggestFor = (file: string) => {
+          const { status, stdout, stderr } = p.start(
+            [file, "--suggest", "--json"],
+            url,
+          );
+          expect(status, stdout + stderr).toBe(0);
+          return JSON.parse(stdout).suggestion;
+        };
+        const served = suggestFor("queries/id.sql");
+        expect(served).toMatchObject({
+          result: "none",
+          message: expect.stringContaining("INDEX id_bloom"),
+        });
+        expect(
+          served.trial.benchmarks.find((b: { own: boolean }) => b.own).rows
+            .before,
+        ).toBeLessThan(10_000);
+        yield* p.fs.remove(join(p.dir, "benchmarks/id.bench.ts"));
+
+        // None of these stops before the trial.
+        const plain = "(id UInt64, name String) ENGINE = MergeTree";
+        for (const [table, ddl, note, more] of [
+          ["nokey", plain + " ORDER BY tuple()", "", ""],
+          [
+            "parts",
+            plain.replace(")", ", INDEX i id TYPE minmax GRANULARITY 1)") +
+              " PARTITION BY id % 2 ORDER BY tuple()",
+            "",
+            "",
+          ],
+          [
+            "silenced",
+            plain + " ORDER BY id",
+            "-- clickbox-ignore sorting-key: small\n",
+            "",
+          ],
+          [
+            "pages",
+            plain + " ORDER BY id",
+            "",
+            " AND id > {a:UInt64} AND id < {b:UInt64} AND id != {c:UInt64} ORDER BY id LIMIT {n:UInt64} OFFSET {o:UInt64}",
+          ],
+        ] as const) {
+          const sql = `${note}SELECT id FROM ${table} WHERE name = {name:String}${more}\n`;
+          yield* p.file(`queries/${table}.sql`, sql);
+          yield* p.file(
+            `schema/${table}.sql`,
+            `CREATE TABLE ${table} ${ddl};\n`,
+          );
+          yield* p.command(`CREATE TABLE ${table} ${ddl}`);
+          yield* p.command(
+            `INSERT INTO ${table} SELECT number, '' FROM numbers(200000)`,
+          );
+          yield* log(20, 200_000, sql);
+          expect(suggestFor(`queries/${table}.sql`).message, table).toContain(
+            "No benchmark runs this file",
+          );
+          yield* p.fs.remove(join(p.dir, `schema/${table}.sql`));
+        }
         // The application matches an Enum by name, not by number. Nearly all
         // rows are closed, so an index cannot help.
         const byState =
@@ -586,9 +655,12 @@ export default [
             "The indexes of users on the server",
           ),
         });
-        // Both have the index, which the query can use.
+        // Both have the index, so another one adds nothing.
         yield* p.command("ALTER TABLE users ADD " + definition);
-        expect(suggest().message).toContain("may already help this query");
+        expect(suggest()).toMatchObject({
+          result: "none",
+          message: expect.stringContaining("INDEX userEmail_bloom_2"),
+        });
 
         yield* p.flush;
         const kinds = yield* Effect.promise(async () => {

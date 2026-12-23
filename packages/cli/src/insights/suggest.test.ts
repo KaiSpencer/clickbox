@@ -8,6 +8,7 @@ import { suggestion } from "./report.ts";
 import {
   asSent,
   candidates,
+  layout,
   difference,
   granules,
   judge,
@@ -58,6 +59,23 @@ it.effect.each<[string, string[]]>([
     expect(candidates(tree, types).map((c) => c.column + " " + c.type)).toEqual(
       expected,
     );
+  }),
+);
+
+it.effect("tries what the keys cannot serve first", () =>
+  Effect.gen(function* () {
+    const { served } = yield* layout(
+      "CREATE TABLE t (id UInt64, at DateTime, day Date32) ENGINE = MergeTree PARTITION BY toYYYYMM(at) PRIMARY KEY id ORDER BY (id, day)",
+    );
+    expect([...served].toSorted()).toEqual(["at", "day", "id"]);
+    const tree = yield* parseSql(
+      "SELECT 1 FROM t WHERE id = 1 AND at > now() AND day > today() AND active = true AND email = 'a'",
+    );
+    expect(candidates(tree, types, served).map((c) => c.column)).toEqual([
+      "active",
+      "email",
+      "id",
+    ]);
   }),
 );
 
