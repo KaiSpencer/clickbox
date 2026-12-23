@@ -1179,6 +1179,815 @@ serverTests("ordinary views", (it) => {
       }),
   );
 
+  // With the setting of the extended user, toStartOfMonth() of a DateTime64
+  // returns Date32. Local replay always sees Date.
+  const dates = {
+    table: "CREATE TABLE t (ts DateTime64(3)) ENGINE=MergeTree ORDER BY ts",
+    v: "VIEW v AS SELECT toDate(ts) AS ts FROM t",
+    a: "VIEW a AS SELECT toStartOfMonth(ts) AS x FROM v",
+    b: "VIEW b AS SELECT x FROM a",
+    change: "CREATE OR REPLACE VIEW v AS SELECT ts FROM t",
+  };
+  const outdated =
+    /change\/migration.sql.*: View (a|b) reads what this statement changes. It has x as Date, but on the target its query returns Date32.* Replace \1 after this statement with CREATE OR REPLACE VIEW/;
+
+  it.effect.skipIf(!createUsers)(
+    "refuses to leave a view with types that only the target can see",
+    () =>
+      Effect.gen(function* () {
+        const p = yield* project;
+        const url = yield* extended(p);
+        const at = p.at(url);
+        yield* p.addMigration(
+          "base",
+          [
+            dates.table,
+            ...[dates.v, dates.a, dates.b].map((view) => "CREATE " + view),
+          ].join(";\n"),
+        );
+        yield* at(["migrate", "apply"]);
+        const uuids =
+          "SELECT name, uuid FROM system.tables WHERE database = currentDatabase() ORDER BY name";
+        const before = yield* p.rows(uuids);
+        const again = [dates.a, dates.b].map((v) => "CREATE OR REPLACE " + v);
+        // Each reader has to follow, also the reader of a reader.
+        for (const statements of [[], again.slice(0, 1)]) {
+          const dir = yield* p.addMigration(
+            "change",
+            [dates.change, ...statements].join(";\n"),
+          );
+          yield* at(["migrate", "plan"], outdated);
+          yield* at(["migrate", "apply"], outdated);
+          expect(yield* p.rows(uuids)).toEqual(before);
+          yield* p.fs.remove(`${p.migrations}/${dir}`, { recursive: true });
+        }
+        yield* p.addMigration("change", [dates.change, ...again].join(";\n"));
+        yield* p.apply(url);
+        yield* p.command("INSERT INTO t VALUES ('2200-03-05 00:00:00')");
+        expect(
+          yield* p.rows(
+            "SELECT toString(x) AS x FROM b SETTINGS enable_extended_results_for_datetime_functions = 1",
+          ),
+        ).toEqual([{ x: "2200-03-01" }]);
+        expect(yield* at(["schema", "diff"])).toEqual({ changes: [] });
+      }),
+  );
+
+  it.effect.skipIf(!createUsers)(
+    "judges a view that the same run creates by the target too",
+    () =>
+      Effect.gen(function* () {
+        const p = yield* project;
+        yield* p.addMigration(
+          "base",
+          [dates.table, "CREATE " + dates.v, "CREATE " + dates.a].join(";\n"),
+        );
+        yield* p.addMigration("change", dates.change);
+        const url = yield* extended(p);
+        const at = p.at(url);
+        yield* at(["migrate", "plan"], outdated);
+        yield* at(["migrate", "apply"], outdated);
+        // This setting hides the outer WITH from nested queries.
+        yield* p.command(
+          `ALTER USER ${new URL(url).username} SETTINGS enable_extended_results_for_datetime_functions = 1, enable_global_with_statement = 0`,
+        );
+        yield* at(["migrate", "plan"], outdated);
+        expect(yield* p.rows("EXISTS TABLE t")).toEqual([{ result: 0 }]);
+        // With the default settings, the same migrations are right.
+        const plan = yield* p.exec(["migrate", "plan"]);
+        expect(plan.statements.at(-1).warning).not.toMatch(/target/);
+        yield* p.apply();
+        yield* p.clean;
+      }),
+  );
+
+  it.effect.skipIf(!createUsers)(
+    "follows a table that takes the name of a dropped view",
+    () =>
+      Effect.gen(function* () {
+        const p = yield* project;
+        const right = yield* p.addMigration(
+          "right",
+          [
+            "CREATE VIEW v AS SELECT toUInt8(1) AS x",
+            "DROP VIEW v",
+            "CREATE TABLE v (x UInt32) ENGINE=MergeTree ORDER BY tuple()",
+            "CREATE VIEW a AS SELECT x FROM v",
+            "CREATE VIEW b AS SELECT x FROM a",
+            "CREATE OR REPLACE VIEW a AS SELECT toUInt32(x) AS x FROM v",
+          ].join(";\n"),
+        );
+        yield* p.exec(["migrate", "plan"]);
+        yield* p.fs.remove(`${p.migrations}/${right}`, { recursive: true });
+        yield* p.addMigration(
+          "change",
+          [
+            "CREATE VIEW v AS SELECT toDateTime64('2020-01-01 00:00:00', 3) AS ts",
+            "DROP VIEW v",
+            "CREATE TABLE v (ts Date) ENGINE=MergeTree ORDER BY tuple()",
+            "CREATE VIEW a AS SELECT ts FROM v",
+            "CREATE VIEW b AS SELECT toStartOfMonth(ts) AS x FROM a",
+            "CREATE OR REPLACE VIEW a AS SELECT toDateTime64(ts, 3) AS ts FROM v",
+          ].join(";\n"),
+        );
+        yield* p.at(yield* extended(p))(["migrate", "plan"], outdated);
+      }),
+  );
+
+  it.effect.skipIf(!createUsers)(
+    "sees a table that takes the name of a view that is still read",
+    () =>
+      Effect.gen(function* () {
+        const p = yield* project;
+        const at = p.at(yield* extended(p));
+        yield* p.addMigration(
+          "base",
+          [
+            dates.table,
+            "CREATE VIEW v AS SELECT toStartOfMonth(ts) AS x FROM t",
+            "CREATE VIEW a AS SELECT * FROM v",
+          ].join(";\n"),
+        );
+        yield* at(["migrate", "apply"]);
+        const table = (name: string) =>
+          `CREATE TABLE ${name} (x Date) ENGINE=MergeTree ORDER BY tuple()`;
+        for (const statements of [
+          ["DROP VIEW v", table("v")],
+          [table("w"), "DROP VIEW v", "RENAME TABLE w TO v"],
+        ]) {
+          const dir = yield* p.addMigration("change", statements.join(";\n"));
+          yield* at(
+            ["migrate", "plan"],
+            /View a reads what this statement changes. It has x as Date32, but on the target its query returns Date\./,
+          );
+          yield* p.fs.remove(`${p.migrations}/${dir}`, { recursive: true });
+        }
+      }),
+  );
+
+  it.effect("does not refuse views that are right at every point", () =>
+    Effect.gen(function* () {
+      const p = yield* project;
+      yield* p.addMigration(
+        "columns",
+        [
+          "CREATE TABLE t (x UInt8, k UInt8) ENGINE=MergeTree ORDER BY tuple()",
+          "CREATE TABLE u (k UInt8, n UInt8 ALIAS k) ENGINE=MergeTree ORDER BY tuple()",
+          "CREATE VIEW v AS SELECT * FROM t",
+          "CREATE VIEW y AS SELECT n FROM u",
+          "CREATE VIEW a AS SELECT * FROM v",
+          "CREATE VIEW b AS SELECT * FROM y",
+          // The views above never had this column.
+          "ALTER TABLE t ADD COLUMN m UInt8",
+          "CREATE OR REPLACE VIEW v AS SELECT x, k FROM t",
+          "CREATE OR REPLACE VIEW y AS SELECT n FROM u WHERE k > 1",
+          // Both views keep UInt8, although the column gets another type.
+          "ALTER TABLE t MODIFY COLUMN x UInt32",
+          "CREATE OR REPLACE VIEW v AS SELECT toUInt8(x) AS x, k FROM t",
+        ].join(";\n"),
+      );
+      const plan = yield* p.exec(["migrate", "plan"]);
+      for (const { warning } of plan.statements)
+        expect(warning ?? "").not.toMatch(/on the target|The target/);
+      yield* p.apply();
+      yield* p.clean;
+    }),
+  );
+
+  // Nothing can stand in for a table that is read with FINAL.
+  const final = (columns: string) =>
+    [
+      "CREATE TABLE r (ts DateTime64(3)) ENGINE=ReplacingMergeTree ORDER BY ts",
+      `CREATE OR REPLACE VIEW v AS SELECT ${columns} FROM r FINAL`,
+    ].join(";\n");
+  const undecided =
+    /The target cannot tell yet whether a keeps the right types/;
+  for (const [name, setting, v, columns, failure] of [
+    ["the default settings", false, dates.v, "ts", undefined],
+    [
+      "a wider type on the target",
+      true,
+      dates.v,
+      "ts",
+      /a: The migrations ran, but this view needs another one. It has x as Date, but on the target its query returns Date32/,
+    ],
+    [
+      // Drift also finds this one, but cannot say what to do.
+      "a narrower type on the target",
+      true,
+      "VIEW v AS SELECT ts FROM t",
+      "toDate(ts) AS ts",
+      /a: The migrations ran, but this view needs another one. It has x as Date32, but on the target its query returns Date\./,
+    ],
+  ] as const)
+    it.effect.skipIf(setting && !createUsers)(
+      "looks again after the last statement, with " + name,
+      () =>
+        Effect.gen(function* () {
+          const p = yield* project;
+          const url = setting ? yield* extended(p) : p.url;
+          yield* p.addMigration(
+            "base",
+            [
+              dates.table,
+              "CREATE " + v,
+              // Only the latest definition counts, and it declares no columns.
+              "CREATE VIEW a (x Date) AS SELECT toDate(ts) AS x FROM v",
+              "CREATE OR REPLACE " + dates.a,
+            ].join(";\n"),
+          );
+          const base = yield* p.at(url)(["migrate", "plan"]);
+          yield* p.at(url)([
+            "migrate",
+            "apply",
+            "--confirm",
+            base.confirmation,
+          ]);
+          yield* p.addMigration("change", final(columns));
+          const plan = yield* p.at(url)(["migrate", "plan"]);
+          expect(plan.statements.at(-1).warning).toMatch(undecided);
+          yield* p.at(url)(
+            ["migrate", "apply", "--confirm", plan.confirmation],
+            failure,
+          );
+          expect((yield* p.at(url)(["migrate", "status"])).pending).toBe(0);
+          if (!failure) return;
+          // It stays blocked with the same advice, and following it helps.
+          yield* p.at(url)(["migrate", "apply"], failure);
+          yield* p.addMigration("fix", "CREATE OR REPLACE " + dates.a);
+          const fix = yield* p.at(url)(["migrate", "plan"]);
+          yield* p.at(url)(["migrate", "apply", "--confirm", fix.confirmation]);
+          expect(yield* p.at(url)(["schema", "diff"])).toEqual({ changes: [] });
+        }),
+    );
+
+  it.effect("warns if hidden columns and a wildcard meet", () =>
+    Effect.gen(function* () {
+      const t =
+        "CREATE TABLE t (x UInt8, n UInt64 ALIAS x, k UInt8) ENGINE=MergeTree ORDER BY tuple()";
+      for (const statements of [
+        [
+          t,
+          "CREATE TABLE u (x UInt8, k UInt8, n UInt64 ALIAS x) ENGINE=MergeTree ORDER BY tuple()",
+          "CREATE VIEW v AS SELECT * FROM t WHERE n > 0 UNION ALL SELECT * FROM u WHERE n > 0",
+          "CREATE VIEW a AS SELECT k FROM v",
+          "CREATE OR REPLACE VIEW v AS SELECT x, k FROM t",
+        ],
+        [
+          // COLUMNS also returns n.
+          t,
+          "CREATE VIEW v AS SELECT tuple(x, k, n) AS k FROM t",
+          "CREATE VIEW a AS SELECT k FROM v",
+          "CREATE OR REPLACE VIEW v AS SELECT tuple(COLUMNS('.*')) AS k FROM t",
+        ],
+      ]) {
+        const p = yield* project;
+        yield* p.addMigration("hidden", statements.join(";\n"));
+        const plan = yield* p.exec(["migrate", "plan"]);
+        expect(plan.statements.at(-1).warning).toMatch(undecided);
+        yield* p.apply();
+        yield* p.clean;
+      }
+    }),
+  );
+
+  it.effect("warns if a value from a subquery can decide a type", () =>
+    Effect.gen(function* () {
+      const p = yield* project;
+      yield* p.addMigration(
+        "base",
+        [
+          "CREATE TABLE t (k UInt32) ENGINE=MergeTree ORDER BY k",
+          "CREATE VIEW v AS SELECT k FROM t WHERE k = 0",
+          "CREATE VIEW a AS SELECT CAST(k, if((SELECT max(k) FROM v) > 0, 'UInt32', 'UInt8')) AS x FROM v",
+        ].join(";\n"),
+      );
+      yield* p.apply();
+      yield* p.command("INSERT INTO t VALUES (0), (100000)");
+      yield* p.addMigration(
+        "change",
+        "CREATE OR REPLACE VIEW v AS SELECT k FROM t WHERE k > 0",
+      );
+      const plan = yield* p.exec(["migrate", "plan"]);
+      expect(plan.statements.at(-1).warning).toMatch(undecided);
+      yield* p.exec(
+        ["migrate", "apply", "--confirm", plan.confirmation],
+        /this view needs another one.* UInt32/,
+      );
+    }),
+  );
+
+  it.effect.skipIf(!createUsers)(
+    "looks at the views at a backfill where the run can stop",
+    () =>
+      Effect.gen(function* () {
+        const p = yield* project;
+        const url = yield* extended(p);
+        yield* p.command(
+          `GRANT SELECT, INSERT, CREATE TABLE ON clickbox.* TO ${new URL(url).username}`,
+        );
+        const at = p.at(url);
+        yield* p.addMigration(
+          "base",
+          [
+            dates.table,
+            "CREATE TABLE copies (id UInt32) ENGINE=MergeTree ORDER BY id",
+            "CREATE " + dates.v,
+            "CREATE " + dates.a,
+          ].join(";\n"),
+        );
+        yield* at(["migrate", "apply"]);
+        const change = yield* p.addMigration("change", dates.change);
+        const later = yield* p.addMigration(
+          "later",
+          "CREATE OR REPLACE " + dates.a,
+        );
+        yield* p.fs.writeFileString(
+          join(p.migrations, later, "requires.json"),
+          '{"backfill":"job"}',
+        );
+        const job = join(p.migrations, "..", "backfills", "job");
+        yield* p.fs.makeDirectory(job, { recursive: true });
+        for (const [name, text] of [
+          [
+            "backfill.json",
+            '{"source":"events","destination":"copies","from":1,"to":4,"batchSize":3}',
+          ],
+          [
+            "backfill.sql",
+            "INSERT INTO copies SELECT id FROM events WHERE id >= {from:UInt64} AND id < {to:UInt64}",
+          ],
+          [
+            "verify.sql",
+            "SELECT count() = 3 AS ok FROM copies WHERE id >= {from:UInt64} AND id < {to:UInt64}",
+          ],
+        ] as const)
+          yield* p.fs.writeFileString(join(job, name), text);
+        yield* at(
+          ["migrate", "plan"],
+          /change.*: View a reads what .* Date32.* Do that before \d+_later, which waits for a backfill/,
+        );
+        // Local replay is right for the default settings.
+        const plan = yield* p.exec(["migrate", "plan"]);
+        expect(plan.statements.at(-2).warning).not.toMatch(/target/i);
+        // The target cannot judge this one before.
+        yield* p.fs.writeFileString(
+          join(p.migrations, change, "migration.sql"),
+          final("ts"),
+        );
+        const { confirmation, statements } = yield* at(["migrate", "plan"]);
+        expect(statements.at(-2).warning).toMatch(undecided);
+        const stopped =
+          /Waiting for verified backfill.*\\nDo not read view a until a migration replaces it. It has x as Date, .* Date32/;
+        yield* at(["migrate", "apply", "--confirm", confirmation], stopped);
+        const next = yield* at(["migrate", "plan"]);
+        yield* at(
+          ["migrate", "apply", "--confirm", next.confirmation],
+          stopped,
+        );
+        yield* at(["backfill", "run", "job", "--ingestion-paused"]);
+        const last = yield* at(["migrate", "plan"]);
+        yield* at(["migrate", "apply", "--confirm", last.confirmation]);
+        expect((yield* at(["migrate", "status"])).pending).toBe(0);
+      }),
+  );
+
+  it.effect.skipIf(!createUsers)(
+    "looks at the views before a run stops at the copy of a rebuild",
+    () =>
+      Effect.gen(function* () {
+        const p = yield* project;
+        const url = yield* extended(p);
+        yield* p.command(
+          `GRANT SELECT, INSERT, CREATE TABLE ON clickbox.* TO ${new URL(url).username}`,
+        );
+        yield* p.command(
+          `GRANT SHOW ROW POLICIES ON *.* TO ${new URL(url).username}`,
+        );
+        const at = p.at(url);
+        yield* p.addMigration(
+          "base",
+          [
+            dates.table,
+            "CREATE TABLE copies (id UInt32) ENGINE=MergeTree ORDER BY id",
+            "CREATE " + dates.v,
+            "CREATE " + dates.a,
+          ].join(";\n"),
+        );
+        yield* at(["migrate", "apply"]);
+        yield* p.command("INSERT INTO copies VALUES (1)");
+        const change = yield* p.addMigration("change", dates.change);
+        yield* p.addMigration(
+          "rebuild",
+          [
+            "CREATE TABLE copies_new (id UInt32) ENGINE=MergeTree ORDER BY tuple()",
+            "INSERT INTO copies_new (id) SELECT id FROM copies",
+            "EXCHANGE TABLES copies AND copies_new",
+            "RENAME TABLE copies_new TO copies_old",
+          ].join(";\n"),
+        );
+        yield* p.addMigration("later", "CREATE OR REPLACE " + dates.a);
+        yield* at(
+          ["migrate", "plan"],
+          /change.*: View a reads what .* Date32.* Do that before \d+_rebuild, which waits for a copy/,
+        );
+        // The target cannot judge this one before.
+        yield* p.fs.writeFileString(
+          join(p.migrations, change, "migration.sql"),
+          final("ts"),
+        );
+        const { confirmation } = yield* at(["migrate", "plan"]);
+        yield* at(
+          ["migrate", "apply", "--confirm", confirmation],
+          /rebuild run copies.*\\nDo not read view a until a migration replaces it. It has x as Date, .* Date32/,
+        );
+        yield* at(["rebuild", "run", "copies", "--ingestion-paused"]);
+        const last = yield* at(["migrate", "plan"]);
+        yield* at(["migrate", "apply", "--confirm", last.confirmation]);
+        expect((yield* at(["migrate", "status"])).pending).toBe(0);
+      }),
+  );
+
+  it.effect("does not judge a view by rows that the run changes", () =>
+    Effect.gen(function* () {
+      const p = yield* project;
+      yield* p.addMigration(
+        "base",
+        "CREATE TABLE t (k UInt32) ENGINE=MergeTree ORDER BY k",
+      );
+      yield* p.apply();
+      yield* p.command("INSERT INTO t VALUES (123)");
+      yield* p.addMigration(
+        "views",
+        [
+          "INSERT INTO t (k) VALUES (0)",
+          "CREATE VIEW a (x UInt32) AS SELECT CAST(k, if((SELECT min(k) FROM t) > 0, 'UInt64', 'UInt32')) AS x FROM t",
+        ].join(";\n"),
+      );
+      const plan = yield* p.exec(["migrate", "plan"]);
+      expect(plan.statements.at(-1).warning).toMatch(undecided);
+      yield* p.exec(["migrate", "apply"]);
+      // Another migration does not affect the view.
+      yield* p.addMigration(
+        "next",
+        "CREATE TABLE u (k UInt32) ENGINE=MergeTree ORDER BY k",
+      );
+      const next = yield* p.exec(["migrate", "plan"]);
+      expect(next.statements.at(-1).warning ?? "").not.toMatch(/target/i);
+      yield* p.exec(["migrate", "apply"]);
+      yield* p.clean;
+    }),
+  );
+
+  it.effect.skipIf(!createUsers)("checks the types that a view declares", () =>
+    Effect.gen(function* () {
+      const p = yield* project;
+      const at = p.at(yield* extended(p));
+      const declared = dates.a.replace("VIEW a", "VIEW a (x Date)");
+      yield* p.addMigration(
+        "base",
+        [dates.table, "CREATE " + dates.v, "CREATE " + declared].join(";\n"),
+      );
+      // These are right as long as v returns a Date.
+      yield* at(["migrate", "apply"]);
+      yield* p.addMigration(
+        "change",
+        [dates.change, "CREATE OR REPLACE " + declared].join(";\n"),
+      );
+      yield* at(
+        ["migrate", "plan"],
+        /#00000002: View a declares other types than its query returns. It has x as Date, but on the target its query returns Date32.* Remove the column list/,
+      );
+      const plan = yield* p.exec(["migrate", "plan"]);
+      expect(plan.statements.at(-1).warning).not.toMatch(/target/i);
+    }),
+  );
+
+  it.effect.skipIf(!createUsers)(
+    "sees a changed column type that only matters on the target",
+    () =>
+      Effect.gen(function* () {
+        const p = yield* project;
+        const at = p.at(yield* extended(p));
+        yield* p.addMigration(
+          "base",
+          "CREATE TABLE t (x UInt8) ENGINE=MergeTree ORDER BY tuple();\nCREATE VIEW a AS SELECT toStartOfMonth(CAST(x, if(toTypeName(x) = 'UInt8', 'Date', 'DateTime64(3)'))) AS x FROM t",
+        );
+        yield* at(["migrate", "apply"]);
+        yield* p.addMigration("change", "ALTER TABLE t MODIFY COLUMN x UInt32");
+        yield* at(["migrate", "plan"], outdated);
+      }),
+  );
+
+  for (const [name, v, columns, types] of [
+    ["wider", dates.v, "ts", "Date, but .* returns Date32"],
+    [
+      "narrower",
+      "VIEW v AS SELECT ts FROM t",
+      "toDate(ts) AS ts",
+      "Date32, but .* returns Date\\.",
+    ],
+  ] as const)
+    it.effect.skipIf(!createUsers)(
+      "still looks at the views after a run that stopped halfway, with a " +
+        name +
+        " type",
+      () =>
+        Effect.gen(function* () {
+          const p = yield* project;
+          const url = yield* extended(p);
+          const at = p.at(url);
+          yield* p.addMigration(
+            "base",
+            [dates.table, "CREATE " + v, "CREATE " + dates.a].join(";\n"),
+          );
+          yield* at(["migrate", "apply"]);
+          yield* p.addMigration(
+            "change",
+            final(columns) + ";\nCREATE VIEW z AS SELECT ts FROM t",
+          );
+          const faulty = yield* proxy(url, {
+            rules: [{ match: /^\s*CREATE VIEW z/, fault: memory, once: true }],
+          });
+          const { confirmation } = yield* at(["migrate", "plan"]);
+          yield* p.at(faulty.url)(
+            ["migrate", "apply", "--confirm", confirmation],
+            /rejected this statement .* created nothing/,
+          );
+          // The rest of the migration can run, but the view is not forgotten.
+          const plan = yield* at(["migrate", "plan"]);
+          expect(plan.statements.at(-1).warning).toMatch(
+            new RegExp("View a needs another migration. It has x as " + types),
+          );
+          const failure =
+            /a: The migrations ran, but this view needs another one/;
+          yield* at(["migrate", "apply"], failure);
+          expect((yield* at(["migrate", "status"])).pending).toBe(0);
+          // Nor when nothing is left to run.
+          yield* at(["migrate", "apply"], failure);
+          yield* p.addMigration("fix", "CREATE OR REPLACE " + dates.a);
+          const fix = yield* at(["migrate", "plan"]);
+          yield* at(["migrate", "apply", "--confirm", fix.confirmation]);
+          yield* at(["migrate", "apply"]);
+        }),
+    );
+
+  it.effect("still refuses to deploy over a view that someone changed", () =>
+    Effect.gen(function* () {
+      const apply = ["migrate", "apply"];
+      for (const [declared, failure] of [
+        [" (x UInt32)", /a: Managed schema drift/],
+        ["", /a: The migrations ran, but this view needs another one/],
+      ] as const) {
+        const p = yield* project;
+        yield* p.addMigration(
+          "base",
+          [
+            "CREATE TABLE t (x UInt32) ENGINE=MergeTree ORDER BY x",
+            "CREATE VIEW v AS SELECT x FROM t",
+            `CREATE VIEW a${declared} AS SELECT x FROM v`,
+            "CREATE OR REPLACE VIEW v AS SELECT x FROM t WHERE x > 0",
+          ].join(";\n"),
+        );
+        yield* p.apply();
+        yield* p.command(
+          "CREATE OR REPLACE VIEW a (x UInt8) AS SELECT x FROM v",
+        );
+        yield* p.addMigration("next", "ALTER TABLE t ADD COLUMN n UInt8");
+        yield* p.exec(apply, failure);
+        expect((yield* p.exec(["migrate", "status"])).pending).toBe(1);
+      }
+    }),
+  );
+
+  it.effect("still sees columns in another order as drift", () =>
+    Effect.gen(function* () {
+      const p = yield* project;
+      const a = "VIEW a AS SELECT x, y FROM v";
+      yield* p.addMigration(
+        "base",
+        [
+          "CREATE TABLE t (x UInt32, y String) ENGINE=MergeTree ORDER BY x",
+          "CREATE VIEW v AS SELECT x, y FROM t",
+          "CREATE " + a,
+          "CREATE OR REPLACE VIEW v AS SELECT x, y FROM t WHERE x > 0",
+        ].join(";\n"),
+      );
+      yield* p.apply();
+      yield* p.command(
+        "CREATE OR REPLACE VIEW a (y String, x UInt8) AS SELECT x, y FROM v",
+      );
+      yield* p.addMigration("next", "CREATE OR REPLACE " + a);
+      yield* p.exec(["migrate", "plan"], /a: Managed schema drift/);
+    }),
+  );
+
+  it.effect.skipIf(!createUsers)(
+    "only looks at changes that can give a view other types",
+    () =>
+      Effect.gen(function* () {
+        const p = yield* project;
+        yield* p.addMigration(
+          "base",
+          "CREATE TABLE t (ts DateTime64(3), n UInt8 DEFAULT 0) ENGINE=MergeTree ORDER BY ts;\nCREATE VIEW a AS SELECT toStartOfMonth(ts) AS x FROM t",
+        );
+        yield* p.apply();
+        // The view had these types before, so this migration may run.
+        yield* p.addMigration(
+          "default",
+          "ALTER TABLE t MODIFY COLUMN n UInt8 DEFAULT 1",
+        );
+        const at = p.at(yield* extended(p));
+        const plan = yield* at(["migrate", "plan"]);
+        yield* at([
+          "migrate",
+          "apply",
+          ...(plan.confirmation ? ["--confirm", plan.confirmation] : []),
+        ]);
+      }),
+  );
+
+  it.effect.skipIf(!createUsers)(
+    "ignores a statement that creates a table again",
+    () =>
+      Effect.gen(function* () {
+        const p = yield* project;
+        yield* p.addMigration(
+          "base",
+          [
+            dates.table,
+            "CREATE VIEW a AS SELECT toStartOfMonth(ts) AS x FROM t",
+          ].join(";\n"),
+        );
+        yield* p.apply();
+        yield* p.addMigration(
+          "again",
+          dates.table.replace("TABLE t", "TABLE IF NOT EXISTS t"),
+        );
+        // The types are outdated for this user, but not because of this.
+        const plan = yield* p.at(yield* extended(p))(["migrate", "plan"]);
+        expect(plan.statements.at(-1).warning ?? "").not.toMatch(/target/i);
+        yield* p.apply();
+        yield* p.clean;
+      }),
+  );
+
+  it.effect.skipIf(!createUsers)(
+    "gets the types of a nested WITH like CREATE VIEW does",
+    () =>
+      Effect.gen(function* () {
+        const p = yield* project;
+        const url = yield* extended(p);
+        yield* p.command(
+          `ALTER USER ${new URL(url).username} SETTINGS enable_global_with_statement = 0`,
+        );
+        const at = p.at(url);
+        yield* p.addMigration(
+          "base",
+          [
+            "CREATE VIEW v AS SELECT toUInt32(100000) AS k",
+            "CREATE VIEW a AS WITH v AS (SELECT toUInt8(k % 10) AS k FROM v) SELECT k FROM (SELECT k FROM v) AS s",
+          ].join(";\n"),
+        );
+        yield* at(["migrate", "apply"]);
+        yield* p.addMigration(
+          "change",
+          "CREATE OR REPLACE VIEW v AS SELECT toUInt32(100001) AS k",
+        );
+        const { confirmation } = yield* at(["migrate", "plan"]);
+        yield* at(["migrate", "apply", "--confirm", confirmation]);
+        expect(yield* p.rows("SELECT k FROM a")).toEqual([{ k: 1 }]);
+      }),
+  );
+
+  for (const setting of [
+    "enable_global_with_statement = 0",
+    "compatibility = '20.1'",
+  ])
+    it.effect.skipIf(!createUsers)(`asks about a query with ${setting}`, () =>
+      Effect.gen(function* () {
+        const p = yield* project;
+        const at = p.at(yield* extended(p));
+        const a = `VIEW a AS SELECT toStartOfMonth(ts) AS x FROM (SELECT ts FROM v) AS s SETTINGS ${setting}`;
+        yield* p.addMigration(
+          "base",
+          [
+            dates.table,
+            "CREATE " + dates.v,
+            "CREATE " + a,
+            // This one always returns a Date.
+            `CREATE VIEW b AS WITH v AS (SELECT toDate(ts) AS ts FROM v) SELECT ts AS x FROM (SELECT ts FROM v) AS s SETTINGS ${setting}`,
+          ].join(";\n"),
+        );
+        yield* at(["migrate", "apply"]);
+        yield* p.addMigration("change", dates.change);
+        yield* at(["migrate", "plan"], /View a reads what .* Date32/);
+        yield* p.addMigration("repair", "CREATE OR REPLACE " + a);
+        const { confirmation } = yield* at(["migrate", "plan"]);
+        yield* at(["migrate", "apply", "--confirm", confirmation]);
+      }),
+    );
+
+  it.effect.skipIf(!createUsers)(
+    "compares a view that has a nested WITH by the types that it gets",
+    () =>
+      Effect.gen(function* () {
+        const p = yield* project;
+        const url = yield* extended(p);
+        yield* p.command(
+          `ALTER USER ${new URL(url).username} SETTINGS enable_extended_results_for_datetime_functions = 1, enable_global_with_statement = 0`,
+        );
+        const at = p.at(url);
+        const query =
+          "WITH t AS (SELECT toStartOfMonth(ts) AS x FROM t) SELECT x FROM (SELECT x FROM t) AS s";
+        yield* p.addMigration(
+          "base",
+          [
+            "CREATE TABLE t (ts DateTime64(3), x UInt32) ENGINE=MergeTree ORDER BY ts",
+            "CREATE VIEW a AS " + query,
+            "ALTER TABLE t ADD COLUMN n UInt8",
+          ].join(";\n"),
+        );
+        yield* at(["migrate", "apply"]);
+        yield* p.command("CREATE OR REPLACE VIEW a (x UInt32) AS " + query);
+        yield* p.addMigration("next", "ALTER TABLE t ADD COLUMN m UInt8");
+        yield* at(["migrate", "apply"], /drift/i);
+      }),
+  );
+
+  it.effect("only asks the target about queries that it replayed", () =>
+    Effect.gen(function* () {
+      const p = yield* project;
+      yield* p.addMigration(
+        "base",
+        [dates.table, "CREATE " + dates.v, "CREATE " + dates.a].join(";\n"),
+      );
+      yield* p.apply();
+      yield* p.addMigration("change", dates.change);
+      const other =
+        "CREATE OR REPLACE VIEW a AS SELECT toString(ts) AS x FROM v";
+      const client = yield* connect(p.url);
+      const slow = yield* proxy(p.url, {
+        rules: [
+          {
+            match: REPLACE,
+            fault: { holdRequest: () => client.command({ query: other }) },
+            once: true,
+          },
+        ],
+      });
+      yield* p.apply(slow.url, /Target verification failed after apply/);
+      expect(slow.sent(/DESCRIBE TABLE .*toString/)).toHaveLength(0);
+    }),
+  );
+
+  it.effect.skipIf(!createUsers)(
+    "accepts the types of the target in a view that is older than a column",
+    () =>
+      Effect.gen(function* () {
+        const p = yield* project;
+        const at = p.at(yield* extended(p));
+        yield* p.addMigration(
+          "older",
+          dates.table +
+            ";\nCREATE VIEW older AS SELECT *, toStartOfMonth(ts) AS x FROM t;\nALTER TABLE t ADD COLUMN n UInt8",
+        );
+        yield* at(["migrate", "apply"]);
+        expect(yield* at(["schema", "diff"])).toEqual({ changes: [] });
+        yield* p.addMigration("next", "ALTER TABLE t ADD COLUMN m UInt8");
+        yield* at(["migrate", "apply"]);
+        // This one really has other types than its query returns.
+        yield* p.command(
+          "CREATE OR REPLACE VIEW older (ts DateTime64(3), x DateTime) AS SELECT *, toStartOfMonth(ts) AS x FROM t",
+        );
+        yield* at(["schema", "diff"], /older/);
+      }),
+  );
+
+  it.effect("names the check that failed before it restores a view", () =>
+    Effect.gen(function* () {
+      const p = yield* project;
+      yield* p.addMigration(
+        "older",
+        star + ";\nALTER TABLE events ADD COLUMN n UInt8",
+      );
+      yield* p.apply();
+      yield* p.command("DROP VIEW v");
+      // The table changes too, so the preview leaves the check for later.
+      yield* p.command("ALTER TABLE events ADD COLUMN extra UInt8");
+      const flags = ["schema", "restore", "--allow-destructive"];
+      const { confirmation } = yield* p.exec(flags);
+      const faulty = yield* proxy(p.url, {
+        rules: [{ match: /^DESCRIBE TABLE/, fault: "close" }],
+      });
+      yield* p.at(faulty.url)(
+        [...flags, "--confirm", confirmation],
+        /v: Cannot check which columns the query of this view returns\. .* This statement was not sent/,
+      );
+      expect(faulty.sent(/^\s*CREATE VIEW/)).toHaveLength(0);
+    }),
+  );
+
   it.effect.skipIf(!createUsers)(
     "accept checks the views that read a changed view",
     () =>

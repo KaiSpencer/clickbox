@@ -49,6 +49,7 @@ import {
 } from "./facts.ts";
 import { approval } from "./generate.ts";
 import { load, projectId, type MigrationSteps } from "./source.ts";
+import { awaitsRepair, checkKeptViews } from "./target-views.ts";
 import { MigrationJournal, recordsTables, targetIdentity } from "./journal.ts";
 import {
   pinned,
@@ -1484,7 +1485,11 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
     )
       yield* (yield* openReplay(root)).checked(steps, pending);
     if (!pin || !pending.length)
-      return { ...(yield* approve([])), proposed: undefined };
+      return {
+        ...(yield* approve([])),
+        proposed: undefined,
+        views: undefined,
+      };
     // This path has no drift check, and pending statements can use a table that
     // no migration created. The token therefore includes live definitions.
     const { external } = yield* openReplay(root);
@@ -1500,19 +1505,33 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
         `SELECT name, create_table_query AS sql FROM system.tables WHERE database = currentDatabase() AND ${nameFilter(names)} ORDER BY name`,
       ),
     );
-    return { ...(yield* approve(live)), proposed: undefined };
+    return {
+      ...(yield* approve(live)),
+      proposed: undefined,
+      views: undefined,
+    };
   }
   // One engine replays the applied history, then continues with the pending
   // statements. It closes before any of them reaches the target.
   const replay = yield* openReplay(root);
   const current = yield* expectedFrom(replay, applied);
-  const { changes, expected } = yield* drift(
+  const { changes: found, expected } = yield* drift(
     applied,
     root,
     [],
     events,
     current,
   );
+  const repairs = found.length
+    ? yield* awaitsRepair(
+        applied,
+        pending,
+        expected,
+        reviewed.rewrites,
+        new Set(found.map((c) => c.name)),
+      )
+    : new Set<string>();
+  const changes = found.filter((c) => !repairs.has(c.name));
   if (changes.length) {
     const cause = (yield* explained(changes)).find((c) => c.view);
     return yield* fault(
@@ -1618,7 +1637,16 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
     expected,
   );
   yield* checkReplacedTables(pending, expected);
-  return { ...(yield* approve(expected)), proposed };
+  const views = yield* checkKeptViews(
+    steps,
+    pending,
+    expected,
+    proposed.expected,
+    replay,
+    reviewed.rewrites,
+    now.length,
+  );
+  return { ...(yield* approve(expected)), proposed, views };
 }, Effect.scoped);
 
 export const compareLive = Effect.fn("Schema.compareLive")(function* (

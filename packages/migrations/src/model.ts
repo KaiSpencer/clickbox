@@ -40,6 +40,15 @@ export const singleSteps = (steps: MigrationSteps): SingleStep[] =>
 export const batchKey = (path: string) =>
   path.split("/")[0]!.replace(/#\d+$/, "");
 
+// Apply can stop before the first statement of a migration that waits for a
+// backfill.
+export const waits = (
+  pending: readonly { requires?: string | undefined; digest?: unknown }[],
+  i: number,
+) =>
+  !!pending[i]!.requires &&
+  (i === 0 || pending[i - 1]!.digest !== pending[i]!.digest);
+
 // What is known by table name, after EXCHANGE TABLES a AND b.
 export function exchange<A>(known: Map<string, A>, a: string, b: string) {
   const values = [known.get(b), known.get(a)];
