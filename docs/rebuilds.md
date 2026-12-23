@@ -155,6 +155,7 @@ ClickHouse refuses to drop tables above 50 GB by default. See `max_table_size_to
 | "was written to after the copy started" | Find the writer and pause it. Then run `rebuild restart events` and start again at step 3. |
 | "Unknown outcome for batch", because the connection was lost or the command was stopped | Wait until the insert has ended, then run `rebuild resolve events`. It looks in the query log. If the insert succeeded, continue with `rebuild run`. If it failed, run `rebuild restart events`. |
 | "is not the same in both tables" | Something wrote during the copy. Pause it, then run `rebuild restart events`. |
+| A limit such as `max_execution_time` or `max_memory_usage` stopped a statement | Raise the limit that the error names. Then run `rebuild status events`, which says how to go on. |
 | A restart was interrupted | Run `rebuild resolve events`. It asks you to confirm that the restart is not running any more. Then run `rebuild restart events` again. |
 | A backfill has started and is not verified | Finish it first. A swap waits for every backfill of the project. |
 | The connection was lost during the swap or the rename | Keep writes paused and run `migrate resolve <attempt-id>` with the ID from the error. See [recovery](recovery.md#recover-from-a-lost-table-swap). |
@@ -167,7 +168,36 @@ ClickHouse refuses to drop tables above 50 GB by default. See `max_table_size_to
 If `apply` or `migrate resolve` says that the table was written to right before the swap, keep writes paused and add the missing rows:
 
 ```sql
-SET session_timezone = '';
+SET
+  read_overflow_mode = 'throw',
+  read_overflow_mode_leaf = 'throw',
+  group_by_overflow_mode = 'throw',
+  sort_overflow_mode = 'throw',
+  result_overflow_mode = 'throw',
+  timeout_overflow_mode = 'throw',
+  timeout_overflow_mode_leaf = 'throw',
+  set_overflow_mode = 'throw',
+  join_overflow_mode = 'throw',
+  transfer_overflow_mode = 'throw',
+  distinct_overflow_mode = 'throw',
+  limit = 0,
+  offset = 0,
+  final = 0,
+  ignore_cold_parts_seconds = 0,
+  parallel_replicas_count = 0,
+  optimize_using_constraints = 0,
+  additional_table_filters = {},
+  additional_result_filter = '',
+  apply_deleted_mask = 1,
+  apply_patch_parts = 1,
+  skip_unavailable_shards = 0,
+  use_query_cache = 0,
+  use_query_condition_cache = 0,
+  optimize_use_projections = 0,
+  optimize_use_implicit_projections = 0,
+  optimize_aggregation_in_order = 0,
+  allow_aggregate_partitions_independently = 0,
+  session_timezone = '';
 CREATE TABLE events_late AS events;
 INSERT INTO events_late (id, tenant, day, name)
 SETTINGS insert_allow_materialized_columns = 1
@@ -178,13 +208,13 @@ ALTER TABLE events ATTACH PARTITION ALL FROM events_late;
 DROP TABLE events_late;
 ```
 
-Run all of it in one session, for example in `clickhouse-client`. The `SET` makes `events_late` use the time zone of the server. With another one, rows could land in the wrong partitions, where queries do not find them.
+Run all of it in one session, for example in `clickhouse-client`, and stop if any statement fails. The `SET` matters: with other settings in your profile, ClickHouse could leave out late rows, bring back deleted ones, or put rows into the wrong partitions, all without an error. These are the settings that Clickbox uses for the copy.
 
 Use the columns of the `INSERT` in your rebuild migration. They include `MATERIALIZED` columns, which `SELECT *` leaves out and ClickHouse would compute again.
 
 Look at the rows in `events_late` before you attach them. Do not insert them into `events` directly: incremental views saw these rows when they first arrived, and an `INSERT` would run the views again and count the rows twice. `ATTACH PARTITION` does not run views.
 
-Afterwards, run the `SELECT … EXCEPT ALL SELECT …` on its own. When it returns nothing, no row is missing.
+Afterwards, run the `SELECT … EXCEPT ALL SELECT …` on its own, in the same session. When it returns nothing, no row is missing.
 
 ### What Clickbox can miss
 
@@ -202,7 +232,8 @@ It changes the sorting key, the primary key, the partition key, the sampling key
 
 - other engines, such as `ReplacingMergeTree`, and tables with a TTL
 - `Nested` columns, and stored columns of type `JSON`, `Object`, `Dynamic` or `AggregateFunction`
-- a column whose name contains a backtick, a backslash or bytes that are not UTF-8
+- a stored column whose name contains a backtick, a backslash or bytes that are not UTF-8
+- a larger integer type for a column that a constraint uses, because the constraint could then refuse rows that it accepted before
 - any other change to the table in `schema/`. Make it in a migration of its own, before or after the rebuild.
 - a new column type while a view that Clickbox manages reads the table. Drop the view in a migration before the rebuild, and create it again in one after it.
 
@@ -216,6 +247,8 @@ With `CLICKBOX_URL`, it also stops for:
 - an account with another `session_timezone` than the server
 - missing grants, settings that your account may not change, too little disk space, or a database that is not `Atomic`
 - a `DEFAULT` such as `now()` that older rows do not store
+- rows that break a constraint of the table, for example because it was added after them
+- an account that may not read the whole table, for example with `force_primary_key` or a low `max_rows_to_read`
 
 Incremental views that read the table stay as they are. The copy does not run them, and after the swap they get new rows from the new table. A view with `REFRESH` that adds rows to the table is a writer: stop it with `SYSTEM STOP VIEW` when you pause writes, and start it after the swap.
 

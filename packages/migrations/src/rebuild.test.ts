@@ -1,9 +1,10 @@
+import { readFileSync } from "node:fs";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { Database } from "@clickbox/core";
 import { expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
-import { unfinished } from "./backfill.ts";
+import { safeSettings, unfinished } from "./backfill.ts";
 import { checkVisible, ExactJournals, jobJournal } from "./journal.ts";
 import { rebuildsIn } from "./model.ts";
 import type { Event } from "./plan.ts";
@@ -332,4 +333,21 @@ it("counts a closed copy as finished only if no insert is open", () => {
       { ...closed, path: "copy/closed" },
     ]),
   ).toEqual(["copy"]);
+});
+
+// Whoever adds late rows by hand needs the same settings as the copy.
+it("the guide sets everything that the copy sets", () => {
+  const guide = readFileSync(
+    new URL("../../../docs/rebuilds.md", import.meta.url),
+    "utf8",
+  );
+  const [, set] = /^SET\n([^;]*);/m.exec(guide)!;
+  expect(
+    Object.fromEntries(
+      set!.split(",\n").map((line) => {
+        const [name, value] = line.trim().split(" = ");
+        return [name, value!.replace(/^'(.*)'$/, "$1")];
+      }),
+    ),
+  ).toEqual({ ...safeSettings, session_timezone: "" });
 });

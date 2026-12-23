@@ -936,21 +936,20 @@ serverTests("Rebuild", (it) => {
 
   it.effect("restarts after an insert that failed on the server", () =>
     Effect.gen(function* () {
-      const names = Array.from({ length: 40 }, (_, i) => "c" + i);
       const definition = (key: string) =>
-        `(id UInt32, ${names.map((c) => c + " UInt8").join(", ")}) ENGINE=MergeTree ORDER BY ${key}`;
+        `(id UInt32, n UInt64) ENGINE=MergeTree ORDER BY ${key}`;
       const p = yield* created({
         table: "CREATE TABLE events " + definition("id"),
-        rows: "INSERT INTO events (id) SELECT number FROM numbers(4)",
-        sql: rebuildSql(definition("(c0, id)"), ["id", ...names].join(", ")),
+        rows: "INSERT INTO events SELECT number, number FROM numbers(1000000)",
+        sql: rebuildSql(definition("(n, id)"), "id, n"),
       });
-      // Only the copy reads this many columns.
+      // Only the copy reads this much.
       const url = new URL(p.url);
-      url.searchParams.set("clickhouse_setting_max_columns_to_read", "30");
+      url.searchParams.set("clickhouse_setting_max_bytes_to_read", "5000000");
       yield* p.rebuild(
         "run",
         paused,
-        /Unknown outcome for batch 0.*TOO_MANY_COLUMNS/,
+        /Unknown outcome for batch 0.*TOO_MANY_BYTES/,
         url.href,
       );
       yield* p.command("SYSTEM FLUSH LOGS query_log");
@@ -962,7 +961,7 @@ serverTests("Rebuild", (it) => {
       yield* p.restart(p.url, /nobody recorded the end/);
       yield* p.rebuild("resolve");
       yield* p.restart();
-      yield* p.finish();
+      yield* p.finish(1_000_000);
     }),
   );
 

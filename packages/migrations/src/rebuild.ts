@@ -5,6 +5,7 @@ import {
   unmarked,
 } from "@clickbox/core/exact";
 import { Database } from "@clickbox/core";
+import { type EditorToken, editorTokens } from "@clickbox/core/lexer";
 import { parseSql } from "@clickbox/core/parser";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -598,6 +599,61 @@ export const checkZone = Effect.fn("Rebuild.checkZone")(function* (r: Rebuild) {
     );
 });
 
+// The parts of the column list, by what they declare. ClickHouse writes each
+// definition in one way, so equal parts have equal tokens.
+export const declared = Effect.fn("Rebuild.declared")(function* (sql: string) {
+  const tokens = yield* editorTokens(sql);
+  const items: EditorToken[][] = [[]];
+  let depth = 0;
+  for (const token of tokens) {
+    const { text } = token;
+    if (/^[)\]}]$/.test(text) && !--depth) break;
+    if (depth === 1 && text === ",") items.push([]);
+    else if (depth) items.at(-1)!.push(token);
+    if (/^[([{]$/.test(text)) depth++;
+  }
+  const named = new Map(
+    items.map((item) => {
+      const [first = "", second = ""] = item.map((token) => token.text);
+      const other = /^(INDEX|CONSTRAINT|PROJECTION)$/i.test(first);
+      const plain = (name: string) => name.replace(/^([`"])([^]*)\1$/, "$2");
+      return [
+        other
+          ? `${first.toUpperCase()} ${plain(second)}`
+          : "column " + plain(first),
+        item,
+      ] as const;
+    }),
+  );
+  // Otherwise one of them would hide the other.
+  if (named.size !== items.length)
+    return yield* fault(sql, "Two declarations look the same.");
+  return named;
+});
+
+// Why the new table would refuse rows that the old one has. ClickHouse does not
+// check the stored rows when somebody adds a constraint.
+const brokenConstraint = Effect.fn("Rebuild.brokenConstraint")(function* (
+  r: Rebuild,
+) {
+  const bytes = Buffer.from(r.create.sql);
+  for (const item of (yield* declared(r.create.sql)).values()) {
+    const [first, name, kind, from] = item;
+    if (
+      !/^CONSTRAINT$/i.test(first!.text) ||
+      !/^CHECK$/i.test(kind?.text ?? "")
+    )
+      continue;
+    const check = bytes.toString("utf8", from!.begin, item.at(-1)!.end);
+    const broken = yield* (yield* Database).rows(
+      `SELECT 1 FROM ${r.table} WHERE ifNull((${check}), 0) = 0 LIMIT 1 SETTINGS ${allRows}, ${storedSettings}`,
+    );
+    if (broken.length)
+      return `Rows of ${r.table} break the constraint ${name!.text}, so the new table would refuse them. Correct or delete them first.`;
+  }
+  return undefined;
+});
+
 // Everything about the source that would make the copy wrong, or that would stop
 // it only after a long time.
 export const checkSource = Effect.fn("Rebuild.checkSource")(function* (
@@ -648,6 +704,20 @@ export const checkSource = Effect.fn("Rebuild.checkSource")(function* (
     return yield* refuse(
       `The server does not let this account use the settings of the copy. Allow it to set ${needed}.`,
     );
+  // The final check reads all rows at once. This reads none, and ClickHouse still
+  // looks at settings such as force_primary_key and max_rows_to_read.
+  const full = yield* Effect.result(
+    db.rows(
+      `EXPLAIN SELECT ${source.columns.map((c) => quote(c.name)).join(", ")} FROM ${r.table} WHERE 1 SETTINGS ${allRows}`,
+    ),
+  );
+  if (full._tag === "Failure") {
+    if (!serverException(full.failure)) return yield* full.failure;
+    const { cause } = full.failure;
+    return yield* refuse(
+      `The copy reads all of ${r.table}, and the settings of this account do not allow that. ${cause instanceof Error ? cause.message.trim().slice(0, 500) : ""}`,
+    );
+  }
   yield* checkZone(r);
   // The copy reads these only when writes are paused.
   yield* db
@@ -702,6 +772,8 @@ export const checkSource = Effect.fn("Rebuild.checkSource")(function* (
       return yield* refuse(
         `Older rows of ${r.table} have no stored ${column}, and its default can give another value on every read. Run ALTER TABLE ${r.table} MATERIALIZE COLUMN ${quote(column)} first.`,
       );
+  const broken = yield* brokenConstraint(r);
+  if (broken) return yield* refuse(broken);
   const content = yield* contentOf(source.name);
   const free = yield* freeSpace((target ?? source).policy).pipe(
     Effect.mapError(unreadable("the free disk space")),

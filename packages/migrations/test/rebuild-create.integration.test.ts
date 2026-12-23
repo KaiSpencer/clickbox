@@ -15,7 +15,7 @@ const EVENTS = `CREATE TABLE events (
   made DateTime MATERIALIZED now(),
   twice UInt64 ALIAS id * 2,
   INDEX by_name name TYPE bloom_filter(0.01) GRANULARITY 4,
-  CONSTRAINT positive CHECK id >= 0
+  CONSTRAINT positive CHECK tenant >= 0
 ) ENGINE = MergeTree PARTITION BY toYYYYMM(day) ORDER BY id
 SETTINGS index_granularity = 1024, ttl_only_drop_parts = 1
 COMMENT 'All events'`;
@@ -87,7 +87,7 @@ live("keeps everything that the new layout does not change", () =>
       "MATERIALIZED now()",
       "ALIAS id * 2",
       "INDEX by_name name TYPE bloom_filter(0.01) GRANULARITY 4",
-      "CONSTRAINT positive CHECK id >= 0",
+      "CONSTRAINT positive CHECK tenant >= 0",
       "PARTITION BY day ORDER BY (tenant, id)",
       "index_granularity = 1024",
       "ttl_only_drop_parts = 1",
@@ -300,7 +300,7 @@ const refusals: Record<string, [string, string, RegExp]> = {
   ],
   "a constraint": [
     EVENTS,
-    change(byTenant, ["id >= 0", "id >= 1"]),
+    change(byTenant, ["tenant >= 0", "id >= 1"]),
     /also changes CONSTRAINT positive\./,
   ],
   "the comment of the table": [
@@ -337,6 +337,11 @@ const refusals: Record<string, [string, string, RegExp]> = {
     table("id UInt32, a UInt8, j JSON", "ORDER BY id"),
     table("id UInt32, a UInt8, j JSON", "ORDER BY (a, id)"),
     /Column j has type JSON/,
+  ],
+  "a larger type that a constraint can see": [
+    table("id UInt8, CONSTRAINT small CHECK bitNot(id) < 256", "ORDER BY id"),
+    table("id UInt16, CONSTRAINT small CHECK bitNot(id) < 256", "ORDER BY id"),
+    /CONSTRAINT small uses id, so a rebuild cannot change its type/,
   ],
   "another byte that is not UTF-8": [
     table("id UInt32, a String DEFAULT '\\xFF'", "ORDER BY id"),

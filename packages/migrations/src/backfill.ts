@@ -794,7 +794,7 @@ export const gate = Effect.fn("Backfill.gate")(function* (
 // With other values, ClickHouse can leave out rows, or bring back deleted or old
 // ones, without an error. An insert and its check would then be wrong in the
 // same way. The query cache can answer a check with an older result.
-const safeSettings: Record<string, string> = {
+export const safeSettings: Record<string, string> = {
   read_overflow_mode: "throw",
   read_overflow_mode_leaf: "throw",
   group_by_overflow_mode: "throw",

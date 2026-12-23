@@ -138,6 +138,11 @@ serverTests("Rebuild create", (it) => {
       yield* p.command(late);
       // Also one more of a row that the new table has once.
       yield* p.command(`INSERT INTO ${old} SELECT * FROM ${old} WHERE id = 1`);
+      // And one that came late and was deleted again.
+      yield* p.command(
+        `INSERT INTO ${old} (id, tenant, day) VALUES (102, 1, '2026-11-20')`,
+      );
+      yield* p.command(`DELETE FROM ${old} WHERE id = 102`);
       // In one session, as the guide says, so that the SET counts.
       const session = yield* Effect.acquireRelease(
         Effect.sync(() =>
@@ -147,7 +152,7 @@ serverTests("Rebuild create", (it) => {
       );
       const recovery = missing!.split(/;\s*/).filter(Boolean);
       for (const sql of [
-        "SET session_timezone = 'America/New_York'",
+        `SET session_timezone = 'America/New_York', apply_deleted_mask = 0, additional_table_filters = {'${old}': 'id != 100'}`,
         ...recovery,
       ])
         yield* Effect.promise(() =>
@@ -411,7 +416,14 @@ serverTests("Rebuild create", (it) => {
           `CREATE TABLE events (id UInt32, tenant UInt32, day Date, ${column}) ENGINE=MergeTree PARTITION BY toYYYYMM(day) ORDER BY ${order}`;
         const p = yield* project(layout("id"), {
           events: layout("(tenant, id)"),
-        });
+        }).pipe(
+          // Newer servers do not create such a table.
+          Effect.catchIf(
+            (error) => String(error).includes("reserved for a virtual column"),
+            () => Effect.undefined,
+          ),
+        );
+        if (!p) return;
         yield* p.cmd(["rebuild", "create", "events"]);
         yield* p.cmd(["migrate", "apply"], /1 statements applied/);
         expect(
@@ -653,6 +665,10 @@ serverTests("Rebuild create", (it) => {
         `ALTER USER ${reader.name} SETTINGS apply_deleted_mask = 1 CONST`,
       );
       yield* refused(settings, reader.url);
+      yield* p.command(
+        `ALTER USER ${reader.name} SETTINGS force_primary_key = 1`,
+      );
+      yield* refused(/reads all of events.*force_primary_key/, reader.url);
       yield* p.command(`ALTER USER ${reader.name} SETTINGS NONE`);
       yield* p.command(
         `REVOKE SELECT ON system.asynchronous_inserts FROM ${reader.name}`,
@@ -687,6 +703,28 @@ serverTests("Rebuild create", (it) => {
         `ALTER TABLE ${p.journal} DELETE WHERE phase='succeeded' SETTINGS mutations_sync=1`,
       );
       yield* refused(/Unknown outcome for attempt/);
+    }),
+  );
+  it.effect("refuses rows that break a constraint", () =>
+    Effect.gen(function* () {
+      const layout = (key: string) =>
+        `CREATE TABLE events (id UInt32, tenant UInt32, day Date, \`my id\` UInt32, CONSTRAINT small CHECK (\`my id\` < 100) AND (tenant != 9)) ENGINE=MergeTree ORDER BY ${key}`;
+      const p = yield* project(layout("id"), {
+        events: layout("(tenant, id)"),
+      });
+      const create = ["rebuild", "create", "events"];
+      yield* p.cmd([...create, "--preview"]);
+      // The same definition again, which ClickHouse does not compare with the
+      // rows that are there.
+      for (const sql of [
+        "ALTER TABLE events DROP CONSTRAINT small",
+        "INSERT INTO events (id, `my id`) VALUES (500, 500)",
+        "ALTER TABLE events ADD CONSTRAINT small CHECK (`my id` < 100) AND (tenant != 9)",
+      ])
+        yield* p.command(sql);
+      yield* p.cmd(create, /break the constraint small/);
+      yield* p.command("DELETE FROM events WHERE id = 500");
+      yield* p.cmd([...create, "--preview"]);
     }),
   );
   it.effect("checks a database that has no table yet", () =>

@@ -28,6 +28,7 @@ import { plan } from "./plan.ts";
 import {
   checkSource,
   checkZone,
+  declared,
   describeSize,
   inspect,
   otherJobs,
@@ -59,35 +60,6 @@ import { validateDeployment } from "./validate.ts";
 type Table = Snapshot[number];
 const identifier = /^[a-z_]\w*$/i;
 
-// The parts of the column list, by what they declare. ClickHouse writes each
-// definition in one way, so equal parts have equal tokens.
-const declared = Effect.fn("Rebuild.declared")(function* (sql: string) {
-  const tokens = yield* editorTokens(sql);
-  const items: string[][] = [[]];
-  let depth = 0;
-  for (const { text } of tokens) {
-    if (/^[)\]}]$/.test(text) && !--depth) break;
-    if (depth === 1 && text === ",") items.push([]);
-    else if (depth) items.at(-1)!.push(text);
-    if (/^[([{]$/.test(text)) depth++;
-  }
-  const named = new Map(
-    items.map((item) => {
-      const [first = "", second = ""] = item;
-      const other = /^(INDEX|CONSTRAINT|PROJECTION)$/.test(first);
-      const plain = (name: string) => name.replace(/^([`"])([^]*)\1$/, "$2");
-      return [
-        other ? `${first} ${plain(second)}` : "column " + plain(first),
-        item,
-      ] as const;
-    }),
-  );
-  // Otherwise one of them would hide the other.
-  if (named.size !== items.length)
-    return yield* fault(sql, "Two declarations look the same.");
-  return named;
-});
-
 // What a rebuild is for, and everything else that differs. Both definitions come
 // from the same server, so whatever is not named here is equal.
 const compare = Effect.fn("Rebuild.compare")(function* (
@@ -110,7 +82,7 @@ const compare = Effect.fn("Rebuild.compare")(function* (
   const widened: string[] = [];
   const others: string[] = [];
   for (const name of new Set([...was.keys(), ...is.keys()])) {
-    const [a, b] = [was.get(name), is.get(name)];
+    const [a, b] = [was, is].map((all) => all.get(name)?.map((t) => t.text));
     if (a?.join(" ") === b?.join(" ")) continue;
     // The name as in the tree. The one above is written as SQL.
     const [column, type] =
