@@ -72,6 +72,45 @@ it.effect("reads the older format with the same columns", () =>
   }),
 );
 
+it.effect("keeps the stored definitions out of a job's revision", () =>
+  Effect.gen(function* () {
+    const read = (json: object) =>
+      readJob("schema", "job").pipe(
+        Effect.provide(
+          FileSystem.layerNoop({
+            readFileString: (path) =>
+              Effect.succeed(
+                path.endsWith("backfill.json")
+                  ? JSON.stringify(json)
+                  : path.endsWith("verify.sql")
+                    ? verify
+                    : insert,
+              ),
+          }),
+        ),
+        Effect.result,
+        Effect.map((r) => (r._tag === "Success" ? r.success : undefined)),
+      );
+    const checked = { source: "a", destination: "b", view: "c" };
+    const old = {
+      source: "events",
+      destination: "copies",
+      from: 0,
+      to: 10,
+      batchSize: 5,
+    };
+    for (const json of [old, spec]) {
+      const before = yield* read(json);
+      const after = yield* read({ checked, ...json });
+      expect(before?.checked).toBeUndefined();
+      expect(after).toEqual({ ...before, checked });
+      expect(yield* read({ ...json, checked: { source: "a" } })).toBe(
+        undefined,
+      );
+    }
+  }),
+);
+
 it("names the limit that stopped a batch", () => {
   const stopped = (reason: string | undefined, message: string) =>
     stoppedBy({ reason, cause: new Error(message) });

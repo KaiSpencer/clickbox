@@ -15,9 +15,23 @@ export const patient = (timeout?: number) =>
           http_headers_progress_interval_ms: "10000",
         },
       };
+// The driver lets URL parameters override its options.
+export function withoutParameters(text: string, ignored: RegExp) {
+  if (!URL.canParse(text)) return text;
+  const url = new URL(text);
+  const names = [...url.searchParams.keys()].filter((name) =>
+    ignored.test(name),
+  );
+  if (!names.length) return text;
+  for (const name of names) url.searchParams.delete(name);
+  return url.href;
+}
+// Driver logs quote server errors, which contain SQL and parameter values, and
+// some go to stdout. Quiet clients stay quiet even with log_level in the URL,
+// which an application can share with the CLI.
 export function connect(url: string, quiet: boolean, timeout?: number) {
   return createClient({
-    url,
+    url: quiet ? withoutParameters(url, /^log_level$/) : url,
     log: quiet ? { level: ClickHouseLogLevel.OFF } : undefined,
     ...patient(timeout),
   });
