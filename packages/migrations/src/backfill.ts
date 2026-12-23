@@ -72,6 +72,7 @@ export {
   verified,
 } from "./backfill/planner.ts";
 export { params } from "./backfill/ranges.ts";
+import { checkFilter } from "./backfill/scaffold.ts";
 export { scaffoldJob } from "./backfill/scaffold.ts";
 const identifier = Schema.String.check(Schema.isPattern(/^[A-Za-z_]\w*$/));
 const config = Schema.Struct({
@@ -181,6 +182,7 @@ export const readJob = Effect.fn("Backfill.read")(function* (
       (yield* read("backfill.sql")).trim(),
       (yield* read("verify.sql")).trim(),
     );
+    yield* checkFilter(name, spec, checked, definition.sql, definition.verify);
     return { ...definition, checked };
   }
   const { checked, ...spec } = yield* Schema.decodeUnknownEffect(
@@ -225,6 +227,7 @@ export const readJob = Effect.fn("Backfill.read")(function* (
         Effect.mapError(() => fault(name, "Invalid verification SQL.")),
       )
     : undefined;
+  yield* checkFilter(name, spec, checked, sql, verify);
   const key = boundedKey(ast, source, destination);
   if (
     key === undefined ||

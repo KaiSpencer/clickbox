@@ -13,7 +13,16 @@ import { load, type MigrationSteps } from "../source.ts";
 import { plainDeep, stateType } from "../state-type.ts";
 import { validateDeployment } from "../validate.ts";
 import { decodeSpec, loadDefinition, planDefinition } from "./planner.ts";
-import { bounds, dayOf, timeZone, type Spec } from "./ranges.ts";
+import {
+  bounds,
+  type Checked,
+  dayOf,
+  daysOf,
+  filtered,
+  timeZone,
+  type Spec,
+} from "./ranges.ts";
+import { parseFilter, readFilter, whereOf } from "./filter.ts";
 import { definitionsOf } from "./checked.ts";
 
 const identifier = Schema.Struct({
@@ -60,7 +69,10 @@ const isSelection = Schema.is(
 const storage = Schema.is(
   Schema.Struct({
     storage: Schema.Struct({
-      engine: Schema.Struct({ arguments: Schema.optional(Schema.Unknown) }),
+      engine: Schema.Struct({
+        name: Schema.String,
+        arguments: Schema.optional(Schema.Unknown),
+      }),
       order_by: Schema.optional(Schema.Unknown),
       primary_key: Schema.optional(Schema.Unknown),
       partition_by: Schema.optional(Schema.Unknown),
@@ -105,7 +117,9 @@ type Value = {
   // count(*) instead of count().
   star?: true;
 };
-export type ViewShape = { keys: Key[]; values: Value[] };
+// The WHERE as a tree, and the columns that it reads.
+type Filter = { where: unknown; columns: string[] };
+export type ViewShape = { keys: Key[]; values: Value[]; filter?: Filter };
 
 // Names that are values in SQL. A check would compare the value with itself.
 const value = /^(null|true|false|nan|inf(inity)?)$/i;
@@ -223,16 +237,18 @@ const readExpression = (sql: string) =>
   );
 
 // Read the query of a view that selects plain keys and supported aggregates
-// from one table.
+// from one table. A definition that `create` has already checked needs only the
+// names of the columns.
 export const readView = Effect.fn("Backfill.readView")(function* (
   view: string,
   sql: string,
   source: Snapshot[number],
+  typed = true,
 ) {
   const refuse = (reason: string) =>
     fault(view, "Cannot create a backfill for this view. " + reason);
   const shape =
-    "Use a query with only SELECT, FROM one table and GROUP BY columns. Write the job yourself for anything else.";
+    "Use a query with only SELECT, FROM one table, WHERE and GROUP BY columns. Write the job yourself for anything else.";
   const ast = yield* parseExact(sql).pipe(Effect.mapError(() => refuse(shape)));
   if (!selectQuery(ast)) return yield* refuse(shape);
   const query = ast.list_of_selects.children[0];
@@ -284,11 +300,11 @@ export const readView = Effect.fn("Backfill.readView")(function* (
           `The key ${label} must use toDate of one column of ${source.name}, with or without the name of a time zone.`,
         );
       const type = types.get(time.name)!;
-      if (withoutNull(type) === "Date")
+      if (typed && withoutNull(type) === "Date")
         return yield* refuse(
           `${time.name} is already a Date. Use the column itself.`,
         );
-      if (dayType(type) === undefined)
+      if (typed && dayType(type) === undefined)
         return yield* refuse(
           `The key ${label} uses toDate of ${time.name}, which has type ${type}. Supported is toDate of a DateTime.` +
             (/^(DateTime64|Date32)\b/.test(withoutNull(type))
@@ -398,12 +414,33 @@ export const readView = Effect.fn("Backfill.readView")(function* (
     return yield* refuse(
       `${clash.name} is also a key of ${source.name}, so the alias is ambiguous.`,
     );
+  const where = whereOf(ast);
+  const filter =
+    where === undefined
+      ? undefined
+      : yield* readFilter(where, ticks, refuse, typed ? types : undefined);
+  // Settings and versions decide whether WHERE means the alias or the column.
+  const meant = filter?.columns.find((c) =>
+    [...keys, ...values].some(
+      (o) =>
+        o.name === c &&
+        !("fn" in o ? false : o.day === undefined && o.column === c),
+    ),
+  );
+  if (meant !== undefined)
+    return yield* refuse(
+      `The filter uses ${meant}, which is also an alias in the view.`,
+    );
   // Compare the whole tree, so that no other clause goes unnoticed.
   const expected = yield* parseExact(
-    `SELECT ${written.join(", ")} FROM ${ticks(source.name)} GROUP BY ${groups.join(", ")}`,
+    `SELECT ${written.join(", ")} FROM ${ticks(source.name)}${filter ? " WHERE " + filter.sql : ""} GROUP BY ${groups.join(", ")}`,
   ).pipe(Effect.mapError(() => refuse(shape)));
   if (!isDeepStrictEqual(ast, expected)) return yield* refuse(shape);
-  return { keys, values } satisfies ViewShape;
+  return {
+    keys,
+    values,
+    ...(filter ? { filter: { where, columns: filter.columns } } : {}),
+  } satisfies ViewShape;
 });
 
 const columnList = Schema.is(
@@ -921,6 +958,8 @@ export function render(
   filter: (key: string) => string,
   range: Key,
   quote: (name: string) => string,
+  // The WHERE of the view. Only the source has its columns.
+  only?: string,
 ) {
   const call = (fn: string, column?: string) =>
     fn + "(" + (column === undefined ? "" : quote(column)) + ")";
@@ -952,7 +991,7 @@ export function render(
         ...selected,
       ]),
     "FROM " + source,
-    "WHERE " + filter(keyOf(range, quote)),
+    "WHERE " + filtered(filter(keyOf(range, quote)), only),
     "GROUP BY " + groups,
     ...having,
   ];
@@ -1077,6 +1116,113 @@ function renderCount(
   };
 }
 
+const quoterOf = ({ keys, values, filter }: ViewShape) =>
+  quoter([
+    ...[...keys, ...values].flatMap((o) =>
+      o.column === undefined ? [o.name] : [o.name, o.column],
+    ),
+    ...(filter?.columns ?? []),
+  ]);
+const filterOf = Effect.fn("Backfill.filterOf")(function* (
+  view: string,
+  { filter }: ViewShape,
+  quote: (name: string) => string,
+) {
+  return (
+    filter &&
+    (yield* readFilter(filter.where, quote, (reason) => fault(view, reason)))
+      .sql
+  );
+});
+
+/**
+ * Check a job for a view with WHERE. Its filter is in three files and in the
+ * definition of the view, and all must agree. So write the files again from the
+ * definitions and compare them. A change to what `create` writes would refuse
+ * the jobs of earlier versions, so it needs another version of backfill.json.
+ */
+export const checkFilter = Effect.fn("Backfill.checkFilter")(function* (
+  name: string,
+  spec: Omit<Backfill, "checked"> | Spec,
+  checked: Checked | undefined,
+  sql: string,
+  verify: string,
+) {
+  const filter = "filter" in spec ? spec.filter : undefined;
+  const again = `Delete backfills/${name} and create the job again.`;
+  if (!checked) {
+    if (filter === undefined) return;
+    return yield* fault(
+      name,
+      'Only clickbox backfill create can write a job with "filter", and backfill.json has no "checked" definitions to compare it with. ' +
+        again,
+    );
+  }
+  const query = (yield* viewParts(checked.view).pipe(
+    Effect.orElseSucceed(() => undefined),
+  ))?.select;
+  const tree =
+    query === undefined
+      ? undefined
+      : yield* parseExact(query).pipe(Effect.orElseSucceed(() => undefined));
+  if (filter === undefined && whereOf(tree) === undefined) return;
+  const differs = fault(
+    name,
+    `The files of this job do not agree on the WHERE of its view. backfill.json, backfill.sql and verify.sql must stay as clickbox backfill create wrote them. Restore them. If the job has not copied anything, you can also delete backfills/${name} and create it again.`,
+  );
+  if (filter === undefined || !("range" in spec) || query === undefined)
+    return yield* differs;
+  const files = yield* Effect.gen(function* () {
+    const source = yield* parseExact(checked.source);
+    const target = yield* parseExact(checked.destination);
+    if (!columnList(source) || !storage(target)) return yield* differs;
+    const shape = yield* readView(
+      name,
+      query,
+      {
+        name: spec.source,
+        engine: "",
+        sql: checked.source,
+        columns: source.columns_list.columns.children.map((c) => [c.name, ""]),
+      },
+      false,
+    );
+    const range = shape.keys.find(
+      (k) => k.column === spec.range.column && k.day === daysOf(spec.range),
+    );
+    if (!range) return yield* differs;
+    const quote = yield* quoterOf(shape);
+    const only = yield* filterOf(name, shape, quote);
+    const written = render(
+      shape,
+      spec.source,
+      {
+        name: spec.destination,
+        engine: target.storage.engine.name,
+        sql: checked.destination,
+        columns: [],
+      },
+      (key) => bounds(spec.range.type, key),
+      range,
+      quote,
+      only,
+    );
+    return (
+      only !== undefined &&
+      isDeepStrictEqual(yield* parseFilter(filter), shape.filter?.where) &&
+      isDeepStrictEqual(
+        yield* parseExact(sql),
+        yield* parseExact(written.sql),
+      ) &&
+      isDeepStrictEqual(
+        yield* parseExact(verify),
+        yield* parseExact(written.verify),
+      )
+    );
+  }).pipe(Effect.mapError(() => differs));
+  if (!files) return yield* differs;
+});
+
 const temporal = ["Date", "DateTime", "DateTime('UTC')"];
 
 // Every group must lie in one batch, so the range column has to be a key.
@@ -1148,11 +1294,8 @@ export const scaffoldJob = Effect.fn("Backfill.create")(function* (
         candidates.map(label).join(" or ") +
         ".",
     );
-  const quote = yield* quoter(
-    [...shape.keys, ...shape.values].flatMap((o) =>
-      o.column === undefined ? [o.name] : [o.name, o.column],
-    ),
-  );
+  const quote = yield* quoterOf(shape);
+  const only = yield* filterOf(view, shape, quote);
   const reserved = [range.column, range.name].find((c) => quote(c) !== c);
   if (reserved !== undefined)
     return yield* fault(
@@ -1181,6 +1324,7 @@ export const scaffoldJob = Effect.fn("Backfill.create")(function* (
   const unversioned =
     numeric && !strategy && concurrency === undefined && !unit;
   const single =
+    !shape.filter &&
     shape.keys.length === 1 &&
     shape.values.length === 1 &&
     first?.fn === "count" &&
@@ -1199,7 +1343,12 @@ export const scaffoldJob = Effect.fn("Backfill.create")(function* (
   const outputs = [...shape.keys, ...shape.values];
   yield* checkStored(
     view,
-    outputs.flatMap((o) => o.column ?? []),
+    [
+      ...new Set([
+        ...outputs.flatMap((o) => o.column ?? []),
+        ...(shape.filter?.columns ?? []),
+      ]),
+    ],
     table,
     yield* originalColumns(history, source),
   );
@@ -1272,6 +1421,7 @@ export const scaffoldJob = Effect.fn("Backfill.create")(function* (
             : numeric
               ? batchSize
               : { unit: unit ?? "day", count: batchSize },
+        filter: only,
       }),
       name,
     );
@@ -1280,7 +1430,7 @@ export const scaffoldJob = Effect.fn("Backfill.create")(function* (
     bounds("version" in spec ? spec.range.type : "UInt64", key);
   const { sql, verify } =
     single === undefined
-      ? render(shape, source, target, filter, range, quote)
+      ? render(shape, source, target, filter, range, quote, only)
       : renderCount(
           key,
           single,

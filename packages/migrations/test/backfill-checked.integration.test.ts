@@ -124,6 +124,95 @@ it.layer(platform)((it) => {
     60_000,
   );
 
+  // Each edit gets the text of a file and returns the new one.
+  const where = "label != '\\xFF' AND amount > 5";
+  const wider = (text: string) => text.replaceAll("> 5", "> 4");
+  const none = (text: string) =>
+    text.replaceAll(/ AND \(`?label`? [^)]*\)/g, "");
+  it.effect.each<
+    [string, Partial<Record<"json" | "sql" | "verify", typeof wider>>, RegExp?]
+  >([
+    ["nothing", {}],
+    [
+      "only spaces",
+      { sql: (s) => s.replaceAll("\n", "\n  "), verify: (s) => s + "\n" },
+    ],
+    ["backfill.json", { json: (s) => s.replace("> 5", "> 4") }, /range|WHERE/],
+    ["backfill.sql", { sql: wider }, /range|WHERE/],
+    ["verify.sql", { verify: wider }, /do not agree on the WHERE/],
+    [
+      "a verify.sql that always passes",
+      { verify: () => "SELECT {from:UInt64} < {to:UInt64} AS ok" },
+      /do not agree on the WHERE/,
+    ],
+    [
+      "one of the two reads in verify.sql",
+      { verify: (s) => s.replace("> 5", "> 4") },
+      /do not agree on the WHERE/,
+    ],
+    [
+      "all files, but not the definition of the view",
+      {
+        json: (s) => s.replace('> 5",', '> 4",'),
+        sql: wider,
+        verify: wider,
+      },
+      /do not agree on the WHERE/,
+    ],
+    [
+      "the definition of the view",
+      { json: (s) => s.replace(/(AS SELECT .*)> 5/, "$1> 4") },
+      /do not agree on the WHERE/,
+    ],
+    [
+      "a job without the filter",
+      {
+        json: (s) => {
+          const { filter: _, ...spec } = JSON.parse(s);
+          return JSON.stringify(spec);
+        },
+        sql: none,
+        verify: none,
+      },
+      /do not agree on the WHERE/,
+    ],
+    [
+      "a job without the definitions",
+      {
+        json: (s) => {
+          const { checked: _, ...spec } = JSON.parse(s);
+          return JSON.stringify(spec);
+        },
+      },
+      /Only clickbox backfill create can write a job with "filter"/,
+    ],
+  ])("reads a job with a filter after a change to %s", ([, edits, reason]) =>
+    Effect.gen(function* () {
+      const { fs, dir, root, job } = yield* project(
+        events + totals + view.replace("GROUP BY", `WHERE ${where} GROUP BY`),
+      );
+      expect(job.spec).toMatchObject({
+        filter: "label != '\\xFF' AND amount > 5",
+      });
+      for (const [kind, edit] of Object.entries(edits)) {
+        const path = join(
+          dir,
+          "backfills/job",
+          kind === "verify" ? "verify.sql" : "backfill." + kind,
+        );
+        const text = yield* fs.readFileString(path);
+        const next = edit(text);
+        expect(next).not.toBe(text);
+        yield* fs.writeFileString(path, next);
+      }
+      const read = readJob(root, "job");
+      if (!reason) return expect((yield* read).sql).toContain("label");
+      expect(yield* Effect.flip(read)).toMatchObject({
+        reason: expect.stringMatching(reason),
+      });
+    }),
+  );
+
   it.effect("names what changed, and in which migration", () =>
     Effect.gen(function* () {
       const p = yield* project(

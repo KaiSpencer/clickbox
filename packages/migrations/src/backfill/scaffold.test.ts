@@ -164,7 +164,23 @@ describe("readView", () => {
 
   it.effect.each([
     [
-      "day, count() AS n FROM events WHERE amount > 0 GROUP BY day",
+      "day, count() AS n FROM events WHERE amount > 0.5 GROUP BY day",
+      /filter compares amount, which has type Int32, with 0\.5/,
+    ],
+    [
+      "day, count() AS amount FROM events WHERE amount > 0 GROUP BY day",
+      /filter uses amount, which is also an alias/,
+    ],
+    [
+      "toDate(local) AS day, count() AS n FROM events WHERE day > '2025-01-01' GROUP BY day",
+      /day is also a column of events, so the alias is ambiguous/,
+    ],
+    [
+      "day, count() AS n FROM events PREWHERE amount > 0 GROUP BY day",
+      /only SELECT/,
+    ],
+    [
+      "day, count() AS n FROM events WHERE amount > 0 GROUP BY day HAVING n > 1",
       /only SELECT/,
     ],
     ["day, count() AS n FROM events GROUP BY day HAVING n > 1", /only SELECT/],
@@ -675,6 +691,53 @@ describe("AggregatingMergeTree", () => {
       expect(
         yield* states("avgState(day)", "AggregateFunction(avg, Date)", engine),
       ).toMatch(/Only integers and decimals/);
+    }),
+  );
+  it.effect("filters the source, and never the destination", () =>
+    Effect.gen(function* () {
+      const shape = yield* read(
+        "SELECT day, sum(amount) AS total FROM events WHERE (label LIKE 'a%' OR amount > 5) AND day != '2025-01-02' GROUP BY day",
+      );
+      expect(shape.filter!.columns).toEqual(["label", "amount", "day"]);
+      const { sql, verify } = render(
+        shape,
+        "events",
+        destination({}),
+        (c) => `${c} >= {from:Date} AND ${c} < {to:Date}`,
+        shape.keys[0]!,
+        (name) => name,
+        "label = 'a' OR amount > 5",
+      );
+      expect(sql).toMatchInlineSnapshot(`
+        "INSERT INTO daily (day, total)
+        SELECT day, sum(amount)
+        FROM events
+        WHERE (day >= {from:Date} AND day < {to:Date}) AND (label = 'a' OR amount > 5)
+        GROUP BY day"
+      `);
+      expect(verify).toMatchInlineSnapshot(`
+        "SELECT NOT EXISTS (
+          -- Groups of events that are missing or different in daily
+          SELECT day, sum(amount)
+          FROM events
+          WHERE (day >= {from:Date} AND day < {to:Date}) AND (label = 'a' OR amount > 5)
+          GROUP BY day
+          EXCEPT ALL
+          SELECT day, total
+          FROM daily
+          WHERE day >= {from:Date} AND day < {to:Date}
+        ) AND NOT EXISTS (
+          -- Rows of daily that events does not explain
+          SELECT day, total
+          FROM daily
+          WHERE day >= {from:Date} AND day < {to:Date}
+          EXCEPT ALL
+          SELECT day, sum(amount)
+          FROM events
+          WHERE (day >= {from:Date} AND day < {to:Date}) AND (label = 'a' OR amount > 5)
+          GROUP BY day
+        ) AS ok"
+      `);
     }),
   );
   it.effect("compares states by their bytes, and sets by their values", () =>
