@@ -380,18 +380,33 @@ export const exchangeRejected = Effect.fn("Attempt.exchangeRejected")(
     );
   },
 );
-const rejection = Effect.fn("Attempt.rejection")(function* (
+const records = Effect.fn("Attempt.records")(function* (
   attempt: string,
   sql: string,
   kind = "1",
 ) {
   const db = yield* Database;
-  const rows = yield* db
+  return yield* db
     .rows(
       `SELECT type, toUInt8(current_database=currentDatabase() AND ${kind} AND replaceRegexpAll(query,'^\\\\s+|[\\\\s;]+$','')={sql:String}) AS matches
     FROM system.query_log WHERE query_id={attempt:String} AND is_initial_query AND type != 'QueryStart' LIMIT 2`,
       { attempt, sql: sql.replace(/^\s+|[\s;]+$/g, "") },
     )
     .pipe(Effect.catch(() => Effect.succeed([])));
-  return loggedException(rows);
 });
+const rejection = (attempt: string, sql: string, kind?: string) =>
+  Effect.map(records(attempt, sql, kind), loggedException);
+const logged = Schema.is(
+  Schema.Tuple([
+    Schema.Struct({ type: Schema.String, matches: Schema.Number }),
+  ]),
+);
+/** How this exact statement ended, if the query log has it. */
+export const terminal = (attempt: string, sql: string) =>
+  Effect.map(records(attempt, sql), (rows: unknown) =>
+    logged(rows) && rows[0].matches === 1
+      ? rows[0].type === "QueryFinish"
+        ? ("finished" as const)
+        : ("failed" as const)
+      : undefined,
+  );

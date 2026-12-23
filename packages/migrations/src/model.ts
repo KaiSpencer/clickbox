@@ -600,15 +600,20 @@ function classifySingle(
       kind === "exchangeTables" ||
       !!refreshing?.get(step.path) ||
       kind === "modifyColumn" ||
+      // It can read the whole table and fill the disk.
+      (drops && kind === "materializeProjection") ||
       !!undeletable?.get(step.path) ||
       // This deletes values that are older than it allows.
       !!expiring?.get(step.path),
   };
 }
 
+// This writes the files of a projection and changes no definition.
+export const changesParts = (kind: string) => kind === "materializeProjection";
+
 // These change a table or view in place. The attempt records which one, so recovery
 // cannot accept a replacement that only has the same definition.
 export const altersInPlace = (kind: string) =>
-  /^(alter|renameTable|exchangeTables|modifyColumn|modifyCodec|commentColumn|modifyComment|modifyQuery|modifyRefresh|(add|drop)(Index|Projection)|(modify|remove)(Column)?TTL|(modify|reset)Setting)$/.test(
+  /^(alter|renameTable|exchangeTables|modifyColumn|modifyCodec|commentColumn|modifyComment|modifyQuery|modifyRefresh|(add|drop)(Index|Projection)|materializeProjection|(modify|remove)(Column)?TTL|(modify|reset)Setting)$/.test(
     kind,
   );
