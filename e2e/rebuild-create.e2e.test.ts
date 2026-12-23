@@ -812,7 +812,7 @@ serverTests("Rebuild create", (it) => {
       yield* p.cmd(["rebuild", "create", "events"]);
       yield* p.command(BAD);
       expect(yield* p.text(["migrate", "plan"])).toMatch(
-        /migrate apply first checks all of them/,
+        /migrate apply first looks for rows that do not fit/,
       );
       yield* p.cmd(
         ["migrate", "apply"],

@@ -637,9 +637,9 @@ export const checkLimits = Effect.fn("Rebuild.checkLimits")(function* (
   );
 });
 
-// Reads all rows as the copy and its last check do, and computes what the new
-// table computes for them. Nobody should pause writes for a copy that cannot
-// work. It writes nothing.
+// Reads the rows as the copy and its last check do, and computes what the new
+// table computes for them, to find problems before writes are paused. It writes
+// nothing. It is a help and can miss things.
 export const rehearseCopy = Effect.fn("Rebuild.rehearseCopy")(function* (
   r: Rebuild,
   source: Table,
@@ -654,7 +654,7 @@ export const rehearseCopy = Effect.fn("Rebuild.rehearseCopy")(function* (
     )
   )
     return {
-      later: `Earlier migrations still change ${r.table}, so its rows are not checked yet. Once they are applied, run clickbox migrate apply again before you pause writes. It then checks all rows.`,
+      later: `Earlier migrations still change ${r.table}, so its rows are not checked yet. Once they are applied, run clickbox migrate apply again before you pause writes. It then checks them.`,
     };
   const definition = yield* computedOnInsert(r.create.sql);
   const values = source.columns.map((c) => {
@@ -701,7 +701,7 @@ export const rehearseCopy = Effect.fn("Rebuild.rehearseCopy")(function* (
       ),
     );
   yield* Console.error(
-    `Clickbox: Checking all ${number(content.rows)} rows (${size(content.bytes)}) of ${r.table} against the new table. Nothing is written, and writes do not need to be paused yet.`,
+    `Clickbox: Looking for rows that do not fit the new table, in ${number(content.rows)} rows (${size(content.bytes)}) of ${r.table}. This finds most problems, not all of them. Nothing is written, and writes do not need to be paused yet.`,
   );
   const { refused, skipped } = yield* rehearse(
     r.table,
@@ -973,7 +973,7 @@ export const waitingRebuild = Effect.fn("Rebuild.waiting")(function* (
         views.length ? `These views read it: ${views.join(", ")}.` : "",
         applies || started
           ? (unchecked.note ?? "")
-          : "clickbox migrate apply first checks all of them against the new table.",
+          : "clickbox migrate apply first looks for rows that do not fit the new table.",
         ...(first.length ? ["Do not pause writes yet.", ...first] : []),
         `${first.length ? "After that, pause" : "Pause"} writes, then run clickbox rebuild run ${r.table} --ingestion-paused.`,
         keepPaused(r),

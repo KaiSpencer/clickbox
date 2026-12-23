@@ -71,9 +71,8 @@ const simpleIndex =
   /^(minmax|set|bloom_filter|ngrambf_v1|tokenbf_v1|sparse_grams|text)$/i;
 
 /**
- * Everything in the definition of a table that ClickHouse computes for each
- * inserted row: from the definition itself, so that nothing is forgotten. The
- * copy names every stored column, so it computes no defaults.
+ * What ClickHouse computes for an inserted row, as far as the definition of the
+ * table shows it. The copy names all stored columns, so it computes no defaults.
  */
 export const computedOnInsert = Effect.fn("Rebuild.computedOnInsert")(
   function* (sql: string) {
@@ -158,8 +157,9 @@ const row = Schema.decodeUnknownEffect(
 );
 
 /**
- * Computes for every row what an insert into the new table computes, and writes
- * nothing. Gives a reason to refuse, or what it could not check.
+ * Computes for the old rows what an insert into the new table computes, and
+ * writes nothing. Gives a reason to refuse, or what it could not check. It is a
+ * help and can miss things. The guide lists what it is known to miss.
  */
 export const rehearse = Effect.fn("Rebuild.rehearse")(function* (
   table: string,
@@ -212,7 +212,7 @@ export const rehearse = Effect.fn("Rebuild.rehearse")(function* (
     const limit = limitOf(error);
     if (!limit && !/^(QUERY_WAS_CANCELLED|ABORTED)/.test(error.reason ?? ""))
       return undefined;
-    return `The check of all rows of ${table} did not finish: ClickHouse stopped it with ${code(error)}${limit?.setting ? `, because of the setting ${limit.setting}` : ""}. It found nothing wrong with the rows so far. ${limit ? "Raise the limit, then try again." : "Try again."}`;
+    return `The check of ${table} did not finish: ClickHouse stopped it with ${code(error)}${limit?.setting ? `, because of the setting ${limit.setting}` : ""}. It found nothing wrong with the rows so far. ${limit ? "Raise the limit, then try again." : "Try again."}`;
   };
   // ClickHouse can write values of the rows into its messages, so only the code.
   const failing = ({ what, sql }: Part, error: DatabaseError) =>

@@ -393,7 +393,7 @@ Needs `clickbox-cli` 0.10.0 or later.
 
 | Command | Purpose | Connects |
 | --- | --- | --- |
-| `create` | Write the migration that gives a table the keys in `schema/` | Only if `CLICKBOX_URL` is set, to check the target and read all rows of the table |
+| `create` | Write the migration that gives a table the keys in `schema/` | Only if `CLICKBOX_URL` is set, to check the target and look for rows that do not fit |
 | `run` | Copy and compare the rows in batches | Yes |
 | `status` | Show the progress and the next step | Yes |
 | `pause` | Request a stop between batches | Yes |

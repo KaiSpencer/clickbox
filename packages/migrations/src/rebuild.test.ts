@@ -358,7 +358,7 @@ it("the guide sets everything that the copy sets", () => {
   });
 });
 
-it.effect("finds everything that an insert computes in a definition", () =>
+it.effect("finds what an insert computes in a definition", () =>
   Effect.gen(function* () {
     const found = yield* computedOnInsert(
       `CREATE TABLE t (

@@ -74,27 +74,30 @@ RENAME TABLE events_new TO events_old_20261223150000;
 
 The new table keeps everything else: codecs, comments, defaults, constraints, settings, indexes and projections. Clickbox replays the migration offline and writes it only if the result is exactly what `schema/` defines.
 
-If `CLICKBOX_URL` is set, `create` also asks that database for everything that would stop the rebuild later, such as missing grants, row policies, an unfinished backfill, or a dictionary that reads the table. It changes nothing there. If the server cannot be reached, it still writes the migration and says that nothing was checked.
+If `CLICKBOX_URL` is set, `create` also looks in that database for things that would stop the rebuild later, such as missing grants, row policies, an unfinished backfill, or a dictionary that reads the table. It changes nothing there. If the server cannot be reached, it still writes the migration and says that nothing was checked.
 
 Review the file and commit it with the change to `schema/`. Do not add statements to it.
 
-### The check of all rows
+### The check before the pause
 
-`create` and the `migrate apply` that waits for the copy also read every row of the table, and compute what ClickHouse computes when it inserts that row into the new table: the new types, keys, constraints, indexes and projections. So you learn before the pause that, for example, `toDate(day)` fails for some rows, or that the limit `max_rows_to_read` is too low for the comparison at the end of the copy. The check writes nothing, writes can continue, and you can stop it at any time.
+`create` and the `migrate apply` that waits for the copy also read the rows of the table, and look for values that the new table would refuse: in the new types, keys, constraints, indexes and projections. For example, you learn that `toDate(day)` fails for some rows while writes still continue. The check writes nothing, and you can stop it at any time. `migrate plan` and `rebuild run` do not repeat it.
 
 It reads the table twice. On a test table with 8 million rows it took about 3 seconds each time, and the copy took 19. Expect more if the new keys or projections are costly to compute.
 
-`migrate plan` and `rebuild run` do not repeat it.
+**The check finds most problems, not all of them.** A copy can still stop after you have paused writes. `events` then keeps all its rows and stays in use, and you can resume writes. Then run `rebuild status events`, which says how to go on. To clean up and start again, correct the cause, run `rebuild restart events`, and go back to step 3. See [if it stops](#if-it-stops).
 
-**Limits of your account.** Clickbox cannot know in advance how many bytes or columns the copy needs. If one of these settings is above 0, `create`, `plan`, `apply` and the start of the copy refuse, however high it is: `max_bytes_to_read`, `max_bytes_to_read_leaf`, `max_columns_to_read`, `max_temporary_columns` and `max_temporary_non_const_columns`. Remove the limit for this account during the rebuild, or use another account.
+These can stop a copy without a warning from the check:
 
-**What can still stop the copy.** The old table keeps all its rows if any of this happens. See [if it stops](#if-it-stops).
+- a row that does not fit and arrives after the check
+- a time limit, such as `max_execution_time`, `max_estimated_execution_time` or `min_execution_speed`, because the copy takes longer than the check
+- a memory limit, such as `max_memory_usage` or `max_memory_usage_for_user`, or a server that runs out of memory
+- a full disk, also because of `min_free_disk_ratio_to_perform_insert` or `max_temporary_data_on_disk_size_for_query`
+- a [quota](https://clickhouse.com/docs/concepts/features/configuration/server-config/quotas), or a limit on queries at the same time, such as `max_concurrent_queries_for_user`
+- too many parts, or a lost connection
+- `max_rows_to_group_by`, if the new table gets more partitions than that
+- a sorting key with `DESC`. The check cannot compute it, and says so.
 
-- A time limit, such as `max_execution_time`, `max_estimated_execution_time` or `min_execution_speed`. The copy takes longer than the check.
-- A memory limit, such as `max_memory_usage` or `max_memory_usage_for_user`, or a server that runs out of memory.
-- A full disk, also because of `min_free_disk_ratio_to_perform_insert` or `max_temporary_data_on_disk_size_for_query`.
-- A [quota](https://clickhouse.com/docs/concepts/features/configuration/server-config/quotas), or a limit on queries at the same time, such as `max_concurrent_queries_for_user`.
-- Too many parts, a lost connection, or a row that does not fit and arrives after the check.
+Clickbox cannot know in advance how many bytes or columns the copy needs. So `create`, `plan`, `apply` and the start of the copy refuse if one of these settings is above 0, however high it is: `max_bytes_to_read`, `max_bytes_to_read_leaf`, `max_columns_to_read`, `max_temporary_columns` and `max_temporary_non_const_columns`. Remove the limit for this account during the rebuild, or use another account.
 
 ## 2. Create the new table
 
@@ -103,7 +106,7 @@ npx clickbox migrate plan
 npx clickbox migrate apply
 ```
 
-If `events` holds rows, `apply` [checks all of them](#the-check-of-all-rows), creates an empty `events_new` and stops there with exit code 1. That is expected:
+If `events` holds rows, `apply` [checks them](#the-check-before-the-pause), creates an empty `events_new` and stops there with exit code 1. That is expected:
 
 ```text
 1 statements applied. events holds 12,400,000 rows (1.9 GiB, 80.0 GiB free). Pause writes, then run clickbox rebuild run events --ingestion-paused. Keep writes to events paused until clickbox migrate apply has swapped the tables.
@@ -269,7 +272,7 @@ With `CLICKBOX_URL`, it also stops for:
 - missing grants, settings that your account may not change, too little disk space, or a database that is not `Atomic`
 - a `DEFAULT` such as `now()` that older rows do not store
 - rows that do not fit the new table, such as text that the new key cannot read as a date, or rows that are older than a constraint and break it
-- a limit that stops the [check of all rows](#the-check-of-all-rows), or a limit on the bytes or columns that a statement reads
+- a limit that stops the [check before the pause](#the-check-before-the-pause), or a limit on the bytes or columns that a statement reads
 
 Incremental views that read the table stay as they are. The copy does not run them, and after the swap they get new rows from the new table. A view with `REFRESH` that adds rows to the table is a writer: stop it with `SYSTEM STOP VIEW` when you pause writes, and start it after the swap.
 
