@@ -51,7 +51,7 @@ Keep four inputs separate. Generate compares the desired schema with all committ
 
 Cache reconstructed states locally under ignored `.clickbox/`. Invalidate from the first changed migration and include external definitions, configuration, engine version and adapter version in cache identity. A cold replay must give the same answer. Never run operational backfills or arbitrary data writes during schema reconstruction.
 
-Generate, adopt, reconcile and the desired schema create objects in one order, from `order.ts`. Tables come before materialized views, by name or file as before, and an object moves only if one after it reads it. Plans and approval tokens hash the SQL in that order, so changing it for objects that Clickbox already accepts would make confirmed plans stale.
+Generate, adopt, reconcile and the desired schema create objects in one order, from `order.ts`: tables, then ordinary views, each after the views that it reads, then materialized views. Plans and approval tokens hash the SQL in that order, and adoption compares a saved baseline with it. Never move objects that Clickbox already accepts, not even a refreshable view behind the one in its `DEPENDS ON`.
 
 Within a command, one chDB session replays the history once and continues when the expected schema only gains statements, so approval, preflight and the final check compare the live target with one expectation. The cache holds only that expected schema. Anything read from the target (definitions, identities, journal, mutations and grants) is read again at every step and never kept.
 
