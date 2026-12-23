@@ -191,6 +191,14 @@ it("counts a closed copy as finished only if no insert is open", () => {
   ];
   const open = event("v2/insert/1", "started");
   expect(unfinished(first)).toEqual([job]);
+  // A second command proves the same end after everything is done.
+  const all = [
+    ...first,
+    event("v2/check/0", "verified"),
+    event("verified", "verified"),
+  ];
+  expect(unfinished(all)).toEqual([]);
+  expect(unfinished([...all, first[1]!])).toEqual([]);
   expect(unfinished([closed])).toEqual([]);
   // Nothing was ever sent.
   const refused = event("v2/insert/0", "started", "refused");

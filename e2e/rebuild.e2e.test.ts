@@ -673,7 +673,7 @@ serverTests("Rebuild", (it) => {
       yield* Effect.promise(() =>
         other
           .command({
-            query: "SELECT throwIf(1)",
+            query: "INSERT INTO events_new (nothing) SELECT 1",
             query_id: net.requests.find((r) => r.fault)!.queryId!,
           })
           .catch(() => {}),
@@ -1184,6 +1184,42 @@ serverTests("Rebuild", (it) => {
       yield* Effect.promise(() => running);
       yield* p.settle;
       yield* p.restart();
+      yield* p.finish();
+    }),
+  );
+  it.effect("does not copy after a restart without an end", () =>
+    Effect.gen(function* () {
+      const p = yield* created();
+      // This run reads the jobs before the restart, and the migrations after it.
+      const slow = yield* hold(p.url, (sql) =>
+        /^SELECT COLUMNS.*FROM clickbox\.j_\w+(?<!_backfills)\b/.test(sql),
+      );
+      const run = start(p, slow.url, ["rebuild", "run", "events", ...paused]);
+      yield* slow.waiting;
+      const net = yield* faulty(p.url, {
+        match: /\/restart".*"phase":"succeeded"/s,
+        fault: "close",
+      });
+      yield* p.restart(net.url, /./);
+      slow.release();
+      expect(yield* Effect.promise(() => run)).toContain(
+        "nobody recorded its end",
+      );
+      expect(slow.sent(COPY)).toHaveLength(0);
+      yield* p.settle;
+      yield* p.finish();
+    }),
+  );
+  it.effect("needs a journal that records the new table", () =>
+    Effect.gen(function* () {
+      const p = yield* project();
+      yield* p.command(`ALTER TABLE ${p.journal} DROP COLUMN table_ids`);
+      yield* p.cmd(["migrate", "apply"], /ADD COLUMN IF NOT EXISTS table_ids/);
+      expect(yield* p.uuid("events_new")).toBeUndefined();
+      yield* p.command(
+        `ALTER TABLE ${p.journal} ADD COLUMN IF NOT EXISTS table_ids String`,
+      );
+      yield* p.cmd(["migrate", "apply"], waiting);
       yield* p.finish();
     }),
   );

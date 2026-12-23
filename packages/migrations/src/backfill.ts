@@ -590,10 +590,19 @@ export const unfinishedJobs = Effect.fn("Backfill.unfinished")(function* (
 
 const count = (job: Job) =>
   Math.ceil((job.spec.to - job.spec.from) / job.spec.batchSize);
-export const eventsFor = (events: readonly Event[], name: string) =>
-  events
-    .filter((e) => e.path.startsWith(name + "/"))
+export const eventsFor = (events: readonly Event[], name: string) => {
+  // Two commands can prove the same end of an attempt, and the second row can
+  // arrive after everything else.
+  const ends = new Set<string>();
+  return events
+    .filter((e) => {
+      if (!e.path.startsWith(name + "/")) return false;
+      if (e.phase !== "succeeded" && e.phase !== "failed") return true;
+      const end = JSON.stringify([e.path, e.attempt, e.phase, e.digest]);
+      return !ends.has(end) && !!ends.add(end);
+    })
     .map((e) => ({ ...e, path: e.path.slice(name.length + 1) }));
+};
 
 const replacesTable = (path: string, job: string, waiting: string) =>
   fault(

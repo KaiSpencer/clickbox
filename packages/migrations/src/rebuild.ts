@@ -4,6 +4,7 @@ import * as Schema from "effect/Schema";
 import {
   checkMigrations,
   checkOtherRuns,
+  insertAttempt,
   insertFailed,
   insertOutcome,
   running,
@@ -26,7 +27,7 @@ import {
   tableIdentity,
   tableUuid,
 } from "./deploy.ts";
-import { jobJournal, MigrationJournal } from "./journal.ts";
+import { jobJournal, JournalName, MigrationJournal } from "./journal.ts";
 import {
   jobLabel,
   rebuildJob,
@@ -555,6 +556,26 @@ const checkQuiet = Effect.fn("Rebuild.checkQuiet")(function* (
     );
 });
 
+const recordsIdentity = Effect.fn("Rebuild.recordsIdentity")(function* (
+  r: Rebuild,
+) {
+  const journal = yield* JournalName;
+  const columns = yield* read(
+    { name: Schema.String },
+    "SELECT name FROM system.columns WHERE database={db:String} AND table={table:String}",
+    {
+      db: journal.split(".")[0]!,
+      table: journal.split(".").at(-1)!,
+    },
+  );
+  // apply creates a journal that does not exist yet.
+  if (columns.length && !columns.some((c) => c.name === "table_ids"))
+    return yield* fault(
+      r.create.path,
+      `A rebuild needs the UUID of the new table in the journal. Run ALTER TABLE ${journal} ADD COLUMN IF NOT EXISTS table_ids String, then try again. Nothing was created.`,
+    );
+});
+
 /**
  * The first rebuild that has rows to copy. `migrate apply` runs only what comes
  * before `index`, because it never copies stored rows itself.
@@ -571,7 +592,9 @@ export const waitingRebuild = Effect.fn("Rebuild.waiting")(function* (
     return yield* fault(rebuilds[0]!.copy.path, "A project UUID is required.");
   const history = yield* jobJournal(id).read;
   for (const r of rebuilds) {
-    if (!pending.includes(r.create)) {
+    // Without its UUID, no command could settle or restart the copy.
+    if (pending.includes(r.create)) yield* recordsIdentity(r);
+    else {
       const tracked = (yield* recordedIdentities(
         steps.slice(0, steps.length - pending.length),
         events,
@@ -897,7 +920,7 @@ const rebuildAction = Effect.fn("Rebuild.action")(function* (
     const { sql, verify } = copy.batches[b.index]!;
     const path = job + "/" + writePath(b.index);
     if (b.phase === "pending" || b.phase === "rejected") {
-      const attempt = crypto.randomUUID();
+      const attempt = insertAttempt(sql);
       const event = { path, digest, attempt };
       const started = performance.now();
       yield* startAttempt(journal, event);
@@ -948,10 +971,11 @@ const rebuildAction = Effect.fn("Rebuild.action")(function* (
   });
   const left = batches.filter((b) => b.phase !== "verified");
   for (const b of left.slice(0, limit)) {
-    if (
-      (yield* journal.read).filter((e) => e.path === job + ".pause").length >
-      pauses
-    )
+    const now = yield* journal.read;
+    // A restart can have made this table after the first read.
+    if (openRestarts(r, now).length)
+      return yield* fault(r.fresh, lostRestart(r));
+    if (now.filter((e) => e.path === job + ".pause").length > pauses)
       return result({ state: "paused", completed }, keepPaused(r));
     // An interrupted run would lose the outcome of its insert.
     yield* Effect.uninterruptible(copyBatch(b));
@@ -1066,7 +1090,7 @@ const resolve = Effect.fn("Rebuild.resolve")(function* (
         : "No insert has an unknown outcome.",
     );
   const closed = records.some((e) => e.path === "closed");
-  const failed = yield* insertFailed(event.attempt, r.fresh);
+  const failed = yield* insertFailed(event.attempt);
   if (failed && !closed)
     return yield* fault(
       r.table,

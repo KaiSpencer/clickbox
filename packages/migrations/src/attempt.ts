@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { Database } from "@clickbox/core";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
@@ -198,18 +199,24 @@ export const insertOutcome = Effect.fn("Attempt.insertOutcome")(function* (
     return yield* uncertain;
 });
 
+// The ID of an insert, with a part that shows in the query log which statement
+// had it. Anybody can use an ID again.
+const sqlHash = (sql: string) =>
+  createHash("sha256").update(sql).digest("hex").slice(0, 16);
+export const insertAttempt = (sql: string) =>
+  crypto.randomUUID() + ":" + sqlHash(sql);
+
 // Proves that an INSERT has ended with an error. It can have written some rows.
 export const insertFailed = Effect.fn("Attempt.insertFailed")(function* (
   attempt: string,
-  target: string,
 ) {
   const db = yield* Database;
   if (yield* running(attempt)) return false;
   const rows = yield* db
     .rows(
-      `SELECT type, toUInt8(current_database=currentDatabase() AND startsWith(trimLeft(query),{insert:String})) AS matches
+      `SELECT type, toUInt8(current_database=currentDatabase() AND startsWith(lower(hex(SHA256(query))),{hash:String})) AS matches
     FROM system.query_log WHERE query_id={attempt:String} AND is_initial_query AND type != 'QueryStart' LIMIT 2`,
-      { attempt, insert: `INSERT INTO ${target} ` },
+      { attempt, hash: attempt.split(":")[1] ?? "none" },
     )
     .pipe(Effect.catch(() => Effect.succeed([])));
   return loggedException(rows);
