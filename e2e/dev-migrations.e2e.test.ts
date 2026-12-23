@@ -51,6 +51,8 @@ test("a project with only migrations", async () => {
     "-- events\n" + events + ";\nINSERT INTO events VALUES (2, 'known');\n",
   );
   await said("INSERT INTO events VALUES (2, 'known')");
+  // Only the new migration has the table that this query reads.
+  await write("queries/totals.sql", "SELECT id FROM totals\n");
   await write(
     second,
     `CREATE TABLE totals (id UInt64) ENGINE = MergeTree ORDER BY id;
@@ -66,7 +68,7 @@ INSERT INTO events VALUES (3, 'later');
   await said("20260102000000_totals: its backfill job does not run here");
   await said("copies: only rows inserted from now on reach it.");
   await said("not run, because no migration before it creates this");
-  await said("Checked 1 query against migrations/ · no errors");
+  await said("Checked 2 queries against migrations/ · no errors");
   await write(
     third,
     "ALTER TABLE events DROP COLUMN name;\nALTER TABLE events ADD COLUMN name String;\n",

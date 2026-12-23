@@ -213,6 +213,8 @@ it.live(
         `CREATE MATERIALIZED VIEW r REFRESH EVERY 1 HOUR APPEND TO totals ${empty}AS SELECT id FROM events`;
       const cases = events.replace("a String", "true UInt8, TRUE UInt8");
       const deduplicated = " SETTINGS non_replicated_deduplication_window = 10";
+      const later =
+        "ALTER TABLE r MODIFY QUERY SELECT id + 1 AS id FROM events";
       const direct = "INSERT INTO v (id) VALUES (7)";
       const standard = "ALTER TABLE events MODIFY COLUMN a String DEFAULT 'x'";
       // One of two equal statements is gone.
@@ -251,6 +253,28 @@ it.live(
           [events, "INSERT INTO events VALUES (1, null), (true, 'a')"],
           [events, "INSERT INTO events VALUES (1, NULL), (TRUE, 'a')"],
           0,
+        ],
+        [
+          "query squashed into a view that waits",
+          [events, totals, append("EMPTY "), later],
+          [
+            events,
+            totals,
+            append("EMPTY ").replace("SELECT id", "SELECT id + 1 AS id"),
+          ],
+          0,
+        ],
+        [
+          "query of a view that replaces its table",
+          [events, totals, append("").replace("APPEND ", "")],
+          [
+            events,
+            totals,
+            append("")
+              .replace("APPEND ", "")
+              .replace("SELECT id", "SELECT id + 1 AS id"),
+          ],
+          1,
         ],
         [
           "statement after a rename",
@@ -353,6 +377,25 @@ it.live(
           "view that now runs at once",
           [events, totals, insert, append("EMPTY ")],
           [events, totals, insert, append("")],
+        ],
+        [
+          "query squashed into a view that ran at once",
+          [events, totals, append(""), later],
+          [
+            events,
+            totals,
+            append("").replace("SELECT id", "SELECT id + 1 AS id"),
+          ],
+        ],
+        [
+          "column before a view that ran at once",
+          [events, totals, append("")],
+          [both, totals, append("")],
+        ],
+        [
+          "view that replaces its table and now waits",
+          [events, totals, append("").replace("APPEND ", "")],
+          [events, totals, append("EMPTY ").replace("APPEND ", "")],
         ],
         [
           "view that ran at once and was created again",

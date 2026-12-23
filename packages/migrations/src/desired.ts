@@ -310,9 +310,15 @@ const review = (steps: MigrationSteps, places: MigrationSteps) =>
  * That effect depends on all definitions at that point: a default fills a column
  * that an INSERT leaves out, and a view passes its rows on. To follow the rows
  * would need every rule of ClickHouse, so this takes the whole schema.
+ *
+ * A view with REFRESH also adds rows when it is created, unless it is EMPTY. If
+ * it replaces its table, a later refresh does not depend on the first one, so
+ * only whether that ran counts. A view that the other list never creates is new
+ * and can still run.
  */
 const movesRows = Effect.fn("Schema.movesRows")(function* (
   steps: MigrationSteps,
+  other: MigrationSteps,
 ) {
   const places = placed(steps, 0);
   const reviewed = yield* review(steps, places);
@@ -320,35 +326,25 @@ const movesRows = Effect.fn("Schema.movesRows")(function* (
   const found: { path: string; sql: string; key: string; on: string }[] = [];
   for (const [i, step] of steps.entries()) {
     const { path, sql } = step;
-    if (step.kind === "insert" || !keepsRows(places[i]!, reviewed))
-      found.push({
-        path,
-        sql,
-        key: yield* signature(sql),
-        on: JSON.stringify(yield* replay.at(steps.slice(0, i))),
-      });
+    const parts =
+      step.kind === "view" &&
+      other.some((s) => s.kind === "view" && s.target === step.target)
+        ? yield* viewParts(sql)
+        : undefined;
+    const runs = parts?.refresh && !parts.empty;
+    if (step.kind !== "insert" && !runs && keepsRows(places[i]!, reviewed))
+      continue;
+    const replaced = runs && parts.replaces;
+    found.push({
+      path,
+      sql,
+      key: replaced ? step.target : yield* signature(sql),
+      on: replaced ? "" : JSON.stringify(yield* replay.at(steps.slice(0, i))),
+    });
   }
   return found;
   // Only one replay can be open at a time.
 }, Effect.scoped);
-
-/**
- * Whether each view with REFRESH waits for its schedule, for every time that it
- * is created. ClickHouse does not keep EMPTY, but without it the view already
- * adds rows when it is created.
- */
-const waiting = Effect.fn("Schema.waiting")(function* (steps: MigrationSteps) {
-  const found = new Map<string, { path: string; waits: boolean }>();
-  const times = new Map<string, number>();
-  for (const { kind, target, path, sql } of steps) {
-    const parts = kind === "view" ? yield* viewParts(sql) : undefined;
-    if (!parts?.refresh) continue;
-    const time = times.get(target) ?? 0;
-    times.set(target, time + 1);
-    found.set(target + " " + time, { path, waits: parts.empty });
-  }
-  return found;
-});
 
 /**
  * How a disposable database that was built from one list of migration statements
@@ -369,24 +365,13 @@ export const migrationChanges = Effect.fn("Schema.migrationChanges")(
     const all = yield* Effect.forEach(after, (s) => signature(s.sql));
     const steps = yield* parsed(after);
     if (!done.every((key, i) => key === all[i])) {
-      const old = yield* movesRows(yield* parsed(before));
-      const next = yield* movesRows(steps);
+      const base = yield* parsed(before);
+      const old = yield* movesRows(base, steps);
+      const next = yield* movesRows(steps, base);
       const keys = (list: typeof old) => list.map((step) => step.key);
       const effects = (list: typeof old) =>
         JSON.stringify(list.map(({ key, on }) => [key, on]));
       if (effects(old) === effects(next)) {
-        const created = yield* waiting(yield* parsed(before));
-        const changed = [...(yield* waiting(steps))].filter(
-          ([key, { waits }]) => waits !== (created.get(key)?.waits ?? waits),
-        );
-        if (changed.length)
-          return {
-            safe: false as const,
-            reasons: changed.map(
-              ([key, { path, waits }]) =>
-                `${file(path)}: ${key.split(" ")[0]} ran here ${waits ? "as soon as it was created, but now it waits" : "only on its schedule, but now it runs as soon as it is created"}.`,
-            ),
-          };
         const plan = yield* inPlaceChanges(before, after);
         if (!plan.safe) return plan;
         // The same kinds need a reset here as in a new migration.
