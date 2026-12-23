@@ -2,7 +2,16 @@ import { expect, it } from "@effect/vitest";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { Effect } from "effect";
 import { join } from "node:path";
-import { benchmark, cli, pullRequest, read, repository } from "./ci-fixture.ts";
+import {
+  benchmark,
+  cli,
+  events,
+  first,
+  pullRequest,
+  read,
+  repository,
+  second,
+} from "./ci-fixture.ts";
 import { capture } from "./process.ts";
 
 const typed = { [read]: "SELECT day FROM events" };
@@ -82,6 +91,11 @@ it.live("keeps values of queries out of changed types", () =>
         "SELECT (SELECT max(day) FROM events) AS latest",
         "column latest absent →",
       ],
+      // Without the table that the query names.
+      [
+        "SELECT n.number FROM numbers(10) AS n",
+        "column number absent → UInt64",
+      ],
       // Types can hold values, and ClickHouse can compute their text.
       [value("CAST(1 AS Enum8('private' = 1))"), "→ Enum8(…)`"],
       [
@@ -107,8 +121,17 @@ it.live("keeps values of queries out of changed types", () =>
         "parameter size absent → Decimal(9,2) (string)`",
       ],
       [
+        "SELECT toString({size:Nullable( Decimal( 9 ,  2 ) )}) AS text",
+        "parameter size absent → Nullable( Decimal( 9 , 2 ) ) (string | null)`",
+      ],
+      [
+        "SELECT toString({at:DateTime64(3,  'UTC')}) AS text",
+        "parameter at absent → DateTime64(3, 'UTC') (string)`",
+      ],
+      [
         "SELECT if({v:Enum8('private' = 1, 'b' = 2)} = 'private', toString(id), id) AS v FROM events",
         "Its columns now use a parameter, so they were not compared.",
+        /column size/,
       ],
     ] as const;
     const file = (i: number) => `queries/case${i}.sql`;
@@ -119,13 +142,34 @@ it.live("keeps values of queries out of changed types", () =>
       files(() => "SELECT size FROM events"),
     );
     const text = (yield* pr.run(0)).writes[0]!;
-    for (const [i, [sql, shown]] of cases.entries()) {
+    for (const [i, [sql, shown, hidden]] of cases.entries()) {
       const [, found] = text.split("`" + file(i) + "`");
-      expect(found!.split("\n- ")[0], sql).toContain(shown);
+      const [section] = found!.split("\n- ");
+      expect(section, sql).toContain(shown);
+      if (hidden) expect(section, sql).not.toMatch(hidden);
     }
     expect(text).not.toMatch(
       /private|concat|1234567|912345|true|FROM|id\.day|UUID/,
     );
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.live("says what a new projection and a stored view leave out", () =>
+  Effect.gen(function* () {
+    const pr = yield* pullRequest(
+      {
+        [second]:
+          "ALTER TABLE events ADD PROJECTION by_day (SELECT * ORDER BY day);\nALTER TABLE events ADD COLUMN extra String;",
+      },
+      { [first]: events + "\nCREATE VIEW everything AS SELECT * FROM events;" },
+    );
+    const text = (yield* pr.run(0)).writes[0]!;
+    for (const sentence of [
+      "The projection covers only rows that are inserted from now on. To build it for the others too, run ALTER TABLE events MATERIALIZE PROJECTION `by_day` afterwards.",
+      "DELETE FROM events fails while the table has a projection. To allow it, run ALTER TABLE events MODIFY SETTING `lightweight_mutation_projection_mode` = 'rebuild'",
+      "A view with SELECT `*` keeps the columns it was created with.",
+    ])
+      expect(text).toContain(sentence);
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
