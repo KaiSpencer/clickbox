@@ -57,7 +57,11 @@ const insertInto = Schema.is(
  */
 export const readInsert = Effect.fn("SQL.readInsert")(function* (sql: string) {
   yield* Effect.tryPromise(() => Parser.init());
-  const { error, highlights = [] } = yield* Effect.try(() => Parser.parse(sql));
+  const {
+    error,
+    ast_error,
+    highlights = [],
+  } = yield* Effect.try(() => Parser.parse(sql));
   const bytes = Buffer.from(sql);
   const text = (begin?: number, end?: number) =>
     bytes.toString("utf8", begin, end);
@@ -76,7 +80,7 @@ export const readInsert = Effect.fn("SQL.readInsert")(function* (sql: string) {
     // What follows can be the table, or a parameter for it, or something else.
     for (const { end } of second ? [second, first] : [first]) {
       const tree = yield* parseSql(
-        "INSERT INTO " + text(first.begin, end) + " VALUES",
+        text(highlights[start]!.begin, end) + " VALUES",
       ).pipe(Effect.orElseSucceed(() => undefined));
       if (!tree) continue;
       if (insertInto(tree))
@@ -87,12 +91,11 @@ export const readInsert = Effect.fn("SQL.readInsert")(function* (sql: string) {
       break;
     }
 
+  // The last token is the name of the format, or the word VALUES.
   const last = highlights.at(-1);
   const rows =
-    !error &&
-    last?.type === "identifier" &&
-    isWord(highlights.at(-2), /^FORMAT$/i) &&
-    !/^\s*;?\s*$/.test(text(last.end));
+    ast_error?.startsWith("INSERT with inline data") &&
+    last?.type === "identifier";
   return {
     /** Whether this is an INSERT and not only a query. */
     insert: start >= 0,

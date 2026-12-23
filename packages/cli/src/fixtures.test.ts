@@ -75,6 +75,8 @@ it.effect("reads the table that an INSERT names", () =>
       ["INSERT INTO events$old SELECT 1", ["events$old"]],
       ["INSERT INTO dev /* a */ . /* b */ events SELECT 1", ["dev", "events"]],
       ["INSERT INTO events(a, b)VALUES(1, 2)", ["events"]],
+      ["INSERT INTO TABLE table SELECT 1", ["table"]],
+      ["INSERT INTO TABLE table (id) VALUES (1)", ["table"]],
       ["INSERT INTO dev.{t:Identifier} VALUES (1)", undefined],
       ["INSERT INTO {d:Identifier}.events VALUES (1)", undefined],
       ["WITH 1 AS n INSERT INTO events SELECT n", ["events"]],
@@ -136,6 +138,8 @@ it.effect("looks for no header in the rows of an INSERT", () =>
     for (const source of [
       "INSERT INTO events SELECT v FROM file('a.csv') FORMAT CSV",
       "INSERT INTO events SELECT v FROM file('a.csv') FORMAT CSV;\n",
+      "INSERT INTO events SELECT v FROM file('a.csv') FORMAT CSV; -- rows",
+      "INSERT INTO events SELECT v FROM file('a.csv') FORMAT CSV /* rows */",
       "INSERT INTO events WITH 1 AS a SELECT v FROM url('http://a', CSV)",
       "INSERT INTO events WITH input (v) AS (SELECT 1) SELECT v FROM input",
       "WITH a AS (SELECT * FROM file('a.csv')) SELECT * FROM a input (v)",
