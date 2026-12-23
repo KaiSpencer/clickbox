@@ -174,6 +174,8 @@ it.effect("looks for no header in the rows of an INSERT", () =>
       "INSERT INTO events VALUES (1)",
       "INSERT INTO events SELECT v FROM input('v String') UNION ALL SELECT v FROM file('a.csv') FORMAT JSONEachRow\n{\"v\":\"a\"}",
       "INSERT INTO events FORMAT CSVWithNames\nv\nhello",
+      "INSERT INTO events FORMAT TSVRawWithNames\nv\nhello",
+      "INSERT INTO events SELECT v FROM input('v String') UNION ALL SELECT v FROM file('a.tsv') FORMAT RawBLOB\nabc",
       "SELECT v FROM file('a.csv')",
     ])
       expect(yield* settings(source), source).toBe(undefined);
