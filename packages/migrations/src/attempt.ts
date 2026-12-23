@@ -148,19 +148,34 @@ export const checkMigrations = Effect.fn("Attempt.checkMigrations")(function* (
     );
 });
 
-// Which limit stopped a write, for the end of a message. ClickHouse can have
-// written some rows before that, so the outcome stays unknown.
-export function stoppedBy(error: {
-  readonly reason?: string;
-  readonly cause?: unknown;
-}) {
-  if (!/^(TOO_MANY_|MEMORY_LIMIT_|TIMEOUT_)/.test(error.reason ?? ""))
-    return "";
-  const text = error.cause instanceof Error ? error.cause.message : "";
-  const setting = text.includes("Limit for rows to GROUP BY")
-    ? "max_rows_to_group_by"
-    : /controlled by '(\w+)' setting/.exec(text)?.[1];
-  return ` ClickHouse stopped it with ${error.reason}${setting ? `, because of the setting ${setting}` : ""}.`;
+type Failed = { readonly reason?: string; readonly cause?: unknown };
+
+// ClickHouse names the setting in only some of its messages.
+const limits = [
+  [/Limit for rows to GROUP BY/, "max_rows_to_group_by"],
+  [/to read exceeded, max rows/, "max_rows_to_read"],
+  [/to read exceeded, max bytes/, "max_bytes_to_read"],
+  [/^Timeout exceeded: elapsed/, "max_execution_time"],
+  [/^Query memory limit exceeded/, "max_memory_usage"],
+  [/^User memory limit exceeded/, "max_memory_usage_for_user"],
+] as const;
+// The limit that stopped a statement, and its setting if that is known.
+export function limitOf({ reason = "", cause }: Failed) {
+  if (!/^(TOO_MANY_|TOO_SLOW|MEMORY_LIMIT_|TIMEOUT_|QUOTA_)/.test(reason))
+    return undefined;
+  const text = cause instanceof Error ? cause.message : "";
+  const setting =
+    /controlled by '(\w+)' setting/.exec(text)?.[1] ??
+    limits.find(([message]) => message.test(text))?.[1];
+  return { reason, setting };
+}
+
+// Which limit stopped a statement, for the end of a message. ClickHouse can
+// have written some rows before that, so the outcome of a write stays unknown.
+export function stoppedBy(error: Failed) {
+  const limit = limitOf(error);
+  if (!limit) return "";
+  return ` ClickHouse stopped it with ${limit.reason}${limit.setting ? `, because of the setting ${limit.setting}` : ""}.`;
 }
 
 export const running = Effect.fn("Attempt.running")(function* (
