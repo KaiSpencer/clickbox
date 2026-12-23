@@ -187,6 +187,8 @@ it.live(
         "RENAME TABLE tmp TO other",
       ];
       const rename = "ALTER TABLE events RENAME COLUMN a TO c";
+      const away = "ALTER TABLE v MODIFY QUERY SELECT id FROM other";
+      const more = totals.replace("totals", "more");
       // One of two equal statements is gone.
       expect(
         yield* changes([events, insert, insert], [events, insert]),
@@ -201,6 +203,26 @@ it.live(
           "view that no later insert reaches",
           [events, other, insert.replace("events", "other")],
           [events, other, totals, view, insert.replace("events", "other")],
+          2,
+        ],
+        [
+          "view on a table that a later view fills",
+          [
+            events,
+            totals,
+            other,
+            insert.replace("events", "other"),
+            view.replace("VIEW v", "VIEW w").replace("events", "other"),
+          ],
+          [
+            events,
+            totals,
+            other,
+            more,
+            "CREATE MATERIALIZED VIEW x TO more AS SELECT id FROM totals",
+            insert.replace("events", "other"),
+            view.replace("VIEW v", "VIEW w").replace("events", "other"),
+          ],
           2,
         ],
         [
@@ -235,6 +257,11 @@ it.live(
           "view before an insert",
           [events, totals, insert, view],
           [events, totals, view, insert],
+        ],
+        [
+          "insert before the view reads another table",
+          [events, totals, other, view, away, insert],
+          [events, totals, other, view, insert, away],
         ],
         [
           "view behind a view before an insert",
@@ -512,6 +539,100 @@ it.live(
         is: "altered",
       });
       expect(loads).toHaveLength(1);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  20_000,
+);
+
+it.live(
+  "rows of an earlier INSERT are also found after a rename or behind a view",
+  () =>
+    Effect.gen(function* () {
+      const other = events.replace("events", "other");
+      const direct = "INSERT INTO totals VALUES (1)";
+      for (const [before, schema, after] of [
+        [
+          [events, insert, "RENAME TABLE events TO other"],
+          [other],
+          [other, insert.replace("events", "other")],
+        ],
+        [
+          [events, totals, view, insert],
+          [events, totals, view],
+          [events, totals, view, direct],
+        ],
+      ] as const) {
+        const { server, loads } = yield* devServer(
+          "/project",
+          steps(...before),
+          (_, answer) => answer(),
+        );
+        const start = (
+          source: "schema" | "migrations",
+          statements: readonly string[],
+        ) =>
+          apply(
+            server,
+            {
+              statements: steps(...statements),
+              notes: [],
+              tables: [],
+              source,
+            },
+            "keep",
+            () => true,
+          ).pipe(connected(server));
+        expect(yield* start("schema", schema)).toMatchObject({ is: "altered" });
+        expect(yield* start("migrations", after)).toMatchObject({
+          is: "risky",
+          reasons: [expect.stringContaining("add the same rows again")],
+        });
+        expect(loads).toEqual([]);
+      }
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  20_000,
+);
+
+it.live(
+  "nothing new is taken for a table or column that the user made",
+  () =>
+    Effect.gen(function* () {
+      const { server, writes, columns } = yield* devServer(
+        "/project",
+        steps(events),
+        (_, answer) => answer(),
+      );
+      columns.push(
+        { table: "events", name: "id" },
+        { table: "events", name: "x" },
+        { table: "mine", name: "id" },
+      );
+      const mine = totals.replace("TABLE totals", "TABLE IF NOT EXISTS mine");
+      const start = (source: "schema" | "migrations", ...after: string[]) =>
+        apply(
+          server,
+          { statements: steps(...after), notes: [], tables: [], source },
+          "keep",
+          () => true,
+        ).pipe(connected(server));
+      const column = "ALTER TABLE events ADD COLUMN IF NOT EXISTS x UInt8";
+      const narrow = "ALTER TABLE events MODIFY COLUMN x UInt8 DEFAULT 2";
+      expect(
+        yield* start("migrations", events, column, narrow, mine),
+      ).toMatchObject({
+        is: "risky",
+        reasons: [
+          expect.stringMatching(/^events\.x: this already exists here/),
+          expect.stringMatching(/^mine: this already exists here/),
+        ],
+      });
+      expect(
+        yield* start("schema", events.replace("a String", "a String, x UInt8")),
+      ).toMatchObject({ is: "risky" });
+      expect(writes).toEqual([]);
+      columns.splice(1);
+      expect(
+        yield* start("migrations", events, column, narrow, mine),
+      ).toMatchObject({ is: "altered" });
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   20_000,
 );

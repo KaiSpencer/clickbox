@@ -91,6 +91,14 @@ INSERT INTO events VALUES (3, 'later');
     stdout: all + "3\n7\n",
   });
 
+  // The user made this table, so a migration must not take it over.
+  const fourth = "migrations/20260104000000_mine/migration.sql";
+  await write(fourth, mine.replace("TABLE", "TABLE IF NOT EXISTS") + ";\n");
+  const taken = await dev(project, ...sql(rows));
+  expect(taken).toMatchObject({ code: 1, stdout: "" });
+  expect(taken.stderr).toContain("mine: this already exists here");
+  await rm(join(project.root, dirname(fourth)), { recursive: true });
+
   // Saved definitions that say the same take over without a reset.
   await write("schema/events.sql", events + ";\n");
   await write(

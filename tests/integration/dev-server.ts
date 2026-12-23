@@ -21,6 +21,7 @@ export const devServer = Effect.fn(function* (
   const reads: { count: number; on?: (count: number) => void } = { count: 0 };
   const writes: string[] = [];
   const loads: string[] = [];
+  const columns: { table: string; name: string }[] = [];
   let failing: string | undefined;
   const marker = { id: "ours", project };
   const server = createServer(async (request, response) => {
@@ -36,6 +37,10 @@ export const devServer = Effect.fn(function* (
     if (sql.includes("countIf")) return row({ marked: 1, tables: 1 });
     if (sql.includes("clickbox_dev.project")) return row(marker);
     if (sql.includes("FROM clickbox_dev.applied")) return row(history.at(-1));
+    if (sql.includes("system.columns"))
+      return response.end(
+        columns.map((c) => JSON.stringify(c) + "\n").join(""),
+      );
     if (sql.startsWith("SELECT")) return row({ name: "it" });
     writes.push(sql.trim().split(" ").slice(0, 2).join(" "));
     if (sql.startsWith("INSERT INTO clickbox_dev"))
@@ -71,6 +76,8 @@ export const devServer = Effect.fn(function* (
     history,
     /** Every INSERT of the application's rows. */
     loads,
+    /** What the database has, for a check of new names. */
+    columns,
     /** From now on an INSERT into this table fails. */
     fail: (table: string) => void (failing = table),
     /** `on` runs before the answer to each SELECT, with its number. */

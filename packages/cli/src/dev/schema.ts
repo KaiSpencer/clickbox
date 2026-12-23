@@ -224,16 +224,48 @@ export const same = (
 ) =>
   JSON.stringify(a.map((s) => s.sql)) === JSON.stringify(b.map((s) => s.sql));
 
-// The path of an INSERT from a migration whose rows are still here, although
-// schema/ has taken over. The definitions no longer show them.
+// The path of a statement from migrations that says where the rows of an INSERT
+// are, although schema/ has taken over. The definitions no longer show them.
 const earlier = "earlier/";
-const isInsert = (sql: string) =>
-  classifyMigration(sql).pipe(
-    Effect.map((step) => step.kind === "insert"),
-    // Everything in the history was classified before it ran.
-    Effect.orDie,
-  );
 const isEarlier = ({ path }: Statements[number]) => path.startsWith(earlier);
+
+/** What to remember of these statements once schema/ takes over. */
+const rowsFrom = Effect.fn("Dev.rowsFrom")(function* (statements: Statements) {
+  const kinds = yield* Effect.forEach(statements, (s) =>
+    // Everything in the history was classified before it ran.
+    classifyMigration(s.sql).pipe(Effect.orDie),
+  );
+  if (!kinds.some(({ kind }) => kind === "insert")) return [];
+  return statements
+    .filter((_, i) =>
+      /^(insert|view|renameTable|exchange.*)$/.test(kinds[i]!.kind),
+    )
+    .map((s) => ({ ...s, path: earlier + s.path }));
+});
+
+const Column = Schema.Struct({ table: Schema.String, name: Schema.String });
+/**
+ * What a plan would create although the database has it. Only the user can have
+ * made that, and IF NOT EXISTS would silently take it for the planned one.
+ */
+const taken = Effect.fn("Dev.taken")(function* (
+  adds: readonly { readonly table: string; readonly column?: string }[],
+) {
+  if (!adds.length) return [];
+  const found = yield* (yield* Database)
+    .rows(
+      `SELECT table, name FROM system.columns WHERE database = '${database}'`,
+    )
+    .pipe(Effect.flatMap(decode(Column)));
+  return adds.flatMap(({ table, column }) =>
+    found.some((c) => c.table === table && (!column || c.name === column))
+      ? [
+          (column ? table + "." + column : table) +
+            ": this already exists here, but these definitions did not create it. To keep all other rows, remove or rename it yourself and restart clickbox dev.",
+        ]
+      : [],
+  );
+});
 
 /** A write failed, so the database matches no definitions. Never repeat it. */
 export class Unfinished extends Schema.TaggedError<Unfinished>()("Unfinished", {
@@ -473,9 +505,8 @@ const alter = Effect.fn("Dev.alter")(function* (
 ) {
   const db = yield* Database;
   const kept = whole.filter(isEarlier);
-  for (const { path, sql } of wanted.source === "migrations" ? [] : whole)
-    if (!isEarlier({ path, sql }) && (yield* isInsert(sql)))
-      kept.push({ path: earlier + path, sql });
+  if (wanted.source !== "migrations")
+    kept.push(...(yield* rowsFrom(whole.filter((s) => !isEarlier(s)))));
   const next = [...wanted.statements, ...kept];
   const applied = entry(db, next, position + 2, "applied");
   yield* verify(server, false);
@@ -548,9 +579,13 @@ export const apply = Effect.fn("Dev.apply")(function* (
       const base = whole.filter((s) => !isEarlier(s));
       if (same(base, wanted.statements))
         return outcome({ is: current() ? "unchanged" : "superseded" });
-      const plan = yield* wanted.source === "migrations"
+      const planned = yield* wanted.source === "migrations"
         ? migrationChanges(base, wanted.statements, whole.filter(isEarlier))
         : inPlaceChanges(base, wanted.statements);
+      const conflicts = planned.safe ? yield* taken(planned.adds) : [];
+      const plan = conflicts.length
+        ? { safe: false as const, reasons: conflicts }
+        : planned;
       if (!current()) return outcome({ is: "superseded" });
       if (!plan.safe && mode === "keep")
         return outcome({ is: "risky", reasons: plan.reasons });
