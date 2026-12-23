@@ -68,6 +68,7 @@ serverTests("dependents of a renamed or dropped table", (it) => {
         `TABLE x AS merge('${db}', '^events$')`,
         `TABLE x AS view(SELECT id FROM ${db}.events)`,
         `TABLE x AS mergeTreeIndex('${db}', 'events')`,
+        `TABLE x AS loop('${db}', 'events')`,
         `TABLE x (id UInt32, CONSTRAINT k CHECK id IN (SELECT id FROM ${db}.events)) ENGINE=MergeTree ORDER BY id`,
         `TABLE x (id UInt32, PROJECTION p (SELECT id WHERE id IN (SELECT id FROM ${db}.events) ORDER BY id)) ENGINE=MergeTree ORDER BY id`,
         `TABLE x (id UInt32, y UInt8 DEFAULT hasColumnInTable('${db}', 'events', 'id')) ENGINE=MergeTree ORDER BY id`,
@@ -86,7 +87,7 @@ serverTests("dependents of a renamed or dropped table", (it) => {
       expect(
         impossible.filter(
           (o) =>
-            !/^(TABLE x AS (view|mergeTreeIndex)\(|TABLE x \(id UInt32, (PROJECTION|CONSTRAINT))/.test(
+            !/^(TABLE x AS (view|loop|mergeTreeIndex)\(|TABLE x \(id UInt32, (PROJECTION|CONSTRAINT))/.test(
               o,
             ),
         ),

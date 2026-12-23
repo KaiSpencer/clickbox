@@ -368,13 +368,6 @@ const identifierNode = Schema.is(
     name: Schema.String,
   }),
 );
-// Whether a query has `db.t`, quoted as one name. It can be a column or a table
-// with a dot in its name. The parser gives db.t two parts.
-const quotes = (value: unknown, name: string): boolean =>
-  !!value &&
-  typeof value === "object" &&
-  ((identifierNode(value) && value.name === name && !("name_parts" in value)) ||
-    Object.values(value).some((item) => quotes(item, name)));
 // ClickHouse records no edge for a view, Buffer, Distributed or Merge table.
 // Read the sources from each definition, by name in the object's database.
 export const reads = (
@@ -407,7 +400,6 @@ function readsTable(
     ),
     ...[...read.functions].map((f) => functionReads(f, home, database, table)),
   ]);
-  if (used === true && quotes(ast, name)) return "unclear";
   if (used || !proxy(ast)) return used;
   const engine = ast.storage.engine.name;
   const args = ast.storage.engine.arguments.children;
@@ -426,10 +418,14 @@ const ownPort = Schema.is(
     value: Schema.Struct({ value: Schema.Literals([9000, 9440]) }),
   }),
 );
-// Leaves out the functions that may read another server.
-function onThisServer(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map(onThisServer);
+// Leaves out what may not be the table: a function that may read another
+// server, and `db.t` quoted as one name, which can be a column or a table with a
+// dot in its name. The parser gives db.t two parts.
+function certain(value: unknown, name: string): unknown {
+  if (Array.isArray(value)) return value.map((item) => certain(item, name));
   if (!value || typeof value !== "object") return value;
+  if (identifierNode(value) && value.name === name && !("name_parts" in value))
+    return undefined;
   if (isFunction(value) && tableFunction(value)) {
     const args = value.arguments?.children ?? [];
     if (
@@ -441,10 +437,10 @@ function onThisServer(value: unknown): unknown {
       return undefined;
   }
   return Object.fromEntries(
-    Object.entries(value).map(([key, item]) => [key, onThisServer(item)]),
+    Object.entries(value).map(([key, item]) => [key, certain(item, name)]),
   );
 }
-// The same as readsTable(), but a table of another server is not certain.
+// The same as readsTable(), but true only for a certain use.
 const readsHere = (
   ast: unknown,
   home: string,
@@ -453,7 +449,8 @@ const readsHere = (
 ): Use => {
   const used = readsTable(ast, home, database, table);
   return used === true &&
-    readsTable(onThisServer(ast), home, database, table) !== true
+    readsTable(certain(ast, database + "." + table), home, database, table) !==
+      true
     ? "unclear"
     : used;
 };
@@ -703,11 +700,14 @@ const windowTables = (sql: string) =>
   editorTokens(sql).pipe(
     Effect.map((tokens) => {
       let list = false;
+      const outer: boolean[] = [];
       return tokens.flatMap((t, i) => {
         const word = t.word ? t.text.toUpperCase() : t.text;
         const starts =
           /^(FROM|TO)$/.test(word) ||
           (word === "JOIN" && tokens[i - 1]?.text.toUpperCase() !== "ARRAY");
+        if (word === "(") outer.push(list);
+        if (word === ")") list = outer.pop() ?? false;
         if (starts) list = true;
         // An alias does not end the list of tables, but another clause does.
         else if (/^(JOIN|ON|USING|PREWHERE|WHERE|GROUP|SELECT|\()$/.test(word))

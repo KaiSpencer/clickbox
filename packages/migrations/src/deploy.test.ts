@@ -868,6 +868,66 @@ it.live.each<readonly [string, string, string | undefined, string?]>([
     "Dictionary",
   ],
   [
+    "a dictionary whose WHERE has the table and a column with a dot",
+    "CREATE DICTIONARY other.o (id UInt64) PRIMARY KEY id SOURCE(CLICKHOUSE(TABLE 'x' DB 'other' WHERE 'id IN (SELECT id FROM app.t) AND length(`app.t`) > 0')) LAYOUT(FLAT()) LIFETIME(0)",
+    "other.o uses t",
+    "Dictionary",
+  ],
+  [
+    "a dictionary whose WHERE has the table and a table of another server",
+    "CREATE DICTIONARY other.o (id UInt64) PRIMARY KEY id SOURCE(CLICKHOUSE(TABLE 'x' DB 'other' WHERE 'id IN (SELECT id FROM app.t) OR id IN (SELECT id FROM remote(\\'db2\\', app.t))')) LAYOUT(FLAT()) LIFETIME(0)",
+    "other.o uses t",
+    "Dictionary",
+  ],
+  [
+    "a window view with the table after a subquery",
+    "CREATE WINDOW VIEW other.o (c UInt64) ENGINE = Memory AS SELECT count() AS c FROM (SELECT id FROM other.x WHERE id > 0) AS a, app.t GROUP BY tumble(ts, toIntervalDay('1')) AS w",
+    "other.o uses t",
+    "WindowView",
+  ],
+  [
+    "a window view with a column after a subquery",
+    "CREATE WINDOW VIEW other.o (c UInt64) ENGINE = Memory AS SELECT (SELECT max(id) FROM other.y), app.t AS c FROM other.x AS app GROUP BY tumble(ts, toIntervalDay('1')) AS w",
+    "Cannot tell whether",
+    "WindowView",
+  ],
+  [
+    "a table from loop",
+    "CREATE TABLE other.o AS loop('app', 't')",
+    "other.o uses t",
+    "Proxy",
+  ],
+  [
+    "a table from mergeTreeIndex",
+    "CREATE TABLE other.o AS mergeTreeIndex('app', 't')",
+    "other.o uses t",
+    "Proxy",
+  ],
+  [
+    "a table from merge",
+    "CREATE TABLE other.o AS merge('app', '^t$')",
+    "other.o uses t",
+    "Proxy",
+  ],
+  [
+    "a table from view",
+    "CREATE TABLE other.o AS view(SELECT id FROM app.t)",
+    "other.o uses t",
+    "Proxy",
+  ],
+  [
+    "a constraint with a subquery",
+    "CREATE TABLE other.o (id UInt32, CONSTRAINT k CHECK id IN (SELECT id FROM app.t)) ENGINE = MergeTree ORDER BY id",
+    "other.o uses t",
+    "MergeTree",
+  ],
+  [
+    "a default that looks for a column",
+    "CREATE TABLE other.o (id UInt32, y UInt8 DEFAULT hasColumnInTable('app', 't', 'id')) ENGINE = MergeTree ORDER BY id",
+    "other.o uses t",
+    "MergeTree",
+  ],
+  [
     // The database is the default one of a user, so only a swap stops.
     "a dictionary with a plain name in its query",
     "CREATE DICTIONARY other.o (id UInt64) PRIMARY KEY id SOURCE(CLICKHOUSE(QUERY 'SELECT id FROM t')) LAYOUT(FLAT()) LIFETIME(0)",
