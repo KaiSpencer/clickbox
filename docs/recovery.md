@@ -91,7 +91,11 @@ For each of them, find out whether it was dropped or renamed, also by hand. `sys
 
 **A dropped column or index.** Run `OPTIMIZE TABLE t FINAL`. It rewrites the whole table without the old files, so it can take a while and needs free disk space. On engines such as `ReplacingMergeTree` it also merges rows. Then run the Clickbox command again.
 
-**A renamed column.** The stored values are still under the old name, and queries on the new name return defaults. The next merge deletes the values, so do not run `OPTIMIZE TABLE`. Stop merges at once, pause writes, make a backup, and copy the rows. Use an account that sees every row. A row policy hides rows without an error, also when you compare the counts, and the last step would delete them. In this example, `a` was renamed to `d`. If the query above found more renamed columns, add each of them and use the same expression for each in the same copy, because the last step deletes everything that you did not copy:
+**A renamed column.** The stored values are still under the old name, and queries on the new name return defaults. The next merge deletes the values, so do not run `OPTIMIZE TABLE`. Stop merges at once with `SYSTEM STOP MERGES t`, pause writes and make a backup.
+
+The steps below are only for a table with the `MergeTree` engine and without `MATERIALIZED` columns. Engines such as `ReplacingMergeTree` and `CollapsingMergeTree` can use the order in which rows were inserted to decide which ones stay. A copy does not keep that order, so a later merge could keep an older row, even if every count was right. The copy also computes `MATERIALIZED` columns again. For such a table, keep merges stopped and work out a way to copy it that fits its engine and columns, or restore the table from a backup from before the rename.
+
+Copy the rows. Use an account that sees every row. A row policy hides rows without an error, also when you compare the counts, and the last step would delete them. In this example, `a` was renamed to `d`. If the query above found more renamed columns, add each of them and use the same expression for each in the same copy, because the last step deletes everything that you did not copy:
 
 ```sql
 SYSTEM STOP MERGES t;
