@@ -138,6 +138,7 @@ const judged = (values: {
   after?: Sample[];
   changed?: boolean;
   other?: Sample[];
+  otherChanged?: boolean;
 }) => {
   const fixture = (table: string) => ({
     table,
@@ -175,7 +176,10 @@ const judged = (values: {
         ),
         changed: values.changed ?? false,
       },
-      one("Other", values.other ?? samples(1_000_000, 100), ""),
+      {
+        ...one("Other", values.other ?? samples(1_000_000, 100), ""),
+        changed: values.otherChanged ?? false,
+      },
     ],
   };
   const tests = [
@@ -219,6 +223,7 @@ test("shows what got worse next to the gain", () => {
     samples: loaded,
   } = judged({
     other: samples(1_000_000, 200),
+    otherChanged: true,
   });
   expect(helps).toBe(true);
   const shown: Suggestion = {
@@ -237,7 +242,9 @@ test("shows what got worse next to the gain", () => {
   };
   const text = suggestion(shown);
   expect(text).toMatch(/^Own +id = "1" +120 → 4 +1,000,000 → 1,000 /m);
-  expect(text).toMatch(/^Other \(another query\) +index not used .* ms$/m);
+  expect(text).toMatch(
+    /^Other \(another query\) +index not used .* ms +ms, returns different rows$/m,
+  );
   expect(text).toContain("Inserts: 2 → 1 rows a second. Storage: 1 B → 2 B.");
   expect(text).toContain("users.csv (9 rows), countries.csv (250 rows)");
 });

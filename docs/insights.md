@@ -156,7 +156,7 @@ Keep these limits in mind:
 - **Half of the table** is a threshold that Clickbox chose, not one from ClickHouse, and a table with fewer than ten granules (81,920 rows, unless you set `index_granularity`) never gets a suggestion.
 - The size of the table is from today and the runs are from the whole period. For a table that grows fast, the share comes out too low.
 - If the keys, indexes, projections or `index_granularity` of the table on the server differ from your project, Clickbox does not try anything.
-- Other queries, inserts and storage can get worse. The trial shows all your benchmarks, not only those of this file. Insert speed varies between runs, so treat small differences with care.
+- Other queries, inserts and storage can get worse, and a query whose result depends on the order of the rows can return different ones. The trial shows this for all your benchmarks, not only those of this file. Insert speed varies between runs, so treat small differences with care.
 
 ## Read every server of a cluster
 

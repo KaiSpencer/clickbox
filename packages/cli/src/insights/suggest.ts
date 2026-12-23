@@ -9,7 +9,7 @@ import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import { existsSync, globSync, realpathSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { basename, dirname, resolve } from "node:path";
 import { run as trial, type Report } from "../bench/engine.ts";
 import { median, verdict } from "../bench/report.ts";
 import { snapshot, workload, type Workload } from "../bench/workload.ts";
@@ -35,6 +35,8 @@ export type Benchmark = {
   ms: Change;
   /** Metrics that got clearly worse, such as `memory`. */
   worse: string[];
+  /** Whether it returned different rows with the index. */
+  changed: boolean;
 };
 type Change = { before: number; after: number };
 export type Suggestion = {
@@ -226,11 +228,10 @@ export function judge(
       worse: Object.entries(directions[i]!).flatMap(([key, direction]) =>
         direction === "Regression" ? [key] : [],
       ),
+      changed: c.changed,
     };
   });
-  const own = report.cases.flatMap((c, i) =>
-    benchmarks[i]!.own ? [{ ...benchmarks[i]!, i, changed: c.changed }] : [],
-  );
+  const own = benchmarks.flatMap((b, i) => (b.own ? [{ ...b, i }] : []));
   // Fewer rows can have another cause, so the plan has to show the index too.
   const helped = own.filter(
     ({ granules: kept, i }) =>
@@ -309,7 +310,8 @@ export const suggest = Effect.fn("Insights.suggest")(function* ({
   };
   const migrations = from(target.migrations);
   const inProject =
-    target.root === process.cwd()
+    target.root === process.cwd() &&
+    (!target.config || basename(target.config) === "tsconfig.json")
       ? ""
       : ` -p ${from(target.config ?? target.root)}`;
   const started = usage ? usage.runs - usage.refused : 0;

@@ -801,9 +801,9 @@ export function suggestion({ message, trial }: Suggestion) {
       : "index not used",
     arrow(b.rows, number),
     arrow(b.ms, duration),
-    b.worse.join(", "),
+    [...b.worse, ...(b.changed ? ["returns different rows"] : [])].join(", "),
   ];
-  const worse = trial.benchmarks.some((b) => b.worse.length);
+  const worse = trial.benchmarks.some((b) => b.worse.length || b.changed);
   const { samples, inserts, storage, version } = trial;
   return [
     "Suggestion: " + message,
