@@ -15,6 +15,7 @@
     "./replicas": "./src/replicas.ts",
     "./source": "./src/source.ts",
     "./local": "./src/local.ts",
+    "./leftovers": "./src/leftovers.ts",
     "./changes": "./src/changes.ts",
     "./definition": "./src/definition.ts",
     "./validate": "./src/validate.ts",

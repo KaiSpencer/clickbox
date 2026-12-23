@@ -17,6 +17,7 @@ import {
   waits,
 } from "./model.ts";
 import { checkCopied, checkLateWrites, waitingRebuild } from "./rebuild.ts";
+import { additions, notReady, waiting } from "./leftovers.ts";
 import { olderServer } from "./older-server.ts";
 import { replacedBy } from "./definition.ts";
 import { drift, tableIds } from "./schema.ts";
@@ -78,6 +79,8 @@ type Live = {
   replaced: Map<string, string>;
   rewrites: ReadonlySet<string>;
   absent: ReadonlySet<string>;
+  // The names that each statement adds.
+  added: Effect.Success<ReturnType<typeof additions>>;
   // Statements on ordinary views.
   ordinary: Reviewed["ordinary"];
   // Attempts in the journal at plan time, and those of this process.
@@ -196,6 +199,21 @@ const execute = Effect.fn("Migrator.execute")(function* (
     step.kind === "ordinaryView" && step.replace
       ? live?.identities.get(step.target)
       : undefined;
+  const unsent = (reason: string) =>
+    new InvalidMigration({
+      path: step.path,
+      reason: reason + " This statement was not sent.",
+    });
+  if (live) {
+    const reason = yield* notReady(
+      step.target,
+      live.added.get(step.path) ?? [],
+    );
+    if (reason) return yield* unsent(reason);
+  }
+  const sender =
+    live && !nothing ? yield* waiting(step) : { db, refused: undefined };
+  if (sender.refused !== undefined) return yield* unsent(sender.refused);
   const attempt = [crypto.randomUUID(), identity, other, old]
     .filter(Boolean)
     .join(":");
@@ -305,7 +323,12 @@ const execute = Effect.fn("Migrator.execute")(function* (
   const result = yield* Effect.result(
     nothing || copied
       ? Effect.void
-      : db.command(step.sql, attempt, undefined, step.kind === "modifyColumn"),
+      : sender.db.command(
+          step.sql,
+          attempt,
+          undefined,
+          step.kind === "modifyColumn",
+        ),
   );
   if (result._tag === "Failure") {
     const error = result.failure;
@@ -556,8 +579,8 @@ const applyLive = Effect.fn("Migrator.applyLive")(function* (
     jobs: pending.some((step) => step.requires),
   });
   yield* checkBaseline(pending);
-  const waiting = yield* waitingRebuild(id, steps, pending, history);
-  const now = pending.slice(0, waiting?.index);
+  const copyStop = yield* waitingRebuild(id, steps, pending, history);
+  const now = pending.slice(0, copyStop?.index);
   const missingJobs = yield* jobsWithoutFiles(root, id, now);
   const approved = yield* preflight(
     root,
@@ -579,6 +602,7 @@ const applyLive = Effect.fn("Migrator.applyLive")(function* (
     replaced: replacedBy(steps.slice(0, steps.length - pending.length)),
     rewrites: reviewed.rewrites,
     absent: reviewed.absent,
+    added: yield* additions(steps, reviewed.absent),
     ordinary: reviewed.ordinary,
     attempts: new Set(history.map((e) => e.attempt)),
     unfinished: (step: MigrationSteps[number]) =>
@@ -612,7 +636,7 @@ const applyLive = Effect.fn("Migrator.applyLive")(function* (
       ),
     after: (step: MigrationSteps[number]) => checkLateWrites(id, steps, step),
   };
-  if (waiting && !now.length) return yield* new InvalidMigration(waiting);
+  if (copyStop && !now.length) return yield* new InvalidMigration(copyStop);
   if (token !== confirm)
     return yield* new InvalidMigration({
       path: "apply",
@@ -648,12 +672,12 @@ const applyLive = Effect.fn("Migrator.applyLive")(function* (
     }
   }
   completed.push(...(yield* executePending(now.slice(start), live)));
-  if (waiting) {
+  if (copyStop) {
     const stop = approved.views?.stops.get(now.length);
     return yield* new InvalidMigration({
-      path: waiting.path,
+      path: copyStop.path,
       reason:
-        `${completed.length} statements applied. ${waiting.reason}` +
+        `${completed.length} statements applied. ${copyStop.reason}` +
         (stop ? yield* outdatedUntilLater(stop.kept, stop.expected) : ""),
     });
   }
@@ -753,10 +777,10 @@ function makeMigrator(lock: Semaphore.Semaphore) {
             history.filter((e) => e.phase === "failed").map((e) => e.path),
           );
           if (preview) yield* checkBaseline(pending);
-          const waiting = preview
+          const copyStop = preview
             ? yield* waitingRebuild(id, steps, pending, history)
             : undefined;
-          const now = pending.slice(0, waiting?.index);
+          const now = pending.slice(0, copyStop?.index);
           const missingJobs = preview
             ? yield* jobsWithoutFiles(root, id, now)
             : [];
@@ -789,10 +813,10 @@ function makeMigrator(lock: Semaphore.Semaphore) {
             token: approved?.token,
             blocker: preview
               ? ((yield* gate(root, id, steps, now)) ??
-                (waiting && {
-                  path: waiting.path,
-                  rebuild: waiting.table,
-                  reason: waiting.reason,
+                (copyStop && {
+                  path: copyStop.path,
+                  rebuild: copyStop.table,
+                  reason: copyStop.reason,
                 }))
               : undefined,
             pending: pending.length,

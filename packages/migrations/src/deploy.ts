@@ -48,6 +48,7 @@ import {
   type TableFunction,
 } from "./facts.ts";
 import { approval } from "./generate.ts";
+import { notCleaned } from "./leftovers.ts";
 import { load, projectId, type MigrationSteps } from "./source.ts";
 import { awaitsRepair, checkKeptViews } from "./target-views.ts";
 import { MigrationJournal, recordsTables, targetIdentity } from "./journal.ts";
@@ -1934,6 +1935,10 @@ export const resolveAttempt = Effect.fn("Migration.resolve")(function* (
           : "") +
         " No history was recorded.",
     );
+  // The definition changes first, and the files go later.
+  const uncleaned = yield* notCleaned(step);
+  if (uncleaned)
+    return yield* fault(path, uncleaned + " No history was recorded.");
   if (
     (step.kind === "dropView" || step.kind === "dropTable") &&
     before.some((t) => t.name === step.target) &&

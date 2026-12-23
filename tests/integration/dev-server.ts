@@ -36,6 +36,12 @@ export const devServer = Effect.fn(function* (
     if (sql.includes("countIf")) return row({ marked: 1, tables: 1 });
     if (sql.includes("clickbox_dev.project")) return row(marker);
     if (sql.includes("FROM clickbox_dev.applied")) return row(history.at(-1));
+    // A column can be added, because nothing is left of an earlier one.
+    if (sql.startsWith("SELECT engine"))
+      return row({ engine: "MergeTree", empty: 0 });
+    if (sql.includes("system.parts_columns"))
+      return row({ files: 0, visible: 1, total: 1, running: 0 });
+    if (sql.includes("getSetting('alter_sync')")) return row({ value: "1" });
     if (sql.startsWith("SELECT")) return row({ name: "it" });
     writes.push(sql.trim().split(" ").slice(0, 2).join(" "));
     if (sql.startsWith("INSERT INTO clickbox_dev"))

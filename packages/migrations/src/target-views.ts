@@ -340,10 +340,12 @@ const outdatedNow = Effect.fn("Schema.outdatedNow")(function* (
   return found;
 });
 
-const needsAnother = (name: string, outdated: string) =>
+const needsAnother = (views: readonly (readonly [string, string])[]) =>
   fault(
-    name,
-    `The migrations ran, but this view needs another one. ${outdated} Replace it with CREATE OR REPLACE VIEW, without a column list.`,
+    views.map(([name]) => name).join(", "),
+    views.length === 1
+      ? `The migrations ran, but this view needs another one. ${views[0]![1]} Replace it with CREATE OR REPLACE VIEW, without a column list.`
+      : `The migrations ran, but these views need another one. ${views.map(([name, outdated]) => `${name}: ${outdated}`).join(" ")} Replace each one with CREATE OR REPLACE VIEW, without a column list, after the views that it reads.`,
   );
 
 // An earlier run can leave a view with outdated types. That looks like drift if
@@ -380,9 +382,9 @@ export const awaitsRepair = Effect.fn("Schema.awaitsRepair")(function* (
         ),
     ),
   );
-  if ([...drifted].every((name) => outdated.has(name)))
-    for (const [name, reason] of outdated)
-      if (!allowed.has(name)) return yield* needsAnother(name, reason);
+  const refused = [...outdated].filter(([name]) => !allowed.has(name));
+  if (refused.length && [...drifted].every((name) => outdated.has(name)))
+    return yield* needsAnother(refused);
   return allowed;
 });
 
@@ -401,7 +403,7 @@ export const outdatedUntilLater = Effect.fn("Schema.outdatedUntilLater")(
 // The same question after the last statement, when every object exists.
 export const checkAppliedViews = Effect.fn("Schema.checkAppliedViews")(
   function* (kept: ReadonlyMap<string, string>, proposed: Snapshot) {
-    for (const [name, outdated] of yield* outdatedNow(kept, proposed))
-      return yield* needsAnother(name, outdated);
+    const outdated = [...(yield* outdatedNow(kept, proposed))];
+    if (outdated.length) return yield* needsAnother(outdated);
   },
 );

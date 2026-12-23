@@ -4,6 +4,7 @@ import { adaptLocal } from "@clickbox/migrations/adapt";
 import { fault } from "@clickbox/migrations/changes";
 import { inPlaceChanges } from "@clickbox/migrations/desired";
 import { viewParts, withSecurity } from "@clickbox/migrations/definition";
+import { blockedBy, separately, waiting } from "@clickbox/migrations/leftovers";
 import { desiredSteps, localAnalysis } from "@clickbox/migrations/local";
 import { externalSteps } from "@clickbox/migrations/source";
 import * as ConfigProvider from "effect/ConfigProvider";
@@ -420,18 +421,21 @@ const alter = Effect.fn("Dev.alter")(function* (
     yield* run("history", applied);
     return true;
   }
+  const steps = yield* separately(statements);
   yield* begin(
     progress,
     entry(db, wanted.statements, position + 1, "creating"),
   );
   const done = yield* Effect.gen(function* () {
-    const target = yield* Database;
     for (const [i, sql] of statements.entries()) {
       const path = sql.trim().split("\n")[0]!;
       yield* identified(server, path);
       // To undo an edit that was applied can cost all rows, so look once more.
       if (i === 0 && !current()) return false;
-      yield* run(path, target.command(sql));
+      const sender = yield* waiting(steps[i]!);
+      if (sender.refused !== undefined)
+        return yield* fault(path, sender.refused);
+      yield* run(path, sender.db.command(sql));
     }
     return true;
   }).pipe(connected(server, database));
@@ -504,7 +508,14 @@ export const apply = Effect.fn("Dev.apply")(function* (
       if (same(whole, wanted.statements))
         return outcome({ is: current() ? "unchanged" : "superseded" });
       const plan = yield* inPlaceChanges(whole, wanted.statements);
-      const reasons = plan.safe ? yield* taken(plan.views) : plan.reasons;
+      const reasons = plan.safe
+        ? [
+            ...(yield* taken(plan.views)),
+            ...(yield* blockedBy(plan.statements).pipe(
+              connected(server, database),
+            )),
+          ]
+        : plan.reasons;
       if (!current()) return outcome({ is: "superseded" });
       if (reasons.length && mode === "keep")
         return outcome({ is: "risky", reasons });
