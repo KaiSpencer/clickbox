@@ -649,6 +649,16 @@ it.effect("asks for the size of the table that has the rows now", () =>
     expect(yield* sizes([T, ADD, BUILD], 0)).toEqual([]);
     const again = T.replace("TABLE t", "TABLE IF NOT EXISTS t");
     expect(yield* sizes([T, again, ADD, BUILD], 1)).toEqual([["t", "1", "0"]]);
+    // The new table takes over the name of the one that has the rows.
+    const away = ["RENAME TABLE t TO v", T];
+    const [addV, buildV] = [ADD, BUILD].map((s) => s.replace("E t", "E v"));
+    expect(yield* sizes([T, ...away, addV!, buildV!], 1)).toEqual([
+      ["t", "1", "0"],
+    ]);
+    expect(yield* sizes([T, ...away, ADD, BUILD], 1)).toEqual([]);
+    expect(yield* sizes([T, U, SWAP, ADD, BUILD, SWAP, ADD, BUILD], 1)).toEqual(
+      [["t", "1", "0"]],
+    );
     const nothing = ADD.replace("p (", "IF NOT EXISTS p (");
     for (const sql of [nothing, nothing + ", ADD COLUMN c UInt8"])
       expect(yield* sizes([T, ADD, sql, BUILD], 2)).toEqual([["t", "0", "0"]]);

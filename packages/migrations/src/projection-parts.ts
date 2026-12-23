@@ -225,11 +225,10 @@ export const readsStored = Effect.fn("ProjectionParts.reads")(function* (
   { absent, idle, builds }: Pick<Reviewed, "absent" | "idle" | "builds">,
 ) {
   const notes = new Map<string, string>();
-  // The names that the tables have now, before this run renames any.
-  const current = new Map<string, string>();
-  const now = (name: string) => current.get(name) ?? name;
-  // Tables that this run creates have no stored rows yet.
-  const fresh = new Set<string>();
+  // The names that the tables have on the server now, before this run renames
+  // any. Undefined for a table that this run creates, which has no rows yet.
+  const current = new Map<string, string | undefined>();
+  const now = (name: string) => (current.has(name) ? current.get(name) : name);
   // Parts can have a projection that this run replaces.
   const replaced = new Set<string>();
   const db = yield* Database;
@@ -239,18 +238,17 @@ export const readsStored = Effect.fn("ProjectionParts.reads")(function* (
     if (!waiting.has(step.path) || absent.has(step.path)) continue;
     const { target, path } = step;
     const table = now(target);
-    if (step.kind === "create") fresh.add(target);
-    if (step.kind === "renameTable" || step.kind === "exchangeTables") {
-      const to = now(step.to);
-      current.set(step.to, table).set(target, to);
-    }
+    if (step.kind === "create") current.set(target, undefined);
+    if (step.kind === "renameTable") current.set(step.to, table);
+    if (step.kind === "exchangeTables")
+      current.set(target, now(step.to)).set(step.to, table);
+    if (table === undefined) continue;
     if (step.kind === "addProjection" || step.kind === "clearProjection") {
       const name = yield* nameIn(step.sql);
       if (!idle.has(idleKey(path, name))) replaced.add(idleKey(table, name));
     }
     const build = builds.get(path);
-    if (step.kind !== "materializeProjection" || !build || fresh.has(table))
-      continue;
+    if (step.kind !== "materializeProjection" || !build) continue;
     const { name, columns } = build;
     const found = yield* db
       .rows(
