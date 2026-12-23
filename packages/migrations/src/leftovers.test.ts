@@ -45,6 +45,11 @@ it.effect.each<readonly [string[], string[]]>([
     [T, drop, "ALTER TABLE t ADD COLUMN a UInt8, ADD COLUMN c UInt8"],
     ["column a undefined", "column c dropped"],
   ],
+  [
+    [T, drop, T.replace("TABLE t", "TABLE IF NOT EXISTS t"), add],
+    ["column c dropped"],
+  ],
+  [[T, "ALTER TABLE t ADD COLUMN exists UInt8"], ["column exists undefined"]],
   // The files belong to the table, not to its name.
   [[T, drop, "DROP TABLE t", T, add], ["column c undefined"]],
   [
@@ -60,4 +65,19 @@ it.effect.each<readonly [string[], string[]]>([
   Effect.gen(function* () {
     expect(yield* lefts(sql)).toEqual(expected);
   }),
+);
+
+it.effect("a drop that is never sent does not hide a rename", () =>
+  Effect.gen(function* () {
+    const steps = yield* parseChanges(
+      [
+        T,
+        "ALTER TABLE t RENAME COLUMN c TO d",
+        "ALTER TABLE t DROP COLUMN IF EXISTS c",
+        add,
+      ].map((s) => s + ";"),
+    );
+    const added = yield* additions(steps, new Set([steps[2]!.path]));
+    expect(added.get(steps[3]!.path)).toMatchObject([{ left: "renamed" }]);
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );

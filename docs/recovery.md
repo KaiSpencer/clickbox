@@ -78,7 +78,16 @@ WHERE database = currentDatabase() AND table = 't' AND NOT is_done;
 
 If Clickbox says that ClickHouse is still deleting files, wait until this returns nothing, then run the same command again. Do not use `KILL MUTATION`. It leaves the old files in the table, and nothing deletes them until the parts are rewritten.
 
-If the mutation was stopped, the repair depends on the statement.
+If the mutation was stopped, the repair depends on the statement. First look for columns that have stored values but are not defined:
+
+```sql
+SELECT DISTINCT column FROM system.parts_columns
+WHERE database = currentDatabase() AND table = 't' AND active AND column NOT IN (
+  SELECT name FROM system.columns WHERE database = currentDatabase() AND table = 't'
+);
+```
+
+If one of them is the old name of a renamed column, repair the rename first, even if you came here for something else in this table. `OPTIMIZE TABLE` would delete its values.
 
 **A dropped column or index.** Run `OPTIMIZE TABLE t FINAL`. It rewrites the whole table without the old files, so it can take a while and needs free disk space. On engines such as `ReplacingMergeTree` it also merges rows. Then run the Clickbox command again.
 

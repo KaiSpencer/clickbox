@@ -528,7 +528,7 @@ const applyLive = Effect.fn("Migrator.applyLive")(function* (
     replaced: replacedBy(steps.slice(0, steps.length - pending.length)),
     rewrites: reviewed.rewrites,
     absent: reviewed.absent,
-    added: yield* additions(steps),
+    added: yield* additions(steps, reviewed.absent),
     ordinary: reviewed.ordinary,
     attempts: new Set(history.map((e) => e.attempt)),
     unfinished: (step: MigrationSteps[number]) =>

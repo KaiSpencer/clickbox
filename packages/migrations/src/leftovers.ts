@@ -4,6 +4,7 @@ import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { serverException } from "./attempt.ts";
 import { parseChanges } from "./generate.ts";
+import { effective } from "./catalog.ts";
 import { exchange, singleSteps, type SingleStep } from "./model.ts";
 import type { MigrationSteps } from "./source.ts";
 
@@ -23,8 +24,13 @@ const unquoted = (name: string) => name.replace(/([`"])(.*?)\1/g, "$2");
 const nameIn = Effect.fn("Leftovers.nameIn")(function* (sql: string) {
   // ALTER TABLE t ADD COLUMN IF NOT EXISTS n.x UInt8
   const tokens = yield* editorTokens(sql).pipe(Effect.orDie);
-  let i = 5;
-  while (/^(IF|NOT|EXISTS)$/i.test(tokens[i]?.text ?? "")) i++;
+  const options = tokens
+    .slice(5, 8)
+    .map((t) => t.text.toUpperCase())
+    .join(" ");
+  let i =
+    5 +
+    (options === "IF NOT EXISTS" ? 3 : options.startsWith("IF EXISTS") ? 2 : 0);
   let name = tokens[i]?.text ?? "";
   while (tokens[i + 1]?.text === ".") {
     name += "." + (tokens[i + 2]?.text ?? "");
@@ -63,10 +69,13 @@ const overlap = (a: Part, b: Part) =>
 /** The names that each statement adds, and how an earlier one removed them. */
 export const additions = Effect.fn("Leftovers.additions")(function* (
   steps: MigrationSteps,
+  // Statements that are never sent, because there is nothing to drop.
+  absent: ReadonlySet<string> = new Set(),
 ) {
   const gone = new Map<string, Part[]>();
   const added = new Map<string, Part[]>();
-  for (const step of singleSteps(steps)) {
+  for (const step of effective(steps)) {
+    if (absent.has(step.path)) continue;
     if (step.kind === "create" || step.kind === "dropTable")
       gone.delete(step.target);
     if (step.kind === "renameTable") {
@@ -107,6 +116,43 @@ const indexFiles = `SELECT
   toUInt32((SELECT sum(secondary_indices_compressed_bytes) FROM system.parts WHERE ${here} AND active)
     > (SELECT sum(data_compressed_bytes) FROM system.data_skipping_indices WHERE ${here})) AS files,
   (SELECT toUInt32(count()) FROM system.mutations WHERE ${here} AND NOT is_done AND match(command,{pattern:String})) AS running`;
+
+// To rewrite the table also deletes the only copy of the values of a column
+// whose rename was stopped, so name every column that has files by mistake.
+const rewriteAdvice = Effect.fn("Leftovers.rewriteAdvice")(function* (
+  table: string,
+  part: Part,
+) {
+  const db = yield* Database;
+  const columns = yield* Effect.result(
+    db
+      .rows(
+        `SELECT DISTINCT column FROM system.parts_columns WHERE ${here} AND active AND column NOT IN (SELECT name FROM system.columns WHERE ${here}) ORDER BY column`,
+        { table },
+      )
+      .pipe(
+        Effect.flatMap(
+          Schema.decodeUnknownEffect(
+            Schema.Array(Schema.Struct({ column: Schema.String })),
+          ),
+        ),
+      ),
+  );
+  const others =
+    columns._tag === "Success"
+      ? columns.success
+          .map((c) => c.column)
+          .filter((name) => !overlap(part, { kind: "column", name }))
+      : [];
+  if (others.length)
+    return `It also has stored values of ${others.join(", ")}, which it does not define. If a rename of such a column was stopped, they are its only copy, and OPTIMIZE TABLE would delete them. Repair that first, then run OPTIMIZE TABLE ${table} FINAL and try again.`;
+  return (
+    (columns._tag === "Failure"
+      ? "Clickbox cannot check whether a rename in this table was stopped too. If one was, repair it first, because the next statement deletes the values of that column. "
+      : "") +
+    `Run OPTIMIZE TABLE ${table} FINAL, which rewrites the whole table without them, then try again.`
+  );
+});
 
 /**
  * Why the files of a removed column or index are a problem, or undefined if
@@ -172,12 +218,12 @@ export const leftover = Effect.fn("Leftovers.leftover")(function* (
   if (!files) return undefined;
   if (kind === "index")
     return left
-      ? `${table} still has the files of an index that it no longer defines, because their deletion was stopped. A new index can read them and hide rows. Run OPTIMIZE TABLE ${table} FINAL, which rewrites the whole table without them, then try again. See "A stopped cleanup" in the recovery guide.`
+      ? `${table} still has the files of an index that it no longer defines, because their deletion was stopped. A new index can read them and hide rows. ${yield* rewriteAdvice(table, part)} See "A stopped cleanup" in the recovery guide.`
       : undefined;
   return (
     `${table} still has the values of an earlier column ${name}, because their deletion or a rename was stopped. A new column with this name would show them. ` +
     (left === "dropped"
-      ? `Run OPTIMIZE TABLE ${table} FINAL, which rewrites the whole table without them, then try again. See`
+      ? (yield* rewriteAdvice(table, part)) + " See"
       : `If the column was renamed, they are its only copy, so do not run OPTIMIZE TABLE. See`) +
     ` "A stopped cleanup" in the recovery guide.`
   );

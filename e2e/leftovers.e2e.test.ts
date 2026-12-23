@@ -246,6 +246,29 @@ serverTests("files of dropped columns and indexes", (it) => {
     }),
   );
 
+  it.effect("does not advise a rewrite that deletes a renamed column", () =>
+    Effect.gen(function* () {
+      const p = yield* project(", " + index("b"));
+      yield* p.addMigration(
+        "both",
+        "ALTER TABLE t RENAME COLUMN a TO d, DROP INDEX x",
+      );
+      yield* p.apply();
+      yield* p.command("ALTER TABLE t RENAME COLUMN d TO a");
+      yield* p.command(`ALTER TABLE t ADD ${index("b")}`);
+      yield* p.command(
+        "ALTER TABLE t MATERIALIZE INDEX x SETTINGS mutations_sync=1",
+      );
+      yield* p.interrupted("ALTER TABLE t RENAME COLUMN a TO d, DROP INDEX x");
+      // Nothing is sent for this one, so it does not hide the rename.
+      yield* p.addMigration(
+        "again",
+        `ALTER TABLE t DROP COLUMN IF EXISTS a;\nALTER TABLE t ADD ${index("b")}`,
+      );
+      yield* p.apply(p.url, /stored values of a, which.*Repair that first/s);
+    }),
+  );
+
   // For a table that already has the new index.
   it.effect("the documented repairs give the right rows and values", () =>
     Effect.gen(function* () {
