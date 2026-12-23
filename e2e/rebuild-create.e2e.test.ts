@@ -244,6 +244,12 @@ serverTests("Rebuild create", (it) => {
       const p = yield* project(layout("id"), {
         events: layout("(tenant, id)"),
       });
+      // It changes no definition, so the rebuild has nothing to keep of it.
+      yield* p.addMigration(
+        "materialize",
+        "ALTER TABLE events MATERIALIZE PROJECTION totals",
+      );
+      yield* p.apply;
       yield* p.cmd(["rebuild", "create", "events"]);
       yield* p.cmd(["migrate", "apply"], /1 statements applied/);
       yield* p.cmd(["rebuild", "run", "events", "--ingestion-paused"]);

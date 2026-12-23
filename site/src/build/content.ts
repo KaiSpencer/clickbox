@@ -4,7 +4,7 @@ import hljs from "highlight.js";
 import { readFileSync } from "node:fs";
 import { pagePath, pages } from "./guides.ts";
 import { slug } from "../guides.ts";
-import { Examples } from "../Tabs.ts";
+import { Examples, earlyTabs } from "../Tabs.ts";
 import { redirectOldLinks } from "../../docs-route.js";
 import { asset } from "./assets.ts";
 
@@ -72,7 +72,7 @@ const overview = `<h1>Clickbox</h1><p class="lead">The ClickHouse toolbox I alwa
 <div class="actions"><a href="/docs/getting-started">Quickstart ${icon("arrow-right")}</a><a href="${repo}">${icon("github")} GitHub</a></div>
 ${installActions()}
 <h2 id="examples">Typed SQL imports</h2>
-<div class="demo"><div id="example-tabs">${tabs.html}</div><script type="application/json" id="example-tabs-state">${HtmlServer.serializeState(tabs.state)}</script>${demo}</div>
+<div class="demo"><div id="example-tabs">${tabs.html}</div>${earlyTabs}<script type="application/json" id="example-tabs-state">${HtmlServer.serializeState(tabs.state)}</script>${demo}</div>
 <p><a href="/docs/imports">Set up typed imports</a> · <a href="/docs/clients">Promise and Effect clients</a> · <a href="/docs/inserts">Bulk inserts</a></p>
 <h2 id="check">Check a query</h2><p>With Node 24+ and <code>CLICKBOX_URL</code> set to your database, check a folder of SQL files in a trusted project.</p>${block("npm install -D clickbox-cli\nnpx clickbox check --live queries", "sh", "Terminal")}
 <p><a href="/docs/checks">Check queries offline and in CI →</a></p>

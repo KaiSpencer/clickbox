@@ -20,6 +20,7 @@ Clickbox never retries a statement whose outcome is unknown. Use `npx clickbox m
 | The response to `EXCHANGE TABLES` is lost | The attempt stays blocked | See [recover from a lost table swap](#recover-from-a-lost-table-swap). Do not run the statement again before you check, because a second swap undoes the first. |
 | The response to `CREATE OR REPLACE VIEW` is lost | The attempt stays blocked | See [recover from a lost view replacement](#recover-from-a-lost-view-replacement). |
 | A rejected `CREATE` left an uncertain attempt | The attempt stays blocked | Run `npx clickbox migrate resolve <attempt-id>` with the original files after the query log flushes. It records the rejection when `system.query_log` holds the exception and the object is absent. |
+| The response to `MATERIALIZE PROJECTION` is lost | `apply` watches the mutation and continues when it is done | If the attempt stays blocked, see [projections of stored rows](#projections-of-stored-rows). |
 | Other server errors and interrupted writes | The attempt stays blocked | Inspect the target before continuing. |
 
 A DROP refused by the table size guard is recorded as failed. Review the guard and plan again. If the journal loses the acknowledgement for a start record, the same process can mark that attempt failed after reading it back, before dispatching SQL. An interrupted process cannot make that guarantee. An empty query log never authorizes a retry.
@@ -207,6 +208,7 @@ Because Clickbox never retries a statement whose response was lost, commands tha
 | Statement | Time allowed without a response |
 | --- | --- |
 | Synchronous column modification, such as a type rewrite | 30 minutes, then the CLI [watches the server](#column-type-rewrites) |
+| `MATERIALIZE PROJECTION` | 30 minutes, then the CLI [watches the server](#projections-of-stored-rows) |
 | Other statements from `migrate apply`, a confirmed `schema restore` or `push`, and backfill batches | 1 hour |
 | Commands that only inspect the target or record a decision, such as `migrate status`, `plan`, `resolve`, `schema diff` and every preview | 30 seconds |
 | Live query analysis | 30 seconds, with its own server-side limits |
@@ -230,3 +232,41 @@ Connection lost during the rewrite of events.n. Waiting for the server to finish
 When every stored part holds the new type and the table has no unfinished mutation, `apply` records the statement and continues with the rest of the migration. You can leave it running.
 
 The attempt is left with an unknown outcome, as for any other statement, if the rewrite fails, if the statement never reached the server, or if the CLI can no longer reach it. The same applies when you stop the CLI while it waits. The rewrite carries on without it. Once it has finished, run `migrate resolve` with the attempt ID. It records a rewrite on the same evidence: the new type in every stored part, and no outstanding or failed mutations on the table.
+
+### Projections of stored rows
+
+`MATERIALIZE PROJECTION` runs as a mutation and changes no definition. So Clickbox looks at `system.mutations` to see whether it has finished. Each attempt records the last mutation of the table from before it, so an older one does not count.
+
+If the connection drops, ClickHouse continues, and `apply` checks it every few seconds until it is done. If `apply` cannot reach the server or you stop it, the attempt has an unknown outcome. Clickbox never sends the statement again by itself. Run `npx clickbox migrate resolve <attempt-id>`:
+
+- **The mutation is done.** Clickbox records the statement.
+- **It is still running.** Clickbox records nothing. Try again later.
+- **It fails.** ClickHouse keeps trying, so the attempt stays blocked. The message has the reason and the ID of the mutation. See [below](#a-mutation-that-fails).
+- **It was killed, or ClickHouse refused the statement.** Clickbox records that it did not finish, and the next `migrate apply` sends it again. No rows have changed. This needs the exception in `system.query_log`, which is written a few seconds later.
+- **The server has no record of the statement.** The attempt stays blocked. First make sure that the request can no longer arrive: end the CLI process, and restart every proxy between it and ClickHouse. Then run the statement yourself once, for the whole table and not for one partition, and resolve again.
+
+If `apply` itself gets the answer that the mutation was killed, it records that at once, and the statement stays pending.
+
+#### A mutation that fails
+
+Look at it first, with the ID from the message:
+
+```sql
+SELECT command, latest_fail_reason FROM system.mutations
+WHERE database = 'app' AND table = 'events' AND mutation_id = 'mutation_12.txt';
+```
+
+If the cause can be corrected, such as a full disk, correct it. ClickHouse then finishes the mutation by itself, and you can resolve the attempt.
+
+If not, and the command is the `MATERIALIZE PROJECTION` of your migration, stop it with `KILL MUTATION` and the same conditions. No rows change. Then resolve the attempt.
+
+If the message says that an earlier mutation fails, your statement waits for that one. Do not kill it before you know what it changes, because an `UPDATE` or `DELETE` could stay half done.
+
+#### Other replicas
+
+On a replicated table, Clickbox records the statement when the replica that it is connected to is done. The others build the projection themselves, and queries on them are right but slower until then. To see whether they are done, run this on each of them, or use `clusterAllReplicas`:
+
+```sql
+SELECT mutation_id, parts_to_do FROM system.mutations
+WHERE database = 'app' AND table = 'events' AND NOT is_done;
+```
