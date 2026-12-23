@@ -582,6 +582,67 @@ serverTests("Rows that ClickHouse skips", (it) => {
       }),
   );
 
+  it.effect("follows a setting that prefers columns to aliases", () =>
+    Effect.gen(function* () {
+      const f = yield* fixture;
+      yield* f.addMigration(
+        "tables",
+        `CREATE TABLE visits (k UInt32, real UInt32, id UInt32) ENGINE = MergeTree ${month("k")};
+         CREATE TABLE copied (k UInt32) ENGINE = MergeTree ORDER BY k`,
+      );
+      yield* f.exec(["migrate", "apply"]);
+      yield* reload(f.url, "visits", "America/New_York");
+      yield* f.command(
+        "INSERT INTO visits SELECT toUnixTimestamp('2025-01-01 01:00:00', 'UTC') AS t, t, number FROM numbers(1000)",
+      );
+      yield* reload(f.url, "visits", "UTC");
+      const where = "WHERE k >= {from:UInt64} AND k < {to:UInt64}";
+      yield* f.fs.makeDirectory(f.dir + "/backfills/job", { recursive: true });
+      for (const [file, content] of [
+        [
+          "backfill.json",
+          JSON.stringify({
+            source: "visits",
+            destination: "copied",
+            from: 1735689600,
+            to: 1735776000,
+            batchSize: 86400,
+          }),
+        ],
+        [
+          "backfill.sql",
+          `INSERT INTO copied SELECT real AS k FROM visits ${where}`,
+        ],
+        [
+          "verify.sql",
+          `SELECT (SELECT count() FROM copied ${where}) = (SELECT count() FROM (SELECT real AS k FROM visits ${where})) AS ok`,
+        ],
+      ] as const)
+        yield* f.file("backfills/job/" + file, content);
+      const run = (url: string, failure?: RegExp) =>
+        clickboxJson(
+          ["backfill", "run", "job", "--ingestion-paused", f.migrations],
+          url,
+          failure,
+          f.cwd,
+        );
+      const columns = new URL(f.url);
+      columns.searchParams.set(
+        "clickhouse_setting_prefer_column_name_to_alias",
+        "1",
+      );
+      // Only k is hidden, and only this setting makes the filter read it.
+      yield* run(
+        columns.href,
+        /Nothing was copied\. ClickHouse skips some rows/,
+      );
+      expect((yield* run(f.url)).state).toBe("verified");
+      expect(
+        yield* f.rows("SELECT toUInt32(count()) AS n FROM copied"),
+      ).toEqual([{ n: 1000 }]);
+    }),
+  );
+
   it.effect("says where to look if it cannot tell the cause", () =>
     Effect.gen(function* () {
       const { job, url, copied } = yield* moved(
