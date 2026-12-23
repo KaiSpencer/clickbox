@@ -13,7 +13,7 @@ import {
   swappedBefore,
 } from "@clickbox/migrations/backfill";
 import type { Snapshot } from "@clickbox/migrations/local";
-import { classify, exchange } from "@clickbox/migrations/model";
+import { classify, exchange, rebuildsIn } from "@clickbox/migrations/model";
 import { review } from "@clickbox/migrations/review";
 import {
   adoptionSteps,
@@ -1681,6 +1681,13 @@ export const collect = Effect.fn("CI.collect")(function* (
             ),
           )
         : undefined;
+    for (const r of rebuildsIn(steps))
+      if (pending.includes(r.create))
+        report.reviews.push({
+          kind: "deploy",
+          subject: r.table,
+          message: `is rebuilt. If it holds rows, migrate apply stops before the swap. Then pause writes, copy the rows with clickbox rebuild run ${r.table} --ingestion-paused, and keep writes paused until migrate apply --confirm has swapped the tables.`,
+        });
     // Jobs that this branch needs to run.
     const needed = new Set(
       jobs.filter((j) => !older.has(j.name) || firstWait(j.name)),

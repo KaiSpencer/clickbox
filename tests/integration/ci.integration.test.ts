@@ -2791,3 +2791,36 @@ it.live("a seed file is no query before the first migration either", () =>
     expect(queries).toEqual({ checked: 1, added: 1, removed: 0, changed: 0 });
   }).pipe(Effect.provide(NodeServices.layer)),
 );
+
+it.live("says that a rebuild needs a copy and paused writes", () =>
+  Effect.gen(function* () {
+    const { commit, report, project, git } = yield* repository({
+      [first]: events + "\n" + totals,
+      "schema/tables.sql": events + "\n" + totals,
+    });
+    yield* commit({
+      "schema/tables.sql":
+        events.replace("ORDER BY id", "ORDER BY (day, id)") + "\n" + totals,
+    });
+    const created = yield* capture(
+      process.execPath,
+      [cli, "rebuild", "create", "events"],
+      project,
+    );
+    expect(created.status, created.stderr).toBe(0);
+    yield* commit({});
+    const { problems, reviews } = yield* report(0);
+    // The kept old table is not in schema/, and that is no problem.
+    expect(problems).toEqual([]);
+    expect(reviews).toContainEqual({
+      kind: "deploy",
+      subject: "events",
+      message: expect.stringMatching(
+        /apply stops before the swap\. Then pause writes, .* rebuild run events --ingestion-paused/,
+      ),
+    });
+    // It is about new migrations only.
+    yield* git("branch", "-f", "main");
+    expect((yield* report(0)).reviews).toEqual([]);
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
