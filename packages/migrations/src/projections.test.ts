@@ -67,6 +67,14 @@ it.effect.each<readonly [string[], RegExp]>([
     [T, ADD, "ALTER TABLE t RENAME COLUMN n TO m"],
     /Column t\.n is used by PROJECTION p/,
   ],
+  [
+    [T, ADD.replace("(SELECT n", "(SELECT row_number() OVER (ORDER BY id), n")],
+    /window function in PROJECTION/,
+  ],
+  [
+    [T, ADD.replace("(SELECT n", "(SELECT dictGet('d', 'v', id), n")],
+    /dictGet/,
+  ],
   // These rewrite parts, so they are not migrations.
   [[T, ADD, "ALTER TABLE t CLEAR PROJECTION p"], /CLEAR PROJECTION/],
   [[T, ADD, "ALTER TABLE t MATERIALIZE PROJECTION p"], /MATERIALIZE/],

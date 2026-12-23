@@ -135,6 +135,18 @@ serverTests("Projection changes", (it) => {
       expect(yield* p.apply).toBe(false);
       yield* p.clean;
 
+      // The parser reads both of these as the same number.
+      for (const [i, end] of ["2", "3"].entries()) {
+        yield* p.schema(
+          table(
+            `, PROJECTION p (SELECT n, sum(id + 900719925474099${end}) GROUP BY n), PROJECTION q (SELECT * ORDER BY s)`,
+          ),
+        );
+        expect((yield* p.generate("number" + i)).sql).toHaveLength(2);
+        yield* p.apply;
+        yield* p.clean;
+      }
+
       // ClickHouse renames no column that a projection uses.
       yield* p.schema(
         table(

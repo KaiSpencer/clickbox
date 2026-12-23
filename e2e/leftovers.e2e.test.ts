@@ -83,10 +83,14 @@ const project = Effect.fnUntraced(function* (rest: string) {
       p.command("ATTACH TABLE t"),
     ),
     // Run this statement, and stop its cleanup.
-    interrupted: (sql: string) =>
+    interrupted: (
+      sql: string,
+      meanwhile: Effect.Effect<unknown> = Effect.void,
+    ) =>
       Effect.gen(function* () {
         yield* p.command("SYSTEM STOP MERGES t");
         yield* p.command(sql + " SETTINGS alter_sync=0");
+        yield* meanwhile;
         yield* p.command(
           "KILL MUTATION WHERE database=currentDatabase() AND table='t'",
         );
@@ -493,8 +497,11 @@ serverTests("files of dropped columns and indexes", (it) => {
       yield* p.command(
         "ALTER TABLE t MATERIALIZE PROJECTION p SETTINGS mutations_sync=1",
       );
-      yield* p.interrupted("ALTER TABLE t DROP PROJECTION p");
       yield* p.addMigration("add", `ALTER TABLE t ADD ${projection("b")}`);
+      yield* p.interrupted(
+        "ALTER TABLE t DROP PROJECTION p",
+        p.apply(p.url, /still deleting the files of.*was not sent/s),
+      );
       yield* p.apply(
         p.url,
         /files of an earlier projection p.*OPTIMIZE TABLE t FINAL.*was not sent/s,
