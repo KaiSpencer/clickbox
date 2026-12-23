@@ -333,6 +333,18 @@ serverTests("Dictionaries", (it) => {
       }),
   );
 
+  it.effect("finds a use before it creates and drops one", () =>
+    Effect.gen(function* () {
+      const p = yield* project;
+      yield* p.command(other("QUERY 'SELECT id FROM d'"));
+      yield* p.add("d", d);
+      yield* p.add("drop", "DROP DICTIONARY d");
+      yield* p.run(["migrate", "plan"], /other .*may use d: it contains/);
+      yield* p.run(["migrate", "apply"], /other .*may use d: it contains/);
+      expect(yield* p.rows("EXISTS DICTIONARY d")).toEqual([{ result: 0 }]);
+    }),
+  );
+
   it.effect("keeps one if the server has a dictionary in a file", () =>
     Effect.gen(function* () {
       const p = yield* project;

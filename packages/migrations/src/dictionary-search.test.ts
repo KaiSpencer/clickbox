@@ -104,32 +104,32 @@ it.effect.each<readonly [string, string, RegExp, Record<string, string>?]>([
   [
     "a computed name",
     query("SELECT dictGet(concat('a', 'b'), 'x', id)"),
-    /has dictGet without a plain name/,
+    /without a plain name/,
   ],
   [
     "a name from a column",
     query("SELECT dictGetOrDefault(name, 'x', id, '')"),
-    /has dictGetOrDefault without a plain name/,
+    /without a plain name/,
   ],
   [
     "a name after a comment",
     query("SELECT dictHas/* */(name, id)"),
-    /has dictHas without a plain name/,
+    /without a plain name/,
   ],
   [
     "a quoted function",
     query("SELECT `dictIsIn`(name, 1, 2)"),
-    /has dictIsIn without a plain name/,
+    /without a plain name/,
   ],
   [
     "a computed name after a new line",
     query("SELECT\ndictGet(name, 'x', id)"),
-    /has dictGet without a plain name/,
+    /without a plain name/,
   ],
   [
     "dictionary() with a computed name",
     query("SELECT * FROM dictionary(concat('a', 'b'))"),
-    /has dictionary without a plain name/,
+    /without a plain name/,
   ],
   ["merge()", query("SELECT id FROM merge('^.$')"), /table function merge/],
   [
@@ -140,7 +140,7 @@ it.effect.each<readonly [string, string, RegExp, Record<string, string>?]>([
   [
     "a table function in another case after a comment",
     query("SELECT id FROM MERGE /* */ ('app', '^.$')"),
-    /table function MERGE/,
+    /table function merge/,
   ],
   [
     "a quoted table function",
@@ -165,8 +165,23 @@ it.effect.each<readonly [string, string, RegExp, Record<string, string>?]>([
   [
     "an SQL function with a computed name",
     query("SELECT lk(id)"),
-    /function lk, which has dictGet/,
+    /function lk, which has a function such as dictGet/,
     { lk: "CREATE FUNCTION lk AS (n, id) -> dictGet(n, 'x', id)" },
+  ],
+  [
+    "an SQL function in a call of one named source",
+    query("SELECT id, source(lk(id)) AS x FROM src"),
+    /names the function lk/,
+    {
+      lk: lk + "dictGet('app.d', 'x', id)",
+      source: "CREATE FUNCTION source AS v -> v",
+    },
+  ],
+  [
+    "the same in an attribute",
+    defined("CLICKHOUSE(TABLE 'src')", "`x` String EXPRESSION source(lk(id))"),
+    /names the function lk/,
+    { lk: lk + "dictGet('app.d', 'x', id)" },
   ],
   [
     "a function that is a program",
@@ -194,6 +209,24 @@ it.effect.each<readonly [string, string, RegExp, Record<string, string>?]>([
     expect(error).toContain("Dictionary o in database other may use d");
     expect(error).toContain("create it again afterwards");
     expect(error).toContain("inserts and queries that use it can fail");
+  }),
+);
+
+it.effect.each([
+  "MYSQL(HOST 'h' USER 'u' PASSWORD '%' TABLE 'src' DB 'app')",
+  "HTTP(URL 'http://u:%@h/' FORMAT 'TSV')",
+])("a drop never shows a password of %s", (source) =>
+  Effect.gen(function* () {
+    for (const password of [
+      "dictGetSecret42",
+      "Secret42 dictGet",
+      "x-MeRgE(Secret42",
+    ]) {
+      const sql = defined(source.replace("%", password));
+      const error = String(yield* Effect.flip(check("d", { sql })));
+      expect(error).toContain("may use d");
+      expect(error).not.toMatch(/Secret42|MeRgE/);
+    }
   }),
 );
 

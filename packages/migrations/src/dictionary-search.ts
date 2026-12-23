@@ -56,7 +56,9 @@ const plainArgument = /^\s*\(\s*(\\*')[^'\\]*\1\s*[,)]/;
 // With a comment before the parenthesis, or a quoted name.
 const called = /^["`]?\s*(?:\(|\/\*|--|#|[^\0-\x7f])/;
 
-// Everything in a text that can hide a name. `hidesInSource` has the rest.
+// Everything in a text that can hide a name. `hidesInSource` has the rest. The
+// text can have a password, so a reason never repeats it: it has only names that
+// the server lists.
 function hides(text: string, { tables }: Functions) {
   if (text.replaceAll(/PASSWORD '\[HIDDEN\]'/gi, "").includes("[HIDDEN]"))
     return "has a part that the server does not show";
@@ -64,11 +66,11 @@ function hides(text: string, { tables }: Functions) {
     const after = text.slice(index + word.length);
     if (/^(dict(get|has|isin)\w*|dictionary)$/i.test(word)) {
       if (!plainArgument.test(after))
-        return `has ${word} without a plain name after it`;
+        return "has a function such as dictGet() or dictionary() without a plain name after it";
     }
     // Such as merge(), whose argument is a pattern, and remote().
     else if (tables.has(word.toLowerCase()) && called.test(after))
-      return `calls the table function ${word}`;
+      return `calls the table function ${word.toLowerCase()}`;
   }
   return undefined;
 }
@@ -100,6 +102,21 @@ function search(
   return undefined;
 }
 
+// `SOURCE(MYSQL(` is not a call of mysql(). Only the last one that is not between
+// quotes is the clause: an attribute can call a function with the name source.
+function withoutKind(sql: string) {
+  const clause = [
+    ...sql.matchAll(
+      /'(?:\\[^]|[^'\\])*'|`(?:\\[^]|[^`\\])*`|"(?:\\[^]|[^"\\])*"|\bSOURCE\s*\(\s*\w+\s*\(/gi,
+    ),
+  ].findLast(([found]) => /^source/i.test(found));
+  return clause
+    ? sql.slice(0, clause.index) +
+        "SOURCE ((" +
+        sql.slice(clause.index + clause[0].length)
+    : sql;
+}
+
 const readable =
   /^(cassandra|clickhouse|file|http|jdbc|mongodb|mysql|null|odbc|postgresql|redis|yamlregexptree)$/i;
 // The parts of a source that can hide a name.
@@ -126,9 +143,7 @@ export function mayUse(
   functions: Functions,
 ) {
   // Another database can have a dictionary with the same name.
-  const body = sql
-    .slice(Math.max(sql.indexOf("("), 0))
-    .replace(/\bSOURCE\s*\(\s*\w+\s*\(/gi, "SOURCE ((");
+  const body = withoutKind(sql.slice(Math.max(sql.indexOf("("), 0)));
   return (
     search(body, name, functions) ??
     (source

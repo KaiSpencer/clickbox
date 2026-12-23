@@ -1805,16 +1805,13 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
   const proposed = pending.length
     ? yield* expectedFrom(replay, steps, pending)
     : current;
-  const dictionaries = dictionariesAfter(applied);
   const drops = pending.filter(
-    (s) =>
-      s.kind === "dropDictionary" &&
-      dictionaries.has(s.target) &&
-      !reviewed.absent.has(s.path),
+    (s) => s.kind === "dropDictionary" && !reviewed.absent.has(s.path),
   );
   const unseen = yield* checkDictionaryUses(
+    // Also of one that this run creates, so that it does not stop halfway.
     new Map(drops.map((s) => [s.target, s.path])),
-    dictionaries,
+    dictionariesAfter(applied),
   );
   yield* liveDependencies(
     pending.filter((s) => !reviewed.absent.has(s.path)),
