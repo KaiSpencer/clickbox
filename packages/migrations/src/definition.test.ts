@@ -650,7 +650,11 @@ it.effect.each([
         same ? expected : live,
       );
       expect(queries).toEqual(
-        list || select ? [] : ["DESCRIBE TABLE (SELECT sum(n) AS s FROM e)"],
+        list || select
+          ? []
+          : [
+              "DESCRIBE TABLE (SELECT * FROM (SELECT sum(n) AS s FROM e\n) SETTINGS enable_global_with_statement = 1)",
+            ],
       );
     }),
 );

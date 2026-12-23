@@ -21,6 +21,7 @@ import {
   sameViewQuery,
   settingNames,
   viewParts,
+  withGlobalWith,
   withSecurity,
   withoutInjected,
   type Rendering,
@@ -317,23 +318,20 @@ export const alignLive = Effect.fn("Schema.alignLive")(function* (
         wanted.columns.some((c, i) => c.name !== live.columns[i]!.name)
       )
         return view;
-      const inferred = yield* db
-        .rows("DESCRIBE TABLE (" + live.select + ")")
-        .pipe(
-          Effect.flatMap(Schema.decodeUnknownEffect(described)),
-          Effect.orElseSucceed(() => []),
-        );
+      const inferred = yield* returnedColumns(db, live.select).pipe(
+        Effect.orElseSucceed(() => []),
+      );
       const ordinary = view.engine === "View";
       if (!ordinary && inferred.length !== live.columns.length) return view;
       for (const [i, column] of live.columns.entries()) {
         // The query of an ordinary view that is older than a column of its table
         // returns more columns than the view.
         const now = ordinary
-          ? inferred.find((c) => c.name === column.name)
+          ? inferred.find(([name]) => name === column.name)
           : inferred[i];
         if (
-          now?.name !== column.name ||
-          !(yield* sameType(now.type, column.type, exact))
+          now?.[0] !== column.name ||
+          !(yield* sameType(now[1], column.type, exact))
         )
           return view;
       }
@@ -357,16 +355,17 @@ export const outdatedColumns = Effect.fn("Schema.outdatedColumns")(function* (
 });
 // The columns that a view with this query gets on the target. It runs nothing.
 // The WITH items stand in for objects. CREATE VIEW lets nested queries see the
-// WITH clause, also if the user has switched that off.
+// WITH clause, also if the user or the query has switched that off.
 export const returnedColumns = Effect.fn("Schema.returnedColumns")(function* (
   db: Pick<DatabaseShape, "rows">,
   select: string,
   standIns: readonly string[] = [],
 ) {
   const items = standIns.length ? `WITH ${standIns.join(", ")} ` : "";
+  const query = yield* withGlobalWith(select);
   const rows = yield* db
     .rows(
-      `DESCRIBE TABLE (${items}SELECT * FROM (${select}\n) SETTINGS enable_global_with_statement = 1)`,
+      `DESCRIBE TABLE (${items}SELECT * FROM (${query}\n) SETTINGS enable_global_with_statement = 1)`,
     )
     .pipe(Effect.flatMap(Schema.decodeUnknownEffect(described)));
   return rows.map((c) => [c.name, c.type] as const);

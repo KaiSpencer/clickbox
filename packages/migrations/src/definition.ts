@@ -419,6 +419,21 @@ export const ordinaryParts = Effect.fn("Definition.ordinaryParts")(function* (
   };
 });
 
+// A query without its own values for enable_global_with_statement.
+export const withGlobalWith = Effect.fn("Definition.withGlobalWith")(function* (
+  select: string,
+) {
+  const tokens = yield* editorTokens(select);
+  let query = select;
+  for (let i = tokens.length - 3; i >= 0; i--)
+    if (
+      /^[`"]?enable_global_with_statement[`"]?$/.test(tokens[i]!.text) &&
+      tokens[i + 1]!.text === "="
+    )
+      query = splice(query, [tokens[i + 2]!.begin, tokens[i + 2]!.end], "1");
+  return query;
+});
+
 // The same view, with the columns that ClickHouse infers from its query.
 export const withoutColumns = Effect.fn("Definition.withoutColumns")(function* (
   sql: string,

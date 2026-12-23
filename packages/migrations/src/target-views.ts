@@ -83,12 +83,6 @@ const returns = Effect.fn("Schema.returns")(function* (
     if (!source || (source.hides && reads.star)) return undefined;
     found.push([name, source]);
   }
-  // The query can switch off what the stand-ins need, for itself.
-  if (
-    found.length &&
-    /\b(enable_global_with_statement|compatibility)\b/i.test(parts.select)
-  )
-    return undefined;
   const standIns = found.map(([name, { columns }]) => {
     // materialize() because a function can return another type for a constant.
     const values = columns.map(

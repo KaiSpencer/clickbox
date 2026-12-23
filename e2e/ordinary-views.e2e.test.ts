@@ -1672,24 +1672,59 @@ serverTests("ordinary views", (it) => {
       }),
   );
 
-  it.effect("warns if a query can switch off the stand-ins", () =>
-    Effect.gen(function* () {
-      const p = yield* project;
-      yield* p.addMigration(
-        "base",
-        [
-          dates.table,
-          "CREATE " + dates.v,
-          `CREATE ${dates.a} SETTINGS enable_global_with_statement = 0`,
-        ].join(";\n"),
-      );
-      yield* p.apply();
-      yield* p.addMigration("change", dates.change);
-      const plan = yield* p.exec(["migrate", "plan"]);
-      expect(plan.statements.at(-1).warning).toMatch(undecided);
-      yield* p.apply();
-      yield* p.clean;
-    }),
+  for (const setting of [
+    "enable_global_with_statement = 0",
+    "compatibility = '20.1'",
+  ])
+    it.effect.skipIf(!createUsers)(`asks about a query with ${setting}`, () =>
+      Effect.gen(function* () {
+        const p = yield* project;
+        const at = p.at(yield* extended(p));
+        const a = `VIEW a AS SELECT toStartOfMonth(ts) AS x FROM (SELECT ts FROM v) AS s SETTINGS ${setting}`;
+        yield* p.addMigration(
+          "base",
+          [
+            dates.table,
+            "CREATE " + dates.v,
+            "CREATE " + a,
+            // This one always returns a Date.
+            `CREATE VIEW b AS WITH v AS (SELECT toDate(ts) AS ts FROM v) SELECT ts AS x FROM (SELECT ts FROM v) AS s SETTINGS ${setting}`,
+          ].join(";\n"),
+        );
+        yield* at(["migrate", "apply"]);
+        yield* p.addMigration("change", dates.change);
+        yield* at(["migrate", "plan"], /View a reads what .* Date32/);
+        yield* p.addMigration("repair", "CREATE OR REPLACE " + a);
+        const { confirmation } = yield* at(["migrate", "plan"]);
+        yield* at(["migrate", "apply", "--confirm", confirmation]);
+      }),
+    );
+
+  it.effect.skipIf(!createUsers)(
+    "compares a view that has a nested WITH by the types that it gets",
+    () =>
+      Effect.gen(function* () {
+        const p = yield* project;
+        const url = yield* extended(p);
+        yield* p.command(
+          `ALTER USER ${new URL(url).username} SETTINGS enable_extended_results_for_datetime_functions = 1, enable_global_with_statement = 0`,
+        );
+        const at = p.at(url);
+        const query =
+          "WITH t AS (SELECT toStartOfMonth(ts) AS x FROM t) SELECT x FROM (SELECT x FROM t) AS s";
+        yield* p.addMigration(
+          "base",
+          [
+            "CREATE TABLE t (ts DateTime64(3), x UInt32) ENGINE=MergeTree ORDER BY ts",
+            "CREATE VIEW a AS " + query,
+            "ALTER TABLE t ADD COLUMN n UInt8",
+          ].join(";\n"),
+        );
+        yield* at(["migrate", "apply"]);
+        yield* p.command("CREATE OR REPLACE VIEW a (x UInt32) AS " + query);
+        yield* p.addMigration("next", "ALTER TABLE t ADD COLUMN m UInt8");
+        yield* at(["migrate", "apply"], /drift/i);
+      }),
   );
 
   it.effect("only asks the target about queries that it replayed", () =>
