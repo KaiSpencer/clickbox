@@ -42,7 +42,7 @@ function warning(step: SingleStep, reviewed: Reviewed) {
                           : []),
                         ...(unseen.length
                           ? [
-                              `${ordinary?.replaces ? "If this query returns new columns, views with SELECT * do not show them." : "A view with SELECT * keeps the columns it was created with."} To show new ones, replace ${unseen.join(", ")} with CREATE OR REPLACE VIEW, each after the views that it reads.`,
+                              `${ordinary ? "If this query returns new columns, views with SELECT * do not show them." : "A view with SELECT * keeps the columns it was created with."} To show new ones, replace ${unseen.join(", ")} with CREATE OR REPLACE VIEW, each after the views that it reads.`,
                             ]
                           : []),
                         ...(kind === "removeTTL" || kind === "removeColumnTTL"

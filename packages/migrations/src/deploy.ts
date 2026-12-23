@@ -133,9 +133,13 @@ export const replaceable = Effect.fn("Migration.replaceable")(function* (
       { target },
     ),
   );
+  // A row policy can hide a table from system.tables, but not from this.
+  const [{ result }] = yield* Schema.decodeUnknownEffect(
+    Schema.Tuple([Schema.Struct({ result: Schema.Literals([0, 1]) })]),
+  )(yield* db.rows("EXISTS TABLE " + target));
   if (
     expected === undefined
-      ? found.length
+      ? found.length || result
       : found[0]?.engine !== "View" || found[0].uuid !== expected
   )
     return yield* fault(

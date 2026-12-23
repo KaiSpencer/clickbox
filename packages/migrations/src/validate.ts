@@ -951,7 +951,8 @@ const validate = Effect.fn("Migration.validate")(function* (
           );
         ordinaryViews.delete(target);
         refreshed(step.path, target);
-        if (replaces) missColumns(step.path, target);
+        // Also after DROP VIEW, if a view still reads it.
+        missColumns(step.path, target);
         ordinaryViews.set(target, reads);
         ordinary.set(step.path, { reads, replaces });
         return true;

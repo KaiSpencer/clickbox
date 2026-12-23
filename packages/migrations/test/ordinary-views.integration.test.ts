@@ -360,6 +360,25 @@ it.effect("reviews a replacement, a drop and columns that views miss", () =>
   }),
 );
 
+it.effect("names the readers of a view that is dropped and created", () =>
+  Effect.gen(function* () {
+    const steps = yield* history([
+      [
+        "CREATE VIEW v AS SELECT 1 AS a",
+        "CREATE VIEW w AS SELECT * FROM v",
+        "DROP VIEW v",
+        "CREATE VIEW v AS SELECT 1 AS a, 2 AS b",
+      ],
+    ]);
+    const reviewed = yield* validateDeployment(steps);
+    const warnings = steps.map((s) => review(s, reviewed).warnings.join(" "));
+    expect(warnings[1]).toBe("");
+    expect(warnings[3]).toMatch(
+      /^If this query returns new columns.*replace w/,
+    );
+  }),
+);
+
 const widen = "ALTER TABLE t MODIFY COLUMN a UInt32";
 const again = "CREATE OR REPLACE VIEW v AS SELECT id, a FROM t";
 const w = "CREATE VIEW w AS SELECT a FROM v";

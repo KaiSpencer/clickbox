@@ -4,7 +4,14 @@ import { expect } from "@effect/vitest";
 import { clickboxJson, run } from "./fixtures.ts";
 
 import { proxy, type Rule } from "./proxy.ts";
-import { connect, emptyProject, fixture, serverTests } from "./server.ts";
+import {
+  connect,
+  createUsers,
+  emptyProject,
+  fixture,
+  role,
+  serverTests,
+} from "./server.ts";
 
 const REPLACE = /^CREATE OR REPLACE VIEW/;
 const create = "CREATE VIEW v AS SELECT id FROM events WHERE id > 1";
@@ -384,6 +391,40 @@ serverTests("ordinary views", (it) => {
         ["migrate", "plan"],
         first ? /Managed schema drift/ : /Existing unmanaged object v/,
       );
+    }),
+  );
+
+  it.effect.skipIf(!createUsers)("finds a table that a row policy hides", () =>
+    Effect.gen(function* () {
+      const p = yield* project;
+      yield* p.command(
+        "CREATE TABLE v (id UInt32) ENGINE=MergeTree ORDER BY id",
+      );
+      yield* p.command("INSERT INTO v VALUES (42)");
+      yield* p.addMigration("view", replace);
+      const user = yield* role(p.url, [
+        `SELECT, INSERT, CREATE, DROP, SHOW ON ${p.database}.*`,
+        "SELECT, INSERT, CREATE TABLE ON " + p.journal,
+        "CREATE DATABASE ON clickbox.*",
+        "SELECT ON system.*",
+      ]);
+      const policy = "cb_hide_" + user.name.slice(5);
+      yield* Effect.acquireRelease(
+        p.command(
+          `CREATE ROW POLICY ${policy} ON system.tables FOR SELECT USING NOT (database = '${p.database}' AND name = 'v') TO ${user.name}`,
+        ),
+        () =>
+          p
+            .command(`DROP ROW POLICY IF EXISTS ${policy} ON system.tables`)
+            .pipe(Effect.ignore),
+      );
+      const seen = yield* proxy(user.url);
+      yield* p.at(seen.url)(
+        ["migrate", "apply"],
+        /CREATE OR REPLACE VIEW would delete it.* This statement was not sent/,
+      );
+      expect(seen.sent(REPLACE)).toHaveLength(0);
+      expect(yield* p.ids("v")).toEqual([42]);
     }),
   );
 
