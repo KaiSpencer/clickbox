@@ -167,6 +167,7 @@ ClickHouse refuses to drop tables above 50 GB by default. See `max_table_size_to
 If `apply` or `migrate resolve` says that the table was written to right before the swap, keep writes paused and add the missing rows:
 
 ```sql
+SET session_timezone = '';
 CREATE TABLE events_late AS events;
 INSERT INTO events_late (id, tenant, day, name)
 SETTINGS insert_allow_materialized_columns = 1
@@ -176,6 +177,8 @@ SELECT id, tenant, day, name FROM events;
 ALTER TABLE events ATTACH PARTITION ALL FROM events_late;
 DROP TABLE events_late;
 ```
+
+Run all of it in one session, for example in `clickhouse-client`. The `SET` makes `events_late` use the time zone of the server. With another one, rows could land in the wrong partitions, where queries do not find them.
 
 Use the columns of the `INSERT` in your rebuild migration. They include `MATERIALIZED` columns, which `SELECT *` leaves out and ClickHouse would compute again.
 

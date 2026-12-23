@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { rename } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import { createClient } from "@clickhouse/client";
 import { Effect } from "effect";
 import { expect } from "@effect/vitest";
 import { journalDdl } from "@clickbox/migrations/journal";
@@ -137,8 +138,30 @@ serverTests("Rebuild create", (it) => {
       yield* p.command(late);
       // Also one more of a row that the new table has once.
       yield* p.command(`INSERT INTO ${old} SELECT * FROM ${old} WHERE id = 1`);
-      for (const sql of missing!.split(/;\s*/).filter(Boolean))
-        yield* p.command(sql.replace(/events_old_\d+/, old));
+      // In one session, as the guide says, so that the SET counts.
+      const session = yield* Effect.acquireRelease(
+        Effect.sync(() =>
+          createClient({ url: p.url, session_id: crypto.randomUUID() }),
+        ),
+        (client) => Effect.promise(() => client.close()),
+      );
+      const recovery = missing!.split(/;\s*/).filter(Boolean);
+      for (const sql of [
+        "SET session_timezone = 'America/New_York'",
+        ...recovery,
+      ])
+        yield* Effect.promise(() =>
+          session.command({ query: sql.replace(/events_old_\d+/, old) }),
+        );
+      const zone = yield* Effect.promise(() =>
+        session
+          .query({
+            query: "SELECT timezone() = serverTimezone() AS same",
+            format: "JSONEachRow",
+          })
+          .then((r) => r.json()),
+      );
+      expect(zone).toEqual([{ same: 1 }]);
       expect(yield* p.count("events")).toBe(33);
       expect(yield* p.count("seen")).toBe(0);
       yield* p.command("DROP VIEW sees");
