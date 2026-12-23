@@ -393,6 +393,8 @@ const classifyStatement = Effect.fn("SQL.classifyStatement")(function* (
     const target = tokens[2]?.text ?? "";
     if (words[3] === "ADD") return { kind: "addProjection", target } as const;
     if (words[3] === "DROP") return { kind: "dropProjection", target } as const;
+    if (words[3] === "MATERIALIZE")
+      return { kind: "materializeProjection", target } as const;
   }
   if (words[0] === "ALTER" && words[1] === "TABLE" && words[4] === "SETTING") {
     const target = tokens[2]?.text ?? "";

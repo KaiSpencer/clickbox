@@ -33,11 +33,13 @@ import {
 } from "./live-views.ts";
 import {
   altersInPlace,
+  changesParts,
   classify,
   rebuildsIn,
   type Reviewed,
   singleSteps,
 } from "./model.ts";
+import { keepsFailing, partsState } from "./projection-parts.ts";
 import { validateDeployment, viewDefiner } from "./validate.ts";
 import {
   clashes,
@@ -77,7 +79,7 @@ export const tableUuid = Effect.fn("Migration.tableUuid")(function* (
     ? row.uuid
     : undefined;
 });
-// Other statements that are never sent only name projections. The comparison
+// Other statements that are never sent only name indexes and projections. The comparison
 // with the recorded schema covers those.
 const dropsObject = ({ kind }: MigrationSteps[number]) =>
   kind === "dropTable" || kind === "dropView" || kind === "dropColumn";
@@ -1862,6 +1864,39 @@ export const resolveAttempt = Effect.fn("Migration.resolve")(function* (
         " to finish, then inspect system.mutations before resolving.",
     );
   yield* Effect.fromResult(plan(steps, [...events, resolved]));
+  if (changesParts(step.kind)) {
+    const state = yield* partsState(step, attempt).pipe(
+      Effect.mapError((error) =>
+        fault(
+          path,
+          `Cannot read the mutations of ${step.target}. Grant SELECT on system.mutations. ${error.message} No history was recorded.`,
+        ),
+      ),
+    );
+    if (state.is === "running")
+      return yield* fault(
+        path,
+        `ClickHouse is still working on this statement${state.left ? `, with ${state.left} parts left` : ""}. Resolve it again when system.mutations shows it as done. No history was recorded.`,
+      );
+    if (state.is === "failed")
+      return yield* fault(
+        path,
+        keepsFailing(step, state) + " No history was recorded.",
+      );
+    if (state.is === "unknown")
+      return yield* fault(
+        path,
+        "The server has no record of this statement. If it can no longer arrive, run it yourself once, with SETTINGS mutations_sync = 1, and resolve again. It is safe to run twice. No history was recorded.",
+      );
+    if (state.is === "done") {
+      yield* journal.append(resolved);
+      return { path, attempt };
+    }
+    const stopped = { ...event, phase: "failed" } as const;
+    yield* Effect.fromResult(plan(steps, [...events, stopped]));
+    yield* journal.append(stopped);
+    return { path, attempt, rejected: true, stopped: true };
+  }
   if (step.kind === "insert") {
     yield* insertOutcome(attempt, step.target);
     yield* journal.append(resolved);

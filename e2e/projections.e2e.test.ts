@@ -72,7 +72,7 @@ serverTests("Projection changes", (it) => {
       const { statements } = yield* p.exec(["migrate", "plan"]);
       const warnings = statements.map((s: any) => s.warning);
       expect(warnings[0]).toContain(
-        "only rows that are inserted from now on. To build it for the others too, run ALTER TABLE t MATERIALIZE PROJECTION p afterwards.",
+        "only rows that are inserted from now on. To build it for the others too, run ALTER TABLE t MATERIALIZE PROJECTION p afterwards",
       );
       expect(warnings[1]).toMatch(/Nothing to change/);
       expect(warnings[4]).toMatch(/Nothing to change/);
