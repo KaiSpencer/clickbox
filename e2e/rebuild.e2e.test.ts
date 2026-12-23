@@ -732,6 +732,7 @@ serverTests("Rebuild", (it) => {
       yield* backfill([], /not sent/, bad.url);
       gate.resolve();
       expect(yield* Effect.promise(() => run)).toContain("not sent");
+      yield* p.rebuild("run", [...paused, "--batches", "1"]);
       yield* backfill();
       yield* p.finish();
     }),
