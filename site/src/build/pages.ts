@@ -5,7 +5,7 @@ import { layerHttp } from "@effect/ui/html/HtmlServerHttp";
 import { App, Routes } from "../App.ts";
 
 import { StaticResults } from "../playground/Results.ts";
-import { Client } from "../Tabs.ts";
+import { Client, earlyTabs } from "../Tabs.ts";
 import { typedCode } from "../TypedCode.ts";
 import { readFileSync } from "node:fs";
 import { HtmlServer } from "@effect/ui/html";
@@ -42,14 +42,14 @@ const { client, nav, outputs, choices } = await Effect.runPromise(
     nav: render(HtmlServer.renderToHtml(Chapters, {}, { static: true })),
   }),
 );
-const island = (id: string, view: HtmlServer.Rendered<unknown>) =>
-  `<div id="${id}">${view.html}</div><script type="application/json" id="${id}-state">${HtmlServer.serializeState(view.state)}</script>`;
+const island = (id: string, view: HtmlServer.Rendered<unknown>, after = "") =>
+  `<div id="${id}">${view.html}</div>${after}<script type="application/json" id="${id}-state">${HtmlServer.serializeState(view.state)}</script>`;
 
 const bodies = {
   Home:
     home(
       readFileSync("logo.svg", "utf8"),
-      island("client-tabs", client),
+      island("client-tabs", client, earlyTabs),
       typedCode(
         "client",
         frames.clients.promise.code,
