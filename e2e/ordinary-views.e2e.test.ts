@@ -1477,6 +1477,81 @@ serverTests("ordinary views", (it) => {
     }),
   );
 
+  it.effect.skipIf(!createUsers)(
+    "looks at the views at a backfill where the run can stop",
+    () =>
+      Effect.gen(function* () {
+        const p = yield* project;
+        const url = yield* extended(p);
+        yield* p.command(
+          `GRANT SELECT, INSERT, CREATE TABLE ON clickbox.* TO ${new URL(url).username}`,
+        );
+        const at = p.at(url);
+        yield* p.addMigration(
+          "base",
+          [
+            dates.table,
+            "CREATE TABLE copies (id UInt32) ENGINE=MergeTree ORDER BY id",
+            "CREATE " + dates.v,
+            "CREATE " + dates.a,
+          ].join(";\n"),
+        );
+        yield* at(["migrate", "apply"]);
+        const change = yield* p.addMigration("change", dates.change);
+        const later = yield* p.addMigration(
+          "later",
+          "CREATE OR REPLACE " + dates.a,
+        );
+        yield* p.fs.writeFileString(
+          join(p.migrations, later, "requires.json"),
+          '{"backfill":"job"}',
+        );
+        const job = join(p.migrations, "..", "backfills", "job");
+        yield* p.fs.makeDirectory(job, { recursive: true });
+        for (const [name, text] of [
+          [
+            "backfill.json",
+            '{"source":"events","destination":"copies","from":1,"to":4,"batchSize":3}',
+          ],
+          [
+            "backfill.sql",
+            "INSERT INTO copies SELECT id FROM events WHERE id >= {from:UInt64} AND id < {to:UInt64}",
+          ],
+          [
+            "verify.sql",
+            "SELECT count() = 3 AS ok FROM copies WHERE id >= {from:UInt64} AND id < {to:UInt64}",
+          ],
+        ] as const)
+          yield* p.fs.writeFileString(join(job, name), text);
+        yield* at(
+          ["migrate", "plan"],
+          /change.*: View a reads what .* Date32.* Do that before \d+_later, which waits for a backfill/,
+        );
+        // Local replay is right for the default settings.
+        const plan = yield* p.exec(["migrate", "plan"]);
+        expect(plan.statements.at(-2).warning).not.toMatch(/target/i);
+        // The target cannot judge this one before.
+        yield* p.fs.writeFileString(
+          join(p.migrations, change, "migration.sql"),
+          final("ts"),
+        );
+        const { confirmation, statements } = yield* at(["migrate", "plan"]);
+        expect(statements.at(-2).warning).toMatch(undecided);
+        const stopped =
+          /Waiting for verified backfill.*\\nDo not read view a until a migration replaces it. It has x as Date, .* Date32/;
+        yield* at(["migrate", "apply", "--confirm", confirmation], stopped);
+        const next = yield* at(["migrate", "plan"]);
+        yield* at(
+          ["migrate", "apply", "--confirm", next.confirmation],
+          stopped,
+        );
+        yield* at(["backfill", "run", "job", "--ingestion-paused"]);
+        const last = yield* at(["migrate", "plan"]);
+        yield* at(["migrate", "apply", "--confirm", last.confirmation]);
+        expect((yield* at(["migrate", "status"])).pending).toBe(0);
+      }),
+  );
+
   it.effect("does not judge a view by rows that the run changes", () =>
     Effect.gen(function* () {
       const p = yield* project;

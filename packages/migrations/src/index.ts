@@ -1,4 +1,4 @@
-import { checkAppliedViews } from "./target-views.ts";
+import { checkAppliedViews, outdatedUntilLater } from "./target-views.ts";
 import {
   createAbsent,
   exchangeAbsent,
@@ -13,6 +13,7 @@ import {
   classify,
   type Reviewed,
   singleSteps,
+  waits,
 } from "./model.ts";
 import { olderServer } from "./older-server.ts";
 import { replacedBy } from "./definition.ts";
@@ -526,19 +527,24 @@ const applyLive = Effect.fn("Migrator.applyLive")(function* (
   const completed: string[] = [];
   let start = 0;
   for (const [i, step] of pending.entries()) {
-    if (!step.requires || (i && pending[i - 1]!.digest === step.digest))
-      continue;
+    if (!waits(pending, i)) continue;
     completed.push(...(yield* executePending(pending.slice(start, i), live)));
     start = i;
     const blocker = yield* gate(root, id, steps, [step]);
-    if (blocker)
+    if (blocker) {
+      const stop = approved.views?.stops.get(i);
+      const outdated = stop
+        ? yield* outdatedUntilLater(stop.kept, stop.expected)
+        : "";
       return yield* new InvalidMigration({
         path: blocker.path,
         reason:
           completed.length +
           " statements applied. Waiting for verified backfill. " +
-          (blocker.reason ?? "Run clickbox backfill plan " + blocker.job),
+          (blocker.reason ?? "Run clickbox backfill plan " + blocker.job) +
+          outdated,
       });
+    }
   }
   completed.push(...(yield* executePending(pending.slice(start), live)));
   // IF NOT EXISTS keeps a view that somebody created after the last check, and

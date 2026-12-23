@@ -12,7 +12,7 @@ import {
 import { fault, readsOf } from "./changes.ts";
 import { definedViews, ordinaryParts, sameViewQuery } from "./definition.ts";
 import { declarations, hasScalarSubquery } from "./facts.ts";
-import { batchKey } from "./model.ts";
+import { batchKey, waits } from "./model.ts";
 import { inspectSchema, type Replay } from "./schema.ts";
 import type { MigrationSteps } from "./source.ts";
 import { quoteIdentifier, quoteString } from "./view-writes.ts";
@@ -160,7 +160,9 @@ const problem = Effect.fn("Schema.problem")(function* (
 // Local replay judges views by its own settings. The target can have others, and
 // then a view can keep types there that its query no longer returns. Refuses
 // that before the first statement. Returns the views to look at again after the
-// last one, and warnings about those that cannot be judged or fixed before.
+// last one, and warnings about those that cannot be judged or fixed before. A run
+// that stops at a backfill can leave the views like that for a long time, so
+// this also looks at the views at each of these stops.
 export const checkKeptViews = Effect.fn("Schema.checkKeptViews")(function* (
   steps: MigrationSteps,
   pending: MigrationSteps,
@@ -169,10 +171,51 @@ export const checkKeptViews = Effect.fn("Schema.checkKeptViews")(function* (
   replay: Pick<Replay, "at">,
   retyped: ReadonlySet<string>,
 ) {
+  const applied = steps.length - pending.length;
+  const stops = new Map<number, { kept: Kept; expected: Snapshot }>();
+  const texts = new Map<string, Set<string>>();
+  const warn = (path: string, text: string) =>
+    texts.set(path, new Set([...(texts.get(path) ?? []), text]));
+  for (const [i, next] of pending.entries()) {
+    if (!waits(pending, i)) continue;
+    const before = steps.slice(0, applied + i);
+    const kept = yield* keptReaders(before, retyped);
+    if (!kept.size) continue;
+    const expected = i ? yield* replay.at(before) : current;
+    stops.set(i, { kept, expected });
+    yield* checkUntil(
+      { kept, steps: before, pending: pending.slice(0, i), next },
+      current,
+      expected,
+      replay,
+      warn,
+    );
+  }
   const kept = yield* keptReaders(steps, retyped);
-  const warnings = new Map<string, string>();
+  yield* checkUntil({ kept, steps, pending }, current, proposed, replay, warn);
+  const warnings = new Map(
+    [...texts].map(([path, all]) => [path, [...all].join(" ")]),
+  );
+  return { kept, stops, warnings };
+});
+
+type Kept = ReadonlyMap<string, string>;
+const checkUntil = Effect.fn("Schema.checkUntil")(function* (
+  run: {
+    readonly kept: Kept;
+    readonly steps: MigrationSteps;
+    readonly pending: MigrationSteps;
+    // Waits for a backfill, so the run can stop before it.
+    readonly next?: MigrationSteps[number];
+  },
+  current: Snapshot,
+  proposed: Snapshot,
+  replay: Pick<Replay, "at">,
+  warn: (path: string, text: string) => void,
+) {
+  const { kept, steps, pending, next } = run;
   const [first] = pending;
-  if (!kept.size || !first) return { kept, warnings };
+  if (!kept.size || !first) return;
   const frozen = new Map<string, Columns | undefined>(
     (yield* inspectSchema(
       new Set(current.filter((t) => t.engine === "View").map((t) => t.name)),
@@ -212,11 +255,10 @@ export const checkKeptViews = Effect.fn("Schema.checkKeptViews")(function* (
   }
   const later = yield* at(proposed);
   const paths = new Set(pending.map((step) => step.path));
-  const warn = (path: string, text: string) =>
-    warnings.set(path, [warnings.get(path), text].filter(Boolean).join(" "));
   for (const [name, path] of kept) {
     const view = proposed.find((t) => t.name === name);
-    if (!view) continue;
+    // What an earlier run left is known, and a later statement can repair it.
+    if (!view || (next && !paths.has(path))) continue;
     const columns = frozen.get(name);
     const now = yield* returns(view, later, paths.has(path));
     const outdated = columns && now && (yield* problem(columns, now));
@@ -225,7 +267,7 @@ export const checkKeptViews = Effect.fn("Schema.checkKeptViews")(function* (
         path,
         pending.some((step) => step.path === path && step.target === name)
           ? `View ${name} declares other types than its query returns. ${outdated} Remove the column list.`
-          : `View ${name} reads what this statement changes. ${outdated} Replace ${name} after this statement with CREATE OR REPLACE VIEW, without a column list.`,
+          : `View ${name} reads what this statement changes. ${outdated} Replace ${name} after this statement with CREATE OR REPLACE VIEW, without a column list.${next ? ` Do that before ${batchKey(next.path)}, which waits for a backfill.` : ""}`,
       );
     // An earlier run did this. Let the rest of its migration run.
     if (outdated)
@@ -239,7 +281,6 @@ export const checkKeptViews = Effect.fn("Schema.checkKeptViews")(function* (
         `The target cannot tell yet whether ${name} keeps the right types. Apply looks again after the last statement.`,
       );
   }
-  return { kept, warnings };
 });
 
 // The views that return outdated types now, each with the reason.
@@ -320,6 +361,18 @@ export const awaitsRepair = Effect.fn("Schema.awaitsRepair")(function* (
       if (!allowed.has(name)) return yield* needsAnother(name, reason);
   return allowed;
 });
+
+// The same question when a run stops at a backfill. A later migration can
+// replace these views, so this only says which ones are outdated until then.
+export const outdatedUntilLater = Effect.fn("Schema.outdatedUntilLater")(
+  function* (kept: Kept, expected: Snapshot) {
+    const texts = [...(yield* outdatedNow(kept, expected))].map(
+      ([name, outdated]) =>
+        `Do not read view ${name} until a migration replaces it. ${outdated}`,
+    );
+    return texts.map((text) => "\n" + text).join("");
+  },
+);
 
 // The same question after the last statement, when every object exists.
 export const checkAppliedViews = Effect.fn("Schema.checkAppliedViews")(
