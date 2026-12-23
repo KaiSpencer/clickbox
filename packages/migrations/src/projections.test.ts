@@ -522,9 +522,17 @@ it.effect.each<readonly [string, Row[], string | undefined, boolean, object]>([
   [
     "killed on Cloud",
     [{ n: "8", command: "(MATERIALIZE PROJECTION p)", done: 1, killed: 1 }],
-    undefined,
+    "ExceptionWhileProcessing",
     false,
     { is: "stopped" },
+  ],
+  // This request can still arrive.
+  [
+    "killed on Cloud, maybe the one of somebody else",
+    [{ n: "8", command: "(MATERIALIZE PROJECTION p)", done: 1, killed: 1 }],
+    undefined,
+    false,
+    { is: "unknown" },
   ],
   ["killed", [], "ExceptionBeforeStart", false, { is: "stopped" }],
   ["killed, with the answer", [], undefined, true, { is: "stopped" }],

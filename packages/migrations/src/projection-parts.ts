@@ -168,8 +168,10 @@ export const partsState = Effect.fn("ProjectionParts.state")(function* (
     );
   }
   if (active) return state({ is: "running" });
+  // A killed mutation in the list can come from somebody else, while this request
+  // is still on its way. Only an exception of the attempt itself rules that out.
   return state({
-    is: refused || logged === "failed" || own.length ? "stopped" : "unknown",
+    is: refused || logged === "failed" ? "stopped" : "unknown",
   });
 });
 
