@@ -182,6 +182,8 @@ With `IF EXISTS` or `IF NOT EXISTS`, a statement can have nothing to change. `mi
 - `'rebuild'` builds the projection again for the parts that the delete changes.
 - `'drop'` removes the projection from those parts.
 
+`migrate plan` also warns if a [swap](#swapping-two-tables) gives a table its first projection.
+
 **Engines that remove or combine rows.** On an engine such as `ReplacingMergeTree`, ClickHouse accepts a projection only if the table sets `deduplicate_merge_projection_mode`. Clickbox reports this offline:
 
 ```sql

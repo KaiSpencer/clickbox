@@ -1132,6 +1132,21 @@ const validate = Effect.fn("Migration.validate")(function* (
               " uses Memory."
             );
         }
+        const refuses = (name: string) => {
+          const { uses, modes } = tables.get(name)!;
+          return projectionsOf(uses).length > 0 && refusesDelete(modes);
+        };
+        for (const [name, other] of [
+          [step.target, step.to],
+          [step.to, step.target],
+        ] as const)
+          if (
+            !refuses(name) &&
+            refuses(other) &&
+            // Nothing can depend on a name that this migration made up.
+            tables.get(name)!.created !== migration(step.path)
+          )
+            note(step.path, noDelete(name));
         exchange(tables, step.target, step.to);
         return true;
       }
