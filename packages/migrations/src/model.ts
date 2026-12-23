@@ -34,6 +34,15 @@ export const singleSteps = (steps: MigrationSteps): SingleStep[] =>
     return actions.map((action) => ({ ...action, path, digest }));
   });
 
+// What is known by table name, after EXCHANGE TABLES a AND b.
+export function exchange<A>(known: Map<string, A>, a: string, b: string) {
+  const values = [known.get(b), known.get(a)];
+  for (const [i, name] of [a, b].entries()) {
+    known.delete(name);
+    if (values[i] !== undefined) known.set(name, values[i]);
+  }
+}
+
 export function activeTables(steps: MigrationSteps) {
   const names = new Set<string>();
   for (const s of steps) {
@@ -432,6 +441,7 @@ function classifySingle(
     destructive ||
     rewrite ||
     kind === "renameTable" ||
+    kind === "exchangeTables" ||
     kind === "renameColumn" ||
     (drops && kind === "dropView");
   return {
@@ -452,6 +462,7 @@ function classifySingle(
       kind === "modifyQuery" ||
       kind === "modifyRefresh" ||
       kind === "renameTable" ||
+      kind === "exchangeTables" ||
       !!refreshing?.get(step.path) ||
       kind === "modifyColumn" ||
       // This deletes values that are older than it allows.
@@ -462,6 +473,6 @@ function classifySingle(
 // These change a table or view in place. The attempt records which one, so recovery
 // cannot accept a replacement that only has the same definition.
 export const altersInPlace = (kind: string) =>
-  /^(alter|renameTable|modifyColumn|modifyCodec|commentColumn|modifyComment|modifyQuery|modifyRefresh|(add|drop)Index|(modify|remove)(Column)?TTL|(modify|reset)Setting)$/.test(
+  /^(alter|renameTable|exchangeTables|modifyColumn|modifyCodec|commentColumn|modifyComment|modifyQuery|modifyRefresh|(add|drop)Index|(modify|remove)(Column)?TTL|(modify|reset)Setting)$/.test(
     kind,
   );

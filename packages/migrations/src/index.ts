@@ -1,12 +1,14 @@
 import {
   createAbsent,
+  exchangeAbsent,
   settingRefused,
   serverException,
   startAttempt,
 } from "./attempt.ts";
-import { gate } from "./backfill.ts";
+import { checkUnfinished, gate, jobsWithoutFiles } from "./backfill.ts";
 import {
   altersInPlace,
+  exchange,
   classify,
   type Reviewed,
   singleSteps,
@@ -26,6 +28,7 @@ import { Database } from "@clickbox/core";
 import { review } from "./review.ts";
 import { validateDeployment, type ViewEdges } from "./validate.ts";
 import * as Context from "effect/Context";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Semaphore from "effect/Semaphore";
 import * as Effect from "effect/Effect";
@@ -37,6 +40,7 @@ import {
   plan,
   rejectedGrant,
   UnresolvedAttempt,
+  newAttempts,
 } from "./plan.ts";
 import {
   adoptionSteps,
@@ -65,7 +69,52 @@ type Live = {
   replaced: Map<string, string>;
   rewrites: ReadonlySet<string>;
   absent: ReadonlySet<string>;
+  // Attempts in the journal at plan time, and those of this process.
+  attempts: Set<string>;
+  // A backfill can start between two statements.
+  unfinished: (
+    step: MigrationSteps[number],
+  ) => Effect.Effect<
+    void,
+    Effect.Error<ReturnType<typeof checkUnfinished>>,
+    Database
+  >;
 };
+
+// Two processes can plan the same swap, and the second one would undo the first.
+// Each writes that it started and only then reads the journal, so whoever wrote
+// later always sees the other. It stops, and it has sent nothing. If both see
+// each other, both stop. Any attempt that this process neither planned from nor
+// made counts, also one that has finished, and one for another statement: a
+// migration can have another name elsewhere.
+const soleAttempt = Effect.fn("Migrator.soleAttempt")(function* (
+  path: string,
+  attempt: string,
+  digest: string,
+  known: ReadonlySet<string>,
+) {
+  const journal = yield* MigrationJournal;
+  const history = yield* Effect.result(journal.read);
+  const current =
+    history._tag === "Success" &&
+    // An answer without this attempt is too old to show the others.
+    history.success.some((e) => e.attempt === attempt);
+  if (current && !newAttempts(history.success, known)) return;
+  const recorded = yield* Effect.isSuccess(
+    journal.append({ path, digest, attempt, phase: "failed" }),
+  );
+  return yield* new InvalidMigration({
+    path,
+    reason:
+      (current
+        ? "Another migrate apply has run statements since this one started. "
+        : "Cannot read the journal to check for another migrate apply. ") +
+      "This one did not send the statement, because a second swap undoes the first. " +
+      (recorded
+        ? "Make sure that no other apply is running, check migrate status, then run migrate apply again if the swap is still pending."
+        : `It could not record that, so attempt ${attempt} stays blocked. See the recovery guide.`),
+  });
+});
 
 const execute = Effect.fn("Migrator.execute")(function* (
   step: MigrationSteps[number],
@@ -79,14 +128,24 @@ const execute = Effect.fn("Migrator.execute")(function* (
   // Such a view deletes the rows of its table.
   const table =
     step.kind === "view" && step.replaces ? step.destination : step.target;
-  const wanted = live?.identities.get(table);
-  if (wanted !== undefined && (yield* tableUuid(table)) !== wanted)
-    return yield* new InvalidMigration({
-      path: step.path,
-      reason:
-        table +
-        " was replaced after approval. This statement did not run. Review migrate plan again.",
-    });
+  const unchanged = Effect.fnUntraced(function* (
+    name: string,
+    uuid: string | undefined,
+  ) {
+    const wanted = live?.identities.get(name);
+    if (wanted !== undefined && uuid !== wanted)
+      return yield* new InvalidMigration({
+        path: step.path,
+        reason:
+          name +
+          " was replaced after approval. This statement did not run. Review migrate plan again.",
+      });
+  });
+  for (const name of step.kind === "exchangeTables"
+    ? [step.target, step.to]
+    : [table])
+    if (live?.identities.has(name))
+      yield* unchanged(name, yield* tableUuid(name));
   const nothing = live?.absent.has(step.path);
   if (nothing) yield* provenAbsent(step);
   // Keep the pre-DDL UUID with the durable attempt, even on older journals.
@@ -94,17 +153,43 @@ const execute = Effect.fn("Migrator.execute")(function* (
     live && altersInPlace(step.kind)
       ? yield* tableIdentity(step.target)
       : undefined;
-  const attempt = crypto.randomUUID() + (identity ? ":" + identity : "");
+  // The two tables of a swap, in the order of their names before it.
+  const other =
+    identity && step.kind === "exchangeTables"
+      ? yield* tableIdentity(step.to)
+      : undefined;
+  // The attempt proves its outcome with these, so they must be the approved
+  // ones even if a table was replaced since the check above.
+  if (identity) yield* unchanged(step.target, identity);
+  if (other && step.kind === "exchangeTables") yield* unchanged(step.to, other);
+  const attempt = [crypto.randomUUID(), identity, other]
+    .filter(Boolean)
+    .join(":");
   const start = performance.now();
   // Its UUID is final once the view is gone.
   const released =
     step.kind === "dropView" ? live?.replaced.get(step.target) : undefined;
   let settled: string | undefined;
+  let created: string | undefined;
   const record = (phase: Event["phase"]) =>
     Effect.gen(function* () {
+      if (phase === "succeeded" && live && step.kind === "create")
+        created = yield* createdIdentity(step.target);
       yield* journal.append({
-        ...(phase === "succeeded" && live?.track && step.kind === "create"
-          ? { table_ids: yield* createdIdentity(step.target) }
+        ...(live?.track && created
+          ? { table_ids: tableIds([{ name: step.target, uuid: created }]) }
+          : {}),
+        ...(phase === "succeeded" &&
+        live?.track &&
+        step.kind === "exchangeTables" &&
+        identity &&
+        other
+          ? {
+              table_ids: tableIds([
+                { name: step.target, uuid: other },
+                { name: step.to, uuid: identity },
+              ]),
+            }
           : {}),
         ...(phase === "succeeded" && live?.track && released && settled
           ? { table_ids: tableIds([{ name: released, uuid: settled }]) }
@@ -116,11 +201,36 @@ const execute = Effect.fn("Migrator.execute")(function* (
         duration_ms: String(Math.round(performance.now() - start)),
       });
     });
+  live?.attempts.add(attempt);
   yield* startAttempt(journal, {
     path: step.path,
     digest: step.digest,
     attempt,
   });
+  // Without a live target, no other process can take part.
+  if (step.kind === "exchangeTables" && live) {
+    yield* soleAttempt(step.path, attempt, step.digest, live.attempts);
+    // A backfill can have recorded its first batch since the plan. One
+    // that records it later sees this attempt and stops: see checkMigrations.
+    yield* live.unfinished(step).pipe(
+      Effect.catch((error) =>
+        Effect.gen(function* () {
+          const recorded = yield* Effect.isSuccess(record("failed"));
+          return yield* new InvalidMigration({
+            path: step.path,
+            reason:
+              ("reason" in error && error._tag === "InvalidMigration"
+                ? error.reason
+                : "Cannot check for a started backfill. " + error.message) +
+              " This statement was not sent." +
+              (recorded
+                ? ""
+                : ` Clickbox could not record that, so attempt ${attempt} stays blocked. See the recovery guide.`),
+          });
+        }),
+      ),
+    );
+  }
   // A durable started event blocks replay after interruption on the server.
   const result = yield* Effect.result(
     nothing
@@ -130,7 +240,11 @@ const execute = Effect.fn("Migrator.execute")(function* (
   if (result._tag === "Failure") {
     const error = result.failure;
     // A server exception alone does not rule out a partially executed write.
-    const grant = rejectedGrant(error, step.target, step.kind === "insert");
+    const grant =
+      rejectedGrant(error, step.target, step.kind === "insert") ??
+      (step.kind === "exchangeTables"
+        ? rejectedGrant(error, step.to, false)
+        : undefined);
     if (grant !== undefined) {
       yield* record("failed");
       return yield* new InvalidMigration({
@@ -154,6 +268,12 @@ const execute = Effect.fn("Migrator.execute")(function* (
           "ClickHouse refused DROP TABLE (TABLE_SIZE_EXCEEDS_MAX_DROP_SIZE_LIMIT). Review the size guard and plan again.",
       });
     }
+    const swapRefused =
+      step.kind === "exchangeTables" &&
+      !!identity &&
+      !!other &&
+      serverException(error) &&
+      (yield* exchangeAbsent(attempt, step, [identity, other]));
     const refused = settingRefused(
       singleSteps([step]).map((s) => s.kind),
       error,
@@ -163,7 +283,8 @@ const execute = Effect.fn("Migrator.execute")(function* (
       (live &&
         (step.kind === "create" || step.kind === "view") &&
         serverException(error) &&
-        (yield* createAbsent(attempt, step.target)))
+        (yield* createAbsent(attempt, step.target))) ||
+      swapRefused
     ) {
       yield* record("failed");
       const history = yield* Effect.option(journal.read);
@@ -173,7 +294,7 @@ const execute = Effect.fn("Migrator.execute")(function* (
           "ClickHouse rejected this statement (" +
           (error.reason ?? "invalid setting") +
           ") and " +
-          (refused ? "changed" : "created") +
+          (refused || swapRefused ? "changed" : "created") +
           " nothing. " +
           (error.cause instanceof Error
             ? error.cause.message.trim().slice(0, 500) + "\n"
@@ -202,21 +323,28 @@ const execute = Effect.fn("Migrator.execute")(function* (
       });
     }
   }
-  if (
-    identity &&
-    (yield* tableIdentity(
-      step.kind === "renameTable" ? step.to : step.target,
-    ).pipe(
-      Effect.mapError(
-        (cause) => new ExecutionUncertain({ path: step.path, attempt, cause }),
-      ),
-    )) !== identity
-  )
-    return yield* new ExecutionUncertain({
-      path: step.path,
-      attempt,
-      cause: "DDL changed table identity.",
-    });
+  const moved: [string, string | undefined][] =
+    step.kind === "exchangeTables"
+      ? [
+          [step.target, other],
+          [step.to, identity],
+        ]
+      : [[step.kind === "renameTable" ? step.to : step.target, identity]];
+  for (const [name, expected] of moved)
+    if (
+      expected &&
+      (yield* tableIdentity(name).pipe(
+        Effect.mapError(
+          (cause) =>
+            new ExecutionUncertain({ path: step.path, attempt, cause }),
+        ),
+      )) !== expected
+    )
+      return yield* new ExecutionUncertain({
+        path: step.path,
+        attempt,
+        cause: "DDL changed table identity.",
+      });
   if (released)
     settled = yield* tableIdentity(released).pipe(
       Effect.mapError(
@@ -228,6 +356,8 @@ const execute = Effect.fn("Migrator.execute")(function* (
       (cause) => new ExecutionUncertain({ path: step.path, attempt, cause }),
     ),
   );
+  // Nobody approved it, but a later statement must still find this one.
+  if (created) live?.identities.set(step.target, created);
   if (step.kind === "view" && step.replaces) {
     live?.replaced.set(step.target, step.destination);
     live?.identities.delete(step.destination);
@@ -236,6 +366,8 @@ const execute = Effect.fn("Migrator.execute")(function* (
     live?.replaced.delete(step.target);
     live?.identities.set(released, settled);
   }
+  if (step.kind === "exchangeTables" && live)
+    exchange(live.identities, step.target, step.to);
   if (
     step.kind === "renameTable" ||
     step.kind === "dropTable" ||
@@ -305,6 +437,7 @@ const applyLive = Effect.fn("Migrator.applyLive")(function* (
     jobs: pending.some((step) => step.requires),
   });
   yield* checkBaseline(pending);
+  const missingJobs = yield* jobsWithoutFiles(root, id, pending);
   const approved = yield* preflight(
     root,
     steps,
@@ -313,14 +446,21 @@ const applyLive = Effect.fn("Migrator.applyLive")(function* (
     id,
     history,
     confirm !== undefined,
+    missingJobs,
   );
   const { token, sensitive } = approved;
+  const fs = yield* FileSystem.FileSystem;
   const live = {
     track: !!id,
     identities: approved.identities,
     replaced: replacedBy(steps.slice(0, steps.length - pending.length)),
     rewrites: reviewed.rewrites,
     absent: reviewed.absent,
+    attempts: new Set(history.map((e) => e.attempt)),
+    unfinished: (step: MigrationSteps[number]) =>
+      checkUnfinished(root, id, [step], missingJobs).pipe(
+        Effect.provideService(FileSystem.FileSystem, fs),
+      ),
   };
   if (token !== confirm)
     return yield* new InvalidMigration({
@@ -434,8 +574,20 @@ function makeMigrator(lock: Semaphore.Semaphore) {
             history.filter((e) => e.phase === "failed").map((e) => e.path),
           );
           if (preview) yield* checkBaseline(pending);
+          const missingJobs = preview
+            ? yield* jobsWithoutFiles(root, id, pending)
+            : [];
           const approved = preview
-            ? yield* preflight(root, steps, pending, views, id, history, true)
+            ? yield* preflight(
+                root,
+                steps,
+                pending,
+                views,
+                id,
+                history,
+                true,
+                missingJobs,
+              )
             : undefined;
           const applied = steps.length - pending.length;
           const older = preview
@@ -453,6 +605,7 @@ function makeMigrator(lock: Semaphore.Semaphore) {
               ? yield* gate(root, id, steps, pending)
               : undefined,
             pending: pending.length,
+            jobsWithoutFiles: missingJobs.length ? missingJobs : undefined,
             changes: pending.map((s) => classify(s, views)),
             statements: steps.map(({ path, kind, target, sql }, i) => {
               const { warnings, backfill } = review(steps[i]!, views);

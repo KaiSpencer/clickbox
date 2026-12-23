@@ -19,6 +19,8 @@ export const destinationView = Schema.is(
             kind: Schema.String,
             table_database: Schema.optional(Schema.String),
             table_name: Schema.optional(Schema.String),
+            // The view keeps its rows in a hidden table of its own.
+            inner_engine: Schema.optional(Schema.Unknown),
           }),
         ),
       }),
@@ -130,21 +132,19 @@ export const checkReplacingViews = Effect.fn("Migration.checkReplacingViews")(
     managed: readonly { name: string; engine: string; sql?: string }[],
   ) {
     const own = managed.filter((t) => t.engine === "MaterializedView");
-    const views = new Set(own.map((t) => t.name));
-    for (const step of pending)
-      if (step.kind === "view") views.add(step.target);
     const uses: { path: string; table: string; reason: string }[] = [];
     for (const step of pending) {
       if (
         step.kind === "create" ||
         step.kind === "view" ||
         step.kind === "dropView" ||
-        views.has(step.target)
+        step.kind === "modifyQuery" ||
+        step.kind === "modifyRefresh"
       )
         continue;
       const reason = "which can undo this change";
       uses.push({ path: step.path, table: step.target, reason });
-      if (step.kind === "renameTable")
+      if (step.kind === "renameTable" || step.kind === "exchangeTables")
         uses.push({ path: step.path, table: step.to, reason });
     }
     // A new query keeps the TO table and the schedule of its view.

@@ -239,6 +239,19 @@ const classifyStatement = Effect.fn("SQL.classifyStatement")(function* (
     validName(4)
   )
     return { kind: "renameTable", target: names[2]!, to: names[4]! } as const;
+  if (
+    tokens.length === 5 &&
+    words[0] === "EXCHANGE" &&
+    words[1] === "TABLES" &&
+    words[3] === "AND" &&
+    validName(2) &&
+    validName(4)
+  )
+    return {
+      kind: "exchangeTables",
+      target: names[2]!,
+      to: names[4]!,
+    } as const;
   if (words[0] === "DROP" && (words[1] === "TABLE" || words[1] === "VIEW")) {
     const { name: target, ...options } = dropped(2) ?? {};
     if (target && words[1] === "TABLE")
@@ -461,6 +474,8 @@ function refusedStatement(words: readonly string[], names: readonly string[]) {
   }
   if (verb === "RENAME" && object === "TABLE")
     return "RENAME TABLE supports one unqualified table without options";
+  if (verb === "EXCHANGE" && object === "TABLES")
+    return "EXCHANGE TABLES supports two unqualified tables without options";
   if (verb === "DROP" && (object === "TABLE" || object === "VIEW"))
     return (
       "DROP " +

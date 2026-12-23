@@ -10,6 +10,7 @@ import {
   defaultExpressions,
   describe,
   editorTokens,
+  exchange,
   type SingleStep,
   singleSteps,
   integer,
@@ -577,8 +578,12 @@ const validate = Effect.fn("Migration.validate")(function* (
         step.kind !== "view" &&
         step.kind !== "dropView"
       ) {
-        const view = replacer(step.target);
-        if (view) return yield* undone(step.path, view, step.target);
+        for (const name of step.kind === "exchangeTables"
+          ? [step.target, step.to]
+          : [step.target]) {
+          const view = replacer(name);
+          if (view) return yield* undone(step.path, view, name);
+        }
       }
       if (step.kind === "insert") {
         const table = tables.get(step.target);
@@ -819,6 +824,25 @@ const validate = Effect.fn("Migration.validate")(function* (
             step.column +
             " exists at this point."
           );
+        return true;
+      }
+      // Views follow the names, so the replay checks them against the tables that
+      // they get.
+      if (step.kind === "exchangeTables") {
+        if (!localName(step.to)) return "Expected a local table name.";
+        if (step.target === step.to) return "Name two different tables.";
+        for (const name of [step.target, step.to]) {
+          const table = tables.get(name);
+          if (!table) return "No table " + name + " exists at this point.";
+          // Recovery can need a restart, which empties a Memory table.
+          if (table.engine === "Memory")
+            return (
+              "EXCHANGE TABLES needs two MergeTree tables. " +
+              name +
+              " uses Memory."
+            );
+        }
+        exchange(tables, step.target, step.to);
         return true;
       }
       if (step.kind !== "view") {

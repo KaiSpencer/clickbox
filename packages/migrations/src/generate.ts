@@ -169,6 +169,17 @@ export const generate = Effect.fn("Schema.generate")(function* (
       name,
       "Cannot recover dropped values. Restore data explicitly and create a forward migration.",
     );
+  // Both tables can have new rows since, and equal definitions show no change.
+  if (
+    revert &&
+    history.some(
+      (s) => s.path.startsWith(name + "/") && s.kind === "exchangeTables",
+    )
+  )
+    return yield* fault(
+      name,
+      "Cannot revert EXCHANGE TABLES automatically, because rows written since the swap would be left in the other table. Compare both tables, then write a new migration that swaps them back.",
+    );
   const desired = revert
     ? previous
     : yield* definitions(yield* desiredDirectory(root));
