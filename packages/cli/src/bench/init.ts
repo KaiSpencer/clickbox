@@ -1,5 +1,4 @@
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
-import { readText } from "@clickbox/core/data-file";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, relative, sep } from "node:path";
 import { parseSql } from "@clickbox/core/parser";
 import { inspectQuery } from "@clickbox/analyzer/query";
@@ -11,6 +10,8 @@ import {
   definitionText,
   unmarked,
 } from "@clickbox/core/exact";
+import { refusal } from "@clickbox/migrations/encoding";
+import { sqlText } from "../fixtures.ts";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { snapshot } from "./workload.ts";
@@ -100,13 +101,16 @@ export const init = (
     Effect.gen(function* () {
       const target = join(dir, "example.bench.ts");
       if (!existsSync(target)) {
+        const { ddl, strays } = snapshot(root, schema, []);
+        const refused = refusal(strays);
+        if (refused) return yield* refused;
         const db = yield* database;
         yield* db.cmd("default", "CREATE DATABASE sandbox");
-        for (const file of snapshot(root, schema, []).ddl)
+        for (const file of ddl)
           for (const stmt of yield* migrationStatements(file))
             yield* db.cmd("sandbox", stmt);
         for (const file of files) {
-          const sql = readText(file);
+          const sql = sqlText(file, readFileSync(file));
           const parsed = yield* Effect.result(parseSql(sql));
           if (parsed._tag === "Failure") continue;
           const tree = parsed.success;

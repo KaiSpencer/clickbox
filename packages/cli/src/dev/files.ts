@@ -1,12 +1,8 @@
 import { lstatSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { dirname, join, relative, resolve, sep } from "node:path";
-import {
-  NotUtf8,
-  notUtf8,
-  readText,
-  type Stray,
-} from "@clickbox/core/data-file";
+import { readBytes } from "@clickbox/core/data-file";
 import { fault } from "@clickbox/migrations/changes";
+import { refusal, stray, type Stray } from "@clickbox/migrations/encoding";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 
@@ -22,8 +18,8 @@ export type Files = {
   readonly directories: ReadonlyMap<string, readonly string[]>;
   /** By path. Something that exists but cannot be read has no text. */
   readonly contents: ReadonlyMap<string, string | undefined>;
-  /** The ones of those that are not UTF-8. */
-  readonly stray: ReadonlyMap<string, NotUtf8>;
+  /** Those with bytes that the text cannot show. */
+  readonly strays: readonly Stray[];
 };
 
 /** Not being able to tell counts as there, so that nothing looks deleted. */
@@ -42,7 +38,7 @@ function present(path: string) {
 export function take(migrations: string): Files {
   const directories = new Map<string, string[]>();
   const contents = new Map<string, string | undefined>();
-  const stray = new Map<string, NotUtf8>();
+  const strays: Stray[] = [];
   for (const name of ["schema", "external"]) {
     const root = join(dirname(migrations), name);
     const definitions: string[] = [];
@@ -57,11 +53,15 @@ export function take(migrations: string): Files {
         const wanted = entry.endsWith(".sql") || entry === "requires.json";
         if (wanted) definitions.push(relative(root, path));
         try {
-          if (wanted) contents.set(path, readText(path));
-          else if (statSync(path).isDirectory()) walk(path, [...parents, real]);
-        } catch (error) {
+          if (wanted) {
+            const bytes = readBytes(path);
+            contents.set(path, bytes.toString("utf8"));
+            const found = stray(join(name, relative(root, path)), bytes);
+            if (found && entry.endsWith(".sql")) strays.push(found);
+          } else if (statSync(path).isDirectory())
+            walk(path, [...parents, real]);
+        } catch {
           contents.set(path, undefined);
-          if (error instanceof NotUtf8) stray.set(path, error);
         }
       }
     };
@@ -76,12 +76,9 @@ export function take(migrations: string): Files {
   const key = JSON.stringify([
     [...directories.keys()],
     [...contents].map(([path, text]) => [path, text ?? null]),
-    [...stray].map(([path, { bytes }]) => [
-      path,
-      Buffer.from(bytes).toString("latin1"),
-    ]),
+    strays,
   ]);
-  return { migrations, key, directories, contents, stray };
+  return { migrations, key, directories, contents, strays };
 }
 
 export const interval = "250 millis";
@@ -106,16 +103,10 @@ export const using =
   <A, E, R>(effect: Effect.Effect<A, E, R>) =>
     Effect.gen(function* () {
       for (const [path, text] of files.contents)
-        if (text === undefined) {
-          const found = [...files.stray].map(([p, { at }]): Stray => [p, at]);
-          const own = found.find(([p]) => p === path);
-          return yield* fault(
-            path,
-            own
-              ? notUtf8([own, ...found.filter((other) => other !== own)])
-              : "Clickbox cannot read this.",
-          );
-        }
+        if (text === undefined)
+          return yield* fault(path, "Clickbox cannot read this.");
+      const refused = refusal(files.strays);
+      if (refused) return yield* refused;
       const disk = yield* FileSystem.FileSystem;
       const known = ["schema", "external"].map((name) =>
         join(dirname(files.migrations), name),
@@ -136,12 +127,6 @@ export const using =
             return names
               ? Effect.succeed([...names])
               : disk.readDirectory(path, options);
-          },
-          readFile: (path) => {
-            const text = files.contents.get(resolve(path));
-            return text === undefined
-              ? disk.readFile(path)
-              : Effect.succeed(Buffer.from(text));
           },
           readFileString: (path, encoding) => {
             const text = files.contents.get(resolve(path));

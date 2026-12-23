@@ -1,5 +1,4 @@
-import { NotUtf8, notUtf8 } from "@clickbox/core/data-file";
-import { fault } from "@clickbox/migrations/changes";
+import { fault, InvalidMigration } from "@clickbox/migrations/changes";
 import { lstatSync, readdirSync, statSync } from "node:fs";
 import { dirname, extname, join } from "node:path";
 import * as Effect from "effect/Effect";
@@ -72,12 +71,9 @@ export const readSeeds = Effect.fn("Dev.seeds")(function* (
         return fixtureFile(table, file, generated);
       },
       catch: (error) =>
-        fault(
-          shown,
-          error instanceof NotUtf8
-            ? notUtf8([[shown, error.at]])
-            : "Clickbox cannot read this file.",
-        ),
+        error instanceof InvalidMigration
+          ? fault(shown, error.reason)
+          : fault(shown, "Clickbox cannot read this file."),
     });
     const requests = yield* inserts(seed).pipe(
       Effect.mapError(() => fault(shown, "Clickbox cannot read this SQL.")),

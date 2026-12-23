@@ -730,56 +730,54 @@ it.live("seed files are not queries", () =>
   }).pipe(Effect.provide(NodeServices.layer)),
 );
 
-it.live("queries that are not UTF-8 are refused", () =>
+it.live("files that are not UTF-8 are errors", () =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const root = yield* fixture;
     const query = Buffer.from("SELECT id\nFROM events -- \xe9", "latin1");
     yield* fs.writeFile(join(root, "queries/b.sql"), query);
-    const message = "CB1001 The byte 0xE9 at line 2, column 16 is not UTF-8.";
+    yield* fs.makeDirectory(join(root, "external"));
+    yield* fs.writeFile(
+      join(root, "external/x.sql"),
+      Buffer.from("-- \xff", "latin1"),
+    );
+    const place =
+      "queries/b.sql error CB1001 The byte 0xE9 at line 2, column 16";
     const check = yield* run(root, []);
     expect(check.status).toBe(1);
-    expect(check.stderr + check.stdout).toContain(
-      "queries/b.sql error " + message,
+    expect(check.stderr).toContain(place);
+    expect(check.stderr).toContain(
+      "external/x.sql error CB2001 The byte 0xFF at line 1, column 4",
     );
-    // The error comes before the server is needed.
+    // Before the server is needed.
     const explain = yield* capture(
       process.execPath,
       [cli, "explain", "queries/b.sql"],
       root,
       { CLICKBOX_URL: badUrl },
     );
-    expect(explain.status).toBe(1);
-    expect(explain.stderr).toContain("queries/b.sql error " + message);
-
-    // Also in what the queries are compared with.
+    expect(explain.stderr).toContain(place.replace("CB1001", "CB3001"));
+    // Only this file has definitions then.
     yield* fs.remove(join(root, "queries/b.sql"));
-    yield* fs.makeDirectory(join(root, "schema"));
     yield* fs.writeFileString(
-      join(root, "schema/events.sql"),
+      join(root, "saved.sql"),
       "CREATE TABLE events (id UInt64) ENGINE=Memory",
     );
-    yield* fs.makeDirectory(join(root, "external"));
-    const outside = join(root, "external/x.sql");
-    yield* fs.writeFile(outside, Buffer.of(0xff));
-    const external = yield* run(root, ["--offline"]);
-    expect(external.stderr + external.stdout).toContain(
-      "external/x.sql error CB2001 The byte 0xFF at line 1, column 1",
-    );
-    yield* fs.remove(outside);
+    const saved = () =>
+      capture(process.execPath, [cli, "check", "queries"], root, {
+        CLICKBOX_SCHEMA: "saved.sql",
+        CLICKBOX_URL: badUrl,
+      });
+    expect((yield* saved()).status).toBe(0);
     yield* fs.writeFile(
-      join(root, "migrations/20260101000000_example/001_table.sql"),
-      Buffer.of(0xff),
+      join(root, "saved.sql"),
+      Buffer.from(
+        "CREATE TABLE events (id UInt64) ENGINE=Memory -- \xff",
+        "latin1",
+      ),
     );
-    const compared = yield* run(root, [
-      "--source",
-      "desired",
-      "--compare",
-      "history",
-    ]);
-    expect(compared.status).toBe(2);
-    expect(compared.stderr + compared.stdout).toContain(
-      "001_table.sql): The byte 0xFF at line 1, column 1",
+    expect((yield* saved()).stderr).toContain(
+      "saved.sql error CB2001 The byte",
     );
   }).pipe(Effect.provide(NodeServices.layer)),
 );

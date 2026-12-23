@@ -211,7 +211,7 @@ serverTests("Definitions with bytes that are not UTF-8", (it) => {
       for (const command of ["status", "plan", "check", "apply"])
         yield* exec(
           ["migrate", command],
-          /_t\/migration\.sql: The byte 0xFF .* wrong in \d+_u\/migration\.sql \(0xFF /,
+          /migrations\/\d+_t\/migration\.sql: The byte 0xFF .* wrong in migrations\/\d+_u\/migration\.sql \(0xFF /,
         );
       for (const file of files)
         yield* fs.writeFileString(

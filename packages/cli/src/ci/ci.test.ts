@@ -1,18 +1,8 @@
 import { it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
-import {
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { expect, onTestFinished, test, vi } from "vitest";
+import { expect, test, vi } from "vitest";
 import { historyFaults } from "./history.ts";
 import { publish } from "./comment.ts";
-import { mergeProject } from "./tree.ts";
 import {
   markdown,
   quiet,
@@ -287,29 +277,3 @@ it.effect("keeps a comment below the size that GitHub accepts", () =>
     expect(body).toContain("Workflow & artifacts");
   }),
 );
-
-test("keeps every byte of a file in the merged project", () => {
-  const root = mkdtempSync(join(tmpdir(), "clickbox-merge-"));
-  onTestFinished(() => rmSync(root, { recursive: true, force: true }));
-  const side = (name: string, files: Record<string, Buffer>) => {
-    for (const [file, bytes] of Object.entries(files)) {
-      mkdirSync(join(root, name, file, ".."), { recursive: true });
-      writeFileSync(join(root, name, file), bytes);
-    }
-    return join(root, name, "migrations");
-  };
-  const own = Buffer.from("SELECT '\u00ff'", "latin1");
-  const brought = Buffer.from("SELECT 'é\uFFFD🎲'");
-  const merged = mergeProject(
-    {
-      base: side("base", {}),
-      own: side("own", { "backfills/a/backfill.sql": own }),
-      tip: side("tip", { "backfills/b/backfill.sql": brought }),
-    },
-    join(root, "merged"),
-  );
-  const read = (job: string) =>
-    readFileSync(join(merged!, "../backfills", job, "backfill.sql"));
-  expect(read("a")).toEqual(own);
-  expect(read("b")).toEqual(brought);
-});

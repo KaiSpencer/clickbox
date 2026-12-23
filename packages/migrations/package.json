@@ -17,6 +17,7 @@
     "./local": "./src/local.ts",
     "./leftovers": "./src/leftovers.ts",
     "./changes": "./src/changes.ts",
+    "./encoding": "./src/encoding.ts",
     "./definition": "./src/definition.ts",
     "./validate": "./src/validate.ts",
     "./adapt": "./src/adapt.ts",

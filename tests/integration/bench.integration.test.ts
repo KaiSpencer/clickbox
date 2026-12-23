@@ -51,13 +51,9 @@ it.live(
 
       yield* fs.writeFile(join(root, "result.sql"), Buffer.from([0x31, 0xff]));
       const stray = yield* commit("Add a byte that is not UTF-8");
-      const refused = "result.sql: The byte 0xFF at line 1, column 2";
-      expect(() => read()).toThrow(refused);
-      expect(() => read(stray)).toThrow(refused);
-      // An earlier version could run it.
-      expect(
-        snapshot(root, join(root, "schema"), tests, stray, true).queries[0],
-      ).toBe("1\uFFFD");
+      const strays = [{ file: "result.sql", at: "0xFF at line 1, column 2" }];
+      for (const ref of [undefined, stray])
+        expect(read(ref)).toMatchObject({ strays, commit: ref });
     }).pipe(Effect.provide(NodeServices.layer)),
 );
 

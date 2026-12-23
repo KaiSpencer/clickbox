@@ -222,13 +222,13 @@ Clickbox refuses an SQL file with a byte that is not UTF-8. Reading it as text w
 - If you want the byte itself in a string, write it as an escape, such as `'\xFF'`.
 - If the file is text in another encoding, such as Windows-1252 or UTF-16, save it as UTF-8.
 
-**A migration or a backfill that has already run.** Versions 0.1.0 to 0.8.0 did not refuse these files. They ran the text with `�` and recorded its checksum, so either change above would make Clickbox refuse the file as edited. Save the text that ran instead, once:
+**A migration or a backfill that has already run.** Versions 0.1.0 to 0.9.0 did not refuse these files. They ran the text with `�` and recorded its checksum, so either change above would make Clickbox refuse the file as edited. Save the text that ran instead, once:
 
 ```sh
-node -e "for (const f of process.argv.slice(1)) fs.writeFileSync(f, fs.readFileSync(f, 'utf8'))" "migrations/20260101000000_events/migration.sql" "backfills/counts/backfill.sql"
+node -e "for (const f of process.argv.slice(1)) { const b = fs.readFileSync(f); if (buffer.isUtf8(b)) continue; fs.writeFileSync(f, b.toString()) }" "migrations/20260101000000_events/migration.sql" "backfills/counts/backfill.sql"
 ```
 
-This works in any shell with Node, and for any number of files. The checksum stays the same. A file that is already UTF-8 stays as it is. Commit the result. `clickbox ci` accepts this change to a migration that is already on the base branch.
+Put each file that the error names in double quotes, from the directory of your project. In a path with a `"`, `$`, `%` or a backtick, escape it as your shell needs. The checksum stays the same, and a file that is already UTF-8 is not written. Commit the result. `clickbox ci` accepts this change to a migration that is already on the base branch.
 
 > [!WARNING]
 > Do not use the command for a file that has not run. It would write `�` into your database.

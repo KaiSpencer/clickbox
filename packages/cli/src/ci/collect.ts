@@ -1,6 +1,5 @@
 import { contract, compare, inspect } from "@clickbox/analyzer/impact";
 import type { Contract } from "@clickbox/analyzer/impact";
-import { notUtf8, strayByte } from "@clickbox/core/data-file";
 import { engineFor, openProject, Projects } from "@clickbox/analyzer/project";
 import { inspectRead } from "@clickbox/analyzer/query";
 import { AnalysisEngine } from "@clickbox/core";
@@ -13,6 +12,12 @@ import {
   readJob,
   swappedBefore,
 } from "@clickbox/migrations/backfill";
+import {
+  advice,
+  stray,
+  strayFiles,
+  type Stray,
+} from "@clickbox/migrations/encoding";
 import type { Snapshot } from "@clickbox/migrations/local";
 import { classify, exchange } from "@clickbox/migrations/model";
 import { review } from "@clickbox/migrations/review";
@@ -23,7 +28,6 @@ import {
   load,
   type MigrationSteps,
   projectId,
-  strayFiles,
 } from "@clickbox/migrations/source";
 import {
   validateDeployment,
@@ -53,7 +57,7 @@ import { checkoutSql, mergeProject } from "./tree.ts";
 
 type Target = ReturnType<typeof project>;
 
-function queries(target: Target, benchmarks?: string) {
+function queries(target: Target, benchmarks?: string, strays: Stray[] = []) {
   let paths: string[];
   try {
     paths = discover(target, [], benchmarks);
@@ -64,10 +68,13 @@ function queries(target: Target, benchmarks?: string) {
     throw error;
   }
   return new Map(
-    paths.map((path) => [
-      display(target.root, path),
-      readFileSync(path, "utf8"),
-    ]),
+    paths.map((path) => {
+      const name = display(target.root, path);
+      const bytes = readFileSync(path);
+      const found = stray(name, bytes);
+      if (found) strays.push(found);
+      return [name, bytes.toString("utf8")];
+    }),
   );
 }
 
@@ -787,7 +794,7 @@ export const collect = Effect.fn("CI.collect")(function* (
   const before = yield* attempt(
     "Comparison with the base commit",
     Effect.sync(() => {
-      const { at, migrations, gone, stray } = checkoutSql(
+      const { at, migrations, gone } = checkoutSql(
         target.root,
         target.migrations,
         base,
@@ -804,7 +811,6 @@ export const collect = Effect.fn("CI.collect")(function* (
         // Those can exist without migrations.
         external: migrations,
         gone: gone(),
-        stray,
         // Later configuration can name files that did not exist yet.
         patterns: target.patterns && {
           ...target.patterns,
@@ -825,6 +831,10 @@ export const collect = Effect.fn("CI.collect")(function* (
       ),
     );
 
+  const strays: Stray[] = strayFiles(target.migrations).map((s) => ({
+    ...s,
+    file: display(target.root, resolve(target.migrations, "..", s.file)),
+  }));
   if (managed) {
     const { CLICKBOX_URL: _, ...env } = process.env;
     const parent = dirname(target.migrations);
@@ -848,7 +858,8 @@ export const collect = Effect.fn("CI.collect")(function* (
         });
       }),
     );
-    if (check?.exitCode)
+    // Otherwise it stops at the same files.
+    if (check?.exitCode && !strays.length)
       report.problems.push({
         kind: "migration",
         subject: display(target.root, target.migrations),
@@ -859,24 +870,10 @@ export const collect = Effect.fn("CI.collect")(function* (
       });
   }
 
-  // The check stops at the first problem, and does not read every backfill.
-  const [stray, ...others] =
-    (yield* attempt("SQL files", strayFiles(target.migrations))) ?? [];
-  if (
-    stray &&
-    !report.problems.some((p) => p.details?.join().includes(" is not UTF-8."))
-  )
-    report.problems.push({
-      kind: "migration",
-      subject: stray[0],
-      message: "is not valid.",
-      details: [notUtf8([stray, ...others])],
-    });
-
   // A schema can be compared without its queries.
   const files = yield* attempt(
     "Queries",
-    Effect.sync(() => queries(target, benchmarks)),
+    Effect.sync(() => queries(target, benchmarks, strays)),
   );
   const after = yield* attempt(
     "Schema",
@@ -943,23 +940,10 @@ export const collect = Effect.fn("CI.collect")(function* (
       ),
     });
 
-  for (const [file, sql] of files ?? []) {
-    // Only such a character can stand for a byte that is not UTF-8.
-    if (!sql.includes("\uFFFD")) continue;
-    const at = strayByte(readFileSync(resolve(target.root, file)));
-    if (at)
-      report.problems.push({
-        kind: "query",
-        subject: file,
-        message: "is not valid.",
-        details: [notUtf8([[file, at]])],
-        ...(before?.stray.has(sql) ? { existing: true } : {}),
-      });
-  }
   if (after && files) {
     report.queries.checked = after.contracts.size;
     for (const [file, { error }] of after.contracts) {
-      if (!error) continue;
+      if (!error || strays.some((s) => s.file === file)) continue;
       const old = previous?.contracts.get(file)?.error;
       const same =
         old?.message === error.message &&
@@ -1815,5 +1799,20 @@ export const collect = Effect.fn("CI.collect")(function* (
         });
     }
   }
+  if (managed && strays.length)
+    report.unchecked.push({
+      part: "clickbox migrate check",
+      reason: "It needs every SQL file to be UTF-8.",
+      failed: false,
+    });
+  report.problems.unshift(
+    ...strays.map(({ file, at }, i) => ({
+      kind: "file" as const,
+      subject: file,
+      message: "is not UTF-8. The first wrong byte is " + at + ".",
+      // The same for all of them.
+      ...(i ? {} : { details: [advice] }),
+    })),
+  );
   return report;
 });

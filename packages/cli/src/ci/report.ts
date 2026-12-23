@@ -10,7 +10,7 @@ export const reviewKinds = [
 type ReviewKind = (typeof reviewKinds)[number];
 
 export type Finding = {
-  kind: "migration" | "history" | "query" | ReviewKind;
+  kind: "migration" | "history" | "query" | "file" | ReviewKind;
   /** The file, migration or object that this is about. */
   subject: string;
   message: string;

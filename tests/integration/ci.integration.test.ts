@@ -2827,7 +2827,7 @@ ${view("FE")}`,
 
 it.live("a branch can repair files that are not UTF-8", () =>
   Effect.gen(function* () {
-    const { fs, project, git, commit, report } = yield* repository();
+    const { fs, project, git, commit, report, run } = yield* repository();
     const query = "queries/note.sql";
     const save = (text: string, encoding: "utf8" | "latin1") =>
       Effect.all([
@@ -2843,88 +2843,46 @@ it.live("a branch can repair files that are not UTF-8", () =>
           Buffer.from("SELECT note FROM events -- " + text, encoding),
         ),
       ]);
-    // Comparing with a commit must not write through its links.
-    const elsewhere = join(yield* fs.makeTempDirectoryScoped(), "rows.sql");
-    yield* fs.writeFile(elsewhere, Buffer.of(0xff));
-    yield* fs.makeDirectory(join(project, "seed"));
-    yield* fs.symlink(elsewhere, join(project, "seed/rows.sql"));
     // An earlier version accepted these.
     yield* save("\xff", "latin1");
     const base = yield* commit({});
     yield* git("branch", "-f", "main");
 
-    yield* commit({ "README.md": "Hello" });
+    // Both are named once, and the rest of the branch is still reviewed.
+    yield* commit({ [second]: "DROP TABLE totals;" });
     const refused = yield* report(1);
-    expect(refused.problems).toMatchObject([
+    expect(refused.problems).toEqual([
       {
-        kind: "migration",
-        details: [
-          expect.stringContaining("migration.sql: The byte 0xFF at line 1"),
-        ],
+        kind: "file",
+        subject: first,
+        message: expect.stringContaining("0xFF at line 1"),
+        details: [expect.stringContaining("already run")],
       },
       {
-        kind: "query",
+        kind: "file",
         subject: query,
-        existing: true,
-        details: [expect.stringContaining("0xFF at line 1, column 28")],
+        message: expect.stringContaining("0xFF at line 1, column 28"),
       },
     ]);
+    expect(kinds(refused.reviews)).toEqual([["data-loss", "totals"]]);
+    // The report shortens long lines.
+    const { stdout } = yield* run(["--base", "main"]);
+    expect(stdout).toContain("#files-that-are-not-utf-8 instead.`");
 
     // The text that ran has the checksum that databases recorded.
+    yield* git("reset", "-q", "--hard", base);
     yield* save("\uFFFD", "utf8");
     yield* commit({});
-    const { problems, schema } = yield* report(0);
-    expect(problems).toEqual([]);
-    expect(schema).toEqual([]);
-    expect([...(yield* fs.readFile(elsewhere))]).toEqual([0xff]);
+    expect(yield* report(0)).toMatchObject({
+      problems: [],
+      schema: [],
+      unchecked: [],
+    });
 
-    yield* git("reset", "-q", "--hard", base);
     yield* save("\\xFF", "utf8");
     yield* commit({});
     expect(kinds((yield* report(1)).problems)).toEqual([
       ["history", "20260101000000_initial"],
     ]);
-
-    // A migration can be a link to a file with another kind of name.
-    yield* git("checkout", "-q", "-B", "main", base);
-    yield* save("\uFFFD", "utf8");
-    const file = join(project, second);
-    yield* fs.makeDirectory(dirname(file));
-    yield* fs.symlink(".ddl", file);
-    const link = (text: string) =>
-      fs.writeFile(
-        join(dirname(file), ".ddl"),
-        Buffer.from(
-          `ALTER TABLE events ADD COLUMN x String DEFAULT '${text}'`,
-          text === "\xff" ? "latin1" : "utf8",
-        ),
-      );
-    yield* link("\xff");
-    yield* commit({});
-    yield* git("checkout", "-q", "-b", "linked");
-    yield* link("\uFFFD");
-    yield* commit({
-      "queries/read.sql": "SELECT toUInt64(id) AS id FROM events",
-    });
-    const linked = yield* report(1, "--fail-on", "contract");
-    expect(linked).toMatchObject({ problems: [], schema: [] });
-    expect(kinds(linked.reviews)).toEqual([["contract", "queries/read.sql"]]);
-
-    // No migration waits for this one, and the byte is new in the other.
-    const verify = "backfills/copy/verify.sql";
-    yield* commit({ ...job("copy", "events"), [query]: "SELECT 1 -- \uFFFD" });
-    yield* git("branch", "-f", "main");
-    for (const name of [verify, query])
-      yield* fs.writeFile(
-        join(project, name),
-        Buffer.from("SELECT 1 -- \xff", "latin1"),
-      );
-    yield* commit({});
-    const added = yield* report(1);
-    expect(added.problems).toEqual([
-      expect.objectContaining({ kind: "migration", subject: verify }),
-      expect.objectContaining({ kind: "query", subject: query }),
-    ]);
-    expect(added.problems[1]).not.toHaveProperty("existing");
   }).pipe(Effect.provide(NodeServices.layer)),
 );

@@ -1,11 +1,9 @@
-import { isUtf8 } from "node:buffer";
 import {
   existsSync,
   globSync,
   mkdirSync,
   readdirSync,
   readFileSync,
-  rmSync,
   statSync,
   writeFileSync,
 } from "node:fs";
@@ -143,26 +141,9 @@ export function checkoutSql(
     ["checkout-index", "-q", "-z", "--stdin", "--prefix=" + files + "/"],
     wanted.join("\0"),
   );
-  // The branch can repair a file that is not UTF-8. Databases ran what earlier
-  // versions read in it, so compare with that. Only write files of this copy,
-  // because a link can lead anywhere.
-  const stray = new Set<string>();
-  for (const name of wanted) {
-    const file = join(files, name);
-    if (!name.endsWith(".sql") || !existsSync(file) || !statSync(file).isFile())
-      continue;
-    const bytes = readFileSync(file);
-    if (isUtf8(bytes)) continue;
-    const text = bytes.toString("utf8");
-    stray.add(text);
-    rmSync(file);
-    writeFileSync(file, text);
-  }
   return {
     at: (file: string) => join(files, inside(file)),
     migrations: join(files, history),
-    /** The text of the ones that were not UTF-8. */
-    stray,
     /** The SQL files that the checkout no longer has, without sample data. */
     gone: () =>
       names
@@ -178,8 +159,7 @@ export function checkoutSql(
   };
 }
 
-// What Clickbox reads of a project, by its path in there. Every byte is one
-// character, so that a copy still has the ones that are not UTF-8.
+// What Clickbox reads of a project, by its path in there.
 function projectFiles(migrations: string) {
   const files = new Map<string, string>();
   for (const [part, directory] of [
@@ -194,7 +174,7 @@ function projectFiles(migrations: string) {
     })) {
       const file = join(directory, name);
       if (/\.(sql|json)$/.test(name) && statSync(file).isFile())
-        files.set(join(part, name), readFileSync(file, "latin1"));
+        files.set(join(part, name), readFileSync(file, "utf8"));
     }
   }
   return files;
@@ -227,7 +207,7 @@ export function mergeProject(
   for (const [name, text] of own) {
     const file = join(directory, name);
     mkdirSync(dirname(file), { recursive: true });
-    writeFileSync(file, text, "latin1");
+    writeFileSync(file, text);
   }
   return migrations;
 }

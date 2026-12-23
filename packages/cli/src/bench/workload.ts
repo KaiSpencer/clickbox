@@ -1,12 +1,12 @@
-import { readText, sqlText } from "@clickbox/core/data-file";
 import { importConfig } from "@clickbox/core/platform";
 import * as Effect from "effect/Effect";
-import { existsSync, globSync } from "node:fs";
+import { existsSync, globSync, readFileSync } from "node:fs";
 import { registerHooks } from "node:module";
 import { basename, dirname, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { fixtureFile, type Fixture } from "../fixtures.ts";
-import { execGit, gitBytes, revision } from "../git.ts";
+import { fixtureFile, sqlText, type Fixture } from "../fixtures.ts";
+import { stray, type Stray } from "@clickbox/migrations/encoding";
+import { execGit, gitFile, revision } from "../git.ts";
 
 export type Trial = {
   name: string;
@@ -33,7 +33,13 @@ export const workload = Effect.fn("Bench.workload")(function* (
     return {
       tests: [{ file: filter, name: basename(filter), params: parsed }],
       fixtures: fixture
-        ? [{ table, source: readText(fixture), rows: 100000 }]
+        ? [
+            {
+              table,
+              source: sqlText(fixture, readFileSync(fixture)),
+              rows: 100000,
+            },
+          ]
         : [],
     };
   }
@@ -123,8 +129,6 @@ export function snapshot(
   directory: string,
   tests: Trial[],
   ref?: string,
-  // An older commit can have a file that is not UTF-8. Read it as it ran.
-  isBase = false,
 ) {
   const git = (...args: string[]) => execGit(root, args);
   const commit = ref ? revision(root, ref) : undefined;
@@ -137,10 +141,14 @@ export function snapshot(
     if (name.startsWith("../")) throw Error("Expected input inside " + repo);
     return name;
   }
+  const strays: Stray[] = [];
   const read = (file: string) => {
-    if (!commit) return readText(file);
-    const bytes = gitBytes(root, ["show", commit + ":" + path(file)]);
-    return isBase ? bytes.toString("utf8") : sqlText(file, bytes);
+    const bytes = commit
+      ? gitFile(root, commit, path(file))
+      : readFileSync(file);
+    const found = stray(relative(root, file), bytes);
+    if (found) strays.push(found);
+    return bytes.toString("utf8");
   };
   const files = commit
     ? git(
@@ -186,6 +194,8 @@ export function snapshot(
         ? undefined
         : read(t.file).trim().replace(/;$/, ""),
     ),
+    /** Refused in the version to test. A base commit can have them. */
+    strays,
   };
 }
 export type Snapshot = ReturnType<typeof snapshot>;

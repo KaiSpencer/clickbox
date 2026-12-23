@@ -593,30 +593,23 @@ it.live("a round names a byte that is not UTF-8", () =>
     const migrations = join(root, "migrations");
     const file = join(root, "schema/events.sql");
     yield* fs.makeDirectory(join(root, "schema"));
-    const read = Effect.fn(function* (text: string) {
-      yield* fs.writeFile(file, Buffer.from(text, "latin1"));
-      const files = take(migrations);
-      const error = yield* desired(migrations).pipe(using(files), Effect.flip);
-      return { key: files.key, message: String(error) };
-    });
-    const one = yield* read("-- \xff\n" + table("id UInt64"));
-    expect(one.message).toContain(
-      file + ": The byte 0xFF at line 1, column 4 is not UTF-8.",
+    yield* fs.writeFile(
+      file,
+      Buffer.from("-- \xff\n" + table("id UInt64"), "latin1"),
     );
-    // Every edit is another version, also behind the first such byte.
-    const two = yield* read("-- \xffa\n" + table("id UInt64"));
-    expect(two.key).not.toBe(one.key);
-    yield* fs.writeFile(join(root, "schema/a.sql"), Buffer.of(0x0a, 0xfe));
-    const both = yield* read("-- \xff");
-    expect(both.message).toContain("schema/a.sql: The byte 0xFE at line 2");
-    expect(both.message).toContain(file + " (0xFF at line 1, column 4)");
-    yield* fs.remove(join(root, "schema/a.sql"));
-
-    // A copy with the character itself needs no file any more.
+    const bad = take(migrations);
+    const error = yield* desired(migrations).pipe(using(bad), Effect.flip);
+    expect(String(error)).toContain(
+      "schema/events.sql: The byte 0xFF at line 1, column 4 is not UTF-8.",
+    );
+    // The repair is a change, although the text is the same.
     yield* fs.writeFileString(file, "-- \uFFFD\n" + table("id UInt64"));
-    const files = take(migrations);
-    yield* fs.remove(file);
-    const { statements } = yield* desired(migrations).pipe(using(files));
+    expect(take(migrations).key).not.toBe(bad.key);
+    // A byte order mark stays in the copy.
+    yield* fs.writeFileString(file, "\uFEFF" + table("id UInt64"));
+    const good = take(migrations);
+    expect(good.contents.get(file)).toMatch(/^\uFEFF/);
+    const { statements } = yield* desired(migrations).pipe(using(good));
     expect(statements).toHaveLength(1);
   }).pipe(Effect.provide(NodeServices.layer)),
 );

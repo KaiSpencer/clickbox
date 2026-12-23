@@ -15,9 +15,9 @@ export const execGit = (
     stdio: [options.input === undefined ? "ignore" : "pipe", "pipe", "pipe"],
   });
 
-/** What Git prints, for a file that may not be text. */
-export const gitBytes = (root: string, args: string[]) =>
-  execFileSync("git", args, {
+/** A file of a commit, which does not have to be text. */
+export const gitFile = (root: string, commit: string, path: string) =>
+  execFileSync("git", ["show", commit + ":" + path], {
     cwd: root,
     maxBuffer: 32 * 1024 * 1024,
     stdio: ["ignore", "pipe", "pipe"],

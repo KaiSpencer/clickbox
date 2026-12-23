@@ -45,24 +45,21 @@ it.effect.each([
   }),
 );
 
-const files = (text: (path: string) => string) =>
-  FileSystem.layerNoop({
-    readFileString: (path) => Effect.succeed(text(path)),
-    readFile: (path) => Effect.succeed(Buffer.from(text(path))),
-  });
-
 it.effect("reads the older format with the same columns", () =>
   Effect.gen(function* () {
     const read = (sql: string, check: string) =>
       Effect.result(readJob("schema", "job")).pipe(
         Effect.provide(
-          files((path) =>
-            path.endsWith("backfill.json")
-              ? '{"source":"events","destination":"copies","from":0,"to":10,"batchSize":5}'
-              : path.endsWith("verify.sql")
-                ? check
-                : sql,
-          ),
+          FileSystem.layerNoop({
+            readFileString: (path) =>
+              Effect.succeed(
+                path.endsWith("backfill.json")
+                  ? '{"source":"events","destination":"copies","from":0,"to":10,"batchSize":5}'
+                  : path.endsWith("verify.sql")
+                    ? check
+                    : sql,
+              ),
+          }),
         ),
         Effect.map((result) => result._tag),
       );
@@ -82,17 +79,21 @@ it.effect.each(["v\\xFF", "v\uFFFD"])("refuses the range column %s", (name) =>
   Effect.gen(function* () {
     const ranged = (sql: string) =>
       sql.replaceAll(/\bid (>=|<)/g, `\`${name}\` $1`);
-    const read = (json: object) => {
-      const text = (path: string) =>
-        path.endsWith("backfill.json")
-          ? JSON.stringify(json)
-          : ranged(path.endsWith("verify.sql") ? verify : insert);
-      return readJob("schema", "job").pipe(
-        Effect.provide(files(text)),
+    const read = (json: object) =>
+      readJob("schema", "job").pipe(
+        Effect.provide(
+          FileSystem.layerNoop({
+            readFileString: (path) =>
+              Effect.succeed(
+                path.endsWith("backfill.json")
+                  ? JSON.stringify(json)
+                  : ranged(path.endsWith("verify.sql") ? verify : insert),
+              ),
+          }),
+        ),
         Effect.flip,
         Effect.map(String),
       );
-    };
     const { version: _, range, strategy: __, ...old } = spec;
     expect(yield* read({ ...old, from: 0, to: 10 })).toContain(
       "Expected INSERT INTO destination",
@@ -113,13 +114,16 @@ it.effect("keeps the stored definitions out of a job's revision", () =>
     const read = (json: object) =>
       readJob("schema", "job").pipe(
         Effect.provide(
-          files((path) =>
-            path.endsWith("backfill.json")
-              ? JSON.stringify(json)
-              : path.endsWith("verify.sql")
-                ? verify
-                : insert,
-          ),
+          FileSystem.layerNoop({
+            readFileString: (path) =>
+              Effect.succeed(
+                path.endsWith("backfill.json")
+                  ? JSON.stringify(json)
+                  : path.endsWith("verify.sql")
+                    ? verify
+                    : insert,
+              ),
+          }),
         ),
         Effect.result,
         Effect.map((r) => (r._tag === "Success" ? r.success : undefined)),

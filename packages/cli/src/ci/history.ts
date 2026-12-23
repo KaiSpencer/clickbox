@@ -23,7 +23,7 @@ export const readHistory = Effect.fn("CI.history")(function* (
     const result = yield* Effect.result(
       Effect.gen(function* () {
         const files = yield* migrationFiles(directory, name);
-        return yield* readSteps(directory, [files], true);
+        return yield* readSteps(directory, [files]);
       }),
     );
     if (result._tag === "Success") found.set(name, result.success);

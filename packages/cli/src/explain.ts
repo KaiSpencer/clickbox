@@ -11,8 +11,9 @@ import {
   type Read,
 } from "@clickbox/analyzer/explain";
 import { joinProfile } from "@clickbox/analyzer/query";
-import { InvalidMigration, readSql } from "@clickbox/migrations/source";
+import { refusal, stray } from "@clickbox/migrations/encoding";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Schema from "effect/Schema";
 import { parseArgs } from "node:util";
 import { InputError } from "./discovery.ts";
@@ -126,8 +127,6 @@ type Failure = AnalysisDiagnostic & { range?: ReturnType<typeof range> };
 function failure(error: unknown, sql?: string): Failure {
   if (error instanceof InputError)
     return { code: "CB3001", message: error.message };
-  if (error instanceof InvalidMigration)
-    return { code: "CB1001", message: error.reason };
   const url = connectionMessage(error);
   if (url) return { code: "CB3002", message: url };
   const { span, ...rest } = diagnostic(error);
@@ -165,13 +164,13 @@ export const explain = Effect.fn("Explain.command")(function* (args: string[]) {
       return yield* Effect.fail(
         new InputError("Set CLICKBOX_URL to the server to plan the query on"),
       );
-    sql = yield* readSql(path).pipe(
-      Effect.mapError((error) =>
-        error._tag === "InvalidMigration"
-          ? error
-          : input("Cannot read SQL file")(),
-      ),
-    );
+    const fs = yield* FileSystem.FileSystem;
+    const bytes = yield* fs
+      .readFile(path)
+      .pipe(Effect.mapError(input("Cannot read SQL file")));
+    const refused = refusal([stray(path, bytes)]);
+    if (refused) return yield* Effect.fail(new InputError(refused.reason));
+    sql = new TextDecoder().decode(bytes);
     return yield* run(sql, values.params);
   }).pipe(Effect.provide(platform), Effect.result);
   if (result._tag === "Failure") {
