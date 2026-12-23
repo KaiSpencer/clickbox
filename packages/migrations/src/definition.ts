@@ -419,6 +419,18 @@ export const ordinaryParts = Effect.fn("Definition.ordinaryParts")(function* (
   };
 });
 
+// The same view, with the columns that ClickHouse infers from its query.
+export const withoutColumns = Effect.fn("Definition.withoutColumns")(function* (
+  sql: string,
+) {
+  const tokens = yield* editorTokens(sql);
+  const bytes = Buffer.from(sql);
+  const open = tokens.findIndex((t) => upper(t) === "VIEW") + 2;
+  const list = columnList(tokens, bytes, open);
+  if (!list?.columns.length) return sql;
+  return splice(sql, [tokens[open]!.begin, tokens[list.end]!.begin], "");
+});
+
 // CREATE MATERIALIZED VIEW [IF NOT EXISTS] name [REFRESH …] TO target (columns) …
 // AS SELECT …
 export const viewParts = Effect.fn("Definition.viewParts")(function* (
@@ -620,6 +632,19 @@ export const localView = Effect.fn("Definition.localView")(function* (
 ) {
   const fixed = (yield* viewParts(sql))?.security;
   return yield* emptyView(fixed ? yield* withSecurity(sql, "") : sql);
+});
+// The ordinary views whose last definition lists its columns.
+export const declaredViews = Effect.fn("Definition.declaredViews")(function* (
+  steps: MigrationSteps,
+) {
+  const found = new Set<string>();
+  for (const step of steps) {
+    if (step.kind !== "ordinaryView") continue;
+    if ((yield* ordinaryParts(step.sql))?.columns.length)
+      found.add(step.target);
+    else found.delete(step.target);
+  }
+  return found;
 });
 type ViewQuery = { readonly rest: readonly string[]; readonly select: string };
 export const sameViewQuery = Effect.fn("Definition.sameViewQuery")(function* (

@@ -193,28 +193,34 @@ it.live("refuses what loses or rewrites rows, and says why", () =>
   }),
 );
 
-it.live("keeps an ordinary view and cannot change one yet", () =>
+it.live("changes ordinary views in place", () =>
   Effect.gen(function* () {
     const view = "CREATE VIEW names AS SELECT name FROM events;";
+    const all = "CREATE VIEW names AS SELECT * FROM events;";
     const wider = events("id UInt64, name String, city String");
-    expect(yield* plan([events(), view], [wider, view])).toMatchObject({
-      safe: true,
-      statements: [expect.stringContaining("ADD COLUMN city String")],
-    });
-    const cities = "CREATE VIEW names AS SELECT id FROM events;";
-    for (const [before, after] of [
-      [[events()], [events(), view]],
+    const city = "ALTER TABLE events ADD COLUMN city String;";
+    const replaced = (sql: string) =>
+      sql.replace("CREATE", "CREATE OR REPLACE");
+    for (const [before, after, statements] of [
+      [[events()], [events(), view], [view]],
+      [[events(), view], [events(), all], [replaced(all)]],
+      [[events(), view], [wider, view], [city]],
       [
-        [events(), view],
-        [events(), cities],
+        [events(), all],
+        [wider, all],
+        [city, replaced(all)],
       ],
-      [[events(), view], [events()]],
+      [[events(), view], [events()], ["DROP VIEW names;"]],
     ] as const)
       expect(yield* plan([...before], [...after])).toEqual({
-        safe: false,
-        reasons: [
-          "names: an ordinary view cannot be added, changed or removed in place yet.",
-        ],
+        safe: true,
+        statements: statements.map((sql) => expect.stringContaining(sql)),
+        notes: [],
       });
+    // The view does not hide that rows are lost.
+    expect(yield* plan([wider, all], [events(), all])).toEqual({
+      safe: false,
+      reasons: ["events.city: stored values will be lost."],
+    });
   }),
 );

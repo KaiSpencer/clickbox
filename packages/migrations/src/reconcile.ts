@@ -354,6 +354,20 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
       replaced,
     ),
   );
+  // These statements would run without a journal and without a check right
+  // before each one.
+  for (const { kind, target } of verified.changes)
+    if (
+      kind === "ordinaryView" ||
+      (kind === "dropView" &&
+        current.find((t) => t.name === target)?.engine === "View")
+    )
+      return yield* fault(
+        target,
+        push
+          ? "schema push cannot change ordinary views yet. Use migrate generate and migrate apply."
+          : `This change needs the view ${target} to be dropped or replaced, which schema accept and schema restore cannot do yet. Run DROP VIEW yourself, repeat this command for the table, and then create the view again.`,
+      );
   // Such a setting may decide what a TTL deletes, so neither order is safe.
   const expires = new Set<string>();
   if (resets.length)
@@ -633,7 +647,7 @@ export const rebase = Effect.fn("Migration.rebase")(function* (
       .changes.length
   )
     return yield* fault(name, "Reconcile drift first.");
-  const next = yield* replay.at([...rest, ...unpublished]);
+  const next = yield* replay.at([...rest, ...unpublished], unpublished);
   const desired = yield* replay.at(
     yield* definitions(yield* desiredDirectory(root)),
   );

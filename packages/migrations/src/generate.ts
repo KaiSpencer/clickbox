@@ -3,6 +3,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import {
   createMigration,
+  externalSteps,
   initialize,
   load,
   readSteps,
@@ -20,6 +21,7 @@ import {
   type Snapshot,
 } from "./schema.ts";
 
+import { declaredViews } from "./definition.ts";
 import { classify, singleSteps } from "./model.ts";
 import { validateReplay } from "./validate.ts";
 import {
@@ -131,6 +133,24 @@ export const verifiedChanges = Effect.fn("Schema.verifyChanges")(function* (
   );
 });
 
+// Replay would only say that a table is unknown.
+const checkSources = Effect.fn("Schema.checkSources")(function* (
+  root: string,
+  desired: MigrationSteps,
+) {
+  const known = new Set(
+    [...desired, ...(yield* externalSteps(root))].map((s) => s.target),
+  );
+  const { ordinary } = yield* validateReplay(desired);
+  for (const { path, target } of desired)
+    for (const name of ordinary.get(path)?.reads?.tables ?? [])
+      if (!known.has(name))
+        return yield* fault(
+          target,
+          `The view reads ${name}, which schema/ does not define. Change or remove the view too, or keep ${name}.`,
+        );
+});
+
 export const generate = Effect.fn("Schema.generate")(function* (
   root: string,
   name: string,
@@ -183,12 +203,13 @@ export const generate = Effect.fn("Schema.generate")(function* (
   const desired = revert
     ? previous
     : yield* definitions(yield* desiredDirectory(root));
+  if (!revert) yield* checkSources(root, desired);
   const after = yield* reconstructChecked(desired, root);
   const result = yield* verifiedChanges(
     history,
     before,
     after,
-    options,
+    { ...options, declaredViews: yield* declaredViews(desired) },
     (steps, unapplied) => reconstruct(steps, root, root, unapplied),
   );
   if (!result.sql.length || options.preview) return { ...result, path: null };

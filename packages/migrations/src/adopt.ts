@@ -1,5 +1,7 @@
 import { AnalysisEngine, Database } from "@clickbox/core";
-import { drift, hash, tableIds } from "./schema.ts";
+import { isView } from "./catalog.ts";
+import { withoutColumns } from "./definition.ts";
+import { drift, hash, openReplay, tableIds } from "./schema.ts";
 import { parseChanges } from "./generate.ts";
 import { portable } from "./portable.ts";
 import * as Effect from "effect/Effect";
@@ -35,8 +37,8 @@ const metadata = Schema.decodeUnknownEffect(
     }),
   ),
 );
-// The engines the migration runner accepts, plus materialized views.
-const adoptable: readonly string[] = [...engines, "MaterializedView"];
+// The engines the migration runner accepts, plus views.
+const adoptable: readonly string[] = [...engines, "MaterializedView", "View"];
 // Where ClickHouse builds the result of a refresh before it swaps in the table.
 // A crash can leave one behind.
 const temporary =
@@ -152,7 +154,7 @@ const checkReplaced = Effect.fn("Adopt.checkReplaced")(function* (
   objects: Effect.Success<ReturnType<typeof inspect>>["objects"],
 ) {
   const views = yield* replacingViews(
-    objects.filter((o) => o.engine !== "MaterializedView").map((o) => o.name),
+    objects.filter((o) => !isView(o.engine)).map((o) => o.name),
     new Set(
       objects.filter((o) => o.engine === "MaterializedView").map((o) => o.name),
     ),
@@ -212,12 +214,13 @@ const capture = Effect.fn("Adopt.capture")(function* (
   yield* AnalysisEngine.pipe(
     Effect.provide(localAnalysis([...external, ...steps])),
   );
+  const saved = yield* desiredViews(root, steps);
   yield* initialize(root);
   yield* fs.makeDirectory(schema);
   for (const o of objects)
     yield* fs.writeFileString(
       path.join(schema, o.name + ".sql"),
-      o.sql + "\n",
+      (saved.get(o.name) ?? o.sql) + "\n",
       { flag: "wx" },
     );
   yield* fs.makeDirectory(path.join(root, dir));
@@ -231,14 +234,68 @@ const capture = Effect.fn("Adopt.capture")(function* (
   };
 });
 
+// A live view always lists the columns that it had when it was created. Compare
+// them with the columns that its query returns now. A definition without the
+// list follows its tables, so save that one where both agree.
+const desiredViews = Effect.fn("Adopt.desiredViews")(function* (
+  root: string,
+  steps: Effect.Success<ReturnType<typeof readSteps>>,
+) {
+  const saved = new Map<string, string>();
+  if (!steps.some((s) => s.kind === "ordinaryView")) return saved;
+  const inferred: (typeof steps)[number][] = [];
+  for (const step of steps)
+    inferred.push(
+      step.kind === "ordinaryView"
+        ? { ...step, sql: yield* withoutColumns(step.sql.trim()) }
+        : step,
+    );
+  // A refusal leaves no files behind, not even a cache.
+  const replay = yield* openReplay(root, false);
+  const live = yield* replay.at(steps);
+  const now = yield* replay.at(inferred);
+  const outdated: { name: string; reason: string; sql: string }[] = [];
+  for (const { kind, target, sql } of inferred) {
+    if (kind !== "ordinaryView") continue;
+    const [had, returns] = [live, now].map(
+      (state) => state.find((t) => t.name === target)!.columns,
+    );
+    const types = new Map(returns);
+    const wrong = had!.find(([column, type]) => types.get(column) !== type);
+    if (wrong) {
+      const [column, type] = wrong;
+      const is = types.get(column);
+      outdated.push({
+        name: target,
+        reason: is
+          ? `returns ${column} as ${type}, but its query now gives ${is}`
+          : `has a column ${column} that its query no longer returns`,
+        sql: sql.replace(/^CREATE /, "CREATE OR REPLACE "),
+      });
+    } else if (JSON.stringify(had) === JSON.stringify(returns))
+      saved.set(target, sql);
+  }
+  if (outdated.length)
+    return yield* reject(
+      outdated.map((view) => view.name).join(", "),
+      `ClickHouse keeps the columns that a view had when it was created. ${outdated.map((view) => `View ${view.name} ${view.reason}.`).join(" ")} What they return can be wrong without an error. Run this on the target and adopt again, or select other objects with --table.\n${outdated.map((view) => view.sql).join("\n")}`,
+    );
+  return saved;
+}, Effect.scoped);
+
 const verifyDefinitions = Effect.fn("Adopt.verifyDefinitions")(function* (
   steps: Effect.Success<ReturnType<typeof readSteps>>,
   objects: Effect.Success<ReturnType<typeof inspect>>["objects"],
   external: Effect.Success<ReturnType<typeof externalSteps>>,
 ) {
   const tables = new Set(
-    objects.filter((o) => o.engine !== "MaterializedView").map((o) => o.name),
+    objects.filter((o) => !isView(o.engine)).map((o) => o.name),
   );
+  const readable = new Set([
+    ...tables,
+    ...objects.filter((o) => o.engine === "View").map((o) => o.name),
+    ...external.map((e) => e.target),
+  ]);
   const missing = (view: string, table: string) =>
     reject(
       view,
@@ -268,9 +325,11 @@ const verifyDefinitions = Effect.fn("Adopt.verifyDefinitions")(function* (
     if (
       !object ||
       step.target !== object.name ||
-      (step.kind !== "create" && step.kind !== "view")
+      !/^(create|view|ordinaryView)$/.test(step.kind)
     )
       return yield* reject(step.path, "Unexpected object in exported DDL.");
+    for (const dep of views.ordinary.get(step.path)?.reads?.tables ?? [])
+      if (!readable.has(dep)) return yield* missing(step.target, dep);
     const view = views.get(step.path);
     if (view)
       for (const dep of [...view.sources, view.destination])
@@ -385,10 +444,7 @@ export const pullExternal = Effect.fn("Schema.pullExternal")(function* (
   const { objects } = yield* inspect(names);
   const snapshots = [];
   for (const obj of objects) {
-    if (
-      obj.engine === "MaterializedView" ||
-      managed.some((s) => s.target === obj.name)
-    )
+    if (isView(obj.engine) || managed.some((s) => s.target === obj.name))
       return yield* reject(obj.name, "Select an unmanaged source table.");
     const file = path.join(dir, obj.name + ".sql");
     const old = (yield* fs.exists(file))
