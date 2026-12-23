@@ -167,13 +167,7 @@ const layout = Effect.fn("Suggest.layout")(function* (ddl: string) {
   };
   return {
     granularity,
-    /** Nothing in the table can help a filter. */
-    bare:
-      none(key) &&
-      none(storage?.["primary_key"]) &&
-      !storage?.["partition_by"] &&
-      !list?.indices &&
-      !list?.projections,
+    keyed: !none(key) || !none(storage?.["primary_key"]),
     names: [...nodes(list?.indices)]
       .filter((n) => n.type === "IndexDeclaration")
       .map((n) => String(n.name)),
@@ -352,14 +346,12 @@ export const suggest = Effect.fn("Insights.suggest")(function* ({
     Effect.catch(() => Effect.succeed(undefined)),
   );
   table = onlyTable(tree) ?? null;
-  const query = yield* performanceQuery(sql).pipe(
-    Effect.catch(() => Effect.succeed(undefined)),
-  );
-  if (table === null || !query)
-    return answer(
+  const unsupported = () =>
+    answer(
       "unknown",
       "Clickbox can only judge a query that reads one table and filters its columns, without a join, a subquery, FINAL or a condition that a parameter can switch off.",
     );
+  if (table === null) return unsupported();
   const name = table;
 
   const info = yield* describe(name);
@@ -395,6 +387,13 @@ export const suggest = Effect.fn("Insights.suggest")(function* ({
       `One run reads ${percent(usage.readRows / started, info.rows)} of ${name} on average. Clickbox only looks for an index from ${minShare * 100}%.`,
     );
 
+  // A silenced warning does not matter to somebody who asks for an index.
+  const asked = sql.replace(/clickbox-ignore(?=\s+sorting-key)/g, "");
+  const query = yield* performanceQuery(asked).pipe(
+    Effect.catch(() => Effect.succeed(undefined)),
+  );
+  if (!query) return unsupported();
+
   // The same choice as `clickbox bench`.
   const desired = resolve(dirname(target.migrations), "schema");
   const saved = existsSync(desired);
@@ -411,7 +410,7 @@ export const suggest = Effect.fn("Insights.suggest")(function* ({
     return yield* Effect.gen(function* () {
       const notes = yield* Effect.acquireUseRelease(
         Effect.sync(() => createProber()),
-        (prober) => fileNotes(new Map([[file, sql]]), mode, prober),
+        (prober) => fileNotes(new Map([[file, asked]]), mode, prober),
         (prober) => Effect.ignore(processResult(() => prober.close())),
       );
       return {
@@ -443,9 +442,10 @@ export const suggest = Effect.fn("Insights.suggest")(function* ({
       "unknown",
       `The ${differs} of ${name} on the server ${differs.endsWith("s") ? "differ" : "differs"} from your project, so a trial would say nothing about the server. Deploy your migrations, or run \`npx clickbox schema diff ${migrations}\`.`,
     );
-  const { names, bare } = yield* layout(ddl);
-  // The plan reader has no note about a table without a key.
-  if (!local.unused && !bare)
+  const { names, keyed } = yield* layout(ddl);
+  // The plan reader only has notes about keys. Without one, the trial shows
+  // what a new index adds to the partitions and indexes that exist.
+  if (!local.unused && keyed)
     return answer(
       "unknown",
       `For some values, a key or an index of ${name} may already help this query, so Clickbox does not look for another one.`,

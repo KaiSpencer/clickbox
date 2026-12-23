@@ -467,11 +467,12 @@ export default [{ name: "State", query, params: { state: "closed" } }];
         });
         yield* p.fs.remove(join(p.dir, "benchmarks/state.bench.ts"));
 
-        // A table without a key, and a value that is read more than once.
+        // A table without a key, a silenced warning, and a value that is read
+        // more than once.
         const byAmount =
-          "SELECT count() FROM orders WHERE amount > {least:Decimal(18, 2)}\n";
+          "-- clickbox-ignore sorting-key\nSELECT count() FROM orders WHERE amount > {least:Decimal(18, 2)}\n";
         const orders =
-          "CREATE TABLE orders (id UInt64, amount Decimal(18, 2)) ENGINE = MergeTree ORDER BY tuple()";
+          "CREATE TABLE orders (id UInt64, amount Decimal(18, 2), INDEX id_mm id TYPE minmax GRANULARITY 1) ENGINE = MergeTree PARTITION BY id % 2 ORDER BY tuple()";
         yield* p.file("queries/orders.sql", byAmount);
         yield* p.file("schema/orders.sql", orders + ";\n");
         yield* p.command(orders);
