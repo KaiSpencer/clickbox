@@ -166,7 +166,7 @@ export const desired = Effect.fn("Dev.desired")(function* (
     // Replay also removes the schedule of a view, which a real server can run.
     if (step.kind === "view") {
       sql = step.sql;
-      if ((yield* viewParts(sql))?.security) {
+      if ((yield* viewParts(sql))?.securityAt.length) {
         sql = yield* withSecurity(sql, "");
         notes.push(
           step.target + ": runs without its DEFINER or SQL SECURITY clause",

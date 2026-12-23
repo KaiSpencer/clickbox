@@ -2,10 +2,10 @@ import { classifyMigration, editorTokens } from "@clickbox/core/lexer";
 import { parseSql, upperKeywords } from "@clickbox/core/parser";
 import * as Effect from "effect/Effect";
 import { InvalidMigration } from "./changes.ts";
-import { eagerView, replacedIn, viewParts } from "./definition.ts";
+import { eagerView, replacedIn, splice, viewParts } from "./definition.ts";
 import { declaredColumns, names, storedColumns } from "./facts.ts";
 import { verifiedChanges } from "./generate.ts";
-import { classify } from "./model.ts";
+import { activeTables, classify } from "./model.ts";
 import { openReplay, type Snapshot } from "./schema.ts";
 import type { MigrationSteps } from "./source.ts";
 import { validateReplay } from "./validate.ts";
@@ -287,12 +287,26 @@ const renames = (step: MigrationSteps[number]) =>
  * A table counts as empty in the migration that creates it. The first statements
  * already ran, so any table from there can have rows. The rest counts as one
  * migration, however the files divide it.
+ *
+ * A table with IF NOT EXISTS could be older in a deployment. Here nothing runs
+ * if the user made a table of that name, so it is new, unless it is in the list.
  */
-const placed = (steps: MigrationSteps, ran: number) =>
-  steps.map((step, i) => ({
-    ...step,
-    path: (i < ran ? "before/" : "new/") + i,
-  }));
+const placed = Effect.fn("Schema.placed")(function* (
+  steps: MigrationSteps,
+  ran: number,
+) {
+  const places: MigrationSteps[number][] = [];
+  for (const [i, step] of steps.entries()) {
+    let { sql } = step;
+    if (step.kind === "create" && !activeTables(places).has(step.target)) {
+      const tokens = yield* editorTokens(sql).pipe(Effect.orDie);
+      if (tokens[2]?.text.toUpperCase() === "IF")
+        sql = splice(sql, [tokens[2].begin, tokens[5]!.begin], "");
+    }
+    places.push({ ...step, sql, path: (i < ran ? "before/" : "new/") + i });
+  }
+  return places;
+});
 
 /** Messages name the file, and not the place from above. */
 const review = (steps: MigrationSteps, places: MigrationSteps) =>
@@ -314,30 +328,29 @@ const review = (steps: MigrationSteps, places: MigrationSteps) =>
  * A view with REFRESH also adds rows when it is created, unless it is EMPTY. If
  * it replaces its table, no row depends on it for longer than until the next
  * refresh. So `first` only says whether it ran, by name and occurrence. A view
- * that the other list never creates is new and can still run.
+ * that the other list creates less often is new and can still run.
  */
 const movesRows = Effect.fn("Schema.movesRows")(function* (
   steps: MigrationSteps,
   other: MigrationSteps,
 ) {
-  const places = placed(steps, 0);
+  const places = yield* placed(steps, 0);
   const reviewed = yield* review(steps, places);
   const replay = yield* openReplay();
   const found: { path: string; sql: string; key: string; on: string }[] = [];
   const first = new Map<string, { path: string; sql: string; runs: boolean }>();
   for (const [i, step] of steps.entries()) {
     const { path, sql } = step;
+    const creates = (s: MigrationSteps[number]) =>
+      s.kind === "view" && s.target === step.target;
+    const time = steps.slice(0, i).filter(creates).length;
     const parts =
-      step.kind === "view" &&
-      other.some((s) => s.kind === "view" && s.target === step.target)
+      creates(step) && other.filter(creates).length > time
         ? yield* viewParts(sql)
         : undefined;
     const runs = !!parts?.refresh && !parts.empty;
     if (parts?.replaces) {
-      const times = [...first.keys()].filter((key) =>
-        key.startsWith(step.target + " "),
-      );
-      first.set(step.target + " " + times.length, { path, sql, runs });
+      first.set(step.target + " " + time, { path, sql, runs });
       continue;
     }
     if (step.kind !== "insert" && !runs && keepsRows(places[i]!, reviewed))
@@ -431,7 +444,7 @@ export const migrationChanges = Effect.fn("Schema.migrationChanges")(
             ],
       };
     }
-    const places = placed(steps, done.length);
+    const places = yield* placed(steps, done.length);
     const reviewed = yield* review(steps, places);
     const fresh = steps
       .map((step, i) => ({ ...step, at: places[i]!.path }))

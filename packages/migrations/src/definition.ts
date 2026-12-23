@@ -480,7 +480,7 @@ export const misreadView = Effect.fn("Definition.misreadView")(function* (
     ? false
     : "Cannot read the clauses of this view. Write its DEFINER without escapes, and only names and types in its column list.";
 });
-const splice = (
+export const splice = (
   sql: string,
   [begin, end]: readonly [number, number],
   text: string,

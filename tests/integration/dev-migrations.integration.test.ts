@@ -186,6 +186,20 @@ it.live(
         safe: false,
         reasons: [expect.stringMatching(/^2026_m2/)],
       });
+      // Unless the user made this table, it is as new as without IF NOT EXISTS.
+      const maybe = totals.replace("TABLE", "TABLE IF NOT EXISTS");
+      expect(
+        yield* changes([events], [events, maybe, refresh("r", "", "totals")]),
+      ).toMatchObject({
+        safe: true,
+        adds: [{ table: "r" }, { table: "totals" }],
+      });
+      expect(
+        yield* changes(
+          [events, totals],
+          [events, totals, maybe, refresh("r", "", "totals")],
+        ),
+      ).toMatchObject({ safe: false });
       // What an engine does with new rows is the rule of that table.
       const bounded = memory + " SETTINGS max_rows_to_keep = 1";
       expect(
@@ -277,6 +291,18 @@ it.live(
               "SELECT id",
               "SELECT id + 1 AS id",
             ),
+          ],
+          1,
+        ],
+        [
+          "new view with the name of one that is gone",
+          [events, totals, view.replace("VIEW v", "VIEW r"), "DROP VIEW r"],
+          [
+            totals,
+            events,
+            view.replace("VIEW v", "VIEW r"),
+            "DROP VIEW r",
+            append(""),
           ],
           1,
         ],
@@ -576,6 +602,30 @@ const project = Effect.fn(function* (files: Record<string, string>) {
   return { fs, root, migrations: join(root, "migrations") };
 });
 const first = "migrations/20260101000000_events/migration.sql";
+it.live("views run without any clause on who runs them", () =>
+  Effect.gen(function* () {
+    for (const clause of [
+      "DEFINER = CURRENT_USER SQL SECURITY DEFINER",
+      "SQL SECURITY DEFINER",
+      "DEFINER = someone SQL SECURITY DEFINER",
+      "SQL SECURITY NONE",
+    ]) {
+      const { migrations } = yield* project({
+        [first]: [events, totals, view.replace(" AS ", ` ${clause} AS `)].join(
+          ";",
+        ),
+      });
+      const wanted = yield* desired(migrations, "migrations").pipe(
+        using(take(migrations, "migrations")),
+      );
+      expect(wanted.statements.at(-1)!.sql, clause).toBe(view);
+      expect(wanted.notes, clause).toEqual([
+        "v: runs without its DEFINER or SQL SECURITY clause",
+      ]);
+    }
+  }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
+
 const second = "migrations/20260102000000_more";
 
 it.live(
