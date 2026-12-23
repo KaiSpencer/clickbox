@@ -4,7 +4,7 @@ import { expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import { unfinished } from "./backfill.ts";
-import { checkVisible, ExactJournals } from "./journal.ts";
+import { checkVisible, ExactJournals, jobJournal } from "./journal.ts";
 import { rebuildsIn } from "./model.ts";
 import type { Event } from "./plan.ts";
 import { partitionParts, rangeColumn } from "./rebuild.ts";
@@ -215,6 +215,33 @@ it.live("does not take new rows of a journal for a hidden one", () =>
     yield* look(false);
     looks = 0;
     const error = yield* Effect.flip(look(true));
+    expect(String("reason" in error ? error.reason : error)).toMatch(
+      /Cannot verify complete journal visibility/,
+    );
+  }),
+);
+
+it.live("finds a policy that comes while it reads a journal", () =>
+  Effect.gen(function* () {
+    let hidden = false;
+    const read = (policy: boolean) =>
+      jobJournal(crypto.randomUUID()).read.pipe(
+        Effect.provideService(ExactJournals, true),
+        Effect.provideService(Database, {
+          rows: (sql) =>
+            Effect.sync(() => {
+              if (sql.startsWith("EXISTS")) return [{ result: 1 }];
+              if (sql.includes("total_rows"))
+                return [{ total: "1", result: hidden ? 0 : 1 }];
+              if (sql.startsWith("SELECT COLUMNS")) hidden = policy;
+              return [];
+            }),
+          command: () => Effect.void,
+          append: () => Effect.void,
+        }),
+      );
+    expect(yield* read(false)).toEqual([]);
+    const error = yield* Effect.flip(read(true));
     expect(String("reason" in error ? error.reason : error)).toMatch(
       /Cannot verify complete journal visibility/,
     );

@@ -440,7 +440,8 @@ const freeSpace = Effect.fn("Rebuild.freeSpace")(function* (policy: string) {
 
 // A row policy hides rows from the copy and from its check alike, and it can come
 // at any time. The server counts all rows of a table without it, but also those
-// that are only marked as deleted, so count these too.
+// that are only marked as deleted, so count these too. Call this on both sides of
+// a comparison.
 const checkAllRows = Effect.fn("Rebuild.checkAllRows")(function* (
   r: Rebuild,
   path: string,
@@ -690,13 +691,13 @@ export const checkCopied = Effect.fn("Rebuild.checkCopied")(function* (
     );
   yield* checkAllRows(r, step.path);
   // Also finds a part that somebody dropped from either table.
-  if (
-    !verified(
-      yield* (yield* Database).rows(
-        `SELECT (SELECT count() FROM ${r.table}) = (SELECT count() FROM ${r.fresh}) AS ok`,
-      ),
-    )
-  )
+  const same = verified(
+    yield* (yield* Database).rows(
+      `SELECT (SELECT count() FROM ${r.table}) = (SELECT count() FROM ${r.fresh}) AS ok`,
+    ),
+  );
+  yield* checkAllRows(r, step.path);
+  if (!same)
     return yield* fault(
       step.path,
       `${r.fresh} has another number of rows than ${r.table}, although the copy was verified. Something else writes to it. ${again(r)}`,
@@ -1045,7 +1046,9 @@ const rebuildAction = Effect.fn("Rebuild.action")(function* (
       `Something else is changing this table. Wait until its mutations are done and its lightweight updates are merged, then run the copy again. ${keepPaused(r)}`,
     );
   yield* checkAllRows(r, table);
-  if (!verified(yield* db.rows(copy.verify)))
+  const same = verified(yield* db.rows(copy.verify));
+  yield* checkAllRows(r, table);
+  if (!same)
     return yield* fault(
       table,
       `The tables do not have the same rows. Make sure that writes are paused. ${again(r)}`,

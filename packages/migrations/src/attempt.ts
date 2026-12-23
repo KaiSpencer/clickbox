@@ -74,7 +74,7 @@ export const checkOtherRuns = Effect.fn("Attempt.checkOtherRuns")(function* (
   const rebuild = rebuildOf(job) !== undefined;
   const table = backfillTable(yield* JournalName);
   // Only the rows that matter, by the sorting key: this runs for every batch.
-  const found = yield* db
+  const read = db
     .rows(
       "SELECT path, digest, attempt, phase FROM " +
         table +
@@ -87,13 +87,16 @@ export const checkOtherRuns = Effect.fn("Attempt.checkOtherRuns")(function* (
         closed: job + "/closed",
       },
     )
-    .pipe(
-      Effect.flatMap(sameJob),
-      // A row policy that hides only `closed` hid nothing before that row was
-      // there. Then restart can have replaced the table.
-      Effect.tap(() => (rebuild ? checkVisible(table) : Effect.void)),
-      Effect.result,
-    );
+    .pipe(Effect.flatMap(sameJob));
+  // A row policy that hides only `closed` hid nothing before that row was there.
+  // Then restart can have replaced the table. The policy can also come or go
+  // next to the read, so look on both sides of it.
+  const visible = rebuild ? checkVisible(table) : Effect.void;
+  const found = yield* visible.pipe(
+    Effect.andThen(read),
+    Effect.tap(() => visible),
+    Effect.result,
+  );
   if (
     found._tag === "Failure" ||
     // An answer without this attempt is too old to show the others.

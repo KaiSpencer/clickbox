@@ -141,7 +141,7 @@ function persistent(project?: string, jobs = false) {
         "SELECT 1 FROM system.columns WHERE database={db:String} AND table={table:String} AND name='duration_ms'",
         { db: journal.split(".")[0]!, table: journal.split(".").at(-1)! },
       )).length;
-    return yield* decodeEvents(
+    const events = yield* decodeEvents(
       yield* db.rows(
         "SELECT COLUMNS('^(path|digest|attempt|phase|table_ids)$')" +
           (timing
@@ -156,6 +156,9 @@ function persistent(project?: string, jobs = false) {
         project ? { id: project } : {},
       ),
     );
+    // A policy that hid rows can be gone since, or have come since the first look.
+    if (yield* ExactJournals) yield* checkVisible(journal);
+    return events;
   });
 
   return {
@@ -181,7 +184,8 @@ function persistent(project?: string, jobs = false) {
       }
       yield* db.command(journalDdl(journal, project ? "project" : "legacy"));
     }).pipe(Effect.asVoid),
-    append: (event: Event) =>
+    // Journals from before the column `table_ids` do not get it, unless `identified`.
+    append: (event: Event, identified = false) =>
       Effect.gen(function* () {
         const db = yield* Database;
         const journal = yield* name;
@@ -191,7 +195,7 @@ function persistent(project?: string, jobs = false) {
           : base;
         // Keep writing older layouts without requiring ALTER privileges.
         if (duration_ms !== undefined || table_ids) {
-          if (!layout) {
+          if (!layout || (identified && !layout.has("table_ids"))) {
             const columns = yield* Schema.decodeUnknownEffect(
               Schema.Array(Schema.Struct({ name: Schema.String })),
             )(
@@ -212,7 +216,7 @@ function persistent(project?: string, jobs = false) {
           if (layout.has("duration_ms") && duration_ms !== undefined)
             row.duration_ms = duration_ms;
           if (layout.has("table_ids") && table_ids) row.table_ids = table_ids;
-          if (event.phase === "identity" && !row.table_ids)
+          if ((identified || event.phase === "identity") && !row.table_ids)
             return yield* fault(
               journal,
               "Missing table_ids column. Check the migration journal layout.",

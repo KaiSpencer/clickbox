@@ -86,14 +86,9 @@ type Live = {
     Effect.Error<ReturnType<typeof checkUnfinished | typeof checkCopied>>,
     Database
   >;
-  // Whether the journal that now exists can record what the step needs.
-  before: (
-    step: MigrationSteps[number],
-  ) => Effect.Effect<
-    void,
-    Effect.Error<ReturnType<typeof recordsTables>>,
-    Database
-  >;
+  // The statements that create the new table of a rebuild. The journal must
+  // record its UUID.
+  fresh: ReadonlySet<string>;
   // A later statement can fail, and no other run would look again.
   after: (step: MigrationSteps[number]) => ReturnType<typeof checkLateWrites>;
 };
@@ -163,7 +158,8 @@ const execute = Effect.fn("Migrator.execute")(function* (
     : [table])
     if (live?.identities.has(name))
       yield* unchanged(name, yield* tableUuid(name));
-  if (live) yield* live.before(step);
+  const identified = !!live?.fresh.has(step.path);
+  if (identified) yield* recordsTables(step.path);
   const nothing = live?.absent.has(step.path);
   if (nothing) yield* provenAbsent(step);
   // `clickbox rebuild run` copies the rows. The check right before the swap
@@ -199,31 +195,34 @@ const execute = Effect.fn("Migrator.execute")(function* (
   let settled: string | undefined;
   let created: string | undefined;
   const record = (phase: Event["phase"]) =>
-    journal.append({
-      ...(live?.track && created
-        ? { table_ids: tableIds([{ name: step.target, uuid: created }]) }
-        : {}),
-      ...(phase === "succeeded" &&
-      live?.track &&
-      step.kind === "exchangeTables" &&
-      identity &&
-      other
-        ? {
-            table_ids: tableIds([
-              { name: step.target, uuid: other },
-              { name: step.to, uuid: identity },
-            ]),
-          }
-        : {}),
-      ...(phase === "succeeded" && live?.track && released && settled
-        ? { table_ids: tableIds([{ name: released, uuid: settled }]) }
-        : {}),
-      path: step.path,
-      digest: step.digest,
-      attempt,
-      phase,
-      duration_ms: String(Math.round(performance.now() - start)),
-    });
+    journal.append(
+      {
+        ...(live?.track && created
+          ? { table_ids: tableIds([{ name: step.target, uuid: created }]) }
+          : {}),
+        ...(phase === "succeeded" &&
+        live?.track &&
+        step.kind === "exchangeTables" &&
+        identity &&
+        other
+          ? {
+              table_ids: tableIds([
+                { name: step.target, uuid: other },
+                { name: step.to, uuid: identity },
+              ]),
+            }
+          : {}),
+        ...(phase === "succeeded" && live?.track && released && settled
+          ? { table_ids: tableIds([{ name: released, uuid: settled }]) }
+          : {}),
+        path: step.path,
+        digest: step.digest,
+        attempt,
+        phase,
+        duration_ms: String(Math.round(performance.now() - start)),
+      },
+      identified && phase === "succeeded",
+    );
   live?.attempts.add(attempt);
   yield* startAttempt(journal, {
     path: step.path,
@@ -567,10 +566,7 @@ const applyLive = Effect.fn("Migrator.applyLive")(function* (
         Effect.andThen(checkCopied(id, steps, step)),
         Effect.provideService(FileSystem.FileSystem, fs),
       ),
-    before: (step: MigrationSteps[number]) =>
-      rebuildsIn(steps).some((r) => r.create === step)
-        ? recordsTables(step.path)
-        : Effect.void,
+    fresh: new Set(rebuildsIn(steps).map((r) => r.create.path)),
     after: (step: MigrationSteps[number]) => checkLateWrites(id, steps, step),
   };
   if (waiting && !now.length) return yield* new InvalidMigration(waiting);

@@ -1887,8 +1887,8 @@ export const resolveAttempt = Effect.fn("Migration.resolve")(function* (
     id && (step.kind === "create" || replaced)
       ? yield* createdIdentity(kept)
       : undefined;
-  if (uuid && rebuildsIn(steps).some((r) => r.create === step))
-    yield* recordsTables(path);
+  const identified = !!uuid && rebuildsIn(steps).some((r) => r.create === step);
+  if (identified) yield* recordsTables(path);
   // No later statement runs before this one is resolved. So if it still is not,
   // the UUID above is of the table that it left, and not of a newer one.
   const now = plan(steps, yield* journal.read);
@@ -1901,17 +1901,20 @@ export const resolveAttempt = Effect.fn("Migration.resolve")(function* (
       path,
       "Another command ended this attempt first. Nothing more was recorded. Check migrate status.",
     );
-  yield* journal.append({
-    ...resolved,
-    ...(uuid ? { table_ids: tableIds([{ name: kept, uuid }]) } : {}),
-    ...(id && step.kind === "exchangeTables"
-      ? {
-          table_ids: tableIds([
-            { name: step.target, uuid: attempt.split(":")[2]! },
-            { name: step.to, uuid: attempt.split(":")[1]! },
-          ]),
-        }
-      : {}),
-  });
+  yield* journal.append(
+    {
+      ...resolved,
+      ...(uuid ? { table_ids: tableIds([{ name: kept, uuid }]) } : {}),
+      ...(id && step.kind === "exchangeTables"
+        ? {
+            table_ids: tableIds([
+              { name: step.target, uuid: attempt.split(":")[2]! },
+              { name: step.to, uuid: attempt.split(":")[1]! },
+            ]),
+          }
+        : {}),
+    },
+    identified,
+  );
   return { path, attempt };
 }, Effect.scoped);

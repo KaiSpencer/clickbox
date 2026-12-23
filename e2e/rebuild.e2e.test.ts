@@ -168,6 +168,27 @@ const userWith = (p: { url: string; database: string }, settings: string) =>
 const hidesOld =
   "additional_table_filters = '{\\'system.parts\\':\\'length(table) != 12\\'}'";
 const faulty = (url: string, ...rules: Rule[]) => proxy(url, { rules });
+// Runs each of these right before the first request that matches it, in this order.
+const before = <R>(
+  url: string,
+  ...events: (readonly [RegExp, Effect.Effect<unknown, unknown, R>])[]
+) =>
+  Effect.gen(function* () {
+    const context = yield* Effect.context<R>();
+    let next = 0;
+    return yield* faulty(
+      url,
+      ...events.map(([match, run], i) => ({
+        match: ({ sql }: { sql: string }) =>
+          next === i && match.test(sql) && !!++next,
+        fault: {
+          holdRequest: () => Effect.runPromiseWith(context)(Effect.orDie(run)),
+        },
+      })),
+    );
+  });
+const LOOK = /apply_deleted_mask = 0/;
+const JOURNAL_LOOK = /_backfills\) AS visible/;
 
 serverTests("Rebuild", (it) => {
   it.effect("goes through every step and keeps stored values", () =>
@@ -1459,6 +1480,143 @@ serverTests("Rebuild", (it) => {
         yield* p.apply();
         expect(yield* p.count("events")).toBe(4);
       }),
+  );
+  // The copy misses rows of a day that the policy hides, and the comparison does too.
+  it.effect.each<[string, boolean]>(
+    createUsers
+      ? [
+          ["comes back for", true],
+          ["is gone after", false],
+        ]
+      : [],
+  )("finds a row policy that %s the comparison of a run", ([, back]) =>
+    Effect.gen(function* () {
+      const p = yield* created();
+      const url = yield* userWith(p, "max_threads = 2");
+      const policy = `hide ON ${p.database}.events`;
+      const hide = p.command(
+        `CREATE ROW POLICY ${policy} USING id < 2 TO ${new URL(url).username}`,
+      );
+      const show = p.command(`DROP ROW POLICY ${policy}`);
+      const whole = /reinterpretAsUInt128(?!.*WHERE)/s;
+      const net = yield* before(
+        url,
+        [COPY, hide],
+        ...(back
+          ? ([
+              [LOOK, show],
+              [/reinterpretAsUInt128/, hide],
+            ] as const)
+          : ([
+              [whole, Effect.void],
+              [LOOK, show],
+            ] as const)),
+      );
+      yield* p.rebuild("run", paused, /cannot read all rows/, net.url);
+      expect((yield* p.jobs).some((j) => j.path.endsWith("/verified"))).toBe(
+        false,
+      );
+    }),
+  );
+  it.effect.each<[string, boolean]>(
+    createUsers
+      ? [
+          ["comes for", true],
+          ["is gone after", false],
+        ]
+      : [],
+  )("finds a row policy that %s the comparison of a swap", ([, comes]) =>
+    Effect.gen(function* () {
+      const p = yield* created({
+        sql: rebuildSql(
+          "(id UInt32, day Date, v String) ENGINE=MergeTree ORDER BY (v, id)",
+        ),
+      });
+      const url = yield* userWith(p, "max_threads = 2");
+      yield* p.command("SYSTEM STOP MERGES events_new");
+      yield* p.rebuild("run", paused);
+      const policy = `hide ON ${p.database}.events`;
+      const hide = p.command(
+        `CREATE ROW POLICY ${policy} USING day > '2026-01-01' TO ${new URL(url).username}`,
+      );
+      const show = p.command(`DROP ROW POLICY ${policy}`);
+      // The policy hides the same rows of the other table.
+      yield* p.command("ALTER TABLE events_new DROP PART 'all_1_1_0'");
+      const count =
+        /count\(\) FROM events\) = \(SELECT count\(\) FROM events_new/;
+      if (!comes) yield* hide;
+      const net = yield* before(
+        url,
+        ...(comes
+          ? ([[count, hide]] as const)
+          : ([
+              [count, Effect.void],
+              [LOOK, show],
+            ] as const)),
+      );
+      yield* p.apply(net.url, /cannot read all rows/);
+      expect(yield* p.uuid("events_old_1")).toBeUndefined();
+    }),
+  );
+  it.effect.each<[string, boolean]>(
+    createUsers
+      ? [
+          ["comes for", true],
+          ["is gone after", false],
+        ]
+      : [],
+  )("finds a policy on its journal that %s the read", ([, comes]) =>
+    Effect.gen(function* () {
+      const p = yield* created();
+      const url = yield* userWith(p, "max_threads = 2");
+      const policy = `hide ON ${p.backfills}`;
+      const hide = p.command(
+        `CREATE ROW POLICY ${policy} USING NOT endsWith(path, '/closed') TO ${new URL(url).username}`,
+      );
+      const show = p.command(`DROP ROW POLICY ${policy}`);
+      const next = Effect.andThen(p.restart(), p.rebuild("run", paused));
+      const read = /path IN \(/;
+      const net = yield* before(
+        url,
+        [STARTED, Effect.void],
+        [STARTED, comes ? next : Effect.andThen(next, hide)],
+        ...(comes
+          ? ([[read, hide]] as const)
+          : ([
+              [read, Effect.void],
+              [JOURNAL_LOOK, show],
+            ] as const)),
+      );
+      const run = start(p, net.url, ["rebuild", "run", "events", ...paused]);
+      expect(yield* Effect.promise(() => run)).toContain("not sent");
+      expect(net.sent(COPY)).toHaveLength(1);
+    }),
+  );
+  it.effect.each<[string, boolean]>([
+    ["looks for the column again", true],
+    ["does not go on without it", false],
+  ])("records which table is new, and %s", ([, once]) =>
+    Effect.gen(function* () {
+      const p = yield* project();
+      yield* Effect.promise(() =>
+        rm(join(p.migrations, p.rebuilds), { recursive: true }),
+      );
+      yield* p.addMigration(
+        "first",
+        "CREATE TABLE t (id UInt8) ENGINE=MergeTree ORDER BY id",
+      );
+      yield* p.addMigration("rebuild", rebuildSql());
+      // The first statement remembers which columns the journal has.
+      const net = yield* faulty(p.url, {
+        match: /name IN \('duration_ms','table_ids'\)/,
+        fault: { status: 200, body: "" },
+        once,
+      });
+      yield* p.apply(net.url, once ? /statements applied/ : /Unknown outcome/);
+      if (!once)
+        yield* p.cmd(["migrate", "resolve", net.sent(CREATE)[0]!.queryId!]);
+      yield* p.finish();
+    }),
   );
   it.effect("does not leave out a column that it cannot see", () =>
     Effect.gen(function* () {
