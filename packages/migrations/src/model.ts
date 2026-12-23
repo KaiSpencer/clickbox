@@ -96,6 +96,8 @@ export type Rebuild = ReturnType<typeof rebuildsIn>[number];
 export const rebuildJob = (migration: string, uuid: string) =>
   `rebuild:${migration}:${uuid}`;
 export const rebuildOf = (job: string) => /^rebuild:([^:]+):/.exec(job)?.[1];
+// Of a job, or of the path of one of its rows.
+export const jobKind = (job: string) => (rebuildOf(job) ? "copy" : "backfill");
 export const jobLabel = (job: string) => {
   const migration = rebuildOf(job);
   return migration ? "The copy of rebuild " + migration : "Backfill " + job;

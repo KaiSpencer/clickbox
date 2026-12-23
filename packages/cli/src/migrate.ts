@@ -656,7 +656,7 @@ const execute = Effect.fn("CLI.execute")(function* (
         ...(data.unfinished ?? []).map(
           (job) =>
             "Finish " +
-            jobLabel(job) +
+            jobLabel(job).replace(/^./, (c) => c.toLowerCase()) +
             " before you apply this migration. If the migration changes a table of the backfill, it can no longer resume.",
         ),
         data.confirmation

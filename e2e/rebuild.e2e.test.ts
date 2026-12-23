@@ -1032,7 +1032,7 @@ serverTests("Rebuild", (it) => {
       yield* p.apply();
       slow.release();
       expect(yield* Effect.promise(() => run)).toContain(
-        "A migration has run or started since",
+        "A migration has run or started since this copy began",
       );
       expect(slow.sent(COPY)).toHaveLength(0);
     }),

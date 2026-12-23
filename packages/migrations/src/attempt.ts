@@ -9,7 +9,7 @@ import {
   JournalName,
   MigrationJournal,
 } from "./journal.ts";
-import { rebuildOf } from "./model.ts";
+import { jobKind, rebuildOf } from "./model.ts";
 import { Event, newAttempts, withoutRejections } from "./plan.ts";
 
 // Only the caller that still owns dispatch can prove it never sent the SQL.
@@ -93,8 +93,8 @@ export const checkOtherRuns = Effect.fn("Attempt.checkOtherRuns")(function* (
     return yield* unsent(
       journal,
       event,
-      "Cannot read the history of this job again.",
-      "Run it again.",
+      `Cannot read the history of this ${jobKind(job)} again.`,
+      `Run the ${jobKind(job)} again.`,
     );
   if (withoutRejections(found.success).some((e) => e.attempt !== event.attempt))
     return yield* unsent(
@@ -125,14 +125,14 @@ export const checkMigrations = Effect.fn("Attempt.checkMigrations")(function* (
       journal,
       event,
       "Cannot read the migration journal again.",
-      "Check migrate status, then run it again.",
+      `Check migrate status, then run the ${jobKind(event.path)} again.`,
     );
   if (newAttempts(history.success, new Set(known.map((e) => e.attempt))))
     return yield* unsent(
       journal,
       event,
-      "A migration has run or started since this run began.",
-      "Check migrate status, then run it again.",
+      `A migration has run or started since this ${jobKind(event.path)} began.`,
+      `Check migrate status, then run the ${jobKind(event.path)} again.`,
     );
 });
 
