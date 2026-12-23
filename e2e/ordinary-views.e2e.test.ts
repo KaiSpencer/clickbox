@@ -287,10 +287,19 @@ serverTests("ordinary views", (it) => {
 
   // ClickHouse replaces a table with a view without a word. Someone creates it
   // after the plan was approved and after apply checked the target.
+  const table = [
+    "CREATE TABLE v (id UInt32) ENGINE=MergeTree ORDER BY id",
+    "INSERT INTO v VALUES (42)",
+  ];
   it.effect.each([
-    ["the view", create, ["DROP VIEW v"]],
-    ["a new name", undefined, []],
-  ] as const)("keeps a table that took the place of %s", ([, first, before]) =>
+    ["a table in place of the view", create, ["DROP VIEW v", ...table]],
+    ["a table under a new name", undefined, table],
+    [
+      "another view",
+      create,
+      ["CREATE OR REPLACE VIEW v AS SELECT toUInt32(42) AS id"],
+    ],
+  ] as const)("keeps %s", ([, first, changes]) =>
     Effect.gen(function* () {
       const p = yield* project;
       if (first) {
@@ -320,12 +329,7 @@ serverTests("ordinary views", (it) => {
           ),
           Effect.gen(function* () {
             yield* Effect.promise(() => arrived.promise);
-            for (const sql of [
-              ...before,
-              "CREATE TABLE v (id UInt32) ENGINE=MergeTree ORDER BY id",
-              "INSERT INTO v VALUES (42)",
-            ])
-              yield* p.command(sql);
+            for (const sql of changes) yield* p.command(sql);
             gate.resolve();
           }),
         ],
