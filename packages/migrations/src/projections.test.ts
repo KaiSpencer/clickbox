@@ -13,6 +13,8 @@ const table = (engine: string, projections = "", settings = "") =>
   `CREATE TABLE t (id UInt32, n UInt32${projections}) ENGINE=${engine}${engine === "Memory" ? "" : " ORDER BY id"}${settings && " SETTINGS " + settings}`;
 const T = table("MergeTree");
 const ADD = "ALTER TABLE t ADD PROJECTION p (SELECT n ORDER BY n)";
+const NOTHING =
+  /^Nothing to change, so Clickbox records the statement without running it\.$/;
 const ADD_Q = "ADD PROJECTION q (SELECT id ORDER BY id)";
 const mode = "deduplicate_merge_projection_mode";
 const deletes = "lightweight_mutation_projection_mode";
@@ -115,8 +117,14 @@ it.effect.each<readonly [string[], boolean, RegExp]>([
     false,
     /slower without the projection/,
   ],
-  [[T, ADD, ADD.replace("p (", "IF NOT EXISTS p (")], false, /^$/],
-  [[T, "ALTER TABLE t DROP PROJECTION IF EXISTS p"], false, /^$/],
+  [[T, ADD, ADD.replace("p (", "IF NOT EXISTS p (")], false, NOTHING],
+  [[T, "ALTER TABLE t DROP PROJECTION IF EXISTS p"], false, NOTHING],
+  // The other action has to run.
+  [
+    [T, "ALTER TABLE t DROP PROJECTION IF EXISTS p, DROP COLUMN n"],
+    true,
+    /^Stored values will be lost\.$/,
+  ],
   // The order of the actions makes no difference.
   ...[
     `ALTER TABLE t DROP PROJECTION p, ${ADD_Q}`,

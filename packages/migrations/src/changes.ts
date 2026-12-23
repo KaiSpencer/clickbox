@@ -755,10 +755,6 @@ export const changes = Effect.fn("Schema.changes")(function* (
         (k) => "ALTER TABLE " + name + " DROP PROJECTION " + quoted(k) + ";",
       ),
     );
-    for (const k of goneProjections)
-      warnings.push(
-        name + "." + k + ": queries may be slower without the projection.",
-      );
     // After the settings, which decide whether the table can have one.
     const newProjections: string[] = [];
     const keptProjections = new Set(
@@ -775,12 +771,6 @@ export const changes = Effect.fn("Schema.changes")(function* (
         .slice(i + 1)
         .some((other) => keptProjections.has(other));
       keptProjections.add(k);
-      warnings.push(
-        name +
-          "." +
-          k +
-          ": the projection covers only rows that are inserted from now on.",
-      );
       newProjections.push(
         "ALTER TABLE " +
           name +

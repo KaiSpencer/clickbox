@@ -25,7 +25,7 @@ import { parseSql } from "@clickbox/core/parser";
 import { declaredViews } from "./definition.ts";
 import { assignedSettings, mergeMode, projections } from "./facts.ts";
 import { classify, singleSteps } from "./model.ts";
-import { validateReplay, wrongProjections } from "./validate.ts";
+import { noDelete, validateReplay, wrongProjections } from "./validate.ts";
 import {
   changes,
   InvalidMigration,
@@ -121,8 +121,15 @@ export const verifiedChanges = Effect.fn("Schema.verifyChanges")(function* (
         );
       const reviewed = yield* named(validateReplay(replay));
       if (reviewed.unmet) return yield* named(Effect.fail(reviewed.unmet));
+      const notes = parsed.flatMap(({ path, target }) =>
+        [
+          ...(reviewed.notes.get(path) ?? []),
+          ...(reviewed.undeletable.has(path) ? [noDelete(target)] : []),
+        ].map((note) => target + ": " + note),
+      );
       return {
         ...result,
+        risks: [...new Set([...result.risks, ...notes])],
         changes: parsed.map((s) => ({
           ...classify(s, reviewed),
           before: before.find((t) => t.name === s.target)?.sql,

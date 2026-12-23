@@ -8,7 +8,9 @@ function warning(step: SingleStep, reviewed: Reviewed) {
   const ordinary = reviewed.ordinary.get(path);
   const unseen = [...(reviewed.unseen.get(path) ?? [])];
   return reviewed.absent.has(path)
-    ? "Nothing to drop. No earlier migration has this, so Clickbox records the statement without running it."
+    ? kind.endsWith("Projection")
+      ? "Nothing to change, so Clickbox records the statement without running it."
+      : "Nothing to drop. No earlier migration has this, so Clickbox records the statement without running it."
     : ordinary && kind === "dropView"
       ? "Queries that read the view fail until it exists again."
       : replacing === "drop"

@@ -431,7 +431,8 @@ export type Reviewed = {
   >;
   // Views that select * and so do not show the columns that a statement adds.
   unseen: ReadonlyMap<string, ReadonlySet<string>>;
-  // DROP … IF EXISTS of something that the migrations before it do not have.
+  // Statements that are never sent: DROP … IF EXISTS of something that the
+  // migrations before it do not have, and projection actions that change nothing.
   absent: ReadonlySet<string>;
   // Statements that give a table its first projection, so that DELETE FROM
   // fails, and whether something can already depend on it.

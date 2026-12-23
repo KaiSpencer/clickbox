@@ -586,6 +586,8 @@ const validate = Effect.fn("Migration.validate")(function* (
   // Statements that add a projection, and whether the table had none before each
   // statement.
   const adding = new Set<string>();
+  // Actions that change nothing.
+  const noop = new Set<MigrationSteps[number]>();
   const bare = new Map<string, boolean>();
   const views: ValidatedViews = Object.assign(new Map<string, ViewEdges>(), {
     rewrites,
@@ -919,6 +921,7 @@ const validate = Effect.fn("Migration.validate")(function* (
               ? `Projection ${target}.${name} already exists at this point.`
               : missing(name);
           idle.add(idleKey(step.path, name));
+          noop.add(step);
           return true;
         }
         if (!adds) {
@@ -1459,6 +1462,10 @@ const validate = Effect.fn("Migration.validate")(function* (
       });
   }
   views.unmet = unmetSchedule(schedules, removed);
+  // Its outcome could not be proved if its reply was lost, so it is not sent.
+  for (const { path } of noop)
+    if (steps.every((step) => step.path !== path || noop.has(step)))
+      absent.add(path);
   return views;
 });
 export const validateReplay = (steps: MigrationSteps) =>

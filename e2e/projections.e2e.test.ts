@@ -74,7 +74,8 @@ serverTests("Projection changes", (it) => {
       expect(warnings[0]).toContain(
         "only rows that are inserted from now on. To build it for the others too, run ALTER TABLE t MATERIALIZE PROJECTION p afterwards.",
       );
-      expect(warnings[1]).toBeUndefined();
+      expect(warnings[1]).toMatch(/Nothing to change/);
+      expect(warnings[4]).toMatch(/Nothing to change/);
       expect(warnings[2]).toContain("MATERIALIZE PROJECTION `by n` ");
       expect(warnings[3]).toMatch(/slower without the projection/);
       // The table already had one, so DELETE FROM failed before.
@@ -330,6 +331,33 @@ serverTests("Projection changes", (it) => {
     }),
   );
 
+  it.effect("push and restore warn about an unsafe merge mode", () =>
+    Effect.gen(function* () {
+      const p = yield* project;
+      const replacing = (value: string) =>
+        table(
+          `, ${daily}`,
+          `ReplacingMergeTree ORDER BY id SETTINGS ${mode} = '${value}'`,
+        );
+      const warning = /t: .*can keep rows that a merge removes/;
+      yield* p.addMigration("initial", replacing("ignore"));
+      yield* p.apply;
+      yield* p.command(`ALTER TABLE t MODIFY SETTING ${mode} = 'rebuild'`);
+      const restored = yield* p.confirmed(["schema", "restore"]);
+      expect(restored.sql).toHaveLength(1);
+      expect(restored.risks.join()).toMatch(warning);
+
+      yield* p.addMigration(
+        "rebuild",
+        `ALTER TABLE t MODIFY SETTING ${mode} = 'rebuild'`,
+      );
+      yield* p.apply;
+      yield* p.schema(replacing("ignore"));
+      const { risks } = yield* p.exec(["schema", "push"]);
+      expect(risks.join()).toMatch(warning);
+    }),
+  );
+
   it.effect("a projection change with a lost reply can be resolved", () =>
     Effect.gen(function* () {
       const p = yield* project;
@@ -339,6 +367,11 @@ serverTests("Projection changes", (it) => {
       for (const [name, change] of [
         ["add", "ADD PROJECTION q (SELECT s ORDER BY s)"],
         ["drop", "DROP PROJECTION p"],
+        // Neither changes anything, so the schema cannot prove that it ran.
+        [
+          "nothing",
+          "DROP PROJECTION IF EXISTS p, ADD PROJECTION IF NOT EXISTS q (SELECT s ORDER BY s)",
+        ],
       ] as const) {
         yield* p.addMigration(name, "ALTER TABLE t " + change);
         yield* p.apply;

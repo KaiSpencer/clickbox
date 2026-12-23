@@ -76,10 +76,15 @@ export const tableUuid = Effect.fn("Migration.tableUuid")(function* (
     ? row.uuid
     : undefined;
 });
+// Other statements that are never sent only name projections. The comparison
+// with the recorded schema covers those.
+const dropsObject = ({ kind }: MigrationSteps[number]) =>
+  kind === "dropTable" || kind === "dropView" || kind === "dropColumn";
 // Without this grant an existing table or column looks absent.
 const canSeeDrop = Effect.fn("Migration.canSeeDrop")(function* (
   step: MigrationSteps[number],
 ) {
+  if (!dropsObject(step)) return;
   const db = yield* Database;
   const grant =
     (step.kind === "dropColumn" ? "SHOW COLUMNS" : "SHOW TABLES") +
@@ -97,6 +102,7 @@ const canSeeDrop = Effect.fn("Migration.canSeeDrop")(function* (
 export const provenAbsent = Effect.fn("Migration.provenAbsent")(function* (
   step: MigrationSteps[number],
 ) {
+  if (!dropsObject(step)) return;
   yield* canSeeDrop(step);
   const db = yield* Database;
   const column = step.kind === "dropColumn" ? step.column : undefined;
