@@ -899,6 +899,26 @@ test("does not let another server's clock hide a gap in a log", () => {
     });
 });
 
+test("does not call a version new that another clock puts in the period before", () => {
+  // Three seconds ahead, so its period starts after this first run.
+  const ahead = { ...server, name: "ch-2", now: now + 3 };
+  const read = pair({}, { servers: [server, ahead] });
+  const first = now - week + 1;
+  const { queries } = summarize(
+    {
+      ...read,
+      usage: [
+        usage("old", { runs: 30, previous: before(30, 3000) }),
+        usage("a", { runs: 0, servers: 0, first, previous: before(30, 3000) }),
+      ],
+    },
+    files,
+    options,
+    past,
+  );
+  expect(queries).toMatchObject([{ runs: 30, newVersionSince: null }]);
+});
+
 test("explains failures of a cluster", () => {
   const explain = (code: string, cluster?: string) =>
     explainFailure(

@@ -207,6 +207,8 @@ function newVersion(
   const newest = [...versions]
     .sort((a, b) => b.first - a.first)
     .find((u) => {
+      // It ran in the period before, by the clock of its own server.
+      if (u.previous.runs) return false;
       // A version that ran all along shows up soon after the log starts.
       if (u.first < start || u.first - readFrom < seconds / 10) return false;
       return oldest < u.first && files.every((file) => newerIn(file).has(u));
