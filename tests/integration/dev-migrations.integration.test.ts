@@ -122,6 +122,13 @@ it.live(
         ["TTL", [events], ["ALTER TABLE events MODIFY TTL toDate(id) + 1"]],
         ["view", [events, totals, view], ["DROP VIEW v"]],
         ["type", [events], ["ALTER TABLE events MODIFY COLUMN id UInt128"]],
+        [
+          "setting",
+          [events],
+          [
+            "ALTER TABLE events MODIFY SETTING non_replicated_deduplication_window = 0",
+          ],
+        ],
       ] as const) {
         const result = yield* changes([...before], [...before, ...fresh]);
         expect(result.safe, name).toBe(false);
@@ -189,6 +196,8 @@ it.live(
       const rename = "ALTER TABLE events RENAME COLUMN a TO c";
       const away = "ALTER TABLE v MODIFY QUERY SELECT id FROM other";
       const more = totals.replace("totals", "more");
+      const append = (empty: string) =>
+        `CREATE MATERIALIZED VIEW r REFRESH EVERY 1 HOUR APPEND TO totals ${empty}AS SELECT id FROM events`;
       const direct = "INSERT INTO v (id) VALUES (7)";
       const standard = "ALTER TABLE events MODIFY COLUMN a String DEFAULT 'x'";
       // One of two equal statements is gone.
@@ -206,6 +215,21 @@ it.live(
           [events, other, insert],
           [events, other, insert, totals, view],
           2,
+        ],
+        [
+          "keywords in small letters",
+          [events, totals, view, insert, append("EMPTY ")],
+          [
+            events,
+            totals,
+            view.replace(
+              "CREATE MATERIALIZED VIEW",
+              "create materialized view",
+            ),
+            insert.replace("INSERT INTO", "insert into"),
+            append("empty ").replace("REFRESH EVERY", "refresh every"),
+          ],
+          0,
         ],
         [
           "statement after a rename",
@@ -304,6 +328,26 @@ it.live(
           [events, other, totals],
           [events, other, "EXCHANGE TABLES events AND other", totals],
         ],
+        [
+          "view that now runs at once",
+          [events, totals, insert, append("EMPTY ")],
+          [events, totals, insert, append("")],
+        ],
+        [
+          "view that now waits",
+          [events, totals, append("")],
+          [events, totals, append("EMPTY ")],
+        ],
+        [
+          "schedule before an insert",
+          [events, totals, append("EMPTY "), insert],
+          [
+            events,
+            totals,
+            append("EMPTY ").replace("1 HOUR", "2 HOUR"),
+            insert,
+          ],
+        ],
         ["type", [events], [events.replace("a String", "a UInt8")]],
         ["table removed", [events, totals], [events]],
       ] as const) {
@@ -311,6 +355,35 @@ it.live(
         expect(result.safe, name).toBe(false);
         expect("reasons" in result && result.reasons, name).not.toEqual([]);
       }
+      // A squash puts the same statement in the file that creates the table.
+      const table = (columns: string, engine: string) =>
+        `CREATE TABLE m (${columns}) ENGINE = ${engine}`;
+      const ten = "ALTER TABLE m MODIFY SETTING max_rows_to_keep = 10";
+      const replacing =
+        "CREATE MATERIALIZED VIEW r REFRESH EVERY 1 HOUR TO m EMPTY AS SELECT id, 'x' AS n FROM events";
+      for (const [last, engine] of [
+        [ten, "Memory"],
+        [replacing, "MergeTree ORDER BY id"],
+      ] as const)
+        expect(
+          yield* migrationChanges(
+            steps(
+              events,
+              table("id UInt64", engine),
+              "ALTER TABLE m ADD COLUMN n String",
+              last,
+            ),
+            [
+              ...steps(events),
+              {
+                path: "2026_n/migration.sql#1",
+                sql: table("id UInt64, n String", engine),
+              },
+              { path: "2026_n/migration.sql#2", sql: last },
+            ],
+          ),
+          last,
+        ).toMatchObject({ safe: true, statements: [] });
       // A limit for a moment deletes rows that the same migration inserted.
       const limit = (rows: number) =>
         `ALTER TABLE m MODIFY SETTING max_rows_to_keep = ${rows}`;

@@ -1,4 +1,5 @@
 import { classifyMigration, editorTokens } from "@clickbox/core/lexer";
+import { upperKeywords } from "@clickbox/core/parser";
 import * as Effect from "effect/Effect";
 import { InvalidMigration } from "./changes.ts";
 import {
@@ -206,7 +207,8 @@ export const inPlaceChanges = Effect.fn("Schema.inPlaceChanges")(
 
 /**
  * Statements that leave every row in place, as long as their impact on the data
- * is none. Any other kind counts as a risk, also one that is new to Clickbox.
+ * is none. Any other kind counts as a risk, also one that is new to Clickbox. A
+ * setting is one too, because it can change what an engine does with rows.
  */
 const harmless = new Set<string>([
   "create",
@@ -218,8 +220,6 @@ const harmless = new Set<string>([
   "modifyCodec",
   "commentColumn",
   "modifyComment",
-  "modifySetting",
-  "resetSetting",
   "removeTTL",
   "removeColumnTTL",
   "modifyQuery",
@@ -237,9 +237,13 @@ const keepsRows = (step: MigrationSteps[number], reviewed: Reviewed) => {
 const file = (path: string) => path.split("#")[0]!;
 const firstLine = (sql: string) => sql.trim().split("\n")[0]!;
 
-/** Equal for two statements that differ only in comments, space or a `;`. */
+/**
+ * Equal for two statements that differ only in comments, space, a `;` or the
+ * case of a keyword.
+ */
 const signature = (sql: string) =>
-  editorTokens(sql).pipe(
+  upperKeywords(sql).pipe(
+    Effect.flatMap(editorTokens),
     Effect.map((tokens) => {
       const texts = tokens.map((token) => token.text);
       if (texts.at(-1) === ";") texts.pop();
@@ -297,12 +301,13 @@ const review = (steps: MigrationSteps, places: MigrationSteps) =>
 const movesRows = Effect.fn("Schema.movesRows")(function* (
   steps: MigrationSteps,
 ) {
-  const places = placed(steps, (step) => step.path);
+  // How the files divide the statements must not matter, or a squash would.
+  const places = placed(steps, (_, i) => "new/" + i);
   const reviewed = yield* review(steps, places);
   const defined = yield* definedViews([...steps]);
   const replay = yield* openReplay();
   // Replay leaves out the schedule of a view.
-  const views = new Map<string, string>();
+  const schedules = new Map<string, string>();
   const found: { path: string; sql: string; key: string; on: string }[] = [];
   for (const [i, step] of steps.entries()) {
     const { path, sql } = step;
@@ -313,16 +318,31 @@ const movesRows = Effect.fn("Schema.movesRows")(function* (
         key: yield* signature(sql),
         on: JSON.stringify([
           yield* replay.at(steps.slice(0, i)),
-          [...views].sort(([a], [b]) => (a < b ? -1 : 1)),
+          [...schedules].sort(([a], [b]) => (a < b ? -1 : 1)),
         ]),
       });
-    if (/^(view|modifyQuery|modifyRefresh)$/.test(step.kind))
-      views.set(step.target, yield* signature(defined[i]!.sql));
-    if (step.kind === "dropView") views.delete(step.target);
+    if (/^(view|modifyRefresh)$/.test(step.kind)) {
+      const parts = yield* viewParts(yield* upperKeywords(defined[i]!.sql));
+      schedules.set(step.target, parts?.schedule ?? "");
+    }
+    if (step.kind === "dropView") schedules.delete(step.target);
   }
   return found;
   // Only one replay can be open at a time.
 }, Effect.scoped);
+
+/**
+ * Whether each view with REFRESH waits for its schedule. ClickHouse does not
+ * keep EMPTY, but without it the view already adds rows when it is created.
+ */
+const waiting = Effect.fn("Schema.waiting")(function* (steps: MigrationSteps) {
+  const found = new Map<string, { path: string; waits: boolean }>();
+  for (const { kind, target, path, sql } of steps) {
+    const parts = kind === "view" ? yield* viewParts(sql) : undefined;
+    if (parts?.refresh) found.set(target, { path, waits: parts.empty });
+  }
+  return found;
+});
 
 /**
  * How a disposable database that was built from one list of migration statements
@@ -348,8 +368,20 @@ export const migrationChanges = Effect.fn("Schema.migrationChanges")(
       const keys = (list: typeof old) => list.map((step) => step.key);
       const effects = (list: typeof old) =>
         JSON.stringify(list.map(({ key, on }) => [key, on]));
-      if (effects(old) === effects(next))
-        return yield* inPlaceChanges(before, after);
+      if (effects(old) === effects(next)) {
+        const created = yield* waiting(yield* parsed(before));
+        const changed = [...(yield* waiting(steps))].filter(
+          ([view, { waits }]) => waits !== (created.get(view)?.waits ?? waits),
+        );
+        if (!changed.length) return yield* inPlaceChanges(before, after);
+        return {
+          safe: false as const,
+          reasons: changed.map(
+            ([view, { path, waits }]) =>
+              `${file(path)}: ${view} ran here ${waits ? "as soon as it was created, but now it waits" : "only on its schedule, but now it runs as soon as it is created"}.`,
+          ),
+        };
+      }
       const only = (list: typeof old, other: typeof old, what: string) => {
         const left = keys(other);
         return list
