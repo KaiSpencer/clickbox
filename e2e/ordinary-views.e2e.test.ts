@@ -1124,11 +1124,16 @@ serverTests("ordinary views", (it) => {
         const at = p.at(user.url);
         const month = "SELECT toStartOfMonth(ts) AS x FROM t";
         yield* p.addMigration(
+          "older",
+          `CREATE TABLE t (ts DateTime64(3)) ENGINE=MergeTree ORDER BY ts;\nCREATE VIEW older AS SELECT *, toStartOfMonth(ts) AS x FROM t;\nALTER TABLE t ADD COLUMN n UInt8`,
+        );
+        yield* p.apply();
+        yield* p.addMigration(
           "views",
-          `CREATE TABLE t (ts DateTime64(3)) ENGINE=MergeTree ORDER BY ts;\nCREATE VIEW v AS ${month};\nCREATE VIEW w AS SELECT ts AS x FROM t`,
+          `CREATE VIEW v AS ${month};\nCREATE VIEW w AS SELECT ts AS x FROM t`,
         );
         yield* at(["migrate", "apply"]);
-        yield* p.command("INSERT INTO t VALUES ('2200-03-05 00:00:00')");
+        yield* p.command("INSERT INTO t (ts) VALUES ('2200-03-05 00:00:00')");
         yield* p.command("DROP VIEW v");
         const { confirmation, sql } = yield* at(["schema", "restore"]);
         expect(sql).toEqual([`CREATE VIEW v AS ${month};`]);
@@ -1137,18 +1142,26 @@ serverTests("ordinary views", (it) => {
           "SELECT toString(x) AS x FROM v SETTINGS enable_extended_results_for_datetime_functions = 1";
         expect(yield* p.rows(read)).toEqual([{ x: "2200-03-01" }]);
         // This view needs its old columns, and only the target knows their types.
-        yield* p.addMigration(
-          "older",
-          `CREATE VIEW older AS SELECT *, toStartOfMonth(ts) AS x FROM t;\nALTER TABLE t ADD COLUMN n UInt8`,
-        );
-        yield* at(["migrate", "apply"]);
         yield* p.command("DROP VIEW older");
+        // Its table changes too, so the preview cannot tell yet.
+        yield* p.command("ALTER TABLE t ADD COLUMN extra UInt8");
+        const both = yield* at(["schema", "restore"]);
+        yield* at(
+          [
+            "schema",
+            "restore",
+            "--allow-destructive",
+            "--confirm",
+            both.confirmation,
+          ],
+          /older: It has x as Date, but on the target its query returns Date32.* This statement was not sent.* Of 2 statements, the first 1 ran/,
+        );
         yield* at(
           ["schema", "restore"],
           /older: It has x as Date, but on the target its query returns Date32.* Write a migration that replaces the view/,
         );
         yield* p.command(
-          "CREATE VIEW older (ts DateTime64(3), x Date32) AS SELECT *, toStartOfMonth(ts) AS x FROM t",
+          "CREATE VIEW older (ts DateTime64(3), x Date) AS SELECT *, toStartOfMonth(ts) AS x FROM t",
         );
         // This one returns 2149-06-06.
         yield* p.command(`CREATE OR REPLACE VIEW w (x Date) AS ${month}`);
