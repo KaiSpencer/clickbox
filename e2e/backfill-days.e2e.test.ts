@@ -727,7 +727,7 @@ serverTests("Days of a backfill", (it) => {
           );
         else
           yield* command(
-            `INSERT INTO ${backfills} SELECT * REPLACE ('job/v2/zone/Asia/Tokyo' AS path) FROM ${backfills} WHERE path LIKE '%/zone/%'`,
+            `INSERT INTO ${backfills} SELECT * REPLACE ('job/v2/zone/Asia/Tokyo' AS path) FROM ${backfills} AS j WHERE j.path LIKE '%/zone/%'`,
           );
         yield* job("resume", undefined, /does not show one time zone/);
         expect(yield* stored).toEqual(days.slice(0, 1));

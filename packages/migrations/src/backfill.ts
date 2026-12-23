@@ -555,8 +555,10 @@ export const jobsRequiring = Effect.fn("Backfill.requiring")(function* (
 // This reads the same rules as the status of a job, but not its files or tables,
 // because a verified job stays finished when those change.
 export function unfinished(events: readonly Event[]) {
+  // The row of a time zone comes just before the start of its insert. Alone, it
+  // shows no start, and that insert still looks for other work before it is sent.
   const names = events.flatMap((e) =>
-    e.path.includes("/") ? e.path.split("/")[0]! : [],
+    e.path.includes("/") && !isZone(e) ? e.path.split("/")[0]! : [],
   );
   return [...new Set(names)]
     .filter((name) => {

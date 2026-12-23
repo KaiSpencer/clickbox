@@ -287,7 +287,9 @@ it("reads the time zone in the history of a job", () => {
     event("v2/check/0", "verified"),
   ];
   expect(unfinished(copied)).toEqual(["daily"]);
-  expect(unfinished(copied.slice(0, 1))).toEqual(["daily"]);
+  expect(unfinished(copied.slice(0, 2))).toEqual(["daily"]);
+  // Like a job without any row, it has not started.
+  expect(unfinished(copied.slice(0, 1))).toEqual([]);
   expect(unfinished([...copied, event("verified", "verified")])).toEqual([]);
 });
 
