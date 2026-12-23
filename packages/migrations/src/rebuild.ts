@@ -280,7 +280,8 @@ const movesRows = Effect.fn("Rebuild.movesRows")(function* (
 // table. They depend only on what is stored, so a later run finds the same ones.
 const split = Effect.fn("Rebuild.split")(function* (
   source: Table,
-  target: Table,
+  // Of the new table.
+  partitionKey: string,
   content: Effect.Success<ReturnType<typeof contentOf>>,
 ) {
   const key = source.partitionKey;
@@ -289,7 +290,7 @@ const split = Effect.fn("Rebuild.split")(function* (
     parts.length > 0 && (source.shadowed || (yield* movesRows(source, parts)));
   if (parts.length && !moved) {
     const id =
-      target.partitionKey === key
+      partitionKey === key
         ? "_partition_id"
         : `partitionId(${parts.join(", ")})`;
     return content.partitions.map((p) => ({
@@ -375,7 +376,7 @@ const describeCopy = Effect.fn("Rebuild.describe")(function* (
   const reason = misfit(r, source, target);
   if (reason) return yield* fault(r.copy.path, reason);
   const content = yield* contentOf(source.name);
-  const ranges = yield* split(source, target, content);
+  const ranges = yield* split(source, target.partitionKey, content);
   const names = target.columns.map((c) => quote(c.name));
   const values = target.columns.map((c) => {
     const from = source.columns.find((s) => s.name === c.name)!;
@@ -666,12 +667,28 @@ export const rehearseCopy = Effect.fn("Rebuild.rehearseCopy")(function* (
       ? `CAST(${quote(c.name)}, ${literal(type)})`
       : quote(c.name);
   });
-  // The size of the statements of the copy, which follows from the columns. Each
-  // of them names the columns at most twice.
-  const once = checksum(r.table, values, "0");
+  // The size of the statements of the copy, without reading rows. The largest one
+  // compares a batch. The third hash is for the longer names and settings that
+  // the others have.
+  const lengthOf = (range: { source: string; target: string }) =>
+    range.source.length + range.target.length;
+  const [longest] = (yield* split(
+    source,
+    definition.partition ?? "",
+    content,
+  )).sort((a, b) => lengthOf(b) - lengthOf(a));
+  const parts = [
+    checksum(r.table, values, `0 AND (${longest!.source})`),
+    checksum(
+      r.table,
+      source.columns.map((c) => quote(c.name)),
+      `0 AND (${longest!.target})`,
+    ),
+    checksum(r.table, values, "0"),
+  ];
   const db = yield* Database;
   yield* db
-    .rows(`EXPLAIN SELECT tuple(${once}, ${once}, ${once}) SETTINGS ${allRows}`)
+    .rows(`EXPLAIN SELECT tuple(${parts.join(", ")}) SETTINGS ${allRows}`)
     .pipe(
       Effect.mapError((error) =>
         serverException(error)
@@ -1664,7 +1681,7 @@ const restart = Effect.fn("Rebuild.restart")(function* (
           ? `Unknown whether ClickHouse will still ${what}. Nothing else was sent. Run clickbox rebuild resolve ${r.table}.`
           : `ClickHouse refused to ${what} (${reason}). ` +
               (reason === "TABLE_SIZE_EXCEEDS_MAX_DROP_SIZE_LIMIT"
-                ? "Review the size guard max_table_size_to_drop"
+                ? "Review the size guard max_table_lengthOfto_drop"
                 : reason === "ACCESS_DENIED"
                   ? "RENAME TABLE needs SELECT, INSERT, CREATE TABLE and DROP TABLE for both names. Grant what is missing"
                   : "Correct the cause") +

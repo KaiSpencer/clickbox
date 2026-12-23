@@ -927,27 +927,42 @@ serverTests("Rebuild create", (it) => {
       expect(yield* p.count("events_new")).toBe(30);
     }),
   );
-  it.effect("refuses a table with too many columns for a statement", () =>
-    Effect.gen(function* () {
-      const layout = (key: string) =>
-        `CREATE TABLE events (id UInt32, ${Array.from({ length: 400 }, (_, i) => `c${i} UInt8`).join(", ")}) ENGINE=MergeTree ORDER BY ${key}`;
-      const p = yield* project(
-        layout("id"),
-        { events: layout("(c0, id)") },
-        "INSERT INTO events (id) VALUES (1)",
-      );
-      const create = ["rebuild", "create", "events"];
-      const url = new URL(p.url);
-      // The last check of the copy has more than 800.
-      url.searchParams.set("clickhouse_setting_max_ast_elements", "750");
-      yield* run(
-        [process.execPath, cli, ...create, p.migrations],
-        url.href,
-        /refuses statements as large as those of the copy with TOO_BIG_AST/,
-        p.cwd,
-      );
-      yield* p.cmd(create);
-    }),
+  it.effect.each<[string, number, string, string, number]>([
+    // The last check of the copy has more than 800 elements.
+    ["columns", 400, "ORDER BY id", "ORDER BY (c0, id)", 750],
+    // The condition of a batch repeats the old key for each of its 25 parts.
+    [
+      "parts of the partition key",
+      100,
+      `PARTITION BY (${Array.from({ length: 25 }, (_, i) => "c" + i).join(", ")}) ORDER BY id`,
+      "ORDER BY (c1, id)",
+      1000,
+    ],
+  ])(
+    "refuses a table with too many %s for a statement",
+    ([, columns, from, to, limit]) =>
+      Effect.gen(function* () {
+        const layout = (keys: string) =>
+          `CREATE TABLE events (id UInt32, ${Array.from({ length: columns }, (_, i) => `c${i} UInt32`).join(", ")}) ENGINE=MergeTree ${keys}`;
+        const p = yield* project(
+          layout(from),
+          { events: layout(to) },
+          "INSERT INTO events (id) VALUES (1)",
+        );
+        const create = ["rebuild", "create", "events"];
+        const url = new URL(p.url);
+        url.searchParams.set(
+          "clickhouse_setting_max_ast_elements",
+          String(limit),
+        );
+        yield* run(
+          [process.execPath, cli, ...create, p.migrations],
+          url.href,
+          /refuses statements as large as those of the copy with TOO_BIG_AST/,
+          p.cwd,
+        );
+        yield* p.cmd(create);
+      }),
   );
   // The new table has partitions and the old one has none, so only reads of the
   // new one need more than the primary key.
