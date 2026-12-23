@@ -1680,6 +1680,59 @@ serverTests("Rebuild", (it) => {
       yield* p.finish();
     }),
   );
+  it.effect("does not record a table that gets the name during apply", () =>
+    Effect.gen(function* () {
+      const p = yield* project();
+      yield* p.command(
+        "CREATE TABLE other (id UInt32, day Date, v String) ENGINE=MergeTree PARTITION BY day ORDER BY (v, id)",
+      );
+      yield* p.command("INSERT INTO other VALUES (9, '2026-01-01', 'x')");
+      const exchange = p.command("EXCHANGE TABLES events_new AND other");
+      const net = yield* before(
+        p.url,
+        [CREATE, Effect.void],
+        [/^SELECT toString\(uuid\) AS uuid/, exchange],
+      );
+      yield* p.apply(net.url, /Unknown outcome/);
+      const attempt = net.sent(CREATE)[0]!.queryId!;
+      yield* p.cmd(["migrate", "resolve", attempt], /events_new is not empty/);
+      yield* p.rebuild("restart", [], /Unknown outcome/);
+      yield* exchange;
+      yield* p.cmd(["migrate", "resolve", attempt]);
+      yield* p.finish();
+      expect(yield* p.count("other")).toBe(1);
+    }),
+  );
+  it.effect.each([
+    ["with rows", "PARTITION BY day ORDER BY (v, id)", "1"],
+    ["with another definition", "ORDER BY id", "0"],
+  ])(
+    "does not record a table %s that gets the name during a restart",
+    ([, keys, rows]) =>
+      Effect.gen(function* () {
+        const p = yield* created();
+        yield* p.command(
+          `CREATE TABLE other (id UInt32, day Date, v String) ENGINE=MergeTree ${keys}`,
+        );
+        yield* p.command(
+          `INSERT INTO other SELECT 9, '2026-01-01', 'x' FROM numbers(${rows})`,
+        );
+        const exchange = p.command("EXCHANGE TABLES events_new AND other");
+        const net = yield* before(
+          p.url,
+          [CREATE, Effect.void],
+          [/FROM clickbox\.j_\w+(?<!_backfills)\b/, exchange],
+        );
+        const refused = /not empty or not as the migration defines/;
+        yield* p.restart(net.url, refused);
+        yield* p.rebuild("restart", [], refused);
+        yield* exchange;
+        // The empty table is there already, so nothing needs approval.
+        yield* p.rebuild("restart");
+        yield* p.finish();
+        expect(yield* p.count("other")).toBe(Number(rows));
+      }),
+  );
   it.effect("does not record a newer table when apply stalls", () =>
     Effect.gen(function* () {
       const p = yield* project();

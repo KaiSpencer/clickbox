@@ -207,6 +207,22 @@ export const createdIdentity = Effect.fn("Migration.createdIdentity")(
     return uuid;
   },
 );
+// The UUID of the new table of a rebuild, or none if it is not empty. `restart`
+// can drop the table with this UUID, so it must not be one that somebody else
+// filled and gave this name. One query, so that both are about the same table.
+export const emptyIdentity = Effect.fn("Migration.emptyIdentity")(function* (
+  name: string,
+) {
+  const [found] = yield* Schema.decodeUnknownEffect(
+    Schema.Array(Schema.Struct({ uuid: Schema.String })),
+  )(
+    yield* (yield* Database).rows(
+      "SELECT toString(uuid) AS uuid FROM system.tables WHERE database=currentDatabase() AND name={name:String} AND total_rows=0 AND uuid!='00000000-0000-0000-0000-000000000000'",
+      { name },
+    ),
+  );
+  return found?.uuid;
+});
 // What CREATE VIEW left under its name. IF NOT EXISTS also succeeds over a table
 // that somebody created after the last check, and later statements would then
 // take that table for the view and could delete it.
@@ -1886,18 +1902,12 @@ export const resolveAttempt = Effect.fn("Migration.resolve")(function* (
   const kept = replaced || step.target;
   const uuid =
     id && (step.kind === "create" || replaced)
-      ? yield* createdIdentity(kept)
+      ? yield* fresh ? emptyIdentity(kept) : createdIdentity(kept)
       : undefined;
-  const identified = !!uuid && fresh;
+  const identified = !!id && fresh;
   if (identified) {
     yield* recordsTables(path);
-    // Without a record of the refusal, at least no rows may be in the table. One
-    // query, so that this is about the table with this UUID.
-    const empty = yield* (yield* Database).rows(
-      "SELECT 1 FROM system.tables WHERE database=currentDatabase() AND name={name:String} AND toString(uuid)={uuid:String} AND total_rows=0",
-      { name: kept, uuid },
-    );
-    if (!empty.length)
+    if (!uuid)
       return yield* fault(
         path,
         `${kept} is not empty, so Clickbox cannot tell whether this migration created it. clickbox rebuild restart could drop it later with its rows. If it is somebody else's table, rename it. If its rows are not needed, empty it. Then resolve again. No history was recorded.`,

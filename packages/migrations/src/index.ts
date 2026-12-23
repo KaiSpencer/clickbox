@@ -20,6 +20,7 @@ import { replacedBy } from "./definition.ts";
 import { drift, tableIds } from "./schema.ts";
 import {
   createdIdentity,
+  emptyIdentity,
   viewIdentity,
   awaitRewrite,
   preflight,
@@ -411,7 +412,15 @@ const execute = Effect.fn("Migrator.execute")(function* (
   );
   if (released) settled = yield* tableIdentity(released).pipe(uncertain);
   if (live && step.kind === "create")
-    created = yield* createdIdentity(step.target).pipe(uncertain);
+    created = yield* (
+      identified ? emptyIdentity(step.target) : createdIdentity(step.target)
+    ).pipe(uncertain);
+  if (identified && !created)
+    return yield* new ExecutionUncertain({
+      path: step.path,
+      attempt,
+      cause: `${step.target} is not empty, so it can be another table.`,
+    });
   // `migrate resolve` can have ended this attempt, and then another command can
   // have replaced the table before its UUID was read above. While the attempt is
   // open, nothing else runs.

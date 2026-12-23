@@ -22,7 +22,7 @@ import {
   type Detail,
 } from "./backfill/progress.ts";
 import {
-  createdIdentity,
+  emptyIdentity,
   preflight,
   tableIdentity,
   tableUuid,
@@ -1345,8 +1345,8 @@ const restart = Effect.fn("Rebuild.restart")(function* (
       yield* send(r.create.sql, "create", `create ${r.fresh}`);
     // Ours if it is empty and has the definition from the migration. Nothing
     // else may differ either.
+    const created = yield* tableUuid(r.fresh);
     const { changes } = yield* drift(applied, root, [], events);
-    const created = yield* inspect(r.fresh);
     // In this order: a restart that has replaced the table since then has either
     // changed its UUID by now or records a revision that is not lower.
     const revision =
@@ -1354,9 +1354,10 @@ const restart = Effect.fn("Rebuild.restart")(function* (
       (yield* migrations.read).filter(
         (e) => e.path === r.create.path && e.phase === "identity",
       ).length;
-    const uuid = yield* createdIdentity(r.fresh);
+    const uuid = yield* emptyIdentity(r.fresh);
     if (
-      !created?.empty ||
+      !uuid ||
+      uuid !== created ||
       changes.some((c) => c.name !== r.fresh || c.change !== "replaced")
     )
       return yield* fault(
