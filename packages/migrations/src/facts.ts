@@ -389,6 +389,29 @@ function compared(value: unknown): readonly Node[] {
   }
   return [...(grows(type) ? [value] : []), ...compared(Object.values(value))];
 }
+// A subquery that gives one value, as in x > (SELECT max(x) FROM t). ClickHouse
+// can run it to find the types of the query. Those in FROM, WITH and IN are
+// different.
+export function hasScalarSubquery(value: unknown): boolean {
+  if (Array.isArray(value)) return value.some(hasScalarSubquery);
+  if (!isNode(value)) return false;
+  const type = text(value.type);
+  if (type === "Subquery") return true;
+  const inside = (item: unknown) =>
+    isNode(item) && item.type === "Subquery"
+      ? hasScalarSubquery(item.children)
+      : hasScalarSubquery(item);
+  if (type === "TableExpression" || type === "WithElement")
+    return Object.values(value).some(inside);
+  if (
+    type === "Function" &&
+    /^(global)?(not)?(null)?in$/i.test(text(value.name))
+  ) {
+    const [left, ...right] = children(value.arguments);
+    return hasScalarSubquery(left) || right.some(inside);
+  }
+  return Object.values(value).some(hasScalarSubquery);
+}
 export function queryReads(query: unknown): Reads {
   const aliased = new Set(aliases(query));
   const tables = new Set<string>();

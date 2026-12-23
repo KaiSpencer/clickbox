@@ -1,3 +1,4 @@
+import { checkAppliedViews, outdatedUntilLater } from "./target-views.ts";
 import {
   createAbsent,
   exchangeAbsent,
@@ -12,6 +13,7 @@ import {
   classify,
   type Reviewed,
   singleSteps,
+  waits,
 } from "./model.ts";
 import { olderServer } from "./older-server.ts";
 import { replacedBy } from "./definition.ts";
@@ -525,25 +527,34 @@ const applyLive = Effect.fn("Migrator.applyLive")(function* (
   const completed: string[] = [];
   let start = 0;
   for (const [i, step] of pending.entries()) {
-    if (!step.requires || (i && pending[i - 1]!.digest === step.digest))
-      continue;
+    if (!waits(pending, i)) continue;
     completed.push(...(yield* executePending(pending.slice(start, i), live)));
     start = i;
     const blocker = yield* gate(root, id, steps, [step]);
-    if (blocker)
+    if (blocker) {
+      const stop = approved.views?.stops.get(i);
+      const outdated = stop
+        ? yield* outdatedUntilLater(stop.kept, stop.expected)
+        : "";
       return yield* new InvalidMigration({
         path: blocker.path,
         reason:
           completed.length +
           " statements applied. Waiting for verified backfill. " +
-          (blocker.reason ?? "Run clickbox backfill plan " + blocker.job),
+          (blocker.reason ?? "Run clickbox backfill plan " + blocker.job) +
+          outdated,
       });
+    }
   }
   completed.push(...(yield* executePending(pending.slice(start), live)));
   // IF NOT EXISTS keeps a view that somebody created after the last check, and
   // nothing else would report it.
   const views = pending.some((step) => step.kind === "ordinaryView");
-  if (pending.length && (id || sensitive || views)) {
+  // An earlier run can have stopped right before this check.
+  if (
+    approved.views?.kept.size ||
+    (pending.length && (id || sensitive || views))
+  ) {
     // Compare the target as it is now with the schema validated before the
     // first statement. The inputs of that schema were read once.
     const result = yield* drift(
@@ -553,6 +564,9 @@ const applyLive = Effect.fn("Migrator.applyLive")(function* (
       history,
       approved.proposed,
     );
+    // It can also be drift, but this says how to fix it.
+    if (approved.views && approved.proposed)
+      yield* checkAppliedViews(approved.views.kept, approved.proposed.expected);
     if (result.changes.length)
       return yield* new InvalidMigration({
         path: "apply",
@@ -640,6 +654,8 @@ function makeMigrator(lock: Semaphore.Semaphore) {
                 missingJobs,
               )
             : undefined;
+          const viewWarnings =
+            approved?.views?.warnings ?? new Map<string, string>();
           const applied = steps.length - pending.length;
           const older = preview
             ? yield* olderServer(pending)
@@ -664,8 +680,9 @@ function makeMigrator(lock: Semaphore.Semaphore) {
                 path,
                 kind,
                 warning:
-                  [...warnings, older.get(path)].filter(Boolean).join(" ") ||
-                  undefined,
+                  [...warnings, older.get(path), viewWarnings.get(path)]
+                    .filter(Boolean)
+                    .join(" ") || undefined,
                 target,
                 sql,
                 state:

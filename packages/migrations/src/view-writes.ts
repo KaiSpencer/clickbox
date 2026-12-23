@@ -1,7 +1,7 @@
 import { Database, DatabaseError } from "@clickbox/core";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
-import { readSchema, replayReason } from "./catalog.ts";
+import { readSchema, replayReason, returnedColumns } from "./catalog.ts";
 import { parseSql } from "@clickbox/core/parser";
 import { fault } from "./changes.ts";
 import {
@@ -30,10 +30,10 @@ const columns = Schema.Array(
   }),
 );
 
-const quoteIdentifier = (name: string) =>
+export const quoteIdentifier = (name: string) =>
   "`" + name.replace(/[\\`]/g, "\\$&") + "`";
 
-const quoteString = (value: string) =>
+export const quoteString = (value: string) =>
   "'" + value.replace(/[\\']/g, "\\$&") + "'";
 
 // ClickHouse creates a view whose results cannot be converted to the types of
@@ -230,8 +230,7 @@ export const checkOrdinaryViews = Effect.fn("Schema.checkOrdinaryViews")(
       .pipe(Effect.flatMap(Schema.decodeUnknownEffect(frozenViews)));
     for (const { name, query, columns: kept } of views) {
       const now = new Map(
-        (yield* db.rows("DESCRIBE TABLE (" + query + ")").pipe(
-          Effect.flatMap(Schema.decodeUnknownEffect(columns)),
+        yield* returnedColumns(db, query).pipe(
           Effect.mapError((error) =>
             error instanceof DatabaseError
               ? fault(
@@ -240,7 +239,7 @@ export const checkOrdinaryViews = Effect.fn("Schema.checkOrdinaryViews")(
                 )
               : error,
           ),
-        )).map((c) => [c.name, c.type]),
+        ),
       );
       for (const [column, type] of kept) {
         const returned = now.get(column);
