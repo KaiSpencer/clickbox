@@ -1019,6 +1019,92 @@ serverTests("Rebuild", (it) => {
     }),
   );
 
+  // A user whose results end after 2000 rows without an error, and a journal with
+  // more rows than that before those of the copy.
+  const limited = (p: Effect.Success<ReturnType<typeof project>>) =>
+    Effect.gen(function* () {
+      const user = yield* role(p.url, [
+        `ALL ON ${p.database}.*`,
+        "SELECT, INSERT, CREATE TABLE, CREATE DATABASE ON clickbox.*",
+        "SELECT ON system.*",
+      ]);
+      yield* p.command(
+        `ALTER USER ${user.name} SETTINGS limit = 2000, max_threads = 1`,
+      );
+      const [row] = (yield* p.rows(
+        `SELECT toString(project) AS project FROM ${p.backfills} WHERE database_name=currentDatabase() LIMIT 1`,
+      )) as { project: string }[];
+      const record = (path: string, phases: string, n = 1) =>
+        p.command(
+          `INSERT INTO ${p.backfills} (project, database_name, path, digest, attempt, phase) SELECT '${row!.project}', currentDatabase(), '${path}', 'd', toString(number), arrayJoin(${phases}) FROM numbers(${n})`,
+        );
+      yield* record("rebuild:0:0/v2/insert/0", "['started', 'failed']", 2000);
+      return { url: user.url, record };
+    });
+  it.effect.skipIf(!createUsers)(
+    "sees an open insert although the results of the user are cut short",
+    () =>
+      Effect.gen(function* () {
+        const p = yield* created();
+        yield* p.rebuild("run", [...paused, "--batches", "1"]);
+        const { url } = yield* limited(p);
+        // The start of this insert is the last row.
+        const slow = yield* hold(p.url, (sql) => COPY.test(sql));
+        const run = start(p, slow.url, ["rebuild", "run", "events", ...paused]);
+        yield* slow.waiting;
+        const { confirmation } = yield* p.rebuild(
+          "restart",
+          [],
+          undefined,
+          url,
+        );
+        yield* p.rebuild(
+          "restart",
+          ["--confirm", confirmation],
+          /nobody recorded the end of an insert/,
+          url,
+        );
+        slow.release();
+        yield* Effect.promise(() => run);
+        yield* p.restart();
+        yield* p.finish();
+      }),
+  );
+  it.effect.skipIf(!createUsers)(
+    "sees a started job before a swap although the results are cut short",
+    () =>
+      Effect.gen(function* () {
+        const p = yield* created();
+        yield* p.finish();
+        yield* p.command("TRUNCATE TABLE events");
+        yield* p.addMigration(
+          "second",
+          rebuildSql().replace("events_old_1", "events_old_2"),
+        );
+        const { url, record } = yield* limited(p);
+        const { confirmation } = yield* p.at(url)(["migrate", "plan"]);
+        // The job starts after everything that apply reads before the swap.
+        const slow = yield* hold(
+          url,
+          (sql) => STARTED.test(sql) && sql.includes("#00000003"),
+        );
+        const apply = start(p, slow.url, [
+          "migrate",
+          "apply",
+          "--confirm",
+          confirmation,
+        ]);
+        yield* slow.waiting;
+        yield* record("zzz/0", "['started']");
+        slow.release();
+        expect(yield* Effect.promise(() => apply)).toMatch(
+          /zzz.*This statement was not sent/,
+        );
+        expect(slow.sent(/^\s*EXCHANGE/)).toHaveLength(0);
+        expect(yield* p.uuid("events_old_2")).toBeUndefined();
+      }),
+  );
+
   it.effect("keeps a copy closed until its open insert is settled", () =>
     Effect.gen(function* () {
       const p = yield* created();

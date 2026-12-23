@@ -1383,10 +1383,8 @@ export const runRebuild = Effect.fn("Rebuild.run")(function* (
   action: string,
   options: RebuildOptions = {},
 ) {
-  const db = ["run", "resume"].includes(action)
-    ? yield* safely(table)
-    : yield* Database;
+  // A journal that is cut short would hide an open insert or swap.
   return yield* rebuildAction(root, table, action, options).pipe(
-    Effect.provideService(Database, db),
+    Effect.provideService(Database, yield* safely(table)),
   );
 });

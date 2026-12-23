@@ -5,7 +5,7 @@ import {
   serverException,
   startAttempt,
 } from "./attempt.ts";
-import { checkUnfinished, gate, jobsWithoutFiles } from "./backfill.ts";
+import { checkUnfinished, gate, jobsWithoutFiles, safely } from "./backfill.ts";
 import {
   altersInPlace,
   exchange,
@@ -214,6 +214,11 @@ const execute = Effect.fn("Migrator.execute")(function* (
       phase,
       duration_ms: String(Math.round(performance.now() - start)),
     });
+  // The settings of a user can cut the journals short without an error.
+  const safe =
+    step.kind === "exchangeTables" && live
+      ? yield* safely(step.path)
+      : undefined;
   live?.attempts.add(attempt);
   yield* startAttempt(journal, {
     path: step.path,
@@ -221,12 +226,15 @@ const execute = Effect.fn("Migrator.execute")(function* (
     attempt,
   });
   // Without a live target, no other process can take part.
-  if (step.kind === "exchangeTables" && live) {
-    yield* soleAttempt(step.path, attempt, step.digest, live.attempts);
+  if (step.kind === "exchangeTables" && live && safe) {
+    yield* soleAttempt(step.path, attempt, step.digest, live.attempts).pipe(
+      Effect.provideService(Database, safe),
+    );
     // A backfill can have recorded its first batch since the plan. One
     // that records it later sees this attempt and stops: see checkMigrations.
     // From here on `rebuild restart` sees it too, so the tables are final.
     yield* live.unfinished(step).pipe(
+      Effect.provideService(Database, safe),
       Effect.andThen(
         Effect.gen(function* () {
           yield* unchanged(step.target, yield* tableUuid(step.target));
