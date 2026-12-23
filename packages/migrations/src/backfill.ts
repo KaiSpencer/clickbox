@@ -746,14 +746,16 @@ export const gate = Effect.fn("Backfill.gate")(function* (
     );
     if (swappedBefore(steps, step, job.spec)) continue;
     const records = eventsFor(events, job.name);
+    // Like in unfinished, a time zone alone shows no start.
+    const started = records.some((e) => !isZone(e));
     const before = pending.slice(0, pending.indexOf(step));
     // Fail before the swap, because the job can never continue after it. An
     // earlier blocker does not stop the swap, so check this for every job.
     const swap = before.find((s) => swaps(s, job.spec));
-    if (swap && records.length)
+    if (swap && started)
       return yield* replacesTable(swap.path, job.name, step.path);
     if (blocker) continue;
-    if (!records.length) {
+    if (!started) {
       blocker = { path: step.path, job: job.name };
       continue;
     }
