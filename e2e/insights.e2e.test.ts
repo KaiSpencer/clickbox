@@ -97,7 +97,10 @@ serverTests("clickbox insights", (it) => {
         const found = JSON.parse(json.stdout);
         expect(found).toMatchObject({
           version: 1,
-          server: { host: new URL(p.url).host, database: p.database },
+          host: new URL(p.url).host,
+          database: p.database,
+          cluster: null,
+          complete: true,
           since: "7d",
           by: "rows",
           limits: { time: true, memory: true, threads: true },
@@ -118,12 +121,33 @@ serverTests("clickbox insights", (it) => {
         ]);
         expect(found.untagged.runs).toBeGreaterThan(0);
 
+        // The cluster that every server defines, with only itself.
+        const cluster = ["--json", "--by", "rows", "--cluster", "default"];
+        expect(
+          JSON.parse(p.start(cluster, url).stdout).error.message,
+        ).toContain("GRANT READ ON REMOTE TO <account>");
+        yield* Effect.promise(() =>
+          p.admin.command({ query: `GRANT READ ON REMOTE TO ${name}` }),
+        );
+        const all = p.start(cluster, url);
+        expect(all.status, all.stdout + all.stderr).toBe(0);
+        expect(JSON.parse(all.stdout)).toMatchObject({
+          cluster: "default",
+          complete: true,
+          database: p.database,
+          servers: found.servers,
+          queries: [
+            { files: ["queries/big.sql"], runs: 2, readRows: 200000 },
+            { files: ["queries/small.sql"], runs: 5 },
+          ],
+        });
+
         const text = p.start(["--by", "rows", "--limit", "1"], url);
         expect(text.status).toBe(0);
         expect(text.stdout).toMatch(/^queries\/big\.sql +2 +0 .* 200K /m);
         expect(text.stdout).toContain("1 more query.");
         expect(text.stdout).toContain("Read from one server, ");
-        for (const output of [json, text])
+        for (const output of [json, text, all])
           for (const hidden of [secret, name, password])
             expect(output.stdout + output.stderr).not.toContain(hidden);
 
@@ -577,6 +601,7 @@ serverTests("clickbox insights", (it) => {
           [["--since", "1w"], "Expected --since"],
           [["--by", "cost"], "Expected --by"],
           [["--limit", "0"], "Expected --limit"],
+          [["--cluster", ""], "Expected --cluster"],
           [["one.sql", "two.sql"], "Usage: clickbox insights"],
         ] as const) {
           const result = p.start([...args], url);

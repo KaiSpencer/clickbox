@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { createClient } from "@clickhouse/client";
@@ -7,7 +7,9 @@ import { it } from "@effect/vitest";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { Effect, FileSystem } from "effect";
 import range from "../compatibility.json" with { type: "json" };
-import { clickbox, clickboxJson, root } from "./fixtures.ts";
+import { columns } from "../packages/cli/src/insights/log.ts";
+import { sourceHash } from "../packages/mapper/src/source-hash.ts";
+import { cli, clickbox, clickboxJson, root } from "./fixtures.ts";
 
 // Two servers that share one Keeper. Only `nub run test:replicas` runs this.
 const image =
@@ -316,5 +318,183 @@ it.effect("names the grant that it needs to count replicas", () =>
     expect(
       (yield* clickboxJson(["migrate", "apply", migrations], url)).applied,
     ).toHaveLength(4);
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+// Last, because it stops a server and that server then starts empty.
+it.effect("reads the query logs of a cluster", () =>
+  Effect.gen(function* () {
+    const { dir, fs } = yield* project;
+    const sql = "SELECT 1 AS one\n";
+    yield* fs.makeDirectory(join(dir, "queries"));
+    yield* fs.writeFileString(join(dir, "queries", "one.sql"), sql);
+    // Runs in the database logged, some hours ago.
+    const log = (server: 0 | 1, hours: number, runs: number, ms: number) =>
+      send(
+        server,
+        `INSERT INTO system.query_log (type, event_date, event_time,
+            query_duration_ms, query_id, current_database, is_initial_query)
+          SELECT 'QueryFinish', toDate(event_time), now() - INTERVAL ${hours} HOUR AS event_time,
+            ${ms}, 'clickbox-${sourceHash(sql)}-' || toString(generateUUIDv4(number)),
+            'logged', 1 FROM numbers(${runs})`,
+      );
+    const grant = `SELECT(${columns.join(", ")}) ON system.query_log`;
+    yield* send(0, "CREATE DATABASE logged");
+    for (const server of [0, 1] as const) {
+      yield* send(server, "CREATE USER insights IDENTIFIED BY 'clickbox'");
+      yield* send(server, `GRANT ${grant} TO insights`);
+      yield* send(server, "SYSTEM FLUSH LOGS query_log");
+      yield* log(server, 24 * 40, 1, 1);
+      yield* log(server, 24 * 10, 30, 100);
+    }
+    yield* log(0, 24, 30, 100);
+    yield* log(1, 24, 30, 200);
+    const url = servers[0]!.replace("default", "insights") + "/logged";
+    const read = (cluster?: string, ...args: string[]) =>
+      Effect.sync(() => {
+        const { status, stdout, stderr } = spawnSync(
+          process.execPath,
+          [
+            cli,
+            "insights",
+            ...(cluster ? ["--cluster", cluster] : []),
+            ...args,
+          ],
+          {
+            cwd: dir,
+            encoding: "utf8",
+            env: { ...process.env, CLICKBOX_URL: url },
+          },
+        );
+        return { exitCode: status, stdout, stderr };
+      });
+    const failure = Effect.fnUntraced(function* (cluster: string) {
+      const { exitCode, stdout, stderr } = yield* read(cluster);
+      expect(exitCode, stdout).toBe(2);
+      return stderr;
+    });
+    const json = Effect.fnUntraced(function* (cluster?: string) {
+      const { exitCode, stdout, stderr } = yield* read(cluster, "--json");
+      expect(exitCode, stdout + stderr).toBe(0);
+      return JSON.parse(stdout);
+    });
+
+    // Without a cluster, today's grants are enough.
+    expect(yield* json()).toMatchObject({
+      cluster: null,
+      complete: true,
+      servers: [{ name: "replica1" }],
+      queries: [{ runs: 30, totalMs: 3000 }],
+    });
+    expect(yield* failure("pair")).toContain("GRANT READ ON REMOTE TO");
+    yield* send(0, "GRANT READ ON REMOTE TO insights");
+    for (const cluster of ["pair", "twice"]) {
+      const found = yield* json(cluster);
+      expect(found).toMatchObject({
+        cluster,
+        complete: true,
+        compared: true,
+        limits: { time: true, memory: true, threads: true },
+        servers: [{ name: "replica1" }, { name: "replica2" }],
+        queries: [
+          {
+            files: ["queries/one.sql"],
+            runs: 60,
+            totalMs: 9000,
+            previous: { runs: 60, totalMs: 6000 },
+            versions: [{ p95Ms: 200, servers: 2 }],
+          },
+        ],
+      });
+      expect(found.queries[0].change).toBeCloseTo(0.5);
+    }
+    const text = (yield* read("pair")).stdout;
+    expect(text).toMatch(/^queries\/one\.sql +60 .* ≤ 200 ms .* \+50%$/m);
+    expect(text).toContain("Read from 2 servers of cluster pair: replica1 (");
+
+    // What a server on its own reports about its log.
+    yield* send(
+      1,
+      "ALTER USER insights SETTINGS log_queries_min_query_duration_ms = 50",
+    );
+    const filtered = yield* json("pair");
+    expect(filtered).toMatchObject({ compared: false, complete: true });
+    expect(filtered.notes.join("\n")).toContain("at least 50 ms");
+    yield* send(1, "ALTER USER insights SETTINGS NONE");
+
+    // Accounts that get one row, or part of a result, still get every server.
+    for (const settings of [
+      "limit = 1",
+      "limit = 1, distributed_group_by_no_merge = 1",
+      "distributed_group_by_no_merge = 2",
+      "max_result_rows = 1, result_overflow_mode = 'break', max_block_size = 1",
+      "aggregate_functions_null_for_empty = 1, readonly = 1",
+    ]) {
+      yield* send(0, "ALTER USER insights SETTINGS " + settings);
+      expect(yield* json("pair"), settings).toMatchObject({
+        compared: true,
+        servers: [{ name: "replica1" }, { name: "replica2" }],
+        queries: [{ runs: 60, previous: { runs: 60 } }],
+      });
+    }
+    yield* send(0, "ALTER USER insights SETTINGS NONE");
+
+    // An error is not a server that is missing.
+    expect(yield* failure("nowhere")).toContain("has no cluster nowhere");
+    expect(yield* failure("no_secret")).toContain(
+      "refused the connection from another",
+    );
+    yield* send(
+      1,
+      "REVOKE SELECT(read_rows) ON system.query_log FROM insights",
+    );
+    expect(yield* failure("pair")).toContain("on every server");
+    yield* send(1, `GRANT ${grant} TO insights`);
+    // A limit that only the second server reaches.
+    yield* send(1, "ALTER USER insights SETTINGS max_bytes_to_read = 1");
+    expect(yield* failure("pair")).toContain("than allowed");
+    yield* send(1, "ALTER USER insights SETTINGS NONE");
+
+    // This server has only existed for a few days.
+    yield* send(
+      1,
+      "ALTER TABLE system.query_log DELETE WHERE event_time < now() - INTERVAL 5 DAY SETTINGS mutations_sync = 2",
+    );
+    const shorter = yield* json("pair");
+    expect(shorter).toMatchObject({
+      compared: false,
+      complete: true,
+      queries: [{ runs: 60, previous: null, newVersionSince: null }],
+    });
+    expect(shorter.notes.join("\n")).toContain(
+      "because the shortest log of these servers starts at",
+    );
+
+    yield* Effect.tryPromise(() =>
+      compose("stop", "--timeout", "1", "replica2"),
+    );
+    const partial = yield* json("pair");
+    expect(partial).toMatchObject({
+      complete: false,
+      compared: false,
+      servers: [{ name: "replica1" }],
+      queries: [{ runs: 30, previous: null, change: null }],
+    });
+    expect(partial.notes[0]).toContain(
+      "At least one server of cluster pair did not answer.",
+    );
+    // Its own settings would leave out a server without a word.
+    yield* send(0, "ALTER USER insights SETTINGS skip_unavailable_shards = 1");
+    expect((yield* json("pair")).notes[0]).toContain("did not answer.");
+    // This account cannot leave out a server.
+    yield* send(0, "ALTER USER insights SETTINGS readonly = 1");
+    expect(yield* failure("pair")).toContain("may not leave it out");
+    yield* send(
+      0,
+      "ALTER USER insights SETTINGS readonly = 1, skip_unavailable_shards = 1",
+    );
+    const silent = yield* json("pair");
+    expect(silent).toMatchObject({ complete: false, compared: false });
+    expect(silent.notes[0]).toContain("leave out servers of the cluster");
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );

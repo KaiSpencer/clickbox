@@ -18,14 +18,16 @@ export type Cost = Previous & {
 /** One version of a file, or everything without a tag when hash is empty. */
 export type Usage = Cost & {
   hash: string;
+  /** With runs on several servers, the highest p95 of one of them. */
   p95Ms: number;
+  /** How many servers it ran on in this period. */
+  servers: number;
   previous: Previous;
   /** Its first run in both periods, in Unix seconds. */
   first: number;
 };
 export type Server = {
   name: string;
-  database: string;
   version: string;
   /** Unix seconds. */
   now: number;
@@ -39,7 +41,12 @@ export type Server = {
   mayStopEarly: boolean;
 };
 export type Log = {
-  server: Server;
+  database: string;
+  cluster: string | undefined;
+  /** The servers that were read. Only one without a cluster. */
+  servers: Server[];
+  /** Whether servers of the cluster can be missing from `servers`. */
+  incomplete: false | "did not answer" | "unknown";
   /** False when reading the previous period too went over a limit. */
   compared: boolean;
   /** Reading both periods was given up, and the server may not have stopped. */
@@ -83,13 +90,17 @@ const wanted = {
   use_query_cache: 0,
 } as const;
 type Settings = { [name: string]: string | number };
+// Otherwise a server of a cluster could be missing without a word.
+const wantedOnCluster = { ...wanted, skip_unavailable_shards: 0 } as const;
 
 // What this account may change, and between which values. One row, because an
 // account can be limited to that.
-const describeSettings = `SELECT arrayStringConcat(groupArray(concat(
+const describeSettings = (
+  settings: Settings,
+) => `SELECT arrayStringConcat(groupArray(concat(
     name, ' ', toString(readonly), ' ', ifNull(toString(min), ''), ' ', ifNull(toString(max), '')
   )), '\\n') AS lines
-FROM system.settings WHERE name IN (${Object.keys(wanted)
+FROM system.settings WHERE name IN (${Object.keys(settings)
   .map((name) => `'${name}'`)
   .join(", ")})`;
 const parseConstraint = (line: string): Constraint => {
@@ -108,10 +119,10 @@ type Constraint = {
   readonly: string;
 };
 /** The wanted settings that an account accepts, moved into its allowed range. */
-export function fit(constraints: Constraint[]) {
+export function fit(constraints: Constraint[], from: Settings = wanted) {
   const settings: Settings = {};
   for (const { name, min, max, readonly } of constraints) {
-    const value = (wanted as Settings)[name];
+    const value = from[name];
     if (value === undefined || readonly !== "0") continue;
     if (!name.startsWith("max_")) {
       // One that the account restricts must not cost us the others.
@@ -130,6 +141,8 @@ const hasTimeLimit = (settings: Settings) =>
 
 const code = (cause: unknown) =>
   cause instanceof Error && "code" in cause ? String(cause.code) : "";
+// No connection to a server of the cluster.
+const isUnavailable = (cause: unknown) => code(cause) === "279";
 const refusesSettings = (cause: unknown) =>
   ["164", "452"].includes(code(cause));
 
@@ -140,13 +153,38 @@ const timedOut = (cause: unknown) =>
   cause instanceof Error && cause.message === "Timeout error.";
 
 // Server messages can quote SQL, values and account names. Never print them.
-export function explainFailure(cause: unknown, limited: boolean) {
+export function explainFailure(
+  cause: unknown,
+  limited: boolean,
+  cluster?: string,
+) {
+  if (cluster !== undefined)
+    switch (code(cause)) {
+      case "701":
+        return `This server has no cluster ${cluster}. SELECT DISTINCT cluster FROM system.clusters lists the names.`;
+      case "279":
+        return `A server of cluster ${cluster} did not answer, and this account may not leave it out. Run the command without --cluster to read one server.`;
+      // Also what a server without this account does, when the cluster has a
+      // secret.
+      case "209":
+      case "210":
+        return `The connection to a server of cluster ${cluster} was lost. Check that it is running, and that this account exists on every server.`;
+      // The account itself was accepted before.
+      case "192":
+      case "193":
+      case "194":
+      case "516":
+        return `A server of cluster ${cluster} refused the connection from another one. Check that this account exists on every server, and the secret or user of the cluster in the server configuration.`;
+    }
   switch (code(cause)) {
     case "497":
       return (
-        "This account cannot read the query log. Ask an administrator to run\n  GRANT SELECT(" +
+        "This account cannot read the query log. Ask an administrator to run" +
+        (cluster === undefined ? "" : " on every server") +
+        "\n  GRANT SELECT(" +
         columns.join(", ") +
-        ") ON system.query_log TO <account>"
+        ") ON system.query_log TO <account>" +
+        (cluster === undefined ? "" : "\n  GRANT READ ON REMOTE TO <account>")
       );
     case "60":
       return "This server has no system.query_log. Query logging may be off, or nothing has been logged yet.";
@@ -163,6 +201,9 @@ export function explainFailure(cause: unknown, limited: boolean) {
   if (timedOut(cause))
     return (
       "ClickHouse did not answer in time. Try a shorter period, such as --since 1d." +
+      (cluster === undefined
+        ? ""
+        : ` A server of cluster ${cluster} may also hang.`) +
       (limited
         ? ""
         : " The query may still be running, because this account does not accept a time limit.")
@@ -216,6 +257,7 @@ function parseUsage(line: string): Usage {
     refused: at(2),
     totalMs: at(3),
     p95Ms: at(4),
+    servers: at(0) > 0 ? 1 : 0,
     readRows: at(5),
     readBytes: at(6),
     peakMemory: at(7),
@@ -235,15 +277,57 @@ const isSet = (name: string) => `toFloat64(getSetting('${name}')) > 0`;
 const isWithin = (name: string, most: number) =>
   `toFloat64(getSetting('${name}')) > 0 AND toFloat64(getSetting('${name}')) <= ${most}`;
 
+/** Adds up what the servers of a cluster logged for the same hash. */
+export function merge(all: Usage[]): Usage[] {
+  const merged = new Map<string, Usage>();
+  for (const u of all) {
+    const sum = merged.get(u.hash);
+    if (!sum) {
+      merged.set(u.hash, u);
+      continue;
+    }
+    const both = (a: Previous, b: Previous): Previous => ({
+      runs: a.runs + b.runs,
+      totalMs: a.totalMs + b.totalMs,
+      readRows: a.readRows + b.readRows,
+      readBytes: a.readBytes + b.readBytes,
+      peakMemory: Math.max(a.peakMemory, b.peakMemory),
+    });
+    merged.set(u.hash, {
+      hash: u.hash,
+      ...both(sum, u),
+      failed: sum.failed + u.failed,
+      refused: sum.refused + u.refused,
+      p95Ms: Math.max(sum.p95Ms, u.p95Ms),
+      servers: sum.servers + u.servers,
+      first: Math.min(sum.first, u.first),
+      previous: both(sum.previous, u.previous),
+    });
+  }
+  return [...merged.values()];
+}
+
+const quote = (text: string) =>
+  "'" + text.replace(/[\\']/g, (character) => "\\" + character) + "'";
+
 // One statement, because a load balancer can send two to different servers.
 // Everything is text, because settings of the account change how JSON shows
 // numbers and tuples. event_date is the partition and sorting key, so older
 // days are not read. It is in the time zone of the server, not of the account.
-const statement = (period: number, compare: boolean) => {
+const statement = (period: number, compare: boolean, database?: string) => {
   const window = compare ? 2 * period : period;
-  const day = `toDate(now() - INTERVAL ${window} SECOND, serverTimezone())`;
+  // On a cluster, ClickHouse 26.12 does not accept serverTimezone() here. A day
+  // less than in UTC is never too late.
+  const day =
+    database === undefined
+      ? `toDate(now() - INTERVAL ${window} SECOND, serverTimezone())`
+      : `toDate(now() - INTERVAL ${window} SECOND, 'UTC') - 1`;
   return `SELECT
-  hostName() AS name, currentDatabase() AS database, version() AS version,
+  hostName() AS name, ${
+    database === undefined
+      ? "currentDatabase() AS database"
+      : "toString(serverUUID()) AS id"
+  }, version() AS version,
   toString(toUnixTimestamp(now())) AS now,
   (SELECT min(event_date) > toDate(0) AND min(event_date) < ${day}
     ? '1' : '0' FROM system.query_log) AS older,
@@ -273,10 +357,41 @@ const statement = (period: number, compare: boolean) => {
   WHERE event_date >= ${day}
     AND event_time >= now() - INTERVAL ${window} SECOND
     AND type != 'QueryStart' AND is_initial_query
-    AND current_database = currentDatabase()
+    AND current_database = ${database === undefined ? "currentDatabase()" : quote(database)}
   GROUP BY hash
 )) AS lines`;
 };
+// The columns of the statement on each server of a cluster.
+const fields = [
+  "name",
+  "id",
+  "version",
+  "now",
+  "older",
+  "start",
+  "logQueries",
+  "logProbability",
+  "logMinMs",
+  "logMinType",
+  "mayStopEarly",
+  "timeLimit",
+  "memoryLimit",
+  "threadLimit",
+  "lines",
+] as const;
+// A view, because reading the table itself through a cluster takes access to
+// all of its columns, also the ones with SQL text. Each server adds up its own.
+// All servers end up in one row, because an account can be limited to that. It
+// also keeps ClickHouse from sending the first servers before another one
+// fails, which would cut the response off without an error code. The subquery
+// keeps settings from making each server put its own row together.
+const onCluster = (cluster: string, view: string) =>
+  `SELECT arrayStringConcat(groupArray(server), '\\n') AS servers,
+  toString(getSetting('skip_unavailable_shards')) IN ('1', 'true') ? '1' : '0' AS skips
+FROM (SELECT toJSONString(map(
+    ${fields.map((name) => `'${name}', ifNull(toString(${name}), '')`).join(",\n    ")}
+  )) AS server
+  FROM clusterAllReplicas(${quote(cluster)}, view(${view})))`;
 
 // A setting can make lines null instead of empty when nothing is logged.
 type Row = Record<
@@ -287,28 +402,63 @@ type Row = Record<
   | "memoryLimit"
   | "threadLimit",
   string
-> & { lines: string | null };
+> & {
+  lines: string | null;
+  /** Only without a cluster. */
+  database?: string;
+  /** Only on a cluster. */
+  id?: string;
+};
 
 export const readLog = Effect.fn("Insights.readLog")(function* (
   period: number,
+  cluster?: string,
 ) {
   const read = yield* reader;
-  let settings: Settings = wanted;
-  const query = Effect.gen(function* () {
+  const all: Settings = cluster === undefined ? wanted : wantedOnCluster;
+  let settings = all;
+  const query = Effect.fnUntraced(function* (database?: string) {
     let compared = true;
     let abandoned = false;
-    const attempt = Effect.suspend(() =>
-      read(statement(period, compared), settings),
+    let unanswered = false;
+    let skips = false;
+    const once = Effect.suspend(() => {
+      const sql = statement(period, compared, database);
+      if (cluster === undefined)
+        return read(sql, settings).pipe(Effect.map((rows) => rows as [Row]));
+      return read(onCluster(cluster, sql), settings).pipe(
+        Effect.map((rows) => {
+          const [row] = rows as [{ servers: string | null; skips: string }];
+          skips = row.skips === "1";
+          return (row.servers || "")
+            .split("\n")
+            .filter(Boolean)
+            .map((line) => JSON.parse(line) as Row);
+        }),
+      );
+    });
+    // The other servers of a cluster are worth more than no answer.
+    const attempt = once.pipe(
+      Effect.catchIf(
+        (error) =>
+          isUnavailable(error.cause) &&
+          settings["skip_unavailable_shards"] === 0,
+        () => {
+          unanswered = true;
+          settings = { ...settings, skip_unavailable_shards: 1 };
+          return once;
+        },
+      ),
     );
     const refused = (error: { cause: unknown }) => refusesSettings(error.cause);
     const tooMuch = (error: { cause: unknown }) =>
       overLimit.includes(code(error.cause)) || timedOut(error.cause);
-    const [row] = (yield* attempt.pipe(
+    const found = yield* attempt.pipe(
       Effect.catchIf(refused, () =>
-        read(describeSettings, {}).pipe(
+        read(describeSettings(all), {}).pipe(
           Effect.map((rows) => {
             const [{ lines }] = rows as [{ lines: string }];
-            return fit(lines.split("\n").map(parseConstraint));
+            return fit(lines.split("\n").map(parseConstraint), all);
           }),
           // The log can still be readable with the account's own settings.
           Effect.catch(() => Effect.succeed<Settings>({})),
@@ -328,11 +478,23 @@ export const readLog = Effect.fn("Insights.readLog")(function* (
         compared = false;
         return attempt;
       }),
-    )) as [Row];
+    );
+    if (!found.length)
+      return yield* Effect.fail(
+        new LogError(`No server of cluster ${cluster} answered.`),
+      );
+    // A cluster can list a server twice, under two addresses.
+    const rows = [
+      ...new Map(found.map((row) => [row.name + " " + row.id, row])).values(),
+    ];
+    const every = (name: "timeLimit" | "memoryLimit" | "threadLimit") =>
+      rows.every((row) => row[name] === "1");
     return {
-      server: {
+      database: database ?? rows[0]!.database!,
+      cluster,
+      incomplete: unanswered ? "did not answer" : skips ? "unknown" : false,
+      servers: rows.map((row) => ({
         name: row.name,
-        database: row.database,
         version: row.version,
         now: Number(row.now),
         logStart: row.older === "1" ? 0 : Number(row.start) || Number(row.now),
@@ -341,21 +503,36 @@ export const readLog = Effect.fn("Insights.readLog")(function* (
         logMinMs: Number(row.logMinMs),
         logMinType: row.logMinType,
         mayStopEarly: row.mayStopEarly === "1",
-      },
+      })),
       compared,
       abandoned,
       limits: {
-        time: row.timeLimit === "1",
-        memory: row.memoryLimit === "1",
-        threads: row.threadLimit === "1",
+        time: every("timeLimit"),
+        memory: every("memoryLimit"),
+        threads: every("threadLimit"),
       },
-      usage: row.lines ? row.lines.split("\n").map(parseUsage) : [],
+      usage: merge(
+        rows.flatMap((row) =>
+          row.lines ? row.lines.split("\n").map(parseUsage) : [],
+        ),
+      ),
     } satisfies Log;
   });
-  return yield* query.pipe(
-    Effect.mapError(
-      (error) =>
-        new LogError(explainFailure(error.cause, hasTimeLimit(settings))),
-    ),
+  const explained = Effect.mapError((error: LogError | { cause: unknown }) =>
+    error instanceof LogError
+      ? error
+      : new LogError(
+          explainFailure(error.cause, hasTimeLimit(settings), cluster),
+        ),
   );
+  if (cluster === undefined) return yield* query().pipe(explained);
+  // The other servers have a current database of their own.
+  const [{ database }] = (yield* read(
+    "SELECT currentDatabase() AS database",
+    {},
+  ).pipe(
+    // Nothing of the cluster was used yet.
+    Effect.mapError((error) => new LogError(explainFailure(error.cause, true))),
+  )) as [{ database: string }];
+  return yield* query(database).pipe(explained);
 });

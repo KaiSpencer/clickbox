@@ -40,6 +40,33 @@ configs:
       <clickhouse>
         <zookeeper><node><host>replica1</host><port>9181</port></node></zookeeper>
         <macros><shard>1</shard><replica from_env="HOSTNAME"/></macros>
+        <remote_servers>
+          <pair>
+            <secret>clickbox</secret>
+            <shard>
+              <replica><host>replica1</host><port>9000</port></replica>
+              <replica><host>replica2</host><port>9000</port></replica>
+            </shard>
+          </pair>
+          <!-- Every server twice, once under another address. -->
+          <twice>
+            <secret>clickbox</secret>
+            <shard>
+              <replica><host>replica1</host><port>9000</port></replica>
+              <replica><host>replica2</host><port>9000</port></replica>
+            </shard>
+            <shard>
+              <replica><host>replica2</host><port>9000</port></replica>
+              <replica><host>127.0.0.1</host><port>9000</port></replica>
+            </shard>
+          </twice>
+          <no_secret>
+            <shard>
+              <replica><host>replica1</host><port>9000</port></replica>
+              <replica><host>replica2</host><port>9000</port></replica>
+            </shard>
+          </no_secret>
+        </remote_servers>
       </clickhouse>
   keeper:
     content: |
