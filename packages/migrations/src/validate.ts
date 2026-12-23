@@ -581,11 +581,12 @@ const validate = Effect.fn("Migration.validate")(function* (
   const undeletable = new Map<string, boolean>();
   const notes = new Map<string, string[]>();
   const note = (path: string, text: string) =>
-    notes.set(path, [...(notes.get(path) ?? []), text]);
+    notes.set(path, [...new Set(notes.get(path)).add(text)]);
   const idle = new Set<string>();
-  // Statements that add a projection, and those that add the first one.
+  // Statements that add a projection, and whether the table had none before each
+  // statement.
   const adding = new Set<string>();
-  const first = new Set<string>();
+  const bare = new Map<string, boolean>();
   const views: ValidatedViews = Object.assign(new Map<string, ViewEdges>(), {
     rewrites,
     expiring,
@@ -905,6 +906,7 @@ const validate = Effect.fn("Migration.validate")(function* (
         const adds = command.command_type === "ADD_PROJECTION";
         const { name } = adds ? command.projection_decl : command.projection;
         const present = projectionsOf(table.uses);
+        if (!bare.has(step.path)) bare.set(step.path, !present.length);
         const missing = (projection: string) =>
           `No projection ${target}.${projection} exists at this point.`;
         if (table.engine === "Memory")
@@ -920,6 +922,7 @@ const validate = Effect.fn("Migration.validate")(function* (
           return true;
         }
         if (!adds) {
+          note(step.path, "Queries may be slower without the projection.");
           table.uses = table.uses.filter(
             (use) => use.clause !== projectionClause(name),
           );
@@ -939,8 +942,7 @@ const validate = Effect.fn("Migration.validate")(function* (
           `The projection covers only rows that are inserted from now on. To build it for the others too, run ALTER TABLE ${target} MATERIALIZE PROJECTION ${quotedName(name)} afterwards. It reads the whole table.`,
         );
         adding.add(step.path);
-        if (!present.length) first.add(step.path);
-        if (!present.length && refusesDelete(table.modes))
+        if (bare.get(step.path) && refusesDelete(table.modes))
           undeletable.set(step.path, table.created !== migration(step.path));
         table.uses = [
           ...table.uses,
@@ -1023,7 +1025,7 @@ const validate = Effect.fn("Migration.validate")(function* (
           );
         // The settings can follow the first projection in the same statement.
         if (!refusesDelete(table.modes)) undeletable.delete(step.path);
-        else if (first.has(step.path))
+        else if (adding.has(step.path) && bare.get(step.path))
           undeletable.set(step.path, table.created !== migration(step.path));
         else if (!refusesDelete(before)) note(step.path, noDelete(step.target));
         return true;

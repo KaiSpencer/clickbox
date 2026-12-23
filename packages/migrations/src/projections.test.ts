@@ -13,6 +13,7 @@ const table = (engine: string, projections = "", settings = "") =>
   `CREATE TABLE t (id UInt32, n UInt32${projections}) ENGINE=${engine}${engine === "Memory" ? "" : " ORDER BY id"}${settings && " SETTINGS " + settings}`;
 const T = table("MergeTree");
 const ADD = "ALTER TABLE t ADD PROJECTION p (SELECT n ORDER BY n)";
+const ADD_Q = "ADD PROJECTION q (SELECT id ORDER BY id)";
 const mode = "deduplicate_merge_projection_mode";
 const deletes = "lightweight_mutation_projection_mode";
 
@@ -115,6 +116,16 @@ it.effect.each<readonly [string[], boolean, RegExp]>([
     /slower without the projection/,
   ],
   [[T, ADD, ADD.replace("p (", "IF NOT EXISTS p (")], false, /^$/],
+  [[T, "ALTER TABLE t DROP PROJECTION IF EXISTS p"], false, /^$/],
+  // The order of the actions makes no difference.
+  ...[
+    `ALTER TABLE t DROP PROJECTION p, ${ADD_Q}`,
+    `ALTER TABLE t ${ADD_Q}, DROP PROJECTION p`,
+  ].map((sql): [string[], boolean, RegExp] => [
+    [T, ADD, sql],
+    false,
+    /^(?!.*DELETE FROM)/,
+  ]),
   [
     [
       table(

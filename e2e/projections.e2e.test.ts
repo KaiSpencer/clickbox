@@ -135,6 +135,21 @@ serverTests("Projection changes", (it) => {
       expect(yield* p.apply).toBe(false);
       yield* p.clean;
 
+      // A new order, and then a new name for a column.
+      const q = "PROJECTION q (SELECT * ORDER BY s)";
+      for (const [i, projections] of [
+        `${q}, PROJECTION p (SELECT n, sum(id) GROUP BY n)`,
+        `${q}, PROJECTION p (SELECT n AS x, sum(id) GROUP BY n)`,
+        `PROJECTION p (SELECT n AS y, sum(id) GROUP BY n), ${q}`,
+      ].entries()) {
+        yield* p.schema(table(", " + projections));
+        const { sql } = yield* p.generate("order" + i);
+        expect(sql).toHaveLength(2);
+        expect(sql[0]).toBe("ALTER TABLE t DROP PROJECTION p;");
+        yield* p.apply;
+        yield* p.clean;
+      }
+
       // The parser reads both of these as the same number.
       for (const [i, end] of ["2", "3"].entries()) {
         yield* p.schema(

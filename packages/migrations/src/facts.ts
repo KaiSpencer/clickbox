@@ -152,12 +152,13 @@ export const indexes = (ast: unknown, renamed?: ReadonlyMap<string, string>) =>
     ]),
   );
 
-// The same for each projection. ClickHouse never renames a column in one.
+// The same for each projection, with the names that it gives to its columns.
+// ClickHouse never renames a column in one.
 export const projections = (ast: unknown) =>
   new Map(
     children(node(node(ast).columns_list).projections).map((projection) => [
       text(projection.name),
-      comparable(projection),
+      JSON.stringify(projection),
     ]),
   );
 

@@ -167,7 +167,7 @@ A new index covers only rows that are inserted or merged later. To index the row
 ALTER TABLE events ADD PROJECTION by_user (SELECT * ORDER BY user_id);
 ```
 
-`migrate generate` replaces a projection whose definition changed: it drops the old one and adds the new one. ClickHouse does not rename a column that a projection uses, so `migrate generate` also drops such a projection before the rename and adds it again afterwards.
+`migrate generate` replaces a projection whose definition changed: it drops the old one and adds the new one. It does the same for a projection that moves to another position in the table. ClickHouse does not rename a column that a projection uses, so `migrate generate` also drops such a projection before the rename and adds it again afterwards.
 
 **Rows that are already stored.** A new projection covers only rows that are inserted later. A merge does not build it for the others, unless the table sets `materialize_projections_on_merge`. Queries are right either way. To build the projection for the stored rows, run `ALTER TABLE events MATERIALIZE PROJECTION by_user` yourself. It reads the whole table, so Clickbox does not accept it in a migration. Dropping a projection loses no rows and needs no approval, but queries that relied on it may be slower.
 

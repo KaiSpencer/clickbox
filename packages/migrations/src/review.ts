@@ -55,9 +55,6 @@ function warning(step: SingleStep, reviewed: Reviewed) {
                               "The index covers only new and merged rows. Run MATERIALIZE INDEX to index the others.",
                             ]
                           : []),
-                        ...(kind === "dropProjection"
-                          ? ["Queries may be slower without the projection."]
-                          : []),
                         ...(kind === "modifyCodec"
                           ? ["The codec covers only new and merged rows."]
                           : []),

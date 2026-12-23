@@ -726,16 +726,28 @@ export const changes = Effect.fn("Schema.changes")(function* (
     // of them. So such a projection has to go first and come back.
     const hadProjections = projections(ast);
     const wantsProjections = projections(definition);
-    const goneProjections = [...hadProjections.keys()].filter(
-      (k) =>
-        hadProjections.get(k) !== wantsProjections.get(k) ||
-        former.projections.get(k)?.numbers !==
-          written.projections.get(k)?.numbers ||
-        (renamed.size > 0 &&
-          formerUses.some(
-            (use) => use.clause === projectionClause(k) && use.star,
-          )),
+    const formerOrder = [...hadProjections.keys()];
+    const outdated = new Set(
+      formerOrder.filter(
+        (k) =>
+          hadProjections.get(k) !== wantsProjections.get(k) ||
+          former.projections.get(k)?.numbers !==
+            written.projections.get(k)?.numbers ||
+          (renamed.size > 0 &&
+            formerUses.some(
+              (use) => use.clause === projectionClause(k) && use.star,
+            )),
+      ),
     );
+    // Only a new one can get another position.
+    let latest = -1;
+    for (const k of wantsProjections.keys()) {
+      const at = formerOrder.indexOf(k);
+      if (at < 0 || outdated.has(k)) continue;
+      if (at < latest) outdated.add(k);
+      else latest = at;
+    }
+    const goneProjections = formerOrder.filter((k) => outdated.has(k));
     if (goneProjections.some((k) => /[`\\]/.test(k)))
       return yield* fault(name, "Unsupported projection identifier.");
     early.push(
@@ -750,7 +762,7 @@ export const changes = Effect.fn("Schema.changes")(function* (
     // After the settings, which decide whether the table can have one.
     const newProjections: string[] = [];
     const keptProjections = new Set(
-      [...hadProjections.keys()].filter((k) => !goneProjections.includes(k)),
+      formerOrder.filter((k) => !outdated.has(k)),
     );
     const projectionOrder = [...wantsProjections.keys()];
     for (const [i, k] of projectionOrder.entries()) {
