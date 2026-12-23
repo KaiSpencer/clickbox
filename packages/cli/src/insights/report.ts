@@ -131,6 +131,14 @@ function same(by: Order, now: Previous, before: Previous) {
 const weakest = (servers: Server[]) => ({
   // Clocks differ, and the earliest asks the most of every log.
   now: Math.min(...servers.map((s) => s.now)),
+  // The log has whole seconds, so one clock can only fail to order the same
+  // second. Those of several servers differ, also by more than `now` shows.
+  slack:
+    servers.length > 1
+      ? 60 +
+        Math.max(...servers.map((s) => s.now)) -
+        Math.min(...servers.map((s) => s.now))
+      : 0,
   logStart: Math.max(...servers.map((s) => s.logStart)),
   logQueries: servers.every((s) => s.logQueries),
   logProbability: Math.min(...servers.map((s) => s.logProbability)),
@@ -144,7 +152,13 @@ type Weakest = ReturnType<typeof weakest>;
  * The versions of a file that are newer in Git than all that ran before. One
  * that Git has both before and after another is not known to be newer.
  */
-function newer(file: string, versions: Iterable<Usage>, past?: History) {
+function newer(
+  file: string,
+  versions: Iterable<Usage>,
+  /** Seconds within which the log cannot tell which of two came first. */
+  slack: number,
+  past?: History,
+) {
   const place = (u: Usage) => past?.versions.get(u.hash)?.places.get(file);
   const latest = (u: Usage) => place(u)?.last ?? Infinity;
   const sorted = [...versions].sort((a, b) => a.first - b.first);
@@ -152,18 +166,15 @@ function newer(file: string, versions: Iterable<Usage>, past?: History) {
   // The two newest so far, to compare each version with the others.
   let newest = -Infinity;
   let second = -Infinity;
-  for (let i = 0; i < sorted.length;) {
-    // The log has whole seconds, so one from the same second can be earlier.
-    const from = i;
-    for (; sorted[i]?.first === sorted[from]!.first; i++) {
+  let i = 0;
+  for (const u of sorted) {
+    for (; i < sorted.length && sorted[i]!.first <= u.first + slack; i++) {
       const order = latest(sorted[i]!);
       second = Math.max(second, Math.min(newest, order));
       newest = Math.max(newest, order);
     }
-    for (const u of sorted.slice(from, i)) {
-      const others = latest(u) === newest ? second : newest;
-      if (others < (place(u)?.first ?? -Infinity)) found.add(u);
-    }
+    const others = latest(u) === newest ? second : newest;
+    if (others < (place(u)?.first ?? -Infinity)) found.add(u);
   }
   return found;
 }
@@ -211,7 +222,10 @@ function newVersion(
       if (u.previous.runs) return false;
       // A version that ran all along shows up soon after the log starts.
       if (u.first < start || u.first - readFrom < seconds / 10) return false;
-      return oldest < u.first && files.every((file) => newerIn(file).has(u));
+      return (
+        oldest + server.slack < u.first &&
+        files.every((file) => newerIn(file).has(u))
+      );
     });
   return newest?.first;
 }
@@ -276,7 +290,8 @@ export function summarize(
   const newerVersions = new Map<string, Set<Usage>>();
   const newerIn = (file: string) => {
     const known =
-      newerVersions.get(file) ?? newer(file, byFile.get(file) ?? [], past);
+      newerVersions.get(file) ??
+      newer(file, byFile.get(file) ?? [], server.slack, past);
     newerVersions.set(file, known);
     return known;
   };

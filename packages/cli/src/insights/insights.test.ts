@@ -919,6 +919,85 @@ test("does not call a version new that another clock puts in the period before",
   expect(queries).toMatchObject([{ runs: 30, newVersionSince: null }]);
 });
 
+test("does not order first runs by clocks that can differ", () => {
+  const since = (
+    rows: [hash: string, first: number][],
+    clocks: number[] = [0, 0],
+  ) =>
+    summarize(
+      {
+        ...pair(
+          {},
+          {
+            cluster: clocks.length > 1 ? "pair" : undefined,
+            servers: clocks.map((ahead) => ({ ...server, now: now + ahead })),
+          },
+        ),
+        usage: rows.map(([hash, first]) => usage(hash, { first })),
+      },
+      files,
+      options,
+      past,
+    ).queries[0]!.newVersionSince;
+  const at = now - 3 * day;
+  const date = (time: number) => new Date(time * 1000).toISOString();
+  // The older version may have come second, so "a" is not an update of it.
+  const close = [
+    ["old", at],
+    ["a", at + 2],
+  ] satisfies [string, number][];
+  expect(since(close)).toBeNull();
+  expect(
+    since([
+      ["old", at],
+      ["a", at + 60],
+    ]),
+  ).toBeNull();
+  expect(
+    since([
+      ["old", at],
+      ["a", at + 61],
+    ]),
+  ).toBe(date(at + 61));
+  // One clock is known to be five minutes ahead.
+  expect(
+    since(
+      [
+        ["old", at],
+        ["a", at + 300],
+      ],
+      [0, 300],
+    ),
+  ).toBeNull();
+  // One server has one clock.
+  expect(since(close, [0])).toBe(date(at + 2));
+  // "a" may have run before "old", which is then a rollback.
+  expect(
+    since([
+      ["older", at - day],
+      ["old", at],
+      ["a", at + 2],
+    ]),
+  ).toBe(date(at + 2));
+  const twice = new Map(past.versions);
+  twice.delete("a");
+  expect(
+    summarize(
+      {
+        ...pair(),
+        usage: [
+          usage("older", { first: at - day }),
+          usage("old", { first: at }),
+          usage("a", { first: at + 2 }),
+        ],
+      },
+      files,
+      options,
+      { ...past, versions: twice },
+    ).queries[0]!.newVersionSince,
+  ).toBeNull();
+});
+
 test("explains failures of a cluster", () => {
   const explain = (code: string, cluster?: string) =>
     explainFailure(
