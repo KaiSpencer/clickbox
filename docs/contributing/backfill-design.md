@@ -40,16 +40,28 @@ ClickHouse stores values that it computed when a row was written or a part was m
 
 **Rows that ClickHouse skips.** `checkVisible` counts the rows of the whole job with and without `WHERE`, before the first batch and right before the final check. This needs no list of features: whatever skips rows makes the count with `WHERE` smaller. Skip indexes therefore stay on, and batches stay fast. The order at the end matters: compare the time zone, compare the counts, run the final check, compare the time zone again. As long as the time zone stays, merges only repair stored days, so rows that the comparison finds are found by the final check too. That check then finds every row that an earlier batch missed.
 
-**Values that ClickHouse replaces.** These settings are off for every query of a job, in `safeSettings`:
+**Answers and values that ClickHouse kept.** These settings are off for every query of a job, in `safeSettings`:
 
 | Setting | Why |
 | --- | --- |
+| `use_query_condition_cache` | The cache remembers which rows of a part match a filter, also after their values changed. |
 | `optimize_use_projections` | A projection can answer a query with days that it stored. |
 | `optimize_use_implicit_projections` | The same for the values of the partition key. The first setting turns these off too, so this one is a precaution. |
 | `optimize_aggregation_in_order` | Grouping in the order of `(toDate(ts), id)` puts rows on a wrong day if the order comes from old days. |
 | `allow_aggregate_partitions_independently` | It assumes that one day lies in one partition. No wrong result is known. |
 
 This part is a list, so look at it for every new ClickHouse version: search `system.settings_changes` for new optimizations that use stored keys, projections or statistics to replace or group values.
+
+The versions differ, so test each one:
+
+| After a change | 26.3 | 26.8 | 26.12 |
+| --- | --- | --- | --- |
+| Time zone: the condition cache for `toDate(ts)` on a table sorted by `ts` that was attached again | Old answer | Correct | Correct |
+| Another default for an added column: the condition cache for that column | Correct | Old answer | Old answer |
+| Time zone: rows skipped for `toDate(ts)` by a partition key `toYYYYMM(ts)` or `toYYYYMMDD(ts)` | No | No | Yes |
+| Time zone: rows skipped for `toDate(ts)` by a `set` index on `toDate(ts)` | Yes | Yes | No |
+
+The condition cache gave correct answers in all three versions for a filter on `ts` itself after a new time zone, and after an `UPDATE`, a new type, another `ALIAS`, a replaced SQL function or a reloaded dictionary. On 26.3 it also kept the answer for `toDate(toDateTime(id))` when the next session had another `session_timezone`. The `WHERE` of a job can't have such an expression.
 
 **Not covered:** a time zone that changes and changes back within one insert, or between the comparison and the final check.
 
