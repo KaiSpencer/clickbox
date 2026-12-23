@@ -451,6 +451,18 @@ it.live.each<readonly [string, readonly (readonly string[])[], true | string]>([
     ],
     "View w reads v",
   ],
+  // Without it, a comes from u.
+  [
+    "a lost column that a reader finds elsewhere",
+    [
+      [
+        "CREATE VIEW v AS SELECT id, a FROM t",
+        "CREATE VIEW w AS SELECT v.id, a FROM v INNER JOIN u ON v.id = u.id",
+      ],
+      ["CREATE OR REPLACE VIEW v AS SELECT id FROM t"],
+    ],
+    "View w reads v",
+  ],
   [
     "a new column that no reader uses",
     [
